@@ -7,8 +7,10 @@ interface Props {
 }
 
 const { slug } = Astro.props;
-// Muse's mark is a gradient stroke; a per-render id keeps two marks on one page from sharing a gradient.
-const museGradientId = `agent-muse-${Math.random().toString(36).slice(2, 8)}`;
+// Gradient marks need per-render ids so two marks on one page do not share defs.
+const renderSuffix = Math.random().toString(36).slice(2, 8);
+const museGradientId = `agent-muse-${renderSuffix}`;
+const antigravityId = `agent-ag-${renderSuffix}`;
 ---
 
 {
@@ -53,7 +55,68 @@ const museGradientId = `agent-muse-${Math.random().toString(36).slice(2, 8)}`;
     </svg>
   )
 }
-{slug === "antigravity" && <img src="/harnesses/antigravity.png" alt="" width="20" height="20" />}
+{
+  slug === "antigravity" && (
+    <svg viewBox="11.8 13 88 88" fill="none" aria-hidden="true">
+      <defs>
+        <clipPath id={`${antigravityId}-c`}>
+          <path d="M89.7 93.7C94.37 97.2 101.37 94.86 94.95 88.45C75.7 69.78 79.78 18.45 55.87 18.45C31.95 18.45 36.03 69.78 16.78 88.45C9.78 95.45 17.37 97.2 22.03 93.7C40.12 81.45 38.95 59.86 55.87 59.86C72.78 59.86 71.62 81.45 89.7 93.7Z" />
+        </clipPath>
+        <radialGradient
+          id={`${antigravityId}-g`}
+          cx="31"
+          cy="38"
+          r="34"
+          gradientUnits="userSpaceOnUse"
+        >
+          <stop offset="0" stop-color="#00B95C" stop-opacity="0.92" />
+          <stop offset="0.58" stop-color="#00B95C" stop-opacity="0.6" />
+          <stop offset="1" stop-color="#00B95C" stop-opacity="0" />
+        </radialGradient>
+        <radialGradient
+          id={`${antigravityId}-y`}
+          cx="46"
+          cy="18"
+          r="28"
+          gradientUnits="userSpaceOnUse"
+        >
+          <stop offset="0" stop-color="#FBBC04" />
+          <stop offset="0.48" stop-color="#FBBC04" stop-opacity="0.82" />
+          <stop offset="1" stop-color="#FBBC04" stop-opacity="0" />
+        </radialGradient>
+        <radialGradient
+          id={`${antigravityId}-r`}
+          cx="76"
+          cy="27"
+          r="36"
+          gradientUnits="userSpaceOnUse"
+        >
+          <stop offset="0" stop-color="#FC413D" />
+          <stop offset="0.52" stop-color="#FC413D" stop-opacity="0.72" />
+          <stop offset="1" stop-color="#FC413D" stop-opacity="0" />
+        </radialGradient>
+        <radialGradient
+          id={`${antigravityId}-b`}
+          cx="55"
+          cy="70"
+          r="35"
+          gradientUnits="userSpaceOnUse"
+        >
+          <stop offset="0" stop-color="#3186FF" />
+          <stop offset="0.52" stop-color="#3186FF" stop-opacity="0.86" />
+          <stop offset="1" stop-color="#3186FF" stop-opacity="0" />
+        </radialGradient>
+      </defs>
+      <g clip-path={`url(#${antigravityId}-c)`}>
+        <rect x="11.8" y="13" width="88" height="88" fill="#3186FF" />
+        <rect x="11.8" y="13" width="88" height="88" fill={`url(#${antigravityId}-g)`} />
+        <rect x="11.8" y="13" width="88" height="88" fill={`url(#${antigravityId}-y)`} />
+        <rect x="11.8" y="13" width="88" height="88" fill={`url(#${antigravityId}-r)`} />
+        <rect x="11.8" y="13" width="88" height="88" fill={`url(#${antigravityId}-b)`} />
+      </g>
+    </svg>
+  )
+}
 {
   slug === "grok" && (
     <svg viewBox="0 0 16 16" aria-hidden="true">

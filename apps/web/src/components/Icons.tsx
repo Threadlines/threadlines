@@ -1,10 +1,6 @@
 import React, { type SVGProps, useId } from "react";
 import { cn } from "~/lib/utils";
 
-// A file of its own, fetched when the icon first shows: written into this
-// module it cost every window about 9 KB at startup.
-import antigravityIconUrl from "../assets/antigravity-icon.png";
-
 export type Icon = React.FC<SVGProps<SVGSVGElement>>;
 
 export const GitHubIcon: Icon = (props) => (
@@ -368,12 +364,52 @@ export const FxIcon: Icon = ({ className, ...props }) => (
   </svg>
 );
 
-/** Google Antigravity's full-color mark, from its press kit. */
-export const AntigravityIcon: Icon = (props) => (
-  <svg {...props} viewBox="0 0 128 128" fill="none">
-    <image href={antigravityIconUrl} width="128" height="128" />
-  </svg>
-);
+/** Google Antigravity's full-color mark, inline vector path with radial gradients. */
+export const AntigravityIcon: Icon = (props) => {
+  const id = useId().replaceAll(":", "");
+  const clipId = `${id}-ag-c`;
+  const greenId = `${id}-ag-g`;
+  const yellowId = `${id}-ag-y`;
+  const redId = `${id}-ag-r`;
+  const blueId = `${id}-ag-b`;
+
+  return (
+    <svg {...props} viewBox="11.8 13 88 88" fill="none">
+      <defs>
+        <clipPath id={clipId}>
+          <path d="M89.7 93.7C94.37 97.2 101.37 94.86 94.95 88.45C75.7 69.78 79.78 18.45 55.87 18.45C31.95 18.45 36.03 69.78 16.78 88.45C9.78 95.45 17.37 97.2 22.03 93.7C40.12 81.45 38.95 59.86 55.87 59.86C72.78 59.86 71.62 81.45 89.7 93.7Z" />
+        </clipPath>
+        <radialGradient id={greenId} cx="31" cy="38" r="34" gradientUnits="userSpaceOnUse">
+          <stop offset="0" stopColor="#00B95C" stopOpacity="0.92" />
+          <stop offset="0.58" stopColor="#00B95C" stopOpacity="0.6" />
+          <stop offset="1" stopColor="#00B95C" stopOpacity="0" />
+        </radialGradient>
+        <radialGradient id={yellowId} cx="46" cy="18" r="28" gradientUnits="userSpaceOnUse">
+          <stop offset="0" stopColor="#FBBC04" />
+          <stop offset="0.48" stopColor="#FBBC04" stopOpacity="0.82" />
+          <stop offset="1" stopColor="#FBBC04" stopOpacity="0" />
+        </radialGradient>
+        <radialGradient id={redId} cx="76" cy="27" r="36" gradientUnits="userSpaceOnUse">
+          <stop offset="0" stopColor="#FC413D" />
+          <stop offset="0.52" stopColor="#FC413D" stopOpacity="0.72" />
+          <stop offset="1" stopColor="#FC413D" stopOpacity="0" />
+        </radialGradient>
+        <radialGradient id={blueId} cx="55" cy="70" r="35" gradientUnits="userSpaceOnUse">
+          <stop offset="0" stopColor="#3186FF" />
+          <stop offset="0.52" stopColor="#3186FF" stopOpacity="0.86" />
+          <stop offset="1" stopColor="#3186FF" stopOpacity="0" />
+        </radialGradient>
+      </defs>
+      <g clipPath={`url(#${clipId})`}>
+        <rect x="11.8" y="13" width="88" height="88" fill="#3186FF" />
+        <rect x="11.8" y="13" width="88" height="88" fill={`url(#${greenId})`} />
+        <rect x="11.8" y="13" width="88" height="88" fill={`url(#${yellowId})`} />
+        <rect x="11.8" y="13" width="88" height="88" fill={`url(#${redId})`} />
+        <rect x="11.8" y="13" width="88" height="88" fill={`url(#${blueId})`} />
+      </g>
+    </svg>
+  );
+};
 
 /** xAI's mark, for Grok Build. */
 export const GrokIcon: Icon = (props) => (
