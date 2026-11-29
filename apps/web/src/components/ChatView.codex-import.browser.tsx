@@ -1,4 +1,10 @@
-import { MessageId, ProviderInstanceId, type ThreadId, WS_METHODS } from "@threadlines/contracts";
+import {
+  MessageId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  type ThreadId,
+  WS_METHODS,
+} from "@threadlines/contracts";
 import { createModelCapabilities } from "@threadlines/shared/model";
 import { page } from "vite-plus/test/browser";
 import { describe, expect, it, vi } from "vite-plus/test";
@@ -238,6 +244,109 @@ describe("ChatView (full app): bring in a Codex conversation", () => {
       );
       await dispatchInputKey(searchInput, { key: "Backspace" });
       await waitForCommandPaletteInput("Choose a Codex account...");
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("opens a project-scoped OpenCode session browser and imports the selected conversation", async () => {
+    const openCodeInstanceId = ProviderInstanceId.make("opencode");
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-user-external-opencode-session" as MessageId,
+        targetText: "external OpenCode session",
+      }),
+      configureFixture: (nextFixture) => {
+        nextFixture.serverConfig = {
+          ...nextFixture.serverConfig,
+          providers: [
+            {
+              ...nextFixture.serverConfig.providers[0]!,
+              driver: ProviderDriverKind.make("opencode"),
+              instanceId: openCodeInstanceId,
+              displayName: "OpenCode",
+              models: [
+                {
+                  slug: "anthropic/claude-sonnet-4-5",
+                  name: "Claude Sonnet 4.5",
+                  isCustom: false,
+                  isDefault: true,
+                  capabilities: createModelCapabilities({ optionDescriptors: [] }),
+                },
+              ],
+            },
+          ],
+        };
+      },
+      resolveRpc: (body) => {
+        if (body._tag === WS_METHODS.serverListExternalProviderThreads) {
+          return {
+            data: [
+              {
+                providerInstanceId: openCodeInstanceId,
+                providerThreadId: "ses_opencode_42",
+                sessionId: "ses_opencode_42",
+                source: "cli" as const,
+                name: "Refactor OpenCode sign-in",
+                preview: "Add native sign-in flow for OpenCode 2",
+                cwd: "/repo/project",
+                cliVersion: "2.3.2",
+                createdAt: "2026-03-01T12:00:00.000Z",
+                updatedAt: "2026-03-03T12:00:00.000Z",
+                status: "idle" as const,
+                canImport: true,
+              },
+            ],
+          };
+        }
+        if (body._tag === WS_METHODS.serverImportExternalProviderThread) {
+          return {
+            threadId: (body as unknown as { readonly threadId: ThreadId }).threadId,
+            importedMessageCount: 2,
+          };
+        }
+        return undefined;
+      },
+    });
+
+    try {
+      await waitForServerConfigToApply();
+      await openCommandPaletteCommands();
+      const palette = page.getByTestId("command-palette");
+      await expect
+        .element(palette.getByText("Bring in OpenCode conversation…", { exact: true }))
+        .toBeInTheDocument();
+      await palette.getByText("Bring in OpenCode conversation…", { exact: true }).click();
+      await waitForCommandPaletteInput("Search other OpenCode conversations in Project...");
+      const dialog = page.getByTestId("codex-import-dialog");
+
+      await expect
+        .element(dialog.getByText("Refactor OpenCode sign-in", { exact: true }))
+        .toBeInTheDocument();
+      await expect
+        .element(dialog.getByText("OpenCode · Add native sign-in flow for OpenCode 2"))
+        .toBeInTheDocument();
+      await dialog.getByText("Refactor OpenCode sign-in", { exact: true }).click();
+
+      await vi.waitFor(
+        () => {
+          const importRequest = wsRequests.find(
+            (request) => request._tag === WS_METHODS.serverImportExternalProviderThread,
+          );
+          expect(importRequest).toMatchObject({
+            providerInstanceId: "opencode",
+            providerThreadId: "ses_opencode_42",
+            projectId: PROJECT_ID,
+            modelSelection: {
+              instanceId: "opencode",
+              model: "anthropic/claude-sonnet-4-5",
+            },
+            runtimeMode: "full-access",
+          });
+        },
+        { timeout: 8_000, interval: 16 },
+      );
     } finally {
       await mounted.cleanup();
     }

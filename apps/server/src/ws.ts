@@ -2273,7 +2273,7 @@ const makeCoreRpcLayer = (
                     message:
                       error.message.trim().length > 0
                         ? error.message
-                        : "Failed to list Codex sessions.",
+                        : "Failed to list external sessions.",
                     cause: error,
                   }),
               ),

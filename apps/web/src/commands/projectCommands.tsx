@@ -101,14 +101,34 @@ export function useProjectCommands(): void {
       : currentProjectEnvironmentId
         ? (savedEnvironmentRuntimeById[currentProjectEnvironmentId]?.serverConfig?.providers ?? [])
         : [];
-  const availableCodexInstances = deriveProviderInstanceEntries(currentEnvironmentProviders).filter(
+  const availableExternalImportInstances = deriveProviderInstanceEntries(
+    currentEnvironmentProviders,
+  ).filter(
     (entry) =>
-      entry.driverKind === "codex" &&
+      (entry.driverKind === "codex" || entry.driverKind === "opencode") &&
       entry.enabled &&
       entry.installed &&
       entry.isAvailable &&
       entry.models.length > 0,
   );
+  const hasCodexImport = availableExternalImportInstances.some(
+    (entry) => entry.driverKind === "codex",
+  );
+  const hasOpenCodeImport = availableExternalImportInstances.some(
+    (entry) => entry.driverKind === "opencode",
+  );
+  const externalImportTitle =
+    hasCodexImport && hasOpenCodeImport
+      ? "Bring in conversation…"
+      : hasOpenCodeImport
+        ? "Bring in OpenCode conversation…"
+        : "Bring in Codex conversation…";
+  const externalImportDescription =
+    hasCodexImport && hasOpenCodeImport
+      ? "Continue work from Codex or OpenCode"
+      : hasOpenCodeImport
+        ? "Continue work from OpenCode CLI or app"
+        : "Continue work from Codex app, CLI, or IDE";
   // The open thread's project, where another computer could take a copy of it.
   const openThreadProjectRef = activeThread
     ? scopeProjectRef(activeThread.environmentId, activeThread.projectId)
@@ -198,7 +218,9 @@ export function useProjectCommands(): void {
     "codex.import": projectTitle !== null &&
       currentProject?.kind === "workspace" &&
       currentProjectCwd !== null &&
-      availableCodexInstances.length > 0 && {
+      availableExternalImportInstances.length > 0 && {
+        title: externalImportTitle,
+        description: externalImportDescription,
         opensDialog: true,
         // Takes the project, its accounts and the open thread's mode as they are now.
         run: async () => {
@@ -209,9 +231,10 @@ export function useProjectCommands(): void {
               projectName: currentProject.name,
               cwd: currentProject.cwd,
             },
-            accounts: availableCodexInstances.map((instance) => ({
+            accounts: availableExternalImportInstances.map((instance) => ({
               instanceId: instance.instanceId,
               displayName: instance.displayName,
+              driverKind: instance.driverKind,
             })),
             runtimeMode:
               openThreadRuntimeMode ??

@@ -30,7 +30,10 @@ import * as Stream from "effect/Stream";
 import { HttpClient } from "effect/http";
 import { ChildProcessSpawner } from "effect/process";
 
-import { openCodeAccountEnvironment } from "@threadlines/shared/providerAuthCommands";
+import {
+  buildOpenCodeLoginCommand,
+  openCodeAccountEnvironment,
+} from "@threadlines/shared/providerAuthCommands";
 import { usageResetTimeMs } from "@threadlines/shared/usageLimits";
 
 import { ServerConfig } from "../../config.ts";
@@ -60,6 +63,7 @@ import {
 } from "../opencode/OpenCodeDataPaths.ts";
 import { isOpenCodeOneVersion } from "../opencode/OpenCodeServer.ts";
 import { makeOpenCodeServerManager } from "../opencode/OpenCodeServerManager.ts";
+import { runOpenCodeSignIn } from "../opencode/OpenCodeSignIn.ts";
 import {
   defaultProviderContinuationIdentity,
   type ProviderDriver,
@@ -82,6 +86,7 @@ import {
 const decodeOpenCodeSettings = Schema.decodeSync(OpenCodeSettings);
 
 const DRIVER_KIND = ProviderDriverKind.make("opencode");
+const decodeOpenCodeSettingsOption = Schema.decodeUnknownOption(OpenCodeSettings);
 const SNAPSHOT_REFRESH_INTERVAL = Duration.minutes(5);
 /** How often an idle OpenCode instance with active Go/Zen usage limits re-reads them. */
 const OPENCODE_SCHEDULED_USAGE_REFRESH_MS = 30 * 60 * 1000;
@@ -559,6 +564,10 @@ export const OpenCodeDriver: ProviderDriver<OpenCodeSettings, OpenCodeDriverEnv>
 
       liveSnapshot = snapshot;
 
+      let activeRedirectCompleter:
+        | ((url: string) => Effect.Effect<void, { readonly message: string }>)
+        | undefined;
+
       return {
         instanceId,
         driverKind: DRIVER_KIND,
@@ -569,6 +578,71 @@ export const OpenCodeDriver: ProviderDriver<OpenCodeSettings, OpenCodeDriverEnv>
         snapshot,
         adapter,
         textGeneration,
+        authFlows: {
+          flows: ["login"],
+          describe: () => "Sign in to OpenCode",
+          run: ({ flow, report, ask, showCode }) =>
+            flow === "login"
+              ? runOpenCodeSignIn({
+                  manager,
+                  ...(serverUrl ? {} : { cwd: serverConfig.cwd }),
+                  report,
+                  ask,
+                  showCode,
+                  registerRedirectCompleter: (completer) => {
+                    activeRedirectCompleter = completer;
+                  },
+                }).pipe(
+                  Effect.tap(() =>
+                    Effect.sync(() => {
+                      cachedProbe = undefined;
+                    }),
+                  ),
+                )
+              : Effect.fail({ message: "OpenCode has no such sign-in flow." }),
+          terminalCommand: (flow, client) =>
+            Effect.suspend(() => {
+              if (flow !== "login" || client.questions) return Effect.succeed(undefined);
+              if (serverUrl) {
+                return Effect.fail({
+                  message:
+                    "Sign in to a remote OpenCode server requires a client that supports in-app sign-in prompts.",
+                });
+              }
+              const file = currentBinary();
+              return Effect.succeed({
+                file,
+                args: ["auth", "login", "--standalone"],
+                env: processEnv,
+                display: buildOpenCodeLoginCommand({
+                  binaryPath: settings.binaryPath,
+                  accountFolder,
+                  platform: process.platform,
+                }),
+                finished: () =>
+                  Effect.sync(() => {
+                    cachedProbe = undefined;
+                  }),
+              });
+            }),
+          completeRedirect: (url) =>
+            activeRedirectCompleter
+              ? activeRedirectCompleter(url)
+              : Effect.fail({
+                  message: "OpenCode is not waiting for a browser redirect address right now.",
+                }),
+          builtFrom: (entry) => {
+            const decoded = decodeOpenCodeSettingsOption(entry.config);
+            if (Option.isNone(decoded)) return false;
+            const next = decoded.value;
+            return (
+              next.binaryPath.trim() === settings.binaryPath.trim() &&
+              next.serverUrl.trim() === serverUrl &&
+              next.serverPassword.trim() === settings.serverPassword.trim() &&
+              next.accountFolder.trim() === settings.accountFolder.trim()
+            );
+          },
+        },
       } satisfies ProviderInstance;
     }),
 };

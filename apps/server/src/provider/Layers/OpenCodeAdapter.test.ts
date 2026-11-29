@@ -1590,4 +1590,178 @@ describe("OpenCodeAdapter", () => {
         expect(emptySnapshot.payload).toEqual({ tasks: [] });
       }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
+
+  it.live("lists and reads external OpenCode sessions for import with safety checks", () =>
+    Effect.gen(function* () {
+      const cwd = realpathSync(mkdtempSync(join(tmpdir(), "opencode-external-import-")));
+      const otherCwd = realpathSync(mkdtempSync(join(tmpdir(), "opencode-external-other-")));
+      const messagesBySession: Record<string, ReadonlyArray<Record<string, unknown>>> = {
+        ses_ready: [
+          {
+            id: "msg_user_1",
+            type: "user",
+            text: "Fix the cache key collision",
+            time: { created: 1_700_000_001_000 },
+          },
+          {
+            id: "msg_asst_1",
+            type: "assistant",
+            time: { created: 1_700_000_002_000, completed: 1_700_000_003_000 },
+            content: [
+              { type: "reasoning", text: "checking keys" },
+              { type: "text", text: "Normalized the cache key." },
+            ],
+          },
+        ],
+        ses_busy: [
+          {
+            id: "msg_busy_1",
+            type: "user",
+            text: "Running now",
+            time: { created: 1_700_000_010_000 },
+          },
+        ],
+        ses_empty: [],
+      };
+      const sessionInfoById: Record<string, Record<string, unknown>> = {
+        ses_ready: {
+          id: "ses_ready",
+          title: "Cache key fix",
+          location: { directory: cwd },
+          time: { created: 1_700_000_000_000, updated: 1_700_000_005_000 },
+        },
+        ses_busy: {
+          id: "ses_busy",
+          title: "Active run",
+          location: { directory: cwd },
+          time: { created: 1_700_000_010_000, updated: 1_700_000_011_000 },
+        },
+        ses_empty: {
+          id: "ses_empty",
+          title: "Empty",
+          location: { directory: cwd },
+          time: { created: 1_700_000_012_000, updated: 1_700_000_012_000 },
+        },
+        ses_child: {
+          id: "ses_child",
+          parentID: "ses_ready",
+          title: "Subagent",
+          location: { directory: cwd },
+          time: { created: 1_700_000_013_000, updated: 1_700_000_013_000 },
+        },
+        ses_other: {
+          id: "ses_other",
+          title: "Other repo",
+          location: { directory: otherCwd },
+          time: { created: 1_700_000_014_000, updated: 1_700_000_014_000 },
+        },
+        ses_archived: {
+          id: "ses_archived",
+          title: "Archived",
+          location: { directory: cwd },
+          time: {
+            created: 1_700_000_015_000,
+            updated: 1_700_000_015_000,
+            archived: 1_700_000_016_000,
+          },
+        },
+      };
+
+      const { adapter, calls } = yield* harnessWith({
+        "session.list": () => ({
+          data: [
+            sessionInfoById.ses_ready,
+            sessionInfoById.ses_busy,
+            sessionInfoById.ses_empty,
+            sessionInfoById.ses_child,
+            sessionInfoById.ses_other,
+            sessionInfoById.ses_archived,
+          ],
+          cursor: { next: "cursor-page-2" },
+        }),
+        "session.active": () => ({ ses_busy: { type: "running" } }),
+        "session.get": ({ sessionID }) => sessionInfoById[sessionID],
+        "message.list": ({ sessionID }) => ({
+          data: messagesBySession[sessionID] ?? [],
+          cursor: {},
+        }),
+      });
+
+      const page = yield* adapter.listExternalThreads!({
+        providerInstanceId: INSTANCE_ID,
+        cwd,
+      });
+
+      expect(page.nextCursor).toBe("cursor-page-2");
+      expect(page.data.map((candidate) => candidate.providerThreadId)).toEqual([
+        "ses_ready",
+        "ses_busy",
+        "ses_empty",
+      ]);
+      expect(page.data[0]).toMatchObject({
+        providerInstanceId: INSTANCE_ID,
+        providerThreadId: "ses_ready",
+        source: "cli",
+        name: "Cache key fix",
+        preview: "Fix the cache key collision",
+        status: "idle",
+        canImport: true,
+      });
+      expect(page.data[1]).toMatchObject({
+        providerThreadId: "ses_busy",
+        status: "active",
+        canImport: false,
+      });
+      expect(page.data[2]).toMatchObject({
+        providerThreadId: "ses_empty",
+        canImport: false,
+      });
+
+      const listCall = calls.find((call) => call.method === "session.list");
+      expect(listCall?.input).toMatchObject({
+        directory: cwd,
+        parentID: null,
+        archived: false,
+        order: "desc",
+      });
+
+      const snapshot = yield* adapter.readExternalThread!({
+        providerThreadId: "ses_ready",
+        expectedCwd: cwd,
+      });
+      expect(snapshot.driver).toBe("opencode");
+      expect(snapshot.resumeCursor).toEqual({
+        schemaVersion: 1,
+        sessionId: "ses_ready",
+      });
+      expect(snapshot.messages).toEqual([
+        {
+          providerItemId: "msg_user_1",
+          providerTurnId: "msg_user_1",
+          role: "user",
+          text: "Fix the cache key collision",
+          createdAt: new Date(1_700_000_001_000).toISOString(),
+        },
+        {
+          providerItemId: "msg_asst_1",
+          providerTurnId: "msg_user_1",
+          role: "assistant",
+          text: "Normalized the cache key.",
+          createdAt: new Date(1_700_000_002_000).toISOString(),
+        },
+      ]);
+
+      // Rejects subagent, archived, active, wrong-directory, and empty sessions.
+      for (const badId of ["ses_child", "ses_archived", "ses_busy", "ses_other", "ses_empty"]) {
+        const failed = yield* adapter.readExternalThread!({
+          providerThreadId: badId,
+          expectedCwd: cwd,
+        }).pipe(Effect.result);
+        expect(failed._tag).toBe("Failure");
+        if (failed._tag === "Failure") {
+          expect(failed.failure._tag).toBe("ProviderAdapterValidationError");
+        }
+      }
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
 });

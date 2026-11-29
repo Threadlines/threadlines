@@ -59,9 +59,9 @@ export const APP_COMMANDS = {
   },
   "codex.import": {
     title: "Bring in Codex conversation…",
-    about: "Continue work from Codex app, CLI, or IDE",
+    about: "Continue work from Codex or OpenCode",
     group: "thread",
-    keywords: ["open", "import", "codex", "session", "chat", "conversation"],
+    keywords: ["open", "import", "codex", "opencode", "session", "chat", "conversation"],
   },
   "worktrees.pickUp": {
     title: "Add existing worktrees as threads…",

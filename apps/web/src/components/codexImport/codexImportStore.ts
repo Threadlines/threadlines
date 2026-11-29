@@ -1,6 +1,7 @@
 import type {
   EnvironmentId,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
   RuntimeMode,
   ScopedThreadRef,
@@ -9,7 +10,7 @@ import { create } from "zustand";
 
 import { captureReturnFocus, type DialogReturnFocus } from "../../lib/dialogReturnFocus";
 
-/** The workspace project whose other Codex conversations the dialog lists. */
+/** The workspace project whose external conversations the dialog lists. */
 export interface CodexImportProject {
   readonly environmentId: EnvironmentId;
   readonly projectId: ProjectId;
@@ -20,11 +21,12 @@ export interface CodexImportProject {
 export interface CodexImportAccount {
   readonly instanceId: ProviderInstanceId;
   readonly displayName: string;
+  readonly driverKind?: ProviderDriverKind;
 }
 
 export interface CodexImportOpenRequest {
   readonly project: CodexImportProject;
-  /** The usable Codex accounts on the project's computer; more than one shows a picker first. */
+  /** The usable accounts on the project's computer; more than one shows a picker first. */
   readonly accounts: ReadonlyArray<CodexImportAccount>;
   /** The open thread's or draft's mode when the dialog opened; a brought-in thread starts in it. */
   readonly runtimeMode: RuntimeMode;

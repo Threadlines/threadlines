@@ -2,6 +2,7 @@
 
 import { scopeThreadRef } from "@threadlines/client-runtime";
 import {
+  type ProviderDriverKind,
   type ProviderExternalThreadCandidate,
   type ProviderInstanceId,
 } from "@threadlines/contracts";
@@ -56,7 +57,17 @@ import {
 
 const EXTERNAL_SESSION_SEARCH_DEBOUNCE_MS = 180;
 
-function externalSessionSourceLabel(source: ProviderExternalThreadCandidate["source"]): string {
+function driverDisplayLabel(driverKind: ProviderDriverKind | undefined): string {
+  return driverKind === "opencode" ? "OpenCode" : "Codex";
+}
+
+function externalSessionSourceLabel(
+  source: ProviderExternalThreadCandidate["source"],
+  driverKind: ProviderDriverKind | undefined,
+): string {
+  if (driverKind === "opencode") {
+    return "OpenCode";
+  }
   switch (source) {
     case "cli":
       return "Codex CLI";
@@ -78,11 +89,14 @@ function errorMessage(error: unknown): string {
   return "An error occurred.";
 }
 
-function candidateTitle(candidate: ProviderExternalThreadCandidate): string {
+function candidateTitle(
+  candidate: ProviderExternalThreadCandidate,
+  driverKind: ProviderDriverKind | undefined,
+): string {
   return (
     candidate.name?.trim() ||
     candidate.preview.trim().split(/\r?\n/, 1)[0] ||
-    "Untitled Codex session"
+    `Untitled ${driverDisplayLabel(driverKind)} session`
   );
 }
 
@@ -125,6 +139,29 @@ export function OpenCodexSessionImportDialog({ session }: { session: CodexImport
   );
   const [importingProviderThreadId, setImportingProviderThreadId] = useState<string | null>(null);
   const canGoBack = providerInstanceId !== null && session.accounts.length > 1;
+  const selectedAccount = useMemo(
+    () => session.accounts.find((account) => account.instanceId === providerInstanceId) ?? null,
+    [providerInstanceId, session.accounts],
+  );
+  const hasCodexAccounts = useMemo(
+    () => session.accounts.some((account) => (account.driverKind ?? "codex") === "codex"),
+    [session.accounts],
+  );
+  const hasOpenCodeAccounts = useMemo(
+    () => session.accounts.some((account) => account.driverKind === "opencode"),
+    [session.accounts],
+  );
+  const hasMixedDrivers = hasCodexAccounts && hasOpenCodeAccounts;
+  const selectedDriverKind =
+    selectedAccount?.driverKind ??
+    (!hasMixedDrivers && hasOpenCodeAccounts ? ("opencode" as ProviderDriverKind) : undefined);
+  const selectedDriverLabel = driverDisplayLabel(selectedDriverKind);
+  const dialogTitle =
+    selectedAccount !== null
+      ? `Bring in ${selectedDriverLabel} conversation`
+      : hasMixedDrivers
+        ? "Bring in conversation"
+        : `Bring in ${selectedDriverLabel} conversation`;
   const closeDialog = useCallback(() => {
     useCodexImportStore.getState().closeSession(session.id);
   }, [session.id]);
@@ -197,7 +234,7 @@ export function OpenCodexSessionImportDialog({ session }: { session: CodexImport
         null,
       );
       if (!model) {
-        throw new Error("No usable model is available for this Codex account.");
+        throw new Error(`No usable model is available for this ${selectedDriverLabel} account.`);
       }
 
       setImportingProviderThreadId(candidate.providerThreadId);
@@ -224,7 +261,8 @@ export function OpenCodexSessionImportDialog({ session }: { session: CodexImport
               params: buildThreadRouteParams(threadRef),
             });
           },
-          announce: (open) => announceConversationBroughtIn(candidateTitle(candidate), open),
+          announce: (open) =>
+            announceConversationBroughtIn(candidateTitle(candidate, selectedDriverKind), open),
         });
       } finally {
         setImportingProviderThreadId(null);
@@ -238,6 +276,8 @@ export function OpenCodexSessionImportDialog({ session }: { session: CodexImport
       project.environmentId,
       project.projectId,
       providerInstanceId,
+      selectedDriverKind,
+      selectedDriverLabel,
       session.id,
       session.runtimeMode,
     ],
@@ -247,23 +287,31 @@ export function OpenCodexSessionImportDialog({ session }: { session: CodexImport
     () => [
       {
         value: "codex-accounts",
-        label: "Codex accounts",
-        items: session.accounts.map((account) => ({
-          kind: "action" as const,
-          value: `external-codex-account:${account.instanceId}`,
-          searchTerms: [account.displayName, account.instanceId, "codex", "account"],
-          title: account.displayName,
-          description: "Sessions stored by this Codex account",
-          icon: <MessagesSquareIcon className={ITEM_ICON_CLASS} />,
-          keepOpen: true,
-          run: async () => {
-            setQuery("");
-            setProviderInstanceId(account.instanceId);
-          },
-        })),
+        label: hasMixedDrivers ? "Accounts" : `${selectedDriverLabel} accounts`,
+        items: session.accounts.map((account) => {
+          const accountDriverLabel = driverDisplayLabel(account.driverKind);
+          return {
+            kind: "action" as const,
+            value: `external-codex-account:${account.instanceId}`,
+            searchTerms: [
+              account.displayName,
+              account.instanceId,
+              accountDriverLabel.toLowerCase(),
+              "account",
+            ],
+            title: account.displayName,
+            description: `Sessions stored by this ${accountDriverLabel} account`,
+            icon: <MessagesSquareIcon className={ITEM_ICON_CLASS} />,
+            keepOpen: true,
+            run: async () => {
+              setQuery("");
+              setProviderInstanceId(account.instanceId);
+            },
+          };
+        }),
       },
     ],
-    [session.accounts],
+    [hasMixedDrivers, selectedDriverLabel, session.accounts],
   );
 
   const externalCodexSessionGroups = useMemo<ReadonlyArray<CommandPaletteGroup>>(() => {
@@ -272,8 +320,8 @@ export function OpenCodexSessionImportDialog({ session }: { session: CodexImport
     }
     const candidates = externalSessionsQuery.data?.pages.flatMap((page) => page.data) ?? [];
     const items: CommandPaletteActionItem[] = candidates.map((candidate) => {
-      const title = candidateTitle(candidate);
-      const source = externalSessionSourceLabel(candidate.source);
+      const title = candidateTitle(candidate, selectedDriverKind);
+      const source = externalSessionSourceLabel(candidate.source, selectedDriverKind);
       const isImporting = importingProviderThreadId === candidate.providerThreadId;
       return {
         kind: "action",
@@ -318,7 +366,7 @@ export function OpenCodexSessionImportDialog({ session }: { session: CodexImport
       ? [
           {
             value: "external-codex-sessions",
-            label: `Other Codex conversations in ${project.projectName}`,
+            label: `Other ${selectedDriverLabel} conversations in ${project.projectName}`,
             items,
           },
         ]
@@ -332,6 +380,8 @@ export function OpenCodexSessionImportDialog({ session }: { session: CodexImport
     importExternalCodexSession,
     importingProviderThreadId,
     project.projectName,
+    selectedDriverKind,
+    selectedDriverLabel,
   ]);
 
   const filteredAccountGroups = useMemo(
@@ -368,7 +418,7 @@ export function OpenCodexSessionImportDialog({ session }: { session: CodexImport
 
   return (
     <CommandDialogPopup
-      aria-label="Bring in Codex conversation"
+      aria-label={dialogTitle}
       className="p-0"
       data-testid="codex-import-dialog"
       finalFocus={() => resolveDialogReturnFocus(session.returnFocus)}
@@ -376,21 +426,23 @@ export function OpenCodexSessionImportDialog({ session }: { session: CodexImport
     >
       <Command
         key={providerInstanceId ?? "no-codex-account"}
-        aria-label="Bring in Codex conversation"
+        aria-label={dialogTitle}
         autoHighlight="always"
         mode="none"
         onValueChange={setQuery}
         value={query}
       >
         <CommandTitle
-          title="Bring in Codex conversation"
+          title={dialogTitle}
           step={providerInstanceId ? undefined : "Choose an account"}
         />
         <CommandInput
           placeholder={
             providerInstanceId
-              ? `Search other Codex conversations in ${project.projectName}...`
-              : "Choose a Codex account..."
+              ? `Search other ${selectedDriverLabel} conversations in ${project.projectName}...`
+              : hasMixedDrivers
+                ? "Choose an account..."
+                : `Choose ${selectedDriverLabel === "OpenCode" ? "an OpenCode" : "a Codex"} account...`
           }
           wrapperClassName={
             canGoBack ? "[&_[data-slot=autocomplete-start-addon]]:pointer-events-auto" : undefined
@@ -425,14 +477,16 @@ export function OpenCodexSessionImportDialog({ session }: { session: CodexImport
             onExecuteItem={executeItem}
             emptyStateMessage={
               !providerInstanceId
-                ? "No matching Codex accounts."
+                ? hasMixedDrivers
+                  ? "No matching accounts."
+                  : `No matching ${selectedDriverLabel} accounts.`
                 : externalSessionsQuery.isPending
-                  ? "Loading other Codex conversations…"
+                  ? `Loading other ${selectedDriverLabel} conversations…`
                   : externalSessionsQuery.isError
-                    ? `Could not load Codex conversations: ${errorMessage(externalSessionsQuery.error)}`
+                    ? `Could not load ${selectedDriverLabel} conversations: ${errorMessage(externalSessionsQuery.error)}`
                     : deferredQuery.trim().length > 0
-                      ? "No matching external Codex conversations in this project."
-                      : "No other Codex conversations were found. Conversations already in Threadlines are hidden."
+                      ? `No matching external ${selectedDriverLabel} conversations in this project.`
+                      : `No other ${selectedDriverLabel} conversations were found. Conversations already in Threadlines are hidden.`
             }
           />
         </CommandPanel>

@@ -487,7 +487,7 @@ export const ProviderExternalThreadStatus = Schema.Literals([
 ]);
 export type ProviderExternalThreadStatus = typeof ProviderExternalThreadStatus.Type;
 
-/** One root Codex conversation discovered in a provider instance's own home. */
+/** One root conversation discovered in a provider instance's own storage. */
 export const ProviderExternalThreadCandidate = Schema.Struct({
   providerInstanceId: ProviderInstanceId,
   providerThreadId: TrimmedNonEmptyString,
@@ -536,6 +536,8 @@ export type ProviderExternalThreadTranscriptMessage =
 export const ProviderExternalThreadSnapshot = Schema.Struct({
   candidate: ProviderExternalThreadCandidate,
   messages: Schema.Array(ProviderExternalThreadTranscriptMessage),
+  driver: Schema.optional(ProviderDriverKind),
+  resumeCursor: Schema.optional(Schema.Unknown),
 });
 export type ProviderExternalThreadSnapshot = typeof ProviderExternalThreadSnapshot.Type;
 

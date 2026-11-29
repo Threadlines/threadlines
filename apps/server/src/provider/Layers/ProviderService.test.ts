@@ -98,9 +98,11 @@ const asThreadId = (value: string): ThreadId => ThreadId.make(value);
 const asTurnId = (value: string): TurnId => TurnId.make(value);
 const codexInstanceId = ProviderInstanceId.make("codex");
 const claudeAgentInstanceId = ProviderInstanceId.make("claudeAgent");
+const opencodeInstanceId = ProviderInstanceId.make("opencode");
 const CODEX_DRIVER = ProviderDriverKind.make("codex");
 const CLAUDE_AGENT_DRIVER = ProviderDriverKind.make("claudeAgent");
 const CURSOR_DRIVER = ProviderDriverKind.make("cursor");
+const OPENCODE_DRIVER = ProviderDriverKind.make("opencode");
 
 type LegacyProviderRuntimeEvent = {
   readonly type: string;
@@ -350,7 +352,9 @@ function makeFakeCodexAdapter(
     // Like the real Claude adapter: it places the device note itself.
     ...(provider === CODEX_DRIVER ? {} : { sendsDeviceNote: true as const }),
     startSession,
-    ...(provider === CODEX_DRIVER ? { listExternalThreads, readExternalThread } : {}),
+    ...(provider === CODEX_DRIVER || provider === OPENCODE_DRIVER
+      ? { listExternalThreads, readExternalThread }
+      : {}),
     sendTurn,
     startReview,
     interruptTurn,
@@ -448,10 +452,12 @@ function makeProviderServiceLayer() {
   const codex = makeFakeCodexAdapter();
   const claude = makeFakeCodexAdapter(CLAUDE_AGENT_DRIVER);
   const cursor = makeFakeCodexAdapter(CURSOR_DRIVER);
+  const opencode = makeFakeCodexAdapter(OPENCODE_DRIVER);
   const registry = makeAdapterRegistryMock({
     [ProviderDriverKind.make("codex")]: codex.adapter,
     [ProviderDriverKind.make("claudeAgent")]: claude.adapter,
     [ProviderDriverKind.make("cursor")]: cursor.adapter,
+    [ProviderDriverKind.make("opencode")]: opencode.adapter,
   });
 
   const providerAdapterLayer = Layer.succeed(ProviderAdapterRegistry, registry);
@@ -487,6 +493,7 @@ function makeProviderServiceLayer() {
     codex,
     claude,
     cursor,
+    opencode,
     project,
     layer,
   };
@@ -1869,6 +1876,64 @@ routing.layer("ProviderServiceLive routing", (it) => {
         .pipe(Effect.result);
       assert.equal(linkedRead._tag, "Failure");
       assert.equal(routing.codex.readExternalThread.mock.calls.length, 0);
+    }),
+  );
+
+  it.effect("hides and rejects already-linked OpenCode external sessions", () =>
+    Effect.gen(function* () {
+      const provider = yield* ProviderService;
+      const linkedThreadId = asThreadId("thread-linked-opencode");
+      yield* provider.startSession(linkedThreadId, {
+        provider: OPENCODE_DRIVER,
+        providerInstanceId: opencodeInstanceId,
+        threadId: linkedThreadId,
+        cwd: "/tmp/project",
+        resumeCursor: { schemaVersion: 1, sessionId: "ses_linked" },
+        runtimeMode: "full-access",
+      });
+
+      routing.opencode.listExternalThreads.mockImplementationOnce((input) =>
+        Effect.succeed({
+          data: ["ses_linked", "ses_unlinked"].map((providerThreadId) => ({
+            providerInstanceId: input.providerInstanceId,
+            providerThreadId,
+            sessionId: providerThreadId,
+            source: "cli" as const,
+            name: providerThreadId,
+            preview: providerThreadId,
+            cwd: input.cwd,
+            cliVersion: "2.3.2",
+            createdAt: "2026-07-20T00:00:00.000Z",
+            updatedAt: "2026-07-20T00:05:00.000Z",
+            status: "idle" as const,
+            canImport: true,
+          })),
+        }),
+      );
+
+      const page = yield* provider.listExternalThreads({
+        providerInstanceId: opencodeInstanceId,
+        cwd: "/tmp/project",
+      });
+      assert.deepEqual(
+        page.data.map((candidate) => candidate.providerThreadId),
+        ["ses_unlinked"],
+      );
+
+      routing.opencode.readExternalThread.mockClear();
+      const linkedRead = yield* provider
+        .readExternalThread({
+          providerInstanceId: opencodeInstanceId,
+          providerThreadId: "ses_linked",
+          expectedCwd: "/tmp/project",
+        })
+        .pipe(Effect.result);
+      assert.equal(linkedRead._tag, "Failure");
+      if (linkedRead._tag === "Failure") {
+        assert.ok(linkedRead.failure.message.includes("OpenCode"));
+      }
+      assert.equal(routing.opencode.readExternalThread.mock.calls.length, 0);
+      yield* provider.stopSession({ threadId: linkedThreadId });
     }),
   );
 

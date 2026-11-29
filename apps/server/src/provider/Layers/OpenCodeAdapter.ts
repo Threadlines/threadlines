@@ -36,6 +36,9 @@ import {
   EventId,
   type OpenCodeSettings,
   type ProviderApprovalDecision,
+  type ProviderExternalThreadCandidate,
+  type ProviderExternalThreadSnapshot,
+  type ProviderExternalThreadTranscriptMessage,
   type ProviderFailureCategory,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -73,6 +76,7 @@ import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Schedule from "effect/Schedule";
+import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
@@ -159,6 +163,7 @@ import type { OpenCodeAdapterShape } from "../Services/OpenCodeAdapter.ts";
 import type { EventNdjsonLogger } from "./EventNdjsonLogger.ts";
 
 const PROVIDER = ProviderDriverKind.make("opencode");
+const isProviderAdapterValidationError = Schema.is(ProviderAdapterValidationError);
 const RESUME_SCHEMA_VERSION = 1;
 const BUILD_AGENT = "build";
 const PLAN_AGENT = "plan";
@@ -483,6 +488,156 @@ function isOpenCodeSessionNotFound(error: OpenCodeError): boolean {
 export function openCodePromptId(messageId: string | undefined, fallback: string): string {
   const raw = (messageId ?? fallback).replace(/[^A-Za-z0-9_-]/gu, "");
   return `msg_tl_${raw.length > 0 ? raw : fallback.replace(/[^A-Za-z0-9]/gu, "")}`;
+}
+
+const OPENCODE_EXTERNAL_THREAD_PAGE_SIZE = 30;
+const OPENCODE_EXTERNAL_THREAD_PAGE_SIZE_MAX = 100;
+const OPENCODE_EXTERNAL_THREAD_PREVIEW_CHARS = 200;
+
+function normalizeCwdForComparison(value: string): string {
+  const normalized = value.trim().replaceAll("\\", "/").replace(/\/+$/u, "") || "/";
+  return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+}
+
+function isoFromOpenCodeTimestamp(value: unknown, fallback: string): string {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return new Date(value).toISOString();
+  }
+  if (typeof value === "string" && value.trim().length > 0) {
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed)) {
+      return new Date(parsed).toISOString();
+    }
+  }
+  return fallback;
+}
+
+function parseOpenCodeTimestampMs(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && value.trim().length > 0) {
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return undefined;
+}
+
+function isOpenCodeSessionActive(
+  info: Record<string, unknown>,
+  activeMap: Record<string, unknown> | undefined,
+): boolean {
+  const sessionId = typeof info.id === "string" ? info.id : undefined;
+  if (activeMap && sessionId) {
+    return Boolean(activeMap[sessionId]);
+  }
+  if (!isRecord(info.time)) return false;
+  const busyMs = parseOpenCodeTimestampMs(info.time.busy);
+  if (busyMs === undefined) return false;
+  const idleMs = parseOpenCodeTimestampMs(info.time.idle);
+  return idleMs === undefined || busyMs > idleMs;
+}
+
+function openCodeExternalUserText(message: Record<string, unknown>): string {
+  if (typeof message.text === "string" && message.text.trim().length > 0) {
+    return message.text;
+  }
+  if (Array.isArray(message.content)) {
+    return message.content
+      .filter(isRecord)
+      .filter((part) => part.type === "text" && typeof part.text === "string")
+      .map((part) => String(part.text))
+      .join("\n");
+  }
+  return "";
+}
+
+function mapOpenCodeExternalThreadMessages(
+  listed: ReadonlyArray<Record<string, unknown>>,
+  fallbackCreatedAt: string,
+): ProviderExternalThreadTranscriptMessage[] {
+  const messages: ProviderExternalThreadTranscriptMessage[] = [];
+  let currentTurnId: string | undefined;
+  for (const [index, message] of listed.entries()) {
+    const id =
+      typeof message.id === "string" && message.id.trim().length > 0
+        ? message.id.trim()
+        : `opencode-msg-${index}`;
+    const createdAt = isoFromOpenCodeTimestamp(
+      isRecord(message.time) ? message.time.created : undefined,
+      fallbackCreatedAt,
+    );
+    if (message.type === "user") {
+      currentTurnId = id;
+      const text = openCodeExternalUserText(message);
+      if (text.trim().length > 0) {
+        messages.push({
+          providerItemId: id,
+          providerTurnId: currentTurnId,
+          role: "user",
+          text,
+          createdAt,
+        });
+      }
+      continue;
+    }
+    if (message.type !== "assistant" || !Array.isArray(message.content)) continue;
+    const text = message.content
+      .filter(isRecord)
+      .filter((part) => part.type === "text" && typeof part.text === "string")
+      .map((part) => String(part.text))
+      .join("\n");
+    if (text.trim().length > 0) {
+      messages.push({
+        providerItemId: id,
+        providerTurnId: currentTurnId ?? id,
+        role: "assistant",
+        text,
+        createdAt,
+      });
+    }
+  }
+  return messages;
+}
+
+function openCodeExternalThreadPreview(
+  messages: ReadonlyArray<ProviderExternalThreadTranscriptMessage>,
+): string {
+  const firstUser = messages.find((message) => message.role === "user");
+  const source = firstUser?.text ?? messages[0]?.text ?? "";
+  return source.trim().slice(0, OPENCODE_EXTERNAL_THREAD_PREVIEW_CHARS);
+}
+
+function openCodeExternalThreadCandidate(input: {
+  readonly instanceId: ProviderInstanceId;
+  readonly info: Record<string, unknown>;
+  readonly sessionId: string;
+  readonly cwd: string;
+  readonly cliVersion: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly preview: string;
+  readonly active: boolean;
+  readonly canImport: boolean;
+  readonly unavailableReason?: string | undefined;
+}): ProviderExternalThreadCandidate {
+  const title =
+    typeof input.info.title === "string" && input.info.title.trim().length > 0
+      ? input.info.title.trim()
+      : null;
+  return {
+    providerInstanceId: input.instanceId,
+    providerThreadId: input.sessionId,
+    sessionId: input.sessionId,
+    source: "cli",
+    name: title,
+    preview: input.preview,
+    cwd: input.cwd,
+    cliVersion: input.cliVersion,
+    createdAt: input.createdAt,
+    updatedAt: input.updatedAt,
+    status: input.active ? "active" : "idle",
+    canImport: input.canImport,
+    ...(input.unavailableReason ? { unavailableReason: input.unavailableReason } : {}),
+  };
 }
 
 export function parseOpenCodeResumeCursor(
@@ -4844,6 +4999,329 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
         return { status: "running", output, totalBytes } as const;
       });
 
+    const resolveCwdForComparison = (rawPath: string) =>
+      fileSystem.realPath(rawPath.trim()).pipe(
+        Effect.orElseSucceed(() => rawPath.trim()),
+        Effect.map(normalizeCwdForComparison),
+      );
+
+    const listExternalThreads: NonNullable<OpenCodeAdapterShape["listExternalThreads"]> = (input) =>
+      Effect.gen(function* () {
+        const rawCwd = input.cwd.trim();
+        const directory = yield* fileSystem
+          .realPath(rawCwd)
+          .pipe(Effect.orElseSucceed(() => rawCwd));
+        const expectedDirectory = normalizeCwdForComparison(directory);
+        const nowIso = DateTime.formatIso(yield* DateTime.now);
+        const limit = Math.min(
+          OPENCODE_EXTERNAL_THREAD_PAGE_SIZE_MAX,
+          Math.max(1, input.limit ?? OPENCODE_EXTERNAL_THREAD_PAGE_SIZE),
+        );
+
+        return yield* manager.withServer((active) =>
+          Effect.gen(function* () {
+            const client = active.server.client;
+            const cliVersion = nonEmptyTrimmed(active.server.version) ?? "opencode";
+            const [page, activeMap] = yield* Effect.all(
+              [
+                runOpenCode("session.list", (signal) =>
+                  client.session.list(
+                    {
+                      directory,
+                      parentID: null,
+                      archived: false,
+                      order: "desc",
+                      limit,
+                      ...(input.cursor ? { cursor: input.cursor } : {}),
+                      ...(input.searchTerm ? { search: input.searchTerm } : {}),
+                    },
+                    { signal },
+                  ),
+                ),
+                runOpenCode("session.active", (signal) => client.session.active({ signal })).pipe(
+                  Effect.map((result) => (isRecord(result) ? result : undefined)),
+                  Effect.orElseSucceed(() => undefined),
+                ),
+              ],
+              { concurrency: "unbounded" },
+            );
+
+            const liveRootIds = new Set(Array.from(sessions.values(), (ctx) => ctx.rootSessionId));
+            const rawItems = Array.isArray(page.data) ? page.data.filter(isRecord) : [];
+            const candidates: Array<{
+              readonly info: Record<string, unknown>;
+              readonly sessionId: string;
+              readonly sessionCwd: string;
+            }> = [];
+            for (const info of rawItems) {
+              const sessionId =
+                typeof info.id === "string" && info.id.trim().length > 0 ? info.id.trim() : null;
+              if (!sessionId) continue;
+              if (typeof info.parentID === "string" && info.parentID.trim().length > 0) continue;
+              if (isRecord(info.time) && info.time.archived !== undefined) continue;
+              if (liveRootIds.has(sessionId)) continue;
+              const rawLocationDir =
+                isRecord(info.location) && typeof info.location.directory === "string"
+                  ? info.location.directory.trim()
+                  : "";
+              if (rawLocationDir) {
+                const normalizedLocationDir = yield* resolveCwdForComparison(rawLocationDir);
+                if (normalizedLocationDir !== expectedDirectory) continue;
+              }
+              candidates.push({
+                info,
+                sessionId,
+                sessionCwd: rawLocationDir || directory,
+              });
+            }
+
+            const data = yield* Effect.forEach(
+              candidates,
+              ({ info, sessionId, sessionCwd }) =>
+                Effect.gen(function* () {
+                  const createdAt = isoFromOpenCodeTimestamp(
+                    isRecord(info.time) ? info.time.created : undefined,
+                    nowIso,
+                  );
+                  const updatedAt = isoFromOpenCodeTimestamp(
+                    isRecord(info.time) ? info.time.updated : undefined,
+                    createdAt,
+                  );
+                  const sessionActive = isOpenCodeSessionActive(info, activeMap);
+                  let previewMessages: ProviderExternalThreadTranscriptMessage[] = [];
+                  let listFailed = false;
+                  let messageCursor: string | undefined;
+                  // Page until the first displayable message or end of history so
+                  // leading system/tool-only records never hide a real conversation.
+                  while (true) {
+                    const listedResult = yield* runOpenCode("message.list", (signal) =>
+                      client.message.list(
+                        messageCursor
+                          ? { sessionID: sessionId, limit: 50, cursor: messageCursor }
+                          : { sessionID: sessionId, limit: 50, order: "asc" },
+                        { signal },
+                      ),
+                    ).pipe(Effect.result);
+                    if (listedResult._tag === "Failure") {
+                      listFailed = true;
+                      break;
+                    }
+                    const pageData = Array.isArray(listedResult.success.data)
+                      ? listedResult.success.data.filter(isRecord)
+                      : [];
+                    previewMessages = mapOpenCodeExternalThreadMessages(pageData, createdAt);
+                    if (previewMessages.length > 0) break;
+                    const nextPageCursor = nonEmptyTrimmed(
+                      listedResult.success.cursor?.next ?? undefined,
+                    );
+                    if (!nextPageCursor || pageData.length === 0) break;
+                    messageCursor = nextPageCursor;
+                  }
+                  if (listFailed) {
+                    return openCodeExternalThreadCandidate({
+                      instanceId: boundInstanceId,
+                      info,
+                      sessionId,
+                      cwd: sessionCwd,
+                      cliVersion,
+                      createdAt,
+                      updatedAt,
+                      preview: "",
+                      active: sessionActive,
+                      canImport: false,
+                      unavailableReason:
+                        "OpenCode could not read this session's stored conversation.",
+                    });
+                  }
+                  const canImport = !sessionActive && previewMessages.length > 0;
+                  return openCodeExternalThreadCandidate({
+                    instanceId: boundInstanceId,
+                    info,
+                    sessionId,
+                    cwd: sessionCwd,
+                    cliVersion,
+                    createdAt,
+                    updatedAt,
+                    preview: openCodeExternalThreadPreview(previewMessages),
+                    active: sessionActive,
+                    canImport,
+                    ...(sessionActive
+                      ? {
+                          unavailableReason:
+                            "Wait for this OpenCode session's active run to finish before importing it.",
+                        }
+                      : previewMessages.length === 0
+                        ? {
+                            unavailableReason:
+                              "No user or assistant messages are stored for this session.",
+                          }
+                        : {}),
+                  });
+                }),
+              { concurrency: 4 },
+            );
+
+            const nextCursor = nonEmptyTrimmed(page.cursor?.next ?? undefined);
+            return {
+              data,
+              ...(nextCursor ? { nextCursor } : {}),
+            };
+          }),
+        );
+      }).pipe(Effect.mapError(toRequestError("session.list")));
+
+    const readExternalThread: NonNullable<OpenCodeAdapterShape["readExternalThread"]> = (input) =>
+      Effect.gen(function* () {
+        const expectedDirectory = yield* resolveCwdForComparison(input.expectedCwd);
+        const nowIso = DateTime.formatIso(yield* DateTime.now);
+        const alreadyManaged = Array.from(sessions.values()).some(
+          (ctx) => ctx.rootSessionId === input.providerThreadId,
+        );
+        if (alreadyManaged) {
+          return yield* new ProviderAdapterValidationError({
+            provider: PROVIDER,
+            operation: "readExternalThread",
+            issue: "This OpenCode session is already managed by Threadlines.",
+          });
+        }
+
+        return yield* manager.withServer((active) =>
+          Effect.gen(function* () {
+            const client = active.server.client;
+            const cliVersion = nonEmptyTrimmed(active.server.version) ?? "opencode";
+            const [rawInfo, activeMap] = yield* Effect.all(
+              [
+                runOpenCode("session.get", (signal) =>
+                  client.session.get({ sessionID: input.providerThreadId }, { signal }),
+                ),
+                runOpenCode("session.active", (signal) => client.session.active({ signal })).pipe(
+                  Effect.map((result) => (isRecord(result) ? result : undefined)),
+                  Effect.orElseSucceed(() => undefined),
+                ),
+              ],
+              { concurrency: "unbounded" },
+            );
+            const info: Record<string, unknown> = isRecord(rawInfo) ? rawInfo : {};
+            const sessionId =
+              typeof info.id === "string" && info.id.trim().length > 0
+                ? info.id.trim()
+                : input.providerThreadId;
+            if (typeof info.parentID === "string" && info.parentID.trim().length > 0) {
+              return yield* new ProviderAdapterValidationError({
+                provider: PROVIDER,
+                operation: "readExternalThread",
+                issue: "Subagent conversations cannot be imported as root Threadlines threads.",
+              });
+            }
+            if (isRecord(info.time) && info.time.archived !== undefined) {
+              return yield* new ProviderAdapterValidationError({
+                provider: PROVIDER,
+                operation: "readExternalThread",
+                issue: "Archived OpenCode sessions cannot be imported.",
+              });
+            }
+            if (isOpenCodeSessionActive(info, activeMap)) {
+              return yield* new ProviderAdapterValidationError({
+                provider: PROVIDER,
+                operation: "readExternalThread",
+                issue: "Wait for this OpenCode session's active run to finish before importing it.",
+              });
+            }
+            const rawLocationDir =
+              isRecord(info.location) && typeof info.location.directory === "string"
+                ? info.location.directory.trim()
+                : "";
+            const normalizedLocationDir = rawLocationDir
+              ? yield* resolveCwdForComparison(rawLocationDir)
+              : undefined;
+            if (!normalizedLocationDir || normalizedLocationDir !== expectedDirectory) {
+              return yield* new ProviderAdapterValidationError({
+                provider: PROVIDER,
+                operation: "readExternalThread",
+                issue: "The OpenCode session belongs to a different project directory.",
+              });
+            }
+
+            const createdAt = isoFromOpenCodeTimestamp(
+              isRecord(info.time) ? info.time.created : undefined,
+              nowIso,
+            );
+            const updatedAt = isoFromOpenCodeTimestamp(
+              isRecord(info.time) ? info.time.updated : undefined,
+              createdAt,
+            );
+            const listed: Array<Record<string, unknown>> = [];
+            let messageCursor: string | undefined;
+            const MAX_IMPORT_PAGES = 500;
+            let truncated = false;
+            for (let pageIndex = 0; pageIndex < MAX_IMPORT_PAGES; pageIndex += 1) {
+              const pageResult = yield* runOpenCode("message.list", (signal) =>
+                client.message.list(
+                  messageCursor
+                    ? { sessionID: sessionId, limit: 200, cursor: messageCursor }
+                    : { sessionID: sessionId, limit: 200, order: "asc" },
+                  { signal },
+                ),
+              );
+              const pageRecords = Array.isArray(pageResult.data)
+                ? pageResult.data.filter(isRecord)
+                : [];
+              listed.push(...pageRecords);
+              const nextCursor = nonEmptyTrimmed(pageResult.cursor?.next ?? undefined);
+              if (!nextCursor || pageRecords.length === 0) {
+                break;
+              }
+              if (pageIndex === MAX_IMPORT_PAGES - 1) {
+                truncated = true;
+                break;
+              }
+              messageCursor = nextCursor;
+            }
+            if (truncated) {
+              return yield* new ProviderAdapterValidationError({
+                provider: PROVIDER,
+                operation: "readExternalThread",
+                issue: "This OpenCode session is too large to import completely.",
+              });
+            }
+            const messages = mapOpenCodeExternalThreadMessages(listed, createdAt);
+            if (messages.length === 0) {
+              return yield* new ProviderAdapterValidationError({
+                provider: PROVIDER,
+                operation: "readExternalThread",
+                issue: "The OpenCode session has no user or assistant messages to import.",
+              });
+            }
+
+            const candidate = openCodeExternalThreadCandidate({
+              instanceId: boundInstanceId,
+              info,
+              sessionId,
+              cwd: rawLocationDir,
+              cliVersion,
+              createdAt,
+              updatedAt,
+              preview: openCodeExternalThreadPreview(messages),
+              active: false,
+              canImport: true,
+            });
+            return {
+              candidate,
+              messages,
+              driver: PROVIDER,
+              resumeCursor: {
+                schemaVersion: RESUME_SCHEMA_VERSION,
+                sessionId,
+              },
+            } satisfies ProviderExternalThreadSnapshot;
+          }),
+        );
+      }).pipe(
+        Effect.mapError((cause) =>
+          isProviderAdapterValidationError(cause) ? cause : toRequestError("session.get")(cause),
+        ),
+      );
+
     const noteExtensionsChanged: NonNullable<OpenCodeAdapterShape["noteExtensionsChanged"]> = () =>
       Effect.gen(function* () {
         mcpCacheVersion += 1;
@@ -4925,6 +5403,8 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
       deleteThread,
       readSubagentTranscript,
       readCommandOutput,
+      listExternalThreads,
+      readExternalThread,
       stopAll,
       confirmThreadStopped,
       // One server runs every thread's agent, so its work can't be split.
