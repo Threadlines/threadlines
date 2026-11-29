@@ -164,6 +164,26 @@ function readCodexResumeThreadId(value: unknown): string | undefined {
   return typeof threadId === "string" && threadId.trim().length > 0 ? threadId : undefined;
 }
 
+function readOpenCodeResumeSessionId(value: unknown): string | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return undefined;
+  }
+  const cursor = value as { readonly schemaVersion?: unknown; readonly sessionId?: unknown };
+  if (cursor.schemaVersion !== 1) return undefined;
+  return typeof cursor.sessionId === "string" && cursor.sessionId.startsWith("ses_")
+    ? cursor.sessionId
+    : undefined;
+}
+
+function readExternalResumeThreadId(
+  driverKind: ProviderDriverKind,
+  cursor: unknown,
+): string | undefined {
+  return String(driverKind) === "opencode"
+    ? readOpenCodeResumeSessionId(cursor)
+    : readCodexResumeThreadId(cursor);
+}
+
 function toValidationError(
   operation: string,
   issue: string,
@@ -1750,7 +1770,10 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         if (binding.providerInstanceId !== input.providerInstanceId) {
           return [];
         }
-        const providerThreadId = readCodexResumeThreadId(binding.resumeCursor);
+        const providerThreadId = readExternalResumeThreadId(
+          instanceInfo.driverKind,
+          binding.resumeCursor,
+        );
         return providerThreadId ? [providerThreadId] : [];
       }),
     );
@@ -1793,12 +1816,14 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
     const linkedThread = bindings.find(
       (binding) =>
         binding.providerInstanceId === input.providerInstanceId &&
-        readCodexResumeThreadId(binding.resumeCursor) === providerThreadId,
+        readExternalResumeThreadId(instanceInfo.driverKind, binding.resumeCursor) ===
+          providerThreadId,
     );
     if (linkedThread) {
+      const driverLabel = String(instanceInfo.driverKind) === "opencode" ? "OpenCode" : "Codex";
       return yield* toValidationError(
         "ProviderService.readExternalThread",
-        `This Codex session is already linked to Threadlines thread '${linkedThread.threadId}'.`,
+        `This ${driverLabel} session is already linked to Threadlines thread '${linkedThread.threadId}'.`,
       );
     }
     return yield* adapter.readExternalThread({ providerThreadId, expectedCwd });

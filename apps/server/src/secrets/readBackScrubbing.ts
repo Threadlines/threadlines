@@ -68,6 +68,7 @@ export const scrubExternalThreadSnapshot = (
   scrubber: TextScrubber,
   snapshot: ProviderExternalThreadSnapshot,
 ): ProviderExternalThreadSnapshot => ({
+  ...snapshot,
   candidate: scrubCandidate(scrubber, snapshot.candidate),
   messages: snapshot.messages.map((message) => ({
     ...message,

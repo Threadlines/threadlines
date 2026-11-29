@@ -761,11 +761,12 @@ function ProviderAccountSignInSection(props: {
   });
   const methodCopy = signInFlowCopy(props.driverKind, props.instance);
   const isClaude = props.driverKind === CLAUDE_DRIVER_KIND;
-  // OpenCode's sign-in opens on a menu of providers to connect, in the
-  // terminal itself, so the terminal shows from the start. Pi's asks the
-  // same here, as a list, with Pi's own terminal as the fallback.
+  // Pi and OpenCode ask which provider to connect in the sign-in panel, with
+  // their own terminal sign-in as a fallback for local installs.
   const isPi = props.driverKind === PI_DRIVER_KIND;
-  const signInStartsInTerminal = props.driverKind === OPENCODE_DRIVER_KIND;
+  const isOpenCode = props.driverKind === OPENCODE_DRIVER_KIND;
+  const hasExternalOpenCodeServer =
+    isOpenCode && readProviderConfigString(props.instance.config, "serverUrl").trim().length > 0;
   // Antigravity and Grok sign in through a page, inside the agent: no
   // terminal. Where they can sign out, `signOut` says so.
   const browserSignIn =
@@ -857,8 +858,8 @@ function ProviderAccountSignInSection(props: {
                   : "Sign in again"
             }
             command={props.terminalLoginCommand}
-            autoShowTerminal={(props.signInHandoffActive ?? false) || signInStartsInTerminal}
-            surface={browserSignIn || isPi ? "browser" : "terminal"}
+            autoShowTerminal={props.signInHandoffActive ?? false}
+            surface={browserSignIn || isPi || isOpenCode ? "browser" : "terminal"}
             acceptsRedirect={!isPi}
             terminalFallback={
               isPi
@@ -867,22 +868,22 @@ function ProviderAccountSignInSection(props: {
                     runningHint:
                       "Type /login in the terminal below and pick a provider. When you're signed in, type /quit.",
                   }
-                : undefined
-            }
-            runningHint={
-              signInStartsInTerminal
-                ? "Pick a provider in the terminal below, then finish any step it opens in your browser."
-                : methodCopy
-                  ? methodCopy.runningHint
+                : isOpenCode && !hasExternalOpenCodeServer
+                  ? {
+                      hint: "Or connect in OpenCode's own terminal prompt.",
+                      runningHint:
+                        "Pick a provider in the terminal below, then finish any step it opens in your browser.",
+                    }
                   : undefined
             }
+            runningHint={methodCopy ? methodCopy.runningHint : undefined}
             buttonVariant={needsSignIn || signInEndsWarning ? "default" : "ghost"}
             description={
               isClaude
                 ? "Signing in covers both chat and usage."
                 : isPi
                   ? "Connects a model provider to Pi, such as your ChatGPT plan or an API key."
-                  : signInStartsInTerminal
+                  : isOpenCode
                     ? "Connects a model provider, such as an OpenCode Go plan or your ChatGPT account, to OpenCode."
                     : methodCopy
                       ? methodCopy.description
@@ -1540,10 +1541,13 @@ export function ProviderInstanceCard({
       });
     }
     if (driverKind === OPENCODE_DRIVER_KIND) {
-      return buildOpenCodeLoginCommand({
-        binaryPath: readProviderConfigString(instance.config, "binaryPath"),
-        accountFolder: readProviderConfigString(instance.config, "accountFolder"),
-      });
+      const serverUrl = readProviderConfigString(instance.config, "serverUrl").trim();
+      return serverUrl
+        ? "Sign in to OpenCode"
+        : buildOpenCodeLoginCommand({
+            binaryPath: readProviderConfigString(instance.config, "binaryPath"),
+            accountFolder: readProviderConfigString(instance.config, "accountFolder"),
+          });
     }
     if (driverKind !== null && BROWSER_SIGN_IN_DRIVERS.has(String(driverKind))) {
       return browserSignInLabel(String(driverKind));
