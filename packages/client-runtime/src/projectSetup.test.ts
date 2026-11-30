@@ -3,6 +3,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   defaultProjectSetupFolder,
+  inferDefaultProjectsBaseDirectory,
   isProtectedConnectionUrl,
   listProjectSetupTargets,
   projectSetupCloneOptions,
@@ -191,6 +192,30 @@ describe("defaultProjectSetupFolder", () => {
         projectRoots: [],
       }),
     ).toBe("~/badcode");
+  });
+});
+
+describe("inferDefaultProjectsBaseDirectory", () => {
+  it("groups parent folders case-insensitively on Windows/macOS and case-sensitively on Linux", () => {
+    expect(
+      inferDefaultProjectsBaseDirectory({
+        baseDirectory: "",
+        projectRoots: ["C:\\Dev\\one", "c:\\dev\\two", "D:\\work\\three"],
+        caseInsensitive: true,
+      }),
+    ).toBe("C:\\Dev");
+    expect(
+      inferDefaultProjectsBaseDirectory({
+        baseDirectory: "",
+        projectRoots: [
+          "/home/will/Dev/one",
+          "/home/will/dev/two",
+          "/home/will/src/three",
+          "/home/will/src/four",
+        ],
+        caseInsensitive: false,
+      }),
+    ).toBe("/home/will/src");
   });
 });
 

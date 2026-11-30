@@ -5,7 +5,96 @@ import {
   isWindowsDrivePath,
   normalizeFilesystemPathForComparison,
 } from "@threadlines/shared/path";
-import { isWindowsPlatform } from "./utils";
+import { isMacPlatform, isWindowsPlatform } from "./utils";
+
+const WINDOWS_FORBIDDEN_NAME_CHARS = /[<>:"/\\|?*]/;
+const WINDOWS_RESERVED_DEVICE_NAMES = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i;
+
+function hasAsciiControlChar(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    if (value.charCodeAt(index) < 0x20) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function defaultHomeBrowsePath(
+  platform = typeof navigator === "undefined" ? "" : navigator.platform,
+): string {
+  return isWindowsPlatform(platform) ? "~\\" : "~/";
+}
+
+export function isCaseInsensitivePlatform(
+  platform = typeof navigator === "undefined" ? "" : navigator.platform,
+): boolean {
+  return isWindowsPlatform(platform) || isMacPlatform(platform);
+}
+
+/**
+ * Validates a single new-project folder name against the target computer's OS.
+ * Returns a plain user-facing message when invalid, or null when valid.
+ */
+export function validateNewProjectFolderName(
+  rawName: string,
+  platform = typeof navigator === "undefined" ? "" : navigator.platform,
+): string | null {
+  const name = rawName.trim();
+  if (name.length === 0) {
+    return null;
+  }
+  if (name === "." || name === "..") {
+    return 'Folder name cannot be "." or "..".';
+  }
+  if (name.includes("\0")) {
+    return "Folder name contains an unsupported character.";
+  }
+  if (isWindowsPlatform(platform)) {
+    if (WINDOWS_FORBIDDEN_NAME_CHARS.test(name) || hasAsciiControlChar(name)) {
+      return 'Windows folder names cannot contain < > : " / \\ | ? *.';
+    }
+    if (name.endsWith(".")) {
+      return "Windows folder names cannot end with a period.";
+    }
+    if (WINDOWS_RESERVED_DEVICE_NAMES.test(name)) {
+      return `"${name}" is a reserved name on Windows.`;
+    }
+    return null;
+  }
+  if (name.includes("/")) {
+    return 'Folder name cannot contain "/".';
+  }
+  return null;
+}
+
+/**
+ * Joins a parent location and folder name using the path's own separator, or
+ * the target OS separator when the parent has no separator yet.
+ */
+export function joinProjectPath(
+  parentPath: string,
+  folderName: string,
+  platform = typeof navigator === "undefined" ? "" : navigator.platform,
+): string {
+  const trimmedParent = parentPath.trim();
+  const trimmedName = folderName.trim();
+  if (trimmedParent.length === 0) {
+    return `${defaultHomeBrowsePath(platform)}${trimmedName}`;
+  }
+  if (trimmedName.length === 0) {
+    return trimmedParent;
+  }
+  if (hasTrailingPathSeparator(trimmedParent)) {
+    return `${trimmedParent}${trimmedName}`;
+  }
+  const separator =
+    getAbsolutePathKind(trimmedParent) === "windows" ||
+    trimmedParent.includes("\\") ||
+    isWindowsPlatform(platform)
+      ? "\\"
+      : "/";
+  return `${trimmedParent}${separator}${trimmedName}`;
+}
 
 function isRootPath(value: string): boolean {
   return value === "/" || value === "\\" || /^[a-zA-Z]:[/\\]?$/.test(value);
@@ -113,7 +202,7 @@ export function isFilesystemBrowseQuery(
     value.startsWith("..\\") ||
     value.startsWith("/") ||
     value.startsWith("~/") ||
-    (allowWindowsPaths && isWindowsAbsolutePath(value))
+    (allowWindowsPaths && (value.startsWith("~\\") || isWindowsAbsolutePath(value)))
   );
 }
 

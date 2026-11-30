@@ -82,6 +82,18 @@ export interface WorkspacePathsShape {
   >;
 
   /**
+   * Normalize a user-provided workspace root, optionally creating it if missing,
+   * and report whether this call created the final directory itself.
+   */
+  readonly ensureWorkspaceRoot: (
+    workspaceRoot: string,
+    options?: { readonly createIfMissing?: boolean },
+  ) => Effect.Effect<
+    { readonly workspaceRoot: string; readonly created: boolean },
+    WorkspaceRootNotExistsError | WorkspaceRootCreateFailedError | WorkspaceRootNotDirectoryError
+  >;
+
+  /**
    * Resolve a relative path within a validated workspace root.
    *
    * Rejects absolute paths and traversal attempts outside the workspace root.

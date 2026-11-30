@@ -110,7 +110,6 @@ const SHOWN_WHEN: Partial<Record<SettingsPlaceSearchId, (signals: PlaceSignals) 
   "general.downloadedModels": (s) => s.dictationSupported && s.dictationModelsDownloaded,
   "general.keepAwakeForScheduledTasks": (s) => !s.phone && s.keepAwakeForTasks,
   "general.runInBackground": (s) => !s.phone && s.runInBackground,
-  "general.addProjectStartsIn": (s) => !s.phone,
   "general.clearBrowserData": (s) => !s.phone,
   "general.diagnostics": (s) => !s.phone,
   "general.phoneSettings": (s) => s.phone,

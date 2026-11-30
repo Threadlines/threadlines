@@ -73,6 +73,7 @@ export const COMMAND_ICONS: Readonly<Record<AppCommandId, LucideIcon>> = {
   "worktrees.pickUp": FolderGitIcon,
   "project.brief": ScrollTextIcon,
   "chat.newIn": SquarePenIcon,
+  "project.new": FolderPlusIcon,
   "project.add": FolderPlusIcon,
   "navigate.home": HomeIcon,
   "chat.newGeneral": MessageCirclePlusIcon,

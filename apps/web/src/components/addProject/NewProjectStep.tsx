@@ -1,0 +1,250 @@
+"use client";
+
+import { ArrowLeftIcon, FolderIcon } from "lucide-react";
+import { useId, type FormEvent } from "react";
+
+import { editorLabel } from "../../editorLabels";
+import { Button } from "../ui/button";
+import { CommandTitle } from "../ui/command";
+import { Input } from "../ui/input";
+import { Switch } from "../ui/switch";
+
+interface NewProjectStepProps {
+  readonly name: string;
+  readonly location: string;
+  readonly locationPlaceholder: string;
+  readonly initializeGit: boolean;
+  readonly previewPath: string | null;
+  readonly validationError: string | null;
+  readonly submitError: string | null;
+  readonly existingFolderName: string | null;
+  readonly alreadyAddedProjectName: string | null;
+  readonly environmentLabel: string | null;
+  readonly canGoBack: boolean;
+  readonly canPickLocationFromFileManager: boolean;
+  readonly isPickingLocationFromFileManager: boolean;
+  readonly isSubmitting: boolean;
+  readonly onNameChange: (nextName: string) => void;
+  readonly onLocationChange: (nextLocation: string) => void;
+  readonly onInitializeGitChange: (nextValue: boolean) => void;
+  readonly onBrowseLocation: () => void;
+  readonly onPickLocationFromFileManager: () => void;
+  readonly onBack: () => void;
+  readonly onCancel: () => void;
+  readonly onSubmit: () => void;
+}
+
+/**
+ * First-class "New project" form inside Add project: lets the user name a
+ * project, pick its parent location, and optionally initialize Git without
+ * editing raw filesystem paths.
+ */
+export function NewProjectStep(props: NewProjectStepProps) {
+  const nameInputId = useId();
+  const locationInputId = useId();
+  const gitSwitchId = useId();
+
+  const trimmedName = props.name.trim();
+  const trimmedLocation = props.location.trim();
+  const hasExistingFolder =
+    props.alreadyAddedProjectName !== null || props.existingFolderName !== null;
+  const canSubmit =
+    trimmedName.length > 0 &&
+    trimmedLocation.length > 0 &&
+    props.validationError === null &&
+    !props.isSubmitting;
+
+  const submitLabel = props.isSubmitting
+    ? hasExistingFolder
+      ? "Opening…"
+      : "Creating…"
+    : props.alreadyAddedProjectName !== null
+      ? "Open project"
+      : props.existingFolderName !== null
+        ? "Open folder"
+        : "Create project";
+
+  function handleFormSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!canSubmit) {
+      return;
+    }
+    props.onSubmit();
+  }
+
+  return (
+    <form
+      className="flex min-h-0 flex-col"
+      data-testid="add-project-new-form"
+      onSubmit={handleFormSubmit}
+    >
+      <div className="flex items-center gap-1 px-4 pt-3">
+        {props.canGoBack ? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-xs"
+            className="-ms-1.5 text-muted-foreground hover:text-foreground"
+            aria-label="Back"
+            onClick={props.onBack}
+          >
+            <ArrowLeftIcon />
+          </Button>
+        ) : null}
+        <CommandTitle className="px-0 pt-0" title="Add project" step="New project" />
+      </div>
+
+      <div className="flex flex-col gap-3.5 px-4 pt-3.5 pb-4">
+        <div className="flex flex-col gap-1.5">
+          <label
+            htmlFor={nameInputId}
+            className="select-none text-[12.5px] font-medium text-foreground"
+          >
+            Project name
+          </label>
+          <Input
+            id={nameInputId}
+            autoFocus
+            autoComplete="off"
+            autoCorrect="off"
+            autoCapitalize="none"
+            spellCheck={false}
+            placeholder="my-app"
+            value={props.name}
+            aria-invalid={props.validationError !== null || props.submitError !== null || undefined}
+            disabled={props.isSubmitting}
+            onChange={(event) => props.onNameChange(event.target.value)}
+          />
+          {props.validationError ? (
+            <p
+              role="alert"
+              className="text-[12px] leading-4.5 text-destructive-foreground"
+              data-testid="new-project-validation-error"
+            >
+              {props.validationError}
+            </p>
+          ) : props.submitError ? (
+            <p
+              role="alert"
+              className="text-[12px] leading-4.5 text-destructive-foreground"
+              data-testid="new-project-submit-error"
+            >
+              {props.submitError}
+            </p>
+          ) : props.alreadyAddedProjectName ? (
+            <p className="text-[12px] leading-4.5 text-warning-foreground">
+              {props.alreadyAddedProjectName} is already in Threadlines. Continuing will open it.
+            </p>
+          ) : props.existingFolderName ? (
+            <p className="text-[12px] leading-4.5 text-warning-foreground">
+              A folder named {props.existingFolderName} already exists here. Continuing will open
+              it.
+            </p>
+          ) : props.previewPath ? (
+            <p
+              className="truncate font-mono text-[11.5px] leading-4 text-muted-foreground"
+              data-testid="new-project-path-preview"
+            >
+              {props.previewPath}
+            </p>
+          ) : null}
+        </div>
+
+        <div className="flex flex-col gap-1.5">
+          <label
+            htmlFor={locationInputId}
+            className="select-none text-[12.5px] font-medium text-foreground"
+          >
+            Location
+          </label>
+          <div className="flex items-center gap-2">
+            <Input
+              id={locationInputId}
+              className="min-w-0 flex-1 font-mono text-[12.5px]"
+              autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="none"
+              spellCheck={false}
+              placeholder={props.locationPlaceholder}
+              value={props.location}
+              disabled={props.isSubmitting}
+              onChange={(event) => props.onLocationChange(event.target.value)}
+            />
+            <Button
+              type="button"
+              variant="outline"
+              disabled={props.isSubmitting}
+              onClick={props.onBrowseLocation}
+            >
+              <FolderIcon className="size-3.5" />
+              <span>Browse</span>
+            </Button>
+          </div>
+        </div>
+
+        {!hasExistingFolder ? (
+          <div className="surface-group flex items-center justify-between gap-3 px-3.5 py-2.5">
+            <label
+              htmlFor={gitSwitchId}
+              className="flex min-w-0 flex-1 cursor-pointer select-none flex-col gap-0.5"
+            >
+              <span className="text-[13px] font-medium leading-4.5 text-foreground">
+                Initialize Git repository
+              </span>
+              <span className="text-[12px] leading-4.5 text-muted-foreground">
+                Enables turn diffs, checkpoints, and publishing.
+              </span>
+            </label>
+            <Switch
+              id={gitSwitchId}
+              checked={props.initializeGit}
+              disabled={props.isSubmitting}
+              onCheckedChange={(checked) => props.onInitializeGitChange(checked === true)}
+            />
+          </div>
+        ) : null}
+      </div>
+
+      <div className="flex items-center justify-between gap-2 border-t border-border/60 px-4 py-3">
+        <div className="min-w-0 flex-1">
+          {props.canPickLocationFromFileManager ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              className="-ms-2 text-muted-foreground hover:text-foreground"
+              disabled={props.isSubmitting || props.isPickingLocationFromFileManager}
+              onClick={props.onPickLocationFromFileManager}
+            >
+              {`Choose in ${editorLabel("file-manager")}`}
+            </Button>
+          ) : props.environmentLabel ? (
+            <span className="block truncate text-[12px] text-muted-foreground">
+              On {props.environmentLabel}
+            </span>
+          ) : null}
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={props.isSubmitting}
+            onClick={props.onCancel}
+          >
+            Cancel
+          </Button>
+          <Button
+            type="submit"
+            variant="default"
+            size="sm"
+            data-testid="new-project-submit"
+            disabled={!canSubmit}
+          >
+            {submitLabel}
+          </Button>
+        </div>
+      </div>
+    </form>
+  );
+}

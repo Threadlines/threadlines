@@ -91,6 +91,25 @@ function getEnvironmentBrowsePlatform(os: string | null | undefined): string {
   return typeof navigator === "undefined" ? "" : navigator.platform;
 }
 
+export function resolveEnvironmentBrowsePlatform(input: {
+  readonly environmentId: EnvironmentId | null;
+  readonly primaryEnvironmentId: EnvironmentId | null;
+  readonly savedEnvironmentRuntimeById: ReturnType<
+    typeof useSavedEnvironmentRuntimeStore.getState
+  >["byId"];
+}): string {
+  const { environmentId, primaryEnvironmentId, savedEnvironmentRuntimeById } = input;
+  const os =
+    environmentId && primaryEnvironmentId && environmentId === primaryEnvironmentId
+      ? (readPrimaryEnvironmentDescriptor()?.platform.os ?? null)
+      : environmentId
+        ? (savedEnvironmentRuntimeById[environmentId]?.descriptor?.platform.os ??
+          savedEnvironmentRuntimeById[environmentId]?.serverConfig?.environment.platform.os ??
+          null)
+        : null;
+  return getEnvironmentBrowsePlatform(os);
+}
+
 /**
  * The computer's platform in `navigator.platform` terms, which decides what
  * reads as a path there (a Windows drive letter only on Windows).
@@ -98,15 +117,13 @@ function getEnvironmentBrowsePlatform(os: string | null | undefined): string {
 export function useEnvironmentBrowsePlatform(environmentId: EnvironmentId | null): string {
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const savedEnvironmentRuntimeById = useSavedEnvironmentRuntimeStore((state) => state.byId);
-  return useMemo(() => {
-    const os =
-      environmentId && primaryEnvironmentId && environmentId === primaryEnvironmentId
-        ? (readPrimaryEnvironmentDescriptor()?.platform.os ?? null)
-        : environmentId
-          ? (savedEnvironmentRuntimeById[environmentId]?.descriptor?.platform.os ??
-            savedEnvironmentRuntimeById[environmentId]?.serverConfig?.environment.platform.os ??
-            null)
-          : null;
-    return getEnvironmentBrowsePlatform(os);
-  }, [environmentId, primaryEnvironmentId, savedEnvironmentRuntimeById]);
+  return useMemo(
+    () =>
+      resolveEnvironmentBrowsePlatform({
+        environmentId,
+        primaryEnvironmentId,
+        savedEnvironmentRuntimeById,
+      }),
+    [environmentId, primaryEnvironmentId, savedEnvironmentRuntimeById],
+  );
 }

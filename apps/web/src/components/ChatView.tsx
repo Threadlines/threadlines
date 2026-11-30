@@ -80,6 +80,7 @@ import { shouldShowCheckoutPicker } from "~/lib/checkoutRecovery";
 import { useCheckoutRecovery } from "../hooks/useCheckoutRecovery";
 import { fetchNewWorktreeBaseBranch } from "../hooks/useNewWorktreeBaseBranch";
 import { buildCheckoutMissingNotice } from "./chat/checkoutMissingNotice";
+import { openAddProject } from "./addProject/addProjectStore";
 import { usePrimaryEnvironmentId } from "../environments/primary";
 import { readEnvironmentApi, useEnvironmentApiAvailable } from "../environmentApi";
 import { cancelCheckBack } from "./chat/cancelCheckBack";
@@ -8173,34 +8174,10 @@ export default function ChatView(props: ChatViewProps) {
       if (!lastMessage) {
         return;
       }
-      const candidateProjects = selectWorkspaceProjectsAcrossEnvironments(
-        useStore.getState(),
-      ).filter((project) => project.environmentId === activeThread.environmentId);
-      if (candidateProjects.length === 0) {
-        toastManager.add({
-          type: "error",
-          title: "No projects to continue into",
-          description: "Add a project first, then continue this chat into it.",
-        });
-        return;
-      }
-      const api = readLocalApi();
-      if (!api) {
-        return;
-      }
-      const position = { x: event.clientX, y: event.clientY };
-      void (async () => {
-        const clicked = await api.contextMenu.show(
-          candidateProjects.map((project) => ({ id: project.id, label: project.name })),
-          position,
-        );
-        if (!clicked) {
-          return;
-        }
-        const targetProject = candidateProjects.find((project) => project.id === clicked);
-        if (!targetProject) {
-          return;
-        }
+      const openForkForTarget = (targetProject: {
+        readonly id: ProjectId;
+        readonly name: string;
+      }) => {
         setForkDialogState({
           sourceMessageId: lastMessage.id,
           sourceMessageRole: forkSourceRole(lastMessage),
@@ -8213,6 +8190,69 @@ export default function ChatView(props: ChatViewProps) {
           modelSelection: resolveInitialForkModelSelection(),
           targetProject: { projectId: targetProject.id, name: targetProject.name },
         });
+      };
+      const openNewProjectForContinue = (returnFocus: HTMLElement | null) => {
+        openAddProject({
+          initialStep: "create",
+          selection: {
+            environmentId: activeThread.environmentId,
+            onProjectSelected: (selected, details) => {
+              const created = selectWorkspaceProjectsAcrossEnvironments(useStore.getState()).find(
+                (project) =>
+                  project.environmentId === selected.environmentId &&
+                  project.id === selected.projectId,
+              );
+              openForkForTarget({
+                id: selected.projectId,
+                name: created?.name ?? details?.title ?? "New project",
+              });
+            },
+          },
+          ...(returnFocus ? { returnFocus } : {}),
+        });
+      };
+
+      const candidateProjects = selectWorkspaceProjectsAcrossEnvironments(
+        useStore.getState(),
+      ).filter((project) => project.environmentId === activeThread.environmentId);
+      if (candidateProjects.length === 0) {
+        openNewProjectForContinue(event.currentTarget);
+        return;
+      }
+      const api = readLocalApi();
+      if (!api) {
+        return;
+      }
+      const CONTINUE_IN_NEW_PROJECT_ID = "__continue-in-new-project__";
+      const position = { x: event.clientX, y: event.clientY };
+      const opener = event.currentTarget;
+      void (async () => {
+        const clicked = await api.contextMenu.show(
+          [
+            ...candidateProjects.map((project) => ({
+              id: String(project.id),
+              label: project.name,
+            })),
+            {
+              id: CONTINUE_IN_NEW_PROJECT_ID,
+              label: "New project…",
+              separatorBefore: true,
+            },
+          ],
+          position,
+        );
+        if (!clicked) {
+          return;
+        }
+        if (clicked === CONTINUE_IN_NEW_PROJECT_ID) {
+          openNewProjectForContinue(opener);
+          return;
+        }
+        const targetProject = candidateProjects.find((project) => String(project.id) === clicked);
+        if (!targetProject) {
+          return;
+        }
+        openForkForTarget(targetProject);
       })();
     },
     [

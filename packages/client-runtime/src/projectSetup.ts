@@ -169,6 +169,42 @@ export function projectSetupParentFolder(path: string): string | null {
 }
 
 /**
+ * The default parent folder for new projects on a computer: its configured
+ * `addProjectBaseDirectory` setting if set, else the folder most of its
+ * workspace projects share (grouped case-insensitively on Windows and macOS,
+ * case-sensitively on Linux), else null so callers can fall back to home.
+ */
+export function inferDefaultProjectsBaseDirectory(input: {
+  /** The computer's `addProjectBaseDirectory` setting. */
+  readonly baseDirectory: string | null | undefined;
+  /** The computer's workspace projects' repository roots (or folders). */
+  readonly projectRoots: ReadonlyArray<string>;
+  /** True on case-insensitive OSes (Windows, macOS); false on Linux. */
+  readonly caseInsensitive?: boolean;
+}): string | null {
+  const baseDirectory = input.baseDirectory?.trim() ?? "";
+  if (baseDirectory.length > 0) return baseDirectory;
+
+  const caseInsensitive = input.caseInsensitive === true;
+  const counts = new Map<string, { label: string; count: number }>();
+  for (const root of input.projectRoots) {
+    const parent = projectSetupParentFolder(root.trim());
+    if (parent === null) continue;
+    const key = caseInsensitive ? parent.replaceAll("/", "\\").toLowerCase() : parent;
+    const existing = counts.get(key);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      counts.set(key, { label: parent, count: 1 });
+    }
+  }
+  const shared = [...counts.values()].toSorted(
+    (left, right) => right.count - left.count || left.label.localeCompare(right.label),
+  )[0];
+  return shared?.label ?? null;
+}
+
+/**
  * Where a copy goes unless the user says otherwise: the target's own copy of
  * the repository when it has one (a monorepo's other app: the project's
  * folder is added from it, nothing cloned); else its own "Add project" base
@@ -186,22 +222,21 @@ export function defaultProjectSetupFolder(input: {
   readonly folderName: string;
   /** The source repository from its computer's home folder; null outside it. */
   readonly homeRelativePath: string | null;
+  /** True on case-insensitive OSes (Windows, macOS); false on Linux. */
+  readonly caseInsensitive?: boolean;
 }): string {
   const existingCopyRoot = input.existingCopyRoot?.trim() ?? "";
   if (existingCopyRoot.length > 0) return existingCopyRoot;
-  const baseDirectory = input.baseDirectory?.trim() ?? "";
-  if (baseDirectory.length > 0) return joinProjectSetupFolder(baseDirectory, input.folderName);
 
-  const counts = new Map<string, number>();
-  for (const root of input.projectRoots) {
-    const parent = projectSetupParentFolder(root.trim());
-    if (parent !== null) counts.set(parent, (counts.get(parent) ?? 0) + 1);
+  const inferredParent = inferDefaultProjectsBaseDirectory({
+    baseDirectory: input.baseDirectory,
+    projectRoots: input.projectRoots,
+    caseInsensitive:
+      input.caseInsensitive ?? input.projectRoots.some((root) => usesWindowsSeparators(root)),
+  });
+  if (inferredParent !== null) {
+    return joinProjectSetupFolder(inferredParent, input.folderName);
   }
-  const shared = [...counts].toSorted(
-    ([leftFolder, leftCount], [rightFolder, rightCount]) =>
-      rightCount - leftCount || leftFolder.localeCompare(rightFolder),
-  )[0];
-  if (shared !== undefined) return joinProjectSetupFolder(shared[0], input.folderName);
 
   const homeRelativePath = trimMatchingCharacters(input.homeRelativePath ?? "", isPathSeparator);
   if (homeRelativePath.length > 0) return `~/${homeRelativePath}`;

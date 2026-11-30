@@ -10,13 +10,18 @@ import { captureReturnFocus, type DialogReturnFocus } from "../../lib/dialogRetu
  */
 export interface AddProjectSelection {
   readonly environmentId?: EnvironmentId;
-  readonly onProjectSelected: (projectRef: ScopedProjectRef) => void;
+  readonly onProjectSelected: (
+    projectRef: ScopedProjectRef,
+    details?: { readonly title?: string },
+  ) => void;
 }
 
 export interface AddProjectOpenRequest {
   readonly selection?: AddProjectSelection;
   /** A path to start browsing at, from the palette's "Add project at" row. */
   readonly initialPath?: string;
+  /** Jump directly to a specific step after picking a computer (when needed). */
+  readonly initialStep?: "create";
   /** Where focus goes when the dialog closes; the focused element by default. */
   readonly returnFocus?: DialogReturnFocus;
 }
@@ -26,6 +31,7 @@ export interface AddProjectSession {
   readonly id: number;
   readonly selection: AddProjectSelection | null;
   readonly initialPath: string | null;
+  readonly initialStep: "create" | null;
   readonly returnFocus: DialogReturnFocus | null;
 }
 
@@ -51,6 +57,7 @@ export const useAddProjectStore = create<AddProjectStore>((set, get) => ({
         id,
         selection: request.selection ?? null,
         initialPath: request.initialPath ?? null,
+        initialStep: request.initialStep ?? null,
         returnFocus: request.returnFocus ?? captureReturnFocus(),
       },
     });
@@ -99,18 +106,23 @@ export function isAddProjectSessionOpen(sessionId: number): boolean {
 export async function finishAddProject(input: {
   readonly session: AddProjectSession;
   readonly projectRef: ScopedProjectRef;
+  readonly projectTitle?: string;
   /** Opens the project: its latest thread, or a new one. */
   readonly openProject: () => Promise<void>;
   readonly announce: (openProject: () => Promise<void>) => void;
 }): Promise<void> {
-  const { session, projectRef, openProject } = input;
+  const { session, projectRef, projectTitle, openProject } = input;
   if (!isAddProjectSessionOpen(session.id)) {
     input.announce(openProject);
     return;
   }
   lastCompletedSessionId = session.id;
   if (session.selection) {
-    session.selection.onProjectSelected(projectRef);
+    if (projectTitle !== undefined) {
+      session.selection.onProjectSelected(projectRef, { title: projectTitle });
+    } else {
+      session.selection.onProjectSelected(projectRef);
+    }
     useAddProjectStore.getState().closeSession(session.id);
     return;
   }

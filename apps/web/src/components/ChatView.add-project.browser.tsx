@@ -116,6 +116,12 @@ describe("ChatView (full app): add project", () => {
       },
       resolveRpc: (body) => {
         if (body._tag === WS_METHODS.filesystemBrowse) {
+          if (body.partialPath === "/repo/") {
+            return {
+              parentPath: "/repo",
+              entries: [{ name: "project", fullPath: "/repo/project" }],
+            };
+          }
           return {
             parentPath: "~/",
             entries: [{ name: "Development", fullPath: "~/Development" }],
@@ -209,6 +215,12 @@ describe("ChatView (full app): add project", () => {
       }),
       resolveRpc: (body) => {
         if (body._tag === WS_METHODS.filesystemBrowse) {
+          if (body.partialPath === "/repo/") {
+            return {
+              parentPath: "/repo",
+              entries: [{ name: "project", fullPath: "/repo/project" }],
+            };
+          }
           return {
             parentPath: "~/",
             entries: [{ name: "Development", fullPath: "~/Development" }],
@@ -1144,6 +1156,146 @@ describe("ChatView (full app): add project", () => {
       await expect
         .element(palette.getByText("Release checklist", { exact: true }))
         .toBeInTheDocument();
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("creates a new project with Git initialization from the New project flow and warns on existing folders", async () => {
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-user-new-project-flow" as MessageId,
+        targetText: "new project flow",
+      }),
+      resolveRpc: (body) => {
+        if (body._tag === WS_METHODS.filesystemBrowse) {
+          return {
+            parentPath: "/repo",
+            entries: [{ name: "existing-app", fullPath: "/repo/existing-app" }],
+          };
+        }
+        if (body._tag === ORCHESTRATION_WS_METHODS.dispatchCommand) {
+          return {
+            sequence: fixture.snapshot.snapshotSequence + 1,
+          };
+        }
+        return undefined;
+      },
+    });
+
+    try {
+      await waitForServerConfigToApply();
+      await page.getByTestId("sidebar-add-project-trigger").click();
+
+      const dialog = page.getByTestId("add-project-dialog");
+      await expect.element(dialog).toBeInTheDocument();
+      await clickCommandPaletteAction("New project");
+
+      const form = page.getByTestId("add-project-new-form");
+      await expect.element(form).toBeInTheDocument();
+      // Defaults Location to the inferred parent of existing project `/repo/project`.
+      await expect.element(form.getByLabelText("Location")).toHaveValue("/repo");
+
+      // Typing an existing folder name warns and hides Git initialization.
+      await form.getByLabelText("Project name").fill("existing-app");
+      await expect
+        .element(
+          form.getByText(
+            "A folder named existing-app already exists here. Continuing will open it.",
+          ),
+        )
+        .toBeInTheDocument();
+      await expect.element(form.getByRole("button", { name: "Open folder" })).toBeInTheDocument();
+      await expect.element(form.getByRole("switch")).not.toBeInTheDocument();
+
+      // Typing a fresh folder name shows the preview and Git switch, then creates with initializeGit: true.
+      await form.getByLabelText("Project name").fill("fresh-app");
+      await expect
+        .element(page.getByTestId("new-project-path-preview"))
+        .toHaveTextContent("/repo/fresh-app");
+      await expect.element(form.getByRole("switch")).toHaveAttribute("aria-checked", "true");
+      await form.getByRole("button", { name: "Create project" }).click();
+
+      await vi.waitFor(
+        () => {
+          expect(
+            wsRequests.find(
+              (request) =>
+                request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+                request.type === "project.create",
+            ),
+          ).toMatchObject({
+            type: "project.create",
+            title: "fresh-app",
+            workspaceRoot: "/repo/fresh-app",
+            createWorkspaceRootIfMissing: true,
+            initializeGit: true,
+          });
+        },
+        { timeout: 8_000, interval: 16 },
+      );
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("offers creating a bare folder name in Local folder browse instead of dead-ending", async () => {
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-user-bare-folder-name" as MessageId,
+        targetText: "bare folder name",
+      }),
+      resolveRpc: (body) => {
+        if (body._tag === WS_METHODS.filesystemBrowse) {
+          if (body.partialPath === "/repo/") {
+            return {
+              parentPath: "/repo",
+              entries: [{ name: "project", fullPath: "/repo/project" }],
+            };
+          }
+          return {
+            parentPath: "~/",
+            entries: [{ name: "Development", fullPath: "~/Development" }],
+          };
+        }
+        if (body._tag === ORCHESTRATION_WS_METHODS.dispatchCommand) {
+          return {
+            sequence: fixture.snapshot.snapshotSequence + 1,
+          };
+        }
+        return undefined;
+      },
+    });
+
+    try {
+      await waitForServerConfigToApply();
+      await page.getByTestId("sidebar-add-project-trigger").click();
+      await selectLocalFolderAction();
+
+      await waitForCommandPaletteInput(ADD_PROJECT_SUBMENU_PLACEHOLDER);
+      await page.getByPlaceholder(ADD_PROJECT_SUBMENU_PLACEHOLDER).fill("brand-new");
+      await clickCommandPaletteAction('Create and add "brand-new"');
+
+      await vi.waitFor(
+        () => {
+          expect(
+            wsRequests.find(
+              (request) =>
+                request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+                request.type === "project.create",
+            ),
+          ).toMatchObject({
+            type: "project.create",
+            title: "brand-new",
+            workspaceRoot: "/repo/brand-new",
+            createWorkspaceRootIfMissing: true,
+            initializeGit: true,
+          });
+        },
+        { timeout: 8_000, interval: 16 },
+      );
     } finally {
       await mounted.cleanup();
     }
