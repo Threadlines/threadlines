@@ -1365,6 +1365,35 @@ export const HideWhitespaceRow = () => (
 export function AddProjectStartsInRow() {
   const addProjectBaseDirectory = useSettings((settings) => settings.addProjectBaseDirectory);
   const { updateSettings } = useUpdateSettings();
+  const primaryEnvironment = usePrimaryEnvironmentDescriptor();
+  const [isPickingFolder, setIsPickingFolder] = useState(false);
+  const isWindowsTarget = primaryEnvironment?.platform.os === "windows";
+  const canPickFolder = typeof window !== "undefined" && window.desktopBridge !== undefined;
+
+  const handleBrowse = async () => {
+    if (!canPickFolder || isPickingFolder) {
+      return;
+    }
+    const api = readLocalApi();
+    if (!api) {
+      return;
+    }
+    setIsPickingFolder(true);
+    try {
+      const trimmed = addProjectBaseDirectory.trim();
+      const picked = await api.dialogs.pickFolder(
+        trimmed.length > 0 ? { initialPath: trimmed } : undefined,
+      );
+      if (picked) {
+        updateSettings({ addProjectBaseDirectory: picked });
+      }
+    } catch {
+      // Ignore picker cancellations or errors.
+    } finally {
+      setIsPickingFolder(false);
+    }
+  };
+
   return (
     <SettingsRow
       place="general.addProjectStartsIn"
@@ -1381,14 +1410,30 @@ export function AddProjectStartsInRow() {
         ) : null
       }
       control={
-        <DraftInput
-          className="w-full sm:w-72"
-          value={addProjectBaseDirectory}
-          onCommit={(next) => updateSettings({ addProjectBaseDirectory: next })}
-          placeholder="~/"
-          spellCheck={false}
-          aria-label="Add project base directory"
-        />
+        <div className="flex w-full items-center gap-2 sm:w-72">
+          <DraftInput
+            className="min-w-0 flex-1"
+            size="sm"
+            value={addProjectBaseDirectory}
+            onCommit={(next) => updateSettings({ addProjectBaseDirectory: next })}
+            placeholder={isWindowsTarget ? "~\\" : "~/"}
+            spellCheck={false}
+            aria-label="Add project base directory"
+          />
+          {canPickFolder ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={isPickingFolder}
+              onClick={() => {
+                void handleBrowse();
+              }}
+            >
+              Browse
+            </Button>
+          ) : null}
+        </div>
       }
     />
   );

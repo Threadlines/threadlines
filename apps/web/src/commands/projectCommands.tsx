@@ -267,6 +267,16 @@ export function useProjectCommands(): void {
         run: () => navigate(projectBriefLocation(currentProject)),
       },
     "chat.newIn": hasProjects && { items: newThreadInItems, placeholder: "Search..." },
+    "project.new": {
+      opensDialog: true,
+      run: async () => {
+        const sessionId = openAddProject({
+          initialStep: "create",
+          returnFocus: focusComposer,
+        });
+        return (await waitForAddProjectSessionEnd(sessionId)) === "added" ? undefined : "cancelled";
+      },
+    },
     "project.add": {
       opensDialog: true,
       run: async () => {

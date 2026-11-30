@@ -413,7 +413,7 @@ Words typed in the browser's address bar are searched for, with the search engin
 
 The filters under the field (All, Threads, Commands, Settings, Projects) narrow it to one kind; while you type each shows how many it holds. Tab and Shift+Tab move between them, and typing > first switches to Commands. In All each kind shows five rows, then Show all for the rest. Escape clears the text, then the filter, then closes.
 
-A setting opens its page with the row lit. A typed folder path offers Add project there. Archived threads aren't searched; the empty result links to {place:settings.archived}.`,
+A setting opens its page with the row lit. A typed folder path offers Add project there, and New project creates a fresh folder (with optional Git initialization) under {place:general.addProjectStartsIn} or where your existing projects live. Archived threads aren't searched; the empty result links to {place:settings.archived}.`,
   },
   {
     id: "terminals",

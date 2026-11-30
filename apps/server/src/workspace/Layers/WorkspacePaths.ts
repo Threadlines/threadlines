@@ -1,9 +1,11 @@
-import * as OS from "node:os";
+// @effect-diagnostics nodeBuiltinImport:off
+import fsPromises from "node:fs/promises";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 
+import { expandHomePath } from "../homePath.ts";
 import {
   WorkspacePaths,
   WorkspacePathOutsideRootError,
@@ -17,37 +19,68 @@ function toPosixRelativePath(input: string): string {
   return input.replaceAll("\\", "/");
 }
 
-function expandHomePath(input: string, path: Path.Path): string {
-  if (input === "~") {
-    return OS.homedir();
+function getErrnoCode(cause: unknown): string | undefined {
+  if (typeof cause === "object" && cause !== null && "code" in cause) {
+    const code = (cause as { readonly code?: unknown }).code;
+    return typeof code === "string" ? code : undefined;
   }
-  if (input.startsWith("~/") || input.startsWith("~\\")) {
-    return path.join(OS.homedir(), input.slice(2));
-  }
-  return input;
+  return undefined;
 }
 
 export const makeWorkspacePaths = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
 
-  const normalizeWorkspaceRoot: WorkspacePathsShape["normalizeWorkspaceRoot"] = Effect.fn(
-    "WorkspacePaths.normalizeWorkspaceRoot",
+  const ensureWorkspaceRoot: WorkspacePathsShape["ensureWorkspaceRoot"] = Effect.fn(
+    "WorkspacePaths.ensureWorkspaceRoot",
   )(function* (workspaceRoot, options) {
-    const normalizedWorkspaceRoot = path.resolve(expandHomePath(workspaceRoot.trim(), path));
+    const expandedWorkspaceRoot = yield* Effect.tryPromise({
+      try: () => expandHomePath(workspaceRoot.trim(), path),
+      catch: () =>
+        new WorkspaceRootCreateFailedError({
+          workspaceRoot,
+          normalizedWorkspaceRoot: workspaceRoot.trim(),
+        }),
+    });
+    const normalizedWorkspaceRoot = path.resolve(expandedWorkspaceRoot);
     let workspaceStat = yield* fileSystem
       .stat(normalizedWorkspaceRoot)
       .pipe(Effect.catch(() => Effect.succeed(null)));
+    let created = false;
     if (!workspaceStat && options?.createIfMissing) {
-      yield* fileSystem.makeDirectory(normalizedWorkspaceRoot, { recursive: true }).pipe(
-        Effect.mapError(
-          () =>
-            new WorkspaceRootCreateFailedError({
-              workspaceRoot,
-              normalizedWorkspaceRoot,
-            }),
-        ),
-      );
+      const parentDirectory = path.dirname(normalizedWorkspaceRoot);
+      if (parentDirectory !== normalizedWorkspaceRoot) {
+        yield* fileSystem.makeDirectory(parentDirectory, { recursive: true }).pipe(
+          Effect.mapError(
+            () =>
+              new WorkspaceRootCreateFailedError({
+                workspaceRoot,
+                normalizedWorkspaceRoot,
+              }),
+          ),
+        );
+      }
+      // Create the leaf directory non-recursively so EEXIST atomically tells us
+      // whether another caller already created it before we did.
+      const createOutcome = yield* Effect.tryPromise({
+        try: async (): Promise<"created" | "exists"> => {
+          try {
+            await fsPromises.mkdir(normalizedWorkspaceRoot);
+            return "created";
+          } catch (error) {
+            if (getErrnoCode(error) === "EEXIST") {
+              return "exists";
+            }
+            throw error;
+          }
+        },
+        catch: () =>
+          new WorkspaceRootCreateFailedError({
+            workspaceRoot,
+            normalizedWorkspaceRoot,
+          }),
+      });
+      created = createOutcome === "created";
       workspaceStat = yield* fileSystem
         .stat(normalizedWorkspaceRoot)
         .pipe(Effect.catch(() => Effect.succeed(null)));
@@ -64,7 +97,14 @@ export const makeWorkspacePaths = Effect.gen(function* () {
         normalizedWorkspaceRoot,
       });
     }
-    return normalizedWorkspaceRoot;
+    return { workspaceRoot: normalizedWorkspaceRoot, created };
+  });
+
+  const normalizeWorkspaceRoot: WorkspacePathsShape["normalizeWorkspaceRoot"] = Effect.fn(
+    "WorkspacePaths.normalizeWorkspaceRoot",
+  )(function* (workspaceRoot, options) {
+    const result = yield* ensureWorkspaceRoot(workspaceRoot, options);
+    return result.workspaceRoot;
   });
 
   const resolveRelativePathWithinRoot: WorkspacePathsShape["resolveRelativePathWithinRoot"] =
@@ -100,6 +140,7 @@ export const makeWorkspacePaths = Effect.gen(function* () {
 
   return {
     normalizeWorkspaceRoot,
+    ensureWorkspaceRoot,
     resolveRelativePathWithinRoot,
   } satisfies WorkspacePathsShape;
 });

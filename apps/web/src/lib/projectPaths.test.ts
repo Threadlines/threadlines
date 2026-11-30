@@ -3,19 +3,23 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   appendBrowsePathSegment,
   canNavigateUp,
+  defaultHomeBrowsePath,
   getBrowseDirectoryPath,
   findProjectByPath,
   getBrowseLeafPathSegment,
   getBrowseParentPath,
   hasTrailingPathSeparator,
   inferProjectTitleFromPath,
+  isCaseInsensitivePlatform,
   isExplicitRelativeProjectPath,
   isFilesystemBrowseQuery,
+  joinProjectPath,
   normalizeProjectPathForComparison,
   normalizeProjectPathForDispatch,
   resolveCloneDestinationPathForDispatch,
   isUnsupportedWindowsProjectPath,
   resolveProjectPathForDispatch,
+  validateNewProjectFolderName,
 } from "./projectPaths";
 
 describe("projectPaths", () => {
@@ -145,5 +149,38 @@ describe("projectPaths", () => {
     expect(canNavigateUp("~/repo/")).toBe(true);
     expect(canNavigateUp("\\\\server\\share\\")).toBe(false);
     expect(canNavigateUp("\\\\server\\share\\repo\\")).toBe(true);
+  });
+
+  it("recognizes Windows backslash home paths only on Windows", () => {
+    expect(isFilesystemBrowseQuery("~\\projects", "Win32")).toBe(true);
+    expect(isFilesystemBrowseQuery("~\\projects", "MacIntel")).toBe(false);
+    expect(defaultHomeBrowsePath("Win32")).toBe("~\\");
+    expect(defaultHomeBrowsePath("MacIntel")).toBe("~/");
+    expect(defaultHomeBrowsePath("Linux")).toBe("~/");
+    expect(isCaseInsensitivePlatform("Win32")).toBe(true);
+    expect(isCaseInsensitivePlatform("MacIntel")).toBe(true);
+    expect(isCaseInsensitivePlatform("Linux")).toBe(false);
+  });
+
+  it("validates new project folder names per target OS", () => {
+    expect(validateNewProjectFolderName("my-app", "MacIntel")).toBeNull();
+    expect(validateNewProjectFolderName("my-app", "Win32")).toBeNull();
+    expect(validateNewProjectFolderName("my-app", "Linux")).toBeNull();
+    expect(validateNewProjectFolderName("..", "Linux")).not.toBeNull();
+    expect(validateNewProjectFolderName("a/b", "MacIntel")).not.toBeNull();
+    expect(validateNewProjectFolderName("foo:bar", "Win32")).not.toBeNull();
+    expect(validateNewProjectFolderName("foo:bar", "Linux")).toBeNull();
+    expect(validateNewProjectFolderName("CON", "Win32")).not.toBeNull();
+    expect(validateNewProjectFolderName("con.txt", "Win32")).not.toBeNull();
+    expect(validateNewProjectFolderName("CON", "MacIntel")).toBeNull();
+    expect(validateNewProjectFolderName("my-app.", "Win32")).not.toBeNull();
+  });
+
+  it("joins parent folders and names with matching OS separators", () => {
+    expect(joinProjectPath("~/Projects", "my-app", "MacIntel")).toBe("~/Projects/my-app");
+    expect(joinProjectPath("~/", "my-app", "MacIntel")).toBe("~/my-app");
+    expect(joinProjectPath("C:\\Dev", "my-app", "Win32")).toBe("C:\\Dev\\my-app");
+    expect(joinProjectPath("C:\\", "my-app", "Win32")).toBe("C:\\my-app");
+    expect(joinProjectPath("~\\", "my-app", "Win32")).toBe("~\\my-app");
   });
 });

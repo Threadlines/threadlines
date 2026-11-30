@@ -38,7 +38,11 @@ import {
 import { cn } from "../../lib/utils";
 import { ensureLocalApi } from "../../localApi";
 import { useServerConfig, useServerProviders } from "../../rpc/serverState";
-import { selectWorkspaceProjectsAcrossEnvironments, useStore } from "../../store";
+import {
+  selectGeneralChatsProjectAcrossEnvironments,
+  selectWorkspaceProjectsAcrossEnvironments,
+  useStore,
+} from "../../store";
 import { GitHubIcon, ThreadlinesGlyph } from "../Icons";
 import { ThreadlinesFigure } from "../ThreadlinesFigure";
 import { ProviderAuthQuestionForm } from "../settings/ProviderAuthQuestionForm";
@@ -673,8 +677,16 @@ export function AgentSetupScreen({ routeStep }: { readonly routeStep: SetupStep 
   );
 
   const workspaceProjects = useStore(useShallow(selectWorkspaceProjectsAcrossEnvironments));
+  const generalChatsProject = useStore(selectGeneralChatsProjectAcrossEnvironments);
   const environmentProjects = workspaceProjects.filter(
     (project) => project.environmentId === environmentId,
+  );
+  const generalChatsRef = useMemo(
+    () =>
+      generalChatsProject && environmentId && generalChatsProject.environmentId === environmentId
+        ? scopeProjectRef(generalChatsProject.environmentId, generalChatsProject.id)
+        : null,
+    [environmentId, generalChatsProject],
   );
   const project =
     (progress.projectId
@@ -745,8 +757,16 @@ export function AgentSetupScreen({ routeStep }: { readonly routeStep: SetupStep 
     void handleNewThread(projectRef, { replace: true });
   };
 
-  const chooseFolder = (event: MouseEvent<HTMLElement>) => {
+  const finishInGeneralChat = () => {
+    if (!generalChatsRef || !anyAgentReady || !environmentId) return;
+    dismissFirstRunSetup(environmentId);
+    clearProgress(environmentId);
+    void handleNewThread(generalChatsRef, { replace: true });
+  };
+
+  const openFolderSelection = (event: MouseEvent<HTMLElement>, initialStep?: "create") => {
     openAddProject({
+      ...(initialStep ? { initialStep } : {}),
       selection: {
         ...(environmentId ? { environmentId } : {}),
         onProjectSelected: (selected) => {
@@ -756,6 +776,14 @@ export function AgentSetupScreen({ routeStep }: { readonly routeStep: SetupStep 
       },
       returnFocus: event.currentTarget,
     });
+  };
+
+  const chooseFolder = (event: MouseEvent<HTMLElement>) => {
+    openFolderSelection(event);
+  };
+
+  const createNewProject = (event: MouseEvent<HTMLElement>) => {
+    openFolderSelection(event, "create");
   };
 
   const pickedAgents = picks ? agents.filter((agent) => picks.has(agent.driverKind)) : [];
@@ -887,7 +915,7 @@ export function AgentSetupScreen({ routeStep }: { readonly routeStep: SetupStep 
         <>
           <StepHeading
             title="Where do you want to work?"
-            lede="Pick a folder with your code. Agents read and edit files inside it."
+            lede="Pick an existing folder, or create a new one. Agents read and edit files inside it."
           />
           <div className="mt-6">
             <SectionLabel>Folder</SectionLabel>
@@ -913,12 +941,17 @@ export function AgentSetupScreen({ routeStep }: { readonly routeStep: SetupStep 
                 data-testid="setup-folder-row"
                 icon={<FolderIcon className="size-4 text-muted-foreground/55" aria-hidden />}
                 name="No folder yet"
-                status="Pick the project you want agents to work on."
+                status="Open an existing project or create a fresh folder."
                 tone="warning"
                 actions={
-                  <Button size="xs" onClick={chooseFolder}>
-                    Choose a folder
-                  </Button>
+                  <div className="flex flex-wrap items-center justify-end gap-1.5">
+                    <Button size="xs" variant="outline" onClick={createNewProject}>
+                      New project
+                    </Button>
+                    <Button size="xs" onClick={chooseFolder}>
+                      Choose a folder
+                    </Button>
+                  </div>
                 }
               />
             )}
@@ -943,9 +976,14 @@ export function AgentSetupScreen({ routeStep }: { readonly routeStep: SetupStep 
               ? "No agent is ready yet. Go back to connect one."
               : project
                 ? ""
-                : "Pick a folder to start."}
+                : "Pick or create a folder to start."}
           </span>
           <span className="flex-1" />
+          {!project && generalChatsRef && anyAgentReady ? (
+            <Button variant="ghost" onClick={finishInGeneralChat}>
+              Start in General chat
+            </Button>
+          ) : null}
           <Button data-testid="setup-start" disabled={!project || !anyAgentReady} onClick={finish}>
             Start first thread
           </Button>

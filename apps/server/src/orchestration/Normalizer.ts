@@ -34,6 +34,7 @@ import { parseBase64DataUrl } from "../imageMime.ts";
 import { WorkspacePaths } from "../workspace/Services/WorkspacePaths.ts";
 import { ProviderRegistry } from "../provider/Services/ProviderRegistry.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
+import { VcsProvisioningService } from "../vcs/VcsProvisioningService.ts";
 import { inviteAnswerRefusal } from "./agentInvites.ts";
 import { claimsServerLineage } from "./childThreadDecisions.ts";
 import { ProjectionSnapshotQuery } from "./Services/ProjectionSnapshotQuery.ts";
@@ -76,12 +77,12 @@ export const normalizeDispatchCommand = (command: ClientOrchestrationCommand) =>
         ),
       );
 
-    const normalizeProjectWorkspaceRootForCreate = (
+    const ensureProjectWorkspaceRootForCreate = (
       workspaceRoot: string,
       createIfMissing: boolean | undefined,
     ) =>
       workspacePaths
-        .normalizeWorkspaceRoot(workspaceRoot, {
+        .ensureWorkspaceRoot(workspaceRoot, {
           createIfMissing: createIfMissing === true,
         })
         .pipe(
@@ -94,12 +95,30 @@ export const normalizeDispatchCommand = (command: ClientOrchestrationCommand) =>
         );
 
     if (command.type === "project.create") {
+      const ensured = yield* ensureProjectWorkspaceRootForCreate(
+        command.workspaceRoot,
+        command.createWorkspaceRootIfMissing,
+      );
+      // Only initialize Git when this request actually created the fresh leaf
+      // folder; best-effort so a missing git binary never blocks project setup.
+      if (command.initializeGit === true && ensured.created) {
+        const vcsProvisioning = yield* Effect.serviceOption(VcsProvisioningService);
+        if (Option.isSome(vcsProvisioning)) {
+          yield* vcsProvisioning.value
+            .initRepository({ cwd: ensured.workspaceRoot, kind: "git" })
+            .pipe(
+              Effect.catch((error) =>
+                Effect.logWarning("project.create git init failed", {
+                  workspaceRoot: ensured.workspaceRoot,
+                  error,
+                }),
+              ),
+            );
+        }
+      }
       return {
         ...command,
-        workspaceRoot: yield* normalizeProjectWorkspaceRootForCreate(
-          command.workspaceRoot,
-          command.createWorkspaceRootIfMissing,
-        ),
+        workspaceRoot: ensured.workspaceRoot,
         createWorkspaceRootIfMissing: command.createWorkspaceRootIfMissing === true,
       } satisfies OrchestrationCommand;
     }

@@ -1360,8 +1360,9 @@ const ROWS = [
     kind: "row",
     parent: "general.thisComputer",
     title: "Add project starts in",
-    about: "Where the folder picker opens. Empty means your home folder (~/).",
-    keywords: ["folder", "base directory"],
+    about:
+      "Default parent folder for new projects and the folder picker. Empty uses your home folder (or where existing projects live for new projects).",
+    keywords: ["folder", "base directory", "new project", "location"],
   },
   {
     id: "general.openLinksIn",

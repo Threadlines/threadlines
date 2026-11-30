@@ -1,6 +1,11 @@
 "use client";
 
-import { scopedProjectKey, scopeProjectRef, scopeThreadRef } from "@threadlines/client-runtime";
+import {
+  inferDefaultProjectsBaseDirectory,
+  scopedProjectKey,
+  scopeProjectRef,
+  scopeThreadRef,
+} from "@threadlines/client-runtime";
 import {
   type EnvironmentId,
   type ScopedProjectRef,
@@ -9,6 +14,7 @@ import {
   type SourceControlRepositoryInfo,
 } from "@threadlines/contracts";
 import { deriveRepositoryDirectoryName, normalizeGitRemoteUrl } from "@threadlines/shared/git";
+import { shortenHomePath } from "@threadlines/shared/path";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import * as Option from "effect/Option";
@@ -51,6 +57,7 @@ import { gitCloneRepositoryMutationOptions, runGitMutation } from "../../lib/git
 import {
   appendBrowsePathSegment,
   canNavigateUp,
+  defaultHomeBrowsePath,
   ensureBrowseDirectoryPath,
   findProjectByPath,
   getBrowseDirectoryPath,
@@ -58,11 +65,14 @@ import {
   getBrowseParentPath,
   hasTrailingPathSeparator,
   inferProjectTitleFromPath,
+  isCaseInsensitivePlatform,
   isExplicitRelativeProjectPath,
   isFilesystemBrowseQuery,
   isUnsupportedWindowsProjectPath,
+  joinProjectPath,
   resolveCloneDestinationPathForDispatch,
   resolveProjectPathForDispatch,
+  validateNewProjectFolderName,
 } from "../../lib/projectPaths";
 import {
   getSourceControlDiscoverySnapshot,
@@ -114,10 +124,12 @@ import {
   resolveAddProjectUnavailableGuidance,
 } from "./addProject.logic";
 import {
+  resolveEnvironmentBrowsePlatform,
   useAddProjectEnvironmentOptions,
   useEnvironmentBrowsePlatform,
 } from "./addProjectComputers";
 import { finishAddProject, useAddProjectStore, type AddProjectSession } from "./addProjectStore";
+import { NewProjectStep } from "./NewProjectStep";
 
 const EMPTY_BROWSE_ENTRIES: never[] = [];
 const BROWSE_STALE_TIME_MS = 30_000;
@@ -149,6 +161,14 @@ type AddProjectCloneFlow =
       readonly repository: SourceControlRepositoryInfo | null;
       readonly remoteUrl: string;
     };
+
+interface AddProjectCreateFlow {
+  readonly environmentId: EnvironmentId;
+  readonly name: string;
+  readonly location: string;
+  readonly initializeGit: boolean;
+  readonly pickingLocation: boolean;
+}
 
 const REMOTE_PROJECT_SOURCES: ReadonlyArray<AddProjectRemoteSource> = [
   "url",
@@ -361,6 +381,11 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
   const [browseGeneration, setBrowseGeneration] = useState(0);
   const [isPickingProjectFolder, setIsPickingProjectFolder] = useState(false);
   const [addProjectCloneFlow, setAddProjectCloneFlow] = useState<AddProjectCloneFlow | null>(null);
+  const [addProjectCreateFlow, setAddProjectCreateFlow] = useState<AddProjectCreateFlow | null>(
+    null,
+  );
+  const [isCreatingNewProject, setIsCreatingNewProject] = useState(false);
+  const [newProjectSubmitError, setNewProjectSubmitError] = useState<string | null>(null);
   const [isRemoteProjectLookingUp, setIsRemoteProjectLookingUp] = useState(false);
   const [isRemoteProjectCloning, setIsRemoteProjectCloning] = useState(false);
   // The clone step on screen now, for a lookup that answers after the user
@@ -374,15 +399,34 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
   }, [session.id]);
 
   const defaultAddProjectEnvironmentId = addProjectEnvironmentOptions[0]?.environmentId ?? null;
-  const browseEnvironmentId = currentView?.environmentId ?? defaultAddProjectEnvironmentId;
+  const browseEnvironmentId =
+    addProjectCreateFlow?.environmentId ??
+    currentView?.environmentId ??
+    defaultAddProjectEnvironmentId;
   const browseEnvironmentPlatform = useEnvironmentBrowsePlatform(browseEnvironmentId);
+  const isNewProjectFormStep =
+    addProjectCreateFlow !== null && !addProjectCreateFlow.pickingLocation;
+  const isCreateLocationBrowseStep =
+    addProjectCreateFlow !== null && addProjectCreateFlow.pickingLocation;
   const isRemoteProjectCloneFlow = addProjectCloneFlow !== null;
   const isRemoteProjectRepositoryStep = addProjectCloneFlow?.step === "repository";
   const isBrowsing =
-    !isRemoteProjectRepositoryStep && isFilesystemBrowseQuery(query, browseEnvironmentPlatform);
-  // The first step has no step before it to go back to.
-  const isSubmenu = viewStack.length > 1;
-  const getAddProjectInitialQueryForEnvironment = useCallback(
+    !isNewProjectFormStep &&
+    !isRemoteProjectRepositoryStep &&
+    isFilesystemBrowseQuery(query, browseEnvironmentPlatform);
+  // The first step has no step before it to go back to; picking a location
+  // from New project always has New project to return to.
+  const isSubmenu = viewStack.length > 1 || isCreateLocationBrowseStep;
+  const getEnvironmentPlatform = useCallback(
+    (environmentId: EnvironmentId | null): string =>
+      resolveEnvironmentBrowsePlatform({
+        environmentId,
+        primaryEnvironmentId,
+        savedEnvironmentRuntimeById,
+      }),
+    [primaryEnvironmentId, savedEnvironmentRuntimeById],
+  );
+  const getEnvironmentBaseDirectory = useCallback(
     (environmentId: EnvironmentId | null): string => {
       const environmentSettings =
         environmentId && primaryEnvironmentId && environmentId === primaryEnvironmentId
@@ -390,13 +434,40 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
           : environmentId
             ? savedEnvironmentRuntimeById[environmentId]?.serverConfig?.settings
             : null;
-      const baseDirectory = environmentSettings?.addProjectBaseDirectory?.trim() ?? "";
+      return environmentSettings?.addProjectBaseDirectory?.trim() ?? "";
+    },
+    [primaryEnvironmentId, savedEnvironmentRuntimeById, settings],
+  );
+  const getAddProjectInitialQueryForEnvironment = useCallback(
+    (environmentId: EnvironmentId | null): string => {
+      const baseDirectory = getEnvironmentBaseDirectory(environmentId);
       if (baseDirectory.length === 0) {
-        return "~/";
+        return defaultHomeBrowsePath(getEnvironmentPlatform(environmentId));
       }
       return ensureBrowseDirectoryPath(baseDirectory);
     },
-    [primaryEnvironmentId, savedEnvironmentRuntimeById, settings],
+    [getEnvironmentBaseDirectory, getEnvironmentPlatform],
+  );
+  const getDefaultNewProjectLocationForEnvironment = useCallback(
+    (environmentId: EnvironmentId | null): string => {
+      const envPlatform = getEnvironmentPlatform(environmentId);
+      const baseDirectory = getEnvironmentBaseDirectory(environmentId);
+      const projectRoots = environmentId
+        ? projects
+            .filter(
+              (project) =>
+                project.environmentId === environmentId && project.kind !== "general-chat",
+            )
+            .map((project) => project.cwd)
+        : [];
+      const inferred = inferDefaultProjectsBaseDirectory({
+        baseDirectory,
+        projectRoots,
+        caseInsensitive: isCaseInsensitivePlatform(envPlatform),
+      });
+      return inferred ?? defaultHomeBrowsePath(envPlatform);
+    },
+    [getEnvironmentBaseDirectory, getEnvironmentPlatform, projects],
   );
 
   const existingGitHubRepositoryKeys = useMemo(() => {
@@ -466,12 +537,45 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
       currentProjectCwdForBrowse,
     ],
     queryFn: () => fetchBrowseResult(browseDirectoryPath),
+    retry: false,
     staleTime: BROWSE_STALE_TIME_MS,
     enabled:
       isBrowsing &&
       browseDirectoryPath.length > 0 &&
       browseEnvironmentId !== null &&
       !relativePathNeedsActiveProject,
+  });
+  const newProjectLocationBrowsePath = useMemo(() => {
+    if (!isNewProjectFormStep || !addProjectCreateFlow) {
+      return "";
+    }
+    const trimmedLocation = addProjectCreateFlow.location.trim();
+    if (trimmedLocation.length === 0) {
+      return "";
+    }
+    const candidate = ensureBrowseDirectoryPath(trimmedLocation);
+    return isFilesystemBrowseQuery(candidate, browseEnvironmentPlatform) ? candidate : "";
+  }, [addProjectCreateFlow, browseEnvironmentPlatform, isNewProjectFormStep]);
+  const newProjectLocationNeedsActiveProject =
+    isNewProjectFormStep &&
+    addProjectCreateFlow !== null &&
+    isExplicitRelativeProjectPath(addProjectCreateFlow.location.trim()) &&
+    currentProjectCwdForBrowse === null;
+  const { data: newProjectParentBrowseResult } = useQuery({
+    queryKey: [
+      "filesystemBrowse",
+      browseEnvironmentId,
+      newProjectLocationBrowsePath,
+      currentProjectCwdForBrowse,
+    ],
+    queryFn: () => fetchBrowseResult(newProjectLocationBrowsePath),
+    retry: false,
+    staleTime: BROWSE_STALE_TIME_MS,
+    enabled:
+      isNewProjectFormStep &&
+      newProjectLocationBrowsePath.length > 0 &&
+      browseEnvironmentId !== null &&
+      !newProjectLocationNeedsActiveProject,
   });
   const browseEntries = browseResult?.entries ?? EMPTY_BROWSE_ENTRIES;
   const {
@@ -556,10 +660,20 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
   }, []);
 
   function popView(): void {
+    if (isCreateLocationBrowseStep) {
+      setAddProjectCreateFlow((previous) =>
+        previous ? { ...previous, pickingLocation: false } : null,
+      );
+      setHighlightedItemValue(null);
+      setQuery("");
+      return;
+    }
     if (viewStack.length <= 1) {
       return;
     }
     setAddProjectCloneFlow(null);
+    setAddProjectCreateFlow(null);
+    setNewProjectSubmitError(null);
     setViewStack((previousViews) => previousViews.slice(0, -1));
     setHighlightedItemValue(null);
     setQuery("");
@@ -568,19 +682,44 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
   function handleQueryChange(nextQuery: string): void {
     setHighlightedItemValue(null);
     setQuery(nextQuery);
-    if (nextQuery === "" && currentView?.initialQuery && isSubmenu) {
-      popView();
-    }
   }
 
-  const startAddProjectBrowse = useCallback(
+  const startAddProjectCreate = useCallback(
     (environmentId: EnvironmentId): void => {
       setAddProjectCloneFlow(null);
-      const initialQuery = getAddProjectInitialQueryForEnvironment(environmentId);
+      setNewProjectSubmitError(null);
+      const location = getDefaultNewProjectLocationForEnvironment(environmentId);
+      setAddProjectCreateFlow({
+        environmentId,
+        name: "",
+        location,
+        initializeGit: true,
+        pickingLocation: false,
+      });
       setViewStack((previousViews) => [
         ...previousViews,
         {
           addonIcon: <FolderPlusIcon className={ADDON_ICON_CLASS} />,
+          groups: [],
+          environmentId,
+        },
+      ]);
+      setHighlightedItemValue(null);
+      setQuery("");
+    },
+    [getDefaultNewProjectLocationForEnvironment],
+  );
+
+  const startAddProjectBrowse = useCallback(
+    (environmentId: EnvironmentId): void => {
+      setAddProjectCloneFlow(null);
+      setAddProjectCreateFlow(null);
+      setNewProjectSubmitError(null);
+      const initialQuery = getAddProjectInitialQueryForEnvironment(environmentId);
+      setViewStack((previousViews) => [
+        ...previousViews,
+        {
+          addonIcon: <FolderIcon className={ADDON_ICON_CLASS} />,
           groups: [],
           initialQuery,
           environmentId,
@@ -594,6 +733,8 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
 
   const startAddProjectClone = useCallback(
     (environmentId: EnvironmentId, source: AddProjectRemoteSource): void => {
+      setAddProjectCreateFlow(null);
+      setNewProjectSubmitError(null);
       setAddProjectCloneFlow({ step: "repository", environmentId, source });
       setViewStack((previousViews) => [
         ...previousViews,
@@ -623,11 +764,23 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
       const sourceItems: Array<CommandPaletteActionItem | CommandPaletteSubmenuItem> = [
         {
           kind: "action",
-          value: `action:add-project:${environmentId}:local`,
-          searchTerms: ["local", "folder", "directory", "browse"],
-          title: "Local folder",
-          description: "Browse a folder on disk",
+          value: `action:add-project:${environmentId}:create`,
+          searchTerms: ["new", "create", "blank", "empty", "folder", "project", "start"],
+          title: "New project",
+          description: "Create a new folder on disk",
           icon: <FolderPlusIcon className={ITEM_ICON_CLASS} />,
+          keepOpen: true,
+          run: async () => {
+            startAddProjectCreate(environmentId);
+          },
+        },
+        {
+          kind: "action",
+          value: `action:add-project:${environmentId}:local`,
+          searchTerms: ["local", "folder", "directory", "browse", "existing", "open"],
+          title: "Local folder",
+          description: "Open an existing folder on disk",
+          icon: <FolderIcon className={ITEM_ICON_CLASS} />,
           keepOpen: true,
           run: async () => {
             startAddProjectBrowse(environmentId);
@@ -706,7 +859,7 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
 
       return [{ value: `sources:${environmentId}`, label: "Sources", items: sourceItems }];
     },
-    [openSourceControlSettings, startAddProjectBrowse, startAddProjectClone],
+    [openSourceControlSettings, startAddProjectBrowse, startAddProjectClone, startAddProjectCreate],
   );
 
   const startAddProjectSourceSelection = useCallback(
@@ -788,6 +941,13 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
     startedRef.current = true;
 
     const lockedEnvironmentId = session.selection?.environmentId ?? null;
+    const openForEnvironment = (environmentId: EnvironmentId) => {
+      if (session.initialStep === "create") {
+        startAddProjectCreate(environmentId);
+      } else {
+        startAddProjectSourceSelection(environmentId);
+      }
+    };
     if (session.initialPath !== null && defaultAddProjectEnvironmentId) {
       pushView({
         addonIcon: <FolderPlusIcon className={ADDON_ICON_CLASS} />,
@@ -798,7 +958,7 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
       return;
     }
     if (lockedEnvironmentId) {
-      startAddProjectSourceSelection(lockedEnvironmentId);
+      openForEnvironment(lockedEnvironmentId);
       return;
     }
     if (addProjectEnvironmentOptions.length > 1) {
@@ -821,7 +981,7 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
               icon: <FolderPlusIcon className={ITEM_ICON_CLASS} />,
               keepOpen: true,
               run: async () => {
-                startAddProjectSourceSelection(option.environmentId);
+                openForEnvironment(option.environmentId);
               },
             })),
           },
@@ -831,7 +991,7 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
       return;
     }
     if (defaultAddProjectEnvironmentId) {
-      startAddProjectSourceSelection(defaultAddProjectEnvironmentId);
+      openForEnvironment(defaultAddProjectEnvironmentId);
       return;
     }
 
@@ -864,6 +1024,7 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
     pushView,
     savedComputersLoaded,
     session,
+    startAddProjectCreate,
     startAddProjectSourceSelection,
   ]);
 
@@ -892,28 +1053,38 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
   );
 
   const handleAddProject = useCallback(
-    async (rawCwd: string) => {
+    async (
+      rawCwd: string,
+      options?: {
+        readonly initializeGit?: boolean;
+        readonly title?: string;
+        readonly onInlineError?: (message: string) => void;
+      },
+    ) => {
       if (!browseEnvironmentId) return;
       const api = readEnvironmentApi(browseEnvironmentId);
       if (!api) return;
 
-      if (isUnsupportedWindowsProjectPath(rawCwd.trim(), browseEnvironmentPlatform)) {
+      const reportFailure = (reason: string, error?: unknown) => {
+        if (options?.onInlineError) {
+          options.onInlineError(reason);
+          return;
+        }
         toastManager.add(
           failureNotice({
             title: "Couldn't add the project",
-            reason: "Windows-style paths are only supported on Windows.",
+            ...(error !== undefined ? { error } : { reason }),
           }),
         );
+      };
+
+      if (isUnsupportedWindowsProjectPath(rawCwd.trim(), browseEnvironmentPlatform)) {
+        reportFailure("Windows-style paths are only supported on Windows.");
         return;
       }
 
       if (isExplicitRelativeProjectPath(rawCwd.trim()) && !currentProjectCwdForBrowse) {
-        toastManager.add(
-          failureNotice({
-            title: "Couldn't add the project",
-            reason: "Relative paths require an active project.",
-          }),
-        );
+        reportFailure("Relative paths require an active project.");
         return;
       }
 
@@ -929,6 +1100,7 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
         await finishAddProject({
           session,
           projectRef: existingRef,
+          projectTitle: existing.name,
           openProject: () => openProject(existingRef),
           announce: (open) => announceProjectAdded(existing.name, open),
         });
@@ -937,7 +1109,7 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
 
       try {
         const projectId = newProjectId();
-        const title = inferProjectTitleFromPath(cwd);
+        const title = options?.title?.trim() || inferProjectTitleFromPath(cwd);
         await api.orchestration.dispatchCommand({
           type: "project.create",
           commandId: newCommandId(),
@@ -945,6 +1117,7 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
           title,
           workspaceRoot: cwd,
           createWorkspaceRootIfMissing: true,
+          ...(options?.initializeGit ? { initializeGit: true } : {}),
           // Keep newly added projects on the provider's live default until
           // the user explicitly chooses a project/thread model.
           defaultModelSelection: null,
@@ -957,20 +1130,37 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
         // Let the created project reach the store first so the draft is keyed
         // to the project's real identity. If it does not arrive in time the
         // draft is adopted (re-keyed) on the next new-thread call instead.
-        await waitForProjectInStore(createdProjectRef);
+        const createdProject = await waitForProjectInStore(createdProjectRef);
+        // Verify and refresh Git status when initialization was requested:
+        // handles older Fleet servers that ignore `initializeGit` and surfaces
+        // a clear warning if Git is missing or `git init` failed.
+        if (options?.initializeGit && createdProject) {
+          const status = await api.vcs
+            .refreshLocalStatus({ cwd: createdProject.cwd })
+            .catch(() => null);
+          if (status?.isRepo === false) {
+            try {
+              await api.vcs.init({ cwd: createdProject.cwd });
+            } catch (gitInitError) {
+              toastManager.add(
+                stackedThreadToast({
+                  type: "warning",
+                  title: `Created ${title}, but couldn't initialize Git`,
+                  description: errorMessage(gitInitError),
+                }),
+              );
+            }
+          }
+        }
         await finishAddProject({
           session,
           projectRef: createdProjectRef,
+          projectTitle: title,
           openProject: () => openProject(createdProjectRef),
           announce: (open) => announceProjectAdded(title, open),
         });
       } catch (error) {
-        toastManager.add(
-          failureNotice({
-            title: "Couldn't add the project",
-            error,
-          }),
-        );
+        reportFailure(errorMessage(error), error);
       }
     },
     [
@@ -1250,6 +1440,119 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
     };
   }, [addProjectCloneFlow]);
 
+  const createLocationBrowseGroups = useMemo(
+    () =>
+      browseGroups.map((group) =>
+        group.value === "directories" ? { ...group, label: "Choose where to create" } : group,
+      ),
+    [browseGroups],
+  );
+  const isLocalFolderBrowseView =
+    !isRemoteProjectCloneFlow && !addProjectCreateFlow && currentView?.initialQuery !== undefined;
+  const bareFolderBaseLocation = useMemo(() => {
+    if (
+      !isLocalFolderBrowseView ||
+      isBrowsing ||
+      query.trim().length === 0 ||
+      !browseEnvironmentId
+    ) {
+      return "";
+    }
+    return getDefaultNewProjectLocationForEnvironment(browseEnvironmentId);
+  }, [
+    browseEnvironmentId,
+    getDefaultNewProjectLocationForEnvironment,
+    isBrowsing,
+    isLocalFolderBrowseView,
+    query,
+  ]);
+  const bareFolderParentBrowsePath =
+    bareFolderBaseLocation.length > 0 ? ensureBrowseDirectoryPath(bareFolderBaseLocation) : "";
+  const { data: bareFolderParentBrowseResult } = useQuery({
+    queryKey: [
+      "filesystemBrowse",
+      browseEnvironmentId,
+      bareFolderParentBrowsePath,
+      currentProjectCwdForBrowse,
+    ],
+    queryFn: () => fetchBrowseResult(bareFolderParentBrowsePath),
+    retry: false,
+    staleTime: BROWSE_STALE_TIME_MS,
+    enabled:
+      bareFolderParentBrowsePath.length > 0 &&
+      browseEnvironmentId !== null &&
+      isFilesystemBrowseQuery(bareFolderParentBrowsePath, browseEnvironmentPlatform),
+  });
+  const bareFolderActionGroups = useMemo<CommandPaletteView["groups"]>(() => {
+    const trimmed = query.trim();
+    if (!isLocalFolderBrowseView || isBrowsing || trimmed.length === 0 || !browseEnvironmentId) {
+      return [];
+    }
+    if (validateNewProjectFolderName(trimmed, browseEnvironmentPlatform) !== null) {
+      return [];
+    }
+    const resolvedParent = bareFolderParentBrowseResult?.parentPath ?? bareFolderBaseLocation;
+    const caseInsensitive = isCaseInsensitivePlatform(browseEnvironmentPlatform);
+    const normalizedName = caseInsensitive ? trimmed.toLowerCase() : trimmed;
+    const existingEntry =
+      bareFolderParentBrowseResult?.entries.find((entry) =>
+        caseInsensitive
+          ? entry.name.toLowerCase() === normalizedName
+          : entry.name === normalizedName,
+      ) ?? null;
+    const targetPath =
+      existingEntry?.fullPath ??
+      joinProjectPath(resolvedParent, trimmed, browseEnvironmentPlatform);
+    const existingProject = findProjectByPath(
+      projects.filter((project) => project.environmentId === browseEnvironmentId),
+      resolveProjectPathForDispatch(targetPath, currentProjectCwdForBrowse),
+    );
+    const title = existingProject
+      ? `Open "${existingProject.name}"`
+      : existingEntry
+        ? `Open "${existingEntry.name}"`
+        : `Create and add "${trimmed}"`;
+    return [
+      {
+        value: "bare-folder-create",
+        label: existingEntry || existingProject ? "Open folder" : "Create folder",
+        items: [
+          {
+            kind: "action",
+            value: `bare-folder:${targetPath}`,
+            searchTerms: [trimmed, targetPath],
+            title,
+            description: shortenHomePath(targetPath),
+            icon:
+              existingEntry || existingProject ? (
+                <FolderIcon className={ITEM_ICON_CLASS} />
+              ) : (
+                <FolderPlusIcon className={ITEM_ICON_CLASS} />
+              ),
+            keepOpen: true,
+            run: async () => {
+              await handleAddProject(targetPath, {
+                initializeGit: existingEntry === null && existingProject === undefined,
+                title: existingEntry?.name ?? trimmed,
+              });
+            },
+          },
+        ],
+      },
+    ];
+  }, [
+    bareFolderBaseLocation,
+    bareFolderParentBrowseResult,
+    browseEnvironmentId,
+    browseEnvironmentPlatform,
+    currentProjectCwdForBrowse,
+    handleAddProject,
+    isBrowsing,
+    isLocalFolderBrowseView,
+    projects,
+    query,
+  ]);
+
   let displayedGroups: CommandPaletteView["groups"] = filteredViewGroups;
   if (addProjectCloneFlow?.step === "repository") {
     displayedGroups = isGitHubRepositorySelectionStep
@@ -1257,14 +1560,20 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
       : [];
   } else if (addProjectCloneFlow?.step === "confirm") {
     displayedGroups = relativePathNeedsActiveProject ? [] : cloneDestinationBrowseGroups;
+  } else if (isCreateLocationBrowseStep) {
+    displayedGroups = relativePathNeedsActiveProject ? [] : createLocationBrowseGroups;
   } else if (isBrowsing) {
     displayedGroups = relativePathNeedsActiveProject ? [] : browseGroups;
+  } else if (bareFolderActionGroups.length > 0) {
+    displayedGroups = bareFolderActionGroups;
   }
 
   const inputPlaceholder =
     remoteProjectInputPlaceholder(addProjectCloneFlow) ??
     currentView?.inputPlaceholder ??
-    (isBrowsing || currentView?.initialQuery ? ADD_PROJECT_PATH_PLACEHOLDER : "Search...");
+    (isBrowsing || currentView?.initialQuery || isCreateLocationBrowseStep
+      ? ADD_PROJECT_PATH_PLACEHOLDER
+      : "Search...");
   const commandResultsLoading =
     viewStack.length === 0 ||
     (isGitHubRepositorySelectionStep && gitHubRepositoriesQuery.isPending);
@@ -1281,13 +1590,15 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
   const useMetaForMod = isMacPlatform(navigator.platform);
   const submitModifierLabel = useMetaForMod ? "⌘" : "Ctrl";
   const isCloneDestinationStep = addProjectCloneFlow?.step === "confirm";
-  const submitActionLabel = isCloneDestinationStep
-    ? willCreateProjectPath
-      ? "Create & Clone"
-      : "Clone"
-    : willCreateProjectPath
-      ? "Create & Add"
-      : "Add";
+  const submitActionLabel = isCreateLocationBrowseStep
+    ? "Use folder"
+    : isCloneDestinationStep
+      ? willCreateProjectPath
+        ? "Create & Clone"
+        : "Clone"
+      : willCreateProjectPath
+        ? "Create & Add"
+        : "Add";
   const addShortcutLabel = hasHighlightedBrowseItem ? `${submitModifierLabel} Enter` : "Enter";
   const remoteProjectButtonLabel = addProjectCloneFlow
     ? addProjectCloneFlow.source === "url"
@@ -1313,16 +1624,30 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
                 : "No unadded GitHub repositories found. Enter owner/repo and press Enter to look it up."
           : "Enter a repository path and press Enter to look it up."
       : null;
-  // Only the desktop app offers its folder picker, and only for the primary
-  // computer, so the shared file manager name (that computer's) is this one's.
-  const canOpenProjectFromFileManager =
-    isBrowsing &&
+  const canUseDesktopFileManager =
     browseEnvironmentId !== null &&
     primaryEnvironmentId !== null &&
     browseEnvironmentId === primaryEnvironmentId &&
     typeof window !== "undefined" &&
     window.desktopBridge !== undefined;
+  // Only the desktop app offers its folder picker, and only for the primary
+  // computer, so the shared file manager name (that computer's) is this one's.
+  const canOpenProjectFromFileManager = isBrowsing && canUseDesktopFileManager;
   const fileManagerInitialPath = useMemo(() => {
+    if (!canUseDesktopFileManager) {
+      return undefined;
+    }
+
+    if (isNewProjectFormStep && addProjectCreateFlow) {
+      const trimmedLocation = addProjectCreateFlow.location.trim();
+      if (trimmedLocation.length === 0) {
+        return undefined;
+      }
+      const initialPath = newProjectParentBrowseResult?.parentPath ?? trimmedLocation;
+      const resolvedPath = resolveProjectPathForDispatch(initialPath, currentProjectCwdForBrowse);
+      return resolvedPath.length > 0 ? resolvedPath : undefined;
+    }
+
     if (!canOpenProjectFromFileManager) {
       return undefined;
     }
@@ -1339,11 +1664,208 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
     const resolvedPath = resolveProjectPathForDispatch(initialPath, currentProjectCwdForBrowse);
     return resolvedPath.length > 0 ? resolvedPath : undefined;
   }, [
+    addProjectCreateFlow,
     browseDirectoryPath,
     browseResult?.parentPath,
     canOpenProjectFromFileManager,
+    canUseDesktopFileManager,
     currentProjectCwdForBrowse,
+    isNewProjectFormStep,
+    newProjectParentBrowseResult?.parentPath,
     query,
+  ]);
+
+  const newProjectValidationError = useMemo(() => {
+    if (!isNewProjectFormStep || !addProjectCreateFlow) {
+      return null;
+    }
+    const nameError = validateNewProjectFolderName(
+      addProjectCreateFlow.name,
+      browseEnvironmentPlatform,
+    );
+    if (nameError !== null) {
+      return nameError;
+    }
+    const trimmedLocation = addProjectCreateFlow.location.trim();
+    if (
+      trimmedLocation.length > 0 &&
+      isUnsupportedWindowsProjectPath(trimmedLocation, browseEnvironmentPlatform)
+    ) {
+      return "Windows-style paths are only supported on Windows.";
+    }
+    if (newProjectLocationNeedsActiveProject) {
+      return "Relative paths require an active project.";
+    }
+    return null;
+  }, [
+    addProjectCreateFlow,
+    browseEnvironmentPlatform,
+    isNewProjectFormStep,
+    newProjectLocationNeedsActiveProject,
+  ]);
+
+  const newProjectExistingFolderEntry = useMemo(() => {
+    if (!isNewProjectFormStep || !addProjectCreateFlow) {
+      return null;
+    }
+    const trimmedName = addProjectCreateFlow.name.trim();
+    if (trimmedName.length === 0 || !newProjectParentBrowseResult) {
+      return null;
+    }
+    const caseInsensitive = isCaseInsensitivePlatform(browseEnvironmentPlatform);
+    const normalizedTarget = caseInsensitive ? trimmedName.toLowerCase() : trimmedName;
+    return (
+      newProjectParentBrowseResult.entries.find((entry) =>
+        caseInsensitive
+          ? entry.name.toLowerCase() === normalizedTarget
+          : entry.name === normalizedTarget,
+      ) ?? null
+    );
+  }, [
+    addProjectCreateFlow,
+    browseEnvironmentPlatform,
+    isNewProjectFormStep,
+    newProjectParentBrowseResult,
+  ]);
+
+  const newProjectResolvedTargetPath = useMemo(() => {
+    if (!isNewProjectFormStep || !addProjectCreateFlow) {
+      return null;
+    }
+    const trimmedName = addProjectCreateFlow.name.trim();
+    const trimmedLocation = addProjectCreateFlow.location.trim();
+    if (trimmedName.length === 0 || trimmedLocation.length === 0) {
+      return null;
+    }
+    if (newProjectExistingFolderEntry) {
+      return newProjectExistingFolderEntry.fullPath;
+    }
+    const baseParent = newProjectParentBrowseResult?.parentPath ?? trimmedLocation;
+    return joinProjectPath(baseParent, trimmedName, browseEnvironmentPlatform);
+  }, [
+    addProjectCreateFlow,
+    browseEnvironmentPlatform,
+    isNewProjectFormStep,
+    newProjectExistingFolderEntry,
+    newProjectParentBrowseResult?.parentPath,
+  ]);
+
+  const newProjectAlreadyAddedProject = useMemo(() => {
+    if (!newProjectResolvedTargetPath || !browseEnvironmentId) {
+      return null;
+    }
+    const candidate = resolveProjectPathForDispatch(
+      newProjectResolvedTargetPath,
+      currentProjectCwdForBrowse,
+    );
+    return (
+      findProjectByPath(
+        projects.filter((project) => project.environmentId === browseEnvironmentId),
+        candidate,
+      ) ?? null
+    );
+  }, [browseEnvironmentId, currentProjectCwdForBrowse, newProjectResolvedTargetPath, projects]);
+
+  const newProjectPreviewPath = useMemo(() => {
+    if (!isNewProjectFormStep || !addProjectCreateFlow || newProjectValidationError !== null) {
+      return null;
+    }
+    const trimmedName = addProjectCreateFlow.name.trim();
+    const trimmedLocation = addProjectCreateFlow.location.trim();
+    if (trimmedName.length === 0 || trimmedLocation.length === 0) {
+      return null;
+    }
+    const displayParent = newProjectParentBrowseResult?.parentPath ?? trimmedLocation;
+    return shortenHomePath(joinProjectPath(displayParent, trimmedName, browseEnvironmentPlatform));
+  }, [
+    addProjectCreateFlow,
+    browseEnvironmentPlatform,
+    isNewProjectFormStep,
+    newProjectParentBrowseResult?.parentPath,
+    newProjectValidationError,
+  ]);
+
+  const activeEnvironmentLabel = useMemo(() => {
+    if (addProjectEnvironmentOptions.length <= 1 || !browseEnvironmentId) {
+      return null;
+    }
+    return (
+      addProjectEnvironmentOptions.find((option) => option.environmentId === browseEnvironmentId)
+        ?.label ?? null
+    );
+  }, [addProjectEnvironmentOptions, browseEnvironmentId]);
+
+  const handleCommitCreateLocation = useCallback((nextLocation: string) => {
+    setNewProjectSubmitError(null);
+    setAddProjectCreateFlow((previous) =>
+      previous
+        ? {
+            ...previous,
+            location: nextLocation,
+            pickingLocation: false,
+          }
+        : null,
+    );
+    setHighlightedItemValue(null);
+    setQuery("");
+  }, []);
+
+  const handleBrowseNewProjectLocation = useCallback(() => {
+    if (!addProjectCreateFlow) {
+      return;
+    }
+    const trimmedLocation = addProjectCreateFlow.location.trim();
+    const initialBrowse =
+      trimmedLocation.length > 0 &&
+      isFilesystemBrowseQuery(ensureBrowseDirectoryPath(trimmedLocation), browseEnvironmentPlatform)
+        ? ensureBrowseDirectoryPath(trimmedLocation)
+        : defaultHomeBrowsePath(browseEnvironmentPlatform);
+    setAddProjectCreateFlow((previous) =>
+      previous ? { ...previous, pickingLocation: true } : null,
+    );
+    setHighlightedItemValue(null);
+    setQuery(initialBrowse);
+    setBrowseGeneration((generation) => generation + 1);
+  }, [addProjectCreateFlow, browseEnvironmentPlatform]);
+
+  const handleCreateNewProject = useCallback(async () => {
+    if (
+      !addProjectCreateFlow ||
+      isCreatingNewProject ||
+      newProjectValidationError !== null ||
+      !newProjectResolvedTargetPath
+    ) {
+      return;
+    }
+    const trimmedName = addProjectCreateFlow.name.trim();
+    if (trimmedName.length === 0) {
+      return;
+    }
+
+    setIsCreatingNewProject(true);
+    setNewProjectSubmitError(null);
+    try {
+      await handleAddProject(newProjectResolvedTargetPath, {
+        title: trimmedName,
+        initializeGit:
+          addProjectCreateFlow.initializeGit &&
+          newProjectExistingFolderEntry === null &&
+          newProjectAlreadyAddedProject === null,
+        onInlineError: (message) => {
+          setNewProjectSubmitError(message);
+        },
+      });
+    } finally {
+      setIsCreatingNewProject(false);
+    }
+  }, [
+    addProjectCreateFlow,
+    handleAddProject,
+    isCreatingNewProject,
+    newProjectAlreadyAddedProject,
+    newProjectExistingFolderEntry,
+    newProjectResolvedTargetPath,
+    newProjectValidationError,
   ]);
 
   function isPrimaryModifierPressed(event: KeyboardEvent<HTMLInputElement>): boolean {
@@ -1367,7 +1889,9 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
 
     if (shouldSubmitBrowsePath) {
       event.preventDefault();
-      if (isCloneDestinationStep) {
+      if (isCreateLocationBrowseStep) {
+        handleCommitCreateLocation(resolvedAddProjectPath);
+      } else if (isCloneDestinationStep) {
         void submitAddProjectCloneFlow(resolvedAddProjectPath);
       } else {
         void handleAddProject(resolvedAddProjectPath);
@@ -1408,7 +1932,7 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
   }
 
   const handleOpenProjectFromFileManager = useCallback(async () => {
-    if (!canOpenProjectFromFileManager || isPickingProjectFolder) {
+    if (!canUseDesktopFileManager || isPickingProjectFolder) {
       return;
     }
     const api = readLocalApi();
@@ -1431,11 +1955,18 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
     if (!pickedPath) {
       return;
     }
+    if (isNewProjectFormStep || isCreateLocationBrowseStep) {
+      handleCommitCreateLocation(pickedPath);
+      return;
+    }
     await handleAddProject(pickedPath);
   }, [
-    canOpenProjectFromFileManager,
+    canUseDesktopFileManager,
     fileManagerInitialPath,
     handleAddProject,
+    handleCommitCreateLocation,
+    isCreateLocationBrowseStep,
+    isNewProjectFormStep,
     isPickingProjectFolder,
   ]);
 
@@ -1445,13 +1976,15 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
       ? "Choose a repository"
       : addProjectCloneFlow?.step === "confirm"
         ? "Choose where to clone"
-        : isBrowsing
-          ? "Choose a folder"
-          : currentView?.groups[0]?.value === "environments"
-            ? "Choose a computer"
-            : currentView?.groups[0]?.value.startsWith("sources:")
-              ? "Choose a source"
-              : undefined;
+        : isCreateLocationBrowseStep
+          ? "Choose where to create"
+          : isBrowsing
+            ? "Choose a folder"
+            : currentView?.groups[0]?.value === "environments"
+              ? "Choose a computer"
+              : currentView?.groups[0]?.value.startsWith("sources:")
+                ? "Choose a source"
+                : undefined;
 
   return (
     <CommandDialogPopup
@@ -1461,197 +1994,253 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
       finalFocus={() => resolveDialogReturnFocus(session.returnFocus)}
       onBackdropPointerDown={closeDialog}
     >
-      <Command
-        key={`${viewStack.length}-${browseGeneration}-${isBrowsing}-${addProjectCloneFlow?.step ?? "none"}`}
-        aria-label="Add project"
-        autoHighlight={isBrowsing || isRemoteProjectCloneFlow ? false : "always"}
-        mode="none"
-        onItemHighlighted={(value) => {
-          setHighlightedItemValue(typeof value === "string" ? value : null);
-        }}
-        onValueChange={handleQueryChange}
-        value={query}
-      >
-        <CommandTitle title="Add project" step={stepTitle} />
-        <div className="relative">
-          <CommandInput
-            className={
-              addProjectCloneFlow?.step === "repository"
-                ? "pe-32"
-                : isBrowsing
-                  ? willCreateProjectPath
-                    ? "pe-36"
-                    : "pe-16"
-                  : undefined
-            }
-            placeholder={inputPlaceholder}
-            wrapperClassName={
-              isSubmenu ? "[&_[data-slot=autocomplete-start-addon]]:pointer-events-auto" : undefined
-            }
-            startAddon={
-              isSubmenu ? (
-                <button
-                  type="button"
-                  className="flex cursor-pointer items-center"
-                  aria-label="Back"
-                  onClick={popView}
-                >
-                  <ArrowLeftIcon />
-                </button>
-              ) : (
-                <FolderPlusIcon />
-              )
-            }
-            onKeyDown={handleKeyDown}
-          />
-          {addProjectCloneFlow?.step === "repository" ? (
-            <Button
-              variant="outline"
-              size="xs"
-              tabIndex={-1}
-              className="absolute inset-e-2.5 top-1/2 gap-1.5 pe-1 ps-2 -translate-y-1/2"
-              aria-label={`${remoteProjectButtonLabel ?? "Continue"} (Enter)`}
-              disabled={!canSubmitRemoteProjectFlow}
-              onMouseDown={(event) => {
-                event.preventDefault();
-              }}
-              onClick={() => {
-                void submitAddProjectCloneFlow();
-              }}
-            >
-              <span>{isRemoteProjectPending ? "Working" : remoteProjectButtonLabel}</span>
-              <KbdGroup className="pointer-events-none -me-0.5 items-center gap-1">
-                <Kbd>Enter</Kbd>
-              </KbdGroup>
-            </Button>
-          ) : isBrowsing ? (
-            <Button
-              variant="outline"
-              size="xs"
-              tabIndex={-1}
-              className={cn(
-                "absolute inset-e-2.5 top-1/2 pe-1 ps-2 -translate-y-1/2",
-                hasHighlightedBrowseItem ? "gap-1" : "gap-1.5",
-              )}
-              aria-label={`${submitActionLabel} (${addShortcutLabel})`}
-              disabled={
-                relativePathNeedsActiveProject || (isCloneDestinationStep && isRemoteProjectPending)
+      {isNewProjectFormStep && addProjectCreateFlow ? (
+        <NewProjectStep
+          name={addProjectCreateFlow.name}
+          location={addProjectCreateFlow.location}
+          locationPlaceholder={defaultHomeBrowsePath(browseEnvironmentPlatform)}
+          initializeGit={addProjectCreateFlow.initializeGit}
+          previewPath={newProjectPreviewPath}
+          validationError={newProjectValidationError}
+          submitError={newProjectSubmitError}
+          existingFolderName={newProjectExistingFolderEntry?.name ?? null}
+          alreadyAddedProjectName={newProjectAlreadyAddedProject?.name ?? null}
+          environmentLabel={activeEnvironmentLabel}
+          canGoBack={viewStack.length > 1}
+          canPickLocationFromFileManager={canUseDesktopFileManager}
+          isPickingLocationFromFileManager={isPickingProjectFolder}
+          isSubmitting={isCreatingNewProject}
+          onNameChange={(nextName) => {
+            setNewProjectSubmitError(null);
+            setAddProjectCreateFlow((previous) =>
+              previous ? { ...previous, name: nextName } : null,
+            );
+          }}
+          onLocationChange={(nextLocation) => {
+            setNewProjectSubmitError(null);
+            setAddProjectCreateFlow((previous) =>
+              previous ? { ...previous, location: nextLocation } : null,
+            );
+          }}
+          onInitializeGitChange={(nextValue) => {
+            setAddProjectCreateFlow((previous) =>
+              previous ? { ...previous, initializeGit: nextValue } : null,
+            );
+          }}
+          onBrowseLocation={handleBrowseNewProjectLocation}
+          onPickLocationFromFileManager={() => {
+            void handleOpenProjectFromFileManager();
+          }}
+          onBack={popView}
+          onCancel={closeDialog}
+          onSubmit={() => {
+            void handleCreateNewProject();
+          }}
+        />
+      ) : (
+        <Command
+          key={`${viewStack.length}-${browseGeneration}-${isBrowsing}-${addProjectCloneFlow?.step ?? "none"}-${isCreateLocationBrowseStep ? "loc" : "std"}`}
+          aria-label="Add project"
+          autoHighlight={
+            (isBrowsing || isRemoteProjectCloneFlow) && bareFolderActionGroups.length === 0
+              ? false
+              : "always"
+          }
+          mode="none"
+          onItemHighlighted={(value) => {
+            setHighlightedItemValue(typeof value === "string" ? value : null);
+          }}
+          onValueChange={handleQueryChange}
+          value={query}
+        >
+          <CommandTitle title="Add project" step={stepTitle} />
+          <div className="relative">
+            <CommandInput
+              className={
+                addProjectCloneFlow?.step === "repository"
+                  ? "pe-32"
+                  : isBrowsing
+                    ? willCreateProjectPath || isCreateLocationBrowseStep
+                      ? "pe-36"
+                      : "pe-16"
+                    : undefined
               }
-              onMouseDown={(event) => {
-                event.preventDefault();
-              }}
-              onClick={() => {
-                if (relativePathNeedsActiveProject) {
-                  return;
+              placeholder={inputPlaceholder}
+              wrapperClassName={
+                isSubmenu
+                  ? "[&_[data-slot=autocomplete-start-addon]]:pointer-events-auto"
+                  : undefined
+              }
+              startAddon={
+                isSubmenu ? (
+                  <button
+                    type="button"
+                    className="flex cursor-pointer items-center"
+                    aria-label="Back"
+                    onClick={popView}
+                  >
+                    <ArrowLeftIcon />
+                  </button>
+                ) : (
+                  <FolderPlusIcon />
+                )
+              }
+              onKeyDown={handleKeyDown}
+            />
+            {addProjectCloneFlow?.step === "repository" ? (
+              <Button
+                variant="outline"
+                size="xs"
+                tabIndex={-1}
+                className="absolute inset-e-2.5 top-1/2 gap-1.5 pe-1 ps-2 -translate-y-1/2"
+                aria-label={`${remoteProjectButtonLabel ?? "Continue"} (Enter)`}
+                disabled={!canSubmitRemoteProjectFlow}
+                onMouseDown={(event) => {
+                  event.preventDefault();
+                }}
+                onClick={() => {
+                  void submitAddProjectCloneFlow();
+                }}
+              >
+                <span>{isRemoteProjectPending ? "Working" : remoteProjectButtonLabel}</span>
+                <KbdGroup className="pointer-events-none -me-0.5 items-center gap-1">
+                  <Kbd>Enter</Kbd>
+                </KbdGroup>
+              </Button>
+            ) : isBrowsing ? (
+              <Button
+                variant="outline"
+                size="xs"
+                tabIndex={-1}
+                className={cn(
+                  "absolute inset-e-2.5 top-1/2 pe-1 ps-2 -translate-y-1/2",
+                  hasHighlightedBrowseItem ? "gap-1" : "gap-1.5",
+                )}
+                aria-label={`${submitActionLabel} (${addShortcutLabel})`}
+                disabled={
+                  relativePathNeedsActiveProject ||
+                  (isCloneDestinationStep && isRemoteProjectPending)
                 }
-                if (isCloneDestinationStep) {
-                  void submitAddProjectCloneFlow(resolvedAddProjectPath);
-                } else {
-                  void handleAddProject(resolvedAddProjectPath);
-                }
-              }}
-            >
-              <span>
-                {isCloneDestinationStep && isRemoteProjectPending ? "Cloning" : submitActionLabel}
-              </span>
-              <KbdGroup className="pointer-events-none -me-0.5 items-center gap-1">
-                <Kbd>{hasHighlightedBrowseItem ? `${submitModifierLabel} Enter` : "Enter"}</Kbd>
-              </KbdGroup>
-            </Button>
-          ) : null}
-        </div>
-        <CommandPanel className="max-h-[min(480px,62vh)]">
-          {remoteProjectContext ? (
-            <div className="px-3">
-              <div className={COMMAND_SECTION_LABEL_CLASS}>Repository</div>
-              <div className={COMMAND_GROUP_CLASS}>
-                <div className={cn(COMMAND_ROW_CLASS, "cursor-default")}>
-                  <span className="flex size-4 items-center justify-center [&>svg]:size-4">
-                    {remoteProjectContext.icon}
-                  </span>
-                  <span className="truncate font-medium text-foreground">
-                    {remoteProjectContext.title}
-                  </span>
-                  <span className="ml-3 max-w-64 truncate text-[12.5px] text-muted-foreground">
-                    {remoteProjectContext.description}
-                  </span>
+                onMouseDown={(event) => {
+                  event.preventDefault();
+                }}
+                onClick={() => {
+                  if (relativePathNeedsActiveProject) {
+                    return;
+                  }
+                  if (isCreateLocationBrowseStep) {
+                    handleCommitCreateLocation(resolvedAddProjectPath);
+                  } else if (isCloneDestinationStep) {
+                    void submitAddProjectCloneFlow(resolvedAddProjectPath);
+                  } else {
+                    void handleAddProject(resolvedAddProjectPath);
+                  }
+                }}
+              >
+                <span>
+                  {isCloneDestinationStep && isRemoteProjectPending ? "Cloning" : submitActionLabel}
+                </span>
+                <KbdGroup className="pointer-events-none -me-0.5 items-center gap-1">
+                  <Kbd>{hasHighlightedBrowseItem ? `${submitModifierLabel} Enter` : "Enter"}</Kbd>
+                </KbdGroup>
+              </Button>
+            ) : null}
+          </div>
+          <CommandPanel className="max-h-[min(480px,62vh)]">
+            {remoteProjectContext ? (
+              <div className="px-3">
+                <div className={COMMAND_SECTION_LABEL_CLASS}>Repository</div>
+                <div className={COMMAND_GROUP_CLASS}>
+                  <div className={cn(COMMAND_ROW_CLASS, "cursor-default")}>
+                    <span className="flex size-4 items-center justify-center [&>svg]:size-4">
+                      {remoteProjectContext.icon}
+                    </span>
+                    <span className="truncate font-medium text-foreground">
+                      {remoteProjectContext.title}
+                    </span>
+                    <span className="ml-3 max-w-64 truncate text-[12.5px] text-muted-foreground">
+                      {remoteProjectContext.description}
+                    </span>
+                  </div>
                 </div>
               </div>
-            </div>
-          ) : null}
-          <CommandPaletteResults
-            groups={displayedGroups}
-            isLoading={commandResultsLoading}
-            keybindings={keybindings}
-            query={deferredQuery}
-            onExecuteItem={executeItem}
-            emptyStateMessage={
-              addProjectCloneFlow?.step === "repository"
-                ? (remoteProjectRepositoryEmptyStateMessage ??
-                  "Enter a repository path and press Enter to look it up.")
-                : addProjectCloneFlow?.step === "confirm"
-                  ? "Choose a destination path and press Enter to clone."
-                  : relativePathNeedsActiveProject
-                    ? "Relative paths require an active project."
-                    : willCreateProjectPath
-                      ? "Press Enter to create this folder and add it as a project."
-                      : "No matches."
-            }
-          />
-        </CommandPanel>
-        {/* Key hints only help with a keyboard; on touch the footer stays only for its button. */}
-        <CommandFooter
-          className={cn(
-            "pointer-coarse:*:data-[slot=kbd-group]:hidden",
-            !canOpenProjectFromFileManager && "pointer-coarse:hidden",
-          )}
-        >
-          <KbdGroup className="items-center gap-1.5">
-            <Kbd>
-              <ArrowUpIcon />
-              <ArrowDownIcon />
-            </Kbd>
-            <span>Move</span>
-          </KbdGroup>
-          {addProjectCloneFlow?.step === "repository" ? (
+            ) : null}
+            <CommandPaletteResults
+              groups={displayedGroups}
+              isLoading={commandResultsLoading}
+              keybindings={keybindings}
+              query={deferredQuery}
+              onExecuteItem={executeItem}
+              emptyStateMessage={
+                addProjectCloneFlow?.step === "repository"
+                  ? (remoteProjectRepositoryEmptyStateMessage ??
+                    "Enter a repository path and press Enter to look it up.")
+                  : addProjectCloneFlow?.step === "confirm"
+                    ? "Choose a destination path and press Enter to clone."
+                    : isCreateLocationBrowseStep
+                      ? "Choose a parent folder and press Enter to use it."
+                      : relativePathNeedsActiveProject
+                        ? "Relative paths require an active project."
+                        : willCreateProjectPath
+                          ? "Press Enter to create this folder and add it as a project."
+                          : "No matches."
+              }
+            />
+          </CommandPanel>
+          {/* Key hints only help with a keyboard; on touch the footer stays only for its button. */}
+          <CommandFooter
+            className={cn(
+              "pointer-coarse:*:data-[slot=kbd-group]:hidden",
+              !canOpenProjectFromFileManager && "pointer-coarse:hidden",
+            )}
+          >
             <KbdGroup className="items-center gap-1.5">
               <Kbd>
-                <CornerDownLeftIcon />
+                <ArrowUpIcon />
+                <ArrowDownIcon />
               </Kbd>
-              <span>{remoteProjectButtonLabel ?? "Continue"}</span>
+              <span>Move</span>
             </KbdGroup>
-          ) : !canSubmitBrowsePath || hasHighlightedBrowseItem ? (
-            <KbdGroup className="items-center gap-1.5">
-              <Kbd>
-                <CornerDownLeftIcon />
-              </Kbd>
-              <span>Select</span>
-            </KbdGroup>
-          ) : null}
-          {isSubmenu ? (
-            <KbdGroup className="items-center gap-1.5">
-              <Kbd>
-                <DeleteIcon />
-              </Kbd>
-              <span>Back</span>
-            </KbdGroup>
-          ) : null}
-          <span className="flex-1" />
-          {canOpenProjectFromFileManager ? (
-            <Button
-              variant="ghost"
-              size="xs"
-              className="h-auto px-2 text-xs text-muted-foreground hover:bg-transparent hover:text-foreground"
-              disabled={isPickingProjectFolder}
-              onClick={() => {
-                void handleOpenProjectFromFileManager();
-              }}
-            >
-              {`Open in ${editorLabel("file-manager")}`}
-            </Button>
-          ) : null}
-        </CommandFooter>
-      </Command>
+            {addProjectCloneFlow?.step === "repository" ? (
+              <KbdGroup className="items-center gap-1.5">
+                <Kbd>
+                  <CornerDownLeftIcon />
+                </Kbd>
+                <span>{remoteProjectButtonLabel ?? "Continue"}</span>
+              </KbdGroup>
+            ) : !canSubmitBrowsePath || hasHighlightedBrowseItem ? (
+              <KbdGroup className="items-center gap-1.5">
+                <Kbd>
+                  <CornerDownLeftIcon />
+                </Kbd>
+                <span>Select</span>
+              </KbdGroup>
+            ) : null}
+            {isSubmenu ? (
+              <KbdGroup className="items-center gap-1.5">
+                <Kbd>
+                  <DeleteIcon />
+                </Kbd>
+                <span>Back</span>
+              </KbdGroup>
+            ) : null}
+            <span className="flex-1" />
+            {canOpenProjectFromFileManager ? (
+              <Button
+                variant="ghost"
+                size="xs"
+                className="h-auto px-2 text-xs text-muted-foreground hover:bg-transparent hover:text-foreground"
+                disabled={isPickingProjectFolder}
+                onClick={() => {
+                  void handleOpenProjectFromFileManager();
+                }}
+              >
+                {`Open in ${editorLabel("file-manager")}`}
+              </Button>
+            ) : null}
+          </CommandFooter>
+        </Command>
+      )}
     </CommandDialogPopup>
   );
 }

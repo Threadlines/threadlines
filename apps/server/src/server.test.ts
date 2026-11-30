@@ -3593,6 +3593,63 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
+  it.effect("initializes git on project.create only when it creates a fresh workspace root", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const parentDir = yield* fs.makeTempDirectoryScoped({
+        prefix: "t3-ws-project-create-git-",
+      });
+      const freshRoot = path.join(parentDir, "fresh-project");
+      const existingRoot = path.join(parentDir, "existing-project");
+      yield* fs.makeDirectory(existingRoot, { recursive: true });
+      const initializedCwds: string[] = [];
+
+      yield* buildAppUnderTest({
+        layers: {
+          vcsDriver: {
+            initRepository: (input) =>
+              Effect.sync(() => {
+                initializedCwds.push(input.cwd);
+              }),
+          },
+        },
+      });
+
+      const wsUrl = yield* getWsServerUrl("/ws");
+      yield* Effect.scoped(
+        withWsRpcClient(wsUrl, (client) =>
+          Effect.gen(function* () {
+            yield* client[ORCHESTRATION_WS_METHODS.dispatchCommand]({
+              type: "project.create",
+              commandId: CommandId.make("cmd-project-create-fresh-git"),
+              projectId: ProjectId.make("project-create-fresh-git"),
+              title: "Fresh Project",
+              workspaceRoot: freshRoot,
+              createWorkspaceRootIfMissing: true,
+              initializeGit: true,
+              defaultModelSelection: null,
+              createdAt: "2026-01-01T00:00:00.000Z",
+            });
+            yield* client[ORCHESTRATION_WS_METHODS.dispatchCommand]({
+              type: "project.create",
+              commandId: CommandId.make("cmd-project-create-existing-git"),
+              projectId: ProjectId.make("project-create-existing-git"),
+              title: "Existing Project",
+              workspaceRoot: existingRoot,
+              createWorkspaceRootIfMissing: true,
+              initializeGit: true,
+              defaultModelSelection: null,
+              createdAt: "2026-01-01T00:00:00.000Z",
+            });
+          }),
+        ),
+      );
+
+      assert.deepEqual(initializedCwds, [freshRoot]);
+    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
   it.effect("says why the http dispatch route refused a first send that needs setup", () =>
     Effect.gen(function* () {
       yield* buildAppUnderTest({

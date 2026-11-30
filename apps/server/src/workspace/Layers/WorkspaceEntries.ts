@@ -28,12 +28,20 @@ import {
 
 import { VcsDriverRegistry } from "../../vcs/VcsDriverRegistry.ts";
 import {
+  expandHomePath,
+  resolveWindowsKnownHomeFolder,
+  WINDOWS_KNOWN_HOME_FOLDER_NAMES,
+  type HomePathOptions,
+} from "../homePath.ts";
+import {
   WorkspaceEntries,
   WorkspaceEntriesBrowseError,
   WorkspaceEntriesError,
   type WorkspaceEntriesShape,
 } from "../Services/WorkspaceEntries.ts";
 import { WorkspacePaths } from "../Services/WorkspacePaths.ts";
+
+export { expandHomePath as expandHomePathForBrowse };
 
 const WORKSPACE_CACHE_TTL_MS = 60_000;
 const WORKSPACE_CACHE_MAX_KEYS = 16;
@@ -59,17 +67,6 @@ const MACOS_PROTECTED_HOME_DIRECTORY_NAMES = new Set([
   "Music",
   "Pictures",
 ]);
-const WINDOWS_KNOWN_HOME_FOLDER_NAMES = [
-  "Desktop",
-  "Documents",
-  "Downloads",
-  "Pictures",
-  "Music",
-  "Videos",
-] as const;
-const WINDOWS_KNOWN_HOME_FOLDER_NAME_BY_LOWERCASE = new Map(
-  WINDOWS_KNOWN_HOME_FOLDER_NAMES.map((name) => [name.toLowerCase(), name]),
-);
 const WINDOWS_LEGACY_PROFILE_JUNCTION_NAMES = new Set([
   "Application Data",
   "Cookies",
@@ -95,26 +92,9 @@ interface SearchableWorkspaceEntry extends ProjectEntry {
 }
 
 type RankedWorkspaceEntry = RankedSearchResult<SearchableWorkspaceEntry>;
-type WindowsKnownHomeFolderName = (typeof WINDOWS_KNOWN_HOME_FOLDER_NAMES)[number];
-
-interface BrowseHomePathOptions {
-  readonly directoryExists?: (path: string) => Promise<boolean>;
-  readonly env?: NodeJS.ProcessEnv;
-  readonly homeDirectory?: string;
-  readonly platform?: NodeJS.Platform;
-}
 
 function toPosixPath(input: string): string {
   return input.replaceAll("\\", "/");
-}
-
-async function defaultDirectoryExists(path: string): Promise<boolean> {
-  try {
-    const stat = await fsPromises.stat(path);
-    return stat.isDirectory();
-  } catch {
-    return false;
-  }
 }
 
 async function isDirectoryEntry(dirent: Dirent, fullPath: string): Promise<boolean> {
@@ -136,127 +116,6 @@ async function isDirectoryEntry(dirent: Dirent, fullPath: string): Promise<boole
   }
 }
 
-function uniquePaths(paths: string[]): string[] {
-  const seen = new Set<string>();
-  const unique: string[] = [];
-  for (const path of paths) {
-    const normalizedPath = path.toLowerCase();
-    if (seen.has(normalizedPath)) {
-      continue;
-    }
-    seen.add(normalizedPath);
-    unique.push(path);
-  }
-  return unique;
-}
-
-function parseHomeRelativeSegments(input: string): string[] | null {
-  if (input === "~") {
-    return [];
-  }
-  if (input.startsWith("~/") || input.startsWith("~\\")) {
-    return input
-      .slice(2)
-      .split(/[\\/]+/)
-      .filter((segment) => segment.length > 0);
-  }
-  return null;
-}
-
-function canonicalWindowsKnownHomeFolderName(input: string): WindowsKnownHomeFolderName | null {
-  return WINDOWS_KNOWN_HOME_FOLDER_NAME_BY_LOWERCASE.get(input.toLowerCase()) ?? null;
-}
-
-function oneDriveBasePaths(
-  homeDirectory: string,
-  env: NodeJS.ProcessEnv,
-  path: Path.Path,
-): string[] {
-  return uniquePaths(
-    [
-      env.OneDrive,
-      env.OneDriveConsumer,
-      env.OneDriveCommercial,
-      path.join(homeDirectory, "OneDrive"),
-    ]
-      .filter((value): value is string => typeof value === "string" && value.trim().length > 0)
-      .map((value) => path.resolve(value)),
-  );
-}
-
-function windowsKnownHomeFolderCandidates(
-  folderName: WindowsKnownHomeFolderName,
-  path: Path.Path,
-  options: BrowseHomePathOptions = {},
-): string[] {
-  const homeDirectory = path.resolve(options.homeDirectory ?? OS.homedir());
-  const env = options.env ?? process.env;
-  const homeCandidate = path.join(homeDirectory, folderName);
-  const oneDriveCandidates = oneDriveBasePaths(homeDirectory, env, path).map((basePath) =>
-    path.join(basePath, folderName),
-  );
-
-  if (folderName === "Desktop" || folderName === "Documents" || folderName === "Pictures") {
-    return uniquePaths([...oneDriveCandidates, homeCandidate]);
-  }
-
-  return uniquePaths([homeCandidate, ...oneDriveCandidates]);
-}
-
-async function resolveWindowsKnownHomeFolder(
-  folderName: string,
-  path: Path.Path,
-  options: BrowseHomePathOptions = {},
-): Promise<string | null> {
-  if ((options.platform ?? process.platform) !== "win32") {
-    return null;
-  }
-
-  const canonicalFolderName = canonicalWindowsKnownHomeFolderName(folderName);
-  if (!canonicalFolderName) {
-    return null;
-  }
-
-  const directoryExists = options.directoryExists ?? defaultDirectoryExists;
-  for (const candidate of windowsKnownHomeFolderCandidates(canonicalFolderName, path, options)) {
-    if (await directoryExists(candidate)) {
-      return candidate;
-    }
-  }
-
-  return null;
-}
-
-export async function expandHomePathForBrowse(
-  input: string,
-  path: Path.Path,
-  options: BrowseHomePathOptions = {},
-): Promise<string> {
-  const homeSegments = parseHomeRelativeSegments(input);
-  if (homeSegments === null) {
-    return input;
-  }
-
-  const homeDirectory = path.resolve(options.homeDirectory ?? OS.homedir());
-  if (homeSegments.length === 0) {
-    return homeDirectory;
-  }
-
-  const [firstSegment, ...remainingSegments] = homeSegments;
-  const knownHomeFolderPath = firstSegment
-    ? await resolveWindowsKnownHomeFolder(firstSegment, path, {
-        ...options,
-        homeDirectory,
-      })
-    : null;
-
-  if (knownHomeFolderPath) {
-    return path.join(knownHomeFolderPath, ...remainingSegments);
-  }
-
-  return path.join(homeDirectory, ...homeSegments);
-}
-
 async function normalizeWindowsHomeBrowseEntries(
   input: {
     readonly parentPath: string;
@@ -264,7 +123,7 @@ async function normalizeWindowsHomeBrowseEntries(
     readonly prefix: string;
   },
   path: Path.Path,
-  options: BrowseHomePathOptions = {},
+  options: HomePathOptions = {},
 ): Promise<FilesystemBrowseEntry[]> {
   if ((options.platform ?? process.platform) !== "win32") {
     return [...input.entries];
@@ -419,7 +278,7 @@ const resolveBrowseTarget = (
 
     if (!isExplicitRelativePath(input.partialPath)) {
       const expandedPath = yield* Effect.tryPromise({
-        try: () => expandHomePathForBrowse(input.partialPath, pathService),
+        try: () => expandHomePath(input.partialPath, pathService),
         catch: (cause) =>
           new WorkspaceEntriesBrowseError({
             cwd: input.cwd,
@@ -443,7 +302,7 @@ const resolveBrowseTarget = (
 
     const cwd = input.cwd;
     const expandedCwd = yield* Effect.tryPromise({
-      try: () => expandHomePathForBrowse(cwd, pathService),
+      try: () => expandHomePath(cwd, pathService),
       catch: (cause) =>
         new WorkspaceEntriesBrowseError({
           cwd,
