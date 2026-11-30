@@ -164,6 +164,8 @@ export type AcpTurnEvent<Answer> =
   /** A tool call taken for work turns out to be something else (an MCP call): it holds nothing. */
   | { readonly type: "workDropped"; readonly id: string }
   | { readonly type: "subagentsLaunched"; readonly id: string; readonly count: number }
+  /** A previously parked swarm launch woke in a follow-up turn and is working again. */
+  | { readonly type: "subagentsReopened"; readonly id: string; readonly count: number }
   /**
    * The agent's own records, for the `readChildren` of `generation`: how
    * many subagents of each launch they show still at work. A launch the
@@ -650,6 +652,14 @@ export function stepTurnMachine<Answer>(
       state.launches = [...state.launches, event.id];
       state.held = [...state.held, [event.id, event.count] as const];
       state.subagents += event.count;
+      break;
+    }
+    case "subagentsReopened": {
+      if (state.ended || event.count <= 0) break;
+      if (state.held.some(([id]) => id === event.id)) break;
+      state.held = [...state.held, [event.id, event.count] as const];
+      state.subagents += event.count;
+      state.children = undefined;
       break;
     }
     case "childrenAtWork": {

@@ -65,6 +65,7 @@ import {
   type TerminalStreamEvent,
   type SourceControlDiscoveryResult,
   SourceControlToolUpdateError,
+  SwarmRequestError,
   WS_METHODS,
   WsCoreRpcGroup,
   WsProviderExtensionsRpcGroup,
@@ -72,6 +73,7 @@ import {
   WsRpcGroup,
   WsMovesRpcGroup,
   WsLinkedThreadsRpcGroup,
+  WsSwarmRpcGroup,
   WsThemeShowcaseRpcGroup,
   WsThemeVsCodeRpcGroup,
   WsDeviceRpcGroup,
@@ -205,6 +207,7 @@ import { ServerAuth } from "./auth/Services/ServerAuth.ts";
 import { makeBackgroundRunOutputReader } from "./diagnostics/BackgroundRunOutput.ts";
 import {
   scrubExternalThreadList,
+  scrubSwarmSnapshot,
   scrubTranscript,
   scrubWorkflowRunFile,
 } from "./secrets/readBackScrubbing.ts";
@@ -862,6 +865,50 @@ const LinkedThreadsRpcLayer = WsLinkedThreadsRpcGroup.toLayer(
   }),
 );
 
+/** Native swarm snapshots and per-member transcript reads (Antigravity `/swarm`). */
+const SwarmRpcLayer = WsSwarmRpcGroup.toLayer(
+  Effect.gen(function* () {
+    const providerService = yield* ProviderService;
+    const secretScrubber = yield* SecretScrubber;
+    return WsSwarmRpcGroup.of({
+      [WS_METHODS.serverReadSwarmState]: (input) =>
+        observeRpcEffect(
+          WS_METHODS.serverReadSwarmState,
+          providerService.readSwarmState(input).pipe(
+            Effect.map((result) => ({
+              swarms: result.swarms.map((snapshot) => scrubSwarmSnapshot(secretScrubber, snapshot)),
+            })),
+            Effect.mapError(
+              (error) =>
+                new SwarmRequestError({
+                  message:
+                    error.message.trim().length > 0 ? error.message : "Failed to read swarm state.",
+                }),
+            ),
+          ),
+          { "rpc.aggregate": "server" },
+        ),
+      [WS_METHODS.serverReadSwarmMemberTranscript]: (input) =>
+        observeRpcEffect(
+          WS_METHODS.serverReadSwarmMemberTranscript,
+          providerService.readSwarmMemberTranscript(input).pipe(
+            Effect.map((result) => scrubTranscript(secretScrubber, result)),
+            Effect.mapError(
+              (error) =>
+                new ProviderSubagentTranscriptError({
+                  message:
+                    error.message.trim().length > 0
+                      ? error.message
+                      : "Failed to read the swarm member transcript.",
+                }),
+            ),
+          ),
+          { "rpc.aggregate": "server" },
+        ),
+    });
+  }),
+);
+
 /** VS Code themes from the Open VSX store (docs/design/custom-themes.md). */
 const ThemeVsCodeRpcLayer = WsThemeVsCodeRpcGroup.toLayer(
   Effect.gen(function* () {
@@ -1311,6 +1358,7 @@ const makeWsRpcLayer = (
     ThemeVsCodeRpcLayer,
     makeDeviceRpcLayer(viewerId),
     LinkedThreadsRpcLayer,
+    SwarmRpcLayer,
   );
 
 const makeCoreRpcLayer = (

@@ -13,6 +13,7 @@ import {
   antigravityProxiedMcpTool,
   boundAntigravityCommandLine,
   boundAntigravityText,
+  identifyAntigravitySwarmToolCall,
   normalizeAntigravitySessionUpdate,
   normalizeAntigravityToolCall,
 } from "./AntigravityToolCalls.ts";
@@ -370,5 +371,174 @@ describe("Antigravity tool text, storage", () => {
     expect((update.content[1] as { terminalId: string }).terminalId.length).toBeLessThanOrEqual(
       256,
     );
+  });
+});
+
+describe("Antigravity swarm tool formatting", () => {
+  const apply = (
+    initial: {
+      readonly title: string;
+      readonly kind?: "other" | "read" | "think" | "execute" | "edit";
+      readonly rawInput?: Record<string, unknown>;
+      readonly rawOutput?: Record<string, unknown>;
+      readonly _meta?: Record<string, unknown>;
+    },
+    followUp?: {
+      readonly title?: string;
+      readonly kind?: "other" | "read" | "think" | "execute" | "edit";
+      readonly status?: "completed" | "failed";
+      readonly rawInput?: Record<string, unknown>;
+      readonly rawOutput?: Record<string, unknown>;
+      readonly _meta?: Record<string, unknown>;
+    },
+  ) => {
+    const first = normalizeAntigravityToolCall(
+      makeToolCallState({
+        toolCallId: "call_swarm",
+        title: initial.title,
+        kind: initial.kind ?? "other",
+        status: followUp ? "in_progress" : "completed",
+        rawInput: initial.rawInput,
+        rawOutput: initial.rawOutput,
+      })!,
+      {
+        title: initial.title,
+        kind: initial.kind ?? "other",
+        rawInput: initial.rawInput,
+        ...(initial._meta ? { _meta: initial._meta } : {}),
+      },
+    );
+    if (!followUp) return first;
+    const merged = mergeToolCallState(
+      first,
+      makeToolCallState({
+        toolCallId: "call_swarm",
+        title: followUp.title,
+        kind: followUp.kind,
+        status: followUp.status ?? "completed",
+        rawInput: followUp.rawInput,
+        rawOutput: followUp.rawOutput,
+      })!,
+    );
+    return normalizeAntigravityToolCall(merged, {
+      title: followUp.title,
+      kind: followUp.kind,
+      rawInput: followUp.rawInput,
+      ...(followUp._meta ? { _meta: followUp._meta } : {}),
+    });
+  };
+
+  it("formats swarm, post_message, read_board, and swarm_wait calls and preserves classification across updates", () => {
+    const add = apply(
+      {
+        title: "Run swarm",
+        rawInput: { action: "add", name: "parser", brief: "Audit parser" },
+      },
+      {
+        status: "completed",
+        rawOutput: { status: "added", name: "parser", conversation_id: "c1" },
+      },
+    );
+    expect(add.title).toBe("Add swarm worker @parser");
+    expect(add.detail).toBe("Add swarm worker @parser");
+    expect(identifyAntigravitySwarmToolCall(add)).toEqual({ tool: "swarm", action: "add" });
+
+    const batch = apply({
+      title: "Running swarm",
+      rawInput: { action: "add", name: "shard", brief: "Audit", tasks: ["A", "B"] },
+    });
+    expect(batch.title).toBe("Add 2 swarm workers (@shard-1..2)");
+
+    expect(apply({ title: "Run swarm", rawInput: { action: "kill", name: "parser" } }).title).toBe(
+      "Stop swarm worker @parser",
+    );
+    expect(apply({ title: "Run swarm", rawInput: { action: "status" } }).title).toBe(
+      "Check swarm status",
+    );
+    expect(
+      apply({ title: "Run swarm", rawInput: { action: "model", name: "parser", model: "neon" } })
+        .title,
+    ).toBe("Switch @parser model to neon");
+    expect(
+      apply({ title: "Run swarm", rawInput: { action: "title", title: "Release audit" } }).title,
+    ).toBe('Set swarm title "Release audit"');
+    expect(
+      apply({ title: "Run post_message", rawInput: { channel: "backend", text: "done" } }).title,
+    ).toBe("Post to #backend");
+    expect(apply({ title: "Run post_message", rawInput: { text: "done" } }).title).toBe(
+      "Post to swarm board",
+    );
+    expect(apply({ title: "Run read_board", rawInput: { status: true } }).title).toBe(
+      "Read swarm status",
+    );
+    expect(apply({ title: "Run read_board", rawInput: { since: 1 } }).title).toBe(
+      "Read swarm board",
+    );
+    const wait = apply({ title: "Run swarm_wait", rawInput: { wake_on: "mentions" } });
+    expect(wait.title).toBe("Wait for swarm board");
+    expect(wait.kind).toBe("think");
+  });
+
+  it("ignores MCP calls named like swarm tools and reverts when a later update conflicts", () => {
+    const mcp = apply({
+      title: "Run swarm",
+      rawInput: { action: "add", name: "parser" },
+      _meta: { is_mcp_tool_call: true },
+    });
+    expect(mcp.title).toBe("Run swarm");
+    expect(identifyAntigravitySwarmToolCall(mcp)).toBeUndefined();
+
+    const reverted = apply(
+      {
+        title: "Run swarm",
+        rawInput: { action: "add", name: "parser" },
+      },
+      {
+        title: "Run swarm",
+        _meta: { is_mcp_tool_call: true },
+      },
+    );
+    expect(reverted.title).toBe("Run swarm");
+    expect(identifyAntigravitySwarmToolCall(reverted)).toBeUndefined();
+
+    // A conflicting title update on the same call id reverts the swarm tag and title.
+    const renamed = apply(
+      {
+        title: "Run swarm",
+        rawInput: { action: "add", name: "parser" },
+      },
+      {
+        title: "Run something_else",
+        kind: "other",
+      },
+    );
+    expect(renamed.title).toBe("Run something_else");
+    expect(identifyAntigravitySwarmToolCall(renamed)).toBeUndefined();
+
+    // A title-less update carrying edit diff evidence also strips the swarm tag and title.
+    const firstSwarm = normalizeAntigravityToolCall(
+      makeToolCallState({
+        toolCallId: "call_swarm_diff",
+        title: "Run swarm",
+        kind: "other",
+        status: "in_progress",
+        rawInput: { action: "add", name: "parser" },
+      })!,
+      { title: "Run swarm", kind: "other", rawInput: { action: "add", name: "parser" } },
+    );
+    const diffUpdate = {
+      content: [{ type: "diff" as const, path: "/repo/a.ts", oldText: "a", newText: "b" }],
+    };
+    const mergedWithDiff = mergeToolCallState(
+      firstSwarm,
+      makeToolCallState({
+        toolCallId: "call_swarm_diff",
+        status: "completed",
+        content: diffUpdate.content,
+      })!,
+    );
+    const revertedOnDiff = normalizeAntigravityToolCall(mergedWithDiff, diffUpdate);
+    expect(identifyAntigravitySwarmToolCall(revertedOnDiff)).toBeUndefined();
+    expect(revertedOnDiff.title).not.toBe("Add swarm worker @parser");
   });
 });

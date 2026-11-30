@@ -72,6 +72,10 @@ import {
 } from "../antigravity/AntigravitySessionLog.ts";
 import { antigravitySubagents } from "../antigravity/AntigravitySubagents.ts";
 import {
+  readAntigravitySwarmMemberTranscript,
+  readAntigravitySwarmState,
+} from "../antigravity/AntigravitySwarmBoard.ts";
+import {
   normalizeAntigravitySessionUpdate,
   normalizeAntigravityToolCall,
 } from "../antigravity/AntigravityToolCalls.ts";
@@ -1213,6 +1217,10 @@ export function makeAntigravityDescriptor(
     // `session/resume` / `session/load` while omitting `mcpCapabilities.http`
     // in `initialize` (google-antigravity/antigravity-cli#1604).
     assumeHttpMcp: true,
+    // `agy acp` treats `session/close` as `ForceStopCascadeTree`, which injects
+    // a permanent cancellation notice and kills parked swarm workers. Explicit
+    // Stop and revert already send `session/cancel`.
+    skipCloseSessionOnTeardown: true,
     clientCapabilities: { elicitation: { form: {} } },
     classifyPermissionRequest: antigravityQuestion,
     classifyElicitationForm: extractAntigravityElicitationForm,
@@ -1434,5 +1442,10 @@ export function makeAntigravityDescriptor(
     },
     modelCapabilitiesVaryByModel: false,
     resolveModelId: resolveAntigravityModelId,
+    swarm: {
+      readState: (readInput) => readAntigravitySwarmState(paths.profileDir, readInput),
+      readMemberTranscript: (readInput) =>
+        readAntigravitySwarmMemberTranscript(paths.profileDir, readInput),
+    },
   };
 }

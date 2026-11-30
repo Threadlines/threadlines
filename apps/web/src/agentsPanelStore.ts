@@ -66,6 +66,25 @@ export interface WorkflowRunSelection {
   readonly saving: boolean;
 }
 
+/** Where a native swarm opens in the Agents tab. */
+export type SwarmViewTab = "overview" | "roster" | "board";
+
+/** A native swarm the panel is drilled into, scoped to its environment and thread. */
+export interface SwarmSelection {
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly swarmId: string;
+  readonly tab: SwarmViewTab;
+  /** The roster member whose transcript the Roster tab shows. */
+  readonly memberId: string | null;
+  /** Optional member filter on the Board tab (`SwarmMember.id`). */
+  readonly boardMemberFilter: string | null;
+  /** Optional channel filter on the Board tab (`SwarmChannel.id`). */
+  readonly boardChannelFilter: string | null;
+  /** Optional board sequence number jumped to from an Overview reference. */
+  readonly highlightSeq: number | null;
+}
+
 export interface AgentsPanelActivitySource {
   environmentId: EnvironmentId;
   threadId: ThreadId;
@@ -89,10 +108,13 @@ interface AgentsPanelStoreState {
   /** The workflow run the panel is drilled into; reachable from the chat's
    *  run card like an agent's receipt. */
   selectedWorkflow: WorkflowRunSelection | null;
+  /** The native swarm the panel is drilled into (Antigravity `/swarm`). */
+  selectedSwarm: SwarmSelection | null;
   publishSource: (source: AgentsPanelSource | null) => void;
   publishActivitySource: (source: AgentsPanelActivitySource | null) => void;
   selectAgent: (agentId: string | null) => void;
   selectWorkflow: (selection: WorkflowRunSelection | null) => void;
+  selectSwarm: (selection: SwarmSelection | null) => void;
 }
 
 export const useAgentsPanelStore = create<AgentsPanelStoreState>((set) => ({
@@ -100,15 +122,19 @@ export const useAgentsPanelStore = create<AgentsPanelStoreState>((set) => ({
   activitySource: null,
   selectedAgentId: null,
   selectedWorkflow: null,
+  selectedSwarm: null,
   publishSource: (source) => {
     set((state) => {
-      // A drill-in belongs to the thread it was opened from; leaving the
-      // thread drops it rather than pointing the panel at a stale agent.
-      const sameThread = state.source?.threadId === source?.threadId;
+      // A drill-in belongs to the environment + thread it was opened from;
+      // leaving either drops it rather than pointing the panel at stale state.
+      const sameThread =
+        state.source?.environmentId === source?.environmentId &&
+        state.source?.threadId === source?.threadId;
       return {
         source,
         selectedAgentId: sameThread ? state.selectedAgentId : null,
         selectedWorkflow: sameThread ? state.selectedWorkflow : null,
+        selectedSwarm: sameThread ? state.selectedSwarm : null,
       };
     });
   },
@@ -116,12 +142,32 @@ export const useAgentsPanelStore = create<AgentsPanelStoreState>((set) => ({
     set({ activitySource });
   },
   selectAgent: (agentId) => {
-    set({ selectedAgentId: agentId, ...(agentId !== null ? { selectedWorkflow: null } : {}) });
+    set({
+      selectedAgentId: agentId,
+      ...(agentId !== null ? { selectedWorkflow: null, selectedSwarm: null } : {}),
+    });
   },
   selectWorkflow: (selection) => {
-    set({ selectedWorkflow: selection, ...(selection !== null ? { selectedAgentId: null } : {}) });
+    set({
+      selectedWorkflow: selection,
+      ...(selection !== null ? { selectedAgentId: null, selectedSwarm: null } : {}),
+    });
+  },
+  selectSwarm: (selection) => {
+    set({
+      selectedSwarm: selection,
+      ...(selection !== null ? { selectedAgentId: null, selectedWorkflow: null } : {}),
+    });
   },
 }));
+
+export function useSelectedSwarm(): SwarmSelection | null {
+  return useAgentsPanelStore((state) => state.selectedSwarm);
+}
+
+export function selectAgentsPanelSwarm(selection: SwarmSelection | null): void {
+  useAgentsPanelStore.getState().selectSwarm(selection);
+}
 
 export function useSelectedWorkflow(): WorkflowRunSelection | null {
   return useAgentsPanelStore((state) => state.selectedWorkflow);
@@ -175,5 +221,6 @@ export function resetAgentsPanelSourceForTests(): void {
     activitySource: null,
     selectedAgentId: null,
     selectedWorkflow: null,
+    selectedSwarm: null,
   });
 }

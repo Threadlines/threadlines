@@ -43,6 +43,7 @@ import type {
 import type { McpResourceContent, McpToolUi } from "@threadlines/shared/mcpApps";
 import type {
   OrchestrationWorkflowRun,
+  SwarmSnapshot,
   WorkflowCommandLocation,
   WorkflowReadRunFileResult,
   WorkflowRunFileKind,
@@ -476,6 +477,30 @@ export interface ProviderAdapterShape<TError> {
     threadId: ThreadId,
     input: ProviderSubagentTranscriptInput,
   ) => Effect.Effect<ProviderSubagentTranscriptResult, TError>;
+
+  /**
+   * Native swarm board/roster snapshot and per-member transcript reads.
+   * Works without a live session when a persisted `resumeCursor` is supplied.
+   */
+  readonly swarm?: {
+    readonly readState: (input: {
+      readonly threadId: ThreadId;
+      readonly resumeCursor?: unknown;
+      readonly swarmId?: string;
+      readonly postLimit?: number;
+      readonly aroundSeq?: number;
+      readonly scrubText?: (text: string) => string;
+    }) => Effect.Effect<SwarmSnapshot | undefined, TError>;
+    readonly readMemberTranscript: (input: {
+      readonly threadId: ThreadId;
+      readonly resumeCursor?: unknown;
+      readonly swarmId: string;
+      readonly memberId: string;
+      readonly limit?: number;
+      readonly offset?: number;
+      readonly fromEnd?: boolean;
+    }) => Effect.Effect<ProviderSubagentTranscriptResult, TError>;
+  };
 
   /**
    * What a command the session is running now has printed so far, by the

@@ -40,7 +40,8 @@ import { antigravityProfileEntry, openAntigravityProfileFile } from "./Antigravi
 import { boundAntigravityText } from "./AntigravityToolCalls.ts";
 
 /** Ids as the CLI names conversations: nothing that walks a path. */
-const NATIVE_ID = /^[A-Za-z0-9-]{1,64}$/u;
+export const ANTIGRAVITY_NATIVE_ID = /^[A-Za-z0-9-]{1,64}$/u;
+const NATIVE_ID = ANTIGRAVITY_NATIVE_ID;
 const MAX_CHILDREN = 64;
 const MAX_INBOX_MESSAGES = 256;
 const MAX_RECORD_BYTES = 1024 * 1024;
@@ -48,30 +49,60 @@ const MAX_RECORD_BYTES = 1024 * 1024;
 const MAX_READ_BYTES = 16 * 1024 * 1024;
 /** The end of a child's transcript that is read: its recent steps. */
 const TRANSCRIPT_TAIL_BYTES = 256 * 1024;
+/** The end of the swarm board that is read for worker `[done]` reports. */
+const BOARD_TAIL_BYTES = 256 * 1024;
 const STEP_TEXT_LIMIT = 4_000;
 const TOOL_SUMMARY_LIMIT = 1_000;
 const KILLED_STATE = "SUBAGENT_STATE_KILLED";
-const LAUNCH_TOOLS = new Set(["invoke_subagent", "start_subagent"]);
+const LAUNCH_TOOLS = new Set(["invoke_subagent", "start_subagent", "swarm"]);
+const SWARM_DONE_MARK = /\[done\]/iu;
+const SWARM_MEMBER_SEP = "::swarm::";
 
 /** A subagent's role and prompt, as its launch named them. */
 export interface AntigravityChildLaunch {
   readonly role: string;
   readonly prompt: string;
+  readonly model?: string;
+  /** For native swarm worker launches: the worker's roster handle (without `@`). */
+  readonly memberName?: string;
 }
 
 /** One child the session started, as its records describe it. */
 export interface AntigravityChild {
   readonly conversationId: string;
   /**
-   * The parent's `invoke_subagent` tool call (the ACP tool call id) that
-   * started it, when the records tie exactly this child to one call.
+   * The parent's launching tool call (the ACP tool call id) that started it,
+   * when the records tie this child to that call.
    */
   readonly launchCallId: string | undefined;
   readonly launch: AntigravityChildLaunch;
-  /** `reported`: its report is in the parent's inbox. */
+  /** `reported`: sent a report to the parent's inbox or parked on the swarm board. */
   readonly state: "working" | "reported" | "killed";
-  /** The report it sent the parent, bounded. */
+  /** True when the child is a parked swarm worker that may wake again on a later post. */
+  readonly parked?: boolean;
+  /** True when the child belongs to a native swarm. */
+  readonly isSwarm?: boolean;
+  /** The swarm roster name (without `@`), when known. */
+  readonly memberName?: string;
+  /** The report it sent the parent or posted on the board, bounded. */
   readonly report: string | undefined;
+}
+
+/** Composite entry id for one worker inside a multi-worker swarm `add` call. */
+export function antigravitySwarmEntryId(launchCallId: string, memberName: string): string {
+  return `${launchCallId}${SWARM_MEMBER_SEP}${memberName}`;
+}
+
+/** Splits an entry id into its launch call id and optional swarm member name. */
+export function parseAntigravityEntryId(entryId: string): {
+  readonly launchCallId: string;
+  readonly memberName?: string;
+} {
+  const index = entryId.indexOf(SWARM_MEMBER_SEP);
+  if (index === -1) return { launchCallId: entryId };
+  const launchCallId = entryId.slice(0, index);
+  const memberName = entryId.slice(index + SWARM_MEMBER_SEP.length);
+  return launchCallId && memberName ? { launchCallId, memberName } : { launchCallId: entryId };
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -87,9 +118,75 @@ const parseJson = (text: string): unknown => {
   }
 };
 
-/** A launch's input: one subagent (`Role`, `Prompt`), or a batch (`Subagents`, before 1.5). */
+function swarmAddModel(input: Record<string, unknown>, rawOutput?: unknown): string | undefined {
+  if (isRecord(rawOutput) && typeof rawOutput.model === "string" && rawOutput.model.trim()) {
+    return rawOutput.model.trim();
+  }
+  if (typeof input.model === "string" && input.model.trim()) {
+    return input.model.trim();
+  }
+  return undefined;
+}
+
+/** Native `swarm` (`action: "add"`) worker launches: single, `n` copies, or `tasks` shards. */
+export function antigravitySwarmAddLaunches(
+  input: unknown,
+  rawOutput?: unknown,
+): ReadonlyArray<AntigravityChildLaunch> | undefined {
+  if (!isRecord(input) || typeof input.action !== "string") return undefined;
+  if (input.action.trim().toLowerCase() !== "add") return undefined;
+  const rawName = typeof input.name === "string" ? input.name.trim().replace(/^@+/u, "") : "";
+  const outputName =
+    isRecord(rawOutput) && typeof rawOutput.name === "string"
+      ? rawOutput.name.trim().replace(/^@+/u, "")
+      : "";
+  const baseName = rawName || outputName;
+  const brief = typeof input.brief === "string" ? input.brief.trim() : "";
+  const tasks =
+    Array.isArray(input.tasks) && input.tasks.every((entry) => typeof entry === "string")
+      ? input.tasks
+      : [];
+  const requestedCount =
+    typeof input.n === "number" && Number.isFinite(input.n) ? Math.trunc(input.n) : 0;
+  // Cap against untrusted huge `n` values.
+  const count = Math.min(Math.max(tasks.length, requestedCount, 1), MAX_CHILDREN);
+  const rawRole = typeof input.role === "string" ? input.role.trim() : "";
+  const roleSuffix = rawRole.length > 0 && rawRole !== "worker" ? ` (${rawRole})` : "";
+  const model = swarmAddModel(input, rawOutput);
+
+  if (count === 1) {
+    const task = tasks[0]?.trim() ?? "";
+    const prompt = brief && task ? `${brief}\n\n${task}` : brief || task;
+    return [
+      {
+        role: baseName ? `@${baseName}${roleSuffix}` : `Swarm worker${roleSuffix}`,
+        prompt,
+        ...(model ? { model } : {}),
+        ...(baseName ? { memberName: baseName } : {}),
+      },
+    ];
+  }
+
+  return Array.from({ length: count }, (_, index) => {
+    const task = tasks[index]?.trim() ?? "";
+    const prompt = brief && task ? `${brief}\n\n${task}` : task || brief;
+    const memberName = baseName ? `${baseName}-${index + 1}` : undefined;
+    const role = memberName
+      ? `@${memberName}${roleSuffix}`
+      : `Swarm worker ${index + 1}${roleSuffix}`;
+    return {
+      role,
+      prompt,
+      ...(model ? { model } : {}),
+      ...(memberName ? { memberName } : {}),
+    };
+  });
+}
+
+/** A launch's input: `invoke_subagent` (`Role`, `Prompt`, or pre-1.5 `Subagents`) or `swarm` `add`. */
 export function antigravityChildLaunches(
   input: unknown,
+  rawOutput?: unknown,
 ): ReadonlyArray<AntigravityChildLaunch> | undefined {
   if (!isRecord(input)) return undefined;
   const one = (entry: unknown): AntigravityChildLaunch | undefined => {
@@ -99,15 +196,18 @@ export function antigravityChildLaunches(
   };
   const single = one(input);
   if (single !== undefined) return [single];
-  if (!Array.isArray(input.Subagents) || input.Subagents.length === 0) return undefined;
-  const batch = input.Subagents.map(one);
-  return batch.every((entry) => entry !== undefined) ? batch : undefined;
+  if (Array.isArray(input.Subagents) && input.Subagents.length > 0) {
+    const batch = input.Subagents.map(one);
+    return batch.every((entry) => entry !== undefined) ? batch : undefined;
+  }
+  return antigravitySwarmAddLaunches(input, rawOutput);
 }
 
 /** What one read of the records may still take, in bytes. */
-interface ReadBudget {
+export interface AntigravityReadBudget {
   bytes: number;
 }
+type ReadBudget = AntigravityReadBudget;
 
 /**
  * A small JSON record of the CLI's, or `undefined` when it is missing, not
@@ -164,11 +264,12 @@ const generated = (conversationId: string, ...rest: ReadonlyArray<string>) => [
  * itself can't be listed, is a link or not a folder, or holds more than the
  * limit. No inbox at all is an empty one.
  */
-async function readInbox(
+export async function readAntigravityInbox(
   profileDir: string,
   conversationId: string,
   budget: ReadBudget,
 ): Promise<{ readonly messages: ReadonlyArray<unknown>; readonly unreadable: number } | undefined> {
+  if (!NATIVE_ID.test(conversationId)) return undefined;
   const segments = generated(conversationId, "messages");
   const inbox = await antigravityProfileEntry(profileDir, segments, "directory");
   // No inbox is an empty one; one that isn't what it should be is unread.
@@ -187,9 +288,10 @@ async function readInbox(
   }
   return { messages, unreadable };
 }
+const readInbox = readAntigravityInbox;
 
 /** The parent's launching call in a child's inbox message, when it is one. */
-function launchCall(message: unknown, parentId: string) {
+export function antigravityLaunchCall(message: unknown, parentId: string) {
   if (stringField(message, "sender") !== parentId) return undefined;
   const tool = isRecord(message) ? message.sourceMetadata : undefined;
   const source = isRecord(tool) ? tool.tool : undefined;
@@ -200,8 +302,156 @@ function launchCall(message: unknown, parentId: string) {
   const id = stringField(call, "id");
   const name = stringField(call, "name");
   if (id === undefined || name === undefined || !LAUNCH_TOOLS.has(name)) return undefined;
-  const args = stringField(call, "argumentsJson");
-  return { id, args: args === undefined ? undefined : parseJson(args) };
+  const rawArgs = stringField(call, "argumentsJson");
+  const args = rawArgs === undefined ? undefined : parseJson(rawArgs);
+  if (name === "swarm" && isRecord(args)) {
+    const action = stringField(args, "action")?.trim().toLowerCase();
+    if (action !== undefined && action !== "add") return undefined;
+  }
+  return { id, name, args };
+}
+const launchCall = antigravityLaunchCall;
+
+interface DiskSwarmMember {
+  readonly name: string;
+  readonly role: string;
+  readonly killed: boolean;
+  readonly parked: boolean;
+  readonly model?: string;
+}
+
+function parseSwarmDescriptorMemberName(descriptorRole: string | undefined): string | undefined {
+  const trimmed = descriptorRole?.trim() ?? "";
+  const match = /^Swarm Worker \((.+)\)$/u.exec(trimmed);
+  const name = match?.[1]?.trim().replace(/^@+/u, "");
+  return name && name.length > 0 ? name : undefined;
+}
+
+/**
+ * Reads `brain/<parentId>/.system_generated/swarm/members.json` when present.
+ * Missing means a non-swarm session (0 unreadable); refused or malformed
+ * increments `unreadable` so active swarm workers are never guessed done.
+ */
+async function readSwarmMembers(
+  profileDir: string,
+  parentId: string,
+  budget: ReadBudget,
+): Promise<{
+  readonly status: "present" | "missing" | "unreadable";
+  readonly members: ReadonlyMap<string, DiskSwarmMember>;
+  readonly coordinatorName: string | undefined;
+  readonly unreadable: number;
+}> {
+  const segments = generated(parentId, "swarm", "members.json");
+  const file = await openAntigravityProfileFile(profileDir, segments);
+  if (file === "missing") {
+    return { status: "missing", members: new Map(), coordinatorName: undefined, unreadable: 0 };
+  }
+  if (file === "refused") {
+    return { status: "unreadable", members: new Map(), coordinatorName: undefined, unreadable: 1 };
+  }
+  let parsed: unknown;
+  try {
+    const maxBytes = Math.min(MAX_RECORD_BYTES, budget.bytes);
+    if (file.size > maxBytes) {
+      return {
+        status: "unreadable",
+        members: new Map(),
+        coordinatorName: undefined,
+        unreadable: 1,
+      };
+    }
+    const bytes = await readOpenedRegularFile(file.handle, {
+      maxBytes,
+      expectedSize: file.size,
+    });
+    if (bytes === undefined) {
+      return {
+        status: "unreadable",
+        members: new Map(),
+        coordinatorName: undefined,
+        unreadable: 1,
+      };
+    }
+    budget.bytes -= bytes.length;
+    parsed = parseJson(bytes.toString("utf8"));
+  } finally {
+    await file.handle.close();
+  }
+  if (!isRecord(parsed) || !isRecord(parsed.members)) {
+    return { status: "unreadable", members: new Map(), coordinatorName: undefined, unreadable: 1 };
+  }
+  const byConversation = new Map<string, DiskSwarmMember>();
+  let coordinatorName: string | undefined;
+  for (const [name, entry] of Object.entries(parsed.members)) {
+    if (!isRecord(entry)) continue;
+    const convId = stringField(entry, "conversation_id");
+    const role = stringField(entry, "role") ?? "worker";
+    if (role === "coordinator" || convId === parentId) {
+      coordinatorName ??= name;
+      continue;
+    }
+    if (convId === undefined || !NATIVE_ID.test(convId)) continue;
+    const desiredState = stringField(entry, "desired_state")?.trim().toUpperCase();
+    const phase = stringField(entry, "phase")?.trim().toUpperCase();
+    const wakeMode = stringField(entry, "wake_mode")?.trim().toLowerCase();
+    const model = stringField(entry, "model")?.trim() || undefined;
+    byConversation.set(convId, {
+      name,
+      role,
+      killed: entry.killed === true || desiredState === "KILLED" || phase === "KILLED",
+      parked: wakeMode === "mentions" || wakeMode === "anything",
+      ...(model !== undefined ? { model } : {}),
+    });
+  }
+  return { status: "present", members: byConversation, coordinatorName, unreadable: 0 };
+}
+
+/**
+ * Reads the tail of `brain/<parentId>/.system_generated/swarm/board.jsonl`
+ * and extracts each worker's latest `[done]` post (or latest post fallback).
+ */
+async function readSwarmBoardReports(
+  profileDir: string,
+  parentId: string,
+  coordinatorName: string | undefined,
+): Promise<ReadonlyMap<string, string>> {
+  const file = await openAntigravityProfileFile(
+    profileDir,
+    generated(parentId, "swarm", "board.jsonl"),
+  );
+  if (typeof file === "string") return new Map();
+  const { handle, size } = file;
+  try {
+    const start = Math.max(0, size - BOARD_TAIL_BYTES);
+    const readFrom = Math.max(0, start - 1);
+    const buffer = Buffer.alloc(size - readFrom);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, readFrom);
+    const bytes = buffer.subarray(0, bytesRead);
+    const firstLine = start > 0 ? bytes.indexOf(0x0a) + 1 : 0;
+    if (start > 0 && firstLine === 0) return new Map();
+    const doneByAgent = new Map<string, string>();
+    const latestByAgent = new Map<string, string>();
+    for (const rawLine of bytes.toString("utf8", firstLine).split("\n")) {
+      const parsed = parseJson(rawLine);
+      if (!isRecord(parsed)) continue;
+      const agent = stringField(parsed, "agent")?.trim();
+      const text = stringField(parsed, "text")?.trim();
+      if (!agent || !text || agent === coordinatorName || agent === "coordinator") continue;
+      const bounded = boundAntigravityText(text);
+      latestByAgent.set(agent, bounded);
+      if (SWARM_DONE_MARK.test(text)) doneByAgent.set(agent, bounded);
+    }
+    const reports = new Map<string, string>();
+    for (const [agent, text] of latestByAgent) {
+      reports.set(agent, doneByAgent.get(agent) ?? text);
+    }
+    return reports;
+  } catch {
+    return new Map();
+  } finally {
+    await handle.close();
+  }
 }
 
 /**
@@ -212,9 +462,10 @@ function launchCall(message: unknown, parentId: string) {
  *   link, too big, not what the layout says, or the session id is not one
  *   the CLI would write. Nothing is proven then.
  * - `available: true`: every child the session started, sorted by state.
- *   A child reported once its report is in the parent's inbox (it may
- *   still be answering a follow-up), and was killed when its entry says so.
- *   A child whose entry doesn't read is `running`, with nothing else known.
+ *   A child reported once its report is in the parent's inbox or (for a
+ *   swarm worker) it parked on the board, and was killed when its entry or
+ *   swarm roster says so. A child whose entry doesn't read is `running`,
+ *   with nothing else known.
  */
 export type AntigravityChildrenReading =
   | { readonly available: false; readonly reason: "no-records" | "unreadable" }
@@ -247,29 +498,48 @@ async function readChildren(
     generated(parentId, "subagents"),
     "directory",
   );
-  if (folder === "missing") return { reason: "no-records" };
   if (folder === "refused") return { reason: "unreadable" };
-  const names = await listNames(folder.path, MAX_CHILDREN + 1);
-  if (names === undefined) return { reason: "unreadable" };
-  const childIds = names.flatMap((name) =>
-    name.endsWith(".json") && NATIVE_ID.test(name.slice(0, -5)) ? [name.slice(0, -5)] : [],
-  );
   const budget: ReadBudget = { bytes: MAX_READ_BYTES };
+  const swarmRoster = await readSwarmMembers(profileDir, parentId, budget);
+  if (folder === "missing" && swarmRoster.status === "missing") return { reason: "no-records" };
+  if (folder === "missing" && swarmRoster.status === "unreadable") return { reason: "unreadable" };
+  let subagentChildIds: Array<string> = [];
+  if (folder !== "missing") {
+    const names = await listNames(folder.path, MAX_CHILDREN + 1);
+    if (names === undefined) return { reason: "unreadable" };
+    subagentChildIds = names.flatMap((name) =>
+      name.endsWith(".json") && NATIVE_ID.test(name.slice(0, -5)) ? [name.slice(0, -5)] : [],
+    );
+  }
+  const subagentIdSet = new Set(subagentChildIds);
+  const childIds = [...subagentChildIds];
+  for (const convId of swarmRoster.members.keys()) {
+    if (!subagentIdSet.has(convId) && childIds.length < MAX_CHILDREN) {
+      childIds.push(convId);
+    }
+  }
   const parentInbox = await readInbox(profileDir, parentId, budget);
   if (parentInbox === undefined) return { reason: "unreadable" };
-  let unreadable = parentInbox.unreadable;
+  const swarmReports =
+    swarmRoster.members.size > 0
+      ? await readSwarmBoardReports(profileDir, parentId, swarmRoster.coordinatorName)
+      : new Map<string, string>();
+  let unreadable = parentInbox.unreadable + swarmRoster.unreadable;
   const children: Array<AntigravityChild> = [];
   for (const childId of childIds) {
-    const record = await readRecord(
-      profileDir,
-      generated(parentId, "subagents", `${childId}.json`),
-      budget,
-    );
+    const swarmMember = swarmRoster.members.get(childId);
+    const hasSubagentEntry = subagentIdSet.has(childId);
+    const record = hasSubagentEntry
+      ? await readRecord(profileDir, generated(parentId, "subagents", `${childId}.json`), budget)
+      : undefined;
     const recordedId = stringField(record, "conversationId");
     const inbox = await readInbox(profileDir, childId, budget);
+    const recordInvalid =
+      hasSubagentEntry &&
+      (!isRecord(record) || (recordedId !== undefined && recordedId !== childId));
     // An entry that doesn't read (or names another child) proves nothing:
     // the child counts as running, tied to no launch.
-    if (!isRecord(record) || (recordedId !== undefined && recordedId !== childId) || !inbox) {
+    if (recordInvalid || !inbox) {
       unreadable += 1;
       children.push({
         conversationId: childId,
@@ -287,41 +557,102 @@ async function readChildren(
     });
     // Two launches in one inbox can't both be this child's.
     const launch = launches.length === 1 ? launches[0] : undefined;
-    const [fromArgs] = antigravityChildLaunches(launch?.call.args) ?? [];
-    const descriptor = record.subagentDescriptor;
+    const descriptor = isRecord(record) ? record.subagentDescriptor : undefined;
+    const descriptorRole = stringField(descriptor, "role");
+    const isSwarm = swarmMember !== undefined || launch?.call.name === "swarm";
+    const memberName = swarmMember?.name ?? parseSwarmDescriptorMemberName(descriptorRole);
+    const argLaunches = antigravityChildLaunches(launch?.call.args);
+    const matchedLaunch =
+      isSwarm && memberName !== undefined
+        ? (argLaunches?.find((entry) => entry.memberName === memberName) ?? {
+            role: `@${memberName}`,
+            prompt: launch?.content ?? argLaunches?.[0]?.prompt ?? "",
+            ...(argLaunches?.[0]?.model !== undefined ? { model: argLaunches[0].model } : {}),
+            memberName,
+          })
+        : argLaunches?.[0];
+    const resolvedModel = swarmMember?.model ?? matchedLaunch?.model;
+    const childLaunch: AntigravityChildLaunch = matchedLaunch
+      ? {
+          ...matchedLaunch,
+          ...(resolvedModel !== undefined ? { model: resolvedModel } : {}),
+          ...(memberName !== undefined ? { memberName } : {}),
+        }
+      : {
+          role: memberName ? `@${memberName}` : (descriptorRole ?? ""),
+          prompt: launch?.content ?? "",
+          ...(resolvedModel !== undefined ? { model: resolvedModel } : {}),
+          ...(memberName !== undefined ? { memberName } : {}),
+        };
     const reports = parentInbox.messages.flatMap((message) =>
       stringField(message, "sender") === childId ? [stringField(message, "content") ?? ""] : [],
     );
+    const inboxReport =
+      reports.length > 0 ? boundAntigravityText(reports.join("\n\n").trim()) : undefined;
+    const boardReport = memberName !== undefined ? swarmReports.get(memberName) : undefined;
+    const recordKilled = stringField(record, "state") === KILLED_STATE;
+    // When `swarm/members.json` lists this worker, its live roster state
+    // (`killed` / `parked` / working) is authoritative so a retained inbox
+    // message from an earlier round cannot mask a reopened worker.
+    const state: AntigravityChild["state"] =
+      swarmMember !== undefined
+        ? swarmMember.killed || recordKilled
+          ? "killed"
+          : swarmMember.parked
+            ? "reported"
+            : "working"
+        : isSwarm
+          ? recordKilled
+            ? "killed"
+            : reports.length > 0
+              ? "reported"
+              : "working"
+          : reports.length > 0
+            ? "reported"
+            : recordKilled
+              ? "killed"
+              : "working";
+    const parked = swarmMember !== undefined && state === "reported" && swarmMember.parked;
+    const report =
+      state === "reported"
+        ? swarmMember !== undefined
+          ? (boardReport ?? inboxReport)
+          : (inboxReport ?? (isSwarm ? boardReport : undefined))
+        : undefined;
     children.push({
       conversationId: childId,
       launchCallId: launch?.call.id,
-      launch: fromArgs ?? {
-        role: stringField(descriptor, "role") ?? "",
-        prompt: launch?.content ?? "",
-      },
-      state:
-        reports.length > 0
-          ? "reported"
-          : stringField(record, "state") === KILLED_STATE
-            ? "killed"
-            : "working",
-      report: reports.length > 0 ? boundAntigravityText(reports.join("\n\n").trim()) : undefined,
+      launch: childLaunch,
+      state,
+      ...(parked ? { parked: true } : {}),
+      ...(isSwarm ? { isSwarm: true } : {}),
+      ...(memberName !== undefined ? { memberName } : {}),
+      report,
     });
   }
-  // Two children claiming one call: neither is proven to be its child.
+  // Two non-swarm children claiming one call (or two swarm children claiming
+  // the same call and member name): neither is proven to be its child.
+  const claimKey = (child: AntigravityChild): string | undefined => {
+    if (child.launchCallId === undefined) return undefined;
+    return child.isSwarm && child.memberName !== undefined
+      ? antigravitySwarmEntryId(child.launchCallId, child.memberName)
+      : child.launchCallId;
+  };
   const claims = new Map<string, number>();
   for (const child of children) {
-    if (child.launchCallId !== undefined) {
-      claims.set(child.launchCallId, (claims.get(child.launchCallId) ?? 0) + 1);
+    const key = claimKey(child);
+    if (key !== undefined) {
+      claims.set(key, (claims.get(key) ?? 0) + 1);
     }
   }
   return {
     unreadable,
-    children: children.map((child) =>
-      child.launchCallId !== undefined && claims.get(child.launchCallId) !== 1
+    children: children.map((child) => {
+      const key = claimKey(child);
+      return key !== undefined && claims.get(key) !== 1
         ? { ...child, launchCallId: undefined }
-        : child,
-    ),
+        : child;
+    }),
   };
 }
 
@@ -345,20 +676,42 @@ export const readAntigravityChildren = (profileDir: string, sessionId: string) =
     };
   }).pipe(Effect.orElseSucceed((): AntigravityChildrenReading => UNREADABLE));
 
-/** The child a launching call started, in a reading, when the records tie it to that call. */
+function findChildByEntryId(
+  children: ReadonlyArray<AntigravityChild>,
+  entryId: string,
+): AntigravityChild | undefined {
+  const { launchCallId, memberName } = parseAntigravityEntryId(entryId);
+  const matches = children.filter(
+    (child) =>
+      child.launchCallId === launchCallId &&
+      (memberName === undefined || child.memberName === memberName),
+  );
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+/** The child an entry id (launch call id, or `<callId>::swarm::<member>`) started. */
 export function antigravityChildOf(
   reading: AntigravityChildrenReading,
-  launchCallId: string,
+  entryId: string,
 ): AntigravityChild | undefined {
   if (!reading.available) return undefined;
-  return [...reading.running, ...reading.reported, ...reading.killed].find(
+  return findChildByEntryId([...reading.running, ...reading.reported, ...reading.killed], entryId);
+}
+
+/** All children a launching call started (single or multi-worker swarm batch). */
+export function antigravityChildrenOf(
+  reading: AntigravityChildrenReading,
+  launchCallId: string,
+): ReadonlyArray<AntigravityChild> {
+  if (!reading.available) return [];
+  return [...reading.running, ...reading.reported, ...reading.killed].filter(
     (child) => child.launchCallId === launchCallId,
   );
 }
 
 // ── A child's steps ──────────────────────────────────────────────────
 
-interface TranscriptLine {
+export interface AntigravityTranscriptLine {
   readonly index: number;
   readonly type: string;
   readonly status: string | undefined;
@@ -366,6 +719,7 @@ interface TranscriptLine {
   readonly error: string | undefined;
   readonly toolCalls: ReadonlyArray<{ readonly name: string; readonly args: unknown }>;
 }
+type TranscriptLine = AntigravityTranscriptLine;
 
 function parseTranscriptLine(line: string): TranscriptLine | undefined {
   const value = parseJson(line);
@@ -462,7 +816,12 @@ export function antigravityTranscriptEntries(
 }
 
 /** The end of a child's transcript, parsed; `undefined` when it has none. */
-async function readTranscriptTail(profileDir: string, childId: string) {
+export async function readAntigravityTranscriptTail(
+  profileDir: string,
+  childId: string,
+  options?: { readonly tailBytes?: number; readonly budget?: ReadBudget },
+) {
+  if (!NATIVE_ID.test(childId)) return undefined;
   const file = await openAntigravityProfileFile(
     profileDir,
     generated(childId, "logs", "transcript.jsonl"),
@@ -470,12 +829,21 @@ async function readTranscriptTail(profileDir: string, childId: string) {
   if (typeof file === "string") return undefined;
   const { handle, size } = file;
   try {
-    const start = Math.max(0, size - TRANSCRIPT_TAIL_BYTES);
+    const requestedTail = options?.tailBytes ?? TRANSCRIPT_TAIL_BYTES;
+    const allowedBytes =
+      options?.budget !== undefined ? Math.min(requestedTail, options.budget.bytes) : requestedTail;
+    if (allowedBytes <= 0) return undefined;
+    const start = Math.max(0, size - allowedBytes);
     // One byte more says whether the window starts on a line boundary.
     const readFrom = Math.max(0, start - 1);
+    const toRead = Math.min(size - readFrom, allowedBytes + (start > 0 ? 1 : 0));
+    if (toRead <= 0) return { lines: [], truncated: start > 0 };
     // A bounded window; a file still growing is read as far as it was checked.
-    const buffer = Buffer.alloc(size - readFrom);
+    const buffer = Buffer.alloc(toRead);
     const { bytesRead } = await handle.read(buffer, 0, buffer.length, readFrom);
+    if (options?.budget !== undefined) {
+      options.budget.bytes = Math.max(0, options.budget.bytes - bytesRead);
+    }
     const bytes = buffer.subarray(0, bytesRead);
     const firstLine = start > 0 ? bytes.indexOf(0x0a) + 1 : 0;
     if (start > 0 && firstLine === 0) return { lines: [], truncated: true };
@@ -491,6 +859,7 @@ async function readTranscriptTail(profileDir: string, childId: string) {
     await handle.close();
   }
 }
+const readTranscriptTail = readAntigravityTranscriptTail;
 
 /**
  * The child a launching call started and its recent steps, or `undefined`
@@ -503,10 +872,7 @@ export const antigravityChildTranscript = (
 ) =>
   Effect.tryPromise(async () => {
     const read = await readChildren(profileDir, parentId);
-    const child =
-      "reason" in read
-        ? undefined
-        : read.children.find((candidate) => candidate.launchCallId === launchCallId);
+    const child = "reason" in read ? undefined : findChildByEntryId(read.children, launchCallId);
     if (child === undefined) return undefined;
     const transcript = await readTranscriptTail(profileDir, child.conversationId).catch(
       () => undefined,

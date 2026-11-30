@@ -541,6 +541,12 @@ import {
   WorkflowSaveCommandResult,
 } from "./workflow.ts";
 import {
+  SwarmReadMemberTranscriptInput,
+  SwarmReadStateInput,
+  SwarmReadStateResult,
+  SwarmRequestError,
+} from "./swarm.ts";
+import {
   SourceControlCloneRepositoryInput,
   SourceControlCloneRepositoryResult,
   SourceControlDiscoveryResult,
@@ -723,6 +729,8 @@ export const WS_METHODS = {
   serverReadWorkflowRunFile: "server.readWorkflowRunFile",
   serverReadWorkflowAgentTranscript: "server.readWorkflowAgentTranscript",
   serverSaveWorkflowCommand: "server.saveWorkflowCommand",
+  serverReadSwarmState: "server.readSwarmState",
+  serverReadSwarmMemberTranscript: "server.readSwarmMemberTranscript",
   serverGetProviderExtensions: "server.getProviderExtensions",
   serverStartProviderExtensionMcpOAuth: "server.startProviderExtensionMcpOAuth",
   serverGetProviderExtensionOperationStatus: "server.getProviderExtensionOperationStatus",
@@ -3317,6 +3325,27 @@ export const WsProviderExtensionsRpcGroup = RpcGroup.make(
   WsServerReadProviderExtensionMcpResourceRpc,
 );
 
+/** Native swarm board and roster snapshots, plus per-member transcript reads. */
+export const WsServerReadSwarmStateRpc = Rpc.make(WS_METHODS.serverReadSwarmState, {
+  payload: SwarmReadStateInput,
+  success: SwarmReadStateResult,
+  error: SwarmRequestError,
+});
+
+export const WsServerReadSwarmMemberTranscriptRpc = Rpc.make(
+  WS_METHODS.serverReadSwarmMemberTranscript,
+  {
+    payload: SwarmReadMemberTranscriptInput,
+    success: ProviderSubagentTranscriptResult,
+    error: ProviderSubagentTranscriptError,
+  },
+);
+
+export const WsSwarmRpcGroup = RpcGroup.make(
+  WsServerReadSwarmStateRpc,
+  WsServerReadSwarmMemberTranscriptRpc,
+);
+
 export const WsRpcGroup = WsCoreRpcGroup.merge(
   WsProviderExtensionsRpcGroup,
   WsOutsideAgentsRpcGroup,
@@ -3326,4 +3355,5 @@ export const WsRpcGroup = WsCoreRpcGroup.merge(
   WsThemeVsCodeRpcGroup,
   WsDeviceRpcGroup,
   WsLinkedThreadsRpcGroup,
+  WsSwarmRpcGroup,
 );

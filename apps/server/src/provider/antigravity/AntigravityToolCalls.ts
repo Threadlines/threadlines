@@ -289,6 +289,7 @@ export interface AntigravityToolCallUpdate {
   readonly rawInput?: unknown;
   readonly content?: ReadonlyArray<{ readonly type: string }> | null | undefined;
   readonly locations?: ReadonlyArray<unknown> | null | undefined;
+  readonly _meta?: unknown;
 }
 
 /** The input of a `call_mcp_tool` call holds these and nothing else. */
@@ -574,8 +575,14 @@ export function normalizeAntigravityToolCall(
       : asMcpToolCall(toolCall, shown, "wrapper");
   }
 
+  // An already-tagged native swarm call must be validated (and reverted on
+  // edit/terminal/command/title/MCP conflict) before the early edit guard below.
+  if (readTaggedSwarmTool(toolCall) !== undefined) {
+    return normalizeAntigravitySwarmToolCall(toolCall, update);
+  }
+
   // Never upgrade a call whose merged state already carries edit, diff,
-  // terminal, or file location evidence into an MCP tool call.
+  // terminal, or file location evidence into an MCP or swarm tool call.
   if (mergedEditOrTerminalEvidence(toolCall)) return toolCall;
 
   const named = antigravityProxiedMcpTool(update);
@@ -592,5 +599,285 @@ export function normalizeAntigravityToolCall(
       ? toolCall
       : asMcpToolCall(toolCall, direct, "direct");
   }
-  return toolCall;
+  return normalizeAntigravitySwarmToolCall(toolCall, update);
+}
+
+// ── Native swarm tools (`swarm`, `post_message`, `read_board`, `swarm_wait`) ──
+
+export type AntigravitySwarmToolName = "swarm" | "post_message" | "read_board" | "swarm_wait";
+
+export interface AntigravitySwarmToolInfo {
+  readonly tool: AntigravitySwarmToolName;
+  readonly action?: string;
+}
+
+const RAW_SWARM_TITLES = new Map<string, AntigravitySwarmToolName>([
+  ["Running swarm", "swarm"],
+  ["Run swarm?", "swarm"],
+  ["Run swarm", "swarm"],
+  ["Running post_message", "post_message"],
+  ["Run post_message?", "post_message"],
+  ["Run post_message", "post_message"],
+  ["Running read_board", "read_board"],
+  ["Run read_board?", "read_board"],
+  ["Run read_board", "read_board"],
+  ["Running swarm_wait", "swarm_wait"],
+  ["Run swarm_wait?", "swarm_wait"],
+  ["Run swarm_wait", "swarm_wait"],
+]);
+
+const SWARM_TOOL_NAMES = new Set<AntigravitySwarmToolName>([
+  "swarm",
+  "post_message",
+  "read_board",
+  "swarm_wait",
+]);
+
+function isSwarmToolName(value: unknown): value is AntigravitySwarmToolName {
+  return typeof value === "string" && SWARM_TOOL_NAMES.has(value as AntigravitySwarmToolName);
+}
+
+function isMcpMeta(meta: unknown): boolean {
+  return isRecord(meta) && meta.is_mcp_tool_call === true;
+}
+
+function allowedSwarmKind(
+  tool: AntigravitySwarmToolName,
+  kind: string | null | undefined,
+): boolean {
+  if (kind === undefined || kind === null || kind === "other") return true;
+  if (tool === "read_board") return kind === "read";
+  if (tool === "swarm_wait") return kind === "think";
+  return false;
+}
+
+function readTaggedSwarmTool(toolCall: AcpToolCallState): AntigravitySwarmToolInfo | undefined {
+  const tagged = toolCall.data.antigravitySwarm;
+  if (!isRecord(tagged) || !isSwarmToolName(tagged.tool)) return undefined;
+  const action =
+    typeof tagged.action === "string" && tagged.action.trim().length > 0
+      ? tagged.action.trim().toLowerCase()
+      : undefined;
+  return action !== undefined ? { tool: tagged.tool, action } : { tool: tagged.tool };
+}
+
+function swarmActionFromInput(rawInput: unknown): string | undefined {
+  if (!isRecord(rawInput) || typeof rawInput.action !== "string") return undefined;
+  const trimmed = rawInput.action.trim().toLowerCase();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+/**
+ * Identifies a native Antigravity swarm tool call (`swarm`, `post_message`,
+ * `read_board`, `swarm_wait`) from either a previously normalized tag or its
+ * raw ACP title. Returns `undefined` for MCP calls or calls with edit,
+ * terminal, or command evidence.
+ */
+export function identifyAntigravitySwarmToolCall(
+  toolCall: AcpToolCallState,
+  update?: AntigravityToolCallUpdate,
+): AntigravitySwarmToolInfo | undefined {
+  if (toolCall.data.antigravityIsMcp === true || isMcpMeta(update?._meta)) return undefined;
+  if (
+    mergedEditOrTerminalEvidence(toolCall) ||
+    hasUnexpectedCommandField(toolCall.data.rawInput, false)
+  ) {
+    return undefined;
+  }
+  if (update !== undefined && commandOrEditEvidence(update)) return undefined;
+  const tagged = readTaggedSwarmTool(toolCall);
+  const titleCandidate =
+    typeof update?.title === "string"
+      ? RAW_SWARM_TITLES.get(update.title.trim())
+      : typeof toolCall.title === "string"
+        ? RAW_SWARM_TITLES.get(toolCall.title.trim())
+        : undefined;
+  const tool = tagged?.tool ?? titleCandidate;
+  if (tool === undefined) return undefined;
+  if (!allowedSwarmKind(tool, toolCall.kind)) return undefined;
+  if (update !== undefined && !allowedSwarmKind(tool, update.kind)) return undefined;
+  const action =
+    swarmActionFromInput(toolCall.data.rawInput) ??
+    swarmActionFromInput(update?.rawInput) ??
+    tagged?.action;
+  return action !== undefined ? { tool, action } : { tool };
+}
+
+function cleanHandle(value: unknown): string {
+  return typeof value === "string" ? value.trim().replace(/^@+/u, "") : "";
+}
+
+function cleanChannel(value: unknown): string {
+  return typeof value === "string" ? value.trim().replace(/^#+/u, "") : "";
+}
+
+function formatSwarmToolPresentation(
+  tool: AntigravitySwarmToolName,
+  action: string | undefined,
+  rawInput: unknown,
+): { readonly kind: NonNullable<AcpToolCallState["kind"]>; readonly title: string } {
+  const input = isRecord(rawInput) ? rawInput : undefined;
+  switch (tool) {
+    case "swarm": {
+      const name = cleanHandle(input?.name);
+      switch (action) {
+        case "add": {
+          const tasks = Array.isArray(input?.tasks) ? input.tasks.length : 0;
+          const n =
+            typeof input?.n === "number" && Number.isFinite(input.n) ? Math.trunc(input.n) : 0;
+          const count = Math.max(tasks, n);
+          if (count > 1 && name.length > 0) {
+            return { kind: "other", title: `Add ${count} swarm workers (@${name}-1..${count})` };
+          }
+          if (count > 1) return { kind: "other", title: `Add ${count} swarm workers` };
+          return {
+            kind: "other",
+            title: name.length > 0 ? `Add swarm worker @${name}` : "Add swarm worker",
+          };
+        }
+        case "kill":
+          return {
+            kind: "other",
+            title: name.length > 0 ? `Stop swarm worker @${name}` : "Stop swarm worker",
+          };
+        case "status":
+          return { kind: "other", title: "Check swarm status" };
+        case "models":
+          return { kind: "other", title: "List swarm models" };
+        case "model": {
+          const model = typeof input?.model === "string" ? input.model.trim() : "";
+          if (name.length > 0 && model.length > 0) {
+            return { kind: "other", title: `Switch @${name} model to ${model}` };
+          }
+          if (name.length > 0) return { kind: "other", title: `Switch swarm model for @${name}` };
+          if (model.length > 0) return { kind: "other", title: `Switch swarm model to ${model}` };
+          return { kind: "other", title: "Switch swarm model" };
+        }
+        case "title": {
+          const title = typeof input?.title === "string" ? input.title.trim() : "";
+          return {
+            kind: "other",
+            title: title.length > 0 ? `Set swarm title "${title}"` : "Set swarm title",
+          };
+        }
+        case "channel": {
+          const op = typeof input?.op === "string" ? input.op.trim() : "";
+          const channel = cleanChannel(input?.channel);
+          if (op.length > 0 && channel.length > 0) {
+            return { kind: "other", title: `Swarm channel ${op} #${channel}` };
+          }
+          return {
+            kind: "other",
+            title: op.length > 0 ? `Swarm channel ${op}` : "Manage swarm channels",
+          };
+        }
+        case "join": {
+          const swarm = typeof input?.swarm === "string" ? input.swarm.trim() : "";
+          return {
+            kind: "other",
+            title: swarm.length > 0 ? `Join swarm ${swarm}` : "Join swarm",
+          };
+        }
+        default:
+          return { kind: "other", title: "Run swarm" };
+      }
+    }
+    case "post_message": {
+      const channel = cleanChannel(input?.channel);
+      return {
+        kind: "other",
+        title:
+          channel.length > 0 && channel !== "main" ? `Post to #${channel}` : "Post to swarm board",
+      };
+    }
+    case "read_board": {
+      if (input?.status === true) return { kind: "other", title: "Read swarm status" };
+      const channel = cleanChannel(input?.channel);
+      return {
+        kind: "other",
+        title:
+          channel.length > 0 && channel !== "main" && channel !== "*"
+            ? `Read #${channel}`
+            : "Read swarm board",
+      };
+    }
+    case "swarm_wait":
+      return { kind: "think", title: "Wait for swarm board" };
+  }
+}
+
+function withoutSwarmTool(
+  toolCall: AcpToolCallState,
+  update: AntigravityToolCallUpdate,
+  markMcp: boolean,
+): AcpToolCallState {
+  const { antigravitySwarm: _swarm, ...data } = toolCall.data;
+  const nextData = markMcp ? { ...data, antigravityIsMcp: true } : data;
+  const kind = update.kind ?? toolCall.kind;
+  const rebuilt = makeToolCallState({
+    toolCallId: toolCall.toolCallId,
+    title: update.title,
+    ...(kind ? { kind: kind as EffectAcpSchema.ToolKind } : {}),
+    ...(toolCall.status !== undefined
+      ? { status: toolCall.status === "inProgress" ? "in_progress" : toolCall.status }
+      : {}),
+    rawInput: nextData.rawInput,
+    rawOutput: nextData.rawOutput,
+    content: nextData.content as ReadonlyArray<EffectAcpSchema.ToolCallContent> | undefined,
+    locations: nextData.locations as ReadonlyArray<EffectAcpSchema.ToolCallLocation> | undefined,
+  });
+  return rebuilt
+    ? { ...rebuilt, data: { ...rebuilt.data, ...(markMcp ? { antigravityIsMcp: true } : {}) } }
+    : { ...toolCall, data: nextData };
+}
+
+function normalizeAntigravitySwarmToolCall(
+  toolCall: AcpToolCallState,
+  update: AntigravityToolCallUpdate,
+): AcpToolCallState {
+  const mcp = isMcpMeta(update._meta);
+  const tagged = readTaggedSwarmTool(toolCall);
+  if (mcp) {
+    return tagged !== undefined
+      ? withoutSwarmTool(toolCall, update, true)
+      : { ...toolCall, data: { ...toolCall.data, antigravityIsMcp: true } };
+  }
+  const updateTitle = typeof update.title === "string" ? update.title.trim() : undefined;
+  const updateRawTool = updateTitle !== undefined ? RAW_SWARM_TITLES.get(updateTitle) : undefined;
+  const conflictingTaggedTitle =
+    tagged !== undefined &&
+    updateTitle !== undefined &&
+    updateTitle.length > 0 &&
+    updateRawTool !== tagged.tool;
+  if (tagged !== undefined && conflictingTaggedTitle) {
+    return withoutSwarmTool(toolCall, update, false);
+  }
+  const identified = identifyAntigravitySwarmToolCall(toolCall, update);
+  if (identified === undefined) {
+    return tagged !== undefined ? withoutSwarmTool(toolCall, update, false) : toolCall;
+  }
+  // Only rewrite calls that either came in under a raw `Run <tool>` title or were
+  // already tagged as a native swarm tool.
+  if (tagged === undefined && updateRawTool === undefined) {
+    const currentRaw =
+      typeof toolCall.title === "string" ? RAW_SWARM_TITLES.get(toolCall.title.trim()) : undefined;
+    if (currentRaw === undefined) return toolCall;
+  }
+  const presentation = formatSwarmToolPresentation(
+    identified.tool,
+    identified.action,
+    toolCall.data.rawInput,
+  );
+  const title = boundAntigravityText(presentation.title);
+  return {
+    ...toolCall,
+    kind: presentation.kind,
+    title,
+    detail: title,
+    data: {
+      ...toolCall.data,
+      kind: presentation.kind,
+      antigravitySwarm: identified,
+    },
+  };
 }

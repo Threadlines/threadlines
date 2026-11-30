@@ -197,26 +197,29 @@ The machine's test walks every sequence of up to nine events with steering on an
 and checks that each turn ends exactly once, Stop always has a deadline until the work it stopped
 is over, every message hears back, and a hold with nothing left ends.
 
-### Subagents
+### Subagents and Swarms
 
-When Antigravity launches a subagent (its `invoke_subagent` tool), the subagent shows in the thread
-like other agents' subagents: its role, its prompt, whether it runs, and the report it sent back.
-Open it to read its recent steps. ACP says only that a launch happened, so the rest is read from the
-CLI's own records in the profile (`antigravity-acp/brain/`, a private format read only for this;
-the code is `apps/server/src/provider/antigravity/AntigravityChildRecords.ts`). They are read when
-each reply ends and when the turn ends:
+When Antigravity launches a subagent (its `invoke_subagent` tool) or spawns `/swarm` workers (its `swarm` `add` tool, single or sharded batches), each worker shows in the thread like other agents' subagents: its role or `@handle`, model, prompt, whether it runs, and the report it sent back or posted to the swarm board. Open it to read its recent steps. ACP says only that a launch happened on released 1.5 builds, so the rest is read from the CLI's own records in the profile (`antigravity-acp/brain/`, including `swarm/members.json` and `swarm/board.jsonl`, a private format read only for this; the code is `apps/server/src/provider/antigravity/AntigravityChildRecords.ts`). They are read when each reply ends and when the turn ends:
 
-- A subagent that sent its report shows as done, with the report.
-- One the agent stopped (`manage_subagents`) shows as stopped.
-- Stop ends every running subagent with the turn.
+- A subagent that sent its report, or a swarm worker that parked on the board (`wake_mode: "mentions"` or `"anything"`), shows as done, with its report or latest `[done]` board post.
+- A parked swarm worker stays tracked for the session so waking it in a later round shows it running again, and keeps the 30-minute idle session reaper from stopping the process while the swarm is still alive. Teardown skips `session/close` so stopping or restarting an idle session does not trigger `agy`'s cascade force-stop notice.
+- One the agent stopped (`manage_subagents` or `swarm` `kill`) shows as stopped.
+- Stop ends every running subagent and swarm worker with the turn.
 - A subagent the records don't name shows as done once its turn has ended, and its view says
   "Antigravity did not record which subagent this started". A later reading that finds it still at
   work shows it running again.
 - When the records can't be read (one the CLI is still writing, say), nothing is marked done; the
   next reading tries again.
 
-The view is read-only: you can't message a subagent directly. The same records decide how long the
-turn stays open (see Turns above).
+Swarm board tool calls (`swarm`, `post_message`, `read_board`, `swarm_wait`) show readable titles in the timeline instead of raw `Run ...` rows. Deleting a thread or reverting an earlier message cleans up swarm worker conversations alongside subagents.
+
+The Agents panel also includes a dedicated **Swarm** view when a thread has an on-disk swarm (`apps/server/src/provider/antigravity/AntigravitySwarmBoard.ts` and `apps/web/src/components/chat/SwarmPanel.tsx`). It works on desktop, web, and phone, and stays readable after a restart or idle stop (labeled as last recorded when the session is not live):
+
+- **Overview:** renders the narrator's structured `view.json` (headline, phase, attention items, workstreams, milestones, risks, with clickable `@member` and `#seq` references) or falls back to swarm progress and worker summaries from `members.json` and `board.jsonl`. `view.html` is never loaded.
+- **Roster:** lists workers, coordinator, and support roles (`narrator`, `monitor`) with live or last-recorded status, model, workspace, unread count, latest activity or error, and transcript drill-in for verified child conversations.
+- **Board:** chronological message feed filterable by member and channel, with bounded `#seq` lookup for Overview references outside the recent tail.
+
+The view is read-only: you can't message a subagent or swarm worker directly. The same records decide how long the turn stays open (see Turns above).
 
 ### Tool rows
 

@@ -1155,6 +1155,7 @@ function ChatThreadRouteView() {
               turnInFlight={agentsSource?.turnInFlight ?? false}
               threadCwd={agentsSource?.threadCwd}
               embedded
+              visible={agentsOpen}
               workflowRuns={agentsSource?.workflowRuns}
               onStopWorkflowRun={agentsSource?.onStopWorkflowRun}
               onStopBackgroundRun={agentsSource?.onStopBackgroundRun ?? noopStopRun}

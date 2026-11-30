@@ -395,47 +395,95 @@ async function verifiedChildConversationIds(
   profileDir: string,
   parentId: string,
 ): Promise<ReadonlyArray<string>> {
+  const verified = new Set<string>();
   const subagentsDir = await antigravityProfileEntry(
     profileDir,
     ["brain", parentId, ".system_generated", "subagents"],
     "directory",
   );
-  if (typeof subagentsDir === "string") return [];
-  const dir = await NodeFSP.opendir(subagentsDir.path).catch(() => undefined);
-  if (!dir) return [];
-  const files: Array<string> = [];
-  try {
-    for await (const entry of dir) {
-      if (files.length >= MAX_DELETE_TREE_NODES) break;
-      if (entry.name.endsWith(".json")) files.push(entry.name);
+  if (typeof subagentsDir !== "string") {
+    const dir = await NodeFSP.opendir(subagentsDir.path).catch(() => undefined);
+    const files: Array<string> = [];
+    if (dir !== undefined) {
+      try {
+        for await (const entry of dir) {
+          if (files.length >= MAX_DELETE_TREE_NODES) break;
+          if (entry.name.endsWith(".json")) files.push(entry.name);
+        }
+      } catch {
+        // Leave partial listing empty if directory iteration fails.
+        files.length = 0;
+      }
     }
-  } catch {
-    return [];
+    for (const fileName of files) {
+      const stem = fileName.slice(0, -".json".length);
+      if (!SESSION_ID.test(stem) || stem === parentId) continue;
+      const meta = await readSmallProfileJson(profileDir, [
+        "brain",
+        parentId,
+        ".system_generated",
+        "subagents",
+        fileName,
+      ]);
+      if (
+        typeof meta !== "object" ||
+        meta === null ||
+        Array.isArray(meta) ||
+        (meta as { conversationId?: unknown }).conversationId !== stem
+      ) {
+        continue;
+      }
+      if (await childInboxReferencesParent(profileDir, parentId, stem)) {
+        verified.add(stem);
+      }
+    }
   }
-  const verified: Array<string> = [];
-  for (const fileName of files) {
-    const stem = fileName.slice(0, -".json".length);
-    if (!SESSION_ID.test(stem) || stem === parentId) continue;
-    const meta = await readSmallProfileJson(profileDir, [
-      "brain",
-      parentId,
-      ".system_generated",
-      "subagents",
-      fileName,
-    ]);
-    if (
-      typeof meta !== "object" ||
-      meta === null ||
-      Array.isArray(meta) ||
-      (meta as { conversationId?: unknown }).conversationId !== stem
-    ) {
-      continue;
-    }
-    if (await childInboxReferencesParent(profileDir, parentId, stem)) {
-      verified.push(stem);
+  // Native swarm workers live in `swarm/members.json` alongside `subagents/`.
+  // Require the roster to confirm `parentId` is the coordinator AND child-side
+  // inbox proof that the worker belongs to `parentId`, so a spoofed parent-side
+  // record can never cause deletion of an unrelated conversation.
+  const swarmRoster = await readSmallProfileJson(profileDir, [
+    "brain",
+    parentId,
+    ".system_generated",
+    "swarm",
+    "members.json",
+  ]);
+  if (
+    typeof swarmRoster === "object" &&
+    swarmRoster !== null &&
+    !Array.isArray(swarmRoster) &&
+    typeof (swarmRoster as { members?: unknown }).members === "object" &&
+    (swarmRoster as { members?: unknown }).members !== null &&
+    !Array.isArray((swarmRoster as { members?: unknown }).members)
+  ) {
+    const members = Object.values(
+      (swarmRoster as { members: Record<string, unknown> }).members,
+    ).filter(
+      (entry): entry is Record<string, unknown> =>
+        typeof entry === "object" && entry !== null && !Array.isArray(entry),
+    );
+    const parentOwnsSwarm = members.some(
+      (entry) => entry.conversation_id === parentId && entry.role === "coordinator",
+    );
+    if (parentOwnsSwarm) {
+      for (const entry of members) {
+        const memberId = typeof entry.conversation_id === "string" ? entry.conversation_id : "";
+        if (
+          !SESSION_ID.test(memberId) ||
+          memberId === parentId ||
+          verified.has(memberId) ||
+          verified.size >= MAX_DELETE_TREE_NODES
+        ) {
+          continue;
+        }
+        if (await childInboxReferencesParent(profileDir, parentId, memberId)) {
+          verified.add(memberId);
+        }
+      }
     }
   }
-  return verified;
+  return [...verified];
 }
 
 /**

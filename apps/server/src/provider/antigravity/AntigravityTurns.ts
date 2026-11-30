@@ -70,10 +70,10 @@ export function antigravityWorkAfterPrompt(
   if (toolCall.kind === "execute") {
     return isRecord(input) && input.IsDaemon === true ? undefined : { kind: "command" };
   }
-  // The same launches the subagent view shows (auto-approved titles too),
-  // a batch counting each subagent in it.
+  // The same launches the subagent view shows (auto-approved titles and
+  // native swarm `add` calls too), a batch counting each worker in it.
   const count = isAntigravitySubagentLaunch(toolCall)
-    ? (antigravityChildLaunches(input)?.length ?? 0)
+    ? (antigravityChildLaunches(input, toolCall.data.rawOutput)?.length ?? 0)
     : 0;
   if (count > 0) return { kind: "subagents", count };
   return undefined;
