@@ -15,7 +15,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it, assert } from "@effect/vitest";
 
 import * as AcpClient from "./client.ts";
-import * as AcpSchema from "./_generated/schema.gen.ts";
+import * as AcpSchema from "./schema.ts";
 import * as AcpError from "./errors.ts";
 import { encodeJsonl, jsonRpcRequest, jsonRpcResponse } from "./_internal/shared.ts";
 import { makeInMemoryStdio } from "./_internal/stdio.ts";
@@ -533,6 +533,106 @@ it.layer(NodeServices.layer)("effect-acp client", (it) => {
         const withoutData = yield* answer({ code: -32601, message: "Method not found" });
         assert.instanceOf(withoutData, AcpError.AcpRequestError);
         assert.deepInclude(withoutData, { code: -32601, errorMessage: "Method not found" });
+        yield* Scope.close(scope, Exit.void);
+      }),
+  );
+
+  it.effect(
+    "decodes sessionCapabilities.additionalDirectories and sends additionalDirectories on session setup",
+    () =>
+      Effect.gen(function* () {
+        const { stdio, input, output } = yield* makeInMemoryStdio();
+        const scope = yield* Scope.make();
+        const acp = yield* AcpClient.make(stdio).pipe(Effect.provideService(Scope.Scope, scope));
+
+        const initFiber = yield* acp.agent
+          .initialize({
+            protocolVersion: 1,
+            clientCapabilities: { fs: { readTextFile: false, writeTextFile: false } },
+          })
+          .pipe(Effect.forkScoped);
+        const initReq = JSON.parse(yield* Queue.take(output)) as { readonly id: number };
+        yield* Queue.offer(
+          input,
+          yield* encodeJsonl(InitializeResponse, {
+            jsonrpc: "2.0",
+            id: initReq.id,
+            result: {
+              protocolVersion: 1,
+              agentCapabilities: {
+                sessionCapabilities: {
+                  resume: {},
+                  additionalDirectories: {},
+                },
+                _meta: {
+                  antigravity: { systemPrompt: { append: true } },
+                },
+              },
+            },
+          }),
+        );
+        const initialized = yield* Fiber.join(initFiber);
+        assert.deepEqual(
+          initialized.agentCapabilities?.sessionCapabilities?.additionalDirectories,
+          {},
+        );
+        assert.deepEqual(initialized.agentCapabilities?._meta, {
+          antigravity: { systemPrompt: { append: true } },
+        });
+
+        const expectAdditionalDirs = <A>(
+          requestEffect: Effect.Effect<A, AcpError.AcpError>,
+          method: string,
+          result: Record<string, unknown>,
+        ) =>
+          Effect.gen(function* () {
+            const fiber = yield* requestEffect.pipe(Effect.forkScoped);
+            const raw = JSON.parse(yield* Queue.take(output)) as {
+              readonly id: number;
+              readonly method: string;
+              readonly params: Record<string, unknown>;
+            };
+            assert.equal(raw.method, method);
+            assert.deepEqual(raw.params.additionalDirectories, ["/tmp/page-assets/thread-1"]);
+            yield* Queue.offer(
+              input,
+              new TextEncoder().encode(
+                `${JSON.stringify({ jsonrpc: "2.0", id: raw.id, result })}\n`,
+              ),
+            );
+            return yield* Fiber.join(fiber);
+          });
+
+        yield* expectAdditionalDirs(
+          acp.agent.createSession({
+            cwd: "/tmp/repo",
+            mcpServers: [],
+            additionalDirectories: ["/tmp/page-assets/thread-1"],
+          }),
+          "session/new",
+          { sessionId: "s-1" },
+        );
+        yield* expectAdditionalDirs(
+          acp.agent.loadSession({
+            sessionId: "s-1",
+            cwd: "/tmp/repo",
+            mcpServers: [],
+            additionalDirectories: ["/tmp/page-assets/thread-1"],
+          }),
+          "session/load",
+          {},
+        );
+        yield* expectAdditionalDirs(
+          acp.agent.resumeSession({
+            sessionId: "s-1",
+            cwd: "/tmp/repo",
+            mcpServers: [],
+            additionalDirectories: ["/tmp/page-assets/thread-1"],
+          }),
+          "session/resume",
+          {},
+        );
+
         yield* Scope.close(scope, Exit.void);
       }),
   );

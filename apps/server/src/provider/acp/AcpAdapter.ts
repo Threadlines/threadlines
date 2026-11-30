@@ -32,6 +32,8 @@ import { mcpElicitationPrompt, mcpElicitationResponse } from "../mcpElicitation.
 import { withFailureCategory } from "../providerFailureCategory.ts";
 import { makeAgentProcessLedger } from "../agentProcessLedger.ts";
 import {
+  PROJECT_BRIEF_CLEARED_NOTE,
+  projectBriefHash as hashProjectBrief,
   type ProjectBriefPreface,
   projectBriefPreface,
   readProjectBriefHash,
@@ -40,7 +42,12 @@ import {
   isProviderPlanGateMessage,
   isProviderPlanGateReply,
 } from "@threadlines/shared/providerPlan";
-import { renderThreadContextSeed, withContextSeedPreamble } from "@threadlines/shared/contextSeed";
+import {
+  MANAGED_WORKTREE_INSTRUCTION,
+  renderThreadContextSeed,
+  withContextSeedPreamble,
+} from "@threadlines/shared/contextSeed";
+import { parseSessionKey } from "@threadlines/shared/threadParticipants";
 import { countTextReplacementStats } from "@threadlines/shared/textReplacementStats";
 import { randomUUIDv4 } from "@threadlines/shared/uuid";
 import { sameSlashCommands, slashCommandAtStart } from "@threadlines/shared/slashCommands";
@@ -77,16 +84,29 @@ import {
   mcpPagesEndpointUrl,
   mcpRoomEndpointUrl,
 } from "../../mcp/McpHttpServer.ts";
-import { PAGES_MCP_SERVER_NAME } from "../../mcp/pageTools.ts";
-import { COMMANDS_MCP_SERVER_NAME } from "../../mcp/commandTools.ts";
+import { buildAgentPageInstructions, PAGES_MCP_SERVER_NAME } from "../../mcp/pageTools.ts";
+import {
+  buildCommandRequestInstructions,
+  COMMANDS_MCP_SERVER_NAME,
+} from "../../mcp/commandTools.ts";
 import { DEVICE_MCP_SERVER_NAME } from "../../mcp/deviceTools.ts";
+import { buildGuideInstructions } from "../../mcp/guideTools.ts";
 import { mcpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
 import {
   ROOM_MCP_SERVER_NAME,
   roomEndpointGrant,
   roomSideKindOf,
 } from "../../mcp/roomToolAccess.ts";
+import { buildScheduleInstructions } from "../../mcp/scheduleTools.ts";
+import { ensurePageAssetsDir } from "../../pages/PageStore.ts";
 import { withoutProjectNoteWriteInstruction } from "../../projectContext/projectNotesAccess.ts";
+import { isLinkedWorktreeCheckout } from "../../vcs/CheckoutPresence.ts";
+import { buildDeviceInstructions } from "../deviceInstructions.ts";
+import { FILE_LINK_INSTRUCTIONS } from "../fileLinkInstructions.ts";
+import {
+  buildPreviewPanelInstructions,
+  type PreviewPanelProvider,
+} from "../previewPanelInstructions.ts";
 import { driverAnswersOnTheSide } from "../sideAnswerDrivers.ts";
 import {
   type ProviderAdapterError,
@@ -221,6 +241,88 @@ const ACP_STOP_DRAIN_LIMIT = Duration.seconds(5);
  * list only.
  */
 const ACP_HISTORY_CURSOR_LIMIT = 200;
+
+/**
+ * Added ahead of current project instructions in session-level system prompt
+ * append when resuming a legacy conversation whose Turn 1 user message still
+ * contains an earlier project brief/notes preface with a different hash.
+ */
+export const PROJECT_BRIEF_SUPERSEDED_NOTE =
+  "Ignore any project brief or project notes given in earlier user messages of this conversation; the current project instructions below supersede them.";
+
+/**
+ * Standing instructions appended through an ACP agent's session-level system
+ * prompt extension (`AcpProviderDescriptor.systemPromptAppend`), keeping the
+ * shared Threadlines prefix first and the project's brief last.
+ */
+export function buildAcpSystemPromptAppend(input: {
+  readonly lockdown: boolean;
+  readonly previewPanelProvider?: PreviewPanelProvider;
+  readonly mcpToolPrefix?: (serverName: string) => string;
+  readonly browserAttached: boolean;
+  readonly pageAssetsDir?: string;
+  readonly commandRequests: boolean;
+  readonly deviceTools: boolean;
+  readonly scheduleTools: boolean;
+  readonly guide: boolean;
+  readonly managedWorktree: boolean;
+  readonly projectInstructions?: string;
+  /** Hash of a project brief/notes preface sitting in Turn 1 of a resumed legacy session. */
+  readonly legacyProjectBriefHash?: string;
+}): string {
+  const prefixFor = (serverName: string) =>
+    input.mcpToolPrefix ? input.mcpToolPrefix(serverName) : `mcp__${serverName}__`;
+  const hasProjectInstructions =
+    input.projectInstructions !== undefined && input.projectInstructions.length > 0;
+  const projectInstructionsSection: ReadonlyArray<string> =
+    input.legacyProjectBriefHash === undefined
+      ? hasProjectInstructions
+        ? [input.projectInstructions]
+        : []
+      : !hasProjectInstructions
+        ? [PROJECT_BRIEF_CLEARED_NOTE]
+        : hashProjectBrief(input.projectInstructions) === input.legacyProjectBriefHash
+          ? [input.projectInstructions]
+          : [`${PROJECT_BRIEF_SUPERSEDED_NOTE}\n\n${input.projectInstructions}`];
+  const parts = input.lockdown
+    ? [FILE_LINK_INSTRUCTIONS]
+    : [
+        ...(input.browserAttached && input.previewPanelProvider !== undefined
+          ? [
+              buildPreviewPanelInstructions(
+                input.previewPanelProvider,
+                prefixFor(BROWSER_MCP_SERVER_NAME),
+              ),
+            ]
+          : []),
+        ...(input.pageAssetsDir !== undefined
+          ? [
+              buildAgentPageInstructions({
+                assetsDir: input.pageAssetsDir,
+                toolPrefix: prefixFor(PAGES_MCP_SERVER_NAME),
+              }),
+            ]
+          : []),
+        ...(input.commandRequests
+          ? [
+              buildCommandRequestInstructions({
+                toolPrefix: prefixFor(COMMANDS_MCP_SERVER_NAME),
+              }),
+            ]
+          : []),
+        ...(input.deviceTools ? [buildDeviceInstructions(prefixFor(DEVICE_MCP_SERVER_NAME))] : []),
+        ...(input.scheduleTools
+          ? [buildScheduleInstructions({ toolPrefix: prefixFor(ROOM_MCP_SERVER_NAME) })]
+          : []),
+        ...(input.guide
+          ? [buildGuideInstructions({ toolPrefix: prefixFor(ROOM_MCP_SERVER_NAME) })]
+          : []),
+        FILE_LINK_INSTRUCTIONS,
+        ...(input.managedWorktree ? [MANAGED_WORKTREE_INSTRUCTION] : []),
+        ...projectInstructionsSection,
+      ];
+  return parts.join("\n\n");
+}
 /** How long asking the agent where a prompt landed may take before it goes unanswered. */
 const ACP_HISTORY_POSITION_TIMEOUT = Duration.seconds(5);
 const ACP_PLAN_MODE_ALIASES = ["plan", "architect"];
@@ -1888,9 +1990,10 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           // room's read tools: no browser, pages, commands or schedules.
           const sideKind = roomSideKindOf(lockdown);
           const roomGrant = roomEndpointGrant(input, sideKind);
-          // The page tools ride the same credential. An ACP agent hears no
-          // instructions of ours, so the tool descriptions carry the rules and
-          // a misplaced image's error names the thread's image folder.
+          // The page tools ride the same credential. Agents that advertise a
+          // session system-prompt extension and `additionalDirectories` receive
+          // Threadlines' instructions and the thread's page assets folder at
+          // session start; others rely on tool descriptions and misplaced-image errors.
           const agentPagesRequested = input.agentPages === true && lockdown === undefined;
           // `ask_user_to_run` likewise: its description carries the rules.
           const commandRequestsRequested = input.commandRequests === true && lockdown === undefined;
@@ -1998,6 +2101,30 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                       }),
                   ),
                 );
+          const { runsInManagedWorktree, pageAssets } = yield* Effect.all(
+            {
+              runsInManagedWorktree:
+                lockdown === undefined
+                  ? isLinkedWorktreeCheckout(cwd).pipe(
+                      Effect.provideService(FileSystem.FileSystem, fileSystem),
+                    )
+                  : Effect.succeed(false),
+              pageAssets: agentPagesRequested
+                ? ensurePageAssetsDir(parseSessionKey(input.threadId).threadId).pipe(
+                    Effect.map((dir): string | undefined => dir),
+                    Effect.orElseSucceed(() => undefined),
+                  )
+                : Effect.succeed<string | undefined>(undefined),
+            },
+            { concurrency: "unbounded" },
+          );
+          const sessionCwd = descriptor.resolveSessionCwd ? descriptor.resolveSessionCwd(cwd) : cwd;
+          const sessionPageAssetsDir =
+            pageAssets !== undefined
+              ? descriptor.resolveSessionCwd
+                ? descriptor.resolveSessionCwd(pageAssets)
+                : pageAssets
+              : undefined;
           const runtimeDescriptor =
             side === undefined ? descriptor : { ...descriptor, spawn: () => side.spawn };
           const acp = yield* makeAcpProviderRuntime(runtimeDescriptor, {
@@ -2012,6 +2139,89 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                 : {}),
             clientInfo: THREADLINES_ACP_CLIENT_INFO,
             mcpServers,
+            resolveSessionSetup: ({
+              initializeResult,
+              attachedMcpServerNames,
+              supportsAdditionalDirectories,
+            }) => {
+              const browserAttached =
+                lockdown === undefined &&
+                credential !== undefined &&
+                attachedMcpServerNames.has(BROWSER_MCP_SERVER_NAME);
+              const pagesAttached =
+                lockdown === undefined &&
+                credential !== undefined &&
+                attachedMcpServerNames.has(PAGES_MCP_SERVER_NAME);
+              const commandsAttached =
+                lockdown === undefined &&
+                credential !== undefined &&
+                attachedMcpServerNames.has(COMMANDS_MCP_SERVER_NAME);
+              const deviceAttached =
+                lockdown === undefined &&
+                credential !== undefined &&
+                attachedMcpServerNames.has(DEVICE_MCP_SERVER_NAME);
+              const roomAttached =
+                credential !== undefined && attachedMcpServerNames.has(ROOM_MCP_SERVER_NAME);
+              const additionalDirectories =
+                supportsAdditionalDirectories &&
+                pagesAttached &&
+                pageAssets !== undefined &&
+                sessionPageAssetsDir !== undefined &&
+                pageAssets !== cwd &&
+                pageAssets !== realCwd &&
+                sessionPageAssetsDir !== sessionCwd
+                  ? [sessionPageAssetsDir]
+                  : undefined;
+              const systemPromptAppend = descriptor.systemPromptAppend;
+              if (systemPromptAppend === undefined) {
+                return {
+                  ...(additionalDirectories ? { additionalDirectories } : {}),
+                  systemPromptApplied: false,
+                };
+              }
+              const sessionProjectInstructions =
+                lockdown !== undefined
+                  ? undefined
+                  : roomAttached
+                    ? input.projectInstructions
+                    : withoutProjectNoteWriteInstruction(input.projectInstructions);
+              const legacyProjectBriefHash =
+                resumeSessionId !== undefined && forkSession === undefined
+                  ? resumed?.projectBriefHash
+                  : undefined;
+              const appendText = buildAcpSystemPromptAppend({
+                lockdown: lockdown !== undefined,
+                ...(systemPromptAppend.previewPanelProvider !== undefined
+                  ? { previewPanelProvider: systemPromptAppend.previewPanelProvider }
+                  : {}),
+                ...(systemPromptAppend.mcpToolPrefix !== undefined
+                  ? { mcpToolPrefix: systemPromptAppend.mcpToolPrefix }
+                  : {}),
+                browserAttached,
+                ...(pagesAttached && sessionPageAssetsDir !== undefined
+                  ? { pageAssetsDir: sessionPageAssetsDir }
+                  : {}),
+                commandRequests: commandsAttached,
+                deviceTools: deviceAttached,
+                scheduleTools:
+                  lockdown === undefined &&
+                  roomAttached &&
+                  roomToolsRequested &&
+                  input.scheduleTools === true,
+                guide: lockdown === undefined && roomAttached,
+                managedWorktree: runsInManagedWorktree,
+                ...(sessionProjectInstructions !== undefined
+                  ? { projectInstructions: sessionProjectInstructions }
+                  : {}),
+                ...(legacyProjectBriefHash !== undefined ? { legacyProjectBriefHash } : {}),
+              });
+              const meta = systemPromptAppend.buildSessionMeta(initializeResult, appendText);
+              return {
+                ...(meta !== undefined ? { meta } : {}),
+                ...(additionalDirectories ? { additionalDirectories } : {}),
+                systemPromptApplied: meta !== undefined,
+              };
+            },
             runtimeMode: input.runtimeMode,
             ...(descriptor.agentTurns || descriptor.turnMachine ? { liveOutsidePrompt: true } : {}),
             ...(descriptor.turnMachine ? { trackSilentToolCalls: true } : {}),
@@ -2681,22 +2891,26 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                   PREAPPROVED_THREADLINES_MCP_SERVERS.has(name),
                 ),
           );
-          // The brief is sent again whenever it changed. Only the thread's
-          // own resumed conversation is known to hold one; a side answer
-          // never gets it. Without the room/app MCP server, leave out the
-          // `project_note_write` instruction so the agent isn't told to call
-          // a tool it does not have.
+          // When `systemPromptApplied` is true, the current project brief (and
+          // any cleared/superseding note for a legacy resumed session whose
+          // Turn 1 still holds an earlier brief) was already sent in
+          // session-level system instructions, so Turn 1 carries no preface
+          // (even before a slash command) and the legacy hash is preserved on
+          // the cursor for future resumes or downgrades. Otherwise fall back to
+          // the first-turn preface whenever the brief changed. Side answers
+          // never get it. Without the room/app MCP server, leave out
+          // `project_note_write`.
           const projectBriefHash = keepsHistory ? resumed.projectBriefHash : undefined;
           const effectiveProjectInstructions = roomEndpointAttached
             ? input.projectInstructions
             : withoutProjectNoteWriteInstruction(input.projectInstructions);
-          const projectBrief =
-            lockdown === undefined
-              ? projectBriefPreface({
+          const projectBrief: ProjectBriefPreface =
+            lockdown !== undefined || started.systemPromptApplied === true
+              ? { text: undefined, hash: projectBriefHash }
+              : projectBriefPreface({
                   projectInstructions: effectiveProjectInstructions,
                   sentHash: projectBriefHash,
-                })
-              : { text: undefined, hash: projectBriefHash };
+                });
           const now = yield* nowIso;
           // Reflects whether `ROOM_MCP_SERVER_NAME` was actually passed in
           // `session/new` / `session/resume` (over HTTP or via stdio fallback).
@@ -3335,6 +3549,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
     const isAgentActivity = (event: AcpMachineEvent) =>
       event.type !== "send" &&
       event.type !== "childrenAtWork" &&
+      event.type !== "subagentsReopened" &&
       event.type !== "steer" &&
       event.type !== "stopRequested" &&
       event.type !== "timerFired" &&
@@ -3723,6 +3938,12 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           case "readOutcome": {
             const sent = machine.prompts.get(command.prompt);
             const seen = { turnText: ctx.activeTurnText, providerStatus: ctx.lastProviderStatus };
+            const parkedToCheck =
+              descriptor.subagents !== undefined && ctx.subagentRoster !== undefined
+                ? ctx.subagentRoster
+                    .parkedLaunchIds()
+                    .filter((id) => !machine.state.held.some(([heldId]) => heldId === id))
+                : [];
             if (sent !== undefined) {
               const retainedWatch = sent.watch;
               const retainedStopReason =
@@ -3731,20 +3952,48 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                   : undefined;
               yield* seam({ point: "outcomeRead", prompt: command.prompt }).pipe(
                 Effect.andThen(readMachineOutcome(ctx, sent, seen)),
-                Effect.flatMap((outcome) => {
-                  if (retainedStopReason !== undefined && outcome.state === "completed") {
-                    machine.watches.set(command.prompt, {
-                      watch: retainedWatch,
-                      stopReason: retainedStopReason,
-                      fallback: outcome.answer,
+                Effect.flatMap((outcome) =>
+                  Effect.gen(function* () {
+                    if (
+                      outcome.state === "completed" &&
+                      parkedToCheck.length > 0 &&
+                      descriptor.subagents !== undefined
+                    ) {
+                      const reading = yield* descriptor.subagents
+                        .states({ sessionId: ctx.acpSessionId, launchCallIds: parkedToCheck })
+                        .pipe(
+                          Effect.timeoutOption(ACP_OUTCOME_CHECK_TIMEOUT),
+                          Effect.map(Option.getOrUndefined),
+                        );
+                      if (reading !== undefined) {
+                        for (const id of parkedToCheck) {
+                          const state = reading.byLaunch.get(id);
+                          const runningCount =
+                            state?.runningCount ?? (state?.state === "working" ? 1 : 0);
+                          if (runningCount > 0) {
+                            yield* postTurnEvent(ctx, {
+                              type: "subagentsReopened",
+                              id,
+                              count: state?.matchedCount ?? runningCount,
+                            });
+                          }
+                        }
+                      }
+                    }
+                    if (retainedStopReason !== undefined && outcome.state === "completed") {
+                      machine.watches.set(command.prompt, {
+                        watch: retainedWatch,
+                        stopReason: retainedStopReason,
+                        fallback: outcome.answer,
+                      });
+                    }
+                    yield* postTurnEvent(ctx, {
+                      type: "outcomeRead",
+                      prompt: command.prompt,
+                      outcome,
                     });
-                  }
-                  return postTurnEvent(ctx, {
-                    type: "outcomeRead",
-                    prompt: command.prompt,
-                    outcome,
-                  });
-                }),
+                  }),
+                ),
                 Effect.forkIn(ctx.scope),
               );
               return;
@@ -3808,9 +4057,13 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                 if (reading === undefined) return Effect.void;
                 const covered = launches.flatMap(([id, count]) => {
                   const child = reading.byLaunch.get(id);
-                  return child === undefined || count !== 1
-                    ? []
-                    : [[id, child.state === "working" ? 1 : 0] as const];
+                  if (child === undefined) return [];
+                  if (count === 1) return [[id, child.state === "working" ? 1 : 0] as const];
+                  if (child.runningCount === undefined || child.matchedCount === undefined) {
+                    return [];
+                  }
+                  const unaccounted = Math.max(0, count - child.matchedCount);
+                  return [[id, child.runningCount + unaccounted] as const];
                 });
                 return postTurnEvent(ctx, {
                   type: "childrenAtWork",
@@ -4806,11 +5059,17 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
      */
     const listSessions: AcpAdapterShape["listSessions"] = () =>
       Effect.sync(() =>
-        Array.from(sessions.values(), (c) =>
-          c.activeTurnId !== undefined && c.session.status === "ready"
-            ? { ...c.session, status: "running" as const }
-            : { ...c.session },
-        ),
+        Array.from(sessions.values(), (c) => {
+          const pendingBackgroundTaskCount =
+            (c.subagentRoster?.liveBackgroundCount() ?? 0) + (c.machine?.state.running.length ?? 0);
+          const status =
+            c.activeTurnId !== undefined && c.session.status === "ready"
+              ? ("running" as const)
+              : c.session.status;
+          return pendingBackgroundTaskCount > 0
+            ? { ...c.session, status, pendingBackgroundTaskCount }
+            : { ...c.session, status };
+        }),
       );
 
     /** `ProviderAdapterShape.whenStopped`: the stopping session stays in `sessions` until its scope closed. */
@@ -4867,6 +5126,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             ? Math.max(0, total - limit)
             : Math.min(input.offset ?? 0, total);
           const role = read.launch.role.trim();
+          const model = read.launch.model?.trim();
           return {
             entries: read.entries.slice(offset, offset + limit),
             truncated: read.truncated || offset > 0 || offset + limit < total,
@@ -4875,11 +5135,91 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             agent: {
               id: read.childId,
               ...(role ? { agentType: role, description: role } : {}),
+              ...(model ? { model } : {}),
               spawnDepth: 1,
               directInput: "unsupported" as const,
             },
           };
         })) satisfies NonNullable<AcpAdapterShape["readSubagentTranscript"]>;
+
+    const swarmHandlers = (swarm: NonNullable<AcpProviderDescriptor<Settings>["swarm"]>) => {
+      const resolveSwarmSession = (threadId: ThreadId, resumeCursor?: unknown) => {
+        const live = sessions.get(threadId);
+        if (live !== undefined) {
+          return {
+            sessionId: live.acpSessionId,
+            sessionLive: true,
+            swarmId: `${threadId}::${live.acpSessionId}`,
+          };
+        }
+        const parsed = parseAcpResumeCursor(resumeCursor);
+        if (parsed === undefined) return undefined;
+        return {
+          sessionId: parsed.sessionId,
+          sessionLive: false,
+          swarmId: `${threadId}::${parsed.sessionId}`,
+        };
+      };
+      return {
+        readState: (input) => {
+          const resolved = resolveSwarmSession(input.threadId, input.resumeCursor);
+          if (resolved === undefined) return Effect.succeed(undefined);
+          if (input.swarmId !== undefined && input.swarmId !== resolved.swarmId) {
+            return Effect.succeed(undefined);
+          }
+          return swarm.readState({
+            sessionId: resolved.sessionId,
+            swarmId: resolved.swarmId,
+            sessionLive: resolved.sessionLive,
+            ...(input.postLimit !== undefined ? { postLimit: input.postLimit } : {}),
+            ...(input.aroundSeq !== undefined ? { aroundSeq: input.aroundSeq } : {}),
+            ...(input.scrubText !== undefined ? { scrubText: input.scrubText } : {}),
+          });
+        },
+        readMemberTranscript: (input) =>
+          Effect.gen(function* () {
+            const resolved = resolveSwarmSession(input.threadId, input.resumeCursor);
+            if (resolved === undefined || resolved.swarmId !== input.swarmId) {
+              return yield* new ProviderAdapterRequestError({
+                provider: PROVIDER,
+                method: "swarm.readMemberTranscript",
+                detail: "That swarm is not on this thread.",
+              });
+            }
+            const read = yield* swarm.readMemberTranscript({
+              sessionId: resolved.sessionId,
+              memberId: input.memberId,
+            });
+            if (read === undefined) {
+              return yield* new ProviderAdapterRequestError({
+                provider: PROVIDER,
+                method: "swarm.readMemberTranscript",
+                detail: "This swarm member's transcript could not be read.",
+              });
+            }
+            const total = read.entries.length;
+            const limit = input.limit !== undefined && input.limit > 0 ? input.limit : total;
+            const offset = input.fromEnd
+              ? Math.max(0, total - limit)
+              : Math.min(input.offset ?? 0, total);
+            const role = read.launch.role.trim();
+            const model = read.launch.model?.trim();
+            return {
+              entries: read.entries.slice(offset, offset + limit),
+              truncated: read.truncated || offset > 0 || offset + limit < total,
+              offset,
+              totalEntries: total,
+              agent: {
+                id: read.childId,
+                ...(role ? { agentType: role, description: role } : {}),
+                ...(model ? { model } : {}),
+                spawnDepth: 1,
+                directInput: "unsupported" as const,
+              },
+            };
+          }),
+      } satisfies NonNullable<AcpAdapterShape["swarm"]>;
+    };
 
     yield* Effect.addFinalizer(() =>
       Effect.forEach(
@@ -4921,6 +5261,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
       ...(descriptor.subagents
         ? { readSubagentTranscript: readSubagentTranscript(descriptor.subagents) }
         : {}),
+      ...(descriptor.swarm ? { swarm: swarmHandlers(descriptor.swarm) } : {}),
       ...(descriptor.deleteStoredSession
         ? {
             deleteStoredSession: ({

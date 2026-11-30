@@ -25,6 +25,7 @@ import type {
   ServerProviderDetection,
   ServerProviderModel,
   ServerProviderSkill,
+  SwarmSnapshot,
   ThreadId,
   TurnId,
   UsageTokenTotals,
@@ -47,6 +48,7 @@ import type {
 } from "../providerMaintenance.ts";
 import type { UsageLedgerProvider } from "../../usage/usageLedger.ts";
 import type { ProviderProbeResult, ServerProviderPresentation } from "../providerSnapshot.ts";
+import type { PreviewPanelProvider } from "../previewPanelInstructions.ts";
 import type { AcpAttachmentDelivery } from "./AcpPromptAttachments.ts";
 import type { AcpPlanUpdate, AcpToolCallReport, AcpToolCallState } from "./AcpRuntimeModel.ts";
 import type { AcpSessionRuntimeShape, AcpSpawnInput } from "./AcpSessionRuntime.ts";
@@ -280,14 +282,34 @@ export interface AcpTurnMachineOptions {
 export interface AcpSubagentLaunch {
   readonly role: string;
   readonly prompt: string;
+  /** Model id or name requested or assigned for this subagent, when known. */
+  readonly model?: string;
+  /**
+   * Optional per-worker entry id when a single tool call launches multiple
+   * independent workers (Antigravity's batch `swarm` `add`). When every launch
+   * in a batch sets `entryId`, each gets its own row and transcript handle.
+   */
+  readonly entryId?: string;
 }
 
 /** What became of a launched subagent, by the agent's own records. */
 export interface AcpSubagentState {
-  /** `reported`: it sent the agent its report; `killed`: the agent stopped it. */
+  /** `reported`: it sent the agent its report or parked; `killed`: the agent stopped it. */
   readonly state: "working" | "reported" | "killed";
   /** Its report, when it has sent one. */
   readonly report?: string;
+  /** Model reported in the agent's records, when known. */
+  readonly model?: string;
+  /**
+   * True for a parked swarm worker: it finished its current work (so the UI
+   * shows it completed) but stays alive in the agent process and may wake
+   * again on a later board post.
+   */
+  readonly parked?: boolean;
+  /** For a batch launch call: how many matched children are still working. */
+  readonly runningCount?: number;
+  /** For a batch launch call: how many children of the call were matched on disk. */
+  readonly matchedCount?: number;
 }
 
 /**
@@ -543,6 +565,24 @@ export interface AcpProviderDescriptor<Settings extends AcpProviderSettings> {
   /** `_meta` for one turn's `session/prompt` (Grok echoes a `promptId` on its updates). */
   readonly promptMeta?: (turnId: TurnId) => Readonly<Record<string, unknown>>;
   /**
+   * Standing system-prompt instructions delivered through session setup `_meta`
+   * (`session/new`, `session/load`, `session/resume`) when `initialize` advertises
+   * support (Antigravity `_meta.antigravity.systemPrompt.append`). When absent or
+   * when `buildSessionMeta` returns `undefined`, `AcpAdapter` falls back to
+   * prepending the project brief to the first user prompt.
+   */
+  readonly systemPromptAppend?: {
+    /** Provider key for `buildPreviewPanelInstructions` (names this agent's rival browser tool). */
+    readonly previewPanelProvider?: PreviewPanelProvider;
+    /** Prefix before MCP tool names for this agent (e.g. `mcp_${serverName}_` for Antigravity). */
+    readonly mcpToolPrefix?: (serverName: string) => string;
+    /** Returns `_meta` entries carrying `append`, or `undefined` when unsupported by `initializeResult`. */
+    readonly buildSessionMeta: (
+      initializeResult: EffectAcpSchema.InitializeResponse,
+      append: string,
+    ) => Readonly<Record<string, unknown>> | undefined;
+  };
+  /**
    * The agent starts turns of its own between prompts, waking when its
    * background work finishes. Its output then is live: it opens a turn
    * instead of being dropped as replayed history. The extension ends the
@@ -688,6 +728,13 @@ export interface AcpProviderDescriptor<Settings extends AcpProviderSettings> {
   readonly classifyElicitationForm?: (
     request: AcpElicitationFormRequest,
   ) => AcpElicitationQuestions | undefined;
+  /**
+   * Skip sending `session/close` when tearing down the agent process.
+   * Antigravity treats `session/close` as a destructive cascade force-stop
+   * (`ForceStopCascadeTree`) that injects a permanent cancellation notice into
+   * the conversation and kills parked swarm workers.
+   */
+  readonly skipCloseSessionOnTeardown?: boolean;
   /**
    * The agent accepts `type: "http"` MCP servers in `session/new` /
    * `session/resume` / `session/load` even though its `initialize` answer
@@ -926,4 +973,35 @@ export interface AcpProviderDescriptor<Settings extends AcpProviderSettings> {
    */
   readonly resolveLatestVersion?: () => Effect.Effect<string | null, never, HttpClient.HttpClient>;
   readonly extensions?: AcpProviderExtensions;
+  /**
+   * Optional on-disk native swarm reader (board, roster, overview, and
+   * per-member transcripts). Works without a live session by reading from the
+   * coordinator's persisted conversation id.
+   */
+  readonly swarm?: {
+    readonly readState: (input: {
+      readonly sessionId: string;
+      readonly swarmId: string;
+      readonly sessionLive: boolean;
+      readonly postLimit?: number;
+      readonly aroundSeq?: number;
+      readonly scrubText?: (text: string) => string;
+    }) => Effect.Effect<SwarmSnapshot | undefined>;
+    readonly readMemberTranscript: (input: {
+      readonly sessionId: string;
+      readonly memberId: string;
+    }) => Effect.Effect<
+      | {
+          readonly childId: string;
+          readonly launch: {
+            readonly role: string;
+            readonly prompt: string;
+            readonly model?: string;
+          };
+          readonly entries: ReadonlyArray<ProviderSubagentTranscriptEntry>;
+          readonly truncated: boolean;
+        }
+      | undefined
+    >;
+  };
 }

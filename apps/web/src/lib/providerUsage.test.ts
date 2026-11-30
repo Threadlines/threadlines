@@ -70,6 +70,8 @@ describe("deriveProviderAccountUsagePresentation", () => {
           remainingPercent: 63,
           reachedLimit: false,
           warning: false,
+          elapsedPercent: 80,
+          paceDetail: "80% of the 5-hour window has passed",
         },
       ],
     });
@@ -117,6 +119,8 @@ describe("deriveProviderAccountUsagePresentation", () => {
           remainingPercent: 63,
           reachedLimit: false,
           warning: false,
+          elapsedPercent: 80,
+          paceDetail: "80% of the 5-hour window has passed",
         },
         {
           key: "secondary",
@@ -394,6 +398,8 @@ describe("deriveProviderAccountUsagePresentation", () => {
           remainingPercent: 63,
           reachedLimit: false,
           warning: false,
+          elapsedPercent: 80,
+          paceDetail: "80% of the 5-hour window has passed",
         },
       ],
     });
@@ -475,6 +481,8 @@ describe("deriveProviderAccountUsagePresentation", () => {
           remainingPercent: 69,
           reachedLimit: false,
           warning: false,
+          elapsedPercent: 49.3,
+          paceDetail: "49% of the 5-hour window has passed",
         },
         {
           key: "secondary",
@@ -535,6 +543,8 @@ describe("deriveProviderAccountUsagePresentation", () => {
         remainingPercent: 65,
         reachedLimit: false,
         warning: false,
+        elapsedPercent: 49.3,
+        paceDetail: "49% of the 5-hour window has passed",
       },
       {
         key: "secondary",
@@ -657,6 +667,8 @@ describe("deriveProviderAccountUsagePresentation", () => {
           remainingPercent: 0,
           reachedLimit: true,
           warning: true,
+          elapsedPercent: 33.3,
+          paceDetail: "33% of the 5-hour window has passed",
         },
         {
           key: "secondary",
@@ -716,6 +728,8 @@ describe("deriveProviderAccountUsagePresentation", () => {
           remainingPercent: 0,
           reachedLimit: true,
           warning: true,
+          elapsedPercent: 33.3,
+          paceDetail: "33% of the 5-hour window has passed",
         },
         {
           key: "secondary",
@@ -775,6 +789,8 @@ describe("deriveProviderAccountUsagePresentation", () => {
           remainingPercent: 58,
           reachedLimit: false,
           warning: false,
+          elapsedPercent: 33.3,
+          paceDetail: "33% of the 5-hour window has passed",
         },
         {
           key: "secondary",
@@ -873,7 +889,7 @@ describe("usageWindowElapsedPercent", () => {
     expect(detailAt(34)).toBe("34% used · ahead of pace · resets in 5d");
   });
 
-  it("keeps pace marks and ahead-of-pace copy on weekly windows, not 5h sessions", () => {
+  it("shows pace marks on 5h sessions while keeping ahead-of-pace copy on weekly windows", () => {
     const presentation = deriveProviderAccountUsagePresentation(
       {
         source: "grok-billing",
@@ -909,6 +925,8 @@ describe("usageWindowElapsedPercent", () => {
       expect.objectContaining({
         label: "Gemini (5h)",
         detail: "40% used · resets in 4h",
+        elapsedPercent: 20,
+        paceDetail: "20% of the 5-hour window has passed",
       }),
       expect.objectContaining({
         label: "Gemini (weekly)",
@@ -917,8 +935,6 @@ describe("usageWindowElapsedPercent", () => {
         paceDetail: "29% of the week has passed",
       }),
     ]);
-    expect(presentation?.windows[0]?.elapsedPercent).toBeUndefined();
-    expect(presentation?.windows[0]?.paceDetail).toBeUndefined();
   });
 });
 

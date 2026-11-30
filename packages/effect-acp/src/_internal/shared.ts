@@ -3,7 +3,7 @@ import * as Schema from "effect/Schema";
 import * as SchemaIssue from "effect/SchemaIssue";
 import { RpcClientError } from "effect/rpc";
 
-import * as AcpSchema from "../_generated/schema.gen.ts";
+import * as AcpSchema from "../schema.ts";
 import * as AcpError from "../errors.ts";
 const isError = Schema.is(AcpSchema.Error);
 const isAcpRequestError = Schema.is(AcpError.AcpRequestError);

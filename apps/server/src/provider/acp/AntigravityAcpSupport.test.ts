@@ -16,10 +16,12 @@ import {
   antigravityAgentProblem,
   antigravityModelsFromCatalog,
   antigravityModelsFromChoices,
+  antigravitySupportsSystemPromptAppend,
   extractAntigravityElicitationForm,
   isAntigravityCatalogComplete,
   isAntigravityPlanFileEdit,
   isLegacyAntigravityServerPath,
+  makeAntigravityDescriptor,
   nextAntigravityCatalog,
   parseAntigravitySignInUrl,
   probeAntigravityModelOptions,
@@ -510,5 +512,60 @@ describe("Antigravity audit improvements", () => {
     } finally {
       await NodeFS.rm(dir, { recursive: true, force: true });
     }
+  });
+
+  it("detects _meta.antigravity.systemPrompt.append and builds session setup _meta only when advertised", () => {
+    const supported: EffectAcpSchema.InitializeResponse = {
+      protocolVersion: 1,
+      agentCapabilities: {
+        _meta: {
+          antigravity: {
+            systemPrompt: { append: true },
+          },
+        },
+      },
+    };
+    const unsupported: EffectAcpSchema.InitializeResponse = {
+      protocolVersion: 1,
+      agentCapabilities: {},
+    };
+    const disabled: EffectAcpSchema.InitializeResponse = {
+      protocolVersion: 1,
+      agentCapabilities: {
+        _meta: {
+          antigravity: {
+            systemPrompt: { append: false },
+          },
+        },
+      },
+    };
+
+    expect(antigravitySupportsSystemPromptAppend(supported)).toBe(true);
+    expect(antigravitySupportsSystemPromptAppend(unsupported)).toBe(false);
+    expect(antigravitySupportsSystemPromptAppend(disabled)).toBe(false);
+
+    const descriptor = makeAntigravityDescriptor({
+      paths: {
+        profileDir: "/tmp/antigravity-profile",
+        tempRoot: "/tmp/antigravity-temp",
+      },
+      runtime: undefined,
+      releases: undefined,
+      signIn: { method: "oauth-personal", project: "", location: "", key: "" },
+    });
+    expect(descriptor.systemPromptAppend?.previewPanelProvider).toBe("antigravity");
+    expect(descriptor.systemPromptAppend?.mcpToolPrefix?.("threadlines_browser")).toBe(
+      "mcp_threadlines_browser_",
+    );
+    expect(descriptor.systemPromptAppend?.buildSessionMeta(supported, "Follow rules.")).toEqual({
+      antigravity: { systemPrompt: { append: "Follow rules." } },
+    });
+    expect(descriptor.systemPromptAppend?.buildSessionMeta(supported, "   ")).toBeUndefined();
+    expect(
+      descriptor.systemPromptAppend?.buildSessionMeta(unsupported, "Follow rules."),
+    ).toBeUndefined();
+    expect(
+      descriptor.systemPromptAppend?.buildSessionMeta(disabled, "Follow rules."),
+    ).toBeUndefined();
   });
 });

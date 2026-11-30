@@ -22,6 +22,9 @@ const emitThoughts = process.env.T3_ACP_EMIT_THOUGHTS === "1";
 // then a cent and a half more each turn) and fx's per-turn usage on the result.
 const reportUsage = process.env.T3_ACP_REPORT_USAGE === "1";
 const advertiseHttpMcp = process.env.T3_ACP_ADVERTISE_HTTP_MCP === "1";
+const advertiseAdditionalDirectories = process.env.T3_ACP_ADVERTISE_ADDITIONAL_DIRECTORIES === "1";
+const advertiseResume = process.env.T3_ACP_ADVERTISE_RESUME === "1";
+const advertiseSystemPromptAppend = process.env.T3_ACP_ADVERTISE_SYSTEM_PROMPT_APPEND === "1";
 const emitAskQuestion = process.env.T3_ACP_EMIT_ASK_QUESTION === "1";
 const failSetConfigOption = process.env.T3_ACP_FAIL_SET_CONFIG_OPTION === "1";
 // Refuses every option change until the user signs in.
@@ -274,6 +277,17 @@ const program = Effect.gen(function* () {
         agentCapabilities: {
           loadSession: true,
           ...(advertiseHttpMcp ? { mcpCapabilities: { http: true } } : {}),
+          ...(advertiseResume || advertiseAdditionalDirectories
+            ? {
+                sessionCapabilities: {
+                  ...(advertiseResume ? { resume: {} } : {}),
+                  ...(advertiseAdditionalDirectories ? { additionalDirectories: {} } : {}),
+                },
+              }
+            : {}),
+          ...(advertiseSystemPromptAppend
+            ? { _meta: { antigravity: { systemPrompt: { append: true } } } }
+            : {}),
           ...(authUntilSignedIn ? { auth: { logout: {} } } : {}),
         },
         ...(authRequired || authUntilSignedIn
@@ -363,6 +377,15 @@ const program = Effect.gen(function* () {
               configOptions: configOptions(),
             }),
           ),
+  );
+
+  yield* agent.handleResumeSession(() =>
+    failLoadSession
+      ? Effect.fail(AcpError.AcpRequestError.invalidParams("Session not found", {}))
+      : Effect.succeed({
+          modes: modeState(),
+          configOptions: configOptions(),
+        }),
   );
 
   yield* agent.handleSetSessionConfigOption((request) =>

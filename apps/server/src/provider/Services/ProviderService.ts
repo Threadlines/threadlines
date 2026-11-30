@@ -43,6 +43,9 @@ import type {
   ProviderCommandOutputResult,
   ProviderSubagentTranscriptInput,
   ProviderSubagentTranscriptResult,
+  SwarmReadMemberTranscriptInput,
+  SwarmReadStateInput,
+  SwarmReadStateResult,
   ProviderTurnStartResult,
   OrchestrationWorkflowRun,
   WorkflowCommandLocation,
@@ -440,6 +443,22 @@ export interface ProviderServiceShape {
    */
   readonly readSubagentTranscript: (
     input: ProviderSubagentTranscriptInput,
+  ) => Effect.Effect<ProviderSubagentTranscriptResult, ProviderServiceError>;
+
+  /**
+   * Read on-disk native swarm snapshots for a thread without starting stopped
+   * sessions. Returns an empty list when no provider on the thread has a swarm.
+   */
+  readonly readSwarmState: (
+    input: SwarmReadStateInput,
+  ) => Effect.Effect<SwarmReadStateResult, ProviderServiceError>;
+
+  /**
+   * Read one swarm member's transcript by stable `(swarmId, memberId)` without
+   * starting a stopped coordinator session.
+   */
+  readonly readSwarmMemberTranscript: (
+    input: SwarmReadMemberTranscriptInput,
   ) => Effect.Effect<ProviderSubagentTranscriptResult, ProviderServiceError>;
 
   /**

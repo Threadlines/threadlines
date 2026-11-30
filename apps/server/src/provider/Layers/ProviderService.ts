@@ -30,6 +30,9 @@ import {
   ProviderSubagentInputRequest,
   ProviderCommandOutputInput,
   ProviderSubagentTranscriptInput,
+  SwarmReadMemberTranscriptInput,
+  SwarmReadStateInput,
+  type SwarmSnapshot,
   ProviderSteerTurnInput,
   ProviderStopSessionInput,
   ThreadGoalStatus,
@@ -3525,6 +3528,115 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
     );
   });
 
+  const resolveSwarmTargets = (threadId: ThreadId) =>
+    Effect.gen(function* () {
+      const keys = yield* threadSessionKeys(threadId);
+      const targets: Array<{
+        readonly sessionKey: ThreadId;
+        readonly adapter: ProviderAdapterShape<ProviderAdapterError>;
+        readonly resumeCursor: unknown;
+      }> = [];
+      const seenKeys = new Set<string>();
+      for (const sessionKey of keys) {
+        if (seenKeys.has(sessionKey)) continue;
+        seenKeys.add(sessionKey);
+        const binding = Option.getOrUndefined(
+          yield* directory.getBinding(sessionKey).pipe(Effect.orElseSucceed(() => Option.none())),
+        );
+        if (binding !== undefined) {
+          const adapter = yield* Effect.gen(function* () {
+            const instanceId = yield* requireBindingInstanceId(
+              "ProviderService.resolveSwarmTargets",
+              binding,
+            );
+            return yield* registry.getByInstance(instanceId);
+          }).pipe(Effect.orElseSucceed(() => undefined));
+          if (adapter?.swarm !== undefined) {
+            targets.push({ sessionKey, adapter, resumeCursor: binding.resumeCursor });
+          }
+          continue;
+        }
+        // In-flight session whose persisted binding has not flushed yet.
+        const entries = yield* getAdapterEntries.pipe(Effect.orElseSucceed(() => []));
+        for (const [, adapter] of entries) {
+          if (adapter.swarm === undefined) continue;
+          const live = yield* adapter
+            .hasSession(sessionKey)
+            .pipe(Effect.orElseSucceed(() => false));
+          if (live) {
+            targets.push({ sessionKey, adapter, resumeCursor: undefined });
+            break;
+          }
+        }
+      }
+      return targets;
+    });
+
+  const readSwarmState: ProviderServiceShape["readSwarmState"] = Effect.fn("readSwarmState")(
+    function* (rawInput) {
+      const input = yield* decodeInputOrValidationError({
+        operation: "ProviderService.readSwarmState",
+        schema: SwarmReadStateInput,
+        payload: rawInput,
+      });
+      const targets = yield* resolveSwarmTargets(input.threadId);
+      const swarms: Array<SwarmSnapshot> = [];
+      const seenSwarmIds = new Set<string>();
+      const scrubText = (value: string) => secretScrubber.scrubText(value).text;
+      for (const target of targets) {
+        const readState = target.adapter.swarm?.readState;
+        if (readState === undefined) continue;
+        const snapshot = yield* readState({
+          threadId: target.sessionKey,
+          resumeCursor: target.resumeCursor,
+          ...(input.swarmId !== undefined ? { swarmId: input.swarmId } : {}),
+          ...(input.postLimit !== undefined ? { postLimit: input.postLimit } : {}),
+          ...(input.aroundSeq !== undefined ? { aroundSeq: input.aroundSeq } : {}),
+          scrubText,
+        }).pipe(Effect.orElseSucceed(() => undefined));
+        if (snapshot !== undefined && !seenSwarmIds.has(snapshot.swarmId)) {
+          seenSwarmIds.add(snapshot.swarmId);
+          swarms.push(snapshot);
+        }
+      }
+      return { swarms };
+    },
+  );
+
+  const readSwarmMemberTranscript: ProviderServiceShape["readSwarmMemberTranscript"] = Effect.fn(
+    "readSwarmMemberTranscript",
+  )(function* (rawInput) {
+    const input = yield* decodeInputOrValidationError({
+      operation: "ProviderService.readSwarmMemberTranscript",
+      schema: SwarmReadMemberTranscriptInput,
+      payload: rawInput,
+    });
+    const targets = yield* resolveSwarmTargets(input.threadId);
+    for (const target of targets) {
+      const swarmApi = target.adapter.swarm;
+      if (swarmApi === undefined) continue;
+      // Only route to the exact session key whose swarm matches `swarmId`
+      // (`<sessionKey>::<acpSessionId>`, where `<acpSessionId>` has no `::`).
+      const prefix = `${target.sessionKey}::`;
+      if (!input.swarmId.startsWith(prefix) || input.swarmId.slice(prefix.length).includes("::")) {
+        continue;
+      }
+      return yield* swarmApi.readMemberTranscript({
+        threadId: target.sessionKey,
+        resumeCursor: target.resumeCursor,
+        swarmId: input.swarmId,
+        memberId: input.memberId,
+        ...(input.limit !== undefined ? { limit: input.limit } : {}),
+        ...(input.offset !== undefined ? { offset: input.offset } : {}),
+        ...(input.fromEnd !== undefined ? { fromEnd: input.fromEnd } : {}),
+      });
+    }
+    return yield* toValidationError(
+      "ProviderService.readSwarmMemberTranscript",
+      "That swarm is not on this thread.",
+    );
+  });
+
   const readCommandOutput: ProviderServiceShape["readCommandOutput"] = Effect.fn(
     "readCommandOutput",
   )(function* (rawInput) {
@@ -4070,6 +4182,8 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
     getInstanceInfo,
     rollbackConversation,
     readSubagentTranscript,
+    readSwarmState,
+    readSwarmMemberTranscript,
     readCommandOutput,
     agentSession,
     sendSubagentInput,

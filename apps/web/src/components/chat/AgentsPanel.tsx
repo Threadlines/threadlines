@@ -2,10 +2,18 @@ import type {
   EnvironmentId,
   OrchestrationWorkflowRun,
   ProviderInstanceId,
+  SwarmSnapshot,
   ThreadId,
   TurnId,
 } from "@threadlines/contracts";
-import { ChevronDownIcon, ChevronUpIcon, SquareIcon, WorkflowIcon, XIcon } from "lucide-react";
+import {
+  ChevronDownIcon,
+  ChevronUpIcon,
+  NetworkIcon,
+  SquareIcon,
+  WorkflowIcon,
+  XIcon,
+} from "lucide-react";
 import {
   memo,
   useCallback,
@@ -29,11 +37,15 @@ import { formatElapsedDurationLabel } from "../../timestampFormat";
 import { cn } from "~/lib/utils";
 import {
   selectAgentsPanelAgent,
+  selectAgentsPanelSwarm,
   selectAgentsPanelWorkflow,
   useAgentsPanelWorkEntries,
   useSelectedAgentId,
+  useSelectedSwarm,
   useSelectedWorkflow,
 } from "../../agentsPanelStore";
+import { SwarmPanel, formatSwarmSummaryMeta } from "./SwarmPanel";
+import { readSwarmState } from "./swarmClient";
 import { WorkflowRunPanel } from "./WorkflowRunPanel";
 import {
   formatWorkflowClock,
@@ -71,6 +83,7 @@ import { StrandArt, useStrandLayout, type MeasuredStrandRow } from "./StrandArt"
 
 const EMPTY_WORK_ENTRIES: ReadonlyArray<WorkLogEntry> = [];
 const EMPTY_WORKFLOW_RUNS: ReadonlyArray<OrchestrationWorkflowRun> = [];
+const EMPTY_SWARMS: ReadonlyArray<SwarmSnapshot> = [];
 const noopStopWorkflow = () => {};
 const NO_KEYS: ReadonlySet<string> = new Set();
 
@@ -118,6 +131,9 @@ export interface AgentsPanelProps {
   /** Set when the panel renders inside the sidebar's tab strip, which already
    *  carries the window chrome, the panel's name and its dismissal. */
   embedded?: boolean;
+  /** False while the Agents tab is kept mounted but hidden in the right panel,
+   *  pausing background swarm polling. Defaults to true. */
+  visible?: boolean;
   /** The thread's workflow runs: listed here, and opened into WorkflowRunPanel. */
   workflowRuns?: ReadonlyArray<OrchestrationWorkflowRun> | undefined;
   onStopWorkflowRun?: ((taskId: string) => void) | undefined;
@@ -563,6 +579,216 @@ function WorkflowRow({
   );
 }
 
+/**
+ * Serialized on-disk swarm reader for the active thread. Chains the next poll
+ * only after the previous request settles, pauses while hidden or stopped, and
+ * discards responses from a previous `(environmentId, threadId)`.
+ */
+function useThreadSwarms(input: {
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly visible: boolean;
+  readonly turnInFlight: boolean;
+  readonly selectedSwarmId: string | null;
+  readonly aroundSeq: number | null;
+}) {
+  const { environmentId, threadId, visible, turnInFlight, selectedSwarmId, aroundSeq } = input;
+  const [state, setState] = useState<{
+    readonly key: string;
+    readonly swarms: ReadonlyArray<SwarmSnapshot>;
+  }>({ key: `${environmentId}:${threadId}`, swarms: EMPTY_SWARMS });
+  const [refreshNonce, setRefreshNonce] = useState(0);
+  const currentKey = `${environmentId}:${threadId}`;
+  const swarms = state.key === currentKey ? state.swarms : EMPTY_SWARMS;
+  const swarmsRef = useRef(swarms);
+  swarmsRef.current = swarms;
+
+  const refresh = useCallback(() => {
+    setRefreshNonce((n) => n + 1);
+  }, []);
+
+  useEffect(() => {
+    if (!visible) return;
+    let cancelled = false;
+    let inFlight = false;
+    let pendingRerun = false;
+    let requestSeq = 0;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const clearTimer = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
+
+    const nextPollDelay = (latest: ReadonlyArray<SwarmSnapshot>): number | null => {
+      if (latest.some((swarm) => swarm.sessionLive && swarm.activeWorkerCount > 0)) {
+        return 2_000;
+      }
+      if (latest.some((swarm) => swarm.sessionLive)) {
+        return selectedSwarmId !== null ? 6_000 : 10_000;
+      }
+      // Poll while any turn is in flight so a room participant's first swarm is
+      // discovered even when the primary thread provider is not Antigravity.
+      if (turnInFlight) {
+        return 3_000;
+      }
+      return null;
+    };
+
+    const run = async () => {
+      clearTimer();
+      if (cancelled || (typeof document !== "undefined" && document.visibilityState === "hidden")) {
+        return;
+      }
+      if (inFlight) {
+        pendingRerun = true;
+        return;
+      }
+      inFlight = true;
+      const mySeq = ++requestSeq;
+      let latest = swarmsRef.current;
+      try {
+        const result = await readSwarmState({
+          environmentId,
+          threadId,
+          ...(aroundSeq !== null && selectedSwarmId !== null
+            ? { swarmId: selectedSwarmId, aroundSeq }
+            : {}),
+        });
+        if (cancelled || mySeq !== requestSeq) return;
+        if (aroundSeq !== null && selectedSwarmId !== null && swarmsRef.current.length > 1) {
+          // Merge the narrowed `aroundSeq` snapshot without dropping other room swarms.
+          const updated = result.swarms[0];
+          latest = updated
+            ? swarmsRef.current.map((entry) =>
+                entry.swarmId === updated.swarmId ? updated : entry,
+              )
+            : swarmsRef.current;
+        } else {
+          latest = result.swarms;
+        }
+        setState({ key: currentKey, swarms: latest });
+      } catch {
+        if (cancelled || mySeq !== requestSeq) return;
+      } finally {
+        inFlight = false;
+      }
+      if (cancelled) return;
+      if (pendingRerun) {
+        pendingRerun = false;
+        void run();
+        return;
+      }
+      const delay = nextPollDelay(latest);
+      if (delay !== null) {
+        timer = setTimeout(() => {
+          void run();
+        }, delay);
+      }
+    };
+
+    void run();
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        clearTimer();
+        pendingRerun = false;
+      } else {
+        void run();
+      }
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
+
+    return () => {
+      cancelled = true;
+      clearTimer();
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
+    };
+  }, [
+    aroundSeq,
+    currentKey,
+    environmentId,
+    refreshNonce,
+    selectedSwarmId,
+    threadId,
+    turnInFlight,
+    visible,
+  ]);
+
+  return { swarms, refresh };
+}
+
+/** An Antigravity swarm on the turn's line: a square node like a workflow's,
+ *  opening its own view. */
+function SwarmRow({
+  environmentId,
+  threadId,
+  swarm,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly swarm: SwarmSnapshot;
+}) {
+  const live = swarm.sessionLive && swarm.activeWorkerCount > 0;
+  const title = swarm.title ?? "Swarm";
+  const detailId = useId();
+  return (
+    <div
+      className="relative"
+      data-agents-panel-swarm={swarm.swarmId}
+      {...strandRowProps({
+        key: `swarm:${swarm.swarmId}`,
+        kind: "agent",
+        lane: 1,
+        state: live ? "running" : "completed",
+        shape: "square",
+        nodeOffset: 16,
+      })}
+    >
+      <button
+        type="button"
+        className={ROW_BUTTON_CLASS}
+        style={{ paddingLeft: 44 }}
+        aria-label={`Open ${title} swarm`}
+        aria-describedby={detailId}
+        onClick={() =>
+          selectAgentsPanelSwarm({
+            environmentId,
+            threadId,
+            swarmId: swarm.swarmId,
+            tab: "overview",
+            memberId: null,
+            boardMemberFilter: null,
+            boardChannelFilter: null,
+            highlightSeq: null,
+          })
+        }
+      >
+        <span className="flex min-w-0 items-center gap-1.5">
+          <NetworkIcon aria-hidden="true" className="size-3 shrink-0 text-muted-foreground" />
+          <span className="min-w-0 truncate text-[13px] leading-[18px] font-medium text-foreground">
+            {title}
+          </span>
+        </span>
+        <span />
+        <span
+          id={detailId}
+          className="col-span-2 block truncate text-[12px] leading-4 text-muted-foreground"
+        >
+          {swarm.sessionLive ? "Swarm · " : "Swarm, last recorded · "}
+          <span className={cn(live && "text-foreground")}>{formatSwarmSummaryMeta(swarm)}</span>
+        </span>
+      </button>
+    </div>
+  );
+}
+
 function HeadingRow({
   rowKey,
   kind = "heading",
@@ -602,6 +828,7 @@ export const AgentsPanel = memo(function AgentsPanel({
   hydrated = true,
   threadCwd,
   embedded = false,
+  visible = true,
   workflowRuns = EMPTY_WORKFLOW_RUNS,
   onStopWorkflowRun,
   onStopBackgroundRun,
@@ -610,8 +837,26 @@ export const AgentsPanel = memo(function AgentsPanel({
 }: AgentsPanelProps) {
   const selectedAgentId = useSelectedAgentId();
   const selectedWorkflow = useSelectedWorkflow();
+  const rawSelectedSwarm = useSelectedSwarm();
+  const selectedSwarm =
+    rawSelectedSwarm &&
+    rawSelectedSwarm.environmentId === environmentId &&
+    rawSelectedSwarm.threadId === threadId
+      ? rawSelectedSwarm
+      : null;
   const selectedRun = selectedWorkflow
     ? workflowRuns.find((run) => run.taskId === selectedWorkflow.taskId)
+    : undefined;
+  const { swarms, refresh: refreshSwarms } = useThreadSwarms({
+    environmentId,
+    threadId,
+    visible,
+    turnInFlight,
+    selectedSwarmId: selectedSwarm?.swarmId ?? null,
+    aroundSeq: selectedSwarm?.highlightSeq ?? null,
+  });
+  const selectedSwarmSnapshot = selectedSwarm
+    ? swarms.find((entry) => entry.swarmId === selectedSwarm.swarmId)
     : undefined;
   const providers = useServerProviders();
 
@@ -725,7 +970,12 @@ export const AgentsPanel = memo(function AgentsPanel({
     hiddenEarlier.length,
     turnInFlight ? "live" : "idle",
     // The list unmounts while a drill-in covers it; coming back must measure.
-    selectedSubagent !== null || selectedRun !== undefined ? "covered" : "shown",
+    selectedSubagent !== null || selectedRun !== undefined || selectedSwarmSnapshot !== undefined
+      ? "covered"
+      : "shown",
+    ...swarms.map(
+      (swarm) => `swarm:${swarm.swarmId}:${swarm.sessionLive && swarm.activeWorkerCount > 0}`,
+    ),
     [...landed].join(","),
   ].join(" ");
   const strands = useStrandLayout(listRef, structureKey, (rows) =>
@@ -769,6 +1019,27 @@ export const AgentsPanel = memo(function AgentsPanel({
       ? { agentThreadId: parent.item.agentThreadId, name: parent.name }
       : null;
   }, [branches, earlierBranches, selectedSubagent]);
+
+  if (selectedSwarm && selectedSwarmSnapshot) {
+    return (
+      <div
+        className={cn("flex h-full w-full min-h-0 flex-col bg-rail", !embedded && "drag-region")}
+        data-agents-panel="swarm-drill-in"
+      >
+        <SwarmPanel
+          key={selectedSwarmSnapshot.swarmId}
+          environmentId={environmentId}
+          threadId={threadId}
+          swarm={selectedSwarmSnapshot}
+          selection={selectedSwarm}
+          cwd={threadCwd ?? undefined}
+          visible={visible}
+          onBack={() => selectAgentsPanelSwarm(null)}
+          onRefresh={refreshSwarms}
+        />
+      </div>
+    );
+  }
 
   // A workflow run takes the whole panel too: its header carries its name,
   // Stop, and the way back to the list.
@@ -842,12 +1113,12 @@ export const AgentsPanel = memo(function AgentsPanel({
   const modelLabelFor = (item: SubagentProgressItem) =>
     resolveSubagentModelLabel(providers, item.model);
   const waitingOn = providerDisplayLabel(providerLabel);
-  const showTurn = turnEntries.length > 0 || turnInFlight;
-  const neverRan = !overview.hasAny && !turnInFlight;
+  const showTurn = turnEntries.length > 0 || swarms.length > 0 || turnInFlight;
+  const neverRan = !overview.hasAny && swarms.length === 0 && !turnInFlight;
 
   return (
     <section
-      className="flex h-full min-h-0 flex-col bg-rail"
+      className="flex h-full w-full min-h-0 flex-col bg-rail"
       aria-label="Agents"
       data-agents-panel="tree"
     >
@@ -904,7 +1175,7 @@ export const AgentsPanel = memo(function AgentsPanel({
         ) : (
           <div ref={listRef} className="relative pt-1 pb-2.5" data-agents-panel-list="true">
             {showTurn ? (
-              turnEntries.length === 0 ? (
+              turnEntries.length === 0 && swarms.length === 0 ? (
                 <HeadingRow
                   rowKey="turn"
                   kind="alone"
@@ -953,6 +1224,14 @@ export const AgentsPanel = memo(function AgentsPanel({
                 </HeadingRow>
               )
             ) : null}
+            {swarms.map((swarm) => (
+              <SwarmRow
+                key={swarm.swarmId}
+                environmentId={environmentId}
+                threadId={threadId}
+                swarm={swarm}
+              />
+            ))}
             {turnEntries.map((entry) =>
               entry.kind === "agent" ? (
                 <AgentRow

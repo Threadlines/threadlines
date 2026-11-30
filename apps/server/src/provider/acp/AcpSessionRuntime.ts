@@ -142,6 +142,24 @@ export interface AcpSessionRuntimeOptions {
   readonly mcpServers?: ReadonlyArray<EffectAcpSchema.McpServer>;
   /** Pass `type: "http"` MCP servers even when `initialize` omits `mcpCapabilities.http`. */
   readonly assumeHttpMcp?: boolean;
+  /** Skip `session/close` during scope teardown (see `AcpProviderDescriptor.skipCloseSessionOnTeardown`). */
+  readonly skipCloseSessionOnTeardown?: boolean;
+  /**
+   * Builds per-session `_meta` (e.g. `systemPrompt.append`) and `additionalDirectories`
+   * once `initialize` capabilities and attached MCP servers are known, right before
+   * `session/new`, `session/load`, or `session/resume`.
+   */
+  readonly resolveSessionSetup?: (context: {
+    readonly initializeResult: EffectAcpSchema.InitializeResponse;
+    readonly attachedMcpServerNames: ReadonlySet<string>;
+    readonly supportsAdditionalDirectories: boolean;
+  }) =>
+    | {
+        readonly meta?: Readonly<Record<string, unknown>>;
+        readonly additionalDirectories?: ReadonlyArray<string>;
+        readonly systemPromptApplied?: boolean;
+      }
+    | undefined;
   /** Each line the agent writes to stderr (see `AcpClientOptions.onStderrLine`). */
   readonly onStderrLine?: (line: string) => Effect.Effect<void, never>;
   /**
@@ -227,6 +245,10 @@ export interface AcpSessionRuntimeStartResult {
   readonly modelConfigId: string | undefined;
   /** Names of MCP servers actually passed in `session/new`, `session/resume`, or `session/load`. */
   readonly attachedMcpServerNames: ReadonlyArray<string>;
+  /** True when standing system instructions were sent via session setup `_meta`. */
+  readonly systemPromptApplied?: boolean;
+  /** Extra workspace directories actually passed in `session/new`, `session/resume`, or `session/load`. */
+  readonly additionalDirectoriesApplied?: ReadonlyArray<string>;
   /**
    * Set when a `resumeSessionId` was asked for but the agent could not reopen
    * it, so this is a fresh session without the earlier conversation.
@@ -915,6 +937,34 @@ const makeAcpSessionRuntime = (
         initializeResult.agentCapabilities?.mcpCapabilities,
         options.assumeHttpMcp === true,
       );
+      const attachedMcpServerNames = mcpServers.map((server) => server.name);
+      const supportsAdditionalDirectories =
+        initializeResult.agentCapabilities?.sessionCapabilities?.additionalDirectories !==
+          undefined &&
+        initializeResult.agentCapabilities?.sessionCapabilities?.additionalDirectories !== null;
+      const sessionSetup = options.resolveSessionSetup?.({
+        initializeResult,
+        attachedMcpServerNames: new Set(attachedMcpServerNames),
+        supportsAdditionalDirectories,
+      });
+      const sessionMeta =
+        sessionSetup?.meta !== undefined && Object.keys(sessionSetup.meta).length > 0
+          ? { ...sessionSetup.meta }
+          : undefined;
+      const additionalDirectories =
+        supportsAdditionalDirectories &&
+        sessionSetup?.additionalDirectories !== undefined &&
+        sessionSetup.additionalDirectories.length > 0
+          ? [...new Set(sessionSetup.additionalDirectories.filter((dir) => dir.trim().length > 0))]
+          : undefined;
+      const systemPromptApplied =
+        sessionSetup?.systemPromptApplied === true && sessionMeta !== undefined;
+      const sessionExtraFields = {
+        ...(sessionMeta !== undefined ? { _meta: sessionMeta } : {}),
+        ...(additionalDirectories !== undefined && additionalDirectories.length > 0
+          ? { additionalDirectories }
+          : {}),
+      };
 
       let sessionId: string;
       let sessionSetupResult:
@@ -933,6 +983,7 @@ const makeAcpSessionRuntime = (
           sessionId: reopenSessionId,
           cwd: options.cwd,
           mcpServers,
+          ...sessionExtraFields,
         } satisfies EffectAcpSchema.LoadSessionRequest & EffectAcpSchema.ResumeSessionRequest;
         // `session/resume` reopens without replaying the conversation, which
         // `session/load` streams back update by update; prefer it when offered.
@@ -963,6 +1014,7 @@ const makeAcpSessionRuntime = (
           const createPayload = {
             cwd: options.cwd,
             mcpServers,
+            ...sessionExtraFields,
           } satisfies EffectAcpSchema.NewSessionRequest;
           const created = yield* runLoggedRequest(
             "session/new",
@@ -976,6 +1028,7 @@ const makeAcpSessionRuntime = (
         const createPayload = {
           cwd: options.cwd,
           mcpServers,
+          ...sessionExtraFields,
         } satisfies EffectAcpSchema.NewSessionRequest;
         const created = yield* runLoggedRequest(
           "session/new",
@@ -1007,7 +1060,11 @@ const makeAcpSessionRuntime = (
         initializeResult,
         sessionSetupResult,
         modelConfigId: extractModelConfigId(sessionSetupResult),
-        attachedMcpServerNames: mcpServers.map((server) => server.name),
+        attachedMcpServerNames,
+        ...(systemPromptApplied ? { systemPromptApplied: true } : {}),
+        ...(additionalDirectories !== undefined && additionalDirectories.length > 0
+          ? { additionalDirectoriesApplied: additionalDirectories }
+          : {}),
         ...(resumeFailure !== undefined ? { resumeFailure } : {}),
       } satisfies AcpStartedState;
       return nextState;
@@ -1019,6 +1076,7 @@ const makeAcpSessionRuntime = (
     yield* Scope.addFinalizer(
       runtimeScope,
       Effect.gen(function* () {
+        if (options.skipCloseSessionOnTeardown === true) return;
         const state = yield* Ref.get(startStateRef);
         if (state._tag !== "Started") return;
         const close = state.result.initializeResult.agentCapabilities?.sessionCapabilities?.close;

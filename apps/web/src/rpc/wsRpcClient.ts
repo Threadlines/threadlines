@@ -275,6 +275,10 @@ export interface WsRpcClient {
       typeof WS_METHODS.serverReadWorkflowAgentTranscript
     >;
     readonly saveWorkflowCommand: RpcUnaryMethod<typeof WS_METHODS.serverSaveWorkflowCommand>;
+    readonly readSwarmState: RpcUnaryMethod<typeof WS_METHODS.serverReadSwarmState>;
+    readonly readSwarmMemberTranscript: RpcUnaryMethod<
+      typeof WS_METHODS.serverReadSwarmMemberTranscript
+    >;
     readonly sendSubagentInput: (
       input: ProviderSubagentInputRequest,
     ) => Promise<ProviderSubagentInputResult>;
@@ -1036,6 +1040,10 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
         transport.request((client) => client[WS_METHODS.serverReadWorkflowAgentTranscript](input)),
       saveWorkflowCommand: (input) =>
         transport.request((client) => client[WS_METHODS.serverSaveWorkflowCommand](input)),
+      readSwarmState: (input) =>
+        transport.request((client) => client[WS_METHODS.serverReadSwarmState](input)),
+      readSwarmMemberTranscript: (input) =>
+        transport.request((client) => client[WS_METHODS.serverReadSwarmMemberTranscript](input)),
       sendSubagentInput: (input) =>
         transport.request((client) => client[WS_METHODS.serverSendSubagentInput](input)),
       listExternalProviderThreads: (input) =>

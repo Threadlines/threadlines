@@ -69,6 +69,7 @@ import * as DesktopWindowDrag from "./window/DesktopWindowDrag.ts";
 import * as DesktopThemeAppearance from "./window/DesktopThemeAppearance.ts";
 import * as DesktopWindow from "./window/DesktopWindow.ts";
 import * as DesktopStartupFailurePrompt from "./window/DesktopStartupFailurePrompt.ts";
+import * as DesktopStartupStatusWindow from "./window/DesktopStartupStatusWindow.ts";
 import * as DesktopStatusIndicator from "./window/DesktopStatusIndicator.ts";
 import {
   readDesktopUserDataConfigFromEnv,
@@ -76,7 +77,10 @@ import {
   resolveDesktopUserDataPath,
 } from "./app/desktopUserData.ts";
 import {
+  formatHandoffAck,
+  isHandoffAcknowledged,
   readSingleInstanceGateConfigFromEnv,
+  resolveHandoffAckPath,
   resolvePrimaryReadinessProbeUrl,
   resolveServerRuntimeStatePath,
   shouldRequestSingleInstanceLock,
@@ -96,44 +100,53 @@ runAppImageCommandIfAsked({
 // sandboxed helper processes (GPU, network service) at ready with sandbox
 // profiles derived from the then-current userData path, and the async startup
 // effect below loses that race. See desktopUserData.ts.
-Electron.app.setPath(
-  "userData",
-  resolveDesktopUserDataPath({
-    location: resolveDesktopUserDataLocation({
-      platform: process.platform,
-      homeDirectory: NodeOS.homedir(),
-      config: readDesktopUserDataConfigFromEnv(process.env),
-      path: NodePath,
-    }),
+const resolvedUserDataPath = resolveDesktopUserDataPath({
+  location: resolveDesktopUserDataLocation({
+    platform: process.platform,
+    homeDirectory: NodeOS.homedir(),
+    config: readDesktopUserDataConfigFromEnv(process.env),
     path: NodePath,
-    directoryExists: NodeFS.existsSync,
   }),
-);
+  path: NodePath,
+  directoryExists: NodeFS.existsSync,
+});
+Electron.app.setPath("userData", resolvedUserDataPath);
 
 // Ordering matters: Electron scopes the single-instance lock to the current
 // userData path and creates that directory as it acquires the lock, so the
 // request has to come after the setPath above. Asking first would both lock the
 // wrong path and pre-create a directory the legacy-directory probe reads.
+const handoffRequestedAt = Date.now();
 const isPrimaryInstance = shouldRequestSingleInstanceLock(
   readSingleInstanceGateConfigFromEnv(process.env),
 )
   ? Electron.app.requestSingleInstanceLock()
   : true;
 
-// How long a denied launch waits for the primary's backend to answer before
-// concluding the primary is wedged rather than merely busy.
+// How long a denied launch waits for the primary's backend or second-instance
+// listener to answer before concluding the primary is wedged rather than busy.
 const PRIMARY_READINESS_PROBE_TIMEOUT_MS = 2500;
+const HANDOFF_ACK_POLL_INTERVAL_MS = 50;
 
-/**
- * A denied secondary launch's whole job. Losing the lock already told the
- * primary to raise its window, so when that primary is demonstrably healthy the
- * right behavior is the silent hand-off every single-instance app does. The
- * dialog is reserved for the case it was designed for — a primary that holds
- * the lock but does not answer — because `showErrorBox` blocks this process
- * until dismissed, and a dialog nobody notices would otherwise leave an idle
- * Threadlines lingering in Task Manager.
- */
-async function exitAfterSecondaryInstanceHandoff(): Promise<void> {
+function readHandoffAckFile(): string | undefined {
+  try {
+    return NodeFS.readFileSync(resolveHandoffAckPath(resolvedUserDataPath, NodePath), "utf8");
+  } catch {
+    return undefined;
+  }
+}
+
+async function waitForPrimaryHandoffAck(deadlineMs: number): Promise<boolean> {
+  while (Date.now() < deadlineMs) {
+    if (isHandoffAcknowledged(readHandoffAckFile(), handoffRequestedAt)) {
+      return true;
+    }
+    await new Promise((resolve) => setTimeout(resolve, HANDOFF_ACK_POLL_INTERVAL_MS));
+  }
+  return isHandoffAcknowledged(readHandoffAckFile(), handoffRequestedAt);
+}
+
+async function probePrimaryReadiness(timeoutMs: number): Promise<boolean> {
   const probeUrl = resolvePrimaryReadinessProbeUrl(
     (() => {
       try {
@@ -150,20 +163,48 @@ async function exitAfterSecondaryInstanceHandoff(): Promise<void> {
       }
     })(),
   );
-
-  let primaryIsHealthy = false;
-  if (probeUrl !== undefined) {
-    try {
-      const response = await fetch(probeUrl, {
-        signal: AbortSignal.timeout(PRIMARY_READINESS_PROBE_TIMEOUT_MS),
-      });
-      primaryIsHealthy = response.ok;
-    } catch {
-      primaryIsHealthy = false;
-    }
+  if (probeUrl === undefined) return false;
+  try {
+    const response = await fetch(probeUrl, {
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    return response.ok;
+  } catch {
+    return false;
   }
+}
 
-  if (primaryIsHealthy) {
+/**
+ * A denied secondary launch's whole job. Losing the lock already told the
+ * primary to raise its window (or its startup status window during a slow
+ * update), so when that primary is demonstrably healthy or acknowledges the
+ * handoff, the right behavior is the silent hand-off every single-instance app
+ * does. The dialog is reserved for a primary that holds the lock but does not
+ * respond.
+ */
+async function exitAfterSecondaryInstanceHandoff(): Promise<void> {
+  const deadlineMs = Date.now() + PRIMARY_READINESS_PROBE_TIMEOUT_MS;
+  const primaryResponded = await new Promise<boolean>((resolve) => {
+    let settled = false;
+    let remaining = 2;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      if (ok) {
+        settled = true;
+        resolve(true);
+        return;
+      }
+      remaining -= 1;
+      if (remaining === 0) {
+        settled = true;
+        resolve(false);
+      }
+    };
+    void probePrimaryReadiness(PRIMARY_READINESS_PROBE_TIMEOUT_MS).then(finish);
+    void waitForPrimaryHandoffAck(deadlineMs).then(finish);
+  });
+
+  if (primaryResponded) {
     Electron.app.exit(0);
     return;
   }
@@ -190,6 +231,25 @@ if (isPrimaryInstance) {
     event.preventDefault();
     threadLinkInbox.receive([url]);
   });
+  // Handle second-instance launches immediately while early startup layers
+  // (such as legacy data migration) are still running. Once DesktopLifecycle
+  // attaches its own listener, listenerCount exceeds 1 and this steps aside.
+  Electron.app.on("second-instance", (_event, argv) => {
+    if (Electron.app.listenerCount("second-instance") > 1) return;
+    if (Array.isArray(argv)) {
+      threadLinkInbox.receive(argv.filter((arg): arg is string => typeof arg === "string"));
+    }
+    try {
+      NodeFS.mkdirSync(resolvedUserDataPath, { recursive: true });
+      NodeFS.writeFileSync(
+        resolveHandoffAckPath(resolvedUserDataPath, NodePath),
+        formatHandoffAck(Date.now()),
+        "utf8",
+      );
+    } catch {
+      // Best-effort early handoff acknowledgement.
+    }
+  });
   threadLinkInbox.receive(process.argv.slice(1));
 }
 
@@ -201,6 +261,7 @@ const desktopEnvironmentLayer = Layer.unwrap(
     return DesktopEnvironment.layer({
       dirname: __dirname,
       homeDirectory: NodeOS.homedir(),
+      userDataPath: resolvedUserDataPath,
       accountLoginShell: (() => {
         try {
           return NodeOS.userInfo().shell ?? undefined;
@@ -304,6 +365,8 @@ const desktopServerExposureLayer = DesktopServerExposure.layer.pipe(
 // automation that owns the navigation guards sit beneath it rather than beside
 // the IPC handlers.
 const desktopWindowLayer = DesktopWindow.layer.pipe(
+  // Quiet startup status window shown when initial startup or migrations take a while.
+  Layer.provideMerge(DesktopStartupStatusWindow.layer),
   // The window opens in the theme's colors and keeps them through native
   // appearance changes; the art's power and CPU watch sits beside it.
   Layer.provideMerge(DesktopThemeAppearance.layer),

@@ -16,7 +16,7 @@ import { Button } from "./ui/button";
 import { SegmentedControl, SegmentedControlItem } from "./ui/segmented-control";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "./ui/tooltip";
 import { ProviderExternalResetsButton } from "./ProviderRateLimitResetCredit";
-import { UsagePaceMark, usagePaceLabel } from "./usage/UsagePaceMark";
+import { UsagePaceMark, usagePaceCutoutStyle, usagePaceLabel } from "./usage/UsagePaceMark";
 import { useUtcDayStartMs } from "../hooks/useLocalDayStartMs";
 
 type TokenActivityMode = "daily" | "weekly" | "cumulative";
@@ -504,15 +504,25 @@ function UsageLimitBar(props: {
         aria-valuemin={0}
         aria-valuemax={100}
         aria-valuenow={props.window.usedPercent}
-        className="relative h-1.5 rounded-full bg-muted"
+        className="relative h-1.5"
       >
         <div
-          className={cn("h-full rounded-full transition-[width]", !meterColor && "bg-primary")}
-          style={{ width: `${props.window.usedPercent}%`, backgroundColor: meterColor }}
-        />
+          className="h-full w-full overflow-hidden rounded-full bg-muted"
+          style={usagePaceCutoutStyle(
+            props.window.elapsedPercent !== undefined && props.window.paceDetail !== undefined
+              ? props.window.elapsedPercent
+              : undefined,
+          )}
+        >
+          <div
+            className={cn("h-full rounded-full transition-[width]", !meterColor && "bg-primary")}
+            style={{ width: `${props.window.usedPercent}%`, backgroundColor: meterColor }}
+          />
+        </div>
         {props.window.elapsedPercent !== undefined && props.window.paceDetail !== undefined ? (
           <UsagePaceMark
             elapsedPercent={props.window.elapsedPercent}
+            usedPercent={props.window.usedPercent}
             detail={props.window.paceDetail}
           />
         ) : null}

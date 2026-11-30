@@ -24,9 +24,16 @@ export function describeAcpSubagentLaunches(
 ): AcpSubagentLaunch {
   const [only] = launches;
   if (launches.length === 1 && only !== undefined) return only;
+  const models = new Set(
+    launches
+      .map((launch) => launch.model?.trim())
+      .filter((value): value is string => Boolean(value)),
+  );
+  const sharedModel = models.size === 1 ? [...models][0] : undefined;
   return {
     role: launches.map((launch) => launch.role).join(", "),
     prompt: launches.map((launch) => `${launch.role}\n${launch.prompt}`).join("\n\n"),
+    ...(sharedModel !== undefined ? { model: sharedModel } : {}),
   };
 }
 
@@ -42,6 +49,7 @@ export function acpSubagentStartedEvents(
 ): ReadonlyArray<AcpExtensionRuntimeEvent> {
   const role = nonEmpty(launch.role);
   const prompt = nonEmpty(launch.prompt);
+  const model = launch.model === undefined ? undefined : nonEmpty(launch.model);
   return [
     {
       type: "task.started",
@@ -65,18 +73,21 @@ export function acpSubagentStartedEvents(
         status: "running",
         ...(role ? { agentRole: role, taskName: role } : {}),
         ...(prompt ? { objective: prompt } : {}),
+        ...(model ? { model } : {}),
       },
     },
   ];
 }
 
-/** A subagent ended: it reported, or was stopped. */
+/** A subagent ended: it reported, parked, or was stopped. */
 export function acpSubagentSettledEvents(
   launchCallId: string,
   status: Exclude<AcpSubagentStatus, "running">,
   report: string | undefined,
+  model?: string,
 ): ReadonlyArray<AcpExtensionRuntimeEvent> {
   const result = report === undefined ? undefined : nonEmpty(report);
+  const resolvedModel = model === undefined ? undefined : nonEmpty(model);
   return [
     {
       type: "task.completed",
@@ -95,6 +106,7 @@ export function acpSubagentSettledEvents(
         agentThreadId: launchCallId,
         status,
         ...(result ? { resultBody: result } : {}),
+        ...(resolvedModel ? { model: resolvedModel } : {}),
       },
     },
   ];

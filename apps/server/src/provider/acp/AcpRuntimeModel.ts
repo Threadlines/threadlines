@@ -61,6 +61,7 @@ export interface AcpToolCallReport {
   readonly rawInput?: unknown;
   readonly content?: ReadonlyArray<{ readonly type: string }> | null | undefined;
   readonly locations?: ReadonlyArray<unknown> | null | undefined;
+  readonly _meta?: unknown;
 }
 
 export interface AcpPlanUpdate {

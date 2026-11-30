@@ -78,6 +78,13 @@ export function closeExpandedImagePreview(): void {
 /** The picture the viewer shows; read by the viewer host. */
 export const useExpandedImagePreview = () => useExpandedImageStore((state) => state.preview);
 
+/** Whether the open full-screen viewer currently holds any `blob:` preview URL. */
+export const useExpandedImageUsesBlobUrl = () =>
+  useExpandedImageStore(
+    (state) =>
+      state.preview?.images.some((image) => image.src?.startsWith("blob:") === true) ?? false,
+  );
+
 /** Marks a viewer host mounted; the returned function marks it gone. */
 export function registerExpandedImageHost(): () => void {
   mountedHosts += 1;

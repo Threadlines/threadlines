@@ -9,8 +9,11 @@ import { describe, expect } from "vite-plus/test";
 
 import {
   type AntigravityChildrenReading,
+  antigravityChildLaunches,
   antigravityChildOf,
+  antigravityChildrenOf,
   antigravityChildTranscript,
+  antigravitySwarmEntryId,
   readAntigravityChildren,
 } from "./AntigravityChildRecords.ts";
 import {
@@ -408,5 +411,311 @@ describe("removeAntigravityConversationTree", () => {
           ).toBe(false);
         }),
       ),
+  );
+
+  it.live(
+    "reads swarm/members.json and board.jsonl for batch workers and cleans them up on delete",
+    () =>
+      withProfile((records) =>
+        Effect.gen(function* () {
+          const workerOne = "11111111-1111-4000-8000-111111111111";
+          const workerTwo = "22222222-2222-4000-8000-222222222222";
+          const workerKilled = "33333333-3333-4000-8000-333333333333";
+          const conversations = path.join(records.profile, "antigravity-acp", "conversations");
+          const exists = (file: string) =>
+            import("node:fs/promises").then((fs) =>
+              fs
+                .access(file)
+                .then(() => true)
+                .catch(() => false),
+            );
+          const batchArgs = {
+            action: "add",
+            name: "shard",
+            brief: "Inspect shard",
+            tasks: ["First shard", "Second shard"],
+          };
+          const writeWorker = async (
+            id: string,
+            name: string,
+            callId: string,
+            args: Record<string, unknown>,
+            reply: string,
+          ) => {
+            await writeFile(path.join(conversations, `${id}.db`), "db");
+            await records.write([PARENT, ".system_generated", "subagents", `${id}.json`], {
+              conversationId: id,
+              subagentDescriptor: { typeName: "self", role: `Swarm Worker (${name})` },
+              state: "SUBAGENT_STATE_ALIVE",
+            });
+            await records.write([id, ".system_generated", "messages", "launch.json"], {
+              sender: PARENT,
+              content: `Task for ${name}`,
+              sourceMetadata: {
+                tool: {
+                  conversationId: PARENT,
+                  toolCall: { id: callId, name: "swarm", argumentsJson: JSON.stringify(args) },
+                },
+              },
+            });
+            await records.write(
+              [id, ".system_generated", "logs", "transcript.jsonl"],
+              `${JSON.stringify({ step_index: 0, type: "PLANNER_RESPONSE", status: "DONE", content: reply })}\n`,
+            );
+          };
+
+          yield* Effect.promise(async () => {
+            await mkdir(conversations, { recursive: true });
+            await writeFile(path.join(conversations, `${PARENT}.db`), "db");
+            await writeWorker(workerOne, "shard-1", "call_batch", batchArgs, "shard-1 finished");
+            await writeWorker(workerTwo, "shard-2", "call_batch", batchArgs, "shard-2 working");
+            await writeWorker(
+              workerKilled,
+              "retired",
+              "call_retired",
+              { action: "add", name: "retired", brief: "Old task" },
+              "stopped",
+            );
+            await records.write([PARENT, ".system_generated", "swarm", "members.json"], {
+              title: "Shard audit",
+              members: {
+                coordinator: {
+                  conversation_id: PARENT,
+                  role: "coordinator",
+                  wake_mode: "mentions",
+                },
+                "shard-1": {
+                  conversation_id: workerOne,
+                  role: "worker",
+                  model: "gemini-4-neon",
+                  wake_mode: "mentions",
+                },
+                "shard-2": {
+                  conversation_id: workerTwo,
+                  role: "worker",
+                  model: "gemini-4-neon",
+                  wake_mode: "working",
+                },
+                retired: {
+                  conversation_id: workerKilled,
+                  role: "worker",
+                  desired_state: "KILLED",
+                  phase: "KILLED",
+                  wake_mode: "working",
+                },
+              },
+            });
+            await records.write(
+              [PARENT, ".system_generated", "swarm", "board.jsonl"],
+              [
+                JSON.stringify({
+                  seq: 1,
+                  agent: "coordinator",
+                  kind: "brief",
+                  text: "@shard-1 go",
+                }),
+                JSON.stringify({
+                  seq: 2,
+                  agent: "shard-1",
+                  text: "@coordinator [done] First shard is clean.",
+                }),
+              ].join("\n") + "\n",
+            );
+          });
+
+          const reading = yield* readAntigravityChildren(records.profile, PARENT);
+          expect(reading.available).toBe(true);
+          const batch = antigravityChildrenOf(reading, "call_batch").toSorted((left, right) =>
+            (left.memberName ?? "").localeCompare(right.memberName ?? ""),
+          );
+          expect(batch.map((entry) => [entry.memberName, entry.state, entry.parked])).toEqual([
+            ["shard-1", "reported", true],
+            ["shard-2", "working", undefined],
+          ]);
+          const shardOne = antigravityChildOf(
+            reading,
+            antigravitySwarmEntryId("call_batch", "shard-1"),
+          );
+          expect(shardOne?.launch).toEqual({
+            role: "@shard-1",
+            prompt: "Inspect shard\n\nFirst shard",
+            model: "gemini-4-neon",
+            memberName: "shard-1",
+          });
+          expect(shardOne?.report).toBe("@coordinator [done] First shard is clean.");
+          expect(antigravityChildOf(reading, "call_retired")?.state).toBe("killed");
+
+          const transcript = yield* antigravityChildTranscript(
+            records.profile,
+            PARENT,
+            antigravitySwarmEntryId("call_batch", "shard-1"),
+          );
+          expect(transcript?.child.conversationId).toBe(workerOne);
+          expect(transcript?.entries.map((entry) => entry.text)).toContain("shard-1 finished");
+
+          // A retained Round 1 inbox report must not mask Round 2 `wake_mode: "working"`,
+          // and a newer board `[done]` post takes precedence when the worker parks again.
+          yield* Effect.promise(async () => {
+            await records.report(workerOne, "Stale round 1 inbox report");
+            await records.write([PARENT, ".system_generated", "swarm", "members.json"], {
+              members: {
+                coordinator: {
+                  conversation_id: PARENT,
+                  role: "coordinator",
+                  wake_mode: "mentions",
+                },
+                "shard-1": {
+                  conversation_id: workerOne,
+                  role: "worker",
+                  model: "gemini-4-neon",
+                  wake_mode: "working",
+                },
+              },
+            });
+          });
+          const roundTwoWorking = yield* readAntigravityChildren(records.profile, PARENT);
+          expect(
+            antigravityChildOf(roundTwoWorking, antigravitySwarmEntryId("call_batch", "shard-1"))
+              ?.state,
+          ).toBe("working");
+          yield* Effect.promise(async () => {
+            await records.write([PARENT, ".system_generated", "swarm", "members.json"], {
+              members: {
+                coordinator: {
+                  conversation_id: PARENT,
+                  role: "coordinator",
+                  wake_mode: "mentions",
+                },
+                "shard-1": {
+                  conversation_id: workerOne,
+                  role: "worker",
+                  model: "gemini-4-neon",
+                  wake_mode: "mentions",
+                },
+              },
+            });
+            await records.write(
+              [PARENT, ".system_generated", "swarm", "board.jsonl"],
+              `${JSON.stringify({ seq: 3, agent: "shard-1", text: "@coordinator [done] Round 2 complete." })}\n`,
+            );
+          });
+          const roundTwoDone = yield* readAntigravityChildren(records.profile, PARENT);
+          expect(
+            antigravityChildOf(roundTwoDone, antigravitySwarmEntryId("call_batch", "shard-1")),
+          ).toMatchObject({
+            state: "reported",
+            parked: true,
+            report: "@coordinator [done] Round 2 complete.",
+          });
+
+          // Cap untrusted huge `n` values in swarm add arguments.
+          expect(antigravityChildLaunches({ action: "add", name: "w", n: 1e9 })).toHaveLength(64);
+
+          // Corrupt members.json counts as unreadable so active workers aren't guessed done.
+          yield* Effect.promise(() =>
+            records.write([PARENT, ".system_generated", "swarm", "members.json"], "{broken"),
+          );
+          const brokenReading = yield* readAntigravityChildren(records.profile, PARENT);
+          expect(brokenReading.available && brokenReading.unreadable > 0).toBe(true);
+
+          // Restore members.json with an extra spoofed entry that appears in BOTH
+          // `subagents/` and `members.json` without child-side inbox proof: it must survive.
+          const spoofed = "44444444-4444-4000-8000-444444444444";
+          yield* Effect.promise(async () => {
+            await writeFile(path.join(conversations, `${spoofed}.db`), "db");
+            await records.write([PARENT, ".system_generated", "subagents", `${spoofed}.json`], {
+              conversationId: spoofed,
+              subagentDescriptor: { typeName: "self", role: "Swarm Worker (spoofed)" },
+              state: "SUBAGENT_STATE_ALIVE",
+            });
+            await records.write([spoofed, ".system_generated", "messages", "launch.json"], {
+              sender: "other-parent",
+              content: "Belongs elsewhere",
+            });
+            await records.write([PARENT, ".system_generated", "swarm", "members.json"], {
+              members: {
+                coordinator: { conversation_id: PARENT, role: "coordinator" },
+                "shard-1": { conversation_id: workerOne, role: "worker" },
+                "shard-2": { conversation_id: workerTwo, role: "worker" },
+                retired: { conversation_id: workerKilled, role: "worker" },
+                spoofed: { conversation_id: spoofed, role: "worker" },
+              },
+            });
+          });
+          yield* removeAntigravityConversationTree(records.profile, PARENT);
+          expect(
+            yield* Effect.promise(() => exists(path.join(conversations, `${workerOne}.db`))),
+          ).toBe(false);
+          expect(
+            yield* Effect.promise(() => exists(path.join(conversations, `${workerTwo}.db`))),
+          ).toBe(false);
+          expect(
+            yield* Effect.promise(() => exists(path.join(conversations, `${workerKilled}.db`))),
+          ).toBe(false);
+          expect(
+            yield* Effect.promise(() => exists(path.join(conversations, `${spoofed}.db`))),
+          ).toBe(true);
+        }),
+      ),
+  );
+
+  it.live("discovers a worker recorded only in swarm/members.json without a subagents folder", () =>
+    withProfile((records) =>
+      Effect.gen(function* () {
+        const workerOnly = "55555555-5555-4000-8000-555555555555";
+        yield* Effect.promise(async () => {
+          await records.write([PARENT, ".system_generated", "swarm", "members.json"], {
+            members: {
+              coordinator: { conversation_id: PARENT, role: "coordinator", wake_mode: "mentions" },
+              solo: {
+                conversation_id: workerOnly,
+                role: "worker",
+                model: "gemini-4-neon",
+                wake_mode: "mentions",
+              },
+            },
+          });
+          await records.write(
+            [PARENT, ".system_generated", "swarm", "board.jsonl"],
+            `${JSON.stringify({ seq: 1, agent: "solo", text: "@coordinator [done] Solo report." })}\n`,
+          );
+          await records.write([workerOnly, ".system_generated", "messages", "launch.json"], {
+            sender: PARENT,
+            content: "Check solo module",
+            sourceMetadata: {
+              tool: {
+                conversationId: PARENT,
+                toolCall: {
+                  id: "call_solo",
+                  name: "swarm",
+                  argumentsJson: JSON.stringify({
+                    action: "add",
+                    name: "solo",
+                    brief: "Check solo module",
+                  }),
+                },
+              },
+            },
+          });
+          await records.write(
+            [workerOnly, ".system_generated", "logs", "transcript.jsonl"],
+            `${JSON.stringify({ step_index: 0, type: "PLANNER_RESPONSE", status: "DONE", content: "Solo transcript step" })}\n`,
+          );
+        });
+
+        const reading = yield* readAntigravityChildren(records.profile, PARENT);
+        expect(reading.available).toBe(true);
+        expect(antigravityChildOf(reading, "call_solo")).toMatchObject({
+          conversationId: workerOnly,
+          state: "reported",
+          parked: true,
+          report: "@coordinator [done] Solo report.",
+          launch: { role: "@solo", model: "gemini-4-neon" },
+        });
+        const transcript = yield* antigravityChildTranscript(records.profile, PARENT, "call_solo");
+        expect(transcript?.child.conversationId).toBe(workerOnly);
+        expect(transcript?.entries.map((entry) => entry.text)).toContain("Solo transcript step");
+      }),
+    ),
   );
 });

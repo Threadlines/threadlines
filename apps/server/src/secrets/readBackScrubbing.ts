@@ -11,6 +11,10 @@ import type {
   ProviderExternalThreadListResult,
   ProviderExternalThreadSnapshot,
   ProviderSubagentTranscriptResult,
+  SwarmBoardPost,
+  SwarmOverview,
+  SwarmOverviewRef,
+  SwarmSnapshot,
   WorkflowReadRunFileResult,
 } from "@threadlines/contracts";
 
@@ -40,8 +44,21 @@ export const scrubTranscript = (
       ? { outputPreview: text(scrubber, entry.outputPreview) }
       : {}),
   })),
-  ...(result.agent?.description !== undefined
-    ? { agent: { ...result.agent, description: text(scrubber, result.agent.description) } }
+  ...(result.agent !== undefined
+    ? {
+        agent: {
+          ...result.agent,
+          ...(result.agent.description !== undefined
+            ? { description: text(scrubber, result.agent.description) }
+            : {}),
+          ...(result.agent.agentType !== undefined
+            ? { agentType: text(scrubber, result.agent.agentType) }
+            : {}),
+          ...(result.agent.model !== undefined
+            ? { model: text(scrubber, result.agent.model) }
+            : {}),
+        },
+      }
     : {}),
 });
 
@@ -85,4 +102,128 @@ export const scrubWorkflowRunFile = (
   text: optionalText(scrubber, result.text),
   ...(result.error !== undefined ? { error: text(scrubber, result.error) } : {}),
   ...(result.logs !== undefined ? { logs: result.logs.map((line) => text(scrubber, line)) } : {}),
+});
+
+const SWARM_PREVIEW_MAX_CHARS = 180;
+
+const nonEmptyScrubbed = (scrubber: TextScrubber, value: string): string => {
+  const cleaned = text(scrubber, value).trim();
+  return cleaned.length > 0 ? cleaned : "[redacted]";
+};
+
+/** Scrubs first, then shortens so a secret straddling the clip boundary never leaks a fragment. */
+const scrubAndClipPreview = (
+  scrubber: TextScrubber,
+  value: string | undefined,
+): string | undefined => {
+  if (value === undefined) return undefined;
+  const cleaned = text(scrubber, value).trim();
+  if (!cleaned) return undefined;
+  if (cleaned.length <= SWARM_PREVIEW_MAX_CHARS) return cleaned;
+  return `${cleaned.slice(0, SWARM_PREVIEW_MAX_CHARS - 1).trimEnd()}…`;
+};
+
+const scrubSwarmPost = (scrubber: TextScrubber, post: SwarmBoardPost): SwarmBoardPost => ({
+  ...post,
+  agent: nonEmptyScrubbed(scrubber, post.agent),
+  channel: nonEmptyScrubbed(scrubber, post.channel),
+  text: text(scrubber, post.text),
+  ...(post.time !== undefined ? { time: nonEmptyScrubbed(scrubber, post.time) } : {}),
+  ...(post.kind !== undefined ? { kind: nonEmptyScrubbed(scrubber, post.kind) } : {}),
+  mentions: post.mentions.map((mention) => ({
+    ...mention,
+    label: nonEmptyScrubbed(scrubber, mention.label),
+  })),
+});
+
+const scrubSwarmRef = (scrubber: TextScrubber, ref: SwarmOverviewRef): SwarmOverviewRef =>
+  ref.kind === "member"
+    ? { ...ref, memberLabel: nonEmptyScrubbed(scrubber, ref.memberLabel) }
+    : ref;
+
+const scrubSwarmOverview = (scrubber: TextScrubber, overview: SwarmOverview): SwarmOverview => ({
+  ...overview,
+  ...(overview.updatedAt !== undefined
+    ? { updatedAt: nonEmptyScrubbed(scrubber, overview.updatedAt) }
+    : {}),
+  ...(overview.headline !== undefined
+    ? { headline: nonEmptyScrubbed(scrubber, overview.headline) }
+    : {}),
+  ...(overview.phase !== undefined
+    ? { phase: { ...overview.phase, label: nonEmptyScrubbed(scrubber, overview.phase.label) } }
+    : {}),
+  attention: overview.attention.map((item) => ({
+    ...item,
+    id: nonEmptyScrubbed(scrubber, item.id),
+    title: nonEmptyScrubbed(scrubber, item.title),
+    ...(item.why !== undefined ? { why: nonEmptyScrubbed(scrubber, item.why) } : {}),
+    refs: item.refs.map((ref) => scrubSwarmRef(scrubber, ref)),
+  })),
+  workstreams: overview.workstreams.map((stream) => ({
+    ...stream,
+    id: nonEmptyScrubbed(scrubber, stream.id),
+    title: nonEmptyScrubbed(scrubber, stream.title),
+    owners: stream.owners.map((owner) => ({
+      ...owner,
+      label: nonEmptyScrubbed(scrubber, owner.label),
+    })),
+    ...(stream.note !== undefined ? { note: nonEmptyScrubbed(scrubber, stream.note) } : {}),
+    refs: stream.refs.map((ref) => scrubSwarmRef(scrubber, ref)),
+  })),
+  milestones: overview.milestones.map((item) => ({
+    ...item,
+    id: nonEmptyScrubbed(scrubber, item.id),
+    text: nonEmptyScrubbed(scrubber, item.text),
+    refs: item.refs.map((ref) => scrubSwarmRef(scrubber, ref)),
+  })),
+  risks: overview.risks.map((item) => ({
+    ...item,
+    id: nonEmptyScrubbed(scrubber, item.id),
+    text: nonEmptyScrubbed(scrubber, item.text),
+    refs: item.refs.map((ref) => scrubSwarmRef(scrubber, ref)),
+  })),
+});
+
+/** A native swarm snapshot: scrubs every display label and prose field before leaving the server. */
+export const scrubSwarmSnapshot = (
+  scrubber: TextScrubber,
+  snapshot: SwarmSnapshot,
+): SwarmSnapshot => ({
+  ...snapshot,
+  ...(snapshot.title !== undefined ? { title: nonEmptyScrubbed(scrubber, snapshot.title) } : {}),
+  ...(snapshot.coordinatorName !== undefined
+    ? { coordinatorName: nonEmptyScrubbed(scrubber, snapshot.coordinatorName) }
+    : {}),
+  members: snapshot.members.map((member) => {
+    const latestActivity = scrubAndClipPreview(scrubber, member.latestActivity);
+    const lastError = scrubAndClipPreview(scrubber, member.lastError);
+    return {
+      ...member,
+      name: nonEmptyScrubbed(scrubber, member.name),
+      role: nonEmptyScrubbed(scrubber, member.role),
+      ...(member.model !== undefined ? { model: nonEmptyScrubbed(scrubber, member.model) } : {}),
+      ...(member.wakeMode !== undefined
+        ? { wakeMode: nonEmptyScrubbed(scrubber, member.wakeMode) }
+        : {}),
+      ...(member.workspace !== undefined
+        ? { workspace: nonEmptyScrubbed(scrubber, member.workspace) }
+        : {}),
+      ...(latestActivity !== undefined ? { latestActivity } : {}),
+      ...(lastError !== undefined ? { lastError } : {}),
+    };
+  }),
+  channels: snapshot.channels.map((channel) => ({
+    ...channel,
+    label: nonEmptyScrubbed(scrubber, channel.label),
+  })),
+  posts: snapshot.posts.map((post) => scrubSwarmPost(scrubber, post)),
+  ...(snapshot.targetPost !== undefined
+    ? { targetPost: scrubSwarmPost(scrubber, snapshot.targetPost) }
+    : {}),
+  ...(snapshot.overview !== undefined
+    ? { overview: scrubSwarmOverview(scrubber, snapshot.overview) }
+    : {}),
+  ...(snapshot.updatedAt !== undefined
+    ? { updatedAt: nonEmptyScrubbed(scrubber, snapshot.updatedAt) }
+    : {}),
 });

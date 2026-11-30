@@ -24,8 +24,6 @@ import { hideWindowsConsole } from "@threadlines/shared/childProcess";
 import {
   DESKTOP_LAUNCH_ID_HEADER,
   DesktopBackendBootstrap,
-  MIGRATION_FINISHED_LOG_PREFIX,
-  MIGRATION_RUNNING_LOG_PREFIX,
   type DesktopBackendBootstrap as DesktopBackendBootstrapValue,
 } from "@threadlines/contracts";
 
@@ -34,8 +32,13 @@ import * as DesktopCrashReport from "../app/DesktopCrashReport.ts";
 import * as DesktopObservability from "../app/DesktopObservability.ts";
 import * as DesktopState from "../app/DesktopState.ts";
 import * as DesktopStartupFailurePrompt from "../window/DesktopStartupFailurePrompt.ts";
+import * as DesktopStartupStatusWindow from "../window/DesktopStartupStatusWindow.ts";
 import * as DesktopWindow from "../window/DesktopWindow.ts";
 import * as DesktopDatabaseRecovery from "./DesktopDatabaseRecovery.ts";
+import {
+  StartupMigrationTracker,
+  type StartupMigrationSnapshot,
+} from "./startupMigrationProgress.ts";
 
 const INITIAL_RESTART_DELAY = Duration.millis(500);
 const MAX_RESTART_DELAY = Duration.seconds(10);
@@ -66,10 +69,14 @@ const BACKEND_READINESS_FAST_PHASE = Duration.seconds(5);
 const BACKEND_READINESS_SLOW_INTERVAL = Duration.millis(100);
 const DEFAULT_BACKEND_READINESS_REQUEST_TIMEOUT = Duration.seconds(1);
 // Before the first window there is nothing on screen, so a migration still
-// running after this long gets the "updating its data" notice. Shorter ones
-// finish before anyone wonders, and see no dialog at all.
-const MIGRATION_NOTICE_DELAY = Duration.seconds(4);
-const MIGRATION_NOTICE_CHECK_INTERVAL = Duration.millis(250);
+// running after this long opens the quiet startup status window. Shorter ones
+// finish before anyone wonders and never flash a splash window.
+const MIGRATION_STATUS_DELAY = Duration.seconds(2);
+// Non-migration slow starts (cold compile cache, antivirus scan) also get the
+// status window after this delay, while keeping the 60s readiness deadline and
+// 4-minute grace period intact.
+const SLOW_START_STATUS_DELAY = Duration.seconds(8);
+const STARTUP_STATUS_CHECK_INTERVAL = Duration.millis(200);
 // Give the server's shutdown finalizers time to pause and persist active
 // provider goals before falling back to a force kill.
 const DEFAULT_BACKEND_TERMINATE_GRACE = Duration.seconds(8);
@@ -149,40 +156,34 @@ interface RunBackendProcessOptions extends DesktopBackendStartConfig {
   ) => Effect.Effect<void>;
 }
 
-export interface BackendMigrationInProgress {
-  readonly id: number;
-  readonly name: string;
-  readonly total: number;
-}
-
-const MIGRATION_RUNNING_PATTERN = new RegExp(
-  `${MIGRATION_RUNNING_LOG_PREFIX}(\\d+)_(\\S+) \\((?:\\d+) of (\\d+)\\)`,
-);
-
-/**
- * Reads the backend's captured output for a migration that started and has not
- * reported finishing. The SQLite driver is synchronous, so nothing else is
- * logged while a long statement runs: the last unfinished "Running migration"
- * line is the whole story. Lines carry the server's pretty-logger prefix, so
- * the match is anywhere in the line.
- */
-export function findMigrationInProgress(
-  outputTail: string,
-): Option.Option<BackendMigrationInProgress> {
-  const lines = DesktopStartupFailurePrompt.stripAnsiEscapes(outputTail).split(/\r?\n/);
-  for (let index = lines.length - 1; index >= 0; index -= 1) {
-    const match = lines[index]?.match(MIGRATION_RUNNING_PATTERN);
-    const id = match?.[1];
-    const name = match?.[2];
-    const total = match?.[3];
-    if (id === undefined || name === undefined || total === undefined) {
-      continue;
-    }
-    const finishedMarker = `${MIGRATION_FINISHED_LOG_PREFIX}${id}_${name}`;
-    const finished = lines.slice(index + 1).some((line) => line.includes(finishedMarker));
-    return finished ? Option.none() : Option.some({ id: Number(id), name, total: Number(total) });
+function buildStatusUpdateFromSnapshot(
+  snapshot: StartupMigrationSnapshot,
+): DesktopStartupStatusWindow.StartupStatusUpdate {
+  if (Option.isSome(snapshot.running)) {
+    const running = snapshot.running.value;
+    return {
+      mode: "migrating",
+      ...(running.step !== undefined ? { currentStep: running.step } : {}),
+      ...(running.pendingTotal !== undefined ? { totalSteps: running.pendingTotal } : {}),
+      migrationId: running.id,
+      latestMigrationId: running.total,
+    };
   }
-  return Option.none();
+  if (snapshot.allFinishedInCurrentRun && snapshot.completedInCurrentRun > 0) {
+    return { mode: "finalizing" };
+  }
+  if (!snapshot.allFinishedInCurrentRun && snapshot.completedInCurrentRun > 0) {
+    return {
+      mode: "migrating",
+      ...(snapshot.pendingTotal !== undefined
+        ? {
+            currentStep: Math.min(snapshot.completedInCurrentRun + 1, snapshot.pendingTotal),
+            totalSteps: snapshot.pendingTotal,
+          }
+        : {}),
+    };
+  }
+  return { mode: "starting" };
 }
 
 export interface DesktopBackendSnapshot {
@@ -456,12 +457,18 @@ const makeDesktopBackendManager = Effect.fn("makeDesktopBackendManager")(functio
   const desktopState = yield* DesktopState.DesktopState;
   const desktopWindow = yield* DesktopWindow.DesktopWindow;
   const startupFailurePrompt = yield* DesktopStartupFailurePrompt.DesktopStartupFailurePrompt;
+  const startupStatusWindow = yield* DesktopStartupStatusWindow.DesktopStartupStatusWindow;
   const databaseRecovery = yield* DesktopDatabaseRecovery.DesktopDatabaseRecovery;
   const crashReport = yield* DesktopCrashReport.DesktopCrashReport;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const httpClient = yield* HttpClient.HttpClient;
   const state = yield* Ref.make(initialState);
   const mutex = yield* Semaphore.make(1);
+  // Persists across initial startup attempts until first readiness or an
+  // explicit user retry, so committed migrations on attempt 1 are not lost from
+  // `desktop.backend.started` if attempt 2 is the one that reaches readiness.
+  const migrationTracker = new StartupMigrationTracker();
+  const initialMigrationNoticeShownRef = yield* Ref.make(false);
 
   const updateActiveRun = (runId: number, f: (run: ActiveBackendRun) => ActiveBackendRun) =>
     Ref.update(state, withActiveRun(runId, f));
@@ -602,52 +609,86 @@ const makeDesktopBackendManager = Effect.fn("makeDesktopBackendManager")(functio
         const stderrDecoder = new TextDecoder();
         const readinessTimeoutRef = yield* Ref.make(Option.none<BackendTimeoutError>());
         // When this run's process started (on the clock that never jumps),
-        // for how long the start took; how long readiness has been waited for
-        // across its deadlines; and whether the "still starting" notice has
-        // had its turn.
+        // how long readiness has been waited for across its deadlines, and
+        // whether this run already consumed its 4-minute slow-start grace.
         const startedAtRef = yield* Ref.make(Option.none<bigint>());
+        const runStartedAtMillis = yield* Clock.currentTimeMillis;
         const readinessWaitedMsRef = yield* Ref.make(0);
-        const stillStartingShownRef = yield* Ref.make(false);
-        // The "still migrating" dialog belongs to this run. A watcher fiber
-        // shows it once a migration has kept the first startup busy for
-        // MIGRATION_NOTICE_DELAY, and holds it open; readiness and the run
-        // ending both interrupt the watcher, which closes the dialog.
-        const watchForLongMigration = Effect.gen(function* () {
-          // A box that cannot close itself would hold startup until answered
-          // even after the migration finished, so there it waits for the
-          // readiness deadline instead (see onReadinessTimeout).
-          if (!startupFailurePrompt.migrationNoticeClosesItself) return;
-          const delayMs = Duration.toMillis(MIGRATION_NOTICE_DELAY);
-          let firstSeenAt: number | undefined;
+        const slowStartGraceUsedRef = yield* Ref.make(false);
+        migrationTracker.beginAttempt();
+
+        // Watches initial startup and opens the quiet status window only once a
+        // migration runs past MIGRATION_STATUS_DELAY or a non-migration start
+        // runs past SLOW_START_STATUS_DELAY. Interrupted on readiness or run end.
+        const watchStartupStatus = Effect.gen(function* () {
+          const migrationDelayMs = Duration.toMillis(MIGRATION_STATUS_DELAY);
+          const slowStartDelayMs = Duration.toMillis(SLOW_START_STATUS_DELAY);
+          let firstMigrationSeenAt: number | undefined;
+          let lastShownKey: string | undefined;
+
+          const showIfChanged = (update: DesktopStartupStatusWindow.StartupStatusUpdate) =>
+            Effect.gen(function* () {
+              const key = JSON.stringify(update);
+              const alreadyOpen = yield* startupStatusWindow.isOpen;
+              if (alreadyOpen && key === lastShownKey) return;
+              lastShownKey = key;
+              yield* startupStatusWindow.show(update);
+            });
+
           while (true) {
-            yield* Effect.sleep(MIGRATION_NOTICE_CHECK_INTERVAL);
-            // Once a window has existed, a slow restart is already visible.
+            yield* Effect.sleep(STARTUP_STATUS_CHECK_INTERVAL);
+            // Once a main window has existed, a later backend restart is already visible.
             if ((yield* Ref.get(state)).everReady) return;
-            const migration = findMigrationInProgress(yield* Ref.get(outputTailRef));
-            if (Option.isNone(migration)) continue;
-            // From the first migration seen, so a run of short ones that
-            // together pass the delay still gets the notice.
+
             const now = yield* Clock.currentTimeMillis;
-            firstSeenAt ??= now;
-            if (now - firstSeenAt < delayMs) continue;
-            yield* logBackendManagerInfo("backend still migrating before first readiness", {
-              migrationId: migration.value.id,
-              migrationName: migration.value.name,
-              totalMigrations: migration.value.total,
-              elapsedMs: now - firstSeenAt,
-            });
-            return yield* startupFailurePrompt.notifyMigrationInProgress({
-              migrationId: migration.value.id,
-              totalMigrations: migration.value.total,
-            });
+            const snap = migrationTracker.snapshot();
+            const statusUpdate = buildStatusUpdateFromSnapshot(snap);
+
+            if (Option.isSome(snap.running)) {
+              firstMigrationSeenAt ??= now;
+              const openNow = yield* startupStatusWindow.isOpen;
+              if (openNow || now - firstMigrationSeenAt >= migrationDelayMs) {
+                if (!(yield* Ref.get(initialMigrationNoticeShownRef))) {
+                  yield* Ref.set(initialMigrationNoticeShownRef, true);
+                  yield* logBackendManagerInfo("backend still migrating before first readiness", {
+                    migrationId: snap.running.value.id,
+                    migrationName: snap.running.value.name,
+                    totalMigrations: snap.running.value.total,
+                    ...(snap.running.value.step !== undefined
+                      ? { step: snap.running.value.step }
+                      : {}),
+                    ...(snap.running.value.pendingTotal !== undefined
+                      ? { pendingTotal: snap.running.value.pendingTotal }
+                      : {}),
+                    elapsedMs: now - firstMigrationSeenAt,
+                  });
+                }
+                yield* showIfChanged(statusUpdate);
+              }
+              continue;
+            }
+
+            if (snap.allFinishedInCurrentRun && snap.completedInCurrentRun > 0) {
+              if (
+                (yield* startupStatusWindow.isOpen) ||
+                now - runStartedAtMillis >= slowStartDelayMs
+              ) {
+                yield* showIfChanged(statusUpdate);
+              }
+              continue;
+            }
+
+            if (now - runStartedAtMillis >= slowStartDelayMs) {
+              if (!(yield* startupStatusWindow.isOpen)) {
+                yield* showIfChanged(statusUpdate);
+              }
+            }
           }
         });
-        // One slot for whichever waiting notice this run has up: the
-        // migration watcher (and its dialog), or the "still starting" notice.
-        // Never two at once.
-        const migrationNoticeRef = yield* Ref.make(Option.none<Fiber.Fiber<void, never>>());
-        const closeMigrationNotice = Ref.getAndSet(
-          migrationNoticeRef,
+
+        const statusWatcherRef = yield* Ref.make(Option.none<Fiber.Fiber<void, never>>());
+        const stopStatusWatcher = Ref.getAndSet(
+          statusWatcherRef,
           Option.none<Fiber.Fiber<void, never>>(),
         ).pipe(
           Effect.flatMap(
@@ -685,7 +726,7 @@ const makeDesktopBackendManager = Effect.fn("makeDesktopBackendManager")(functio
           exitCode: Option.Option<number>,
           flushOutput: Effect.Effect<void>,
         ) {
-          yield* closeMigrationNotice;
+          yield* stopStatusWatcher;
           const restartAfterRecovery = yield* mutex.withPermits(1)(
             Effect.gen(function* () {
               const { isCurrentRun, nextState, pid } = yield* Ref.modify(
@@ -748,11 +789,19 @@ const makeDesktopBackendManager = Effect.fn("makeDesktopBackendManager")(functio
                 (Option.isSome(readinessTimeout) ||
                   nextState.restartAttempt >= MAX_STARTUP_ATTEMPTS - 1);
               if (!startupFailed) {
+                if (!nextState.everReady) {
+                  // Drain any remaining migration completion lines before retry
+                  // so committed steps from this attempt stay in telemetry.
+                  yield* flushOutput;
+                  migrationTracker.flush();
+                  yield* startupStatusWindow.updateIfOpen({ mode: "starting" });
+                }
                 yield* scheduleRestart(reason);
                 return false;
               }
 
               // Stop trying; the prompt fiber owns what happens next.
+              yield* startupStatusWindow.close;
               yield* Ref.update(state, (latest) =>
                 latest.intentGeneration === nextState.intentGeneration
                   ? { ...latest, desiredRunning: false }
@@ -849,8 +898,8 @@ const makeDesktopBackendManager = Effect.fn("makeDesktopBackendManager")(functio
               details: `pid=${pid} port=${config.bootstrap.port} cwd=${config.cwd}`,
             });
             // In the run's scope, so the watcher cannot outlive its process.
-            const noticeFiber = yield* Effect.forkIn(watchForLongMigration, runScope);
-            yield* Ref.set(migrationNoticeRef, Option.some(noticeFiber));
+            const watcherFiber = yield* Effect.forkIn(watchStartupStatus, runScope);
+            yield* Ref.set(statusWatcherRef, Option.some(watcherFiber));
           }),
           onReady: Effect.fn("desktop.backendManager.onReady")(function* () {
             const { isCurrentRun, recoveryNotice, firstStart } = yield* Ref.modify(
@@ -902,12 +951,16 @@ const makeDesktopBackendManager = Effect.fn("makeDesktopBackendManager")(functio
               return;
             }
 
-            yield* closeMigrationNotice;
+            yield* stopStatusWatcher;
             yield* Ref.set(desktopState.backendReady, true);
             // How long the first start took, so the deadlines above can be
             // judged against real machines. Beside the window, never before it.
             const startedAt = yield* Ref.get(startedAtRef);
             if (Option.isSome(firstStart) && Option.isSome(startedAt)) {
+              migrationTracker.flush();
+              const migrationTelemetry = migrationTracker.snapshot().telemetry;
+              const slowStart = yield* Ref.get(slowStartGraceUsedRef);
+              const migrationNoticeShown = yield* Ref.get(initialMigrationNoticeShownRef);
               yield* Effect.forkIn(
                 crashReport
                   .reportBackendStarted({
@@ -915,7 +968,20 @@ const makeDesktopBackendManager = Effect.fn("makeDesktopBackendManager")(functio
                       ((yield* Clock.monotonicTimeNanos) - startedAt.value) / 1_000_000n,
                     ),
                     attempts: firstStart.value.attempts,
-                    slowStart: yield* Ref.get(stillStartingShownRef),
+                    slowStart,
+                    migrationNoticeShown,
+                    migrationsRun: migrationTelemetry.migrationsRun,
+                    ...(migrationTelemetry.migrationsRun > 0
+                      ? {
+                          migrationDurationMs: migrationTelemetry.migrationDurationMs,
+                          ...(migrationTelemetry.slowestMigrationId !== undefined
+                            ? { slowestMigrationId: migrationTelemetry.slowestMigrationId }
+                            : {}),
+                          ...(migrationTelemetry.slowestMigrationMs !== undefined
+                            ? { slowestMigrationMs: migrationTelemetry.slowestMigrationMs }
+                            : {}),
+                        }
+                      : {}),
                   })
                   .pipe(Effect.timeoutOption(START_REPORT_TIMEOUT), Effect.asVoid),
                 parentScope,
@@ -926,8 +992,9 @@ const makeDesktopBackendManager = Effect.fn("makeDesktopBackendManager")(functio
                 logBackendManagerError("failed to open main window after backend readiness", {
                   message: error.message,
                 }).pipe(
-                  // No window appeared, so a later backend failure is still an
-                  // invisible wedge: keep the startup failure cap armed.
+                  // No window appeared, so close the status window and keep the
+                  // startup failure cap armed if the backend dies later.
+                  Effect.andThen(startupStatusWindow.close),
                   Effect.andThen(Ref.update(state, (latest) => ({ ...latest, everReady: false }))),
                 ),
               ),
@@ -943,12 +1010,12 @@ const makeDesktopBackendManager = Effect.fn("makeDesktopBackendManager")(functio
           // Once a window exists, an unresponsive restart is visible and
           // recoverable, so keep probing quietly. Before the first window a
           // migration still running is healthy work that a kill would only
-          // make restart from zero, so keep probing and say so, unless the
-          // migration watcher already did. A process that is alive and not
-          // migrating at the first deadline is most often just slow, so it
-          // gets a notice and one longer deadline. One that has used that
-          // up too is alive but unresponsive: mark the run and kill it so
-          // finalizeRun surfaces the failure instead of scheduling a restart.
+          // interrupt, so re-arm a finite deadline (never infinite, so a hang
+          // after migrations finish still surfaces) and ensure the status
+          // window is visible. A process that is alive and not migrating at the
+          // first deadline gets the status window and one longer grace deadline.
+          // One that uses that up too is killed so finalizeRun surfaces the
+          // failure prompt instead of scheduling a restart.
           onReadinessTimeout: (error) =>
             Effect.gen(function* () {
               yield* logBackendManagerWarning("backend readiness check failed during bootstrap", {
@@ -962,54 +1029,28 @@ const makeDesktopBackendManager = Effect.fn("makeDesktopBackendManager")(functio
                 readinessWaitedMsRef,
                 (waited) => waited + error.timeoutMs,
               );
-              const stillStartingShown = yield* Ref.get(stillStartingShownRef);
-              const migration = findMigrationInProgress(yield* Ref.get(outputTailRef));
-              if (Option.isSome(migration)) {
+              const snap = migrationTracker.snapshot();
+              if (Option.isSome(snap.running)) {
+                yield* Ref.set(initialMigrationNoticeShownRef, true);
                 yield* logBackendManagerInfo("backend still migrating at readiness deadline", {
-                  migrationId: migration.value.id,
-                  migrationName: migration.value.name,
-                  totalMigrations: migration.value.total,
+                  migrationId: snap.running.value.id,
+                  migrationName: snap.running.value.name,
+                  totalMigrations: snap.running.value.total,
                 });
-                // The watcher has already said so where its box closes itself,
-                // unless the "still starting" notice took its place.
-                if (!startupFailurePrompt.migrationNoticeClosesItself || stillStartingShown) {
-                  yield* closeMigrationNotice;
-                  // In the run's scope, like the watcher: a notice put up as
-                  // the run ends must end with it, not sit over the next run.
-                  const noticeFiber = yield* Effect.forkIn(
-                    startupFailurePrompt.notifyMigrationInProgress({
-                      migrationId: migration.value.id,
-                      totalMigrations: migration.value.total,
-                    }),
-                    runScope,
-                  );
-                  yield* Ref.set(migrationNoticeRef, Option.some(noticeFiber));
-                }
-                return "keep-waiting" as const;
+                yield* startupStatusWindow.show(buildStatusUpdateFromSnapshot(snap));
+                // Re-arm a finite deadline rather than waiting forever: while a
+                // migration is still running at the next check we re-arm again;
+                // once migrations finish, a subsequent hang still times out.
+                return { waitAgainFor: DEFAULT_BACKEND_READINESS_TIMEOUT };
               }
-              if (!stillStartingShown) {
-                yield* Ref.set(stillStartingShownRef, true);
+              const slowStartGraceUsed = yield* Ref.get(slowStartGraceUsedRef);
+              if (!slowStartGraceUsed) {
+                yield* Ref.set(slowStartGraceUsedRef, true);
                 yield* logBackendManagerInfo(
                   "backend alive but not ready at the readiness deadline; waiting longer",
                   { waitedMs, extraWaitMs: Duration.toMillis(SLOW_START_EXTRA_WAIT) },
                 );
-                // In place of the migration watcher: one notice at a time.
-                yield* closeMigrationNotice;
-                if (startupFailurePrompt.migrationNoticeClosesItself) {
-                  const noticeFiber = yield* Effect.forkIn(
-                    startupFailurePrompt.notifyStillStarting,
-                    runScope,
-                  );
-                  yield* Ref.set(migrationNoticeRef, Option.some(noticeFiber));
-                } else {
-                  // A box that holds the main process holds the readiness
-                  // checks and the timers with it. Started beside the longer
-                  // wait, it would let that wait run out unseen while the box
-                  // sat open, and a backend that got ready meanwhile would be
-                  // killed the moment it was answered. So the longer wait
-                  // starts once it has been.
-                  yield* startupFailurePrompt.notifyStillStarting;
-                }
+                yield* startupStatusWindow.show(buildStatusUpdateFromSnapshot(snap));
                 return { waitAgainFor: SLOW_START_EXTRA_WAIT };
               }
               // The whole wait, not just its last stretch, is what failed.
@@ -1026,12 +1067,29 @@ const makeDesktopBackendManager = Effect.fn("makeDesktopBackendManager")(functio
           onOutput: (streamName, chunk) =>
             backendOutputLog.writeOutputChunk(streamName, chunk).pipe(
               Effect.andThen(
-                Ref.update(outputTailRef, (tail) => {
+                Effect.gen(function* () {
                   const decoder = streamName === "stderr" ? stderrDecoder : stdoutDecoder;
-                  const appended = tail + decoder.decode(chunk, { stream: true });
-                  return appended.length <= OUTPUT_TAIL_MAX_CHARS
-                    ? appended
-                    : appended.slice(appended.length - OUTPUT_TAIL_MAX_CHARS);
+                  const decoded = decoder.decode(chunk, { stream: true });
+                  yield* Ref.update(outputTailRef, (tail) => {
+                    const appended = tail + decoded;
+                    return appended.length <= OUTPUT_TAIL_MAX_CHARS
+                      ? appended
+                      : appended.slice(appended.length - OUTPUT_TAIL_MAX_CHARS);
+                  });
+                  if (!(yield* Ref.get(state)).everReady) {
+                    const changed = migrationTracker.pushChunk(streamName, decoded);
+                    if (changed) {
+                      const snap = migrationTracker.snapshot();
+                      const update = buildStatusUpdateFromSnapshot(snap);
+                      if (
+                        (update.mode === "migrating" || update.mode === "finalizing") &&
+                        (yield* startupStatusWindow.isOpen)
+                      ) {
+                        yield* Ref.set(initialMigrationNoticeShownRef, true);
+                      }
+                      yield* startupStatusWindow.updateIfOpen(update);
+                    }
+                  }
                 }),
               ),
             ),
@@ -1143,7 +1201,10 @@ const makeDesktopBackendManager = Effect.fn("makeDesktopBackendManager")(functio
             attempts: report.attempts,
             reason: report.lastReason,
           });
-          const action = yield* startupFailurePrompt.handle(report);
+          yield* Ref.set(desktopState.startupFailurePromptOpen, true);
+          const action = yield* startupFailurePrompt
+            .handle(report)
+            .pipe(Effect.ensuring(Ref.set(desktopState.startupFailurePromptOpen, false)));
           if (action !== "retry") {
             return;
           }
@@ -1162,6 +1223,8 @@ const makeDesktopBackendManager = Effect.fn("makeDesktopBackendManager")(functio
                 ] as const),
           );
           if (shouldStart) {
+            migrationTracker.resetAll();
+            yield* Ref.set(initialMigrationNoticeShownRef, false);
             yield* start;
           }
         }).pipe(
@@ -1229,6 +1292,7 @@ const makeDesktopBackendManager = Effect.fn("makeDesktopBackendManager")(functio
       onNone: () => Effect.void,
       onSome: (fiber) => Fiber.interrupt(fiber).pipe(Effect.asVoid),
     });
+    yield* startupStatusWindow.close;
     yield* Option.match(active, {
       onNone: () => Effect.void,
       onSome: (run) => closeRun(run, options),

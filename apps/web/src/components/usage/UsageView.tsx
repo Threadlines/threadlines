@@ -14,7 +14,7 @@ import { Fragment, useMemo, useState, type ReactNode } from "react";
 import { useMediaQuery } from "../../hooks/useMediaQuery";
 import { useRelativeTimeTick } from "../../hooks/useRelativeTimeTick";
 import { usageMeterColor } from "../../lib/providerUsage";
-import { UsagePaceMark } from "./UsagePaceMark";
+import { UsagePaceMark, usagePaceCutoutStyle, usagePaceLabel } from "./UsagePaceMark";
 import { cn } from "../../lib/utils";
 import {
   deriveUsageWindow,
@@ -470,20 +470,36 @@ function UsagePlanLimits({
                         {meter.detail}
                       </span>
                     </span>
-                    <div className="relative h-[3px] w-full bg-border/40">
+                    <div
+                      role="meter"
+                      aria-label={`${row.label} ${meter.label} ${meter.usedPercent}% used${usagePaceLabel(meter.paceDetail)}`}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={meter.usedPercent}
+                      className="relative h-[3px] w-full"
+                    >
                       <div
-                        className="h-full"
-                        style={{
-                          width: `${Math.max(0, Math.min(100, meter.usedPercent))}%`,
-                          backgroundColor:
-                            usageMeterColor(meter.usedPercent, meter.warning) ?? fill,
-                        }}
-                      />
+                        className="h-full w-full overflow-hidden bg-border/40"
+                        style={usagePaceCutoutStyle(
+                          meter.elapsedPercent !== undefined && meter.paceDetail !== undefined
+                            ? meter.elapsedPercent
+                            : undefined,
+                        )}
+                      >
+                        <div
+                          className="h-full"
+                          style={{
+                            width: `${Math.max(0, Math.min(100, meter.usedPercent))}%`,
+                            backgroundColor:
+                              usageMeterColor(meter.usedPercent, meter.warning) ?? fill,
+                          }}
+                        />
+                      </div>
                       {meter.elapsedPercent !== undefined && meter.paceDetail !== undefined ? (
                         <UsagePaceMark
                           elapsedPercent={meter.elapsedPercent}
+                          usedPercent={meter.usedPercent}
                           detail={meter.paceDetail}
-                          className="h-2"
                         />
                       ) : null}
                     </div>

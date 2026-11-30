@@ -3,7 +3,9 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Scope from "effect/Scope";
 
@@ -17,6 +19,7 @@ import * as ElectronTheme from "../electron/ElectronTheme.ts";
 import * as DesktopState from "./DesktopState.ts";
 import * as DesktopThreadLinks from "./DesktopThreadLinks.ts";
 import * as DesktopWindow from "../window/DesktopWindow.ts";
+import { formatHandoffAck, resolveHandoffAckPath } from "./singleInstanceGate.ts";
 
 export interface DesktopShutdownShape {
   readonly request: Effect.Effect<void>;
@@ -373,8 +376,23 @@ const register = Effect.gen(function* () {
   const electronApp = yield* ElectronApp.ElectronApp;
   const electronTheme = yield* ElectronTheme.ElectronTheme;
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
+  const state = yield* DesktopState.DesktopState;
+  const fileSystemOption = yield* Effect.serviceOption(FileSystem.FileSystem);
   const context = yield* Effect.context<DesktopLifecycleRuntimeServices>();
   const runEffect = Effect.runPromiseWith(context);
+  const acknowledgeSecondInstanceHandoff = Effect.gen(function* () {
+    if (Option.isNone(fileSystemOption)) return;
+    if (yield* Ref.get(state.startupFailurePromptOpen)) return;
+    const ackPath = resolveHandoffAckPath(environment.userDataPath, environment.path);
+    yield* fileSystemOption.value
+      .makeDirectory(environment.userDataPath, { recursive: true })
+      .pipe(
+        Effect.andThen(
+          fileSystemOption.value.writeFileString(ackPath, formatHandoffAck(Date.now())),
+        ),
+        Effect.ignore,
+      );
+  });
   let quitAllowed = false;
   let quitRequestPending = false;
   yield* electronTheme.onUpdated(() => {
@@ -411,7 +429,8 @@ const register = Effect.gen(function* () {
           const threadLinks = yield* DesktopThreadLinks.DesktopThreadLinks;
           yield* threadLinks.receive(argv.filter((arg) => typeof arg === "string"));
         }
-        yield* desktopWindow.activate;
+        yield* desktopWindow.handleSecondInstance;
+        yield* acknowledgeSecondInstanceHandoff;
       }).pipe(Effect.withSpan("desktop.lifecycle.secondInstance")),
     );
   });
@@ -419,8 +438,12 @@ const register = Effect.gen(function* () {
     void runEffect(
       Effect.gen(function* () {
         const app = yield* ElectronApp.ElectronApp;
-        const state = yield* DesktopState.DesktopState;
-        if (environment.platform !== "darwin" && !(yield* Ref.get(state.quitting))) {
+        const currentState = yield* DesktopState.DesktopState;
+        if (
+          environment.platform !== "darwin" &&
+          !(yield* Ref.get(currentState.quitting)) &&
+          (yield* Ref.get(currentState.mainWindowOpened))
+        ) {
           yield* app.quit;
         }
       }).pipe(Effect.withSpan("desktop.lifecycle.windowAllClosed")),
@@ -446,7 +469,8 @@ export const layer = Layer.effect(
     // Taken once here, so callers need none of these services. Only these:
     // the whole context would carry the layer's own Scope over the caller's,
     // and register's listeners must end with the caller's scope.
-    const services = Context.pick(
+    const fileSystemOption = yield* Effect.serviceOption(FileSystem.FileSystem);
+    const pickedServices = Context.pick(
       DesktopEnvironment.DesktopEnvironment,
       DesktopShutdown,
       DesktopState.DesktopState,
@@ -456,6 +480,10 @@ export const layer = Layer.effect(
       ElectronDialog.ElectronDialog,
       ElectronTheme.ElectronTheme,
     )(yield* Effect.context<DesktopLifecycleRuntimeServices>());
+    const services = Option.match(fileSystemOption, {
+      onNone: () => pickedServices,
+      onSome: (fileSystem) => Context.add(pickedServices, FileSystem.FileSystem, fileSystem),
+    });
     return DesktopLifecycle.of({
       relaunch: (reason) => relaunch(reason).pipe(Effect.provideContext(services)),
       register: register.pipe(Effect.provideContext(services)),

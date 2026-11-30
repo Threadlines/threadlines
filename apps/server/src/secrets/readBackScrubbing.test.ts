@@ -1,8 +1,16 @@
 import { ProviderInstanceId } from "@threadlines/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { scrubExternalThreadList, scrubWorkflowRunFile } from "./readBackScrubbing.ts";
+import {
+  scrubExternalThreadList,
+  scrubSwarmSnapshot,
+  scrubWorkflowRunFile,
+} from "./readBackScrubbing.ts";
 import { makeSecretScrubber } from "./SecretScrubber.ts";
+import {
+  swarmChannelOpaqueId,
+  swarmMemberOpaqueId,
+} from "../provider/antigravity/AntigravitySwarmBoard.ts";
 
 describe("read-back scrubbing", () => {
   it("hides a key in what a person reads, never in ids or status words that equal it", () => {
@@ -48,5 +56,103 @@ describe("read-back scrubbing", () => {
     expect(candidate?.providerThreadId).toBe("native-thread-7");
     expect(candidate?.name).toBe("Rotate [SESSION_KEY hidden]");
     expect(candidate?.preview).toBe("[SESSION_KEY hidden] leaked");
+  });
+
+  it("scrubs secrets in swarm handles, channels, metadata, and previews before clipping", () => {
+    const scrubber = makeSecretScrubber();
+    const channelSecret = "chan_secret_987654321";
+    const handleSecret = "user_secret_123456789";
+    const boundarySecret = "sk_live_boundary_secret_token_abcdef";
+    scrubber.watch("CHAN_KEY", channelSecret);
+    scrubber.watch("HANDLE_KEY", handleSecret);
+    scrubber.watch("BOUNDARY_KEY", boundarySecret);
+
+    const memberId = swarmMemberOpaqueId(handleSecret);
+    const channelId = swarmChannelOpaqueId(channelSecret);
+    const longActivity = `${"a".repeat(165)} ${boundarySecret} trailing words`;
+
+    const scrubbed = scrubSwarmSnapshot(scrubber, {
+      swarmId: "thread-1::coord-1",
+      sessionLive: true,
+      title: `Audit ${channelSecret}`,
+      coordinatorId: memberId,
+      coordinatorName: handleSecret,
+      headSeq: 1,
+      members: [
+        {
+          id: memberId,
+          name: handleSecret,
+          conversationId: "conv-1",
+          role: `role-${handleSecret}`,
+          isCoordinator: false,
+          isRoleWorker: false,
+          state: "working",
+          model: `model-${handleSecret}`,
+          workspace: `/tmp/${channelSecret}`,
+          unreadCount: 0,
+          postCount: 1,
+          latestActivity: longActivity,
+          lastError: `boom ${boundarySecret}`,
+          canOpenTranscript: true,
+        },
+      ],
+      membersTruncated: false,
+      totalRosterEntries: 1,
+      channels: [{ id: channelId, label: channelSecret }],
+      posts: [
+        {
+          seq: 1,
+          agentId: memberId,
+          agent: handleSecret,
+          channelId,
+          channel: channelSecret,
+          text: `Posted to #${channelSecret} by @${handleSecret}`,
+          mentions: [{ id: memberId, label: handleSecret }],
+          mentionsAll: false,
+        },
+      ],
+      postsTruncated: false,
+      overview: {
+        headline: `Goal ${channelSecret}`,
+        phase: { label: `Phase ${handleSecret}`, index: 1, total: 2 },
+        attention: [
+          {
+            id: `att-${channelSecret}`,
+            kind: "review",
+            severity: "high",
+            title: `Check ${handleSecret}`,
+            why: `Because ${boundarySecret}`,
+            refs: [{ kind: "member", memberId, memberLabel: handleSecret }],
+          },
+        ],
+        workstreams: [
+          {
+            id: `ws-${handleSecret}`,
+            title: `Work ${channelSecret}`,
+            owners: [{ id: memberId, label: handleSecret }],
+            state: "active",
+            note: `Note ${boundarySecret}`,
+            refs: [{ kind: "member", memberId, memberLabel: handleSecret }],
+          },
+        ],
+        milestones: [],
+        risks: [],
+        stale: false,
+      },
+      activeWorkerCount: 1,
+      totalWorkerCount: 1,
+    });
+
+    const serialized = JSON.stringify(scrubbed);
+    expect(serialized).not.toContain(channelSecret);
+    expect(serialized).not.toContain(handleSecret);
+    expect(serialized).not.toContain(boundarySecret);
+    expect(serialized).not.toContain("sk_live_boundary");
+    // Opaque lookup ids stay intact so filters and transcript drill-in keep working.
+    expect(scrubbed.members[0]?.id).toBe(memberId);
+    expect(scrubbed.posts[0]?.agentId).toBe(memberId);
+    expect(scrubbed.posts[0]?.channelId).toBe(channelId);
+    expect(scrubbed.channels[0]?.id).toBe(channelId);
+    expect(scrubbed.members[0]?.latestActivity?.length).toBeLessThanOrEqual(180);
   });
 });

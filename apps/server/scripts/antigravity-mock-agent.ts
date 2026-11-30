@@ -222,7 +222,8 @@ const program = Effect.gen(function* () {
       agentInfo: { name: "agy", title: "Antigravity", version: "1.5.14" },
       agentCapabilities: {
         loadSession: true,
-        sessionCapabilities: { resume: {} },
+        sessionCapabilities:
+          scenario === "swarm-records" ? { resume: {}, close: {} } : { resume: {} },
         promptCapabilities: { image: true, audio: true, embeddedContext: true },
       },
     }),
@@ -1068,6 +1069,157 @@ const program = Effect.gen(function* () {
           yield* Effect.sleep("3000 millis");
           recordReport(sessionId, "child-review", "The fix looks right.");
           yield* say(sessionId, " The reviewer agreed.");
+          yield* modelCallEnds(sessionId);
+        }).pipe(Effect.forkDetach);
+        return { stopReason: "end_turn" as const };
+      }
+      if (scenario === "swarm-records") {
+        const batchArgs = {
+          action: "add",
+          name: "shard",
+          brief: "Inspect module",
+          model: "gemini-4-neon",
+          tasks: ["Audit parser", "Audit lexer"],
+        };
+        const writeSwarmWorker = (child: string, memberName: string, reply: string) => {
+          writeBrainRecord([sessionId, ".system_generated", "subagents", `${child}.json`], {
+            conversationId: child,
+            subagentDescriptor: { typeName: "self", role: `Swarm Worker (${memberName})` },
+            state: "SUBAGENT_STATE_ALIVE",
+          });
+          writeBrainRecord([child, ".system_generated", "messages", "launch.json"], {
+            sender: sessionId,
+            content: `Task for ${memberName}`,
+            sourceMetadata: {
+              tool: {
+                conversationId: sessionId,
+                toolCall: {
+                  id: "call_swarm_batch",
+                  name: "swarm",
+                  argumentsJson: JSON.stringify(batchArgs),
+                },
+              },
+            },
+          });
+          writeBrainRecord(
+            [child, ".system_generated", "logs", "transcript.jsonl"],
+            `${JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", content: reply })}\n`,
+          );
+        };
+        const writeMembers = (shard1Wake: string, shard2Wake: string) =>
+          writeBrainRecord([sessionId, ".system_generated", "swarm", "members.json"], {
+            title: "Parser audit",
+            members: {
+              coordinator: {
+                conversation_id: sessionId,
+                role: "coordinator",
+                wake_mode: "mentions",
+              },
+              "shard-1": {
+                conversation_id: "child-shard-1",
+                role: "worker",
+                model: "gemini-4-neon",
+                wake_mode: shard1Wake,
+              },
+              "shard-2": {
+                conversation_id: "child-shard-2",
+                role: "worker",
+                model: "gemini-4-neon",
+                wake_mode: shard2Wake,
+              },
+            },
+          });
+        if (promptsSeen >= 2) {
+          // Follow-up round: wake parked shard-1 via `post_message` without a new `swarm add`.
+          writeMembers("working", "mentions");
+          yield* update(sessionId, {
+            sessionUpdate: "tool_call",
+            toolCallId: "call_swarm_post_round2",
+            kind: "other",
+            title: "Run post_message",
+            status: "completed",
+            rawInput: { text: "@shard-1 verify edge cases" },
+          });
+          yield* say(sessionId, "Woke shard 1.");
+          yield* modelCallEnds(sessionId);
+          yield* Effect.gen(function* () {
+            // Longer than settle delay so only reopened shard-1 holds the turn.
+            yield* Effect.sleep("3000 millis");
+            writeMembers("mentions", "mentions");
+            writeBrainRecord(
+              [sessionId, ".system_generated", "swarm", "board.jsonl"],
+              [
+                JSON.stringify({
+                  seq: 1,
+                  agent: "shard-1",
+                  text: "@coordinator [done] Parser passed.",
+                }),
+                JSON.stringify({
+                  seq: 2,
+                  agent: "shard-2",
+                  text: "@coordinator [done] Lexer passed.",
+                }),
+                JSON.stringify({
+                  seq: 3,
+                  agent: "shard-1",
+                  text: "@coordinator [done] Edge cases verified.",
+                }),
+              ].join("\n") + "\n",
+            );
+            yield* say(sessionId, " Shard 1 verified edge cases.");
+            yield* modelCallEnds(sessionId);
+          }).pipe(Effect.forkDetach);
+          return { stopReason: "end_turn" as const };
+        }
+        writeSwarmWorker("child-shard-1", "shard-1", "Parser is clean.");
+        writeSwarmWorker("child-shard-2", "shard-2", "Lexer is clean.");
+        writeMembers("working", "working");
+        yield* update(sessionId, {
+          sessionUpdate: "tool_call",
+          toolCallId: "call_swarm_batch",
+          kind: "other",
+          title: "Run swarm",
+          status: "completed",
+          rawInput: batchArgs,
+        });
+        yield* update(sessionId, {
+          sessionUpdate: "tool_call",
+          toolCallId: "call_swarm_wait",
+          kind: "other",
+          title: "Run swarm_wait",
+          status: "completed",
+          rawInput: { wake_on: "mentions" },
+        });
+        yield* say(sessionId, "Swarm started.");
+        yield* modelCallEnds(sessionId);
+        yield* Effect.gen(function* () {
+          yield* Effect.sleep("400 millis");
+          writeMembers("mentions", "working");
+          writeBrainRecord(
+            [sessionId, ".system_generated", "swarm", "board.jsonl"],
+            `${JSON.stringify({ seq: 1, agent: "shard-1", text: "@coordinator [done] Parser passed." })}\n`,
+          );
+          yield* say(sessionId, " Shard 1 finished.");
+          yield* modelCallEnds(sessionId);
+          // Longer than settle delay so only shard-2 still working holds the turn.
+          yield* Effect.sleep("3000 millis");
+          writeMembers("mentions", "mentions");
+          writeBrainRecord(
+            [sessionId, ".system_generated", "swarm", "board.jsonl"],
+            [
+              JSON.stringify({
+                seq: 1,
+                agent: "shard-1",
+                text: "@coordinator [done] Parser passed.",
+              }),
+              JSON.stringify({
+                seq: 2,
+                agent: "shard-2",
+                text: "@coordinator [done] Lexer passed.",
+              }),
+            ].join("\n") + "\n",
+          );
+          yield* say(sessionId, " All shards finished.");
           yield* modelCallEnds(sessionId);
         }).pipe(Effect.forkDetach);
         return { stopReason: "end_turn" as const };

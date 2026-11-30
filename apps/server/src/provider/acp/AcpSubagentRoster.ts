@@ -41,6 +41,8 @@ import {
 const SEEN_LAUNCH_LIMIT = 512;
 /** Subagents shown as done on a guess, kept so a later reading can correct them. */
 const GUESSED_LIMIT = 32;
+/** Parked swarm workers kept so a later wake reopens them cleanly. */
+const PARKED_LIMIT = 64;
 /** Turns remembered as completed, for guessing their unrecorded launches done later. */
 const ENDED_TURN_LIMIT = 64;
 
@@ -54,15 +56,24 @@ export interface AcpSubagentRoster {
   readonly observe: (event: ProviderRuntimeEvent) => Effect.Effect<void>;
   /** The session ended: every running subagent stopped with it. */
   readonly end: Effect.Effect<void>;
-  /** How many subagents it still keeps (running or guessed done). */
+  /** How many subagents it still keeps (running, parked, or guessed done). */
   readonly size: () => number;
+  /** Running subagents plus live parked swarm workers (keeps the idle reaper from killing them). */
+  readonly liveBackgroundCount: () => number;
+  /** Base launch call ids that currently have at least one parked swarm worker. */
+  readonly parkedLaunchIds: () => ReadonlyArray<string>;
 }
 
 interface Entry {
+  readonly launchCallId: string;
   readonly turnId: TurnId | undefined;
-  readonly launch: AcpSubagentLaunch;
-  /** `guessed`: shown done because its turn ended; no record said so yet. */
-  status: "running" | "guessed";
+  launch: AcpSubagentLaunch;
+  /**
+   * `guessed`: shown done because its turn ended; no record said so yet.
+   * `parked`: a swarm worker waiting on the board; shown done, but alive and reopenable.
+   */
+  status: "running" | "guessed" | "parked";
+  lastReport?: string | undefined;
 }
 
 export function makeAcpSubagentRoster(input: {
@@ -102,15 +113,53 @@ export function makeAcpSubagentRoster(input: {
   );
 
   /** Ends a subagent for good: the records said so, or its session stopped it. */
-  const settle = (id: string, status: "completed" | "interrupted", report?: string) =>
+  const settle = (
+    id: string,
+    status: "completed" | "interrupted",
+    report?: string,
+    model?: string,
+  ) =>
     Effect.gen(function* () {
       const entry = entries.get(id);
       if (entry === undefined) return;
       entries.delete(id);
-      // A guess already showed it done; only a report adds anything.
-      if (entry.status === "guessed" && status === "completed" && report === undefined) return;
-      yield* emitAll(acpSubagentSettledEvents(id, status, report), entry.turnId);
+      // A guess or park already showed it done; only a new report, model, or kill adds anything.
+      if (
+        (entry.status === "guessed" || entry.status === "parked") &&
+        status === "completed" &&
+        (report === undefined || report === entry.lastReport) &&
+        (model === undefined || model === entry.launch.model)
+      ) {
+        return;
+      }
+      yield* emitAll(acpSubagentSettledEvents(id, status, report, model), entry.turnId);
       yield* emitSnapshot;
+    });
+
+  /** Marks a swarm worker done for this round while keeping it reopenable if woken later. */
+  const park = (id: string, report?: string, model?: string) =>
+    Effect.gen(function* () {
+      const entry = entries.get(id);
+      if (entry === undefined) return;
+      const nextModel = model ?? entry.launch.model;
+      if (
+        entry.status === "parked" &&
+        report === entry.lastReport &&
+        nextModel === entry.launch.model
+      ) {
+        return;
+      }
+      if (nextModel !== undefined && nextModel !== entry.launch.model) {
+        entry.launch = { ...entry.launch, model: nextModel };
+      }
+      entry.status = "parked";
+      entry.lastReport = report;
+      yield* emitAll(acpSubagentSettledEvents(id, "completed", report, nextModel), entry.turnId);
+      yield* emitSnapshot;
+      const parked = [...entries].filter(([, candidate]) => candidate.status === "parked");
+      for (const [oldest] of parked.slice(0, Math.max(0, parked.length - PARKED_LIMIT))) {
+        entries.delete(oldest);
+      }
     });
 
   /** Shows a running subagent as done on its turn's end, keeping it to correct later. */
@@ -127,11 +176,16 @@ export function makeAcpSubagentRoster(input: {
       }
     });
 
-  /** A guess the records contradict: the subagent is still at work. */
-  const reopen = (id: string) =>
+  /** A guess the records contradict, or a parked swarm worker that woke for a new round. */
+  const reopen = (id: string, model?: string) =>
     Effect.gen(function* () {
       const entry = entries.get(id);
-      if (entry === undefined || entry.status !== "guessed") return;
+      if (entry === undefined) return;
+      const nextModel = model ?? entry.launch.model;
+      if (nextModel !== undefined && nextModel !== entry.launch.model) {
+        entry.launch = { ...entry.launch, model: nextModel };
+      }
+      if (entry.status !== "guessed" && entry.status !== "parked") return;
       entry.status = "running";
       yield* emitAll(acpSubagentStartedEvents(id, entry.launch), entry.turnId);
       yield* emitSnapshot;
@@ -159,9 +213,18 @@ export function makeAcpSubagentRoster(input: {
           }
           continue;
         }
-        if (state.state === "working") yield* reopen(id);
-        else
-          yield* settle(id, state.state === "killed" ? "interrupted" : "completed", state.report);
+        if (state.state === "working") {
+          yield* reopen(id, state.model);
+        } else if (state.state === "reported" && state.parked === true) {
+          yield* park(id, state.report, state.model);
+        } else {
+          yield* settle(
+            id,
+            state.state === "killed" ? "interrupted" : "completed",
+            state.report,
+            state.model,
+          );
+        }
       }
     });
 
@@ -190,7 +253,15 @@ export function makeAcpSubagentRoster(input: {
     });
 
   const stopAll = Effect.suspend(() =>
-    Effect.forEach(running(), (id) => settle(id, "interrupted"), { discard: true }),
+    Effect.forEach(running(), (id) => settle(id, "interrupted"), { discard: true }).pipe(
+      Effect.andThen(
+        Effect.sync(() => {
+          for (const [id, entry] of entries) {
+            if (entry.status === "parked") entries.delete(id);
+          }
+        }),
+      ),
+    ),
   );
 
   return {
@@ -200,15 +271,21 @@ export function makeAcpSubagentRoster(input: {
         // A launch still kept is never shown again, however long ago it began.
         if (toolCall.status !== "completed" || seen.has(id) || entries.has(id)) return;
         const launches = input.subagents.launches(toolCall);
-        if (launches === undefined) return;
+        if (launches === undefined || launches.length === 0) return;
+        const individualEntries =
+          launches.length > 1 && launches.every((entry) => entry.entryId !== undefined)
+            ? launches.map((entry) => [entry.entryId!, entry] as const)
+            : ([[id, describeAcpSubagentLaunches(launches)]] as const);
+        if (individualEntries.some(([entryId]) => entries.has(entryId))) return;
         seen.add(id);
         if (seen.size > SEEN_LAUNCH_LIMIT) {
           const [oldest] = seen;
           if (oldest !== undefined) seen.delete(oldest);
         }
-        const launch = describeAcpSubagentLaunches(launches);
-        entries.set(id, { turnId, launch, status: "running" });
-        yield* emitAll(acpSubagentStartedEvents(id, launch), turnId);
+        for (const [entryId, launch] of individualEntries) {
+          entries.set(entryId, { launchCallId: id, turnId, launch, status: "running" });
+          yield* emitAll(acpSubagentStartedEvents(entryId, launch), turnId);
+        }
         yield* emitSnapshot;
       }),
     observe: (event) => {
@@ -231,5 +308,19 @@ export function makeAcpSubagentRoster(input: {
     },
     end: Effect.suspend(() => stopAll.pipe(Effect.andThen(Effect.sync(() => entries.clear())))),
     size: () => entries.size,
+    liveBackgroundCount: () => {
+      let count = 0;
+      for (const entry of entries.values()) {
+        if (entry.status === "running" || entry.status === "parked") count += 1;
+      }
+      return count;
+    },
+    parkedLaunchIds: () => {
+      const ids = new Set<string>();
+      for (const entry of entries.values()) {
+        if (entry.status === "parked") ids.add(entry.launchCallId);
+      }
+      return [...ids];
+    },
   };
 }

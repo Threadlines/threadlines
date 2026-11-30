@@ -36,16 +36,18 @@ export const DESKTOP_LAUNCH_ID_HEADER = "x-threadlines-desktop-launch-id";
 /**
  * Prefixes of the per-migration log lines the server writes while the database
  * schema is being updated. The desktop reads them out of the backend's captured
- * output to tell a slow migration apart from a hung process, so the server and
- * the desktop share these constants instead of matching on a literal that could
- * drift on one side only.
+ * output to tell a slow migration apart from a hung process and to render live
+ * startup progress, so the server and the desktop share these constants instead
+ * of matching on a literal that could drift on one side only.
  *
  * Full line shapes:
- * - `Running migration 50_ProjectionTranscriptEventSequence (50 of 51)`
- * - `Finished migration 50_ProjectionTranscriptEventSequence in 8s 144ms`
+ * - `Running migration 126_DropRedundantIndexes (126 of 127) [step 1 of 2]`
+ * - `Finished migration 126_DropRedundantIndexes in 6s 474ms (6474ms, CPU 841ms)`
+ * - `Migrations ran successfully` / `Migrations ran successfully in 6s 478ms`
  */
 export const MIGRATION_RUNNING_LOG_PREFIX = "Running migration ";
 export const MIGRATION_FINISHED_LOG_PREFIX = "Finished migration ";
+export const MIGRATIONS_COMPLETE_LOG_PREFIX = "Migrations ran successfully";
 
 /**
  * Exit code of a server that stopped because its database was made by another

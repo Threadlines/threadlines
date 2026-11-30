@@ -6,7 +6,6 @@ scripts/node_modules
 .pnpm-store
 
 .git
-.turbo
 .vite-plus
 apps/*/.vite-plus
 packages/*/.vite-plus
