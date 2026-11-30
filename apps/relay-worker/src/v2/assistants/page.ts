@@ -1,5 +1,6 @@
 import type { RelayAssistantClientIdentity } from "@threadlines/contracts/relayAssistants";
 import { randomBytes, toBase64Url } from "@threadlines/shared/relaySecure";
+import { SIGN_IN_PAGE_BRAND, signInPageStyle } from "@threadlines/shared/signInPage";
 
 /**
  * The sign-in page an assistant opens (`GET /authorize`), and the error page
@@ -32,18 +33,21 @@ export function signInPageResponse(input: {
     clientName: input.clientName,
   });
   const body = `<main>
-<p class="brand">Threadlines</p>
+${SIGN_IN_PAGE_BRAND}
+<div class="tl-thread"><div class="tl-run">
 <h1>${escapeHtml(title)}</h1>
-<p class="identity">${escapeHtml(identityLine(input.clientName, input.identity))}</p>
+<p class="identity tl-muted">${escapeHtml(identityLine(input.clientName, input.identity))}</p>
 <form id="form" novalidate>
 <p>${escapeHtml(INSTRUCTION)}</p>
 <label for="code">Code</label>
-<div class="row">
+<div class="row tl-row tl-control">
 <input id="code" name="code" autocomplete="one-time-code" autocapitalize="characters" autocorrect="off" spellcheck="false" maxlength="32" aria-describedby="message" required>
 <button id="continue" type="submit">Continue</button>
 </div>
 </form>
-<p id="message" role="status" aria-live="polite"></p>
+<p id="message" class="tl-tail" role="status" aria-live="polite"></p>
+<span class="tl-end" aria-hidden="true"></span>
+</div></div>
 </main>
 <script nonce="${nonce}">${PAGE_SCRIPT.replace("__DATA__", () => data)}</script>`;
   return htmlResponse(document(title, nonce, body), 200, nonce, true);
@@ -54,10 +58,13 @@ export function errorPageResponse(status: number, message: string): Response {
   const nonce = newNonce();
   const title = "This sign-in can't start";
   const body = `<main>
-<p class="brand">Threadlines</p>
+${SIGN_IN_PAGE_BRAND}
+<div class="tl-thread" data-end="fail"><div class="tl-run">
 <h1>${escapeHtml(title)}</h1>
 <p>${escapeHtml(message)}</p>
-<p class="hint">Start again from your assistant. If it keeps happening, the assistant may not support Threadlines yet.</p>
+<p class="hint tl-muted">Start again from your assistant. If it keeps happening, the assistant may not support Threadlines yet.</p>
+<span class="tl-end" aria-hidden="true"></span>
+</div></div>
 </main>`;
   return htmlResponse(document(title, nonce, body), status, nonce, false);
 }
@@ -123,26 +130,21 @@ function scriptJson(value: unknown): string {
     .replace(/&/gu, "\\u0026");
 }
 
-const PAGE_STYLE = `
-:root{color-scheme:light dark;--bg:#fff;--fg:#16181d;--muted:#5d6370;--line:#d9dce1;--field:#f4f5f7;--accent:#2f5bd3;--accent-fg:#fff;--error:#b42318}
-@media (prefers-color-scheme:dark){:root{--bg:#111318;--fg:#e8eaee;--muted:#9aa1ad;--line:#2c3038;--field:#1b1e24;--accent:#6d8ff0;--accent-fg:#0b0d12;--error:#f07a6e}}
-*{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
-main{max-width:440px;margin:0 auto;padding:48px 20px}
-.brand{margin:0 0 20px;font-size:13px;font-weight:600;color:var(--muted)}
-h1{margin:0 0 6px;font-size:20px;line-height:1.3;font-weight:600}
-.identity{margin:0 0 20px;color:var(--muted)}
-p{margin:0 0 14px}
-label{display:block;margin:0 0 6px;font-size:13px;font-weight:600}
-.row{display:flex;gap:8px}
-input{flex:1;min-width:0;padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:var(--field);color:var(--fg);font:16px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;letter-spacing:.08em;text-transform:uppercase}
-input:focus{outline:2px solid var(--accent);outline-offset:1px}
-button{padding:8px 14px;border:0;border-radius:6px;background:var(--accent);color:var(--accent-fg);font:600 14px/1.4 inherit;cursor:pointer}
-button:disabled{opacity:.6;cursor:default}
-#message{margin-top:14px;min-height:1.5em}
-#message[data-tone=error]{color:var(--error)}
-.hint{color:var(--muted)}
-`;
+/**
+ * The shared sign-in look (@threadlines/shared/signInPage). The page's script
+ * puts the sign-in's state on `body`, and the end of the thread follows it:
+ * waiting for approval runs the pulse, done is green, a failure red, any other
+ * ending a quiet ring.
+ */
+const PAGE_STYLE =
+  signInPageStyle({
+    wait: ['body[data-state="waiting-for-approval"]'],
+    ok: ['body[data-state="done"]'],
+    fail: ['body[data-state="failed"]'],
+    stop: [
+      'body[data-state]:not([data-state="waiting-for-code"],[data-state="waiting-for-approval"],[data-state="done"],[data-state="failed"])',
+    ],
+  }) + "#message{min-height:calc(1.55em + 12px)}\n";
 
 /** The page's whole behaviour: check the typed code's shape, send it, then wait for the computer's decision. */
 const PAGE_SCRIPT = `(() => {
@@ -169,6 +171,7 @@ function end(text) { form.hidden = true; show(text); }
 function tries(count) { return count === 1 ? "1 try left." : count + " tries left."; }
 function apply(answer) {
   const status = answer.status || { state: "unknown" };
+  document.body.dataset.state = status.state;
   switch (status.state) {
     case "waiting-for-code":
       ready(true);

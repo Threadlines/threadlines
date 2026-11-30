@@ -563,3 +563,20 @@ eyebrow labels, pills or chips above its headings.
   motion. What keeps running is the heartbeat and the hero art, each under
   its own frame-rate cap; both stop under reduced motion (the art draws one
   frame and holds).
+
+### Sign-in pages
+
+The small pages a browser shows during a sign-in (the relay's assistant
+sign-in, an outside agent's sign-in, and the page `threadlines connect` lands
+on) take the site's look, not the app's: `@threadlines/shared/signInPage`
+holds their one stylesheet and mark, so the three can't drift. They are
+security pages under a strict policy, so the look is plain CSS in the page's
+own nonced `<style>`: system fonts, the site's token values copied in, the
+mark as inline SVG, and nothing that loads. One column, the mark at the top,
+and a thread like the inner pages' drawn in CSS: a ring beside the heading
+and a line down that turns into the page's main control (the code field, or
+the code to compare) or ends in a node after the words. The end node says how
+it went: green once connected, red when it failed, a quiet ring for a refusal
+or a timeout. While the page waits on the user, one dot runs down the line
+every 2.4 seconds in the next thread color; it doesn't run under reduced
+motion.

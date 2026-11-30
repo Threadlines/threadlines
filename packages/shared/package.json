@@ -47,6 +47,10 @@
       "types": "./src/relaySecure.ts",
       "import": "./src/relaySecure.ts"
     },
+    "./signInPage": {
+      "types": "./src/signInPage.ts",
+      "import": "./src/signInPage.ts"
+    },
     "./relaySecureSocket": {
       "types": "./src/relaySecureSocket.ts",
       "import": "./src/relaySecureSocket.ts"

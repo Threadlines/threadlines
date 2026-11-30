@@ -36,6 +36,8 @@ import {
   HttpServerResponse,
 } from "effect/http";
 
+import { SIGN_IN_PAGE_BRAND, signInPageStyle } from "@threadlines/shared/signInPage";
+
 import { OUTSIDE_AGENT_SCOPES } from "../outsideAgents/OutsideAgentConnections.ts";
 import {
   keepConnectRegistration,
@@ -137,15 +139,37 @@ const fetchJson = <S extends Schema.ConstraintCodec<unknown, unknown>>(
     return yield* failed(`Threadlines refused ${what}: ${detail}`);
   });
 
-/** What the callback page says once the command knows how the sign-in ended. */
-const callbackPage = (heading: string, text: string) => {
+const CALLBACK_STYLE = signInPageStyle();
+
+/** The heading of a sign-in that worked. The callback page ends green under it and in a quiet ring under any other. */
+const CONNECTED_HEADING = "Connected";
+
+/**
+ * The page the browser lands on once the command knows how the sign-in ended,
+ * in the shared sign-in look (@threadlines/shared/signInPage): a green end
+ * once connected, a quiet ring otherwise. Served under a strict policy: only
+ * its own nonced style, no script, nothing else loads.
+ */
+export const callbackPage = (heading: string, text: string) => {
   const escape = (value: string) =>
     value.replace(
       /[&<>"']/gu,
       (char) =>
         ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char] ?? char,
     );
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Threadlines</title><style>body{font:14px/1.5 system-ui,sans-serif;margin:0;display:grid;place-items:center;min-height:100vh;color:#1f2328;background:#f6f7f9}@media(prefers-color-scheme:dark){body{color:#e6e8eb;background:#14161a}}main{max-width:420px;padding:24px}h1{font-size:16px;margin:0 0 6px}p{margin:0;color:inherit;opacity:1}</style></head><body><main><h1>${escape(heading)}</h1><p>${escape(text)}</p></main></body></html>`;
+  const nonce = randomBytes(16).toString("base64");
+  const end = heading === CONNECTED_HEADING ? "ok" : "stop";
+  return {
+    html: `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Threadlines</title><style nonce="${nonce}">${CALLBACK_STYLE}</style></head><body><main>${SIGN_IN_PAGE_BRAND}<div class="tl-thread" data-end="${end}"><div class="tl-run"><h1>${escape(heading)}</h1><p class="tl-muted">${escape(text)}</p><span class="tl-end" aria-hidden="true"></span></div></div></main></body></html>`,
+    contentSecurityPolicy: `default-src 'none'; style-src 'nonce-${nonce}'; script-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
+  };
+};
+
+const callbackResponse = (heading: string, text: string) => {
+  const page = callbackPage(heading, text);
+  return HttpServerResponse.html(page.html).pipe(
+    HttpServerResponse.setHeader("content-security-policy", page.contentSecurityPolicy),
+  );
 };
 
 interface CallbackOutcome {
@@ -179,11 +203,9 @@ const listenForCallback = Effect.fn("cli.connect.listenForCallback")(function* (
         );
       }
       if (url.searchParams.get("state") !== state) {
-        return HttpServerResponse.html(
-          callbackPage(
-            "This isn't the sign-in this command started",
-            "Run threadlines connect again.",
-          ),
+        return callbackResponse(
+          "This isn't the sign-in this command started",
+          "Run threadlines connect again.",
         ).pipe(HttpServerResponse.setStatus(400));
       }
       yield* Deferred.succeed(arrived, {
@@ -201,7 +223,7 @@ const listenForCallback = Effect.fn("cli.connect.listenForCallback")(function* (
           })),
         ),
       );
-      return HttpServerResponse.html(callbackPage(page.heading, page.text)).pipe(
+      return callbackResponse(page.heading, page.text).pipe(
         HttpServerResponse.setHeader("connection", "close"),
         HttpServerResponse.setHeader("cache-control", "no-store"),
       );
@@ -373,6 +395,6 @@ export const signIn = Effect.fn("cli.connect.signIn")(function* (input: {
     accessToken: token.access_token,
     ...(token.scope === undefined ? {} : { scope: token.scope }),
   });
-  yield* callback.finish("Connected", "You can close this tab.");
+  yield* callback.finish(CONNECTED_HEADING, "You can close this tab.");
   return { scope: token.scope ?? OUTSIDE_AGENT_SCOPES[0] } satisfies SignInResult;
 });
