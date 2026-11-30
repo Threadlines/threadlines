@@ -8,6 +8,8 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import * as Crypto from "node:crypto";
 
+import { SIGN_IN_PAGE_BRAND, signInPageStyle } from "@threadlines/shared/signInPage";
+
 /** How a sign-in page starts out; `waiting` polls until it becomes one of the others. */
 export type SignInPageState =
   | "waiting"
@@ -87,18 +89,28 @@ const scriptJson = (value: unknown): string =>
     .replaceAll(" ", "\\u2028")
     .replaceAll(" ", "\\u2029");
 
-const STYLE = `
-:root { color-scheme: light dark; --bg: #ffffff; --fg: #1d1d1f; --muted: #6e6e73; --fill: #f2f2f4; }
-@media (prefers-color-scheme: dark) { :root { --bg: #1c1c1e; --fg: #f2f2f4; --muted: #a1a1a6; --fill: #2c2c30; } }
-html { background: var(--bg); }
-body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--fg); background: var(--bg); }
-main { max-width: 420px; margin: 18vh auto 0; padding: 0 24px; }
-h1 { font-size: 17px; font-weight: 600; margin: 0 0 6px; }
-p { margin: 0 0 10px; color: var(--muted); }
-.agent { color: var(--fg); }
-.code { display: inline-block; margin: 6px 0 14px; padding: 8px 14px; border-radius: 8px; background: var(--fill); font: 600 22px/1.2 ui-monospace, "SF Mono", Menlo, Consolas, monospace; letter-spacing: 0.08em; }
-[hidden] { display: none !important; }
-`;
+/** The shared sign-in look (@threadlines/shared/signInPage). */
+const STYLE = signInPageStyle();
+
+/**
+ * How each state's thread ends: the pulse while waiting, green once
+ * connected, red when the link itself is broken, a quiet ring for every other
+ * refusal or timeout.
+ */
+const ENDS: Record<SignInPageState, "wait" | "ok" | "stop" | "fail"> = {
+  waiting: "wait",
+  approved: "ok",
+  denied: "stop",
+  expired: "stop",
+  replaced: "stop",
+  restarted: "stop",
+  gone: "stop",
+  quiet: "stop",
+  full: "stop",
+  limited: "stop",
+  invalid: "fail",
+  "cross-site": "stop",
+};
 
 /**
  * The poll loop: asks for the status every 1.5 seconds (through restarts),
@@ -170,10 +182,16 @@ export const renderSignInPage = (input: {
       const line = LINES[state];
       const waiting =
         state === "waiting"
-          ? `${input.name === undefined ? "" : `<p class="agent">${escapeHtml(input.name)} wants to use Threadlines on this computer.</p>`}<p>Check that Threadlines shows this code:</p><div class="code">${escapeHtml(input.code ?? "")}</div>`
+          ? `${input.name === undefined ? "" : `<p class="agent">${escapeHtml(input.name)} wants to use Threadlines on this computer.</p>`}<p>Check that Threadlines shows this code:</p><div class="tl-control"><div class="code tl-code">${escapeHtml(input.code ?? "")}</div></div>`
           : "";
       const hidden = state === input.state ? "" : " hidden";
-      return `<section data-state="${state}"${hidden}><h1>${escapeHtml(line.title)}</h1>${waiting}<p>${escapeHtml(line.body)}</p></section>`;
+      // While waiting the run ends at the code, so the pulse stops at its turn; the line under it follows the run.
+      const body = `<p class="tl-muted">${escapeHtml(line.body)}</p>`;
+      const run =
+        state === "waiting"
+          ? `<div class="tl-run"><h1>${escapeHtml(line.title)}</h1>${waiting}</div>${body}`
+          : `<div class="tl-run"><h1>${escapeHtml(line.title)}</h1>${body}<span class="tl-end" aria-hidden="true"></span></div>`;
+      return `<section data-state="${state}"${hidden}><div class="tl-thread" data-end="${ENDS[state]}">${run}</div></section>`;
     })
     .join("");
   const config = scriptJson({
@@ -191,7 +209,7 @@ export const renderSignInPage = (input: {
 <style nonce="${nonce}">${STYLE}</style>
 </head>
 <body>
-<main>${sections}</main>
+<main>${SIGN_IN_PAGE_BRAND}${sections}</main>
 <script type="application/json" id="sign-in-config">${config}</script>
 <script nonce="${nonce}">${SCRIPT}</script>
 </body>
