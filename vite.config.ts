@@ -34,7 +34,6 @@ export default defineConfig({
   },
   fmt: {
     ignorePatterns: [
-      ".reference",
       ".repos",
       "dist",
       "dist-electron",
