@@ -8,16 +8,21 @@
  * ensuring the database schema is always up-to-date before the application starts.
  */
 
+import os from "node:os";
+
 import {
+  MIGRATIONS_COMPLETE_LOG_PREFIX,
   MIGRATION_FINISHED_LOG_PREFIX,
   MIGRATION_RUNNING_LOG_PREFIX,
 } from "@threadlines/contracts";
 import * as Migrator from "effect/sql/Migrator";
-import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
+import * as Schedule from "effect/Schedule";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Layer from "effect/Layer";
 import * as Effect from "effect/Effect";
+
+import type { DatabaseReadAheadResult } from "./readDatabaseFileAhead.ts";
 
 // Import all migrations statically
 import Migration0001 from "./Migrations/001_OrchestrationEvents.ts";
@@ -292,16 +297,48 @@ export const migrationEntries = [
 const latestMigrationId = migrationEntries.reduce((latest, [id]) => Math.max(latest, id), 0);
 
 /**
- * Migrations that read a whole large table (`orchestration_events` or
- * `projection_thread_activities`): an index built over one, or an update or
- * lookup no index narrows. Before the first one pending, the runner reads the
- * database file ahead (`readDatabaseFileAhead.ts`), which took migration 099
- * from 16 s to 2.8 s on a big install. Add a new migration's id when it does
- * the same.
+ * Migrations that read or walk a whole large table or large index B-tree
+ * (`orchestration_events`, `projection_thread_activities`,
+ * `projection_thread_messages`, `orchestration_command_receipts`): an index
+ * built or dropped over one, or an update/backfill no index narrows. Before
+ * the first pending one, the runner warms the database file
+ * (`readDatabaseFileAhead.ts`, or a bounded `mmap_size` fallback when the file
+ * exceeds half of RAM) and raises the SQLite page cache for the run. Add a new
+ * migration's id when it does the same.
  */
-const WHOLE_TABLE_MIGRATION_IDS: ReadonlySet<number> = new Set([
-  8, 11, 16, 24, 25, 26, 29, 47, 48, 50, 68, 70, 99,
+export const WHOLE_TABLE_MIGRATION_IDS: ReadonlySet<number> = new Set([
+  8, 11, 16, 24, 25, 26, 29, 34, 37, 47, 48, 50, 68, 70, 99, 126,
 ]);
+
+/** Steady-state SQLite page cache set in `Layers/Sqlite.ts` (32 MiB). */
+export const DEFAULT_SQLITE_CACHE_SIZE_KIB = 32_768;
+/** Cap on the temporary migration page cache boost (128 MiB). */
+const MAX_MIGRATION_CACHE_SIZE_KIB = 131_072;
+/** Cap on the temporary `mmap_size` fallback when read-ahead is skipped (2 GiB). */
+const MAX_MIGRATION_MMAP_BYTES = 2 * 1024 * 1024 * 1024;
+
+/** Bounded page cache boost for heavy migrations: at most 1/32 of RAM, 32..128 MiB. */
+export function resolveMigrationCacheSizeKiB(totalMemoryBytes: number): number {
+  if (!Number.isFinite(totalMemoryBytes) || totalMemoryBytes <= 0) {
+    return DEFAULT_SQLITE_CACHE_SIZE_KIB;
+  }
+  const shareKiB = Math.floor(totalMemoryBytes / 32 / 1024);
+  return Math.max(DEFAULT_SQLITE_CACHE_SIZE_KIB, Math.min(MAX_MIGRATION_CACHE_SIZE_KIB, shareKiB));
+}
+
+/** Bounded `mmap_size` fallback when a DB exceeds the 50% RAM read-ahead cap. */
+export function resolveMigrationMmapBytes(fileBytes: number, totalMemoryBytes: number): number {
+  if (
+    !Number.isFinite(fileBytes) ||
+    fileBytes <= 0 ||
+    !Number.isFinite(totalMemoryBytes) ||
+    totalMemoryBytes <= 0
+  ) {
+    return 0;
+  }
+  const memoryShare = Math.floor(totalMemoryBytes * 0.25);
+  return Math.max(0, Math.min(Math.floor(fileBytes), memoryShare, MAX_MIGRATION_MMAP_BYTES));
+}
 
 /** A duration for the logs, to the millisecond. */
 const formatMillis = (millis: number) =>
@@ -312,59 +349,34 @@ const readCpuMillis = () => {
   return (usage.user + usage.system) / 1000;
 };
 
-interface MigrationRunHooks {
-  /** Runs before each migration in WHOLE_TABLE_MIGRATION_IDS. */
-  readonly beforeWholeTableRead: Effect.Effect<void>;
-  readonly onFinished: Effect.Effect<void>;
-}
+/** Max retries when another process holds SQLite's write lock during a long migration. */
+const SQLITE_BUSY_RETRY_ATTEMPTS = 240;
+const SQLITE_BUSY_RETRY_DELAY = Duration.millis(250);
 
-/**
- * Wraps one migration so a slow one is attributable in the logs. The SQLite
- * driver is synchronous, so a long statement freezes the whole backend: without
- * these lines a busy process looks exactly like a hung one, both in support
- * logs and to the desktop's readiness watchdog, which reads them back out of
- * the backend's stdout. Its CPU time beside the duration tells a migration
- * that computed from one that waited on the disk.
- */
-const withMigrationLogging = <E>(
-  id: number,
-  name: string,
-  migration: Effect.Effect<void, E, SqlClient.SqlClient>,
-  hooks: MigrationRunHooks,
-) =>
-  Effect.gen(function* () {
-    yield* Effect.log(
-      `${MIGRATION_RUNNING_LOG_PREFIX}${id}_${name} (${id} of ${latestMigrationId})`,
-    );
-    // After the line above, so the desktop counts the read as this
-    // migration's work.
-    if (WHOLE_TABLE_MIGRATION_IDS.has(id)) yield* hooks.beforeWholeTableRead;
-    const cpuBefore = readCpuMillis();
-    const [duration] = yield* Effect.timed(migration);
-    const cpuMillis = readCpuMillis() - cpuBefore;
-    yield* Effect.log(
-      `${MIGRATION_FINISHED_LOG_PREFIX}${id}_${name} in ${formatMillis(Duration.toMillis(duration))} (CPU ${formatMillis(cpuMillis)})`,
-    );
-    yield* hooks.onFinished;
-  });
-
-const makeMigrationLoader = (throughId: number | undefined, hooks: MigrationRunHooks) =>
-  Migrator.fromRecord(
-    Object.fromEntries(
-      migrationEntries
-        .filter(([id]) => throughId === undefined || id <= throughId)
-        .map(([id, name, migration]) => [
-          `${id}_${name}`,
-          withMigrationLogging(id, name, migration, hooks),
-        ]),
-    ),
+function isSqliteBusyError(error: unknown, depth = 0): boolean {
+  if (depth > 6 || error === null || error === undefined) return false;
+  if (typeof error === "string") {
+    return /SQLITE_BUSY|SQLITE_LOCKED|database is locked|database table is locked/i.test(error);
+  }
+  if (typeof error !== "object") return false;
+  const candidate = error as {
+    readonly code?: unknown;
+    readonly errstr?: unknown;
+    readonly message?: unknown;
+    readonly cause?: unknown;
+    readonly reason?: unknown;
+  };
+  if (
+    isSqliteBusyError(candidate.code, depth + 1) ||
+    isSqliteBusyError(candidate.errstr, depth + 1) ||
+    isSqliteBusyError(candidate.message, depth + 1)
+  ) {
+    return true;
+  }
+  return (
+    isSqliteBusyError(candidate.cause, depth + 1) || isSqliteBusyError(candidate.reason, depth + 1)
   );
-
-/**
- * Migrator run function - no schema dumping needed
- * Uses the base Migrator.make without platform dependencies
- */
-const run = Migrator.make({});
+}
 
 export interface RunMigrationsOptions {
   readonly toMigrationInclusive?: number | undefined;
@@ -373,52 +385,193 @@ export interface RunMigrationsOptions {
    * (`readDatabaseFileAhead.ts`). Runs at most once, before the first pending
    * migration in WHOLE_TABLE_MIGRATION_IDS. An in-memory database has none.
    */
-  readonly readAhead?: Effect.Effect<void> | undefined;
+  readonly readAhead?: Effect.Effect<DatabaseReadAheadResult | void> | undefined;
 }
 
 /**
- * Run all pending migrations.
+ * Run all pending migrations, committing each migration in its own transaction.
  *
- * Creates the migrations tracking table (effect_sql_migrations) if it doesn't exist,
- * then runs any migrations with ID greater than the latest recorded migration.
+ * Creates the migrations tracking table (`effect_sql_migrations`) if it doesn't
+ * exist, then runs any migrations with ID greater than the latest recorded
+ * migration. Per-migration commits keep completed steps if the user quits
+ * partway through a multi-nightly catch-up, keep WAL commits bounded, and make
+ * each migration's logged duration include its commit.
  *
- * Returns array of [id, name] tuples for migrations that were run.
- *
- * @returns Effect containing array of executed migrations
+ * @returns Effect containing array of executed `[id, name]` tuples
  */
 export const runMigrations = Effect.fn("runMigrations")(function* ({
   toMigrationInclusive,
   readAhead,
 }: RunMigrationsOptions = {}) {
+  const sql = yield* SqlClient.SqlClient;
+
   yield* Effect.log(
     toMigrationInclusive === undefined
       ? "Running all migrations..."
       : `Running migrations 1 through ${toMigrationInclusive}...`,
   );
-  const readAheadOnce = yield* Effect.cached(readAhead ?? Effect.void);
-  // Every pending migration runs in one transaction, so the time from the
-  // last one finishing to the run returning is mostly its commit, which
-  // writes out all their pages (tens of megabytes for an index build).
-  let lastFinishedAt = yield* Clock.currentTimeMillis;
-  const [duration, executedMigrations] = yield* Effect.timed(
-    run({
-      loader: makeMigrationLoader(toMigrationInclusive, {
-        beforeWholeTableRead: readAheadOnce,
-        onFinished: Effect.map(Clock.currentTimeMillis, (now) => {
-          lastFinishedAt = now;
-        }),
-      }),
+
+  yield* sql`
+    CREATE TABLE IF NOT EXISTS effect_sql_migrations (
+      migration_id integer PRIMARY KEY NOT NULL,
+      created_at datetime NOT NULL DEFAULT current_timestamp,
+      name VARCHAR(255) NOT NULL
+    )
+  `;
+
+  const latestRows = yield* sql<{ readonly migration_id: number | bigint }>`
+    SELECT migration_id
+    FROM effect_sql_migrations
+    ORDER BY migration_id DESC
+    LIMIT 1
+  `;
+  const latestRecordedId = Number(latestRows[0]?.migration_id ?? 0);
+
+  const pending = migrationEntries.filter(
+    ([id]) =>
+      id > latestRecordedId && (toMigrationInclusive === undefined || id <= toMigrationInclusive),
+  );
+
+  if (pending.length === 0) {
+    yield* Effect.log(MIGRATIONS_COMPLETE_LOG_PREFIX);
+    return [] as ReadonlyArray<readonly [id: number, name: string]>;
+  }
+
+  let preparedHeavy = false;
+  let appliedCacheBoost = false;
+  let appliedMmap = false;
+  const executedMigrations: Array<readonly [id: number, name: string]> = [];
+
+  const prepareForHeavyMigration = Effect.gen(function* () {
+    if (preparedHeavy) return;
+    preparedHeavy = true;
+    const readAheadResult = readAhead ? yield* readAhead : undefined;
+    const migrationCacheKiB = resolveMigrationCacheSizeKiB(os.totalmem());
+    if (migrationCacheKiB > DEFAULT_SQLITE_CACHE_SIZE_KIB) {
+      yield* sql.unsafe(`PRAGMA cache_size = -${migrationCacheKiB};`);
+      appliedCacheBoost = true;
+    }
+    if (
+      readAheadResult !== undefined &&
+      typeof readAheadResult === "object" &&
+      readAheadResult.status === "skipped-large"
+    ) {
+      const mmapBytes = resolveMigrationMmapBytes(
+        readAheadResult.fileBytes,
+        readAheadResult.totalMemoryBytes,
+      );
+      if (mmapBytes > 0) {
+        yield* sql.unsafe(`PRAGMA mmap_size = ${mmapBytes};`);
+        appliedMmap = true;
+        yield* Effect.log(
+          `Enabled temporary mmap_size (${Math.round(mmapBytes / (1024 * 1024))} MB) for database migration`,
+        );
+      }
+    }
+  });
+
+  const restorePragmas = Effect.gen(function* () {
+    if (appliedCacheBoost) {
+      yield* sql
+        .unsafe(`PRAGMA cache_size = -${DEFAULT_SQLITE_CACHE_SIZE_KIB};`)
+        .pipe(Effect.ignore);
+    }
+    if (appliedMmap) {
+      yield* sql.unsafe("PRAGMA mmap_size = 0;").pipe(Effect.ignore);
+    }
+  });
+
+  const [totalDuration] = yield* Effect.timed(
+    Effect.forEach(
+      pending,
+      ([id, name, migration], index) =>
+        Effect.gen(function* () {
+          const step = index + 1;
+          yield* Effect.log(
+            `${MIGRATION_RUNNING_LOG_PREFIX}${id}_${name} (${id} of ${latestMigrationId}) [step ${step} of ${pending.length}]`,
+          ).pipe(
+            Effect.annotateLogs({
+              migration_id: String(id),
+              migration_name: name,
+              migration_step: String(step),
+              migration_total: String(pending.length),
+            }),
+          );
+
+          const cpuBefore = readCpuMillis();
+          const [stepDuration, applied] = yield* Effect.timed(
+            Effect.gen(function* () {
+              // After the running line above so desktop progress and duration
+              // include read-ahead, pragma setup, SQL execution, and commit.
+              if (WHOLE_TABLE_MIGRATION_IDS.has(id)) {
+                yield* prepareForHeavyMigration;
+              }
+              return yield* sql
+                .withTransaction(
+                  Effect.gen(function* () {
+                    // INSERT OR IGNORE acquires SQLite's write lock up front
+                    // and detects if another runner already committed this id.
+                    yield* sql`
+                      INSERT OR IGNORE INTO effect_sql_migrations (migration_id, name)
+                      VALUES (${id}, ${name})
+                    `;
+                    const changed = yield* sql<{ readonly count: number }>`
+                      SELECT changes() AS count
+                    `;
+                    if ((changed[0]?.count ?? 0) === 0) {
+                      return false;
+                    }
+                    yield* migration;
+                    return true;
+                  }),
+                )
+                .pipe(
+                  // If another server holds the write lock for longer than
+                  // SQLite's busy_timeout (for example during a heavy index
+                  // build or drop), retry after rollback instead of failing.
+                  Effect.retry({
+                    schedule: Schedule.spaced(SQLITE_BUSY_RETRY_DELAY),
+                    times: SQLITE_BUSY_RETRY_ATTEMPTS,
+                    while: (error) => isSqliteBusyError(error),
+                  }),
+                  Effect.mapError(
+                    (error) =>
+                      new Migrator.MigrationError({
+                        cause: error,
+                        kind: "Failed",
+                        message: `Migration "${id}_${name}" failed`,
+                      }),
+                  ),
+                );
+            }),
+          );
+          const durationMs = Duration.toMillis(stepDuration);
+          const cpuMillis = readCpuMillis() - cpuBefore;
+          if (applied) {
+            executedMigrations.push([id, name]);
+          }
+          yield* Effect.log(
+            `${MIGRATION_FINISHED_LOG_PREFIX}${id}_${name} in ${formatMillis(durationMs)} (${Math.round(durationMs)}ms, CPU ${formatMillis(cpuMillis)})${applied ? "" : " (already applied)"}`,
+          ).pipe(
+            Effect.annotateLogs({
+              migration_id: String(id),
+              migration_name: name,
+            }),
+          );
+        }).pipe(Effect.withSpan(`Migrator ${id}_${name}`)),
+      { discard: true },
+    ).pipe(Effect.ensuring(restorePragmas)),
+  );
+
+  yield* Effect.log(
+    `${MIGRATIONS_COMPLETE_LOG_PREFIX} in ${formatMillis(Duration.toMillis(totalDuration))}`,
+  ).pipe(
+    Effect.annotateLogs({
+      migrations: executedMigrations.map(([id, name]) => `${id}_${name}`),
     }),
   );
-  const commitMillis = (yield* Clock.currentTimeMillis) - lastFinishedAt;
-  yield* Effect.log(
-    executedMigrations.length === 0
-      ? "Migrations ran successfully"
-      : `Migrations ran successfully in ${formatMillis(Duration.toMillis(duration))}, the commit ${formatMillis(commitMillis)}`,
-  ).pipe(
-    Effect.annotateLogs({ migrations: executedMigrations.map(([id, name]) => `${id}_${name}`) }),
-  );
-  return executedMigrations;
+
+  return executedMigrations as ReadonlyArray<readonly [id: number, name: string]>;
 });
 
 /**

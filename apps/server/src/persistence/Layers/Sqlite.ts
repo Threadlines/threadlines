@@ -6,8 +6,8 @@ import * as SqlClient from "effect/sql/SqlClient";
 import type { SqlError } from "effect/sql/SqlError";
 
 import { assertOwnMigrationHistory } from "../MigrationHistory.ts";
-import { runMigrations } from "../Migrations.ts";
-import { readDatabaseFileAhead } from "../readDatabaseFileAhead.ts";
+import { DEFAULT_SQLITE_CACHE_SIZE_KIB, runMigrations } from "../Migrations.ts";
+import { readDatabaseFileAhead, type DatabaseReadAheadResult } from "../readDatabaseFileAhead.ts";
 import { ServerConfig } from "../../config.ts";
 
 type RuntimeSqliteLayerConfig = {
@@ -34,7 +34,7 @@ const makeRuntimeSqliteLayer = Effect.fn("makeRuntimeSqliteLayer")(function* (
 }, Layer.unwrap);
 
 /** Pragmas, then migrations. `readAhead` warms the file for the heavy ones (`runMigrations`). */
-const setup = (readAhead?: Effect.Effect<void>) =>
+const setup = (readAhead?: Effect.Effect<DatabaseReadAheadResult>) =>
   Layer.effectDiscard(
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
@@ -50,7 +50,7 @@ const setup = (readAhead?: Effect.Effect<void>) =>
       // database runs to gigabytes, and the default let one chat open evict the
       // pages the next one needed: repeated thread loads on payload-heavy chats
       // took about twice as long.
-      yield* sql`PRAGMA cache_size = -32768;`;
+      yield* sql.unsafe(`PRAGMA cache_size = -${DEFAULT_SQLITE_CACHE_SIZE_KIB};`);
       // The WAL file never shrinks on its own: a reader that holds a snapshot
       // while many commits land (a long read, a storage prune) grows it to
       // hundreds of megabytes and it stays that size. With a limit, SQLite

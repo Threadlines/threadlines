@@ -75,6 +75,7 @@ const makeDesktopWindowLayer = (selectedAction: Deferred.Deferred<string>) =>
     ensureMain: Effect.die("unexpected ensureMain"),
     revealOrCreateMain: Effect.die("unexpected revealOrCreateMain"),
     activate: Effect.void,
+    handleSecondInstance: Effect.void,
     createMainIfBackendReady: Effect.void,
     handleBackendReady: Effect.void,
     allowMainWindowOpen: Effect.void,

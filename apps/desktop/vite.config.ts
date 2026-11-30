@@ -44,5 +44,9 @@ export default defineConfig({
       ...shared,
       entry: ["src/preload.ts"],
     },
+    {
+      ...shared,
+      entry: ["src/startupStatusPreload.ts"],
+    },
   ],
 });

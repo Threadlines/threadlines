@@ -36,6 +36,8 @@ export interface MakeDesktopEnvironmentInput {
   readonly runningUnderArm64Translation: boolean;
   /** The account's own login shell (`os.userInfo().shell`), when known. */
   readonly accountLoginShell?: string | undefined;
+  /** Resolved Electron `userData` directory set before `requestSingleInstanceLock`. */
+  readonly userDataPath?: string | undefined;
   /** Dev-only version source (defaults to the checkout's release tag); injectable for tests. */
   readonly resolveDevAppVersion?: (rootDir: string) => string | undefined;
 }
@@ -54,6 +56,8 @@ export interface DesktopEnvironmentShape {
   /** Tried after SHELL when reading the login shell environment. */
   readonly accountLoginShell: string | undefined;
   readonly appDataDirectory: string;
+  /** Electron's resolved `userData` directory (shared with single-instance handoff). */
+  readonly userDataPath: string;
   readonly baseDir: string;
   readonly stateDir: string;
   readonly desktopSettingsPath: string;
@@ -67,6 +71,7 @@ export interface DesktopEnvironmentShape {
   readonly backendEntryPath: string;
   readonly backendCwd: string;
   readonly preloadPath: string;
+  readonly startupStatusPreloadPath: string;
   readonly appUpdateYmlPath: string;
   readonly devServerUrl: Option.Option<URL>;
   readonly devRemoteThreadlinesServerEntryPath: Option.Option<string>;
@@ -226,6 +231,9 @@ const makeDesktopEnvironment = Effect.fn("desktop.environment.make")(function* (
     homeDirectory,
     accountLoginShell: input.accountLoginShell?.trim() || undefined,
     appDataDirectory: userDataLocation.appDataDirectory,
+    userDataPath:
+      input.userDataPath ??
+      path.join(userDataLocation.appDataDirectory, userDataLocation.userDataDirName),
     baseDir,
     stateDir,
     desktopSettingsPath: path.join(stateDir, "desktop-settings.json"),
@@ -244,6 +252,7 @@ const makeDesktopEnvironment = Effect.fn("desktop.environment.make")(function* (
           onSome: path.resolve,
         }),
     preloadPath: path.join(input.dirname, "preload.cjs"),
+    startupStatusPreloadPath: path.join(input.dirname, "startupStatusPreload.cjs"),
     appUpdateYmlPath: input.isPackaged
       ? path.join(resourcesPath, "app-update.yml")
       : path.join(input.appPath, "dev-app-update.yml"),

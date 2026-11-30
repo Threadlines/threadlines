@@ -54,6 +54,44 @@ export interface SingleInstancePathApi {
 }
 
 const SERVER_RUNTIME_STATE_FILE_NAME = "server-runtime.json";
+export const HANDOFF_ACK_FILE_NAME = "handoff-ack.json";
+/** Small clock-jitter tolerance when matching a primary's handoff acknowledgement. */
+const HANDOFF_ACK_CLOCK_SKEW_MS = 500;
+
+/**
+ * Path to the tiny timestamp file the primary instance updates inside Electron's
+ * resolved `userData` directory whenever its `second-instance` listener handles
+ * a launch (whether raising the main window or showing the startup status window).
+ * Stored in `userData` rather than `.threadlines` so it never interferes with
+ * legacy `.badcode` -> `.threadlines` migration checks on a first launch.
+ */
+export const resolveHandoffAckPath = (userDataPath: string, path: SingleInstancePathApi): string =>
+  path.join(userDataPath, HANDOFF_ACK_FILE_NAME);
+
+export const formatHandoffAck = (acknowledgedAtMs: number): string =>
+  `${JSON.stringify({ version: 1, acknowledgedAt: acknowledgedAtMs })}\n`;
+
+/**
+ * Whether `handoff-ack.json` proves the primary instance's main loop handled a
+ * `second-instance` handoff at or after `requestedAtMs`.
+ */
+export const isHandoffAcknowledged = (raw: string | undefined, requestedAtMs: number): boolean => {
+  if (raw === undefined) return false;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return false;
+  }
+  if (typeof parsed !== "object" || parsed === null) return false;
+  const { version, acknowledgedAt } = parsed as { version?: unknown; acknowledgedAt?: unknown };
+  return (
+    version === 1 &&
+    typeof acknowledgedAt === "number" &&
+    Number.isFinite(acknowledgedAt) &&
+    acknowledgedAt >= requestedAtMs - HANDOFF_ACK_CLOCK_SKEW_MS
+  );
+};
 
 /**
  * Where the running server advertises itself: `server-runtime.json` inside the

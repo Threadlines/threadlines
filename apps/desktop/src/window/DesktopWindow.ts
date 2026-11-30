@@ -41,6 +41,7 @@ import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import * as IpcChannels from "../ipc/channels.ts";
 import * as DesktopThemeAppearance from "./DesktopThemeAppearance.ts";
 import { windowAppearanceColors } from "./DesktopThemeAppearance.ts";
+import * as DesktopStartupStatusWindow from "./DesktopStartupStatusWindow.ts";
 import * as DesktopServerExposure from "../backend/DesktopServerExposure.ts";
 import * as PreviewSession from "../preview/PreviewSession.ts";
 import { isPreviewPartition } from "../preview/previewPartitions.ts";
@@ -130,6 +131,7 @@ type DesktopWindowRuntimeServices =
   | ElectronSpelling.ElectronSpelling
   | ElectronTheme.ElectronTheme
   | ElectronWindow.ElectronWindow
+  | DesktopStartupStatusWindow.DesktopStartupStatusWindow
   | Path.Path
   | PreviewSession.PreviewSession;
 
@@ -218,6 +220,8 @@ export interface DesktopWindowShape {
   readonly ensureMain: Effect.Effect<Electron.BrowserWindow, DesktopWindowError>;
   readonly revealOrCreateMain: Effect.Effect<Electron.BrowserWindow, DesktopWindowError>;
   readonly activate: Effect.Effect<void, DesktopWindowError>;
+  /** Handles an explicit second launch: reveals main window or opens the startup status window. */
+  readonly handleSecondInstance: Effect.Effect<void, DesktopWindowError>;
   readonly createMainIfBackendReady: Effect.Effect<void, DesktopWindowError>;
   /**
    * Opens the main window for a backend that has answered. Waits, when needed,
@@ -569,6 +573,7 @@ const make = Effect.gen(function* () {
   const electronTheme = yield* ElectronTheme.ElectronTheme;
   const themeAppearance = yield* DesktopThemeAppearance.DesktopThemeAppearance;
   const electronWindow = yield* ElectronWindow.ElectronWindow;
+  const startupStatusWindow = yield* DesktopStartupStatusWindow.DesktopStartupStatusWindow;
   const path = yield* Path.Path;
   const serverExposure = yield* DesktopServerExposure.DesktopServerExposure;
   const state = yield* DesktopState.DesktopState;
@@ -1409,7 +1414,9 @@ const make = Effect.gen(function* () {
       revealSubscribers.push((fire) => window.webContents.once("did-finish-load", fire));
     }
     bindFirstRevealTrigger(revealSubscribers, () => {
-      void runPromise(electronWindow.reveal(window));
+      void runPromise(
+        electronWindow.reveal(window).pipe(Effect.andThen(startupStatusWindow.close)),
+      );
     });
 
     if (environment.isDevelopment) {
@@ -1424,7 +1431,11 @@ const make = Effect.gen(function* () {
 
     window.on("closed", () => {
       stopMenuActionsListening();
-      void runPromise(electronWindow.clearMain(Option.some(window)));
+      void runPromise(
+        electronWindow
+          .clearMain(Option.some(window))
+          .pipe(Effect.andThen(startupStatusWindow.close)),
+      );
     });
 
     return window;
@@ -1434,6 +1445,7 @@ const make = Effect.gen(function* () {
     const backendConfig = yield* serverExposure.backendConfig;
     const window = yield* createWindow(backendConfig.httpBaseUrl);
     yield* electronWindow.setMain(window);
+    yield* Ref.set(state.mainWindowOpened, true);
     yield* logWindowInfo("main window created");
     return window;
   }).pipe(Effect.withSpan("desktop.window.createMain"));
@@ -1679,10 +1691,30 @@ const make = Effect.gen(function* () {
       const existingWindow = yield* electronWindow.currentMainOrFirst;
       if (Option.isSome(existingWindow)) {
         yield* electronWindow.reveal(existingWindow.value);
-      } else {
+      } else if (yield* Ref.get(state.backendReady)) {
         yield* createMainIfBackendReady;
+      } else if (
+        !(yield* Ref.get(state.mainWindowOpened)) &&
+        !(yield* Ref.get(state.startupFailurePromptOpen))
+      ) {
+        // Ordinary macOS launch fires `activate` before readiness; only focus
+        // if the status window is already open so fast launches never flash it.
+        yield* startupStatusWindow.focusIfOpen;
       }
     }).pipe(Effect.withSpan("desktop.window.activate")),
+    handleSecondInstance: Effect.gen(function* () {
+      const existingWindow = yield* electronWindow.currentMainOrFirst;
+      if (Option.isSome(existingWindow)) {
+        yield* electronWindow.reveal(existingWindow.value);
+      } else if (yield* Ref.get(state.backendReady)) {
+        yield* createMainIfBackendReady;
+      } else if (
+        !(yield* Ref.get(state.mainWindowOpened)) &&
+        !(yield* Ref.get(state.startupFailurePromptOpen))
+      ) {
+        yield* startupStatusWindow.revealForActivation;
+      }
+    }).pipe(Effect.withSpan("desktop.window.handleSecondInstance")),
     createMainIfBackendReady,
     handleBackendReady: Effect.gen(function* () {
       yield* Ref.set(state.backendReady, true);
@@ -1764,6 +1796,7 @@ const make = Effect.gen(function* () {
       yield* electronWindow.syncAllAppearance((window) =>
         syncWindowAppearance(window, colors, environment.marketingCaptureMode),
       );
+      yield* startupStatusWindow.syncAppearance;
     }).pipe(Effect.withSpan("desktop.window.syncAppearance")),
   });
 });

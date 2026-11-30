@@ -74,8 +74,18 @@ export interface DesktopBackendStartedReport {
   readonly startupMs: number;
   /** 1 when the first process made it; more when earlier ones died first. */
   readonly attempts: number;
-  /** Whether it outlasted the readiness deadline and got the "still starting" notice. */
+  /** Whether it outlasted the 60s readiness deadline without migrating. */
   readonly slowStart: boolean;
+  /** Whether the startup status window showed database migration progress. */
+  readonly migrationNoticeShown: boolean;
+  /** Total migrations committed during this initial launch across attempts. */
+  readonly migrationsRun: number;
+  /** Sum of migration durations (including read-ahead and commits) when migrations ran. */
+  readonly migrationDurationMs?: number | undefined;
+  /** ID of the slowest migration executed during this launch, when any ran. */
+  readonly slowestMigrationId?: number | undefined;
+  /** Duration of the slowest migration in milliseconds, when any ran. */
+  readonly slowestMigrationMs?: number | undefined;
 }
 
 export interface DesktopCrashReportShape {
@@ -247,6 +257,17 @@ const makeDesktopCrashReport = Effect.gen(function* () {
       startupMs: Math.round(report.startupMs),
       attempts: report.attempts,
       slowStart: report.slowStart,
+      migrationNoticeShown: report.migrationNoticeShown,
+      migrationsRun: report.migrationsRun,
+      ...(report.migrationsRun > 0 && report.migrationDurationMs !== undefined
+        ? { migrationDurationMs: Math.round(report.migrationDurationMs) }
+        : {}),
+      ...(report.migrationsRun > 0 && report.slowestMigrationId !== undefined
+        ? { slowestMigrationId: report.slowestMigrationId }
+        : {}),
+      ...(report.migrationsRun > 0 && report.slowestMigrationMs !== undefined
+        ? { slowestMigrationMs: Math.round(report.slowestMigrationMs) }
+        : {}),
     }).pipe(
       Effect.catch((error) => Effect.logDebug("backend start report not sent", { cause: error })),
       Effect.withSpan("desktop.crashReport.reportBackendStarted"),

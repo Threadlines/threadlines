@@ -1,7 +1,10 @@
 import { assert, describe, it } from "@effect/vitest";
 
 import {
+  formatHandoffAck,
+  isHandoffAcknowledged,
   readSingleInstanceGateConfigFromEnv,
+  resolveHandoffAckPath,
   resolvePrimaryReadinessProbeUrl,
   resolveServerRuntimeStatePath,
   shouldRequestSingleInstanceLock,
@@ -155,6 +158,32 @@ describe("resolvePrimaryReadinessProbeUrl", () => {
       resolvePrimaryReadinessProbeUrl(JSON.stringify({ version: 1, origin: "file:///etc" })),
       undefined,
       "only http(s) origins may be probed",
+    );
+  });
+});
+
+describe("handoff acknowledgement", () => {
+  const posixPath = { join: (...segments: ReadonlyArray<string>) => segments.join("/") };
+
+  it("stores handoff-ack.json inside Electron userData", () => {
+    assert.equal(
+      resolveHandoffAckPath("/Users/will/Library/Application Support/Threadlines", posixPath),
+      "/Users/will/Library/Application Support/Threadlines/handoff-ack.json",
+    );
+  });
+
+  it("accepts a fresh acknowledgement and rejects stale or malformed payloads", () => {
+    const requestedAt = 1_700_000_000_000;
+    assert.isTrue(isHandoffAcknowledged(formatHandoffAck(requestedAt + 15), requestedAt));
+    assert.isTrue(isHandoffAcknowledged(formatHandoffAck(requestedAt - 200), requestedAt));
+    assert.isFalse(isHandoffAcknowledged(formatHandoffAck(requestedAt - 5_000), requestedAt));
+    assert.isFalse(isHandoffAcknowledged(undefined, requestedAt));
+    assert.isFalse(isHandoffAcknowledged("not json", requestedAt));
+    assert.isFalse(
+      isHandoffAcknowledged(
+        JSON.stringify({ version: 2, acknowledgedAt: requestedAt }),
+        requestedAt,
+      ),
     );
   });
 });

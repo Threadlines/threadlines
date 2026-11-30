@@ -102,4 +102,6 @@ export const GET_ADVERTISED_ENDPOINTS_CHANNEL = "desktop:get-advertised-endpoint
 export const GET_RETIRED_PHONE_LINK_NOTICE_CHANNEL = "desktop:get-retired-phone-link-notice";
 export const DISMISS_RETIRED_PHONE_LINK_NOTICE_CHANNEL =
   "desktop:dismiss-retired-phone-link-notice";
+export const STARTUP_STATUS_STATE_CHANNEL = "desktop:startup-status-state";
+export const STARTUP_STATUS_QUIT_CHANNEL = "desktop:startup-status-quit";
 export const SSH_PASSWORD_PROMPT_CANCELLED_RESULT = "ssh-password-prompt-cancelled";
