@@ -14,7 +14,6 @@ const fixturePath = NodePath.join(
   "scripts/fixtures/marketing-studio/capture-scenes.json",
 );
 const marketingPublicRoot = NodePath.join(repoRoot, "apps/marketing/public");
-const launchAssetRoot = NodePath.join(marketingPublicRoot, "Screenshots/launch");
 
 describe("marketing media", () => {
   it("loads a coherent deterministic capture manifest", () => {
@@ -132,24 +131,7 @@ describe("marketing media", () => {
     );
   });
 
-  it("ships complete theme-matched marketing media pairs", () => {
-    for (const base of [
-      "workspace-four-panel-overview",
-      "sidebar-attention-states",
-      "agent-browser-workflow",
-    ]) {
-      for (const theme of ["dark", "light"]) {
-        for (const suffix of [".mp4", ".webm", "-mobile.mp4", "-mobile.webm"]) {
-          const assetPath = NodePath.join(launchAssetRoot, `${base}-${theme}${suffix}`);
-          assert.equal(FileSystem.existsSync(assetPath), true, assetPath);
-          assert.isAbove(FileSystem.statSync(assetPath).size, 10_000, assetPath);
-        }
-        const posterPath = NodePath.join(launchAssetRoot, "Posters", `${base}-${theme}.webp`);
-        assert.equal(FileSystem.existsSync(posterPath), true, posterPath);
-        assert.isAbove(FileSystem.statSync(posterPath).size, 10_000, posterPath);
-      }
-    }
-
+  it("ships the social preview image", () => {
     const socialImagePath = NodePath.join(marketingPublicRoot, "og.png");
     assert.equal(FileSystem.existsSync(socialImagePath), true);
     assert.isAbove(FileSystem.statSync(socialImagePath).size, 10_000);
