@@ -33,7 +33,8 @@ export const GROK_AUTH_METHODS: ReadonlyArray<GrokAuthMethodInfo> = [
   {
     id: "subscription",
     name: "Grok subscription",
-    description: "Sign in with your xAI account. Works with SuperGrok and X Premium.",
+    description:
+      "Sign in with your xAI account. Works with The X Subscription (including SuperGrok and X Premium).",
     billing: "plan",
   },
   {

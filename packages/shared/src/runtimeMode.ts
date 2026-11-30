@@ -3,7 +3,7 @@
  *
  * A thread keeps the level its user chose, so a chat that moves to another
  * agent or model takes that choice along. An agent that lacks the level (Pi
- * has no Auto, Grok no Auto-accept edits, older Claude models no Auto) runs
+ * has no Auto, older Claude models no Auto) runs
  * at the next safer level it has, never a more permissive one. Drivers apply
  * this rule when they launch, and the composer shows its result, so what the
  * chat says it runs at is what the agent does.

@@ -7,7 +7,7 @@
  * per-model option mapping (reasoning / context / fast / thinking), bracket
  * traits on model ids, and the `cursor/*` extension methods.
  *
- * Public Docs: https://cursor.com/docs/cli/acp#cursor-extension-methods
+ * Public Docs: https://docs.grok.com/build/cli/headless-scripting#acp (cursor.com/docs/cli/acp redirects here)
  *
  * @module provider/acp/CursorAcpSupport
  */
@@ -109,6 +109,8 @@ export function buildCursorAcpSpawnInput(
 function normalizeCursorReasoningValue(value: string | null | undefined): string | undefined {
   const normalized = value?.trim().toLowerCase();
   switch (normalized) {
+    case "none":
+    case "minimal":
     case "low":
     case "medium":
     case "high":
@@ -133,6 +135,7 @@ function isCursorEffortConfigOption(option: EffectAcpSchema.SessionConfigOption)
   return (
     id === "effort" ||
     id === "reasoning" ||
+    id === "reasoning_effort" ||
     name === "effort" ||
     name === "reasoning" ||
     name.includes("effort") ||
@@ -148,7 +151,10 @@ function findCursorEffortConfigOption(
   );
   return (
     candidates.find((option) => getCursorConfigOptionCategory(option) === "model_option") ??
-    candidates.find((option) => option.id.trim().toLowerCase() === "effort") ??
+    candidates.find((option) => {
+      const id = option.id.trim().toLowerCase();
+      return id === "effort" || id === "reasoning_effort";
+    }) ??
     candidates.find((option) => getCursorConfigOptionCategory(option) === "thought_level") ??
     candidates[0]
   );
@@ -210,6 +216,20 @@ function findModelConfigOptionByCategory(
   return configOptions.find((option) => option.category === "model_config" && matcher(option));
 }
 
+function findCursorThinkingConfigOption(
+  configOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption>,
+): EffectAcpSchema.SessionConfigOption | undefined {
+  return (
+    findModelConfigOptionByCategory(configOptions, isCursorThinkingConfigOption) ??
+    configOptions.find(
+      (option) =>
+        getCursorConfigOptionCategory(option) === "thought_level" &&
+        isCursorThinkingConfigOption(option) &&
+        isBooleanLikeConfigOption(option),
+    )
+  );
+}
+
 export function buildCursorCapabilitiesFromConfigOptions(
   configOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption> | null | undefined,
 ): ModelCapabilities {
@@ -248,10 +268,7 @@ export function buildCursorCapabilitiesFromConfigOptions(
       : [];
 
   const fastOption = findModelConfigOptionByCategory(configOptions, isCursorFastConfigOption);
-  const thinkingOption = findModelConfigOptionByCategory(
-    configOptions,
-    isCursorThinkingConfigOption,
-  );
+  const thinkingOption = findCursorThinkingConfigOption(configOptions);
   const fastCurrentValue = getBooleanCurrentValue(fastOption);
   const thinkingCurrentValue = getBooleanCurrentValue(thinkingOption);
   const optionDescriptors = [
@@ -387,10 +404,7 @@ export function resolveCursorAcpConfigUpdates(
     }
   }
 
-  const thinkingOption = findModelConfigOptionByCategory(
-    configOptions,
-    isCursorThinkingConfigOption,
-  );
+  const thinkingOption = findCursorThinkingConfigOption(configOptions);
   const requestedThinking = getProviderOptionBooleanSelectionValue(selections, "thinking");
   if (thinkingOption && typeof requestedThinking === "boolean") {
     const value = findCursorBooleanConfigValue(thinkingOption, requestedThinking);
@@ -504,12 +518,27 @@ function cursorSubscriptionLabel(subscriptionType: string | undefined): string |
   const normalized = subscriptionType?.toLowerCase().replace(/[\s_-]+/g, "");
   if (!normalized) return undefined;
   switch (normalized) {
-    case "team":
-      return "Team";
-    case "pro":
-      return "Pro";
     case "free":
       return "Free";
+    case "plus":
+      return "Plus";
+    case "pro":
+      return "Pro";
+    case "proplus":
+    case "pro+":
+      return "Pro+";
+    case "premium":
+      return "Premium";
+    case "super":
+      return "Super";
+    case "supergrok":
+      return "SuperGrok";
+    case "ultra":
+      return "Ultra";
+    case "team":
+      return "Team";
+    case "teams":
+      return "Teams";
     case "business":
       return "Business";
     case "enterprise":
@@ -822,7 +851,7 @@ export const CURSOR_ACP_DESCRIPTOR: AcpProviderDescriptor<CursorSettings> = {
     updateArgs: ["update"],
     updateLockKey: "cursor-agent",
   }),
-  // https://cursor.com/docs/cli/installation
+  // https://docs.grok.com/build/overview#install (cursor.com/docs/cli/installation redirects here; cursor.com/install still installs cursor-agent)
   install: {
     darwin: CURSOR_SHELL_INSTALL,
     linux: CURSOR_SHELL_INSTALL,

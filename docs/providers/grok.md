@@ -28,10 +28,10 @@ If `grok` lives somewhere else, set `Binary path` on the Configuration tab.
 
 Open the Grok row and pick a method under `Sign-in method` on the `Account` tab.
 
-| Method            | Who pays                         | What you need              |
-| ----------------- | -------------------------------- | -------------------------- |
-| Grok subscription | Your SuperGrok or X Premium plan | Your xAI account           |
-| xAI API key       | Per use, billed by xAI           | A key from the xAI console |
+| Method            | Who pays                                 | What you need              |
+| ----------------- | ---------------------------------------- | -------------------------- |
+| Grok subscription | Your X Subscription (or legacy xAI plan) | Your xAI account           |
+| xAI API key       | Per use, billed by xAI                   | A key from the xAI console |
 
 Grok subscription is the default, and it's what `Sign in with Grok` on the setup screen and in the
 chat uses. The setup screen's `Other ways` link opens the method choice in Settings.
@@ -91,9 +91,10 @@ folder and its sign-in.
   never changes under a running chat. Updating is the `Update` click above.
 - **Opening a project trusts it.** Grok loads the project's `AGENTS.md`, MCP servers and hooks, as
   Claude and Codex do. Hooks and MCP servers run code, so open only projects you trust.
-- **Permission modes.** `Approval required` asks before commands and edits. `Auto` lets Grok's own
-  check decide and asks about what it blocks. `Full access` approves everything. Grok has no mode
-  that accepts edits only.
+- **Permission modes.** `Approval required` asks before commands and edits. `Auto-accept edits`
+  (`acceptEdits`) approves file edits without prompting and asks before commands and other tools.
+  `Auto` lets Grok's own check decide and asks about what it blocks. `Full access` approves
+  everything.
 - **Plan mode.** The plan toggle puts Grok in its plan mode. A finished plan shows as a plan card,
   and Grok waits until you build or revise it from there.
 - **Questions.** Questions Grok asks show as question cards.

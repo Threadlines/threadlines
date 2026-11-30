@@ -61,6 +61,8 @@ import {
   evaluateOpenCodeSkillPolicy,
   hasOpenCodePolicyWildcard,
   listAntigravityDirectUserSkills,
+  parseGrokConfigToml,
+  parseGrokMcpServers,
   readGrokIgnoreState,
   syncAntigravityProfileAfterSkillMutation,
   writeAntigravitySkillToggle,
@@ -744,6 +746,117 @@ const readJsonFileSafe = Effect.fn("otherProviderExtensions.readJsonFileSafe")(f
   }
 });
 
+const readTextFileSafe = Effect.fn("otherProviderExtensions.readTextFileSafe")(function* (
+  filePath: string,
+  confineBoundary?: string | undefined,
+): Effect.fn.Return<string | null, never, FileSystem.FileSystem | Path.Path> {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const exists = yield* fileSystem.exists(filePath).pipe(Effect.catch(() => Effect.succeed(false)));
+  if (!exists) return null;
+  if (confineBoundary) {
+    const real = yield* fileSystem
+      .realPath(filePath)
+      .pipe(Effect.catch(() => Effect.succeed(null)));
+    if (!real || !isPathWithinBoundary(path, confineBoundary, real)) {
+      return null;
+    }
+  }
+  return yield* fileSystem.readFileString(filePath).pipe(Effect.catch(() => Effect.succeed(null)));
+});
+
+function parseGrokTomlMcpServers(
+  tomlText: string,
+  originKind: "project" | "user",
+): ProviderExtensionMcpServer[] {
+  return parseGrokMcpServers(tomlText).map((entry) => ({
+    name: entry.name,
+    origin: { kind: originKind },
+    status: entry.disabled ? "Disabled" : "Configured",
+    ...(entry.transport ? { transport: entry.transport } : {}),
+    ...(entry.detail ? { detail: entry.detail } : {}),
+  }));
+}
+
+function collectGrokProjectConfigDirs(
+  path: Path.Path,
+  projectCwd: string,
+  repoRoot: string | undefined,
+  home: string,
+): ReadonlyArray<string> {
+  const dirs: Array<string> = [];
+  const homeKey = normalizedPathKey(path.resolve(home));
+  const resolvedRoot = repoRoot ? path.resolve(repoRoot) : undefined;
+  const stopKey = resolvedRoot ? normalizedPathKey(resolvedRoot) : undefined;
+  let current = path.resolve(projectCwd);
+  for (;;) {
+    if (resolvedRoot && !isPathWithinBoundary(path, resolvedRoot, current)) break;
+    const currentKey = normalizedPathKey(current);
+    if (currentKey !== homeKey) {
+      dirs.push(current);
+    }
+    if (!stopKey || currentKey === stopKey) break;
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return dirs;
+}
+
+function parseGrokEnvBool(value: string | undefined): boolean | undefined {
+  const normalized = value?.trim().toLowerCase();
+  if (!normalized) return undefined;
+  if (normalized === "true" || normalized === "1" || normalized === "yes" || normalized === "on") {
+    return true;
+  }
+  if (normalized === "false" || normalized === "0" || normalized === "no" || normalized === "off") {
+    return false;
+  }
+  return undefined;
+}
+
+/**
+ * Extracts Claude project-local MCP servers (`projects[<cwd>].mcpServers`) from `~/.claude.json`
+ * for `projectCwd` (and its canonical realPath when they differ), ahead of top-level `mcpServers`.
+ */
+function parseClaudeJsonMcpConfig(
+  doc: Record<string, unknown>,
+  projectKeys: ReadonlyArray<string>,
+): ProviderExtensionMcpServer[] {
+  const projectServers: Array<ProviderExtensionMcpServer> = [];
+  if (projectKeys.length > 0 && isRecord(doc.projects)) {
+    const keySet = new Set(projectKeys.map((key) => normalizedPathKey(key)));
+    for (const [projectPath, rawProject] of Object.entries(doc.projects)) {
+      if (!keySet.has(normalizedPathKey(projectPath)) || !isRecord(rawProject)) continue;
+      projectServers.push(...parseCursorMcpConfig(rawProject, "project"));
+    }
+  }
+  const userServers = parseCursorMcpConfig(doc, "user");
+  return [...projectServers, ...userServers];
+}
+
+/**
+ * Deduplicates Grok MCP servers by exact name (Grok treats `Docs` and `docs` as distinct servers),
+ * keeping the first definition in priority order and applying the user's `disabled_mcp_servers`.
+ */
+function dedupeGrokMcpServers(
+  groups: ReadonlyArray<ReadonlyArray<ProviderExtensionMcpServer>>,
+  disabledNames: ReadonlySet<string>,
+): ProviderExtensionMcpServer[] {
+  const byName = new Map<string, ProviderExtensionMcpServer>();
+  for (const group of groups) {
+    for (const server of group) {
+      if (!byName.has(server.name)) {
+        byName.set(
+          server.name,
+          disabledNames.has(server.name) ? { ...server, status: "Disabled" } : server,
+        );
+      }
+    }
+  }
+  return [...byName.values()].toSorted((left, right) => left.name.localeCompare(right.name));
+}
+
 function parseCursorMcpConfig(
   doc: Record<string, unknown>,
   originKind: "project" | "user",
@@ -1303,50 +1416,165 @@ export const readOtherProviderInventory = Effect.fn(
     const grokHome = decoded ? resolveGrokHome(decoded, input.processEnv, path) : mainGrokHome;
     const grokConfigPath = path.join(grokHome, "config.toml");
     const home = environmentHome(input.processEnv);
+    const projectConfigDirs = projectCwd
+      ? collectGrokProjectConfigDirs(path, projectCwd, repoRoot, home)
+      : [];
+
+    const [ignoreState, projectTomlTexts, realProjectCwd] = yield* Effect.all(
+      [
+        readGrokIgnoreState({
+          grokHome,
+          mainGrokHome,
+          environment: input.processEnv,
+        }),
+        Effect.forEach(
+          projectConfigDirs,
+          (dir) => readTextFileSafe(path.join(dir, ".grok", "config.toml"), projectBoundary),
+          { concurrency: 4 },
+        ),
+        projectCwd
+          ? fileSystem.realPath(projectCwd).pipe(Effect.catch(() => Effect.succeed(null)))
+          : Effect.succeed<string | null>(null),
+      ],
+      { concurrency: "unbounded" },
+    );
+
+    // Grok compat switches (`[compat.*]` and `[claude_compat] imported`) are user-scoped,
+    // with `GROK_<VENDOR>_<SURFACE>_ENABLED` env vars overriding config.toml.
+    const userConfigSummary = ignoreState.configText
+      ? parseGrokConfigToml(ignoreState.configText)
+      : { compat: {}, mcpServers: [], disabledMcpServers: [] };
+    const cursorSkillsEnabled =
+      parseGrokEnvBool(input.processEnv.GROK_CURSOR_SKILLS_ENABLED) ??
+      userConfigSummary.compat.cursorSkills ??
+      true;
+    const cursorMcpsEnabled =
+      parseGrokEnvBool(input.processEnv.GROK_CURSOR_MCPS_ENABLED) ??
+      userConfigSummary.compat.cursorMcps ??
+      true;
+    const claudeSkillsEnabled =
+      parseGrokEnvBool(input.processEnv.GROK_CLAUDE_SKILLS_ENABLED) ??
+      userConfigSummary.compat.claudeSkills ??
+      true;
+    const claudeMcpsEnabled =
+      parseGrokEnvBool(input.processEnv.GROK_CLAUDE_MCPS_ENABLED) ??
+      userConfigSummary.compat.claudeMcps ??
+      true;
+    const claudeImported = userConfigSummary.compat.claudeImported === true;
+
+    const projectSkillRoots: Array<ScannedSkillRoot> = [];
+    for (const [depth, dir] of projectConfigDirs.entries()) {
+      const basePriority = 10_000 - depth * 10;
+      const scopeLabel =
+        depth === 0
+          ? "Project"
+          : depth === projectConfigDirs.length - 1
+            ? "Repository"
+            : "Workspace";
+      projectSkillRoots.push(
+        {
+          root: path.join(dir, ".grok", "skills"),
+          scope: "project",
+          source: `${scopeLabel} (.grok/skills)`,
+          priority: basePriority + 4,
+          confineToProject: true,
+        },
+        {
+          root: path.join(dir, ".agents", "skills"),
+          scope: "project",
+          source: `${scopeLabel} (.agents/skills)`,
+          priority: basePriority + 3,
+          confineToProject: true,
+        },
+      );
+      if (claudeSkillsEnabled) {
+        projectSkillRoots.push({
+          root: path.join(dir, ".claude", "skills"),
+          scope: "project",
+          source: `${scopeLabel} (.claude/skills, shared with Grok)`,
+          priority: basePriority + 2,
+          confineToProject: true,
+        });
+      }
+      if (cursorSkillsEnabled) {
+        projectSkillRoots.push({
+          root: path.join(dir, ".cursor", "skills"),
+          scope: "project",
+          source: `${scopeLabel} (.cursor/skills, shared with Grok)`,
+          priority: basePriority + 1,
+          confineToProject: true,
+        });
+      }
+    }
+
     const roots: ScannedSkillRoot[] = [
-      ...(projectCwd
-        ? [
-            {
-              root: path.join(projectCwd, ".grok", "skills"),
-              scope: "project" as const,
-              source: "Project (.grok/skills)",
-              priority: 30,
-              confineToProject: true,
-            },
-            ...(repoRoot && normalizedPathKey(repoRoot) !== normalizedPathKey(projectCwd)
-              ? [
-                  {
-                    root: path.join(repoRoot, ".grok", "skills"),
-                    scope: "project" as const,
-                    source: "Repository (.grok/skills)",
-                    priority: 20,
-                    confineToProject: true,
-                  },
-                ]
-              : []),
-          ]
-        : []),
+      ...projectSkillRoots,
       {
         root: path.join(grokHome, "skills"),
         scope: "user",
         source: "Grok user",
-        priority: 10,
+        priority: 15,
       },
       {
-        root: path.join(home, ".claude", "skills"),
+        root: path.join(home, ".agents", "skills"),
         scope: "user",
-        source: "Claude user (shared with Grok)",
-        priority: 5,
+        source: "Shared user (.agents/skills)",
+        priority: 12,
       },
+      ...(claudeSkillsEnabled
+        ? [
+            {
+              root: path.join(home, ".claude", "skills"),
+              scope: "user" as const,
+              source: "Claude user (shared with Grok)",
+              priority: 10,
+            },
+          ]
+        : []),
+      ...(cursorSkillsEnabled
+        ? [
+            {
+              root: path.join(home, ".cursor", "skills"),
+              scope: "user" as const,
+              source: "Cursor user (shared with Grok)",
+              priority: 5,
+            },
+          ]
+        : []),
     ];
-    const [scanned, ignoreState] = yield* Effect.all([
-      Effect.forEach(roots, (root) => scanSkillRoot(root, projectBoundary), { concurrency: 4 }),
-      readGrokIgnoreState({
-        grokHome,
-        mainGrokHome,
-        environment: input.processEnv,
-      }),
-    ]);
+
+    const [
+      scanned,
+      projectDotMcpResults,
+      projectCursorMcpResults,
+      userCursorMcpResult,
+      userClaudeMcpResult,
+    ] = yield* Effect.all(
+      [
+        Effect.forEach(roots, (root) => scanSkillRoot(root, projectBoundary), { concurrency: 4 }),
+        !claudeImported
+          ? Effect.forEach(
+              projectConfigDirs,
+              (dir) => readJsonFileSafe(path.join(dir, ".mcp.json"), projectBoundary),
+              { concurrency: 4 },
+            )
+          : Effect.succeed<Array<JsonReadOutcome>>([]),
+        cursorMcpsEnabled
+          ? Effect.forEach(
+              projectConfigDirs,
+              (dir) => readJsonFileSafe(path.join(dir, ".cursor", "mcp.json"), projectBoundary),
+              { concurrency: 4 },
+            )
+          : Effect.succeed<Array<JsonReadOutcome>>([]),
+        cursorMcpsEnabled
+          ? readJsonFileSafe(path.join(home, ".cursor", "mcp.json"))
+          : Effect.succeed<JsonReadOutcome>({ kind: "missing" }),
+        claudeMcpsEnabled && !claudeImported
+          ? readJsonFileSafe(path.join(home, ".claude.json"))
+          : Effect.succeed<JsonReadOutcome>({ kind: "missing" }),
+      ],
+      { concurrency: "unbounded" },
+    );
 
     const sortedEntries = scanned.flat().toSorted((left, right) => right.priority - left.priority);
     const seenActiveNames = new Set<string>();
@@ -1379,15 +1607,67 @@ export const readOtherProviderInventory = Effect.fn(
     }
     mergedGrokSkills.sort((left, right) => left.name.localeCompare(right.name));
 
+    const projectGrokTomlServers = projectTomlTexts.flatMap((tomlText) =>
+      tomlText ? parseGrokTomlMcpServers(tomlText, "project") : [],
+    );
+    const userGrokTomlServers = userConfigSummary.mcpServers.map(
+      (entry): ProviderExtensionMcpServer => ({
+        name: entry.name,
+        origin: { kind: "user" },
+        status: entry.disabled ? "Disabled" : "Configured",
+        ...(entry.transport ? { transport: entry.transport } : {}),
+        ...(entry.detail ? { detail: entry.detail } : {}),
+      }),
+    );
+    const claudeProjectKeys = [
+      ...(projectCwd ? [path.resolve(projectCwd)] : []),
+      ...(realProjectCwd ? [realProjectCwd] : []),
+    ];
+    const claudeMcpServers =
+      userClaudeMcpResult.kind === "ok"
+        ? parseClaudeJsonMcpConfig(userClaudeMcpResult.doc, claudeProjectKeys)
+        : [];
+    const cursorMcpServers = [
+      ...projectCursorMcpResults.flatMap((result) =>
+        result.kind === "ok" ? parseCursorMcpConfig(result.doc, "project") : [],
+      ),
+      ...(userCursorMcpResult.kind === "ok"
+        ? parseCursorMcpConfig(userCursorMcpResult.doc, "user")
+        : []),
+    ];
+    const dotMcpServers = projectDotMcpResults.flatMap((result) =>
+      result.kind === "ok" ? parseCursorMcpConfig(result.doc, "project") : [],
+    );
+    // Grok precedence: native config.toml > Claude > Cursor > .mcp.json.
+    const disabledMcpServers = new Set(userConfigSummary.disabledMcpServers);
+    const mcpServers = dedupeGrokMcpServers(
+      [
+        projectGrokTomlServers,
+        userGrokTomlServers,
+        claudeMcpServers,
+        cursorMcpServers,
+        dotMcpServers,
+      ],
+      disabledMcpServers,
+    );
+    const mcpErrors = [
+      ...projectDotMcpResults,
+      ...projectCursorMcpResults,
+      userCursorMcpResult,
+      userClaudeMcpResult,
+    ].flatMap((entry) => (entry.kind === "error" ? [entry.message] : []));
+
     const skills = yield* annotateDeletableSkills(mergedGrokSkills, writableRoots);
     return {
       ...base,
       status: "ready",
-      capabilities: readOnlyCapabilities({ skillCreate: writableRoots !== null }),
+      capabilities: readOnlyCapabilities({ mcpServers: true, skillCreate: writableRoots !== null }),
       plugins: [],
       marketplaces: [],
       skills,
-      mcpServers: [],
+      mcpServers,
+      mcpServersStatus: mcpErrors.length > 0 && mcpServers.length === 0 ? "error" : "ready",
+      ...(mcpErrors.length > 0 ? { mcpServersMessage: mcpErrors.join(" ") } : {}),
       apps: [],
     };
   }

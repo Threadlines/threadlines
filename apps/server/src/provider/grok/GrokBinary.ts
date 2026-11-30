@@ -81,7 +81,7 @@ const GROK_UNIX_INSTALL: ProviderMaintenanceCommandDefinition = {
   displayCommand: "curl -fsSL https://x.ai/cli/install.sh | bash",
 };
 
-/** https://docs.x.ai/build/overview */
+/** https://docs.grok.com/build/overview */
 export const GROK_INSTALL: Partial<Record<NodeJS.Platform, ProviderMaintenanceCommandDefinition>> =
   {
     darwin: GROK_UNIX_INSTALL,
