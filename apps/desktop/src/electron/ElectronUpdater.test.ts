@@ -78,4 +78,12 @@ describe("ElectronUpdater", () => {
       }
     }).pipe(Effect.provide(ElectronUpdater.layer)),
   );
+
+  it("finds autoUpdater on the default export, where Node's dynamic import puts it", () => {
+    const autoUpdater = { logger: null };
+
+    assert.strictEqual(ElectronUpdater.autoUpdaterFrom({ default: { autoUpdater } }), autoUpdater);
+    assert.strictEqual(ElectronUpdater.autoUpdaterFrom({ autoUpdater }), autoUpdater);
+    assert.throws(() => ElectronUpdater.autoUpdaterFrom({ default: {} }));
+  });
 });

@@ -8,9 +8,26 @@ import type { autoUpdater as ElectronAutoUpdater } from "electron-updater";
 
 type AutoUpdater = typeof ElectronAutoUpdater;
 
+/**
+ * Finds `autoUpdater` on a loaded electron-updater module. The package is
+ * CommonJS and defines `autoUpdater` with a getter that Node cannot detect as
+ * a named export, so a dynamic import carries it only on the default export.
+ * A loader that maps CommonJS exports to names carries it by name.
+ */
+export const autoUpdaterFrom = <Updater>(module: {
+  readonly autoUpdater?: Updater;
+  readonly default?: { readonly autoUpdater?: Updater };
+}): Updater => {
+  const autoUpdater = module.autoUpdater ?? module.default?.autoUpdater;
+  if (autoUpdater === undefined) {
+    throw new Error("electron-updater did not export autoUpdater.");
+  }
+  return autoUpdater;
+};
+
 let autoUpdaterPromise: Promise<AutoUpdater> | null = null;
 const loadAutoUpdater: Effect.Effect<AutoUpdater> = Effect.promise(
-  () => (autoUpdaterPromise ??= import("electron-updater").then((module) => module.autoUpdater)),
+  () => (autoUpdaterPromise ??= import("electron-updater").then(autoUpdaterFrom)),
 );
 
 export type ElectronUpdaterFeedUrl = Parameters<AutoUpdater["setFeedURL"]>[0];
