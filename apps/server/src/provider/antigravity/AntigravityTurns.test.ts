@@ -388,6 +388,159 @@ describe("Antigravity turns", () => {
     }).pipe(Effect.scoped, Effect.provide(testServices)),
   );
 
+  it.live(
+    "shows batch swarm workers as subagents with board reports, holds the turn, pins the reaper, and skips session/close",
+    () =>
+      Effect.gen(function* () {
+        const agy = yield* startAgy("swarm-records");
+        const { turnId } = yield* agy.adapter.sendTurn({
+          threadId: agy.threadId,
+          input: "/swarm audit parser and lexer",
+          attachments: [],
+        });
+
+        // Shard 1 parks on the board while shard 2 is still working: turn stays held.
+        yield* agy.waitFor((events) => replyTo(events, turnId).includes("Shard 1 finished."));
+        yield* Effect.sleep("2500 millis");
+        expect(completedTurns(agy.events)).toHaveLength(0);
+        expect(subagentStatuses(agy.events)).toEqual({
+          "call_swarm_batch::swarm::shard-1": "completed",
+          "call_swarm_batch::swarm::shard-2": "running",
+        });
+
+        // Once shard 2 also parks, the turn settles with both board reports.
+        yield* agy.waitFor((events) => completedTurns(events).length === 1);
+        expect(completedTurns(agy.events)[0]).toMatchObject({
+          turnId,
+          payload: { state: "completed" },
+        });
+        expect(subagentStatuses(agy.events)).toEqual({
+          "call_swarm_batch::swarm::shard-1": "completed",
+          "call_swarm_batch::swarm::shard-2": "completed",
+        });
+
+        // Swarm tools get readable titles on timeline rows.
+        const toolTitles = agy.events.flatMap((event) =>
+          event.type === "item.completed" && event.payload.title ? [event.payload.title] : [],
+        );
+        expect(toolTitles).toContain("Add 2 swarm workers (@shard-1..2)");
+        expect(toolTitles).toContain("Wait for swarm board");
+
+        // Each worker carries its model and board report.
+        expect(
+          agy.events.find(
+            (event) =>
+              event.type === "subagent.metadata.updated" &&
+              event.payload.callId === "call_swarm_batch::swarm::shard-1" &&
+              event.payload.status === "completed",
+          ),
+        ).toMatchObject({
+          turnId,
+          payload: {
+            model: "gemini-4-neon",
+            resultBody: "@coordinator [done] Parser passed.",
+          },
+        });
+
+        // Active snapshot is 0 (UI looks idle), while listSessions keeps parked workers counted for the reaper.
+        const snapshots = agy.events.flatMap((event) =>
+          event.type === "task.snapshot.updated" ? [event.payload.tasks.length] : [],
+        );
+        expect(snapshots.at(-1)).toBe(0);
+        const [session] = yield* agy.adapter.listSessions();
+        expect(session?.pendingBackgroundTaskCount).toBe(2);
+
+        // Both batch workers open their own transcripts with model metadata.
+        const shardTwo = yield* agy.adapter.readSubagentTranscript!(agy.threadId, {
+          threadId: agy.threadId,
+          agentId: "call_swarm_batch::swarm::shard-2",
+        });
+        expect(shardTwo.agent).toMatchObject({
+          id: "child-shard-2",
+          agentType: "@shard-2",
+          model: "gemini-4-neon",
+        });
+        expect(shardTwo.entries.map((entry) => entry.text)).toContain("Lexer is clean.");
+
+        // Follow-up round wakes parked shard-1 via `post_message` (no new `swarm add`):
+        // turn 2 must stay held until shard-1 parks again and reopen its UI row.
+        const { turnId: turnTwoId } = yield* agy.adapter.sendTurn({
+          threadId: agy.threadId,
+          input: "ask @shard-1 to check edge cases",
+          attachments: [],
+        });
+        yield* agy.waitFor((events) => replyTo(events, turnTwoId).includes("Woke shard 1."));
+        yield* Effect.sleep("2500 millis");
+        expect(completedTurns(agy.events)).toHaveLength(1);
+        expect(subagentStatuses(agy.events)).toEqual({
+          "call_swarm_batch::swarm::shard-1": "running",
+          "call_swarm_batch::swarm::shard-2": "completed",
+        });
+
+        yield* agy.waitFor((events) => completedTurns(events).length === 2);
+        expect(replyTo(agy.events, turnTwoId)).toContain("Shard 1 verified edge cases.");
+        expect(subagentStatuses(agy.events)).toEqual({
+          "call_swarm_batch::swarm::shard-1": "completed",
+          "call_swarm_batch::swarm::shard-2": "completed",
+        });
+        expect(
+          agy.events.findLast(
+            (event) =>
+              event.type === "subagent.metadata.updated" &&
+              event.payload.callId === "call_swarm_batch::swarm::shard-1" &&
+              event.payload.status === "completed",
+          ),
+        ).toMatchObject({
+          payload: { resultBody: "@coordinator [done] Edge cases verified." },
+        });
+
+        // Swarm state and member transcript read live while session is running.
+        const liveSwarm = yield* agy.adapter.swarm!.readState({ threadId: agy.threadId });
+        expect(liveSwarm?.sessionLive).toBe(true);
+        expect(liveSwarm?.totalWorkerCount).toBe(2);
+        const shardOneMember = liveSwarm?.members.find((m) => m.name === "shard-1");
+        expect(shardOneMember?.canOpenTranscript).toBe(true);
+        const liveMemberTranscript = yield* agy.adapter.swarm!.readMemberTranscript({
+          threadId: agy.threadId,
+          swarmId: liveSwarm!.swarmId,
+          memberId: shardOneMember!.id,
+        });
+        expect(liveMemberTranscript.agent?.agentType).toBe("@shard-1");
+
+        // Teardown skips `session/close` even though the mock advertised `sessionCapabilities.close`.
+        const persistedCursor = session?.resumeCursor;
+        yield* agy.adapter.stopSession(agy.threadId);
+        const frames = yield* agy.frames();
+        expect(frames.some((frame) => frame.method === "session/close")).toBe(false);
+
+        // After session stops, swarm stays readable as last-recorded via persisted resumeCursor.
+        const stoppedSwarm = yield* agy.adapter.swarm!.readState({
+          threadId: agy.threadId,
+          resumeCursor: persistedCursor,
+        });
+        expect(stoppedSwarm?.sessionLive).toBe(false);
+        expect(stoppedSwarm?.swarmId).toBe(liveSwarm?.swarmId);
+        const stoppedTranscript = yield* agy.adapter.swarm!.readMemberTranscript({
+          threadId: agy.threadId,
+          resumeCursor: persistedCursor,
+          swarmId: stoppedSwarm!.swarmId,
+          memberId: shardOneMember!.id,
+        });
+        expect(stoppedTranscript.agent?.agentType).toBe("@shard-1");
+
+        // Mismatched swarmId is refused even with a valid memberId.
+        const mismatchExit = yield* Effect.exit(
+          agy.adapter.swarm!.readMemberTranscript({
+            threadId: agy.threadId,
+            resumeCursor: persistedCursor,
+            swarmId: `${agy.threadId}::other-session`,
+            memberId: shardOneMember!.id,
+          }),
+        );
+        expect(mismatchExit._tag).toBe("Failure");
+      }).pipe(Effect.scoped, Effect.provide(testServices)),
+  );
+
   it.live("opens a turn for a reply the agent starts after its turn ended", () =>
     Effect.gen(function* () {
       const agy = yield* startAgy("wake");
@@ -1570,6 +1723,43 @@ describe("Antigravity turn reading", () => {
         }),
       ),
     ).toEqual({ kind: "subagents", count: 2 });
+    // Native swarm `add` calls count each worker; non-add and MCP swarm calls do not.
+    const swarmAdd = normalizeAntigravityToolCall(
+      tool({
+        kind: "other",
+        title: "Run swarm",
+        data: { rawInput: { action: "add", name: "shard", brief: "Audit", tasks: ["A", "B"] } },
+      }),
+      {
+        kind: "other",
+        title: "Run swarm",
+        rawInput: { action: "add", name: "shard", brief: "Audit", tasks: ["A", "B"] },
+      },
+    );
+    expect(antigravityWorkAfterPrompt(swarmAdd)).toEqual({ kind: "subagents", count: 2 });
+    expect(
+      antigravityWorkAfterPrompt(
+        tool({
+          kind: "other",
+          title: "Run swarm",
+          data: { rawInput: { action: "status" } },
+        }),
+      ),
+    ).toBeUndefined();
+    const mcpSwarm = normalizeAntigravityToolCall(
+      tool({
+        kind: "other",
+        title: "Run swarm",
+        data: { rawInput: { action: "add", name: "shard" } },
+      }),
+      {
+        kind: "other",
+        title: "Run swarm",
+        rawInput: { action: "add", name: "shard" },
+        _meta: { is_mcp_tool_call: true },
+      },
+    );
+    expect(antigravityWorkAfterPrompt(mcpSwarm)).toBeUndefined();
     expect(antigravityWorkAfterPrompt(tool({ kind: "read", title: "Read file" }))).toBeUndefined();
   });
 

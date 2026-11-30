@@ -142,6 +142,8 @@ export interface AcpSessionRuntimeOptions {
   readonly mcpServers?: ReadonlyArray<EffectAcpSchema.McpServer>;
   /** Pass `type: "http"` MCP servers even when `initialize` omits `mcpCapabilities.http`. */
   readonly assumeHttpMcp?: boolean;
+  /** Skip `session/close` during scope teardown (see `AcpProviderDescriptor.skipCloseSessionOnTeardown`). */
+  readonly skipCloseSessionOnTeardown?: boolean;
   /** Each line the agent writes to stderr (see `AcpClientOptions.onStderrLine`). */
   readonly onStderrLine?: (line: string) => Effect.Effect<void, never>;
   /**
@@ -1019,6 +1021,7 @@ const makeAcpSessionRuntime = (
     yield* Scope.addFinalizer(
       runtimeScope,
       Effect.gen(function* () {
+        if (options.skipCloseSessionOnTeardown === true) return;
         const state = yield* Ref.get(startStateRef);
         if (state._tag !== "Started") return;
         const close = state.result.initializeResult.agentCapabilities?.sessionCapabilities?.close;

@@ -184,6 +184,8 @@ function createProviderServiceHarness() {
     },
     rollbackConversation: () => unsupported(),
     readSubagentTranscript: () => unsupported(),
+    readSwarmState: () => Effect.succeed({ swarms: [] }),
+    readSwarmMemberTranscript: () => unsupported(),
     readCommandOutput: () => unsupported(),
     agentSession: () => Effect.succeed(null),
     sendSubagentInput: () => unsupported(),

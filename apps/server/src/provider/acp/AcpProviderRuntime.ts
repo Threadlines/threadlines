@@ -122,6 +122,7 @@ export const makeAcpProviderRuntime = <Settings extends AcpProviderSettings>(
             }
           : {}),
         ...(descriptor.assumeHttpMcp ? { assumeHttpMcp: true } : {}),
+        ...(descriptor.skipCloseSessionOnTeardown ? { skipCloseSessionOnTeardown: true } : {}),
         ...(descriptor.clientCapabilities
           ? { clientCapabilities: descriptor.clientCapabilities }
           : {}),

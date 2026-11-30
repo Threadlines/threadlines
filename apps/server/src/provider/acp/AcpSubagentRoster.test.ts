@@ -185,4 +185,93 @@ describe("AcpSubagentRoster", () => {
       expect(statuses()).not.toContain("call_1:completed");
     }),
   );
+
+  it.effect("splits batch swarm launches into per-worker rows and reopens parked workers", () =>
+    Effect.gen(function* () {
+      const records: { next: Reading } = { next: undefined };
+      const emitted: Array<AcpExtensionRuntimeEvent> = [];
+      const roster = makeAcpSubagentRoster({
+        subagents: {
+          launches: () => [
+            {
+              role: "@shard-1",
+              prompt: "First",
+              model: "gemini-4-neon",
+              entryId: "call_b::swarm::shard-1",
+            },
+            {
+              role: "@shard-2",
+              prompt: "Second",
+              model: "gemini-4-neon",
+              entryId: "call_b::swarm::shard-2",
+            },
+          ],
+          states: () => Effect.succeed(records.next),
+          transcript: () => Effect.succeed(undefined),
+          unrecordedMessage: "not recorded",
+        },
+        sessionId: "session-1",
+        emit: (event) => Effect.sync(() => void emitted.push(event)),
+        fork: (effect) => effect,
+      });
+
+      yield* roster.noteToolCall(launch("call_b"), TURN);
+      expect(roster.liveBackgroundCount()).toBe(2);
+
+      // shard-1 parks with a board report while shard-2 keeps working.
+      records.next = {
+        byLaunch: new Map([
+          [
+            "call_b::swarm::shard-1",
+            { state: "reported", parked: true, report: "[done] first", model: "gemini-4-neon" },
+          ],
+          ["call_b::swarm::shard-2", { state: "working", model: "gemini-4-neon" }],
+        ]),
+        complete: true,
+      };
+      yield* roster.observe(usageUpdated);
+
+      // Active snapshot has only shard-2, while liveBackgroundCount keeps both alive for the reaper.
+      const latestSnapshot = emitted.findLast((event) => event.type === "task.snapshot.updated");
+      expect(
+        latestSnapshot?.type === "task.snapshot.updated"
+          ? latestSnapshot.payload.tasks.map((task) => task.taskId)
+          : [],
+      ).toEqual(["call_b::swarm::shard-2"]);
+      expect(roster.liveBackgroundCount()).toBe(2);
+
+      // shard-1 wakes again in a follow-up round.
+      records.next = {
+        byLaunch: new Map([
+          ["call_b::swarm::shard-1", { state: "working", model: "gemini-4-neon" }],
+          ["call_b::swarm::shard-2", { state: "reported", parked: true, report: "[done] second" }],
+        ]),
+        complete: true,
+      };
+      yield* roster.observe(usageUpdated);
+      const statuses = emitted.flatMap((event) =>
+        event.type === "subagent.metadata.updated" && event.payload.status !== undefined
+          ? [`${event.payload.callId}:${event.payload.status}`]
+          : [],
+      );
+      expect(statuses.slice(-2)).toEqual([
+        "call_b::swarm::shard-1:running",
+        "call_b::swarm::shard-2:completed",
+      ]);
+
+      // Killing shard-2 removes it from liveBackgroundCount; cancelling stops everything.
+      records.next = {
+        byLaunch: new Map([
+          ["call_b::swarm::shard-1", { state: "reported", parked: true }],
+          ["call_b::swarm::shard-2", { state: "killed" }],
+        ]),
+        complete: true,
+      };
+      yield* roster.observe(usageUpdated);
+      expect(roster.liveBackgroundCount()).toBe(1);
+
+      yield* roster.observe(turnCompleted("cancelled"));
+      expect(roster.liveBackgroundCount()).toBe(0);
+    }),
+  );
 });

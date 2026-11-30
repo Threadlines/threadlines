@@ -3335,6 +3335,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
     const isAgentActivity = (event: AcpMachineEvent) =>
       event.type !== "send" &&
       event.type !== "childrenAtWork" &&
+      event.type !== "subagentsReopened" &&
       event.type !== "steer" &&
       event.type !== "stopRequested" &&
       event.type !== "timerFired" &&
@@ -3723,6 +3724,12 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           case "readOutcome": {
             const sent = machine.prompts.get(command.prompt);
             const seen = { turnText: ctx.activeTurnText, providerStatus: ctx.lastProviderStatus };
+            const parkedToCheck =
+              descriptor.subagents !== undefined && ctx.subagentRoster !== undefined
+                ? ctx.subagentRoster
+                    .parkedLaunchIds()
+                    .filter((id) => !machine.state.held.some(([heldId]) => heldId === id))
+                : [];
             if (sent !== undefined) {
               const retainedWatch = sent.watch;
               const retainedStopReason =
@@ -3731,20 +3738,48 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                   : undefined;
               yield* seam({ point: "outcomeRead", prompt: command.prompt }).pipe(
                 Effect.andThen(readMachineOutcome(ctx, sent, seen)),
-                Effect.flatMap((outcome) => {
-                  if (retainedStopReason !== undefined && outcome.state === "completed") {
-                    machine.watches.set(command.prompt, {
-                      watch: retainedWatch,
-                      stopReason: retainedStopReason,
-                      fallback: outcome.answer,
+                Effect.flatMap((outcome) =>
+                  Effect.gen(function* () {
+                    if (
+                      outcome.state === "completed" &&
+                      parkedToCheck.length > 0 &&
+                      descriptor.subagents !== undefined
+                    ) {
+                      const reading = yield* descriptor.subagents
+                        .states({ sessionId: ctx.acpSessionId, launchCallIds: parkedToCheck })
+                        .pipe(
+                          Effect.timeoutOption(ACP_OUTCOME_CHECK_TIMEOUT),
+                          Effect.map(Option.getOrUndefined),
+                        );
+                      if (reading !== undefined) {
+                        for (const id of parkedToCheck) {
+                          const state = reading.byLaunch.get(id);
+                          const runningCount =
+                            state?.runningCount ?? (state?.state === "working" ? 1 : 0);
+                          if (runningCount > 0) {
+                            yield* postTurnEvent(ctx, {
+                              type: "subagentsReopened",
+                              id,
+                              count: state?.matchedCount ?? runningCount,
+                            });
+                          }
+                        }
+                      }
+                    }
+                    if (retainedStopReason !== undefined && outcome.state === "completed") {
+                      machine.watches.set(command.prompt, {
+                        watch: retainedWatch,
+                        stopReason: retainedStopReason,
+                        fallback: outcome.answer,
+                      });
+                    }
+                    yield* postTurnEvent(ctx, {
+                      type: "outcomeRead",
+                      prompt: command.prompt,
+                      outcome,
                     });
-                  }
-                  return postTurnEvent(ctx, {
-                    type: "outcomeRead",
-                    prompt: command.prompt,
-                    outcome,
-                  });
-                }),
+                  }),
+                ),
                 Effect.forkIn(ctx.scope),
               );
               return;
@@ -3808,9 +3843,13 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                 if (reading === undefined) return Effect.void;
                 const covered = launches.flatMap(([id, count]) => {
                   const child = reading.byLaunch.get(id);
-                  return child === undefined || count !== 1
-                    ? []
-                    : [[id, child.state === "working" ? 1 : 0] as const];
+                  if (child === undefined) return [];
+                  if (count === 1) return [[id, child.state === "working" ? 1 : 0] as const];
+                  if (child.runningCount === undefined || child.matchedCount === undefined) {
+                    return [];
+                  }
+                  const unaccounted = Math.max(0, count - child.matchedCount);
+                  return [[id, child.runningCount + unaccounted] as const];
                 });
                 return postTurnEvent(ctx, {
                   type: "childrenAtWork",
@@ -4806,11 +4845,17 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
      */
     const listSessions: AcpAdapterShape["listSessions"] = () =>
       Effect.sync(() =>
-        Array.from(sessions.values(), (c) =>
-          c.activeTurnId !== undefined && c.session.status === "ready"
-            ? { ...c.session, status: "running" as const }
-            : { ...c.session },
-        ),
+        Array.from(sessions.values(), (c) => {
+          const pendingBackgroundTaskCount =
+            (c.subagentRoster?.liveBackgroundCount() ?? 0) + (c.machine?.state.running.length ?? 0);
+          const status =
+            c.activeTurnId !== undefined && c.session.status === "ready"
+              ? ("running" as const)
+              : c.session.status;
+          return pendingBackgroundTaskCount > 0
+            ? { ...c.session, status, pendingBackgroundTaskCount }
+            : { ...c.session, status };
+        }),
       );
 
     /** `ProviderAdapterShape.whenStopped`: the stopping session stays in `sessions` until its scope closed. */
@@ -4867,6 +4912,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             ? Math.max(0, total - limit)
             : Math.min(input.offset ?? 0, total);
           const role = read.launch.role.trim();
+          const model = read.launch.model?.trim();
           return {
             entries: read.entries.slice(offset, offset + limit),
             truncated: read.truncated || offset > 0 || offset + limit < total,
@@ -4875,11 +4921,91 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             agent: {
               id: read.childId,
               ...(role ? { agentType: role, description: role } : {}),
+              ...(model ? { model } : {}),
               spawnDepth: 1,
               directInput: "unsupported" as const,
             },
           };
         })) satisfies NonNullable<AcpAdapterShape["readSubagentTranscript"]>;
+
+    const swarmHandlers = (swarm: NonNullable<AcpProviderDescriptor<Settings>["swarm"]>) => {
+      const resolveSwarmSession = (threadId: ThreadId, resumeCursor?: unknown) => {
+        const live = sessions.get(threadId);
+        if (live !== undefined) {
+          return {
+            sessionId: live.acpSessionId,
+            sessionLive: true,
+            swarmId: `${threadId}::${live.acpSessionId}`,
+          };
+        }
+        const parsed = parseAcpResumeCursor(resumeCursor);
+        if (parsed === undefined) return undefined;
+        return {
+          sessionId: parsed.sessionId,
+          sessionLive: false,
+          swarmId: `${threadId}::${parsed.sessionId}`,
+        };
+      };
+      return {
+        readState: (input) => {
+          const resolved = resolveSwarmSession(input.threadId, input.resumeCursor);
+          if (resolved === undefined) return Effect.succeed(undefined);
+          if (input.swarmId !== undefined && input.swarmId !== resolved.swarmId) {
+            return Effect.succeed(undefined);
+          }
+          return swarm.readState({
+            sessionId: resolved.sessionId,
+            swarmId: resolved.swarmId,
+            sessionLive: resolved.sessionLive,
+            ...(input.postLimit !== undefined ? { postLimit: input.postLimit } : {}),
+            ...(input.aroundSeq !== undefined ? { aroundSeq: input.aroundSeq } : {}),
+            ...(input.scrubText !== undefined ? { scrubText: input.scrubText } : {}),
+          });
+        },
+        readMemberTranscript: (input) =>
+          Effect.gen(function* () {
+            const resolved = resolveSwarmSession(input.threadId, input.resumeCursor);
+            if (resolved === undefined || resolved.swarmId !== input.swarmId) {
+              return yield* new ProviderAdapterRequestError({
+                provider: PROVIDER,
+                method: "swarm.readMemberTranscript",
+                detail: "That swarm is not on this thread.",
+              });
+            }
+            const read = yield* swarm.readMemberTranscript({
+              sessionId: resolved.sessionId,
+              memberId: input.memberId,
+            });
+            if (read === undefined) {
+              return yield* new ProviderAdapterRequestError({
+                provider: PROVIDER,
+                method: "swarm.readMemberTranscript",
+                detail: "This swarm member's transcript could not be read.",
+              });
+            }
+            const total = read.entries.length;
+            const limit = input.limit !== undefined && input.limit > 0 ? input.limit : total;
+            const offset = input.fromEnd
+              ? Math.max(0, total - limit)
+              : Math.min(input.offset ?? 0, total);
+            const role = read.launch.role.trim();
+            const model = read.launch.model?.trim();
+            return {
+              entries: read.entries.slice(offset, offset + limit),
+              truncated: read.truncated || offset > 0 || offset + limit < total,
+              offset,
+              totalEntries: total,
+              agent: {
+                id: read.childId,
+                ...(role ? { agentType: role, description: role } : {}),
+                ...(model ? { model } : {}),
+                spawnDepth: 1,
+                directInput: "unsupported" as const,
+              },
+            };
+          }),
+      } satisfies NonNullable<AcpAdapterShape["swarm"]>;
+    };
 
     yield* Effect.addFinalizer(() =>
       Effect.forEach(
@@ -4921,6 +5047,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
       ...(descriptor.subagents
         ? { readSubagentTranscript: readSubagentTranscript(descriptor.subagents) }
         : {}),
+      ...(descriptor.swarm ? { swarm: swarmHandlers(descriptor.swarm) } : {}),
       ...(descriptor.deleteStoredSession
         ? {
             deleteStoredSession: ({
