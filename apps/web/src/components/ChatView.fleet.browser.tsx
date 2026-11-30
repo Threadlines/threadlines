@@ -1,3 +1,4 @@
+import { scopeThreadRef } from "@threadlines/client-runtime";
 import {
   AuthSessionId,
   EnvironmentId,
@@ -5,11 +6,18 @@ import {
   MessageId,
   type ServerProvider,
   type ThreadId,
+  TurnId,
   WS_METHODS,
 } from "@threadlines/contracts";
 import { page } from "vite-plus/test/browser";
 import { describe, expect, it, vi } from "vite-plus/test";
 
+import {
+  DraftId,
+  markPromotedDraftThreadByRef,
+  useComposerDraftStore,
+} from "../composerDraftStore";
+import { __setEnvironmentApiOverrideForTests } from "../environmentApi";
 import {
   __setComputerLinksClientForTests,
   useComputerLinksStore,
@@ -18,9 +26,11 @@ import {
   useSavedEnvironmentRegistryStore,
   useSavedEnvironmentRuntimeStore,
 } from "../environments/runtime";
+import { useStore } from "../store";
 import { type NormalizedWsRpcRequestBody } from "../../test/wsRpcHarness";
 
 import {
+  PROJECT_ID,
   THREAD_ID,
   LOCAL_ENVIRONMENT_ID,
   NOW_ISO,
@@ -28,10 +38,12 @@ import {
   rpcHarness,
   DEFAULT_VIEWPORT,
   WIDE_FOOTER_VIEWPORT,
+  createMockEnvironmentApi,
   createSnapshotForTargetUser,
   addThreadToSnapshot,
   setSidebarThreadWork,
   waitForThreadDetailLoaded,
+  injectRemoteEnvironmentProjects,
   injectRemoteEnvironmentThreads,
   FLEET_REMOTE_ENVIRONMENT_ID,
   FLEET_OFFLINE_ENVIRONMENT_ID,
@@ -885,6 +897,261 @@ describe("ChatView (full app): Fleet and computer links", () => {
       expect(removals).toEqual([]);
       expect(windowsLinks.remove).not.toHaveBeenCalled();
     } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("keeps attached images rendered when a draft thread starts on a saved remote computer", async () => {
+    const TINY_PNG_BASE64 =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    const pngBytes = Uint8Array.from(atob(TINY_PNG_BASE64), (char) => char.charCodeAt(0));
+    const draftId = DraftId.make("draft-remote-images");
+    const remoteThreadId = "thread-remote-images" as ThreadId;
+    const remoteThreadRef = scopeThreadRef(FLEET_REMOTE_ENVIRONMENT_ID, remoteThreadId);
+    const readAttachmentIds: string[] = [];
+    let releaseAttachmentReads!: () => void;
+    const attachmentReadsGate = new Promise<void>((resolve) => {
+      releaseAttachmentReads = resolve;
+    });
+
+    const mounted = await mountChatView({
+      viewport: WIDE_FOOTER_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-user-remote-images-seed" as MessageId,
+        targetText: "seed",
+      }),
+    });
+
+    try {
+      await waitForServerConfigToApply();
+      await saveFleetComputers([
+        {
+          environmentId: FLEET_REMOTE_ENVIRONMENT_ID,
+          label: "M5 Pro MacBook Pro",
+          os: "darwin",
+          state: "connected",
+        },
+      ]);
+      useSavedEnvironmentRuntimeStore.getState().patch(FLEET_REMOTE_ENVIRONMENT_ID, {
+        serverConfig: {
+          ...fixture.serverConfig,
+          environment: {
+            ...fixture.serverConfig.environment,
+            environmentId: FLEET_REMOTE_ENVIRONMENT_ID,
+            label: "M5 Pro MacBook Pro",
+          },
+        },
+      });
+      injectRemoteEnvironmentProjects(FLEET_REMOTE_ENVIRONMENT_ID, [
+        {
+          id: PROJECT_ID,
+          name: "facpmanuals-next",
+          cwd: "/Users/will/facpmanuals-next",
+          repositoryIdentity: null,
+        },
+      ]);
+
+      __setEnvironmentApiOverrideForTests(
+        FLEET_REMOTE_ENVIRONMENT_ID,
+        createMockEnvironmentApi({
+          browse: async () => ({ parentPath: "/Users/will", entries: [] }),
+          attachments: {
+            read: async ({ attachmentId }) => {
+              readAttachmentIds.push(attachmentId);
+              await attachmentReadsGate;
+              return {
+                attachmentId,
+                mimeType: "image/png",
+                base64: TINY_PNG_BASE64,
+                sizeBytes: pngBytes.byteLength,
+              };
+            },
+          },
+          dispatchCommand: async (command) => {
+            if (command.type !== "thread.turn.start") {
+              return { sequence: 1 };
+            }
+            const attachmentIds = command.message.attachments.map(
+              (_attachment, index) => `${remoteThreadId}-att-${index + 1}`,
+            );
+            const sentMessage = {
+              id: command.message.messageId,
+              role: "user" as const,
+              text: command.message.text,
+              attachments: command.message.attachments.map((attachment, index) => ({
+                type: "image" as const,
+                id: attachmentIds[index]!,
+                name: attachment.name,
+                mimeType: attachment.mimeType,
+                sizeBytes: attachment.sizeBytes,
+                previewUrl: `https://${FLEET_REMOTE_ENVIRONMENT_ID}.example.test/attachments/${attachmentIds[index]!}`,
+              })),
+              createdAt: command.createdAt,
+              completedAt: command.createdAt,
+              streaming: false,
+            };
+            injectRemoteEnvironmentThreads(FLEET_REMOTE_ENVIRONMENT_ID, [
+              { id: remoteThreadId, title: "Fix PDF Type Extraction" },
+            ]);
+            useStore.setState((state) => {
+              const envState = state.environmentStateById[FLEET_REMOTE_ENVIRONMENT_ID]!;
+              return {
+                environmentStateById: {
+                  ...state.environmentStateById,
+                  [FLEET_REMOTE_ENVIRONMENT_ID]: {
+                    ...envState,
+                    messagesByThreadId: {
+                      ...envState.messagesByThreadId,
+                      [remoteThreadId]: [sentMessage],
+                    },
+                    threadTurnStateById: {
+                      ...envState.threadTurnStateById,
+                      [remoteThreadId]: {
+                        latestTurn: {
+                          turnId: TurnId.make("turn-remote-images"),
+                          state: "running",
+                          requestedAt: command.createdAt,
+                          startedAt: command.createdAt,
+                          completedAt: null,
+                          assistantMessageId: null,
+                        },
+                        pendingSourceProposedPlan: null,
+                      },
+                    },
+                    threadDetailLoadedById: {
+                      ...envState.threadDetailLoadedById,
+                      [remoteThreadId]: true,
+                    },
+                  },
+                },
+              };
+            });
+            markPromotedDraftThreadByRef(remoteThreadRef);
+            return { sequence: 2 };
+          },
+        }),
+      );
+
+      const firstFile = new File([pngBytes], "image-1.png", { type: "image/png" });
+      const secondFile = new File([pngBytes], "image-2.png", { type: "image/png" });
+      const firstBlobUrl = URL.createObjectURL(firstFile);
+      const secondBlobUrl = URL.createObjectURL(secondFile);
+      const revokeSpy = vi.spyOn(URL, "revokeObjectURL");
+
+      useComposerDraftStore.setState((state) => ({
+        ...state,
+        draftThreadsByThreadKey: {
+          ...state.draftThreadsByThreadKey,
+          [draftId]: {
+            threadId: remoteThreadId,
+            environmentId: FLEET_REMOTE_ENVIRONMENT_ID,
+            projectId: PROJECT_ID,
+            logicalProjectKey: `${FLEET_REMOTE_ENVIRONMENT_ID}:${PROJECT_ID}`,
+            createdAt: NOW_ISO,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: "main",
+            worktreePath: null,
+            envMode: "local",
+          },
+        },
+      }));
+      useComposerDraftStore
+        .getState()
+        .setPrompt(draftId, "why does this pdf say compatibility chart");
+      useComposerDraftStore.getState().addAttachments(draftId, [
+        {
+          type: "image",
+          id: "draft-img-1",
+          name: "image-1.png",
+          mimeType: "image/png",
+          sizeBytes: pngBytes.byteLength,
+          previewUrl: firstBlobUrl,
+          file: firstFile,
+        },
+        {
+          type: "image",
+          id: "draft-img-2",
+          name: "image-2.png",
+          mimeType: "image/png",
+          sizeBytes: pngBytes.byteLength,
+          previewUrl: secondBlobUrl,
+          file: secondFile,
+        },
+      ]);
+
+      await mounted.router.navigate({
+        to: "/draft/$draftId",
+        params: { draftId },
+      });
+
+      const sendButton = await vi.waitFor(
+        () => {
+          const button = document.querySelector<HTMLButtonElement>(
+            'button[aria-label="Send message"]',
+          );
+          expect(button).not.toBeNull();
+          expect(button?.disabled).toBe(false);
+          return button!;
+        },
+        { timeout: 8_000, interval: 16 },
+      );
+      sendButton.click();
+
+      await waitForURL(
+        mounted.router,
+        (pathname) => pathname === `/${FLEET_REMOTE_ENVIRONMENT_ID}/${remoteThreadId}`,
+        "Draft should promote to the remote thread route after sending.",
+      );
+
+      // While RPC reads are still in flight across the draft -> server route
+      // transition, the handed-off blob previews must remain alive and rendered.
+      await vi.waitFor(
+        () => {
+          expect(readAttachmentIds).toEqual([`${remoteThreadId}-att-1`, `${remoteThreadId}-att-2`]);
+          const firstImage = document.querySelector<HTMLImageElement>('img[alt="image-1.png"]');
+          const secondImage = document.querySelector<HTMLImageElement>('img[alt="image-2.png"]');
+          expect(firstImage?.src).toBe(firstBlobUrl);
+          expect(secondImage?.src).toBe(secondBlobUrl);
+          expect(firstImage?.complete).toBe(true);
+          expect(firstImage?.naturalWidth).toBeGreaterThan(0);
+          expect(secondImage?.complete).toBe(true);
+          expect(secondImage?.naturalWidth).toBeGreaterThan(0);
+        },
+        { timeout: 8_000, interval: 16 },
+      );
+      expect(revokeSpy).not.toHaveBeenCalledWith(firstBlobUrl);
+      expect(revokeSpy).not.toHaveBeenCalledWith(secondBlobUrl);
+
+      releaseAttachmentReads();
+
+      await vi.waitFor(
+        () => {
+          const images = [
+            document.querySelector<HTMLImageElement>('img[alt="image-1.png"]'),
+            document.querySelector<HTMLImageElement>('img[alt="image-2.png"]'),
+          ];
+          for (const image of images) {
+            expect(image).not.toBeNull();
+            expect(image?.src).toBe(`data:image/png;base64,${TINY_PNG_BASE64}`);
+            expect(image?.complete).toBe(true);
+            expect(image?.naturalWidth).toBeGreaterThan(0);
+          }
+        },
+        { timeout: 8_000, interval: 16 },
+      );
+
+      expect(revokeSpy).toHaveBeenCalledWith(firstBlobUrl);
+      expect(revokeSpy).toHaveBeenCalledWith(secondBlobUrl);
+      const remoteHttpAttachmentRequests = performance
+        .getEntriesByType("resource")
+        .filter((entry) =>
+          entry.name.includes(`${FLEET_REMOTE_ENVIRONMENT_ID}.example.test/attachments/`),
+        );
+      expect(remoteHttpAttachmentRequests).toEqual([]);
+    } finally {
+      releaseAttachmentReads();
+      vi.restoreAllMocks();
       await mounted.cleanup();
     }
   });
