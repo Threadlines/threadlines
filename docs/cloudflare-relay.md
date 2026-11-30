@@ -179,6 +179,12 @@ A request there on one of these paths goes to
 `src/v2/assistants/route.ts` before v1 and v2 routing; anything else falls
 through as usual.
 
+The sign-in pages are served with `cache-control: no-store, no-transform`.
+`connect.threadlines.dev` is proxied by Cloudflare, and a zone with Web
+Analytics on automatic setup adds its beacon script to every HTML page it
+proxies. `no-transform` tells Cloudflare not to modify the page, so the
+script is not added. The pages' policy blocks it either way.
+
 | Route                                             | What it does                                                       |
 | ------------------------------------------------- | ------------------------------------------------------------------ |
 | `GET /.well-known/oauth-protected-resource[/mcp]` | RFC 9728 metadata for `<origin>/mcp`, static                       |

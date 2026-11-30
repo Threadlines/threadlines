@@ -91,7 +91,10 @@ function htmlResponse(html: string, status: number, nonce: string, script: boole
     status,
     headers: {
       "content-type": "text/html; charset=utf-8",
-      "cache-control": "no-store",
+      // `no-transform`: nothing between the relay and the browser may rewrite
+      // the page. Cloudflare honors it, so it doesn't add its Web Analytics
+      // script to this page (the policy below would block it anyway).
+      "cache-control": "no-store, no-transform",
       "content-security-policy": [
         "default-src 'none'",
         `style-src 'nonce-${nonce}'`,

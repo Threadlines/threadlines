@@ -296,6 +296,7 @@ describe("clients and the sign-in page", () => {
     expect(csp).toContain("default-src 'none'");
     expect(csp).toContain("form-action 'none'");
     expect(csp).toMatch(/script-src 'nonce-[A-Za-z0-9_-]+'/u);
+    expect(page.headers.get("cache-control")).toBe("no-store, no-transform");
     expect(page.headers.get("set-cookie")).toBeNull();
     expect(created).toHaveLength(1);
     expect(created[0]).toMatchObject({
@@ -339,6 +340,7 @@ describe("clients and the sign-in page", () => {
       expect(response.status).toBe(400);
       expect(response.headers.get("location")).toBeNull();
       expect(response.headers.get("content-type")).toContain("text/html");
+      expect(response.headers.get("cache-control")).toBe("no-store, no-transform");
     }
     expect(created).toEqual([]);
     expect(woken).toEqual([]);
