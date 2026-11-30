@@ -602,6 +602,17 @@ function findRenderedTimelineMessageRow(
   );
 }
 
+/**
+ * Highlights every match of `query` in a message row and keeps the highlight
+ * on its text while the row re-renders (a code block's syntax highlighting
+ * swaps its text nodes). Changes are taken up once a frame, with
+ * `onHighlightApplied` (which reads layout) after each. A change that takes
+ * text out from under the highlight rebuilds it at once instead: the highlight
+ * lasts a set time, and a tab that draws late would otherwise see it end
+ * before it came back.
+ * Returns the cleanup, or null when the row has no text body or the query is
+ * blank (and when the browser has no highlight API, after the reveal).
+ */
 function applyTimelineSearchTextHighlight(
   messageRow: HTMLElement,
   query: string,
@@ -626,16 +637,19 @@ function applyTimelineSearchTextHighlight(
   }
 
   let activeHighlight: object | null = null;
+  let activeRanges: Range[] = [];
+  let rangesStale = false;
   let scheduledFrameId: number | null = null;
   const clearActiveHighlight = () => {
     if (activeHighlight && registry.get(THREAD_SEARCH_TARGET_HIGHLIGHT_NAME) === activeHighlight) {
       registry.delete(THREAD_SEARCH_TARGET_HIGHLIGHT_NAME);
     }
     activeHighlight = null;
+    activeRanges = [];
   };
-  const applyHighlight = () => {
-    scheduledFrameId = null;
+  const highlightRanges = () => {
     clearActiveHighlight();
+    rangesStale = false;
 
     const ranges: Range[] = [];
     const walker = document.createTreeWalker(messageBody, NodeFilter.SHOW_TEXT, {
@@ -663,28 +677,37 @@ function applyTimelineSearchTextHighlight(
         break;
       }
     }
-    if (ranges.length === 0) {
-      onHighlightApplied();
-      return;
+    if (ranges.length > 0) {
+      activeHighlight = new HighlightConstructor(...ranges);
+      activeRanges = ranges;
+      registry.set(THREAD_SEARCH_TARGET_HIGHLIGHT_NAME, activeHighlight);
     }
-
-    activeHighlight = new HighlightConstructor(...ranges);
-    registry.set(THREAD_SEARCH_TARGET_HIGHLIGHT_NAME, activeHighlight);
-    onHighlightApplied();
   };
-  const scheduleHighlight = () => {
+  const observer = new MutationObserver(() => {
+    // A range whose text was replaced or cut collapses (or leaves the page).
+    if (activeRanges.some((range) => range.collapsed || !range.startContainer.isConnected)) {
+      highlightRanges();
+    } else {
+      rangesStale = true;
+    }
     if (scheduledFrameId !== null) {
       return;
     }
-    scheduledFrameId = window.requestAnimationFrame(applyHighlight);
-  };
-  const observer = new MutationObserver(scheduleHighlight);
+    scheduledFrameId = window.requestAnimationFrame(() => {
+      scheduledFrameId = null;
+      if (rangesStale) {
+        highlightRanges();
+      }
+      onHighlightApplied();
+    });
+  });
   observer.observe(messageBody, {
     childList: true,
     characterData: true,
     subtree: true,
   });
-  applyHighlight();
+  highlightRanges();
+  onHighlightApplied();
 
   return () => {
     observer.disconnect();

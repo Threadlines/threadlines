@@ -19,6 +19,8 @@ import { getOfferedCommands } from "../commands/commandHandlers";
 import { useCommandUsageStore } from "../commands/commandUsageStore";
 import { setCommandPaletteCommitListenerForTests } from "./CommandPalette";
 import { useComposerDraftStore } from "../composerDraftStore";
+import { highlightCode } from "../lib/codeHighlight";
+import { resolveDiffThemeName } from "../lib/diffThemeName";
 
 import {
   THREAD_ID,
@@ -1188,6 +1190,13 @@ describe("ChatView (full app): command palette and search", () => {
     });
 
     try {
+      // The highlight lasts a set time from the jump: load the syntax
+      // highlighter first, so a cold load can't use that time up.
+      await Promise.all(
+        (["light", "dark"] as const).map((theme) =>
+          highlightCode("const deltafrogs = true;", "ts", resolveDiffThemeName(theme)),
+        ),
+      );
       await mounted.router.navigate({
         to: "/$environmentId/$threadId",
         params: {
@@ -1257,16 +1266,14 @@ describe("ChatView (full app): command palette and search", () => {
       expect(boxedMatchTextNode).toBeTruthy();
       boxedMatchTextNode?.replaceWith(boxedMatchTextNode.cloneNode(true));
 
-      await vi.waitFor(
-        () => {
-          expect(
-            getConnectedCodeHighlightRanges().some(
-              (range) => range.toString().toLowerCase() === "deltafrogs",
-            ),
-          ).toBe(true);
-        },
-        { timeout: 8_000, interval: 16 },
-      );
+      // The highlight lasts a set time, so it must be back once the row's
+      // change is observed, without waiting for a frame or a timer.
+      await Promise.resolve();
+      expect(
+        getConnectedCodeHighlightRanges().some(
+          (range) => range.toString().toLowerCase() === "deltafrogs",
+        ),
+      ).toBe(true);
     } finally {
       await mounted.cleanup();
     }
