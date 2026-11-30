@@ -6,7 +6,12 @@ import { fileURLToPath } from "node:url";
 import { assert, describe, it } from "@effect/vitest";
 
 import { resolveDefaultMarketingStudioRoot } from "./lib/marketing-studio-paths.ts";
-import { assertCaptureWindowFullyVisible, parseCaptureManifest } from "./marketing-media.ts";
+import {
+  assertCaptureWindowFullyVisible,
+  parseCaptureManifest,
+  SHOWCASE_THEME_IDS,
+  showcaseTheme,
+} from "./marketing-media.ts";
 
 const repoRoot = NodePath.resolve(NodePath.dirname(fileURLToPath(import.meta.url)), "..");
 const fixturePath = NodePath.join(
@@ -77,6 +82,58 @@ describe("marketing media", () => {
         ),
       true,
     );
+  });
+
+  it("takes a showcase theme with a Glass level, and keeps Glass to showcase themes", () => {
+    const withScene = (scene: Record<string, unknown>) => {
+      const raw = JSON.parse(FileSystem.readFileSync(fixturePath, "utf8")) as {
+        scenes: Record<string, unknown>[];
+      };
+      raw.scenes = [{ ...raw.scenes.find((candidate) => candidate.kind === "still"), ...scene }];
+      return raw;
+    };
+    const manifest = parseCaptureManifest(
+      withScene({ id: "look", theme: "sommarstuga", glass: 80 }),
+    );
+    assert.equal(manifest.scenes[0]?.theme, "sommarstuga");
+    assert.equal(manifest.scenes[0]?.glass, 80);
+    assert.throws(
+      () => parseCaptureManifest(withScene({ id: "look", theme: "sommarstuga" })),
+      /needs a whole-number glass from 0 to 100/,
+    );
+    assert.throws(
+      () => parseCaptureManifest(withScene({ id: "look", theme: "tokyo-rain", glass: 101 })),
+      /needs a whole-number glass/,
+    );
+    assert.throws(
+      () => parseCaptureManifest(withScene({ id: "look", theme: "dark", glass: 80 })),
+      /only a showcase theme has/,
+    );
+    assert.throws(
+      () => parseCaptureManifest(withScene({ id: "look", theme: "solarized", glass: 80 })),
+      /scene 1 is invalid/,
+    );
+    assert.equal(
+      parseCaptureManifest(
+        withScene({ id: "look", theme: "tokyo-rain", glass: 80, stagedStory: "rooms" }),
+      ).scenes[0]?.stagedStory,
+      "rooms",
+    );
+    assert.throws(
+      () => parseCaptureManifest(withScene({ id: "look", screen: "settings" })),
+      /scene 1 is invalid/,
+    );
+  });
+
+  it("finds every showcase theme the way the app will take it", async () => {
+    for (const id of SHOWCASE_THEME_IDS) {
+      const theme = await showcaseTheme(id);
+      assert.isTrue(theme.name.length > 0, id);
+      // A file is checked and hashed as the app's import does; a starter is the app's own.
+      assert.equal(theme.starter === null, theme.hash !== null, id);
+    }
+    assert.equal((await showcaseTheme("sommarstuga")).name, "Sommarstuga");
+    assert.equal((await showcaseTheme("tokyo-rain")).starter, "tokyo-rain");
   });
 
   it("rejects manifests whose master and logical geometry disagree", () => {

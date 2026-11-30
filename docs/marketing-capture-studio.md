@@ -187,6 +187,54 @@ Review the frame, then run:
 vp run marketing:capture:preflight -- --scene workspace-four-panel-overview-dark
 ```
 
+### Showcase themes
+
+A scene's `theme` can also name a showcase theme, the looks the marketing site
+shows, with the Glass level to show it at:
+
+```json
+{ "theme": "sommarstuga", "glass": 80 }
+```
+
+The ids are `sommarstuga`, `nexus-minimal`, `obsidian-cube`, `honu-lagoon` (theme
+files vendored in `apps/marketing/src/themes/`), and `tokyo-rain` and `meadow` (starters
+built into the app). `glass` is a whole number from 0 to 100, as on the Glass slider
+(50 is the theme's own); it is required with a showcase theme and refused with `light`
+or `dark`.
+
+Preparation puts the theme on the way a user ends up with it, through the app's own
+code in the renderer: a theme file is checked and marked imported as Settings ›
+Appearance › Import does, kept in the studio's theme library and chosen; a starter is
+chosen; and the Glass setting is saved. The window then reloads, so the scene starts
+from the stored choice, and preparation waits up to 30 seconds for the theme's art to
+draw. Preflight checks the theme's name, the Glass level, and that the art is drawing;
+`still` waits for the art before it takes the picture. This needs the studio's dev
+renderer (`vp run marketing:studio`), whose modules the scripts load in the page.
+
+### The site's app pictures
+
+The pictures in `apps/marketing/public/Screenshots/app` are `still-*` scenes, each in its
+showcase theme at Glass 80. Two more scene fields cover what they show: `screen: "setup"` for
+the first-run setup screen (no thread to select), and `stagedStory: "rooms"` for a thread the
+Rooms story (`docs/marketing/rooms-launch/source/take.ts`) creates with no agent running, so
+preparation leaves the thread to the story. The steps preparation can't express (holding the
+story at a moment, opening the model picker on one agent's tab, opening setup) are in
+`scripts/fixtures/marketing-studio/take-stills.ts`:
+
+```sh
+node scripts/fixtures/marketing-studio/take-stills.ts              # every picture
+node scripts/fixtures/marketing-studio/take-stills.ts picker-grok  # some of them
+```
+
+For each picture it prepares the scene, does the steps, hides notices and the drawn pointer,
+hides real usage (a model's "% of week" in the picker and the sidebar's meter) and refuses a
+frame that still shows any, clears the picker's highlighted row (opening the list highlights
+one by keyboard position, and in a room it carries a "Switch … to this" chip; a pointer passing
+over a row and out of the list clears it) and refuses a frame that still has one, refuses a picker picture unless the picker is open on the wanted agent's tab with models listed, both just before and just after the still (the still is taken by another process), takes the master with `still`, and writes the 2400px WebP. A setup
+picture is refused while any agent on the setup screen isn't ready. No agent runs and no
+message is sent: the story's turns come from its stand-in server. Look at every master before
+publishing; one that shows anything personal is deleted, not cropped.
+
 Preflight fails unless all of the following are true:
 
 - The path contains an owned Marketing Studio.
@@ -197,8 +245,9 @@ Preflight fails unless all of the following are true:
 - The Orbit local app is responding.
 - Neutral/native mode matches the scene.
 - The active project and thread match exactly.
-- Logical dimensions, display scale, theme, browser URL, source-control state, and
-  expected visible labels match the manifest.
+- Logical dimensions, display scale, theme (for a showcase theme: its name, Glass
+  level, and art drawing), browser URL, source-control state, and expected visible
+  labels match the manifest.
 
 The result is written to `Captures/QA/<scene>-preflight.json` with the Threadlines source
 revision and runtime geometry.

@@ -495,9 +495,9 @@ export const AGENTS: readonly Agent[] = [
       "Grok Build is xAI's coding agent. Threadlines runs it with your Grok subscription and shows its subagents and shells as they run.",
     summary: "Live subagents and shells, mid-turn steering and credit meters.",
     screenshot: {
-      file: "providers",
-      alt: "Settings › Providers listing each agent, with an Install button for Grok",
-      caption: "Install Grok Build from Settings › Providers in one click.",
+      file: "picker-grok",
+      alt: "The model picker on the Grok tab, showing Grok's models and a tab for each agent",
+      caption: "Pick any Grok model, or switch tabs to another agent.",
     },
     features: [
       {
@@ -713,9 +713,9 @@ export const AGENTS: readonly Agent[] = [
       "Pi is an open-source coding agent from Earendil that works with almost any model provider. Threadlines runs one Pi per chat, with your own Pi settings, extensions and sign-ins.",
     summary: "Almost any model provider, with approvals and plan mode.",
     screenshot: {
-      file: "onboarding",
-      alt: "Threadlines setup asking which agents you use, with Pi among nine agents",
-      caption: "Setup lists Pi with the other agents. Pick it and Threadlines installs it.",
+      file: "picker-pi",
+      alt: "The model picker on the Pi tab, showing the models of the providers Pi is connected to and a tab for each agent",
+      caption: "Pick any model Pi can reach, or switch tabs to another agent.",
     },
     features: [
       {
