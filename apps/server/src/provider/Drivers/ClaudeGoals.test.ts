@@ -5,7 +5,9 @@ import {
   type ClaudeGoalState,
   claudeGoalCommandReply,
   claudeGoalSnapshot,
+  isClaudeGoalClearReply,
   parseClaudeGoalTranscript,
+  supportsClaudeGoals,
 } from "./ClaudeGoals.ts";
 
 const line = (attachment: Record<string, unknown>, timestamp: string) =>
@@ -85,5 +87,18 @@ describe("ClaudeGoals", () => {
       claudeGoalCommandReply({ ...answer, local_command_run: { command: "compact", args: "" } }),
     );
     assert.isUndefined(claudeGoalCommandReply({ ...answer, local_command_run: undefined }));
+  });
+
+  it("distinguishes valid /goal clear replies from errors and gates versions", () => {
+    assert.isTrue(isClaudeGoalClearReply("Goal cleared: Tests pass"));
+    assert.isTrue(isClaudeGoalClearReply("No goal set"));
+    assert.isTrue(isClaudeGoalClearReply("No active goal to clear."));
+    assert.isFalse(isClaudeGoalClearReply("Error: failed to update session state"));
+    assert.isFalse(isClaudeGoalClearReply(""));
+
+    assert.isTrue(supportsClaudeGoals(undefined));
+    assert.isTrue(supportsClaudeGoals("2.1.296"));
+    assert.isTrue(supportsClaudeGoals("2.1.305"));
+    assert.isFalse(supportsClaudeGoals("2.1.295"));
   });
 });

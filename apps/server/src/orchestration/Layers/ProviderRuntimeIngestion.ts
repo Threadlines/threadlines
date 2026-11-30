@@ -3551,7 +3551,18 @@ const make = Effect.gen(function* () {
       // In a room, only the agent holding the session slot is working; an
       // idle agent's runtime (starting up, being reaped, finishing stray
       // background work) must not overwrite the working agent's state.
-      if ((event.participantId ?? null) !== sessionSlotParticipantId(thread.session)) {
+      // Exception: the agent that owns the thread's goal may still report
+      // goal updates or clears after another agent takes the slot.
+      const eventParticipantId = event.participantId ?? null;
+      const isGoalOwnerUpdate =
+        (event.type === "goal.updated" || event.type === "goal.cleared") &&
+        thread.goal !== null &&
+        thread.goal.participantId !== undefined &&
+        thread.goal.participantId === eventParticipantId &&
+        (thread.goal.providerInstanceId === undefined ||
+          event.providerInstanceId === undefined ||
+          thread.goal.providerInstanceId === event.providerInstanceId);
+      if (!isGoalOwnerUpdate && eventParticipantId !== sessionSlotParticipantId(thread.session)) {
         yield* Effect.logDebug("provider runtime ingestion ignored an idle room agent's event", {
           eventId: event.eventId,
           eventType: event.type,
@@ -3637,6 +3648,7 @@ const make = Effect.gen(function* () {
         }
       }
       if (
+        !isGoalOwnerUpdate &&
         STRICT_PROVIDER_LIFECYCLE_GUARD &&
         !runtimeEventMatchesThreadSession(event, thread.session)
       ) {
@@ -3726,11 +3738,25 @@ const make = Effect.gen(function* () {
       }
 
       if (event.type === "goal.updated") {
+        // In a room, do not let a different agent overwrite an unfinished goal
+        // owned by another participant.
+        if (
+          thread.goal !== null &&
+          thread.goal.status !== "complete" &&
+          thread.goal.participantId !== undefined &&
+          thread.goal.participantId !== eventParticipantId
+        ) {
+          return;
+        }
         yield* orchestrationEngine.dispatch({
           type: "thread.goal.state.set",
           commandId: providerCommandId(event, "goal-updated"),
           threadId: thread.id,
-          goal: toOrchestrationThreadGoal(thread.id, event.payload.goal),
+          goal: toOrchestrationThreadGoal(thread.id, event.payload.goal, {
+            participantId: eventParticipantId,
+            providerInstanceId: event.providerInstanceId,
+            provider: event.provider,
+          }),
           createdAt: event.createdAt,
         });
         return;
@@ -3738,6 +3764,16 @@ const make = Effect.gen(function* () {
 
       if (event.type === "goal.cleared") {
         if (thread.goal === null) {
+          return;
+        }
+        // Do not let another room agent or provider instance erase a goal it does not own.
+        if (
+          (thread.goal.participantId !== undefined &&
+            thread.goal.participantId !== (event.participantId ?? null)) ||
+          (thread.goal.providerInstanceId !== undefined &&
+            event.providerInstanceId !== undefined &&
+            thread.goal.providerInstanceId !== event.providerInstanceId)
+        ) {
           return;
         }
         yield* orchestrationEngine.dispatch({

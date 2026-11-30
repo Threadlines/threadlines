@@ -531,6 +531,16 @@ export const ServerProviderDataSharing = Schema.Struct({
 });
 export type ServerProviderDataSharing = typeof ServerProviderDataSharing.Type;
 
+export const ServerProviderGoalCapabilities = Schema.Struct({
+  /** Pause and resume are supported. */
+  pause: Schema.Boolean,
+  /** A token budget the goal stops at. */
+  tokenBudget: Schema.Boolean,
+  /** What the bar counts: tokens spent (Codex) or checks run (Claude). */
+  progress: Schema.Literals(["tokens", "checks"]),
+});
+export type ServerProviderGoalCapabilities = typeof ServerProviderGoalCapabilities.Type;
+
 export const ServerProvider = Schema.Struct({
   // Routing key for the configured instance this snapshot represents. This
   // is the only stable identity consumers may use for provider routing.
@@ -603,6 +613,12 @@ export const ServerProvider = Schema.Struct({
   detection: Schema.optionalKey(ServerProviderDetection),
   /** Set for a community agent (driver `acpRegistry`): where it came from and how it signs in. */
   community: Schema.optionalKey(ServerProviderCommunity),
+  /**
+   * What this instance's long-running `/goal` controls offer; null when this
+   * instance does not support goals (including an older CLI that predates them).
+   * Absent on older servers, where clients fall back to the driver kind.
+   */
+  goalCapabilities: Schema.optionalKey(Schema.NullOr(ServerProviderGoalCapabilities)),
 });
 export type ServerProvider = typeof ServerProvider.Type;
 

@@ -85,7 +85,11 @@ const reported = (status: OrchestrationThreadGoal["status"]): OrchestrationComma
 
 const sync = (
   scheduleAnswerWaiting = false,
-  flags: { readonly userActed?: boolean; readonly retryResume?: boolean } = {},
+  flags: {
+    readonly userActed?: boolean;
+    readonly retryPause?: boolean;
+    readonly retryResume?: boolean;
+  } = {},
 ): OrchestrationCommand => ({
   type: "thread.goal.wait.sync",
   commandId: CommandId.make(`sync-${Math.random()}`),
@@ -384,5 +388,90 @@ describe("decider goal wait pause", () => {
     // The card answered: nothing resumes it.
     const confirmed = (await run(taken.model, reported("paused"))).model;
     expect(goalRequest((await run(confirmed, sync(false))).events)).toBeUndefined();
+  });
+
+  it("pauses for a pending secret request card and resumes once settled", async () => {
+    const withSecret = patchThread(await threadWithActiveGoal(), () => ({
+      secretRequests: [
+        {
+          requestId: "secret-1",
+          name: "STRIPE_SECRET_KEY",
+          reason: "Need Stripe key to test webhooks.",
+          use: { kind: "commands" as const },
+          status: "waiting" as const,
+          participantId: null,
+          noted: false,
+          createdAt: at(2),
+        },
+      ] as unknown as OrchestrationThread["secretRequests"],
+    }));
+    const paused = await run(withSecret, sync());
+    expect(goalRequest(paused.events)).toMatchObject({ status: "paused", origin: "automatic" });
+    const confirmed = (await run(paused.model, reported("paused"))).model;
+    const settled = patchThread(confirmed, () => ({
+      secretRequests: [
+        {
+          requestId: "secret-1",
+          name: "STRIPE_SECRET_KEY",
+          reason: "Need Stripe key to test webhooks.",
+          use: { kind: "commands" as const },
+          status: "saved" as const,
+          participantId: null,
+          noted: true,
+          createdAt: at(2),
+          settledAt: at(4),
+        },
+      ] as unknown as OrchestrationThread["secretRequests"],
+    }));
+    const resumed = await run(settled, sync());
+    expect(goalRequest(resumed.events)).toMatchObject({ status: "active", origin: "automatic" });
+  });
+
+  it("pauses for a non-blocking message-mode question and retries an unconfirmed pause when asked", async () => {
+    const withQuestion = patchThread(await threadWithActiveGoal(), () => ({
+      activities: [
+        {
+          id: "act-q-1",
+          tone: "info" as const,
+          kind: "user-input.requested",
+          summary: "Question asked",
+          payload: {
+            requestId: "req-q-1",
+            isBlocking: false,
+            responseMode: "message",
+            questions: [],
+          },
+          turnId: TurnId.make("turn-1"),
+          createdAt: at(2),
+        },
+      ] as unknown as OrchestrationThread["activities"],
+    }));
+    const paused = await run(withQuestion, sync());
+    expect(goalRequest(paused.events)).toMatchObject({ status: "paused", origin: "automatic" });
+    // Before Codex confirms pause, ordinary sync does not spam, but retryPause resends it.
+    expect((await run(paused.model, sync())).events).toEqual([]);
+    expect(
+      goalRequest((await run(paused.model, sync(false, { retryPause: true }))).events),
+    ).toMatchObject({ status: "paused", origin: "automatic" });
+    // Resolving the question resumes the paused goal.
+    const confirmed = (await run(paused.model, reported("paused"))).model;
+    const resolved = patchThread(confirmed, (thread) => ({
+      activities: [
+        ...thread.activities,
+        {
+          id: "act-q-2",
+          tone: "info" as const,
+          kind: "user-input.resolved",
+          summary: "Question answered",
+          payload: { requestId: "req-q-1" },
+          turnId: TurnId.make("turn-1"),
+          createdAt: at(5),
+        },
+      ] as unknown as OrchestrationThread["activities"],
+    }));
+    expect(goalRequest((await run(resolved, sync())).events)).toMatchObject({
+      status: "active",
+      origin: "automatic",
+    });
   });
 });

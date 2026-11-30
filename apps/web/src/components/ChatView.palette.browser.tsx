@@ -291,6 +291,7 @@ describe("ChatView (full app): command palette and search", () => {
         "thread.copyId",
         "thread.copyPath",
         "thread.delete",
+        "thread.goal.edit",
         "thread.pin",
         "thread.rename",
         "thread.wrapUp",

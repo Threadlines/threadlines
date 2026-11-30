@@ -13,14 +13,15 @@ the thread waits, and resumes it when the wait ends.
 sidebar reads:
 
 - **A card only the user can answer:** threads waiting for approval to start,
-  a settings change, an invite, a command card not yet run or skipped (or run,
-  with its output still to go back: a run's finish is recorded a moment before
-  its output is sent), a scheduled-task card (the scheduler holds those:
-  `ScheduledTasks.waitingThreadIds`).
+  a settings change, a secret request (`secret_request`), an invite, a command
+  card not yet run or skipped (or run, with its output still to go back: a
+  run's finish is recorded a moment before its output is sent), a non-blocking
+  message-mode question card, or a scheduled-task card (the scheduler holds
+  those: `ScheduledTasks.waitingThreadIds`).
 - **Threads it started that still owe their reports** (`awaitedChildRequestCount`).
 
-A permission prompt or a question is not here: the turn that asked is still
-running, and nothing loops.
+A blocking permission prompt or blocking question is not here: the turn that
+asked is still running, and nothing loops.
 
 ## The mark
 

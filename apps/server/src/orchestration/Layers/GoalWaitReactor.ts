@@ -11,6 +11,7 @@ import { goalWaitOf, goalWaitStep, turnAboutToStart } from "@threadlines/shared/
 import { sessionSlotParticipantId } from "@threadlines/shared/threadParticipants";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -38,6 +39,7 @@ const WAIT_EVENT_PREFIXES = [
   "thread.child-deliveries-cancelled",
   "thread.remote-child-updated",
   "thread.settings-change-",
+  "thread.secret-request-",
   "thread.agent-request",
   "thread.command-request",
   "thread.command-run-",
@@ -50,9 +52,17 @@ const WAIT_EVENT_PREFIXES = [
   "thread.goal-state-set",
 ] as const;
 
+const WAIT_ACTIVITY_KINDS = new Set([
+  "user-input.requested",
+  "user-input.resolved",
+  "provider.user-input.respond.failed",
+]);
+
 const changesWait = (event: OrchestrationEvent): boolean =>
   event.aggregateKind === "thread" &&
-  WAIT_EVENT_PREFIXES.some((prefix) => event.type.startsWith(prefix));
+  (WAIT_EVENT_PREFIXES.some((prefix) => event.type.startsWith(prefix)) ||
+    (event.type === "thread.activity-appended" &&
+      WAIT_ACTIVITY_KINDS.has(event.payload.activity.kind)));
 
 /**
  * The user acted on the goal: paused, resumed, edited or cleared it, or
@@ -65,9 +75,30 @@ const userActedOnGoal = (event: OrchestrationEvent): boolean =>
   event.type === "thread.turn-interrupt-requested" ||
   event.type === "thread.session-stop-requested";
 
+const GOAL_WAIT_RETRY_MAX = 2;
+const GOAL_WAIT_RETRY_DELAY = Duration.seconds(3);
+
+const isFailedWaitSyncActivity = (event: OrchestrationEvent): boolean => {
+  if (
+    event.aggregateKind !== "thread" ||
+    event.type !== "thread.activity-appended" ||
+    event.payload.activity.kind !== "provider.goal.failed"
+  ) {
+    return false;
+  }
+  const payload = event.payload.activity.payload;
+  return (
+    typeof payload === "object" &&
+    payload !== null &&
+    typeof (payload as { commandId?: unknown }).commandId === "string" &&
+    (payload as { commandId: string }).commandId.startsWith("goal-wait-sync:")
+  );
+};
+
 /** What a look at a thread carries besides its state. */
 interface SyncFlags {
   readonly userActed: boolean;
+  readonly retryPause: boolean;
   readonly retryResume: boolean;
 }
 
@@ -87,9 +118,15 @@ export const make = Effect.gen(function* () {
    * goal is a hook inside one turn with no pause; the others have no goals.
    */
   const canPauseGoal = (thread: OrchestrationThread) => {
-    const holderId = sessionSlotParticipantId(thread.session);
+    const holderId =
+      thread.goal?.participantId !== undefined
+        ? thread.goal.participantId
+        : sessionSlotParticipantId(thread.session);
     const instanceId =
-      thread.session?.providerInstanceId ??
+      thread.goal?.providerInstanceId ??
+      (holderId === sessionSlotParticipantId(thread.session)
+        ? thread.session?.providerInstanceId
+        : undefined) ??
       thread.participants.find((entry) => entry.id === holderId)?.modelSelection.instanceId ??
       thread.modelSelection.instanceId;
     return providerService.getCapabilities(instanceId).pipe(
@@ -119,6 +156,7 @@ export const make = Effect.gen(function* () {
       waiting: goalWaitOf(thread, scheduleAnswerWaiting) !== null,
       turnStarting: turnAboutToStart(thread),
       userActed: flags.userActed,
+      retryPause: flags.retryPause,
       retryResume: flags.retryResume,
     });
     // Forgetting a mark sends the provider nothing; a pause or resume needs
@@ -131,6 +169,7 @@ export const make = Effect.gen(function* () {
         threadId,
         scheduleAnswerWaiting,
         ...(flags.userActed ? { userActed: true } : {}),
+        ...(flags.retryPause ? { retryPause: true } : {}),
         ...(flags.retryResume ? { retryResume: true } : {}),
         createdAt: yield* nowIso,
       })
@@ -154,7 +193,11 @@ export const make = Effect.gen(function* () {
   const queued = new Map<ThreadId, SyncFlags>();
   const worker = yield* makeDrainableWorker((threadId: ThreadId) =>
     Effect.suspend(() => {
-      const flags = queued.get(threadId) ?? { userActed: false, retryResume: false };
+      const flags = queued.get(threadId) ?? {
+        userActed: false,
+        retryPause: false,
+        retryResume: false,
+      };
       queued.delete(threadId);
       return syncThread(threadId, flags);
     }),
@@ -164,22 +207,45 @@ export const make = Effect.gen(function* () {
       const pending = queued.get(threadId);
       const next = {
         userActed: (pending?.userActed ?? false) || flags.userActed === true,
+        retryPause: (pending?.retryPause ?? false) || flags.retryPause === true,
         retryResume: (pending?.retryResume ?? false) || flags.retryResume === true,
       };
       queued.set(threadId, next);
       return pending === undefined ? worker.enqueue(threadId) : Effect.void;
     });
 
+  // Bounded retry counter for transient provider failures on automatic wait
+  // pauses/resumes; cleared whenever the goal state advances or the user acts.
+  const retryAttempts = new Map<ThreadId, number>();
+
   const start: GoalWaitReactorShape["start"] = Effect.fn("start")(function* () {
     const events = yield* orchestrationEngine.subscribeDomainEvents;
     yield* Effect.forkScoped(
-      Stream.runForEach(events, (event) =>
-        userActedOnGoal(event)
-          ? enqueue(event.aggregateId as ThreadId, { userActed: true })
-          : changesWait(event)
-            ? enqueue(event.aggregateId as ThreadId)
-            : Effect.void,
-      ),
+      Stream.runForEach(events, (event) => {
+        const threadId = event.aggregateId as ThreadId;
+        if (userActedOnGoal(event)) {
+          retryAttempts.delete(threadId);
+          return enqueue(threadId, { userActed: true });
+        }
+        if (isFailedWaitSyncActivity(event)) {
+          const attempts = retryAttempts.get(threadId) ?? 0;
+          if (attempts >= GOAL_WAIT_RETRY_MAX) return Effect.void;
+          retryAttempts.set(threadId, attempts + 1);
+          return Effect.forkScoped(
+            Effect.sleep(GOAL_WAIT_RETRY_DELAY).pipe(
+              Effect.andThen(enqueue(threadId, { retryPause: true, retryResume: true })),
+              Effect.ignoreCause({ log: true }),
+            ),
+          ).pipe(Effect.asVoid);
+        }
+        if (
+          event.type === "thread.goal-state-set" &&
+          (event.payload.goal === null || event.payload.goal.status !== "active")
+        ) {
+          retryAttempts.delete(threadId);
+        }
+        return changesWait(event) ? enqueue(threadId) : Effect.void;
+      }),
     );
     // A scheduled-task card shown or answered changes no thread event.
     if (Option.isSome(scheduledTasks)) {
@@ -198,13 +264,13 @@ export const make = Effect.gen(function* () {
       );
     }
     // Cards answered or threads finished while the server was down, and a
-    // resume a restart cut off before the provider confirmed it.
+    // pause or resume a restart cut off before the provider confirmed it.
     const snapshot = yield* projectionSnapshotQuery
       .getShellSnapshot()
       .pipe(Effect.orElseSucceed(() => ({ threads: [] as const })));
     yield* Effect.forEach(
       snapshot.threads.filter((thread) => thread.goal !== null),
-      (thread) => enqueue(thread.id, { retryResume: true }),
+      (thread) => enqueue(thread.id, { retryPause: true, retryResume: true }),
       { discard: true },
     );
   });

@@ -18,6 +18,21 @@
  * Verified against Claude Code 2.1.301 through the Agent SDK.
  */
 import type { RuntimeThreadGoalSnapshot } from "@threadlines/contracts";
+import { compareSemverVersions } from "@threadlines/shared/semver";
+
+/**
+ * The oldest Claude Code known to tag its answer to `/goal`
+ * (`local_command_run`) and that answer's result (`local_command`, 2.1.268).
+ * An untagged answer would read as a turn's output and its result would end
+ * that turn, so older CLIs get no goal commands.
+ */
+export const MINIMUM_CLAUDE_GOALS_VERSION = "2.1.296";
+export const CLAUDE_GOALS_UPDATE_DETAIL = `Claude goals need Claude Code ${MINIMUM_CLAUDE_GOALS_VERSION} or later. Update Claude Code to use them.`;
+
+/** An unknown version (no turn or probe has reported one yet) is taken to be current. */
+export function supportsClaudeGoals(cliVersion: string | null | undefined): boolean {
+  return cliVersion == null || compareSemverVersions(cliVersion, MINIMUM_CLAUDE_GOALS_VERSION) >= 0;
+}
 
 /** The CLI's limit on a goal condition. */
 export const CLAUDE_GOAL_MAX_CONDITION_CHARS = 4_000;
@@ -38,6 +53,20 @@ export function claudeGoalCommandText(args: string): string {
 /** How the CLI confirms a goal it armed. */
 export function claudeGoalSetReplyText(condition: string): string {
   return `Goal set: ${condition}`;
+}
+
+/**
+ * Whether the CLI's answer to `/goal clear` confirmed that no goal remains
+ * armed ("Goal cleared...", "No goal set", "No active goal..."). Anything else
+ * (for example an error or refusal) is not a successful clear.
+ */
+export function isClaudeGoalClearReply(replyText: string): boolean {
+  const normalized = replyText.trim().toLowerCase();
+  return (
+    normalized.startsWith("goal cleared") ||
+    normalized.startsWith("no goal") ||
+    normalized.startsWith("no active goal")
+  );
 }
 
 type UnknownRecord = Record<string, unknown>;

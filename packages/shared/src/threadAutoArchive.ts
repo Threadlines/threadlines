@@ -21,6 +21,8 @@ export interface AutoArchiveThreadFields {
   readonly pendingChildApproval?: boolean | undefined;
   /** Times its agents set to come back (runtimeCheckBackOwed). */
   readonly checkBacks?: ReadonlyArray<OwedCheckBackFields> | undefined;
+  /** A live or reset-waiting goal still has work to do. */
+  readonly goal?: { readonly status: string } | null | undefined;
   readonly session: {
     readonly status: string;
     readonly orchestrationStatus?: string | undefined;
@@ -57,6 +59,10 @@ export function isAutoArchiveProtectedThread(
   }
 
   if (thread.latestTurn?.state === "running") {
+    return true;
+  }
+
+  if (thread.goal?.status === "active" || thread.goal?.status === "usageLimited") {
     return true;
   }
 

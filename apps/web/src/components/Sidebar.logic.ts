@@ -59,6 +59,8 @@ export interface ThreadStatusPill {
     | "Answering"
     | "Checking back"
     | "Continues at reset"
+    | "Goal Blocked"
+    | "Goal Budget"
     | "Failed";
   colorClass: string;
   dotClass: string;
@@ -100,6 +102,7 @@ type ThreadStatusInput = Pick<
   | "pendingSecretRequest"
   | "awaitedChildThreadCount"
   | "checkBacks"
+  | "goalStatus"
 > & {
   lastVisitedAt?: string | undefined;
 };
@@ -425,6 +428,24 @@ export function resolveThreadStatusPill(input: {
     return FAILED_PILL;
   }
 
+  if (thread.goalStatus === "blocked") {
+    return {
+      label: "Goal Blocked",
+      colorClass: "text-red-600 dark:text-red-400/90",
+      dotClass: THREAD_STATUS_DOT_CLASSES.red,
+      pulse: false,
+    };
+  }
+
+  if (thread.goalStatus === "budgetLimited") {
+    return {
+      label: "Goal Budget",
+      colorClass: "text-amber-600 dark:text-amber-300/90",
+      dotClass: THREAD_STATUS_DOT_CLASSES.amber,
+      pulse: false,
+    };
+  }
+
   const hasPlanReadyPrompt =
     !thread.hasPendingUserInput &&
     thread.interactionMode === "plan" &&
@@ -517,6 +538,8 @@ export function threadHasNewsForUser(
 const INBOX_STATUS_WORDS: Partial<Record<ThreadStatusPill["label"], string>> = {
   "Pending Approval": "approval",
   "Awaiting Input": "input",
+  "Goal Blocked": "blocked",
+  "Goal Budget": "budget",
   Failed: "failed",
 };
 

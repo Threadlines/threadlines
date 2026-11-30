@@ -251,6 +251,24 @@ export const APP_COMMANDS = {
     group: "thread",
     keywords: ["screenshot", "capture", "screen", "image", "attach", "picture"],
   },
+  "thread.goal.edit": {
+    title: "Set or edit goal",
+    about: "Keep the agent working toward an objective across turns",
+    group: "thread",
+    keywords: ["goal", "/goal", "objective", "autonomous", "long-running"],
+  },
+  "thread.goal.togglePause": {
+    title: "Pause or resume goal",
+    about: "Pause or resume this thread's active goal",
+    group: "thread",
+    keywords: ["goal", "pause goal", "resume goal", "stop goal"],
+  },
+  "thread.goal.clear": {
+    title: "Clear goal",
+    about: "Detach the long-running goal from this thread",
+    group: "thread",
+    keywords: ["goal", "clear goal", "remove goal", "cancel goal"],
+  },
   "terminal.toggle": {
     title: "Toggle terminal",
     about: "Show or hide this thread's terminal",

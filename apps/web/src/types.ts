@@ -28,6 +28,7 @@ import type {
   OrchestrationQueuedFollowUp,
   OrchestrationThreadLinkedPullRequest,
   OrchestrationThreadGoal,
+  ThreadGoalStatus,
   OrchestrationAgentRequestState,
   OrchestrationChildRequestState,
   OrchestrationSideTurn,
@@ -578,6 +579,8 @@ export interface SidebarThreadSummary {
   pendingSettingsChange?: boolean;
   /** See ThreadShell.pendingSecretRequest. */
   pendingSecretRequest?: boolean;
+  /** Current status of the thread's long-running goal, if any. */
+  goalStatus?: ThreadGoalStatus | null;
   /**
    * The thread's agent asked to create or change a scheduled task and a card
    * waits for the user's answer (from that computer's scheduled tasks feed,

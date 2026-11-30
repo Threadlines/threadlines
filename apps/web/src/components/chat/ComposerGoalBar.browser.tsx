@@ -7,7 +7,8 @@ import { render } from "vitest-browser-react";
 
 import { goalWaitPauseLabel } from "@threadlines/shared/goalWaitPause";
 
-import { ComposerGoalBar, threadGoalControls } from "./ComposerGoalBar";
+import { TooltipProvider } from "../ui/tooltip";
+import { ComposerGoalBar, type GoalEditorFocusField, threadGoalControls } from "./ComposerGoalBar";
 
 const goal = (overrides: Partial<OrchestrationThreadGoal>): OrchestrationThreadGoal => ({
   threadId: ThreadId.make("thread-goal"),
@@ -25,47 +26,67 @@ const renderBar = (input: {
   readonly driver: string;
   readonly goal: OrchestrationThreadGoal | null;
   readonly editorOpen?: boolean;
+  readonly editorFocusField?: GoalEditorFocusField;
   readonly waitLabel?: string | null;
 }) => {
   const controls = threadGoalControls(ProviderDriverKind.make(input.driver));
   if (controls === null) throw new Error(`${input.driver} has no goals`);
   const onSetGoal = vi.fn();
+  const onOpenEditor = vi.fn();
+  const onClearGoal = vi.fn();
   render(
-    <ComposerGoalBar
-      goal={input.goal}
-      waitLabel={input.waitLabel ?? null}
-      controls={controls}
-      editorOpen={input.editorOpen ?? false}
-      isDispatching={false}
-      onOpenEditor={() => {}}
-      onCloseEditor={() => {}}
-      onSetGoal={onSetGoal}
-      onClearGoal={() => {}}
-    />,
+    <TooltipProvider>
+      <ComposerGoalBar
+        goal={input.goal}
+        waitLabel={input.waitLabel ?? null}
+        controls={controls}
+        editorOpen={input.editorOpen ?? false}
+        {...(input.editorFocusField !== undefined
+          ? { editorFocusField: input.editorFocusField }
+          : {})}
+        isDispatching={false}
+        onOpenEditor={onOpenEditor}
+        onCloseEditor={() => {}}
+        onSetGoal={onSetGoal}
+        onClearGoal={onClearGoal}
+      />
+    </TooltipProvider>,
   );
-  return { onSetGoal };
+  return { onSetGoal, onOpenEditor, onClearGoal };
 };
 
 describe("ComposerGoalBar", () => {
-  it("shows a Claude goal's checks and last verdict, with nothing to pause", async () => {
+  it("shows a Claude goal's checks without pause controls or native title attributes", async () => {
     renderBar({
       driver: "claudeAgent",
-      goal: goal({ checks: 2, lastCheck: "Two tests still fail." }),
+      goal: goal({ status: "blocked", checks: 2, lastCheck: "Two tests still fail." }),
     });
     await expect.element(page.getByText("2 checks")).toBeVisible();
+    await expect.element(page.getByText("Blocked")).toBeVisible();
     await expect
       .element(page.getByRole("button", { name: "Edit goal" }))
-      .toHaveAttribute("title", expect.stringContaining("Two tests still fail."));
+      .not.toHaveAttribute("title");
     expect(page.getByRole("button", { name: "Pause goal" }).elements()).toHaveLength(0);
     expect(page.getByText("12k").elements()).toHaveLength(0);
   });
 
-  it("sets a Claude goal without a token budget", async () => {
-    const { onSetGoal } = renderBar({ driver: "claudeAgent", goal: null, editorOpen: true });
-    expect(page.getByPlaceholder("Token budget (optional)").elements()).toHaveLength(0);
+  it("shows Claude's last evaluator verdict inside the expanded editor and validates clear words", async () => {
+    const { onSetGoal } = renderBar({
+      driver: "claudeAgent",
+      goal: goal({ status: "blocked", checks: 3, lastCheck: "Build failed on missing env var." }),
+      editorOpen: true,
+    });
+    await expect.element(page.getByText("Build failed on missing env var.")).toBeVisible();
+    expect(page.getByPlaceholder("Token budget, e.g. 50k").elements()).toHaveLength(0);
+    await page.getByRole("textbox").fill("clear");
+    await expect.element(page.getByRole("alert")).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Update goal" })).toBeDisabled();
     await page.getByRole("textbox").fill("Make the build pass");
-    await page.getByRole("button", { name: "Set goal" }).click();
-    expect(onSetGoal).toHaveBeenCalledWith({ objective: "Make the build pass" });
+    await page.getByRole("button", { name: "Update goal" }).click();
+    expect(onSetGoal).toHaveBeenCalledWith({
+      objective: "Make the build pass",
+      status: "active",
+    });
   });
 
   it("says why Threadlines paused a goal while its thread waits, and still offers Resume", async () => {
@@ -80,11 +101,34 @@ describe("ComposerGoalBar", () => {
     expect(goalWaitPauseLabel({ awaitedChildThreadCount: 1 })).toBe(
       "Paused while its threads work",
     );
+    // Secret or command cards take priority over awaited child threads.
+    expect(goalWaitPauseLabel({ pendingSecretRequest: true, awaitedChildThreadCount: 2 })).toBe(
+      "Paused until you answer",
+    );
+    expect(goalWaitPauseLabel({ pendingCommandRequest: true, awaitedChildThreadCount: 2 })).toBe(
+      "Paused until you answer",
+    );
   });
 
-  it("keeps Codex's tokens, budget and pause", async () => {
-    renderBar({ driver: "codex", goal: goal({ tokenBudget: 50_000 }) });
+  it("keeps Codex's tokens, budget, pause, and offers Raise budget when budget-limited", async () => {
+    const { onOpenEditor } = renderBar({
+      driver: "codex",
+      goal: goal({ status: "budgetLimited", tokenBudget: 50_000 }),
+    });
+    await expect.element(page.getByText("Budget limited")).toBeVisible();
     await expect.element(page.getByText("12k / 50k")).toBeVisible();
-    await expect.element(page.getByRole("button", { name: "Pause goal" })).toBeVisible();
+    await page.getByRole("button", { name: "Raise budget" }).click();
+    expect(onOpenEditor).toHaveBeenCalledWith("budget");
+  });
+
+  it("accepts shorthand token budgets like 50k in the editor", async () => {
+    const { onSetGoal } = renderBar({ driver: "codex", goal: null, editorOpen: true });
+    await page.getByRole("textbox").first().fill("Ship the release");
+    await page.getByPlaceholder("Token budget, e.g. 50k").fill("50k");
+    await page.getByRole("button", { name: "Set goal" }).click();
+    expect(onSetGoal).toHaveBeenCalledWith({
+      objective: "Ship the release",
+      tokenBudget: 50_000,
+    });
   });
 });

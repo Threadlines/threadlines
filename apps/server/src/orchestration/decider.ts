@@ -6430,6 +6430,9 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             ...(command.objective !== undefined ? { objective: command.objective } : {}),
             ...(command.status !== undefined ? { status: command.status } : {}),
             ...(command.tokenBudget !== undefined ? { tokenBudget: command.tokenBudget } : {}),
+            ...(command.participantId !== undefined
+              ? { participantId: command.participantId }
+              : {}),
             createdAt: command.createdAt,
           },
         },
@@ -6456,6 +6459,9 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           type: "thread.goal-clear-requested",
           payload: {
             threadId: command.threadId,
+            ...(command.participantId !== undefined
+              ? { participantId: command.participantId }
+              : {}),
             createdAt: command.createdAt,
           },
         },
@@ -6475,6 +6481,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         waiting: goalWaitOf(thread, command.scheduleAnswerWaiting) !== null,
         turnStarting: turnAboutToStart(thread),
         userActed: command.userActed,
+        retryPause: command.retryPause,
         retryResume: command.retryResume,
       });
       if (step === null) {
@@ -6497,6 +6504,9 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
                 payload: {
                   threadId: command.threadId,
                   status: step.send,
+                  ...(thread.goal?.participantId !== undefined
+                    ? { participantId: thread.goal.participantId }
+                    : {}),
                   origin: "automatic" as const,
                   createdAt: command.createdAt,
                 },

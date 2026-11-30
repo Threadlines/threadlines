@@ -2290,6 +2290,15 @@ export const OrchestrationThreadGoal = Schema.Struct({
   /** Claude: the evaluator's latest reason (not met yet, or why it is done). */
   lastCheck: Schema.optional(TrimmedNonEmptyString),
   /**
+   * The room agent that owns this goal, or null for the thread's own agent.
+   * Absent on goals persisted before owner tracking shipped.
+   */
+  participantId: Schema.optional(Schema.NullOr(ThreadParticipantId)),
+  /** The provider instance holding this goal, when known. */
+  providerInstanceId: Schema.optional(ProviderInstanceId),
+  /** The provider driver kind holding this goal, when known. */
+  provider: Schema.optional(ProviderDriverKind),
+  /**
    * Threadlines pauses a goal while the thread waits on a card or on threads
    * it started, and resumes it when that wait ends (docs/design/goal-wait-pause.md).
    * `paused`: paused for the wait. `resuming`: the resume went out, not yet
@@ -4626,6 +4635,8 @@ const ThreadGoalSetCommand = Schema.Struct({
   objective: Schema.optional(TrimmedNonEmptyString),
   status: Schema.optional(ThreadGoalStatus),
   tokenBudget: Schema.optional(Schema.NullOr(NonNegativeInt)),
+  /** In a room, which agent this goal targets; null for the thread's own agent. */
+  participantId: Schema.optional(Schema.NullOr(ThreadParticipantId)),
   /** A goal set on a draft: the thread it starts, as a first send's. */
   bootstrap: Schema.optional(ThreadStartBootstrap),
   createdAt: IsoDateTime,
@@ -4636,6 +4647,8 @@ const ThreadGoalClearCommand = Schema.Struct({
   type: Schema.Literal("thread.goal.clear"),
   commandId: CommandId,
   threadId: ThreadId,
+  /** In a room, which agent's goal to clear; absent targets the goal's owner or slot holder. */
+  participantId: Schema.optional(Schema.NullOr(ThreadParticipantId)),
   createdAt: IsoDateTime,
 });
 
@@ -4665,7 +4678,9 @@ const ThreadGoalWaitSyncCommand = Schema.Struct({
   scheduleAnswerWaiting: Schema.Boolean,
   /** The user acted on the goal (pause, resume, edit, clear, Stop) since the last look. */
   userActed: Schema.optional(Schema.Boolean),
-  /** Send a resume not yet confirmed again (after a restart). */
+  /** Send a pause not yet confirmed again (after a restart or retryable failure). */
+  retryPause: Schema.optional(Schema.Boolean),
+  /** Send a resume not yet confirmed again (after a restart or retryable failure). */
   retryResume: Schema.optional(Schema.Boolean),
   createdAt: IsoDateTime,
 });
@@ -7339,6 +7354,8 @@ export const ThreadGoalSetRequestedPayload = Schema.Struct({
   objective: Schema.optional(TrimmedNonEmptyString),
   status: Schema.optional(ThreadGoalStatus),
   tokenBudget: Schema.optional(Schema.NullOr(NonNegativeInt)),
+  /** In a room, which agent this goal targets; null for the thread's own agent. */
+  participantId: Schema.optional(Schema.NullOr(ThreadParticipantId)),
   /** Threadlines paused or resumed it for a wait, not the user (`thread.goal.wait.sync`). */
   origin: Schema.optional(Schema.Literal("automatic")),
   createdAt: IsoDateTime,
@@ -7346,6 +7363,8 @@ export const ThreadGoalSetRequestedPayload = Schema.Struct({
 
 export const ThreadGoalClearRequestedPayload = Schema.Struct({
   threadId: ThreadId,
+  /** In a room, which agent's goal to clear; absent targets the goal's owner or slot holder. */
+  participantId: Schema.optional(Schema.NullOr(ThreadParticipantId)),
   createdAt: IsoDateTime,
 });
 

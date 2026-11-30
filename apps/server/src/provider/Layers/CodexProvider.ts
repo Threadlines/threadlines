@@ -61,6 +61,11 @@ const CODEX_PRESENTATION = {
   displayName: "Codex",
   showInteractionModeToggle: true,
   supportedRuntimeModes: RUNTIME_MODES,
+  goalCapabilities: {
+    pause: true,
+    tokenBudget: true,
+    progress: "tokens",
+  },
 } as const;
 
 const CODEX_PROVIDER_PENDING_MESSAGE = "Checking Codex provider status.";

@@ -12981,6 +12981,63 @@ describe("ClaudeAdapterLive goals", () => {
       Effect.ensuring(Effect.sync(seeded.cleanup)),
     );
   });
+
+  it.effect("fails clearThreadGoal when Claude replies with an error instead of clearing", () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const { adapter } = yield* startGoalSession(harness);
+      const clearing = yield* adapter.clearThreadGoal!(THREAD_ID).pipe(
+        Effect.flip,
+        Effect.forkChild,
+      );
+      yield* Effect.promise(() => readPromptMessages(harness.getLastCreateQueryInput(), 1));
+      harness.query.emit(goalReply("clear", "Goals need hooks, which policy turned off."));
+      harness.query.emit(goalResult("result-clear-refused"));
+      const failure = yield* Fiber.join(clearing);
+      assert.include(failure.message, "policy turned off");
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
+
+  it.effect("emits goal.cleared on resume when the transcript ends with a cleared goal", () => {
+    const sessionId = "660e8400-e29b-41d4-a716-446655440000";
+    const seeded = seedClaudeTranscript(
+      sessionId,
+      [
+        goalRecord(
+          { met: false, sentinel: true, condition: "Tests pass" },
+          "2026-10-18T07:00:00.000Z",
+        ),
+        goalRecord(
+          { met: true, sentinel: true, condition: "Tests pass" },
+          "2026-10-18T07:02:00.000Z",
+        ),
+      ].join("\n") + "\n",
+    );
+    const harness = makeHarness({ environment: seeded.environment });
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const clearedFiber = yield* Stream.filter(
+        adapter.streamEvents,
+        (event) => event.type === "goal.cleared",
+      ).pipe(Stream.take(1), Stream.runCollect, Effect.forkChild);
+      yield* adapter.startSession({
+        threadId: RESUME_THREAD_ID,
+        provider: ProviderDriverKind.make("claudeAgent"),
+        cwd: process.cwd(),
+        resumeCursor: { threadId: "resume-thread-1", resume: sessionId },
+        runtimeMode: "full-access",
+      });
+      const [cleared] = Array.from(yield* Fiber.join(clearedFiber));
+      assert.equal(cleared?.type, "goal.cleared");
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+      Effect.ensuring(Effect.sync(seeded.cleanup)),
+    );
+  });
 });
 
 describe("ClaudeAdapterLive MCP elicitation", () => {
