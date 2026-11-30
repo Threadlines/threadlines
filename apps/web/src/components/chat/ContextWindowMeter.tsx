@@ -15,7 +15,7 @@ import {
   usageMeterColor,
 } from "~/lib/providerUsage";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
-import { UsagePaceMark, usagePaceLabel } from "../usage/UsagePaceMark";
+import { UsagePaceMark, usagePaceCutoutStyle, usagePaceLabel } from "../usage/UsagePaceMark";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 
 function isDomNode(value: unknown): value is Node {
@@ -42,6 +42,7 @@ function AccountUsageBar(props: {
 }) {
   const meterColor = usageMeterColor(props.usedPercent, props.warning);
   const meterLabel = `${props.usageLabel} ${props.rowLabel} ${props.usedPercent}% used${usagePaceLabel(props.paceDetail)}`;
+  const hasPaceMark = props.elapsedPercent !== undefined && props.paceDetail !== undefined;
   const content = (
     <>
       <span className="flex min-w-0 items-baseline justify-between gap-3 text-xs">
@@ -54,17 +55,26 @@ function AccountUsageBar(props: {
         aria-valuemin={0}
         aria-valuemax={100}
         aria-valuenow={props.usedPercent}
-        className="relative block h-1 rounded-full bg-muted"
+        className="relative block h-1"
       >
         <span
-          className={cn(
-            "block h-full rounded-full transition-[width]",
-            !meterColor && "bg-primary",
-          )}
-          style={{ width: `${props.usedPercent}%`, backgroundColor: meterColor }}
-        />
-        {props.elapsedPercent !== undefined && props.paceDetail !== undefined ? (
-          <UsagePaceMark elapsedPercent={props.elapsedPercent} detail={props.paceDetail} />
+          className="block h-full w-full overflow-hidden rounded-full bg-muted"
+          style={usagePaceCutoutStyle(hasPaceMark ? props.elapsedPercent : undefined)}
+        >
+          <span
+            className={cn(
+              "block h-full rounded-full transition-[width]",
+              !meterColor && "bg-primary",
+            )}
+            style={{ width: `${props.usedPercent}%`, backgroundColor: meterColor }}
+          />
+        </span>
+        {hasPaceMark ? (
+          <UsagePaceMark
+            elapsedPercent={props.elapsedPercent!}
+            usedPercent={props.usedPercent}
+            detail={props.paceDetail!}
+          />
         ) : null}
       </span>
     </>
