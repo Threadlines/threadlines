@@ -27,6 +27,7 @@ import type {
   ProviderExternalThreadListInput,
   ProviderExternalThreadListResult,
   ProviderExternalThreadSnapshot,
+  ProviderInteractionMode,
   ProviderSendTurnInput,
   ProviderSession,
   ProviderSessionStartInput,
@@ -37,6 +38,7 @@ import type {
   RuntimeThreadGoalSnapshot,
   ThreadGoalStatus,
   ThreadId,
+  TurnId,
   ProviderSubagentInputRequest,
   ProviderSubagentInputResult,
   ProviderCommandOutputInput,
@@ -280,6 +282,13 @@ export interface ProviderServiceShape {
     readonly context?: string;
     /** Who asked; the user when absent. See `ProviderSetThreadGoalInput.origin`. */
     readonly origin?: "user" | "automatic";
+    /** Persisted counters to preserve when hydrating a managed goal after restart. */
+    readonly restore?: {
+      readonly tokensUsed: number;
+      readonly timeUsedSeconds: number;
+      readonly checks?: number;
+      readonly createdAt: string;
+    };
   }) => Effect.Effect<RuntimeThreadGoalSnapshot, ProviderServiceError>;
 
   /**
@@ -307,6 +316,22 @@ export interface ProviderServiceShape {
   readonly clearThreadGoal: (input: {
     readonly threadId: ThreadId;
   }) => Effect.Effect<void, ProviderServiceError>;
+
+  /**
+   * Dispatch the next pending prompt for a Threadlines-managed goal turn
+   * (start, resume, or continuation). Called from the thread's serialized
+   * orchestration worker once admission guards pass. No-op (`dispatched: false`)
+   * when no managed goal prompt is pending or a turn is already running.
+   */
+  readonly dispatchManagedGoalTurn?: (input: {
+    readonly threadId: ThreadId;
+    readonly interactionMode?: ProviderInteractionMode;
+    readonly modelSelection?: ModelSelection;
+    readonly context?: string;
+  }) => Effect.Effect<
+    { readonly dispatched: boolean; readonly turnId?: TurnId },
+    ProviderServiceError
+  >;
 
   /**
    * Respond to a provider approval request.

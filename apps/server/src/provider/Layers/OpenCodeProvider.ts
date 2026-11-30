@@ -46,6 +46,7 @@ import {
 } from "../opencode/OpenCodeServer.ts";
 import { detectOpenCodeBinary, OPENCODE_INSTALL_COMMAND } from "../opencode/OpenCodeBinary.ts";
 import type { OpenCodeServerManagerShape } from "../opencode/OpenCodeServerManager.ts";
+import { MANAGED_GOAL_CAPABILITIES_WITH_BUDGET } from "../ManagedThreadGoals.ts";
 import { undetectableProvider } from "../providerDetection.ts";
 import {
   buildServerProvider,
@@ -62,6 +63,7 @@ const PROVIDER = ProviderDriverKind.make("opencode");
 export const OPENCODE_PRESENTATION = {
   displayName: "OpenCode",
   showInteractionModeToggle: true,
+  goalCapabilities: MANAGED_GOAL_CAPABILITIES_WITH_BUDGET,
 } as const;
 
 const CUSTOM_MODEL_CAPABILITIES: ModelCapabilities = createModelCapabilities({

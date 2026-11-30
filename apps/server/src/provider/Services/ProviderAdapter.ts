@@ -140,6 +140,12 @@ export interface ProviderAdapterCapabilities {
   readonly threadGoalBudget?: ProviderThreadGoalsMode;
 
   /**
+   * True when `ProviderService` provides Threadlines' managed multi-turn goal
+   * loop for this adapter (adapters without native `threadGoals: "supported"`).
+   */
+  readonly managedThreadGoals?: boolean;
+
+  /**
    * Declares whether the agent sets itself times to come back (check-backs:
    * Claude's ScheduleWakeup and CronCreate). Absent means it doesn't.
    */

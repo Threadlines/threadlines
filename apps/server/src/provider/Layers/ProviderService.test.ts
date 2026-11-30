@@ -2282,6 +2282,239 @@ routing.layer("ProviderServiceLive routing", (it) => {
     }),
   );
 
+  it.effect(
+    "drives a managed multi-turn goal on non-native adapters, ignoring child-session completion markers",
+    () =>
+      Effect.gen(function* () {
+        const provider = yield* ProviderService;
+        const threadId = asThreadId("thread-managed-goal-loop");
+        const cursorInstanceId = ProviderInstanceId.make("cursor");
+
+        const capabilities = yield* provider.getCapabilities(cursorInstanceId);
+        assert.equal(capabilities.threadGoals, "supported");
+        assert.equal(capabilities.threadGoalPause, "supported");
+        assert.equal(capabilities.threadGoalBudget, "unsupported");
+        assert.equal(capabilities.managedThreadGoals, true);
+
+        yield* provider.startSession(threadId, {
+          provider: CURSOR_DRIVER,
+          providerInstanceId: cursorInstanceId,
+          threadId,
+          cwd: "/tmp/project-managed-goal",
+          runtimeMode: "full-access",
+        });
+
+        const goalEvents: Array<ProviderRuntimeEvent> = [];
+        const collector = yield* Stream.runForEach(provider.streamEvents, (event) =>
+          Effect.sync(() => {
+            if (
+              event.threadId === threadId &&
+              (event.type === "goal.updated" || event.type === "goal.cleared")
+            ) {
+              goalEvents.push(event);
+            }
+          }),
+        ).pipe(Effect.forkChild);
+        yield* Effect.yieldNow;
+
+        routing.cursor.sendTurn.mockClear();
+        const created = yield* provider.setThreadGoal({
+          threadId,
+          objective: "Keep the suite green",
+          tokenBudget: 50_000,
+        });
+        assert.equal(created.status, "active");
+        // Cursor has no per-call token budget telemetry, so budget is cleared.
+        assert.equal(created.tokenBudget, null);
+
+        const round1 = yield* provider.dispatchManagedGoalTurn!({
+          threadId,
+          interactionMode: "plan",
+        });
+        assert.equal(round1.dispatched, true);
+        assert.equal(routing.cursor.sendTurn.mock.calls.length, 1);
+        assert.equal(routing.cursor.sendTurn.mock.calls[0]?.[0]?.interactionMode, "plan");
+        assert.include(
+          routing.cursor.sendTurn.mock.calls[0]?.[0]?.input ?? "",
+          "Keep the suite green",
+        );
+
+        const turn1Id = round1.turnId!;
+        // A child-session completion marker must NOT complete the parent's goal.
+        routing.cursor.emit({
+          type: "content.delta",
+          eventId: asEventId("evt-managed-child-delta"),
+          provider: CURSOR_DRIVER,
+          createdAt: "2026-01-01T00:00:01.000Z",
+          threadId,
+          turnId: turn1Id,
+          providerRefs: { providerThreadId: "child-session-1" },
+          payload: { streamKind: "assistant_text", delta: "<!-- GOAL_COMPLETE -->" },
+        } as unknown as LegacyProviderRuntimeEvent);
+        routing.cursor.emit({
+          type: "content.delta",
+          eventId: asEventId("evt-managed-root-delta-1"),
+          provider: CURSOR_DRIVER,
+          createdAt: "2026-01-01T00:00:02.000Z",
+          threadId,
+          turnId: turn1Id,
+          payload: { streamKind: "assistant_text", delta: "First pass done." },
+        } as unknown as LegacyProviderRuntimeEvent);
+        routing.cursor.emit({
+          type: "turn.completed",
+          eventId: asEventId("evt-managed-turn-1-done"),
+          provider: CURSOR_DRIVER,
+          createdAt: "2026-01-01T00:00:03.000Z",
+          threadId,
+          turnId: turn1Id,
+          payload: { state: "completed" },
+        } as unknown as LegacyProviderRuntimeEvent);
+        yield* Effect.yieldNow;
+        yield* Effect.yieldNow;
+
+        const afterRound1 = yield* provider.getThreadGoal({ threadId });
+        assert.equal(afterRound1?.status, "active");
+        assert.equal(afterRound1?.checks, 1);
+
+        const round2 = yield* provider.dispatchManagedGoalTurn!({
+          threadId,
+          interactionMode: "default",
+        });
+        assert.equal(round2.dispatched, true);
+        assert.include(routing.cursor.sendTurn.mock.calls[1]?.[0]?.input ?? "", "round 2");
+
+        const turn2Id = round2.turnId!;
+        routing.cursor.emit({
+          type: "content.delta",
+          eventId: asEventId("evt-managed-root-delta-2"),
+          provider: CURSOR_DRIVER,
+          createdAt: "2026-01-01T00:00:04.000Z",
+          threadId,
+          turnId: turn2Id,
+          payload: { streamKind: "assistant_text", delta: "All green.\n<!-- GOAL_COMPLETE -->" },
+        } as unknown as LegacyProviderRuntimeEvent);
+        routing.cursor.emit({
+          type: "turn.completed",
+          eventId: asEventId("evt-managed-turn-2-done"),
+          provider: CURSOR_DRIVER,
+          createdAt: "2026-01-01T00:00:05.000Z",
+          threadId,
+          turnId: turn2Id,
+          payload: { state: "completed" },
+        } as unknown as LegacyProviderRuntimeEvent);
+        yield* Effect.yieldNow;
+        yield* Effect.yieldNow;
+
+        const completed = yield* provider.getThreadGoal({ threadId });
+        assert.equal(completed?.status, "complete");
+        assert.equal(completed?.checks, 2);
+        // No further turn is dispatched once complete.
+        assert.deepEqual(yield* provider.dispatchManagedGoalTurn!({ threadId }), {
+          dispatched: false,
+        });
+
+        yield* provider.clearThreadGoal({ threadId });
+        assert.equal(yield* provider.getThreadGoal({ threadId }), null);
+        yield* provider.stopSession({ threadId });
+        yield* Fiber.interrupt(collector);
+        assert.isTrue(goalEvents.some((event) => event.type === "goal.cleared"));
+      }),
+  );
+
+  it.effect(
+    "isolates replaced managed goals from stale turns, preserves spend across pauses, and rolls back failed fresh starts",
+    () =>
+      Effect.gen(function* () {
+        const provider = yield* ProviderService;
+        const threadId = asThreadId("thread-managed-goal-replace");
+        const cursorInstanceId = ProviderInstanceId.make("cursor");
+
+        yield* provider.startSession(threadId, {
+          provider: CURSOR_DRIVER,
+          providerInstanceId: cursorInstanceId,
+          threadId,
+          cwd: "/tmp/project-managed-goal-replace",
+          runtimeMode: "full-access",
+        });
+
+        yield* provider.setThreadGoal({ threadId, objective: "Goal A" });
+        const turnA = yield* provider.dispatchManagedGoalTurn!({ threadId });
+        assert.equal(turnA.dispatched, true);
+
+        // Replace with Goal B while Goal A's turn is still running.
+        yield* provider.setThreadGoal({ threadId, objective: "Goal B" });
+        routing.cursor.emit({
+          type: "content.delta",
+          eventId: asEventId("evt-goal-a-complete"),
+          provider: CURSOR_DRIVER,
+          createdAt: "2026-01-01T00:00:01.000Z",
+          threadId,
+          turnId: turnA.turnId!,
+          payload: { streamKind: "assistant_text", delta: "<!-- GOAL_COMPLETE -->" },
+        } as unknown as LegacyProviderRuntimeEvent);
+        routing.cursor.emit({
+          type: "turn.completed",
+          eventId: asEventId("evt-goal-a-turn-end"),
+          provider: CURSOR_DRIVER,
+          createdAt: "2026-01-01T00:00:02.000Z",
+          threadId,
+          turnId: turnA.turnId!,
+          payload: { state: "completed" },
+        } as unknown as LegacyProviderRuntimeEvent);
+        yield* Effect.yieldNow;
+
+        // Goal A's completion marker must not complete Goal B.
+        const goalB = yield* provider.getThreadGoal({ threadId });
+        assert.equal(goalB?.objective, "Goal B");
+        assert.equal(goalB?.status, "active");
+
+        // Mid-turn token usage is flushed on pause instead of lost.
+        const turnB = yield* provider.dispatchManagedGoalTurn!({ threadId });
+        assert.equal(turnB.dispatched, true);
+        routing.cursor.emit({
+          type: "thread.token-usage.updated",
+          eventId: asEventId("evt-goal-b-tokens"),
+          provider: CURSOR_DRIVER,
+          createdAt: "2026-01-01T00:00:03.000Z",
+          threadId,
+          turnId: turnB.turnId!,
+          payload: { usage: { usedTokens: 4_200, lastUsedTokens: 4_200 } },
+        } as unknown as LegacyProviderRuntimeEvent);
+        yield* Effect.yieldNow;
+
+        const paused = yield* provider.pauseThreadGoalForStop({ threadId });
+        assert.equal(paused?.status, "paused");
+        assert.equal(paused?.tokensUsed, 4_200);
+        routing.cursor.emit({
+          type: "turn.completed",
+          eventId: asEventId("evt-goal-b-stopped"),
+          provider: CURSOR_DRIVER,
+          createdAt: "2026-01-01T00:00:04.000Z",
+          threadId,
+          turnId: turnB.turnId!,
+          payload: { state: "interrupted" },
+        } as unknown as LegacyProviderRuntimeEvent);
+        yield* Effect.yieldNow;
+        yield* provider.clearThreadGoal({ threadId });
+
+        // If a brand-new managed goal fails to start its first turn, roll it back.
+        routing.cursor.sendTurn.mockImplementationOnce(() =>
+          Effect.fail(
+            new ProviderAdapterRequestError({
+              provider: String(CURSOR_DRIVER),
+              method: "sendTurn",
+              detail: "simulated send failure",
+            }),
+          ),
+        );
+        yield* provider.setThreadGoal({ threadId, objective: "Goal C" });
+        const failed = yield* Effect.flip(provider.dispatchManagedGoalTurn!({ threadId }));
+        assert.include(failed.message, "simulated send failure");
+        assert.equal(yield* provider.getThreadGoal({ threadId }), null);
+        yield* provider.stopSession({ threadId });
+      }),
+  );
+
   it.effect("deletes active provider threads and clears persisted bindings", () =>
     Effect.gen(function* () {
       const provider = yield* ProviderService;

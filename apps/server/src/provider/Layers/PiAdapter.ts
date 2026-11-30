@@ -2526,6 +2526,7 @@ export function makePiAdapter(options: PiAdapterOptions) {
         activeTurnSteering: "supported",
         nativeThreadFork: "supported",
         conversationRollback: "native",
+        threadGoalBudget: "supported",
       },
       startSession,
       sendTurn,

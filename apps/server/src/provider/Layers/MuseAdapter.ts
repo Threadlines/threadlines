@@ -3099,6 +3099,7 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
         activeTurnSteering: "supported",
         nativeThreadFork: "supported",
         conversationRollback: "none",
+        threadGoalBudget: "supported",
       },
       // A preface part of its own (sendTurn).
       sendsDeviceNote: true,
