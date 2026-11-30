@@ -35,10 +35,19 @@ function formatBytes(bytes: number): string {
   return gib >= 1 ? `${gib.toFixed(1)} GB` : `${Math.round(bytes / 1024 ** 2)} MB`;
 }
 
+export type DatabaseReadAheadResult =
+  | { readonly status: "read"; readonly bytes: number }
+  | {
+      readonly status: "skipped-large";
+      readonly fileBytes: number;
+      readonly totalMemoryBytes: number;
+    }
+  | { readonly status: "failed" };
+
 export const readDatabaseFileAhead = (
   fs: FileSystem.FileSystem,
   filename: string,
-): Effect.Effect<void> =>
+): Effect.Effect<DatabaseReadAheadResult> =>
   Effect.gen(function* () {
     const size = Number((yield* fs.stat(filename)).size);
     const memory = os.totalmem();
@@ -46,7 +55,11 @@ export const readDatabaseFileAhead = (
       yield* Effect.log(
         `Not reading the database file ahead: at ${formatBytes(size)} it is more than half of this computer's ${formatBytes(memory)} of memory`,
       );
-      return;
+      return {
+        status: "skipped-large" as const,
+        fileBytes: size,
+        totalMemoryBytes: memory,
+      };
     }
     const [duration, bytesRead] = yield* Effect.timed(
       Effect.scoped(
@@ -65,10 +78,17 @@ export const readDatabaseFileAhead = (
     yield* Effect.log(
       `Read the database file ahead (${formatBytes(bytesRead)} in ${Duration.format(Duration.millis(Math.round(Duration.toMillis(duration))))})`,
     );
+    return { status: "read" as const, bytes: bytesRead };
   }).pipe(
     // A failed close surfaces as a defect, so both kinds are caught.
-    Effect.catch((cause) => Effect.logWarning("Could not read the database file ahead", { cause })),
+    Effect.catch((cause) =>
+      Effect.logWarning("Could not read the database file ahead", { cause }).pipe(
+        Effect.as({ status: "failed" as const }),
+      ),
+    ),
     Effect.catchDefect((defect) =>
-      Effect.logWarning("Could not read the database file ahead", { cause: defect }),
+      Effect.logWarning("Could not read the database file ahead", { cause: defect }).pipe(
+        Effect.as({ status: "failed" as const }),
+      ),
     ),
   );

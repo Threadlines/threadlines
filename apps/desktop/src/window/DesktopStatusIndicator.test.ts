@@ -153,6 +153,7 @@ const makeDesktopWindowLayer = (input: {
     ensureMain: Effect.die("unexpected ensureMain"),
     revealOrCreateMain: Effect.succeed(input.window),
     activate: Effect.void,
+    handleSecondInstance: Effect.void,
     createMainIfBackendReady: Effect.void,
     handleBackendReady: Effect.void,
     allowMainWindowOpen: Effect.void,

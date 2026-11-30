@@ -36,6 +36,7 @@ import * as PreviewScopes from "../preview/PreviewScopes.ts";
 import * as PreviewSession from "../preview/PreviewSession.ts";
 import { previewProfilePartition, previewSharedPartition } from "../preview/previewPartitions.ts";
 import * as DesktopThemeAppearance from "./DesktopThemeAppearance.ts";
+import * as DesktopStartupStatusWindow from "./DesktopStartupStatusWindow.ts";
 import * as DesktopWindow from "./DesktopWindow.ts";
 
 const environmentInput = {
@@ -71,7 +72,17 @@ function makeFakeBrowserWindow(input?: {
       webContentsHandlers.set(eventName, [...(webContentsHandlers.get(eventName) ?? []), listener]);
       return webContents;
     }),
-    once: vi.fn(),
+    once: vi.fn((eventName: string, listener: (...args: unknown[]) => void) => {
+      const wrapped = (...args: unknown[]) => {
+        windowHandlers.set(
+          eventName,
+          (windowHandlers.get(eventName) ?? []).filter((handler) => handler !== wrapped),
+        );
+        listener(...args);
+      };
+      windowHandlers.set(eventName, [...(windowHandlers.get(eventName) ?? []), wrapped]);
+      return window;
+    }),
     openDevTools: vi.fn(),
     replaceMisspelling: vi.fn(),
     send: vi.fn(),
@@ -103,7 +114,17 @@ function makeFakeBrowserWindow(input?: {
       windowHandlers.set(eventName, [...(windowHandlers.get(eventName) ?? []), listener]);
       return window;
     }),
-    once: vi.fn(),
+    once: vi.fn((eventName: string, listener: (...args: unknown[]) => void) => {
+      const wrapped = (...args: unknown[]) => {
+        windowHandlers.set(
+          eventName,
+          (windowHandlers.get(eventName) ?? []).filter((handler) => handler !== wrapped),
+        );
+        listener(...args);
+      };
+      windowHandlers.set(eventName, [...(windowHandlers.get(eventName) ?? []), wrapped]);
+      return window;
+    }),
     removeListener: vi.fn((eventName: string, listener: (...args: unknown[]) => void) => {
       windowHandlers.set(
         eventName,
@@ -239,6 +260,7 @@ function makeTestLayer(input: {
   readonly showMessageBox?: ElectronDialog.ElectronDialogShape["showMessageBox"];
   /** The app's state, for a test that changes it while the window lives. */
   readonly desktopState?: DesktopState.DesktopStateShape;
+  readonly startupStatusWindow?: Partial<DesktopStartupStatusWindow.DesktopStartupStatusWindowShape>;
   readonly electronTheme?: ElectronTheme.ElectronThemeShape;
   /** Counts the times the window is brought back (shown and focused). */
   readonly reveals?: Ref.Ref<number>;
@@ -255,6 +277,8 @@ function makeTestLayer(input: {
             DesktopState.DesktopState,
             Effect.all({
               backendReady: Ref.make(false),
+              mainWindowOpened: Ref.make(false),
+              startupFailurePromptOpen: Ref.make(false),
               quitting: Ref.make(false),
               localRunningThreadCount: Ref.make(input.initialRunningThreadCount),
               activeScheduledTaskCount: Ref.make(0),
@@ -287,6 +311,20 @@ function makeTestLayer(input: {
   } satisfies ElectronWindow.ElectronWindowShape);
 
   const windowLayer = DesktopWindow.layer.pipe(
+    Layer.provideMerge(
+      input.startupStatusWindow
+        ? Layer.succeed(DesktopStartupStatusWindow.DesktopStartupStatusWindow, {
+            show: () => Effect.void,
+            updateIfOpen: () => Effect.void,
+            focusIfOpen: Effect.void,
+            revealForActivation: Effect.void,
+            close: Effect.void,
+            syncAppearance: Effect.void,
+            isOpen: Effect.succeed(false),
+            ...input.startupStatusWindow,
+          })
+        : DesktopStartupStatusWindow.layerNoop,
+    ),
     Layer.provideMerge(DesktopThemeAppearance.layerTest().pipe(Layer.provide(themeLayer))),
     Layer.provide(
       Layer.mergeAll(
@@ -1221,6 +1259,8 @@ describe("DesktopWindow", () => {
         const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
         const state: DesktopState.DesktopStateShape = {
           backendReady: yield* Ref.make(false),
+          mainWindowOpened: yield* Ref.make(false),
+          startupFailurePromptOpen: yield* Ref.make(false),
           quitting: yield* Ref.make(false),
           localRunningThreadCount: yield* Ref.make(0),
           activeScheduledTaskCount: yield* Ref.make(0),
@@ -1960,5 +2000,74 @@ describe("DesktopWindow", () => {
         assert.isTrue(attach(sharedPartition, undefined, otherProject).refused);
       }).pipe(Effect.provide(layer));
     }),
+  );
+
+  it.effect(
+    "only focuses an open status window on activate, reveals on second-instance, and closes on main reveal",
+    () =>
+      Effect.gen(function* () {
+        const fakeWindow = makeFakeBrowserWindow();
+        const createCount = yield* Ref.make(0);
+        const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
+        const statusFocuses = yield* Ref.make(0);
+        const statusReveals = yield* Ref.make(0);
+        const statusCloses = yield* Ref.make(0);
+        const statusClosedDeferred = yield* Deferred.make<void>();
+        const state: DesktopState.DesktopStateShape = {
+          backendReady: yield* Ref.make(false),
+          mainWindowOpened: yield* Ref.make(false),
+          startupFailurePromptOpen: yield* Ref.make(false),
+          quitting: yield* Ref.make(false),
+          localRunningThreadCount: yield* Ref.make(0),
+          activeScheduledTaskCount: yield* Ref.make(0),
+          workingScheduledRunCount: yield* Ref.make(0),
+          runInBackground: yield* Ref.make(false),
+          localBusyTerminalCount: yield* Ref.make(0),
+        };
+        const layer = makeTestLayer({
+          window: fakeWindow.window,
+          createCount,
+          mainWindow,
+          desktopState: state,
+          startupStatusWindow: {
+            focusIfOpen: Ref.update(statusFocuses, (count) => count + 1),
+            revealForActivation: Ref.update(statusReveals, (count) => count + 1),
+            close: Ref.update(statusCloses, (count) => count + 1).pipe(
+              Effect.andThen(Deferred.succeed(statusClosedDeferred, void 0)),
+              Effect.asVoid,
+            ),
+          },
+        });
+
+        yield* Effect.gen(function* () {
+          const desktopWindow = yield* DesktopWindow.DesktopWindow;
+
+          // Ordinary macOS activate before readiness only focuses if already open (never creates).
+          yield* desktopWindow.activate;
+          assert.equal(yield* Ref.get(statusFocuses), 1);
+          assert.equal(yield* Ref.get(statusReveals), 0);
+
+          // Explicit second-instance launch reveals/opens the startup status window.
+          yield* desktopWindow.handleSecondInstance;
+          assert.equal(yield* Ref.get(statusReveals), 1);
+
+          // While a fatal failure prompt is open, neither activate nor second-instance reopens it.
+          yield* Ref.set(state.startupFailurePromptOpen, true);
+          yield* desktopWindow.handleSecondInstance;
+          assert.equal(yield* Ref.get(statusReveals), 1);
+          yield* Ref.set(state.startupFailurePromptOpen, false);
+
+          // Creating the main window does not close the status window until ready-to-show fires.
+          yield* desktopWindow.allowMainWindowOpen;
+          yield* desktopWindow.handleBackendReady;
+          assert.equal(yield* Ref.get(createCount), 1);
+          assert.isTrue(yield* Ref.get(state.mainWindowOpened));
+          assert.equal(yield* Ref.get(statusCloses), 0);
+
+          fakeWindow.emitWindow("ready-to-show");
+          yield* Deferred.await(statusClosedDeferred);
+          assert.equal(yield* Ref.get(statusCloses), 1);
+        }).pipe(Effect.provide(layer));
+      }),
   );
 });

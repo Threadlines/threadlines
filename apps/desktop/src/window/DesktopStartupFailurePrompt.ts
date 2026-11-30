@@ -31,8 +31,6 @@ const TRY_AGAIN_BUTTON_INDEX = 0;
 const OPEN_LOGS_BUTTON_INDEX = 1;
 const QUIT_BUTTON_INDEX = 2;
 const OPEN_RECOVERY_FOLDER_BUTTON_INDEX = 1;
-const KEEP_WAITING_BUTTON_INDEX = 0;
-const WAITING_QUIT_BUTTON_INDEX = 1;
 
 export type DesktopStartupFailureAction = "retry" | "quit";
 
@@ -47,29 +45,6 @@ export interface DesktopStartupFailurePromptShape {
   ) => Effect.Effect<DesktopStartupFailureAction>;
   /** Shows where the damaged database was preserved after startup recovers. */
   readonly notifyDatabaseRecovery: (result: DesktopDatabaseRecoveryResult) => Effect.Effect<void>;
-  /**
-   * Tells the user a database migration is keeping the first startup busy.
-   * Closes itself when interrupted, where migrationNoticeClosesItself says it
-   * can. Never fails.
-   */
-  readonly notifyMigrationInProgress: (info: {
-    readonly migrationId: number;
-    readonly totalMigrations: number;
-  }) => Effect.Effect<void>;
-  /**
-   * Tells the user the backend is alive but slow to answer on a first
-   * startup, so the wait has a face and a way out. Closes itself when
-   * interrupted, like the migration notice. Never fails.
-   */
-  readonly notifyStillStarting: Effect.Effect<void>;
-  /**
-   * Whether interrupting a waiting notice (migration, still starting) closes
-   * its box. Not on macOS: a message box with no parent window runs there as a
-   * synchronous modal that ignores the abort signal (see Electron's dialog
-   * docs), so it holds the main process, readiness checks included, until it
-   * is answered.
-   */
-  readonly migrationNoticeClosesItself: boolean;
 }
 
 export class DesktopStartupFailurePrompt extends Context.Service<
@@ -226,59 +201,9 @@ const makeDesktopStartupFailurePrompt = Effect.gen(function* () {
       }).pipe(Effect.catchCause(() => Effect.void)),
     );
 
-  const notifyMigrationInProgress: DesktopStartupFailurePromptShape["notifyMigrationInProgress"] =
-    Effect.fn("desktop.startupFailurePrompt.notifyMigrationInProgress")((info) =>
-      Effect.gen(function* () {
-        // The backend owns this dialog's lifetime: when it finally answers, or
-        // the run ends, the manager interrupts this fiber and the box closes
-        // by itself (see ElectronDialog.showMessageBox) instead of leaving a
-        // stale notice on screen. An interrupted fiber never reaches the
-        // response check below, so a closed box is never read as a choice.
-        const result = yield* electronDialog.showMessageBox({
-          type: "info",
-          title: `${environment.displayName} is updating its data`,
-          message: `${environment.displayName} is updating its data`,
-          detail: `Database update ${info.migrationId} of ${info.totalMigrations} is still running. Large histories can take several minutes, and ${environment.displayName} opens on its own when it finishes.\n\nQuitting now is safe. The update starts over next time.`,
-          buttons: ["Keep Waiting", "Quit"],
-          defaultId: KEEP_WAITING_BUTTON_INDEX,
-          cancelId: KEEP_WAITING_BUTTON_INDEX,
-          noLink: true,
-        });
-        if (result.response === WAITING_QUIT_BUTTON_INDEX) {
-          yield* electronApp.quit;
-        }
-      }).pipe(Effect.catchCause(() => Effect.void)),
-    );
-
-  const notifyStillStarting: DesktopStartupFailurePromptShape["notifyStillStarting"] = Effect.gen(
-    function* () {
-      // Owned by the backend manager like the migration notice: readiness or
-      // the run ending interrupts this fiber, which closes the box.
-      const result = yield* electronDialog.showMessageBox({
-        type: "info",
-        title: `${environment.displayName} is still starting`,
-        message: `${environment.displayName} is still starting`,
-        detail: `Its background service is taking longer than usual. This can happen right after an update or when the computer is busy. ${environment.displayName} opens on its own once it's ready.\n\nQuitting now is safe.`,
-        buttons: ["Keep Waiting", "Quit"],
-        defaultId: KEEP_WAITING_BUTTON_INDEX,
-        cancelId: KEEP_WAITING_BUTTON_INDEX,
-        noLink: true,
-      });
-      if (result.response === WAITING_QUIT_BUTTON_INDEX) {
-        yield* electronApp.quit;
-      }
-    },
-  ).pipe(
-    Effect.catchCause(() => Effect.void),
-    Effect.withSpan("desktop.startupFailurePrompt.notifyStillStarting"),
-  );
-
   return DesktopStartupFailurePrompt.of({
     handle,
     notifyDatabaseRecovery,
-    notifyMigrationInProgress,
-    notifyStillStarting,
-    migrationNoticeClosesItself: environment.platform !== "darwin",
   });
 });
 

@@ -29,6 +29,7 @@ import * as DesktopCrashReport from "../app/DesktopCrashReport.ts";
 import * as DesktopObservability from "../app/DesktopObservability.ts";
 import * as DesktopState from "../app/DesktopState.ts";
 import * as DesktopStartupFailurePrompt from "../window/DesktopStartupFailurePrompt.ts";
+import * as DesktopStartupStatusWindow from "../window/DesktopStartupStatusWindow.ts";
 import * as DesktopWindow from "../window/DesktopWindow.ts";
 
 const decodeDesktopBackendBootstrap = Schema.decodeEffect(
@@ -115,6 +116,7 @@ function makeManagerLayer(input: {
   readonly desktopWindow?: Partial<DesktopWindow.DesktopWindowShape>;
   readonly config?: DesktopBackendManager.DesktopBackendStartConfig;
   readonly startupFailurePrompt?: Partial<DesktopStartupFailurePrompt.DesktopStartupFailurePromptShape>;
+  readonly startupStatusWindow?: Partial<DesktopStartupStatusWindow.DesktopStartupStatusWindowShape>;
   readonly databaseRecovery?: Partial<DesktopDatabaseRecovery.DesktopDatabaseRecoveryShape>;
   readonly crashReport?: Partial<DesktopCrashReport.DesktopCrashReportShape>;
   readonly entryExists?: boolean;
@@ -141,10 +143,17 @@ function makeManagerLayer(input: {
         Layer.succeed(DesktopStartupFailurePrompt.DesktopStartupFailurePrompt, {
           handle: () => Effect.die("unexpected startup failure prompt"),
           notifyDatabaseRecovery: () => Effect.void,
-          notifyMigrationInProgress: () => Effect.die("unexpected migration notice"),
-          notifyStillStarting: Effect.die("unexpected still-starting notice"),
-          migrationNoticeClosesItself: true,
           ...input.startupFailurePrompt,
+        }),
+        Layer.succeed(DesktopStartupStatusWindow.DesktopStartupStatusWindow, {
+          show: () => Effect.void,
+          updateIfOpen: () => Effect.void,
+          focusIfOpen: Effect.void,
+          revealForActivation: Effect.void,
+          close: Effect.void,
+          syncAppearance: Effect.void,
+          isOpen: Effect.succeed(false),
+          ...input.startupStatusWindow,
         }),
         Layer.succeed(DesktopCrashReport.DesktopCrashReport, {
           reportStartupFailure: () => Effect.void,
@@ -161,6 +170,7 @@ function makeManagerLayer(input: {
           ensureMain: Effect.die("unexpected ensureMain"),
           revealOrCreateMain: Effect.die("unexpected revealOrCreateMain"),
           activate: Effect.void,
+          handleSecondInstance: Effect.void,
           createMainIfBackendReady: Effect.void,
           handleBackendReady: Effect.void,
           allowMainWindowOpen: Effect.void,
@@ -464,6 +474,8 @@ describe("DesktopBackendManager", () => {
         spawnerLayer,
         desktopState: {
           backendReady,
+          mainWindowOpened: yield* Ref.make(false),
+          startupFailurePromptOpen: yield* Ref.make(false),
           quitting,
           localRunningThreadCount: runningThreadCount,
           activeScheduledTaskCount: yield* Ref.make(0),
@@ -936,15 +948,38 @@ describe("DesktopBackendManager", () => {
           ),
         );
 
-        const stillStartingNotices = yield* Ref.make(0);
+        const statusWindowOpen = yield* Ref.make(false);
+        const statusUpdates: Array<DesktopStartupStatusWindow.StartupStatusUpdate> = [];
+        const statusCloses = yield* Ref.make(0);
         const managerLayer = makeManagerLayer({
           spawnerLayer,
           httpClientLayer: httpClientLayer(() => Effect.never),
           startupFailurePrompt: {
             handle: (report) => Queue.offer(promptReports, report).pipe(Effect.as("quit" as const)),
-            notifyStillStarting: Ref.update(stillStartingNotices, (count) => count + 1).pipe(
-              Effect.andThen(Effect.never),
+          },
+          startupStatusWindow: {
+            show: (update) =>
+              Ref.set(statusWindowOpen, true).pipe(
+                Effect.andThen(
+                  Effect.sync(() => {
+                    statusUpdates.push(update);
+                  }),
+                ),
+              ),
+            updateIfOpen: (update) =>
+              Ref.get(statusWindowOpen).pipe(
+                Effect.flatMap((open) =>
+                  open
+                    ? Effect.sync(() => {
+                        statusUpdates.push(update);
+                      })
+                    : Effect.void,
+                ),
+              ),
+            close: Ref.set(statusWindowOpen, false).pipe(
+              Effect.andThen(Ref.update(statusCloses, (count) => count + 1)),
             ),
+            isOpen: Ref.get(statusWindowOpen),
           },
         });
 
@@ -953,21 +988,27 @@ describe("DesktopBackendManager", () => {
           yield* manager.start;
           assert.equal(yield* Queue.take(starts), 1);
 
+          // At 10s the status window appears quietly, without consuming the 60s
+          // readiness deadline or its 4-minute grace period.
+          yield* TestClock.adjust(Duration.seconds(10));
+          assert.isTrue(yield* Ref.get(statusWindowOpen));
+          assert.equal(yield* Queue.size(promptReports), 0);
+
           // The 60s readiness budget elapses without a single healthy answer.
-          // The process is still alive, so it is told apart from a crash: a
-          // notice, and more time.
-          yield* TestClock.adjust(Duration.minutes(1));
-          assert.equal(yield* Ref.get(stillStartingNotices), 1);
+          // The process is still alive, so it gets four more minutes.
+          yield* TestClock.adjust(Duration.seconds(50));
           assert.equal(yield* Queue.size(promptReports), 0);
 
           // The longer wait runs out as well, and now it is a failure. The
-          // report names the whole wait, not its last stretch.
+          // status window closes before the failure dialog opens, and the
+          // report names the whole wait, not just its last stretch.
           yield* TestClock.adjust(Duration.minutes(4));
           const report = yield* Queue.take(promptReports);
           assert.equal(report.failureKind, "readiness-timeout");
           assert.equal(report.attempts, 1);
           assert.include(report.lastReason, "Timed out waiting 300000ms");
-          assert.equal(yield* Ref.get(stillStartingNotices), 1);
+          assert.isFalse(yield* Ref.get(statusWindowOpen));
+          assert.isAtLeast(yield* Ref.get(statusCloses), 1);
           assert.include(report.outputTail, "EADDRINUSE");
           assert.include(report.outputTail, "node exited");
 
@@ -979,11 +1020,11 @@ describe("DesktopBackendManager", () => {
   );
 
   it.effect(
-    "keeps a slow first start alive past the deadline, says so, and opens when it answers",
+    "keeps a slow first start alive past the deadline, shows status without skewing slowStart before 60s, and opens when it answers",
     () =>
       Effect.gen(function* () {
-        const noticeShown = yield* Deferred.make<void>();
-        const noticeClosed = yield* Deferred.make<void>();
+        const statusShown = yield* Deferred.make<void>();
+        const statusOpen = yield* Ref.make(false);
         const windowOpened = yield* Deferred.make<void>();
         const answersReadiness = yield* Ref.make(false);
         const terminations = yield* Ref.make(0);
@@ -1028,15 +1069,14 @@ describe("DesktopBackendManager", () => {
           startupFailurePrompt: {
             handle: () =>
               Ref.update(failurePrompts, (count) => count + 1).pipe(Effect.as("quit" as const)),
-            notifyStillStarting: Deferred.succeed(noticeShown, void 0).pipe(
-              Effect.andThen(
-                Effect.never.pipe(
-                  Effect.onInterrupt(() =>
-                    Deferred.succeed(noticeClosed, void 0).pipe(Effect.asVoid),
-                  ),
-                ),
+          },
+          startupStatusWindow: {
+            show: () =>
+              Ref.set(statusOpen, true).pipe(
+                Effect.andThen(Deferred.succeed(statusShown, void 0)),
+                Effect.asVoid,
               ),
-            ),
+            isOpen: Ref.get(statusOpen),
           },
           crashReport: {
             reportBackendStarted: (report) => Queue.offer(startReports, report).pipe(Effect.asVoid),
@@ -1050,26 +1090,29 @@ describe("DesktopBackendManager", () => {
           const manager = yield* DesktopBackendManager.DesktopBackendManager;
           yield* manager.start;
 
-          // A minute in, alive and silent: not killed, and the wait gets a face.
-          yield* TestClock.adjust(Duration.minutes(1));
-          yield* Deferred.await(noticeShown);
+          // After 8s the status window appears; at 60s the backend still gets
+          // its extra wait instead of being killed.
+          yield* TestClock.adjust(Duration.seconds(9));
+          yield* Deferred.await(statusShown);
+          yield* TestClock.adjust(Duration.seconds(51));
           assert.equal(yield* Ref.get(terminations), 0);
           assert.equal(yield* Ref.get(failurePrompts), 0);
 
-          // It answers a minute and a half later. The window opens, the notice
-          // closes itself, and nobody was asked to try again.
+          // It answers a minute and a half later. The window opens and nobody
+          // was asked to try again.
           yield* TestClock.adjust(Duration.seconds(90));
           yield* Ref.set(answersReadiness, true);
           yield* TestClock.adjust(Duration.seconds(2));
           yield* Deferred.await(windowOpened);
-          yield* Deferred.await(noticeClosed);
           assert.equal(yield* Ref.get(terminations), 0);
           assert.equal(yield* Ref.get(failurePrompts), 0);
           assert.isTrue((yield* manager.snapshot).ready);
 
-          // And how long it took is reported, marked as a slow start.
+          // And how long it took is reported, marked as a slow start with zero migrations.
           const report = yield* Queue.take(startReports);
           assert.equal(report.slowStart, true);
+          assert.equal(report.migrationNoticeShown, false);
+          assert.equal(report.migrationsRun, 0);
           assert.equal(report.attempts, 1);
           assert.isAtLeast(report.startupMs, 150_000);
           assert.isAtMost(report.startupMs, 153_000);
@@ -1078,14 +1121,18 @@ describe("DesktopBackendManager", () => {
   );
 
   it.effect(
-    "swaps the still-starting notice for the migration one when a slow start turns out to be migrating",
+    "updates the status window live across migration steps, re-arms a finite deadline after migrations finish, and reports migration telemetry",
     () =>
       Effect.gen(function* () {
         const output = yield* Queue.unbounded<Uint8Array>();
-        const stillStartingClosed = yield* Deferred.make<void>();
-        const migrationNotices = yield* Queue.unbounded<number>();
+        const statusOpen = yield* Ref.make(false);
+        const statusUpdates =
+          yield* Queue.unbounded<DesktopStartupStatusWindow.StartupStatusUpdate>();
+        const windowOpened = yield* Deferred.make<void>();
+        const answersReadiness = yield* Ref.make(false);
         const terminations = yield* Ref.make(0);
-        const failurePrompts = yield* Ref.make(0);
+        const startReports =
+          yield* Queue.unbounded<DesktopCrashReport.DesktopBackendStartedReport>();
 
         const spawnerLayer = Layer.succeed(
           ChildProcessSpawner.ChildProcessSpawner,
@@ -1109,17 +1156,29 @@ describe("DesktopBackendManager", () => {
 
         const managerLayer = makeManagerLayer({
           spawnerLayer,
-          httpClientLayer: httpClientLayer(() => Effect.never),
-          startupFailurePrompt: {
-            handle: () =>
-              Ref.update(failurePrompts, (count) => count + 1).pipe(Effect.as("quit" as const)),
-            notifyStillStarting: Effect.never.pipe(
-              Effect.onInterrupt(() =>
-                Deferred.succeed(stillStartingClosed, void 0).pipe(Effect.asVoid),
-              ),
+          httpClientLayer: httpClientLayer((request) =>
+            Effect.flatMap(Ref.get(answersReadiness), (ready) =>
+              ready ? Effect.succeed(responseForRequest(request, 200)) : Effect.never,
             ),
-            notifyMigrationInProgress: (info) =>
-              Queue.offer(migrationNotices, info.migrationId).pipe(Effect.andThen(Effect.never)),
+          ),
+          startupStatusWindow: {
+            show: (update) =>
+              Ref.set(statusOpen, true).pipe(
+                Effect.andThen(Queue.offer(statusUpdates, update)),
+                Effect.asVoid,
+              ),
+            updateIfOpen: (update) =>
+              Ref.get(statusOpen).pipe(
+                Effect.flatMap((open) => (open ? Queue.offer(statusUpdates, update) : Effect.void)),
+                Effect.asVoid,
+              ),
+            isOpen: Ref.get(statusOpen),
+          },
+          crashReport: {
+            reportBackendStarted: (report) => Queue.offer(startReports, report).pipe(Effect.asVoid),
+          },
+          desktopWindow: {
+            handleBackendReady: Deferred.succeed(windowOpened, void 0).pipe(Effect.asVoid),
           },
         });
 
@@ -1127,304 +1186,287 @@ describe("DesktopBackendManager", () => {
           const manager = yield* DesktopBackendManager.DesktopBackendManager;
           yield* manager.start;
 
-          // Nothing printed in the first minute: it reads as a slow start.
-          yield* TestClock.adjust(Duration.minutes(1));
-          assert.equal(yield* Queue.size(migrationNotices), 0);
-
-          // Then it gets going, and what it gets going on is a long migration.
           yield* Queue.offer(
             output,
             new TextEncoder().encode(
-              "[00:01:30.000] INFO (#42): Running migration 50_ProjectionTranscriptEventSequence (50 of 51)\n",
+              "[00:00:00.500] INFO (#42): Running migration 126_DropRedundantIndexes (126 of 127) [step 1 of 2]\n",
             ),
           );
 
-          // At the longer deadline it is busy, not stuck: the notice now says
-          // what is really happening, alone on screen, and nothing is killed.
-          yield* TestClock.adjust(Duration.minutes(4));
-          assert.equal(yield* Queue.take(migrationNotices), 50);
-          yield* Deferred.await(stillStartingClosed);
+          // Fast migrations under 2s do not open the status window.
+          yield* TestClock.adjust(Duration.seconds(1));
+          assert.isFalse(yield* Ref.get(statusOpen));
+
+          // Past 2s, the status window opens on step 1 of 2.
+          yield* TestClock.adjust(Duration.seconds(2));
+          assert.isTrue(yield* Ref.get(statusOpen));
+          const firstUpdate = yield* Queue.take(statusUpdates);
+          assert.equal(firstUpdate.mode, "migrating");
+          assert.equal(firstUpdate.currentStep, 1);
+          assert.equal(firstUpdate.totalSteps, 2);
+
+          // Still migrating past the 60s readiness deadline: survives without kill.
+          yield* TestClock.adjust(Duration.minutes(1));
           assert.equal(yield* Ref.get(terminations), 0);
-          assert.equal(yield* Ref.get(failurePrompts), 0);
+
+          // Step 1 finishes, step 2 runs and finishes, then migrations complete.
+          yield* Queue.offer(
+            output,
+            new TextEncoder().encode(
+              "[00:01:05.000] INFO (#42): Finished migration 126_DropRedundantIndexes in 64s 500ms (64500ms, CPU 840ms)\n" +
+                "[00:01:05.001] INFO (#42): Running migration 127_ProjectionRoomMainParticipant (127 of 127) [step 2 of 2]\n",
+            ),
+          );
+          yield* TestClock.adjust(Duration.millis(250));
+          const seenUpdates: Array<DesktopStartupStatusWindow.StartupStatusUpdate> = [];
+          while ((yield* Queue.size(statusUpdates)) > 0) {
+            seenUpdates.push(yield* Queue.take(statusUpdates));
+          }
+          assert.isTrue(
+            seenUpdates.some(
+              (u) => u.mode === "migrating" && u.currentStep === 2 && u.totalSteps === 2,
+            ),
+            "expected live update to step 2 of 2",
+          );
+
+          yield* Queue.offer(
+            output,
+            new TextEncoder().encode(
+              "[00:01:05.010] INFO (#42): Finished migration 127_ProjectionRoomMainParticipant in 9ms (9ms, CPU 5ms)\n" +
+                "[00:01:05.011] INFO (#42): Migrations ran successfully in 64s 511ms\n",
+            ),
+          );
+          yield* TestClock.adjust(Duration.millis(250));
+          const finalizingUpdates: Array<DesktopStartupStatusWindow.StartupStatusUpdate> = [];
+          while ((yield* Queue.size(statusUpdates)) > 0) {
+            finalizingUpdates.push(yield* Queue.take(statusUpdates));
+          }
+          assert.isTrue(
+            finalizingUpdates.some((u) => u.mode === "finalizing"),
+            "expected live transition to finalizing",
+          );
+
+          yield* Ref.set(answersReadiness, true);
+          yield* TestClock.adjust(Duration.seconds(1));
+          yield* Deferred.await(windowOpened);
+
+          const report = yield* Queue.take(startReports);
+          assert.equal(report.slowStart, false);
+          assert.equal(report.migrationNoticeShown, true);
+          assert.equal(report.migrationsRun, 2);
+          assert.equal(report.migrationDurationMs, 64509);
+          assert.equal(report.slowestMigrationId, 126);
+          assert.equal(report.slowestMigrationMs, 64500);
         }).pipe(Effect.provide(Layer.merge(TestClock.layer(), managerLayer)));
       }),
   );
 
-  it.effect("starts the longer wait only once a notice that holds the app has been answered", () =>
-    Effect.gen(function* () {
-      // As on macOS, where the box holds the main process until answered.
-      const noticeShown = yield* Deferred.make<void>();
-      const answerKeepWaiting = yield* Deferred.make<void>();
-      const windowOpened = yield* Deferred.make<void>();
-      const answersReadiness = yield* Ref.make(false);
-      const terminations = yield* Ref.make(0);
-      const failurePrompts = yield* Ref.make(0);
-
-      const spawnerLayer = Layer.succeed(
-        ChildProcessSpawner.ChildProcessSpawner,
-        ChildProcessSpawner.make(() =>
-          Effect.gen(function* () {
-            const scope = yield* Scope.Scope;
-            const closed = yield* Deferred.make<void>();
-            const close = Ref.update(terminations, (count) => count + 1).pipe(
-              Effect.andThen(Deferred.succeed(closed, void 0)),
-              Effect.asVoid,
-            );
-            yield* Scope.addFinalizer(scope, close);
-            return makeProcess({
-              exitCode: Deferred.await(closed).pipe(Effect.as(ChildProcessSpawner.ExitCode(0))),
-              kill: () => close,
-            });
-          }),
-        ),
-      );
-
-      const managerLayer = makeManagerLayer({
-        spawnerLayer,
-        httpClientLayer: httpClientLayer((request) =>
-          Effect.flatMap(Ref.get(answersReadiness), (ready) =>
-            ready ? Effect.succeed(responseForRequest(request, 200)) : Effect.never,
-          ),
-        ),
-        startupFailurePrompt: {
-          migrationNoticeClosesItself: false,
-          handle: () =>
-            Ref.update(failurePrompts, (count) => count + 1).pipe(Effect.as("quit" as const)),
-          notifyStillStarting: Deferred.succeed(noticeShown, void 0).pipe(
-            Effect.andThen(Deferred.await(answerKeepWaiting)),
-          ),
-        },
-        desktopWindow: {
-          handleBackendReady: Deferred.succeed(windowOpened, void 0).pipe(Effect.asVoid),
-        },
-      });
-
-      yield* Effect.gen(function* () {
-        const manager = yield* DesktopBackendManager.DesktopBackendManager;
-        yield* manager.start;
-        yield* TestClock.adjust(Duration.minutes(1));
-        yield* Deferred.await(noticeShown);
-
-        // The box sits unanswered for far longer than the extra wait. The
-        // backend got ready behind it; that time must not count against it.
-        yield* Ref.set(answersReadiness, true);
-        yield* TestClock.adjust(Duration.minutes(10));
-        assert.equal(yield* Ref.get(terminations), 0);
-        assert.equal(yield* Ref.get(failurePrompts), 0);
-
-        // Answered: the checks run again and find it ready.
-        yield* Deferred.succeed(answerKeepWaiting, void 0);
-        yield* TestClock.adjust(Duration.seconds(2));
-        yield* Deferred.await(windowOpened);
-        assert.equal(yield* Ref.get(terminations), 0);
-        assert.equal(yield* Ref.get(failurePrompts), 0);
-      }).pipe(Effect.provide(Layer.merge(TestClock.layer(), managerLayer)));
-    }),
-  );
-
-  it.effect("closes the still-starting notice when the slow backend dies under it", () =>
-    Effect.gen(function* () {
-      const noticeShown = yield* Deferred.make<void>();
-      const noticeClosed = yield* Deferred.make<void>();
-      const crash = yield* Deferred.make<void>();
-      const starts = yield* Ref.make(0);
-
-      const spawnerLayer = Layer.succeed(
-        ChildProcessSpawner.ChildProcessSpawner,
-        ChildProcessSpawner.make(() =>
-          Ref.updateAndGet(starts, (count) => count + 1).pipe(
-            Effect.map((start) =>
-              makeProcess({
-                // The first process hangs, then crashes; later ones just hang.
-                exitCode: (start === 1 ? Deferred.await(crash) : Effect.never).pipe(
-                  Effect.as(ChildProcessSpawner.ExitCode(1)),
-                ),
-              }),
-            ),
-          ),
-        ),
-      );
-
-      const managerLayer = makeManagerLayer({
-        spawnerLayer,
-        httpClientLayer: httpClientLayer(() => Effect.never),
-        startupFailurePrompt: {
-          notifyStillStarting: Deferred.succeed(noticeShown, void 0).pipe(
-            Effect.andThen(
-              Effect.never.pipe(
-                Effect.onInterrupt(() =>
-                  Deferred.succeed(noticeClosed, void 0).pipe(Effect.asVoid),
-                ),
-              ),
-            ),
-          ),
-        },
-      });
-
-      yield* Effect.gen(function* () {
-        const manager = yield* DesktopBackendManager.DesktopBackendManager;
-        yield* manager.start;
-        yield* TestClock.adjust(Duration.minutes(1));
-        yield* Deferred.await(noticeShown);
-
-        // The process exits on its own: its notice goes with it, and the
-        // ordinary restart takes over.
-        yield* Deferred.succeed(crash, void 0);
-        yield* Deferred.await(noticeClosed);
-        yield* TestClock.adjust(Duration.seconds(1));
-        assert.equal(yield* Ref.get(starts), 2);
-      }).pipe(Effect.provide(Layer.merge(TestClock.layer(), managerLayer)));
-    }),
-  );
-
-  // A first start whose backend sits in migration 50 of 51 until the test
-  // lets it answer readiness, with the notice and window recorded.
-  const makeMigratingBackend = (closesItself: boolean) =>
-    Effect.gen(function* () {
-      const noticeInfo = yield* Queue.unbounded<{
-        readonly migrationId: number;
-        readonly totalMigrations: number;
-      }>();
-      const noticeClosed = yield* Deferred.make<void>();
-      const windowOpened = yield* Deferred.make<void>();
-      const answersReadiness = yield* Ref.make(false);
-      const terminations = yield* Ref.make(0);
-
-      const spawnerLayer = Layer.succeed(
-        ChildProcessSpawner.ChildProcessSpawner,
-        ChildProcessSpawner.make(() =>
-          Effect.gen(function* () {
-            const scope = yield* Scope.Scope;
-            const closed = yield* Deferred.make<void>();
-            const close = Ref.update(terminations, (count) => count + 1).pipe(
-              Effect.andThen(Deferred.succeed(closed, void 0)),
-              Effect.asVoid,
-            );
-            yield* Scope.addFinalizer(scope, close);
-            return makeProcess({
-              stdout: Stream.make(
-                new TextEncoder().encode("[00:00:01.000] INFO (#42): Running all migrations...\n"),
-                new TextEncoder().encode(
-                  "[00:00:01.100] INFO (#42): Running migration 50_ProjectionTranscriptEventSequence (50 of 51)\n",
-                ),
-              ),
-              exitCode: Deferred.await(closed).pipe(Effect.as(ChildProcessSpawner.ExitCode(0))),
-              kill: () => close,
-            });
-          }),
-        ),
-      );
-
-      const managerLayer = makeManagerLayer({
-        spawnerLayer,
-        httpClientLayer: httpClientLayer((request) =>
-          Effect.flatMap(Ref.get(answersReadiness), (ready) =>
-            ready ? Effect.succeed(responseForRequest(request, 200)) : Effect.never,
-          ),
-        ),
-        startupFailurePrompt: {
-          migrationNoticeClosesItself: closesItself,
-          notifyMigrationInProgress: (info) =>
-            Queue.offer(noticeInfo, info).pipe(
-              Effect.andThen(
-                Effect.never.pipe(
-                  Effect.onInterrupt(() =>
-                    Deferred.succeed(noticeClosed, void 0).pipe(Effect.asVoid),
-                  ),
-                ),
-              ),
-            ),
-        },
-        desktopWindow: {
-          handleBackendReady: Deferred.succeed(windowOpened, void 0).pipe(Effect.asVoid),
-        },
-      });
-
-      return {
-        noticeInfo,
-        noticeClosed,
-        windowOpened,
-        answersReadiness,
-        terminations,
-        managerLayer,
-      };
-    });
-
   it.effect(
-    "shows the migration notice a few seconds into a first-start migration and keeps waiting past the deadline",
+    "re-arms a finite deadline after a long migration finishes so a subsequent hang still times out",
     () =>
       Effect.gen(function* () {
-        const {
-          noticeInfo,
-          noticeClosed,
-          windowOpened,
-          answersReadiness,
-          terminations,
-          managerLayer,
-        } = yield* makeMigratingBackend(true);
+        const output = yield* Queue.unbounded<Uint8Array>();
+        const promptReports =
+          yield* Queue.unbounded<DesktopStartupFailurePrompt.DesktopStartupFailureReport>();
+        const statusOpen = yield* Ref.make(false);
+
+        const spawnerLayer = Layer.succeed(
+          ChildProcessSpawner.ChildProcessSpawner,
+          ChildProcessSpawner.make(() =>
+            Effect.gen(function* () {
+              const scope = yield* Scope.Scope;
+              const closed = yield* Deferred.make<void>();
+              const close = Deferred.succeed(closed, void 0).pipe(Effect.asVoid);
+              yield* Scope.addFinalizer(scope, close);
+              return makeProcess({
+                stdout: Stream.fromQueue(output),
+                exitCode: Deferred.await(closed).pipe(Effect.as(ChildProcessSpawner.ExitCode(143))),
+                kill: () => close,
+              });
+            }),
+          ),
+        );
+
+        const managerLayer = makeManagerLayer({
+          spawnerLayer,
+          httpClientLayer: httpClientLayer(() => Effect.never),
+          startupFailurePrompt: {
+            handle: (report) => Queue.offer(promptReports, report).pipe(Effect.as("quit" as const)),
+          },
+          startupStatusWindow: {
+            show: () => Ref.set(statusOpen, true),
+            close: Ref.set(statusOpen, false),
+            isOpen: Ref.get(statusOpen),
+          },
+        });
 
         yield* Effect.gen(function* () {
           const manager = yield* DesktopBackendManager.DesktopBackendManager;
           yield* manager.start;
 
-          // A migration that ends within a few seconds never gets a dialog.
-          yield* TestClock.adjust(Duration.seconds(3));
-          assert.equal(yield* Queue.size(noticeInfo), 0);
+          yield* Queue.offer(
+            output,
+            new TextEncoder().encode(
+              "[00:00:01.000] INFO (#42): Running migration 126_DropRedundantIndexes (126 of 127) [step 1 of 1]\n",
+            ),
+          );
 
-          // One still running past that says why nothing is on screen yet.
-          yield* TestClock.adjust(Duration.seconds(2));
-          assert.deepEqual(yield* Queue.take(noticeInfo), {
-            migrationId: 50,
-            totalMigrations: 51,
-          });
-
-          // The 60s budget elapses while migration 50 of 51 is still running.
-          // The backend is busy, not hung, so it must survive the deadline,
-          // and the notice already on screen is not shown a second time.
+          // Crosses 60s while migrating -> stays alive and re-arms a finite 60s check.
           yield* TestClock.adjust(Duration.minutes(1));
-          assert.equal(yield* Ref.get(terminations), 0);
-          assert.equal(yield* Queue.size(noticeInfo), 0);
+          assert.equal(yield* Queue.size(promptReports), 0);
 
-          // Once the migration finishes the backend answers, and the notice
-          // closes itself instead of outliving the wait.
-          yield* Ref.set(answersReadiness, true);
-          yield* TestClock.adjust(Duration.seconds(2));
-          yield* Deferred.await(windowOpened);
-          yield* Deferred.await(noticeClosed);
-          assert.equal(yield* Ref.get(terminations), 0);
-          assert.isTrue((yield* manager.snapshot).ready);
+          // Migration finishes, then backend hangs before HTTP readiness.
+          yield* Queue.offer(
+            output,
+            new TextEncoder().encode(
+              "[00:01:05.000] INFO (#42): Finished migration 126_DropRedundantIndexes in 64s (64000ms, CPU 800ms)\n" +
+                "[00:01:05.001] INFO (#42): Migrations ran successfully in 64s\n",
+            ),
+          );
+          yield* TestClock.adjust(Duration.seconds(1));
+
+          // Re-armed 60s deadline + 4m slow-start grace elapse -> fails cleanly.
+          yield* TestClock.adjust(Duration.minutes(1));
+          assert.equal(yield* Queue.size(promptReports), 0);
+          yield* TestClock.adjust(Duration.minutes(4));
+          const report = yield* Queue.take(promptReports);
+          assert.equal(report.failureKind, "readiness-timeout");
+          assert.isFalse(yield* Ref.get(statusOpen));
         }).pipe(Effect.provide(Layer.merge(TestClock.layer(), managerLayer)));
       }),
   );
 
-  it.effect("leaves a notice that cannot close itself to the readiness deadline", () =>
+  it.effect("preserves committed migration telemetry across an automatic startup retry", () =>
     Effect.gen(function* () {
-      const { noticeInfo, answersReadiness, terminations, windowOpened, managerLayer } =
-        yield* makeMigratingBackend(false);
+      const startReports = yield* Queue.unbounded<DesktopCrashReport.DesktopBackendStartedReport>();
+      const windowOpened = yield* Deferred.make<void>();
+      let attempt = 0;
+
+      const spawnerLayer = Layer.succeed(
+        ChildProcessSpawner.ChildProcessSpawner,
+        ChildProcessSpawner.make(() =>
+          Effect.gen(function* () {
+            attempt += 1;
+            if (attempt === 1) {
+              return makeProcess({
+                stdout: Stream.make(
+                  new TextEncoder().encode(
+                    "[00:00:00.500] INFO (#42): Running migration 126_DropRedundantIndexes (126 of 127) [step 1 of 1]\n" +
+                      "[00:00:05.500] INFO (#42): Finished migration 126_DropRedundantIndexes in 5s (5000ms, CPU 500ms)\n",
+                  ),
+                ),
+                exitCode: Effect.sleep(Duration.millis(100)).pipe(
+                  Effect.as(ChildProcessSpawner.ExitCode(1)),
+                ),
+              });
+            }
+            const scope = yield* Scope.Scope;
+            const closed = yield* Deferred.make<void>();
+            const close = Deferred.succeed(closed, void 0).pipe(Effect.asVoid);
+            yield* Scope.addFinalizer(scope, close);
+            return makeProcess({
+              stdout: Stream.make(
+                new TextEncoder().encode(
+                  "[00:00:06.000] INFO (#42): Migrations ran successfully\n",
+                ),
+              ),
+              exitCode: Deferred.await(closed).pipe(Effect.as(ChildProcessSpawner.ExitCode(0))),
+              kill: () => close,
+            });
+          }),
+        ),
+      );
+
+      const managerLayer = makeManagerLayer({
+        spawnerLayer,
+        httpClientLayer: httpClientLayer((request) =>
+          attempt >= 2 ? Effect.succeed(responseForRequest(request, 200)) : Effect.never,
+        ),
+        crashReport: {
+          reportBackendStarted: (report) => Queue.offer(startReports, report).pipe(Effect.asVoid),
+        },
+        desktopWindow: {
+          handleBackendReady: Deferred.succeed(windowOpened, void 0).pipe(Effect.asVoid),
+        },
+      });
 
       yield* Effect.gen(function* () {
         const manager = yield* DesktopBackendManager.DesktopBackendManager;
         yield* manager.start;
-
-        // As on macOS: a box that would hold startup until answered is not
-        // shown a few seconds in.
-        yield* TestClock.adjust(Duration.seconds(10));
-        assert.equal(yield* Queue.size(noticeInfo), 0);
-
-        // Still migrating at the deadline: keep waiting, and say so once.
-        yield* TestClock.adjust(Duration.minutes(1));
-        assert.deepEqual(yield* Queue.take(noticeInfo), {
-          migrationId: 50,
-          totalMigrations: 51,
-        });
-        assert.equal(yield* Ref.get(terminations), 0);
-
-        yield* Ref.set(answersReadiness, true);
         yield* TestClock.adjust(Duration.seconds(2));
         yield* Deferred.await(windowOpened);
-        assert.isTrue((yield* manager.snapshot).ready);
+
+        const report = yield* Queue.take(startReports);
+        assert.equal(report.attempts, 2);
+        assert.equal(report.migrationsRun, 1);
+        assert.equal(report.migrationDurationMs, 5000);
+        assert.equal(report.slowestMigrationId, 126);
+        assert.equal(report.slowestMigrationMs, 5000);
       }).pipe(Effect.provide(Layer.merge(TestClock.layer(), managerLayer)));
     }),
+  );
+
+  it.effect(
+    "still opens the status window at 8s when a quick migration finished under 2s before a slow startup",
+    () =>
+      Effect.gen(function* () {
+        const statusUpdates =
+          yield* Queue.unbounded<DesktopStartupStatusWindow.StartupStatusUpdate>();
+        const statusOpen = yield* Ref.make(false);
+
+        const spawnerLayer = Layer.succeed(
+          ChildProcessSpawner.ChildProcessSpawner,
+          ChildProcessSpawner.make(() =>
+            Effect.gen(function* () {
+              const scope = yield* Scope.Scope;
+              const closed = yield* Deferred.make<void>();
+              const close = Deferred.succeed(closed, void 0).pipe(Effect.asVoid);
+              yield* Scope.addFinalizer(scope, close);
+              return makeProcess({
+                stdout: Stream.make(
+                  new TextEncoder().encode(
+                    "[00:00:00.100] INFO (#42): Running migration 127_ProjectionRoomMainParticipant (127 of 127) [step 1 of 1]\n" +
+                      "[00:00:00.150] INFO (#42): Finished migration 127_ProjectionRoomMainParticipant in 50ms (50ms, CPU 10ms)\n" +
+                      "[00:00:00.160] INFO (#42): Migrations ran successfully in 60ms\n",
+                  ),
+                ),
+                exitCode: Deferred.await(closed).pipe(Effect.as(ChildProcessSpawner.ExitCode(0))),
+                kill: () => close,
+              });
+            }),
+          ),
+        );
+
+        const managerLayer = makeManagerLayer({
+          spawnerLayer,
+          httpClientLayer: httpClientLayer(() => Effect.never),
+          startupStatusWindow: {
+            show: (update) =>
+              Ref.set(statusOpen, true).pipe(
+                Effect.andThen(Queue.offer(statusUpdates, update)),
+                Effect.asVoid,
+              ),
+            isOpen: Ref.get(statusOpen),
+          },
+        });
+
+        yield* Effect.gen(function* () {
+          const manager = yield* DesktopBackendManager.DesktopBackendManager;
+          yield* manager.start;
+
+          // Under 8s: quick migration stayed below the 2s threshold, so nothing opened yet.
+          yield* TestClock.adjust(Duration.seconds(7));
+          assert.isFalse(yield* Ref.get(statusOpen));
+
+          // Past 8s: the slow-start threshold opens the status window in finalizing mode.
+          yield* TestClock.adjust(Duration.seconds(2));
+          assert.isTrue(yield* Ref.get(statusOpen));
+          const shown = yield* Queue.take(statusUpdates);
+          assert.equal(shown.mode, "finalizing");
+
+          yield* manager.stop();
+        }).pipe(Effect.provide(Layer.merge(TestClock.layer(), managerLayer)));
+      }),
   );
 
   it.effect("keeps restarting without a prompt once the backend has been ready", () =>

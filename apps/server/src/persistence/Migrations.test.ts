@@ -1,8 +1,22 @@
-import { assert, it } from "@effect/vitest";
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
+
+import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import { runMigrations } from "./Migrations.ts";
+import {
+  DEFAULT_SQLITE_CACHE_SIZE_KIB,
+  WHOLE_TABLE_MIGRATION_IDS,
+  migrationEntries,
+  resolveMigrationCacheSizeKiB,
+  resolveMigrationMmapBytes,
+  runMigrations,
+} from "./Migrations.ts";
 import * as NodeSqliteClient from "./NodeSqliteClient.ts";
 
 it.layer(NodeSqliteClient.layerMemory())("runMigrations", (it) => {
@@ -28,7 +42,7 @@ it.layer(NodeSqliteClient.layerMemory())("runMigrations", (it) => {
         yield* runMigrations({ toMigrationInclusive: 67, readAhead });
         assert.deepStrictEqual(reads, []);
 
-        // 068, 070 and 099 each read a whole table.
+        // 068, 070, 099 and 126 each read a whole table or large index B-tree.
         yield* runMigrations({ readAhead });
         assert.deepStrictEqual(reads, [false]);
 
@@ -36,6 +50,34 @@ it.layer(NodeSqliteClient.layerMemory())("runMigrations", (it) => {
         yield* runMigrations({ readAhead });
         assert.deepStrictEqual(reads, [false]);
       }),
+  );
+
+  it.effect(
+    "reads the file ahead before migration 126 when catching up from 125 and restores pragmas afterward",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* runMigrations({ toMigrationInclusive: 125 });
+
+        let readAheadCalls = 0;
+        yield* runMigrations({
+          readAhead: Effect.sync(() => {
+            readAheadCalls += 1;
+            return {
+              status: "skipped-large" as const,
+              fileBytes: 10 * 1024 * 1024 * 1024,
+              totalMemoryBytes: 16 * 1024 * 1024 * 1024,
+            };
+          }),
+        });
+
+        assert.equal(readAheadCalls, 1);
+
+        const [cacheRow] = yield* sql<{ readonly cache_size: number }>`PRAGMA cache_size`;
+        const [mmapRow] = yield* sql<{ readonly mmap_size: number }>`PRAGMA mmap_size`;
+        assert.equal(cacheRow?.cache_size, -DEFAULT_SQLITE_CACHE_SIZE_KIB);
+        assert.equal(mmapRow?.mmap_size ?? 0, 0);
+      }).pipe(Effect.provide(NodeSqliteClient.layerMemory())),
   );
 
   it.effect("drops redundant indexes in migration 126 while keeping active ordering indexes", () =>
@@ -88,4 +130,144 @@ it.layer(NodeSqliteClient.layerMemory())("runMigrations", (it) => {
       );
     }),
   );
+});
+
+describe("migration runner concurrency and guards", () => {
+  it.live(
+    "continues through the requested target when another connection already committed an earlier step",
+    () =>
+      Effect.gen(function* () {
+        const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "tl-migrations-race-"));
+        const dbPath = NodePath.join(tempDir, "state.sqlite");
+        const latestId = migrationEntries[migrationEntries.length - 1]![0];
+        try {
+          // Bring the DB to 125 first.
+          yield* runMigrations({ toMigrationInclusive: 125 }).pipe(
+            Effect.provide(NodeSqliteClient.layer({ filename: dbPath })),
+          );
+
+          // Simulate runner A committing 126 while runner B starts from 125:
+          // runner B must skip 126 and still apply 127 instead of returning early.
+          const [appliedA, appliedB] = yield* Effect.all(
+            [
+              runMigrations({ toMigrationInclusive: 126 }).pipe(
+                Effect.provide(NodeSqliteClient.layer({ filename: dbPath })),
+              ),
+              runMigrations().pipe(Effect.provide(NodeSqliteClient.layer({ filename: dbPath }))),
+            ],
+            { concurrency: "unbounded" },
+          );
+
+          const recorded = yield* Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            return yield* sql<{ readonly migration_id: number }>`
+              SELECT migration_id FROM effect_sql_migrations ORDER BY migration_id ASC
+            `;
+          }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: dbPath, readonly: true })));
+
+          assert.equal(recorded[recorded.length - 1]?.migration_id, latestId);
+          assert.isTrue(
+            appliedA.some(([id]) => id === 126) || appliedB.some(([id]) => id === 126),
+            "expected one runner to apply 126",
+          );
+          assert.isTrue(
+            appliedB.some(([id]) => id === latestId),
+            `expected full runner to reach ${latestId}`,
+          );
+        } finally {
+          NodeFS.rmSync(tempDir, { recursive: true, force: true });
+        }
+      }),
+  );
+
+  it.live(
+    "retries writer lock contention when another process holds SQLite busy past busy_timeout",
+    () =>
+      Effect.gen(function* () {
+        const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "tl-migrations-busy-"));
+        const dbPath = NodePath.join(tempDir, "state.sqlite");
+        const latestId = migrationEntries[migrationEntries.length - 1]![0];
+        const blocker = new DatabaseSync(dbPath);
+        try {
+          yield* runMigrations({ toMigrationInclusive: 125 }).pipe(
+            Effect.provide(NodeSqliteClient.layer({ filename: dbPath })),
+          );
+
+          // Hold a write transaction on a separate connection longer than
+          // the runner's short busy_timeout, then release it.
+          blocker.exec("BEGIN IMMEDIATE");
+
+          const runnerFiber = yield* Effect.forkChild(
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              yield* sql`PRAGMA busy_timeout = 25;`;
+              return yield* runMigrations();
+            }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: dbPath }))),
+          );
+
+          yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 120)));
+          blocker.exec("COMMIT");
+
+          const applied = yield* Fiber.join(runnerFiber);
+          assert.isTrue(applied.some(([id]) => id === 126));
+          assert.isTrue(applied.some(([id]) => id === latestId));
+        } finally {
+          blocker.close();
+          NodeFS.rmSync(tempDir, { recursive: true, force: true });
+        }
+      }),
+  );
+
+  it("clamps temporary migration cache_size and mmap_size safely", () => {
+    assert.equal(resolveMigrationCacheSizeKiB(4 * 1024 ** 3), 131_072);
+    assert.equal(resolveMigrationCacheSizeKiB(512 * 1024 ** 2), DEFAULT_SQLITE_CACHE_SIZE_KIB);
+    assert.equal(resolveMigrationMmapBytes(10 * 1024 ** 3, 16 * 1024 ** 3), 2 * 1024 * 1024 * 1024);
+    assert.equal(resolveMigrationMmapBytes(3 * 1024 ** 3, 4 * 1024 ** 3), 1024 * 1024 * 1024);
+  });
+
+  it("lists every heavy large-table migration in WHOLE_TABLE_MIGRATION_IDS", () => {
+    const migrationsDir = NodePath.resolve(
+      NodePath.dirname(fileURLToPath(import.meta.url)),
+      "Migrations",
+    );
+    // Migrations that intentionally touch large tables only via selective indexed lookups
+    // (or create empty initial tables in 1..5).
+    const indexedOrInitialAllowlist = new Set([1, 2, 3, 4, 5, 77]);
+    const heavyStatementPattern =
+      /\b(?:CREATE\s+(?:UNIQUE\s+)?INDEX|DROP\s+INDEX|UPDATE|DELETE\s+FROM|INSERT\s+INTO[^;`]*?SELECT)\b[^;`]*\b(?:(?:orchestration_events|projection_thread_activities|projection_thread_messages|orchestration_command_receipts|checkpoint_diff_blobs)\b|(?:idx_orch_|idx_projection_thread_activities_|idx_projection_thread_messages_)\w+)/i;
+
+    // Self-check: ensure the detector catches migration 126's actual DROP INDEX SQL.
+    const migration126Source = NodeFS.readFileSync(
+      NodePath.join(migrationsDir, "126_DropRedundantIndexes.ts"),
+      "utf8",
+    )
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/\/\/[^\n]*/g, "");
+    assert.isTrue(
+      heavyStatementPattern.test(migration126Source),
+      "guard pattern must match 126_DropRedundantIndexes.ts",
+    );
+
+    const missing: Array<string> = [];
+    for (const [id, name] of migrationEntries) {
+      if (indexedOrInitialAllowlist.has(id) || WHOLE_TABLE_MIGRATION_IDS.has(id)) continue;
+      const prefix = `${String(id).padStart(3, "0")}_`;
+      const fileName = NodeFS.readdirSync(migrationsDir).find(
+        (entry) => entry.startsWith(prefix) && entry.endsWith(".ts") && !entry.endsWith(".test.ts"),
+      );
+      if (!fileName) continue;
+      const source = NodeFS.readFileSync(NodePath.join(migrationsDir, fileName), "utf8");
+      // Strip block comments and line comments so doc mentions do not false-positive.
+      const withoutComments = source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
+      if (heavyStatementPattern.test(withoutComments)) {
+        missing.push(`${id}_${name}`);
+      }
+    }
+
+    assert.deepStrictEqual(
+      missing,
+      [],
+      `Migrations touching large tables or indexes must be added to WHOLE_TABLE_MIGRATION_IDS (or explicitly allowlisted if purely indexed): ${missing.join(", ")}`,
+    );
+  });
 });

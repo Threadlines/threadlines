@@ -12,11 +12,13 @@ Threadlines sends product and reliability events such as:
 
 - app/server startup heartbeat;
 - in the desktop app, how long its background service took to answer after
-  the app started it, in milliseconds, how many tries that took, and whether
-  it was slow enough to show the "still starting" notice; and if the
-  background service fails to start, the failure kind, attempts, exit code,
-  reason, and the last 2,000 characters of startup output (with your home
-  folder path and common credential shapes scrubbed out first);
+  the app started it, in milliseconds, how many tries that took, whether it
+  outlasted the readiness deadline, whether the database-update status window
+  appeared, how many database migrations ran, their total duration, and the
+  slowest migration's numeric id and duration; and if the background service
+  fails to start, the failure kind, attempts, exit code, reason, and the last
+  2,000 characters of startup output (with your home folder path and common
+  credential shapes scrubbed out first);
 - whether each coding agent (Codex, Claude, and the other supported agents) is
   turned on, installed, and signed in (yes, no, or unknown), and whether its
   startup check timed out. Community agents are answered together, as whether

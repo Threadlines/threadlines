@@ -5,6 +5,14 @@ import * as Ref from "effect/Ref";
 
 export interface DesktopStateShape {
   readonly backendReady: Ref.Ref<boolean>;
+  /**
+   * True once the main window has been created in this app session. Before then,
+   * closing the temporary startup status window programmatically must not let
+   * `window-all-closed` quit the app before a startup failure prompt can show.
+   */
+  readonly mainWindowOpened: Ref.Ref<boolean>;
+  /** True while the fatal startup-failure dialog is up (so activate won't reopen the status window). */
+  readonly startupFailurePromptOpen: Ref.Ref<boolean>;
   readonly quitting: Ref.Ref<boolean>;
   /**
    * Threads running on this computer's own server, as the page last reported.
@@ -40,6 +48,8 @@ export const layer = Layer.effect(
   DesktopState,
   Effect.all({
     backendReady: Ref.make(false),
+    mainWindowOpened: Ref.make(false),
+    startupFailurePromptOpen: Ref.make(false),
     quitting: Ref.make(false),
     localRunningThreadCount: Ref.make(0),
     activeScheduledTaskCount: Ref.make(0),
