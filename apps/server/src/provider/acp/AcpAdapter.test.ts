@@ -1,7 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import * as path from "node:path";
 import * as os from "node:os";
-import { chmod, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, symlink, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -30,10 +30,19 @@ import {
 import { ServerConfig } from "../../config.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import { isProcessRunning } from "../testAgentProcess.ts";
+import { FILE_LINK_INSTRUCTIONS } from "../fileLinkInstructions.ts";
 import { PROJECT_BRIEF_CLEARED_NOTE } from "../projectBriefPreface.ts";
 import { PROJECT_NOTE_WRITE_INSTRUCTION } from "../../projectContext/projectNotesAccess.ts";
+import { ensurePageAssetsDir, PAGE_ASSETS_DIR_NAME } from "../../pages/PageStore.ts";
 import type { UsageLedgerEntry } from "../../usage/usageLedger.ts";
-import { type AcpAdapterShape, acpDiffFileChanges, makeAcpAdapter } from "./AcpAdapter.ts";
+import {
+  type AcpAdapterShape,
+  acpDiffFileChanges,
+  buildAcpSystemPromptAppend,
+  makeAcpAdapter,
+  PROJECT_BRIEF_SUPERSEDED_NOTE,
+} from "./AcpAdapter.ts";
+import { antigravitySupportsSystemPromptAppend } from "./AntigravityAcpSupport.ts";
 import { discoverAcpModels } from "./AcpProvider.ts";
 import { CURSOR_ACP_DESCRIPTOR } from "./CursorAcpSupport.ts";
 const decodeCursorSettings = Schema.decodeSync(CursorSettings);
@@ -2384,6 +2393,268 @@ it.effect(
       Effect.provide(
         ServerConfig.layerTest(process.cwd(), {
           prefix: "threadlines-acp-machine-suggestions-test-",
+        }).pipe(Layer.provideMerge(NodeServices.layer)),
+      ),
+    ),
+);
+
+it.effect(
+  "sends standing instructions via systemPromptAppend and page assets via additionalDirectories when advertised, and falls back otherwise",
+  () =>
+    Effect.gen(function* () {
+      const tempDir = yield* Effect.promise(() =>
+        mkdtemp(path.join(os.tmpdir(), "acp-system-prompt-")),
+      );
+      const requestLogPath = path.join(tempDir, "requests.ndjson");
+      const argvLogPath = path.join(tempDir, "argv.txt");
+      yield* Effect.promise(() => writeFile(requestLogPath, "", "utf8"));
+
+      const supportedBinary = yield* Effect.promise(() =>
+        makeProbeWrapper(requestLogPath, argvLogPath, {
+          T3_ACP_ADVERTISE_HTTP_MCP: "1",
+          T3_ACP_ADVERTISE_RESUME: "1",
+          T3_ACP_ADVERTISE_ADDITIONAL_DIRECTORIES: "1",
+          T3_ACP_ADVERTISE_SYSTEM_PROMPT_APPEND: "1",
+        }),
+      );
+      const legacyBinary = yield* Effect.promise(() =>
+        makeProbeWrapper(requestLogPath, argvLogPath, {
+          T3_ACP_ADVERTISE_HTTP_MCP: "1",
+        }),
+      );
+
+      const antigravityStyleDescriptor = {
+        ...CURSOR_ACP_DESCRIPTOR,
+        systemPromptAppend: {
+          previewPanelProvider: "antigravity" as const,
+          mcpToolPrefix: (serverName: string) => `mcp_${serverName}_`,
+          buildSessionMeta: (
+            initializeResult: Parameters<typeof antigravitySupportsSystemPromptAppend>[0],
+            append: string,
+          ) =>
+            antigravitySupportsSystemPromptAppend(initializeResult) && append.trim().length > 0
+              ? { antigravity: { systemPrompt: { append } } }
+              : undefined,
+        },
+      };
+
+      const runOneTurn = (
+        adapter: AcpAdapterShape,
+        threadId: ThreadId,
+        startInput: {
+          readonly cwd?: string;
+          readonly prompt?: string;
+          readonly projectInstructions?: string;
+          readonly resumeCursor?: unknown;
+          readonly agentPages?: boolean;
+          readonly commandRequests?: boolean;
+          readonly deviceTools?: boolean;
+          readonly roomTools?: boolean;
+          readonly scheduleTools?: boolean;
+        },
+      ) =>
+        Effect.gen(function* () {
+          const { cwd = process.cwd(), prompt = "hello mock", ...rest } = startInput;
+          yield* adapter.startSession({
+            provider: ProviderDriverKind.make("cursor"),
+            threadId,
+            cwd,
+            runtimeMode: "full-access",
+            ...rest,
+          });
+          const done = yield* adapter.streamEvents.pipe(
+            Stream.takeUntil((event) => event.type === "turn.completed"),
+            Stream.runDrain,
+            Effect.forkChild,
+          );
+          yield* adapter.sendTurn({ threadId, input: prompt, attachments: [] });
+          yield* Fiber.join(done);
+          const cursor = (yield* adapter.listSessions()).find(
+            (session) => session.threadId === threadId,
+          )?.resumeCursor;
+          yield* adapter.stopSession(threadId);
+          return cursor;
+        });
+
+      const supportedAdapter = yield* makeAcpAdapter(
+        antigravityStyleDescriptor,
+        decodeCursorSettings({ enabled: true, binaryPath: supportedBinary }),
+      );
+      const legacyAdapter = yield* makeAcpAdapter(
+        antigravityStyleDescriptor,
+        decodeCursorSettings({ enabled: true, binaryPath: legacyBinary }),
+      );
+      const threadId = ThreadId.make("acp-system-prompt-thread");
+      const briefV1 = "Use vp for every test run.";
+      const briefV2 = "Use vp for every test run. Always check dark mode.";
+      const briefWithNotes = `${briefV1}\n\n${PROJECT_NOTE_WRITE_INSTRUCTION}`;
+
+      const cursorAfterNew = yield* runOneTurn(supportedAdapter, threadId, {
+        projectInstructions: briefV1,
+        agentPages: true,
+        commandRequests: true,
+        deviceTools: true,
+        roomTools: true,
+        scheduleTools: true,
+      });
+
+      yield* runOneTurn(supportedAdapter, threadId, {
+        projectInstructions: briefV2,
+        resumeCursor: cursorAfterNew,
+        agentPages: true,
+      });
+
+      // Real legacy session (older CLI without `systemPrompt.append`) starts
+      // with brief + project notes in Turn 1, then upgrades to the newer CLI:
+      // 1) Brief cleared while `projectNotes` instruction remains, with `/plan`
+      //    as the first prompt: `_meta` immediately supersedes the Turn-1 brief.
+      // 2) Notes turned off too (empty instructions): `_meta` carries the
+      //    cleared note immediately without deferring to a user-message preface.
+      const legacyThreadId = ThreadId.make("acp-legacy-upgrade-thread");
+      const legacyCursor = yield* runOneTurn(legacyAdapter, legacyThreadId, {
+        projectInstructions: briefWithNotes,
+        roomTools: true,
+        agentPages: true,
+      });
+      const upgradedNotesOnlyCursor = yield* runOneTurn(supportedAdapter, legacyThreadId, {
+        projectInstructions: PROJECT_NOTE_WRITE_INSTRUCTION,
+        resumeCursor: legacyCursor,
+        roomTools: true,
+        prompt: "/plan refactor auth",
+      });
+      yield* runOneTurn(supportedAdapter, legacyThreadId, {
+        resumeCursor: upgradedNotesOnlyCursor,
+      });
+
+      // Symlinked cwd pointing to the thread's page assets folder: must not
+      // duplicate the workspace root in `additionalDirectories`.
+      const symlinkThreadId = ThreadId.make("acp-symlink-cwd-thread");
+      const realAssetsDir = yield* ensurePageAssetsDir(symlinkThreadId);
+      const symlinkCwd = path.join(tempDir, "assets-link");
+      yield* Effect.promise(() => symlink(realAssetsDir, symlinkCwd, "dir"));
+      yield* runOneTurn(supportedAdapter, symlinkThreadId, {
+        cwd: symlinkCwd,
+        agentPages: true,
+      });
+
+      const logged = yield* Effect.promise(() => readJsonLines(requestLogPath));
+      const newSessions = logged.filter((entry) => entry.method === "session/new");
+      const resumeSessions = logged.filter((entry) => entry.method === "session/resume");
+      const prompts = logged
+        .filter((entry) => entry.method === "session/prompt")
+        .map((entry) =>
+          (entry.params as { prompt: Array<{ text?: string }> }).prompt
+            .map((part) => part.text ?? "")
+            .join(""),
+        );
+
+      assert.equal(newSessions.length, 3);
+      const supportedNewParams = newSessions[0]!.params as {
+        readonly _meta?: {
+          readonly antigravity?: { readonly systemPrompt?: { readonly append?: string } };
+        };
+        readonly additionalDirectories?: ReadonlyArray<string>;
+      };
+      const appendNew = supportedNewParams._meta?.antigravity?.systemPrompt?.append ?? "";
+      assert.include(appendNew, "mcp_threadlines_browser_browser_snapshot");
+      assert.include(appendNew, "mcp_threadlines_pages_show_page");
+      assert.include(appendNew, "mcp_threadlines_commands_ask_user_to_run");
+      assert.include(appendNew, "mcp_threadlines_device_device_open");
+      assert.include(appendNew, "mcp_threadlines_room_schedule_create");
+      assert.include(appendNew, "mcp_threadlines_room_app_guide");
+      assert.include(appendNew, FILE_LINK_INSTRUCTIONS);
+      assert.isTrue(appendNew.endsWith(briefV1));
+
+      assert.equal(supportedNewParams.additionalDirectories?.length, 1);
+      assert.include(supportedNewParams.additionalDirectories![0]!, PAGE_ASSETS_DIR_NAME);
+      assert.notInclude(supportedNewParams.additionalDirectories![0]!, "attachments");
+
+      // Legacy fallback binary gets neither `_meta` nor `additionalDirectories`.
+      const legacyNewParams = newSessions[1]!.params as {
+        readonly _meta?: unknown;
+        readonly additionalDirectories?: unknown;
+      };
+      assert.isUndefined(legacyNewParams._meta);
+      assert.isUndefined(legacyNewParams.additionalDirectories);
+
+      // Symlinked cwd matching pageAssetsDir omits `additionalDirectories`.
+      const symlinkNewParams = newSessions[2]!.params as {
+        readonly additionalDirectories?: ReadonlyArray<string>;
+      };
+      assert.isUndefined(symlinkNewParams.additionalDirectories);
+
+      // Resumes:
+      // 0: normal resume with updated brief + agentPages
+      // 1: upgraded legacy session with brief cleared, notes kept -> superseded note in `_meta`
+      // 2: upgraded legacy session with instructions empty -> cleared note in `_meta`
+      assert.equal(resumeSessions.length, 3);
+      const resumeV2Params = resumeSessions[0]!.params as {
+        readonly _meta?: {
+          readonly antigravity?: { readonly systemPrompt?: { readonly append?: string } };
+        };
+        readonly additionalDirectories?: ReadonlyArray<string>;
+      };
+      assert.isTrue(
+        (resumeV2Params._meta?.antigravity?.systemPrompt?.append ?? "").endsWith(briefV2),
+      );
+      assert.equal(resumeV2Params.additionalDirectories?.length, 1);
+      assert.include(resumeV2Params.additionalDirectories![0]!, PAGE_ASSETS_DIR_NAME);
+
+      const resumeSupersededParams = resumeSessions[1]!.params as {
+        readonly _meta?: {
+          readonly antigravity?: { readonly systemPrompt?: { readonly append?: string } };
+        };
+        readonly additionalDirectories?: ReadonlyArray<string>;
+      };
+      const appendSuperseded =
+        resumeSupersededParams._meta?.antigravity?.systemPrompt?.append ?? "";
+      assert.include(appendSuperseded, PROJECT_BRIEF_SUPERSEDED_NOTE);
+      assert.isTrue(appendSuperseded.endsWith(PROJECT_NOTE_WRITE_INSTRUCTION));
+      assert.isUndefined(resumeSupersededParams.additionalDirectories);
+
+      const resumeClearedParams = resumeSessions[2]!.params as {
+        readonly _meta?: {
+          readonly antigravity?: { readonly systemPrompt?: { readonly append?: string } };
+        };
+      };
+      assert.isTrue(
+        (resumeClearedParams._meta?.antigravity?.systemPrompt?.append ?? "").endsWith(
+          PROJECT_BRIEF_CLEARED_NOTE,
+        ),
+      );
+
+      // Prompts: only the legacy binary prepends the brief to Turn 1; upgraded
+      // sessions deliver superseding/cleared instructions in `_meta`, so even
+      // `/plan` runs immediately with no preface.
+      assert.deepEqual(prompts, [
+        "hello mock",
+        "hello mock",
+        `${briefWithNotes}\n\nhello mock`,
+        "/plan refactor auth",
+        "hello mock",
+        "hello mock",
+      ]);
+
+      // Lockdown sends only file-link instructions (never brief or tool guides).
+      const lockdownAppend = buildAcpSystemPromptAppend({
+        lockdown: true,
+        previewPanelProvider: "antigravity",
+        mcpToolPrefix: (serverName) => `mcp_${serverName}_`,
+        browserAttached: true,
+        pageAssetsDir: "/tmp/page-assets/thread",
+        commandRequests: true,
+        deviceTools: true,
+        scheduleTools: true,
+        guide: true,
+        managedWorktree: true,
+        projectInstructions: briefV1,
+      });
+      assert.equal(lockdownAppend, FILE_LINK_INSTRUCTIONS);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), {
+          prefix: "threadlines-acp-system-prompt-test-",
         }).pipe(Layer.provideMerge(NodeServices.layer)),
       ),
     ),

@@ -1008,6 +1008,22 @@ export const validateAntigravityRuntime = (
       }),
   });
 
+/**
+ * Whether `initialize` advertised Antigravity's `_meta.antigravity.systemPrompt.append`
+ * capability (shipped in Antigravity CLI 1.5.20+).
+ */
+export function antigravitySupportsSystemPromptAppend(
+  response: EffectAcpSchema.InitializeResponse,
+): boolean {
+  const meta = response.agentCapabilities?._meta;
+  if (typeof meta !== "object" || meta === null) return false;
+  const antigravity = (meta as Record<string, unknown>).antigravity;
+  if (typeof antigravity !== "object" || antigravity === null) return false;
+  const systemPrompt = (antigravity as Record<string, unknown>).systemPrompt;
+  if (typeof systemPrompt !== "object" || systemPrompt === null) return false;
+  return (systemPrompt as Record<string, unknown>).append === true;
+}
+
 // ── Descriptor ───────────────────────────────────────────────────────
 
 const MANUAL_ONLY: ProviderMaintenanceCapabilities = {
@@ -1446,6 +1462,14 @@ export function makeAntigravityDescriptor(
       readState: (readInput) => readAntigravitySwarmState(paths.profileDir, readInput),
       readMemberTranscript: (readInput) =>
         readAntigravitySwarmMemberTranscript(paths.profileDir, readInput),
+    },
+    systemPromptAppend: {
+      previewPanelProvider: "antigravity",
+      mcpToolPrefix: (serverName) => `mcp_${serverName}_`,
+      buildSessionMeta: (initializeResult, append) =>
+        antigravitySupportsSystemPromptAppend(initializeResult) && append.trim().length > 0
+          ? { antigravity: { systemPrompt: { append } } }
+          : undefined,
     },
   };
 }

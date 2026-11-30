@@ -165,14 +165,14 @@ fixed order (oldest first), so the text changes only when a note does.
 
 ### Per provider
 
-| Provider   | Where it goes                                                                        | Survives a compaction    |
-| ---------- | ------------------------------------------------------------------------------------ | ------------------------ |
-| Claude     | after Threadlines' own text in `systemPrompt.append`                                 | yes                      |
-| Codex      | the thread's developer instructions at start and fork; a resume adds a changed brief | yes                      |
-| OpenCode   | the `threadlines` instructions entry                                                 | yes                      |
-| Pi         | the instructions file passed at launch                                               | yes                      |
-| Muse       | a preface on the first turn after a runtime start                                    | no, it is in the history |
-| ACP agents | ahead of the first prompt after a session start, in the generic core                 | no                       |
+| Provider   | Where it goes                                                                                                                                                     | Survives a compaction                  |
+| ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------- |
+| Claude     | after Threadlines' own text in `systemPrompt.append`                                                                                                              | yes                                    |
+| Codex      | the thread's developer instructions at start and fork; a resume adds a changed brief                                                                              | yes                                    |
+| OpenCode   | the `threadlines` instructions entry                                                                                                                              | yes                                    |
+| Pi         | the instructions file passed at launch                                                                                                                            | yes                                    |
+| Muse       | a preface on the first turn after a runtime start                                                                                                                 | no, it is in the history               |
+| ACP agents | session system prompt (`systemPromptAppend`) when supported (Antigravity 1.5.20+); otherwise ahead of the first prompt after a session start, in the generic core | yes when session-level; no for preface |
 
 - **One service builds the text, and `ProviderService` asks it.** The lookup sits where
   an adapter session is started, inside `ProviderService.startSession` and the recovery
