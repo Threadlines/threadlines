@@ -80,3 +80,9 @@ updates:
       time: "09:00"
       timezone: America/New_York
     open-pull-requests-limit: 5
+    groups:
+      # CodeQL rejects a workflow whose init and analyze steps are on different
+      # versions, so bump every github/codeql-action step together.
+      codeql-action:
+        patterns:
+          - "github/codeql-action*"
