@@ -275,7 +275,12 @@ interface Family {
   readonly perModel?: boolean;
 }
 
-const GEMINI: Family = { key: "gemini", label: "Gemini", models: ["Gemini"], gemini: true };
+const GEMINI: Family = {
+  key: "gemini",
+  label: "Gemini",
+  models: ["Gemini", "Orchestrator"],
+  gemini: true,
+};
 const SHARED_3P: Family = {
   key: "3p",
   label: "Claude & GPT",
@@ -1723,11 +1728,17 @@ export const makeAntigravityUsageReader = (
           if (!isGoogleMethod(input.method)) return undefined;
           const token = yield* readToken;
           if (token === undefined || reading?.key !== keyOf(token)) return undefined;
-          return usageLimitForModel(
-            reading.accountUsage,
-            yield* modelName(model),
-            yield* Clock.currentTimeMillis,
-          );
+          const resolvedName = yield* modelName(model);
+          const nowMs = yield* Clock.currentTimeMillis;
+          const direct = usageLimitForModel(reading.accountUsage, resolvedName, nowMs);
+          if (direct !== undefined) return direct;
+          // An Orchestrator preset runs its executor on the shared Gemini pool,
+          // so if a separate planner subfamily pool (e.g. Neon) still has room
+          // while shared Gemini is spent, fall back to the shared pool's reset.
+          if (/\borchestrator\b/iu.test(resolvedName) || /\borchestrator\b/iu.test(model)) {
+            return usageLimitForModel(reading.accountUsage, "Orchestrator", nowMs);
+          }
+          return undefined;
         }).pipe(Effect.catchCause(() => Effect.succeed(undefined))),
       claimBankedReset,
     } satisfies AntigravityUsageReader;
