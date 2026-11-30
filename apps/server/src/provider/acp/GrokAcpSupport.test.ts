@@ -204,6 +204,22 @@ describe("Grok launch", () => {
       "--no-leader",
       "stdio",
     ]);
+    expect(grokSpawnArgs({ runtimeMode: "auto-accept-edits" })).toEqual([
+      "--no-auto-update",
+      "--permission-mode",
+      "acceptEdits",
+      "agent",
+      "--no-leader",
+      "stdio",
+    ]);
+    expect(grokSpawnArgs({ runtimeMode: "auto" })).toEqual([
+      "--no-auto-update",
+      "--permission-mode",
+      "auto",
+      "agent",
+      "--no-leader",
+      "stdio",
+    ]);
     expect(grokSpawnArgs({ runtimeMode: "full-access" })).toEqual([
       "--no-auto-update",
       "agent",

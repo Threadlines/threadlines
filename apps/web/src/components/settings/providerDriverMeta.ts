@@ -106,7 +106,7 @@ export const PROVIDER_CLIENT_DEFINITIONS: readonly ProviderClientDefinition[] = 
     label: "Grok",
     icon: GrokIcon,
     settingsSchema: GrokSettings,
-    needs: "SuperGrok or X Premium, or xAI API key",
+    needs: "X Subscription or xAI API key",
   },
   {
     value: ProviderDriverKind.make("pi"),

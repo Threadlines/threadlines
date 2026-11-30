@@ -338,10 +338,260 @@ export function updateGrokSkillsIgnore(
   return `${trimmedSection}${eol}ignore = ${formattedArray}${trailing}${afterNext}`;
 }
 
+/** Parses a dotted TOML key/table path (handling bare, single-quoted, and double-quoted segments). */
+function parseTomlKeyPath(raw: string): ReadonlyArray<string> | null {
+  const segments: Array<string> = [];
+  let i = 0;
+  const skipWs = () => {
+    while (i < raw.length && /\s/.test(raw[i]!)) i += 1;
+  };
+  while (i < raw.length) {
+    skipWs();
+    if (i >= raw.length) break;
+    const ch = raw[i]!;
+    if (ch === "'") {
+      i += 1;
+      const start = i;
+      while (i < raw.length && raw[i] !== "'" && raw[i] !== "\n") i += 1;
+      if (raw[i] !== "'") return null;
+      segments.push(raw.slice(start, i));
+      i += 1;
+    } else if (ch === '"') {
+      i += 1;
+      const start = i;
+      let escaped = false;
+      while (i < raw.length) {
+        const cur = raw[i]!;
+        if (escaped) escaped = false;
+        else if (cur === "\\") escaped = true;
+        else if (cur === '"') break;
+        else if (cur === "\n") return null;
+        i += 1;
+      }
+      if (raw[i] !== '"') return null;
+      segments.push(decodeTomlBasicString(raw.slice(start, i)));
+      i += 1;
+    } else {
+      const start = i;
+      while (i < raw.length && /[A-Za-z0-9_-]/.test(raw[i]!)) i += 1;
+      if (i === start) return null;
+      segments.push(raw.slice(start, i));
+    }
+    skipWs();
+    if (i < raw.length) {
+      if (raw[i] !== ".") return null;
+      i += 1;
+    }
+  }
+  return segments.length > 0 ? segments : null;
+}
+
+function parseTomlStringValue(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (trimmed.length < 2) return null;
+  if (trimmed.startsWith("'") && trimmed.endsWith("'")) {
+    const inner = trimmed.slice(1, -1);
+    return inner.includes("'") || inner.includes("\n") ? null : inner;
+  }
+  if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    let escaped = false;
+    for (let i = 1; i < trimmed.length - 1; i += 1) {
+      const ch = trimmed[i]!;
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"' || ch === "\n") return null;
+    }
+    if (escaped) return null;
+    return decodeTomlBasicString(trimmed.slice(1, -1));
+  }
+  return null;
+}
+
+function parseTomlBooleanValue(raw: string): boolean | null {
+  const trimmed = raw.trim();
+  if (trimmed === "true") return true;
+  if (trimmed === "false") return false;
+  return null;
+}
+
+export interface GrokCompatSettings {
+  readonly cursorSkills?: boolean;
+  readonly cursorMcps?: boolean;
+  readonly claudeSkills?: boolean;
+  readonly claudeMcps?: boolean;
+  readonly claudeImported?: boolean;
+}
+
+export interface GrokTomlMcpServer {
+  readonly name: string;
+  readonly transport?: "http" | "stdio";
+  readonly detail?: string;
+  readonly disabled: boolean;
+}
+
+export interface GrokConfigTomlSummary {
+  readonly compat: GrokCompatSettings;
+  readonly mcpServers: ReadonlyArray<GrokTomlMcpServer>;
+  readonly disabledMcpServers: ReadonlyArray<string>;
+}
+
+/**
+ * Parses Grok's `config.toml` for `[compat.*]`, `[claude_compat] imported`,
+ * `[mcp_servers.<name>]`, and top-level `disabled_mcp_servers`. Supports both
+ * table-header form (`[mcp_servers.foo]`) and dotted-key form
+ * (`mcp_servers.foo.command = "..."`, `compat.cursor.skills = false`) while
+ * ignoring nested sub-tables such as `[mcp_servers.foo.env]`.
+ */
+export function parseGrokConfigToml(tomlText: string): GrokConfigTomlSummary {
+  const lineStarts: Array<number> = [0];
+  for (let i = 0; i < tomlText.length; i += 1) {
+    if (tomlText[i] === "\n") lineStarts.push(i + 1);
+  }
+  const lines = tomlText.split("\n");
+
+  const findNextSectionStart = (fromLine: number): number => {
+    for (let idx = fromLine; idx < lines.length; idx += 1) {
+      if (parseTomlTableHeader(stripTomlComment(lines[idx]!)) !== null) {
+        return lineStarts[idx]!;
+      }
+    }
+    return tomlText.length;
+  };
+
+  let cursorSkills: boolean | undefined;
+  let cursorMcps: boolean | undefined;
+  let claudeSkills: boolean | undefined;
+  let claudeMcps: boolean | undefined;
+  let claudeImported: boolean | undefined;
+  let disabledMcpServers: ReadonlyArray<string> = [];
+
+  const servers = new Map<
+    string,
+    {
+      name: string;
+      url?: string;
+      command?: string;
+      args: Array<string>;
+      disabled?: boolean;
+      enabled?: boolean;
+    }
+  >();
+
+  let currentSection: ReadonlyArray<string> = [];
+  let sectionEnd = findNextSectionStart(0);
+
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const stripped = stripTomlComment(lines[idx]!);
+    const trimmed = stripped.trim();
+    if (!trimmed) continue;
+    const header = parseTomlTableHeader(trimmed);
+    if (header !== null) {
+      currentSection = parseTomlKeyPath(header) ?? [];
+      sectionEnd = findNextSectionStart(idx + 1);
+      if (currentSection.length === 2 && currentSection[0] === "mcp_servers") {
+        const name = currentSection[1]!.trim();
+        if (name.length > 0 && !servers.has(name)) {
+          servers.set(name, { name, args: [] });
+        }
+      }
+      continue;
+    }
+
+    const eqIdx = stripped.indexOf("=");
+    if (eqIdx === -1) continue;
+    const keyPath = parseTomlKeyPath(stripped.slice(0, eqIdx));
+    if (!keyPath) continue;
+    const fullPath = [...currentSection, ...keyPath];
+    const rawValue = stripped.slice(eqIdx + 1);
+
+    if (fullPath.length === 1 && fullPath[0] === "disabled_mcp_servers") {
+      const valueStart = lineStarts[idx]! + eqIdx + 1;
+      const parsed = parseTomlStringArray(tomlText.slice(valueStart, sectionEnd));
+      if (parsed) {
+        disabledMcpServers = parsed.values.map((v) => v.trim()).filter((v) => v.length > 0);
+      }
+      continue;
+    }
+
+    if (fullPath.length === 2 && fullPath[0] === "claude_compat" && fullPath[1] === "imported") {
+      const boolVal = parseTomlBooleanValue(rawValue);
+      if (boolVal !== null) claudeImported = boolVal;
+      continue;
+    }
+
+    if (fullPath.length === 3 && fullPath[0] === "compat") {
+      const boolVal = parseTomlBooleanValue(rawValue);
+      if (boolVal === null) continue;
+      const [, vendor, surface] = fullPath;
+      if (vendor === "cursor" && surface === "skills") cursorSkills = boolVal;
+      else if (vendor === "cursor" && surface === "mcps") cursorMcps = boolVal;
+      else if (vendor === "claude" && surface === "skills") claudeSkills = boolVal;
+      else if (vendor === "claude" && surface === "mcps") claudeMcps = boolVal;
+      continue;
+    }
+
+    if (fullPath.length === 3 && fullPath[0] === "mcp_servers") {
+      const name = fullPath[1]!.trim();
+      const key = fullPath[2]!;
+      if (!name) continue;
+      let entry = servers.get(name);
+      if (!entry) {
+        entry = { name, args: [] };
+        servers.set(name, entry);
+      }
+      if (key === "url") {
+        const parsed = parseTomlStringValue(rawValue)?.trim();
+        if (parsed) entry.url = parsed;
+      } else if (key === "command") {
+        const parsed = parseTomlStringValue(rawValue)?.trim();
+        if (parsed) entry.command = parsed;
+      } else if (key === "args") {
+        const valueStart = lineStarts[idx]! + eqIdx + 1;
+        const parsed = parseTomlStringArray(tomlText.slice(valueStart, sectionEnd));
+        if (parsed) entry.args = parsed.values;
+      } else if (key === "disabled") {
+        const parsed = parseTomlBooleanValue(rawValue);
+        if (parsed !== null) entry.disabled = parsed;
+      } else if (key === "enabled") {
+        const parsed = parseTomlBooleanValue(rawValue);
+        if (parsed !== null) entry.enabled = parsed;
+      }
+    }
+  }
+
+  return {
+    compat: {
+      ...(cursorSkills !== undefined ? { cursorSkills } : {}),
+      ...(cursorMcps !== undefined ? { cursorMcps } : {}),
+      ...(claudeSkills !== undefined ? { claudeSkills } : {}),
+      ...(claudeMcps !== undefined ? { claudeMcps } : {}),
+      ...(claudeImported !== undefined ? { claudeImported } : {}),
+    },
+    mcpServers: [...servers.values()].map((entry) => {
+      const transport = entry.url ? "http" : entry.command ? "stdio" : undefined;
+      const detail =
+        entry.url ?? (entry.command ? [entry.command, ...entry.args].join(" ") : undefined);
+      const disabled = entry.disabled === true || entry.enabled === false;
+      return {
+        name: entry.name,
+        disabled,
+        ...(transport ? { transport } : {}),
+        ...(detail ? { detail } : {}),
+      };
+    }),
+    disabledMcpServers,
+  };
+}
+
+export function parseGrokMcpServers(tomlText: string): ReadonlyArray<GrokTomlMcpServer> {
+  return parseGrokConfigToml(tomlText).mcpServers;
+}
+
 export interface GrokIgnoreState {
   readonly rawEntries: ReadonlyArray<string>;
   readonly resolvedKeys: ReadonlySet<string>;
   readonly sharesMainConfig: boolean;
+  readonly configText: string | null;
 }
 
 async function resolveFileLinkAndHardLinkTarget(
@@ -403,6 +653,7 @@ export const readGrokIgnoreState = Effect.fn("otherProviderSkillToggles.readGrok
           rawEntries: [],
           resolvedKeys: new Set<string>(),
           sharesMainConfig: linkInfo.sharesMainConfig,
+          configText: null,
         };
       }
       const rawEntries = parseGrokSkillsIgnore(raw);
@@ -417,6 +668,7 @@ export const readGrokIgnoreState = Effect.fn("otherProviderSkillToggles.readGrok
         rawEntries,
         resolvedKeys,
         sharesMainConfig: linkInfo.sharesMainConfig,
+        configText: raw,
       };
     });
   },

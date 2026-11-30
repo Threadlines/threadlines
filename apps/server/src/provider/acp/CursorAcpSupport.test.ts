@@ -501,6 +501,7 @@ describe("buildCursorCapabilitiesFromConfigOptions", () => {
       createModelCapabilities({
         optionDescriptors: [
           selectDescriptor("reasoning", "Reasoning", [
+            { id: "none", label: "None" },
             { id: "low", label: "Low" },
             { id: "medium", label: "Medium", isDefault: true },
             { id: "high", label: "High" },
@@ -514,6 +515,61 @@ describe("buildCursorCapabilitiesFromConfigOptions", () => {
         ],
       }),
     );
+  });
+
+  it("reads thought_level thinking toggles and reasoning_effort with minimal", () => {
+    const configOptions = [
+      {
+        type: "select",
+        currentValue: "true",
+        options: [
+          { name: "Off", value: "false" },
+          { name: "On", value: "true" },
+        ],
+        category: "thought_level",
+        id: "thinking",
+        name: "Thinking",
+      },
+      {
+        type: "select",
+        currentValue: "high",
+        options: [
+          { name: "Minimal", value: "minimal" },
+          { name: "Low", value: "low" },
+          { name: "Medium", value: "medium" },
+          { name: "High", value: "high" },
+          { name: "Extra High", value: "xhigh" },
+        ],
+        category: "thought_level",
+        id: "reasoning_effort",
+        name: "Effort",
+      },
+    ] satisfies ReadonlyArray<EffectAcpSchema.SessionConfigOption>;
+
+    expect(buildCursorCapabilitiesFromConfigOptions(configOptions)).toEqual(
+      createModelCapabilities({
+        optionDescriptors: [
+          selectDescriptor("reasoning", "Effort", [
+            { id: "minimal", label: "Minimal" },
+            { id: "low", label: "Low" },
+            { id: "medium", label: "Medium" },
+            { id: "high", label: "High", isDefault: true },
+            { id: "xhigh", label: "Extra High" },
+          ]),
+          booleanDescriptor("thinking", "Thinking", true),
+        ],
+      }),
+    );
+
+    expect(
+      resolveCursorAcpConfigUpdates(configOptions, [
+        { id: "reasoning", value: "minimal" },
+        { id: "thinking", value: false },
+      ]),
+    ).toEqual([
+      { configId: "reasoning_effort", value: "minimal" },
+      { configId: "thinking", value: "false" },
+    ]);
   });
 
   it("detects boolean thinking toggles from model_config options", () => {
@@ -911,6 +967,32 @@ describe("parseCursorAboutOutput", () => {
       message:
         "Cursor Agent isn't signed in. Use Sign in, or run `cursor-agent login` in a terminal.",
     });
+  });
+
+  it("normalizes unified X Subscription tiers alongside legacy Cursor tiers", () => {
+    for (const [rawTier, expectedLabel] of [
+      ["SuperGrok", "Cursor SuperGrok Subscription"],
+      ["pro_plus", "Cursor Pro+ Subscription"],
+      ["Ultra", "Cursor Ultra Subscription"],
+      ["Plus", "Cursor Plus Subscription"],
+    ] as const) {
+      expect(
+        parseCursorAboutOutput({
+          code: 0,
+          stdout: JSON.stringify({
+            cliVersion: "2026.11.30-6facbbb",
+            subscriptionTier: rawTier,
+            userEmail: "dev@example.com",
+          }),
+          stderr: "",
+        }).auth,
+      ).toEqual({
+        status: "authenticated",
+        email: "dev@example.com",
+        type: rawTier,
+        label: expectedLabel,
+      });
+    }
   });
 });
 

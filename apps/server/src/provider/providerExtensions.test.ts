@@ -3287,11 +3287,20 @@ Per-component (rounded)
           (p) => String(p.instanceId) === "opencode-remote",
         );
 
+        // Grok discovers its own skills plus Cursor-shared user skills, while keeping escaping project symlinks out.
         assert.deepEqual(
           grok?.skills.map((s) => s.name),
-          ["grok-proj", "grok-user"],
+          ["cursor-user", "grok-proj", "grok-user"],
+        );
+        assert.deepEqual(
+          grok?.mcpServers.map((m) => [m.name, m.transport, m.status]),
+          [
+            ["localTools", "stdio", "Configured"],
+            ["supabase", "http", "Configured"],
+          ],
         );
         assert.equal(grok?.capabilities?.plugins, false);
+        assert.equal(grok?.capabilities?.mcpServers, true);
         assert.equal(grok?.capabilities?.skillCreate, true);
 
         // Escaping symlink skill must NOT be admitted for Cursor.
@@ -3362,6 +3371,207 @@ Per-component (rounded)
         });
         assert.equal(deleted.deleted, true);
         assert.equal(yield* fileSystem.exists(created.path), false);
+      }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, spawnerLayer)));
+    },
+  );
+
+  it.effect(
+    "discovers Grok config.toml and compat MCP/skills with ancestor walks, precedence, disabled lists, and user-scoped toggles",
+    () => {
+      const spawner = ChildProcessSpawner.make(() =>
+        Effect.succeed(makeProcessResult("", "unexpected spawn", 1)),
+      );
+      const spawnerLayer = Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner);
+
+      return Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "threadlines-grok-mcp-",
+        });
+        const home = path.join(root, "home");
+        const repo = path.join(root, "repo");
+        const project = path.join(repo, "packages", "app");
+        const stateDir = path.join(root, "state");
+        const grokHome = path.join(home, ".grok");
+
+        yield* fileSystem.makeDirectory(path.join(repo, ".git"), { recursive: true });
+        yield* fileSystem.makeDirectory(grokHome, { recursive: true });
+        yield* fileSystem.makeDirectory(path.join(project, ".grok"), { recursive: true });
+        yield* fileSystem.makeDirectory(path.join(project, ".cursor", "skills", "cur-proj"), {
+          recursive: true,
+        });
+        yield* fileSystem.makeDirectory(path.join(project, ".claude", "skills", "cl-proj"), {
+          recursive: true,
+        });
+        yield* fileSystem.makeDirectory(
+          path.join(repo, "packages", ".agents", "skills", "mid-agent"),
+          { recursive: true },
+        );
+        yield* fileSystem.writeFileString(
+          path.join(project, ".cursor", "skills", "cur-proj", "SKILL.md"),
+          "---\nname: cur-proj\ndescription: Cursor project skill\n---\n",
+        );
+        yield* fileSystem.writeFileString(
+          path.join(project, ".claude", "skills", "cl-proj", "SKILL.md"),
+          "---\nname: cl-proj\ndescription: Claude project skill\n---\n",
+        );
+        yield* fileSystem.writeFileString(
+          path.join(repo, "packages", ".agents", "skills", "mid-agent", "SKILL.md"),
+          "---\nname: mid-agent\ndescription: Monorepo ancestor skill\n---\n",
+        );
+
+        // User config.toml uses both table-header and dotted-key forms, disables `dotMcp` via
+        // `disabled_mcp_servers`, and disables Cursor skills while leaving Cursor MCPs enabled.
+        yield* fileSystem.writeFileString(
+          path.join(grokHome, "config.toml"),
+          [
+            'disabled_mcp_servers = ["dotMcp"]',
+            'mcp_servers.dotted.command = "dotted-cmd"',
+            'mcp_servers.dotted.args = ["--flag"]',
+            "compat.cursor.skills = false",
+            "[mcp_servers.shared]",
+            'command = "user-cmd"',
+            'args = ["--user"]',
+            "[mcp_servers.shared.env]",
+            'url = "https://ignored.example.com"',
+            '[mcp_servers."linear-api"]',
+            'url = "https://mcp.linear.app/mcp"',
+            "disabled = true",
+            "",
+          ].join("\n"),
+        );
+
+        // Project .grok/config.toml overrides `shared` from user config; its `[compat.cursor]`
+        // cannot re-enable Cursor skills after the user turned them off.
+        yield* fileSystem.writeFileString(
+          path.join(project, ".grok", "config.toml"),
+          [
+            "[compat.cursor]",
+            "skills = true",
+            "[mcp_servers.shared]",
+            'command = "proj-cmd"',
+            'args = ["--project"]',
+            "",
+          ].join("\n"),
+        );
+
+        // Ancestor `repo/.mcp.json` defines `dotMcp`, `collide`, and case-distinct `Docs` / `docs`.
+        yield* fileSystem.writeFileString(
+          path.join(repo, ".mcp.json"),
+          JSON.stringify({
+            mcpServers: {
+              shared: { url: "https://should-lose.example/mcp" },
+              collide: { url: "https://dotmcp.example/mcp" },
+              dotMcp: { url: "https://dotmcp.example/mcp" },
+              Docs: { url: "https://upper-docs.example/mcp" },
+              docs: { url: "https://lower-docs.example/mcp" },
+            },
+          }),
+        );
+        yield* fileSystem.writeFileString(
+          path.join(project, ".cursor", "mcp.json"),
+          JSON.stringify({
+            mcpServers: {
+              collide: { url: "https://cursor.example/mcp" },
+              cursorWinsDot: { url: "https://cursor-wins.example/mcp" },
+            },
+          }),
+        );
+        const realProject = yield* fileSystem.realPath(project);
+        yield* fileSystem.writeFileString(
+          path.join(home, ".claude.json"),
+          JSON.stringify({
+            mcpServers: {
+              collide: { url: "https://claude-global.example/mcp" },
+              claudeProj: { url: "https://claude-global-override.example/mcp" },
+            },
+            projects: {
+              [realProject]: {
+                mcpServers: {
+                  claudeProj: { url: "https://claude-project-local.example/mcp" },
+                },
+              },
+            },
+          }),
+        );
+
+        const makeGrokSettings = (extraEnv: ReadonlyArray<{ name: string; value: string }> = []) =>
+          makeSettings({
+            providers: {
+              codex: { enabled: false },
+              claudeAgent: { enabled: false },
+              cursor: { enabled: false },
+              opencode: { enabled: false },
+            },
+            providerInstances: {
+              grok: {
+                driver: "grok",
+                displayName: "Grok",
+                enabled: true,
+                config: { enabled: true },
+                environment: [
+                  { name: "HOME", value: home },
+                  { name: "USERPROFILE", value: home },
+                  { name: "GROK_HOME", value: grokHome },
+                  ...extraEnv,
+                ],
+              },
+            },
+          });
+
+        const inventory = yield* readProviderExtensionsInventory({
+          request: { cwd: project, providerInstanceId: ProviderInstanceId.make("grok") },
+          settings: makeGrokSettings(),
+          providers: [],
+          stateDir,
+        });
+        const grok = inventory.providers.find((p) => String(p.instanceId) === "grok");
+
+        assert.deepEqual(
+          grok?.skills.map((s) => s.name),
+          ["cl-proj", "mid-agent"],
+        );
+        assert.deepEqual(
+          grok?.mcpServers.map((m) => [m.name, m.origin?.kind, m.transport, m.detail, m.status]),
+          [
+            [
+              "claudeProj",
+              "project",
+              "http",
+              "https://claude-project-local.example/mcp",
+              "Configured",
+            ],
+            ["collide", "user", "http", "https://claude-global.example/mcp", "Configured"],
+            ["cursorWinsDot", "project", "http", "https://cursor-wins.example/mcp", "Configured"],
+            ["docs", "project", "http", "https://lower-docs.example/mcp", "Configured"],
+            ["Docs", "project", "http", "https://upper-docs.example/mcp", "Configured"],
+            ["dotMcp", "project", "http", "https://dotmcp.example/mcp", "Disabled"],
+            ["dotted", "user", "stdio", "dotted-cmd --flag", "Configured"],
+            ["linear-api", "user", "http", "https://mcp.linear.app/mcp", "Disabled"],
+            ["shared", "project", "stdio", "proj-cmd --project", "Configured"],
+          ],
+        );
+
+        // Env override turns off Cursor MCPs, and `[claude_compat] imported = true` skips
+        // `~/.claude.json` and `.mcp.json`.
+        yield* fileSystem.writeFileString(
+          path.join(grokHome, "config.toml"),
+          ["[claude_compat]", "imported = true", ""].join("\n"),
+        );
+        const importedInventory = yield* readProviderExtensionsInventory({
+          request: { cwd: project, providerInstanceId: ProviderInstanceId.make("grok") },
+          settings: makeGrokSettings([{ name: "GROK_CURSOR_MCPS_ENABLED", value: "false" }]),
+          providers: [],
+          stateDir,
+        });
+        const grokImported = importedInventory.providers.find(
+          (p) => String(p.instanceId) === "grok",
+        );
+        assert.deepEqual(
+          grokImported?.mcpServers.map((m) => m.name),
+          ["shared"],
+        );
       }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, spawnerLayer)));
     },
   );

@@ -91,9 +91,7 @@ export const GROK_PRESENTATION = {
   displayName: "Grok",
   planUpgradeUrl: "https://grok.com/dashboard/billing",
   showInteractionModeToggle: true,
-  // `grok agent` asks, runs its own classifier (auto), or always approves;
-  // it has no auto-accept-edits.
-  supportedRuntimeModes: ["approval-required", "auto", "full-access"],
+  supportedRuntimeModes: ["approval-required", "auto-accept-edits", "auto", "full-access"],
 } as const;
 
 /** xAI's attribution tag for OAuth sign-ins started from Threadlines. */
@@ -156,6 +154,8 @@ export function grokSpawnArgs(launch?: AcpLaunch): ReadonlyArray<string> {
       return [...top, "agent", "--no-leader", "--always-approve", "stdio"];
     case "auto":
       return [...top, "--permission-mode", "auto", "agent", "--no-leader", "stdio"];
+    case "auto-accept-edits":
+      return [...top, "--permission-mode", "acceptEdits", "agent", "--no-leader", "stdio"];
     default:
       return [...top, "--permission-mode", "default", "agent", "--no-leader", "stdio"];
   }
