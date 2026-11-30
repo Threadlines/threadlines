@@ -1,6 +1,4 @@
 node_modules
-.bun
-.turbo
 .DS_Store
 *.log
 *.tsbuildinfo
@@ -16,7 +14,6 @@ build/
 .logs/
 release/
 release-mock/
-.t3
 .codex-local/
 .secrets/
 secrets.local/

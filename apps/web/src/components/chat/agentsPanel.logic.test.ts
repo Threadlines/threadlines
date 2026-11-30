@@ -4,12 +4,13 @@ import { ProviderDriverKind, ProviderInstanceId, TurnId } from "@threadlines/con
 
 import type { SubagentProgressItem } from "../../session-logic";
 import type { ThreadBackgroundRunItem } from "./threadActivity";
+import type { OrchestrationWorkflowRun } from "@threadlines/contracts";
 import {
   buildAgentBranches,
+  buildAgentsOverview,
+  buildEarlierAgentBranches,
   buildAgentsPanelView,
-  formatAgentsPanelSummary,
   findAgentsPanelSubagent,
-  formatAgentsHeaderMeta,
   formatLiveAgentStatusRows,
   formatSubagentReceiptOutcome,
   resolveSubagentProvider,
@@ -266,77 +267,6 @@ describe("buildAgentsPanelView", () => {
     });
     expect(view.current).toEqual([]);
     expect(view.hasAny).toBe(false);
-  });
-
-  describe("formatAgentsPanelSummary", () => {
-    const viewOf = (input: Parameters<typeof buildAgentsPanelView>[0]) =>
-      buildAgentsPanelView(input);
-
-    it("says whose agents these are, what they are doing, and what is behind them", () => {
-      const view = viewOf({
-        subagents: [
-          buildSubagent({ id: "a", agentThreadId: "a", status: "running" }),
-          buildSubagent({ id: "b", agentThreadId: "b", status: "running" }),
-          buildSubagent({
-            id: "c",
-            agentThreadId: "c",
-            status: "waiting",
-            statusLabel: "Needs approval",
-          }),
-        ],
-        history: [
-          historyOf(
-            buildSubagent({ id: "old", agentThreadId: "old", status: "completed" }),
-            "Done.",
-          ),
-        ],
-      });
-
-      expect(formatAgentsPanelSummary(view, "codex")).toBe(
-        "Codex · 2 running · 1 needs you · 1 earlier",
-      );
-    });
-
-    it("never mentions background runs: they are not agents", () => {
-      const view = viewOf({
-        subagents: [buildSubagent({ id: "a", agentThreadId: "a", status: "running" })],
-      });
-
-      expect(formatAgentsPanelSummary(view, "claude")).toBe("Claude · 1 running");
-    });
-
-    it("names the provider that runs each agent, not the thread's", () => {
-      // A Claude thread that launched a `codex exec` agent.
-      const codexAgent = buildSubagent({
-        id: "codex",
-        agentThreadId: "codex-exec:run-1",
-        agentProvider: ProviderDriverKind.make("codex"),
-        sessionProvider: ProviderDriverKind.make("claudeAgent"),
-      });
-      const claudeAgent = buildSubagent({ id: "claude", agentThreadId: "claude" });
-      const settled = historyOf(
-        buildSubagent({ id: "old", agentThreadId: "old", status: "completed" }),
-        "Done.",
-      );
-
-      expect(
-        formatAgentsPanelSummary(
-          viewOf({ subagents: [codexAgent], history: [settled] }),
-          "claudeAgent",
-        ),
-      ).toBe("Codex · 1 running · 1 earlier");
-      expect(
-        formatAgentsPanelSummary(viewOf({ subagents: [claudeAgent, codexAgent] }), "claudeAgent"),
-      ).toBe("Claude, Codex · 2 running");
-      // With nothing live, the finished agents are the ones named.
-      expect(formatAgentsPanelSummary(viewOf({ subagents: [], history: [settled] }), "codex")).toBe(
-        "Codex · 1 earlier",
-      );
-    });
-
-    it("has nothing to say about a thread that has never run an agent", () => {
-      expect(formatAgentsPanelSummary(viewOf({ subagents: [] }), "codex")).toBeNull();
-    });
   });
 
   it("still names the model and effort for a child with no token totals", () => {
@@ -917,54 +847,6 @@ describe("selectTurnAgents", () => {
   });
 });
 
-describe("formatAgentsHeaderMeta", () => {
-  const nowMs = Date.parse("2026-08-11T10:05:00.000Z");
-
-  it("reports the longest live run and what the agents have spent together", () => {
-    const meta = formatAgentsHeaderMeta({
-      subagents: [
-        buildSubagent({
-          id: "recent",
-          createdAt: "2026-08-11T10:04:00.000Z",
-          telemetry: {
-            step: null,
-            totalTokens: 2_000,
-            toolUses: null,
-            durationMs: null,
-            additions: null,
-            deletions: null,
-          },
-        }),
-        buildSubagent({
-          id: "oldest",
-          createdAt: "2026-08-11T10:01:30.000Z",
-          telemetry: {
-            step: null,
-            totalTokens: 4_500,
-            toolUses: null,
-            durationMs: null,
-            additions: null,
-            deletions: null,
-          },
-        }),
-      ],
-      nowMs,
-    });
-
-    expect(meta).toContain("3m 30s");
-    expect(meta).toContain("tokens");
-  });
-
-  it("stays quiet when nothing is live and nothing was spent", () => {
-    expect(
-      formatAgentsHeaderMeta({
-        subagents: [buildSubagent({ status: "completed", statusLabel: "Done" })],
-        nowMs,
-      }),
-    ).toBeNull();
-  });
-});
-
 describe("formatSubagentReceiptOutcome", () => {
   it("says how the run ended, so a failed or stopped agent never reads as finished", () => {
     expect(formatSubagentReceiptOutcome({ status: "completed" })).toEqual({
@@ -987,5 +869,240 @@ describe("formatSubagentReceiptOutcome", () => {
       status: null,
       label: "Reported back",
     });
+  });
+});
+
+describe("buildAgentsOverview", () => {
+  function buildWorkflowRun(
+    overrides: Partial<OrchestrationWorkflowRun> = {},
+  ): OrchestrationWorkflowRun {
+    return {
+      taskId: "wf-1",
+      runId: null,
+      turnId: TURN_TWO,
+      toolCallId: null,
+      owner: "claude",
+      name: "audit-settings-copy",
+      description: null,
+      status: "running",
+      statusReason: null,
+      hiddenScript: false,
+      startedAt: "2026-08-11T10:02:00.000Z",
+      endedAt: null,
+      totalTokens: 0,
+      totalToolCalls: 0,
+      transcriptDir: null,
+      scriptPath: null,
+      summary: null,
+      phases: [],
+      agents: [],
+      updatedAt: "2026-08-11T10:02:00.000Z",
+      ...overrides,
+    } as OrchestrationWorkflowRun;
+  }
+
+  function overviewOf(input: {
+    subagents: ReadonlyArray<SubagentProgressItem>;
+    history?: Parameters<typeof buildAgentsOverview>[0]["history"];
+    workflowRuns?: ReadonlyArray<OrchestrationWorkflowRun>;
+  }) {
+    const branches = buildAgentBranches({ subagents: input.subagents });
+    return buildAgentsOverview({
+      branches,
+      earlier: buildEarlierAgentBranches({ subagents: input.subagents, history: input.history }),
+      history: input.history,
+      workflowRuns: input.workflowRuns,
+      activeTurnId: TURN_TWO,
+    });
+  }
+
+  it("lists the turn in start order with each child under the agent that started it", () => {
+    const overview = overviewOf({
+      subagents: [
+        buildSubagent({
+          id: "late",
+          agentThreadId: "late",
+          turnId: TURN_TWO,
+          agentPath: "/root/late",
+          parentAgentPath: "/root",
+          createdAt: "2026-08-11T10:05:00.000Z",
+        }),
+        buildSubagent({
+          id: "child",
+          agentThreadId: "child",
+          turnId: TURN_TWO,
+          agentPath: "/root/early/child",
+          parentAgentPath: "/root/early",
+          createdAt: "2026-08-11T10:06:00.000Z",
+        }),
+        buildSubagent({
+          id: "early",
+          agentThreadId: "early",
+          turnId: TURN_TWO,
+          status: "waiting",
+          agentPath: "/root/early",
+          parentAgentPath: "/root",
+          createdAt: "2026-08-11T10:01:00.000Z",
+        }),
+      ],
+    });
+
+    expect(overview.turn.map((entry) => [entry.key, entry.lane])).toEqual([
+      ["subagent:early", 1],
+      ["subagent:child", 2],
+      ["subagent:late", 1],
+    ]);
+    expect(overview.waitingCount).toBe(1);
+    expect(overview.runningCount).toBe(2);
+  });
+
+  it("hangs a child whose parent is not on record off the trunk, and caps deep lanes", () => {
+    const overview = overviewOf({
+      subagents: [
+        buildSubagent({
+          id: "orphan",
+          turnId: TURN_TWO,
+          agentPath: "/root/a/b",
+          parentAgentPath: "/root/a",
+        }),
+        buildSubagent({
+          id: "l1",
+          turnId: TURN_TWO,
+          agentPath: "/root/x",
+          createdAt: "2026-08-11T10:01:00.000Z",
+        }),
+        buildSubagent({
+          id: "l2",
+          turnId: TURN_TWO,
+          agentPath: "/root/x/y",
+          parentAgentPath: "/root/x",
+          createdAt: "2026-08-11T10:02:00.000Z",
+        }),
+        buildSubagent({
+          id: "l3",
+          turnId: TURN_TWO,
+          agentPath: "/root/x/y/z",
+          parentAgentPath: "/root/x/y",
+          createdAt: "2026-08-11T10:03:00.000Z",
+        }),
+        buildSubagent({
+          id: "l4",
+          turnId: TURN_TWO,
+          agentPath: "/root/x/y/z/w",
+          parentAgentPath: "/root/x/y/z",
+          createdAt: "2026-08-11T10:04:00.000Z",
+        }),
+      ],
+    });
+
+    expect(overview.turn.map((entry) => [entry.key, entry.lane])).toEqual([
+      ["subagent:orphan", 1],
+      ["subagent:l1", 1],
+      ["subagent:l2", 2],
+      ["subagent:l3", 3],
+      ["subagent:l4", 3],
+    ]);
+  });
+
+  it("lends a finished agent of the turn what it reported back", () => {
+    const done = buildSubagent({
+      id: "done",
+      agentThreadId: "done",
+      turnId: TURN_TWO,
+      status: "completed",
+      statusLabel: "Done",
+    });
+    const overview = overviewOf({
+      subagents: [done],
+      history: [{ item: done, resultBody: "Found two places the stream replays." }],
+    });
+
+    const [entry] = overview.turn;
+    expect(entry?.kind === "agent" ? entry.receipt : null).toBe(
+      "Found two places the stream replays.",
+    );
+    expect(overview.earlier).toEqual([]);
+  });
+
+  it("keeps the latest turn's agents on the turn after it settles and only history has them", () => {
+    const parent = buildSubagent({
+      id: "parent",
+      agentThreadId: "parent",
+      turnId: TURN_TWO,
+      status: "completed",
+      statusLabel: "Done",
+      agentPath: "/root/parent",
+      createdAt: "2026-08-11T10:01:00.000Z",
+    });
+    const child = buildSubagent({
+      id: "child",
+      agentThreadId: "child",
+      turnId: TURN_TWO,
+      status: "completed",
+      statusLabel: "Done",
+      agentPath: "/root/parent/child",
+      parentAgentPath: "/root/parent",
+      createdAt: "2026-08-11T10:02:00.000Z",
+    });
+    const older = buildSubagent({ id: "older", agentThreadId: "older", status: "completed" });
+    // Settled: successful agents have left the live roster.
+    const overview = overviewOf({
+      subagents: [],
+      history: [
+        { item: parent, resultBody: "Parent report." },
+        { item: child, resultBody: "Child report." },
+        { item: older, resultBody: null },
+      ],
+    });
+
+    expect(overview.turn.map((entry) => [entry.key, entry.lane])).toEqual([
+      ["history:parent", 1],
+      ["history:child", 2],
+    ]);
+    expect(overview.earlier.map((entry) => entry.key)).toEqual(["history:older"]);
+  });
+
+  it("shows what a failed agent reported as its error", () => {
+    const failed = buildSubagent({
+      id: "failed",
+      agentThreadId: "failed",
+      turnId: TURN_TWO,
+      status: "failed",
+      statusLabel: "Error",
+    });
+    const overview = overviewOf({
+      subagents: [failed],
+      history: [{ item: failed, resultBody: "Could not open topics.ts." }],
+    });
+
+    const [entry] = overview.turn;
+    expect(entry?.kind === "agent" ? entry.receipt : null).toBe("Could not open topics.ts.");
+  });
+
+  it("keeps this turn's finished workflow on the turn and files older ones under Earlier", () => {
+    const overview = overviewOf({
+      subagents: [],
+      workflowRuns: [
+        buildWorkflowRun({
+          taskId: "now",
+          status: "completed",
+          endedAt: "2026-08-11T10:09:00.000Z",
+        }),
+        buildWorkflowRun({
+          taskId: "before",
+          turnId: TURN_ONE,
+          status: "completed",
+          endedAt: "2026-08-10T10:09:00.000Z",
+        }),
+        buildWorkflowRun({ taskId: "untracked", turnId: null, status: "failed" }),
+      ],
+    });
+
+    expect(overview.turn.map((entry) => entry.key)).toEqual(["workflow:now"]);
+    expect(overview.earlier.map((entry) => entry.key).toSorted()).toEqual([
+      "workflow:before",
+      "workflow:untracked",
+    ]);
+    expect(overview.hasAny).toBe(true);
   });
 });

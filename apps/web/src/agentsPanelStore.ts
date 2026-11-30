@@ -15,6 +15,7 @@ import type {
   OrchestrationWorkflowRun,
   ProviderInstanceId,
   ThreadId,
+  TurnId,
 } from "@threadlines/contracts";
 
 import type {
@@ -44,6 +45,13 @@ export interface AgentsPanelSource {
    *  say it is waiting rather than claim the thread has never run an agent
    *  while the provider handoff is still in flight. */
   turnInFlight: boolean;
+  /** The thread's latest turn: the one the panel lists under "This turn". Its
+   *  workflow runs stay there after they finish, and older ones file under
+   *  Earlier. Null before the thread's first turn. */
+  activeTurnId: TurnId | null;
+  /** When that turn started (or was requested, until it starts), for the
+   *  panel's turn clock. */
+  turnStartedAt: string | null;
   /** Whether the thread's detail snapshot has synced. Until it has, empty
    *  agent state only means the data has not arrived — consumers that react
    *  to idle→running transitions (the Agents tab auto-open) must not read an

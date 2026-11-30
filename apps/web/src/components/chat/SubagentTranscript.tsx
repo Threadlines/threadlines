@@ -22,9 +22,9 @@ import { formatShortTimestamp } from "../../timestampFormat";
 import { cn } from "~/lib/utils";
 import ChatMarkdown from "../ChatMarkdown";
 import { Button } from "../ui/button";
-import { SectionLabel } from "../ui/threadline";
 import { ActivityGroup } from "./ActivityGroup";
-import { WorkingAnchorDots, workingDotsStateForLabel } from "./WorkingAnchorDots";
+import { isHollowNode, strandNodeRadius, type StrandNodeState } from "./agentsStrandGeometry";
+import { StrandNodeShape } from "./StrandArt";
 import { readSubagentTranscriptPage } from "./subagentTranscriptClient";
 import {
   buildSubagentTranscriptView,
@@ -91,11 +91,22 @@ interface SubagentTranscriptProps {
   fallbackBody?: string | null;
   /** What a live agent is doing right now, for the line under its steps. */
   liveStep?: string | null | undefined;
-  /** A neutral lifecycle receipt shown after the provider transcript. */
+  /** Whether the live step is working or waiting on the user, for its node. */
+  liveState?: "running" | "waiting" | undefined;
+  /** How the run ended, shown as the thread's last stop after the provider
+   *  transcript. `tone` picks the node: a ring with a bar for stopped, red for
+   *  failed, a plain ring for an agent that reported back. */
   terminalNotice?: {
     readonly label: string;
     readonly createdAt: string | null;
+    readonly tone?: "stopped" | "failed" | "completed" | undefined;
   } | null;
+  /** The thread comes in from a block above (the agent's identity), so it
+   *  starts at the top edge rather than at the first stop. */
+  threadFromAbove?: boolean | undefined;
+  /** The thread runs on past the last stop into a control below (the message
+   *  field), so it reaches the bottom edge rather than ending at a node. */
+  threadContinuesBelow?: boolean | undefined;
   /** Child-owned work from the parent activity projection. Codex code-mode
    *  calls currently live here even when `thread/read` omits them. */
   activityEntries?: ReadonlyArray<WorkLogEntry> | undefined;
@@ -239,7 +250,10 @@ export function SubagentTranscript({
   objective,
   fallbackBody = null,
   liveStep = null,
+  liveState = "running",
   terminalNotice = null,
+  threadFromAbove = false,
+  threadContinuesBelow = false,
   activityEntries = EMPTY_WORK_ENTRIES,
   onAgentResolved,
   onInstructionResolved,
@@ -569,176 +583,408 @@ export function SubagentTranscript({
 
   const timestampFormat = useSettings().timestampFormat;
 
+  // Every entry is a row on the agent's thread: a 2px line down the gutter
+  // with a node where the entry is a step (the prompt, a tool run, the live
+  // step, the ending). Prose sits on the line without a node of its own.
+  const rows: ThreadRowSpec[] = [];
+  if (state.status === "loading") {
+    rows.push({
+      key: "loading",
+      content: (
+        // A flat line at panel text size. A framed or centred loader would put
+        // more on screen while waiting than the transcript does once it lands.
+        <p
+          className="text-[12px] leading-5 text-muted-foreground"
+          role="status"
+          aria-live="polite"
+          data-subagent-transcript-loading="true"
+        >
+          Loading transcript…
+        </p>
+      ),
+    });
+  } else if (state.status === "error") {
+    rows.push({
+      key: "error",
+      content: (
+        <TranscriptUnavailable
+          message={state.message}
+          fallbackBody={fallbackBody}
+          follow={follow}
+        />
+      ),
+    });
+  } else {
+    sectionViews.forEach((section, sectionIndex) => {
+      const { activityRun, instruction, items, groupedSteps, foldedRuns } = section;
+      const lastSection = sectionIndex === sectionViews.length - 1;
+      const showLiveTail = follow && lastSection && shouldShowSubagentLiveTail(items, fallbackBody);
+      const showTerminalNotice = !follow && lastSection && terminalNotice !== null;
+      const key = (part: string) => `${section.agentId}:${part}`;
+      if (sectionViews.length > 1) {
+        rows.push({
+          key: key("agent"),
+          content: (
+            <p className="font-mono text-[10.5px] leading-4 text-muted-foreground">
+              Agent {section.agentId}
+            </p>
+          ),
+        });
+      }
+      // The instruction is the setup for whatever page is showing, so it stays
+      // above the paging control: "Load earlier" then reads as earlier steps,
+      // not as something before the prompt.
+      if (instruction) {
+        rows.push({
+          key: key("instruction"),
+          node: { state: "completed", y: INSTRUCTION_NODE_Y },
+          className: "pt-1.5 pb-2",
+          content: (
+            <TranscriptInstruction
+              instruction={instruction}
+              environmentId={environmentId}
+              threadId={threadId}
+              cwd={cwd}
+              timestampFormat={timestampFormat}
+            />
+          ),
+        });
+      }
+      if (section.result.nextCursor !== undefined || (section.result.offset ?? 0) > 0) {
+        rows.push({
+          key: key("earlier"),
+          className: "py-0.5",
+          content: (
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              className="-ml-2 text-[12px] text-muted-foreground hover:text-foreground"
+              disabled={loadingEarlierAgentId !== null}
+              onClick={() => void loadEarlier(section.agentId, section.result)}
+            >
+              {loadingEarlierAgentId === section.agentId ? "Loading earlier…" : "Load earlier"}
+            </Button>
+          ),
+        });
+      }
+      if (earlierLoadError && sectionIndex === 0) {
+        rows.push({
+          key: key("earlier-error"),
+          content: (
+            <p className="text-[12px] leading-4 text-destructive-foreground">{earlierLoadError}</p>
+          ),
+        });
+      }
+      for (const step of groupedSteps) {
+        if (step.kind === "tool-run") {
+          rows.push({
+            key: key(step.id),
+            node: { state: "dot", y: ACTIVITY_NODE_Y },
+            content: <ActivityGroup steps={step.steps} folded={foldedRuns.has(step.id)} />,
+          });
+        } else {
+          rows.push({
+            key: key(step.id),
+            className: "py-1.5",
+            content: (
+              <TranscriptItem
+                item={step.item}
+                environmentId={environmentId}
+                threadId={threadId}
+                cwd={cwd}
+                timestampFormat={timestampFormat}
+              />
+            ),
+          });
+        }
+      }
+      if (activityRun) {
+        rows.push({
+          key: key("activity"),
+          node: { state: "dot", y: ACTIVITY_NODE_Y },
+          attributes: { "data-subagent-transcript-activity": "true" },
+          content: <ActivityGroup steps={activityRun.steps} />,
+        });
+      }
+      if (showLiveTail && fallbackBody) {
+        rows.push({ key: key("live-tail"), content: <LiveTail body={fallbackBody} /> });
+      }
+      if (showTerminalNotice && terminalNotice) {
+        const tone = terminalNotice.tone ?? "stopped";
+        rows.push({
+          key: key("terminal"),
+          node: { state: tone, y: LINE_NODE_Y },
+          attributes: {
+            "data-subagent-transcript-terminal": "true",
+            "data-subagent-transcript-terminal-tone": tone,
+          },
+          content: (
+            <p
+              className={cn(
+                "text-[12.5px] leading-4",
+                tone === "failed" ? "text-destructive-foreground" : "text-muted-foreground",
+              )}
+            >
+              <TranscriptTimestamp
+                at={terminalNotice.createdAt}
+                timestampFormat={timestampFormat}
+                float
+              />
+              {terminalNotice.label}
+            </p>
+          ),
+        });
+      }
+      if (follow && lastSection) {
+        rows.push({
+          key: key("live-step"),
+          node: { state: liveState, y: LINE_NODE_Y },
+          content: <TranscriptLiveLine label={liveStep?.trim() || "Working"} state={liveState} />,
+        });
+      }
+      if (
+        section.result.truncated &&
+        section.result.offset === undefined &&
+        section.result.nextCursor === undefined
+      ) {
+        rows.push({
+          key: key("truncated"),
+          content: (
+            <p className="text-[12px] leading-4 text-muted-foreground">
+              Transcript truncated to {section.result.entries.length} entries.
+            </p>
+          ),
+        });
+      }
+      if (section.result.entries.length === 0 && !showLiveTail) {
+        rows.push({
+          key: key("empty"),
+          content: (
+            <TranscriptUnavailable message={null} fallbackBody={fallbackBody} follow={follow} />
+          ),
+        });
+      }
+    });
+  }
+  const threadRows = layoutThreadRows(rows, {
+    fromAbove: threadFromAbove,
+    continuesBelow: threadContinuesBelow,
+  });
+
   return (
     <div className={cn("relative", scrollable && "flex min-h-0 flex-1 flex-col", className)}>
       <div
-        className={cn(
-          "flex items-center justify-between gap-2",
-          // The panel's one gutter, and the same section label as Earlier: two
-          // labels in one panel should not be assembled from two systems.
-          scrollable ? "shrink-0 border-b border-border/45 px-3 py-1.5" : "mb-1",
-        )}
-      >
-        <SectionLabel tick={false}>Read-only transcript</SectionLabel>
-        {follow ? (
-          <span
-            className="inline-flex items-center gap-1 text-[10px] text-muted-foreground/60"
-            data-subagent-transcript-following="true"
-          >
-            <span className="size-1.5 animate-pulse rounded-full bg-primary/70 motion-reduce:animate-none" />
-            Following live
-          </span>
-        ) : null}
-      </div>
-      <div
         ref={scrollElementRef}
-        className={cn(scrollable && "min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 py-3")}
+        className={cn(scrollable && "min-h-0 flex-1 overflow-y-auto overscroll-contain")}
         data-subagent-transcript="true"
         onScroll={scrollable ? handleTranscriptScroll : undefined}
       >
-        <div ref={contentElementRef}>
-          {state.status === "loading" ? (
-            // A flat line at panel text size, on the panel's gutter. A framed or
-            // centred loader would put more on screen while waiting than the
-            // transcript itself does once it arrives.
-            <p
-              className="text-[12px] text-muted-foreground/55"
-              role="status"
-              aria-live="polite"
-              data-subagent-transcript-loading="true"
+        <div
+          ref={contentElementRef}
+          className={cn("flex flex-col", scrollable && "min-h-full")}
+          data-subagent-transcript-steps="true"
+        >
+          {threadRows.map(({ spec, line }) => (
+            <ThreadRow
+              key={spec.key}
+              node={spec.node}
+              line={line}
+              className={spec.className}
+              attributes={spec.attributes}
             >
-              Loading transcript…
-            </p>
-          ) : state.status === "error" ? (
-            <TranscriptUnavailable
-              message={state.message}
-              fallbackBody={fallbackBody}
-              follow={follow}
-            />
-          ) : (
-            sectionViews.map((section, sectionIndex) => {
-              const { activityRun, instruction, items, groupedSteps, foldedRuns } = section;
-              const showLiveTail =
-                follow &&
-                sectionIndex === sectionViews.length - 1 &&
-                shouldShowSubagentLiveTail(items, fallbackBody);
-              const showTerminalNotice =
-                !follow && sectionIndex === sectionViews.length - 1 && terminalNotice !== null;
-              return (
-                <div key={section.agentId} className="space-y-2">
-                  {sectionViews.length > 1 ? (
-                    <p className="font-mono text-[10px] text-muted-foreground/50">
-                      Agent {section.agentId}
-                    </p>
-                  ) : null}
-                  {/* The instruction is the setup for whatever page is showing,
-                      so it stays pinned above the paging control: "load
-                      earlier" then reads as earlier steps, not as something
-                      before the prompt. */}
-                  {instruction ? (
-                    <TranscriptInstruction
-                      instruction={instruction}
-                      environmentId={environmentId}
-                      threadId={threadId}
-                      cwd={cwd}
-                      timestampFormat={timestampFormat}
-                    />
-                  ) : null}
-                  {section.result.nextCursor !== undefined || (section.result.offset ?? 0) > 0 ? (
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="xs"
-                      className="h-6 px-1.5 text-[10px] text-muted-foreground/70"
-                      disabled={loadingEarlierAgentId !== null}
-                      onClick={() => void loadEarlier(section.agentId, section.result)}
-                    >
-                      {loadingEarlierAgentId === section.agentId
-                        ? "Loading earlier\u2026"
-                        : "Load earlier"}
-                    </Button>
-                  ) : null}
-                  {earlierLoadError ? (
-                    <p className="text-[10px] text-destructive/80">{earlierLoadError}</p>
-                  ) : null}
-                  <div data-subagent-transcript-steps="true">
-                    {groupedSteps.map((step) =>
-                      step.kind === "tool-run" ? (
-                        <div key={`${section.agentId}:${step.id}`} className="pt-0.5 pb-2.5">
-                          <ActivityGroup steps={step.steps} folded={foldedRuns.has(step.id)} />
-                        </div>
-                      ) : (
-                        <div key={`${section.agentId}:${step.id}`} className="pb-1.5">
-                          <TranscriptItem
-                            item={step.item}
-                            environmentId={environmentId}
-                            threadId={threadId}
-                            cwd={cwd}
-                            timestampFormat={timestampFormat}
-                          />
-                        </div>
-                      ),
-                    )}
-                    {activityRun ? (
-                      <div className="pt-0.5 pb-2.5" data-subagent-transcript-activity="true">
-                        <ActivityGroup steps={activityRun.steps} />
-                      </div>
-                    ) : null}
-                    {showLiveTail && fallbackBody ? (
-                      <div className="pb-1.5">
-                        <LiveTail body={fallbackBody} />
-                      </div>
-                    ) : null}
-                    {showTerminalNotice ? (
-                      <div
-                        className="py-1 text-[11px] leading-5 text-muted-foreground/60"
-                        data-subagent-transcript-terminal="true"
-                      >
-                        <TranscriptTimestamp
-                          at={terminalNotice?.createdAt ?? null}
-                          timestampFormat={timestampFormat}
-                          float
-                        />
-                        {terminalNotice?.label}
-                      </div>
-                    ) : null}
-                    {follow && sectionIndex === sectionViews.length - 1 ? (
-                      <TranscriptLiveLine label={liveStep?.trim() || "Working"} />
-                    ) : null}
-                  </div>
-                  {section.result.truncated &&
-                  section.result.offset === undefined &&
-                  section.result.nextCursor === undefined ? (
-                    <p className="text-[10px] text-muted-foreground/50">
-                      Transcript truncated to {section.result.entries.length} entries.
-                    </p>
-                  ) : null}
-                  {section.result.entries.length === 0 && !showLiveTail ? (
-                    <TranscriptUnavailable
-                      message={null}
-                      fallbackBody={fallbackBody}
-                      follow={follow}
-                    />
-                  ) : null}
-                </div>
-              );
-            })
-          )}
+              {spec.content}
+            </ThreadRow>
+          ))}
+          {/* Into the control below: the line runs on to the panel's foot. */}
+          {threadContinuesBelow ? (
+            <ThreadRow line={{ top: "edge", bottom: "edge" }} className="min-h-1.5 flex-1 py-0">
+              {null}
+            </ThreadRow>
+          ) : null}
         </div>
-        {hasUnseenUpdates ? (
-          <div className="sticky bottom-2 mt-2 flex justify-center">
-            <Button
-              type="button"
-              variant="outline"
-              size="xs"
-              className="h-7 bg-popover px-2 text-[10px]"
-              onClick={jumpToLatest}
-            >
-              Jump to latest
-            </Button>
-          </div>
-        ) : null}
       </div>
+      {hasUnseenUpdates ? (
+        <div className="pointer-events-none absolute inset-x-0 bottom-2 flex justify-center">
+          <Button
+            type="button"
+            variant="outline"
+            size="xs"
+            className="pointer-events-auto text-[12px]"
+            onClick={jumpToLatest}
+          >
+            Jump to latest
+          </Button>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+/** Where a row's node sits below its top, per kind of row: an activity line
+ *  is 20px tall after 5px of padding, a one-line label 16px. */
+const ACTIVITY_NODE_Y = 15;
+const LINE_NODE_Y = 13;
+/** The "Asked to" label line inside its group: 6px of row padding, 8px of
+ *  group padding, then half the 16px label line. */
+const INSTRUCTION_NODE_Y = 22;
+
+/** The x the thread runs down, shared by every drawing in the agent view. */
+const THREAD_LINE_CLASS = "absolute left-[13px] w-[2px] rounded-[1px] bg-muted-foreground";
+
+interface ThreadRowSpec {
+  readonly key: string;
+  readonly node?: { readonly state: StrandNodeState; readonly y: number } | undefined;
+  /** Replaces the row's default vertical padding. */
+  readonly className?: string | undefined;
+  readonly attributes?: Readonly<Record<string, string>> | undefined;
+  readonly content: ReactNode;
+}
+
+/** Which part of a row the line covers: from its top edge or its node, down to
+ *  its bottom edge or its node. Null ends: the row carries no line. */
+export interface ThreadRowLine {
+  readonly top: "edge" | "node" | null;
+  readonly bottom: "edge" | "node" | null;
+}
+
+/**
+ * Decides each row's share of the line. The thread starts at the first node
+ * unless it comes in from above (the agent's identity block), and ends at the
+ * last node unless it runs on into a control below.
+ */
+function layoutThreadRows(
+  rows: ReadonlyArray<ThreadRowSpec>,
+  options: { readonly fromAbove: boolean; readonly continuesBelow: boolean },
+): ReadonlyArray<{ readonly spec: ThreadRowSpec; readonly line: ThreadRowLine }> {
+  const first = options.fromAbove ? -1 : rows.findIndex((row) => row.node !== undefined);
+  const last = options.continuesBelow
+    ? rows.length
+    : rows.findLastIndex((row) => row.node !== undefined);
+  return rows.map((spec, index) => {
+    const startsHere = !options.fromAbove && index === first;
+    const endsHere = !options.continuesBelow && index === last;
+    const covered = (options.fromAbove || (first !== -1 && index >= first)) && index <= last;
+    return {
+      spec,
+      line: covered
+        ? { top: startsHere ? "node" : "edge", bottom: endsHere ? "node" : "edge" }
+        : { top: null, bottom: null },
+    };
+  });
+}
+
+/** One node on the thread, drawn by the same rules as every strand drawing. */
+export function ThreadNode({
+  state,
+  y,
+  x = 14,
+}: {
+  state: StrandNodeState;
+  y: number;
+  x?: number;
+}) {
+  return (
+    <svg
+      aria-hidden="true"
+      width={20}
+      height={20}
+      viewBox="-10 -10 20 20"
+      className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 overflow-visible"
+      style={{ left: x, top: y }}
+      data-thread-node={state}
+    >
+      <StrandNodeShape node={{ key: "node", x: 0, y: 0, state, shape: "round", size: "row" }} />
+    </svg>
+  );
+}
+
+/** Rings and the attention ring keep the line out of their middles. */
+function lineGapRadius(state: StrandNodeState): number {
+  return isHollowNode(state) || state === "waiting"
+    ? strandNodeRadius({ state, size: "row" }) + 1
+    : 0;
+}
+
+/** A row on the thread: content on the 32px gutter, the line at 13px. */
+export function ThreadRow({
+  node,
+  line,
+  className,
+  attributes,
+  children,
+}: {
+  node?: { readonly state: StrandNodeState; readonly y: number } | undefined;
+  line: ThreadRowLine;
+  className?: string | undefined;
+  attributes?: Readonly<Record<string, string>> | undefined;
+  children: ReactNode;
+}) {
+  const gap = node ? lineGapRadius(node.state) : 0;
+  const segments: Array<{ top: number; bottom: number | null }> = [];
+  if (!node) {
+    if (line.top !== null) {
+      segments.push({ top: 0, bottom: null });
+    }
+  } else if (line.top === "edge" && line.bottom === "edge") {
+    if (gap > 0) {
+      segments.push({ top: 0, bottom: node.y - gap }, { top: node.y + gap, bottom: null });
+    } else {
+      segments.push({ top: 0, bottom: null });
+    }
+  } else if (line.top === "edge" && line.bottom === "node") {
+    segments.push({ top: 0, bottom: node.y - gap });
+  } else if (line.top === "node" && line.bottom === "edge") {
+    segments.push({ top: node.y + gap, bottom: null });
+  }
+  return (
+    <div
+      className={cn("relative min-w-0 shrink-0 py-[5px] pr-3 pl-8", className)}
+      data-thread-row="true"
+      {...attributes}
+    >
+      {segments.map((segment) => (
+        <span
+          key={segment.top}
+          aria-hidden="true"
+          className={THREAD_LINE_CLASS}
+          style={
+            segment.bottom === null
+              ? { top: segment.top, bottom: 0 }
+              : { top: segment.top, height: Math.max(0, segment.bottom - segment.top) }
+          }
+        />
+      ))}
+      {node ? <ThreadNode state={node.state} y={node.y} /> : null}
+      {children}
+    </div>
+  );
+}
+
+/**
+ * The thread's ending: the line comes down the gutter and curves into the one
+ * control at the panel's foot. Wrap the control; the parent clips the line
+ * where the transcript above takes over.
+ */
+export function ThreadEnd({ children, className }: { children: ReactNode; className?: string }) {
+  return (
+    <div className={cn("relative", className)} data-thread-end="true">
+      <span
+        aria-hidden="true"
+        className={cn(THREAD_LINE_CLASS, "-left-[19px] h-[2000px]")}
+        style={{ bottom: "calc(50% + 13px)" }}
+      />
+      <svg
+        aria-hidden="true"
+        viewBox="0 0 19 14"
+        className="absolute top-[calc(50%-13px)] -left-[19px] h-[14px] w-[19px] overflow-visible"
+      >
+        <path
+          d="M1 0C1 7.2 6.8 13 14 13H19"
+          className="fill-none stroke-muted-foreground [stroke-linecap:round] [stroke-width:2px]"
+        />
+      </svg>
+      {children}
     </div>
   );
 }
@@ -761,8 +1007,8 @@ function TranscriptTimestamp({
   return (
     <span
       className={cn(
-        "font-mono text-[10px] text-muted-foreground/40 tabular-nums",
-        float ? "float-right ml-2 h-[18px] leading-[18px]" : "shrink-0 leading-5",
+        "font-mono text-[10.5px] text-muted-foreground tabular-nums",
+        float ? "float-right ml-2 h-[18px] leading-[18px]" : "shrink-0 leading-4",
       )}
       data-subagent-transcript-time="true"
     >
@@ -783,7 +1029,7 @@ function DisclosureButton({
   return (
     <button
       type="button"
-      className="shrink-0 text-[9px] font-medium tracking-[0.12em] text-muted-foreground/50 uppercase transition-colors duration-150 hover:text-foreground/75"
+      className="shrink-0 rounded-sm text-[12px] leading-4 text-muted-foreground transition-colors duration-150 outline-none select-none hover:text-foreground focus-ring"
       aria-expanded={expanded}
       onClick={onToggle}
     >
@@ -794,11 +1040,7 @@ function DisclosureButton({
 
 /** Indented body under a row, matching the timeline's detail rail. */
 function DetailRail({ children }: { children: ReactNode }) {
-  return (
-    <div className="mt-1 ml-1 border-l border-border/45 pl-3 text-muted-foreground/70">
-      {children}
-    </div>
-  );
+  return <div className="mt-1 ml-1 border-l border-border pl-3">{children}</div>;
 }
 
 const ThinkingBlock = memo(function ThinkingBlock({
@@ -812,8 +1054,8 @@ const ThinkingBlock = memo(function ThinkingBlock({
 
   return (
     <div className="min-w-0" data-subagent-transcript-entry="thinking">
-      <div className="flex min-w-0 items-center gap-1.5 leading-5">
-        <span className="min-w-0 flex-1 truncate text-[11px] leading-5 text-muted-foreground/45 italic">
+      <div className="flex min-w-0 items-center gap-2 leading-5">
+        <span className="min-w-0 flex-1 truncate text-[12px] leading-5 text-muted-foreground italic">
           {item.text}
         </span>
         <TranscriptTimestamp at={item.at} timestampFormat={timestampFormat} />
@@ -825,7 +1067,7 @@ const ThinkingBlock = memo(function ThinkingBlock({
       </div>
       {expanded ? (
         <DetailRail>
-          <p className="text-[11px] leading-4 whitespace-pre-wrap wrap-break-word text-muted-foreground/60 italic">
+          <p className="text-[12px] leading-[18px] whitespace-pre-wrap wrap-break-word text-muted-foreground italic">
             {item.text}
           </p>
         </DetailRail>
@@ -854,8 +1096,8 @@ const TranscriptMessage = memo(function TranscriptMessage({
 }) {
   // The agent is the default voice here, so only the other roles are labelled.
   const label = item.role === "user" ? "Instruction" : item.role === "system" ? "System" : null;
-  // A spawn prompt runs to dozens of lines and is the least interesting thing
-  // in a running transcript, so it opens folded to its first line.
+  // A mid-run message to the agent can run to dozens of lines and is rarely
+  // the interesting part of a transcript, so it opens folded to its first line.
   const foldable = item.role !== "assistant";
   const [expanded, setExpanded] = useState(false);
   const folded = foldable && !expanded;
@@ -864,19 +1106,13 @@ const TranscriptMessage = memo(function TranscriptMessage({
     <div className="min-w-0" data-subagent-transcript-entry={item.role}>
       {/* A labelled role keeps its meta row: the label is the row's first line,
           and the time sits at the end of it. The agent's own prose has no label,
-          so the time rides the first line of the prose instead of taking a line
-          of its own above it -- which is what put the spine's node on the time. */}
+          so the time rides the first line of the prose instead. */}
       {label ? (
         <div className="flex min-w-0 items-baseline gap-2">
           <button
             type="button"
-            className={cn(
-              "shrink-0 text-[9px] font-medium tracking-[0.12em] uppercase",
-              foldable
-                ? "text-muted-foreground/50 transition-colors duration-150 hover:text-foreground/75"
-                : "pointer-events-none text-muted-foreground/45",
-            )}
-            aria-expanded={foldable ? expanded : undefined}
+            className="shrink-0 rounded-sm text-[12px] leading-5 font-medium text-muted-foreground transition-colors duration-150 outline-none select-none hover:text-foreground focus-ring"
+            aria-expanded={expanded}
             onClick={() => setExpanded((value) => !value)}
           >
             {label}
@@ -884,10 +1120,9 @@ const TranscriptMessage = memo(function TranscriptMessage({
           {folded ? (
             <button
               type="button"
-              className="min-w-0 flex-1 truncate text-left text-[11px] leading-5 text-muted-foreground/55 transition-colors duration-150 hover:text-muted-foreground/80"
+              className="min-w-0 flex-1 truncate rounded-sm text-left text-[12px] leading-5 text-muted-foreground transition-colors duration-150 outline-none hover:text-foreground focus-ring"
               aria-expanded={expanded}
               onClick={() => setExpanded(true)}
-              title={item.text}
             >
               {firstLine(item.text)}
             </button>
@@ -899,7 +1134,7 @@ const TranscriptMessage = memo(function TranscriptMessage({
       ) : null}
       {folded ? null : (
         <div
-          className={cn(TRANSCRIPT_MARKDOWN_CLASS, "subagent-transcript-prose")}
+          className={cn(TRANSCRIPT_MARKDOWN_CLASS, "subagent-transcript-prose text-foreground")}
           data-subagent-transcript-message="true"
         >
           {label ? null : (
@@ -964,8 +1199,8 @@ const TranscriptItem = memo(
 const INSTRUCTION_COLLAPSED_LINES = 4;
 const INSTRUCTION_FOLD_CHARS = 220;
 
-/** The prompt the agent was spawned with. It sits above the thread rather than
- *  on it: it is the setup for every step below, not a step of its own. */
+/** The prompt the agent was spawned with: the first stop on its thread, set in
+ *  a quiet group since it is the setup for every step below it. */
 const TranscriptInstruction = memo(function TranscriptInstruction({
   instruction,
   environmentId,
@@ -987,13 +1222,13 @@ const TranscriptInstruction = memo(function TranscriptInstruction({
 
   return (
     <div
-      className="min-w-0 border-b border-border/45 pb-2.5"
+      className="min-w-0 surface-group px-2.5 py-2"
       data-subagent-transcript-instruction="true"
       data-subagent-transcript-entry={instruction.label === "System" ? "system" : "user"}
     >
       <div className="flex min-w-0 items-baseline gap-2">
-        <span className="shrink-0 text-[9px] font-medium tracking-[0.12em] text-muted-foreground/45 uppercase">
-          {instruction.label}
+        <span className="shrink-0 text-[12px] leading-4 text-muted-foreground select-none">
+          {instruction.label === "System" ? "System" : "Asked to"}
         </span>
         <span className="flex-1" />
         <TranscriptTimestamp at={instruction.at} timestampFormat={timestampFormat} />
@@ -1006,12 +1241,12 @@ const TranscriptInstruction = memo(function TranscriptInstruction({
         ) : null}
       </div>
       {folded ? (
-        <p className="mt-1 line-clamp-4 text-[11.5px] leading-5 whitespace-pre-wrap wrap-break-word text-muted-foreground/70">
+        <p className="mt-0.5 line-clamp-4 text-[12.5px] leading-[18px] whitespace-pre-wrap wrap-break-word text-foreground">
           {instruction.text}
         </p>
       ) : (
         <div
-          className={cn(TRANSCRIPT_MARKDOWN_CLASS, "mt-1 text-muted-foreground/80")}
+          className={cn(TRANSCRIPT_MARKDOWN_CLASS, "mt-0.5 text-[12.5px] text-foreground")}
           data-subagent-transcript-message="true"
         >
           <ChatMarkdown
@@ -1026,34 +1261,27 @@ const TranscriptInstruction = memo(function TranscriptInstruction({
   );
 });
 
-/** What a live agent is doing right now, worded like the conversation's own
- *  working line. */
-function TranscriptLiveLine({ label }: { label: string }) {
+/** What a live agent is doing right now, on the thread's live node. */
+function TranscriptLiveLine({ label, state }: { label: string; state: "running" | "waiting" }) {
   return (
-    <div
-      className="flex min-w-0 items-center gap-1.5 pt-1 text-[11px] leading-4 text-muted-foreground/70"
+    <p
+      className={cn(
+        "line-clamp-2 min-w-0 text-[12.5px] leading-4 font-medium wrap-break-word",
+        state === "waiting" ? "text-warning-foreground" : "text-foreground",
+      )}
       data-subagent-transcript-live-step="true"
     >
-      <WorkingAnchorDots
-        state={workingDotsStateForLabel(label)}
-        className="relative -top-px -mr-0.5"
-      />
-      <span className="working-shimmer min-w-0 truncate">{label}</span>
-    </div>
+      {label}
+    </p>
   );
 }
 
-/** The agent's newest words, streamed ahead of the written transcript.
- *  `leading-5` pins the label's line box to the meta line every other row leads
- *  with, which is where the spine puts its node. */
+/** The agent's newest words, streamed ahead of the written transcript. */
 const LiveTail = memo(function LiveTail({ body }: { body: string }) {
   return (
-    <div className="min-w-0 leading-5" data-subagent-transcript-live="true">
-      {/* The spine already carries the live halo for this row. */}
-      <span className="text-[9px] font-medium tracking-[0.12em] text-muted-foreground/45 uppercase">
-        Writing
-      </span>
-      <p className="mt-0.5 text-[12px] leading-5 whitespace-pre-wrap wrap-break-word text-foreground/70">
+    <div className="min-w-0" data-subagent-transcript-live="true">
+      <span className="text-[12px] leading-4 text-muted-foreground select-none">Writing</span>
+      <p className="mt-0.5 text-[12px] leading-[18px] whitespace-pre-wrap wrap-break-word text-foreground">
         {body}
       </p>
     </div>
@@ -1076,13 +1304,13 @@ function TranscriptUnavailable({
 
   return (
     <div className="space-y-1.5" data-subagent-transcript-error="true">
-      <p className="text-[11px] leading-4 text-muted-foreground/60">
+      <p className="text-[12px] leading-4 text-muted-foreground">
         {follow
           ? "Waiting for the agent's first transcript entry."
           : "No transcript is available for this agent."}
       </p>
       {fallbackBody ? (
-        <p className="border-l border-border/45 pl-3 text-[11px] leading-4 whitespace-pre-wrap wrap-break-word text-muted-foreground/75">
+        <p className="text-[12px] leading-[18px] whitespace-pre-wrap wrap-break-word text-foreground">
           {fallbackBody}
         </p>
       ) : null}
@@ -1094,7 +1322,7 @@ function TranscriptUnavailable({
             onToggle={() => setExpanded((value) => !value)}
           />
           {expanded ? (
-            <p className="mt-1 text-[10px] leading-4 text-muted-foreground/55">{message}</p>
+            <p className="mt-1 text-[12px] leading-4 text-muted-foreground">{message}</p>
           ) : null}
         </div>
       ) : null}

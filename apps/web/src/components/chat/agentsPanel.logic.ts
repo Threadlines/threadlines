@@ -7,6 +7,7 @@
 import {
   PROVIDER_DISPLAY_NAMES,
   type ProviderDriverKind,
+  type OrchestrationWorkflowRun,
   type ProviderInstanceId,
   TurnId,
 } from "@threadlines/contracts";
@@ -23,7 +24,7 @@ import {
 import { formatContextWindowTokensCompact } from "../../lib/contextWindow";
 import { pluralize } from "../../lib/utils";
 import { formatElapsedDurationLabel } from "../../timestampFormat";
-import { formatSubagentMetaParts, formatSubagentDuration } from "./subagentMeta";
+import { formatSubagentMetaParts } from "./subagentMeta";
 import { plainAgentStep } from "./activitySteps";
 import {
   deriveSubagentDisplayDetails,
@@ -290,65 +291,8 @@ export interface AgentsPanelView {
   readonly hasAny: boolean;
 }
 
-/**
- * What the panel's own header says it is showing: the providers running these
- * agents, how many are working, how many want something, and how much of the
- * list is already finished. The row otherwise carried a pulsing dot and a
- * duration with nothing between them naming what was pulsing.
- *
- * `providerLabel` is the thread's provider, which names any agent with no
- * provider of its own on record.
- */
-export function formatAgentsPanelSummary(
-  view: AgentsPanelView,
-  providerLabel?: string | null | undefined,
-): string | null {
-  if (!view.hasAny) {
-    return null;
-  }
-
-  const subagents = view.current.filter(
-    (branch): branch is AgentSubagentBranch => branch.kind === "subagent",
-  );
-  const runningCount = subagents.filter((branch) => branch.status === "running").length;
-  const waitingCount = subagents.filter((branch) => branch.status === "waiting").length;
-
-  const parts = [
-    // The turn's agents when it has any, else the ones before it.
-    formatAgentProviderNames(subagents.length > 0 ? subagents : view.earlier, providerLabel),
-    runningCount > 0 ? `${runningCount} running` : null,
-    waitingCount > 0 ? `${waitingCount} needs you` : null,
-    view.earlier.length > 0 ? `${view.earlier.length} earlier` : null,
-  ].filter((part): part is string => part !== null);
-
-  // A finished turn whose agents have not aged into "earlier" yet would leave
-  // only the provider's name, which says nothing the rows do not.
-  return parts.length > 1 ? parts.join(" · ") : (parts[0] ?? null);
-}
-
-/**
- * Who runs these agents, each provider named once in the order its first agent
- * is listed: "Codex", or "Claude, Codex" for a Claude thread that launched a
- * Codex agent beside its own.
- */
-function formatAgentProviderNames(
-  branches: ReadonlyArray<AgentSubagentBranch>,
-  threadProviderLabel: string | null | undefined,
-): string | null {
-  const names = new Set<string>();
-  for (const branch of branches) {
-    const name = providerDisplayLabel(
-      resolveSubagentProvider(branch.item)?.driverKind ?? threadProviderLabel,
-    );
-    if (name !== null) {
-      names.add(name);
-    }
-  }
-  return names.size === 0 ? null : [...names].join(", ");
-}
-
 /** `codex` as the panel says it: the provider's own name, capitalised. */
-function providerDisplayLabel(providerLabel: string | null | undefined): string | null {
+export function providerDisplayLabel(providerLabel: string | null | undefined): string | null {
   const provider = providerLabel?.trim();
   if (!provider) {
     return null;
@@ -829,35 +773,182 @@ export function summarizeTurnAgents(
   };
 }
 
+/** One row of the overview's strand drawing: an agent, or a workflow run. */
+export type AgentsOverviewEntry =
+  | {
+      readonly kind: "agent";
+      readonly key: string;
+      readonly branch: AgentSubagentBranch;
+      /** 1 on the trunk, 2 and up for children (capped: deep trees share a lane). */
+      readonly lane: number;
+      /** What it reported back, as one line, once it has. */
+      readonly receipt: string | null;
+    }
+  | {
+      readonly kind: "workflow";
+      readonly key: string;
+      readonly run: OrchestrationWorkflowRun;
+      readonly lane: 1;
+    };
+
+export interface AgentsOverview {
+  /** The latest turn's agents and workflow runs in the order they started,
+   *  each child right under the agent that started it. */
+  readonly turn: ReadonlyArray<AgentsOverviewEntry>;
+  /** Everything before it, newest first, on the trunk itself. */
+  readonly earlier: ReadonlyArray<AgentsOverviewEntry>;
+  readonly runningCount: number;
+  readonly waitingCount: number;
+  /** False only when the thread has never run an agent or a workflow. */
+  readonly hasAny: boolean;
+}
+
+/** The deepest lane a child is drawn on; deeper ones share it. */
+const MAX_OVERVIEW_LANE = 3;
+
+function workflowStartedAtMs(run: OrchestrationWorkflowRun): number {
+  return parseTimestamp(run.startedAt) ?? 0;
+}
+
+function workflowSettledAtMs(run: OrchestrationWorkflowRun): number {
+  return parseTimestamp(run.endedAt ?? run.updatedAt) ?? workflowStartedAtMs(run);
+}
+
 /**
- * The panel header's right-hand mono meta: how long the longest-running agent
- * has been going, and what the turn's agents have spent between them.
+ * The overview the Agents tab draws as strands. The live roster (`branches`,
+ * one per current subagent) keeps its live state and stop handles; the
+ * thread's history lends each finished one what it reported back. A workflow
+ * run belongs to the turn while it runs or when it ran in `activeTurnId`;
+ * every other run files under Earlier, so no run disappears.
  */
-export function formatAgentsHeaderMeta(input: {
-  readonly subagents: ReadonlyArray<SubagentProgressItem>;
-  readonly nowMs?: number | undefined;
-}): string | null {
-  const elapsedMs = input.subagents.reduce<number | null>((longest, item) => {
-    if (!isLiveAgentBranchStatus(subagentBranchStatus(item.status))) {
-      return longest;
+export function buildAgentsOverview(input: {
+  readonly branches: ReadonlyArray<AgentSubagentBranch>;
+  readonly earlier: ReadonlyArray<AgentSubagentBranch>;
+  readonly history?: ReadonlyArray<ThreadSubagentHistoryEntry> | undefined;
+  readonly workflowRuns?: ReadonlyArray<OrchestrationWorkflowRun> | undefined;
+  readonly activeTurnId?: TurnId | null | undefined;
+}): AgentsOverview {
+  const receipts = new Map<string, string | null>();
+  for (const entry of input.history ?? []) {
+    if (entry.resultBody !== null) {
+      receipts.set(subagentIdentity(entry.item), formatSubagentReceiptSummary(entry.resultBody));
     }
-    const startedAtMs = parseTimestamp(item.createdAt);
-    if (startedAtMs === null) {
-      return longest;
-    }
-    const elapsed = (input.nowMs ?? Date.now()) - startedAtMs;
-    return longest === null || elapsed > longest ? elapsed : longest;
-  }, null);
+  }
 
-  const totalTokens = input.subagents.reduce(
-    (total, item) => total + (item.telemetry?.totalTokens ?? 0),
-    0,
+  // Once the turn settles its finished agents leave the live roster and live
+  // on only in the history; they still belong to the turn.
+  const inLatestTurn = (branch: AgentSubagentBranch) =>
+    input.activeTurnId != null && branch.item.turnId === input.activeTurnId;
+  const roster = [...input.branches, ...input.earlier.filter(inLatestTurn)];
+  const olderHistory = input.earlier.filter((branch) => !inLatestTurn(branch));
+  // What a settled agent reported back: a finished one's result, a failed
+  // one's error.
+  const receiptFor = (branch: AgentSubagentBranch): string | null =>
+    branch.status === "completed" || branch.status === "failed"
+      ? (receipts.get(subagentIdentity(branch.item)) ?? null)
+      : null;
+
+  // Who started whom: a child names its parent's path, within the same turn.
+  const byPath = new Map<string, AgentSubagentBranch>();
+  for (const branch of roster) {
+    const path = branch.item.agentPath?.trim();
+    if (path) {
+      byPath.set(`${branch.item.turnId ?? ""}|${path}`, branch);
+    }
+  }
+  const parentOf = (branch: AgentSubagentBranch): AgentSubagentBranch | null => {
+    const parentPath = branch.item.parentAgentPath?.trim();
+    if (!parentPath) {
+      return null;
+    }
+    const parent = byPath.get(`${branch.item.turnId ?? ""}|${parentPath}`) ?? null;
+    return parent === branch ? null : parent;
+  };
+  const children = new Map<AgentSubagentBranch, AgentSubagentBranch[]>();
+  const roots: AgentSubagentBranch[] = [];
+  for (const branch of roster) {
+    const parent = parentOf(branch);
+    if (parent === null) {
+      roots.push(branch);
+    } else {
+      const siblings = children.get(parent) ?? [];
+      siblings.push(branch);
+      children.set(parent, siblings);
+    }
+  }
+  const startedAt = (branch: AgentSubagentBranch): number =>
+    parseTimestamp(branch.item.createdAt) ?? Number.MAX_SAFE_INTEGER;
+  const byStart = (left: AgentSubagentBranch, right: AgentSubagentBranch) =>
+    startedAt(left) - startedAt(right);
+
+  const agentEntry = (branch: AgentSubagentBranch, lane: number): AgentsOverviewEntry => ({
+    kind: "agent",
+    key: branch.key,
+    branch,
+    lane,
+    receipt: receiptFor(branch),
+  });
+  const visited = new Set<AgentSubagentBranch>();
+  const subtree = (branch: AgentSubagentBranch, depth: number): AgentsOverviewEntry[] => {
+    if (visited.has(branch)) {
+      return [];
+    }
+    visited.add(branch);
+    const own = agentEntry(branch, 1 + Math.min(depth, MAX_OVERVIEW_LANE - 1));
+    const kids = (children.get(branch) ?? []).toSorted(byStart);
+    return [own, ...kids.flatMap((child) => subtree(child, depth + 1))];
+  };
+
+  const turnRuns: OrchestrationWorkflowRun[] = [];
+  const earlierRuns: OrchestrationWorkflowRun[] = [];
+  for (const run of input.workflowRuns ?? []) {
+    const inTurn =
+      run.status === "running" ||
+      (input.activeTurnId != null && run.turnId !== null && run.turnId === input.activeTurnId);
+    (inTurn ? turnRuns : earlierRuns).push(run);
+  }
+
+  // Roots and this turn's runs share the trunk, in the order they started.
+  type Root =
+    | { readonly at: number; readonly branch: AgentSubagentBranch }
+    | { readonly at: number; readonly run: OrchestrationWorkflowRun };
+  const rootItems: Root[] = [
+    ...roots.map((branch) => ({ at: startedAt(branch), branch })),
+    ...turnRuns.map((run) => ({ at: workflowStartedAtMs(run), run })),
+  ].toSorted((left, right) => left.at - right.at);
+  const turn: AgentsOverviewEntry[] = rootItems.flatMap((root): AgentsOverviewEntry[] =>
+    "run" in root
+      ? [{ kind: "workflow", key: `workflow:${root.run.taskId}`, run: root.run, lane: 1 }]
+      : subtree(root.branch, 0),
   );
+  // A cycle in recorded parentage would leave agents unvisited; keep them.
+  for (const branch of roster.toSorted(byStart)) {
+    if (!visited.has(branch)) {
+      turn.push(...subtree(branch, 0));
+    }
+  }
 
-  const parts = [
-    elapsedMs !== null && elapsedMs > 0 ? formatSubagentDuration(elapsedMs) : null,
-    totalTokens > 0 ? `${formatContextWindowTokensCompact(totalTokens)} tokens` : null,
-  ].filter((part): part is string => part !== null);
+  type Dated = { readonly at: number; readonly entry: AgentsOverviewEntry };
+  const earlier: AgentsOverviewEntry[] = [
+    ...olderHistory.map((branch): Dated => ({
+      at: parseTimestamp(branch.item.updatedAt) ?? 0,
+      entry: { kind: "agent", key: branch.key, branch, lane: 1, receipt: receiptFor(branch) },
+    })),
+    ...earlierRuns.map((run): Dated => ({
+      at: workflowSettledAtMs(run),
+      entry: { kind: "workflow", key: `workflow:${run.taskId}`, run, lane: 1 },
+    })),
+  ]
+    .toSorted((left, right) => right.at - left.at)
+    .map((dated) => dated.entry);
 
-  return parts.length > 0 ? parts.join(" · ") : null;
+  return {
+    turn,
+    earlier,
+    runningCount:
+      input.branches.filter((branch) => branch.status === "running").length +
+      turnRuns.filter((run) => run.status === "running").length,
+    waitingCount: input.branches.filter((branch) => branch.status === "waiting").length,
+    hasAny: turn.length > 0 || earlier.length > 0,
+  };
 }
