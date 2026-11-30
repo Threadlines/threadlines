@@ -51,7 +51,14 @@ session during sign-in or the first status check and cached per account and Anti
 Questions asked via Antigravity's `ask_question` tool appear as normal multi-step question cards
 (supporting single-select, multi-select, and custom answers). Threadlines' built-in HTTP MCP tools
 (browser panel, rooms, pages, commands, devices) are attached to every session even though
-`agy acp` omits `mcpCapabilities.http` in its `initialize` response.
+`agy acp` omits `mcpCapabilities.http` in its `initialize` response. When `agy acp` advertises
+`_meta.antigravity.systemPrompt.append`, Threadlines passes its standing instructions (browser
+panel, pages, command requests, devices, schedules, guide, file links, managed worktree, and the
+project brief) in session setup `_meta` on `session/new`, `session/resume`, and `session/load`
+instead of prepending the project brief to the first turn; older binaries keep the first-turn
+preface. When `agy acp` advertises `sessionCapabilities.additionalDirectories` and Agent Pages are
+enabled, Threadlines passes the thread's page assets folder in `additionalDirectories` so
+Antigravity can save page images there directly.
 
 | Access level      | What Antigravity runs                                                          |
 | ----------------- | ------------------------------------------------------------------------------ |

@@ -30,7 +30,7 @@ interface PreviewPanelRivals {
   readonly doNotUse: string;
 }
 
-type PreviewPanelProvider = "claude" | "codex" | "opencode" | "muse" | "pi";
+export type PreviewPanelProvider = "claude" | "codex" | "opencode" | "muse" | "pi" | "antigravity";
 
 const RIVALS: Record<PreviewPanelProvider, PreviewPanelRivals> = {
   claude: {
@@ -57,6 +57,11 @@ const RIVALS: Record<PreviewPanelProvider, PreviewPanelRivals> = {
     notThePanel: "a browser tool from a Pi extension or MCP server",
     doNotUse:
       "Do not use browser tools from other Pi extensions or MCP servers, Playwright, or any other browser automation for the user's panel.",
+  },
+  antigravity: {
+    notThePanel: "Antigravity's built-in browser agent",
+    doNotUse:
+      "Do not use Antigravity's built-in browser tools, Chrome, Playwright, or any other browser automation for the user's panel.",
   },
 };
 

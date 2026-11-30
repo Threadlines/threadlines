@@ -48,6 +48,7 @@ import type {
 } from "../providerMaintenance.ts";
 import type { UsageLedgerProvider } from "../../usage/usageLedger.ts";
 import type { ProviderProbeResult, ServerProviderPresentation } from "../providerSnapshot.ts";
+import type { PreviewPanelProvider } from "../previewPanelInstructions.ts";
 import type { AcpAttachmentDelivery } from "./AcpPromptAttachments.ts";
 import type { AcpPlanUpdate, AcpToolCallReport, AcpToolCallState } from "./AcpRuntimeModel.ts";
 import type { AcpSessionRuntimeShape, AcpSpawnInput } from "./AcpSessionRuntime.ts";
@@ -563,6 +564,24 @@ export interface AcpProviderDescriptor<Settings extends AcpProviderSettings> {
   readonly cancelMeta?: Readonly<Record<string, unknown>>;
   /** `_meta` for one turn's `session/prompt` (Grok echoes a `promptId` on its updates). */
   readonly promptMeta?: (turnId: TurnId) => Readonly<Record<string, unknown>>;
+  /**
+   * Standing system-prompt instructions delivered through session setup `_meta`
+   * (`session/new`, `session/load`, `session/resume`) when `initialize` advertises
+   * support (Antigravity `_meta.antigravity.systemPrompt.append`). When absent or
+   * when `buildSessionMeta` returns `undefined`, `AcpAdapter` falls back to
+   * prepending the project brief to the first user prompt.
+   */
+  readonly systemPromptAppend?: {
+    /** Provider key for `buildPreviewPanelInstructions` (names this agent's rival browser tool). */
+    readonly previewPanelProvider?: PreviewPanelProvider;
+    /** Prefix before MCP tool names for this agent (e.g. `mcp_${serverName}_` for Antigravity). */
+    readonly mcpToolPrefix?: (serverName: string) => string;
+    /** Returns `_meta` entries carrying `append`, or `undefined` when unsupported by `initializeResult`. */
+    readonly buildSessionMeta: (
+      initializeResult: EffectAcpSchema.InitializeResponse,
+      append: string,
+    ) => Readonly<Record<string, unknown>> | undefined;
+  };
   /**
    * The agent starts turns of its own between prompts, waking when its
    * background work finishes. Its output then is live: it opens a turn

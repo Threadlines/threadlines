@@ -32,6 +32,8 @@ import { mcpElicitationPrompt, mcpElicitationResponse } from "../mcpElicitation.
 import { withFailureCategory } from "../providerFailureCategory.ts";
 import { makeAgentProcessLedger } from "../agentProcessLedger.ts";
 import {
+  PROJECT_BRIEF_CLEARED_NOTE,
+  projectBriefHash as hashProjectBrief,
   type ProjectBriefPreface,
   projectBriefPreface,
   readProjectBriefHash,
@@ -40,7 +42,12 @@ import {
   isProviderPlanGateMessage,
   isProviderPlanGateReply,
 } from "@threadlines/shared/providerPlan";
-import { renderThreadContextSeed, withContextSeedPreamble } from "@threadlines/shared/contextSeed";
+import {
+  MANAGED_WORKTREE_INSTRUCTION,
+  renderThreadContextSeed,
+  withContextSeedPreamble,
+} from "@threadlines/shared/contextSeed";
+import { parseSessionKey } from "@threadlines/shared/threadParticipants";
 import { countTextReplacementStats } from "@threadlines/shared/textReplacementStats";
 import { randomUUIDv4 } from "@threadlines/shared/uuid";
 import { sameSlashCommands, slashCommandAtStart } from "@threadlines/shared/slashCommands";
@@ -77,16 +84,29 @@ import {
   mcpPagesEndpointUrl,
   mcpRoomEndpointUrl,
 } from "../../mcp/McpHttpServer.ts";
-import { PAGES_MCP_SERVER_NAME } from "../../mcp/pageTools.ts";
-import { COMMANDS_MCP_SERVER_NAME } from "../../mcp/commandTools.ts";
+import { buildAgentPageInstructions, PAGES_MCP_SERVER_NAME } from "../../mcp/pageTools.ts";
+import {
+  buildCommandRequestInstructions,
+  COMMANDS_MCP_SERVER_NAME,
+} from "../../mcp/commandTools.ts";
 import { DEVICE_MCP_SERVER_NAME } from "../../mcp/deviceTools.ts";
+import { buildGuideInstructions } from "../../mcp/guideTools.ts";
 import { mcpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
 import {
   ROOM_MCP_SERVER_NAME,
   roomEndpointGrant,
   roomSideKindOf,
 } from "../../mcp/roomToolAccess.ts";
+import { buildScheduleInstructions } from "../../mcp/scheduleTools.ts";
+import { ensurePageAssetsDir } from "../../pages/PageStore.ts";
 import { withoutProjectNoteWriteInstruction } from "../../projectContext/projectNotesAccess.ts";
+import { isLinkedWorktreeCheckout } from "../../vcs/CheckoutPresence.ts";
+import { buildDeviceInstructions } from "../deviceInstructions.ts";
+import { FILE_LINK_INSTRUCTIONS } from "../fileLinkInstructions.ts";
+import {
+  buildPreviewPanelInstructions,
+  type PreviewPanelProvider,
+} from "../previewPanelInstructions.ts";
 import { driverAnswersOnTheSide } from "../sideAnswerDrivers.ts";
 import {
   type ProviderAdapterError,
@@ -221,6 +241,88 @@ const ACP_STOP_DRAIN_LIMIT = Duration.seconds(5);
  * list only.
  */
 const ACP_HISTORY_CURSOR_LIMIT = 200;
+
+/**
+ * Added ahead of current project instructions in session-level system prompt
+ * append when resuming a legacy conversation whose Turn 1 user message still
+ * contains an earlier project brief/notes preface with a different hash.
+ */
+export const PROJECT_BRIEF_SUPERSEDED_NOTE =
+  "Ignore any project brief or project notes given in earlier user messages of this conversation; the current project instructions below supersede them.";
+
+/**
+ * Standing instructions appended through an ACP agent's session-level system
+ * prompt extension (`AcpProviderDescriptor.systemPromptAppend`), keeping the
+ * shared Threadlines prefix first and the project's brief last.
+ */
+export function buildAcpSystemPromptAppend(input: {
+  readonly lockdown: boolean;
+  readonly previewPanelProvider?: PreviewPanelProvider;
+  readonly mcpToolPrefix?: (serverName: string) => string;
+  readonly browserAttached: boolean;
+  readonly pageAssetsDir?: string;
+  readonly commandRequests: boolean;
+  readonly deviceTools: boolean;
+  readonly scheduleTools: boolean;
+  readonly guide: boolean;
+  readonly managedWorktree: boolean;
+  readonly projectInstructions?: string;
+  /** Hash of a project brief/notes preface sitting in Turn 1 of a resumed legacy session. */
+  readonly legacyProjectBriefHash?: string;
+}): string {
+  const prefixFor = (serverName: string) =>
+    input.mcpToolPrefix ? input.mcpToolPrefix(serverName) : `mcp__${serverName}__`;
+  const hasProjectInstructions =
+    input.projectInstructions !== undefined && input.projectInstructions.length > 0;
+  const projectInstructionsSection: ReadonlyArray<string> =
+    input.legacyProjectBriefHash === undefined
+      ? hasProjectInstructions
+        ? [input.projectInstructions]
+        : []
+      : !hasProjectInstructions
+        ? [PROJECT_BRIEF_CLEARED_NOTE]
+        : hashProjectBrief(input.projectInstructions) === input.legacyProjectBriefHash
+          ? [input.projectInstructions]
+          : [`${PROJECT_BRIEF_SUPERSEDED_NOTE}\n\n${input.projectInstructions}`];
+  const parts = input.lockdown
+    ? [FILE_LINK_INSTRUCTIONS]
+    : [
+        ...(input.browserAttached && input.previewPanelProvider !== undefined
+          ? [
+              buildPreviewPanelInstructions(
+                input.previewPanelProvider,
+                prefixFor(BROWSER_MCP_SERVER_NAME),
+              ),
+            ]
+          : []),
+        ...(input.pageAssetsDir !== undefined
+          ? [
+              buildAgentPageInstructions({
+                assetsDir: input.pageAssetsDir,
+                toolPrefix: prefixFor(PAGES_MCP_SERVER_NAME),
+              }),
+            ]
+          : []),
+        ...(input.commandRequests
+          ? [
+              buildCommandRequestInstructions({
+                toolPrefix: prefixFor(COMMANDS_MCP_SERVER_NAME),
+              }),
+            ]
+          : []),
+        ...(input.deviceTools ? [buildDeviceInstructions(prefixFor(DEVICE_MCP_SERVER_NAME))] : []),
+        ...(input.scheduleTools
+          ? [buildScheduleInstructions({ toolPrefix: prefixFor(ROOM_MCP_SERVER_NAME) })]
+          : []),
+        ...(input.guide
+          ? [buildGuideInstructions({ toolPrefix: prefixFor(ROOM_MCP_SERVER_NAME) })]
+          : []),
+        FILE_LINK_INSTRUCTIONS,
+        ...(input.managedWorktree ? [MANAGED_WORKTREE_INSTRUCTION] : []),
+        ...projectInstructionsSection,
+      ];
+  return parts.join("\n\n");
+}
 /** How long asking the agent where a prompt landed may take before it goes unanswered. */
 const ACP_HISTORY_POSITION_TIMEOUT = Duration.seconds(5);
 const ACP_PLAN_MODE_ALIASES = ["plan", "architect"];
@@ -1888,9 +1990,10 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           // room's read tools: no browser, pages, commands or schedules.
           const sideKind = roomSideKindOf(lockdown);
           const roomGrant = roomEndpointGrant(input, sideKind);
-          // The page tools ride the same credential. An ACP agent hears no
-          // instructions of ours, so the tool descriptions carry the rules and
-          // a misplaced image's error names the thread's image folder.
+          // The page tools ride the same credential. Agents that advertise a
+          // session system-prompt extension and `additionalDirectories` receive
+          // Threadlines' instructions and the thread's page assets folder at
+          // session start; others rely on tool descriptions and misplaced-image errors.
           const agentPagesRequested = input.agentPages === true && lockdown === undefined;
           // `ask_user_to_run` likewise: its description carries the rules.
           const commandRequestsRequested = input.commandRequests === true && lockdown === undefined;
@@ -1998,6 +2101,30 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                       }),
                   ),
                 );
+          const { runsInManagedWorktree, pageAssets } = yield* Effect.all(
+            {
+              runsInManagedWorktree:
+                lockdown === undefined
+                  ? isLinkedWorktreeCheckout(cwd).pipe(
+                      Effect.provideService(FileSystem.FileSystem, fileSystem),
+                    )
+                  : Effect.succeed(false),
+              pageAssets: agentPagesRequested
+                ? ensurePageAssetsDir(parseSessionKey(input.threadId).threadId).pipe(
+                    Effect.map((dir): string | undefined => dir),
+                    Effect.orElseSucceed(() => undefined),
+                  )
+                : Effect.succeed<string | undefined>(undefined),
+            },
+            { concurrency: "unbounded" },
+          );
+          const sessionCwd = descriptor.resolveSessionCwd ? descriptor.resolveSessionCwd(cwd) : cwd;
+          const sessionPageAssetsDir =
+            pageAssets !== undefined
+              ? descriptor.resolveSessionCwd
+                ? descriptor.resolveSessionCwd(pageAssets)
+                : pageAssets
+              : undefined;
           const runtimeDescriptor =
             side === undefined ? descriptor : { ...descriptor, spawn: () => side.spawn };
           const acp = yield* makeAcpProviderRuntime(runtimeDescriptor, {
@@ -2012,6 +2139,89 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                 : {}),
             clientInfo: THREADLINES_ACP_CLIENT_INFO,
             mcpServers,
+            resolveSessionSetup: ({
+              initializeResult,
+              attachedMcpServerNames,
+              supportsAdditionalDirectories,
+            }) => {
+              const browserAttached =
+                lockdown === undefined &&
+                credential !== undefined &&
+                attachedMcpServerNames.has(BROWSER_MCP_SERVER_NAME);
+              const pagesAttached =
+                lockdown === undefined &&
+                credential !== undefined &&
+                attachedMcpServerNames.has(PAGES_MCP_SERVER_NAME);
+              const commandsAttached =
+                lockdown === undefined &&
+                credential !== undefined &&
+                attachedMcpServerNames.has(COMMANDS_MCP_SERVER_NAME);
+              const deviceAttached =
+                lockdown === undefined &&
+                credential !== undefined &&
+                attachedMcpServerNames.has(DEVICE_MCP_SERVER_NAME);
+              const roomAttached =
+                credential !== undefined && attachedMcpServerNames.has(ROOM_MCP_SERVER_NAME);
+              const additionalDirectories =
+                supportsAdditionalDirectories &&
+                pagesAttached &&
+                pageAssets !== undefined &&
+                sessionPageAssetsDir !== undefined &&
+                pageAssets !== cwd &&
+                pageAssets !== realCwd &&
+                sessionPageAssetsDir !== sessionCwd
+                  ? [sessionPageAssetsDir]
+                  : undefined;
+              const systemPromptAppend = descriptor.systemPromptAppend;
+              if (systemPromptAppend === undefined) {
+                return {
+                  ...(additionalDirectories ? { additionalDirectories } : {}),
+                  systemPromptApplied: false,
+                };
+              }
+              const sessionProjectInstructions =
+                lockdown !== undefined
+                  ? undefined
+                  : roomAttached
+                    ? input.projectInstructions
+                    : withoutProjectNoteWriteInstruction(input.projectInstructions);
+              const legacyProjectBriefHash =
+                resumeSessionId !== undefined && forkSession === undefined
+                  ? resumed?.projectBriefHash
+                  : undefined;
+              const appendText = buildAcpSystemPromptAppend({
+                lockdown: lockdown !== undefined,
+                ...(systemPromptAppend.previewPanelProvider !== undefined
+                  ? { previewPanelProvider: systemPromptAppend.previewPanelProvider }
+                  : {}),
+                ...(systemPromptAppend.mcpToolPrefix !== undefined
+                  ? { mcpToolPrefix: systemPromptAppend.mcpToolPrefix }
+                  : {}),
+                browserAttached,
+                ...(pagesAttached && sessionPageAssetsDir !== undefined
+                  ? { pageAssetsDir: sessionPageAssetsDir }
+                  : {}),
+                commandRequests: commandsAttached,
+                deviceTools: deviceAttached,
+                scheduleTools:
+                  lockdown === undefined &&
+                  roomAttached &&
+                  roomToolsRequested &&
+                  input.scheduleTools === true,
+                guide: lockdown === undefined && roomAttached,
+                managedWorktree: runsInManagedWorktree,
+                ...(sessionProjectInstructions !== undefined
+                  ? { projectInstructions: sessionProjectInstructions }
+                  : {}),
+                ...(legacyProjectBriefHash !== undefined ? { legacyProjectBriefHash } : {}),
+              });
+              const meta = systemPromptAppend.buildSessionMeta(initializeResult, appendText);
+              return {
+                ...(meta !== undefined ? { meta } : {}),
+                ...(additionalDirectories ? { additionalDirectories } : {}),
+                systemPromptApplied: meta !== undefined,
+              };
+            },
             runtimeMode: input.runtimeMode,
             ...(descriptor.agentTurns || descriptor.turnMachine ? { liveOutsidePrompt: true } : {}),
             ...(descriptor.turnMachine ? { trackSilentToolCalls: true } : {}),
@@ -2681,22 +2891,26 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                   PREAPPROVED_THREADLINES_MCP_SERVERS.has(name),
                 ),
           );
-          // The brief is sent again whenever it changed. Only the thread's
-          // own resumed conversation is known to hold one; a side answer
-          // never gets it. Without the room/app MCP server, leave out the
-          // `project_note_write` instruction so the agent isn't told to call
-          // a tool it does not have.
+          // When `systemPromptApplied` is true, the current project brief (and
+          // any cleared/superseding note for a legacy resumed session whose
+          // Turn 1 still holds an earlier brief) was already sent in
+          // session-level system instructions, so Turn 1 carries no preface
+          // (even before a slash command) and the legacy hash is preserved on
+          // the cursor for future resumes or downgrades. Otherwise fall back to
+          // the first-turn preface whenever the brief changed. Side answers
+          // never get it. Without the room/app MCP server, leave out
+          // `project_note_write`.
           const projectBriefHash = keepsHistory ? resumed.projectBriefHash : undefined;
           const effectiveProjectInstructions = roomEndpointAttached
             ? input.projectInstructions
             : withoutProjectNoteWriteInstruction(input.projectInstructions);
-          const projectBrief =
-            lockdown === undefined
-              ? projectBriefPreface({
+          const projectBrief: ProjectBriefPreface =
+            lockdown !== undefined || started.systemPromptApplied === true
+              ? { text: undefined, hash: projectBriefHash }
+              : projectBriefPreface({
                   projectInstructions: effectiveProjectInstructions,
                   sentHash: projectBriefHash,
-                })
-              : { text: undefined, hash: projectBriefHash };
+                });
           const now = yield* nowIso;
           // Reflects whether `ROOM_MCP_SERVER_NAME` was actually passed in
           // `session/new` / `session/resume` (over HTTP or via stdio fallback).
