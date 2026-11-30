@@ -1516,15 +1516,31 @@
 
       /* ---------------- Page state ---------------- */
       const params = new URLSearchParams(location.search);
+      const ALLOWED_PARAMS = {
+        view: ["active", "agent", "workflow", "empty", "waiting"],
+        width: ["330", "420"],
+        theme: ["dark", "light"],
+        hover: ["0", "1"],
+        hue: ["ink", "provider"],
+        landed: ["0", "1"],
+        show: ["", "d", "e"],
+        agent: ["mig", "rec", "trace", "flaky", "guide"],
+        wftab: ["Agents", "Timeline", "Script", "Result"],
+      };
+      // Only the listed values ever reach the page: the address is not trusted.
+      const pick = (name, fallback) => {
+        const value = params.get(name);
+        return value !== null && ALLOWED_PARAMS[name].includes(value) ? value : fallback;
+      };
       const G = {
-        view: params.get("view") || "active",
-        width: params.get("width") || "330",
-        theme: params.get("theme") || "dark",
-        hover: params.get("hover") || "0",
-        hue: params.get("hue") || "provider",
-        landed: params.get("landed") || "0",
+        view: pick("view", "active"),
+        width: pick("width", "330"),
+        theme: pick("theme", "dark"),
+        hover: pick("hover", "0"),
+        hue: pick("hue", "provider"),
+        landed: pick("landed", "0"),
         only: (params.get("only") || "d,e").split(","),
-        show: params.get("show") || "",
+        show: pick("show", ""),
       };
       // Inline in a Threadlines chat, follow the reader's light or dark mode.
       if (!params.get("theme")) {
@@ -1570,14 +1586,14 @@
           key,
           title,
           view: G.view,
-          agent: params.get("agent") || "rec",
+          agent: pick("agent", "rec"),
           more: false,
-          wfTab: params.get("wftab") || "Agents",
+          wfTab: pick("wftab", "Agents"),
           ...extra,
         });
         boards = SHOW[G.show]
           ? SHOW[G.show].map(([title, extra]) => fresh(G.show, extra, title))
-          : G.only.filter((key) => key in META).map((key) => fresh(key, {}, null));
+          : G.only.filter((key) => Object.hasOwn(META, key)).map((key) => fresh(key, {}, null));
       }
 
       /* ---------------- Chrome and shared bits ---------------- */
@@ -2310,7 +2326,9 @@
       const DRAW = { seam: drawSeam, fan: drawFan, turnloom: drawTurnLoom, runloom: drawRunLoom };
 
       function draw() {
-        document.querySelectorAll("[data-art]").forEach((el) => DRAW[el.dataset.art](el));
+        document.querySelectorAll("[data-art]").forEach((el) => {
+          if (Object.hasOwn(DRAW, el.dataset.art)) DRAW[el.dataset.art](el);
+        });
       }
       function render() {
         document.body.className =

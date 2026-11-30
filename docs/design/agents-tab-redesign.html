@@ -2167,14 +2167,32 @@
       const ONLY = { all: ["current", "a", "b", "c", "d"], bd: ["b", "d"], cd: ["current", "d"] };
       (() => {
         const params = new URLSearchParams(location.search);
-        const boardsKey = params.get("boards") in ONLY ? params.get("boards") : "all";
+        const ALLOWED_PARAMS = {
+          view: ["active", "agent", "workflow", "empty", "waiting"],
+          width: ["330", "420"],
+          theme: ["dark", "light"],
+          hover: ["0", "1"],
+          hue: ["ink", "provider"],
+          landed: ["0", "1"],
+          show: ["", "d", "e"],
+          agent: ["mig", "rec", "trace", "flaky", "guide"],
+          wftab: ["Agents", "Timeline", "Script", "Result"],
+        };
+        // Only the listed values ever reach the page: the address is not trusted.
+        const pick = (name, fallback) => {
+          const value = params.get(name);
+          return value !== null && ALLOWED_PARAMS[name].includes(value) ? value : fallback;
+        };
+        const boardsKey = Object.hasOwn(ONLY, params.get("boards") ?? "")
+          ? params.get("boards")
+          : "all";
         window.UI = {
-          view: params.get("view") || "active",
-          width: params.get("width") || "330",
-          theme: params.get("theme") || "dark",
-          hover: params.get("hover") || "0",
-          hue: params.get("hue") || "ink",
-          landed: params.get("landed") || "0",
+          view: pick("view", "active"),
+          width: pick("width", "330"),
+          theme: pick("theme", "dark"),
+          hover: pick("hover", "0"),
+          hue: pick("hue", "ink"),
+          landed: pick("landed", "0"),
           boards: boardsKey,
           only: (params.get("only") || ONLY[boardsKey].join(",")).split(","),
           show: "",
@@ -2513,6 +2531,22 @@
 
         /* ---------------- Page state ---------------- */
         const params = new URLSearchParams(location.search);
+        const ALLOWED_PARAMS = {
+          view: ["active", "agent", "workflow", "empty", "waiting"],
+          width: ["330", "420"],
+          theme: ["dark", "light"],
+          hover: ["0", "1"],
+          hue: ["ink", "provider"],
+          landed: ["0", "1"],
+          show: ["", "d", "e"],
+          agent: ["mig", "rec", "trace", "flaky", "guide"],
+          wftab: ["Agents", "Timeline", "Script", "Result"],
+        };
+        // Only the listed values ever reach the page: the address is not trusted.
+        const pick = (name, fallback) => {
+          const value = params.get(name);
+          return value !== null && ALLOWED_PARAMS[name].includes(value) ? value : fallback;
+        };
         const G = window.UI;
         // Inline in a Threadlines chat, follow the reader's light or dark mode.
         if (!params.get("theme")) {
@@ -2542,7 +2576,7 @@
             ];
           } else {
             boards = G.only
-              .filter((key) => key in META)
+              .filter((key) => Object.hasOwn(META, key))
               .map((key) => ({
                 key,
                 theme: G.theme,
@@ -3533,6 +3567,22 @@
 
         /* ---------------- Page state ---------------- */
         const params = new URLSearchParams(location.search);
+        const ALLOWED_PARAMS = {
+          view: ["active", "agent", "workflow", "empty", "waiting"],
+          width: ["330", "420"],
+          theme: ["dark", "light"],
+          hover: ["0", "1"],
+          hue: ["ink", "provider"],
+          landed: ["0", "1"],
+          show: ["", "d", "e"],
+          agent: ["mig", "rec", "trace", "flaky", "guide"],
+          wftab: ["Agents", "Timeline", "Script", "Result"],
+        };
+        // Only the listed values ever reach the page: the address is not trusted.
+        const pick = (name, fallback) => {
+          const value = params.get(name);
+          return value !== null && ALLOWED_PARAMS[name].includes(value) ? value : fallback;
+        };
         const G = window.UI;
         // Inline in a Threadlines chat, follow the reader's light or dark mode.
         if (!params.get("theme")) {
@@ -3578,14 +3628,14 @@
             key,
             title,
             view: G.view,
-            agent: params.get("agent") || "rec",
+            agent: pick("agent", "rec"),
             more: false,
-            wfTab: params.get("wftab") || "Agents",
+            wfTab: pick("wftab", "Agents"),
             ...extra,
           });
           boards = SHOW[G.show]
             ? SHOW[G.show].map(([title, extra]) => fresh(G.show, extra, title))
-            : G.only.filter((key) => key in META).map((key) => fresh(key, {}, null));
+            : G.only.filter((key) => Object.hasOwn(META, key)).map((key) => fresh(key, {}, null));
         }
 
         /* ---------------- Chrome and shared bits ---------------- */
@@ -4102,7 +4152,9 @@
           document
             .getElementById("boards-fable")
             .querySelectorAll("[data-art]")
-            .forEach((el) => DRAW[el.dataset.art](el));
+            .forEach((el) => {
+              if (Object.hasOwn(DRAW, el.dataset.art)) DRAW[el.dataset.art](el);
+            });
         }
         function render() {
           document.body.className =
