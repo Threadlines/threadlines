@@ -206,18 +206,218 @@ describe("readAntigravityChildren", () => {
       Effect.gen(function* () {
         yield* Effect.promise(async () => {
           await records.child("child-a", "call_a");
+          await records.child("child-b", "call_b");
+          await records.child("child-c", "call_c");
           const inbox = path.join(records.brain, PARENT, ".system_generated", "messages");
           await mkdir(inbox, { recursive: true });
           for (let index = 0; index < 300; index += 1) {
             await writeFile(path.join(inbox, `${index}.tmp`), "");
           }
         });
-        expect(yield* readAntigravityChildren(records.profile, PARENT)).toEqual({
+        expect(
+          yield* readAntigravityChildren(records.profile, PARENT, { maxInboxMessages: 256 }),
+        ).toEqual({
           available: false,
           reason: "unreadable",
         });
+        expect(yield* readAntigravityChildren(records.profile, PARENT, { maxChildren: 2 })).toEqual(
+          {
+            available: false,
+            reason: "unreadable",
+          },
+        );
       }),
     ),
+  );
+
+  it.live(
+    "tracks completions across long sessions with hundreds of task inbox messages and >64 children",
+    () =>
+      withProfile((records) =>
+        Effect.gen(function* () {
+          yield* Effect.promise(async () => {
+            // Simulate a long-running session whose parent inbox accumulates
+            // >256 background command notifications before subagents finish.
+            for (let index = 0; index < 320; index += 1) {
+              await records.write([PARENT, ".system_generated", "messages", `task-${index}.json`], {
+                sender: `${PARENT}/task-${index}`,
+                content: `Task ${index} exited with code 0`,
+              });
+            }
+            for (let index = 0; index < 70; index += 1) {
+              const id = `child-${String(index).padStart(3, "0")}`;
+              const callId = `call_${index}`;
+              const finished = index < 69;
+              await records.child(
+                id,
+                callId,
+                finished ? "SUBAGENT_STATE_KILLED" : "SUBAGENT_STATE_ALIVE",
+              );
+              if (finished) {
+                await records.report(id, `Report from ${id}`);
+              }
+            }
+          });
+
+          const first = yield* readAntigravityChildren(records.profile, PARENT);
+          expect(first.available).toBe(true);
+          if (!first.available) return;
+          expect(first.unreadable).toBe(0);
+          expect(first.reported).toHaveLength(69);
+          expect(first.running.map((child) => child.conversationId)).toEqual(["child-069"]);
+          expect(antigravityChildOf(first, "call_0")?.report).toBe("Report from child-000");
+
+          // A subsequent report still settles the remaining child after prior messages were read.
+          yield* Effect.promise(async () => {
+            await records.report("child-069", "Final report");
+          });
+          const second = yield* readAntigravityChildren(records.profile, PARENT);
+          expect(second.available).toBe(true);
+          if (!second.available) return;
+          expect(second.running).toEqual([]);
+          expect(second.reported).toHaveLength(70);
+          expect(antigravityChildOf(second, "call_69")?.report).toBe("Final report");
+        }),
+      ),
+  );
+
+  it.live(
+    "invalidates cached inbox messages on equal-length rewrites, leaf symlinks, and ancestor swaps",
+    () =>
+      withProfile((records) =>
+        Effect.gen(function* () {
+          const elsewhere = yield* Effect.promise(() =>
+            mkdtemp(path.join(os.tmpdir(), "agy-child-cache-elsewhere-")),
+          );
+          const messagesDir = path.join(records.brain, PARENT, ".system_generated", "messages");
+          const reportPath = path.join(messagesDir, "child-a-report.json");
+          const cacheOptions = { cacheRacyWindowMs: 50 };
+          const waitPastRacyWindow = () =>
+            new Promise<void>((resolve) => {
+              setTimeout(resolve, 75);
+            });
+          yield* Effect.promise(async () => {
+            await records.child("child-a", "call_a");
+            await records.report("child-a", "First text");
+            // Wait past the racy-stat window so the first read caches the report.
+            await waitPastRacyWindow();
+          });
+          const first = yield* readAntigravityChildren(records.profile, PARENT, cacheOptions);
+          expect(antigravityChildOf(first, "call_a")?.report).toBe("First text");
+
+          // An equal-length rewrite (same byte size) must invalidate the cached entry.
+          yield* Effect.promise(async () => {
+            await writeFile(
+              reportPath,
+              JSON.stringify({ sender: "child-a", content: "Other text" }),
+            );
+          });
+          const second = yield* readAntigravityChildren(records.profile, PARENT, cacheOptions);
+          expect(antigravityChildOf(second, "call_a")?.report).toBe("Other text");
+
+          // Cache the updated file, then swap the inbox directory for a symlink mid-read.
+          yield* Effect.promise(waitPastRacyWindow);
+          expect(
+            antigravityChildOf(
+              yield* readAntigravityChildren(records.profile, PARENT, cacheOptions),
+              "call_a",
+            )?.report,
+          ).toBe("Other text");
+          let swapped = false;
+          const ancestorSwapped = yield* readAntigravityChildren(records.profile, PARENT, {
+            ...cacheOptions,
+            beforeCacheLookup: async () => {
+              if (swapped) return;
+              swapped = true;
+              await rename(messagesDir, `${messagesDir}.moved`);
+              await symlink(`${messagesDir}.moved`, messagesDir);
+            },
+          });
+          expect(ancestorSwapped.available && ancestorSwapped.unreadable).toBe(1);
+          expect(antigravityChildOf(ancestorSwapped, "call_a")?.state).toBe("working");
+
+          // Restore the directory, warm the cache again, then swap the leaf file for a symlink.
+          yield* Effect.promise(async () => {
+            await rm(messagesDir);
+            await rename(`${messagesDir}.moved`, messagesDir);
+            await waitPastRacyWindow();
+          });
+          expect(
+            antigravityChildOf(
+              yield* readAntigravityChildren(records.profile, PARENT, cacheOptions),
+              "call_a",
+            )?.report,
+          ).toBe("Other text");
+          yield* Effect.promise(async () => {
+            const externalFile = path.join(elsewhere, "spoof.json");
+            await writeFile(
+              externalFile,
+              JSON.stringify({ sender: "child-a", content: "Spoofed" }),
+            );
+            await rm(reportPath);
+            await symlink(externalFile, reportPath);
+          });
+          const third = yield* readAntigravityChildren(records.profile, PARENT, cacheOptions);
+          expect(third.available && third.unreadable).toBe(1);
+          expect(antigravityChildOf(third, "call_a")?.state).toBe("working");
+          yield* Effect.promise(() => rm(elsewhere, { recursive: true, force: true }));
+        }),
+      ),
+  );
+
+  it.live(
+    "defers killed settlement when a cold parent inbox read hits its byte budget, then settles reported once warm",
+    () =>
+      withProfile((records) =>
+        Effect.gen(function* () {
+          const cacheOptions = { maxParentInboxReadBytes: 2_500, cacheRacyWindowMs: 50 };
+          yield* Effect.promise(async () => {
+            // Several task messages plus a finished child's report exceed the cold budget together.
+            for (let index = 0; index < 4; index += 1) {
+              await records.write(
+                [PARENT, ".system_generated", "messages", `a-task-${index}.json`],
+                {
+                  sender: `${PARENT}/task-${index}`,
+                  content: "x".repeat(900),
+                },
+              );
+            }
+            await records.child("child-done", "call_done", "SUBAGENT_STATE_KILLED");
+            await records.write([PARENT, ".system_generated", "messages", "z-report.json"], {
+              sender: "child-done",
+              content: "Completed successfully",
+            });
+            await new Promise<void>((resolve) => {
+              setTimeout(resolve, 75);
+            });
+          });
+
+          // Poll 1: hits the byte budget before reading every message, so `child-done`
+          // must not be prematurely marked `killed` (interrupted).
+          const cold = yield* readAntigravityChildren(records.profile, PARENT, cacheOptions);
+          expect(cold.available).toBe(true);
+          if (!cold.available) return;
+          expect(cold.unreadable).toBeGreaterThan(0);
+          expect(antigravityChildOf(cold, "call_done")?.state).not.toBe("killed");
+
+          // Subsequent warm polls reuse cached messages at 0 byte budget until all files are read.
+          let final: AntigravityChildrenReading = cold;
+          for (
+            let attempt = 0;
+            attempt < 4 && final.available && final.unreadable > 0;
+            attempt += 1
+          ) {
+            final = yield* readAntigravityChildren(records.profile, PARENT, cacheOptions);
+          }
+          expect(final.available).toBe(true);
+          if (!final.available) return;
+          expect(final.unreadable).toBe(0);
+          expect(antigravityChildOf(final, "call_done")).toMatchObject({
+            state: "reported",
+            report: "Completed successfully",
+          });
+        }),
+      ),
   );
 });
 
