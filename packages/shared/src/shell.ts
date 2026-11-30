@@ -25,11 +25,11 @@ export function resolveWindowsRegExecutable(env: NodeJS.ProcessEnv = process.env
 /** Extracts the `Path` registry value from `reg.exe query <key> /v Path` output. */
 export function parseWindowsRegistryPathOutput(output: string): string | undefined {
   for (const rawLine of output.split(/\r?\n/)) {
-    const match = rawLine.match(/^\s*Path\s+REG_(?:EXPAND_)?SZ\s+(.+)$/i);
-    if (match?.[1]) {
-      const value = match[1].trim();
-      if (value.length > 0) return value;
-    }
+    const trimmed = rawLine.trim();
+    const prefix = /^Path[ \t]+REG_(?:EXPAND_)?SZ[ \t]+/i.exec(trimmed);
+    if (!prefix) continue;
+    const value = trimmed.slice(prefix[0].length).trim();
+    if (value.length > 0) return value;
   }
   return undefined;
 }

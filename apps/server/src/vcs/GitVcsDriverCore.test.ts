@@ -1564,7 +1564,7 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
           while (!(yield* fileSystem.exists(marker))) {
             yield* Effect.promise(() => sleepRealTime(20));
           }
-          yield* TestClock.adjust("31 seconds");
+          yield* TestClock.adjust("301 seconds");
           const failed = yield* Fiber.join(fiber);
 
           assert.include(String(Exit.isFailure(failed) ? failed.cause : ""), "timed out");

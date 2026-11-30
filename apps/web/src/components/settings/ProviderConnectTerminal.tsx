@@ -42,7 +42,14 @@ export function ProviderConnectTerminal({
     const mount = mountRef.current;
     if (!mount) return;
 
-    const { terminal, fitAddon } = createXtermSurface({ mount, fontSize: 11, scrollback: 2_000 });
+    // Small ephemeral sign-in log; skip WebGL context creation to avoid GPU
+    // startup overhead and reserve WebGL slots for interactive terminal tabs.
+    const { terminal, fitAddon } = createXtermSurface({
+      mount,
+      fontSize: 11,
+      scrollback: 2_000,
+      webgl: false,
+    });
     let disposed = false;
 
     if (bufferRef.current.length > 0) {

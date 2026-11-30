@@ -285,6 +285,8 @@ export function createXtermSurface(input: {
   readonly screenReaderMode?: boolean;
   /** Needed by the search addon's match highlights (decorations). */
   readonly allowProposedApi?: boolean;
+  /** Attach the WebGL renderer when available; disable for small ephemeral terminals. */
+  readonly webgl?: boolean;
 }): XtermSurface {
   const fitAddon = new FitAddon();
   const screenReaderMode = input.screenReaderMode ?? false;
@@ -300,7 +302,7 @@ export function createXtermSurface(input: {
   });
   terminal.loadAddon(fitAddon);
   terminal.open(input.mount);
-  if (!screenReaderMode) {
+  if (!screenReaderMode && input.webgl !== false) {
     attachWebglRenderer(terminal);
   }
   fitAddon.fit();
