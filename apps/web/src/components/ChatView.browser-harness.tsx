@@ -100,7 +100,7 @@ import {
 import { type TerminalContextDraft } from "../lib/terminalContext";
 import { isMacPlatform } from "../lib/utils";
 import { __resetLocalApiForTests } from "../localApi";
-import { useOptimisticThreadMessagesStore } from "../optimisticThreadMessages";
+import { resetOptimisticThreadMessagesStoreForTests } from "../optimisticThreadMessages";
 import { useLocalDispatchStore } from "./chat/localDispatch";
 import { AppAtomRegistryProvider } from "../rpc/atomRegistry";
 import { getServerConfig } from "../rpc/serverState";
@@ -398,12 +398,13 @@ export function createMockEnvironmentApi(input: {
   getTurnFile?: EnvironmentApi["orchestration"]["getTurnFile"];
   listProjectMedia?: EnvironmentApi["orchestration"]["listProjectMedia"];
   projects?: Partial<EnvironmentApi["projects"]>;
+  attachments?: Partial<EnvironmentApi["attachments"]>;
 }): EnvironmentApi {
   return {
     terminal: {} as EnvironmentApi["terminal"],
     settings: {} as EnvironmentApi["settings"],
     projects: (input.projects ?? {}) as EnvironmentApi["projects"],
-    attachments: {} as EnvironmentApi["attachments"],
+    attachments: (input.attachments ?? {}) as EnvironmentApi["attachments"],
     previewAutomation: input.previewAutomation ?? ({} as EnvironmentApi["previewAutomation"]),
     previewLoopback: {} as EnvironmentApi["previewLoopback"],
     device: {} as EnvironmentApi["device"],
@@ -3501,7 +3502,7 @@ export function registerChatViewSuiteHooks(): void {
       stickyModelSelectionByProvider: {},
       stickyActiveProvider: null,
     });
-    useOptimisticThreadMessagesStore.setState({ messagesByThreadKey: {} });
+    resetOptimisticThreadMessagesStoreForTests();
     useLocalDispatchStore.setState({ byThreadKey: {} });
     useCommandPaletteStore.setState({
       open: false,

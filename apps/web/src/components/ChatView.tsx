@@ -213,7 +213,10 @@ import { resolveShortcutCommand, shortcutLabelForCommand } from "../keybindings"
 import { ChevronDownIcon } from "lucide-react";
 import { ComposerFollowUpQueue } from "./chat/ComposerFollowUpQueue";
 import { oppositeFollowUpDelivery, type ComposerSendOptions } from "./chat/ComposerPrimaryActions";
-import { loadChatAttachmentBlob } from "~/lib/attachmentPreviewQuery";
+import {
+  chatAttachmentPreviewQueryOptions,
+  loadChatAttachmentBlob,
+} from "~/lib/attachmentPreviewQuery";
 import { cn, randomUUID } from "~/lib/utils";
 import { CommandRunActionsContext } from "./chat/CommandRuns";
 import { useCommandRunActions } from "./chat/useCommandRunActions";
@@ -263,6 +266,7 @@ import {
   selectProjectGroupingSettings,
 } from "../logicalProject";
 import {
+  environmentRequiresRpcAssetTransport,
   readEnvironmentDescriptor,
   useSavedEnvironmentRegistryStore,
   useSavedEnvironmentRuntimeStore,
@@ -359,7 +363,11 @@ import {
   type ThreadBackgroundRunItem,
 } from "./chat/threadActivity";
 import { currentWorkLine } from "./chat/activitySteps";
-import { closeExpandedImagePreview, openExpandedImagePreview } from "./chat/ExpandedImagePreview";
+import {
+  closeExpandedImagePreview,
+  openExpandedImagePreview,
+  useExpandedImageUsesBlobUrl,
+} from "./chat/ExpandedImagePreview";
 import type { FilePreviewRequest } from "./chat/FilePreviewDialog";
 import { SuspenseEscapeTrap } from "./SuspenseEscapeTrap";
 
@@ -416,7 +424,6 @@ import {
   DEFAULT_SCROLL_END_TOLERANCE_PX,
   buildExpiredTerminalContextToastCopy,
   buildLocalDraftThread,
-  collectUserMessageBlobPreviewUrls,
   createLocalDispatchSnapshot,
   deriveDetectedBackgroundRunLabel,
   matchDetectedProviderRun,
@@ -446,7 +453,6 @@ import {
   reconcileSteeringHandoffStatuses,
   reconcileMountedTerminalThreadIds,
   resolveSendEnvMode,
-  revokeBlobPreviewUrl,
   revokeUserMessagePreviewUrls,
   shouldRefreshThreadDetailAfterEventLoopStall,
   shouldOfferFailedTurnRetry,
@@ -488,6 +494,9 @@ import {
 import { isAppBackendEnvironment } from "../environments/providerComputer";
 import { refreshProviderStatus } from "../environments/providerStatusRefresh";
 import {
+  collectUserMessageBlobPreviewSlots,
+  retainAttachmentPreviewHandoffs,
+  selectAttachmentPreviewHandoffs,
   selectOptimisticThreadMessages,
   useOptimisticThreadMessagesStore,
 } from "../optimisticThreadMessages";
@@ -1272,9 +1281,6 @@ export default function ChatView(props: ChatViewProps) {
     useState<PullRequestDialogState | null>(null);
   // Find in the terminal was asked for; the drawer opens it in the active tab.
   const [terminalFindRequested, setTerminalFindRequested] = useState(false);
-  const [attachmentPreviewHandoffByMessageId, setAttachmentPreviewHandoffByMessageId] = useState<
-    Record<string, string[]>
-  >({});
   const [pendingServerThreadEnvMode, setPendingServerThreadEnvMode] =
     useState<DraftThreadEnvMode | null>(null);
   // The base an empty server thread's new worktree starts from, before it is
@@ -1296,8 +1302,6 @@ export default function ChatView(props: ChatViewProps) {
   );
   const legendListRef = useRef<LegendListRef | null>(null);
   const isAtEndRef = useRef(true);
-  const attachmentPreviewHandoffByMessageIdRef = useRef<Record<string, string[]>>({});
-  const attachmentPreviewPromotionInFlightByMessageIdRef = useRef<Record<string, true>>({});
   const sendInFlightRef = useRef(false);
   const terminalOpenByThreadRef = useRef<Record<string, boolean>>({});
   const timelineStickFrameIdsRef = useRef<number[]>([]);
@@ -1348,9 +1352,18 @@ export default function ChatView(props: ChatViewProps) {
   const optimisticUserMessages = useOptimisticThreadMessagesStore(
     useShallow((store) => selectOptimisticThreadMessages(store, routeThreadRef)),
   );
+  const attachmentPreviewHandoffByMessageId = useOptimisticThreadMessagesStore((store) =>
+    selectAttachmentPreviewHandoffs(store, routeThreadRef),
+  );
   const addOptimisticThreadMessage = useOptimisticThreadMessagesStore((store) => store.addMessage);
   const removeOptimisticThreadMessages = useOptimisticThreadMessagesStore(
     (store) => store.removeMessages,
+  );
+  const acknowledgeOptimisticThreadMessages = useOptimisticThreadMessagesStore(
+    (store) => store.acknowledgeMessages,
+  );
+  const clearAttachmentPreviewHandoff = useOptimisticThreadMessagesStore(
+    (store) => store.clearPreviewHandoff,
   );
   const draftThreadKeys = useMemo(
     () =>
@@ -1400,9 +1413,13 @@ export default function ChatView(props: ChatViewProps) {
     [composerActiveModelSelection, draftThread, localDraftError, sentModelSelection, threadId],
   );
   const isServerThread = routeKind === "server" && serverThread !== undefined;
-  const activeThread = isServerThread
-    ? serverThread
-    : mergeLocalDraftThreadWithServerThread(localDraftThread, serverThread);
+  const activeThread = useMemo(
+    () =>
+      isServerThread
+        ? serverThread
+        : mergeLocalDraftThreadWithServerThread(localDraftThread, serverThread),
+    [isServerThread, localDraftThread, serverThread],
+  );
   // A scheduled task's run thread: its first message folds to this line.
   const scheduledRunLabel = useScheduledRunLabel(
     activeThread?.environmentId,
@@ -2437,62 +2454,7 @@ export default function ChatView(props: ChatViewProps) {
     activeThread?.session ?? null,
     localDispatchStartedAt,
   );
-  useEffect(() => {
-    attachmentPreviewHandoffByMessageIdRef.current = attachmentPreviewHandoffByMessageId;
-  }, [attachmentPreviewHandoffByMessageId]);
-  const clearAttachmentPreviewHandoff = useCallback(
-    (messageId: MessageId, previewUrls?: ReadonlyArray<string>) => {
-      delete attachmentPreviewPromotionInFlightByMessageIdRef.current[messageId];
-      const currentPreviewUrls =
-        previewUrls ?? attachmentPreviewHandoffByMessageIdRef.current[messageId] ?? [];
-      setAttachmentPreviewHandoffByMessageId((existing) => {
-        if (!(messageId in existing)) {
-          return existing;
-        }
-        const next = { ...existing };
-        delete next[messageId];
-        attachmentPreviewHandoffByMessageIdRef.current = next;
-        return next;
-      });
-      for (const previewUrl of currentPreviewUrls) {
-        revokeBlobPreviewUrl(previewUrl);
-      }
-    },
-    [],
-  );
-  const clearAttachmentPreviewHandoffs = useCallback(() => {
-    attachmentPreviewPromotionInFlightByMessageIdRef.current = {};
-    for (const previewUrls of Object.values(attachmentPreviewHandoffByMessageIdRef.current)) {
-      for (const previewUrl of previewUrls) {
-        revokeBlobPreviewUrl(previewUrl);
-      }
-    }
-    attachmentPreviewHandoffByMessageIdRef.current = {};
-    setAttachmentPreviewHandoffByMessageId({});
-  }, []);
-  useEffect(() => {
-    return () => {
-      clearAttachmentPreviewHandoffs();
-    };
-  }, [clearAttachmentPreviewHandoffs]);
-  const handoffAttachmentPreviews = useCallback((messageId: MessageId, previewUrls: string[]) => {
-    if (previewUrls.length === 0) return;
-
-    const previousPreviewUrls = attachmentPreviewHandoffByMessageIdRef.current[messageId] ?? [];
-    for (const previewUrl of previousPreviewUrls) {
-      if (!previewUrls.includes(previewUrl)) {
-        revokeBlobPreviewUrl(previewUrl);
-      }
-    }
-    setAttachmentPreviewHandoffByMessageId((existing) => {
-      const next = {
-        ...existing,
-        [messageId]: previewUrls,
-      };
-      attachmentPreviewHandoffByMessageIdRef.current = next;
-      return next;
-    });
-  }, []);
+  useEffect(() => retainAttachmentPreviewHandoffs(routeThreadRef), [routeThreadRef]);
   const serverMessages = activeThread?.messages;
   const activeThreadSteeringMessages = useMemo(
     () =>
@@ -2587,39 +2549,121 @@ export default function ChatView(props: ChatViewProps) {
     failedSteeringMessageIds,
     setComposerDraftPrompt,
   ]);
-  useEffect(() => {
-    if (typeof Image === "undefined" || !serverMessages || serverMessages.length === 0) {
-      return;
+  const requiresRpcAssetTransport = environmentRequiresRpcAssetTransport(environmentId);
+  const expandedImageUsesBlobUrl = useExpandedImageUsesBlobUrl();
+  const attachmentPreviewPromotionPlanJson = useMemo(() => {
+    const handoffEntries = Object.entries(attachmentPreviewHandoffByMessageId);
+    if (!serverMessages || serverMessages.length === 0 || handoffEntries.length === 0) {
+      return "";
     }
-
-    const cleanups: Array<() => void> = [];
-
-    for (const [messageId, handoffPreviewUrls] of Object.entries(
-      attachmentPreviewHandoffByMessageId,
-    )) {
-      if (attachmentPreviewPromotionInFlightByMessageIdRef.current[messageId]) {
-        continue;
-      }
-
+    const targets: Array<{
+      readonly messageId: MessageId;
+      readonly attachments: ReadonlyArray<{
+        readonly id: string;
+        readonly previewUrl: string | undefined;
+      }>;
+    }> = [];
+    for (const [messageId, handoffPreviewSlots] of handoffEntries) {
       const serverMessage = serverMessages.find(
         (message) => message.id === messageId && message.role === "user",
       );
-      if (!serverMessage?.attachments || serverMessage.attachments.length === 0) {
+      if (!serverMessage) {
         continue;
       }
-
-      const serverPreviewUrls = serverMessage.attachments.flatMap((attachment) =>
-        attachment.type === "image" && attachment.previewUrl ? [attachment.previewUrl] : [],
+      const serverImages = (serverMessage.attachments ?? []).filter(
+        (attachment) => attachment.type === "image",
       );
-      if (
-        serverPreviewUrls.length === 0 ||
-        serverPreviewUrls.length !== handoffPreviewUrls.length ||
-        serverPreviewUrls.some((previewUrl) => previewUrl.startsWith("blob:"))
+      const attachments: Array<{
+        readonly id: string;
+        readonly previewUrl: string | undefined;
+      }> = [];
+      for (
+        let index = 0;
+        index < serverImages.length && index < handoffPreviewSlots.length;
+        index += 1
       ) {
+        if (handoffPreviewSlots[index] === undefined) {
+          continue;
+        }
+        const attachment = serverImages[index]!;
+        attachments.push({
+          id: attachment.id,
+          previewUrl: attachment.previewUrl,
+        });
+      }
+      targets.push({
+        messageId: messageId as MessageId,
+        attachments,
+      });
+    }
+    return targets.length === 0 ? "" : JSON.stringify(targets);
+  }, [attachmentPreviewHandoffByMessageId, serverMessages]);
+  useEffect(() => {
+    if (attachmentPreviewPromotionPlanJson.length === 0) {
+      return;
+    }
+
+    const targets = JSON.parse(attachmentPreviewPromotionPlanJson) as ReadonlyArray<{
+      readonly messageId: MessageId;
+      readonly attachments: ReadonlyArray<{
+        readonly id: string;
+        readonly previewUrl: string | undefined;
+      }>;
+    }>;
+    const cleanups: Array<() => void> = [];
+
+    for (const target of targets) {
+      if (target.attachments.length === 0) {
+        if (!expandedImageUsesBlobUrl) {
+          clearAttachmentPreviewHandoff(routeThreadRef, target.messageId);
+        }
         continue;
       }
 
-      attachmentPreviewPromotionInFlightByMessageIdRef.current[messageId] = true;
+      if (requiresRpcAssetTransport) {
+        if (activeSavedEnvironmentConnectionState !== "connected") {
+          continue;
+        }
+        let cancelled = false;
+        // Saved environments cannot load `/attachments` over `<img>`, so warm
+        // the React Query RPC cache before dropping the local blob preview.
+        void Promise.all(
+          target.attachments.map((attachment) =>
+            queryClient.ensureQueryData(
+              chatAttachmentPreviewQueryOptions({
+                environmentId,
+                attachmentId: attachment.id,
+              }),
+            ),
+          ),
+        )
+          .then(() => {
+            if (cancelled || expandedImageUsesBlobUrl) {
+              return;
+            }
+            clearAttachmentPreviewHandoff(routeThreadRef, target.messageId);
+          })
+          .catch(() => {
+            // Keep the live blob preview in place if the RPC read failed;
+            // reconnecting re-runs this effect to retry promotion.
+          });
+        cleanups.push(() => {
+          cancelled = true;
+        });
+        continue;
+      }
+
+      if (typeof Image === "undefined") {
+        continue;
+      }
+      const serverPreviewUrls = target.attachments.flatMap((attachment) =>
+        attachment.previewUrl && !attachment.previewUrl.startsWith("blob:")
+          ? [attachment.previewUrl]
+          : [],
+      );
+      if (serverPreviewUrls.length !== target.attachments.length) {
+        continue;
+      }
 
       let cancelled = false;
       const imageInstances: HTMLImageElement[] = [];
@@ -2632,7 +2676,7 @@ export default function ChatView(props: ChatViewProps) {
               imageInstances.push(image);
               const handleLoad = () => resolve();
               const handleError = () =>
-                reject(new Error(`Failed to load server preview for ${messageId}.`));
+                reject(new Error(`Failed to load server preview for ${target.messageId}.`));
               image.addEventListener("load", handleLoad, { once: true });
               image.addEventListener("error", handleError, { once: true });
               image.src = previewUrl;
@@ -2642,20 +2686,17 @@ export default function ChatView(props: ChatViewProps) {
 
       void preloadServerPreviews
         .then(() => {
-          if (cancelled) {
+          if (cancelled || expandedImageUsesBlobUrl) {
             return;
           }
-          clearAttachmentPreviewHandoff(messageId as MessageId, handoffPreviewUrls);
+          clearAttachmentPreviewHandoff(routeThreadRef, target.messageId);
         })
         .catch(() => {
-          if (!cancelled) {
-            delete attachmentPreviewPromotionInFlightByMessageIdRef.current[messageId];
-          }
+          // Keep the live blob preview in place if preloading failed.
         });
 
       cleanups.push(() => {
         cancelled = true;
-        delete attachmentPreviewPromotionInFlightByMessageIdRef.current[messageId];
         for (const image of imageInstances) {
           image.src = "";
         }
@@ -2667,51 +2708,69 @@ export default function ChatView(props: ChatViewProps) {
         cleanup();
       }
     };
-  }, [attachmentPreviewHandoffByMessageId, clearAttachmentPreviewHandoff, serverMessages]);
+  }, [
+    activeSavedEnvironmentConnectionState,
+    attachmentPreviewPromotionPlanJson,
+    clearAttachmentPreviewHandoff,
+    environmentId,
+    expandedImageUsesBlobUrl,
+    queryClient,
+    requiresRpcAssetTransport,
+    routeThreadRef,
+  ]);
   const timelineMessages = useMemo(() => {
     const messages =
       queuedSteeringMessageIds.size === 0
         ? (serverMessages ?? [])
         : (serverMessages ?? []).filter((message) => !queuedSteeringMessageIds.has(message.id));
-    const serverMessagesWithPreviewHandoff =
-      Object.keys(attachmentPreviewHandoffByMessageId).length === 0
-        ? messages
-        : // Spread only fires for the few messages that actually changed;
-          // unchanged ones early-return their original reference.
-          // In-place mutation would break React's immutable state contract.
-          messages.map((message) => {
-            if (
-              message.role !== "user" ||
-              !message.attachments ||
-              message.attachments.length === 0
-            ) {
-              return message;
-            }
-            const handoffPreviewUrls = attachmentPreviewHandoffByMessageId[message.id];
-            if (!handoffPreviewUrls || handoffPreviewUrls.length === 0) {
-              return message;
-            }
+    const optimisticBlobPreviewSlotsByMessageId =
+      optimisticUserMessages.length === 0
+        ? null
+        : new Map(
+            optimisticUserMessages.flatMap((message) => {
+              const slots = collectUserMessageBlobPreviewSlots(message);
+              return slots.length > 0 ? [[message.id, slots] as const] : [];
+            }),
+          );
+    const hasPreviewHandoffs =
+      Object.keys(attachmentPreviewHandoffByMessageId).length > 0 ||
+      (optimisticBlobPreviewSlotsByMessageId?.size ?? 0) > 0;
+    const serverMessagesWithPreviewHandoff = !hasPreviewHandoffs
+      ? messages
+      : // Spread only fires for the few messages that actually changed;
+        // unchanged ones early-return their original reference.
+        // In-place mutation would break React's immutable state contract.
+        messages.map((message) => {
+          if (message.role !== "user" || !message.attachments || message.attachments.length === 0) {
+            return message;
+          }
+          const handoffPreviewSlots =
+            attachmentPreviewHandoffByMessageId[message.id] ??
+            optimisticBlobPreviewSlotsByMessageId?.get(message.id);
+          if (!handoffPreviewSlots || handoffPreviewSlots.length === 0) {
+            return message;
+          }
 
-            let changed = false;
-            let imageIndex = 0;
-            const attachments = message.attachments.map((attachment) => {
-              if (attachment.type !== "image") {
-                return attachment;
-              }
-              const handoffPreviewUrl = handoffPreviewUrls[imageIndex];
-              imageIndex += 1;
-              if (!handoffPreviewUrl || attachment.previewUrl === handoffPreviewUrl) {
-                return attachment;
-              }
-              changed = true;
-              return {
-                ...attachment,
-                previewUrl: handoffPreviewUrl,
-              };
-            });
-
-            return changed ? { ...message, attachments } : message;
+          let changed = false;
+          let imageIndex = 0;
+          const attachments = message.attachments.map((attachment) => {
+            if (attachment.type !== "image") {
+              return attachment;
+            }
+            const handoffPreviewUrl = handoffPreviewSlots[imageIndex];
+            imageIndex += 1;
+            if (!handoffPreviewUrl || attachment.previewUrl === handoffPreviewUrl) {
+              return attachment;
+            }
+            changed = true;
+            return {
+              ...attachment,
+              previewUrl: handoffPreviewUrl,
+            };
           });
+
+          return changed ? { ...message, attachments } : message;
+        });
 
     if (optimisticUserMessages.length === 0) {
       return serverMessagesWithPreviewHandoff;
@@ -4975,30 +5034,15 @@ export default function ChatView(props: ChatViewProps) {
       return;
     }
     const serverIds = new Set(activeThread.messages.map((message) => message.id));
-    const removedMessages = optimisticUserMessages.filter((message) => serverIds.has(message.id));
-    if (removedMessages.length === 0) {
+    if (!optimisticUserMessages.some((message) => serverIds.has(message.id))) {
       return;
     }
-    const timer = window.setTimeout(() => {
-      removeOptimisticThreadMessages(routeThreadRef, serverIds);
-    }, 0);
-    for (const removedMessage of removedMessages) {
-      const previewUrls = collectUserMessageBlobPreviewUrls(removedMessage);
-      if (previewUrls.length > 0) {
-        handoffAttachmentPreviews(removedMessage.id, previewUrls);
-        continue;
-      }
-      revokeUserMessagePreviewUrls(removedMessage);
-    }
-    return () => {
-      window.clearTimeout(timer);
-    };
+    acknowledgeOptimisticThreadMessages(routeThreadRef, serverIds);
   }, [
+    acknowledgeOptimisticThreadMessages,
     activeThread?.id,
     activeThread?.messages,
-    handoffAttachmentPreviews,
     optimisticUserMessages,
-    removeOptimisticThreadMessages,
     routeThreadRef,
   ]);
 
