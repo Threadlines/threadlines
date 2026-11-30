@@ -276,4 +276,157 @@ describe("shouldSuggestNextMessage", () => {
       }),
     ).toBe(false);
   });
+
+  it("suggests on continues and room replies in non-top-level threads when they carry forward a person's turn", () => {
+    const attachedChild = {
+      ...USER_THREAD,
+      parentThreadId: ThreadId.make("thread-parent"),
+      attachedToParent: true,
+    };
+    const msg = (
+      id: string,
+      extra: Partial<{
+        readonly role: "user" | "assistant";
+        readonly turnId: TurnId | null;
+        readonly participantId: ThreadParticipantId | null;
+        readonly composer: "typed";
+        readonly fromThread: typeof childRequest | typeof childReport;
+        readonly fromAgent: { readonly participantId: ThreadParticipantId | null };
+        readonly requestKind: "hand_off" | "reply";
+        readonly requestOutcome: "cancelled";
+        readonly trigger: "serverRestart" | "usageLimitReset" | "accountSwitch";
+        readonly notSent: true;
+      }> = {},
+    ) => ({
+      id: MessageId.make(id),
+      role: extra.role ?? ("user" as const),
+      turnId: extra.turnId ?? null,
+      ...extra,
+    });
+
+    // Person sent a message in an attached child, then a server restart continued it
+    // (skipping an intervening cancelled queued parent request that never ran).
+    const restartAfterPerson = msg("msg-restart", { trigger: "serverRestart" });
+    expect(
+      shouldSuggestNextMessage({
+        origin: "automatic",
+        message: restartAfterPerson,
+        thread: {
+          ...attachedChild,
+          messages: [
+            msg("msg-parent-req", { fromThread: childRequest }),
+            msg("msg-person", { composer: "typed" }),
+            msg("msg-cancelled-parent-req", {
+              fromThread: childRequest,
+              requestOutcome: "cancelled",
+            }),
+            msg("msg-assistant", { role: "assistant", turnId: TurnId.make("turn-1") }),
+            restartAfterPerson,
+          ],
+        },
+      }),
+    ).toBe(true);
+
+    // Chained continues (limit reset then restart) and a room reply for a person's turn qualify too.
+    const astra = ThreadParticipantId.make("agent-astra");
+    const chainedRestart = msg("msg-restart-2", { trigger: "serverRestart" });
+    expect(
+      shouldSuggestNextMessage({
+        origin: "automatic",
+        message: chainedRestart,
+        thread: {
+          ...attachedChild,
+          messages: [
+            msg("msg-person", { composer: "typed" }),
+            msg("msg-handoff", {
+              participantId: astra,
+              fromAgent: { participantId: null },
+              requestKind: "hand_off",
+            }),
+            msg("msg-reply", { fromAgent: { participantId: astra }, requestKind: "reply" }),
+            msg("msg-limit", { trigger: "usageLimitReset" }),
+            chainedRestart,
+          ],
+        },
+      }),
+    ).toBe(true);
+
+    const roomReplyAfterPerson = msg("msg-reply", {
+      fromAgent: { participantId: astra },
+      requestKind: "reply",
+    });
+    expect(
+      shouldSuggestNextMessage({
+        origin: "room_agent",
+        message: roomReplyAfterPerson,
+        thread: {
+          ...attachedChild,
+          messages: [
+            msg("msg-person", { composer: "typed" }),
+            msg("msg-handoff", {
+              participantId: astra,
+              fromAgent: { participantId: null },
+              requestKind: "hand_off",
+            }),
+            roomReplyAfterPerson,
+          ],
+        },
+      }),
+    ).toBe(true);
+
+    // Continuing a parent request (even after an earlier person turn, a steered aside, or a restart) does not qualify.
+    const limitAfterParent = msg("msg-limit-parent", { trigger: "usageLimitReset" });
+    const restartAfterParentLimit = msg("msg-restart-parent", { trigger: "serverRestart" });
+    expect(
+      shouldSuggestNextMessage({
+        origin: "automatic",
+        message: restartAfterParentLimit,
+        thread: {
+          ...attachedChild,
+          messages: [
+            msg("msg-old-person", { composer: "typed" }),
+            msg("msg-parent-req", { fromThread: childRequest }),
+            msg("msg-steered-person", { composer: "typed", turnId: TurnId.make("turn-parent") }),
+            limitAfterParent,
+            restartAfterParentLimit,
+          ],
+        },
+      }),
+    ).toBe(false);
+
+    // A scheduled run's own continue does not qualify, while continuing a follow-up the user sent does.
+    const scheduledThread = {
+      ...USER_THREAD,
+      scheduledRun: {
+        taskId: ScheduledTaskId.make("task-1"),
+        taskName: "Nightly",
+        slotUtc: "2026-11-24T00:00:00.000Z",
+      },
+    };
+    const scheduledContinue = msg("msg-sched-continue", { trigger: "usageLimitReset" });
+    expect(
+      shouldSuggestNextMessage({
+        origin: "automatic",
+        message: scheduledContinue,
+        thread: {
+          ...scheduledThread,
+          messages: [msg("msg-sched-initial"), scheduledContinue],
+        },
+      }),
+    ).toBe(false);
+    expect(
+      shouldSuggestNextMessage({
+        origin: "automatic",
+        message: scheduledContinue,
+        thread: {
+          ...scheduledThread,
+          messages: [
+            msg("msg-sched-initial"),
+            msg("msg-user-followup", { composer: "typed" }),
+            scheduledContinue,
+          ],
+        },
+      }),
+    ).toBe(true);
+  });
 });
