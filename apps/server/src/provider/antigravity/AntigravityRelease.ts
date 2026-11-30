@@ -153,70 +153,70 @@ const asset = (
   };
 };
 
-const BUILD_1_5_19 = "1.5.19-4821414830800896";
+const BUILD_1_5_20 = "1.5.20-6722198040346624";
 
 /**
- * Google's 1.5.19 builds, from the update feed on 2026-11-28. Archive sizes
+ * Google's 1.5.20 builds, from the update feed on 2026-11-29. Archive sizes
  * were measured from Google's download headers (`Content-Length`); Unix
  * executables are size-capped and measured by the installer.
  */
 export const ANTIGRAVITY_RELEASE: AntigravityRelease = {
-  version: "1.5.19",
+  version: "1.5.20",
   assets: {
     "darwin-arm64": asset(
       "darwin-arm64",
-      BUILD_1_5_19,
-      "d798b1b2f91eb88a43c304ea5075db13cb069f01219c3b9f370037dc2c89d7e6c36ee96f160f9019947c1f5b55e744d8102e8303271d618f70d71cdb0911b213",
-      85_928_527,
+      BUILD_1_5_20,
+      "06e86a6cf6d7a23b81228675603bd7550bdb5d491d78fb01100dad8880b07e87435c40f636399bf3437ab377712d5d35f180041c7324b8a1c4860428e60779c0",
+      85_995_047,
       undefined,
     ),
     "darwin-x64": asset(
       "darwin-x64",
-      BUILD_1_5_19,
-      "c989fa40e36858cecebaa1223ed93fbb9aaaba6fbaf3697d5d397cd451b4eea9ba7cebb3b5a6faf8ddec6dbce3730bdfda98b1c182062a522a7b9ea875d30894",
-      91_516_270,
+      BUILD_1_5_20,
+      "3f273dbc3c672ca1b60e70eb817518cad09a382c5db4b418bb9d58ac2a791e0a07be4983a14a8f85ec008c64d2bdb620a7f2be55a6e763a3d69489bf7402472a",
+      91_584_652,
       undefined,
     ),
     "linux-arm64": asset(
       "linux-arm64",
-      BUILD_1_5_19,
-      "eeecedfc2a63af281e245d73bb69f949a17c6d3ebcd3d023220056ddcc05e204a00d1d0ea77f68741b2fc15a1f66f740bc0e3bf800d734721c60938e61653010",
-      94_382_838,
+      BUILD_1_5_20,
+      "03b1ead36217ab57eb10ab7ddeb2957133da12011b8b579786419a35c51a94757a66240af2cbd0e6de20a29020f9c8447d46baf8e812330f3f351e247f3755df",
+      94_461_381,
       undefined,
     ),
     "linux-x64": asset(
       "linux-x64",
-      BUILD_1_5_19,
-      "8160da6ceef2b7b62bb4a630b54b3fb4ee5283377509230736880c4ba4815e848a25cf346954a98134b647eb2f5d34e0364e77fbf74367ffd7dc29c525ddd82d",
-      103_658_205,
+      BUILD_1_5_20,
+      "18f3e9fde2aa605762b1b0950915fa6675ec19c2fbc207119ef20b1e8ff02ff6a85e5c7b90e3db44004127dc32bd0b5da717284624d339b7c559a143a30f2f4c",
+      103_733_851,
       undefined,
     ),
     "linux-arm64-musl": asset(
       "linux-arm64-musl",
-      BUILD_1_5_19,
-      "e5fbc849f6288556b1d8b7e0d0a70b763dd404ff9673c5ec7921937955793283d91e931e48779b0e8ac39f6973bf6b53e763279eb88a0dbd1deab6da37a1e411",
-      90_079_606,
+      BUILD_1_5_20,
+      "f474818339e97175d43f31a543bd700f5614ca1b6dfae7794677ecbcd2ab355a2ac1baef9e4294e11f1af33dc219d0d83cd88738d36201c3b5e8ee25c520c645",
+      90_144_546,
       undefined,
     ),
     "linux-x64-musl": asset(
       "linux-x64-musl",
-      BUILD_1_5_19,
-      "8a5541bc71900e7571ce2c5cfc637e6155ace45f108badd91ee235c1e8f122c034bd07e1efc6f18a77467075419102d99d03ac5b8033e271e0914d05adf60634",
-      95_963_524,
+      BUILD_1_5_20,
+      "0d25dec7e1dc0cb27ad18bafcf9ed49a8989f6c5d2449e39f41ea68ec174aaeb841ca8d1164c7615a1fd390bd629f35963d27ff1f9008c31aef85052d4b69b33",
+      96_029_114,
       undefined,
     ),
     "win32-arm64": asset(
       "win32-arm64",
-      BUILD_1_5_19,
-      "c0d8b034dc010b598139b301e7fec9f665538f08da6af3e8fa0868fb1f4ffcbe937d4e5bc6bb25d9f23b29908bc74cb444a10598b4021d1a0267be0467bee9c0",
-      233_281_360,
+      BUILD_1_5_20,
+      "ad77171faa9b01395535d38fab0caaa2917bb7811fccb4babe91150a5c68e27653c6e99b1949c82d3fb03b7f6e736d24ceb471c03e12f9623c5452fbf32b9b3c",
+      233_542_968,
       undefined,
     ),
     "win32-x64": asset(
       "win32-x64",
-      BUILD_1_5_19,
-      "122ce5ed90a0f0ec8a87fd3383e167ba4ab39afeb40ed8a302393f5da74c62883d915efa9fe8071eb2f00b37a1384354225b230ff345fac8d9d5bf70983ce1b8",
-      246_379_312,
+      BUILD_1_5_20,
+      "6211afaf34960ef8b25650297d160362e1cc3fdab13747f84da1c33f32869a44165666f3fdbf813dc11796fcb9bbe7f7c0eac43d1ccee535bce86b95d0ad3fc5",
+      246_657_264,
       undefined,
     ),
   },
