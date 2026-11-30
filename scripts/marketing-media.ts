@@ -13,7 +13,12 @@ import { resolveMarketingStudioRoot } from "./lib/marketing-studio-paths.ts";
 type SceneKind = "motion" | "still";
 type SceneAudience = "evergreen" | "release";
 type SceneWindowMode = "neutral" | "native";
-type SceneTheme = "light" | "dark";
+/**
+ * A scene's theme: one of the app's built-in looks, or a showcase theme put on
+ * the way a user ends up with it (SHOWCASE_THEMES), at the scene's Glass.
+ */
+type BuiltinSceneTheme = "light" | "dark";
+type SceneTheme = BuiltinSceneTheme | ShowcaseThemeId;
 type SceneCursorMode = "hidden" | "native";
 
 interface CaptureScene {
@@ -22,6 +27,15 @@ interface CaptureScene {
   readonly audience: SceneAudience;
   readonly windowMode: SceneWindowMode;
   readonly theme: SceneTheme;
+  /** A showcase theme's Glass, 0 to 100 (the app's Glass slider; 50 is the theme's own). Only with a showcase theme. */
+  readonly glass?: number | undefined;
+  /** What the window shows: a thread (the default), or the first-run setup screen. */
+  readonly screen?: "thread" | "setup" | undefined;
+  /**
+   * The thread comes from a staged story (`rooms`, docs/marketing/rooms-launch/source/take.ts),
+   * which creates and opens it: preparation leaves the thread to the story.
+   */
+  readonly stagedStory?: string | undefined;
   readonly cursorMode: SceneCursorMode;
   readonly project: string;
   readonly threadTitle: string;
@@ -67,12 +81,28 @@ interface DevToolsTarget {
   readonly webSocketDebuggerUrl?: string | undefined;
 }
 
+/**
+ * What the app's own theme store and settings say (read through the dev
+ * renderer's modules); null when the renderer isn't the studio's dev build.
+ */
+interface RuntimeAppearance {
+  /** The active theme's name ("Light", "Dark", or the theme's own name). */
+  readonly name: string;
+  readonly choiceKind: string;
+  /** The Glass slider's saved level; null until it is moved. */
+  readonly glass: number | null;
+  /** The theme art's last status: "running" once it draws, null for a theme without art. */
+  readonly backdrop: string | null;
+  readonly backdropFps: number;
+}
+
 interface RuntimeSnapshot {
   readonly captureMode: boolean;
   readonly width: number;
   readonly height: number;
   readonly deviceScaleFactor: number;
   readonly theme: "light" | "dark";
+  readonly appearance: RuntimeAppearance | null;
   readonly readyState: string;
   readonly activeProjectName: string | null;
   readonly activeThreadTitle: string | null;
@@ -125,6 +155,26 @@ const DEFAULT_MANIFEST_PATH = NodePath.join(
   "capture-scenes.json",
 );
 const STUDIO_METADATA_FILE = ".threadlines-marketing-studio.json";
+
+/**
+ * The showcase themes a scene can name: the ones the marketing site shows.
+ * A theme file is imported and kept in the studio's library, as Settings ›
+ * Appearance › Import does; a starter is chosen from the app's own.
+ */
+const SHOWCASE_THEMES = {
+  sommarstuga: { file: "apps/marketing/src/themes/showcase/sommarstuga.threadlines-theme" },
+  "nexus-minimal": { file: "apps/marketing/src/themes/showcase/nexus-minimal.threadlines-theme" },
+  "obsidian-cube": { file: "apps/marketing/src/themes/showcase/obsidian-cube.threadlines-theme" },
+  "honu-lagoon": { file: "apps/marketing/src/themes/honu-lagoon.threadlines-theme" },
+  "tokyo-rain": { starter: "tokyo-rain" },
+  meadow: { starter: "meadow" },
+} as const satisfies Record<string, { readonly file: string } | { readonly starter: string }>;
+type ShowcaseThemeId = keyof typeof SHOWCASE_THEMES;
+
+const isShowcaseTheme = (value: unknown): value is ShowcaseThemeId =>
+  typeof value === "string" && Object.hasOwn(SHOWCASE_THEMES, value);
+/** The art waits for the page to settle: give it this long to draw before failing a scene. */
+const THEME_ART_TIMEOUT_MS = 30_000;
 const EXPECTED_PROJECTS = ["Orbit", "Lumen", "Northstar"] as const;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -211,7 +261,9 @@ export function parseCaptureManifest(value: unknown): CaptureManifest {
       (rawScene.kind !== "motion" && rawScene.kind !== "still") ||
       (rawScene.audience !== "evergreen" && rawScene.audience !== "release") ||
       (rawScene.windowMode !== "neutral" && rawScene.windowMode !== "native") ||
-      (rawScene.theme !== "light" && rawScene.theme !== "dark") ||
+      (rawScene.theme !== "light" &&
+        rawScene.theme !== "dark" &&
+        !isShowcaseTheme(rawScene.theme)) ||
       (rawScene.cursorMode !== "hidden" && rawScene.cursorMode !== "native") ||
       typeof rawScene.project !== "string" ||
       typeof rawScene.threadTitle !== "string" ||
@@ -221,9 +273,29 @@ export function parseCaptureManifest(value: unknown): CaptureManifest {
         (typeof rawScene.durationSeconds !== "number" || rawScene.durationSeconds <= 0)) ||
       !Array.isArray(rawScene.expectedLabels) ||
       !rawScene.expectedLabels.every((label) => typeof label === "string") ||
-      typeof rawScene.story !== "string"
+      typeof rawScene.story !== "string" ||
+      (rawScene.screen !== undefined &&
+        rawScene.screen !== "thread" &&
+        rawScene.screen !== "setup") ||
+      (rawScene.stagedStory !== undefined && typeof rawScene.stagedStory !== "string")
     ) {
       throw new Error(`Marketing capture scene ${index + 1} is invalid.`);
+    }
+    if (isShowcaseTheme(rawScene.theme)) {
+      if (
+        typeof rawScene.glass !== "number" ||
+        !Number.isInteger(rawScene.glass) ||
+        rawScene.glass < 0 ||
+        rawScene.glass > 100
+      ) {
+        throw new Error(
+          `Scene '${rawScene.id}' uses the ${rawScene.theme} theme and needs a whole-number glass from 0 to 100.`,
+        );
+      }
+    } else if (rawScene.glass !== undefined) {
+      throw new Error(
+        `Scene '${rawScene.id}' sets glass, which only a showcase theme has; ${String(rawScene.theme)} is built in.`,
+      );
     }
     if (sceneIds.has(rawScene.id)) {
       throw new Error(`Marketing capture scene id is duplicated: ${rawScene.id}`);
@@ -483,14 +555,30 @@ async function rendererSnapshot(manifest: CaptureManifest): Promise<{
   const value = await withCdp(target, async (send) =>
     unwrapRuntimeValue(
       await send("Runtime.evaluate", {
-        expression: `(() => {
+        expression: `(async () => {
           const webview = document.querySelector("webview");
           let browserUrl = null;
           try {
             browserUrl = typeof webview?.getURL === "function" ? webview.getURL() : webview?.src ?? null;
           } catch {}
           const activeHeader = document.querySelector("[data-active-thread-title]");
+          // The app's own record of its theme and Glass, from the dev renderer's modules.
+          let appearance = null;
+          try {
+            const themes = await import("/src/theme/themeStore.ts");
+            const settings = await import("/src/hooks/useSettings.ts");
+            const active = themes.readActiveTheme();
+            const status = themes.readThemeState().backdropStatus;
+            appearance = {
+              name: active.name,
+              choiceKind: active.choice.kind,
+              glass: settings.getClientSettings().themeGlass ?? null,
+              backdrop: status?.kind ?? null,
+              backdropFps: status?.kind === "running" ? status.fps : 0,
+            };
+          } catch {}
           return {
+            appearance,
             captureMode: window.desktopBridge?.isMarketingCaptureMode?.() === true,
             width: window.innerWidth,
             height: window.innerHeight,
@@ -511,6 +599,7 @@ async function rendererSnapshot(manifest: CaptureManifest): Promise<{
   );
   if (
     !isRecord(value) ||
+    (value.appearance !== null && !isRecord(value.appearance)) ||
     typeof value.captureMode !== "boolean" ||
     typeof value.width !== "number" ||
     typeof value.height !== "number" ||
@@ -570,9 +659,10 @@ const waitForRenderer = async (
   manifest: CaptureManifest,
   predicate: (snapshot: RuntimeSnapshot) => boolean,
   failureMessage: string,
+  timeoutMs = 5_000,
 ): Promise<RuntimeSnapshot> => {
   let lastError: unknown;
-  for (let attempt = 0; attempt < 50; attempt += 1) {
+  for (let attempt = 0; attempt < timeoutMs / 100; attempt += 1) {
     try {
       const { snapshot } = await rendererSnapshot(manifest);
       if (predicate(snapshot)) {
@@ -707,7 +797,10 @@ async function arrangeSceneSourceControl(
       }),
     ),
   );
-  if (!isRecord(arrangement) || arrangement.toggleFound !== true) {
+  // Closed and nowhere to be seen is what a closed scene wants, toggle or not.
+  const alreadyClosed =
+    isRecord(arrangement) && !scene.sourceControlOpen && arrangement.panelOpen === false;
+  if (!alreadyClosed && (!isRecord(arrangement) || arrangement.toggleFound !== true)) {
     throw new Error("Could not find the Threadlines source control toggle for this scene.");
   }
   await waitForRenderer(
@@ -717,30 +810,161 @@ async function arrangeSceneSourceControl(
   );
 }
 
+/** The showcase themes a scene can name. */
+export const SHOWCASE_THEME_IDS = Object.keys(SHOWCASE_THEMES) as ReadonlyArray<ShowcaseThemeId>;
+
+/**
+ * A scene's showcase theme as the app takes it: the name it shows, and the
+ * file's checked content and hash (null for a starter, which the app has).
+ */
+export async function showcaseTheme(id: ShowcaseThemeId): Promise<{
+  readonly name: string;
+  readonly starter: string | null;
+  readonly manifest: unknown;
+  readonly hash: string | null;
+}> {
+  const source: { readonly file: string } | { readonly starter: string } = SHOWCASE_THEMES[id];
+  if ("starter" in source) {
+    const { STARTER_THEMES } = await import("@threadlines/shared/themeStarters");
+    const starter = STARTER_THEMES.find((candidate) => candidate.id === source.starter);
+    if (!starter) throw new Error(`The app has no starter theme '${source.starter}'.`);
+    return { name: starter.manifest.name, starter: source.starter, manifest: null, hash: null };
+  }
+  // Checked and marked imported exactly as the app's theme file import does (themeFiles.ts).
+  const { checkThemeManifest, themeContentHash } =
+    await import("@threadlines/shared/themeManifest");
+  const check = checkThemeManifest(
+    JSON.parse(FileSystem.readFileSync(NodePath.join(REPO_ROOT, source.file), "utf8")),
+  );
+  if (!check.ok) throw new Error(`${source.file} isn't a valid theme: ${check.errors.join("; ")}`);
+  const manifest = { ...check.manifest, createdBy: { kind: "imported" as const } };
+  return { name: manifest.name, starter: null, manifest, hash: await themeContentHash(manifest) };
+}
+
+/**
+ * Puts a showcase theme on the way a user ends up with it, through the app's
+ * own code in the renderer: a theme file is kept in the library and chosen
+ * (Import, then Keep), a starter is chosen, and the Glass slider's setting is
+ * saved. Then the window reloads, so the scene starts from the stored choice.
+ */
+async function applyShowcaseTheme(
+  manifest: CaptureManifest,
+  scene: CaptureScene,
+  theme: ShowcaseThemeId,
+): Promise<string> {
+  const showcase = await showcaseTheme(theme);
+  const applied = await evaluateRenderer(
+    manifest,
+    `(async () => {
+      const showcase = ${JSON.stringify(showcase)};
+      const themes = await import("/src/theme/themeStore.ts");
+      const library = await import("/src/themeLibrary/themeLibraryState.ts");
+      const settings = await import("/src/hooks/useSettings.ts");
+      if (showcase.starter !== null) {
+        themes.chooseTheme({ kind: "starter", id: showcase.starter });
+      } else {
+        const kept = await library.keepThemeInLibrary({
+          manifest: showcase.manifest,
+          name: showcase.name,
+          hash: showcase.hash,
+        });
+        themes.chooseTheme(
+          {
+            kind: "library",
+            entryId: kept.entry.entryId,
+            hash: kept.entry.hash,
+            name: kept.entry.name,
+            environmentId: kept.environmentId,
+          },
+          showcase.manifest,
+        );
+      }
+      await settings.updateClientSettingsAndPersist({ themeGlass: ${String(scene.glass)} });
+      sessionStorage.setItem("threadlines:marketing-capture-scene", ${JSON.stringify(scene.id)});
+      setTimeout(() => location.reload(), 50);
+      return true;
+    })()`,
+  ).catch((error: unknown) => {
+    throw new Error(
+      `Could not put on the ${theme} theme through the app (the studio's renderer must be its dev build): ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  });
+  if (applied !== true) throw new Error(`The app did not take the ${theme} theme.`);
+  return showcase.name;
+}
+
+/** Whether the scene's theme and Glass are on, and its art has drawn. */
+function sceneAppearanceProblem(
+  scene: CaptureScene,
+  snapshot: RuntimeSnapshot,
+  showcaseName: string | null,
+): string | null {
+  if (!isShowcaseTheme(scene.theme)) {
+    if (
+      snapshot.theme !== scene.theme ||
+      (snapshot.appearance && snapshot.appearance.choiceKind !== "builtin")
+    ) {
+      return `Scene requires the built-in ${scene.theme} theme, but Threadlines shows ${snapshot.appearance?.name ?? snapshot.theme}.`;
+    }
+    return null;
+  }
+  const appearance = snapshot.appearance;
+  if (!appearance) {
+    return "Showcase scenes need the studio's dev renderer, which reports the app's theme; this one doesn't.";
+  }
+  if (appearance.name !== showcaseName) {
+    return `Scene requires the ${showcaseName ?? scene.theme} theme, but Threadlines shows ${appearance.name}.`;
+  }
+  if (appearance.glass !== scene.glass) {
+    return `Scene requires Glass ${String(scene.glass)}, but it is ${appearance.glass === null ? "unset" : String(appearance.glass)}.`;
+  }
+  if (appearance.backdrop !== "running" || appearance.backdropFps <= 0) {
+    return `The ${showcaseName ?? scene.theme} art hasn't drawn yet (${appearance.backdrop ?? "no art"}).`;
+  }
+  return null;
+}
+
 async function prepare(): Promise<void> {
   const manifest = readManifest();
   const scene = resolveScene(manifest);
-  const { target } = await rendererSnapshot(manifest);
-  await withCdp(target, async (send) => {
-    await send("Runtime.evaluate", {
-      expression: `(() => {
-        localStorage.setItem("threadlines:theme", ${JSON.stringify(scene.theme)});
-        sessionStorage.setItem("threadlines:marketing-capture-scene", ${JSON.stringify(scene.id)});
-        location.reload();
-        return true;
-      })()`,
-      returnByValue: true,
+  let showcaseName: string | null = null;
+  if (isShowcaseTheme(scene.theme)) {
+    showcaseName = await applyShowcaseTheme(manifest, scene, scene.theme);
+  } else {
+    const { target } = await rendererSnapshot(manifest);
+    await withCdp(target, async (send) => {
+      await send("Runtime.evaluate", {
+        expression: `(() => {
+          localStorage.setItem("threadlines:theme", ${JSON.stringify(scene.theme)});
+          sessionStorage.setItem("threadlines:marketing-capture-scene", ${JSON.stringify(scene.id)});
+          location.reload();
+          return true;
+        })()`,
+        returnByValue: true,
+      });
     });
-  });
+  }
+  // A showcase theme's art waits for the window to settle before it draws.
   await waitForRenderer(
     manifest,
-    (snapshot) => snapshot.readyState === "complete" && snapshot.theme === scene.theme,
-    `Threadlines did not finish switching to ${scene.theme} theme.`,
+    (snapshot) =>
+      snapshot.readyState === "complete" &&
+      sceneAppearanceProblem(scene, snapshot, showcaseName) === null,
+    `Threadlines did not finish switching to the ${scene.theme} theme.`,
+    isShowcaseTheme(scene.theme) ? THEME_ART_TIMEOUT_MS : 5_000,
   );
-  await selectSceneThread(manifest, scene);
-  await arrangeSceneBrowser(manifest, scene);
-  await arrangeSceneSourceControl(manifest, scene);
-  console.log(`Prepared ${scene.id}: ${scene.theme} theme.`);
+  // The setup screen has no thread; a staged story opens its own.
+  if (scene.screen !== "setup") {
+    if (scene.stagedStory === undefined) await selectSceneThread(manifest, scene);
+    await arrangeSceneBrowser(manifest, scene);
+    await arrangeSceneSourceControl(manifest, scene);
+  }
+  const themeLabel = isShowcaseTheme(scene.theme)
+    ? `${showcaseName ?? scene.theme} at Glass ${String(scene.glass)}`
+    : `${scene.theme} theme`;
+  console.log(`Prepared ${scene.id}: ${themeLabel}.`);
   console.log(`Active thread:    ${scene.threadTitle} in ${scene.project}`);
   console.log(`Browser panel:    ${scene.browserUrl ?? "closed"}`);
   console.log(`Source control:   ${scene.sourceControlOpen ? "open" : "closed"}`);
@@ -1632,14 +1856,17 @@ async function preflight(options: { readonly quiet?: boolean } = {}): Promise<{
   if (captureWindow) {
     assertCaptureWindowFullyVisible(captureWindow);
   }
-  if (snapshot.theme !== scene.theme) {
-    throw new Error(
-      `Scene requires ${scene.theme} theme, but Threadlines is ${snapshot.theme}. Run capture:prepare first.`,
-    );
+  const showcaseName = isShowcaseTheme(scene.theme)
+    ? (await showcaseTheme(scene.theme)).name
+    : null;
+  const appearanceProblem = sceneAppearanceProblem(scene, snapshot, showcaseName);
+  if (appearanceProblem !== null) {
+    throw new Error(`${appearanceProblem} Run capture:prepare first.`);
   }
   if (
-    snapshot.activeProjectName !== scene.project ||
-    snapshot.activeThreadTitle !== scene.threadTitle
+    scene.screen !== "setup" &&
+    (snapshot.activeProjectName !== scene.project ||
+      snapshot.activeThreadTitle !== scene.threadTitle)
   ) {
     const activeContext =
       snapshot.activeProjectName && snapshot.activeThreadTitle
@@ -1664,7 +1891,7 @@ async function preflight(options: { readonly quiet?: boolean } = {}): Promise<{
       throw new Error(`Browser scene requires ${scene.browserUrl}; open it before recording.`);
     }
   }
-  if (snapshot.sourceControlOpen !== scene.sourceControlOpen) {
+  if (scene.screen !== "setup" && snapshot.sourceControlOpen !== scene.sourceControlOpen) {
     throw new Error(
       `Scene requires source control ${scene.sourceControlOpen ? "open" : "closed"}; run capture:prepare first.`,
     );
@@ -1690,6 +1917,7 @@ async function preflight(options: { readonly quiet?: boolean } = {}): Promise<{
           height: snapshot.height,
           deviceScaleFactor: snapshot.deviceScaleFactor,
           theme: snapshot.theme,
+          appearance: snapshot.appearance,
           activeProjectName: snapshot.activeProjectName,
           activeThreadTitle: snapshot.activeThreadTitle,
           browserUrl: snapshot.browserUrl,
@@ -1720,6 +1948,17 @@ function pngDimensions(buffer: Buffer): { readonly width: number; readonly heigh
 
 async function still(): Promise<void> {
   const manifest = readManifest();
+  const waitingFor = resolveScene(manifest);
+  if (isShowcaseTheme(waitingFor.theme)) {
+    // The picture waits for the theme's art to be drawing, as a reader would see it.
+    const showcaseName = (await showcaseTheme(waitingFor.theme)).name;
+    await waitForRenderer(
+      manifest,
+      (snapshot) => sceneAppearanceProblem(waitingFor, snapshot, showcaseName) === null,
+      `The ${showcaseName} art did not start drawing. Run capture:prepare first.`,
+      THEME_ART_TIMEOUT_MS,
+    );
+  }
   const { scene, snapshot } = await preflight({ quiet: true });
   if (scene.windowMode === "native") {
     throw new Error(
@@ -2203,7 +2442,7 @@ function printHelp(): void {
       "Threadlines marketing capture tools",
       "",
       "Commands:",
-      "  prepare   --scene <id>                    Set deterministic theme and scene marker",
+      "  prepare   --scene <id>                    Put on the scene's theme (and Glass) and arrange it",
       "  preflight --scene <id>                    Verify studio, safety, geometry, and visible state",
       "  still     --scene <id>                    Capture a clean 2× renderer still",
       "  record    --scene <id>                    Record an automated macOS window take",

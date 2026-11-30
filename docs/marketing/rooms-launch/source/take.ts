@@ -18,6 +18,8 @@
 //                                   whose home is --pc-home
 //   --viewport=480x800              lay the app out at that size (the tall take)
 //   PROMO_DEBUG=1                   log every command the app sends for the thread
+//   --keep-theme                    keep the studio's theme (a showcase theme the capture
+//                                   pipeline put on) instead of switching to Dark
 //   PROMO_HOLD_AT=<mark>            at that mark, write /tmp/rooms-promo/hold and
 //                                   wait (at the story's next pause) until it is
 //                                   deleted: time to take stills of that moment
@@ -34,6 +36,7 @@ const SCALE = 2;
 const args = process.argv.slice(2);
 const cleanupOnly = args.includes("--cleanup");
 const rehearse = args.includes("--rehearse");
+const keepTheme = args.includes("--keep-theme");
 const takeName = args.find((arg) => !arg.startsWith("--")) ?? `take-${Date.now()}`;
 
 /**
@@ -219,6 +222,7 @@ const setup = await page.evaluate(
     projectName,
     pcLabel,
     wrapUp,
+    keepTheme,
   }: {
     threadId: string;
     studio: string;
@@ -226,6 +230,7 @@ const setup = await page.evaluate(
     projectName: string;
     pcLabel: string | null;
     wrapUp: boolean;
+    keepTheme: boolean;
   }) => {
     const [{ useStore }, apiModule, runtime, settingsModule, catalog, links, branding] =
       await Promise.all([
@@ -248,10 +253,12 @@ const setup = await page.evaluate(
         'Turn on "Wrap up finished child threads" in the studio (Settings › Threads) first.',
       );
     }
-    localStorage.setItem("threadlines:theme", "dark");
-    window.dispatchEvent(
-      new StorageEvent("storage", { key: "threadlines:theme", newValue: "dark" }),
-    );
+    if (!keepTheme) {
+      localStorage.setItem("threadlines:theme", "dark");
+      window.dispatchEvent(
+        new StorageEvent("storage", { key: "threadlines:theme", newValue: "dark" }),
+      );
+    }
     document.getElementById("promo-style")?.remove();
     const style = document.createElement("style");
     style.id = "promo-style";
@@ -525,6 +532,7 @@ const setup = await page.evaluate(
     pcLabel: STORY.remote ? pcLabel : null,
     // Only a story with child threads needs them to wrap themselves up.
     wrapUp: storyModule.NEEDS_CHILD_WRAP_UP !== false,
+    keepTheme,
   },
 );
 
