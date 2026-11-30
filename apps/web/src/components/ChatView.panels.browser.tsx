@@ -441,7 +441,7 @@ describe("ChatView (full app): right panel and header actions", () => {
         "The agents tab never opened on a phone width.",
       );
       expect(agentsPanel.closest('[data-slot="drawer-popup"]')).not.toBeNull();
-      await expect.element(page.getByText(/No agents yet\./u)).toBeVisible();
+      await expect.element(page.getByText("No agents on this thread yet")).toBeVisible();
 
       // Closed and reopened, the sheet comes back on Agents — the same
       // closed-to-`agents=1` transition the activity chip performs, which is

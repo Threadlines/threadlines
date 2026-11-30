@@ -25,10 +25,15 @@ import { humanizeWorkflowName } from "@threadlines/shared/workflowScript";
 
 import { formatTokenCount } from "../../lib/formatTokenCount";
 import { formatDuration } from "../../session-logic";
+import type { StrandNodeState } from "./agentsStrandGeometry";
 
 /** Past this many agents a phase shows them as a strip of dots, and only the
  *  ones running, retrying or failed get a line of their own. */
 export const WORKFLOW_DOT_STRIP_THRESHOLD = 12;
+
+/** The workflow view's fan: past this many agents a phase shows a bead strip
+ *  and fans out only this many of the ones running or gone wrong. */
+export const WORKFLOW_PANEL_FAN_LIMIT = 6;
 
 /** Claude's own "Large workflow" warning: more agents scheduled than this,
  *  or more tokens projected than the token limit. */
@@ -298,6 +303,152 @@ export function workflowAgentMeta(agent: WorkflowAgent, nowMs: number): string {
   return parts.join(" · ");
 }
 
+/** How an agent's node reads in the workflow view's drawings. */
+export function workflowAgentNodeState(agent: WorkflowAgent): StrandNodeState {
+  switch (workflowAgentDisplayState(agent)) {
+    case "running":
+      return "running";
+    case "retrying":
+      return "retrying";
+    case "done":
+      return "completed";
+    case "failed":
+      return "failed";
+    case "skipped":
+      return "stopped";
+    case "queued":
+      return "queued";
+  }
+}
+
+/** How a phase's node on the trunk reads: a phase none of whose agents has
+ *  started yet waits, faint, on the dashed trunk. */
+export function workflowPhaseNodeState(group: WorkflowPhaseGroup): StrandNodeState {
+  switch (group.state) {
+    case "live":
+      return group.running > 0 || group.done + group.failed + group.skipped > 0
+        ? "running"
+        : "queued";
+    case "waiting":
+      return "queued";
+    case "done":
+      return "completed";
+    case "failed":
+      return "failed";
+    case "skipped":
+      return "stopped";
+  }
+}
+
+/**
+ * The agents a big phase fans out while folded: the ones that went wrong,
+ * then the ones retrying, then the ones running, up to
+ * WORKFLOW_PANEL_FAN_LIMIT, in the run's order.
+ */
+export function workflowFoldedAgents(
+  agents: ReadonlyArray<WorkflowAgent>,
+): ReadonlyArray<WorkflowAgent> {
+  const rank = (agent: WorkflowAgent): number | null => {
+    switch (workflowAgentDisplayState(agent)) {
+      case "failed":
+        return 0;
+      case "retrying":
+        return 1;
+      case "running":
+        return 2;
+      default:
+        return null;
+    }
+  };
+  const picked = new Set(
+    agents
+      .flatMap((agent) => {
+        const order = rank(agent);
+        return order === null ? [] : [{ agent, order }];
+      })
+      .toSorted((a, b) => a.order - b.order)
+      .slice(0, WORKFLOW_PANEL_FAN_LIMIT)
+      .map((entry) => entry.agent),
+  );
+  return agents.filter((agent) => picked.has(agent));
+}
+
+export type WorkflowTone = "live" | "warning" | "error" | "muted";
+
+/**
+ * The second line of an agent's row in the workflow view: its newest step
+ * while running, its retry while retrying, what went wrong, or when it
+ * starts (`waitsOn`: the phase before its own, when its own has not
+ * started). Finished agents have none.
+ */
+export function workflowAgentSubline(
+  agent: WorkflowAgent,
+  context: { readonly waitsOn: string | null; readonly runEnded: boolean },
+): { readonly text: string; readonly tone: WorkflowTone } | null {
+  const { waitsOn } = context;
+  switch (workflowAgentDisplayState(agent)) {
+    case "running":
+      return {
+        text: agent.lastStep ?? agent.lastToolName ?? "Starting",
+        tone: "live",
+      };
+    case "retrying":
+      return { text: workflowAgentRetryNote(agent), tone: "warning" };
+    case "failed":
+      return { text: agent.error ?? "Failed", tone: "error" };
+    case "skipped":
+      return { text: agent.error ?? "Skipped", tone: "muted" };
+    case "queued":
+      if (context.runEnded) return { text: "Did not start", tone: "muted" };
+      return {
+        text: waitsOn ? `Starts when ${waitsOn} finishes` : "Waiting to start",
+        tone: "muted",
+      };
+    case "done":
+      return null;
+  }
+}
+
+const RETRY_REASONS: Readonly<Record<string, string>> = {
+  throttled: "rate limited",
+  stalled: "stalled",
+};
+
+/** "Attempt 2 · rate limited": which try an agent is on, and why. */
+export function workflowAgentRetryNote(agent: WorkflowAgent): string {
+  const attempt = `Attempt ${agent.attempt ?? 1}`;
+  if (!agent.retryReason) return attempt;
+  return `${attempt} · ${RETRY_REASONS[agent.retryReason] ?? agent.retryReason}`;
+}
+
+/** The workflow view's status line: how the run stands, in words. */
+export function workflowRunStatusLine(run: OrchestrationWorkflowRun): {
+  readonly word: string;
+  readonly tone: "running" | "finished" | "failed" | "stopped";
+  readonly facts: ReadonlyArray<string>;
+} {
+  const counts = countWorkflowAgents(run.agents);
+  const done = `${counts.done} of ${pluralize(counts.total, "agent")} done`;
+  if (run.status === "running") {
+    // The phase with agents at work, not the last one with agents lined up:
+    // a script may queue a later phase's agents early.
+    const working = workflowPhaseGroups(run, Date.now()).findIndex(
+      (group) => group.phase !== null && workflowPhaseNodeState(group) === "running",
+    );
+    const position =
+      working >= 0
+        ? { index: working + 1, of: run.phases.length }
+        : summarizeWorkflowRun(run).phasePosition;
+    const facts = position ? [`phase ${position.index} of ${position.of}`, done] : [done];
+    return { word: "Running", tone: "running", facts };
+  }
+  const endWord = workflowRunEndWord(run) ?? "ended";
+  const word = endWord.charAt(0).toUpperCase() + endWord.slice(1);
+  const tone =
+    run.status === "completed" ? "finished" : run.status === "stopped" ? "stopped" : "failed";
+  return { word, tone, facts: [done] };
+}
+
 export interface WorkflowRunSummary {
   readonly title: string;
   readonly total: number;
@@ -400,6 +551,9 @@ export function estimateWorkflowRunCardHeight(run: OrchestrationWorkflowRun): nu
 
 export interface WorkflowTimelineBar {
   readonly agent: WorkflowAgent;
+  /** False for an agent still waiting to start: only its wait is drawn, up
+   *  to now (`left`, zero `width`). */
+  readonly started: boolean;
   /** Where its run starts and how long it is, in percent of the axis. */
   readonly left: number;
   readonly width: number;
@@ -440,8 +594,10 @@ function tickLabel(ms: number): string {
 
 /**
  * Who ran when: one bar per agent from its start to its end (or now), on an
- * axis from the run's first moment to its last, grouped by phase. Agents that
- * never started have no bar. Four to six ticks, on round steps.
+ * axis from the run's first moment to its last, grouped by phase. While the
+ * run goes on, an agent waiting to start since a known moment gets its wait;
+ * other agents that never started have no bar. Four to six ticks, on round
+ * steps.
  */
 export function workflowTimelineLayout(
   run: OrchestrationWorkflowRun,
@@ -462,18 +618,38 @@ export function workflowTimelineLayout(
     key: group.phase ? String(group.phase.index) : "loose",
     title: group.title,
     bars: group.agents.flatMap((agent): ReadonlyArray<WorkflowTimelineBar> => {
-      if (agent.startedAt === undefined) return [];
-      const end = agentEndMs(agent, nowMs) ?? agent.startedAt;
+      if (agent.startedAt === undefined) {
+        if (run.status !== "running" || agent.state !== "queued" || agent.queuedAt === undefined) {
+          return [];
+        }
+        const waitLeft = pct(agent.queuedAt);
+        return [
+          {
+            agent,
+            started: false,
+            left: pct(nowMs),
+            width: 0,
+            waitLeft,
+            waitWidth: pct(nowMs) - waitLeft,
+            durationMs: null,
+          },
+        ];
+      }
+      // A settled agent with no recorded duration has no known end: its bar is
+      // its start alone, and nothing says how long it ran.
+      const knownEnd = agentEndMs(agent, nowMs);
+      const end = knownEnd ?? agent.startedAt;
       const left = pct(agent.startedAt);
       const waited = agent.queuedAt !== undefined && agent.queuedAt < agent.startedAt - 1_000;
       return [
         {
           agent,
+          started: true,
           left,
           width: Math.max(0.6, pct(end) - left),
           waitLeft: waited ? pct(agent.queuedAt!) : null,
           waitWidth: waited ? pct(agent.startedAt) - pct(agent.queuedAt!) : null,
-          durationMs: Math.max(0, end - agent.startedAt),
+          durationMs: knownEnd === null ? null : Math.max(0, end - agent.startedAt),
         },
       ];
     }),
