@@ -4299,6 +4299,10 @@ export default function ChatView(props: ChatViewProps) {
       providerInstanceId: activeProviderInstanceId,
       providerLabel: activeProviderDriver,
       turnInFlight: activeTurnInProgress,
+      activeTurnId: activeLatestTurn?.turnId ?? null,
+      turnStartedAt: activeLatestTurn
+        ? (activeLatestTurn.startedAt ?? activeLatestTurn.requestedAt)
+        : null,
       hydrated: threadDetailHydrated,
       threadCwd: gitCwd,
       workflowRuns: workflowRunsAsShown(activeThread?.workflowRuns ?? EMPTY_WORKFLOW_RUNS),
@@ -4308,6 +4312,7 @@ export default function ChatView(props: ChatViewProps) {
   }, [
     activeThread?.workflowRuns,
     stopWorkflowRun,
+    activeLatestTurn,
     activeProviderDriver,
     activeProviderInstanceId,
     activeThreadId,

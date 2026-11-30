@@ -21,9 +21,11 @@ import type { DesktopCliCommandResult, DesktopCliCommandStatus } from "@threadli
 import { hideWindowsConsole } from "@threadlines/shared/childProcess";
 import * as Context from "effect/Context";
 import * as Data from "effect/Data";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
@@ -148,33 +150,50 @@ export const make = Effect.fn("desktop.cliCommand.make")(function* (
     return isFolderOnPath(setup.directory, saved?.value, "win32");
   });
 
-  const status: Effect.Effect<DesktopCliCommandStatus> = Effect.gen(function* () {
-    const base = { path: target, folderOnPath: onProcessPath() };
-    if (setup.devCommand !== null) {
-      return { ...base, state: "unavailable", reason: null, devCommand: setup.devCommand } as const;
-    }
-    if (setup.unavailableReason !== null) {
-      return {
-        ...base,
-        state: "unavailable",
-        reason: setup.unavailableReason,
-        devCommand: null,
-      } as const;
-    }
-    const state = classifyCliCommand(yield* readExisting, script);
-    const folderOnPath = state === "installed" ? yield* installedFolderOnPath : base.folderOnPath;
-    return { ...base, folderOnPath, state, reason: null, devCommand: null };
-  });
+  const statusWithFolderOnPath = (
+    knownFolderOnPath?: boolean,
+  ): Effect.Effect<DesktopCliCommandStatus> =>
+    Effect.gen(function* () {
+      const base = { path: target, folderOnPath: onProcessPath() };
+      if (setup.devCommand !== null) {
+        return {
+          ...base,
+          state: "unavailable",
+          reason: null,
+          devCommand: setup.devCommand,
+        } as const;
+      }
+      if (setup.unavailableReason !== null) {
+        return {
+          ...base,
+          state: "unavailable",
+          reason: setup.unavailableReason,
+          devCommand: null,
+        } as const;
+      }
+      const state = classifyCliCommand(yield* readExisting, script);
+      const folderOnPath =
+        state === "installed"
+          ? knownFolderOnPath !== undefined
+            ? knownFolderOnPath
+            : yield* installedFolderOnPath
+          : base.folderOnPath;
+      return { ...base, folderOnPath, state, reason: null, devCommand: null };
+    });
+
+  const status: Effect.Effect<DesktopCliCommandStatus> = statusWithFolderOnPath();
 
   /** The Windows user PATH with the command's folder added or taken out. */
   const editUserPath = (action: "add" | "remove") =>
     Effect.gen(function* () {
-      if (setup.platform !== "win32") return;
+      if (setup.platform !== "win32") return undefined;
       const saved = yield* system.readUserPath;
       const current = saved?.value ?? "";
       const next = editWindowsPath(current, setup.directory, action);
-      if (next === current) return;
-      yield* system.writeUserPath({ value: next, kind: saved?.kind ?? "ExpandString" });
+      if (next !== current) {
+        yield* system.writeUserPath({ value: next, kind: saved?.kind ?? "ExpandString" });
+      }
+      return onProcessPath() || isFolderOnPath(setup.directory, next, "win32");
     });
 
   /** Writes the script as the user; PermissionDenied when the folder isn't theirs. */
@@ -190,14 +209,42 @@ export const make = Effect.fn("desktop.cliCommand.make")(function* (
     administratorInstallCommand({ directory: setup.directory, target, script }),
   );
 
-  const finish = (outcome: DesktopCliCommandResult["outcome"], detail: string | null) =>
-    status.pipe(Effect.map((current) => ({ outcome, detail, status: current })));
+  const finish = (
+    outcome: DesktopCliCommandResult["outcome"],
+    detail: string | null,
+    knownFolderOnPath?: boolean,
+  ) =>
+    statusWithFolderOnPath(knownFolderOnPath).pipe(
+      Effect.map((current) => ({ outcome, detail, status: current })),
+    );
 
-  const unavailable = Effect.gen(function* () {
-    const current = yield* status;
-    return current.state === "unavailable"
-      ? { outcome: "failed" as const, detail: current.reason, status: current }
-      : null;
+  const unavailable = Effect.sync(() => {
+    const base = { path: target, folderOnPath: onProcessPath() };
+    if (setup.devCommand !== null) {
+      return {
+        outcome: "failed" as const,
+        detail: null,
+        status: {
+          ...base,
+          state: "unavailable" as const,
+          reason: null,
+          devCommand: setup.devCommand,
+        },
+      };
+    }
+    if (setup.unavailableReason !== null) {
+      return {
+        outcome: "failed" as const,
+        detail: setup.unavailableReason,
+        status: {
+          ...base,
+          state: "unavailable" as const,
+          reason: setup.unavailableReason,
+          devCommand: null,
+        },
+      };
+    }
+    return null;
   });
 
   const install: Effect.Effect<DesktopCliCommandResult> = Effect.gen(function* () {
@@ -211,15 +258,15 @@ export const make = Effect.fn("desktop.cliCommand.make")(function* (
       ),
     );
     if (written === "cancelled") return yield* finish("cancelled", null);
-    yield* editUserPath("add");
-    return yield* finish("done", null);
+    const folderOnPath = yield* editUserPath("add");
+    return yield* finish("done", null, folderOnPath);
   }).pipe(
     Effect.catch((error) => finish("failed", `Couldn't install it: ${describe(error)}`)),
     lock.withPermits(1),
   );
 
   const remove: Effect.Effect<DesktopCliCommandResult> = Effect.gen(function* () {
-    const current = yield* status;
+    const current = yield* statusWithFolderOnPath(onProcessPath());
     if (current.state !== "installed") {
       return {
         outcome: "failed" as const,
@@ -235,8 +282,8 @@ export const make = Effect.fn("desktop.cliCommand.make")(function* (
       ),
     );
     if (removed === "cancelled") return yield* finish("cancelled", null);
-    yield* editUserPath("remove");
-    return yield* finish("done", null);
+    const folderOnPath = yield* editUserPath("remove");
+    return yield* finish("done", null, folderOnPath);
   }).pipe(
     Effect.catch((error) => finish("failed", `Couldn't remove it: ${describe(error)}`)),
     lock.withPermits(1),
@@ -246,6 +293,8 @@ export const make = Effect.fn("desktop.cliCommand.make")(function* (
 });
 
 // ----- the system: the administrator prompt and the Windows registry ---------------
+
+const PROGRAM_TIMEOUT = Duration.seconds(15);
 
 /** A finished program's exit code and output. */
 const runProgram = (
@@ -281,6 +330,12 @@ const runProgram = (
   ).pipe(
     Effect.mapError(
       (error) => new CliCommandFailure({ message: `${command} didn't run: ${error.message}` }),
+    ),
+    Effect.timeoutOption(PROGRAM_TIMEOUT),
+    Effect.flatMap((result) =>
+      Option.isSome(result)
+        ? Effect.succeed(result.value)
+        : Effect.fail(new CliCommandFailure({ message: `${command} timed out.` })),
     ),
   );
 

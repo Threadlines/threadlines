@@ -1022,6 +1022,9 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
 
   if (platform === "win") {
     buildConfig.npmRebuild = false;
+    // Ensure node-pty's Windows helper binaries/DLLs (conpty.node,
+    // conpty_console_list.node, etc.) are unpacked outside app.asar.
+    buildConfig.asarUnpack = ["**/node_modules/node-pty/**"];
     buildConfig.extraResources = [
       {
         from: "apps/desktop/resources/icon.ico",
@@ -1168,8 +1171,16 @@ const buildDesktopArtifact = Effect.fn("buildDesktopArtifact")(function* (
       }),
   });
 
+  // Electron runs the bundled server on Node (`node:sqlite`), never Bun; omit
+  // Bun-only runtime packages so they do not bloat app.asar and installers.
+  const desktopServerDependencies = Object.fromEntries(
+    Object.entries(serverDependencies).filter(
+      ([name]) => name !== "@effect/platform-bun" && name !== "@effect/sql-sqlite-bun",
+    ),
+  );
   const resolvedServerDependencies = yield* Effect.try({
-    try: () => resolveCatalogDependencies(serverDependencies, workspaceCatalog, "apps/server"),
+    try: () =>
+      resolveCatalogDependencies(desktopServerDependencies, workspaceCatalog, "apps/server"),
     catch: (cause) =>
       new BuildScriptError({
         message: "Could not resolve production dependencies from apps/server/package.json.",

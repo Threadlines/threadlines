@@ -46,6 +46,9 @@ const setup = (readAhead?: Effect.Effect<DatabaseReadAheadResult>) =>
       yield* sql`PRAGMA synchronous = NORMAL;`;
       yield* sql`PRAGMA busy_timeout = 5000;`;
       yield* sql`PRAGMA foreign_keys = ON;`;
+      // Keep temp B-trees (ORDER BY, GROUP BY, FTS5, migration index builds) in
+      // RAM instead of spilling temporary files into %TEMP% under NTFS/Defender.
+      yield* sql`PRAGMA temp_store = MEMORY;`;
       // 32 MiB of page cache instead of SQLite's 2 MiB default. A big install's
       // database runs to gigabytes, and the default let one chat open evict the
       // pages the next one needed: repeated thread loads on payload-heavy chats
@@ -56,6 +59,11 @@ const setup = (readAhead?: Effect.Effect<DatabaseReadAheadResult>) =>
       // hundreds of megabytes and it stays that size. With a limit, SQLite
       // trims it back once a checkpoint lets the WAL start over.
       yield* sql`PRAGMA journal_size_limit = 33554432;`;
+      // Double SQLite's default 1,000-page (~4 MiB) autocheckpoint threshold to
+      // ~8 MiB so streaming bursts hit fewer synchronous NTFS FlushFileBuffers
+      // checkpoints on the Node event loop while staying well under the 32 MiB
+      // journal_size_limit.
+      yield* sql`PRAGMA wal_autocheckpoint = 2000;`;
       yield* runMigrations({ readAhead });
       yield* Effect.addFinalizer(() => Effect.ignore(sql`PRAGMA optimize;`));
     }),

@@ -3,7 +3,11 @@ import { describe, expect, it } from "vite-plus/test";
 import type { OrchestrationWorkflowRun, WorkflowAgent } from "@threadlines/contracts";
 
 import {
+  WORKFLOW_PANEL_FAN_LIMIT,
   summarizeWorkflowRun,
+  workflowAgentSubline,
+  workflowFoldedAgents,
+  workflowRunStatusLine,
   workflowRunEndNote,
   workflowRunsAsShown,
   workflowAgentNowText,
@@ -229,5 +233,107 @@ describe("workflowTimelineLayout", () => {
     ]);
     expect(layout.spanMs).toBe(100_000);
     expect(layout.ticks.map((tick) => tick.label)).toEqual(["0", "30s", "1m", "1m 30s"]);
+  });
+});
+
+describe("workflowTimelineLayout without a recorded duration", () => {
+  it("knows when a settled agent started but not how long it ran", () => {
+    const layout = workflowTimelineLayout(
+      run({
+        status: "completed",
+        endedAt: new Date(START_MS + 100_000).toISOString(),
+        agents: [agent({ index: 0, state: "done", startedAt: START_MS + 20_000 })],
+      }),
+      START_MS + 500_000,
+    );
+
+    const [bar] = layout.groups.flatMap((group) => group.bars);
+    expect(bar?.started).toBe(true);
+    expect(bar?.left).toBe(20);
+    expect(bar?.durationMs).toBeNull();
+  });
+});
+
+describe("workflowFoldedAgents", () => {
+  it("fans out the agents gone wrong first, then retrying, then running, in run order", () => {
+    const agents = Array.from({ length: 12 }, (_, index) =>
+      agent({
+        index,
+        state: index === 9 ? "failed" : index >= 2 && index <= 8 ? "running" : "done",
+        ...(index === 7 ? { attempt: 2 } : {}),
+      }),
+    );
+    const shown = workflowFoldedAgents(agents).map((entry) => entry.index);
+    expect(shown).toHaveLength(WORKFLOW_PANEL_FAN_LIMIT);
+    expect(shown).toContain(9);
+    expect(shown).toContain(7);
+    expect(shown).toEqual([...shown].toSorted((a, b) => a - b));
+  });
+});
+
+describe("workflowAgentSubline", () => {
+  it("says what a row is doing, or when it starts", () => {
+    const live = { waitsOn: null, runEnded: false };
+    expect(
+      workflowAgentSubline(agent({ index: 0, state: "running", lastStep: "Reading ws.ts" }), live),
+    ).toEqual({ text: "Reading ws.ts", tone: "live" });
+    expect(
+      workflowAgentSubline(
+        agent({ index: 0, state: "running", attempt: 2, retryReason: "throttled" }),
+        live,
+      ),
+    ).toEqual({ text: "Attempt 2 · rate limited", tone: "warning" });
+    expect(
+      workflowAgentSubline(agent({ index: 0, state: "failed", error: "Timed out" }), live),
+    ).toEqual({ text: "Timed out", tone: "error" });
+    expect(workflowAgentSubline(agent({ index: 0, state: "done" }), live)).toBeNull();
+    expect(
+      workflowAgentSubline(agent({ index: 0 }), { waitsOn: "Review", runEnded: false })?.text,
+    ).toBe("Starts when Review finishes");
+    expect(
+      workflowAgentSubline(agent({ index: 0 }), { waitsOn: "Review", runEnded: true })?.text,
+    ).toBe("Did not start");
+  });
+});
+
+describe("workflowRunStatusLine", () => {
+  it("reads the phase and progress while running, and how it ended after", () => {
+    const phases = [
+      { index: 0, title: "Review" },
+      { index: 1, title: "Verify" },
+      { index: 2, title: "Report" },
+    ];
+    // The report's agent is lined up already; the run is still verifying.
+    const agents = [
+      agent({ index: 0, phaseIndex: 0, state: "done" }),
+      agent({ index: 1, phaseIndex: 1, state: "running" }),
+      agent({ index: 2, phaseIndex: 2, state: "queued" }),
+    ];
+    expect(workflowRunStatusLine(run({ phases, agents }))).toEqual({
+      word: "Running",
+      tone: "running",
+      facts: ["phase 2 of 3", "1 of 3 agents done"],
+    });
+    expect(workflowRunStatusLine(run({ phases, agents, status: "lost" }))).toMatchObject({
+      word: "Ended unexpectedly",
+      tone: "failed",
+    });
+  });
+});
+
+describe("workflowTimelineLayout waits", () => {
+  it("draws the wait of an agent still queued while the run goes on, up to now", () => {
+    const layout = workflowTimelineLayout(
+      run({
+        agents: [
+          agent({ index: 0, state: "running", startedAt: START_MS }),
+          agent({ index: 1, state: "queued", queuedAt: START_MS + 20_000 }),
+        ],
+      }),
+      START_MS + 40_000,
+    );
+    const waiting = layout.groups.flatMap((group) => group.bars).find((bar) => !bar.started)!;
+    expect(waiting.agent.index).toBe(1);
+    expect([waiting.waitLeft, waiting.waitWidth, waiting.left]).toEqual([50, 50, 100]);
   });
 });

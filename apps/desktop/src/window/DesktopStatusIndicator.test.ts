@@ -431,29 +431,23 @@ describe("DesktopStatusIndicator", () => {
 
       const overlayCalls = (window.setOverlayIcon as unknown as ReturnType<typeof vi.fn>).mock
         .calls as [Electron.NativeImage | null, string][];
-      assert.lengthOf(overlayCalls, 5);
+      // Repeated identical "working" status skips the redundant COM update.
+      assert.lengthOf(overlayCalls, 4);
       assert.isNotNull(overlayCalls[0]?.[0]);
       assert.equal(overlayCalls[0]?.[1], "2 threads are working");
-      assert.equal(overlayCalls[1]?.[0], overlayCalls[0]?.[0]);
-      assert.isNotNull(overlayCalls[2]?.[0]);
-      assert.notEqual(overlayCalls[2]?.[0], overlayCalls[0]?.[0]);
-      assert.equal(overlayCalls[2]?.[1], "3 threads completed");
-      assert.equal(overlayCalls[3]?.[1], "2 threads completed");
-      assert.deepEqual(overlayCalls[4], [null, ""]);
+      assert.isNotNull(overlayCalls[1]?.[0]);
+      assert.notEqual(overlayCalls[1]?.[0], overlayCalls[0]?.[0]);
+      assert.equal(overlayCalls[1]?.[1], "3 threads completed");
+      assert.equal(overlayCalls[2]?.[1], "2 threads completed");
+      assert.deepEqual(overlayCalls[3], [null, ""]);
 
       const progressCalls = (window.setProgressBar as unknown as ReturnType<typeof vi.fn>).mock
         .calls;
-      assert.deepEqual(progressCalls, [
-        [2, { mode: "indeterminate" }],
-        [2, { mode: "indeterminate" }],
-        [-1],
-        [-1],
-        [-1],
-      ]);
+      assert.deepEqual(progressCalls, [[2, { mode: "indeterminate" }], [-1], [-1], [-1]]);
 
       // Only the step out of working flashes, and looking at the window ends it.
       const flashCalls = (window.flashFrame as unknown as ReturnType<typeof vi.fn>).mock.calls;
-      assert.deepEqual(flashCalls, [[false], [false], [true], [false]]);
+      assert.deepEqual(flashCalls, [[false], [true], [false]]);
       const onceCalls = (window.once as unknown as ReturnType<typeof vi.fn>).mock.calls as [
         string,
         () => void,

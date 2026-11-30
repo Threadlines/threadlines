@@ -4,6 +4,7 @@ import { EnvironmentId, ProviderDriverKind, ThreadId } from "@threadlines/contra
 import { page, userEvent } from "vite-plus/test/browser";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { render } from "vitest-browser-react";
+import { useState } from "react";
 
 import type {
   SubagentProgressItem,
@@ -18,7 +19,10 @@ import { AgentsPanel } from "./AgentsPanel";
 import { ChatRightPanel } from "../ChatRightPanel";
 import { buildRightPanelLauncherStates } from "./rightPanelLauncherState";
 import type { ThreadBackgroundRunItem } from "./threadActivity";
-import { nextFrames } from "../../lib/frameProbe.browser-harness";
+import { deriveSubagentDisplayDetails } from "./threadActivity";
+import { SubagentInspector, type SubagentInspectorSibling } from "./SubagentInspector";
+import { resetSubagentDraftsForTests } from "./subagentDrafts";
+import { nextFrames, readAfterEachPaint } from "../../lib/frameProbe.browser-harness";
 import { resetTestPage } from "../../lib/testPage.browser-harness";
 
 const transcriptRpcMock = vi.hoisted(() => vi.fn());
@@ -160,8 +164,9 @@ describe("AgentsPanel", () => {
       await expect.element(page.getByText("Router sweep")).toBeVisible();
 
       const branches = [...document.querySelectorAll("[data-agent-branch='true']")];
-      // Agents in attention order; background command runs never draw a
-      // branch here — the header's activity chip is their surface.
+      // Agents in the order they started (here all at once, so as listed);
+      // background command runs never draw a branch here — the header's
+      // activity chip is their surface.
       expect(branches.map((branch) => branch.getAttribute("data-agent-branch-status"))).toEqual([
         "running",
         "waiting",
@@ -192,9 +197,17 @@ describe("AgentsPanel", () => {
     try {
       const branch = document.querySelector("[data-agent-branch='true']");
       expect(branch?.getAttribute("data-agent-branch-status")).toBe("stopped");
+      // Its node is the barred hollow ring, never the red one.
+      await vi.waitFor(() => {
+        expect(
+          document
+            .querySelector("[data-strand-node='subagent:stopped']")
+            ?.getAttribute("data-strand-state"),
+        ).toBe("stopped");
+      });
       expect(
-        branch?.querySelector("[data-agent-branch-node='true'] span")?.className,
-      ).not.toContain("bg-destructive");
+        document.querySelector("[data-strand-node='subagent:stopped'] .fill-destructive"),
+      ).toBeNull();
 
       await page.getByRole("button", { name: "Open Production review transcript" }).click();
 
@@ -223,12 +236,9 @@ describe("AgentsPanel", () => {
       await page.getByRole("button", { name: "Back to agents" }).click();
 
       expect(document.querySelector("[data-agents-panel='tree']")).not.toBeNull();
-      // The objective is no longer a line of its own; the row still carries it.
-      expect(
-        document
-          .querySelector("[data-agent-branch='true'] > button, [data-agent-branch='true'] > div")
-          ?.getAttribute("title"),
-      ).toBe("Sweep the router for panel wiring");
+      await expect
+        .element(page.getByRole("button", { name: "Open Router sweep transcript" }))
+        .toBeVisible();
     } finally {
       await mounted.unmount();
     }
@@ -309,6 +319,8 @@ describe("AgentsPanel", () => {
       await expect.element(box).toHaveValue("Check the route again.");
     } finally {
       await mounted.unmount();
+      // The unsent text is kept as this agent's draft; later cases start clean.
+      resetSubagentDraftsForTests();
     }
   });
 
@@ -335,19 +347,243 @@ describe("AgentsPanel", () => {
     }
   });
 
-  it("offers no direct line to a Claude agent, which only the model can reach", async () => {
+  it("routes a live Claude agent through its parent, which is the only way to reach it", async () => {
+    const onMessageThroughParent = vi.fn();
     const mounted = await renderPanel({
-      providerLabel: "claude",
-      subagents: [buildSubagent({ label: "Router sweep" })],
+      providerLabel: "claudeAgent",
+      subagents: [
+        buildSubagent({
+          label: "Router sweep",
+          sessionProvider: ProviderDriverKind.make("claudeAgent"),
+        }),
+      ],
+      onMessageThroughParent,
     });
 
     try {
       await page.getByRole("button", { name: "Open Router sweep transcript" }).click();
       await expect.element(page.getByText("Walked the route files.")).toBeVisible();
       expect(document.querySelector("[data-subagent-input-composer='true']")).toBeNull();
+      await expect
+        .element(page.getByText("Claude agents take messages through the agent that started them."))
+        .toBeVisible();
+
+      await page.getByRole("button", { name: "Message through parent" }).click();
+      expect(onMessageThroughParent).toHaveBeenCalledWith("Router sweep");
+      expect(sendInputRpcMock).not.toHaveBeenCalled();
     } finally {
       await mounted.unmount();
     }
+  });
+
+  describe("drill-in", () => {
+    /** The panel's inspector wiring, in miniature: siblings to switch
+     *  between, keyed by agent so each switch remounts the inspector. */
+    function InspectorHarness({
+      agents,
+      initialId,
+      threadProviderKind = "codex",
+      onMessageThroughParent,
+    }: {
+      agents: ReadonlyArray<SubagentProgressItem>;
+      initialId: string;
+      threadProviderKind?: string;
+      onMessageThroughParent?: (agentName: string) => void;
+    }) {
+      const [selectedId, setSelectedId] = useState(initialId);
+      const item = agents.find((agent) => agent.agentThreadId === selectedId) ?? agents[0]!;
+      const siblings: SubagentInspectorSibling[] = agents.map((agent) => ({
+        agentThreadId: agent.agentThreadId!,
+        name: agent.label,
+        state: agent.status === "waiting" ? "waiting" : "running",
+      }));
+      return (
+        <main style={{ boxSizing: "border-box", height: 640, width: 330 }}>
+          <SubagentInspector
+            key={item.id}
+            environmentId={ENVIRONMENT_ID}
+            threadId={THREAD_ID}
+            item={item}
+            details={deriveSubagentDisplayDetails(item)}
+            dismissVariant="back"
+            canSendInput={!threadProviderKind.includes("claude")}
+            threadProviderKind={threadProviderKind}
+            siblings={siblings}
+            onSelectSibling={setSelectedId}
+            onMessageThroughParent={onMessageThroughParent}
+            onClose={vi.fn()}
+          />
+        </main>
+      );
+    }
+
+    function buildAgents(count: number): SubagentProgressItem[] {
+      return Array.from({ length: count }, (_, index) =>
+        buildSubagent({
+          id: `agent-${index + 1}`,
+          agentThreadId: `agent-${index + 1}`,
+          transcriptAgentId: `agent-${index + 1}`,
+          label: `Sweep ${index + 1}`,
+        }),
+      );
+    }
+
+    beforeEach(() => {
+      resetSubagentDraftsForTests();
+    });
+
+    it("keeps each agent's unsent message across a switch to a sibling and back", async () => {
+      const mounted = await render(
+        <InspectorHarness agents={buildAgents(2)} initialId="agent-1" />,
+      );
+
+      try {
+        const box = page.getByRole("textbox", { name: "Message this agent" });
+        await expect.element(box).toBeVisible();
+        await box.fill("Check the router first.");
+
+        await page.getByRole("button", { name: "Sweep 2, running" }).click();
+        await expect.element(page.getByRole("heading", { name: "Sweep 2" })).toBeVisible();
+        await expect.element(box).toHaveValue("");
+        await box.fill("Look at the preview.");
+
+        await page.getByRole("button", { name: "Sweep 1, running" }).click();
+        await expect.element(page.getByRole("heading", { name: "Sweep 1" })).toBeVisible();
+        await expect.element(box).toHaveValue("Check the router first.");
+
+        // A sent message is gone from the draft as well as the field.
+        sendInputRpcMock.mockResolvedValue({ turnId: "turn-direct" });
+        await box.click();
+        await userEvent.keyboard("{Enter}");
+        await expect.element(box).toHaveValue("");
+        await page.getByRole("button", { name: "Sweep 2, running" }).click();
+        await expect.element(box).toHaveValue("Look at the preview.");
+        await page.getByRole("button", { name: "Sweep 1, running" }).click();
+        await expect.element(box).toHaveValue("");
+      } finally {
+        await mounted.unmount();
+      }
+    });
+
+    it("keeps a message typed while an earlier send to the same agent is still going", async () => {
+      let deliver: (value: { turnId: string }) => void = () => {};
+      sendInputRpcMock.mockImplementation(
+        () => new Promise<{ turnId: string }>((resolve) => (deliver = resolve)),
+      );
+      const mounted = await render(
+        <InspectorHarness agents={buildAgents(2)} initialId="agent-1" />,
+      );
+
+      try {
+        const box = page.getByRole("textbox", { name: "Message this agent" });
+        await box.fill("First message.");
+        await box.click();
+        await userEvent.keyboard("{Enter}");
+        await expect.element(box).toBeDisabled();
+
+        // Away and back while it is still on its way: still sending, not sendable twice.
+        await page.getByRole("button", { name: "Sweep 2, running" }).click();
+        await expect.element(page.getByRole("heading", { name: "Sweep 2" })).toBeVisible();
+        await page.getByRole("button", { name: "Sweep 1, running" }).click();
+        await expect.element(page.getByRole("heading", { name: "Sweep 1" })).toBeVisible();
+        await expect.element(box).toBeDisabled();
+        expect(sendInputRpcMock).toHaveBeenCalledTimes(1);
+
+        deliver({ turnId: "turn-direct" });
+        await expect.element(box).toBeEnabled();
+        await expect.element(box).toHaveValue("");
+        await box.fill("Second message.");
+        await page.getByRole("button", { name: "Sweep 2, running" }).click();
+        await page.getByRole("button", { name: "Sweep 1, running" }).click();
+        await expect.element(box).toHaveValue("Second message.");
+      } finally {
+        await mounted.unmount();
+      }
+    });
+
+    it("steps between sibling agents on their stops, or previous and next past six", async () => {
+      const few = await render(<InspectorHarness agents={buildAgents(3)} initialId="agent-1" />);
+
+      try {
+        const current = page.getByRole("button", { name: "Sweep 1, running" });
+        await expect.element(current).toHaveAttribute("aria-current", "true");
+        await page.getByRole("button", { name: "Sweep 3, running" }).click();
+        await expect.element(page.getByRole("heading", { name: "Sweep 3" })).toBeVisible();
+        await expect
+          .element(page.getByRole("button", { name: "Sweep 3, running" }))
+          .toHaveAttribute("aria-current", "true");
+        expect(document.querySelector("[data-subagent-sibling-pager='true']")).toBeNull();
+      } finally {
+        await few.unmount();
+      }
+
+      const many = await render(<InspectorHarness agents={buildAgents(8)} initialId="agent-2" />);
+      try {
+        await expect.element(page.getByText("2 of 8")).toBeVisible();
+        expect(document.querySelector("[data-subagent-sibling-stops='true']")).toBeNull();
+        await page.getByRole("button", { name: "Next agent" }).click();
+        await expect.element(page.getByRole("heading", { name: "Sweep 3" })).toBeVisible();
+        await expect.element(page.getByText("3 of 8")).toBeVisible();
+        // From the keyboard, focus stays on Next across the switch, so Enter
+        // keeps stepping.
+        (page.getByRole("button", { name: "Next agent" }).element() as HTMLElement).focus();
+        await userEvent.keyboard("{Enter}");
+        await expect.element(page.getByText("4 of 8")).toBeVisible();
+        await vi.waitFor(() =>
+          expect(document.activeElement?.getAttribute("aria-label")).toBe("Next agent"),
+        );
+        await userEvent.keyboard("{Enter}");
+        await expect.element(page.getByText("5 of 8")).toBeVisible();
+        for (const position of [4, 3, 2, 1]) {
+          await page.getByRole("button", { name: "Previous agent" }).click();
+          await expect.element(page.getByText(`${position} of 8`)).toBeVisible();
+        }
+        await expect.element(page.getByRole("button", { name: "Previous agent" })).toBeDisabled();
+      } finally {
+        await many.unmount();
+      }
+    });
+
+    it("offers a Claude agent's parent only while the agent is live", async () => {
+      const onMessageThroughParent = vi.fn();
+      const [waiting] = buildAgents(1).map((agent) => ({
+        ...agent,
+        status: "waiting" as const,
+        statusLabel: "Needs approval",
+      }));
+      const live = await render(
+        <InspectorHarness
+          agents={[waiting!]}
+          initialId="agent-1"
+          threadProviderKind="claudeAgent"
+          onMessageThroughParent={onMessageThroughParent}
+        />,
+      );
+
+      try {
+        await expect.element(page.getByText("Needs you", { exact: true })).toBeVisible();
+        await page.getByRole("button", { name: "Message through parent" }).click();
+        expect(onMessageThroughParent).toHaveBeenCalledWith("Sweep 1");
+        expect(document.querySelector("[data-subagent-input-composer='true']")).toBeNull();
+      } finally {
+        await live.unmount();
+      }
+
+      const settled = await render(
+        <InspectorHarness
+          agents={[{ ...waiting!, status: "completed", statusLabel: "Done" }]}
+          initialId="agent-1"
+          threadProviderKind="claudeAgent"
+          onMessageThroughParent={onMessageThroughParent}
+        />,
+      );
+      try {
+        await expect.element(page.getByText("Reported back")).toBeVisible();
+        expect(document.querySelector("[data-subagent-input-parent-only='true']")).toBeNull();
+      } finally {
+        await settled.unmount();
+      }
+    });
   });
 
   /** The instruction block above the drilled-in thread, if there is one. */
@@ -432,7 +668,7 @@ describe("AgentsPanel", () => {
     const mounted = await renderPanel();
 
     try {
-      await expect.element(page.getByText(/No agents yet\./u)).toBeVisible();
+      await expect.element(page.getByText("No agents on this thread yet")).toBeVisible();
       expect(
         document
           .querySelector("[data-agents-panel-empty='true']")
@@ -443,19 +679,37 @@ describe("AgentsPanel", () => {
     }
   });
 
+  it("claims nothing before the thread's data has loaded", async () => {
+    const mounted = await renderPanel({ hydrated: false });
+
+    try {
+      await expect.element(page.getByRole("region", { name: "Agents" })).toBeInTheDocument();
+      expect(document.body.textContent).not.toContain("No agents on this thread yet");
+    } finally {
+      await mounted.unmount();
+    }
+  });
+
   it("waits on an in-flight turn instead of claiming the thread never ran an agent", async () => {
     // The turn is dispatched but the provider has not been handed off yet, so
     // there is nothing to list and agents may still be spawned.
-    const mounted = await renderPanel({ turnInFlight: true });
+    const mounted = await renderPanel({
+      turnInFlight: true,
+      turnStartedAt: new Date(Date.now() - 41_000).toISOString(),
+    });
 
     try {
-      await expect.element(page.getByText(/Waiting on the turn\./u)).toBeVisible();
-      expect(document.body.textContent).not.toContain("No agents yet");
+      await expect.element(page.getByText(/^Waiting on Codex\./u)).toBeVisible();
+      expect(document.body.textContent).not.toContain("No agents on this thread yet");
       expect(
         document
           .querySelector("[data-agents-panel-empty='true']")
           ?.getAttribute("data-agents-panel-empty-state"),
       ).toBe("waiting");
+      // The turn's clock counts from when the turn started, not from the mount.
+      expect(document.querySelector("[data-agents-panel-clock='true']")?.textContent).toMatch(
+        /^0:4\d$/u,
+      );
     } finally {
       await mounted.unmount();
     }
@@ -488,19 +742,18 @@ describe("AgentsPanel", () => {
       await expect.element(page.getByText("Router sweep")).toBeVisible();
       expect(document.querySelector("[data-agents-panel-empty='true']")).toBeNull();
       expect(document.querySelector("[data-agents-panel-earlier='true']")?.textContent).toBe(
-        "Earlier",
+        "Earlier · 1 agent",
       );
-      // The report leads, with the markdown that opened it stripped.
-      await expect.element(page.getByText("The route never mounted the panel.")).toBeVisible();
-      const meta = document.querySelector("[data-agent-branch-meta='true']")?.textContent ?? "";
-      expect(meta).toContain("claude-opus-5");
-      expect(meta).toContain("high");
+      // One line under the name: the model by its readable name, then the
+      // report, with the markdown that opened it stripped.
+      const line = document.querySelector("[data-agent-branch-output='true']")?.textContent ?? "";
+      expect(line).toBe("Opus 5 · high · The route never mounted the panel.");
     } finally {
       await mounted.unmount();
     }
   });
 
-  it("branches the live turn off a trunk and files the history flat, on one gutter", async () => {
+  it("draws the turn and its history as strands on one trunk", async () => {
     const mounted = await render(
       <main style={{ boxSizing: "border-box", height: 640, width: 330 }}>
         <AgentsPanel
@@ -509,15 +762,8 @@ describe("AgentsPanel", () => {
           subagents={[
             buildSubagent({
               label: "Router sweep",
+              model: "gpt-5.6-sol",
               liveBody: "Reading the strip's measurements.",
-              telemetry: {
-                step: null,
-                durationMs: 92_000,
-                additions: 401,
-                deletions: 1,
-                totalTokens: 48_120,
-                toolUses: 12,
-              },
             }),
           ]}
           history={[
@@ -537,6 +783,7 @@ describe("AgentsPanel", () => {
             }),
           ]}
           providerLabel="codex"
+          turnInFlight
           embedded
           onStopBackgroundRun={vi.fn()}
         />
@@ -545,126 +792,161 @@ describe("AgentsPanel", () => {
 
     try {
       await expect.element(page.getByText("Panel audit")).toBeVisible();
-
       const panel = document.querySelector("[data-agents-panel='tree']")!.getBoundingClientRect();
       const rows = [...document.querySelectorAll("[data-agent-branch='true']")] as HTMLElement[];
-      // Both the live turn and the Earlier history render through this row, in
-      // its two shapes: the live turn branches, the record is filed flat.
       expect(rows).toHaveLength(2);
-      expect(rows.map((row) => row.getAttribute("data-agent-branch-variant"))).toEqual([
-        "branch",
-        "flat",
+
+      await vi.waitFor(() => {
+        // One trunk; the live agent's strand is still out, the finished one
+        // has tied back in.
+        expect(document.querySelector("[data-strand-path='trunk']")).not.toBeNull();
+        expect(document.querySelector("[data-strand-path='subagent:agent-1:back']")).toBeNull();
+        expect(
+          document.querySelector("[data-strand-path='history:agent-old:back']"),
+        ).not.toBeNull();
+      });
+      const states = [...document.querySelectorAll("[data-strand-node]")].map((node) => [
+        node.getAttribute("data-strand-node"),
+        node.getAttribute("data-strand-state"),
+      ]);
+      expect(states).toEqual([
+        ["turn", "trunk"],
+        ["subagent:agent-1", "running"],
+        ["earlier", "trunk"],
+        ["history:agent-old", "completed"],
       ]);
 
       for (const row of rows) {
-        const name = row.querySelector("[data-agent-branch-meta='true']")
-          ?.previousElementSibling as HTMLElement;
-        const meta = row.querySelector("[data-agent-branch-meta='true']") as HTMLElement;
-        expect(meta).not.toBeNull();
-
-        // Under the name, not beside it.
-        expect(meta.getBoundingClientRect().top).toBeGreaterThanOrEqual(
-          name.getBoundingClientRect().bottom - 1,
+        // Each agent's node sits level with its name.
+        const key = row.getAttribute("data-strand-key")!;
+        const node = document.querySelector(`[data-strand-node='${key}']`)!.getBoundingClientRect();
+        const name = row.querySelector("button span.truncate")!.getBoundingClientRect();
+        expect(Math.abs((node.top + node.bottom) / 2 - (name.top + name.bottom) / 2)).toBeLessThan(
+          2,
         );
-        // Which is the point: `model · effort · tokens` fits at 330px now instead
-        // of being cut off by a 45% cap.
-        expect(meta.scrollWidth).toBeLessThanOrEqual(meta.clientWidth + 1);
-        // Meta and the signal line read at one size, as the left sidebar's do.
-        expect(getComputedStyle(meta).fontSize).toBe("11px");
-        expect(
-          getComputedStyle(row.querySelector("[data-agent-branch-output='true']")!).fontSize,
-        ).toBe("11px");
-        // Three lines, and no more: name, meta, and one signal line. The
-        // objective used to take a fourth.
-        expect(row.querySelector("[data-agent-branch-task='true']")).toBeNull();
-        expect(row.getBoundingClientRect().height).toBeLessThanOrEqual(66);
+        // Two lines and no more: the name, then one line of model and news.
+        expect(row.getBoundingClientRect().height).toBeLessThanOrEqual(52);
+        const line = row.querySelector("[data-agent-branch-output='true']") as HTMLElement;
+        expect(getComputedStyle(line).fontSize).toBe("12px");
       }
-
-      const [liveRow, historyRow] = rows as [HTMLElement, HTMLElement];
-
-      // What the agent wrote closes the line, and still fits beside the totals.
-      expect(liveRow.querySelector("[data-agent-branch-meta='true']")?.textContent).toContain(
-        "+401 −1",
-      );
-
-      // The live row hangs off the trunk on a slim tree gutter, and its arm still
-      // meets the status dot after the row's padding tightened.
-      const arm = (
-        liveRow.querySelector("[data-agent-branch-arm='true']") as HTMLElement
-      ).getBoundingClientRect();
-      const node = (
-        liveRow.querySelector("[data-agent-branch-node='true']") as HTMLElement
-      ).getBoundingClientRect();
-      expect(Math.abs((arm.top + arm.bottom) / 2 - (node.top + node.bottom) / 2)).toBeLessThan(1.5);
-      expect(node.left - panel.left).toBeLessThanOrEqual(22);
-
-      // The record does not: no arm, no indent, content on the panel's own 12px
-      // gutter, level with the Earlier label above it.
-      const earlier = document.querySelector("[data-agents-panel-earlier='true']")!;
-      const earlierBox = earlier.getBoundingClientRect();
-      expect(historyRow.querySelector("[data-agent-branch-arm='true']")).toBeNull();
-      const historyName = historyRow.querySelector("[data-agent-branch-meta='true']")!
-        .previousElementSibling as HTMLElement;
-      const historyNameLeft = historyName.getBoundingClientRect().left - panel.left;
-      expect(historyNameLeft).toBeCloseTo(12, 0);
-      expect(
-        earlier.querySelector("span.truncate")!.getBoundingClientRect().left - panel.left,
-      ).toBeCloseTo(historyNameLeft, 0);
-
-      // Its meta is `model · effort · tokens`; when it ran sits on the row's own
-      // right edge instead, where a left thread row puts it.
-      const historyMeta = historyRow.querySelector("[data-agent-branch-meta='true']")!;
-      expect(historyMeta.textContent).toBe("gpt-5.6-sol · high");
-      const time = historyRow.querySelector("[data-agent-branch-time='true']") as HTMLElement;
+      // The time sits on the row's right edge.
+      const time = rows[1]!.querySelector("[data-agent-row-time='true']") as HTMLElement;
       expect(time.textContent).toMatch(/ago$/u);
-      expect(panel.right - time.getBoundingClientRect().right).toBeLessThanOrEqual(34);
-
-      // The trunk stops where the history starts: alive branches, done is filed.
-      const trunk = document.querySelector("[data-agents-panel-trunk='true']")!;
-      expect(trunk.getBoundingClientRect().bottom).toBeLessThanOrEqual(earlierBox.top + 0.5);
+      expect(panel.right - time.getBoundingClientRect().right).toBeLessThanOrEqual(14);
     } finally {
       await mounted.unmount();
     }
   });
 
-  it("shows a disclosure at the right edge of a row that opens something, on hover", async () => {
+  it("gives a background agent's time to Stop on hover, and keeps Stop reachable by keyboard", async () => {
+    const onStop = vi.fn();
+    const stoppable: ThreadBackgroundRunItem = { ...PROVIDER_RUN, id: "provider:run-1" };
     const mounted = await renderPanel({
       subagents: [
-        // Transcript-backed, so clicking it drills in.
-        buildSubagent({ label: "Router sweep" }),
-        // No agent thread, so there is nothing to open and nothing to promise.
-        buildSubagent({
-          id: "agent-mute",
-          agentThreadId: null,
-          transcriptAgentId: null,
-          label: "Unspawned sweep",
-        }),
+        buildSubagent({ label: "Router sweep", spawnCallId: "call-1", isBackgrounded: true }),
       ],
+      subagentRuns: new Map([["call-1", stoppable]]),
+      onStopBackgroundRun: onStop,
     });
 
     try {
-      await expect.element(page.getByText("Unspawned sweep")).toBeVisible();
-      const rows = [...document.querySelectorAll("[data-agent-branch='true']")] as HTMLElement[];
-      const [openable, inert] = rows as [HTMLElement, HTMLElement];
+      await expect.element(page.getByText("Router sweep")).toBeVisible();
+      const stop = page.getByRole("button", { name: "Stop Router sweep" });
+      const time = document.querySelector("[data-agent-row-time='true']") as HTMLElement;
+      // The pointer may still rest where the last case left it.
+      await userEvent.unhover(page.getByRole("button", { name: "Open Router sweep transcript" }));
+      expect(window.matchMedia("(hover: hover)").matches).toBe(true);
+      await vi.waitFor(() => expect(getComputedStyle(stop.element()).opacity).toBe("0"));
+      expect(getComputedStyle(time).visibility).toBe("visible");
 
-      const chevron = openable.querySelector("[data-agent-branch-disclosure='true']");
-      expect(chevron).not.toBeNull();
-      expect(inert.querySelector("[data-agent-branch-disclosure='true']")).toBeNull();
-
-      // Transparent until the row is hovered or focused: an always-drawn icon on
-      // every row would be noise, and colour is the only thing that changes.
-      const transparent = /(?:,|\/)\s*0\s*\)/u;
-      expect(getComputedStyle(chevron!).color).toMatch(transparent);
       await page.getByRole("button", { name: "Open Router sweep transcript" }).hover();
       await vi.waitFor(() => {
-        if (transparent.test(getComputedStyle(chevron!).color)) {
-          throw new Error("The disclosure never appeared on hover.");
-        }
+        expect(getComputedStyle(stop.element()).opacity).toBe("1");
+        expect(getComputedStyle(time).visibility).toBe("hidden");
       });
-      // And it sits at the row's right edge, not in the text.
-      expect(
-        openable.getBoundingClientRect().right - chevron!.getBoundingClientRect().right,
-      ).toBeLessThanOrEqual(16);
+      // In the time's place, not beside it.
+      const stopBox = stop.element().getBoundingClientRect();
+      const timeBox = time.getBoundingClientRect();
+      expect(stopBox.right).toBeGreaterThanOrEqual(timeBox.right - 1);
+      expect(stopBox.left).toBeLessThanOrEqual(timeBox.right);
+
+      // Never `display: none`, so Tab still lands on it.
+      (stop.element() as HTMLElement).focus();
+      expect(document.activeElement).toBe(stop.element());
+      await userEvent.keyboard("{Enter}");
+      expect(onStop).toHaveBeenCalledWith(stoppable);
+    } finally {
+      await mounted.unmount();
+    }
+  });
+
+  it("opens the agent that needs you from the turn line", async () => {
+    const mounted = await renderPanel({
+      subagents: [
+        buildSubagent({ label: "Router sweep" }),
+        buildSubagent({
+          id: "agent-ask",
+          agentThreadId: "agent-ask",
+          transcriptAgentId: "agent-ask",
+          label: "Migration writer",
+          status: "waiting",
+          statusLabel: "Needs approval",
+        }),
+      ],
+      turnInFlight: true,
+    });
+
+    try {
+      await page.getByRole("button", { name: "1 needs you" }).click();
+      await vi.waitFor(() => {
+        expect(document.querySelector("[data-agents-panel='drill-in']")).not.toBeNull();
+      });
+      expect(document.querySelector("[data-agents-panel='drill-in']")?.textContent).toContain(
+        "Migration writer",
+      );
+    } finally {
+      await mounted.unmount();
+    }
+  });
+
+  it("folds Earlier to three rows and unfolds without the drawing lagging a frame", async () => {
+    const history = Array.from({ length: 6 }, (_, index) =>
+      buildHistoryEntry({
+        item: buildSubagent({
+          id: `old-${index}`,
+          agentThreadId: `old-${index}`,
+          transcriptAgentId: `old-${index}`,
+          label: `Old sweep ${index}`,
+          status: "completed",
+          statusLabel: "Completed",
+          updatedAt: `2026-08-11T09:0${index}:00.000Z`,
+        }),
+      }),
+    );
+    const mounted = await renderPanel({ history });
+
+    try {
+      await expect.element(page.getByText("Old sweep 5")).toBeVisible();
+      const agentRows = () => document.querySelectorAll("[data-agent-branch='true']").length;
+      const agentNodes = () =>
+        [...document.querySelectorAll("[data-strand-node^='history:']")].length;
+      expect(agentRows()).toBe(3);
+      await vi.waitFor(() => expect(agentNodes()).toBe(3));
+
+      const samples: Array<readonly [number, number]> = [];
+      const stop = readAfterEachPaint(() => samples.push([agentRows(), agentNodes()]));
+      await page.getByRole("button", { name: "Show 3 more" }).click();
+      await expect.element(page.getByText("Old sweep 0")).toBeVisible();
+      await nextFrames(3);
+      stop();
+
+      // Every painted frame drew a node for every row: the strands never trail
+      // the list they hang from.
+      expect(samples.length).toBeGreaterThan(0);
+      expect(samples.filter(([rows, nodes]) => rows !== nodes)).toEqual([]);
+      expect(agentRows()).toBe(6);
+      await page.getByRole("button", { name: "Show fewer" }).click();
+      await vi.waitFor(() => expect(agentRows()).toBe(3));
     } finally {
       await mounted.unmount();
     }

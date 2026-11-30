@@ -210,6 +210,11 @@ const make = Effect.gen(function* () {
   // Windows whose flash already ends on their next focus, so repeated bursts
   // of background work add no second listener.
   const windowsAwaitingFocus = new WeakSet<Electron.BrowserWindow>();
+  // Last taskbar overlay/progress state applied per Windows window, avoiding
+  // redundant cross-process COM calls to explorer.exe when unrelated fields
+  // (e.g. thread titles or terminal counts) change.
+  const windowsAppliedTaskbarKey = new WeakMap<Electron.BrowserWindow, string>();
+  let nonMacTrayRenderKey: string | null = null;
 
   const runTrayEffect = <E>(
     action: string,
@@ -521,6 +526,19 @@ const make = Effect.gen(function* () {
       }
     }
 
+    if (environment.platform !== "darwin") {
+      const nextKey = [
+        resolveTrayTooltip(appName, currentStatus),
+        resolveStatusMenuLabel(currentStatus),
+        resolveStatusMenuSublabel(currentStatus) ?? "",
+        resolveStatusDescription(currentStatus) ?? "",
+      ].join("\0");
+      if (nonMacTrayRenderKey === nextKey) {
+        return;
+      }
+      nonMacTrayRenderKey = nextKey;
+    }
+
     const menu = yield* electronTray.buildMenu(buildTrayMenuTemplate(currentStatus));
     yield* Effect.sync(() => {
       if (tray === null) {
@@ -543,11 +561,13 @@ const make = Effect.gen(function* () {
       if (tray !== null) {
         const current = tray;
         tray = null;
+        nonMacTrayRenderKey = null;
         yield* Effect.sync(() => current.destroy());
       }
       return;
     }
     if (tray !== null) return;
+    nonMacTrayRenderKey = null;
     const iconPaths = yield* assets.iconPaths;
     const iconPath = environment.platform === "win32" ? iconPaths.ico : iconPaths.png;
     const image = Option.isSome(iconPath)
@@ -617,9 +637,21 @@ const make = Effect.gen(function* () {
     }
 
     const description = input.description ?? "";
+    const count =
+      input.status === "working"
+        ? normalizeRunningThreadCount(input)
+        : input.status === "completed"
+          ? normalizeCompletedThreadCount(input)
+          : 0;
+    const taskbarKey = `${input.status}\0${count}\0${description}`;
+    const shouldFlash = input.status === "completed" && workJustFinished && !window.isFocused();
+    if (!shouldFlash && windowsAppliedTaskbarKey.get(window) === taskbarKey) {
+      return;
+    }
+    windowsAppliedTaskbarKey.set(window, taskbarKey);
+
     switch (input.status) {
       case "working": {
-        const count = normalizeRunningThreadCount(input);
         const overlay =
           count > 0
             ? yield* getTaskbarOverlayIcon({ kind: "running", count })
@@ -637,14 +669,14 @@ const make = Effect.gen(function* () {
       case "completed": {
         const overlay = yield* getTaskbarOverlayIcon({
           kind: "completed",
-          count: normalizeCompletedThreadCount(input),
+          count,
         });
         yield* Effect.sync(() => {
           window.setProgressBar(-1);
           window.setOverlayIcon(Option.getOrNull(overlay), description);
           // The chip stays until the threads are opened; the flash is only for
           // the moment the work finishes, and ends once the user looks.
-          if (workJustFinished && !window.isFocused()) {
+          if (shouldFlash) {
             window.flashFrame(true);
             if (!windowsAwaitingFocus.has(window)) {
               windowsAwaitingFocus.add(window);

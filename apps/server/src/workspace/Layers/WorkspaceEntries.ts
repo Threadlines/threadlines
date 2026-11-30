@@ -43,8 +43,8 @@ import { WorkspacePaths } from "../Services/WorkspacePaths.ts";
 
 export { expandHomePath as expandHomePathForBrowse };
 
-const WORKSPACE_CACHE_TTL_MS = 15_000;
-const WORKSPACE_CACHE_MAX_KEYS = 4;
+const WORKSPACE_CACHE_TTL_MS = 60_000;
+const WORKSPACE_CACHE_MAX_KEYS = 16;
 const WORKSPACE_INDEX_MAX_ENTRIES = 25_000;
 const WORKSPACE_SCAN_READDIR_CONCURRENCY = 32;
 const IGNORED_DIRECTORY_NAMES = new Set([

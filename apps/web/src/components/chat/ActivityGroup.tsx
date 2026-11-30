@@ -47,16 +47,16 @@ const SHOW_DURATION_FROM_MS = 10_000;
 const OUTPUT_TAIL_LINES = 20;
 
 function toneTextClass(step: ActivityStep): string {
-  if (step.tone === "fail") return "text-destructive-foreground/85";
-  if (step.tone === "warning") return "text-warning-foreground/85";
-  return "text-foreground/70";
+  if (step.tone === "fail") return "text-destructive-foreground";
+  if (step.tone === "warning") return "text-warning-foreground";
+  return "text-muted-foreground";
 }
 
 function toneIconClass(step: ActivityStep): string {
-  if (step.tone === "fail") return "text-destructive-foreground/85";
-  if (step.tone === "warning") return "text-warning-foreground/80";
-  if (step.tone === "pass") return "text-success-foreground/75";
-  return "text-muted-foreground/55";
+  if (step.tone === "fail") return "text-destructive-foreground";
+  if (step.tone === "warning") return "text-warning-foreground";
+  if (step.tone === "pass") return "text-success-foreground";
+  return "text-muted-foreground";
 }
 
 function outputTail(output: string): string {
@@ -68,7 +68,7 @@ function CopyTextButton({ label, text }: { label: string; text: string }) {
   return (
     <button
       type="button"
-      className="text-muted-foreground/55 transition-colors duration-150 hover:text-foreground/80"
+      className="text-muted-foreground transition-colors duration-150 hover:text-foreground"
       onClick={() => copyToClipboard(text)}
     >
       {isCopied ? "Copied" : label}
@@ -93,12 +93,12 @@ export const ActivityStepDetail = memo(function ActivityStepDetail({
 
   return (
     <div
-      className="mt-0.5 mb-1.5 ml-[18px] min-w-0 border-l border-border pl-2.5 font-mono text-[11px] leading-4 text-muted-foreground/70"
+      className="mt-0.5 mb-1.5 ml-[18px] min-w-0 border-l border-border pl-2.5 font-mono text-[11px] leading-4 text-muted-foreground"
       data-activity-detail="true"
     >
       {command ? (
-        <p className="whitespace-pre-wrap break-all text-foreground/70">
-          <span className="text-muted-foreground/40 select-none">$ </span>
+        <p className="whitespace-pre-wrap break-all text-muted-foreground">
+          <span className="text-muted-foreground select-none">$ </span>
           {command}
         </p>
       ) : null}
@@ -120,15 +120,15 @@ export const ActivityStepDetail = memo(function ActivityStepDetail({
         </ul>
       ) : null}
       {tail ? (
-        <pre className="mt-1 max-h-40 overflow-y-auto font-[inherit] whitespace-pre-wrap wrap-break-word text-muted-foreground/55">
+        <pre className="mt-1 max-h-40 overflow-y-auto font-[inherit] whitespace-pre-wrap wrap-break-word text-muted-foreground">
           {tail}
         </pre>
       ) : null}
       {!hasBody && meta.length === 0 ? (
-        <p className="font-sans text-muted-foreground/50">No details recorded for this step.</p>
+        <p className="font-sans text-muted-foreground">No details recorded for this step.</p>
       ) : null}
       {meta.length > 0 || command || tail ? (
-        <p className="mt-0.5 flex flex-wrap items-center gap-x-2.5 font-sans text-[10px] text-muted-foreground/45">
+        <p className="mt-0.5 flex flex-wrap items-center gap-x-2.5 font-sans text-[10px] text-muted-foreground">
           {meta.length > 0 ? <span>{meta.join(" · ")}</span> : null}
           {command ? <CopyTextButton label="Copy command" text={command} /> : null}
           {tail ? <CopyTextButton label="Copy output" text={tail} /> : null}
@@ -152,11 +152,11 @@ function ListedStep({
     <div data-activity-listed-step="true">
       <button
         type="button"
-        className="flex w-full min-w-0 items-center gap-[7px] text-left text-xs leading-5 text-muted-foreground/55 transition-colors duration-150 hover:text-muted-foreground/85"
+        className="flex w-full min-w-0 items-center gap-[7px] text-left text-xs leading-5 text-muted-foreground transition-colors duration-150 hover:text-foreground"
         aria-expanded={open}
         onClick={() => onToggle(step.id)}
       >
-        {activityStepIcon(step, "size-[11px] shrink-0 text-muted-foreground/40")}
+        {activityStepIcon(step, "size-[11px] shrink-0 text-muted-foreground")}
         <span className="min-w-0 truncate">{step.label}</span>
         {step.diff ? (
           <span className="shrink-0 font-mono text-[10px]">
@@ -191,7 +191,7 @@ function StepLine({
       <button
         type="button"
         className={cn(
-          "flex w-full min-w-0 items-center gap-[7px] text-left text-xs leading-5 transition-colors duration-150 hover:text-foreground/90",
+          "flex w-full min-w-0 items-center gap-[7px] text-left text-xs leading-5 transition-colors duration-150 hover:text-foreground",
           toneTextClass(step),
         )}
         aria-expanded={open}
@@ -205,7 +205,7 @@ function StepLine({
           </span>
         ) : null}
         {duration ? (
-          <span className="shrink-0 font-mono text-[10px] text-muted-foreground/40 tabular-nums">
+          <span className="shrink-0 font-mono text-[10px] text-muted-foreground tabular-nums">
             {duration}
           </span>
         ) : null}
@@ -215,10 +215,10 @@ function StepLine({
           className={cn(
             "ml-[19px] truncate text-[11px] leading-4",
             step.tone === "fail"
-              ? "font-mono text-destructive-foreground/70"
+              ? "font-mono text-destructive-foreground"
               : step.tone === "warning"
-                ? "text-warning-foreground/70"
-                : "text-muted-foreground/60",
+                ? "text-warning-foreground"
+                : "text-muted-foreground",
           )}
           title={step.note}
           data-activity-note="true"
@@ -253,11 +253,11 @@ function EditRunLine({
     <div data-activity-line="true" data-activity-edit-run="true">
       <button
         type="button"
-        className="flex w-full min-w-0 items-center gap-[7px] text-left text-xs leading-5 text-foreground/70 transition-colors duration-150 hover:text-foreground/90"
+        className="flex w-full min-w-0 items-center gap-[7px] text-left text-xs leading-5 text-muted-foreground transition-colors duration-150 hover:text-foreground"
         aria-expanded={open}
         onClick={onToggle}
       >
-        <SquarePenIcon className="size-3 shrink-0 text-muted-foreground/55" aria-hidden="true" />
+        <SquarePenIcon className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
         <span className="min-w-0 truncate">{label}</span>
         {diff ? (
           <span className="shrink-0 font-mono text-[11px]">
@@ -282,8 +282,8 @@ function EditRunLine({
 }
 
 function partToneClass(part: StretchPart): string | undefined {
-  if (part.tone === "fail") return "text-destructive-foreground/85";
-  if (part.tone === "warning") return "text-warning-foreground/85";
+  if (part.tone === "fail") return "text-destructive-foreground";
+  if (part.tone === "warning") return "text-warning-foreground";
   return undefined;
 }
 
@@ -305,14 +305,14 @@ function FoldedLine({
   return (
     <button
       type="button"
-      className="flex w-full min-w-0 items-center gap-[7px] text-left text-xs leading-5 text-foreground/70 transition-colors duration-150 hover:text-foreground/90"
+      className="flex w-full min-w-0 items-center gap-[7px] text-left text-xs leading-5 text-muted-foreground transition-colors duration-150 hover:text-foreground"
       aria-expanded={open}
       onClick={onToggle}
       data-activity-fold-line="true"
     >
       <ChevronRightIcon
         className={cn(
-          "size-3 shrink-0 text-muted-foreground/45 transition-transform duration-150",
+          "size-3 shrink-0 text-muted-foreground transition-transform duration-150",
           open && "rotate-90",
         )}
         aria-hidden="true"
@@ -320,7 +320,7 @@ function FoldedLine({
       <span className="min-w-0 truncate">
         {parts.map((part, index) => (
           <Fragment key={part.id}>
-            {index > 0 ? <span className="text-muted-foreground/40"> · </span> : null}
+            {index > 0 ? <span className="text-muted-foreground"> · </span> : null}
             <span className={partToneClass(part)}>{part.text}</span>
             {part.diff ? (
               <span className="ml-1.5 font-mono text-[11px]">
@@ -331,7 +331,7 @@ function FoldedLine({
         ))}
       </span>
       {duration ? (
-        <span className="shrink-0 font-mono text-[10px] text-muted-foreground/40 tabular-nums">
+        <span className="shrink-0 font-mono text-[10px] text-muted-foreground tabular-nums">
           {duration}
         </span>
       ) : null}
@@ -431,13 +431,13 @@ function SettledStretch({
         <div data-activity-summary="true">
           <button
             type="button"
-            className="flex w-full min-w-0 items-center gap-[7px] text-left text-xs leading-5 text-muted-foreground/60 transition-colors duration-150 hover:text-muted-foreground/85"
+            className="flex w-full min-w-0 items-center gap-[7px] text-left text-xs leading-5 text-muted-foreground transition-colors duration-150 hover:text-foreground"
             aria-expanded={summaryExpanded}
             onClick={() => (lone ? toggle(lone.id) : setSummaryOpen((value) => !value))}
           >
             <ChevronRightIcon
               className={cn(
-                "size-3 shrink-0 text-muted-foreground/45 transition-transform duration-150",
+                "size-3 shrink-0 text-muted-foreground transition-transform duration-150",
                 summaryExpanded && "rotate-90",
               )}
               aria-hidden="true"

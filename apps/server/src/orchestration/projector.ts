@@ -288,7 +288,14 @@ function updateThread(
   threadId: ThreadId,
   patch: ThreadPatch,
 ): OrchestrationThread[] {
-  return threads.map((thread) => (thread.id === threadId ? { ...thread, ...patch } : thread));
+  const index = threads.findIndex((thread) => thread.id === threadId);
+  if (index === -1) {
+    return threads as OrchestrationThread[];
+  }
+  const existing = threads[index]!;
+  const next = threads.slice();
+  next[index] = { ...existing, ...patch };
+  return next;
 }
 
 /**
@@ -303,13 +310,25 @@ function keptAgentModels(
   return agentModels !== undefined ? { agentModels } : {};
 }
 
+// Cache compiled Effect Schema decoders per schema object so hot-path
+// streaming events do not recompile decoders on every call.
+const compiledEventDecoders = new WeakMap<
+  object,
+  (value: unknown) => Effect.Effect<unknown, Schema.SchemaError>
+>();
+
 function decodeForEvent<A>(
   schema: Schema.Decoder<A, never>,
   value: unknown,
   eventType: OrchestrationEvent["type"],
   field: string,
 ): Effect.Effect<A, OrchestrationProjectorDecodeError> {
-  return Schema.decodeUnknownEffect(schema)(value).pipe(
+  let decode = compiledEventDecoders.get(schema);
+  if (decode === undefined) {
+    decode = Schema.decodeUnknownEffect(schema);
+    compiledEventDecoders.set(schema, decode);
+  }
+  return (decode(value) as Effect.Effect<A, Schema.SchemaError>).pipe(
     Effect.mapError(toProjectorDecodeError(`${eventType}:${field}`)),
   );
 }
@@ -1547,52 +1566,70 @@ export function projectEvent(
           "message",
         );
 
-        const existingMessage = thread.messages.find((entry) => entry.id === message.id);
-        const messages = existingMessage
-          ? thread.messages.map((entry) =>
-              entry.id === message.id
-                ? {
-                    ...entry,
-                    text: message.streaming
-                      ? `${entry.text}${message.text}`
-                      : message.text.length > 0
-                        ? message.text
-                        : entry.text,
-                    streaming: message.streaming,
-                    updatedAt: message.updatedAt,
-                    turnId: message.turnId,
-                    ...(message.attachments !== undefined
-                      ? { attachments: message.attachments }
-                      : {}),
-                    ...(message.skills !== undefined ? { skills: message.skills } : {}),
-                    ...keptAgentModels(entry, message),
-                    // Who wrote it is settled by the write that names it first.
-                    ...(entry.composer === undefined && message.composer !== undefined
-                      ? { composer: message.composer }
-                      : {}),
-                    ...(entry.sentFrom === undefined && message.sentFrom !== undefined
-                      ? { sentFrom: message.sentFrom }
-                      : {}),
-                    ...(entry.trigger === undefined && message.trigger !== undefined
-                      ? { trigger: message.trigger }
-                      : {}),
-                    ...(entry.notSent === true || message.notSent === true
-                      ? { notSent: true as const }
-                      : {}),
-                    ...(entry.afterMove === true || message.afterMove === true
-                      ? { afterMove: true as const }
-                      : {}),
-                    ...(entry.requestCeiling === undefined && message.requestCeiling !== undefined
-                      ? { requestCeiling: message.requestCeiling }
-                      : {}),
-                    ...(entry.passBlocked === true || message.passBlocked === true
-                      ? { passBlocked: true as const }
-                      : {}),
-                  }
-                : entry,
-            )
-          : [...thread.messages, message];
-        const cappedMessages = messages.slice(-MAX_THREAD_MESSAGES);
+        // Streaming deltas almost always update the tail message; search from
+        // the end and copy once instead of scanning/mapping the whole history.
+        let existingIndex = -1;
+        for (let i = thread.messages.length - 1; i >= 0; i -= 1) {
+          if (thread.messages[i]?.id === message.id) {
+            existingIndex = i;
+            break;
+          }
+        }
+        let cappedMessages: OrchestrationMessage[];
+        if (existingIndex !== -1) {
+          const entry = thread.messages[existingIndex]!;
+          const updatedMessage: OrchestrationMessage = {
+            ...entry,
+            text: message.streaming
+              ? `${entry.text}${message.text}`
+              : message.text.length > 0
+                ? message.text
+                : entry.text,
+            streaming: message.streaming,
+            updatedAt: message.updatedAt,
+            turnId: message.turnId,
+            ...(message.attachments !== undefined ? { attachments: message.attachments } : {}),
+            ...(message.skills !== undefined ? { skills: message.skills } : {}),
+            ...keptAgentModels(entry, message),
+            // Who wrote it is settled by the write that names it first.
+            ...(entry.composer === undefined && message.composer !== undefined
+              ? { composer: message.composer }
+              : {}),
+            ...(entry.sentFrom === undefined && message.sentFrom !== undefined
+              ? { sentFrom: message.sentFrom }
+              : {}),
+            ...(entry.trigger === undefined && message.trigger !== undefined
+              ? { trigger: message.trigger }
+              : {}),
+            ...(entry.notSent === true || message.notSent === true
+              ? { notSent: true as const }
+              : {}),
+            ...(entry.afterMove === true || message.afterMove === true
+              ? { afterMove: true as const }
+              : {}),
+            ...(entry.requestCeiling === undefined && message.requestCeiling !== undefined
+              ? { requestCeiling: message.requestCeiling }
+              : {}),
+            ...(entry.passBlocked === true || message.passBlocked === true
+              ? { passBlocked: true as const }
+              : {}),
+          };
+          const start =
+            thread.messages.length > MAX_THREAD_MESSAGES
+              ? thread.messages.length - MAX_THREAD_MESSAGES
+              : 0;
+          cappedMessages = thread.messages.slice(start);
+          if (existingIndex >= start) {
+            cappedMessages[existingIndex - start] = updatedMessage;
+          }
+        } else if (thread.messages.length >= MAX_THREAD_MESSAGES) {
+          cappedMessages = [
+            ...thread.messages.slice(thread.messages.length - MAX_THREAD_MESSAGES + 1),
+            message,
+          ];
+        } else {
+          cappedMessages = [...thread.messages, message];
+        }
 
         const madeOwn =
           payload.role === "user" &&
@@ -2505,19 +2542,30 @@ export function projectEvent(
             return nextBase;
           }
 
-          const existingActivity = thread.activities.find(
-            (entry) => entry.id === payload.activity.id,
-          );
-          const activities = retainThreadActivities(
-            [
-              ...thread.activities.filter((entry) => entry.id !== payload.activity.id),
-              {
-                ...payload.activity,
-                eventSequence: existingActivity ? existingActivity.eventSequence : event.sequence,
-              },
-            ].toSorted(compareThreadActivities),
-            MAX_THREAD_ACTIVITIES,
-          );
+          let existingIndex = -1;
+          for (let i = thread.activities.length - 1; i >= 0; i -= 1) {
+            if (thread.activities[i]?.id === payload.activity.id) {
+              existingIndex = i;
+              break;
+            }
+          }
+          const nextActivity = {
+            ...payload.activity,
+            eventSequence:
+              existingIndex !== -1
+                ? thread.activities[existingIndex]!.eventSequence
+                : event.sequence,
+          };
+          const lastActivity = thread.activities.at(-1);
+          const nextList =
+            existingIndex === -1 &&
+            (lastActivity === undefined || compareThreadActivities(lastActivity, nextActivity) <= 0)
+              ? [...thread.activities, nextActivity]
+              : [
+                  ...thread.activities.filter((entry) => entry.id !== payload.activity.id),
+                  nextActivity,
+                ].toSorted(compareThreadActivities);
+          const activities = retainThreadActivities(nextList, MAX_THREAD_ACTIVITIES);
           const subagents = projectSubagentActivity(thread.subagents ?? [], {
             ...payload.activity,
             eventSequence: event.sequence,

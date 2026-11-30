@@ -4,9 +4,14 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Scope from "effect/Scope";
 
-import { autoUpdater } from "electron-updater";
+import type { autoUpdater as ElectronAutoUpdater } from "electron-updater";
 
-type AutoUpdater = typeof autoUpdater;
+type AutoUpdater = typeof ElectronAutoUpdater;
+
+let autoUpdaterPromise: Promise<AutoUpdater> | null = null;
+const loadAutoUpdater: Effect.Effect<AutoUpdater> = Effect.promise(
+  () => (autoUpdaterPromise ??= import("electron-updater").then((module) => module.autoUpdater)),
+);
 
 export type ElectronUpdaterFeedUrl = Parameters<AutoUpdater["setFeedURL"]>[0];
 export type ElectronUpdaterLogger = NonNullable<AutoUpdater["logger"]>;
@@ -74,73 +79,89 @@ export class ElectronUpdater extends Context.Service<ElectronUpdater, ElectronUp
 
 export const layer = Layer.succeed(ElectronUpdater, {
   setLogger: (logger) =>
-    Effect.suspend(() => {
-      autoUpdater.logger = logger;
-      return Effect.void;
-    }),
-  setFeedURL: (options) =>
-    Effect.suspend(() => {
-      autoUpdater.setFeedURL(options);
-      return Effect.void;
-    }),
-  setAutoDownload: (value) =>
-    Effect.suspend(() => {
-      autoUpdater.autoDownload = value;
-      return Effect.void;
-    }),
-  setAutoInstallOnAppQuit: (value) =>
-    Effect.suspend(() => {
-      autoUpdater.autoInstallOnAppQuit = value;
-      return Effect.void;
-    }),
-  setChannel: (channel) =>
-    Effect.suspend(() => {
-      autoUpdater.channel = channel;
-      return Effect.void;
-    }),
-  setAllowPrerelease: (value) =>
-    Effect.suspend(() => {
-      autoUpdater.allowPrerelease = value;
-      return Effect.void;
-    }),
-  allowDowngrade: Effect.sync(() => autoUpdater.allowDowngrade),
-  setAllowDowngrade: (value) =>
-    Effect.suspend(() => {
-      autoUpdater.allowDowngrade = value;
-      return Effect.void;
-    }),
-  setDisableDifferentialDownload: (value) =>
-    Effect.suspend(() => {
-      autoUpdater.disableDifferentialDownload = value;
-      return Effect.void;
-    }),
-  checkForUpdates: Effect.tryPromise({
-    try: () => autoUpdater.checkForUpdates(),
-    catch: (cause) => new ElectronUpdaterCheckForUpdatesError({ cause }),
-  }).pipe(Effect.asVoid),
-  downloadUpdate: Effect.tryPromise({
-    try: () => autoUpdater.downloadUpdate(),
-    catch: (cause) => new ElectronUpdaterDownloadUpdateError({ cause }),
-  }).pipe(Effect.asVoid),
-  quitAndInstall: ({ isSilent, isForceRunAfter }) =>
-    Effect.try({
-      try: () => autoUpdater.quitAndInstall(isSilent, isForceRunAfter),
-      catch: (cause) => new ElectronUpdaterQuitAndInstallError({ cause }),
-    }),
-  on: (eventName, listener) => {
-    const eventTarget = autoUpdater as unknown as {
-      on: (eventName: string, listener: (...args: Array<unknown>) => void) => void;
-      removeListener: (eventName: string, listener: (...args: Array<unknown>) => void) => void;
-    };
-    const untypedListener = listener as unknown as (...args: Array<unknown>) => void;
-    return Effect.acquireRelease(
+    Effect.flatMap(loadAutoUpdater, (autoUpdater) =>
       Effect.sync(() => {
-        eventTarget.on(eventName, untypedListener);
+        autoUpdater.logger = logger;
       }),
-      () =>
+    ),
+  setFeedURL: (options) =>
+    Effect.flatMap(loadAutoUpdater, (autoUpdater) =>
+      Effect.sync(() => {
+        autoUpdater.setFeedURL(options);
+      }),
+    ),
+  setAutoDownload: (value) =>
+    Effect.flatMap(loadAutoUpdater, (autoUpdater) =>
+      Effect.sync(() => {
+        autoUpdater.autoDownload = value;
+      }),
+    ),
+  setAutoInstallOnAppQuit: (value) =>
+    Effect.flatMap(loadAutoUpdater, (autoUpdater) =>
+      Effect.sync(() => {
+        autoUpdater.autoInstallOnAppQuit = value;
+      }),
+    ),
+  setChannel: (channel) =>
+    Effect.flatMap(loadAutoUpdater, (autoUpdater) =>
+      Effect.sync(() => {
+        autoUpdater.channel = channel;
+      }),
+    ),
+  setAllowPrerelease: (value) =>
+    Effect.flatMap(loadAutoUpdater, (autoUpdater) =>
+      Effect.sync(() => {
+        autoUpdater.allowPrerelease = value;
+      }),
+    ),
+  allowDowngrade: Effect.map(loadAutoUpdater, (autoUpdater) => autoUpdater.allowDowngrade),
+  setAllowDowngrade: (value) =>
+    Effect.flatMap(loadAutoUpdater, (autoUpdater) =>
+      Effect.sync(() => {
+        autoUpdater.allowDowngrade = value;
+      }),
+    ),
+  setDisableDifferentialDownload: (value) =>
+    Effect.flatMap(loadAutoUpdater, (autoUpdater) =>
+      Effect.sync(() => {
+        autoUpdater.disableDifferentialDownload = value;
+      }),
+    ),
+  checkForUpdates: Effect.flatMap(loadAutoUpdater, (autoUpdater) =>
+    Effect.tryPromise({
+      try: () => autoUpdater.checkForUpdates(),
+      catch: (cause) => new ElectronUpdaterCheckForUpdatesError({ cause }),
+    }),
+  ).pipe(Effect.asVoid),
+  downloadUpdate: Effect.flatMap(loadAutoUpdater, (autoUpdater) =>
+    Effect.tryPromise({
+      try: () => autoUpdater.downloadUpdate(),
+      catch: (cause) => new ElectronUpdaterDownloadUpdateError({ cause }),
+    }),
+  ).pipe(Effect.asVoid),
+  quitAndInstall: ({ isSilent, isForceRunAfter }) =>
+    Effect.flatMap(loadAutoUpdater, (autoUpdater) =>
+      Effect.try({
+        try: () => autoUpdater.quitAndInstall(isSilent, isForceRunAfter),
+        catch: (cause) => new ElectronUpdaterQuitAndInstallError({ cause }),
+      }),
+    ),
+  on: (eventName, listener) => {
+    const untypedListener = listener as unknown as (...args: Array<unknown>) => void;
+    return Effect.flatMap(loadAutoUpdater, (autoUpdater) => {
+      const eventTarget = autoUpdater as unknown as {
+        on: (eventName: string, listener: (...args: Array<unknown>) => void) => void;
+        removeListener: (eventName: string, listener: (...args: Array<unknown>) => void) => void;
+      };
+      return Effect.acquireRelease(
         Effect.sync(() => {
-          eventTarget.removeListener(eventName, untypedListener);
+          eventTarget.on(eventName, untypedListener);
         }),
-    ).pipe(Effect.asVoid);
+        () =>
+          Effect.sync(() => {
+            eventTarget.removeListener(eventName, untypedListener);
+          }),
+      ).pipe(Effect.asVoid);
+    });
   },
 } satisfies ElectronUpdaterShape);

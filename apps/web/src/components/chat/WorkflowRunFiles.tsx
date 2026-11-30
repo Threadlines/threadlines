@@ -130,7 +130,7 @@ export function WorkflowRunFileView({
           />
         </div>
       ) : (
-        <pre className="overflow-x-auto rounded-md bg-foreground/[0.04] p-3 font-mono text-[11.5px] leading-[1.55] text-foreground/90">
+        <pre className="overflow-x-auto rounded-md bg-foreground/[0.04] p-3 font-mono text-[11.5px] leading-[1.55] text-foreground">
           {loaded.text}
         </pre>
       )}

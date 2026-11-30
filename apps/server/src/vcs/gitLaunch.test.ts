@@ -44,6 +44,11 @@ describe("isPlainGitRead", () => {
       ["remote", "get-url", "origin"],
       ["-c", "core.quotepath=false", "-C", "/repo", "--git-dir", "/repo/.git", "rev-parse", "HEAD"],
       ["--no-optional-locks", "--git-dir=/repo/.git", "rev-parse", "--git-common-dir"],
+      ["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"],
+      ["rev-parse", "--show-toplevel", "--git-dir", "--git-common-dir", "--show-prefix"],
+      ["version"],
+      ["var", "GIT_ATTR_GLOBAL"],
+      ["var", "GIT_ATTR_SYSTEM"],
     ]) {
       expect(isPlainGitRead(args), args.join(" ")).toBe(true);
     }

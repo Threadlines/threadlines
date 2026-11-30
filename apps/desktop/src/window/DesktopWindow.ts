@@ -816,11 +816,14 @@ const make = Effect.gen(function* () {
       },
     );
 
-    if (
+    const shouldRestoreMaximized =
       !environment.marketingCaptureMode &&
       Option.isSome(persistedWindowState) &&
-      persistedWindowState.value.isMaximized
-    ) {
+      persistedWindowState.value.isMaximized;
+    // On Windows, `window.maximize()` calls Win32 `ShowWindow(SW_MAXIMIZE)`,
+    // which immediately reveals a `show: false` window before its first frame
+    // paints. Defer maximize until reveal there; keep it eager off Windows.
+    if (shouldRestoreMaximized && environment.platform !== "win32") {
       window.maximize();
     }
 
@@ -1415,7 +1418,14 @@ const make = Effect.gen(function* () {
     }
     bindFirstRevealTrigger(revealSubscribers, () => {
       void runPromise(
-        electronWindow.reveal(window).pipe(Effect.andThen(startupStatusWindow.close)),
+        Effect.sync(() => {
+          if (shouldRestoreMaximized && environment.platform === "win32" && !window.isDestroyed()) {
+            window.maximize();
+          }
+        }).pipe(
+          Effect.andThen(electronWindow.reveal(window)),
+          Effect.andThen(startupStatusWindow.close),
+        ),
       );
     });
 

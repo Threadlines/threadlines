@@ -88,6 +88,7 @@ function runShellEnvironment(input: {
   readonly env: NodeJS.ProcessEnv;
   readonly platform: NodeJS.Platform;
   readonly accountLoginShell?: string;
+  readonly commandAvailable?: (command: string) => boolean;
   readonly handler: (command: ChildProcess.Command) => string;
 }) {
   const environmentLayer = Layer.succeed(
@@ -102,16 +103,16 @@ function runShellEnvironment(input: {
     ChildProcessSpawner.make((command) => Effect.succeed(makeProcess(input.handler(command)))),
   );
 
+  const shellLayer = input.commandAvailable
+    ? DesktopShellEnvironment.makeLayer({ commandAvailable: input.commandAvailable })
+    : DesktopShellEnvironment.layer;
+
   const program = Effect.gen(function* () {
     const shellEnvironment = yield* DesktopShellEnvironment.DesktopShellEnvironment;
     yield* shellEnvironment.installIntoProcess;
     return yield* shellEnvironment.prepared;
   }).pipe(
-    Effect.provide(
-      DesktopShellEnvironment.layer.pipe(
-        Layer.provide(Layer.mergeAll(environmentLayer, spawnerLayer)),
-      ),
-    ),
+    Effect.provide(shellLayer.pipe(Layer.provide(Layer.mergeAll(environmentLayer, spawnerLayer)))),
   );
 
   return withProcessEnv(input.env, program);
@@ -246,66 +247,109 @@ describe("DesktopShellEnvironment", () => {
     }),
   );
 
-  it.effect("loads PowerShell profile environment on Windows", () =>
-    withProcessPlatform(
-      "win32",
-      Effect.gen(function* () {
-        const env: NodeJS.ProcessEnv = {
-          PATH: "C:\\Windows\\System32",
-          APPDATA: "C:\\Users\\testuser\\AppData\\Roaming",
-          LOCALAPPDATA: "C:\\Users\\testuser\\AppData\\Local",
-          ProgramFiles: "C:\\Program Files",
-          USERPROFILE: "C:\\Users\\testuser",
-        };
-        const commands: ChildProcess.Command[] = [];
+  it.effect(
+    "reads Windows PATH from the registry without spawning PowerShell when node is available",
+    () =>
+      withProcessPlatform(
+        "win32",
+        Effect.gen(function* () {
+          const env: NodeJS.ProcessEnv = {
+            PATH: "C:\\Windows\\System32",
+            SystemRoot: "C:\\Windows",
+            USERPROFILE: "C:\\Users\\testuser",
+          };
+          const commands: Array<string> = [];
 
-        yield* runShellEnvironment({
-          env,
-          platform: "win32",
-          handler: (command) => {
-            commands.push(command);
-            if (command._tag !== "StandardCommand") return "";
-            const loadProfile = !command.args.includes("-NoProfile");
-            return loadProfile
-              ? envOutput({
-                  PATH: "C:\\Profile\\Node;C:\\Windows\\System32",
-                  FNM_DIR: "C:\\Users\\testuser\\AppData\\Roaming\\fnm",
-                  FNM_MULTISHELL_PATH: "C:\\Users\\testuser\\AppData\\Local\\fnm_multishells\\123",
-                })
-              : envOutput({ PATH: "C:\\Custom\\Bin;C:\\Windows\\System32" });
-          },
-        });
+          const prepared = yield* runShellEnvironment({
+            env,
+            platform: "win32",
+            commandAvailable: (command) => command === "node",
+            handler: (command) => {
+              if (command._tag !== "StandardCommand") return "";
+              commands.push(command.command);
+              if (command.args.includes("HKCU\\Environment")) {
+                return "\r\nHKEY_CURRENT_USER\\Environment\r\n    Path    REG_EXPAND_SZ    %USERPROFILE%\\Tools\r\n";
+              }
+              return "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment\r\n    Path    REG_SZ    C:\\Program Files\\nodejs\r\n";
+            },
+          });
 
-        assert.equal(
-          env.PATH,
-          [
-            "C:\\Profile\\Node",
-            "C:\\Windows\\System32",
-            "C:\\Program Files\\Git\\cmd",
-            "C:\\Program Files\\GitHub CLI",
-            "C:\\Program Files\\nodejs",
-            "C:\\Users\\testuser\\AppData\\Roaming\\npm",
-            "C:\\Users\\testuser\\AppData\\Local\\Microsoft\\WindowsApps",
-            "C:\\Users\\testuser\\AppData\\Local\\Programs\\Git\\cmd",
-            "C:\\Users\\testuser\\AppData\\Local\\Programs\\GitHub CLI",
-            "C:\\Users\\testuser\\AppData\\Local\\Programs\\nodejs",
-            "C:\\Users\\testuser\\AppData\\Local\\Programs\\OpenAI\\Codex\\bin",
-            "C:\\Users\\testuser\\AppData\\Local\\Volta\\bin",
-            "C:\\Users\\testuser\\AppData\\Local\\cursor-agent",
-            "C:\\Users\\testuser\\AppData\\Local\\pnpm",
-            "C:\\Users\\testuser\\.local\\bin",
-            "C:\\Users\\testuser\\.bun\\bin",
-            "C:\\Users\\testuser\\scoop\\shims",
-            "C:\\Custom\\Bin",
-          ].join(";"),
-        );
-        assert.equal(env.FNM_DIR, "C:\\Users\\testuser\\AppData\\Roaming\\fnm");
-        assert.equal(
-          env.FNM_MULTISHELL_PATH,
-          "C:\\Users\\testuser\\AppData\\Local\\fnm_multishells\\123",
-        );
-        assert.deepEqual(commands.map(commandWindowsHide), [true, true]);
-      }),
-    ),
+          assert.equal(prepared, true);
+          assert.deepEqual(commands, [
+            "C:\\Windows\\System32\\reg.exe",
+            "C:\\Windows\\System32\\reg.exe",
+          ]);
+          assert.include(env.PATH ?? "", "C:\\Program Files\\nodejs");
+          assert.include(env.PATH ?? "", "C:\\Users\\testuser\\Tools");
+        }),
+      ),
+  );
+
+  it.effect(
+    "falls back to PowerShell profile environment on Windows when node is unavailable",
+    () =>
+      withProcessPlatform(
+        "win32",
+        Effect.gen(function* () {
+          const env: NodeJS.ProcessEnv = {
+            PATH: "C:\\Windows\\System32",
+            APPDATA: "C:\\Users\\testuser\\AppData\\Roaming",
+            LOCALAPPDATA: "C:\\Users\\testuser\\AppData\\Local",
+            ProgramFiles: "C:\\Program Files",
+            USERPROFILE: "C:\\Users\\testuser",
+          };
+          const commands: ChildProcess.Command[] = [];
+
+          yield* runShellEnvironment({
+            env,
+            platform: "win32",
+            commandAvailable: () => false,
+            handler: (command) => {
+              commands.push(command);
+              if (command._tag !== "StandardCommand") return "";
+              if (command.command.toLowerCase().endsWith("\\reg.exe")) return "";
+              const loadProfile = !command.args.includes("-NoProfile");
+              return loadProfile
+                ? envOutput({
+                    PATH: "C:\\Profile\\Node;C:\\Windows\\System32",
+                    FNM_DIR: "C:\\Users\\testuser\\AppData\\Roaming\\fnm",
+                    FNM_MULTISHELL_PATH:
+                      "C:\\Users\\testuser\\AppData\\Local\\fnm_multishells\\123",
+                  })
+                : envOutput({ PATH: "C:\\Custom\\Bin;C:\\Windows\\System32" });
+            },
+          });
+
+          assert.equal(
+            env.PATH,
+            [
+              "C:\\Profile\\Node",
+              "C:\\Windows\\System32",
+              "C:\\Program Files\\Git\\cmd",
+              "C:\\Program Files\\GitHub CLI",
+              "C:\\Program Files\\nodejs",
+              "C:\\Users\\testuser\\AppData\\Roaming\\npm",
+              "C:\\Users\\testuser\\AppData\\Local\\Microsoft\\WindowsApps",
+              "C:\\Users\\testuser\\AppData\\Local\\Programs\\Git\\cmd",
+              "C:\\Users\\testuser\\AppData\\Local\\Programs\\GitHub CLI",
+              "C:\\Users\\testuser\\AppData\\Local\\Programs\\nodejs",
+              "C:\\Users\\testuser\\AppData\\Local\\Programs\\OpenAI\\Codex\\bin",
+              "C:\\Users\\testuser\\AppData\\Local\\Volta\\bin",
+              "C:\\Users\\testuser\\AppData\\Local\\cursor-agent",
+              "C:\\Users\\testuser\\AppData\\Local\\pnpm",
+              "C:\\Users\\testuser\\.local\\bin",
+              "C:\\Users\\testuser\\.bun\\bin",
+              "C:\\Users\\testuser\\scoop\\shims",
+              "C:\\Custom\\Bin",
+            ].join(";"),
+          );
+          assert.equal(env.FNM_DIR, "C:\\Users\\testuser\\AppData\\Roaming\\fnm");
+          assert.equal(
+            env.FNM_MULTISHELL_PATH,
+            "C:\\Users\\testuser\\AppData\\Local\\fnm_multishells\\123",
+          );
+          assert.isTrue(commands.every((command) => commandWindowsHide(command) === true));
+        }),
+      ),
   );
 });

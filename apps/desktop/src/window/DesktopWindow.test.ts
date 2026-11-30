@@ -1150,6 +1150,49 @@ describe("DesktopWindow", () => {
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
+  it.effect("defers maximize until ready-to-show on Windows so show: false is preserved", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "threadlines-window-state-win-",
+      });
+      const stateDir = path.join(baseDir, "dev");
+      const windowStatePath = path.join(stateDir, "window-state.json");
+      const fakeWindow = makeFakeBrowserWindow({
+        bounds: { x: 0, y: 0, width: 1920, height: 1040 },
+        normalBounds: { x: 120, y: 80, width: 960, height: 720 },
+        isMaximized: true,
+      });
+      const createCount = yield* Ref.make(0);
+      const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
+      const layer = makeTestLayer({
+        window: fakeWindow.window,
+        createCount,
+        mainWindow,
+        platform: "win32",
+        env: {
+          THREADLINES_HOME: baseDir,
+        },
+      });
+
+      yield* Effect.gen(function* () {
+        const desktopWindow = yield* DesktopWindow.DesktopWindow;
+        yield* fileSystem.makeDirectory(stateDir, { recursive: true });
+        yield* fileSystem.writeFileString(
+          windowStatePath,
+          `{"width":960,"height":720,"isMaximized":true}`,
+        );
+
+        yield* desktopWindow.handleBackendReady;
+        assert.equal(fakeWindow.maximize.mock.calls.length, 0);
+        fakeWindow.emitWindow("ready-to-show");
+        yield* Effect.yieldNow;
+        assert.equal(fakeWindow.maximize.mock.calls.length, 1);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("keeps the main window open while a running-session quit is confirmed", () =>
     Effect.gen(function* () {
       const fakeWindow = makeFakeBrowserWindow({

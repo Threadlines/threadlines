@@ -265,6 +265,42 @@ export function answerRequestsWhileStarting(
   return server;
 }
 
+function isLoopbackRemoteAddress(address: string | undefined): boolean {
+  if (!address) return false;
+  return (
+    address === "::1" ||
+    address === "127.0.0.1" ||
+    address.startsWith("127.") ||
+    address === "::ffff:127.0.0.1" ||
+    address.startsWith("::ffff:127.")
+  );
+}
+
+/**
+ * Strips `permessage-deflate` from WebSocket upgrade requests originating on
+ * loopback so local desktop/browser connections skip zlib overhead even when
+ * the server enables compression for LAN/Tailscale peers.
+ */
+export function disableLoopbackWebsocketCompression(
+  server: NodeHttpServerInstance,
+): NodeHttpServerInstance {
+  server.on("upgrade", (request) => {
+    if (!isLoopbackRemoteAddress(request.socket.remoteAddress)) return;
+    const raw = request.headers["sec-websocket-extensions"];
+    if (raw === undefined) return;
+    const values = (Array.isArray(raw) ? raw : [raw])
+      .flatMap((entry) => entry.split(","))
+      .map((entry) => entry.trim())
+      .filter((entry) => entry.length > 0 && !entry.toLowerCase().startsWith("permessage-deflate"));
+    if (values.length === 0) {
+      delete request.headers["sec-websocket-extensions"];
+    } else {
+      request.headers["sec-websocket-extensions"] = values.join(", ");
+    }
+  });
+  return server;
+}
+
 const HttpServerLive = Layer.unwrap(
   Effect.gen(function* () {
     const config = yield* ServerConfig;
@@ -284,12 +320,18 @@ const HttpServerLive = Layer.unwrap(
         Effect.promise(() => import("@effect/platform-node/NodeHttpServer")),
         Effect.promise(() => import("node:http")),
       ]);
-      return NodeHttpServer.layer(() => answerRequestsWhileStarting(NodeHttp.createServer()), {
-        host: config.host,
-        port: config.port,
-        gracefulShutdownTimeout: HTTP_PREEMPTIVE_SHUTDOWN_GRACE_MS,
-        ...(compressTransfers ? { websocket: NODE_WEBSOCKET_COMPRESSION_OPTIONS } : {}),
-      });
+      return NodeHttpServer.layer(
+        () => {
+          const httpServer = answerRequestsWhileStarting(NodeHttp.createServer());
+          return compressTransfers ? disableLoopbackWebsocketCompression(httpServer) : httpServer;
+        },
+        {
+          host: config.host,
+          port: config.port,
+          gracefulShutdownTimeout: HTTP_PREEMPTIVE_SHUTDOWN_GRACE_MS,
+          ...(compressTransfers ? { websocket: NODE_WEBSOCKET_COMPRESSION_OPTIONS } : {}),
+        },
+      );
     }
   }),
 );
