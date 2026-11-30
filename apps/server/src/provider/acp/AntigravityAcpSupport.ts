@@ -275,7 +275,127 @@ export function parseAntigravitySignInUrl(line: string): string | undefined {
 const EFFORT_NAME = /^(.*\S)\s*\((Extra High|XHigh|High|Medium|Low|Minimal)\)$/iu;
 const EFFORT_ORDER = ["extra high", "xhigh", "high", "medium", "low", "minimal"];
 export const ANTIGRAVITY_EFFORT_OPTION_ID = "effort";
+const ORCHESTRATOR_NAME = /^Orchestrator\s*\(([^()]+)\)$/iu;
+export const ANTIGRAVITY_ORCHESTRATOR_SLUG = "orchestrator";
+export const ANTIGRAVITY_ORCHESTRATOR_PLANNER_OPTION_ID = "planner";
 const ANTIGRAVITY_MODEL_PROBE_STEP_TIMEOUT = "4 seconds";
+
+export interface AntigravityOrchestratorVariant {
+  readonly planner: string;
+  readonly label: string;
+  readonly agentId: string;
+}
+
+function parseAntigravityOrchestratorVariants(
+  choices: ReadonlyArray<{ readonly value: string; readonly name: string }>,
+): ReadonlyArray<AntigravityOrchestratorVariant> {
+  const variants: Array<AntigravityOrchestratorVariant> = [];
+  const seen = new Set<string>();
+  for (const choice of choices) {
+    const match = ORCHESTRATOR_NAME.exec(choice.name.trim());
+    if (!match?.[1]) continue;
+    const label = match[1].trim();
+    const planner = label.toLowerCase().replace(/\s+/gu, "-");
+    if (!planner || seen.has(planner)) continue;
+    seen.add(planner);
+    variants.push({ planner, label, agentId: choice.value });
+  }
+  return variants;
+}
+
+/**
+ * Folds multiple `Orchestrator (<Planner>)` presets (such as `Orchestrator (Neon)`
+ * and `Orchestrator (Carbon)`) into one `Orchestrator` model with a `Planner`
+ * select option, matching Antigravity CLI's own picker. Single-orchestrator
+ * accounts (like Gemini Enterprise) keep their single row as-is.
+ */
+export function foldAntigravityOrchestratorModels(
+  models: ReadonlyArray<ServerProviderModel>,
+): ReadonlyArray<ServerProviderModel> {
+  if (models.some((model) => !model.isCustom && model.slug === ANTIGRAVITY_ORCHESTRATOR_SLUG)) {
+    return models;
+  }
+  const matched: Array<{
+    readonly model: ServerProviderModel;
+    readonly planner: string;
+    readonly label: string;
+  }> = [];
+  const seenPlanners = new Set<string>();
+  const matchedSet = new Set<ServerProviderModel>();
+  for (const model of models) {
+    if (model.isCustom) continue;
+    const descriptors = model.capabilities?.optionDescriptors ?? [];
+    if (
+      descriptors.some((descriptor) => descriptor.id === ANTIGRAVITY_ORCHESTRATOR_PLANNER_OPTION_ID)
+    ) {
+      continue;
+    }
+    const match = ORCHESTRATOR_NAME.exec(model.name.trim());
+    if (!match?.[1]) continue;
+    const label = match[1].trim();
+    const planner = label.toLowerCase().replace(/\s+/gu, "-");
+    if (!planner) continue;
+    matchedSet.add(model);
+    if (!seenPlanners.has(planner)) {
+      seenPlanners.add(planner);
+      matched.push({ model, planner, label });
+    }
+  }
+  if (matched.length < 2) {
+    return models;
+  }
+
+  const first = matched[0]!;
+  const extraDescriptors = (first.model.capabilities?.optionDescriptors ?? []).filter(
+    (descriptor) => descriptor.id !== ANTIGRAVITY_ORCHESTRATOR_PLANNER_OPTION_ID,
+  );
+  const folded: ServerProviderModel = {
+    slug: ANTIGRAVITY_ORCHESTRATOR_SLUG,
+    name: "Orchestrator",
+    isCustom: false,
+    ...(matched.some((entry) => entry.model.isDefault === true) ? { isDefault: true } : {}),
+    capabilities: createModelCapabilities({
+      optionDescriptors: [
+        {
+          id: ANTIGRAVITY_ORCHESTRATOR_PLANNER_OPTION_ID,
+          label: "Planner",
+          type: "select",
+          options: matched.map((entry, index) =>
+            index === 0
+              ? { id: entry.planner, label: entry.label, isDefault: true as const }
+              : { id: entry.planner, label: entry.label },
+          ),
+          currentValue: first.planner,
+        },
+        ...extraDescriptors,
+      ],
+    }),
+  };
+
+  let inserted = false;
+  const result: Array<ServerProviderModel> = [];
+  const keptRawPresets: Array<ServerProviderModel> = [];
+  for (const model of models) {
+    if (!matchedSet.has(model)) {
+      result.push(model);
+      continue;
+    }
+    if (!inserted) {
+      result.push(folded);
+      inserted = true;
+    }
+    // Keep each raw preset hidden for existing threads, room invites, and
+    // scheduled tasks so a saved Carbon or Argon pick is never silently
+    // rewritten to the default planner.
+    const { isDefault: _isDefault, ...rawPreset } = model;
+    keptRawPresets.push({
+      ...rawPreset,
+      isHidden: true,
+      keptForExistingPicks: true,
+    });
+  }
+  return [...result, ...keptRawPresets];
+}
 
 export interface AntigravityModelFamily {
   readonly slug: string;
@@ -344,12 +464,14 @@ function familyCapabilities(family: AntigravityModelFamily): ModelCapabilities {
 export function antigravityModelsFromChoices(
   choices: ReadonlyArray<AntigravityModelChoice>,
 ): ReadonlyArray<ServerProviderModel> {
-  return foldAntigravityModels(choices).map((family) => ({
-    slug: family.slug,
-    name: family.name,
-    isCustom: false,
-    capabilities: familyCapabilities(family),
-  }));
+  return foldAntigravityOrchestratorModels(
+    foldAntigravityModels(choices).map((family) => ({
+      slug: family.slug,
+      name: family.name,
+      isCustom: false,
+      capabilities: familyCapabilities(family),
+    })),
+  );
 }
 
 const modelChoices = (configOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption>) =>
@@ -417,14 +539,20 @@ export function antigravityModelsFromCatalog(
   const levels = catalog.thoughtLevels ?? {};
   if (Object.keys(levels).length === 0) return antigravityModelsFromChoices(catalog.choices);
   const shared = (catalog.currentValue ? levels[catalog.currentValue] : undefined) ?? null;
-  return catalog.choices.map((choice) => ({
-    slug: choice.value,
-    name: choice.name || choice.value,
-    isCustom: false,
-    capabilities: thoughtLevelCapabilities(
-      choice.value in levels ? (levels[choice.value] ?? null) : shared,
-    ),
-  }));
+  return foldAntigravityOrchestratorModels(
+    catalog.choices.map((choice) => ({
+      slug: choice.value,
+      name: choice.name || choice.value,
+      isCustom: false,
+      capabilities: thoughtLevelCapabilities(
+        choice.value in levels
+          ? (levels[choice.value] ?? null)
+          : ORCHESTRATOR_NAME.test(choice.name.trim())
+            ? null
+            : shared,
+      ),
+    })),
+  );
 }
 
 /**
@@ -553,6 +681,23 @@ export function resolveAntigravityModelId(
   if (!context) return slug;
   const choices = modelChoices(context.configOptions);
   if (choices.some((choice) => choice.value === slug)) return slug;
+  if (slug === ANTIGRAVITY_ORCHESTRATOR_SLUG) {
+    const variants = parseAntigravityOrchestratorVariants(choices);
+    if (variants.length > 0) {
+      const requested = getProviderOptionSelectionValue(
+        context.selections ?? [],
+        ANTIGRAVITY_ORCHESTRATOR_PLANNER_OPTION_ID,
+      );
+      const requestedKey =
+        typeof requested === "string" ? requested.trim().toLowerCase() : undefined;
+      const variant =
+        variants.find(
+          (candidate) =>
+            candidate.planner === requestedKey || candidate.agentId.toLowerCase() === requestedKey,
+        ) ?? variants[0]!;
+      return variant.agentId;
+    }
+  }
   const family = foldAntigravityModels(choices).find((candidate) => candidate.slug === slug);
   if (!family || family.variants.length === 0) return slug;
   const requested = getProviderOptionSelectionValue(
@@ -1453,7 +1598,7 @@ export function makeAntigravityDescriptor(
       return Effect.succeed(
         !models.some(hasAcpModelCapabilities) && hasFoldableAntigravityModels(choices)
           ? antigravityModelsFromChoices(choices)
-          : models,
+          : foldAntigravityOrchestratorModels(models),
       );
     },
     modelCapabilitiesVaryByModel: false,

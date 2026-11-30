@@ -12,13 +12,18 @@ import {
   createRoute,
   createRouter,
 } from "@tanstack/react-router";
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { page, userEvent } from "vite-plus/test/browser";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { render } from "vitest-browser-react";
 
 import { ProviderModelPicker } from "./ProviderModelPicker";
-import { getCustomModelOptionsByInstance } from "../../modelSelection";
+import { ModelPickerSettings } from "./ModelPickerSettings";
+import { modelPickerTriggerSummary, type ProviderOptions } from "./traitControls";
+import {
+  getCustomModelOptionsByInstance,
+  resolveAppModelSelectionForInstance,
+} from "../../modelSelection";
 import {
   deriveProviderInstanceEntries,
   filterMaintainedProviderInstanceEntries,
@@ -1616,6 +1621,163 @@ describe("plan limits", () => {
       expect(limits).toEqual([["reached", "Limit · resets in 3d 16h"]]);
     } finally {
       await mounted.cleanup();
+    }
+  });
+
+  it("shows shared Gemini quota on Antigravity Orchestrator and updates trigger when switching Planner", async () => {
+    const antigravityId = ProviderInstanceId.make("antigravity");
+    const antigravityDriver = ProviderDriverKind.make("antigravity");
+    const now = Date.now();
+    const resetsAt = now + 4 * 86_400_000;
+    const antigravity: ServerProvider = {
+      driver: antigravityDriver,
+      instanceId: antigravityId,
+      displayName: "Antigravity",
+      enabled: true,
+      installed: true,
+      version: "1.5.20",
+      status: "ready",
+      auth: { status: "authenticated" },
+      checkedAt: new Date(now).toISOString(),
+      slashCommands: [],
+      skills: [],
+      models: [
+        {
+          slug: "gemini-4-neon",
+          name: "Gemini 4 Neon",
+          isCustom: false,
+          capabilities: createModelCapabilities({
+            optionDescriptors: [
+              selectDescriptor("thought_level", "Thinking Level", [
+                { id: "low", label: "Low" },
+                { id: "high", label: "High", isDefault: true },
+              ]),
+            ],
+          }),
+        },
+        {
+          slug: "orchestrator",
+          name: "Orchestrator",
+          isCustom: false,
+          capabilities: createModelCapabilities({
+            optionDescriptors: [
+              selectDescriptor("planner", "Planner", [
+                { id: "neon", label: "Neon", isDefault: true },
+                { id: "carbon", label: "Carbon" },
+              ]),
+            ],
+          }),
+        },
+        {
+          slug: "gemini-pro-orchestrator-neon",
+          name: "Orchestrator (Neon)",
+          isCustom: false,
+          isHidden: true,
+          keptForExistingPicks: true,
+          capabilities: createModelCapabilities({ optionDescriptors: [] }),
+        },
+        {
+          slug: "gemini-pro-orchestrator",
+          name: "Orchestrator (Carbon)",
+          isCustom: false,
+          isHidden: true,
+          keptForExistingPicks: true,
+          capabilities: createModelCapabilities({ optionDescriptors: [] }),
+        },
+      ],
+      accountUsage: {
+        source: "grok-billing",
+        checkedAt: new Date(now).toISOString(),
+        primaryLimitId: "antigravity",
+        limits: [
+          {
+            limitId: "antigravity",
+            limitName: "Antigravity usage",
+            scoped: [
+              {
+                scopeLabel: "Gemini",
+                scopeModels: ["Gemini", "Orchestrator"],
+                usedPercent: 20,
+                remainingPercent: 80,
+                resetsAt,
+                windowDurationMins: 10_080,
+              },
+            ],
+          },
+        ],
+      },
+    };
+    const instanceEntries = filterMaintainedProviderInstanceEntries(
+      sortProviderInstanceEntries(deriveProviderInstanceEntries([antigravity])),
+    );
+    const modelOptionsByInstance = getCustomModelOptionsByInstance(
+      DEFAULT_UNIFIED_SETTINGS,
+      [antigravity],
+      antigravityId,
+      "orchestrator",
+    );
+    function Harness() {
+      const [model, setModel] = useState("orchestrator");
+      const [modelOptions, setModelOptions] = useState<ProviderOptions | undefined>(undefined);
+      const target = {
+        provider: antigravityDriver,
+        instanceId: antigravityId,
+        models: antigravity.models,
+        model,
+        modelOptions,
+        onModelOptionsChange: setModelOptions,
+      };
+      return (
+        <ProviderModelPicker
+          activeInstanceId={antigravityId}
+          model={model}
+          lockedProvider={null}
+          instanceEntries={instanceEntries}
+          modelOptionsByInstance={modelOptionsByInstance}
+          summary={modelPickerTriggerSummary(target, false)}
+          settings={<ModelPickerSettings traits={target} mode={null} access={null} />}
+          onInstanceModelChange={(_id, nextModel) => setModel(nextModel)}
+        />
+      );
+    }
+    const host = document.createElement("div");
+    document.body.append(host);
+    const screen = await renderWithTestRouter(<Harness />, host);
+    try {
+      const trigger = document.querySelector<HTMLElement>("[data-chat-provider-model-picker]")!;
+      expect(trigger.textContent).toContain("Orchestrator");
+      expect(trigger.textContent).toContain("Neon");
+
+      await openModelPicker();
+      const limits = Array.from(
+        getModelPickerListElement().querySelectorAll<HTMLElement>("[data-model-usage-limit]"),
+      ).map((element) => element.textContent);
+      expect(limits).toEqual(["20% of week", "20% of week"]);
+
+      const plannerTrigger = document.querySelector<HTMLElement>(
+        '[data-model-picker-settings] [aria-label="Planner"]',
+      )!;
+      expect(plannerTrigger.textContent).toContain("Neon");
+      await userEvent.click(plannerTrigger);
+      await userEvent.click(page.getByRole("option", { name: "Carbon" }));
+
+      await vi.waitFor(() => {
+        expect(trigger.textContent).toContain("Carbon");
+      });
+
+      // An existing thread saved on raw Carbon keeps its exact Carbon preset
+      // instead of silently collapsing into Orchestrator's default Neon planner.
+      expect(
+        resolveAppModelSelectionForInstance(
+          antigravityId,
+          DEFAULT_UNIFIED_SETTINGS,
+          [antigravity],
+          "gemini-pro-orchestrator",
+        ),
+      ).toBe("gemini-pro-orchestrator");
+    } finally {
+      await screen.unmount();
+      host.remove();
     }
   });
 });

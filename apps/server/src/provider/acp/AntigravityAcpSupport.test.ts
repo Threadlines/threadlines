@@ -18,6 +18,7 @@ import {
   antigravityModelsFromChoices,
   antigravitySupportsSystemPromptAppend,
   extractAntigravityElicitationForm,
+  foldAntigravityOrchestratorModels,
   isAntigravityCatalogComplete,
   isAntigravityPlanFileEdit,
   isLegacyAntigravityServerPath,
@@ -243,6 +244,136 @@ describe("Antigravity reasoning levels", () => {
       "gemini-3.7-flash",
       "gemini-3.1-pro",
     ]);
+  });
+
+  it("folds multiple Orchestrator presets into one Orchestrator row with a Planner selector", () => {
+    const choices = [
+      { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+      { value: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+      { value: "gemini-pro-orchestrator", name: "Orchestrator (Carbon)" },
+      { value: "gemini-pro-orchestrator-argon", name: "Orchestrator (Argon)" },
+      { value: "claude-opus-5-5", name: "Claude Opus 5.5" },
+    ];
+    const models = antigravityModelsFromCatalog({
+      choices,
+      currentValue: "gemini-4-neon",
+      thoughtLevels: {
+        "gemini-4-neon": {
+          configId: "thought_level",
+          name: "Thinking Level",
+          currentValue: "high",
+          options: [
+            { value: "low", name: "Low" },
+            { value: "high", name: "High" },
+          ],
+        },
+        "gemini-pro-orchestrator-neon": null,
+        "gemini-pro-orchestrator": null,
+        "gemini-pro-orchestrator-argon": null,
+        "claude-opus-5-5": null,
+      },
+    });
+    const visible = models.filter((entry) => entry.isHidden !== true);
+    expect(visible.map((entry) => [entry.slug, entry.name])).toEqual([
+      ["gemini-4-neon", "Gemini 4 Neon"],
+      ["orchestrator", "Orchestrator"],
+      ["claude-opus-5-5", "Claude Opus 5.5"],
+    ]);
+    const orchestrator = visible[1]!;
+    expect(orchestrator.aliases).toBeUndefined();
+    const kept = models.filter((entry) => entry.keptForExistingPicks === true);
+    expect(kept.map((entry) => [entry.slug, entry.name, entry.isHidden])).toEqual([
+      ["gemini-pro-orchestrator-neon", "Orchestrator (Neon)", true],
+      ["gemini-pro-orchestrator", "Orchestrator (Carbon)", true],
+      ["gemini-pro-orchestrator-argon", "Orchestrator (Argon)", true],
+    ]);
+    const planner = orchestrator.capabilities?.optionDescriptors?.[0];
+    expect(planner).toEqual({
+      id: "planner",
+      label: "Planner",
+      type: "select",
+      options: [
+        { id: "neon", label: "Neon", isDefault: true },
+        { id: "carbon", label: "Carbon" },
+        { id: "argon", label: "Argon" },
+      ],
+      currentValue: "neon",
+    });
+    // Idempotent when called again on an already-folded catalog.
+    expect(foldAntigravityOrchestratorModels(models)).toEqual(models);
+
+    // Partial probe: unprobed Orchestrator entries never inherit shared thought_level
+    // from the currently selected non-Orchestrator model.
+    const partial = antigravityModelsFromCatalog({
+      choices,
+      currentValue: "gemini-4-neon",
+      thoughtLevels: {
+        "gemini-4-neon": {
+          configId: "thought_level",
+          name: "Thinking Level",
+          currentValue: "high",
+          options: [
+            { value: "low", name: "Low" },
+            { value: "high", name: "High" },
+          ],
+        },
+      },
+    });
+    expect(
+      partial
+        .find((entry) => entry.slug === "orchestrator")
+        ?.capabilities?.optionDescriptors?.map((d) => d.id),
+    ).toEqual(["planner"]);
+
+    const sessionOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption> = [
+      {
+        id: "model",
+        name: "Model",
+        category: "model",
+        type: "select",
+        currentValue: "gemini-4-neon",
+        options: choices,
+      },
+    ];
+    const resolve = (model: string, plannerChoice?: string) =>
+      resolveAntigravityModelId(model, {
+        selections: plannerChoice ? [{ id: "planner", value: plannerChoice }] : [],
+        configOptions: sessionOptions,
+      });
+    expect(resolve("orchestrator")).toBe("gemini-pro-orchestrator-neon");
+    expect(resolve("orchestrator", "carbon")).toBe("gemini-pro-orchestrator");
+    expect(resolve("orchestrator", "argon")).toBe("gemini-pro-orchestrator-argon");
+    // A retired or unknown planner falls back to the first available preset.
+    expect(resolve("orchestrator", "retired")).toBe("gemini-pro-orchestrator-neon");
+    // Raw legacy preset ids continue to pass through directly.
+    expect(resolve("gemini-pro-orchestrator")).toBe("gemini-pro-orchestrator");
+  });
+
+  it("keeps a single Enterprise Orchestrator preset unfolded", () => {
+    const models = antigravityModelsFromCatalog({
+      choices: [
+        { value: "gemini-4-carbon", name: "Gemini 4 Carbon" },
+        { value: "gemini-pro-orchestrator", name: "Orchestrator (Carbon)" },
+      ],
+      currentValue: "gemini-4-carbon",
+      thoughtLevels: {
+        "gemini-4-carbon": {
+          configId: "thought_level",
+          name: "Thinking Level",
+          currentValue: "high",
+          options: [
+            { value: "low", name: "Low" },
+            { value: "high", name: "High" },
+          ],
+        },
+        "gemini-pro-orchestrator": null,
+      },
+    });
+    expect(models.map((entry) => [entry.slug, entry.name])).toEqual([
+      ["gemini-4-carbon", "Gemini 4 Carbon"],
+      ["gemini-pro-orchestrator", "Orchestrator (Carbon)"],
+    ]);
+    expect(models[1]?.capabilities?.optionDescriptors).toEqual([]);
   });
 });
 

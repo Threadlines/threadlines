@@ -2915,13 +2915,19 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           // Reflects whether `ROOM_MCP_SERVER_NAME` was actually passed in
           // `session/new` / `session/resume` (over HTTP or via stdio fallback).
           const roomToolsAttached = roomEndpointAttached;
+          const resolvedSessionModel = boundModelSelection
+            ? resolveModelId(boundModelSelection.model, {
+                selections: boundModelSelection.options,
+                configOptions: yield* acp.getConfigOptions,
+              })
+            : undefined;
           const session: ProviderSession = {
             provider: PROVIDER,
             providerInstanceId: boundInstanceId,
             status: "ready",
             runtimeMode: input.runtimeMode,
             cwd,
-            model: boundModelSelection?.model,
+            model: resolvedSessionModel,
             threadId: input.threadId,
             providerThreadId: started.sessionId,
             resumeCursor: makeAcpResumeCursor(
@@ -3735,17 +3741,19 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             sent.watch =
               machineOptions?.outcome === undefined
                 ? undefined
-                : yield* machineOptions.outcome.watch(ctx.acpSessionId, sent.model).pipe(
-                    // A stalled file system must not hold every prompt behind this one.
-                    Effect.timeoutOption(ACP_OUTCOME_WATCH_TIMEOUT),
-                    Effect.map(Option.getOrUndefined),
-                    Effect.catchCause((cause) =>
-                      Effect.logWarning("acp.prompt-outcome.watch-failed", {
-                        provider: PROVIDER,
-                        cause: Cause.pretty(cause),
-                      }).pipe(Effect.as(undefined)),
-                    ),
-                  );
+                : yield* machineOptions.outcome
+                    .watch(ctx.acpSessionId, sent.resolvedModel ?? sent.model)
+                    .pipe(
+                      // A stalled file system must not hold every prompt behind this one.
+                      Effect.timeoutOption(ACP_OUTCOME_WATCH_TIMEOUT),
+                      Effect.map(Option.getOrUndefined),
+                      Effect.catchCause((cause) =>
+                        Effect.logWarning("acp.prompt-outcome.watch-failed", {
+                          provider: PROVIDER,
+                          cause: Cause.pretty(cause),
+                        }).pipe(Effect.as(undefined)),
+                      ),
+                    );
             if (ctx.stopped) return;
             const promptMeta = descriptor.promptMeta?.(sent.turnId);
             yield* ctx.acp.promptInOrder(
@@ -4461,7 +4469,10 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
         const turnModelSelection =
           input.modelSelection?.instanceId === boundInstanceId ? input.modelSelection : undefined;
         const model = turnModelSelection?.model ?? ctx.session.model;
-        const resolvedModel = resolveModelId(model);
+        const resolvedModel = resolveModelId(model, {
+          selections: turnModelSelection?.options,
+          configOptions: yield* ctx.acp.getConfigOptions,
+        });
 
         // The agent runs a command (or a skill) only when the message starts
         // with it. A message is one only when the person's own typed text,

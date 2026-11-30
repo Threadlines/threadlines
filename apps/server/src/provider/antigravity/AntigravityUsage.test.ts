@@ -291,8 +291,20 @@ describe("Antigravity plan limits", () => {
         { label: "Claude & GPT", minutes: 10080, used: 100 },
       ]);
       const scoped = snapshot.accountUsage!.limits[0]!.scoped!;
-      assert.deepEqual(scoped[0]!.scopeModels, ["Gemini"]);
+      assert.deepEqual(scoped[0]!.scopeModels, ["Gemini", "Orchestrator"]);
       assert.deepEqual(scoped[2]!.scopeModels, ["Claude", "GPT"]);
+      assert.isTrue(
+        usageScopeHoldsModel(
+          { name: scoped[0]!.scopeLabel, models: scoped[0]!.scopeModels },
+          "Orchestrator",
+        ),
+      );
+      assert.isTrue(
+        usageScopeHoldsModel(
+          { name: scoped[0]!.scopeLabel, models: scoped[0]!.scopeModels },
+          "Orchestrator (Neon)",
+        ),
+      );
       assert.equal(scoped[3]!.resetsAt, Date.parse("2026-10-10T15:28:22Z"));
       // What clients built before Antigravity accept: an unknown source fails
       // their whole config, so the reading names itself in `limitName`.
@@ -430,6 +442,57 @@ describe("Antigravity plan limits", () => {
       assert.deepEqual(scoped[0]!.scopeExcludes, ["Argon", "Neon"]);
       assert.deepEqual(scoped[2]!.scopeModels, ["Argon"]);
     }),
+  );
+
+  it.effect(
+    "matches Orchestrator preset resets against both a planner subfamily pool and shared Gemini",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-10-21T10:00:00Z"));
+        const { readOnce, reader } = yield* setup({
+          route: googleRoute({
+            summary: {
+              body: {
+                groups: [
+                  {
+                    displayName: "Gemini Models",
+                    buckets: [
+                      {
+                        bucketId: "gemini-weekly",
+                        window: "weekly",
+                        remainingFraction: 0,
+                        resetTime: "2026-10-28T00:00:00Z",
+                      },
+                    ],
+                  },
+                  {
+                    displayName: "Gemini Neon",
+                    buckets: [
+                      {
+                        bucketId: "gemini-neon-5h",
+                        window: "5h",
+                        remainingFraction: 0.8,
+                        resetTime: "2026-10-21T15:00:00Z",
+                      },
+                    ],
+                  },
+                ],
+              },
+            },
+          }),
+        });
+        yield* readOnce;
+        // Shared Gemini is spent while Neon still has room: both the folded
+        // model and the raw Neon preset still get the shared Gemini reset time.
+        assert.deepEqual(yield* reader.usageLimitFor("orchestrator"), {
+          window: "weekly",
+          resetsAt: "2026-10-28T00:00:00.000Z",
+        });
+        assert.deepEqual(yield* reader.usageLimitFor("gemini-pro-orchestrator-neon"), {
+          window: "weekly",
+          resetsAt: "2026-10-28T00:00:00.000Z",
+        });
+      }),
   );
 
   it.effect("leaves out the reset of a pool nobody has touched", () =>
@@ -1030,7 +1093,7 @@ describe("Antigravity plan limits", () => {
               id: "reset-gemini-2",
               status: "available",
               remainingCount: 2,
-              scopeModels: ["Gemini"],
+              scopeModels: ["Gemini", "Orchestrator"],
               description: undefined,
             },
             {

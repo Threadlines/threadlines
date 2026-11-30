@@ -350,8 +350,9 @@ export function getTraitsSectionVisibility(input: {
 
 /**
  * What the model button says besides the model, for the agent `target`
- * describes: its effort and Fast Mode, and Ultracode's look. Null target
- * (no options to show): just the model.
+ * describes: its effort (or Orchestrator planner when there is no effort),
+ * Fast Mode, and Ultracode's look. Null target (no options to show): just
+ * the model.
  */
 export function modelPickerTriggerSummary(
   target: {
@@ -370,10 +371,20 @@ export function modelPickerTriggerSummary(
         modelOptions: target.modelOptions,
       })
     : null;
+  const plannerDescriptor =
+    traits?.otherSelectDescriptors.find((descriptor) => descriptor.id === "planner") ?? null;
+  const plannerLabel = plannerDescriptor
+    ? (getProviderOptionCurrentLabel(plannerDescriptor) ?? null)
+    : null;
+  const reasoningLabel = traits?.reasoningDescriptor
+    ? (getProviderOptionCurrentLabel(traits.reasoningDescriptor) ?? null)
+    : null;
+  const summaryLabel =
+    plannerLabel && reasoningLabel
+      ? `${plannerLabel} · ${reasoningLabel}`
+      : (plannerLabel ?? reasoningLabel);
   return {
-    effort: traits?.reasoningDescriptor
-      ? (getProviderOptionCurrentLabel(traits.reasoningDescriptor) ?? null)
-      : null,
+    effort: summaryLabel,
     ultracode: traits?.ultracodeEnabled ?? false,
     fastMode: traits
       ? getTraitSwitchControls(traits.descriptors).some(
