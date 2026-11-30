@@ -31,8 +31,8 @@ export interface ProviderAccountUsageWindowPresentation {
   /**
    * How much of the window has passed (0-100), where a usage bar draws its
    * pace mark: usage left of the mark is on track to last until the reset.
-   * Set only for weekly (and longer) windows whose length and reset time are
-   * known; short session windows such as 5h have no pace mark.
+   * Unset when the provider doesn't say how long the window is or when it
+   * resets.
    */
   readonly elapsedPercent?: number;
   /**
@@ -279,20 +279,11 @@ export function usageWindowElapsedPercent(
 }
 
 /**
- * Short session windows (such as 5h) are used in bursts, so pace marks and
- * "ahead of pace" apply only to weekly (and longer) windows.
+ * Short session windows (such as 5h) are used in bursts, so the "ahead of pace"
+ * label applies only to weekly (and longer) windows while the pace mark itself
+ * shows on every window whose length is known.
  */
-const MIN_PACE_WINDOW_MINS = 7 * 24 * 60;
-
-function usageWindowPaceElapsedPercent(
-  window: Pick<ServerProviderUsageWindow, "resetsAt" | "windowDurationMins">,
-  nowMs: number,
-): number | undefined {
-  if (window.windowDurationMins === undefined || window.windowDurationMins < MIN_PACE_WINDOW_MINS) {
-    return undefined;
-  }
-  return usageWindowElapsedPercent(window, nowMs);
-}
+const MIN_AHEAD_OF_PACE_WINDOW_MINS = 7 * 24 * 60;
 
 /** "the week", "the day", "the 5-hour window": the span a pace mark measures. */
 function formatUsageWindowSpan(minutes: number): string {
@@ -329,9 +320,19 @@ function usagePaceFields(
  */
 const AHEAD_OF_PACE_MARGIN_PERCENT = 5;
 
-/** "ahead of pace" when usage is on track to run out before the reset. */
-function formatPaceDetail(usedPercent: number, elapsedPercent: number | undefined): string | null {
-  if (elapsedPercent === undefined) return null;
+/** "ahead of pace" when a weekly (or longer) window is on track to run out before the reset. */
+function formatPaceDetail(
+  window: Pick<ServerProviderUsageWindow, "windowDurationMins">,
+  usedPercent: number,
+  elapsedPercent: number | undefined,
+): string | null {
+  if (
+    elapsedPercent === undefined ||
+    window.windowDurationMins === undefined ||
+    window.windowDurationMins < MIN_AHEAD_OF_PACE_WINDOW_MINS
+  ) {
+    return null;
+  }
   return usedPercent - elapsedPercent >= AHEAD_OF_PACE_MARGIN_PERCENT ? "ahead of pace" : null;
 }
 
@@ -515,13 +516,13 @@ function formatUsageWindowPresentation(
   const blockedByLimitDetail = windowReachedLimit
     ? null
     : formatBlockedByLimitDetail(blockingLimitLabels);
-  const elapsedPercent = usageWindowPaceElapsedPercent(window, nowMs);
+  const elapsedPercent = usageWindowElapsedPercent(window, nowMs);
   const detailParts = [
     windowReachedLimit ? "limit reached" : `${usedPercent}% used`,
     // Pace stops mattering once this limit or another one is the blocker.
     windowReachedLimit || blockedByLimitDetail
       ? null
-      : formatPaceDetail(usedPercent, elapsedPercent),
+      : formatPaceDetail(window, usedPercent, elapsedPercent),
     blockedByLimitDetail,
     resetDetail,
     formatReadingAgeDetail(window.checkedAt, nowMs),
@@ -556,10 +557,10 @@ function formatScopedUsageWindowPresentation(
   const severityWarning = window.severity !== undefined && window.severity !== "normal";
   const resetDetail = formatResetDetail(window.resetsAt, nowMs);
   const durationLabel = formatUsageWindowDurationLabel(window, "");
-  const elapsedPercent = usageWindowPaceElapsedPercent(window, nowMs);
+  const elapsedPercent = usageWindowElapsedPercent(window, nowMs);
   const detailParts = [
     reachedLimit ? "limit reached" : `${usedPercent}% used`,
-    reachedLimit ? null : formatPaceDetail(usedPercent, elapsedPercent),
+    reachedLimit ? null : formatPaceDetail(window, usedPercent, elapsedPercent),
     resetDetail,
     formatReadingAgeDetail(window.checkedAt, nowMs),
   ].filter((part): part is string => Boolean(part));
