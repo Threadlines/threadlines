@@ -3858,4 +3858,87 @@ describe("selectRunningSidebarThreadsAcrossEnvironments", () => {
     expect(thirdShell).not.toBe(firstShell);
     expect(thirdShell?.modelSelection).toBe(firstShell?.modelSelection);
   });
+
+  it("updates the thread shell when only goal waitPause or owner fields change", () => {
+    const thread = makeThread();
+    const baseState = makeState(thread);
+    const baseGoal = {
+      threadId: thread.id,
+      objective: "Keep CI green",
+      status: "active" as const,
+      tokenBudget: 100_000,
+      tokensUsed: 1_000,
+      timeUsedSeconds: 10,
+      createdAt: "2026-02-27T00:00:00.000Z",
+      updatedAt: "2026-02-27T00:00:01.000Z",
+    };
+    const makeGoalUpsert = (
+      sequence: number,
+      goal: typeof baseGoal & {
+        waitPause?: "paused" | "user";
+        participantId?: ThreadParticipantId | null;
+      },
+    ) =>
+      ({
+        kind: "thread-upserted",
+        sequence,
+        thread: {
+          id: thread.id,
+          projectId: thread.projectId,
+          title: thread.title,
+          modelSelection: thread.modelSelection,
+          runtimeMode: thread.runtimeMode,
+          interactionMode: thread.interactionMode,
+          branch: thread.branch,
+          worktreePath: thread.worktreePath,
+          effectiveCwd: thread.effectiveCwd,
+          goal,
+          latestTurn: null,
+          createdAt: thread.createdAt,
+          updatedAt: "2026-02-27T00:00:01.000Z",
+          archivedAt: thread.archivedAt,
+          pinnedAt: thread.pinnedAt,
+          pullRequestAutoFix: false,
+          pullRequestAutoMerge: null,
+          linkedPullRequests: [],
+          participants: [],
+          doneOverride: null,
+          lastSeenAt: null,
+          session: null,
+          latestUserMessageAt: null,
+          hasPendingApprovals: false,
+          hasPendingUserInput: false,
+          hasActionableProposedPlan: false,
+          cumulativeDiffStat: null,
+          diffStatBaselineTurnCount: 0,
+          ...NO_CHILD_THREAD_SHELL_FIELDS,
+        },
+      }) as const;
+
+    const initial = applyShellEvent(baseState, makeGoalUpsert(2, baseGoal), localEnvironmentId);
+    const initialShell = localEnvironmentStateOf(initial).threadShellById[thread.id];
+    expect(initialShell?.goal?.waitPause).toBeUndefined();
+
+    const waitPaused = applyShellEvent(
+      initial,
+      makeGoalUpsert(3, { ...baseGoal, waitPause: "paused" }),
+      localEnvironmentId,
+    );
+    const waitPausedShell = localEnvironmentStateOf(waitPaused).threadShellById[thread.id];
+    expect(waitPausedShell).not.toBe(initialShell);
+    expect(waitPausedShell?.goal?.waitPause).toBe("paused");
+
+    const owned = applyShellEvent(
+      waitPaused,
+      makeGoalUpsert(4, {
+        ...baseGoal,
+        waitPause: "paused",
+        participantId: "participant-a" as ThreadParticipantId,
+      }),
+      localEnvironmentId,
+    );
+    const ownedShell = localEnvironmentStateOf(owned).threadShellById[thread.id];
+    expect(ownedShell).not.toBe(waitPausedShell);
+    expect(ownedShell?.goal?.participantId).toBe("participant-a");
+  });
 });

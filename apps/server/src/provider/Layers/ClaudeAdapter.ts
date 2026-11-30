@@ -190,15 +190,18 @@ import {
   applyClaudeGoalRecord,
   CLAUDE_GOAL_CLEAR_ARGS,
   CLAUDE_GOAL_MAX_CONDITION_CHARS,
+  CLAUDE_GOALS_UPDATE_DETAIL,
   type ClaudeGoalRecord,
   type ClaudeGoalState,
   claudeGoalCommandReply,
   claudeGoalCommandText,
   claudeGoalSetReplyText,
   claudeGoalSnapshot,
+  isClaudeGoalClearReply,
   isClaudeGoalClearWord,
   isClaudeGoalCommandResult,
   sameClaudeGoalState,
+  supportsClaudeGoals,
 } from "../Drivers/ClaudeGoals.ts";
 import {
   claudeCheckBackTrigger,
@@ -2992,22 +2995,8 @@ const CLAUDE_OUTSIDE_WORK_SCHEDULE_REASON =
   "An outside agent's work ran in this session, so you can't set check-backs or goals here until it starts fresh. The outside agent can check back itself.";
 /** Unanswered goal commands remembered past their wait. */
 const MAX_LATE_GOAL_COMMANDS = 8;
-/**
- * The oldest Claude Code known to tag its answer to `/goal`
- * (`local_command_run`) and that answer's result (`local_command`, 2.1.268).
- * An untagged answer would read as a turn's output and its result would end
- * that turn, so older CLIs get no goal commands.
- */
-const MINIMUM_CLAUDE_GOALS_VERSION = "2.1.296";
-const CLAUDE_GOALS_UPDATE_DETAIL = `Claude goals need Claude Code ${MINIMUM_CLAUDE_GOALS_VERSION} or later. Update Claude Code to use them.`;
-
-/** An unknown version (no turn has run yet) is taken to be current, as the
- *  other version checks here do. */
-function supportsClaudeGoals(cliVersion: string | undefined): boolean {
-  return (
-    cliVersion === undefined || compareSemverVersions(cliVersion, MINIMUM_CLAUDE_GOALS_VERSION) >= 0
-  );
-}
+/** How long an unanswered goal command keeps the transcript watch alive. */
+const CLAUDE_LATE_GOAL_COMMAND_TTL_MS = 2 * 60_000;
 
 function supportsClaudeAppendOnly(cliVersion: string | undefined): boolean {
   return (
@@ -6807,14 +6796,30 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     yield* emitGoalState(context, next);
   });
 
+  /** Drop timed-out goal commands that never received a reply within their TTL. */
+  const pruneLateGoalCommands = (context: ClaudeSessionContext, nowMs: number): void => {
+    if (context.lateGoalCommands.length === 0) return;
+    const cutoff = nowMs - CLAUDE_LATE_GOAL_COMMAND_TTL_MS;
+    if (context.lateGoalCommands.some((entry) => entry.sentAtMs < cutoff)) {
+      context.lateGoalCommands = context.lateGoalCommands.filter(
+        (entry) => entry.sentAtMs >= cutoff,
+      );
+    }
+  };
+
   /** Whether the transcript may hold goal news Threadlines has not read. */
-  const goalInPlay = (context: ClaudeSessionContext): boolean =>
-    context.goalsTracked &&
-    !context.stopped &&
-    (context.goal?.status === "active" ||
-      context.goalCommand !== undefined ||
-      context.lateGoalCommands.length > 0 ||
-      Date.now() < context.goalWatchUntilMs);
+  const goalInPlay = (context: ClaudeSessionContext): boolean => {
+    const nowMs = Date.now();
+    pruneLateGoalCommands(context, nowMs);
+    return (
+      context.goalsTracked &&
+      !context.stopped &&
+      (context.goal?.status === "active" ||
+        context.goalCommand !== undefined ||
+        context.lateGoalCommands.length > 0 ||
+        nowMs < context.goalWatchUntilMs)
+    );
+  };
 
   /** Fold the goal records Claude appended since the last read. */
   const readGoalTranscript = (context: ClaudeSessionContext) =>
@@ -7006,23 +7011,52 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     context: ClaudeSessionContext,
     reply: { readonly args: string; readonly text: string },
   ) {
+    const nowMs = Date.now();
+    pruneLateGoalCommands(context, nowMs);
     const pending = context.goalCommand;
     let kind: "set" | "clear";
     if (pending !== undefined && reply.args === pending.args) {
       context.goalCommand = undefined;
       kind = pending.kind;
-      const accepted = kind === "clear" || reply.text === claudeGoalSetReplyText(pending.args);
+      const accepted =
+        kind === "clear"
+          ? isClaudeGoalClearReply(reply.text)
+          : reply.text === claudeGoalSetReplyText(pending.args);
       yield* Deferred.succeed(pending.reply, { accepted, text: reply.text });
     } else {
       // An answer that came after its wait ran out. Whoever asked was told it
       // failed, but the change happened: report it here.
       const late = context.lateGoalCommands.find((entry) => entry.args === reply.args);
       if (late === undefined) {
+        // A `/goal` command Threadlines did not send (for example sent with
+        // attachments or directly in a turn): show the answer in the thread as
+        // it is, and keep goal state and transcript watching in sync.
+        if (context.goalsTracked) {
+          if (reply.args.length > 0 && reply.text === claudeGoalSetReplyText(reply.args)) {
+            const before = context.goal;
+            const goal = yield* adoptConfirmedGoal(context, {
+              kind: "set",
+              args: reply.args,
+              sentAtMs: nowMs,
+            });
+            if (goal !== before) {
+              yield* emitGoalState(context, goal);
+            }
+          } else if (isClaudeGoalClearReply(reply.text) && context.goal !== null) {
+            context.goal = null;
+            yield* emitGoalState(context, null);
+          }
+          context.goalWatchUntilMs = Math.max(
+            context.goalWatchUntilMs,
+            nowMs + CLAUDE_GOAL_PROPOSAL_WATCH_MS,
+          );
+          yield* ensureGoalWatch(context);
+        }
         return false;
       }
       kind = late.kind;
       context.lateGoalCommands = context.lateGoalCommands.filter((entry) => entry !== late);
-      if (kind === "clear" && context.goal !== null) {
+      if (kind === "clear" && isClaudeGoalClearReply(reply.text) && context.goal !== null) {
         context.goal = null;
         yield* emitGoalState(context, null);
       } else if (kind === "set" && reply.text === claudeGoalSetReplyText(reply.args)) {
@@ -10219,6 +10253,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         if (restoredGoal !== null) {
           context.goal = restoredGoal;
           yield* emitGoalState(context, restoredGoal);
+        } else if (resumeFacts.goalRecords.length > 0) {
+          // The transcript explicitly cleared an earlier goal; emit clear so a
+          // stale projected goal from before an unclean shutdown is removed.
+          yield* emitGoalState(context, null);
         }
         if (resumeFacts.endsMidLine) {
           // Whatever Claude was writing may be goal news; read it once it lands.

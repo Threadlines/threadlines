@@ -150,6 +150,7 @@ import { ComposerPendingUserInputPanel } from "./ComposerPendingUserInputPanel";
 import {
   ComposerGoalBar,
   type ComposerGoalSetInput,
+  type GoalEditorFocusField,
   type ThreadGoalControls,
 } from "./ComposerGoalBar";
 import { ComposerPlanFollowUpBanner } from "./ComposerPlanFollowUpBanner";
@@ -255,7 +256,7 @@ import {
 } from "../../lib/providerUsage";
 import { formatProviderSkillDisplayName } from "../../providerSkillPresentation";
 import { resolveFileAttachmentType } from "@threadlines/shared/fileAttachments";
-import { goalWaitPauseLabel } from "@threadlines/shared/goalWaitPause";
+import { goalWaitPauseLabel, hasWaitingCommandCard } from "@threadlines/shared/goalWaitPause";
 import { scopeThreadRef } from "@threadlines/client-runtime";
 import { searchProviderSkills } from "../../providerSkillSearch";
 import { resolveComposerSkillReferences } from "../../providerSkillReferences";
@@ -448,7 +449,7 @@ export interface ChatComposerHandle {
   focusAtEnd: () => void;
   focusAt: (cursor: number) => void;
   openModelPicker: () => void;
-  openGoalEditor: () => void;
+  openGoalEditor: (focus?: GoalEditorFocusField) => void;
   toggleModelPicker: () => void;
   isModelPickerOpen: () => boolean;
   readSnapshot: () => {
@@ -620,11 +621,13 @@ export interface ChatComposerProps {
   /** Ends the background work a settled turn left the thread waiting on. */
   onStopBackgroundWork: () => void;
   // Goal (Codex and Claude goal mode)
-  /** What goals offer on the agent a goal would go to; null when it has none. */
+  /** What goals offer on the displayed goal's owner (or addressed agent); null when it has none. */
   goalControls?: ThreadGoalControls | null | undefined;
+  /** Whether `/goal` is offered in the `/` menu for the currently addressed agent. */
+  canCreateGoal?: boolean | undefined;
   goalDispatching?: boolean | undefined;
   /** Freshly dispatched goal state not yet confirmed by the projection —
-   *  preferred over the (possibly stale) server goal while present. */
+   *  `undefined` means no override, `null` means optimistically cleared. */
   optimisticGoal?: OrchestrationThreadGoal | null | undefined;
   onSetThreadGoal?: ((input: ComposerGoalSetInput) => void) | undefined;
   onClearThreadGoal?: (() => void) | undefined;
@@ -749,6 +752,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     onInterrupt,
     onStopBackgroundWork,
     goalControls,
+    canCreateGoal,
     goalDispatching,
     optimisticGoal,
     onSetThreadGoal,
@@ -924,23 +928,30 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   // so as it is typed (and offers to send it as plain text instead).
   const workflowKeywordActive =
     selectedProvider === CLAUDE_AGENT_PROVIDER && containsWorkflowKeyword(prompt);
-  const threadGoal = optimisticGoal ?? activeThread?.goal ?? null;
+  const threadGoal = optimisticGoal !== undefined ? optimisticGoal : (activeThread?.goal ?? null);
+  const hasPendingCommandWait = activeThread ? hasWaitingCommandCard(activeThread) : false;
   // A goal Threadlines paused while the thread waits says what for, in the
   // words the sidebar's facts give (a card, or threads at work).
   const goalWaitLabel = useStore((store) =>
     (threadGoal?.waitPause === "paused" || threadGoal?.waitPause === "resuming") &&
     threadGoal.status === "paused" &&
     activeThread
-      ? goalWaitPauseLabel(
-          selectSidebarThreadSummaryByRef(
+      ? goalWaitPauseLabel({
+          ...(selectSidebarThreadSummaryByRef(
             store,
             scopeThreadRef(activeThread.environmentId, activeThread.id),
-          ) ?? {},
-        )
+          ) ?? {}),
+          pendingCommandRequest: hasPendingCommandWait,
+        })
       : null,
   );
-  const goalSupported =
+  const goalBarSupported =
     goalControls != null &&
+    activeThreadId !== null &&
+    onSetThreadGoal !== undefined &&
+    onClearThreadGoal !== undefined;
+  const goalSupported =
+    (canCreateGoal ?? goalControls != null) &&
     activeThreadId !== null &&
     onSetThreadGoal !== undefined &&
     onClearThreadGoal !== undefined;
@@ -1299,6 +1310,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const [isComposerPrimaryActionsCompact, setIsComposerPrimaryActionsCompact] = useState(false);
   const [isComposerModelPickerOpen, setIsComposerModelPickerOpen] = useState(false);
   const [isGoalEditorOpen, setIsGoalEditorOpen] = useState(false);
+  const [goalEditorFocusField, setGoalEditorFocusField] =
+    useState<GoalEditorFocusField>("objective");
   const [isThemePickerOpen, setIsThemePickerOpen] = useState(false);
   // The new-theme hint shows while the draft starts with its sentence (New
   // theme in /theme or in Settings put it there), until its ✕; it goes once
@@ -1307,7 +1320,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const draftAsksForTheme = prompt.startsWith(NEW_THEME_PROMPT.trimEnd());
   const showNewThemeHint = draftAsksForTheme && !newThemeHintDismissed;
   if (newThemeHintDismissed && !draftAsksForTheme) setNewThemeHintDismissed(false);
-  const goalBarVisible = goalSupported && (threadGoal !== null || isGoalEditorOpen);
+  const goalBarVisible = goalBarSupported && (threadGoal !== null || isGoalEditorOpen);
   // Commands this thread will act on: the built-ins plus whatever the selected
   // provider reports. The editor tints the leading token so typed-past-the-menu
   // commands still read as commands.
@@ -3481,7 +3494,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       openModelPicker: () => {
         setIsComposerModelPickerOpen(true);
       },
-      openGoalEditor: () => {
+      openGoalEditor: (focus: GoalEditorFocusField = "objective") => {
+        setGoalEditorFocusField(focus);
         setIsGoalEditorOpen(true);
       },
       toggleModelPicker: () => {
@@ -3697,14 +3711,22 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         </div>
       ) : null}
       {!isComposerCollapsedMobile && goalBarVisible && goalControls ? (
-        <div className="mx-auto w-[calc(100%-5rem)] overflow-hidden rounded-t-3xl border border-b-0 border-border/55 bg-card/60">
+        <div
+          data-glass-surface="goal"
+          className="mx-auto w-[calc(100%-1.5rem)] overflow-hidden rounded-t-xl border border-b-0 border-border bg-card"
+        >
           <ComposerGoalBar
             goal={threadGoal}
             waitLabel={goalWaitLabel}
             controls={goalControls}
+            isRunning={hasActiveTurn}
             editorOpen={isGoalEditorOpen}
+            editorFocusField={goalEditorFocusField}
             isDispatching={goalDispatching === true}
-            onOpenEditor={() => setIsGoalEditorOpen(true)}
+            onOpenEditor={(focus = "objective") => {
+              setGoalEditorFocusField(focus);
+              setIsGoalEditorOpen(true);
+            }}
             onCloseEditor={() => setIsGoalEditorOpen(false)}
             onSetGoal={(input) => {
               onSetThreadGoal?.(input);

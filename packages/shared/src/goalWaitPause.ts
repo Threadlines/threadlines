@@ -19,7 +19,9 @@ import type { OrchestrationThread, OrchestrationThreadGoal } from "@threadlines/
 
 import { awaitedChildRequestCount, hasPendingChildApproval } from "./childThreads.ts";
 import { commandRunAwaitsAutoSend, isCommandRunSettled } from "./commandRuns.ts";
+import { collectOpenPendingRequests, USER_INPUT_ACTIVITY_KINDS } from "./pendingRequests.ts";
 import { awaitingInvite } from "./roomAgentRequests.ts";
+import { hasPendingSecretRequest } from "./secretRequestState.ts";
 import { hasPendingSettingsChange } from "./settingsChangeState.ts";
 
 /** What the thread waits on: the user's answer on a card, or threads it started. */
@@ -31,7 +33,8 @@ export type GoalWaitMark = NonNullable<OrchestrationThreadGoal["waitPause"]>;
 type GoalWaitFacts = Pick<
   OrchestrationThread,
   "childRequests" | "settingsRequests" | "agentRequests" | "commandRequests" | "commandRuns"
->;
+> &
+  Partial<Pick<OrchestrationThread, "secretRequests" | "activities">>;
 
 /**
  * A run whose output goes back to the agent by itself and hasn't yet: still
@@ -48,7 +51,9 @@ const outputStillComing = (run: NonNullable<GoalWaitFacts["commandRuns"]>[number
  * A command card the user hasn't run or skipped, or one they ran whose output
  * hasn't gone back yet: its output wakes the agent that asked.
  */
-function hasWaitingCommandCard(thread: GoalWaitFacts): boolean {
+export function hasWaitingCommandCard(
+  thread: Pick<GoalWaitFacts, "commandRequests" | "commandRuns">,
+): boolean {
   const allRuns = thread.commandRuns ?? [];
   return (thread.commandRequests ?? []).some((request) => {
     if (request.dismissedAt !== null) return false;
@@ -60,20 +65,37 @@ function hasWaitingCommandCard(thread: GoalWaitFacts): boolean {
 }
 
 /**
+ * A non-blocking message-mode question (for example Codex's asynchronous
+ * question card): the turn keeps going without blocking, and the user's answer
+ * wakes the agent as a message.
+ */
+function hasWaitingNonBlockingQuestion(activities: GoalWaitFacts["activities"]): boolean {
+  if (!activities || activities.length === 0) return false;
+  return collectOpenPendingRequests(activities, USER_INPUT_ACTIVITY_KINDS).some(({ activity }) => {
+    const payload = activity.payload;
+    if (typeof payload !== "object" || payload === null) return false;
+    const record = payload as { isBlocking?: unknown; responseMode?: unknown };
+    return record.isBlocking === false && record.responseMode === "message";
+  });
+}
+
+/**
  * What the thread waits on that will wake its agent by itself, if anything.
  * A card only the user can answer comes first; then threads it started that
  * still owe their reports. `scheduleAnswerWaiting`: a card asks the user about
  * its agent's scheduled-task change (the scheduler holds those, not the thread).
- * A permission prompt or a question is not here: the turn that asked is still
- * running, and nothing loops while it waits.
+ * A blocking permission prompt or blocking question is not here: the turn that
+ * asked is still running, and nothing loops while it waits.
  */
 export function goalWaitOf(thread: GoalWaitFacts, scheduleAnswerWaiting: boolean): GoalWait | null {
   if (
     scheduleAnswerWaiting ||
     hasPendingChildApproval(thread.childRequests) ||
     hasPendingSettingsChange(thread.settingsRequests) ||
+    hasPendingSecretRequest(thread.secretRequests) ||
     awaitingInvite(thread.agentRequests) !== undefined ||
-    hasWaitingCommandCard(thread)
+    hasWaitingCommandCard(thread) ||
+    hasWaitingNonBlockingQuestion(thread.activities)
   ) {
     return "user";
   }
@@ -115,6 +137,7 @@ export function goalWaitStep(input: {
   readonly waiting: boolean;
   readonly turnStarting: boolean;
   readonly userActed?: boolean | undefined;
+  readonly retryPause?: boolean | undefined;
   readonly retryResume?: boolean | undefined;
 }): { readonly mark: GoalWaitMark | null; readonly send: "paused" | "active" | null } | null {
   const { goal } = input;
@@ -126,6 +149,9 @@ export function goalWaitStep(input: {
   if (input.waiting) {
     if (mark === undefined) {
       return goal.status === "active" ? { mark: "paused", send: "paused" } : null;
+    }
+    if (mark === "paused" && goal.status === "active" && input.retryPause === true) {
+      return { mark: "paused", send: "paused" };
     }
     return mark === "resuming" ? { mark: "paused", send: "paused" } : null;
   }
@@ -172,14 +198,18 @@ export function carriedGoalWaitMark(
 export function goalWaitPauseLabel(thread: {
   readonly pendingChildApproval?: boolean | undefined;
   readonly pendingSettingsChange?: boolean | undefined;
+  readonly pendingSecretRequest?: boolean | undefined;
   readonly pendingScheduleApproval?: boolean | undefined;
+  readonly pendingCommandRequest?: boolean | undefined;
   readonly hasPendingUserInput?: boolean | undefined;
   readonly awaitedChildThreadCount?: number | undefined;
 }): string {
   const cardWaits =
     thread.pendingChildApproval === true ||
     thread.pendingSettingsChange === true ||
+    thread.pendingSecretRequest === true ||
     thread.pendingScheduleApproval === true ||
+    thread.pendingCommandRequest === true ||
     thread.hasPendingUserInput === true;
   return !cardWaits && (thread.awaitedChildThreadCount ?? 0) > 0
     ? "Paused while its threads work"

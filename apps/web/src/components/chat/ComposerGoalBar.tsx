@@ -1,6 +1,8 @@
 import {
   type OrchestrationThreadGoal,
   ProviderDriverKind,
+  type ServerProvider,
+  type ServerProviderGoalCapabilities,
   type ThreadGoalStatus,
 } from "@threadlines/contracts";
 import { CheckIcon, PauseIcon, PlayIcon, XIcon } from "lucide-react";
@@ -10,6 +12,7 @@ import { cn } from "~/lib/utils";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { Textarea } from "../ui/textarea";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 
 export interface ComposerGoalSetInput {
   readonly objective?: string;
@@ -18,14 +21,9 @@ export interface ComposerGoalSetInput {
 }
 
 /** What a provider's goals offer, which decides the bar's controls. */
-export interface ThreadGoalControls {
-  /** Pause and resume. */
-  readonly pause: boolean;
-  /** A token budget the goal stops at. */
-  readonly tokenBudget: boolean;
-  /** What the bar counts: tokens spent (Codex) or checks run (Claude). */
-  readonly progress: "tokens" | "checks";
-}
+export type ThreadGoalControls = ServerProviderGoalCapabilities;
+
+export type GoalEditorFocusField = "objective" | "budget";
 
 const CODEX_GOAL_CONTROLS: ThreadGoalControls = {
   pause: true,
@@ -38,10 +36,22 @@ const CLAUDE_GOAL_CONTROLS: ThreadGoalControls = {
   progress: "checks",
 };
 
-/** The goal controls of the agent a goal goes to; null when it has no goals. */
+const CLAUDE_GOAL_MAX_CHARS = 4_000;
+const CLAUDE_GOAL_CLEAR_WORDS = new Set(["clear", "stop", "off", "reset", "none", "cancel"]);
+
+/**
+ * The goal controls of the agent a goal goes to; null when it has no goals.
+ * Uses server-reported `goalCapabilities` when present (including explicit
+ * `null` for an older CLI that predates goals), falling back to `driverKind`
+ * for older servers that omit the field.
+ */
 export function threadGoalControls(
   driverKind: ProviderDriverKind | null | undefined,
+  provider?: Pick<ServerProvider, "goalCapabilities"> | null,
 ): ThreadGoalControls | null {
+  if (provider?.goalCapabilities !== undefined) {
+    return provider.goalCapabilities;
+  }
   switch (driverKind) {
     case ProviderDriverKind.make("codex"):
       return CODEX_GOAL_CONTROLS;
@@ -56,14 +66,36 @@ export function formatGoalChecks(checks: number): string {
   return `${checks} ${checks === 1 ? "check" : "checks"}`;
 }
 
+export function validateGoalObjective(
+  objective: string,
+  controls: ThreadGoalControls,
+): string | null {
+  const trimmed = objective.trim();
+  if (trimmed.length === 0) {
+    return null;
+  }
+  if (controls.progress === "checks") {
+    if (trimmed.length > CLAUDE_GOAL_MAX_CHARS) {
+      return `Claude goals can be at most ${CLAUDE_GOAL_MAX_CHARS.toLocaleString("en-US")} characters.`;
+    }
+    if (CLAUDE_GOAL_CLEAR_WORDS.has(trimmed.toLowerCase())) {
+      return `Claude reads "${trimmed}" as clearing the goal, not as an objective.`;
+    }
+  }
+  return null;
+}
+
 interface ComposerGoalBarProps {
   readonly goal: OrchestrationThreadGoal | null;
   /** Why Threadlines paused the goal while the thread waits; null when it didn't. */
   readonly waitLabel?: string | null;
   readonly controls: ThreadGoalControls;
+  /** Whether the thread currently has an active turn running (gates live elapsed ticking). */
+  readonly isRunning?: boolean;
   readonly editorOpen: boolean;
+  readonly editorFocusField?: GoalEditorFocusField;
   readonly isDispatching: boolean;
-  readonly onOpenEditor: () => void;
+  readonly onOpenEditor: (focus?: GoalEditorFocusField) => void;
   readonly onCloseEditor: () => void;
   readonly onSetGoal: (input: ComposerGoalSetInput) => void;
   readonly onClearGoal: () => void;
@@ -71,14 +103,42 @@ interface ComposerGoalBarProps {
 
 const STATUS_PRESENTATION: Record<
   ThreadGoalStatus,
-  { readonly label: string; readonly dotClassName: string }
+  {
+    readonly label: string;
+    readonly dotClassName: string;
+    readonly statusTextClassName: string;
+  }
 > = {
-  active: { label: "Active", dotClassName: "bg-emerald-500" },
-  paused: { label: "Paused", dotClassName: "bg-amber-500" },
-  blocked: { label: "Blocked", dotClassName: "bg-red-500" },
-  usageLimited: { label: "Usage limited", dotClassName: "bg-amber-500" },
-  budgetLimited: { label: "Budget limited", dotClassName: "bg-amber-500" },
-  complete: { label: "Complete", dotClassName: "bg-sky-500" },
+  active: {
+    label: "Active",
+    dotClassName: "bg-success",
+    statusTextClassName: "text-muted-foreground",
+  },
+  paused: {
+    label: "Paused",
+    dotClassName: "bg-warning",
+    statusTextClassName: "text-warning-foreground",
+  },
+  blocked: {
+    label: "Blocked",
+    dotClassName: "bg-destructive",
+    statusTextClassName: "text-destructive-foreground",
+  },
+  usageLimited: {
+    label: "Usage limited",
+    dotClassName: "bg-warning",
+    statusTextClassName: "text-warning-foreground",
+  },
+  budgetLimited: {
+    label: "Budget limited",
+    dotClassName: "bg-warning",
+    statusTextClassName: "text-warning-foreground",
+  },
+  complete: {
+    label: "Complete",
+    dotClassName: "bg-primary-graph",
+    statusTextClassName: "text-muted-foreground",
+  },
 };
 
 export function formatGoalTokensCompact(value: number): string {
@@ -105,41 +165,116 @@ export function formatGoalElapsed(totalSeconds: number): string {
   return `${Math.max(0, Math.floor(totalSeconds))}s`;
 }
 
-function parseTokenBudgetDraft(draft: string): number | null | undefined {
+/**
+ * Parse a token budget draft: empty means unlimited (`null`), positive integers
+ * or shorthand like `50k` / `1.5M` parse to a positive integer, anything else
+ * returns `undefined`.
+ */
+export function parseGoalTokenBudget(draft: string): number | null | undefined {
   const trimmed = draft.trim();
   if (trimmed.length === 0) {
     return null;
   }
-  const parsed = Number(trimmed.replaceAll(/[_,\s]/gu, ""));
-  if (!Number.isFinite(parsed) || parsed <= 0) {
+  const compact = trimmed.replaceAll(/[_,\s]/gu, "");
+  const match = /^(\d+(?:\.\d+)?)([km])?$/i.exec(compact);
+  if (!match) {
     return undefined;
   }
-  return Math.floor(parsed);
+  const base = Number(match[1]);
+  const suffix = match[2]?.toLowerCase();
+  const multiplier = suffix === "m" ? 1_000_000 : suffix === "k" ? 1_000 : 1;
+  const computed = Math.round(base * multiplier);
+  if (!Number.isFinite(computed) || computed <= 0) {
+    return undefined;
+  }
+  return computed;
+}
+
+export function computeLiveGoalElapsedSeconds(
+  goal: Pick<OrchestrationThreadGoal, "status" | "timeUsedSeconds" | "updatedAt">,
+  nowMs: number,
+  isRunning = true,
+): number {
+  if (goal.status !== "active" || !isRunning) {
+    return Math.max(0, goal.timeUsedSeconds);
+  }
+  const updatedAtMs = Date.parse(goal.updatedAt);
+  if (!Number.isFinite(updatedAtMs)) {
+    return Math.max(0, goal.timeUsedSeconds);
+  }
+  const extraSeconds = Math.max(0, Math.floor((nowMs - updatedAtMs) / 1000));
+  return Math.max(0, goal.timeUsedSeconds) + extraSeconds;
+}
+
+function useLiveGoalElapsedSeconds(
+  goal: Pick<OrchestrationThreadGoal, "status" | "timeUsedSeconds" | "updatedAt"> | null,
+  isRunning: boolean,
+): number {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const shouldTick = goal?.status === "active" && isRunning;
+  const currentElapsed = goal ? computeLiveGoalElapsedSeconds(goal, nowMs, isRunning) : 0;
+
+  useEffect(() => {
+    if (!shouldTick) {
+      return;
+    }
+    const tickIntervalMs = currentElapsed < 60 ? 1_000 : 15_000;
+    const syncNow = () => {
+      if (typeof document !== "undefined" && document.hidden) {
+        return;
+      }
+      setNowMs(Date.now());
+    };
+    const intervalId = window.setInterval(syncNow, tickIntervalMs);
+    const onVisibilityChange = () => {
+      if (!document.hidden) {
+        setNowMs(Date.now());
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [currentElapsed < 60, shouldTick]);
+
+  return currentElapsed;
+}
+
+const TOOLTIP_MAX_CHECK_CHARS = 280;
+
+function truncateTooltipText(text: string, maxChars: number): string {
+  return text.length > maxChars ? `${text.slice(0, maxChars - 1).trimEnd()}…` : text;
 }
 
 /**
  * Compact goal strip above the composer input (Codex and Claude goal mode).
- * One line while collapsed: status dot, objective, progress (tokens used
- * against budget for Codex, checks run for Claude), and elapsed time, with
- * the clear control and, where the provider has it, pause/resume. Expands
- * into a small prefilled editor; `/goal` opens the same editor.
+ * Shows status dot/label, objective, progress (tokens used against budget for
+ * Codex, checks run for Claude), and live elapsed time, with clear and
+ * pause/resume controls. Expands into an inline editor; `/goal` opens it too.
  */
 export function ComposerGoalBar({
   goal,
   waitLabel = null,
   controls,
+  isRunning = false,
   editorOpen,
+  editorFocusField = "objective",
   isDispatching,
   onOpenEditor,
   onCloseEditor,
   onSetGoal,
   onClearGoal,
 }: ComposerGoalBarProps) {
+  const elapsedSeconds = useLiveGoalElapsedSeconds(editorOpen ? null : goal, isRunning);
+
   if (editorOpen) {
     return (
       <ComposerGoalEditor
+        key={goal ? goal.threadId : "new-goal"}
         goal={goal}
         controls={controls}
+        initialFocus={editorFocusField}
         isDispatching={isDispatching}
         onClose={onCloseEditor}
         onSetGoal={onSetGoal}
@@ -158,74 +293,127 @@ export function ComposerGoalBar({
       : goal.status === "paused" || goal.status === "blocked" || goal.status === "usageLimited"
         ? ({ label: "Resume goal", nextStatus: "active", icon: PlayIcon } as const)
         : null;
-  // Claude's evaluator says why the goal is not met yet, or why it is done.
-  const title = [`${presentation.label} goal: ${goal.objective}`, goal.lastCheck]
-    .filter((line) => line !== undefined)
-    .join("\n\n");
+  const showRaiseBudget = goal.status === "budgetLimited" && controls.tokenBudget;
+  const statusLabel =
+    waitLabel !== null ? waitLabel : goal.status !== "active" ? presentation.label : null;
+  const statusLabelClassName =
+    waitLabel !== null ? "text-muted-foreground" : presentation.statusTextClassName;
 
   return (
     <div
       data-composer-goal-bar="true"
-      className="flex min-w-0 items-center gap-2 px-3 py-1.5 text-xs sm:px-4"
+      className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 px-3 py-1.5 text-xs select-none sm:flex-nowrap sm:px-4"
     >
-      {goal.status === "complete" ? (
-        <CheckIcon
-          className="size-3 shrink-0 text-sky-500"
-          aria-hidden="true"
-          data-goal-complete="true"
-        />
-      ) : (
-        <span
-          className={cn("size-1.5 shrink-0 rounded-full", presentation.dotClassName)}
-          title={`Goal ${presentation.label.toLowerCase()}`}
-          aria-hidden="true"
-        />
-      )}
-      <button
-        type="button"
-        className="min-w-0 flex-1 truncate text-left text-foreground/90 hover:text-foreground"
-        title={title}
-        aria-label="Edit goal"
-        onClick={onOpenEditor}
-      >
-        {goal.objective}
-      </button>
-      {waitLabel !== null ? (
-        <span className="shrink-0 text-muted-foreground" data-goal-wait-label="true">
-          {waitLabel}
-        </span>
-      ) : null}
-      <span className="shrink-0 tabular-nums text-muted-foreground">
-        {controls.progress === "checks" ? (
-          formatGoalChecks(goal.checks ?? 0)
+      <div className="flex min-w-0 flex-1 basis-[10rem] items-center gap-2">
+        {goal.status === "complete" ? (
+          <CheckIcon
+            className="size-3 shrink-0 text-primary-graph"
+            aria-label="Goal complete"
+            data-goal-complete="true"
+          />
         ) : (
-          <>
-            {formatGoalTokensCompact(goal.tokensUsed)}
-            {goal.tokenBudget !== null ? ` / ${formatGoalTokensCompact(goal.tokenBudget)}` : null}
-          </>
+          <span
+            className={cn("size-1.5 shrink-0 rounded-full", presentation.dotClassName)}
+            aria-label={`Goal ${presentation.label.toLowerCase()}`}
+            role="img"
+          />
         )}
-      </span>
-      <span className="shrink-0 tabular-nums text-muted-foreground">
-        {formatGoalElapsed(goal.timeUsedSeconds)}
-      </span>
-      {pauseResumeAction ? (
-        <Button
-          size="icon-xs"
-          variant="ghost"
-          aria-label={pauseResumeAction.label}
-          disabled={isDispatching}
-          onClick={() => onSetGoal({ status: pauseResumeAction.nextStatus })}
-        >
-          <pauseResumeAction.icon className="size-3.5" />
-        </Button>
-      ) : null}
-      <GoalClearButton
-        isDispatching={isDispatching}
-        // Clearing a live goal abandons work in flight; clearing a finished
-        // one is just tidying up, so the confirm step only guards live goals.
-        requireConfirm={goal.status !== "complete"}
-        onClearGoal={onClearGoal}
-      />
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <button
+                type="button"
+                className="min-w-0 flex-1 truncate text-left text-foreground hover:text-foreground focus-visible:outline-none focus-visible:underline"
+                aria-label="Edit goal"
+                onClick={() => onOpenEditor("objective")}
+              >
+                {goal.objective}
+              </button>
+            }
+          />
+          <TooltipPopup
+            side="top"
+            align="start"
+            className="max-w-sm whitespace-pre-wrap break-words"
+          >
+            <div className="space-y-1">
+              <div className="font-medium">
+                {presentation.label} goal: {truncateTooltipText(goal.objective, 200)}
+              </div>
+              {goal.lastCheck ? (
+                <div className="text-muted-foreground">
+                  {truncateTooltipText(goal.lastCheck, TOOLTIP_MAX_CHECK_CHARS)}
+                </div>
+              ) : null}
+            </div>
+          </TooltipPopup>
+        </Tooltip>
+      </div>
+      <div className="flex w-full shrink-0 items-center justify-between gap-2 pl-3.5 sm:ml-auto sm:w-auto sm:justify-end sm:pl-0">
+        <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
+          {statusLabel !== null ? (
+            <span
+              className={cn("shrink-0", statusLabelClassName)}
+              data-goal-wait-label={waitLabel !== null ? "true" : undefined}
+              data-goal-status-label="true"
+            >
+              {statusLabel}
+            </span>
+          ) : null}
+          <span className="shrink-0 tabular-nums text-muted-foreground">
+            {controls.progress === "checks" ? (
+              formatGoalChecks(goal.checks ?? 0)
+            ) : (
+              <>
+                {formatGoalTokensCompact(goal.tokensUsed)}
+                {goal.tokenBudget !== null
+                  ? ` / ${formatGoalTokensCompact(goal.tokenBudget)}`
+                  : null}
+              </>
+            )}
+          </span>
+          <span className="shrink-0 tabular-nums text-muted-foreground">
+            {formatGoalElapsed(elapsedSeconds)}
+          </span>
+        </div>
+        <div className="flex shrink-0 items-center gap-0.5">
+          {showRaiseBudget ? (
+            <Button
+              size="xs"
+              variant="ghost"
+              disabled={isDispatching}
+              onClick={() => onOpenEditor("budget")}
+            >
+              Raise budget
+            </Button>
+          ) : null}
+          {pauseResumeAction ? (
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Button
+                    size="icon-xs"
+                    variant="ghost"
+                    aria-label={pauseResumeAction.label}
+                    disabled={isDispatching}
+                    onClick={() => onSetGoal({ status: pauseResumeAction.nextStatus })}
+                  >
+                    <pauseResumeAction.icon className="size-3.5" />
+                  </Button>
+                }
+              />
+              <TooltipPopup side="top">{pauseResumeAction.label}</TooltipPopup>
+            </Tooltip>
+          ) : null}
+          <GoalClearButton
+            isDispatching={isDispatching}
+            // Clearing a live goal abandons work in flight; clearing a finished
+            // one is just tidying up, so the confirm step only guards live goals.
+            requireConfirm={goal.status !== "complete"}
+            onClearGoal={onClearGoal}
+          />
+        </div>
+      </div>
     </div>
   );
 }
@@ -261,6 +449,7 @@ function GoalClearButton({
         variant="destructive-outline"
         aria-label="Confirm clear goal"
         disabled={isDispatching}
+        onPointerDown={(event) => event.preventDefault()}
         onClick={() => {
           setConfirming(false);
           onClearGoal();
@@ -273,34 +462,45 @@ function GoalClearButton({
   }
 
   return (
-    <Button
-      size="icon-xs"
-      variant="ghost"
-      aria-label="Clear goal"
-      className={requireConfirm ? "text-muted-foreground hover:text-destructive-foreground" : ""}
-      disabled={isDispatching}
-      onClick={() => {
-        if (requireConfirm) {
-          setConfirming(true);
-          return;
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <Button
+            size="icon-xs"
+            variant="ghost"
+            aria-label="Clear goal"
+            className={
+              requireConfirm ? "text-muted-foreground hover:text-destructive-foreground" : ""
+            }
+            disabled={isDispatching}
+            onClick={() => {
+              if (requireConfirm) {
+                setConfirming(true);
+                return;
+              }
+              onClearGoal();
+            }}
+          >
+            <XIcon className="size-3.5" />
+          </Button>
         }
-        onClearGoal();
-      }}
-    >
-      <XIcon className="size-3.5" />
-    </Button>
+      />
+      <TooltipPopup side="top">Clear goal</TooltipPopup>
+    </Tooltip>
   );
 }
 
 function ComposerGoalEditor({
   goal,
   controls,
+  initialFocus,
   isDispatching,
   onClose,
   onSetGoal,
 }: {
   readonly goal: OrchestrationThreadGoal | null;
   readonly controls: ThreadGoalControls;
+  readonly initialFocus: GoalEditorFocusField;
   readonly isDispatching: boolean;
   readonly onClose: () => void;
   readonly onSetGoal: (input: ComposerGoalSetInput) => void;
@@ -310,19 +510,30 @@ function ComposerGoalEditor({
     goal?.tokenBudget != null ? String(goal.tokenBudget) : "",
   );
   const objectiveRef = useRef<HTMLTextAreaElement | null>(null);
+  const budgetRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
+    if (initialFocus === "budget" && controls.tokenBudget && budgetRef.current) {
+      budgetRef.current.focus();
+      budgetRef.current.select();
+      return;
+    }
     objectiveRef.current?.focus();
     objectiveRef.current?.setSelectionRange(
       objectiveRef.current.value.length,
       objectiveRef.current.value.length,
     );
-  }, []);
+  }, [controls.tokenBudget, initialFocus]);
 
   const trimmedObjective = objectiveDraft.trim();
-  const tokenBudget = controls.tokenBudget ? parseTokenBudgetDraft(tokenBudgetDraft) : null;
+  const objectiveError = validateGoalObjective(trimmedObjective, controls);
+  const tokenBudget = controls.tokenBudget ? parseGoalTokenBudget(tokenBudgetDraft) : null;
   const tokenBudgetInvalid = tokenBudget === undefined;
-  const canSubmit = trimmedObjective.length > 0 && !tokenBudgetInvalid && !isDispatching;
+  const canSubmit =
+    trimmedObjective.length > 0 && objectiveError === null && !tokenBudgetInvalid && !isDispatching;
+
+  const isImeComposing = (event: React.KeyboardEvent) =>
+    event.nativeEvent.isComposing || event.keyCode === 229;
 
   const submit = () => {
     if (!canSubmit) {
@@ -339,14 +550,17 @@ function ComposerGoalEditor({
     });
   };
 
+  const showCharCount =
+    controls.progress === "checks" && trimmedObjective.length >= CLAUDE_GOAL_MAX_CHARS - 800;
+
   return (
     <div data-composer-goal-editor="true" className="space-y-2 px-3 py-2.5 sm:px-4">
-      <div className="flex items-center gap-2">
-        <span className="text-xs font-medium text-foreground/90">
+      <div className="flex items-center gap-2 select-none">
+        <span className="text-xs font-medium text-foreground">
           {goal ? "Edit goal" : "Set a goal"}
         </span>
         {goal ? (
-          <span className="text-xs text-muted-foreground">
+          <span className={cn("text-xs", STATUS_PRESENTATION[goal.status].statusTextClassName)}>
             {STATUS_PRESENTATION[goal.status].label}
           </span>
         ) : null}
@@ -355,14 +569,27 @@ function ComposerGoalEditor({
           <XIcon className="size-3.5" />
         </Button>
       </div>
+      {goal?.lastCheck ? (
+        <div
+          data-goal-last-check="true"
+          className="surface-group rounded-lg px-2.5 py-1.5 text-xs text-muted-foreground"
+        >
+          <span className="font-medium text-foreground">Last check: </span>
+          {goal.lastCheck}
+        </div>
+      ) : null}
       <Textarea
         ref={objectiveRef}
         size="sm"
         rows={2}
         value={objectiveDraft}
-        placeholder="Objective for the agent to drive toward, e.g. “Get the test suite green and open a PR”"
+        aria-invalid={objectiveError !== null}
+        placeholder='Objective for the agent to drive toward, e.g. "Get the test suite green and open a PR"'
         onChange={(event) => setObjectiveDraft(event.target.value)}
         onKeyDown={(event) => {
+          if (isImeComposing(event)) {
+            return;
+          }
           if (event.key === "Enter" && !event.shiftKey) {
             event.preventDefault();
             submit();
@@ -373,17 +600,30 @@ function ComposerGoalEditor({
           }
         }}
       />
-      <div className="flex items-center gap-2">
+      {objectiveError !== null ? (
+        <p className="text-xs text-destructive-foreground" role="alert">
+          {objectiveError}
+        </p>
+      ) : tokenBudgetInvalid ? (
+        <p className="text-xs text-destructive-foreground" role="alert">
+          Enter a positive token budget, like 50k or 200,000.
+        </p>
+      ) : null}
+      <div className="flex flex-wrap items-center gap-2">
         {controls.tokenBudget ? (
           <Input
+            ref={budgetRef}
             size="sm"
-            inputMode="numeric"
+            inputMode="text"
             value={tokenBudgetDraft}
-            placeholder="Token budget (optional)"
+            placeholder="Token budget, e.g. 50k"
             aria-invalid={tokenBudgetInvalid}
             className="w-44"
             onChange={(event) => setTokenBudgetDraft(event.target.value)}
             onKeyDown={(event) => {
+              if (isImeComposing(event)) {
+                return;
+              }
               if (event.key === "Enter") {
                 event.preventDefault();
                 submit();
@@ -395,7 +635,12 @@ function ComposerGoalEditor({
             }}
           />
         ) : (
-          <span className="text-xs text-muted-foreground">Checked each time the agent stops</span>
+          <span className="text-xs text-muted-foreground select-none">
+            Checked each time the agent stops
+            {showCharCount
+              ? ` · ${trimmedObjective.length.toLocaleString("en-US")} / ${CLAUDE_GOAL_MAX_CHARS.toLocaleString("en-US")}`
+              : null}
+          </span>
         )}
         <span className="min-w-0 flex-1" />
         <Button size="xs" variant="ghost" onClick={onClose}>

@@ -67,6 +67,7 @@ import {
   resolveClaudeConfigDir,
   resolveClaudeHomePath,
 } from "../Drivers/ClaudeHome.ts";
+import { supportsClaudeGoals } from "../Drivers/ClaudeGoals.ts";
 import {
   carryClaudeAccountUsageForward,
   CLAUDE_CODE_OAUTH_TOKEN_ENV,
@@ -85,11 +86,22 @@ const DEFAULT_CLAUDE_MODEL_CAPABILITIES: ModelCapabilities = createModelCapabili
 });
 
 const PROVIDER = ProviderDriverKind.make("claudeAgent");
+const CLAUDE_GOAL_CAPABILITIES = {
+  pause: false,
+  tokenBudget: false,
+  progress: "checks",
+} as const;
+
 const CLAUDE_PRESENTATION = {
   displayName: "Claude",
   showInteractionModeToggle: true,
   supportedRuntimeModes: RUNTIME_MODES,
+  goalCapabilities: CLAUDE_GOAL_CAPABILITIES,
 } as const;
+
+function claudeGoalCapabilitiesForVersion(version: string | null | undefined) {
+  return supportsClaudeGoals(version) ? CLAUDE_GOAL_CAPABILITIES : null;
+}
 /**
  * Models that predate the auto permission mode classifier. Auto mode needs
  * Opus 4.6+ or Sonnet 4.6-class models; the adapter clamps these to
@@ -2143,6 +2155,7 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
           : undefined;
         return buildServerProvider({
           presentation: CLAUDE_PRESENTATION,
+          goalCapabilities: claudeGoalCapabilitiesForVersion(parsedVersion),
           enabled: claudeSettings.enabled,
           checkedAt,
           modelCatalogSource,
@@ -2211,6 +2224,7 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
           : undefined;
       return buildServerProvider({
         presentation: CLAUDE_PRESENTATION,
+        goalCapabilities: claudeGoalCapabilitiesForVersion(parsedVersion),
         enabled: claudeSettings.enabled,
         checkedAt,
         modelCatalogSource,

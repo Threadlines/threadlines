@@ -70,6 +70,7 @@ import { exceedsRuntimeMode, saferRuntimeMode } from "@threadlines/shared/runtim
 import { isOutsideMarked, outsideCeilingDetail, outsideWorkOf } from "../outsideTurns.ts";
 import { settingsChangeNote } from "../../settingsChanges/settingsChangeNotes.ts";
 import { OutsideAgentConnections } from "../../outsideAgents/OutsideAgentConnections.ts";
+import { CLAUDE_GOALS_UPDATE_DETAIL } from "../../provider/Drivers/ClaudeGoals.ts";
 import {
   hasAgentRecords,
   isRoomThread,
@@ -2053,6 +2054,33 @@ const make = Effect.gen(function* () {
     // instance's resume cursor, so a single start both rebinds and tears down
     // the old runtime.
     if (isSeededHandoff) {
+      // Switching to a different provider or account tears down the outgoing
+      // session; its provider-owned goal does not survive on the new session.
+      // Pause it on the outgoing runtime while it is still live, then clear
+      // the thread's projected goal only once the replacement session has
+      // started and bound so a failed handoff does not erase a recoverable goal
+      // (a moved thread's restore handles its own `goalOwed` separately).
+      const shouldClearOutgoingGoalOnHandoff =
+        thread.goal !== null &&
+        (thread.goal.participantId ?? null) === null &&
+        thread.goal.providerInstanceId !== desiredInstanceId &&
+        (thread.moveRestoreOwed ?? null) === null &&
+        thread.historySeedOwed !== true;
+      if (shouldClearOutgoingGoalOnHandoff && thread.goal?.status === "active") {
+        yield* pauseActiveThreadGoalForStop({
+          threadId: sessionKey,
+          projectionSnapshotQuery,
+          providerService,
+          orchestrationEngine,
+        }).pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("provider.goal.pause-before-handoff-failed", {
+              threadId,
+              cause: Cause.pretty(cause),
+            }),
+          ),
+        );
+      }
       // A removed instance can't say which driver it ran; the binding can.
       const projectedProviderName = projectedSession?.providerName ?? undefined;
       const fromDriverKind =
@@ -2089,6 +2117,17 @@ const make = Effect.gen(function* () {
         "handoff",
       );
       yield* bindSessionToThread(handoffSession);
+      if (shouldClearOutgoingGoalOnHandoff) {
+        yield* orchestrationEngine
+          .dispatch({
+            type: "thread.goal.state.set",
+            commandId: serverCommandId("provider-goal-handoff-clear"),
+            threadId,
+            goal: null,
+            createdAt,
+          })
+          .pipe(Effect.ignoreCause({ log: true }));
+      }
       if (shedsOutsideWork)
         yield* shedOutsideWork(thread, participantId, createdAt, handoffSession);
       if (contextSeed !== undefined) {
@@ -4582,6 +4621,29 @@ const make = Effect.gen(function* () {
     }
 
     const session = thread.session;
+    // Pause an active goal (targeting its actual owner in a room) before
+    // interrupting or early-returning so a Codex goal cannot start another turn
+    // after the user pressed Stop.
+    if (thread.goal?.status === "active") {
+      const goalOwnerKey = participantSessionKey(
+        thread.id,
+        thread.goal.participantId ?? sessionSlotParticipantId(session),
+      );
+      yield* pauseActiveThreadGoalForStop({
+        threadId: goalOwnerKey,
+        projectionSnapshotQuery,
+        providerService,
+        orchestrationEngine,
+      }).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("provider.goal.pause-before-turn-interrupt-failed", {
+            threadId: thread.id,
+            cause: Cause.pretty(cause),
+          }),
+        ),
+      );
+    }
+
     if (session.status === "interrupted" && session.activeTurnId === null) {
       yield* expireOpenPendingRequestsForInterruptedTurn({
         threadId: event.payload.threadId,
@@ -4836,13 +4898,23 @@ const make = Effect.gen(function* () {
     }
     // Goals live provider-side, so the thread needs a live session before the
     // goal RPC. Cold threads get their session started (or resumed) here. In a
-    // room the goal belongs to the agent holding the session slot. The
-    // thread's own agent goes to the model the client saved just before the
-    // goal, as a turn would: picking another agent and then setting a goal
-    // hands the thread over first, rather than asking the old agent, which
-    // may not keep goals at all. (Room agents never change agent in place.)
-    const goalHolderId = sessionSlotParticipantId(thread.session);
-    const ownModelSelection = goalHolderId === null ? thread.modelSelection : undefined;
+    // room the goal targets the requested participant, else the current goal's
+    // owner, else the agent holding the session slot. The thread's own agent
+    // goes to the model the client saved just before the goal, as a turn
+    // would: picking another agent and then setting a goal hands the thread
+    // over first, rather than asking the old agent, which may not keep goals
+    // at all. (Room agents never change agent in place.)
+    const goalHolderId =
+      event.payload.participantId !== undefined
+        ? event.payload.participantId
+        : thread.goal?.participantId !== undefined
+          ? thread.goal.participantId
+          : sessionSlotParticipantId(thread.session);
+    // Only let thread.modelSelection switch providers when creating a new goal
+    // (no existing goal). Editing, pausing, or resuming an existing goal must
+    // stay on the session that owns that goal rather than triggering a handoff.
+    const ownModelSelection =
+      goalHolderId === null && thread.goal === null ? thread.modelSelection : undefined;
     // Providers that start the goal's work as a turn of their own (Claude)
     // run it on the model a turn to this agent would use.
     const goalHolderSessionKey = participantSessionKey(event.payload.threadId, goalHolderId);
@@ -4931,6 +5003,7 @@ const make = Effect.gen(function* () {
             summary: "Goal update failed",
             detail: formatFailureDetail(cause),
             turnId: null,
+            failedCommandId: event.commandId,
             createdAt: event.payload.createdAt,
           }),
         ),
@@ -4944,7 +5017,58 @@ const make = Effect.gen(function* () {
     if (!thread) {
       return;
     }
-    const goalHolderId = sessionSlotParticipantId(thread.session);
+    const goalHolderId =
+      event.payload.participantId !== undefined
+        ? event.payload.participantId
+        : thread.goal?.participantId !== undefined
+          ? thread.goal.participantId
+          : sessionSlotParticipantId(thread.session);
+    const recordedGoalInstanceId =
+      thread.goal !== null &&
+      (thread.goal.participantId === undefined || thread.goal.participantId === goalHolderId)
+        ? thread.goal.providerInstanceId
+        : undefined;
+    const holderInstanceId =
+      recordedGoalInstanceId ??
+      (goalHolderId === null
+        ? (thread.session?.participantId ?? null) === null
+          ? (thread.session?.providerInstanceId ?? thread.modelSelection.instanceId)
+          : thread.modelSelection.instanceId
+        : thread.participants.find((entry) => entry.id === goalHolderId)?.modelSelection
+            .instanceId);
+    const capabilitiesLookup =
+      holderInstanceId === undefined
+        ? ({ status: "missing" } as const)
+        : yield* providerService.getCapabilities(holderInstanceId).pipe(
+            Effect.map((capabilities) => ({ status: "ok" as const, capabilities })),
+            Effect.catch((error) =>
+              Effect.succeed(
+                error._tag === "ProviderUnsupportedError"
+                  ? ({ status: "missing" } as const)
+                  : ({ status: "error" as const } as const),
+              ),
+            ),
+          );
+    const holderUnsupported =
+      capabilitiesLookup.status === "missing" ||
+      (capabilitiesLookup.status === "ok" &&
+        capabilitiesLookup.capabilities.threadGoals !== "supported");
+    // A ghost goal left behind on a removed or non-goal provider can still be
+    // cleared out of the thread read model instead of stranding the bar.
+    if (holderUnsupported) {
+      if (thread.goal !== null) {
+        yield* orchestrationEngine
+          .dispatch({
+            type: "thread.goal.state.set",
+            commandId: serverCommandId("provider-goal-clear-unsupported"),
+            threadId: event.payload.threadId,
+            goal: null,
+            createdAt: event.payload.createdAt,
+          })
+          .pipe(Effect.ignoreCause({ log: true }));
+      }
+      return;
+    }
     yield* ensureSessionForThread(event.payload.threadId, event.payload.createdAt, {
       participantId: goalHolderId,
     })
@@ -4956,16 +5080,36 @@ const make = Effect.gen(function* () {
         ),
       )
       .pipe(
-        Effect.catchCause((cause) =>
-          appendProviderFailureActivity({
+        Effect.catchCause((cause) => {
+          const detail = formatFailureDetail(cause);
+          // If the underlying CLI/provider no longer supports goals (for
+          // example Claude downgraded below 2.1.296), clear the stranded
+          // projection rather than leaving an unclearable bar.
+          if (
+            thread.goal !== null &&
+            (detail.includes("does not support thread goals") ||
+              detail.includes(CLAUDE_GOALS_UPDATE_DETAIL))
+          ) {
+            return orchestrationEngine
+              .dispatch({
+                type: "thread.goal.state.set",
+                commandId: serverCommandId("provider-goal-clear-unsupported"),
+                threadId: event.payload.threadId,
+                goal: null,
+                createdAt: event.payload.createdAt,
+              })
+              .pipe(Effect.ignoreCause({ log: true }));
+          }
+          return appendProviderFailureActivity({
             threadId: event.payload.threadId,
             kind: "provider.goal.failed",
             summary: "Goal clear failed",
-            detail: formatFailureDetail(cause),
+            detail,
             turnId: null,
+            failedCommandId: event.commandId,
             createdAt: event.payload.createdAt,
-          }),
-        ),
+          });
+        }),
       );
   });
 
@@ -5665,9 +5809,13 @@ const make = Effect.gen(function* () {
     }
 
     const now = event.payload.createdAt;
-    if (thread.session && thread.session.status !== "stopped") {
+    if (thread.goal?.status === "active") {
+      const goalOwnerKey = participantSessionKey(
+        thread.id,
+        thread.goal.participantId ?? sessionSlotParticipantId(thread.session),
+      );
       yield* pauseActiveThreadGoalForStop({
-        threadId: participantSessionKey(thread.id, sessionSlotParticipantId(thread.session)),
+        threadId: goalOwnerKey,
         projectionSnapshotQuery,
         providerService,
         orchestrationEngine,
@@ -5679,6 +5827,8 @@ const make = Effect.gen(function* () {
           }),
         ),
       );
+    }
+    if (thread.session && thread.session.status !== "stopped") {
       if (thread.voiceActive === true) {
         yield* providerService.realtimeStop!({ threadId: thread.id }).pipe(
           Effect.catchCause((cause) =>

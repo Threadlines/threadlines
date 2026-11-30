@@ -390,8 +390,13 @@ export const pauseActiveGoalsForShutdown = Effect.gen(function* () {
     activeGoalThreads,
     (thread) =>
       pauseActiveThreadGoalForStop({
-        // In a room the goal belongs to the agent holding the session slot.
-        threadId: participantSessionKey(thread.id, thread.session?.participantId ?? null),
+        // In a room the goal belongs to its owning agent (or the slot holder on legacy goals).
+        threadId: participantSessionKey(
+          thread.id,
+          thread.goal?.participantId !== undefined
+            ? thread.goal.participantId
+            : (thread.session?.participantId ?? null),
+        ),
         projectionSnapshotQuery,
         providerService,
         orchestrationEngine,

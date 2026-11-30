@@ -95,6 +95,7 @@ import {
   isRoomWaitChosen,
   ownAgentSession,
   resolveRoomDelivery,
+  resolveRoomRecipient,
   resolveRoomSend,
   roomAgentKey,
   useRoomAgentNames,
@@ -2048,14 +2049,14 @@ export default function ChatView(props: ChatViewProps) {
   // the handoff confirmation (classifyModelSwitch).
   const ownSessionInstanceId = ownAgentSession(activeThread)?.providerInstanceId;
   const ownSessionProvider = ownAgentSession(activeThread)?.provider;
-  const selectedProvider: ProviderDriverKind = useMemo(
+  const selectedProviderSelection = useMemo(
     () =>
       resolveComposerProviderSelection({
         entries: providerInstanceEntries,
         candidates: [selectedProviderByThreadId, ownSessionInstanceId, threadProvider],
         lockedProvider: null,
         fallbackDriverKind: ownSessionProvider ?? ProviderDriverKind.make("codex"),
-      }).driverKind,
+      }),
     [
       ownSessionInstanceId,
       ownSessionProvider,
@@ -2064,21 +2065,67 @@ export default function ChatView(props: ChatViewProps) {
       threadProvider,
     ],
   );
-  // A goal goes to whoever holds the thread's session: in a room, the agent
-  // that worked last; otherwise the thread's own agent, as the next message
-  // would. Its provider decides what the goal bar offers.
-  const goalHolderId = activeThread?.session?.participantId ?? null;
-  const goalHolderModelSelection =
-    goalHolderId === null
-      ? undefined
-      : activeThread?.participants?.find((entry) => entry.id === goalHolderId)?.modelSelection;
-  const goalControls = threadGoalControls(
-    goalHolderId === null
-      ? selectedProvider
-      : providerInstanceEntries.find(
-          (entry) => entry.instanceId === goalHolderModelSelection?.instanceId,
-        )?.driverKind,
+  const selectedProvider: ProviderDriverKind = selectedProviderSelection.driverKind;
+  const selectedProviderEntry = useMemo(
+    () =>
+      providerInstanceEntries.find(
+        (entry) => entry.instanceId === selectedProviderSelection.instanceId,
+      ),
+    [providerInstanceEntries, selectedProviderSelection.instanceId],
   );
+  const activeThreadRefKey = activeThread
+    ? scopedThreadKey(scopeThreadRef(environmentId, activeThread.id))
+    : null;
+  const chosenRoomRecipientId = useRoomRecipientStore((state) =>
+    activeThreadRefKey !== null ? state.chosen[activeThreadRefKey] : undefined,
+  );
+  // In a room, a new `/goal` targets the agent the user is addressing; an
+  // existing goal's bar and actions always follow the agent that owns that goal
+  // (so switching the model picker or addressing another room agent never hides
+  // or misroutes an active goal).
+  const addressedGoalParticipantId =
+    roomsEnabled && activeThread !== undefined && isRoom(activeThread)
+      ? resolveRoomRecipient(activeThread, chosenRoomRecipientId)
+      : null;
+  const addressedGoalEntry =
+    addressedGoalParticipantId === null
+      ? selectedProviderEntry
+      : providerInstanceEntries.find(
+          (entry) =>
+            entry.instanceId ===
+            activeThread?.participants?.find((p) => p.id === addressedGoalParticipantId)
+              ?.modelSelection.instanceId,
+        );
+  const addressedGoalDriver =
+    addressedGoalParticipantId === null ? selectedProvider : addressedGoalEntry?.driverKind;
+  const createGoalControls = threadGoalControls(addressedGoalDriver, addressedGoalEntry?.snapshot);
+  const canCreateGoal = createGoalControls !== null;
+
+  const existingGoal = activeThread?.goal ?? null;
+  const existingGoalOwnerId =
+    existingGoal?.participantId !== undefined
+      ? existingGoal.participantId
+      : (activeThread?.session?.participantId ?? null);
+  const existingGoalOwnerInstanceId =
+    existingGoal?.providerInstanceId ??
+    (existingGoalOwnerId === null
+      ? (ownSessionInstanceId ?? activeThread?.modelSelection.instanceId)
+      : activeThread?.participants?.find((entry) => entry.id === existingGoalOwnerId)
+          ?.modelSelection.instanceId);
+  const existingGoalEntry =
+    existingGoalOwnerInstanceId !== undefined
+      ? providerInstanceEntries.find((entry) => entry.instanceId === existingGoalOwnerInstanceId)
+      : undefined;
+  const existingGoalDriver =
+    existingGoal?.provider ??
+    existingGoalEntry?.driverKind ??
+    (existingGoalOwnerId === null ? (ownSessionProvider ?? selectedProvider) : undefined);
+  const existingGoalControls =
+    existingGoal !== null
+      ? threadGoalControls(existingGoalDriver, existingGoalEntry?.snapshot)
+      : null;
+  const goalControls =
+    existingGoal !== null ? (existingGoalControls ?? createGoalControls) : createGoalControls;
   const phase = derivePhase(activeThread?.session ?? null);
   useEffect(() => {
     if (!shouldRetainThreadDetailSubscription || phase !== "running") {
@@ -5807,15 +5854,42 @@ export default function ChatView(props: ChatViewProps) {
     // `/goal [objective]` submitted as text (the command menu only fires on
     // Enter-selection; typing past it with space must still work). Bare
     // `/goal` opens the editor; trailing text becomes the objective directly.
-    const goalCommand =
+    const parsedGoalCommand =
       composerAttachments.length === 0 &&
       sendableComposerTerminalContexts.length === 0 &&
       sendableTranscriptHighlightContexts.length === 0 &&
-      composerFileSelectionContexts.length === 0 &&
-      goalControls !== null
+      composerFileSelectionContexts.length === 0
         ? parseComposerGoalCommand(trimmed)
         : null;
+    const goalCommand =
+      parsedGoalCommand !== null &&
+      (canCreateGoal ||
+        (parsedGoalCommand.action === "clear" && activeThread.goal !== null) ||
+        (parsedGoalCommand.action === "edit" && goalControls !== null))
+        ? parsedGoalCommand
+        : null;
     if (goalCommand) {
+      if (goalCommand.action === "set") {
+        const goalNeedsWorktree = firstWorkNeedsWorktree({
+          isFirstWork: !isServerThread || activeThread.messages.length === 0,
+          envMode: sendEnvMode,
+          worktreePath: activeThread.worktreePath,
+        });
+        const goalThreadKey = scopedThreadKey(scopeThreadRef(environmentId, activeThread.id));
+        if (
+          (!isServerThread || goalNeedsWorktree) &&
+          (isSendBusy || sendInFlightRef.current || isGoalSettingUpThread(goalThreadKey))
+        ) {
+          toastManager.add(
+            stackedThreadToast({
+              type: "warning",
+              title: "Finish starting this thread first",
+              description: "Wait for thread setup to finish, then send your /goal command again.",
+            }),
+          );
+          return;
+        }
+      }
       promptRef.current = "";
       clearComposerDraftContent(composerDraftTarget);
       composerRef.current?.resetCursorState();
@@ -6834,15 +6908,23 @@ export default function ChatView(props: ChatViewProps) {
   const [goalDispatchingThreadId, setGoalDispatchingThreadId] = useState<ThreadId | null>(null);
   const placementBusy =
     isSendBusy || (activeThread !== undefined && goalDispatchingThreadId === activeThread.id);
-  // Bridges the gap between dispatching a goal and its authoritative state
-  // arriving through the projection stream — without it the bar flickers out
-  // while a brand-new thread materializes (and edits briefly show the stale
-  // pre-edit goal). Each entry remembers the server goal's updatedAt at
-  // dispatch time; the entry clears once the server state advances past that
-  // baseline, or the dispatch fails.
+  // Bridges the gap between dispatching a goal mutation (set, edit, pause,
+  // resume, or clear) and its authoritative state arriving through the
+  // projection stream. Clears once the server goal advances (including to
+  // `null` on clear), when a matching `provider.goal.failed` activity lands,
+  // or after a backstop timeout so a rejected goal never sticks on screen.
   const [optimisticGoals, setOptimisticGoals] = useState<
-    ReadonlyMap<ThreadId, { goal: OrchestrationThreadGoal; baselineUpdatedAt: string | null }>
+    ReadonlyMap<
+      ThreadId,
+      {
+        readonly goal: OrchestrationThreadGoal | null;
+        readonly baselineUpdatedAt: string | null;
+        readonly dispatchedAtMs: number;
+        readonly commandId: string;
+      }
+    >
   >(new Map());
+  const seenGoalFailureActivityIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     const threadId = activeThread?.id;
@@ -6853,19 +6935,84 @@ export default function ChatView(props: ChatViewProps) {
     if (!entry) {
       return;
     }
-    const serverGoal = activeThread?.goal ?? null;
-    const serverAdvanced =
-      serverGoal !== null &&
-      (entry.baselineUpdatedAt === null || serverGoal.updatedAt !== entry.baselineUpdatedAt);
-    if (!serverAdvanced) {
+    const failedActivity = (activeThread?.activities ?? []).findLast((activity) => {
+      if (activity.kind !== "provider.goal.failed") {
+        return false;
+      }
+      const payload =
+        typeof activity.payload === "object" && activity.payload !== null
+          ? (activity.payload as { commandId?: unknown; detail?: unknown })
+          : null;
+      if (typeof payload?.commandId === "string") {
+        return payload.commandId === entry.commandId;
+      }
+      const createdAtMs = Date.parse(activity.createdAt);
+      return Number.isFinite(createdAtMs) && createdAtMs >= entry.dispatchedAtMs - 1_000;
+    });
+    if (failedActivity) {
+      if (!seenGoalFailureActivityIdsRef.current.has(failedActivity.id)) {
+        seenGoalFailureActivityIdsRef.current.add(failedActivity.id);
+        const detail =
+          typeof failedActivity.payload === "object" &&
+          failedActivity.payload !== null &&
+          typeof (failedActivity.payload as { detail?: unknown }).detail === "string"
+            ? (failedActivity.payload as { detail: string }).detail
+            : undefined;
+        toastManager.add(
+          stackedThreadToast({
+            type: "error",
+            title: entry.goal === null ? "Couldn't clear the goal" : "Couldn't update the goal",
+            ...(detail ? { description: detail } : {}),
+          }),
+        );
+      }
+      setOptimisticGoals((current) => {
+        if (current.get(threadId)?.commandId !== entry.commandId) {
+          return current;
+        }
+        const next = new Map(current);
+        next.delete(threadId);
+        return next;
+      });
       return;
     }
-    setOptimisticGoals((current) => {
-      const next = new Map(current);
-      next.delete(threadId);
-      return next;
-    });
-  }, [activeThread?.goal, activeThread?.id, optimisticGoals]);
+
+    const serverGoal = activeThread?.goal ?? null;
+    const serverConfirmed =
+      entry.goal === null
+        ? serverGoal === null
+        : serverGoal === null
+          ? entry.baselineUpdatedAt !== null
+          : (entry.baselineUpdatedAt === null ||
+              serverGoal.updatedAt !== entry.baselineUpdatedAt) &&
+            serverGoal.status === entry.goal.status &&
+            serverGoal.objective === entry.goal.objective &&
+            serverGoal.tokenBudget === entry.goal.tokenBudget;
+    if (serverConfirmed) {
+      setOptimisticGoals((current) => {
+        if (current.get(threadId)?.commandId !== entry.commandId) {
+          return current;
+        }
+        const next = new Map(current);
+        next.delete(threadId);
+        return next;
+      });
+      return;
+    }
+
+    const remainingMs = Math.max(0, entry.dispatchedAtMs + 35_000 - Date.now());
+    const timeoutId = window.setTimeout(() => {
+      setOptimisticGoals((current) => {
+        if (current.get(threadId)?.commandId !== entry.commandId) {
+          return current;
+        }
+        const next = new Map(current);
+        next.delete(threadId);
+        return next;
+      });
+    }, remainingMs);
+    return () => window.clearTimeout(timeoutId);
+  }, [activeThread?.activities, activeThread?.goal, activeThread?.id, optimisticGoals]);
 
   const onSetThreadGoal = useCallback(
     async (input: ComposerGoalSetInput) => {
@@ -6899,31 +7046,56 @@ export default function ChatView(props: ChatViewProps) {
       ) {
         return;
       }
-      const existingGoal = activeThread.goal ?? null;
+      const currentGoal = activeThread.goal ?? null;
+      // Editing/pausing/resuming an existing goal targets the agent that owns
+      // it; creating a new goal targets the agent the user is addressing.
+      const targetParticipantId =
+        currentGoal !== null
+          ? currentGoal.participantId !== undefined
+            ? currentGoal.participantId
+            : (activeThread.session?.participantId ?? null)
+          : addressedGoalParticipantId;
+      const goalCommandId = newCommandId();
       // The composer picker's selection lives in composer state until a send;
-      // goals must honor it the same way the send path does, or the goal's
-      // session starts on the thread's stale (often default) model.
+      // goals on the thread's own agent must honor it the same way the send
+      // path does, or the goal's session starts on the thread's stale model.
       const goalModelSelection =
         composerRef.current?.getSendContext().selectedModelSelection ?? activeThread.modelSelection;
-      const optimisticObjective = input.objective ?? existingGoal?.objective;
+      const optimisticObjective = input.objective ?? currentGoal?.objective;
       if (optimisticObjective !== undefined) {
         const nowIso = new Date().toISOString();
+        const dispatchedAtMs = Date.now();
         setOptimisticGoals((current) => {
           const next = new Map(current);
           next.set(threadId, {
-            baselineUpdatedAt: existingGoal?.updatedAt ?? null,
+            baselineUpdatedAt: currentGoal?.updatedAt ?? null,
+            dispatchedAtMs,
+            commandId: goalCommandId,
             goal: {
               threadId,
               objective: optimisticObjective,
-              status: input.status ?? existingGoal?.status ?? "active",
+              status: input.status ?? currentGoal?.status ?? "active",
               tokenBudget:
                 input.tokenBudget !== undefined
                   ? input.tokenBudget
-                  : (existingGoal?.tokenBudget ?? null),
-              tokensUsed: existingGoal?.tokensUsed ?? 0,
-              timeUsedSeconds: existingGoal?.timeUsedSeconds ?? 0,
-              createdAt: existingGoal?.createdAt ?? nowIso,
+                  : (currentGoal?.tokenBudget ?? null),
+              tokensUsed: currentGoal?.tokensUsed ?? 0,
+              timeUsedSeconds: currentGoal?.timeUsedSeconds ?? 0,
+              createdAt: currentGoal?.createdAt ?? nowIso,
               updatedAt: nowIso,
+              ...(currentGoal?.checks !== undefined ? { checks: currentGoal.checks } : {}),
+              ...(currentGoal?.lastCheck !== undefined ? { lastCheck: currentGoal.lastCheck } : {}),
+              participantId: targetParticipantId,
+              ...(currentGoal?.providerInstanceId !== undefined
+                ? { providerInstanceId: currentGoal.providerInstanceId }
+                : targetParticipantId === null
+                  ? { providerInstanceId: goalModelSelection.instanceId }
+                  : {}),
+              ...(currentGoal?.provider !== undefined
+                ? { provider: currentGoal.provider }
+                : addressedGoalDriver !== undefined
+                  ? { provider: addressedGoalDriver }
+                  : {}),
             },
           });
           return next;
@@ -6931,7 +7103,7 @@ export default function ChatView(props: ChatViewProps) {
       }
       const dropOptimisticGoal = () =>
         setOptimisticGoals((current) => {
-          if (!current.has(threadId)) {
+          if (current.get(threadId)?.commandId !== goalCommandId) {
             return current;
           }
           const next = new Map(current);
@@ -6997,7 +7169,10 @@ export default function ChatView(props: ChatViewProps) {
                   : null,
             })
           : undefined;
-        if (isServerThread) {
+        // Only save the composer picker's model onto the thread when creating
+        // a new goal for the thread's own agent; mutating an existing goal must
+        // stay on the provider that owns it rather than handing over mid-goal.
+        if (isServerThread && currentGoal === null && targetParticipantId === null) {
           await persistThreadSettingsForNextTurn({
             threadId,
             createdAt: new Date().toISOString(),
@@ -7009,11 +7184,12 @@ export default function ChatView(props: ChatViewProps) {
         }
         await api.orchestration.dispatchCommand({
           type: "thread.goal.set",
-          commandId: newCommandId(),
+          commandId: goalCommandId,
           threadId,
           ...(input.objective !== undefined ? { objective: input.objective } : {}),
           ...(input.status !== undefined ? { status: input.status } : {}),
           ...(input.tokenBudget !== undefined ? { tokenBudget: input.tokenBudget } : {}),
+          ...(roomsEnabled && isRoom(activeThread) ? { participantId: targetParticipantId } : {}),
           ...(bootstrap !== undefined ? { bootstrap } : {}),
           createdAt: new Date().toISOString(),
         });
@@ -7034,12 +7210,15 @@ export default function ChatView(props: ChatViewProps) {
       activeThread,
       activeProject,
       activeThreadBranch,
+      addressedGoalDriver,
+      addressedGoalParticipantId,
       draftRoomCreateFields,
       environmentId,
       isSendBusy,
       isServerThread,
       persistThreadSettingsForNextTurn,
       queryClient,
+      roomsEnabled,
       runtimeMode,
       sendEnvMode,
     ],
@@ -7047,8 +7226,19 @@ export default function ChatView(props: ChatViewProps) {
 
   const onClearThreadGoal = useCallback(async () => {
     // Goals only exist on server threads now that setting one materializes
-    // the thread immediately.
-    if (!activeThread || !isServerThread) {
+    // the thread immediately. Still drop any pending optimistic goal if cleared
+    // while a draft setup is in flight.
+    if (!activeThread) {
+      return;
+    }
+    const threadId = activeThread.id;
+    if (!isServerThread) {
+      setOptimisticGoals((current) => {
+        if (!current.has(threadId)) return current;
+        const next = new Map(current);
+        next.delete(threadId);
+        return next;
+      });
       return;
     }
     const api = readEnvironmentApi(environmentId);
@@ -7056,16 +7246,38 @@ export default function ChatView(props: ChatViewProps) {
       addComputerNotConnectedNotice({ environmentId, failure: "Couldn't clear the goal" });
       return;
     }
-    const threadId = activeThread.id;
+    const clearCommandId = newCommandId();
+    const currentGoal = activeThread.goal ?? null;
+    setOptimisticGoals((current) => {
+      const next = new Map(current);
+      next.set(threadId, {
+        baselineUpdatedAt: currentGoal?.updatedAt ?? null,
+        dispatchedAtMs: Date.now(),
+        commandId: clearCommandId,
+        goal: null,
+      });
+      return next;
+    });
     setGoalDispatchingThreadId(threadId);
     try {
       await api.orchestration.dispatchCommand({
         type: "thread.goal.clear",
-        commandId: newCommandId(),
+        commandId: clearCommandId,
         threadId,
+        ...(currentGoal?.participantId !== undefined
+          ? { participantId: currentGoal.participantId }
+          : {}),
         createdAt: new Date().toISOString(),
       });
     } catch (error) {
+      setOptimisticGoals((current) => {
+        if (current.get(threadId)?.commandId !== clearCommandId) {
+          return current;
+        }
+        const next = new Map(current);
+        next.delete(threadId);
+        return next;
+      });
       toastManager.add(
         failureNotice({
           title: "Couldn't clear the goal",
@@ -7076,6 +7288,57 @@ export default function ChatView(props: ChatViewProps) {
       setGoalDispatchingThreadId((current) => (current === threadId ? null : current));
     }
   }, [activeThread, environmentId, isServerThread]);
+
+  const activeOptimisticGoalEntry =
+    activeThread !== undefined ? optimisticGoals.get(activeThread.id) : undefined;
+  const effectiveThreadGoal =
+    activeOptimisticGoalEntry !== undefined
+      ? activeOptimisticGoalEntry.goal
+      : (activeThread?.goal ?? null);
+  const canToggleGoalPause =
+    effectiveThreadGoal !== null &&
+    goalControls?.pause === true &&
+    (effectiveThreadGoal.status === "active" ||
+      effectiveThreadGoal.status === "paused" ||
+      effectiveThreadGoal.status === "blocked" ||
+      effectiveThreadGoal.status === "usageLimited");
+  useCommandHandlers({
+    "thread.goal.edit": activeThread !== undefined &&
+      (canCreateGoal || goalControls !== null) && {
+        title: effectiveThreadGoal !== null ? "Edit goal" : "Set goal",
+        afterFocusReturns: true,
+        run: () => {
+          composerRef.current?.openGoalEditor("objective");
+        },
+      },
+    "thread.goal.togglePause": canToggleGoalPause && {
+      title: effectiveThreadGoal.status === "active" ? "Pause goal" : "Resume goal",
+      run: () => {
+        void onSetThreadGoal({
+          status: effectiveThreadGoal.status === "active" ? "paused" : "active",
+        });
+      },
+    },
+    "thread.goal.clear": effectiveThreadGoal !== null &&
+      isServerThread && {
+        run: () => {
+          void (async () => {
+            if (effectiveThreadGoal.status !== "complete") {
+              const localApi = readLocalApi();
+              if (localApi) {
+                const confirmed = await localApi.dialogs.confirm(
+                  `Clear goal "${effectiveThreadGoal.objective}"?`,
+                );
+                if (!confirmed) {
+                  return;
+                }
+              }
+            }
+            await onClearThreadGoal();
+          })();
+        },
+      },
+  });
 
   const onCompactContext = useCallback(async () => {
     if (!activeThread || contextCompactDisabledReason !== null) {
@@ -9359,13 +9622,14 @@ export default function ChatView(props: ChatViewProps) {
                     onStopBackgroundWork={composerHandlers.onStopBackgroundWork}
                     onCompactContext={composerHandlers.onCompactContext}
                     goalControls={goalControls}
+                    canCreateGoal={canCreateGoal}
                     goalDispatching={
                       activeThread !== undefined && goalDispatchingThreadId === activeThread.id
                     }
                     optimisticGoal={
-                      activeThread !== undefined
-                        ? (optimisticGoals.get(activeThread.id)?.goal ?? null)
-                        : null
+                      activeOptimisticGoalEntry !== undefined
+                        ? activeOptimisticGoalEntry.goal
+                        : undefined
                     }
                     onSetThreadGoal={composerHandlers.onSetThreadGoal}
                     onClearThreadGoal={composerHandlers.onClearThreadGoal}

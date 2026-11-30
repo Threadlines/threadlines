@@ -1048,6 +1048,7 @@ function mapThreadShell(
     roomSideRole: roomSideRole(thread),
     pendingSettingsChange: thread.pendingSettingsChange,
     pendingSecretRequest: thread.pendingSecretRequest,
+    goalStatus: thread.goal?.status ?? null,
     ...sidebarLineage(shell),
   };
   return {
@@ -1215,6 +1216,7 @@ function toSidebarThreadSummary(
     roomSideRole: roomSideRole(thread),
     pendingSettingsChange: settingsChangePending(thread),
     pendingSecretRequest: secretRequestPending(thread),
+    goalStatus: thread.goal?.status ?? null,
     ...sidebarLineage({
       ...threadLineage(thread),
       ...childRequestCounts(thread),
@@ -1493,6 +1495,7 @@ function sidebarThreadSummariesEqual(
     (left.pendingSettingsChange ?? false) === (right.pendingSettingsChange ?? false) &&
     (left.pendingSecretRequest ?? false) === (right.pendingSecretRequest ?? false) &&
     (left.pendingScheduleApproval ?? false) === (right.pendingScheduleApproval ?? false) &&
+    (left.goalStatus ?? null) === (right.goalStatus ?? null) &&
     (left.queuedFollowUpCount ?? 0) === (right.queuedFollowUpCount ?? 0) &&
     scheduledRunsEqual(left.scheduledRun, right.scheduledRun) &&
     worktreeOriginsEqual(left.worktreeOrigin, right.worktreeOrigin) &&
@@ -1724,7 +1727,11 @@ function threadGoalsEqual(
     left.timeUsedSeconds === right.timeUsedSeconds &&
     left.updatedAt === right.updatedAt &&
     left.checks === right.checks &&
-    left.lastCheck === right.lastCheck
+    left.lastCheck === right.lastCheck &&
+    left.waitPause === right.waitPause &&
+    left.participantId === right.participantId &&
+    left.providerInstanceId === right.providerInstanceId &&
+    left.provider === right.provider
   );
 }
 

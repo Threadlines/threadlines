@@ -6,6 +6,7 @@ import type {
   ServerProviderAccountUsage,
   ServerProviderAuth,
   ServerProviderDetection,
+  ServerProviderGoalCapabilities,
   ServerProviderSessionCommands,
   ServerProviderSkill,
   ServerProviderSlashCommand,
@@ -70,6 +71,8 @@ export interface ServerProviderPresentation {
   // Runtime modes this driver honors natively; absent means the legacy
   // three-mode set. See `ServerProvider.supportedRuntimeModes`.
   readonly supportedRuntimeModes?: ReadonlyArray<RuntimeMode>;
+  /** Default `/goal` capabilities for this driver, when fixed across versions. */
+  readonly goalCapabilities?: ServerProviderGoalCapabilities | null;
 }
 
 export type ServerProviderDraft = Omit<ServerProvider, "instanceId" | "driver">;
@@ -298,9 +301,15 @@ export function buildServerProvider(input: {
   slashCommands?: ReadonlyArray<ServerProviderSlashCommand>;
   skills?: ReadonlyArray<ServerProviderSkill>;
   probe: ProviderProbeResult;
+  /** Override the driver's default `/goal` capabilities (for example version-gated Claude). */
+  goalCapabilities?: ServerProviderGoalCapabilities | null;
   /** What a filesystem-only look found; kept only while the instance is turned off. */
   detection?: ServerProviderDetection;
 }): ServerProviderDraft {
+  const resolvedGoalCapabilities =
+    input.goalCapabilities !== undefined
+      ? input.goalCapabilities
+      : (input.presentation.goalCapabilities ?? null);
   const versionAdvisory = input.driver
     ? createProviderVersionAdvisory({
         driver: input.driver,
@@ -337,6 +346,7 @@ export function buildServerProvider(input: {
     skills: [...(input.skills ?? [])],
     ...(versionAdvisory ? { versionAdvisory } : {}),
     ...(!input.enabled && input.detection ? { detection: input.detection } : {}),
+    goalCapabilities: resolvedGoalCapabilities,
   };
 }
 

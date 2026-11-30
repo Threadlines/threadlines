@@ -582,15 +582,19 @@ describe("ProviderCommandReactor", () => {
       forgetNativeSession: () => Effect.void,
       dropResumeCursor,
       noteHistoryDelivered,
-      getCapabilities: (_provider) =>
-        Effect.succeed({
+      getCapabilities: (provider) => {
+        const raw = String(provider);
+        return Effect.succeed({
           sessionModelSwitch: input?.sessionModelSwitch ?? "in-session",
           activeTurnSteering: input?.activeTurnSteering ?? "supported",
           checkBacks: input?.checkBacks ?? "supported",
+          threadGoals:
+            raw.startsWith("codex") || raw.startsWith("claude") ? "supported" : "unsupported",
           ...(input?.nativeThreadFork !== undefined
             ? { nativeThreadFork: input.nativeThreadFork }
             : {}),
-        }),
+        });
+      },
       getInstanceInfo: (instanceId) => {
         const raw = String(instanceId);
         if (input?.removedInstanceIds?.includes(raw)) {
@@ -5918,6 +5922,212 @@ describe("ProviderCommandReactor", () => {
       | ProviderSessionStartInput
       | undefined;
     expect(restart?.providerInstanceId).toBe(ProviderInstanceId.make("codex"));
+  });
+
+  it("pauses an active goal when interrupting a turn so it cannot start another turn", async () => {
+    const harness = await createHarness();
+    const now = "2026-01-01T00:00:00.000Z";
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make("cmd-turn-start-interrupt-goal"),
+        threadId: ThreadId.make("thread-1"),
+        message: {
+          messageId: asMessageId("user-msg-interrupt-goal"),
+          role: "user",
+          text: "work on the goal",
+          attachments: [],
+        },
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "gpt-6-astra",
+        },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        createdAt: now,
+      }),
+    );
+    await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.goal.state.set",
+        commandId: CommandId.make("cmd-goal-active-before-interrupt"),
+        threadId: ThreadId.make("thread-1"),
+        goal: {
+          threadId: ThreadId.make("thread-1"),
+          objective: "Keep the suite green",
+          status: "active",
+          tokenBudget: 100_000,
+          tokensUsed: 1_000,
+          timeUsedSeconds: 15,
+          createdAt: now,
+          updatedAt: now,
+        },
+        createdAt: now,
+      }),
+    );
+    harness.pauseThreadGoalForStop.mockImplementationOnce(() =>
+      Effect.succeed({
+        objective: "Keep the suite green",
+        status: "paused",
+        tokenBudget: 100_000,
+        tokensUsed: 1_000,
+        timeUsedSeconds: 15,
+        createdAt: now,
+        updatedAt: "2026-01-01T00:00:01.000Z",
+      }),
+    );
+
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.turn.interrupt",
+        commandId: CommandId.make("cmd-interrupt-pauses-goal"),
+        threadId: ThreadId.make("thread-1"),
+        createdAt: now,
+      }),
+    );
+
+    await waitFor(() => harness.interruptTurn.mock.calls.length === 1);
+    expect(harness.pauseThreadGoalForStop).toHaveBeenCalledWith({
+      threadId: ThreadId.make("thread-1"),
+    });
+    await waitFor(async () => {
+      const readModel = await harness.readModel();
+      return (
+        readModel.threads.find((entry) => entry.id === ThreadId.make("thread-1"))?.goal?.status ===
+        "paused"
+      );
+    });
+  });
+
+  it("pauses and clears the outgoing goal during a seeded cross-provider handoff", async () => {
+    const harness = await createHarness();
+    const now = "2026-01-01T00:00:00.000Z";
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make("cmd-turn-start-codex-handoff"),
+        threadId: ThreadId.make("thread-1"),
+        message: {
+          messageId: asMessageId("user-msg-codex-handoff"),
+          role: "user",
+          text: "start on codex",
+          attachments: [],
+        },
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "gpt-6-astra",
+        },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        createdAt: now,
+      }),
+    );
+    await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.goal.state.set",
+        commandId: CommandId.make("cmd-goal-before-handoff"),
+        threadId: ThreadId.make("thread-1"),
+        goal: {
+          threadId: ThreadId.make("thread-1"),
+          objective: "Finish migration",
+          status: "active",
+          tokenBudget: 50_000,
+          tokensUsed: 500,
+          timeUsedSeconds: 10,
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          provider: ProviderDriverKind.make("codex"),
+          createdAt: now,
+          updatedAt: now,
+        },
+        createdAt: now,
+      }),
+    );
+
+    // Switching to another provider starts a seeded handoff and clears the old goal.
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make("cmd-turn-start-opencode-handoff"),
+        threadId: ThreadId.make("thread-1"),
+        message: {
+          messageId: asMessageId("user-msg-opencode-handoff"),
+          role: "user",
+          text: "take over on opencode",
+          attachments: [],
+        },
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("opencode"),
+          model: "opencode-default",
+        },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        createdAt: "2026-01-01T00:00:05.000Z",
+      }),
+    );
+
+    await waitFor(() => harness.sendTurn.mock.calls.length === 2);
+    expect(harness.pauseThreadGoalForStop).toHaveBeenCalledWith({
+      threadId: ThreadId.make("thread-1"),
+    });
+    const readModel = await harness.readModel();
+    expect(readModel.threads.find((entry) => entry.id === ThreadId.make("thread-1"))?.goal).toBe(
+      null,
+    );
+  });
+
+  it("clears a ghost goal out of the thread read model when its provider does not support goals", async () => {
+    const harness = await createHarness();
+    const now = "2026-01-01T00:00:00.000Z";
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.meta.update",
+        commandId: CommandId.make("cmd-switch-to-unsupported"),
+        threadId: ThreadId.make("thread-1"),
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("opencode"),
+          model: "opencode-default",
+        },
+      }),
+    );
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.goal.state.set",
+        commandId: CommandId.make("cmd-ghost-goal"),
+        threadId: ThreadId.make("thread-1"),
+        goal: {
+          threadId: ThreadId.make("thread-1"),
+          objective: "Stale goal",
+          status: "paused",
+          tokenBudget: null,
+          tokensUsed: 0,
+          timeUsedSeconds: 0,
+          createdAt: now,
+          updatedAt: now,
+        },
+        createdAt: now,
+      }),
+    );
+
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.goal.clear",
+        commandId: CommandId.make("cmd-clear-ghost-goal"),
+        threadId: ThreadId.make("thread-1"),
+        createdAt: "2026-01-01T00:00:02.000Z",
+      }),
+    );
+
+    await waitFor(async () => {
+      const readModel = await harness.readModel();
+      return (
+        readModel.threads.find((entry) => entry.id === ThreadId.make("thread-1"))?.goal === null
+      );
+    });
+    expect(harness.clearThreadGoal).not.toHaveBeenCalled();
   });
 
   it("processes commands for different threads concurrently", async () => {

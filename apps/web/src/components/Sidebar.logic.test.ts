@@ -855,6 +855,42 @@ describe("resolveThreadStatusPill", () => {
       pulse: false,
     });
   });
+
+  it("surfaces blocked and budget-limited goals in the sidebar status pill", () => {
+    expect(
+      resolveThreadStatusPill({
+        thread: {
+          ...baseThread,
+          goalStatus: "blocked",
+          session: {
+            ...baseThread.session,
+            status: "ready",
+            orchestrationStatus: "ready",
+          },
+        },
+      }),
+    ).toMatchObject({
+      label: "Goal Blocked",
+      pulse: false,
+    });
+
+    expect(
+      resolveThreadStatusPill({
+        thread: {
+          ...baseThread,
+          goalStatus: "budgetLimited",
+          session: {
+            ...baseThread.session,
+            status: "ready",
+            orchestrationStatus: "ready",
+          },
+        },
+      }),
+    ).toMatchObject({
+      label: "Goal Budget",
+      pulse: false,
+    });
+  });
 });
 
 function makeProject(overrides: Partial<Project> = {}): Project {
