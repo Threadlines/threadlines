@@ -1275,7 +1275,10 @@ const GRAPH_INITIAL_LIMIT = 24;
 const GRAPH_LOAD_MORE_INCREMENT = 24;
 const COMMIT_GRAPH_COUNT_FORMATTER = new Intl.NumberFormat();
 const BRANCH_MENU_REF_LIMIT = 14;
-const SOURCE_CONTROL_STATUS_REFRESH_INTERVAL_MS = 5_000;
+// Working-tree edits outside `.git/` aren't reported by `.git/` watchers; poll
+// modestly while open and rely on focus/visibility/watcher/turn-end refreshes
+// for immediate updates without hammering `git status` on Windows.
+const SOURCE_CONTROL_STATUS_REFRESH_INTERVAL_MS = 15_000;
 const COMMIT_MESSAGE_EDITOR_TRANSITION_MS = 160;
 const DEFAULT_CHANGES_PANEL_HEIGHT = 150;
 // Changes is the actionable half of the split, so it gets the larger share

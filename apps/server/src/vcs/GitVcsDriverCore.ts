@@ -110,6 +110,11 @@ const LEFTOVER_WORKTREE_REMOVE_DELAY = Duration.millis(250);
  * git command, and a removal killed halfway leaves a half-deleted checkout.
  */
 const WORKTREE_REMOVE_TIMEOUT_MS = 5 * 60_000;
+/**
+ * How long one `git worktree add` may run. Checking out a large repository on
+ * Windows NTFS under Defender scanning can easily exceed the 30s default.
+ */
+const WORKTREE_CREATE_TIMEOUT_MS = 5 * 60_000;
 /** Checkouts inspected at once while listing worktree statuses. */
 const WORKTREE_STATUS_CONCURRENCY = 4;
 /** Folder checks for `git worktree list` entries; each is one cheap stat. */
@@ -1604,6 +1609,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const fetchArgs = [
       "--git-dir",
       gitCommonDir,
+      "-c",
+      "gc.auto=0",
       "fetch",
       GIT_FETCH_NO_WRITE_FETCH_HEAD,
       "--quiet",
@@ -1781,6 +1788,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         const branchArgs = [
           "--git-dir",
           gitCommonDir,
+          "-c",
+          "gc.auto=0",
           "fetch",
           GIT_FETCH_NO_WRITE_FETCH_HEAD,
           "--quiet",
@@ -2529,23 +2538,33 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         fileStatMap.set(entry.path, existing);
       }
     }
+    const untrackedPaths: string[] = [];
     for (const [filePath, change] of changedFilesByPath) {
       if (
-        fileStatMap.has(filePath) ||
-        change.indexStatus !== null ||
-        change.worktreeStatus !== "untracked"
+        !fileStatMap.has(filePath) &&
+        change.indexStatus === null &&
+        change.worktreeStatus === "untracked"
       ) {
-        continue;
+        untrackedPaths.push(filePath);
       }
-
-      const insertionsForUntrackedFile = yield* readUntrackedTextInsertions(filePath);
-      if (insertionsForUntrackedFile <= 0) {
-        continue;
+    }
+    if (untrackedPaths.length > 0) {
+      const untrackedInsertions = yield* Effect.forEach(
+        untrackedPaths,
+        (filePath) =>
+          readUntrackedTextInsertions(filePath).pipe(
+            Effect.map((count) => [filePath, count] as const),
+          ),
+        { concurrency: 16 },
+      );
+      for (const [filePath, insertionsForUntrackedFile] of untrackedInsertions) {
+        if (insertionsForUntrackedFile <= 0) {
+          continue;
+        }
+        const existing = ensureFileStat(filePath);
+        existing.insertions += insertionsForUntrackedFile;
+        existing.unstagedInsertions += insertionsForUntrackedFile;
       }
-
-      const existing = ensureFileStat(filePath);
-      existing.insertions += insertionsForUntrackedFile;
-      existing.unstagedInsertions += insertionsForUntrackedFile;
     }
 
     let insertions = 0;
@@ -4333,9 +4352,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     cwd: string,
     branch: string,
     freshenedBaseRefs: Map<string, string>,
+    reads?: StatusReads,
   ) =>
     Effect.gen(function* () {
-      const baseRef = yield* resolveBaseBranchForNoUpstream(cwd, branch);
+      const baseRef = yield* resolveBaseBranchForNoUpstream(cwd, branch, reads);
       if (!baseRef) {
         return null;
       }
@@ -4563,12 +4583,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     cwd: string,
     branch: string | null,
     freshenedBaseRefs: Map<string, string>,
+    reads?: StatusReads,
   ): Effect.Effect<BranchShipping> =>
     Effect.gen(function* () {
       if (branch === null) {
         return UNKNOWN_BRANCH_SHIPPING;
       }
-      const baseRef = yield* resolveShippingBaseRef(cwd, branch, freshenedBaseRefs);
+      const baseRef = yield* resolveShippingBaseRef(cwd, branch, freshenedBaseRefs, reads);
       if (!baseRef) {
         return UNKNOWN_BRANCH_SHIPPING;
       }
@@ -4660,6 +4681,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const mainRealPath = mainWorktreePath === null ? null : yield* realPathOrSelf(mainWorktreePath);
     const managedRoot = yield* realPathOrSelf(worktreesDir);
     const freshenedBaseRefs = new Map<string, string>();
+    // Share repo-level config/remote/ref reads across all worktrees in this
+    // listing instead of re-spawning git config/symbolic-ref per worktree.
+    const sharedStatusReads =
+      input.statuses === false ? undefined : yield* makeStatusReads(input.cwd);
 
     const worktrees = yield* Effect.forEach(
       registrations,
@@ -4718,18 +4743,24 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           }
           // A registration git would prune has lost its `.git` link, so
           // `git status` there would read whatever repository encloses it.
-          const changedFileCount = registration.prunable
-            ? null
-            : yield* readWorktreeChangedFileCount(registration.path);
-          const lastCommitAt = registration.prunable
-            ? null
-            : yield* readWorktreeLastCommitAt(registration.path);
-          // Branches are shared by every checkout, so the repository answers
-          // for all of them, including a half-deleted one.
-          const shipping = yield* readBranchShipping(
-            input.cwd,
-            registration.branch,
-            freshenedBaseRefs,
+          const [changedFileCount, lastCommitAt, shipping] = yield* Effect.all(
+            [
+              registration.prunable
+                ? Effect.succeed(null)
+                : readWorktreeChangedFileCount(registration.path),
+              registration.prunable
+                ? Effect.succeed(null)
+                : readWorktreeLastCommitAt(registration.path),
+              // Branches are shared by every checkout, so the repository answers
+              // for all of them, including a half-deleted one.
+              readBranchShipping(
+                input.cwd,
+                registration.branch,
+                freshenedBaseRefs,
+                sharedStatusReads,
+              ),
+            ],
+            { concurrency: "unbounded" },
           );
           return {
             path: registration.path,
@@ -5271,6 +5302,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const addOptions = {
       fallbackErrorMessage: "git worktree add failed",
       env: { LC_ALL: "C" },
+      timeoutMs: WORKTREE_CREATE_TIMEOUT_MS,
     };
     // What's here already, so a failed add takes back only what it made. Anything
     // that can't be read counts as already here.

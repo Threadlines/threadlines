@@ -36,6 +36,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { HttpClient } from "effect/http";
 import { ChildProcessSpawner } from "effect/process";
+import { resolveCommandPath } from "@threadlines/shared/shell";
 import { usageLimitFromAccountUsage } from "@threadlines/shared/usageLimits";
 
 import { makeClaudeTextGeneration } from "../../textGeneration/ClaudeTextGeneration.ts";
@@ -114,7 +115,11 @@ const UNCLASSIFIED_ERROR_PROBE_MIN_INTERVAL_MS = 15_000;
  * interval's timer starts before the first check finishes. Within one check
  * the same probe answers both the account and the usage question.
  */
-const CAPABILITIES_PROBE_TTL = Duration.minutes(4);
+// On Windows, spawning a full Claude Code SDK session is noticeably heavier
+// (process creation + Defender inspection), so reuse successful capability
+// probes across 3 scheduled ticks (~15m) instead of re-spawning every 5m.
+const CAPABILITIES_PROBE_TTL =
+  process.platform === "win32" ? Duration.minutes(14) : Duration.minutes(4);
 // A probe or usage check that brought nothing back is asked again soon.
 const FAILED_PROBE_TTL = Duration.seconds(30);
 // Claude's usage report reads a week of transcripts, and it moves slowly: one
@@ -493,12 +498,25 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv> = {
         const candidates: string[] = [];
         const hasSeparator = launch.executable.includes("/") || launch.executable.includes("\\");
         if (hasSeparator) {
-          candidates.push(
-            launch.cwd ? path.resolve(launch.cwd, launch.executable) : launch.executable,
-          );
+          const target = launch.cwd
+            ? path.resolve(launch.cwd, launch.executable)
+            : launch.executable;
+          const resolved =
+            process.platform === "win32"
+              ? resolveCommandPath(target, { platform: "win32", env: launch.environment })
+              : null;
+          candidates.push(resolved ?? target);
+        } else if (process.platform === "win32") {
+          const resolved = resolveCommandPath(launch.executable, {
+            platform: "win32",
+            env: launch.environment,
+          });
+          if (resolved !== null) {
+            candidates.push(resolved);
+          }
         } else {
           const pathEnv = launch.environment.PATH ?? launch.environment.Path ?? "";
-          for (const dir of pathEnv.split(path.sep === "\\" ? ";" : ":")) {
+          for (const dir of pathEnv.split(":")) {
             if (dir.length > 0) {
               candidates.push(path.join(dir, launch.executable));
             }

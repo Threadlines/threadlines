@@ -25,7 +25,7 @@ import * as Path from "effect/Path";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
-import { hideWindowsConsole } from "@threadlines/shared/childProcess";
+import { hideWindowsConsole, makeCommandWithShell } from "@threadlines/shared/childProcess";
 import { withUsualCommandLookup } from "@threadlines/shared/windowsCommandLookup";
 import { planCliSpawn } from "../../cliSpawn.ts";
 import { deleteEnvVars, readEnvVar } from "../ProviderInstanceEnvironment.ts";
@@ -1817,13 +1817,15 @@ export interface ClaudeLaunchTarget {
  * sign-in, so stopping it is safe; one that ignores the stop is killed a
  * second later, so a session start never waits on it for long.
  */
-export const readClaudeLaunchVersion = (launch: ClaudeLaunchTarget) =>
-  spawnAndCollect(
+export const readClaudeLaunchVersion = (launch: ClaudeLaunchTarget) => {
+  const spawn = planCliSpawn(launch.executable, ["--version"], launch.environment);
+  return spawnAndCollect(
     launch.executable,
-    ChildProcess.make(
-      launch.executable,
-      ["--version"],
+    makeCommandWithShell(
+      spawn.command,
+      spawn.args,
       hideWindowsConsole({
+        ...spawn.options,
         env: launch.environment,
         ...(launch.cwd !== undefined ? { cwd: launch.cwd } : {}),
         forceKillAfter: "1 second",
@@ -1838,6 +1840,7 @@ export const readClaudeLaunchVersion = (launch: ClaudeLaunchTarget) =>
     ),
     Effect.orElseSucceed(() => undefined),
   );
+};
 
 /**
  * Copy of `environment` without any token/API-key overrides, so a spawned CLI

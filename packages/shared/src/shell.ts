@@ -10,6 +10,73 @@ const SHELL_ENV_NAME_PATTERN = /^[A-Z0-9_]+$/;
 const WINDOWS_PATH_DELIMITER = ";";
 const POSIX_PATH_DELIMITER = ":";
 const WINDOWS_SHELL_CANDIDATES = ["pwsh.exe", "powershell.exe"] as const;
+const WINDOWS_REG_QUERY_TIMEOUT_MS = 2_000;
+
+export const WINDOWS_REGISTRY_PATH_KEYS = [
+  "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment",
+  "HKCU\\Environment",
+] as const;
+
+export function resolveWindowsRegExecutable(env: NodeJS.ProcessEnv = process.env): string {
+  const systemRoot = env.SystemRoot ?? env.SYSTEMROOT ?? env.windir ?? "C:\\Windows";
+  return `${systemRoot}\\System32\\reg.exe`;
+}
+
+/** Extracts the `Path` registry value from `reg.exe query <key> /v Path` output. */
+export function parseWindowsRegistryPathOutput(output: string): string | undefined {
+  for (const rawLine of output.split(/\r?\n/)) {
+    const match = rawLine.match(/^\s*Path\s+REG_(?:EXPAND_)?SZ\s+(.+)$/i);
+    if (match?.[1]) {
+      const value = match[1].trim();
+      if (value.length > 0) return value;
+    }
+  }
+  return undefined;
+}
+
+/** Expands `%VAR%` references against `env` (case-insensitive), matching Windows environment expansion. */
+export function expandWindowsEnvVars(value: string, env: NodeJS.ProcessEnv): string {
+  if (!value.includes("%")) return value;
+  const lookup = new Map<string, string>();
+  for (const [key, entry] of Object.entries(env)) {
+    if (entry !== undefined) {
+      lookup.set(key.toUpperCase(), entry);
+    }
+  }
+  return value.replace(
+    /%([^%]+)%/g,
+    (match, name: string) => lookup.get(name.toUpperCase()) ?? match,
+  );
+}
+
+/**
+ * Reads the persisted Machine and User `Path` values directly via `reg.exe`
+ * (~25 ms) instead of spawning PowerShell (~600 ms+).
+ */
+export async function readWindowsRegistryPathAsync(
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<string | undefined> {
+  const regExe = resolveWindowsRegExecutable(env);
+  const readKey = (key: string) =>
+    new Promise<string | undefined>((resolve) => {
+      execFileAsync(
+        regExe,
+        ["query", key, "/v", "Path"],
+        { encoding: "utf8", timeout: WINDOWS_REG_QUERY_TIMEOUT_MS, windowsHide: true },
+        (error, stdout) => {
+          if (error) {
+            resolve(undefined);
+            return;
+          }
+          const raw = parseWindowsRegistryPathOutput(stdout);
+          resolve(raw ? expandWindowsEnvVars(raw, env) : undefined);
+        },
+      );
+    });
+
+  const [machinePath, userPath] = await Promise.all(WINDOWS_REGISTRY_PATH_KEYS.map(readKey));
+  return mergePathValues(machinePath, userPath, "win32");
+}
 
 type ExecFileSyncLike = (
   file: string,
@@ -315,6 +382,13 @@ export async function readEnvironmentFromWindowsShellAsync(
   if (names.length === 0) {
     return {};
   }
+  if (!options.loadProfile && names.length === 1 && names[0] === "PATH") {
+    const regPath = await readWindowsRegistryPathAsync();
+    if (regPath) {
+      const merged = mergePathValues(readEnvPath(process.env), regPath, "win32");
+      return merged ? { PATH: merged } : {};
+    }
+  }
   const args = windowsEnvironmentProbeArgs(names, options);
   for (const candidate of WINDOWS_SHELL_CANDIDATES) {
     const shell = resolveCommandOutsideWorkingFolder(candidate);
@@ -408,12 +482,14 @@ function resolveCommandCandidates(
   command: string,
   platform: NodeJS.Platform,
   windowsPathExtensions: ReadonlyArray<string>,
+  caseInsensitiveFs = false,
 ): ReadonlyArray<string> {
   if (platform !== "win32") return [command];
   const extension = pathForPlatform(platform).extname(command);
   const normalizedExtension = extension.toUpperCase();
 
   if (extension.length > 0 && windowsPathExtensions.includes(normalizedExtension)) {
+    if (caseInsensitiveFs) return [command];
     const commandWithoutExtension = command.slice(0, -extension.length);
     return Array.from(
       new Set([
@@ -427,7 +503,9 @@ function resolveCommandCandidates(
   const candidates: string[] = [];
   for (const candidateExtension of windowsPathExtensions) {
     candidates.push(`${command}${candidateExtension.toLowerCase()}`);
-    candidates.push(`${command}${candidateExtension}`);
+    if (!caseInsensitiveFs) {
+      candidates.push(`${command}${candidateExtension}`);
+    }
   }
   return Array.from(new Set(candidates));
 }
@@ -490,13 +568,31 @@ export type CommandPathResolver = (command: string) => string | null;
  * directory costs tens of thousands of stat calls for a list of editors, over
  * a second of blocked event loop.
  */
-export function makeCommandPathResolver(
-  options: CommandAvailabilityOptions = {},
+function dedupePathEntries(rawPath: string, platform: NodeJS.Platform): ReadonlyArray<string> {
+  const entries: string[] = [];
+  const seen = new Set<string>();
+  for (const rawEntry of rawPath.split(pathDelimiterForPlatform(platform))) {
+    const entry = stripWrappingQuotes(rawEntry.trim());
+    if (entry.length === 0) continue;
+    if (platform === "win32" && !WindowsPath.isAbsolute(entry)) continue;
+    const key = platform === "win32" ? entry.toLowerCase() : entry;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    entries.push(entry);
+  }
+  return entries;
+}
+
+function makeCommandPathResolverInternal(
+  options: CommandAvailabilityOptions,
+  singleLookup: boolean,
 ): CommandPathResolver {
   const platform = options.platform ?? process.platform;
   const env = options.env ?? process.env;
   const fileSystem = options.fileSystem ?? defaultCommandFileSystem;
   const windowsPathExtensions = platform === "win32" ? resolveWindowsPathExtensions(env) : [];
+  const realWindowsHost =
+    options.fileSystem === undefined && platform === "win32" && process.platform === "win32";
   // The default filesystem always uses the host's path syntax. Platform overrides are
   // also used by cross-platform callers and tests against real host temp directories.
   // An injected filesystem models the target platform instead (for example, Windows
@@ -506,24 +602,34 @@ export function makeCommandPathResolver(
   // whatever is started, which is often a project; skip those, as Windows does
   // not look in the working folder for the server's commands either
   // (@threadlines/shared/windowsCommandLookup).
-  const pathEntries = resolvePathEnvironmentVariable(env)
-    .split(pathDelimiterForPlatform(platform))
-    .map((entry) => stripWrappingQuotes(entry.trim()))
-    .filter((entry) => entry.length > 0 && (platform !== "win32" || WindowsPath.isAbsolute(entry)));
-  const listDirectory = platform === "win32" ? fileSystem.listDirectory : undefined;
+  const pathEntries = dedupePathEntries(resolvePathEnvironmentVariable(env), platform);
+  // Directory listing pays off when resolving a batch of commands (e.g. editor
+  // discovery) against one PATH. For a single lookup on real Windows NTFS,
+  // probing a handful of case-insensitive stat paths directly avoids reading
+  // thousands of entries in System32 on every call.
+  const listDirectory =
+    platform === "win32" && !(singleLookup && realWindowsHost)
+      ? fileSystem.listDirectory
+      : undefined;
   const directoryNames = new Map<string, ReadonlySet<string> | null>();
   const mayHold = (directoryPath: string, name: string): boolean => {
     if (!listDirectory) return true;
-    let names = directoryNames.get(directoryPath);
+    const key = platform === "win32" ? directoryPath.toLowerCase() : directoryPath;
+    let names = directoryNames.get(key);
     if (names === undefined) {
       names = readDirectoryNames(listDirectory, directoryPath);
-      directoryNames.set(directoryPath, names);
+      directoryNames.set(key, names);
     }
     return names === null || names.has(name.toLowerCase());
   };
 
   return (command) => {
-    const commandCandidates = resolveCommandCandidates(command, platform, windowsPathExtensions);
+    const commandCandidates = resolveCommandCandidates(
+      command,
+      platform,
+      windowsPathExtensions,
+      realWindowsHost,
+    );
 
     if (command.includes("/") || command.includes("\\")) {
       for (const candidate of commandCandidates) {
@@ -547,11 +653,17 @@ export function makeCommandPathResolver(
   };
 }
 
+export function makeCommandPathResolver(
+  options: CommandAvailabilityOptions = {},
+): CommandPathResolver {
+  return makeCommandPathResolverInternal(options, false);
+}
+
 export function resolveCommandPath(
   command: string,
   options: CommandAvailabilityOptions = {},
 ): string | null {
-  return makeCommandPathResolver(options)(command);
+  return makeCommandPathResolverInternal(options, true)(command);
 }
 
 export function isCommandAvailable(

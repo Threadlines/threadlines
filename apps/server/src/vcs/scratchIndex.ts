@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import { renameWithWindowsRetry } from "../atomicWrite.ts";
 
 /**
  * Private index files Threadlines stages into, by way of `GIT_INDEX_FILE`.
@@ -261,11 +262,22 @@ export const makeScratchIndexes = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const gitVersionCache = new Map<string, string>();
+  const gitGlobalAttrCache = new Map<string, string>();
   const gitSystemAttrCache = new Map<string, string>();
   const gitExecPathCache = new Map<string, ReadonlyArray<string>>();
+  // Above this folder count, filter non-existent .gitattributes candidates via
+  // one in-memory `git check-ignore` call instead of opening thousands of
+  // missing files on NTFS.
+  const DIRECT_GITATTRIBUTES_FOLDER_LIMIT = 32;
 
   const binaryCacheKey = (env: NodeJS.ProcessEnv): string =>
     `${env.PATH ?? process.env.PATH ?? ""}\0${env.GIT_EXEC_PATH ?? process.env.GIT_EXEC_PATH ?? ""}`;
+
+  const globalAttrCacheKey = (
+    env: NodeJS.ProcessEnv,
+    configuredAttributesFile: string | undefined,
+  ): string =>
+    `${binaryCacheKey(env)}\0${env.HOME ?? process.env.HOME ?? ""}\0${env.USERPROFILE ?? process.env.USERPROFILE ?? ""}\0${env.XDG_CONFIG_HOME ?? process.env.XDG_CONFIG_HOME ?? ""}\0${env.GIT_CONFIG_GLOBAL ?? process.env.GIT_CONFIG_GLOBAL ?? ""}\0${configuredAttributesFile ?? ""}`;
 
   const systemAttrCacheKey = (env: NodeJS.ProcessEnv): string =>
     `${binaryCacheKey(env)}\0${env.GIT_ATTR_NOSYSTEM ?? process.env.GIT_ATTR_NOSYSTEM ?? ""}\0${env.GIT_CONFIG_NOSYSTEM ?? process.env.GIT_CONFIG_NOSYSTEM ?? ""}\0${env.GIT_CONFIG_SYSTEM ?? process.env.GIT_CONFIG_SYSTEM ?? ""}`;
@@ -329,42 +341,53 @@ export const makeScratchIndexes = Effect.gen(function* () {
         );
       const cachedVersion = gitVersionCache.get(binKey);
       const cachedSystemVar = gitSystemAttrCache.get(sysKey);
-      const [versionText, globalVar, systemVar, configListing, treeListing, fileListing] =
-        yield* Effect.all(
-          [
-            cachedVersion !== undefined
-              ? Effect.succeed(cachedVersion)
-              : input.git(["version"], input.env).pipe(
-                  Effect.flatMap(completeOutput),
-                  Effect.map((stdout) => stdout.trim()),
-                  Effect.tap((value) =>
-                    Effect.sync(() => {
-                      gitVersionCache.set(binKey, value);
-                    }),
-                  ),
+      const [versionText, systemVar, configListing, treeListing, fileListing] = yield* Effect.all(
+        [
+          cachedVersion !== undefined
+            ? Effect.succeed(cachedVersion)
+            : input.git(["version"], input.env).pipe(
+                Effect.flatMap(completeOutput),
+                Effect.map((stdout) => stdout.trim()),
+                Effect.tap((value) =>
+                  Effect.sync(() => {
+                    gitVersionCache.set(binKey, value);
+                  }),
                 ),
-            gitVar("GIT_ATTR_GLOBAL"),
-            cachedSystemVar !== undefined
-              ? Effect.succeed(cachedSystemVar)
-              : gitVar("GIT_ATTR_SYSTEM").pipe(
-                  Effect.tap((value) =>
-                    Effect.sync(() => {
-                      gitSystemAttrCache.set(sysKey, value);
-                    }),
-                  ),
+              ),
+          cachedSystemVar !== undefined
+            ? Effect.succeed(cachedSystemVar)
+            : gitVar("GIT_ATTR_SYSTEM").pipe(
+                Effect.tap((value) =>
+                  Effect.sync(() => {
+                    gitSystemAttrCache.set(sysKey, value);
+                  }),
                 ),
-            input.git(["config", "-z", "--list"], input.env),
-            input.tree === null
-              ? Effect.succeed({ stdout: "" })
-              : input.git(["ls-tree", "-r", "-z", "--full-tree", input.tree], input.env, {
-                  maxOutputBytes: LISTING_MAX_OUTPUT_BYTES,
-                }),
-            listUntracked(input, listingEnv),
-          ],
-          { concurrency: "unbounded" },
-        );
+              ),
+          input.git(["config", "-z", "--list"], input.env),
+          input.tree === null
+            ? Effect.succeed({ stdout: "" })
+            : input.git(["ls-tree", "-r", "-z", "--full-tree", input.tree], input.env, {
+                maxOutputBytes: LISTING_MAX_OUTPUT_BYTES,
+              }),
+          listUntracked(input, listingEnv),
+        ],
+        { concurrency: "unbounded" },
+      );
 
       const initialSettings = parseConfigList(yield* completeOutput(configListing));
+      const configuredGlobalAttr = lastValue(initialSettings, "core.attributesfile")?.[1];
+      const globalKey = globalAttrCacheKey(input.env, configuredGlobalAttr);
+      const cachedGlobalVar = gitGlobalAttrCache.get(globalKey);
+      const globalVar =
+        cachedGlobalVar !== undefined
+          ? cachedGlobalVar
+          : yield* gitVar("GIT_ATTR_GLOBAL").pipe(
+              Effect.tap((value) =>
+                Effect.sync(() => {
+                  gitGlobalAttrCache.set(globalKey, value);
+                }),
+              ),
+            );
       const treeEntries = parseEntries(yield* completeOutput(treeListing), 2);
       // `ls-files --others` names a nested repository by its folder, `sub/`.
       const untrackedFiles = splitNul(yield* completeOutput(fileListing)).map((file) =>
@@ -376,10 +399,60 @@ export const makeScratchIndexes = Effect.gen(function* () {
           indexedAttributes.set(path.join(input.toplevel, entry.path), entry.oid);
         }
       }
-      const inTreeAttributes = foldersOf([
-        ...treeEntries.map((entry) => entry.path),
-        ...untrackedFiles,
-      ]).map((folder) => path.join(input.toplevel, folder, ".gitattributes"));
+      const allFolders = foldersOf([...treeEntries.map((entry) => entry.path), ...untrackedFiles]);
+      let inTreeAttributes: ReadonlyArray<string>;
+      if (allFolders.length <= DIRECT_GITATTRIBUTES_FOLDER_LIMIT) {
+        inTreeAttributes = allFolders.map((folder) =>
+          path.join(input.toplevel, folder, ".gitattributes"),
+        );
+      } else {
+        // Tracked .gitattributes are already in `indexedAttributes`, and
+        // untracked non-ignored ones are already in `untrackedFiles`. Only a
+        // gitignored .gitattributes in another folder could exist on disk
+        // without appearing in either list.
+        const knownAttrRelPaths = new Set<string>([".gitattributes"]);
+        for (const entry of treeEntries) {
+          if (entry.path === ".gitattributes" || entry.path.endsWith("/.gitattributes")) {
+            knownAttrRelPaths.add(entry.path);
+          }
+        }
+        for (const file of untrackedFiles) {
+          if (file === ".gitattributes" || file.endsWith("/.gitattributes")) {
+            knownAttrRelPaths.add(file);
+          }
+        }
+        const remainingRelPaths = allFolders
+          .map((folder) => (folder.length === 0 ? ".gitattributes" : `${folder}/.gitattributes`))
+          .filter((relPath) => !knownAttrRelPaths.has(relPath));
+        let ignoredAttrRelPaths: ReadonlyArray<string> | null = [];
+        if (remainingRelPaths.length > 0) {
+          const checkResult = yield* input
+            .git(["check-ignore", "--no-index", "-z", "--stdin"], input.env, {
+              stdin: joinNul(remainingRelPaths),
+              allowNonZeroExit: true,
+              maxOutputBytes: LISTING_MAX_OUTPUT_BYTES,
+            })
+            .pipe(Effect.orElseSucceed(() => null));
+          if (
+            checkResult === null ||
+            checkResult.stdoutTruncated === true ||
+            (checkResult.exitCode !== undefined &&
+              checkResult.exitCode !== 0 &&
+              checkResult.exitCode !== 1)
+          ) {
+            // Fall back to checking every folder if check-ignore fails or truncates.
+            ignoredAttrRelPaths = null;
+          } else {
+            ignoredAttrRelPaths = splitNul(checkResult.stdout);
+          }
+        }
+        inTreeAttributes =
+          ignoredAttrRelPaths === null
+            ? allFolders.map((folder) => path.join(input.toplevel, folder, ".gitattributes"))
+            : Array.from(new Set([...knownAttrRelPaths, ...ignoredAttrRelPaths])).map((relPath) =>
+                path.join(input.toplevel, relPath),
+              );
+      }
 
       // Git reads relative paths from its own working directory.
       const globalFiles =
@@ -807,7 +880,9 @@ export const makeScratchIndexes = Effect.gen(function* () {
           return yield* input.use(env);
         }
         // Last writer wins; any index built under these rules is a valid cache.
-        yield* fileSystem.rename(indexPath, path.join(gitDir, cacheName)).pipe(Effect.ignore);
+        yield* renameWithWindowsRetry(fileSystem, indexPath, path.join(gitDir, cacheName)).pipe(
+          Effect.ignore,
+        );
         yield* removeOtherCaches(gitDir, cacheName);
         return result;
       }).pipe(Effect.ensuring(removeIndex));

@@ -86,16 +86,22 @@ export function resolveCompileCacheRoot(input: {
  * failures: the cache is only an optimization. Resolves once it is done.
  */
 export async function pruneCompileCacheFolders(root: string, currentFolder: string): Promise<void> {
-  let siblings: Array<{ readonly path: string; readonly usedAt: number }>;
+  let entries: ReadonlyArray<NodeFS.Dirent>;
   try {
-    siblings = NodeFS.readdirSync(root, { withFileTypes: true })
-      .filter((entry) => entry.isDirectory() && entry.name !== currentFolder)
-      .map((entry) => {
-        const path = NodePath.join(root, entry.name);
-        return { path, usedAt: NodeFS.statSync(path).mtimeMs };
-      });
+    entries = await NodeFS.promises.readdir(root, { withFileTypes: true });
   } catch {
     return;
+  }
+  const siblings: Array<{ readonly path: string; readonly usedAt: number }> = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.name === currentFolder) continue;
+    const entryPath = NodePath.join(root, entry.name);
+    try {
+      const stat = await NodeFS.promises.stat(entryPath);
+      siblings.push({ path: entryPath, usedAt: stat.mtimeMs });
+    } catch {
+      // Ignore vanished entries.
+    }
   }
   siblings.sort((left, right) => right.usedAt - left.usedAt);
   await Promise.all(

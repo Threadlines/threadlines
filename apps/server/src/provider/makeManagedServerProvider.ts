@@ -19,6 +19,8 @@ import { ServerSettingsError } from "@threadlines/contracts";
  * (for version-advisory polling when the app stays open for hours/days).
  */
 const SCHEDULED_ENRICHMENT_INTERVAL_MS = 60 * 60 * 1000;
+/** Bounds boot-time provider probe stampedes across instances (matches ProviderRegistry manual refresh). */
+const BOOT_PROBE_SEMAPHORE = Semaphore.makeUnsafe(3);
 
 interface ProviderSnapshotState {
   readonly snapshot: ServerProvider;
@@ -388,10 +390,9 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
     ),
   ).pipe(Effect.forkScoped);
 
-  yield* applySnapshot(initialSettings, { forceRefresh: true }).pipe(
-    Effect.ignoreCause({ log: true }),
-    Effect.forkScoped,
-  );
+  yield* BOOT_PROBE_SEMAPHORE.withPermits(1)(
+    applySnapshot(initialSettings, { forceRefresh: true }),
+  ).pipe(Effect.ignoreCause({ log: true }), Effect.forkScoped);
 
   return {
     get maintenanceCapabilities() {

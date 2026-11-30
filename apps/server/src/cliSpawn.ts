@@ -4,6 +4,7 @@ import { win32 as WindowsPath } from "node:path";
 import {
   defaultCommandFileSystem,
   makeCommandPathResolver,
+  resolveCommandPath,
   type CommandFileSystem,
 } from "@threadlines/shared/shell";
 
@@ -154,6 +155,51 @@ export interface CliSpawnPlan {
  * A command that resolves to nothing is spawned as given: through cmd.exe when
  * it names a batch file, else without a shell.
  */
+interface CachedCliTarget {
+  readonly resolved: string;
+  readonly resolvedStatKey: string;
+  readonly nodeScript: NodeScriptLaunch | null;
+  readonly nodeStatKey: string | null;
+  readonly scriptStatKey: string | null;
+}
+
+const CLI_SPAWN_CACHE_MAX_ENTRIES = 128;
+const cliSpawnCache = new Map<string, CachedCliTarget>();
+
+function readFileStatKey(filePath: string): string | null {
+  try {
+    const stat = statSync(filePath);
+    return stat.isFile() ? `${stat.size}:${stat.mtimeMs}` : null;
+  } catch {
+    return null;
+  }
+}
+
+function readEnvCaseInsensitive(env: NodeJS.ProcessEnv, name: string): string {
+  const direct = env[name];
+  if (direct !== undefined) return direct;
+  const upper = name.toUpperCase();
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toUpperCase() === upper && value !== undefined) return value;
+  }
+  return "";
+}
+
+function planFromResolvedTarget(
+  target: string,
+  nodeScript: NodeScriptLaunch | null,
+  args: ReadonlyArray<string>,
+): CliSpawnPlan {
+  if (!WINDOWS_BATCH_EXTENSIONS.has(WindowsPath.extname(target).toLowerCase())) {
+    return { command: target, args, options: {} };
+  }
+  if (nodeScript !== null) {
+    return { command: nodeScript.node, args: [...nodeScript.args, ...args], options: {} };
+  }
+  const commandLine = [quoteWindowsShellArg(target), ...args.map(quoteWindowsShellArg)].join(" ");
+  return { command: commandLine, args: [], options: { shell: true } };
+}
+
 export function planCliSpawn(
   command: string,
   args: ReadonlyArray<string>,
@@ -163,28 +209,72 @@ export function planCliSpawn(
   const platform = options.platform ?? process.platform;
   if (platform !== "win32") return { command, args, options: {} };
 
+  const useHostCache = options.fileSystem === undefined && process.platform === "win32";
+  const cacheKey = useHostCache
+    ? `${command}\0${readEnvCaseInsensitive(env, "PATH")}\0${readEnvCaseInsensitive(env, "PATHEXT")}`
+    : null;
+  if (cacheKey !== null) {
+    const cached = cliSpawnCache.get(cacheKey);
+    if (cached !== undefined) {
+      const currentTargetKey = readFileStatKey(cached.resolved);
+      const nodeOk =
+        cached.nodeScript === null ||
+        (cached.nodeStatKey !== null &&
+          cached.scriptStatKey !== null &&
+          readFileStatKey(cached.nodeScript.node) === cached.nodeStatKey &&
+          readFileStatKey(cached.nodeScript.args.at(-1) ?? "") === cached.scriptStatKey);
+      if (currentTargetKey !== null && currentTargetKey === cached.resolvedStatKey && nodeOk) {
+        return planFromResolvedTarget(cached.resolved, cached.nodeScript, args);
+      }
+      cliSpawnCache.delete(cacheKey);
+    }
+  }
+
   const fileSystem = options.fileSystem ?? defaultCliSpawnFileSystem;
-  const resolverFor = (pathEnv: NodeJS.ProcessEnv) =>
-    makeCommandPathResolver({
-      platform,
-      env: pathEnv,
-      ...(options.fileSystem ? { fileSystem: options.fileSystem } : {}),
-    });
-  const resolveCommand = resolverFor(env);
+  const resolveSingle = (targetCommand: string, pathEnv: NodeJS.ProcessEnv) =>
+    options.fileSystem
+      ? makeCommandPathResolver({ platform, env: pathEnv, fileSystem: options.fileSystem })(
+          targetCommand,
+        )
+      : resolveCommandPath(targetCommand, { platform, env: pathEnv });
   // A command named with its extension means exactly that file, whatever PATHEXT lists.
   const extension = WindowsPath.extname(command);
   const resolved = extension
-    ? resolverFor({ ...env, PATHEXT: extension })(command)
-    : resolveCommand(command);
+    ? resolveSingle(command, { ...env, PATHEXT: extension })
+    : resolveSingle(command, env);
   const target = resolved ?? command;
   if (!WINDOWS_BATCH_EXTENSIONS.has(WindowsPath.extname(target).toLowerCase())) {
+    if (cacheKey !== null && resolved !== null) {
+      const resolvedStatKey = readFileStatKey(resolved);
+      if (resolvedStatKey !== null) {
+        if (cliSpawnCache.size >= CLI_SPAWN_CACHE_MAX_ENTRIES) cliSpawnCache.clear();
+        cliSpawnCache.set(cacheKey, {
+          resolved,
+          resolvedStatKey,
+          nodeScript: null,
+          nodeStatKey: null,
+          scriptStatKey: null,
+        });
+      }
+    }
     return { command: target, args, options: {} };
   }
   const nodeScript =
-    resolved === null ? null : readNpmNodeShim(resolved, resolveCommand, fileSystem);
-  if (nodeScript !== null) {
-    return { command: nodeScript.node, args: [...nodeScript.args, ...args], options: {} };
+    resolved === null
+      ? null
+      : readNpmNodeShim(resolved, (cmd) => resolveSingle(cmd, env), fileSystem);
+  if (cacheKey !== null && resolved !== null) {
+    const resolvedStatKey = readFileStatKey(resolved);
+    if (resolvedStatKey !== null) {
+      if (cliSpawnCache.size >= CLI_SPAWN_CACHE_MAX_ENTRIES) cliSpawnCache.clear();
+      cliSpawnCache.set(cacheKey, {
+        resolved,
+        resolvedStatKey,
+        nodeScript,
+        nodeStatKey: nodeScript ? readFileStatKey(nodeScript.node) : null,
+        scriptStatKey: nodeScript ? readFileStatKey(nodeScript.args.at(-1) ?? "") : null,
+      });
+    }
   }
-  const commandLine = [quoteWindowsShellArg(target), ...args.map(quoteWindowsShellArg)].join(" ");
-  return { command: commandLine, args: [], options: { shell: true } };
+  return planFromResolvedTarget(target, nodeScript, args);
 }

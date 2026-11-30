@@ -4,6 +4,33 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schedule from "effect/Schedule";
 
+const isWindowsTransientRenameError = (error: { readonly cause?: unknown }): boolean => {
+  const cause = error.cause;
+  return (
+    typeof cause === "object" &&
+    cause !== null &&
+    "code" in cause &&
+    (cause.code === "EPERM" || cause.code === "EACCES" || cause.code === "EBUSY")
+  );
+};
+
+/**
+ * Renames `oldPath` to `newPath`, retrying briefly on Windows transient
+ * `EPERM` / `EACCES` / `EBUSY` errors caused by concurrent readers or AV scans.
+ */
+export const renameWithWindowsRetry = (
+  fs: FileSystem.FileSystem,
+  oldPath: string,
+  newPath: string,
+) =>
+  fs.rename(oldPath, newPath).pipe(
+    Effect.retry({
+      times: 10,
+      schedule: Schedule.spaced("50 millis"),
+      while: isWindowsTransientRenameError,
+    }),
+  );
+
 /**
  * Replaces `filePath` with `contents` in one step: readers see the old file or
  * the new one, never a part. `mode` sets the new file's permissions (0o600
@@ -35,20 +62,6 @@ export const writeFileStringAtomically = (input: {
       );
       // Windows readers and virus scanners can briefly block replacement.
       // Retry the rename while keeping both the old file and completed temp file.
-      yield* fs.rename(tempPath, input.filePath).pipe(
-        Effect.retry({
-          times: 10,
-          schedule: Schedule.spaced("50 millis"),
-          while: (error) => {
-            const cause = error.cause;
-            return (
-              typeof cause === "object" &&
-              cause !== null &&
-              "code" in cause &&
-              (cause.code === "EPERM" || cause.code === "EACCES" || cause.code === "EBUSY")
-            );
-          },
-        }),
-      );
+      yield* renameWithWindowsRetry(fs, tempPath, input.filePath);
     }),
   );

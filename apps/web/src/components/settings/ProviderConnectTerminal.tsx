@@ -58,10 +58,20 @@ export function ProviderConnectTerminal({
       onResizeRef.current(activeTerminal.cols, activeTerminal.rows);
     };
 
+    let fitFrame: number | null = null;
+    let resizeTimer: number | null = null;
     const refit = () => {
-      if (disposed) return;
-      fitAddon.fit();
-      pushSize(terminal);
+      if (disposed || fitFrame !== null) return;
+      fitFrame = window.requestAnimationFrame(() => {
+        fitFrame = null;
+        if (disposed) return;
+        fitAddon.fit();
+        if (resizeTimer !== null) window.clearTimeout(resizeTimer);
+        resizeTimer = window.setTimeout(() => {
+          resizeTimer = null;
+          if (!disposed) pushSize(terminal);
+        }, 80);
+      });
     };
     const resizeObserver = new ResizeObserver(refit);
     resizeObserver.observe(mount);
@@ -82,6 +92,8 @@ export function ProviderConnectTerminal({
     return () => {
       disposed = true;
       writeRef.current = null;
+      if (fitFrame !== null) window.cancelAnimationFrame(fitFrame);
+      if (resizeTimer !== null) window.clearTimeout(resizeTimer);
       resizeObserver.disconnect();
       stopFollowingTheme();
       dataSubscription.dispose();
