@@ -1,10 +1,11 @@
 import type {
   EnvironmentId,
+  ProviderInstanceId,
   ProviderSubagentTranscriptResult,
   ThreadId,
 } from "@threadlines/contracts";
-import { ArrowLeftIcon, BotIcon, XIcon } from "lucide-react";
-import { useCallback, useState } from "react";
+import { ArrowUpIcon, BotIcon, ChevronLeftIcon, ChevronRightIcon, XIcon } from "lucide-react";
+import { useCallback, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import {
   formatSubagentDisplayName,
@@ -12,21 +13,36 @@ import {
   type SubagentProgressItem,
   type WorkLogEntry,
 } from "../../session-logic";
-import { formatElapsedDurationLabel, formatRelativeTimeLabel } from "../../timestampFormat";
 import { useRelativeTimeTick } from "../../hooks/useRelativeTimeTick";
+import { formatContextWindowTokensCompact } from "../../lib/contextWindow";
 import { useServerProviders } from "../../rpc/serverState";
 import { cn } from "~/lib/utils";
 import { Button } from "../ui/button";
-import { LiveNode } from "../ui/threadline";
+import { TooltipWrapper } from "../ui/tooltip";
 import { normalizeSubagentInlineText, type SubagentDisplayDetails } from "./threadActivity";
-import {
-  formatSubagentMetaParts,
-  resolveSubagentModelLabel,
-  SubagentModelMeta,
-} from "./subagentMeta";
-import { SubagentTranscript } from "./SubagentTranscript";
-import { formatLiveAgentStep } from "./agentsPanel.logic";
+import { formatSubagentDuration, resolveSubagentModelLabel } from "./subagentMeta";
+import { FactsGroup, type Fact } from "./FactsGroup";
+import { SubagentTranscript, ThreadEnd } from "./SubagentTranscript";
+import { formatLiveAgentStep, resolveSubagentProvider } from "./agentsPanel.logic";
+import { layoutStops, type StrandNodeState } from "./agentsStrandGeometry";
+import { StrandArt } from "./StrandArt";
+import { AgentProviderGlyph } from "./ProviderInstanceIcon";
 import { sendSubagentInput } from "./subagentTranscriptClient";
+import {
+  beginSubagentSend,
+  finishSubagentSend,
+  getSubagentDraft,
+  isSubagentSendPending,
+  setSubagentDraft,
+  subscribeSubagentDrafts,
+  subagentDraftKey,
+} from "./subagentDrafts";
+
+export interface SubagentInspectorSibling {
+  readonly agentThreadId: string;
+  readonly name: string;
+  readonly state: StrandNodeState;
+}
 
 interface SubagentInspectorProps {
   environmentId: EnvironmentId;
@@ -42,29 +58,67 @@ interface SubagentInspectorProps {
    *  composer only shows while the agent is live. */
   canSendInput?: boolean | undefined;
   onMessageThroughParent?: ((agentName: string) => void) | undefined;
+  /** The thread's own provider: the mark for an agent with no provider on
+   *  record, and how a Claude agent (reached only through its parent) is told
+   *  apart. */
+  threadProviderInstanceId?: ProviderInstanceId | null | undefined;
+  threadProviderKind?: string | null | undefined;
+  /** The agents to switch between without going back: the current turn's
+   *  agents in the panel's order, this one included. */
+  siblings?: ReadonlyArray<SubagentInspectorSibling> | undefined;
+  onSelectSibling?: ((agentThreadId: string) => void) | undefined;
+  /** The agent that started this one, when it is on record. */
+  parent?: { readonly agentThreadId: string; readonly name: string } | null | undefined;
+  onOpenParent?: ((agentThreadId: string) => void) | undefined;
   onClose: () => void;
 }
 
-/**
- * Chroma is for the states that want the reader: running, waiting on them, or
- * failed. Done and intentionally stopped work stay neutral -- receipts, not
- * alerts.
- */
-function statusClassName(status: SubagentProgressItem["status"]): string {
-  if (status === "completed") {
-    return "text-muted-foreground/55";
+/** The status word, coloured only for the states that want the reader. */
+const STATUS_WORD: Record<SubagentProgressItem["status"], { label: string; className: string }> = {
+  starting: { label: "Starting", className: "text-primary-readable" },
+  running: { label: "Running", className: "text-primary-readable" },
+  waiting: { label: "Needs you", className: "text-warning-foreground" },
+  failed: { label: "Failed", className: "text-destructive-foreground" },
+  interrupted: { label: "Stopped", className: "text-muted-foreground" },
+  completed: { label: "Done", className: "text-muted-foreground" },
+};
+
+/** How a sibling stop names its state to a screen reader. */
+const STOP_STATE_WORD: Record<StrandNodeState, string> = {
+  running: "running",
+  waiting: "needs you",
+  failed: "failed",
+  stopped: "stopped",
+  completed: "done",
+  queued: "queued",
+  retrying: "retrying",
+  trunk: "done",
+  dot: "done",
+};
+
+/** The terminal stop at the end of a settled agent's thread. */
+function terminalNoticeFor(item: SubagentProgressItem) {
+  switch (item.status) {
+    case "interrupted":
+      return {
+        label: "Stopped before completion",
+        createdAt: item.updatedAt,
+        tone: "stopped",
+      } as const;
+    case "failed":
+      return {
+        label: "Failed before it finished",
+        createdAt: item.updatedAt,
+        tone: "failed",
+      } as const;
+    case "completed":
+      return { label: "Reported back", createdAt: item.updatedAt, tone: "completed" } as const;
+    default:
+      return null;
   }
-  if (status === "failed") {
-    return "bg-destructive/10 text-destructive";
-  }
-  if (status === "interrupted") {
-    return "bg-muted text-muted-foreground/70";
-  }
-  if (status === "waiting") {
-    return "bg-amber-500/10 text-amber-600 dark:text-amber-400";
-  }
-  return "bg-primary/10 text-primary-readable";
 }
+
+type FooterKind = "field" | "parentOnly" | "claude" | "unknown" | "checking" | null;
 
 export function SubagentInspector({
   environmentId,
@@ -76,6 +130,12 @@ export function SubagentInspector({
   dismissVariant = "close",
   canSendInput = false,
   onMessageThroughParent,
+  threadProviderInstanceId,
+  threadProviderKind,
+  siblings,
+  onSelectSibling,
+  parent = null,
+  onOpenParent,
   onClose,
 }: SubagentInspectorProps) {
   const [providerAgent, setProviderAgent] = useState<ProviderSubagentTranscriptResult["agent"]>();
@@ -86,11 +146,9 @@ export function SubagentInspector({
   const active = isActiveSubagentStatus(item.status);
   const nowMs = useRelativeTimeTick(active ? 1_000 : 60_000);
   const transcriptAgentId = item.transcriptAgentId ?? item.agentThreadId;
-  const directInput = !canSendInput
-    ? "unsupported"
-    : providerAgent === undefined
-      ? "checking"
-      : (providerAgent.directInput ?? "unknown");
+  const agentProvider = resolveSubagentProvider(item);
+  const agentDriverKind = agentProvider?.driverKind ?? threadProviderKind ?? null;
+  const isClaudeAgent = agentDriverKind?.toLowerCase().includes("claude") ?? false;
   const handleAgentResolved = useCallback((agent: ProviderSubagentTranscriptResult["agent"]) => {
     setProviderAgent(agent);
   }, []);
@@ -101,14 +159,12 @@ export function SubagentInspector({
   // provider's own record of the agent does.
   const model = item.model ?? providerAgent?.model ?? null;
   const modelLabel = resolveSubagentModelLabel(providers, model);
-  const hasModelMeta = Boolean(modelLabel ?? item.reasoningEffort);
   // Codex's native spawn activity does not carry the prompt, but its stored
   // child thread exposes that prompt as the provider description/preview.
   const providerGoal = providerAgent?.description?.trim() || null;
   const goal = details.goal ?? providerGoal;
-  const goalTitle = details.title ?? providerGoal ?? undefined;
-  // The instruction block below already carries this text, in full and
-  // unclamped, so the header does not say it a second time. Comparing the
+  // The instruction block in the transcript already carries this text, in full
+  // and unclamped, so the header does not say it a second time. Comparing the
   // rendered text rather than the provider covers both shapes: a Codex child
   // whose block is standing in the objective, and a Claude child whose leading
   // message is the prompt the objective was derived from.
@@ -116,12 +172,26 @@ export function SubagentInspector({
     goal !== null &&
     transcriptInstruction !== null &&
     normalizeSubagentInlineText(transcriptInstruction).includes(goal);
-  const metaParts = formatSubagentMetaParts(item, {
-    context: details.context,
-    elapsed: active
-      ? formatElapsedDurationLabel(item.createdAt, nowMs)
-      : `Updated ${formatRelativeTimeLabel(item.updatedAt, nowMs)}`,
-  });
+
+  const footer: FooterKind =
+    !active || transcriptAgentId === null
+      ? null
+      : canSendInput
+        ? providerAgent === undefined
+          ? "checking"
+          : providerAgent.directInput === "available"
+            ? "field"
+            : providerAgent.directInput === "parentOnly"
+              ? "parentOnly"
+              : "unknown"
+        : isClaudeAgent
+          ? "claude"
+          : null;
+  // The thread runs on into the footer only when the footer is a control.
+  const threadIntoFooter =
+    footer === "field" ||
+    ((footer === "parentOnly" || footer === "claude") && onMessageThroughParent !== undefined);
+  const status = STATUS_WORD[item.status];
 
   return (
     <section
@@ -129,88 +199,101 @@ export function SubagentInspector({
       aria-label={`${displayName} subagent inspector`}
       data-subagent-inspector="true"
     >
-      {/* The way back rides on the title line rather than owning a column beside
-          it: everything under the title then starts on the panel's own 12px
-          gutter instead of hanging off a 44px indent. */}
-      <header className="shrink-0 border-b border-border/65 px-3 py-2.5">
-        <div className="flex min-w-0 items-center gap-1.5">
-          {dismissVariant === "back" ? (
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-xs"
-              className="-ml-1 shrink-0 text-muted-foreground/70"
-              aria-label="Back to agents"
-              onClick={onClose}
-            >
-              <ArrowLeftIcon className="size-3.5" aria-hidden="true" />
-            </Button>
+      <div className="flex min-h-9 shrink-0 items-center gap-1 px-2 pt-1.5">
+        {dismissVariant === "back" ? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            className="shrink-0 gap-0.5 pr-1.5 pl-0.5 text-[12px] font-normal text-muted-foreground hover:text-foreground"
+            aria-label="Back to agents"
+            onClick={onClose}
+          >
+            <ChevronLeftIcon className="size-3.5 opacity-100" aria-hidden="true" />
+            Agents
+          </Button>
+        ) : null}
+        <SiblingNav siblings={siblings} currentId={item.agentThreadId} onSelect={onSelectSibling} />
+        {dismissVariant === "close" ? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-xs"
+            className="shrink-0 text-muted-foreground hover:text-foreground"
+            aria-label="Close subagent inspector"
+            onClick={onClose}
+          >
+            <XIcon className="size-3.5 opacity-100" aria-hidden="true" />
+          </Button>
+        ) : null}
+      </div>
+
+      <div
+        className="relative shrink-0 pt-1 pr-3 pb-3 pl-8"
+        data-subagent-inspector-identity="true"
+      >
+        <span
+          aria-hidden="true"
+          className="absolute top-[26px] bottom-0 left-[13px] w-[2px] rounded-[1px] bg-muted-foreground"
+        />
+        <span className="absolute top-[7px] left-[7px] flex size-3.5 items-center justify-center text-muted-foreground">
+          {agentProvider !== null || threadProviderInstanceId || threadProviderKind ? (
+            <AgentProviderGlyph
+              agentProvider={agentProvider}
+              threadInstanceId={threadProviderInstanceId}
+              threadDriverKind={threadProviderKind}
+              className="size-3.5"
+            />
           ) : (
-            <span className="flex size-5 shrink-0 items-center justify-center rounded-full bg-primary/10 text-primary-readable">
-              <BotIcon className="size-3" aria-hidden="true" />
-            </span>
+            <BotIcon className="size-3.5" aria-hidden="true" />
           )}
-          <h2 className="min-w-0 flex-1 truncate text-[13px] font-medium text-foreground">
-            {displayName}
-          </h2>
+        </span>
+        <h2 className="truncate text-[13.5px] leading-5 font-semibold text-foreground">
+          {displayName}
+        </h2>
+        <p
+          className="mt-px text-[12px] leading-4 text-muted-foreground"
+          data-subagent-inspector-meta="true"
+        >
           <span
-            className={cn(
-              "inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] leading-none font-medium",
-              statusClassName(item.status),
-            )}
+            className={cn("font-medium", status.className)}
             data-subagent-inspector-status="true"
           >
-            {active ? <LiveNode className="size-1.5" /> : null}
-            {item.statusLabel}
+            {status.label}
           </span>
-          {dismissVariant === "close" ? (
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-xs"
-              className="-mr-1 shrink-0 text-muted-foreground/70"
-              aria-label="Close subagent inspector"
-              onClick={onClose}
-            >
-              <XIcon className="size-3.5" aria-hidden="true" />
-            </Button>
-          ) : null}
-        </div>
+          {modelLabel ? ` · ${modelLabel}` : null}
+          {item.reasoningEffort ? ` · ${item.reasoningEffort}` : null}
+          {item.isBackgrounded ? " · in background" : null}
+        </p>
+        {parent ? (
+          <p className="mt-px text-[12px] leading-4 text-muted-foreground">
+            Started by{" "}
+            {onOpenParent ? (
+              <button
+                type="button"
+                className="rounded-sm text-foreground underline decoration-(--agent-line) underline-offset-2 outline-none hover:decoration-current focus-ring"
+                onClick={() => onOpenParent(parent.agentThreadId)}
+              >
+                {parent.name}
+              </button>
+            ) : (
+              <span className="text-foreground">{parent.name}</span>
+            )}
+          </p>
+        ) : null}
         {goal && !goalShownInTranscript ? (
           <button
             type="button"
-            className="mt-1 block w-full text-left text-[12px] leading-4 text-foreground/85"
+            className="mt-1.5 block w-full rounded-sm text-left text-[12px] leading-[17px] text-foreground outline-none focus-ring"
             aria-expanded={goalExpanded}
-            title={goalTitle}
             onClick={() => setGoalExpanded((value) => !value)}
             data-subagent-inspector-goal="true"
           >
             <span className={cn("block", goalExpanded ? undefined : "line-clamp-2")}>{goal}</span>
           </button>
         ) : null}
-        <div
-          className="mt-1 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono text-[11px] text-muted-foreground/60"
-          data-subagent-inspector-meta="true"
-        >
-          <SubagentModelMeta modelLabel={modelLabel} reasoningEffort={item.reasoningEffort} />
-          {metaParts.map((part, index) => (
-            <span key={part} className="inline-flex items-center gap-1.5">
-              {index > 0 || hasModelMeta ? (
-                <span className="text-muted-foreground/30">·</span>
-              ) : null}
-              <span className="max-w-full truncate">{part}</span>
-            </span>
-          ))}
-        </div>
-        {item.agentPath ? (
-          <p
-            className="mt-0.5 max-w-full truncate font-mono text-[10px] text-muted-foreground/45"
-            title={item.agentPath}
-          >
-            {item.agentPath}
-          </p>
-        ) : null}
-      </header>
+        <AgentFacts item={item} active={active} nowMs={nowMs} />
+      </div>
 
       <SubagentTranscript
         environmentId={environmentId}
@@ -221,68 +304,299 @@ export function SubagentInspector({
         objective={goal}
         fallbackBody={item.liveBody}
         liveStep={active ? formatLiveAgentStep(item) : null}
-        terminalNotice={
-          item.status === "interrupted"
-            ? { label: "Stopped before completion", createdAt: item.updatedAt }
-            : null
-        }
+        liveState={item.status === "waiting" ? "waiting" : "running"}
+        terminalNotice={terminalNoticeFor(item)}
         activityEntries={activityEntries}
         onAgentResolved={handleAgentResolved}
         onInstructionResolved={handleInstructionResolved}
+        threadFromAbove
+        threadContinuesBelow={threadIntoFooter}
         scrollable
       />
-      {active && transcriptAgentId !== null ? (
-        directInput === "available" ? (
-          <SubagentInputComposer
-            environmentId={environmentId}
-            threadId={threadId}
-            agentId={transcriptAgentId}
-            agentName={displayName}
-          />
-        ) : directInput === "parentOnly" ? (
-          <div
-            className="shrink-0 border-t border-border/65 px-3 py-2"
-            data-subagent-input-parent-only="true"
+      {footer === "field" && transcriptAgentId !== null ? (
+        <SubagentInputComposer
+          environmentId={environmentId}
+          threadId={threadId}
+          agentId={transcriptAgentId}
+          agentName={displayName}
+        />
+      ) : footer === "parentOnly" || footer === "claude" ? (
+        <div
+          className="relative shrink-0 overflow-hidden pt-1.5 pr-3 pb-3 pl-8"
+          data-subagent-input-parent-only="true"
+        >
+          <p
+            className={cn(
+              "text-[12px] leading-[17px] text-muted-foreground",
+              onMessageThroughParent && "mb-2",
+            )}
           >
-            <p className="text-[12px] leading-5 text-muted-foreground">
-              This agent only accepts messages from its parent.
-            </p>
-            {onMessageThroughParent ? (
+            {footer === "claude"
+              ? "Claude agents take messages through the agent that started them."
+              : "This agent only accepts messages from its parent."}
+          </p>
+          {onMessageThroughParent ? (
+            <ThreadEnd className="w-fit">
               <Button
                 type="button"
                 size="sm"
-                variant="ghost"
-                className="mt-1 -ml-2 text-[12px]"
+                variant="outline"
+                className="text-[12px]"
                 onClick={() => onMessageThroughParent(displayName)}
               >
                 Message through parent
               </Button>
-            ) : null}
-          </div>
-        ) : directInput === "unknown" ? (
-          <p
-            className="shrink-0 border-t border-border/65 px-3 py-2 text-[12px] leading-5 text-muted-foreground"
-            data-subagent-input-unknown="true"
-          >
-            Direct message availability could not be confirmed.
-          </p>
-        ) : directInput === "checking" ? (
-          <p
-            className="shrink-0 border-t border-border/65 px-3 py-2 text-[12px] leading-5 text-muted-foreground"
-            data-subagent-input-checking="true"
-          >
-            Checking whether this agent accepts direct messages…
-          </p>
-        ) : null
+            </ThreadEnd>
+          ) : null}
+        </div>
+      ) : footer === "unknown" ? (
+        <p
+          className="shrink-0 pt-1.5 pr-3 pb-3 pl-8 text-[12px] leading-[17px] text-muted-foreground"
+          data-subagent-input-unknown="true"
+        >
+          Direct message availability could not be confirmed.
+        </p>
+      ) : footer === "checking" ? (
+        <p
+          className="shrink-0 pt-1.5 pr-3 pb-3 pl-8 text-[12px] leading-[17px] text-muted-foreground"
+          data-subagent-input-checking="true"
+        >
+          Checking whether this agent accepts direct messages…
+        </p>
       ) : null}
     </section>
   );
 }
 
 /**
- * One line to the agent itself, under its transcript. Enter sends, Shift+Enter
- * breaks a line. The reply lands in the transcript above like any other turn,
- * so there is nothing else to show here but a failure.
+ * Time, tokens, steps and changes from the provider's own counters, as one
+ * quiet group. A column the provider never reported is left out rather than
+ * shown as a dash.
+ */
+function AgentFacts({
+  item,
+  active,
+  nowMs,
+}: {
+  item: SubagentProgressItem;
+  active: boolean;
+  nowMs: number;
+}) {
+  const telemetry = item.telemetry;
+  const facts: Fact[] = [];
+  // The provider's run time when it reports one; otherwise wall-clock since
+  // the spawn, up to now while live or to the last update once settled.
+  const wallClockMs = (active ? nowMs : Date.parse(item.updatedAt)) - Date.parse(item.createdAt);
+  const durationMs =
+    telemetry?.durationMs ?? (Number.isFinite(wallClockMs) ? Math.max(0, wallClockMs) : null);
+  if (durationMs !== null) {
+    facts.push({ label: "Time", value: formatSubagentDuration(durationMs) });
+  }
+  if (telemetry?.totalTokens != null) {
+    facts.push({ label: "Tokens", value: formatContextWindowTokensCompact(telemetry.totalTokens) });
+  }
+  if (telemetry?.toolUses != null) {
+    facts.push({ label: "Steps", value: telemetry.toolUses.toLocaleString() });
+  }
+  if (telemetry?.additions != null || telemetry?.deletions != null) {
+    facts.push({
+      label: "Changes",
+      value: `+${(telemetry.additions ?? 0).toLocaleString()} −${(telemetry.deletions ?? 0).toLocaleString()}`,
+    });
+  }
+  return <FactsGroup facts={facts} data-subagent-inspector-facts="true" />;
+}
+
+/** The sibling control the keyboard was on when the last switch happened. */
+const carriedSiblingFocus: { key: string | null } = { key: null };
+
+/** Stops sit 22px apart; past this many, or where they don't fit, the row
+ *  turns into previous and next. */
+const STOP_PITCH = 22;
+const MAX_STOPS = 6;
+
+/**
+ * The current turn's agents as stops on a short thread, one node per agent in
+ * its status, so a reader can step across without going back to the list.
+ */
+function SiblingNav({
+  siblings,
+  currentId,
+  onSelect,
+}: {
+  siblings: ReadonlyArray<SubagentInspectorSibling> | undefined;
+  currentId: string | null;
+  onSelect: ((agentThreadId: string) => void) | undefined;
+}) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [available, setAvailable] = useState<number | null>(null);
+  const count = siblings?.length ?? 0;
+  const shown = count > 1 && onSelect !== undefined;
+
+  // Focus that was on a stop or on previous/next before the switch lands on the
+  // same control here (or the other arrow, once this one is disabled).
+  useLayoutEffect(() => {
+    const focusKey = carriedSiblingFocus.key;
+    const element = containerRef.current;
+    if (focusKey === null || !element) {
+      return;
+    }
+    // A frame later: the key press that made the switch is still being
+    // handled, and focusing now would let the same press activate this button.
+    const frame = requestAnimationFrame(() => {
+      carriedSiblingFocus.key = null;
+      const controls = [
+        ...element.querySelectorAll<HTMLButtonElement>("button[data-sibling-focus]"),
+      ].filter((control) => !control.disabled);
+      const target =
+        controls.find((control) => control.dataset.siblingFocus === focusKey) ?? controls[0];
+      target?.focus();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, []);
+
+  useLayoutEffect(() => {
+    const element = containerRef.current;
+    if (!shown || !element) {
+      return;
+    }
+    setAvailable(element.clientWidth);
+    if (typeof ResizeObserver === "undefined") {
+      return;
+    }
+    const observer = new ResizeObserver(() => setAvailable(element.clientWidth));
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [shown]);
+
+  if (!shown || siblings === undefined) {
+    return <div className="min-w-0 flex-1" />;
+  }
+  const index = siblings.findIndex((sibling) => sibling.agentThreadId === currentId);
+  const stopsWidth = count * STOP_PITCH;
+  const compact = count > MAX_STOPS || (available !== null && stopsWidth > available);
+  const select = (agentThreadId: string) => {
+    if (agentThreadId === currentId) {
+      return;
+    }
+    // The switch remounts the inspector, focused button and all; note which
+    // control the keyboard was on so the new one can take it back.
+    const active = document.activeElement;
+    carriedSiblingFocus.key =
+      active instanceof HTMLElement && containerRef.current?.contains(active)
+        ? (active.dataset.siblingFocus ?? null)
+        : null;
+    onSelect(agentThreadId);
+  };
+
+  return (
+    <div ref={containerRef} className="flex min-w-0 flex-1 justify-end">
+      {compact ? (
+        index === -1 ? null : (
+          <div className="flex items-center gap-0.5" data-subagent-sibling-pager="true">
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              className="text-muted-foreground hover:text-foreground"
+              aria-label="Previous agent"
+              data-sibling-focus="previous"
+              disabled={index <= 0}
+              onClick={() => {
+                const previous = siblings[index - 1];
+                if (previous) select(previous.agentThreadId);
+              }}
+            >
+              <ChevronLeftIcon className="size-3.5 opacity-100" aria-hidden="true" />
+            </Button>
+            <span className="text-[12px] leading-4 text-muted-foreground tabular-nums">
+              {index + 1} of {count}
+            </span>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              className="text-muted-foreground hover:text-foreground"
+              aria-label="Next agent"
+              data-sibling-focus="next"
+              disabled={index >= count - 1}
+              onClick={() => {
+                const next = siblings[index + 1];
+                if (next) select(next.agentThreadId);
+              }}
+            >
+              <ChevronRightIcon className="size-3.5 opacity-100" aria-hidden="true" />
+            </Button>
+          </div>
+        )
+      ) : (
+        <SiblingStops siblings={siblings} currentId={currentId} onSelect={select} />
+      )}
+    </div>
+  );
+}
+
+function SiblingStops({
+  siblings,
+  currentId,
+  onSelect,
+}: {
+  siblings: ReadonlyArray<SubagentInspectorSibling>;
+  currentId: string | null;
+  onSelect: (agentThreadId: string) => void;
+}) {
+  const drawing = layoutStops({
+    states: siblings.map((sibling) => sibling.state),
+    pitch: STOP_PITCH,
+    y: 12,
+    startX: STOP_PITCH / 2,
+    size: "row",
+  });
+  return (
+    <div
+      role="group"
+      aria-label="Agents in this turn"
+      className="relative h-6 shrink-0"
+      style={{ width: drawing.width }}
+      data-subagent-sibling-stops="true"
+    >
+      {/* The buttons sit under the drawing: a hover fill shows behind the node
+          rather than over it. */}
+      {siblings.map((sibling, index) => {
+        const current = sibling.agentThreadId === currentId;
+        return (
+          <TooltipWrapper key={sibling.agentThreadId} tooltip={sibling.name} side="bottom">
+            <button
+              type="button"
+              className="absolute top-px size-[22px] rounded-full outline-none hover:bg-accent focus-ring"
+              style={{ left: (drawing.xs[index] ?? 0) - STOP_PITCH / 2 }}
+              aria-label={`${sibling.name}, ${STOP_STATE_WORD[sibling.state]}`}
+              aria-current={current ? "true" : undefined}
+              data-sibling-focus={`stop:${sibling.agentThreadId}`}
+              onClick={() => onSelect(sibling.agentThreadId)}
+              data-subagent-sibling-stop={sibling.agentThreadId}
+            >
+              {current ? (
+                <span
+                  aria-hidden="true"
+                  className="pointer-events-none absolute top-1/2 left-1/2 size-[22px] -translate-1/2 rounded-full shadow-[inset_0_0_0_1.5px_var(--foreground)]"
+                />
+              ) : null}
+            </button>
+          </TooltipWrapper>
+        );
+      })}
+      <StrandArt drawing={drawing} width={drawing.width} />
+    </div>
+  );
+}
+
+/**
+ * The one control at the end of a live agent's thread: a field straight to
+ * the agent. Enter sends, Shift+Enter breaks a line. The reply lands in the
+ * transcript above like any other turn, so there is nothing else to show here
+ * but a failure. The text is kept per agent (subagentDrafts.ts), so a switch
+ * to a sibling and back finds it where it was.
  */
 function SubagentInputComposer({
   environmentId,
@@ -295,64 +609,71 @@ function SubagentInputComposer({
   agentId: string;
   agentName: string;
 }) {
-  const [text, setText] = useState("");
-  const [sending, setSending] = useState(false);
+  const draftKey = subagentDraftKey(environmentId, threadId, agentId);
+  const text = useSyncExternalStore(subscribeSubagentDrafts, () => getSubagentDraft(draftKey));
+  const sending = useSyncExternalStore(subscribeSubagentDrafts, () =>
+    isSubagentSendPending(draftKey),
+  );
   const [error, setError] = useState<string | null>(null);
   const trimmed = text.trim();
 
   const submit = useCallback(async () => {
-    if (trimmed.length === 0 || sending) {
+    if (trimmed.length === 0 || isSubagentSendPending(draftKey)) {
       return;
     }
-    setSending(true);
+    beginSubagentSend(draftKey, text);
     setError(null);
+    let delivered = false;
     try {
       await sendSubagentInput({ environmentId, threadId, agentId, text: trimmed });
-      setText("");
+      delivered = true;
     } catch (cause) {
       setError(cause instanceof Error && cause.message ? cause.message : "Could not send.");
     } finally {
-      setSending(false);
+      finishSubagentSend(draftKey, delivered);
     }
-  }, [agentId, environmentId, sending, threadId, trimmed]);
+  }, [agentId, draftKey, environmentId, text, threadId, trimmed]);
 
   return (
     <form
-      className="shrink-0 border-t border-border/65 px-3 py-2"
+      className="relative shrink-0 overflow-hidden pt-1.5 pr-3 pb-3 pl-8"
       data-subagent-input-composer="true"
       onSubmit={(event) => {
         event.preventDefault();
         void submit();
       }}
     >
-      <div className="flex items-end gap-2">
-        <textarea
-          aria-label="Message this agent"
-          className="min-h-5 flex-1 resize-none bg-transparent text-[13px] leading-5 text-foreground outline-none placeholder:text-muted-foreground/45 placeholder:not-italic disabled:opacity-60"
-          disabled={sending}
-          onChange={(event) => setText(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === "Enter" && !event.shiftKey) {
-              event.preventDefault();
-              void submit();
-            }
-          }}
-          placeholder={`Message ${agentName}`}
-          rows={1}
-          value={text}
-        />
-        <Button
-          type="submit"
-          size="sm"
-          variant="ghost"
-          disabled={trimmed.length === 0 || sending}
-          className="shrink-0 text-[12px]"
-        >
-          Send
-        </Button>
-      </div>
+      <ThreadEnd>
+        <div className="flex min-h-8 items-end gap-1.5 rounded-lg bg-field py-1 pr-1 pl-2.5 shadow-(--field-shadow) focus-ring-within">
+          <textarea
+            aria-label="Message this agent"
+            className="max-h-32 min-h-6 flex-1 resize-none bg-transparent py-[3px] text-[13px] leading-[18px] text-foreground outline-none field-sizing-content disabled:opacity-64"
+            disabled={sending}
+            onChange={(event) => setSubagentDraft(draftKey, event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && !event.shiftKey) {
+                event.preventDefault();
+                void submit();
+              }
+            }}
+            placeholder={`Message ${agentName}`}
+            rows={1}
+            value={text}
+          />
+          <Button
+            type="submit"
+            size="icon-xs"
+            variant="default"
+            aria-label="Send"
+            disabled={trimmed.length === 0 || sending}
+            className="shrink-0"
+          >
+            <ArrowUpIcon className="size-3.5 opacity-100" aria-hidden="true" />
+          </Button>
+        </div>
+      </ThreadEnd>
       {error ? (
-        <p className="mt-1 text-[11px] leading-4 text-destructive" role="alert">
+        <p className="mt-1.5 text-[12px] leading-4 text-destructive-foreground" role="alert">
           {error}
         </p>
       ) : null}

@@ -1153,6 +1153,9 @@ function ChatThreadRouteView() {
               providerInstanceId={agentsSource?.providerInstanceId}
               providerLabel={agentsSource?.providerLabel}
               turnInFlight={agentsSource?.turnInFlight ?? false}
+              activeTurnId={agentsSource?.activeTurnId ?? null}
+              turnStartedAt={agentsSource?.turnStartedAt ?? null}
+              hydrated={agentsSource?.hydrated ?? false}
               threadCwd={agentsSource?.threadCwd}
               embedded
               workflowRuns={agentsSource?.workflowRuns}

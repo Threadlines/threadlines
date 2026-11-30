@@ -1734,6 +1734,22 @@ label:has(> select#reasoning-effort) select {
   }
 }
 
+/* An agent's strand ties back into the line it left when its result lands:
+   drawn in once (components/chat/StrandArt.tsx), never looped. */
+@media (prefers-reduced-motion: no-preference) {
+  .strand-tie-back {
+    stroke-dasharray: 1;
+    stroke-dashoffset: 1;
+    animation: strand-tie-back 240ms cubic-bezier(0.22, 1, 0.36, 1) 60ms forwards;
+  }
+}
+
+@keyframes strand-tie-back {
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
 /* Shared updater visuals (see components/sidebar/updateStatusVisuals.tsx) */
 @keyframes update-indeterminate-rail {
   0% {

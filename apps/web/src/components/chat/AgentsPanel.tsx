@@ -3,9 +3,19 @@ import type {
   OrchestrationWorkflowRun,
   ProviderInstanceId,
   ThreadId,
+  TurnId,
 } from "@threadlines/contracts";
-import { ChevronRightIcon, WorkflowIcon, XIcon } from "lucide-react";
-import { memo, useCallback, useMemo, type CSSProperties } from "react";
+import { ChevronDownIcon, ChevronUpIcon, SquareIcon, WorkflowIcon, XIcon } from "lucide-react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { useRelativeTimeTick } from "../../hooks/useRelativeTimeTick";
 import { RelativeTimeLabel } from "../RelativeTimeLabel";
 
@@ -14,6 +24,8 @@ import type {
   ThreadSubagentHistoryEntry,
   WorkLogEntry,
 } from "../../session-logic";
+import { useServerProviders } from "../../rpc/serverState";
+import { formatElapsedDurationLabel } from "../../timestampFormat";
 import { cn } from "~/lib/utils";
 import {
   selectAgentsPanelAgent,
@@ -24,31 +36,50 @@ import {
 } from "../../agentsPanelStore";
 import { WorkflowRunPanel } from "./WorkflowRunPanel";
 import {
+  formatWorkflowClock,
   formatWorkflowSpan,
+  workflowAgentDisplayState,
   workflowLiveLineText,
   workflowRunElapsedMs,
   workflowRunEndWord,
   workflowRunTitle,
 } from "./workflowRunView";
 import { Button } from "../ui/button";
-import { LiveNode, SectionLabel } from "../ui/threadline";
 import { AgentProviderGlyph } from "./ProviderInstanceIcon";
 import { SubagentInspector } from "./SubagentInspector";
+import { resolveSubagentModelLabel } from "./subagentMeta";
 import { deriveSubagentDisplayDetails, type ThreadBackgroundRunItem } from "./threadActivity";
 import {
   buildAgentBranches,
+  buildAgentsOverview,
   buildEarlierAgentBranches,
   findAgentsPanelSubagent,
-  formatAgentsHeaderMeta,
-  formatAgentsPanelSummary,
-  hasRunningAgentActivity,
   joinAgentsPanelView,
+  providerDisplayLabel,
   resolveSubagentProvider,
-  type AgentBranch,
   type AgentBranchStatus,
+  type AgentSubagentBranch,
+  type AgentsOverviewEntry,
 } from "./agentsPanel.logic";
+import {
+  layoutSeam,
+  layoutStops,
+  type SeamRow,
+  type StrandNodeState,
+} from "./agentsStrandGeometry";
+import { StrandArt, useStrandLayout, type MeasuredStrandRow } from "./StrandArt";
 
 const EMPTY_WORK_ENTRIES: ReadonlyArray<WorkLogEntry> = [];
+const EMPTY_WORKFLOW_RUNS: ReadonlyArray<OrchestrationWorkflowRun> = [];
+const noopStopWorkflow = () => {};
+const NO_KEYS: ReadonlySet<string> = new Set();
+
+/** Earlier shows this many rows until it is unfolded. */
+const EARLIER_FOLDED_ROWS = 3;
+/** Beads under the fold row before the rest become a count. */
+const FOLD_BEADS = 14;
+/** How long a strand that just tied back keeps its draw-in class. */
+const LANDING_MS = 600;
 
 export interface AgentsPanelProps {
   environmentId: EnvironmentId;
@@ -67,13 +98,21 @@ export interface AgentsPanelProps {
   /** The instance the thread runs on: the mark on a spawned agent's row when
    *  nothing records which provider runs that agent. */
   providerInstanceId?: ProviderInstanceId | null | undefined;
-  /** Drives the trunk hue and the provenance chip, e.g. `codex`; the glyph's
-   *  fallback when the instance has no icon of its own. */
+  /** The thread's provider driver, e.g. `codex`: the glyph's fallback, and the
+   *  name the waiting state gives the agent it is waiting on. */
   providerLabel?: string | null | undefined;
-  /** Whether a turn is running right now. Only changes the empty state: a turn
-   *  that has not reached the provider yet may still spawn agents, so the panel
-   *  says it is waiting instead of saying the thread has never run one. */
+  /** Whether a turn is running right now. A turn that has not reached the
+   *  provider yet may still start agents, so the panel says it is waiting
+   *  instead of saying the thread has never run one. */
   turnInFlight?: boolean;
+  /** The thread's latest turn. Workflow runs from it stay under "This turn"
+   *  after they finish; older ones file under Earlier. */
+  activeTurnId?: TurnId | null | undefined;
+  /** When that turn started, for the turn clock on the trunk. */
+  turnStartedAt?: string | null | undefined;
+  /** Whether the thread's data has loaded. Until it has, an empty roster only
+   *  means nothing arrived yet, so the panel claims nothing. */
+  hydrated?: boolean;
   /** Working directory, used to resolve file references in agent prose. */
   threadCwd?: string | null | undefined;
   /** Set when the panel renders inside the sidebar's tab strip, which already
@@ -88,9 +127,31 @@ export interface AgentsPanelProps {
 }
 
 /** Only Codex lets the host start a turn on a spawned agent's own thread;
- *  Claude agents can only be reached by the model. */
-function providerAcceptsSubagentInput(providerLabel: string | null | undefined): boolean {
-  return providerLabel?.trim().toLowerCase().includes("codex") ?? false;
+ *  Claude agents can only be reached by the model. Asked of the agent's own
+ *  provider, so a Codex agent launched from a Claude thread still qualifies. */
+function providerAcceptsSubagentInput(
+  item: SubagentProgressItem,
+  threadProviderLabel: string | null | undefined,
+): boolean {
+  const provider = resolveSubagentProvider(item)?.driverKind ?? threadProviderLabel;
+  return provider?.trim().toLowerCase().includes("codex") ?? false;
+}
+
+function strandState(status: AgentBranchStatus): StrandNodeState {
+  return status;
+}
+
+function workflowStrandState(run: OrchestrationWorkflowRun): StrandNodeState {
+  if (run.status === "running") {
+    return "running";
+  }
+  return run.status === "failed" || run.status === "lost" ? "failed" : "completed";
+}
+
+interface InspectorSibling {
+  readonly agentThreadId: string;
+  readonly name: string;
+  readonly state: StrandNodeState;
 }
 
 function ConnectedSubagentInspector({
@@ -99,7 +160,10 @@ function ConnectedSubagentInspector({
   item,
   workEntries,
   providerLabel,
+  providerInstanceId,
   threadCwd,
+  siblings,
+  parent,
   onMessageThroughParent,
   onClose,
 }: {
@@ -108,7 +172,10 @@ function ConnectedSubagentInspector({
   item: SubagentProgressItem;
   workEntries: ReadonlyArray<WorkLogEntry> | undefined;
   providerLabel: string | null | undefined;
+  providerInstanceId: ProviderInstanceId | null | undefined;
   threadCwd: string | null | undefined;
+  siblings: ReadonlyArray<InspectorSibling>;
+  parent: { readonly agentThreadId: string; readonly name: string } | null;
   onMessageThroughParent: ((agentName: string) => void) | undefined;
   onClose: () => void;
 }) {
@@ -140,342 +207,383 @@ function ConnectedSubagentInspector({
       details={deriveSubagentDisplayDetails(item)}
       cwd={threadCwd ?? undefined}
       dismissVariant="back"
-      canSendInput={providerAcceptsSubagentInput(providerLabel)}
+      canSendInput={providerAcceptsSubagentInput(item, providerLabel)}
+      threadProviderKind={providerLabel}
+      threadProviderInstanceId={providerInstanceId}
+      siblings={siblings}
+      onSelectSibling={selectAgentsPanelAgent}
+      parent={parent}
+      onOpenParent={selectAgentsPanelAgent}
       onMessageThroughParent={onMessageThroughParent}
       onClose={onClose}
     />
   );
 }
 
-/** The trunk takes the provider's own hue so the panel reads as that
- *  provider's work; anything else falls back to the hairline colour. */
-function trunkColor(providerLabel: string | null | undefined): string {
-  const provider = providerLabel?.trim().toLowerCase();
-  if (provider?.includes("claude")) {
-    return "var(--provider-claude)";
-  }
-  if (provider?.includes("codex")) {
-    return "var(--provider-codex)";
-  }
-  if (provider?.includes("grok")) {
-    return "var(--provider-grok)";
-  }
-  // Whole word only: "pi" is inside too many other names.
-  if (provider === "pi") {
-    return "var(--provider-pi)";
-  }
-  if (provider?.includes("muse")) {
-    return "var(--provider-muse)";
-  }
-  if (provider?.includes("opencode")) {
-    return "var(--provider-opencode)";
-  }
-  // A word of its own, so a name like "Firefox" stays out.
-  if (provider !== undefined && /(^|\W)fx(\W|$)/u.test(provider)) {
-    return "var(--provider-fx)";
-  }
-  if (provider?.includes("antigravity")) {
-    return "var(--provider-antigravity)";
-  }
-  return "var(--border)";
+/** A row the strand drawing measures. `lane` 0 sits on the trunk itself. */
+function strandRowProps(input: {
+  readonly key: string;
+  readonly kind: SeamRow["kind"];
+  readonly lane: number;
+  readonly state: StrandNodeState;
+  readonly shape?: "round" | "square";
+  readonly nodeOffset: number;
+}) {
+  return {
+    "data-strand-row": input.kind,
+    "data-strand-key": input.key,
+    "data-strand-lane": String(input.lane),
+    "data-strand-state": input.state,
+    "data-strand-shape": input.shape ?? "round",
+    "data-strand-node-offset": String(input.nodeOffset),
+  };
 }
 
-const TRUNK_STYLE: CSSProperties = {
-  background:
-    "linear-gradient(to bottom, color-mix(in oklab, var(--agents-trunk) 38%, transparent), color-mix(in oklab, var(--agents-trunk) 10%, transparent) 72%, transparent)",
-};
-
-const ARM_STYLE: CSSProperties = {
-  background: "color-mix(in oklab, var(--agents-trunk) 26%, transparent)",
-};
-
-function BranchNode({ status }: { status: AgentBranchStatus }) {
-  if (status === "running") {
-    return <LiveNode className="size-2" />;
-  }
-  return (
-    <span
-      aria-hidden="true"
-      className={cn(
-        "block size-2 shrink-0 rounded-full",
-        status === "waiting" && "bg-amber-500",
-        status === "failed" && "bg-destructive",
-        status === "stopped" && "bg-muted-foreground/35",
-        status === "completed" && "bg-muted-foreground/35",
-      )}
-    />
-  );
+function seamRowsFromDom(
+  rows: ReadonlyArray<MeasuredStrandRow>,
+  landed: ReadonlySet<string>,
+): ReadonlyArray<SeamRow> {
+  return rows.map(({ element, top, height }) => {
+    const data = element.dataset;
+    const key = data.strandKey ?? "";
+    return {
+      key,
+      kind: (data.strandRow as SeamRow["kind"] | undefined) ?? "agent",
+      top,
+      height,
+      lane: Number(data.strandLane ?? 0),
+      state: (data.strandState as StrandNodeState | undefined) ?? "completed",
+      shape: data.strandShape === "square" ? "square" : "round",
+      nodeOffset: Number(data.strandNodeOffset ?? 15),
+      justLanded: landed.has(key),
+    };
+  });
 }
 
-/**
- * Live work branches off a trunk; finished work is filed away flat.
- *
- * `branch` draws the tree: the trunk down the panel's left, an arm out to each
- * row, content on a 20px gutter. `flat` drops all of it and uses the left
- * sidebar's row language instead -- content on the panel's 12px gutter, the time
- * on the row's own right edge -- because a settled agent is a record, and a
- * record does not need to show what it hangs off.
- */
-type BranchRowVariant = "branch" | "flat";
-
-/** A row that opens something says so at its right edge, on hover and focus
- *  only. The column is always reserved, so nothing shifts when it appears. */
-function RowDisclosure({ visible }: { visible: boolean }) {
+/** A short thread of small nodes under a row: a workflow's agents, or the
+ *  agents behind the Earlier fold. */
+function BeadStrip({
+  states,
+  gapsBefore,
+  overflow = 0,
+}: {
+  states: ReadonlyArray<StrandNodeState>;
+  gapsBefore?: ReadonlySet<number>;
+  overflow?: number;
+}) {
+  if (states.length === 0) {
+    return null;
+  }
+  const strip = layoutStops({
+    states,
+    pitch: 9,
+    y: 5,
+    startX: 3,
+    size: "small",
+    ...(gapsBefore ? { gapsBefore, gapWidth: 7 } : {}),
+  });
   return (
-    <span className="flex w-3 shrink-0 items-center justify-end self-center">
-      {visible ? (
-        <ChevronRightIcon
-          aria-hidden="true"
-          className="size-3 text-muted-foreground/0 transition-colors group-hover/agent-row:text-muted-foreground/45 group-focus-visible/agent-row:text-muted-foreground/45"
-          data-agent-branch-disclosure="true"
-        />
+    <span className="flex items-center gap-1.5" data-agents-beads="true">
+      <span className="relative block h-2.5 shrink-0" style={{ width: strip.width }}>
+        <StrandArt drawing={{ ...strip, height: 10 }} width={strip.width} />
+      </span>
+      {overflow > 0 ? (
+        <span className="font-mono text-[11px] leading-4 text-muted-foreground tabular-nums">
+          +{overflow}
+        </span>
       ) : null}
     </span>
   );
 }
 
-function BranchRow({
-  branch,
-  variant,
+/** The time on a row's right edge, which gives its place to Stop on hover. */
+function RowTime({ children, stoppable }: { children: ReactNode; stoppable: boolean }) {
+  return (
+    <span
+      className={cn(
+        "shrink-0 font-mono text-[11px] leading-[18px] text-muted-foreground tabular-nums",
+        stoppable &&
+          "can-hover:group-hover/agent-row:invisible can-hover:group-focus-within/agent-row:invisible",
+      )}
+      data-agent-row-time="true"
+    >
+      {children}
+    </span>
+  );
+}
+
+const ROW_BUTTON_CLASS =
+  "grid w-full min-w-0 grid-cols-[minmax(0,1fr)_auto] gap-x-2 py-[7px] pr-3 text-left transition-colors duration-150 hover:bg-foreground/[0.04] focus-ring";
+
+function AgentRow({
+  entry,
+  modelLabel,
+  nowMs,
   threadInstanceId,
   threadDriverKind,
-  onSelect,
+  onOpen,
   onStop,
 }: {
-  branch: AgentBranch;
-  variant: BranchRowVariant;
-  /** The thread's provider: the mark ahead of an agent's name when nothing
-   *  records which provider runs it. No provider at all draws no mark. */
+  entry: Extract<AgentsOverviewEntry, { kind: "agent" }>;
+  modelLabel: string | null;
+  nowMs: number;
   threadInstanceId: ProviderInstanceId | null | undefined;
   threadDriverKind: string | null | undefined;
-  onSelect: (branch: AgentBranch) => void;
-  onStop: (branch: AgentBranch) => void;
+  onOpen: (branch: AgentSubagentBranch) => void;
+  onStop: (branch: AgentSubagentBranch) => void;
 }) {
-  const interactive = branch.transcriptAvailable;
-  const meta = branch.meta.join(" · ");
-  const ariaLabel = `Open ${branch.name} transcript`;
-
-  // An agent the provider launched as a background shell command borrows a
-  // stop arm from the run it is — the same control the activity chip offers.
-  const canStop = branch.stoppableRun !== null;
-  const flat = variant === "flat";
-  // Flat rows carry no trunk to hang a status dot off, and a filed-away agent
-  // that simply finished has nothing to say with one. Anything else does.
-  const showNode = !flat || branch.status !== "completed";
-  const agentProvider = resolveSubagentProvider(branch.item);
-  const showProvider =
+  const { branch, lane } = entry;
+  const detailId = useId();
+  const { item, status } = branch;
+  const live = status === "running" || status === "waiting";
+  const stoppable = branch.stoppableRun !== null;
+  const identity = [modelLabel, item.reasoningEffort?.trim() || null]
+    .filter((part): part is string => Boolean(part))
+    .join(" · ");
+  const detail =
+    status === "running" || status === "waiting"
+      ? (branch.output ?? branch.statusLabel)
+      : status === "completed"
+        ? (entry.receipt ?? "Reported back")
+        : status === "failed"
+          ? (entry.receipt ?? branch.statusLabel)
+          : "Stopped";
+  const background = live && item.isBackgrounded === true ? " · in background" : "";
+  const agentProvider = resolveSubagentProvider(item);
+  const showGlyph =
     agentProvider !== null || Boolean(threadInstanceId) || Boolean(threadDriverKind?.trim());
 
   const body = (
     <>
-      {showNode ? (
-        <span
-          className={cn("flex shrink-0 items-center", flat ? "mt-1" : "mt-1.5")}
-          data-agent-branch-node="true"
-        >
-          <BranchNode status={branch.status} />
-        </span>
-      ) : null}
-      <span className="min-w-0">
-        {/* The name owns its line. `model · effort · tokens` used to sit beside
-            it on a 45% leash, which at 330px meant the panel's most answerable
-            question -- which model, how hard, how long ago -- was the one thing
-            always cut off. It gets the full width underneath instead, paid for
-            out of the row's vertical padding rather than its height. */}
-        <span className={cn("flex min-w-0 items-baseline gap-2", canStop && "pr-9")}>
-          {showProvider ? (
-            <span
-              className="translate-y-px shrink-0 text-muted-foreground/70"
-              data-agent-branch-provider="true"
-            >
-              <AgentProviderGlyph
-                agentProvider={agentProvider}
-                threadInstanceId={threadInstanceId}
-                threadDriverKind={threadDriverKind}
-                className="size-3"
-              />
-            </span>
-          ) : null}
-          <span className="min-w-0 flex-1 truncate text-[13px] leading-5 font-medium text-foreground/90">
-            {branch.name}
-          </span>
-          {branch.tag ? (
-            <span
-              className="shrink-0 font-mono text-[10px] leading-4 text-muted-foreground/50"
-              data-agent-branch-tag="true"
-            >
-              {branch.tag}
-            </span>
-          ) : null}
-          {/* Where a left thread row puts its time: end of the title line, mono,
-              right-aligned. Only a settled row has one to put there. */}
-          {branch.timeAt ? (
-            <span
-              className="shrink-0 font-mono text-[11px] leading-4 text-muted-foreground/45 tabular-nums"
-              data-agent-branch-time="true"
-            >
-              <RelativeTimeLabel at={branch.timeAt} />
-            </span>
-          ) : null}
-        </span>
-        {meta ? (
-          <span
-            className="block truncate font-mono text-[11px] leading-4 text-muted-foreground/55 tabular-nums"
-            data-agent-branch-meta="true"
-            title={meta}
-          >
-            {meta}
+      <span className="flex min-w-0 items-center gap-1.5">
+        {showGlyph ? (
+          <span className="shrink-0 text-muted-foreground" data-agent-branch-provider="true">
+            <AgentProviderGlyph
+              agentProvider={agentProvider}
+              threadInstanceId={threadInstanceId}
+              threadDriverKind={threadDriverKind}
+              className="size-3"
+            />
           </span>
         ) : null}
-        {/* One prose line, not two. What the agent was asked to do mostly
-            restated its own name, so it moved to the row's tooltip and to the
-            drill-in, leaving the line for the thing that changes: the step it is
-            on, or the result it came back with. */}
-        {branch.output ? (
-          <span
-            className={cn(
-              "block truncate text-[11px] leading-4",
-              branch.status === "running" ? "text-primary-readable/75" : "text-muted-foreground/55",
-            )}
-            data-agent-branch-output="true"
-            title={branch.output}
-          >
-            {branch.output}
-          </span>
-        ) : null}
+        <span className="min-w-0 truncate text-[13px] leading-[18px] font-medium text-foreground">
+          {branch.name}
+        </span>
       </span>
-      <RowDisclosure visible={interactive} />
+      <RowTime stoppable={stoppable}>
+        {live ? (
+          formatElapsedDurationLabel(item.createdAt, nowMs)
+        ) : (
+          <RelativeTimeLabel at={item.updatedAt} />
+        )}
+      </RowTime>
+      <span
+        id={detailId}
+        className="col-span-2 block truncate text-[12px] leading-4 text-muted-foreground"
+        data-agent-branch-output="true"
+      >
+        {identity ? <span>{identity} · </span> : null}
+        <span
+          className={cn(
+            status === "running" && "text-foreground",
+            status === "waiting" && "text-warning-foreground",
+            status === "failed" && "text-destructive-foreground",
+          )}
+        >
+          {detail}
+        </span>
+        {background}
+      </span>
     </>
   );
 
-  const rowClassName = cn(
-    "group/agent-row grid w-full items-start gap-2 py-1.5 pr-3 text-left",
-    showNode ? "grid-cols-[auto_minmax(0,1fr)_auto]" : "grid-cols-[minmax(0,1fr)_auto]",
-    flat
-      ? // Everything else on the panel starts here, and so does a filed row.
-        "pl-3"
-      : // Narrow enough that the tree costs one glyph's width, wide enough that
-        // the arm still reads as an arm.
-        "gap-x-2.5 pl-[calc(1.25rem+var(--branch-indent))]",
-  );
-  // What the agent was asked to do, kept hoverable now that it is off the row.
-  const rowTitle = branch.task ?? undefined;
-
   return (
-    <li
-      className="relative"
-      style={{ ["--branch-indent"]: `${branch.depth * 12}px` } as CSSProperties}
+    <div
+      className="group/agent-row relative"
       data-agent-branch="true"
-      data-agent-branch-kind={branch.kind}
-      data-agent-branch-status={branch.status}
-      data-agent-branch-variant={variant}
+      data-agent-branch-status={status}
+      {...strandRowProps({
+        key: entry.key,
+        kind: "agent",
+        lane,
+        state: strandState(status),
+        nodeOffset: 16,
+      })}
     >
-      {/* Centred on the node rather than measured to it: the node sits one line
-          height into the row (py-1.5 + half of the name's leading-5), so the arm
-          stays level with it whichever way the arm's own thickness goes. */}
-      {flat ? null : (
-        <span
-          aria-hidden="true"
-          data-agent-branch-arm="true"
-          className="pointer-events-none absolute top-4 left-2.5 h-0.5 w-[calc(0.625rem+var(--branch-indent))] -translate-y-1/2 rounded-full"
-          style={ARM_STYLE}
-        />
-      )}
-      {interactive ? (
+      {branch.transcriptAvailable ? (
         <button
           type="button"
-          className={cn(rowClassName, "transition-colors hover:bg-foreground/[0.03] focus-ring")}
-          aria-label={ariaLabel}
-          title={rowTitle}
-          onClick={() => onSelect(branch)}
+          className={cn(ROW_BUTTON_CLASS, stoppable && "[@media(hover:none)]:pr-16")}
+          style={{ paddingLeft: 28 + lane * 16 }}
+          aria-label={`Open ${branch.name} transcript`}
+          aria-describedby={detailId}
+          onClick={() => onOpen(branch)}
         >
           {body}
         </button>
       ) : (
-        <div className={rowClassName} title={rowTitle}>
+        <div
+          className={cn(
+            ROW_BUTTON_CLASS,
+            "hover:bg-transparent",
+            stoppable && "[@media(hover:none)]:pr-16",
+          )}
+          style={{ paddingLeft: 28 + lane * 16 }}
+        >
           {body}
         </div>
       )}
-      {canStop ? (
-        <button
+      {stoppable ? (
+        <Button
           type="button"
-          className="absolute top-1.5 right-2 rounded-[var(--app-radius-badge)] px-1.5 py-0.5 font-mono text-[10px] leading-4 text-muted-foreground/55 transition-colors hover:text-destructive focus-ring"
+          variant="ghost"
+          size="xs"
+          className="absolute top-1 right-1.5 gap-1 text-[12px] text-muted-foreground hover:text-destructive-foreground can-hover:opacity-0 can-hover:group-hover/agent-row:opacity-100 can-hover:group-focus-within/agent-row:opacity-100"
           aria-label={`Stop ${branch.name}`}
           data-agent-branch-stop="true"
           onClick={() => onStop(branch)}
         >
-          stop
-        </button>
+          <SquareIcon className="size-2.5 fill-current" aria-hidden="true" />
+          Stop
+        </Button>
       ) : null}
-    </li>
+    </div>
   );
 }
 
-const EMPTY_WORKFLOW_RUNS: ReadonlyArray<OrchestrationWorkflowRun> = [];
-const noopStopWorkflow = () => {};
-
-/**
- * The thread's workflow runs, newest first: the ones still going, then the
- * ones that ended (its past runs). A row opens the run's own view.
- */
-function WorkflowRunsList({ runs }: { runs: ReadonlyArray<OrchestrationWorkflowRun> }) {
-  if (runs.length === 0) return null;
-  const ordered = runs
-    .toReversed()
-    .toSorted(
-      (left, right) => Number(right.status === "running") - Number(left.status === "running"),
+function workflowBeads(run: OrchestrationWorkflowRun): {
+  readonly states: ReadonlyArray<StrandNodeState>;
+  readonly gapsBefore: ReadonlySet<number>;
+} {
+  const states: StrandNodeState[] = [];
+  const gapsBefore = new Set<number>();
+  let lastPhase: number | null | undefined;
+  const ordered = run.agents.toSorted(
+    (left, right) => (left.phaseIndex ?? -1) - (right.phaseIndex ?? -1),
+  );
+  for (const agent of ordered) {
+    if (states.length > 0 && agent.phaseIndex !== lastPhase) {
+      gapsBefore.add(states.length);
+    }
+    lastPhase = agent.phaseIndex;
+    const shown = workflowAgentDisplayState(agent);
+    states.push(
+      shown === "running"
+        ? "running"
+        : shown === "retrying"
+          ? "retrying"
+          : shown === "failed"
+            ? "failed"
+            : shown === "queued"
+              ? "queued"
+              : shown === "skipped"
+                ? "stopped"
+                : "completed",
     );
+  }
+  return { states, gapsBefore };
+}
+
+function WorkflowRow({
+  entry,
+  nowMs,
+  showBeads,
+}: {
+  entry: Extract<AgentsOverviewEntry, { kind: "workflow" }>;
+  nowMs: number;
+  showBeads: boolean;
+}) {
+  const { run } = entry;
+  const running = run.status === "running";
+  const endWord = workflowRunEndWord(run);
+  const beads = useMemo(() => workflowBeads(run), [run]);
+  const detailId = useId();
+  const failed = run.status === "failed" || run.status === "lost";
   return (
-    <section aria-label="Workflows" data-agents-panel-workflows="true">
-      <SectionLabel className="px-3 py-1.5" tick={false}>
-        Workflows
-      </SectionLabel>
-      <ul className="divide-y divide-border/40 border-y border-border/40">
-        {ordered.map((run) => {
-          const running = run.status === "running";
-          const endWord = workflowRunEndWord(run);
-          return (
-            <li key={run.taskId}>
-              <button
-                type="button"
-                className="group/agent-row grid w-full min-w-0 grid-cols-[auto_minmax(0,1fr)_auto] items-start gap-2 py-1.5 pr-3 pl-3 text-left outline-none focus-ring hover:bg-foreground/[0.03]"
-                onClick={() =>
-                  selectAgentsPanelWorkflow({
-                    taskId: run.taskId,
-                    tab: "agents",
-                    agentId: null,
-                    saving: false,
-                  })
-                }
-                data-agents-panel-workflow-run={run.taskId}
-              >
-                <WorkflowIcon
-                  aria-hidden="true"
-                  className={cn(
-                    "mt-0.5 size-3.5",
-                    running ? "text-primary-readable" : "text-muted-foreground",
-                  )}
-                />
-                <span className="min-w-0">
-                  <span className="block truncate text-[13px] leading-5 font-medium text-foreground/90">
-                    {workflowRunTitle(run)}
-                  </span>
-                  <span className="block truncate font-mono text-[11px] leading-4 text-muted-foreground tabular-nums">
-                    {running
-                      ? workflowLiveLineText(run)
-                      : `${endWord} · ${formatWorkflowSpan(workflowRunElapsedMs(run, Date.now()))} · ${run.agents.length} agents`}
-                  </span>
-                </span>
-                <ChevronRightIcon
-                  aria-hidden="true"
-                  className="mt-1 size-3 text-muted-foreground/40 group-hover/agent-row:text-muted-foreground"
-                />
-              </button>
-            </li>
-          );
-        })}
-      </ul>
-    </section>
+    <div
+      className="relative"
+      data-agents-panel-workflow-run={run.taskId}
+      {...strandRowProps({
+        key: entry.key,
+        kind: "agent",
+        lane: entry.lane,
+        state: workflowStrandState(run),
+        shape: "square",
+        nodeOffset: 16,
+      })}
+    >
+      <button
+        type="button"
+        className={ROW_BUTTON_CLASS}
+        style={{ paddingLeft: 28 + entry.lane * 16 }}
+        aria-label={`Open ${workflowRunTitle(run)} workflow`}
+        aria-describedby={detailId}
+        onClick={() =>
+          selectAgentsPanelWorkflow({
+            taskId: run.taskId,
+            tab: "agents",
+            agentId: null,
+            saving: false,
+          })
+        }
+      >
+        <span className="flex min-w-0 items-center gap-1.5">
+          <WorkflowIcon aria-hidden="true" className="size-3 shrink-0 text-muted-foreground" />
+          <span className="min-w-0 truncate text-[13px] leading-[18px] font-medium text-foreground">
+            {workflowRunTitle(run)}
+          </span>
+        </span>
+        <RowTime stoppable={false}>
+          {running ? (
+            formatWorkflowClock(workflowRunElapsedMs(run, nowMs))
+          ) : (
+            <RelativeTimeLabel at={run.endedAt ?? run.updatedAt} />
+          )}
+        </RowTime>
+        <span
+          id={detailId}
+          className="col-span-2 block truncate text-[12px] leading-4 text-muted-foreground"
+        >
+          <span>Workflow · </span>
+          <span
+            className={cn(running && "text-foreground", failed && "text-destructive-foreground")}
+          >
+            {running
+              ? workflowLiveLineText(run)
+              : `${endWord ?? "Ended"} · ${formatWorkflowSpan(workflowRunElapsedMs(run, nowMs))} · ${run.agents.length} agents`}
+          </span>
+        </span>
+        {showBeads && beads.states.length > 0 ? (
+          <span className="col-span-2 mt-1.5 mb-px block">
+            <BeadStrip states={beads.states} gapsBefore={beads.gapsBefore} />
+          </span>
+        ) : null}
+      </button>
+    </div>
+  );
+}
+
+function HeadingRow({
+  rowKey,
+  kind = "heading",
+  state = "trunk",
+  children,
+  trailing,
+}: {
+  rowKey: string;
+  kind?: "heading" | "alone";
+  state?: StrandNodeState;
+  children: ReactNode;
+  trailing?: ReactNode;
+}) {
+  return (
+    <div
+      className="grid grid-cols-[minmax(0,1fr)_auto] gap-x-2 py-1.5 pr-3 pl-7 select-none"
+      {...strandRowProps({ key: rowKey, kind, lane: 0, state, nodeOffset: 15 })}
+    >
+      {children}
+      {trailing ? <span className="shrink-0">{trailing}</span> : <span />}
+    </div>
   );
 }
 
@@ -489,6 +597,9 @@ export const AgentsPanel = memo(function AgentsPanel({
   providerInstanceId,
   providerLabel,
   turnInFlight = false,
+  activeTurnId = null,
+  turnStartedAt = null,
+  hydrated = true,
   threadCwd,
   embedded = false,
   workflowRuns = EMPTY_WORKFLOW_RUNS,
@@ -502,64 +613,162 @@ export const AgentsPanel = memo(function AgentsPanel({
   const selectedRun = selectedWorkflow
     ? workflowRuns.find((run) => run.taskId === selectedWorkflow.taskId)
     : undefined;
+  const providers = useServerProviders();
 
-  const anyRunning = hasRunningAgentActivity({ subagents });
-  // A live agent's time counts up by the second; a settled one's says how
-  // long ago, by the minute.
-  const nowMs = useRelativeTimeTick(anyRunning ? 1_000 : 60_000);
-  // Built in two halves so the clock rebuilds only the live one; history rows
-  // keep their ages current themselves.
-  const current = useMemo(
-    () => buildAgentBranches({ subagents, subagentRuns, nowMs }),
-    [nowMs, subagentRuns, subagents],
+  const anyLive =
+    turnInFlight ||
+    subagents.some((item) => item.status !== "completed" && item.status !== "failed") ||
+    workflowRuns.some((run) => run.status === "running");
+  // Live rows count up by the second; settled ones say how long ago, by the minute.
+  const nowMs = useRelativeTimeTick(anyLive ? 1_000 : 60_000);
+  // The roster's order and shape need no clock: rows read `nowMs` themselves.
+  const branches = useMemo(
+    () => buildAgentBranches({ subagents, subagentRuns }),
+    [subagentRuns, subagents],
   );
-  const earlier = useMemo(
+  const earlierBranches = useMemo(
     () => buildEarlierAgentBranches({ subagents, history }),
     [history, subagents],
   );
-  const view = useMemo(() => joinAgentsPanelView(current, earlier), [current, earlier]);
-  const headerMeta = useMemo(
-    () => formatAgentsHeaderMeta({ subagents, nowMs }),
-    [nowMs, subagents],
+  const view = useMemo(
+    () => joinAgentsPanelView(branches, earlierBranches),
+    [branches, earlierBranches],
   );
-  const headerSummary = useMemo(
-    () => formatAgentsPanelSummary(view, providerLabel),
-    [providerLabel, view],
+  const overview = useMemo(
+    () =>
+      buildAgentsOverview({
+        branches,
+        earlier: earlierBranches,
+        history,
+        workflowRuns,
+        activeTurnId,
+      }),
+    [activeTurnId, branches, earlierBranches, history, workflowRuns],
   );
   const selectedSubagent = findAgentsPanelSubagent(view, selectedAgentId);
 
-  const handleSelect = useCallback((branch: AgentBranch) => {
+  // An agent that reports back while the panel watches ties its strand home
+  // once. Seen only through a status change between renders, never on first
+  // paint; derived here rather than in an effect so the drawing and the row
+  // change in the same frame.
+  const [statusMemo, setStatusMemo] = useState<{
+    readonly branches: ReadonlyArray<AgentSubagentBranch>;
+    readonly landed: ReadonlySet<string>;
+  }>(() => ({ branches, landed: NO_KEYS }));
+  if (statusMemo.branches !== branches) {
+    const previous = new Map(statusMemo.branches.map((branch) => [branch.key, branch.status]));
+    const justLanded = branches
+      .filter(
+        (branch) =>
+          branch.status === "completed" &&
+          (previous.get(branch.key) === "running" || previous.get(branch.key) === "waiting"),
+      )
+      .map((branch) => branch.key);
+    setStatusMemo({
+      branches,
+      landed: justLanded.length > 0 ? new Set(justLanded) : statusMemo.landed,
+    });
+  }
+  const landed = statusMemo.landed;
+  useEffect(() => {
+    if (landed.size === 0) {
+      return;
+    }
+    const timer = setTimeout(
+      () => setStatusMemo((memo) => ({ ...memo, landed: NO_KEYS })),
+      LANDING_MS,
+    );
+    return () => clearTimeout(timer);
+  }, [landed]);
+
+  const [earlierOpen, setEarlierOpen] = useState(false);
+  // Opening a folded Earlier agent (from a receipt in the chat) unfolds Earlier,
+  // so Back lands on its row rather than on a fold that hides it.
+  const [revealedAgentId, setRevealedAgentId] = useState<string | null>(null);
+  if (selectedAgentId !== null && selectedAgentId !== revealedAgentId) {
+    const index = overview.earlier.findIndex(
+      (entry) => entry.kind === "agent" && entry.branch.item.agentThreadId === selectedAgentId,
+    );
+    if (index >= EARLIER_FOLDED_ROWS) {
+      setRevealedAgentId(selectedAgentId);
+      setEarlierOpen(true);
+    }
+  }
+
+  const handleOpen = useCallback((branch: AgentSubagentBranch) => {
     if (branch.item.agentThreadId) {
       selectAgentsPanelAgent(branch.item.agentThreadId);
     }
   }, []);
-
   const handleStop = useCallback(
-    (branch: AgentBranch) => {
+    (branch: AgentSubagentBranch) => {
       if (branch.stoppableRun) {
         onStopBackgroundRun(branch.stoppableRun);
       }
     },
     [onStopBackgroundRun],
   );
-
   const handleBack = useCallback(() => {
     selectAgentsPanelAgent(null);
   }, []);
 
-  const inspector = selectedSubagent ? (
-    <ConnectedSubagentInspector
-      key={selectedSubagent.id}
-      environmentId={environmentId}
-      threadId={threadId}
-      item={selectedSubagent}
-      workEntries={workEntries}
-      providerLabel={providerLabel}
-      threadCwd={threadCwd}
-      onMessageThroughParent={onMessageThroughParent}
-      onClose={handleBack}
-    />
-  ) : null;
+  const listRef = useRef<HTMLDivElement>(null);
+  const shownEarlier = earlierOpen
+    ? overview.earlier
+    : overview.earlier.slice(0, EARLIER_FOLDED_ROWS);
+  const hiddenEarlier = overview.earlier.slice(shownEarlier.length);
+  const turnEntries = overview.turn;
+  const structureKey = [
+    ...turnEntries.map((entry) => `${entry.key}:${entry.lane}:${entryState(entry)}`),
+    "|",
+    ...shownEarlier.map((entry) => `${entry.key}:${entryState(entry)}`),
+    hiddenEarlier.length,
+    turnInFlight ? "live" : "idle",
+    // The list unmounts while a drill-in covers it; coming back must measure.
+    selectedSubagent !== null || selectedRun !== undefined ? "covered" : "shown",
+    [...landed].join(","),
+  ].join(" ");
+  const strands = useStrandLayout(listRef, structureKey, (rows) =>
+    layoutSeam(seamRowsFromDom(rows, landed)),
+  );
+
+  const inspectorSiblings = useMemo((): ReadonlyArray<InspectorSibling> => {
+    const inTurn = turnEntries.some(
+      (entry) =>
+        entry.kind === "agent" &&
+        selectedSubagent !== null &&
+        entry.branch.item.agentThreadId === selectedSubagent.agentThreadId,
+    );
+    if (!inTurn) {
+      return [];
+    }
+    return turnEntries.flatMap((entry) =>
+      entry.kind === "agent" && entry.branch.item.agentThreadId
+        ? [
+            {
+              agentThreadId: entry.branch.item.agentThreadId,
+              name: entry.branch.name,
+              state: strandState(entry.branch.status),
+            },
+          ]
+        : [],
+    );
+  }, [selectedSubagent, turnEntries]);
+  const inspectorParent = useMemo(() => {
+    const parentPath = selectedSubagent?.parentAgentPath?.trim();
+    if (!selectedSubagent || !parentPath) {
+      return null;
+    }
+    const parent = [...branches, ...earlierBranches].find(
+      (branch) =>
+        branch.item.agentPath?.trim() === parentPath &&
+        branch.item.turnId === selectedSubagent.turnId &&
+        branch.item.agentThreadId !== null,
+    );
+    return parent?.item.agentThreadId
+      ? { agentThreadId: parent.item.agentThreadId, name: parent.name }
+      : null;
+  }, [branches, earlierBranches, selectedSubagent]);
 
   // A workflow run takes the whole panel too: its header carries its name,
   // Stop, and the way back to the list.
@@ -584,18 +793,57 @@ export const AgentsPanel = memo(function AgentsPanel({
   }
 
   // A drill-in takes the whole panel: the inspector's own header carries the
-  // agent's name and the way back, and there is nothing in the panel header
-  // worth keeping over it.
-  if (inspector) {
+  // agent's name and the way back.
+  if (selectedSubagent) {
     return (
       <div
         className={cn("flex h-full min-h-0 flex-col bg-rail", !embedded && "drag-region")}
         data-agents-panel="drill-in"
       >
-        {inspector}
+        <ConnectedSubagentInspector
+          key={selectedSubagent.id}
+          environmentId={environmentId}
+          threadId={threadId}
+          item={selectedSubagent}
+          workEntries={workEntries}
+          providerLabel={providerLabel}
+          providerInstanceId={providerInstanceId}
+          threadCwd={threadCwd}
+          siblings={inspectorSiblings}
+          parent={inspectorParent}
+          onMessageThroughParent={onMessageThroughParent}
+          onClose={handleBack}
+        />
       </div>
     );
   }
+
+  const firstWaiting = turnEntries.find(
+    (entry) => entry.kind === "agent" && entry.branch.status === "waiting",
+  );
+  const openWaiting = () => {
+    if (firstWaiting?.kind !== "agent") {
+      return;
+    }
+    if (firstWaiting.branch.item.agentThreadId) {
+      handleOpen(firstWaiting.branch);
+      return;
+    }
+    const row = listRef.current?.querySelector<HTMLElement>(
+      `[data-strand-key="${CSS.escape(firstWaiting.key)}"]`,
+    );
+    row?.scrollIntoView({ block: "nearest" });
+    row?.focus();
+  };
+  const turnClock =
+    turnInFlight && turnStartedAt
+      ? formatWorkflowClock(Math.max(0, nowMs - Date.parse(turnStartedAt)))
+      : null;
+  const modelLabelFor = (item: SubagentProgressItem) =>
+    resolveSubagentModelLabel(providers, item.model);
+  const waitingOn = providerDisplayLabel(providerLabel);
+  const showTurn = turnEntries.length > 0 || turnInFlight;
+  const neverRan = !overview.hasAny && !turnInFlight;
 
   return (
     <section
@@ -603,45 +851,16 @@ export const AgentsPanel = memo(function AgentsPanel({
       aria-label="Agents"
       data-agents-panel="tree"
     >
-      {/* Embedded, the strip above already names the panel and closes it, so all
-          that is left worth a row is the turn's counts — and only when there
-          are any. */}
-      {embedded ? (
-        headerMeta || headerSummary ? (
-          <div className="flex h-7 shrink-0 items-center gap-2 border-b border-border px-3">
-            {anyRunning ? <LiveNode className="size-1.5" /> : null}
-            {headerSummary ? (
-              <span
-                className="min-w-0 truncate text-[11px] leading-4 text-muted-foreground/70"
-                data-agents-panel-summary="true"
-              >
-                {headerSummary}
-              </span>
-            ) : null}
-            <span className="ml-auto shrink-0 truncate font-mono text-[10px] text-muted-foreground/55 tabular-nums">
-              {headerMeta}
-            </span>
-          </div>
-        ) : null
-      ) : (
+      {embedded ? null : (
         <div className="drag-region shrink-0 border-b border-border">
           <div className="flex h-12 items-center gap-2 px-4 py-2 wco:min-h-[env(titlebar-area-height)] wco:pr-[calc(100vw-env(titlebar-area-width)-env(titlebar-area-x)+1em)]">
-            {anyRunning ? <LiveNode className="size-1.5" /> : null}
-            <h2
-              aria-label="Agents"
-              className="min-w-0 truncate text-[11px] font-medium tracking-wider text-muted-foreground/70 uppercase"
-            >
-              Agents <span className="text-muted-foreground/35">·</span> this turn
-            </h2>
-            <span className="ml-auto shrink-0 truncate font-mono text-[10px] text-muted-foreground/55 tabular-nums">
-              {headerMeta}
-            </span>
+            <h2 className="min-w-0 truncate text-[13px] font-semibold text-foreground">Agents</h2>
             {onClose ? (
               <Button
                 type="button"
                 variant="ghost"
                 size="icon-xs"
-                className="-mr-1 shrink-0"
+                className="-mr-1 ml-auto shrink-0"
                 aria-label="Close panel"
                 onClick={onClose}
               >
@@ -652,74 +871,201 @@ export const AgentsPanel = memo(function AgentsPanel({
         </div>
       )}
 
-      <div
-        className="min-h-0 flex-1 overflow-y-auto"
-        style={{ ["--agents-trunk"]: trunkColor(providerLabel) } as CSSProperties}
-      >
-        <WorkflowRunsList runs={workflowRuns} />
-        {!view.hasAny && workflowRuns.length > 0 ? null : !view.hasAny ? (
-          <p
-            className="px-3 py-6 text-[12px] text-muted-foreground/55"
-            data-agents-panel-empty="true"
-            data-agents-panel-empty-state={turnInFlight ? "waiting" : "never-ran"}
-          >
-            {turnInFlight
-              ? "Waiting on the turn. Agents will appear here when the model spawns them."
-              : "No agents yet. Subagents and background runs on this thread will appear here."}
-          </p>
-        ) : (
-          <div>
-            {/* The trunk belongs to the live turn and stops with it: alive is
-                branching, done is filed away. Where it ends is where Earlier
-                begins, which is the whole point of the two row shapes. */}
-            {view.current.length > 0 ? (
-              <div className="relative">
-                <span
-                  aria-hidden="true"
-                  data-agents-panel-trunk="true"
-                  className="pointer-events-none absolute top-0 bottom-0 left-2.5 w-0.5 rounded-full"
-                  style={TRUNK_STYLE}
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        {neverRan ? (
+          hydrated ? (
+            <div
+              className="relative px-4 pt-[22px] pb-6 pl-8"
+              data-agents-panel-empty="true"
+              data-agents-panel-empty-state="never-ran"
+            >
+              <svg
+                aria-hidden="true"
+                className="absolute top-[22px] left-[9px] overflow-visible"
+                width={10}
+                height={18}
+              >
+                <circle
+                  cx={5}
+                  cy={9}
+                  r={4}
+                  className="fill-none stroke-(--agent-line) [stroke-width:2px]"
                 />
-                {/* Faint dividers: enough to separate rows into a list, not
-                    enough to box each one into a slab. */}
-                <ul className="relative divide-y divide-border/40">
-                  {view.current.map((branch) => (
-                    <BranchRow
-                      key={branch.key}
-                      branch={branch}
-                      variant="branch"
-                      threadInstanceId={providerInstanceId}
-                      threadDriverKind={providerLabel}
-                      onSelect={handleSelect}
-                      onStop={handleStop}
-                    />
-                  ))}
-                </ul>
-              </div>
+              </svg>
+              <h3 className="text-[13px] leading-[18px] font-semibold text-foreground">
+                No agents on this thread yet
+              </h3>
+              <p className="mt-1 max-w-[34ch] text-[12px] leading-[17px] text-muted-foreground">
+                When an agent starts subagents or a workflow, each one branches off here and ties
+                back in when its result lands.
+              </p>
+            </div>
+          ) : null
+        ) : (
+          <div ref={listRef} className="relative pt-1 pb-2.5" data-agents-panel-list="true">
+            {showTurn ? (
+              turnEntries.length === 0 ? (
+                <HeadingRow
+                  rowKey="turn"
+                  kind="alone"
+                  state="running"
+                  trailing={<TurnClock clock={turnClock} />}
+                >
+                  <span
+                    className="min-w-0"
+                    data-agents-panel-empty="true"
+                    data-agents-panel-empty-state="waiting"
+                  >
+                    <span className="block text-[12px] leading-[18px] font-semibold text-muted-foreground">
+                      This turn
+                    </span>
+                    <span className="block text-[12px] leading-4 text-muted-foreground">
+                      {waitingOn
+                        ? `Waiting on ${waitingOn}. Agents and workflows it starts branch off here.`
+                        : "Waiting on the turn. Agents and workflows it starts branch off here."}
+                    </span>
+                  </span>
+                </HeadingRow>
+              ) : (
+                <HeadingRow rowKey="turn" trailing={<TurnClock clock={turnClock} />}>
+                  <span
+                    className="min-w-0 truncate text-[12px] leading-[18px] font-semibold text-muted-foreground"
+                    data-agents-panel-summary="true"
+                  >
+                    {turnInFlight ? "This turn" : "Last turn"}
+                    {overview.runningCount > 0 ? (
+                      <span className="font-normal"> · {overview.runningCount} running</span>
+                    ) : null}
+                    {overview.waitingCount > 0 ? (
+                      <>
+                        <span className="font-normal"> · </span>
+                        <button
+                          type="button"
+                          className="rounded-sm font-medium text-warning-foreground hover:underline focus-ring"
+                          onClick={openWaiting}
+                          data-agents-panel-needs-you="true"
+                        >
+                          {overview.waitingCount} needs you
+                        </button>
+                      </>
+                    ) : null}
+                  </span>
+                </HeadingRow>
+              )
             ) : null}
-            {view.earlier.length > 0 ? (
+            {turnEntries.map((entry) =>
+              entry.kind === "agent" ? (
+                <AgentRow
+                  key={entry.key}
+                  entry={entry}
+                  modelLabel={modelLabelFor(entry.branch.item)}
+                  nowMs={nowMs}
+                  threadInstanceId={providerInstanceId}
+                  threadDriverKind={providerLabel}
+                  onOpen={handleOpen}
+                  onStop={handleStop}
+                />
+              ) : (
+                <WorkflowRow key={entry.key} entry={entry} nowMs={nowMs} showBeads />
+              ),
+            )}
+            {overview.earlier.length > 0 ? (
               <>
-                <SectionLabel className="px-3 py-1.5" tick={false} data-agents-panel-earlier="true">
-                  Earlier
-                </SectionLabel>
-                <ul className="divide-y divide-border/40 border-t border-border/40">
-                  {view.earlier.map((branch) => (
-                    <BranchRow
-                      key={branch.key}
-                      branch={branch}
-                      variant="flat"
+                {showTurn ? <div className="h-2.5" aria-hidden="true" /> : null}
+                <HeadingRow rowKey="earlier">
+                  <span
+                    className="truncate text-[12px] leading-[18px] font-semibold text-muted-foreground"
+                    data-agents-panel-earlier="true"
+                  >
+                    Earlier
+                    <span className="font-normal"> · {earlierCountLabel(overview.earlier)}</span>
+                  </span>
+                </HeadingRow>
+                {shownEarlier.map((entry) =>
+                  entry.kind === "agent" ? (
+                    <AgentRow
+                      key={entry.key}
+                      entry={entry}
+                      modelLabel={modelLabelFor(entry.branch.item)}
+                      nowMs={nowMs}
                       threadInstanceId={providerInstanceId}
                       threadDriverKind={providerLabel}
-                      onSelect={handleSelect}
+                      onOpen={handleOpen}
                       onStop={handleStop}
                     />
-                  ))}
-                </ul>
+                  ) : (
+                    <WorkflowRow key={entry.key} entry={entry} nowMs={nowMs} showBeads={false} />
+                  ),
+                )}
+                {overview.earlier.length > EARLIER_FOLDED_ROWS ? (
+                  <div
+                    className="relative"
+                    {...strandRowProps({
+                      key: "fold",
+                      kind: "fold",
+                      lane: 0,
+                      state: "dot",
+                      nodeOffset: 14,
+                    })}
+                  >
+                    <button
+                      type="button"
+                      className="flex w-full min-w-0 items-center justify-between gap-2 py-1.5 pr-3 pl-7 text-left text-[12px] leading-4 text-muted-foreground transition-colors duration-150 hover:text-foreground focus-ring"
+                      aria-expanded={earlierOpen}
+                      onClick={() => setEarlierOpen((open) => !open)}
+                      data-agents-panel-fold="true"
+                    >
+                      <span className="flex items-center gap-1.5">
+                        {earlierOpen ? (
+                          <ChevronUpIcon className="size-3" aria-hidden="true" />
+                        ) : (
+                          <ChevronDownIcon className="size-3" aria-hidden="true" />
+                        )}
+                        {earlierOpen ? "Show fewer" : `Show ${hiddenEarlier.length} more`}
+                      </span>
+                      {earlierOpen ? null : (
+                        <BeadStrip
+                          states={hiddenEarlier
+                            .slice(0, FOLD_BEADS)
+                            .map((entry) => entryState(entry))}
+                          overflow={Math.max(0, hiddenEarlier.length - FOLD_BEADS)}
+                        />
+                      )}
+                    </button>
+                  </div>
+                ) : null}
               </>
             ) : null}
+            <StrandArt drawing={strands.drawing} width={strands.width} />
           </div>
         )}
       </div>
     </section>
   );
 });
+
+function entryState(entry: AgentsOverviewEntry): StrandNodeState {
+  return entry.kind === "agent" ? strandState(entry.branch.status) : workflowStrandState(entry.run);
+}
+
+/** `14 agents`, or just the count when workflow runs are among them. */
+function earlierCountLabel(entries: ReadonlyArray<AgentsOverviewEntry>): string {
+  if (entries.every((entry) => entry.kind === "agent")) {
+    return `${entries.length} ${entries.length === 1 ? "agent" : "agents"}`;
+  }
+  return String(entries.length);
+}
+
+function TurnClock({ clock }: { clock: string | null }) {
+  if (clock === null) {
+    return null;
+  }
+  return (
+    <span
+      className="font-mono text-[11px] leading-[18px] text-muted-foreground tabular-nums"
+      data-agents-panel-clock="true"
+    >
+      {clock}
+    </span>
+  );
+}
