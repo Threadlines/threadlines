@@ -41,7 +41,25 @@ function threadsBoot() {
   };
 }
 
+/**
+ * The share images' artboards (src/share/): pages only `astro dev` serves, so
+ * `vp run marketing:share-images` can render them. A production build has none.
+ */
+function shareArtboards() {
+  return {
+    name: "threadlines-share-artboards",
+    hooks: {
+      "astro:config:setup": ({ command, injectRoute }) => {
+        if (command !== "dev") return;
+        injectRoute({ pattern: "/share/cards.json", entrypoint: "./src/share/cards.json.ts" });
+        injectRoute({ pattern: "/share/[card]", entrypoint: "./src/share/ShareCard.astro" });
+      },
+    },
+  };
+}
+
 export default defineConfig({
+  integrations: [shareArtboards()],
   site: "https://www.threadlines.dev",
   redirects: {
     // The redesigned homepage lived at /preview while it was being built.

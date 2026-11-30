@@ -9,7 +9,8 @@
  * again, without replaying the entrance or resetting the pulses' timing, when
  * fonts load, the page resizes, or the window's thread name moves.
  */
-import { f, heroDrawing, type HeroBoxes, ribbonOf, threadWidth } from "./geometry";
+import { drawThreads, pourIn } from "./draw";
+import { heroDrawing, type HeroBoxes, lengthOf } from "./geometry";
 import {
   flash,
   mk,
@@ -168,110 +169,23 @@ export function startHero(heartbeat: Heartbeat): Hero | null {
     svg!.setAttribute("height", String(H));
     svg!.setAttribute("viewBox", `0 0 ${W} ${H}`);
     if (!content) {
-      // Built once: the reveal that pours the drawing down on first paint, never replayed. The mask goes
-      // once the reveal ends, so the drawing doesn't pay for it on every pulse.
+      // Built once: the reveal that pours the drawing down on first paint, never replayed.
       content = mk("g", {}, svg!);
-      if (motion()) {
-        const defs = mk("defs", {}, svg!);
-        const reveal = mk(
-          "mask",
-          {
-            id: "nt-reveal",
-            maskUnits: "userSpaceOnUse",
-            x: -50,
-            y: 0,
-            width: W + 100,
-            height: H + 40,
-          },
-          defs,
-        );
-        const revealRect = mk(
-          "rect",
-          { x: -50, y: 0, width: W + 100, height: H + 40, fill: "#fff" },
-          reveal,
-        );
-        content.setAttribute("mask", "url(#nt-reveal)");
-        revealRect.style.transformBox = "fill-box";
-        revealRect.style.transformOrigin = "50% 0";
-        const pour = revealRect.animate([{ transform: "scaleY(0)" }, { transform: "scaleY(1)" }], {
-          duration: 1900,
-          easing: "cubic-bezier(0.5, 0, 0.25, 1)",
-          fill: "backwards",
-        });
-        const done = () => {
-          content?.removeAttribute("mask");
-          defs.remove();
-        };
-        pour.addEventListener("finish", done, { once: true });
-        pour.addEventListener("cancel", done, { once: true });
-      }
+      pourIn(svg!, content, W, H, "nt-reveal");
     }
     content.replaceChildren();
-    // Each band is masked by the other where the other passes in front: its lines and pulses break cleanly under it.
-    const local = mk("defs", {}, content);
-    const masks = ([0, 1] as const).map((band) => {
-      const m = mk(
-        "mask",
-        { id: `nt-under-${band}`, maskUnits: "userSpaceOnUse", x: 0, y: 0, width: W, height: H },
-        local,
-      );
-      mk("rect", { x: 0, y: 0, width: W, height: H, fill: "#fff" }, m);
-      return m;
-    });
-    const groups = ([0, 1] as const).map((band) =>
-      mk("g", { mask: `url(#nt-under-${band})` }, content!),
-    );
-    const pulseGroups = ([0, 1] as const).map((band) =>
-      mk("g", { mask: `url(#nt-under-${band})` }, content!),
-    );
-    const width = threadWidth(drawing);
+    const drawn = drawThreads(content, drawing, { W, H, id: "nt" });
     heartbeat.remove((lane) => lane.options.space === "hero");
-    const threads: StringThread[] = drawing.threads.map((thread) => {
-      const color = threadColor(thread.j);
-      const all = [...thread.head, ...thread.tail];
-      const restD = ribbonOf(all, width);
-      const el = mk(
-        "path",
-        { d: restD, fill: color, class: "nt-s", "data-s": thread.j },
-        groups[thread.band],
-      );
-      mk(
-        "circle",
-        {
-          cx: f(thread.start[0]),
-          cy: f(thread.start[1] + 0.5),
-          r: drawing.drop / 2 + 0.3,
-          fill: color,
-          class: "nt-s",
-          "data-s": thread.j,
-        },
-        groups[thread.band],
-      );
-      for (const run of thread.frontRuns) {
-        mk(
-          "path",
-          {
-            d: "M" + run.map((p) => `${f(p[0])} ${f(p[1])}`).join("L"),
-            fill: "none",
-            stroke: "#000",
-            "stroke-width": drawing.strokeW + 3.2,
-            "stroke-linecap": "butt",
-            "stroke-linejoin": "round",
-          },
-          masks[1 - thread.band],
-        );
-      }
+    const threads: StringThread[] = drawn.threads.map(({ thread, all, width, el, restD }) => {
       // Heartbeats: each pulse rides its own thread and lands on the ring a second after the one before.
       let lane = null;
       if (motion()) {
         const speed = phone ? 240 : 310;
-        let L = 0;
-        for (let i = 1; i < all.length; i++)
-          L += Math.hypot(all[i]![0] - all[i - 1]![0], all[i]![1] - all[i - 1]![1]);
+        const L = lengthOf(all);
         lane = heartbeat.lane({
-          parent: pulseGroups[thread.band],
+          parent: drawn.pulseGroups[thread.band],
           pts: all,
-          color,
+          color: threadColor(thread.j),
           space: "hero",
           start: heartbeat.t0 + FIRST_ARRIVAL_MS + thread.j * ARRIVAL_GAP_MS - (L / speed) * 1000,
           period: ARRIVAL_PERIOD_MS,

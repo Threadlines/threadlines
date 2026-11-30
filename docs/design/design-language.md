@@ -499,6 +499,32 @@ eyebrow labels, pills or chips above its headings.
   picture (`role="img"`). Hovering a tile previews the theme, a click or the
   arrow keys keep it, and without scripts the strip is hidden. The frame and each theme's art load
   only after the page is idle.
+- **The not found page** (`pages/404.astro`, `scripts/threads/notFound.ts`)
+  is the hero's moment on a page people reach by accident: the nine logos,
+  their threads fanning down (`fanDrawing` in `geometry.ts`, one smooth S
+  each) through the twist onto a ring that is the 0 of a large "404" (the
+  numerals are decoration; the h1 is the heading). An ink trunk drops from
+  the ring into the one button, "Go to the homepage". It runs the hero's
+  heartbeat and strings: each arrival flashes the ring, carries on down the
+  trunk and rings the button. Measured in headless Chromium at 1440x900:
+  about 22ms of main-thread time a second, against 31 for the homepage with
+  the Default theme (no art) on the same machine. Without script, the
+  numerals, words, button and links all stand. `noindex`, and not in the
+  sitemap.
+- **Share images.** The picture a link shows on X, Slack, iMessage and
+  Discord: the mark and name, the headline and one small line on the left;
+  the nine logos, their threads fanning through the twist into the live
+  window's ring on the right (dark, Sommarstuga). The main card
+  (`public/og.png`, also the README's picture) serves every page; each agent
+  page has its own (`public/og/<slug>.png`), its headline, its logo larger
+  and its thread heavier, the other eight at a third. The cards are
+  artboards in `src/share/` that only `astro dev` serves, drawn with the
+  hero's own geometry and drawing at 1.35x. `vp run marketing:share-images`
+  renders all of them, and GitHub's social preview
+  (`docs/brand/social/github-social-preview.png`, uploaded by hand). Run it
+  after changing an agent, the cards' words, the window or the threads'
+  drawing, then bump `SHARE_IMAGE_VERSION` in `lib/site.ts`: previews are
+  cached by URL. A test fails when an agent has no picture.
 - **Real stills elsewhere.** Sections show captures of the current app
   (`public/Screenshots/`), each with a hairline edge so dark captures sit on
   a light page. Pick the capture that shows what the text says.

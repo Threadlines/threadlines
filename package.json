@@ -19,6 +19,7 @@
     "marketing:studio:reset": "node scripts/marketing-studio.ts reset",
     "marketing:studio:setup": "node scripts/marketing-studio.ts setup",
     "marketing:media:audit-corners": "node scripts/audit-marketing-media-corners.ts",
+    "marketing:share-images": "node scripts/render-share-images.ts",
     "marketing:capture:prepare": "node scripts/marketing-media.ts prepare",
     "marketing:capture:preflight": "node scripts/marketing-media.ts preflight",
     "marketing:capture:record": "node scripts/marketing-media.ts record",

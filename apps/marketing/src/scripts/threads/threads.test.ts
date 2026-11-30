@@ -1,6 +1,14 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { type Box, heroDrawing, lineAt, ringEntry, stretch, twistSpec } from "./geometry";
+import {
+  type Box,
+  fanDrawing,
+  heroDrawing,
+  lineAt,
+  ringEntry,
+  stretch,
+  twistSpec,
+} from "./geometry";
 import { holdReach, type Spring, stepSpring } from "./spring";
 
 const box = (l: number, t: number, w: number, h: number): Box => ({
@@ -70,6 +78,55 @@ describe("the twist", () => {
         drawing.spec.ringY - drawing.spec.tail - drawing.spec.height,
         5,
       );
+    }
+  });
+});
+
+describe("the fan", () => {
+  // Nine logos in a row, as on the share images and the not found page.
+  const chips = Array.from({ length: 9 }, (_, i) => box(560 + i * 64, 60, 46, 46));
+
+  for (const scale of [1, 1.35]) {
+    it(`runs every thread from its logo into the ring, in order, without crossing (scale ${scale})`, () => {
+      const drawing = fanDrawing({ chips, ringX: 990, ringY: 520, phone: false, scale });
+      expect(drawing.threads).toHaveLength(9);
+      for (const thread of drawing.threads) {
+        expect(thread.start[0]).toBeCloseTo(chips[thread.j]!.cx);
+        const end = thread.tail[thread.tail.length - 1]!;
+        expect(Math.hypot(end[0] - 990, end[1] - 520)).toBeLessThan(drawing.spec.ringR);
+      }
+      // Down the fan, the threads stay in logo order: none crosses another before the twist.
+      const xAt = (head: ReadonlyArray<readonly [number, number]>, y: number) => {
+        const i = head.findIndex((p) => p[1] >= y);
+        return head[Math.max(0, i)]![0];
+      };
+      const top = Math.max(...chips.map((chip) => chip.b));
+      const bottom = drawing.threads[0]!.head.at(-1)![1];
+      for (let y = top + 4; y < bottom; y += 6) {
+        const xs = drawing.threads.map((thread) => xAt(thread.head, y));
+        for (let j = 1; j < xs.length; j++)
+          expect(xs[j]!, `threads ${j - 1} and ${j} at ${y}`).toBeGreaterThan(xs[j - 1]!);
+      }
+    });
+  }
+
+  it("draws the same twist larger at a scale, lines and gaps included", () => {
+    const base = fanDrawing({ chips, ringX: 990, ringY: 520, phone: false });
+    const big = fanDrawing({ chips, ringX: 990, ringY: 520, phone: false, scale: 2 });
+    expect(big.spec.height).toBeCloseTo(base.spec.height * 2);
+    expect(big.spec.bandPitch).toBeCloseTo(base.spec.bandPitch * 2);
+    expect(big.spec.ringR).toBeCloseTo(base.spec.ringR * 2);
+    expect(big.strokeW).toBeCloseTo(base.strokeW * 2);
+    expect(big.gap).toBeCloseTo(base.gap * 2);
+    // The tuned twist's spacing holds at the scale: neighbours stay a line and a gap apart.
+    const spec = twistSpec({ x: 600, ringY: 700, phone: false, scale: 2 });
+    for (let s = 0; s <= spec.height; s += 1) {
+      for (let j = 0; j < spec.count - 1; j++) {
+        if (j === spec.nLeft - 1) continue;
+        const a = lineAt(spec, j, s);
+        const b = lineAt(spec, j + 1, s);
+        expect(Math.hypot(a[0] - b[0], a[1] - b[1])).toBeGreaterThan(big.strokeW + 1.2);
+      }
     }
   });
 });

@@ -1,0 +1,258 @@
+---
+/**
+ * A share image's artboard (lib/shareImages.ts): 1200x630, dark, on the site's
+ * tokens and cloth. Left, the mark and name, the headline and one small line;
+ * right, the nine logos in a row, their threads fanning down through the
+ * twist into the ring on the top edge of the live window (Sommarstuga), whose
+ * top-left corner shows at the bottom right. An agent's card brings that
+ * agent's logo and thread forward and dims the rest. Served by `astro dev`
+ * only (astro.config.mjs); `vp run marketing:share-images` renders each one.
+ */
+import AgentChip from "../components/kit/AgentChip.astro";
+import HeroWindow from "../components/HeroWindow.astro";
+import ThreadlinesGlyph from "../components/ThreadlinesGlyph.astro";
+import { AGENTS } from "../lib/agents";
+import { heroThemeCss, heroThemes } from "../lib/heroThemes";
+import { SHARE_CARDS, type ShareCard } from "../lib/shareImages";
+import "../styles/kit.css";
+import "../styles/tokens.css";
+
+export function getStaticPaths() {
+  return SHARE_CARDS.map((card) => ({ params: { card: card.id }, props: { card } }));
+}
+
+interface Props {
+  card: ShareCard;
+}
+
+const { card } = Astro.props;
+const focus = card.agent ? AGENTS.indexOf(card.agent) : -1;
+const themes = heroThemes();
+/** The row of logos: centres `PITCH` apart, the last one's right edge at `ROW_RIGHT`. */
+const PITCH = 56;
+const ROW_RIGHT = 1144;
+const CHIP = 46;
+const chips = AGENTS.map((agent, j) => ({
+  agent,
+  x: ROW_RIGHT - CHIP / 2 - (AGENTS.length - 1 - j) * PITCH,
+  focused: j === focus,
+  dimmed: focus >= 0 && j !== focus,
+}));
+---
+
+<html lang="en" data-theme="dark" data-hero-theme="sommarstuga">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=1200" />
+    <meta name="robots" content="noindex" />
+    <title>Share image: {card.id}</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400..700&family=JetBrains+Mono:wght@400;500&display=swap"
+      rel="stylesheet"
+    />
+    <style is:inline set:html={heroThemeCss(themes)}></style>
+  </head>
+  <body>
+    <div class="card" data-share-card data-focus={focus >= 0 ? String(focus) : undefined}>
+      <svg class="card-art" data-share-art aria-hidden="true"></svg>
+
+      {
+        chips.map(({ agent, x, focused, dimmed }) => (
+          <span
+            class:list={["card-chip", { focused, dimmed }]}
+            data-share-chip
+            style={`left: ${x}px`}
+          >
+            <AgentChip agent={agent} />
+          </span>
+        ))
+      }
+
+      <span class="card-brand">
+        <ThreadlinesGlyph class="card-glyph" />
+        <span>Threadlines</span>
+      </span>
+
+      <div class="card-copy">
+        <h1 class="card-h1" data-share-h1>{card.headline}</h1>
+        <p class="card-line" data-share-line>{card.line}</p>
+      </div>
+
+      <div class="card-window" data-share-window>
+        <HeroWindow themes={themes} label="The Threadlines window." />
+      </div>
+    </div>
+    <script>
+      import "./shareCard";
+    </script>
+  </body>
+</html>
+
+<style is:global>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+
+  html,
+  body {
+    overflow: hidden;
+    background: var(--bg);
+  }
+
+  body {
+    color: var(--fg);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    line-height: 1.5;
+  }
+
+  img,
+  svg {
+    display: block;
+    max-width: 100%;
+  }
+
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+  }
+
+  /* Only the window's top shows: its theme picker and the words under it stay out of the picture. */
+  .card .hw-strip,
+  .card .hw-pick,
+  astro-dev-toolbar {
+    display: none !important;
+  }
+</style>
+
+<style>
+  .card {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 1200px;
+    height: 630px;
+    overflow: hidden;
+    isolation: isolate;
+    background: var(--bg);
+  }
+
+  /* The cloth (layouts/Layout.astro, .page::before). */
+  .card::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -2;
+    pointer-events: none;
+    background: var(--nt-weave);
+    -webkit-mask: var(--nt-weave-pattern) 0 0 / 8px 8px repeat;
+    mask: var(--nt-weave-pattern) 0 0 / 8px 8px repeat;
+  }
+
+  .card-art {
+    position: absolute;
+    left: 0;
+    top: 0;
+    z-index: 0;
+    max-width: none;
+    overflow: visible;
+  }
+
+  /* The logos: the kit's chip at the card's size, with a 2px ring so it reads small. */
+  .card-chip {
+    position: absolute;
+    top: 56px;
+    z-index: 2;
+    --k-chip: 46px;
+    transform: translateX(-50%);
+  }
+
+  .card-chip :global(.k-chip) {
+    box-shadow:
+      0 0 0 2px color-mix(in oklch, var(--c) 75%, transparent),
+      0 2px 6px -2px #000a;
+  }
+
+  /* An agent's card: its logo larger, lit in full; the other eight at a third. */
+  .card-chip.focused {
+    top: 50px;
+    --k-chip: 58px;
+  }
+
+  .card-chip.focused :global(.k-chip) {
+    box-shadow:
+      0 0 0 3px var(--c),
+      0 6px 18px -6px color-mix(in oklch, var(--c) 70%, transparent);
+  }
+
+  .card-chip.dimmed {
+    opacity: 0.33;
+  }
+
+  .card-brand {
+    position: absolute;
+    left: 56px;
+    top: 79px;
+    z-index: 2;
+    display: inline-flex;
+    align-items: center;
+    gap: 13px;
+    transform: translateY(-50%);
+  }
+
+  .card-brand :global(.card-glyph) {
+    flex: none;
+    height: 28px;
+    width: auto;
+    max-width: none;
+  }
+
+  .card-brand span {
+    font-size: 30px;
+    font-weight: 650;
+    letter-spacing: -0.03em;
+    line-height: 1;
+  }
+
+  /* The headline sets itself as large as fits (shareCard.ts), up to 88px. */
+  .card-copy {
+    position: absolute;
+    left: 56px;
+    top: 112px;
+    z-index: 2;
+    /* The main headline's longest line, "A desktop app", is 558px at 88px. */
+    width: 570px;
+  }
+
+  .card-h1 {
+    font-size: 88px;
+    font-weight: 600;
+    letter-spacing: -0.04em;
+    line-height: 0.98;
+  }
+
+  .card-line {
+    margin-top: 22px;
+    font-size: 26px;
+    line-height: 1.3;
+    color: var(--fg-muted);
+    white-space: nowrap;
+  }
+
+  /* The window's top-left corner, at the bottom right; shareCard.ts puts its thread name under the ring. */
+  .card-window {
+    position: absolute;
+    top: 506px;
+    left: 560px;
+    z-index: 1;
+    width: 900px;
+  }
+</style>
