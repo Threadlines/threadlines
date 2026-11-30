@@ -698,5 +698,82 @@ describe("Antigravity audit improvements", () => {
     expect(
       descriptor.systemPromptAppend?.buildSessionMeta(disabled, "Follow rules."),
     ).toBeUndefined();
+    expect(descriptor.threadGoals?.capabilities).toEqual({
+      pause: false,
+      tokenBudget: false,
+      progress: "tokens",
+    });
+  });
+
+  it("tracks Antigravity /goal start, completion, cancellation, and clear actions", () => {
+    const descriptor = makeAntigravityDescriptor({
+      paths: {
+        profileDir: "/tmp/antigravity-profile",
+        tempRoot: "/tmp/antigravity-temp",
+      },
+      runtime: undefined,
+      releases: undefined,
+      signIn: { method: "oauth-personal", project: "", location: "", key: "" },
+    });
+    const goals = descriptor.threadGoals!;
+    const t0 = "2026-10-18T00:00:00.000Z";
+    const t1 = "2026-10-18T00:01:00.000Z";
+
+    expect(
+      goals.setGoal({
+        input: {
+          threadId: "thread-1" as never,
+          objective: "Keep the suite green",
+          origin: "user",
+        },
+        current: null,
+      }),
+    ).toMatchObject({
+      prompt: "/goal Keep the suite green",
+      startsWorkTurn: true,
+    });
+    expect(
+      goals.setGoal({
+        input: { threadId: "thread-1" as never, status: "paused", origin: "user" },
+        current: null,
+      }),
+    ).toHaveProperty("error");
+
+    const adopted = goals.observeTurn!({
+      role: "user",
+      text: "/goal Refactor checkout",
+      current: null,
+      now: t0,
+    });
+    expect(adopted).toMatchObject({ objective: "Refactor checkout", status: "active" });
+
+    const completed = goals.observeTurn!({
+      role: "assistant",
+      text: "Everything passes.\n<!-- GOAL_COMPLETE -->",
+      current: adopted!,
+      tokensUsed: 4_200,
+      now: t1,
+    });
+    expect(completed).toMatchObject({ status: "complete", tokensUsed: 4_200 });
+    expect(goals.clearGoal({ current: completed! })).toBeNull();
+    expect(goals.clearGoal({ current: null })).toMatchObject({
+      cancelRunning: true,
+      startsWorkTurn: false,
+    });
+    expect(goals.clearGoal({ current: adopted! })).toMatchObject({
+      cancelRunning: true,
+      startsWorkTurn: false,
+    });
+    expect(goals.validateClearReply!("I will continue working.")).toBeTruthy();
+    expect(goals.validateClearReply!("Cancelled. <!-- GOAL_CANCELLED -->")).toBeUndefined();
+
+    expect(
+      goals.observeTurn!({
+        role: "assistant",
+        text: "Stopping as requested. <!-- GOAL_CANCELLED -->",
+        current: adopted!,
+        now: t1,
+      }),
+    ).toBeNull();
   });
 });

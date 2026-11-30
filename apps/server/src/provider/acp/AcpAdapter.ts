@@ -23,6 +23,7 @@ import {
   RuntimeItemId,
   RuntimeRequestId,
   type RuntimeMode,
+  type RuntimeThreadGoalSnapshot,
   type ThreadId,
   TurnId,
   type UsageTokenTotals,
@@ -424,6 +425,18 @@ interface AcpSessionContext {
   activeTurnText: string;
   /** Tail of the current turn's assistant text, kept for prompt suggestions. */
   activeTurnReplyTail: string;
+  /** Tail of the current turn's assistant text, kept for goal completion/cancel markers. */
+  activeTurnGoalTail: string;
+  /** Provider-owned goal state for descriptors with `threadGoals`. */
+  goal: RuntimeThreadGoalSnapshot | null;
+  /** Pending waiter resolved when an extension reports a goal update or clear. */
+  goalWaiter: Deferred.Deferred<RuntimeThreadGoalSnapshot | null> | undefined;
+  /** Cumulative tokens observed across turns while a goal is active. */
+  goalTokensTotal: number;
+  /** True while running a short silent goal control prompt (`/goal pause`, `/goal clear`). */
+  suppressControlTurnOutput: boolean;
+  /** Captured text emitted during a suppressed control prompt. */
+  activeControlReplyText: string;
   /** Rolling recent user and assistant messages, for isolated prompt suggestions. */
   readonly recentMessages: Array<PromptSuggestionMessage>;
   /** In-flight prompt suggestion fiber for the last completed turn. */
@@ -1254,6 +1267,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
       ctx.lastPlanFingerprint = undefined;
       ctx.activeTurnText = "";
       ctx.activeTurnReplyTail = "";
+      ctx.activeTurnGoalTail = "";
       ctx.lastProviderStatus = undefined;
       ctx.planMarkdown = undefined;
       ctx.promptOutcome = undefined;
@@ -1366,6 +1380,17 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
         // Settled: a report from here on (one landing while this line is
         // written included) is the next turn's starting point.
         ctx.costTurnOpen = false;
+        if (ctx.goal !== null && totals !== null) {
+          const turnTokens =
+            totals.uncachedInputTokens +
+            totals.cachedInputTokens +
+            totals.cacheCreationTokens +
+            totals.outputTokens +
+            totals.reasoningTokens;
+          if (turnTokens > 0) {
+            ctx.goalTokensTotal += turnTokens;
+          }
+        }
         const record = options?.recordTurnUsage;
         if (!record || (totals === null && costUsd === null)) return;
         yield* record({
@@ -2422,7 +2447,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             // Both run on the reader, where the notice falls: the turn's id is
             // chosen here, so a request read after the start names it at once.
             beginAgentTurn: (request) => {
-              if (!ctx) return Effect.void;
+              if (!ctx || ctx.suppressControlTurnOutput) return Effect.void;
               const turnId = TurnId.make(crypto.randomUUID());
               const after = ctx.openPrompt;
               ctx.agentTurnAhead = { turnId, after };
@@ -2433,7 +2458,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             },
             endAgentTurn: (request) => {
               const context = ctx;
-              if (!context) return Effect.void;
+              if (!context || context.suppressControlTurnOutput) return Effect.void;
               context.agentTurnAhead = undefined;
               context.queuedAgentTurns.push("end");
               return acp.markAgentTurnBoundary.pipe(
@@ -2453,6 +2478,71 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                   ctx.promptOutcome = outcome;
                 }
               }),
+            currentGoal: () => ctx?.goal ?? null,
+            reportGoalUpdated: (request) =>
+              acp.inOrder(
+                Effect.gen(function* () {
+                  if (!ctx) return;
+                  const previous = ctx.goal;
+                  const goal: RuntimeThreadGoalSnapshot =
+                    previous !== null && previous.objective === request.goal.objective
+                      ? { ...request.goal, createdAt: previous.createdAt }
+                      : request.goal;
+                  ctx.goal = goal;
+                  if (ctx.goalWaiter !== undefined) {
+                    const waiter = ctx.goalWaiter;
+                    ctx.goalWaiter = undefined;
+                    yield* Deferred.succeed(waiter, goal);
+                  }
+                  yield* offerRuntimeEvent({
+                    type: "goal.updated",
+                    ...(yield* makeEventStamp()),
+                    provider: PROVIDER,
+                    threadId: input.threadId,
+                    payload: { goal },
+                    ...(extensionSource
+                      ? {
+                          raw: {
+                            source: extensionSource,
+                            method: request.method,
+                            payload: request.payload,
+                          },
+                        }
+                      : {}),
+                  });
+                }),
+              ),
+            reportGoalCleared: (request) =>
+              acp.inOrder(
+                Effect.gen(function* () {
+                  if (!ctx) return;
+                  const hadGoal = ctx.goal !== null;
+                  ctx.goal = null;
+                  ctx.goalTokensTotal = 0;
+                  if (ctx.goalWaiter !== undefined) {
+                    const waiter = ctx.goalWaiter;
+                    ctx.goalWaiter = undefined;
+                    yield* Deferred.succeed(waiter, null);
+                  }
+                  if (!hadGoal) return;
+                  yield* offerRuntimeEvent({
+                    type: "goal.cleared",
+                    ...(yield* makeEventStamp()),
+                    provider: PROVIDER,
+                    threadId: input.threadId,
+                    payload: {},
+                    ...(extensionSource
+                      ? {
+                          raw: {
+                            source: extensionSource,
+                            method: request.method,
+                            payload: request.payload,
+                          },
+                        }
+                      : {}),
+                  });
+                }),
+              ),
           };
 
           const ElicitationCreatePayload = Schema.Struct({
@@ -2958,6 +3048,12 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             activeTurnId: undefined,
             activeTurnText: "",
             activeTurnReplyTail: "",
+            activeTurnGoalTail: "",
+            goal: null,
+            goalWaiter: undefined,
+            goalTokensTotal: 0,
+            suppressControlTurnOutput: false,
+            activeControlReplyText: "",
             recentMessages: (input.contextSeed?.entries ?? [])
               .flatMap((entry): ReadonlyArray<PromptSuggestionMessage> => {
                 if (
@@ -3057,6 +3153,21 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           const notificationFiber = yield* Stream.runDrain(
             Stream.mapEffect(acp.getEvents(), (event) =>
               Effect.gen(function* () {
+                if (
+                  ctx.suppressControlTurnOutput &&
+                  event._tag !== "EventStreamBarrier" &&
+                  event._tag !== "InOrder" &&
+                  event._tag !== "PromptSent" &&
+                  event._tag !== "PromptAnswered" &&
+                  event._tag !== "AvailableCommandsUpdated" &&
+                  event._tag !== "SessionCost" &&
+                  event._tag !== "ModeChanged"
+                ) {
+                  if (event._tag === "ContentDelta" && ctx.activeControlReplyText.length < 4_096) {
+                    ctx.activeControlReplyText += event.text;
+                  }
+                  return;
+                }
                 switch (event._tag) {
                   case "EventStreamBarrier": {
                     yield* Deferred.succeed(event.acknowledge, undefined);
@@ -3290,6 +3401,13 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                     yield* closeReasoning(ctx);
                     if (ctx.activeTurnText.length < PLAN_GATE_SCAN_MAX_CHARS) {
                       ctx.activeTurnText += event.text;
+                    }
+                    if (descriptor.threadGoals?.observeTurn !== undefined) {
+                      const nextGoalTail = ctx.activeTurnGoalTail + event.text;
+                      ctx.activeTurnGoalTail =
+                        nextGoalTail.length > 8_192
+                          ? nextGoalTail.slice(nextGoalTail.length - 4_096)
+                          : nextGoalTail;
                     }
                     if (options?.promptSuggestions !== undefined) {
                       const nextTail = ctx.activeTurnReplyTail + event.text;
@@ -4258,6 +4376,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
         if (ctx.activeTurnReplyTail.trim().length > 0) {
           pushRecentMessage(ctx, "assistant", ctx.activeTurnReplyTail);
         }
+        yield* applyObservedGoal(ctx, "assistant", ctx.activeTurnGoalTail);
         if (completedPayload === undefined) {
           yield* offerRuntimeEvent({
             type: "turn.aborted",
@@ -4311,11 +4430,12 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
       ctx: AcpSessionContext,
       machine: AcpMachineSession,
       input: Parameters<AcpAdapterShape["sendTurn"]>[0],
+      turnOptions?: { readonly forceAgentCommand?: boolean },
     ) =>
       Effect.gen(function* () {
         yield* dropSuggestion(ctx);
         const turnId = TurnId.make(crypto.randomUUID());
-        const prepared = yield* prepareTurnPrompt(ctx, input);
+        const prepared = yield* prepareTurnPrompt(ctx, input, turnOptions);
         carryPromptPreface(ctx, turnId, prepared);
         const reply = yield* Deferred.make<AcpMachineReply>();
         const delivered = yield* Deferred.make<boolean>();
@@ -4328,6 +4448,9 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           if (ctx.projectBriefCarrier?.turnId === turnId) requeueProjectBrief(ctx);
         };
         const userMessageText = (input.typed?.text ?? input.input ?? "").trim();
+        if (turnOptions?.forceAgentCommand !== true && userMessageText.length > 0) {
+          yield* applyObservedGoal(ctx, "user", userMessageText);
+        }
         machine.callers.set(sendId, {
           prompt: {
             parts: prepared.promptParts,
@@ -4464,6 +4587,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
     const prepareTurnPrompt = (
       ctx: AcpSessionContext,
       input: Parameters<AcpAdapterShape["sendTurn"]>[0],
+      turnOptions?: { readonly forceAgentCommand?: boolean },
     ) =>
       Effect.gen(function* () {
         const turnModelSelection =
@@ -4488,7 +4612,8 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             ? slashCommandAtStart(typed.text.trim())
             : undefined;
         const sendsAgentCommand =
-          typedCommand !== undefined && (yield* isAgentCommand(ctx, typedCommand));
+          turnOptions?.forceAgentCommand === true ||
+          (typedCommand !== undefined && (yield* isAgentCommand(ctx, typedCommand)));
         const userText =
           sendsAgentCommand && typed ? typed.text.trim() : (input.input?.trim() ?? "");
         const contextDeferred =
@@ -4608,7 +4733,46 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             ctx.turnStartLock.withPermit(startTurn(ctx, input)),
       );
 
-    const startTurn = (ctx: AcpSessionContext, input: Parameters<AcpAdapterShape["sendTurn"]>[0]) =>
+    const applyObservedGoal = (ctx: AcpSessionContext, role: "user" | "assistant", text: string) =>
+      Effect.gen(function* () {
+        const observe = descriptor.threadGoals?.observeTurn;
+        if (!observe || ctx.lockdown !== undefined) return;
+        const next = observe({
+          role,
+          text,
+          current: ctx.goal,
+          tokensUsed: ctx.goalTokensTotal,
+          now: yield* nowIso,
+        });
+        if (next === undefined) return;
+        if (next === null) {
+          if (ctx.goal === null) return;
+          ctx.goal = null;
+          ctx.goalTokensTotal = 0;
+          yield* offerRuntimeEvent({
+            type: "goal.cleared",
+            ...(yield* makeEventStamp()),
+            provider: PROVIDER,
+            threadId: ctx.threadId,
+            payload: {},
+          });
+          return;
+        }
+        ctx.goal = next;
+        yield* offerRuntimeEvent({
+          type: "goal.updated",
+          ...(yield* makeEventStamp()),
+          provider: PROVIDER,
+          threadId: ctx.threadId,
+          payload: { goal: next },
+        });
+      });
+
+    const startTurn = (
+      ctx: AcpSessionContext,
+      input: Parameters<AcpAdapterShape["sendTurn"]>[0],
+      turnOptions?: { readonly forceAgentCommand?: boolean },
+    ) =>
       Effect.gen(function* () {
         yield* dropSuggestion(ctx);
         if (ctx.promptFiber) {
@@ -4631,7 +4795,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           yield* closeAgentTurn(ctx, { state: "completed" });
         }
         const turnId = TurnId.make(crypto.randomUUID());
-        const prepared = yield* prepareTurnPrompt(ctx, input);
+        const prepared = yield* prepareTurnPrompt(ctx, input, turnOptions);
         const { planMode, model, resolvedModel, promptParts } = prepared;
         yield* prepared.configure;
         yield* dropSuggestion(ctx);
@@ -4647,6 +4811,9 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
         const userMessageText = (input.typed?.text ?? input.input ?? "").trim();
         if (userMessageText.length > 0) {
           pushRecentMessage(ctx, "user", userMessageText);
+          if (turnOptions?.forceAgentCommand !== true) {
+            yield* applyObservedGoal(ctx, "user", userMessageText);
+          }
         }
         carryPromptPreface(ctx, turnId, prepared);
         ctx.session = { ...ctx.session, activeTurnId: turnId, updatedAt: yield* nowIso };
@@ -4745,6 +4912,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               });
             }
             yield* settleTurnUsage(ctx, turnId, resolvedModel, usageTotalsOf(result.usage));
+            yield* applyObservedGoal(ctx, "assistant", ctx.activeTurnGoalTail);
             return;
           }
           if (Cause.hasInterruptsOnly(exit.cause)) {
@@ -5232,6 +5400,231 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
       } satisfies NonNullable<AcpAdapterShape["swarm"]>;
     };
 
+    const threadGoalsConfig = descriptor.threadGoals;
+
+    const cancelActiveTurnForGoalControl = (ctx: AcpSessionContext) =>
+      Effect.gen(function* () {
+        if (ctx.activeTurnId === undefined && ctx.promptFiber === undefined) {
+          return;
+        }
+        yield* interruptTurn(ctx.threadId).pipe(Effect.ignoreCause({ log: true }));
+        if (ctx.promptFiber !== undefined) {
+          yield* Fiber.await(ctx.promptFiber).pipe(
+            Effect.timeoutOption(Duration.seconds(5)),
+            Effect.asVoid,
+          );
+        }
+        yield* ctx.acp.flushEvents().pipe(Effect.ignore);
+      });
+
+    const runSilentGoalControlPrompt = (ctx: AcpSessionContext, promptText: string) =>
+      ctx.turnStartLock.withPermit(
+        Effect.gen(function* () {
+          if (ctx.pendingApprovals.size > 0 || ctx.pendingUserInputs.size > 0) {
+            return yield* new ProviderAdapterRequestError({
+              provider: PROVIDER,
+              method: "session/prompt",
+              detail:
+                "Cannot run a goal control command while waiting for pending approval or user input.",
+            });
+          }
+          if (ctx.promptFiber !== undefined) {
+            const awaited = yield* Fiber.await(ctx.promptFiber).pipe(
+              Effect.timeoutOption(Duration.seconds(5)),
+            );
+            if (Option.isNone(awaited)) {
+              return yield* new ProviderAdapterRequestError({
+                provider: PROVIDER,
+                method: "session/prompt",
+                detail: "Cannot run a goal control command while an active turn is still running.",
+              });
+            }
+          }
+          ctx.suppressControlTurnOutput = true;
+          ctx.activeControlReplyText = "";
+          return yield* Effect.gen(function* () {
+            yield* ctx.acp
+              .prompt({
+                prompt: [{ type: "text", text: promptText }],
+              })
+              .pipe(
+                Effect.mapError((cause) =>
+                  mapAcpToAdapterError(PROVIDER, ctx.threadId, "session/prompt", cause),
+                ),
+              );
+            yield* ctx.acp.closeAssistantSegment.pipe(Effect.ignore);
+            yield* ctx.acp.flushEvents().pipe(Effect.ignore);
+            return ctx.activeControlReplyText.trim();
+          }).pipe(
+            Effect.ensuring(
+              Effect.sync(() => {
+                ctx.suppressControlTurnOutput = false;
+              }),
+            ),
+          );
+        }),
+      );
+
+    const getThreadGoal: AcpAdapterShape["getThreadGoal"] = threadGoalsConfig
+      ? (threadId) => Effect.map(requireSession(threadId), (ctx) => ctx.goal)
+      : undefined;
+
+    const setThreadGoal: AcpAdapterShape["setThreadGoal"] = threadGoalsConfig
+      ? (input) =>
+          Effect.gen(function* () {
+            const ctx = yield* requireSession(input.threadId);
+            if (ctx.lockdown !== undefined) {
+              return yield* new ProviderAdapterRequestError({
+                provider: PROVIDER,
+                method: "goal/set",
+                detail: "Side answers and reviews cannot set thread goals.",
+              });
+            }
+            const action = threadGoalsConfig.setGoal({ input, current: ctx.goal });
+            if ("error" in action) {
+              return yield* new ProviderAdapterRequestError({
+                provider: PROVIDER,
+                method: "goal/set",
+                detail: action.error,
+              });
+            }
+            if (action.cancelRunning) {
+              yield* cancelActiveTurnForGoalControl(ctx);
+            }
+            if (action.prePrompt !== undefined) {
+              const preReply = yield* runSilentGoalControlPrompt(ctx, action.prePrompt);
+              const preError = threadGoalsConfig.validateClearReply?.(preReply);
+              if (preError !== undefined) {
+                return yield* new ProviderAdapterRequestError({
+                  provider: PROVIDER,
+                  method: "goal/set",
+                  detail: preError,
+                });
+              }
+            }
+            const waiter = threadGoalsConfig.awaitsExtensionConfirmation
+              ? yield* Deferred.make<RuntimeThreadGoalSnapshot | null>()
+              : undefined;
+            if (waiter !== undefined) {
+              ctx.goalWaiter = waiter;
+            }
+            const clearWaiter = Effect.sync(() => {
+              if (waiter !== undefined && ctx.goalWaiter === waiter) {
+                ctx.goalWaiter = undefined;
+              }
+            });
+            return yield* Effect.gen(function* () {
+              if (action.startsWorkTurn) {
+                const turnInput: Parameters<AcpAdapterShape["sendTurn"]>[0] = {
+                  threadId: input.threadId,
+                  input: action.prompt,
+                  attachments: [],
+                  ...(input.modelSelection !== undefined
+                    ? { modelSelection: input.modelSelection }
+                    : {}),
+                };
+                if (ctx.machine !== undefined) {
+                  yield* sendTurnByMachine(ctx, ctx.machine, turnInput, {
+                    forceAgentCommand: true,
+                  });
+                } else {
+                  yield* ctx.turnStartLock.withPermit(
+                    startTurn(ctx, turnInput, { forceAgentCommand: true }),
+                  );
+                }
+                if (waiter !== undefined) {
+                  const confirmed = yield* Deferred.await(waiter).pipe(
+                    Effect.timeoutOption(Duration.seconds(5)),
+                  );
+                  if (Option.isSome(confirmed) && confirmed.value !== null) {
+                    return confirmed.value;
+                  }
+                }
+              } else {
+                const reply = yield* runSilentGoalControlPrompt(ctx, action.prompt);
+                if (waiter !== undefined) {
+                  const confirmed = yield* Deferred.await(waiter).pipe(
+                    Effect.timeoutOption(Duration.seconds(3)),
+                  );
+                  if (Option.isSome(confirmed)) {
+                    if (confirmed.value !== null) {
+                      return confirmed.value;
+                    }
+                    return yield* new ProviderAdapterRequestError({
+                      provider: PROVIDER,
+                      method: "goal/set",
+                      detail: `${descriptor.presentation.displayName} cleared the goal instead of updating it.`,
+                    });
+                  }
+                }
+                const controlError = threadGoalsConfig.validateControlReply?.({ input, reply });
+                if (controlError !== undefined) {
+                  return yield* new ProviderAdapterRequestError({
+                    provider: PROVIDER,
+                    method: "goal/set",
+                    detail: controlError,
+                  });
+                }
+              }
+              const now = yield* nowIso;
+              const fallback = action.fallbackGoal?.(now) ?? ctx.goal;
+              if (fallback === null) {
+                return yield* new ProviderAdapterRequestError({
+                  provider: PROVIDER,
+                  method: "goal/set",
+                  detail: `${descriptor.presentation.displayName} did not report a goal state.`,
+                });
+              }
+              ctx.goal = fallback;
+              if (input.objective !== undefined) {
+                ctx.goalTokensTotal = 0;
+              }
+              return fallback;
+            }).pipe(Effect.ensuring(clearWaiter));
+          })
+      : undefined;
+
+    const clearThreadGoal: AcpAdapterShape["clearThreadGoal"] = threadGoalsConfig
+      ? (threadId) =>
+          Effect.gen(function* () {
+            const ctx = yield* requireSession(threadId);
+            if (ctx.lockdown !== undefined) {
+              return yield* new ProviderAdapterRequestError({
+                provider: PROVIDER,
+                method: "goal/clear",
+                detail: "Side answers and reviews cannot clear thread goals.",
+              });
+            }
+            const action = threadGoalsConfig.clearGoal({ current: ctx.goal });
+            if (action === null) {
+              ctx.goal = null;
+              ctx.goalTokensTotal = 0;
+              return;
+            }
+            if ("error" in action) {
+              return yield* new ProviderAdapterRequestError({
+                provider: PROVIDER,
+                method: "goal/clear",
+                detail: action.error,
+              });
+            }
+            if (action.cancelRunning) {
+              yield* cancelActiveTurnForGoalControl(ctx);
+            }
+            const reply = yield* runSilentGoalControlPrompt(ctx, action.prompt);
+            const clearError = threadGoalsConfig.validateClearReply?.(reply);
+            if (clearError !== undefined) {
+              return yield* new ProviderAdapterRequestError({
+                provider: PROVIDER,
+                method: "goal/clear",
+                detail: clearError,
+              });
+            }
+            ctx.goal = null;
+            ctx.goalTokensTotal = 0;
+          })
+      : undefined;
+
     yield* Effect.addFinalizer(() =>
       Effect.forEach(
         Array.from(sessions.values()),
@@ -5252,6 +5645,17 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           ? { activeTurnSteering: "supported" as const }
           : {}),
         ...(descriptor.conversationHistory ? { nativeThreadFork: "supported" as const } : {}),
+        ...(threadGoalsConfig
+          ? {
+              threadGoals: "supported" as const,
+              threadGoalPause: threadGoalsConfig.capabilities.pause
+                ? ("supported" as const)
+                : ("unsupported" as const),
+              threadGoalBudget: threadGoalsConfig.capabilities.tokenBudget
+                ? ("supported" as const)
+                : ("unsupported" as const),
+            }
+          : {}),
       },
       startSession,
       sendTurn,
@@ -5261,6 +5665,9 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
       rollbackThread,
       respondToRequest,
       respondToUserInput,
+      ...(setThreadGoal ? { setThreadGoal } : {}),
+      ...(getThreadGoal ? { getThreadGoal } : {}),
+      ...(clearThreadGoal ? { clearThreadGoal } : {}),
       stopSession,
       listSessions,
       hasSession,

@@ -15,6 +15,7 @@ import {
   type TurnId,
 } from "@threadlines/contracts";
 import * as Effect from "effect/Effect";
+import { FetchHttpClient } from "effect/http";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as Layer from "effect/Layer";
@@ -23,15 +24,19 @@ import { describe, expect } from "vite-plus/test";
 import { ServerConfig } from "../../config.ts";
 import { grokInstallKind, grokMaintenance } from "../grok/GrokBinary.ts";
 import { makeAcpAdapter } from "./AcpAdapter.ts";
+import { buildInitialAcpProviderSnapshot } from "./AcpProvider.ts";
 import {
   emptyGrokBackgroundWork,
   grokAskUserQuestionReply,
   grokBackgroundChange,
+  grokGoalChange,
   grokPromptPosition,
 } from "./GrokAcpExtension.ts";
 import {
   GROK_ACP_DESCRIPTOR,
+  GROK_GOAL_CAPABILITIES,
   GROK_MODEL_OPTION_MAPPING,
+  GROK_THREAD_GOALS,
   grokAccountUsage,
   grokProcessEnvironment,
   grokSpawnArgs,
@@ -846,5 +851,239 @@ describe("Grok sessions", () => {
       const frames = yield* grok.frames();
       expect(frames.some((frame) => frame.method === "session/close")).toBe(true);
     }).pipe(Effect.scoped, Effect.provide(testServices)),
+  );
+
+  it("maps Grok goal_updated notifications across phases and clears", () => {
+    const now = "2026-10-18T00:00:00.000Z";
+    const active = grokGoalChange(
+      {
+        sessionUpdate: "goal_updated",
+        objective: "Migrate auth API",
+        phase: "executing",
+        token_budget: 200_000,
+        finished_subagent_tokens: 15_000,
+        live_subagent_tokens: 3_000,
+        elapsed_ms: 92_500,
+        classifier_runs_attempted: 2,
+        last_classifier_verdict: "Integration tests still failing",
+      },
+      null,
+      now,
+    );
+    expect(active).toEqual({
+      kind: "updated",
+      goal: {
+        objective: "Migrate auth API",
+        status: "active",
+        tokenBudget: 200_000,
+        tokensUsed: 18_000,
+        timeUsedSeconds: 92,
+        checks: 2,
+        lastCheck: "Integration tests still failing",
+        createdAt: now,
+        updatedAt: now,
+      },
+    });
+    const prev = active?.kind === "updated" ? active.goal : null;
+    expect(
+      grokGoalChange(
+        {
+          sessionUpdate: "goal_updated",
+          phase: "budget_limited",
+          pause_message: "Token budget reached",
+        },
+        prev,
+        "2026-10-18T00:05:00.000Z",
+      ),
+    ).toMatchObject({
+      kind: "updated",
+      goal: {
+        objective: "Migrate auth API",
+        status: "budgetLimited",
+        lastCheck: "Token budget reached",
+      },
+    });
+    expect(
+      grokGoalChange({ sessionUpdate: "goal_updated", token_budget: null }, prev, now),
+    ).toMatchObject({ kind: "updated", goal: { tokenBudget: null } });
+    expect(
+      grokGoalChange({ sessionUpdate: "goal_updated", phase: "completed" }, prev, now),
+    ).toMatchObject({ kind: "updated", goal: { status: "complete" } });
+    expect(
+      grokGoalChange({ sessionUpdate: "goal_updated", last_event: "goal_cleared" }, prev, now),
+    ).toEqual({ kind: "cleared" });
+  });
+
+  it("formats Grok /goal commands, pre-clears replacements, and gates automatic wait-pause", () => {
+    const created = GROK_THREAD_GOALS.setGoal({
+      input: {
+        threadId: ThreadId.make("t-1"),
+        objective: "Ship v2",
+        tokenBudget: 50_000,
+        origin: "user",
+      },
+      current: null,
+    });
+    expect(created).toMatchObject({
+      prompt: "/goal Ship v2 --budget 50000",
+      startsWorkTurn: true,
+    });
+    expect("prePrompt" in created && created.prePrompt).toBeFalsy();
+
+    const activeGoal = {
+      objective: "Ship v2",
+      status: "active" as const,
+      tokenBudget: 50_000,
+      tokensUsed: 10_000,
+      timeUsedSeconds: 40,
+      createdAt: "2026-10-18T00:00:00.000Z",
+      updatedAt: "2026-10-18T00:01:00.000Z",
+    };
+    expect(
+      GROK_THREAD_GOALS.setGoal({
+        input: { threadId: ThreadId.make("t-1"), status: "paused", origin: "user" },
+        current: activeGoal,
+      }),
+    ).toMatchObject({ prompt: "/goal pause", cancelRunning: true, startsWorkTurn: false });
+    expect(
+      GROK_THREAD_GOALS.setGoal({
+        input: { threadId: ThreadId.make("t-1"), status: "paused", origin: "automatic" },
+        current: activeGoal,
+      }),
+    ).toMatchObject({ prompt: "/goal pause", cancelRunning: false, startsWorkTurn: false });
+
+    expect(
+      GROK_THREAD_GOALS.supportedForProbe!({
+        installed: true,
+        version: "1.0.92",
+        status: "warning",
+        auth: { status: "unknown" },
+      }),
+    ).toBe(false);
+    expect(
+      GROK_THREAD_GOALS.validateControlReply!({
+        input: { threadId: ThreadId.make("t-1"), status: "paused", origin: "user" },
+        reply: "Could not pause goal.",
+      }),
+    ).toBe("Could not pause goal.");
+    expect(
+      GROK_THREAD_GOALS.validateControlReply!({
+        input: { threadId: ThreadId.make("t-1"), status: "paused", origin: "user" },
+        reply: "",
+      }),
+    ).toBeTruthy();
+    expect(
+      GROK_THREAD_GOALS.validateControlReply!({
+        input: { threadId: ThreadId.make("t-1"), status: "paused", origin: "user" },
+        reply: "Goal paused.",
+      }),
+    ).toBeUndefined();
+    expect(GROK_THREAD_GOALS.validateClearReply!("Could not durably clear goal.")).toBeTruthy();
+    expect(GROK_THREAD_GOALS.validateClearReply!("Goal cleared.")).toBeUndefined();
+
+    const replaced = GROK_THREAD_GOALS.setGoal({
+      input: {
+        threadId: ThreadId.make("t-1"),
+        objective: "Ship v3",
+        tokenBudget: 80_000,
+        origin: "user",
+      },
+      current: {
+        objective: "Ship v2",
+        status: "budgetLimited",
+        tokenBudget: 50_000,
+        tokensUsed: 50_000,
+        timeUsedSeconds: 100,
+        createdAt: "2026-10-18T00:00:00.000Z",
+        updatedAt: "2026-10-18T00:01:00.000Z",
+      },
+    });
+    expect(replaced).toMatchObject({
+      prePrompt: "/goal clear",
+      cancelRunning: true,
+      prompt: "/goal Ship v3 --budget 80000",
+      startsWorkTurn: true,
+    });
+  });
+
+  it.live(
+    "drives Grok native /goal lifecycle over ACP without leaking silent pause/clear text",
+    () =>
+      Effect.gen(function* () {
+        const grok = yield* startGrok("goals");
+        expect(grok.adapter.capabilities.threadGoals).toBe("supported");
+        expect(grok.adapter.capabilities.threadGoalPause).toBe("supported");
+        expect(grok.adapter.capabilities.threadGoalBudget).toBe("supported");
+
+        const set = yield* grok.adapter.setThreadGoal!({
+          threadId: grok.threadId,
+          objective: "Ship the release",
+          tokenBudget: 50_000,
+          origin: "user",
+        });
+        expect(set).toMatchObject({
+          objective: "Ship the release",
+          status: "active",
+          tokenBudget: 50_000,
+          tokensUsed: 1500,
+        });
+        yield* grok.waitFor((events) => completedTurns(events).length === 1);
+
+        const paused = yield* grok.adapter.setThreadGoal!({
+          threadId: grok.threadId,
+          status: "paused",
+          origin: "user",
+        });
+        expect(paused).toMatchObject({
+          status: "paused",
+          lastCheck: "Paused by user",
+        });
+        expect(yield* grok.adapter.getThreadGoal!(grok.threadId)).toMatchObject({
+          status: "paused",
+        });
+
+        const resumed = yield* grok.adapter.setThreadGoal!({
+          threadId: grok.threadId,
+          status: "active",
+          origin: "user",
+        });
+        expect(resumed).toMatchObject({ status: "active" });
+        yield* grok.waitFor((events) => completedTurns(events).length === 2);
+
+        yield* grok.adapter.clearThreadGoal!(grok.threadId);
+        expect(yield* grok.adapter.getThreadGoal!(grok.threadId)).toBeNull();
+
+        // Silent control replies ("Goal paused...", "Goal cleared.") stay out of the chat timeline
+        // and must not open extra turns or assistant items.
+        const streamedText = grok.events
+          .flatMap((event) => (event.type === "content.delta" ? [event.payload.delta] : []))
+          .join("");
+        expect(streamedText).toContain("Working on goal: Ship the release");
+        expect(streamedText).not.toContain("Goal paused.");
+        expect(streamedText).not.toContain("Goal cleared.");
+        expect(grok.events.filter((event) => event.type === "turn.started")).toHaveLength(2);
+        expect(grok.events.filter((event) => event.type === "item.started")).toHaveLength(2);
+      }).pipe(Effect.scoped, Effect.provide(testServices)),
+  );
+
+  it.live("advertises goalCapabilities only when Grok initialize lists /goal", () =>
+    Effect.gen(function* () {
+      const mock = yield* Effect.promise(makeGrokMock);
+      const settings = decodeGrokSettings({ enabled: true, binaryPath: mock.wrapper });
+      const initial = yield* buildInitialAcpProviderSnapshot(GROK_ACP_DESCRIPTOR, settings);
+      expect(initial.goalCapabilities).toBeNull();
+
+      const withGoal = yield* GROK_ACP_DESCRIPTOR.probe(settings, {
+        ...process.env,
+        GROK_MOCK_SCENARIO: "simple",
+      });
+      expect(withGoal.goalCapabilities).toEqual(GROK_GOAL_CAPABILITIES);
+
+      const withoutGoal = yield* GROK_ACP_DESCRIPTOR.probe(settings, {
+        ...process.env,
+        GROK_MOCK_SCENARIO: "no-goal-command",
+      });
+      expect(withoutGoal.goalCapabilities).toBeNull();
+    }).pipe(Effect.scoped, Effect.provide(Layer.merge(testServices, FetchHttpClient.layer))),
   );
 });
