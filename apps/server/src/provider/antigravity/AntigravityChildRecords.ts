@@ -31,6 +31,7 @@
  * @module provider/antigravity/AntigravityChildRecords
  */
 import * as NodeFSP from "node:fs/promises";
+import * as NodePath from "node:path";
 
 import type { ProviderSubagentTranscriptEntry } from "@threadlines/contracts";
 import * as Effect from "effect/Effect";
@@ -42,11 +43,23 @@ import { boundAntigravityText } from "./AntigravityToolCalls.ts";
 /** Ids as the CLI names conversations: nothing that walks a path. */
 export const ANTIGRAVITY_NATIVE_ID = /^[A-Za-z0-9-]{1,64}$/u;
 const NATIVE_ID = ANTIGRAVITY_NATIVE_ID;
-const MAX_CHILDREN = 64;
-const MAX_INBOX_MESSAGES = 256;
+/** Cap on how many workers a single `swarm add` call can request via `n`/`tasks`. */
+const MAX_SWARM_BATCH = 64;
+const MAX_CHILDREN = 1_024;
+const MAX_INBOX_MESSAGES = 8_192;
 const MAX_RECORD_BYTES = 1024 * 1024;
-/** All the records one read of a session's children may take together. */
+/** All child records one read of a session's children may take together. */
 const MAX_READ_BYTES = 16 * 1024 * 1024;
+/** Parent inbox bytes one uncached read may take, kept separate from child records. */
+const MAX_PARENT_INBOX_READ_BYTES = 64 * 1024 * 1024;
+/** Bounded LRU cache for immutable parsed inbox message summaries. */
+const MAX_CACHED_MESSAGES = 16_384;
+const MAX_CACHED_MESSAGE_BYTES = 16 * 1024 * 1024;
+/**
+ * Files modified within this window are re-read from disk to avoid stale
+ * cache hits on filesystems with coarse (up to 1–2 s) timestamp granularity.
+ */
+const CACHE_RACY_WINDOW_MS = 2_000;
 /** The end of a child's transcript that is read: its recent steps. */
 const TRANSCRIPT_TAIL_BYTES = 256 * 1024;
 /** The end of the swarm board that is read for worker `[done]` reports. */
@@ -149,7 +162,7 @@ export function antigravitySwarmAddLaunches(
   const requestedCount =
     typeof input.n === "number" && Number.isFinite(input.n) ? Math.trunc(input.n) : 0;
   // Cap against untrusted huge `n` values.
-  const count = Math.min(Math.max(tasks.length, requestedCount, 1), MAX_CHILDREN);
+  const count = Math.min(Math.max(tasks.length, requestedCount, 1), MAX_SWARM_BATCH);
   const rawRole = typeof input.role === "string" ? input.role.trim() : "";
   const roleSuffix = rawRole.length > 0 && rawRole !== "worker" ? ` (${rawRole})` : "";
   const model = swarmAddModel(input, rawOutput);
@@ -209,27 +222,182 @@ export interface AntigravityReadBudget {
 }
 type ReadBudget = AntigravityReadBudget;
 
+interface FileIdentity {
+  readonly dev: bigint;
+  readonly ino: bigint;
+  readonly size: bigint;
+  readonly mtimeNs: bigint;
+  readonly ctimeNs: bigint;
+}
+
+interface RawLaunchCall {
+  readonly fromSession: string | undefined;
+  readonly id: string;
+  readonly name: string;
+  readonly args: unknown;
+  readonly argsBytes: number;
+}
+
+interface InboxMessageSummary {
+  /** Sender conversation id when it matches `NATIVE_ID`; task senders (`.../task-*`) store `undefined`. */
+  readonly sender: string | undefined;
+  /** Kept only when `sender` matches `NATIVE_ID`. */
+  readonly content: string | undefined;
+  /** Launch tool call metadata, kept only when `sender` matches `NATIVE_ID`. */
+  readonly launch: RawLaunchCall | undefined;
+  readonly retainedBytes: number;
+}
+
+interface CachedInboxMessage extends InboxMessageSummary, FileIdentity {}
+
+const inboxMessageCache = new Map<string, CachedInboxMessage>();
+let inboxMessageCacheBytes = 0;
+
+function isPastRacyWindow(
+  stat: { readonly mtimeNs: bigint; readonly ctimeNs: bigint },
+  nowNs: bigint,
+  racyWindowNs: bigint,
+): boolean {
+  return nowNs - stat.mtimeNs > racyWindowNs && nowNs - stat.ctimeNs > racyWindowNs;
+}
+
+function getCachedInboxMessage(
+  filePath: string,
+  stat: FileIdentity,
+  nowNs: bigint,
+  racyWindowNs: bigint,
+): InboxMessageSummary | undefined {
+  const cached = inboxMessageCache.get(filePath);
+  if (cached === undefined) return undefined;
+  if (
+    cached.dev !== stat.dev ||
+    cached.ino !== stat.ino ||
+    cached.size !== stat.size ||
+    cached.mtimeNs !== stat.mtimeNs ||
+    cached.ctimeNs !== stat.ctimeNs ||
+    !isPastRacyWindow(stat, nowNs, racyWindowNs)
+  ) {
+    inboxMessageCacheBytes -= cached.retainedBytes;
+    inboxMessageCache.delete(filePath);
+    return undefined;
+  }
+  inboxMessageCache.delete(filePath);
+  inboxMessageCache.set(filePath, cached);
+  return cached;
+}
+
+function setCachedInboxMessage(filePath: string, entry: CachedInboxMessage): void {
+  if (entry.retainedBytes > MAX_CACHED_MESSAGE_BYTES) return;
+  const existing = inboxMessageCache.get(filePath);
+  if (existing !== undefined) {
+    inboxMessageCacheBytes -= existing.retainedBytes;
+    inboxMessageCache.delete(filePath);
+  }
+  inboxMessageCache.set(filePath, entry);
+  inboxMessageCacheBytes += entry.retainedBytes;
+  while (
+    inboxMessageCache.size > MAX_CACHED_MESSAGES ||
+    inboxMessageCacheBytes > MAX_CACHED_MESSAGE_BYTES
+  ) {
+    const oldest = inboxMessageCache.entries().next().value;
+    if (oldest === undefined) break;
+    const [oldestKey, oldestEntry] = oldest;
+    inboxMessageCache.delete(oldestKey);
+    inboxMessageCacheBytes -= oldestEntry.retainedBytes;
+  }
+}
+
+function extractRawLaunchCall(message: unknown): RawLaunchCall | undefined {
+  const tool = isRecord(message) ? message.sourceMetadata : undefined;
+  const source = isRecord(tool) ? tool.tool : undefined;
+  if (!isRecord(source)) return undefined;
+  const fromSession = stringField(source, "conversationId");
+  const call = source.toolCall;
+  const id = stringField(call, "id");
+  const name = stringField(call, "name");
+  if (id === undefined || name === undefined || !LAUNCH_TOOLS.has(name)) return undefined;
+  const rawArgs = stringField(call, "argumentsJson");
+  const args = rawArgs === undefined ? undefined : parseJson(rawArgs);
+  if (name === "swarm" && isRecord(args)) {
+    const action = stringField(args, "action")?.trim().toLowerCase();
+    if (action !== undefined && action !== "add") return undefined;
+  }
+  return { fromSession, id, name, args, argsBytes: rawArgs?.length ?? 0 };
+}
+
+function summarizeInboxMessage(message: Record<string, unknown>): InboxMessageSummary {
+  const rawSender = stringField(message, "sender");
+  if (rawSender === undefined || !NATIVE_ID.test(rawSender)) {
+    return { sender: undefined, content: undefined, launch: undefined, retainedBytes: 0 };
+  }
+  const content = stringField(message, "content");
+  const launch = extractRawLaunchCall(message);
+  const retainedBytes =
+    (rawSender.length +
+      (content?.length ?? 0) +
+      (launch?.id.length ?? 0) +
+      (launch?.name.length ?? 0) +
+      (launch?.fromSession?.length ?? 0) +
+      (launch?.argsBytes ?? 0)) *
+      2 +
+    128;
+  return { sender: rawSender, content, launch, retainedBytes };
+}
+
+type RecordReadOutcome =
+  | { readonly status: "ok"; readonly parsed: unknown; readonly stat: FileIdentity | undefined }
+  | { readonly status: "budget-exhausted" }
+  | { readonly status: "unreadable" };
+
+async function readRecordWithStat(
+  profileDir: string,
+  segments: ReadonlyArray<string>,
+  budget: ReadBudget,
+): Promise<RecordReadOutcome> {
+  const file = await openAntigravityProfileFile(profileDir, segments);
+  if (typeof file === "string") return { status: "unreadable" };
+  try {
+    if (file.size > MAX_RECORD_BYTES) return { status: "unreadable" };
+    if (file.size > budget.bytes) return { status: "budget-exhausted" };
+    const maxBytes = Math.min(MAX_RECORD_BYTES, budget.bytes);
+    const bytes = await readOpenedRegularFile(file.handle, {
+      maxBytes,
+      expectedSize: file.size,
+    });
+    if (bytes === undefined) {
+      return budget.bytes < MAX_RECORD_BYTES
+        ? { status: "budget-exhausted" }
+        : { status: "unreadable" };
+    }
+    budget.bytes -= bytes.length;
+    const parsed = parseJson(bytes.toString("utf8"));
+    const rawStat = isRecord(parsed)
+      ? await file.handle.stat({ bigint: true }).catch(() => undefined)
+      : undefined;
+    const stat =
+      rawStat !== undefined && rawStat.size === BigInt(bytes.length)
+        ? {
+            dev: rawStat.dev,
+            ino: rawStat.ino,
+            size: rawStat.size,
+            mtimeNs: rawStat.mtimeNs,
+            ctimeNs: rawStat.ctimeNs,
+          }
+        : undefined;
+    return { status: "ok", parsed, stat };
+  } finally {
+    await file.handle.close();
+  }
+}
+
 /**
  * A small JSON record of the CLI's, or `undefined` when it is missing, not
  * the file at its place in the profile, too big, past the read's budget, or
  * not JSON. Every byte read is charged to the budget.
  */
 async function readRecord(profileDir: string, segments: ReadonlyArray<string>, budget: ReadBudget) {
-  const file = await openAntigravityProfileFile(profileDir, segments);
-  if (typeof file === "string") return undefined;
-  try {
-    const maxBytes = Math.min(MAX_RECORD_BYTES, budget.bytes);
-    if (file.size > maxBytes) return undefined;
-    const bytes = await readOpenedRegularFile(file.handle, {
-      maxBytes,
-      expectedSize: file.size,
-    });
-    if (bytes === undefined) return undefined;
-    budget.bytes -= bytes.length;
-    return parseJson(bytes.toString("utf8"));
-  } finally {
-    await file.handle.close();
-  }
+  const result = await readRecordWithStat(profileDir, segments, budget);
+  return result.status === "ok" ? result.parsed : undefined;
 }
 
 /**
@@ -268,6 +436,7 @@ export async function readAntigravityInbox(
   profileDir: string,
   conversationId: string,
   budget: ReadBudget,
+  maxEntries = MAX_INBOX_MESSAGES,
 ): Promise<{ readonly messages: ReadonlyArray<unknown>; readonly unreadable: number } | undefined> {
   if (!NATIVE_ID.test(conversationId)) return undefined;
   const segments = generated(conversationId, "messages");
@@ -276,7 +445,7 @@ export async function readAntigravityInbox(
   if (inbox === "missing") return { messages: [], unreadable: 0 };
   if (inbox === "refused") return undefined;
   // `read.json` (read receipts) and the odd stray file count toward the limit too.
-  const names = await listNames(inbox.path, MAX_INBOX_MESSAGES + 1);
+  const names = await listNames(inbox.path, maxEntries + 1);
   if (names === undefined) return undefined;
   const messages: Array<unknown> = [];
   let unreadable = 0;
@@ -288,29 +457,78 @@ export async function readAntigravityInbox(
   }
   return { messages, unreadable };
 }
-const readInbox = readAntigravityInbox;
+
+/**
+ * Reads an inbox into compact message summaries, reusing cached entries for
+ * unchanged regular files past the racy mtime window so repeated polls on
+ * long sessions don't re-parse thousands of background-task notifications.
+ */
+async function readInboxSummary(
+  profileDir: string,
+  conversationId: string,
+  budget: ReadBudget,
+  maxEntries: number,
+  racyWindowNs: bigint,
+  beforeCacheLookup?: () => Promise<void>,
+): Promise<
+  | {
+      readonly messages: ReadonlyArray<InboxMessageSummary>;
+      readonly unreadable: number;
+      readonly budgetExhausted: boolean;
+    }
+  | undefined
+> {
+  if (!NATIVE_ID.test(conversationId)) return undefined;
+  const segments = generated(conversationId, "messages");
+  const inbox = await antigravityProfileEntry(profileDir, segments, "directory");
+  if (inbox === "missing") return { messages: [], unreadable: 0, budgetExhausted: false };
+  if (inbox === "refused") return undefined;
+  const names = await listNames(inbox.path, maxEntries + 1);
+  if (names === undefined) return undefined;
+  const messages: Array<InboxMessageSummary> = [];
+  let unreadable = 0;
+  let budgetExhausted = false;
+  for (const name of names) {
+    if (!name.endsWith(".json") || name === "read.json") continue;
+    const filePath = NodePath.join(inbox.path, name);
+    const readStartedNs = BigInt(Date.now()) * 1_000_000n;
+    if (inboxMessageCache.has(filePath)) {
+      await beforeCacheLookup?.();
+      const [real, stat] = await Promise.all([
+        NodeFSP.realpath(filePath).catch(() => undefined),
+        NodeFSP.lstat(filePath, { bigint: true }).catch(() => undefined),
+      ]);
+      if (real === filePath && stat !== undefined && !stat.isSymbolicLink() && stat.isFile()) {
+        const cached = getCachedInboxMessage(filePath, stat, readStartedNs, racyWindowNs);
+        if (cached !== undefined) {
+          messages.push(cached);
+          continue;
+        }
+      }
+    }
+    const result = await readRecordWithStat(profileDir, [...segments, name], budget);
+    if (result.status === "ok" && isRecord(result.parsed)) {
+      const summary = summarizeInboxMessage(result.parsed);
+      messages.push(summary);
+      if (result.stat !== undefined && isPastRacyWindow(result.stat, readStartedNs, racyWindowNs)) {
+        setCachedInboxMessage(filePath, { ...result.stat, ...summary });
+      }
+    } else {
+      if (result.status === "budget-exhausted") budgetExhausted = true;
+      unreadable += 1;
+    }
+  }
+  return { messages, unreadable, budgetExhausted };
+}
 
 /** The parent's launching call in a child's inbox message, when it is one. */
 export function antigravityLaunchCall(message: unknown, parentId: string) {
   if (stringField(message, "sender") !== parentId) return undefined;
-  const tool = isRecord(message) ? message.sourceMetadata : undefined;
-  const source = isRecord(tool) ? tool.tool : undefined;
-  if (!isRecord(source)) return undefined;
-  const fromSession = stringField(source, "conversationId");
-  if (fromSession !== undefined && fromSession !== parentId) return undefined;
-  const call = source.toolCall;
-  const id = stringField(call, "id");
-  const name = stringField(call, "name");
-  if (id === undefined || name === undefined || !LAUNCH_TOOLS.has(name)) return undefined;
-  const rawArgs = stringField(call, "argumentsJson");
-  const args = rawArgs === undefined ? undefined : parseJson(rawArgs);
-  if (name === "swarm" && isRecord(args)) {
-    const action = stringField(args, "action")?.trim().toLowerCase();
-    if (action !== undefined && action !== "add") return undefined;
-  }
-  return { id, name, args };
+  const raw = extractRawLaunchCall(message);
+  if (raw === undefined) return undefined;
+  if (raw.fromSession !== undefined && raw.fromSession !== parentId) return undefined;
+  return { id: raw.id, name: raw.name, args: raw.args };
 }
-const launchCall = antigravityLaunchCall;
 
 interface DiskSwarmMember {
   readonly name: string;
@@ -484,15 +702,29 @@ export type AntigravityChildrenReading =
 
 const UNREADABLE = { available: false, reason: "unreadable" } as const;
 
+export interface ReadAntigravityChildrenOptions {
+  readonly maxChildren?: number;
+  readonly maxInboxMessages?: number;
+  readonly maxParentInboxReadBytes?: number;
+  readonly cacheRacyWindowMs?: number;
+  /** Test hook that runs between directory validation and a cached file lookup. */
+  readonly beforeCacheLookup?: () => Promise<void>;
+}
+
 /** Every child the session started, or why the records can't say. */
 async function readChildren(
   profileDir: string,
   parentId: string,
+  options?: ReadAntigravityChildrenOptions,
 ): Promise<
   | { readonly children: ReadonlyArray<AntigravityChild>; readonly unreadable: number }
   | { readonly reason: "no-records" | "unreadable" }
 > {
   if (!NATIVE_ID.test(parentId)) return { reason: "unreadable" };
+  const maxChildren = options?.maxChildren ?? MAX_CHILDREN;
+  const maxInboxMessages = options?.maxInboxMessages ?? MAX_INBOX_MESSAGES;
+  const maxParentInboxReadBytes = options?.maxParentInboxReadBytes ?? MAX_PARENT_INBOX_READ_BYTES;
+  const racyWindowNs = BigInt(options?.cacheRacyWindowMs ?? CACHE_RACY_WINDOW_MS) * 1_000_000n;
   const folder = await antigravityProfileEntry(
     profileDir,
     generated(parentId, "subagents"),
@@ -505,7 +737,7 @@ async function readChildren(
   if (folder === "missing" && swarmRoster.status === "unreadable") return { reason: "unreadable" };
   let subagentChildIds: Array<string> = [];
   if (folder !== "missing") {
-    const names = await listNames(folder.path, MAX_CHILDREN + 1);
+    const names = await listNames(folder.path, maxChildren);
     if (names === undefined) return { reason: "unreadable" };
     subagentChildIds = names.flatMap((name) =>
       name.endsWith(".json") && NATIVE_ID.test(name.slice(0, -5)) ? [name.slice(0, -5)] : [],
@@ -514,12 +746,28 @@ async function readChildren(
   const subagentIdSet = new Set(subagentChildIds);
   const childIds = [...subagentChildIds];
   for (const convId of swarmRoster.members.keys()) {
-    if (!subagentIdSet.has(convId) && childIds.length < MAX_CHILDREN) {
+    if (!subagentIdSet.has(convId) && childIds.length < maxChildren) {
       childIds.push(convId);
     }
   }
-  const parentInbox = await readInbox(profileDir, parentId, budget);
+  const parentInboxBudget: ReadBudget = { bytes: maxParentInboxReadBytes };
+  const parentInbox = await readInboxSummary(
+    profileDir,
+    parentId,
+    parentInboxBudget,
+    maxInboxMessages,
+    racyWindowNs,
+    options?.beforeCacheLookup,
+  );
   if (parentInbox === undefined) return { reason: "unreadable" };
+  const reportsBySender = new Map<string, Array<string>>();
+  for (const message of parentInbox.messages) {
+    if (message.sender === undefined) continue;
+    const list = reportsBySender.get(message.sender);
+    const content = message.content ?? "";
+    if (list !== undefined) list.push(content);
+    else reportsBySender.set(message.sender, [content]);
+  }
   const swarmReports =
     swarmRoster.members.size > 0
       ? await readSwarmBoardReports(profileDir, parentId, swarmRoster.coordinatorName)
@@ -533,7 +781,13 @@ async function readChildren(
       ? await readRecord(profileDir, generated(parentId, "subagents", `${childId}.json`), budget)
       : undefined;
     const recordedId = stringField(record, "conversationId");
-    const inbox = await readInbox(profileDir, childId, budget);
+    const inbox = await readInboxSummary(
+      profileDir,
+      childId,
+      budget,
+      maxInboxMessages,
+      racyWindowNs,
+    );
     const recordInvalid =
       hasSubagentEntry &&
       (!isRecord(record) || (recordedId !== undefined && recordedId !== childId));
@@ -552,8 +806,11 @@ async function readChildren(
     }
     unreadable += inbox.unreadable;
     const launches = inbox.messages.flatMap((message) => {
-      const call = launchCall(message, parentId);
-      return call === undefined ? [] : [{ call, content: stringField(message, "content") }];
+      if (message.sender !== parentId || message.launch === undefined) return [];
+      if (message.launch.fromSession !== undefined && message.launch.fromSession !== parentId) {
+        return [];
+      }
+      return [{ call: message.launch, content: message.content }];
     });
     // Two launches in one inbox can't both be this child's.
     const launch = launches.length === 1 ? launches[0] : undefined;
@@ -584,13 +841,15 @@ async function readChildren(
           ...(resolvedModel !== undefined ? { model: resolvedModel } : {}),
           ...(memberName !== undefined ? { memberName } : {}),
         };
-    const reports = parentInbox.messages.flatMap((message) =>
-      stringField(message, "sender") === childId ? [stringField(message, "content") ?? ""] : [],
-    );
+    const reports = reportsBySender.get(childId) ?? [];
     const inboxReport =
       reports.length > 0 ? boundAntigravityText(reports.join("\n\n").trim()) : undefined;
     const boardReport = memberName !== undefined ? swarmReports.get(memberName) : undefined;
     const recordKilled = stringField(record, "state") === KILLED_STATE;
+    // Defer settling `SUBAGENT_STATE_KILLED` as `killed` while a cold parent
+    // inbox read was cut short by its byte budget, so a successful child's
+    // report in the unread remainder isn't permanently marked interrupted.
+    const canSettleKilled = !parentInbox.budgetExhausted;
     // When `swarm/members.json` lists this worker, its live roster state
     // (`killed` / `parked` / working) is authoritative so a retained inbox
     // message from an earlier round cannot mask a reopened worker.
@@ -602,14 +861,14 @@ async function readChildren(
             ? "reported"
             : "working"
         : isSwarm
-          ? recordKilled
+          ? recordKilled && canSettleKilled
             ? "killed"
             : reports.length > 0
               ? "reported"
               : "working"
           : reports.length > 0
             ? "reported"
-            : recordKilled
+            : recordKilled && canSettleKilled
               ? "killed"
               : "working";
     const parked = swarmMember !== undefined && state === "reported" && swarmMember.parked;
@@ -661,9 +920,13 @@ async function readChildren(
  * which were killed, each with the launching call that started it where the
  * records tie it to one, or why the records can't say. Never fails.
  */
-export const readAntigravityChildren = (profileDir: string, sessionId: string) =>
+export const readAntigravityChildren = (
+  profileDir: string,
+  sessionId: string,
+  options?: ReadAntigravityChildrenOptions,
+) =>
   Effect.tryPromise(async (): Promise<AntigravityChildrenReading> => {
-    const read = await readChildren(profileDir, sessionId);
+    const read = await readChildren(profileDir, sessionId, options);
     if ("reason" in read) return { available: false, reason: read.reason };
     const inState = (state: AntigravityChild["state"]) =>
       read.children.filter((child) => child.state === state);
