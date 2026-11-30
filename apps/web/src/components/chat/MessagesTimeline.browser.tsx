@@ -1977,8 +1977,10 @@ describe("MessagesTimeline", () => {
 
       const name = statusLines[0]?.querySelector("[data-turn-live-agent-name='true']");
       const action = statusLines[0]?.querySelector("[data-turn-live-agent-action='true']");
-      expect(name?.className).toContain("text-foreground/70");
-      expect(action?.className).toContain("text-muted-foreground/55");
+      // Solid secondary text, never faded below readable contrast.
+      expect(name?.className).toContain("text-muted-foreground");
+      expect(action?.className).toContain("text-muted-foreground");
+      expect(`${name?.className} ${action?.className}`).not.toMatch(/foreground\/\d/u);
 
       (statusLines[0] as HTMLElement).click();
       expect(onOpenAgentsPanel).toHaveBeenCalledWith("agent-router");

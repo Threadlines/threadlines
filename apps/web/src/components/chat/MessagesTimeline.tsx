@@ -5295,13 +5295,13 @@ function LiveAgentRoster({ roster }: { roster: LiveAgentStatusRoster }) {
             )}
           />
           <span
-            className="truncate font-medium text-foreground/70 transition-colors duration-150 group-hover/live-agent:text-foreground/90"
+            className="truncate font-medium text-muted-foreground transition-colors duration-150 group-hover/live-agent:text-foreground"
             data-turn-live-agent-name="true"
           >
             {row.name}
           </span>
           <span
-            className="truncate text-muted-foreground/55 transition-colors duration-150 group-hover/live-agent:text-muted-foreground/80"
+            className="truncate text-muted-foreground transition-colors duration-150 group-hover/live-agent:text-foreground"
             data-turn-live-agent-action="true"
           >
             {row.step}
@@ -5311,7 +5311,7 @@ function LiveAgentRoster({ roster }: { roster: LiveAgentStatusRoster }) {
       {roster.hiddenCount > 0 ? (
         <button
           type="button"
-          className="col-span-full ml-3 cursor-pointer text-left text-[10px] leading-4 text-muted-foreground/45 outline-none transition-colors duration-150 hover:text-muted-foreground/75 focus-ring"
+          className="col-span-full ml-3 cursor-pointer text-left text-[10px] leading-4 text-muted-foreground outline-none transition-colors duration-150 hover:text-foreground focus-ring"
           data-turn-live-agent-overflow="true"
           aria-label={`Open ${roster.hiddenCount.toLocaleString()} more active ${roster.hiddenCount === 1 ? "subagent" : "subagents"}`}
           onClick={() => onOpenAgentsPanel(null)}
