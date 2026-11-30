@@ -1,3 +1,5 @@
+// Must load before external modules so V8 caches their compiled bytecode.
+import "./app/desktopCompileCache.ts";
 import * as NodeHttpClient from "@effect/platform-node/NodeHttpClient";
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";

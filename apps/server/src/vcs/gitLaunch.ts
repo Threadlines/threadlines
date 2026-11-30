@@ -80,13 +80,17 @@ const SYMBOLIC_REF_OPTIONS = new Set(["-q", "--quiet", "--short"]);
 const REV_PARSE_OPTIONS = new Set([
   "--abbrev-ref",
   "--symbolic-full-name",
+  "--git-dir",
   "--git-common-dir",
   "--show-toplevel",
+  "--show-prefix",
+  "--path-format=absolute",
   "--is-inside-work-tree",
   "--verify",
   "--quiet",
   "-q",
 ]);
+const GIT_VAR_READ_NAMES = new Set(["GIT_ATTR_GLOBAL", "GIT_ATTR_SYSTEM"]);
 const REV_LIST_OPTIONS = new Set(["--count", "--left-right"]);
 const SHOW_REF_OPTIONS = new Set(["--verify", "--quiet", "-q"]);
 
@@ -177,6 +181,14 @@ export function isPlainGitRead(args: ReadonlyArray<string>): boolean {
         positionals[0] === "get-url" &&
         positionals.length === 2 &&
         options.every((option) => option === "--push" || option === "--all")
+      );
+    case "version":
+      return options.length === 0 && positionals.length === 0;
+    case "var":
+      return (
+        options.length === 0 &&
+        positionals.length === 1 &&
+        GIT_VAR_READ_NAMES.has(positionals[0] ?? "")
       );
     default:
       return false;

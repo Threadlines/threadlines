@@ -462,6 +462,13 @@ export function resolveBrowserLaunch(
   };
 }
 
+const AVAILABLE_EDITORS_CACHE_TTL_MS = 15_000;
+let availableEditorsCache: {
+  readonly key: string;
+  readonly expiresAtMs: number;
+  readonly editors: ReadonlyArray<EditorId>;
+} | null = null;
+
 /**
  * The editors installed on this machine. `applicationDirs` are where to look
  * for macOS apps (see {@link macApplicationDirs}); left empty, only PATH is
@@ -472,8 +479,21 @@ export function resolveAvailableEditors(
   env: NodeJS.ProcessEnv = process.env,
   applicationDirs: ReadonlyArray<string> = [],
 ): ReadonlyArray<EditorId> {
-  // Runs on every server config load; one resolver lists each PATH directory
-  // once for the whole editor list.
+  // Runs on every server config load; cache briefly by PATH so reconnects do
+  // not synchronously list every PATH directory on the event loop.
+  const pathEnv = env.PATH ?? env.Path ?? env.path ?? "";
+  const pathextEnv = platform === "win32" ? (env.PATHEXT ?? "") : "";
+  const cacheKey = `${platform}\0${pathEnv}\0${pathextEnv}\0${applicationDirs.join("\0")}`;
+  const now = Date.now();
+  if (
+    env === process.env &&
+    availableEditorsCache !== null &&
+    availableEditorsCache.key === cacheKey &&
+    availableEditorsCache.expiresAtMs > now
+  ) {
+    return availableEditorsCache.editors;
+  }
+
   const resolveCommand = makeCommandPathResolver({ platform, env });
   const available: EditorId[] = [];
 
@@ -484,6 +504,13 @@ export function resolveAvailableEditors(
     }
   }
 
+  if (env === process.env) {
+    availableEditorsCache = {
+      key: cacheKey,
+      expiresAtMs: now + AVAILABLE_EDITORS_CACHE_TTL_MS,
+      editors: available,
+    };
+  }
   return available;
 }
 
@@ -659,7 +686,8 @@ export const launchEditorProcess = Effect.fn("externalLauncher.launchEditorProce
     if (yield* runAttached(launch)) return;
     return yield* launchEditorProcess(launch.fallback);
   }
-  if (!isCommandAvailable(launch.command)) {
+  const resolvedCommand = resolveCommandPath(launch.command);
+  if (resolvedCommand === null) {
     return yield* new ExternalLauncherError({
       message: `Editor command not found: ${launch.command}`,
     });
@@ -673,7 +701,7 @@ export const launchEditorProcess = Effect.fn("externalLauncher.launchEditorProce
   // On Windows the editor starts from its place on PATH, never a same-named
   // file in the working folder, and with the user's own environment, so the
   // terminals inside it find programs as they would outside Threadlines.
-  const command = isWin32 ? (resolveCommandPath(launch.command) ?? launch.command) : launch.command;
+  const command = isWin32 ? resolvedCommand : launch.command;
   yield* launchAndUnref(
     {
       command: isWin32 && shell ? `"${command}"` : command,

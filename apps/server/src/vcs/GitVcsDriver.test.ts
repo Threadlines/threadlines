@@ -84,8 +84,9 @@ it.effect("GitVcsDriver forwards execute env to the VCS process", () => {
     });
 
     assert.deepStrictEqual(observedEnv, {
-      // The driver always disables interactive credential prompts.
+      // The driver always disables interactive credential prompts and optional locks.
       GIT_TERMINAL_PROMPT: "0",
+      GIT_OPTIONAL_LOCKS: "0",
       GIT_INDEX_FILE: "/tmp/threadlines-index",
     });
     assert.strictEqual(observedAppendTruncationMarker, true);

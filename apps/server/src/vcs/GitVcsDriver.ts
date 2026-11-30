@@ -413,12 +413,9 @@ const CHECKPOINT_REFLOG_MAX_ENTRIES = 1_000;
 const CHECKPOINT_DIFF_PATHSPEC_MAX_BYTES = 16 * 1024;
 const CHECKPOINT_ENTRIES_MAX_OUTPUT_BYTES = 16_000_000;
 const CHECKPOINT_MIGRATION_MAX_OUTPUT_BYTES = 16_000_000;
-const WORKSPACE_GIT_HARDENED_CONFIG_ARGS = [
-  "-c",
-  "core.fsmonitor=false",
-  "-c",
-  "core.untrackedCache=false",
-] as const;
+// Disable external fsmonitor processes, but keep Git's pure-data
+// core.untrackedCache so NTFS directory mtime caching stays intact.
+const WORKSPACE_GIT_HARDENED_CONFIG_ARGS = ["-c", "core.fsmonitor=false"] as const;
 
 const nowFreshness = Effect.fn("GitVcsDriver.nowFreshness")(function* () {
   const now = yield* DateTime.now;
@@ -686,8 +683,9 @@ const gitCommand = (
     spawnCwd: globalThis.process.cwd(),
     ...(options?.stdin !== undefined ? { stdin: options.stdin } : {}),
     // Merged onto the parent env by the process runner; git must fail fast
-    // instead of prompting for credentials on a terminal we do not have.
-    env: { GIT_TERMINAL_PROMPT: "0", ...options?.env },
+    // instead of prompting for credentials on a terminal we do not have, and
+    // read-only queries must not contend on .git/index.lock.
+    env: { GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0", ...options?.env },
     ...(options?.allowNonZeroExit !== undefined
       ? { allowNonZeroExit: options.allowNonZeroExit }
       : {}),
@@ -1908,7 +1906,24 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
 
     deleteCheckpointRefs: Effect.fn("GitVcsDriver.checkpoints.deleteCheckpointRefs")(
       function* (input) {
+        if (input.checkpointRefs.length === 0) {
+          return;
+        }
         yield* ensureLegacyCheckpointRefsMigrated(input.cwd);
+        // Batch deletions into a single `git update-ref --stdin` call instead
+        // of spawning one git.exe per checkpoint ref.
+        const stdin = `${input.checkpointRefs.map((ref) => `delete ${ref}`).join("\n")}\n`;
+        const batched = yield* execute({
+          operation: "GitVcsDriver.checkpoints.deleteCheckpointRefs",
+          cwd: input.cwd,
+          args: ["update-ref", "--stdin"],
+          stdin,
+          allowNonZeroExit: true,
+        });
+        if (batched.exitCode === 0) {
+          return;
+        }
+        // Fallback per-ref if the batch failed (e.g. one invalid ref name).
         yield* Effect.forEach(
           input.checkpointRefs,
           (checkpointRef) =>

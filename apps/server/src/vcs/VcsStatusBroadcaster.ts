@@ -386,10 +386,12 @@ export const layer = Layer.effect(
       },
     );
 
+    const localStatusSemaphore = yield* Semaphore.make(process.platform === "win32" ? 3 : 6);
+
     const loadLocalStatus = Effect.fn("VcsStatusBroadcaster.loadLocalStatus")(function* (
       cwd: string,
     ) {
-      const local = yield* workflow.localStatus({ cwd });
+      const local = yield* localStatusSemaphore.withPermits(1)(workflow.localStatus({ cwd }));
       return yield* updateCachedLocalStatus(cwd, local);
     });
 
@@ -438,7 +440,7 @@ export const layer = Layer.effect(
     )(function* (rawCwd) {
       const cwd = yield* withFileSystem(normalizeCwd(rawCwd));
       yield* workflow.invalidateLocalStatus(cwd);
-      const local = yield* workflow.localStatus({ cwd });
+      const local = yield* localStatusSemaphore.withPermits(1)(workflow.localStatus({ cwd }));
       return yield* updateCachedLocalStatus(cwd, local, { publish: true });
     });
 

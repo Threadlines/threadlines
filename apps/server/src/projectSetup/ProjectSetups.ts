@@ -387,7 +387,12 @@ export const makeProjectSetups = Effect.gen(function* () {
         () => null,
       );
       if (mark !== row.setupId) return;
-      await NodeFs.rm(staging, { recursive: true, force: true }).catch(() => undefined);
+      await NodeFs.rm(staging, {
+        recursive: true,
+        force: true,
+        maxRetries: 10,
+        retryDelay: 50,
+      }).catch(() => undefined);
     });
 
   // ---------------------------------------------------------------------------
@@ -482,9 +487,12 @@ export const makeProjectSetups = Effect.gen(function* () {
         if (index > 0) {
           // A failed clone leaves its copy part-made, inside the job's own folder.
           yield* Effect.promise(() =>
-            NodeFs.rm(copyPathOf(row.stagingPath!), { recursive: true, force: true }).catch(
-              () => undefined,
-            ),
+            NodeFs.rm(copyPathOf(row.stagingPath!), {
+              recursive: true,
+              force: true,
+              maxRetries: 10,
+              retryDelay: 50,
+            }).catch(() => undefined),
           );
           yield* setProgress(row.setupId, IDLE_PROGRESS);
         }
@@ -610,7 +618,23 @@ export const makeProjectSetups = Effect.gen(function* () {
         const existing = await NodeFs.lstat(row.destinationPath).catch(() => null);
         // An empty folder there is replaced; anything else stops the move (a race since Start).
         if (existing !== null) await NodeFs.rmdir(row.destinationPath);
-        await NodeFs.rename(copyPathOf(row.stagingPath!), row.destinationPath);
+        const sourcePath = copyPathOf(row.stagingPath!);
+        // On Windows, Defender or Search Indexer can briefly hold a handle on
+        // a freshly cloned directory right after git exits, causing transient
+        // EPERM/EACCES/EBUSY on directory rename.
+        for (let attempt = 0; ; attempt += 1) {
+          try {
+            await NodeFs.rename(sourcePath, row.destinationPath);
+            return;
+          } catch (error) {
+            const code = (error as NodeJS.ErrnoException | null)?.code;
+            const retryable = code === "EPERM" || code === "EACCES" || code === "EBUSY";
+            if (!retryable || attempt >= 10) {
+              throw error;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 50));
+          }
+        }
       },
       catch: () =>
         new SetupStop({

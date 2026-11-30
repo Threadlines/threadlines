@@ -2351,6 +2351,19 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
       });
     });
 
+    // Avoid repeating `projection_turns` SELECTs on every 100 ms streaming
+    // assistant delta once `(threadId, turnId, messageId)` is already linked.
+    const LINKED_STREAMING_TURNS_MAX = 1_024;
+    const linkedStreamingTurnMessages = new Set<string>();
+    const clearLinkedStreamingTurnsForThread = (threadId: string) => {
+      const prefix = `${threadId}\0`;
+      for (const key of linkedStreamingTurnMessages) {
+        if (key.startsWith(prefix)) {
+          linkedStreamingTurnMessages.delete(key);
+        }
+      }
+    };
+
     const applyThreadTurnsProjection: ProjectorDefinition["apply"] = Effect.fn(
       "applyThreadTurnsProjection",
     )(function* (event, _attachmentSideEffects) {
@@ -2372,6 +2385,7 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
       }
       switch (event.type) {
         case "thread.turn-start-requested": {
+          clearLinkedStreamingTurnsForThread(event.payload.threadId);
           yield* projectionTurnRepository.replacePendingTurnStart({
             threadId: event.payload.threadId,
             messageId: event.payload.messageId,
@@ -2511,6 +2525,13 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
           if (event.payload.turnId === null || event.payload.role !== "assistant") {
             return;
           }
+          const streamingLinkKey = `${event.payload.threadId}\0${event.payload.turnId}\0${event.payload.messageId}`;
+          if (event.payload.streaming && linkedStreamingTurnMessages.has(streamingLinkKey)) {
+            return;
+          }
+          if (!event.payload.streaming) {
+            linkedStreamingTurnMessages.delete(streamingLinkKey);
+          }
           let completesTurn = false;
           if (!event.payload.streaming) {
             const existingSession = yield* projectionThreadSessionRepository.getByThreadId({
@@ -2549,6 +2570,12 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
               existingTurn.value.startedAt === nextStartedAt &&
               existingTurn.value.requestedAt === nextRequestedAt
             ) {
+              if (event.payload.streaming) {
+                if (linkedStreamingTurnMessages.size >= LINKED_STREAMING_TURNS_MAX) {
+                  linkedStreamingTurnMessages.clear();
+                }
+                linkedStreamingTurnMessages.add(streamingLinkKey);
+              }
               return;
             }
             yield* projectionTurnRepository.upsertByTurnId({
@@ -2559,6 +2586,12 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
               startedAt: nextStartedAt,
               requestedAt: nextRequestedAt,
             });
+            if (event.payload.streaming) {
+              if (linkedStreamingTurnMessages.size >= LINKED_STREAMING_TURNS_MAX) {
+                linkedStreamingTurnMessages.clear();
+              }
+              linkedStreamingTurnMessages.add(streamingLinkKey);
+            }
             return;
           }
           yield* projectionTurnRepository.upsertByTurnId({
@@ -2579,6 +2612,12 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
             checkpointThreadDiffStat: null,
             checkpointCompletedAt: null,
           });
+          if (event.payload.streaming) {
+            if (linkedStreamingTurnMessages.size >= LINKED_STREAMING_TURNS_MAX) {
+              linkedStreamingTurnMessages.clear();
+            }
+            linkedStreamingTurnMessages.add(streamingLinkKey);
+          }
           return;
         }
 
@@ -2763,6 +2802,7 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
         }
 
         case "thread.reverted": {
+          clearLinkedStreamingTurnsForThread(event.payload.threadId);
           const existingTurns = yield* projectionTurnRepository.listByThreadId({
             threadId: event.payload.threadId,
           });
@@ -2786,6 +2826,11 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
                   }),
             { concurrency: 1 },
           ).pipe(Effect.asVoid);
+          return;
+        }
+
+        case "thread.deleted": {
+          clearLinkedStreamingTurnsForThread(event.payload.threadId);
           return;
         }
 

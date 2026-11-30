@@ -116,6 +116,8 @@ const DRAWER_KEYBOARD_RESIZE_STEP_PX = 24;
  * the tab is drawn again then).
  */
 const STREAM_READY_FALLBACK_MS = 1_500;
+/** Debounce backend PTY resize RPCs during drag-resize so ConPTY doesn't reflow every frame. */
+const TERMINAL_RESIZE_RPC_DEBOUNCE_MS = 80;
 
 function maxDrawerHeight(): number {
   if (typeof window === "undefined") return DEFAULT_THREAD_TERMINAL_HEIGHT;
@@ -161,7 +163,9 @@ function writeTerminalOutput(
   const wasAtBottom = isScrolledToBottom(terminal);
   terminal.write(data, () => {
     if (wasAtBottom && shouldReveal()) {
-      revealTerminalViewport(terminal);
+      // xterm repaints dirty rows incrementally on write; avoid forcing a full
+      // viewport refresh on every output chunk.
+      terminal.scrollToBottom();
     }
   });
 }
@@ -1153,6 +1157,14 @@ export function TerminalViewport({
     // The terminal follows its box, whatever changed it: the drawer's
     // height, the window, the app sidebar, a notice above it, a split.
     let fitFrame: number | null = null;
+    let resizeRpcTimer: number | null = null;
+    const scheduleSendSize = () => {
+      if (resizeRpcTimer !== null) window.clearTimeout(resizeRpcTimer);
+      resizeRpcTimer = window.setTimeout(() => {
+        resizeRpcTimer = null;
+        if (!disposed) sendSize(false);
+      }, TERMINAL_RESIZE_RPC_DEBOUNCE_MS);
+    };
     const scheduleFit = () => {
       if (fitFrame !== null) return;
       fitFrame = window.requestAnimationFrame(() => {
@@ -1163,7 +1175,7 @@ export function TerminalViewport({
         const wasAtBottom = isScrolledToBottom(activeTerminal);
         if (!fitIfShown(activeFitAddon, mount)) return;
         if (wasAtBottom) activeTerminal.scrollToBottom();
-        sendSize(false);
+        scheduleSendSize();
       });
     };
     const resizeObserver = new ResizeObserver(scheduleFit);
@@ -1190,6 +1202,7 @@ export function TerminalViewport({
       unsubscribeBuffer();
       resizeObserver.disconnect();
       if (fitFrame !== null) window.cancelAnimationFrame(fitFrame);
+      if (resizeRpcTimer !== null) window.clearTimeout(resizeRpcTimer);
       inputDisposable.dispose();
       selectionDisposable.dispose();
       terminalLinksDisposable.dispose();

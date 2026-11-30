@@ -1,5 +1,3 @@
-import { createHash } from "node:crypto";
-
 import {
   DEFAULT_TERMINAL_ID,
   type TerminalEvent,
@@ -2022,14 +2020,13 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
     // overwrites newer history or brings back a deleted file.
     let persistVersion = 0;
     const writtenVersions = new Map<string, number>();
-    const writtenHistoryDigests = new Map<string, string>();
+    const writtenHistoryByKey = new Map<string, string>();
+    const UNAVAILABLE_WINDOWS_SHELL_TTL_MS = 5 * 60_000;
+    const unavailableWindowsShells = new Map<string, number>();
     const pendingPersists = new Map<
       string,
       { history: string; version: number; timer: Fiber.Fiber<void, never> | null }
     >();
-
-    const historyDigestOf = (history: string): string =>
-      `${history.length}:${createHash("sha256").update(history).digest("hex")}`;
 
     const persistWorker = yield* makeKeyedCoalescingWorker<
       string,
@@ -2041,32 +2038,45 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
       process: Effect.fn("terminal.persistHistoryWorker")(function* (sessionKey, request) {
         if (request.version <= (writtenVersions.get(sessionKey) ?? -1)) return;
         writtenVersions.set(sessionKey, request.version);
-        const digest = historyDigestOf(request.history);
-        if (writtenHistoryDigests.get(sessionKey) === digest) return;
+        const previousWritten = writtenHistoryByKey.get(sessionKey);
+        if (previousWritten === request.history) return;
 
         const [threadId, terminalId] = sessionKey.split("\u0000");
         if (!threadId || !terminalId) {
           return;
         }
 
-        const wrote = yield* fileSystem
-          .writeFileString(historyPath(threadId, terminalId), request.history)
-          .pipe(
-            Effect.as(true),
-            Effect.catch((error) =>
-              Effect.logWarning("failed to persist terminal history", {
-                threadId,
-                terminalId,
-                error,
-              }).pipe(Effect.as(false)),
-            ),
-          );
+        const filePath = historyPath(threadId, terminalId);
+        // Append only the new suffix when history grew monotonically instead of
+        // hashing and rewriting up to 1 MiB from scratch on NTFS every 750 ms.
+        const canAppend =
+          previousWritten !== undefined &&
+          previousWritten.length > 0 &&
+          request.history.length > previousWritten.length &&
+          request.history.startsWith(previousWritten);
+
+        const wrote = yield* (
+          canAppend
+            ? fileSystem.writeFileString(filePath, request.history.slice(previousWritten.length), {
+                flag: "a",
+              })
+            : fileSystem.writeFileString(filePath, request.history)
+        ).pipe(
+          Effect.as(true),
+          Effect.catch((error) =>
+            Effect.logWarning("failed to persist terminal history", {
+              threadId,
+              terminalId,
+              error,
+            }).pipe(Effect.as(false)),
+          ),
+        );
         if (wrote) {
-          writtenHistoryDigests.set(sessionKey, digest);
+          writtenHistoryByKey.set(sessionKey, request.history);
         } else {
           // A partial write may have altered disk contents; clear the cached
-          // digest so a subsequent Clear or retry always overwrites disk.
-          writtenHistoryDigests.delete(sessionKey);
+          // history so a subsequent Clear or retry always overwrites disk.
+          writtenHistoryByKey.delete(sessionKey);
         }
       }),
     });
@@ -2150,7 +2160,7 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
       yield* takePendingPersist(sessionKey);
       persistVersion += 1;
       writtenVersions.set(sessionKey, persistVersion);
-      writtenHistoryDigests.delete(sessionKey);
+      writtenHistoryByKey.delete(sessionKey);
       yield* persistWorker.drainKey(sessionKey);
     });
 
@@ -2594,7 +2604,7 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
           for (const session of toEvict) {
             const key = toSessionKey(session.threadId, session.terminalId);
             sessions.delete(key);
-            writtenHistoryDigests.delete(key);
+            writtenHistoryByKey.delete(key);
           }
 
           return [toEvict, { ...state, sessions }] as const;
@@ -2861,15 +2871,14 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
           }
 
           session.pendingProcessEventIndex += 1;
+          const hasCommandCompletionOsc = (data: string) =>
+            data.includes("\u001b]633;") || data.includes("\u009d633;");
           let eventData = nextEvent.type === "output" ? nextEvent.data : "";
-          if (
-            nextEvent.type === "output" &&
-            !eventData.includes("\u001b]") &&
-            !eventData.includes("\u009d")
-          ) {
+          if (nextEvent.type === "output" && !hasCommandCompletionOsc(eventData)) {
             // Merge consecutive queued output chunks sharing the same command
-            // generation so bursty PTY output sanitizes and publishes once,
-            // while never merging past OSC command-completion markers.
+            // generation so bursty PTY output (including ConPTY title/progress
+            // OSCs) sanitizes and publishes once, while never merging past
+            // OSC 633 command-completion markers.
             const MAX_COALESCED_OUTPUT_CHARS = 64 * 1024;
             while (session.pendingProcessEventIndex < session.pendingProcessEvents.length) {
               const queued = session.pendingProcessEvents[session.pendingProcessEventIndex];
@@ -2877,8 +2886,7 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
                 !queued ||
                 queued.type !== "output" ||
                 queued.commandGeneration !== nextEvent.commandGeneration ||
-                queued.data.includes("\u001b]") ||
-                queued.data.includes("\u009d") ||
+                hasCommandCompletionOsc(queued.data) ||
                 eventData.length + queued.data.length > MAX_COALESCED_OUTPUT_CHARS
               ) {
                 break;
@@ -3356,6 +3364,17 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
         );
       }
 
+      const missingShellKey =
+        platform === "win32" && index < shellCandidates.length - 1
+          ? `${candidate.shell.toLowerCase()}\0${spawnEnv.PATH ?? spawnEnv.Path ?? ""}`
+          : null;
+      if (missingShellKey !== null) {
+        const expiresAt = unavailableWindowsShells.get(missingShellKey);
+        if (expiresAt !== undefined && expiresAt > Date.now()) {
+          return yield* trySpawn(shellCandidates, spawnEnv, session, index + 1, lastError);
+        }
+      }
+
       const attempt = yield* Effect.result(
         options.ptyAdapter.spawn({
           shell: candidate.shell,
@@ -3368,6 +3387,9 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
       );
 
       if (attempt._tag === "Success") {
+        if (missingShellKey !== null) {
+          unavailableWindowsShells.delete(missingShellKey);
+        }
         return {
           process: attempt.success,
           shellLabel: formatShellCandidate(candidate),
@@ -3381,6 +3403,12 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
       const spawnError = attempt.failure;
       if (!isRetryableShellSpawnError(spawnError)) {
         return yield* spawnError;
+      }
+      if (missingShellKey !== null) {
+        unavailableWindowsShells.set(
+          missingShellKey,
+          Date.now() + UNAVAILABLE_WINDOWS_SHELL_TTL_MS,
+        );
       }
 
       return yield* trySpawn(shellCandidates, spawnEnv, session, index + 1, spawnError);
@@ -3609,7 +3637,7 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
         }
         const sessions = new Map(state.sessions);
         sessions.delete(key);
-        writtenHistoryDigests.delete(key);
+        writtenHistoryByKey.delete(key);
         return [undefined, { ...state, sessions }] as const;
       });
       yield* removeCatalogTab(threadId, terminalId);

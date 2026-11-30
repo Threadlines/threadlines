@@ -10,6 +10,7 @@
  * @module components/terminal/xtermSurface
  */
 import { FitAddon } from "@xterm/addon-fit";
+import { WebglAddon } from "@xterm/addon-webgl";
 import { Terminal, type ITheme } from "@xterm/xterm";
 
 import { themeFontStack } from "../../theme/themeFonts";
@@ -219,8 +220,60 @@ export interface XtermSurface {
 }
 
 /**
+ * Chromium caps concurrent WebGL contexts per renderer (typically 8–16). Keep
+ * a conservative ceiling so split panes never evict another pane's context;
+ * terminals beyond the cap fall back seamlessly to xterm's DOM renderer.
+ */
+const MAX_ACTIVE_WEBGL_SURFACES = 6;
+let activeWebglSurfaces = 0;
+
+function attachWebglRenderer(terminal: Terminal): void {
+  if (
+    activeWebglSurfaces >= MAX_ACTIVE_WEBGL_SURFACES ||
+    typeof WebGL2RenderingContext === "undefined"
+  ) {
+    return;
+  }
+
+  let webglAddon: WebglAddon | null = null;
+  let released = false;
+  const release = (disposeAddon: boolean) => {
+    if (released) return;
+    released = true;
+    activeWebglSurfaces = Math.max(0, activeWebglSurfaces - 1);
+    if (disposeAddon && webglAddon !== null) {
+      const addon = webglAddon;
+      webglAddon = null;
+      try {
+        addon.dispose();
+      } catch {
+        // Ignore disposal errors when the terminal or context is already gone.
+      }
+    }
+  };
+
+  try {
+    webglAddon = new WebglAddon();
+    activeWebglSurfaces += 1;
+    webglAddon.onContextLoss(() => {
+      // Disposing the addon falls back cleanly to xterm's DOM renderer.
+      release(true);
+    });
+    terminal.loadAddon(webglAddon);
+    const originalDispose = terminal.dispose.bind(terminal);
+    terminal.dispose = () => {
+      release(false);
+      originalDispose();
+    };
+  } catch {
+    release(true);
+  }
+}
+
+/**
  * Create an xterm instance themed from the app and mounted into `element`,
- * with its fit addon already attached and a first fit applied.
+ * with its fit addon (and GPU-accelerated WebGL renderer when available)
+ * already attached and a first fit applied.
  */
 export function createXtermSurface(input: {
   readonly mount: HTMLElement;
@@ -232,8 +285,11 @@ export function createXtermSurface(input: {
   readonly screenReaderMode?: boolean;
   /** Needed by the search addon's match highlights (decorations). */
   readonly allowProposedApi?: boolean;
+  /** Attach the WebGL renderer when available; disable for small ephemeral terminals. */
+  readonly webgl?: boolean;
 }): XtermSurface {
   const fitAddon = new FitAddon();
+  const screenReaderMode = input.screenReaderMode ?? false;
   const terminal = new Terminal({
     cursorBlink: input.cursorBlink ?? true,
     lineHeight: 1.2,
@@ -241,11 +297,14 @@ export function createXtermSurface(input: {
     scrollback: input.scrollback ?? 5_000,
     fontFamily: terminalFontFamily(),
     theme: terminalThemeFromApp(input.themeSource ?? input.mount),
-    screenReaderMode: input.screenReaderMode ?? false,
+    screenReaderMode,
     allowProposedApi: input.allowProposedApi ?? false,
   });
   terminal.loadAddon(fitAddon);
   terminal.open(input.mount);
+  if (!screenReaderMode && input.webgl !== false) {
+    attachWebglRenderer(terminal);
+  }
   fitAddon.fit();
   return { terminal, fitAddon };
 }

@@ -8,8 +8,13 @@ import { ChildProcessSpawner } from "effect/process";
 import { hideWindowsConsole, makeCommandWithShell } from "@threadlines/shared/childProcess";
 import {
   buildWindowsEnvironmentCaptureCommand,
+  expandWindowsEnvVars,
+  isCommandAvailable,
+  parseWindowsRegistryPathOutput,
   resolveCommandPath,
   resolveKnownWindowsCliDirs,
+  resolveWindowsRegExecutable,
+  WINDOWS_REGISTRY_PATH_KEYS,
 } from "@threadlines/shared/shell";
 
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
@@ -65,6 +70,7 @@ const windowsShellCandidates = (env: NodeJS.ProcessEnv = process.env): ReadonlyA
 };
 
 const LOGIN_SHELL_TIMEOUT = Duration.seconds(5);
+const REG_QUERY_TIMEOUT = Duration.seconds(2);
 const LAUNCHCTL_TIMEOUT = Duration.seconds(2);
 const PROCESS_TERMINATE_GRACE = Duration.seconds(1);
 
@@ -217,10 +223,34 @@ const readLaunchctlPath: Effect.Effect<
   timeout: LAUNCHCTL_TIMEOUT,
 }).pipe(Effect.map(trimNonEmpty));
 
+const readWindowsRegistryPath = Effect.fn("desktop.shellEnvironment.readWindowsRegistryPath")(
+  function* (
+    env: NodeJS.ProcessEnv,
+  ): Effect.fn.Return<Option.Option<string>, never, ChildProcessSpawner.ChildProcessSpawner> {
+    const regExe = resolveWindowsRegExecutable(env);
+    const [machineOutput, userOutput] = yield* Effect.all(
+      WINDOWS_REGISTRY_PATH_KEYS.map((key) =>
+        runCommandOutput({
+          command: regExe,
+          args: ["query", key, "/v", "Path"],
+          timeout: REG_QUERY_TIMEOUT,
+        }),
+      ),
+      { concurrency: "unbounded" },
+    );
+    const expand = (output: string | undefined) => {
+      const raw = output ? parseWindowsRegistryPathOutput(output) : undefined;
+      return raw ? Option.some(expandWindowsEnvVars(raw, env)) : Option.none<string>();
+    };
+    return mergePaths("win32", [expand(machineOutput), expand(userOutput)]);
+  },
+);
+
 const readWindowsEnvironment = Effect.fn("desktop.shellEnvironment.readWindowsEnvironment")(
   function* (
     names: ReadonlyArray<string>,
     options: WindowsProbeOptions,
+    candidates: ReadonlyArray<string>,
   ): Effect.fn.Return<EnvironmentPatch, never, ChildProcessSpawner.ChildProcessSpawner> {
     if (names.length === 0) return {};
 
@@ -232,7 +262,7 @@ const readWindowsEnvironment = Effect.fn("desktop.shellEnvironment.readWindowsEn
       buildWindowsEnvironmentCaptureCommand(names),
     ];
 
-    for (const command of windowsShellCandidates()) {
+    for (const command of candidates) {
       const output = yield* runCommandOutput({
         command,
         args,
@@ -251,20 +281,49 @@ const readWindowsEnvironment = Effect.fn("desktop.shellEnvironment.readWindowsEn
 const installWindowsEnvironment = Effect.fn("desktop.shellEnvironment.installWindowsEnvironment")(
   function* (
     config: ShellEnvironmentConfig,
+    commandAvailable: typeof isCommandAvailable,
   ): Effect.fn.Return<boolean, never, ChildProcessSpawner.ChildProcessSpawner> {
-    // Each probe is a PowerShell launch costing hundreds of milliseconds, and
-    // startup waits on this before the window, so run them side by side.
-    const [noProfile, profile] = yield* Effect.all(
-      [
-        readWindowsEnvironment(["PATH"], { loadProfile: false }),
-        readWindowsEnvironment(WINDOWS_PROFILE_ENV_NAMES, { loadProfile: true }),
-      ],
-      { concurrency: "unbounded" },
-    );
+    // Querying Machine + User PATH directly via reg.exe takes ~25 ms instead of
+    // ~600 ms+ for PowerShell. Fall back to PowerShell -NoProfile only when the
+    // registry probe yields nothing.
+    const registryPath = yield* readWindowsRegistryPath(config.env);
+    let shellCandidates: ReadonlyArray<string> | undefined;
+    const getShellCandidates = () => (shellCandidates ??= windowsShellCandidates(config.env));
+    const noProfilePath = Option.isSome(registryPath)
+      ? registryPath
+      : trimNonEmpty(
+          (yield* readWindowsEnvironment(["PATH"], { loadProfile: false }, getShellCandidates()))
+            .PATH,
+        );
+
+    const knownCliPath = trimNonEmpty(resolveKnownWindowsCliDirs(config.env).join(";"));
+    const baselinePath = mergePaths("win32", [
+      knownCliPath,
+      noProfilePath,
+      readEnvPath(config.env),
+    ]);
+    const baselineEnv: NodeJS.ProcessEnv = Option.isSome(baselinePath)
+      ? { ...config.env, PATH: baselinePath.value }
+      : config.env;
+
+    // Skip the expensive full-$PROFILE PowerShell launch whenever Node is
+    // already resolvable and fnm isn't installed to manage it via profile.
+    const needsProfileProbe =
+      !commandAvailable("node", { platform: "win32", env: baselineEnv }) ||
+      commandAvailable("fnm", { platform: "win32", env: baselineEnv });
+
+    const profile: EnvironmentPatch = needsProfileProbe
+      ? yield* readWindowsEnvironment(
+          WINDOWS_PROFILE_ENV_NAMES,
+          { loadProfile: true },
+          getShellCandidates(),
+        )
+      : {};
+
     const mergedPath = mergePaths("win32", [
       trimNonEmpty(profile.PATH),
-      trimNonEmpty(resolveKnownWindowsCliDirs(config.env).join(";")),
-      trimNonEmpty(noProfile.PATH),
+      knownCliPath,
+      noProfilePath,
       readEnvPath(config.env),
     ]);
 
@@ -277,7 +336,7 @@ const installWindowsEnvironment = Effect.fn("desktop.shellEnvironment.installWin
     if (!config.env.FNM_MULTISHELL_PATH && profile.FNM_MULTISHELL_PATH) {
       config.env.FNM_MULTISHELL_PATH = profile.FNM_MULTISHELL_PATH;
     }
-    return Option.isSome(trimNonEmpty(profile.PATH)) || Option.isSome(trimNonEmpty(noProfile.PATH));
+    return Option.isSome(trimNonEmpty(profile.PATH)) || Option.isSome(noProfilePath);
   },
 );
 
@@ -329,9 +388,10 @@ const installPosixEnvironment = Effect.fn("desktop.shellEnvironment.installPosix
 /** Installs the shell's environment into `config.env`; true when a probe answered with PATH. */
 const installShellEnvironment = (
   config: ShellEnvironmentConfig,
+  commandAvailable: typeof isCommandAvailable,
 ): Effect.Effect<boolean, never, ChildProcessSpawner.ChildProcessSpawner> => {
   if (config.platform === "win32") {
-    return installWindowsEnvironment(config);
+    return installWindowsEnvironment(config, commandAvailable);
   }
   if (config.platform === "darwin" || config.platform === "linux") {
     return installPosixEnvironment(config);
@@ -339,25 +399,32 @@ const installShellEnvironment = (
   return Effect.succeed(false);
 };
 
-export const layer = Layer.effect(
-  DesktopShellEnvironment,
-  Effect.gen(function* () {
-    const environment = yield* DesktopEnvironment.DesktopEnvironment;
-    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-    const preparedRef = yield* Ref.make(false);
-    return DesktopShellEnvironment.of({
-      installIntoProcess: installShellEnvironment({
-        env: process.env,
-        platform: environment.platform,
-        // The backend skips its own probe once this one answers, so both try
-        // the same shells: SHELL, then the account's login shell.
-        userShell: trimNonEmpty(environment.accountLoginShell),
-      }).pipe(
-        Effect.flatMap((prepared) => Ref.set(preparedRef, prepared)),
-        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-        Effect.withSpan("desktop.shellEnvironment.installIntoProcess"),
-      ),
-      prepared: Ref.get(preparedRef),
-    });
-  }),
-);
+export const makeLayer = (options?: { readonly commandAvailable?: typeof isCommandAvailable }) =>
+  Layer.effect(
+    DesktopShellEnvironment,
+    Effect.gen(function* () {
+      const environment = yield* DesktopEnvironment.DesktopEnvironment;
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const preparedRef = yield* Ref.make(false);
+      const commandAvailable = options?.commandAvailable ?? isCommandAvailable;
+      return DesktopShellEnvironment.of({
+        installIntoProcess: installShellEnvironment(
+          {
+            env: process.env,
+            platform: environment.platform,
+            // The backend skips its own probe once this one answers, so both try
+            // the same shells: SHELL, then the account's login shell.
+            userShell: trimNonEmpty(environment.accountLoginShell),
+          },
+          commandAvailable,
+        ).pipe(
+          Effect.flatMap((prepared) => Ref.set(preparedRef, prepared)),
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          Effect.withSpan("desktop.shellEnvironment.installIntoProcess"),
+        ),
+        prepared: Ref.get(preparedRef),
+      });
+    }),
+  );
+
+export const layer = makeLayer();
