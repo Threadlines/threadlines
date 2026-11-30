@@ -3199,7 +3199,7 @@
                 : `<ul class="notes">${m.notes.map((n) => `<li>${n}</li>`).join("")}</ul>`;
               return `<section class="board tl-${G.theme}" data-board="${i}">
               <h2>${title}</h2>${lede}${G.showcase ? '<div style="height:8px"></div>' : ""}
-              <div class="panel">${RENDER[b.key](b)}</div>${notes}</section>`;
+              <div class="panel">${Object.hasOwn(RENDER, b.key) ? RENDER[b.key](b) : ""}</div>${notes}</section>`;
             })
             .join("");
         }
@@ -4177,7 +4177,7 @@
                 : `<ul class="notes">${m.notes.map((n) => `<li>${n}</li>`).join("")}</ul>`;
               return `<section class="board tl-${G.theme} ${G.hue === "ink" ? "ink" : ""}" data-board="${i}">
               <h2>${b.title || m.title}</h2><p class="lede">${m.lede}</p>
-              <div class="panel">${RENDER[b.key](b)}</div>${notes}</section>`;
+              <div class="panel">${Object.hasOwn(RENDER, b.key) ? RENDER[b.key](b) : ""}</div>${notes}</section>`;
             })
             .join("");
           draw();
