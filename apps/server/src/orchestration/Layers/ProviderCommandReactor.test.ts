@@ -424,6 +424,9 @@ describe("ProviderCommandReactor", () => {
       }),
     );
     const clearThreadGoal = vi.fn<ProviderServiceShape["clearThreadGoal"]>(() => Effect.void);
+    const dispatchManagedGoalTurn = vi.fn<
+      NonNullable<ProviderServiceShape["dispatchManagedGoalTurn"]>
+    >(() => Effect.succeed({ dispatched: false }));
     const pauseThreadGoalForStop = vi.fn<ProviderServiceShape["pauseThreadGoalForStop"]>(() =>
       Effect.succeed(null),
     );
@@ -571,6 +574,7 @@ describe("ProviderCommandReactor", () => {
       pauseThreadGoalForStop,
       getThreadGoal,
       clearThreadGoal: clearThreadGoal as ProviderServiceShape["clearThreadGoal"],
+      dispatchManagedGoalTurn,
       respondToRequest: respondToRequest as ProviderServiceShape["respondToRequest"],
       respondToUserInput: respondToUserInput as ProviderServiceShape["respondToUserInput"],
       stopSession: stopSession as ProviderServiceShape["stopSession"],
@@ -584,12 +588,21 @@ describe("ProviderCommandReactor", () => {
       noteHistoryDelivered,
       getCapabilities: (provider) => {
         const raw = String(provider);
+        const managed = raw.startsWith("cursor");
         return Effect.succeed({
           sessionModelSwitch: input?.sessionModelSwitch ?? "in-session",
           activeTurnSteering: input?.activeTurnSteering ?? "supported",
           checkBacks: input?.checkBacks ?? "supported",
           threadGoals:
-            raw.startsWith("codex") || raw.startsWith("claude") ? "supported" : "unsupported",
+            raw.startsWith("codex") || raw.startsWith("claude") || managed
+              ? "supported"
+              : "unsupported",
+          ...(managed
+            ? {
+                threadGoalPause: "supported" as const,
+                managedThreadGoals: true,
+              }
+            : {}),
           ...(input?.nativeThreadFork !== undefined
             ? { nativeThreadFork: input.nativeThreadFork }
             : {}),
@@ -834,6 +847,7 @@ describe("ProviderCommandReactor", () => {
       setThreadGoal,
       pauseThreadGoalForStop,
       getThreadGoal,
+      dispatchManagedGoalTurn,
       setHeldGoal: (goal: typeof heldGoal) => {
         heldGoal = goal;
       },
@@ -12020,6 +12034,95 @@ describe("ProviderCommandReactor", () => {
       status: "paused",
       tokenBudget: 100_000,
     });
+  });
+
+  it("dispatches managed goal turns in the thread's interactionMode and preserves paused state when editing after restart", async () => {
+    const now = "2026-01-01T00:00:00.000Z";
+    const harness = await createHarness({
+      threadModelSelection: {
+        instanceId: ProviderInstanceId.make("cursor"),
+        model: "sonnet-4",
+      },
+    });
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.interaction-mode.set",
+        commandId: CommandId.make("cmd-managed-plan-mode"),
+        threadId: ThreadId.make("thread-1"),
+        interactionMode: "plan",
+        createdAt: now,
+      }),
+    );
+
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.goal.set",
+        commandId: CommandId.make("cmd-managed-goal-set"),
+        threadId: ThreadId.make("thread-1"),
+        objective: "Audit the auth layer",
+        createdAt: now,
+      }),
+    );
+
+    await waitFor(() => harness.dispatchManagedGoalTurn.mock.calls.length === 1);
+    expect(harness.dispatchManagedGoalTurn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        threadId: ThreadId.make("thread-1"),
+        interactionMode: "plan",
+      }),
+    );
+
+    // Simulate a paused persisted goal after restart (provider holds no in-memory goal):
+    // saving an edit without a status must keep it paused and preserve counters.
+    harness.setHeldGoal(null);
+    harness.setThreadGoal.mockClear();
+    harness.dispatchManagedGoalTurn.mockClear();
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.goal.state.set",
+        commandId: CommandId.make("cmd-managed-goal-paused"),
+        threadId: ThreadId.make("thread-1"),
+        goal: {
+          threadId: ThreadId.make("thread-1"),
+          objective: "Audit the auth layer",
+          status: "paused",
+          tokenBudget: 80_000,
+          tokensUsed: 12_000,
+          timeUsedSeconds: 95,
+          checks: 3,
+          createdAt: now,
+          updatedAt: now,
+          providerInstanceId: ProviderInstanceId.make("cursor"),
+          provider: ProviderDriverKind.make("cursor"),
+        },
+        createdAt: now,
+      }),
+    );
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.goal.set",
+        commandId: CommandId.make("cmd-managed-goal-edit-paused"),
+        threadId: ThreadId.make("thread-1"),
+        objective: "Audit the auth layer thoroughly",
+        createdAt: now,
+      }),
+    );
+
+    await waitFor(() => harness.setThreadGoal.mock.calls.length === 1);
+    expect(harness.setThreadGoal).toHaveBeenCalledWith(
+      expect.objectContaining({
+        objective: "Audit the auth layer thoroughly",
+        status: "paused",
+        tokenBudget: 80_000,
+        restore: {
+          tokensUsed: 12_000,
+          timeUsedSeconds: 95,
+          checks: 3,
+          createdAt: now,
+        },
+      }),
+    );
+    expect(harness.dispatchManagedGoalTurn).not.toHaveBeenCalled();
   });
 });
 

@@ -5370,6 +5370,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
         activeTurnSteering: "supported",
         nativeThreadFork: "supported",
         sessionOutlivesRuntime: true,
+        threadGoalBudget: "supported",
       },
       startSession,
       sendTurn,

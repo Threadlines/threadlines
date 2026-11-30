@@ -48,6 +48,7 @@ import {
   MuseModelList,
   MuseSubscriptionUsage,
 } from "../muse/MuseProtocol.ts";
+import { MANAGED_GOAL_CAPABILITIES_WITH_BUDGET } from "../ManagedThreadGoals.ts";
 import {
   buildServerProvider,
   cliStartFailureFrom,
@@ -67,6 +68,7 @@ export const MUSE_PRESENTATION = {
   // Plan mode runs on a read-only host.
   showInteractionModeToggle: true,
   supportedRuntimeModes: ["approval-required", "auto-accept-edits", "auto", "full-access"],
+  goalCapabilities: MANAGED_GOAL_CAPABILITIES_WITH_BUDGET,
 } as const;
 
 const EFFORT_LABELS: Readonly<Record<string, string>> = {

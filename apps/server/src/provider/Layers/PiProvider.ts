@@ -48,6 +48,7 @@ import {
   PiState,
 } from "../pi/PiProtocol.ts";
 import { startPiRpc } from "../pi/PiRpc.ts";
+import { MANAGED_GOAL_CAPABILITIES_WITH_BUDGET } from "../ManagedThreadGoals.ts";
 import {
   buildServerProvider,
   type ProviderProbeResult,
@@ -63,6 +64,7 @@ export const PI_PRESENTATION = {
   // Plan mode is enforced by the Threadlines extension.
   showInteractionModeToggle: true,
   supportedRuntimeModes: PI_ACCESS_LEVELS,
+  goalCapabilities: MANAGED_GOAL_CAPABILITIES_WITH_BUDGET,
 } as const;
 
 const DISCOVERY_STARTUP_TIMEOUT = Duration.seconds(15);

@@ -47,11 +47,13 @@ import {
   ThreadNativeSessionFellBackActivityKind,
   ThreadNativeSessionFellBackPayload,
   ThreadForkSeedOutcomePayload,
+  type ThreadGoalStatus,
   type TurnId,
   type TurnStartedBy,
 } from "@threadlines/contracts";
 import { markCheckBacksDormant } from "@threadlines/shared/checkBacks";
 import { renderThreadContextSeed, withContextSeedPreamble } from "@threadlines/shared/contextSeed";
+import { type GoalWaitMark, goalWaitOf, turnAboutToStart } from "@threadlines/shared/goalWaitPause";
 import { LEAD_WITHOUT_TOOLS_TEXT, leadRoleText } from "@threadlines/shared/projectLead";
 import { agentInvitesMode, agentThreadsMode } from "@threadlines/shared/serverSettings";
 import {
@@ -159,6 +161,7 @@ import { ProjectionTurnRepository } from "../../persistence/Services/ProjectionT
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
 import { RemoteRequestGate } from "../Services/RemoteRequestGate.ts";
 import { ScheduledTaskNotes } from "../Services/ScheduledTaskNotes.ts";
+import { ScheduledTasks } from "../../scheduled/ScheduledTasks.ts";
 import {
   ProviderCommandReactor,
   type ProviderCommandReactorShape,
@@ -624,6 +627,10 @@ const make = Effect.gen(function* () {
   const remoteRequestGate = yield* Effect.serviceOption(RemoteRequestGate);
   // Scheduled tasks, when this server has them: see ScheduledTaskNotes.
   const scheduledTaskNotes = yield* Effect.serviceOption(ScheduledTaskNotes);
+  const scheduledTasks = yield* Effect.serviceOption(ScheduledTasks);
+  const scheduleWaitingThreadIds = Option.isSome(scheduledTasks)
+    ? scheduledTasks.value.waitingThreadIds
+    : Effect.succeed(new Set<ThreadId>() as ReadonlySet<ThreadId>);
   // Outside agents' live grants, read again right before an answer of theirs
   // reaches an agent (docs/design/assistants.md, step 3).
   const outsideConnections = yield* Effect.serviceOption(OutsideAgentConnections);
@@ -4875,6 +4882,265 @@ const make = Effect.gen(function* () {
     },
   );
 
+  const pauseManagedGoalAfterRestart = Effect.fn("pauseManagedGoalAfterRestart")(function* (
+    threadId: ThreadId,
+    goal: NonNullable<OrchestrationThread["goal"]>,
+  ) {
+    const updatedAt = yield* nowIso;
+    // Clear any automatic waitPause mark first so GoalWaitReactor cannot
+    // auto-resume a restart-paused managed goal without the user clicking Resume.
+    if (goal.waitPause !== undefined) {
+      yield* orchestrationEngine
+        .dispatch({
+          type: "thread.goal.wait.sync",
+          commandId: serverCommandId("managed-goal-clear-wait-restart"),
+          threadId,
+          scheduleAnswerWaiting: false,
+          userActed: true,
+          createdAt: updatedAt,
+        })
+        .pipe(Effect.ignoreCause({ log: true }));
+    }
+    yield* orchestrationEngine
+      .dispatch({
+        type: "thread.goal.state.set",
+        commandId: serverCommandId("managed-goal-pause-restart"),
+        threadId,
+        goal: {
+          ...goal,
+          status: "paused",
+          lastCheck: "Paused when Threadlines restarted, resume to continue",
+          updatedAt,
+          waitPause: undefined,
+        },
+        createdAt: updatedAt,
+      })
+      .pipe(Effect.ignoreCause({ log: true }));
+  });
+
+  const maybeDispatchManagedGoalTurn = Effect.fn("maybeDispatchManagedGoalTurn")(function* (
+    threadId: ThreadId,
+    options?: {
+      readonly expectedGoal?: {
+        readonly status: ThreadGoalStatus;
+        readonly waitPause?: GoalWaitMark;
+      };
+      readonly expectedHolderId?: ThreadParticipantId | null;
+      readonly sessionJustEnsured?: boolean;
+      readonly onUnarchive?: boolean;
+      readonly failedCommandId?: CommandId | null;
+    },
+  ) {
+    const dispatchManagedGoalTurn = providerService.dispatchManagedGoalTurn;
+    if (dispatchManagedGoalTurn === undefined) {
+      return;
+    }
+    const thread = yield* resolveThread(threadId).pipe(Effect.orElseSucceed(() => undefined));
+    if (
+      !thread ||
+      thread.deletedAt !== null ||
+      thread.archivedAt !== null ||
+      (thread.move ?? null) !== null ||
+      (thread.pendingMove ?? null) !== null
+    ) {
+      return;
+    }
+    const activeGoal = options?.expectedGoal ?? thread.goal;
+    if (
+      activeGoal === null ||
+      activeGoal === undefined ||
+      activeGoal.status !== "active" ||
+      activeGoal.waitPause !== undefined
+    ) {
+      return;
+    }
+    const goalHolderId =
+      options?.expectedHolderId !== undefined
+        ? options.expectedHolderId
+        : thread.goal?.participantId !== undefined
+          ? thread.goal.participantId
+          : sessionSlotParticipantId(thread.session);
+    const goalHolderSessionKey = participantSessionKey(threadId, goalHolderId);
+    // An archived thread whose active managed goal survived a server restart
+    // was skipped by the startup shell sweep; pause it visibly on unarchive
+    // when no live in-memory managed loop owns it.
+    if (options?.onUnarchive === true && thread.goal !== null) {
+      const ownerInstanceId =
+        thread.goal.providerInstanceId ??
+        (goalHolderId === sessionSlotParticipantId(thread.session)
+          ? thread.session?.providerInstanceId
+          : undefined) ??
+        thread.participants.find((entry) => entry.id === goalHolderId)?.modelSelection.instanceId ??
+        thread.modelSelection.instanceId;
+      const isManaged = yield* providerService.getCapabilities(ownerInstanceId).pipe(
+        Effect.map((capabilities) => capabilities.managedThreadGoals === true),
+        Effect.orElseSucceed(() => false),
+      );
+      if (isManaged) {
+        const held = yield* providerService
+          .getThreadGoal({ threadId: goalHolderSessionKey })
+          .pipe(Effect.orElseSucceed(() => null));
+        if (held === null) {
+          yield* pauseManagedGoalAfterRestart(threadId, thread.goal);
+          return;
+        }
+      }
+    }
+    const session = thread.session;
+    if (
+      session !== null &&
+      (session.status === "running" ||
+        session.status === "starting" ||
+        (session.activeTurnId ?? null) !== null)
+    ) {
+      return;
+    }
+    // Always enforce room slot ownership, including right after ensureSession:
+    // ensuring an already-live participant does not transfer the slot.
+    if (
+      isRoomThread(thread) &&
+      session !== null &&
+      goalHolderId !== sessionSlotParticipantId(session)
+    ) {
+      return;
+    }
+    if (options?.sessionJustEnsured !== true && (session === null || session.status !== "ready")) {
+      return;
+    }
+    if (turnAboutToStart(thread)) {
+      return;
+    }
+    const pendingTurnStart = yield* projectionTurnRepository
+      .getPendingTurnStartByThreadId({ threadId })
+      .pipe(Effect.orElseSucceed(() => Option.none()));
+    if (Option.isSome(pendingTurnStart)) {
+      return;
+    }
+    const scheduleAnswerWaiting = (yield* scheduleWaitingThreadIds).has(threadId);
+    if (goalWaitOf(thread, scheduleAnswerWaiting) !== null) {
+      return;
+    }
+    const goalModelSelection =
+      threadModelSelections.get(goalHolderSessionKey) ??
+      thread.participants.find((entry) => entry.id === goalHolderId)?.modelSelection ??
+      thread.modelSelection;
+    const liveSessions = yield* providerService.listSessions().pipe(Effect.orElseSucceed(() => []));
+    const activeSession = liveSessions.find((entry) => entry.threadId === goalHolderSessionKey);
+    const leadContext = yield* leadChatContext(thread, activeSession?.roomTools).pipe(
+      Effect.orElseSucceed(() => undefined),
+    );
+    const syntheticMessageId = MessageId.make(crypto.randomUUID());
+    const owed = owedHistorySeeds.get(goalHolderSessionKey);
+    const owedCandidate = owed !== undefined && !owed.claimed ? owed : undefined;
+    const builtSeed =
+      owedCandidate === undefined || owedCandidate.carriedBy !== undefined
+        ? undefined
+        : yield* seedBuilder
+            .build({
+              threadId,
+              fromProvider: owedCandidate.driverKind,
+              toProvider: owedCandidate.driverKind,
+              excludeMessageId: syntheticMessageId,
+              ...(owedCandidate.cwd ? { cwd: owedCandidate.cwd } : {}),
+              forParticipantId: goalHolderId,
+            })
+            .pipe(
+              Effect.map(Option.getOrUndefined),
+              Effect.orElseSucceed(() => undefined),
+            );
+    const resumeContextText =
+      builtSeed !== undefined ? renderThreadContextSeed(builtSeed) : undefined;
+    const agentKey = roomAgentKey(goalHolderId);
+    const conversationId = activeSession?.providerThreadId ?? null;
+    const storedCursor = thread.roomContext?.[agentKey] ?? null;
+    const roomCursor: OrchestrationRoomContextCursor | null =
+      storedCursor !== null &&
+      conversationId !== null &&
+      storedCursor.conversationId === conversationId
+        ? storedCursor
+        : null;
+    const roomCatchUp = isRoomThread(thread)
+      ? buildRoomCatchUp({
+          thread,
+          participantId: goalHolderId,
+          messageId: syntheticMessageId,
+          cursor: roomCursor,
+          lane: "main",
+        })
+      : undefined;
+    const contextParts = [resumeContextText, roomCatchUp?.note, leadContext].filter(
+      (part): part is string => part !== undefined && part.length > 0,
+    );
+    const context = contextParts.length > 0 ? contextParts.join("\n\n") : undefined;
+
+    const dispatchCreatedAt = yield* nowIso;
+    yield* capturePreTurnCheckpointForTurnStart({
+      threadId,
+      commandId: options?.failedCommandId ?? null,
+      messageId: syntheticMessageId,
+      createdAt: dispatchCreatedAt,
+    }).pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("provider command reactor failed to capture managed goal checkpoint", {
+          threadId,
+          cause: Cause.pretty(cause),
+        }),
+      ),
+    );
+    const result = yield* dispatchManagedGoalTurn({
+      threadId: goalHolderSessionKey,
+      interactionMode: thread.interactionMode,
+      modelSelection: goalModelSelection,
+      ...(context !== undefined ? { context } : {}),
+    }).pipe(
+      Effect.catchCause((cause) =>
+        Cause.hasInterruptsOnly(cause)
+          ? Effect.failCause(cause)
+          : checkpointHandover.clearPreTurn(threadId).pipe(
+              Effect.andThen(
+                Effect.flatMap(nowIso, (createdAt) =>
+                  appendProviderFailureActivity({
+                    threadId,
+                    kind: "provider.goal.failed",
+                    summary: "Goal turn failed to start",
+                    detail: formatFailureDetail(cause),
+                    turnId: null,
+                    ...(options?.failedCommandId !== undefined
+                      ? { failedCommandId: options.failedCommandId }
+                      : {}),
+                    createdAt,
+                  }),
+                ),
+              ),
+              Effect.ignoreCause({ log: true }),
+              Effect.as({ dispatched: false } as const),
+            ),
+      ),
+    );
+    if (!result.dispatched) {
+      yield* checkpointHandover.clearPreTurn(threadId);
+      return;
+    }
+    if (owedCandidate !== undefined && builtSeed !== undefined) {
+      owedHistorySeeds.delete(goalHolderSessionKey);
+      if (activeSession !== undefined) {
+        yield* providerService
+          .noteHistoryDelivered({
+            threadId: goalHolderSessionKey,
+            sessionCreatedAt: activeSession.createdAt,
+          })
+          .pipe(Effect.ignoreCause({ log: true }));
+      }
+    }
+    if (roomCatchUp !== undefined && conversationId !== null) {
+      yield* recordRoomContext(
+        threadId,
+        { agentKey, cursor: { conversationId, ...roomCatchUp.cursor } },
+        yield* nowIso,
+      );
+    }
+  });
+
   const processGoalSetRequested = Effect.fn("processGoalSetRequested")(function* (
     event: Extract<ProviderIntentEvent, { type: "thread.goal-set-requested" }>,
   ) {
@@ -4940,13 +5206,11 @@ const make = Effect.gen(function* () {
             }
           }),
         ),
-        // A resume (status only) on a session whose provider holds no goal
-        // (a moved thread's, or one whose session started fresh) carries the
-        // goal the thread reads, with what is left of its budget: alone it
-        // would fail on Claude and do nothing on Codex.
+        // When the provider holds no in-memory goal (for example after a restart
+        // or a thread move), hydrate from the persisted thread goal so:
+        // - resuming carries the saved objective, counters, and budget
+        // - editing a paused goal after restart keeps it paused instead of starting it.
         Effect.flatMap(() =>
-          event.payload.objective === undefined &&
-          event.payload.status === "active" &&
           thread.goal !== null
             ? providerService.getThreadGoal({ threadId: goalHolderSessionKey }).pipe(
                 Effect.map((held) => (held === null ? thread.goal : null)),
@@ -4954,10 +5218,17 @@ const make = Effect.gen(function* () {
               )
             : Effect.succeed(null),
         ),
+        Effect.flatMap((restored) =>
+          providerService.getCapabilities(goalModelSelection.instanceId).pipe(
+            Effect.map((capabilities) => capabilities.managedThreadGoals === true),
+            Effect.orElseSucceed(() => false),
+            Effect.map((isManaged) => ({ restored, isManaged })),
+          ),
+        ),
         // A goal that starts work in the lead carries the lead's role, as a
         // turn there would: the provider runs that work without a turn start
         // of ours (docs/design/lead-chat.md, "Role text").
-        Effect.flatMap((resumed) =>
+        Effect.flatMap(({ restored, isManaged }) =>
           (event.payload.objective !== undefined || event.payload.status === "active"
             ? providerService
                 .listSessions()
@@ -4971,10 +5242,29 @@ const make = Effect.gen(function* () {
                   ),
                 )
             : Effect.succeed(undefined)
-          ).pipe(Effect.map((context) => ({ resumed, context }))),
+          ).pipe(Effect.map((context) => ({ restored, isManaged, context }))),
         ),
-        Effect.flatMap(({ resumed, context }) =>
-          providerService.setThreadGoal({
+        Effect.flatMap(({ restored, isManaged, context }) => {
+          const isResumingCold =
+            restored !== null &&
+            event.payload.objective === undefined &&
+            event.payload.status === "active";
+          const hydrateManaged = restored !== null && isManaged;
+          const statusToSend =
+            event.payload.status !== undefined
+              ? event.payload.status
+              : hydrateManaged
+                ? restored.status
+                : undefined;
+          const tokenBudgetToSend =
+            event.payload.tokenBudget !== undefined
+              ? event.payload.tokenBudget
+              : hydrateManaged
+                ? restored.tokenBudget
+                : isResumingCold && restored.tokenBudget !== null
+                  ? Math.max(1, restored.tokenBudget - restored.tokensUsed)
+                  : undefined;
+          return providerService.setThreadGoal({
             threadId: goalHolderSessionKey,
             modelSelection: goalModelSelection,
             ...(context !== undefined ? { context } : {}),
@@ -4982,17 +5272,41 @@ const make = Effect.gen(function* () {
             ...(event.payload.origin !== undefined ? { origin: event.payload.origin } : {}),
             ...(event.payload.objective !== undefined
               ? { objective: event.payload.objective }
-              : resumed !== null
-                ? { objective: resumed.objective }
+              : isResumingCold || hydrateManaged
+                ? { objective: restored.objective }
                 : {}),
-            ...(event.payload.status !== undefined ? { status: event.payload.status } : {}),
-            ...(event.payload.tokenBudget !== undefined
-              ? { tokenBudget: event.payload.tokenBudget }
-              : resumed !== null && resumed.tokenBudget !== null
-                ? { tokenBudget: Math.max(1, resumed.tokenBudget - resumed.tokensUsed) }
-                : {}),
-          }),
-        ),
+            ...(statusToSend !== undefined ? { status: statusToSend } : {}),
+            ...(tokenBudgetToSend !== undefined ? { tokenBudget: tokenBudgetToSend } : {}),
+            ...(hydrateManaged
+              ? {
+                  restore: {
+                    tokensUsed: restored.tokensUsed,
+                    timeUsedSeconds: restored.timeUsedSeconds,
+                    ...(restored.checks !== undefined ? { checks: restored.checks } : {}),
+                    createdAt: restored.createdAt,
+                  },
+                }
+              : {}),
+          });
+        }),
+        Effect.tap((goal) => {
+          if (goal.status !== "active") {
+            return Effect.void;
+          }
+          const expectedWaitPause =
+            event.payload.origin === "automatic" || event.payload.status === "active"
+              ? undefined
+              : thread.goal?.waitPause;
+          return maybeDispatchManagedGoalTurn(event.payload.threadId, {
+            expectedGoal: {
+              status: goal.status,
+              ...(expectedWaitPause !== undefined ? { waitPause: expectedWaitPause } : {}),
+            },
+            expectedHolderId: goalHolderId,
+            sessionJustEnsured: true,
+            failedCommandId: event.commandId,
+          });
+        }),
         Effect.asVoid,
       )
       .pipe(
@@ -7043,6 +7357,9 @@ const make = Effect.gen(function* () {
         (session.pendingBackgroundTaskCount ?? 0) === 0
       ) {
         yield* maybeApplyQueuedCheckoutSwitch(event.payload.threadId, event.occurredAt);
+        if (session.status === "ready") {
+          yield* maybeDispatchManagedGoalTurn(event.payload.threadId);
+        }
       }
       if (event.payload.session.status === "interrupted") {
         const thread = yield* resolveThread(event.payload.threadId);
@@ -8166,6 +8483,34 @@ const make = Effect.gen(function* () {
             collectOpenPendingRequests(activities, USER_INPUT_ACTIVITY_KINDS).length > 0,
         });
       }
+      // Managed goal loops run inside this server process, so an active managed
+      // goal left over from a crash or restart cannot safely resume blindly:
+      // visibly pause it so the user can review and click Resume.
+      for (const thread of snapshot.threads) {
+        const goal = thread.goal;
+        if (goal === null || goal.status !== "active") {
+          continue;
+        }
+        const holderId =
+          goal.participantId !== undefined
+            ? goal.participantId
+            : sessionSlotParticipantId(thread.session);
+        const ownerInstanceId =
+          goal.providerInstanceId ??
+          (holderId === sessionSlotParticipantId(thread.session)
+            ? thread.session?.providerInstanceId
+            : undefined) ??
+          thread.participants.find((entry) => entry.id === holderId)?.modelSelection.instanceId ??
+          thread.modelSelection.instanceId;
+        const isManaged = yield* providerService.getCapabilities(ownerInstanceId).pipe(
+          Effect.map((capabilities) => capabilities.managedThreadGoals === true),
+          Effect.orElseSucceed(() => false),
+        );
+        if (!isManaged) {
+          continue;
+        }
+        yield* pauseManagedGoalAfterRestart(thread.id, goal);
+      }
     },
   );
 
@@ -8283,6 +8628,37 @@ const make = Effect.gen(function* () {
       ),
     );
 
+    const isManagedGoalUnblockEvent = (event: OrchestrationEvent): boolean => {
+      if (event.aggregateKind !== "thread") {
+        return false;
+      }
+      if (event.type === "thread.goal-state-set") {
+        return event.payload.goal?.status === "active";
+      }
+      if (
+        event.type === "thread.follow-up-unqueued" ||
+        event.type === "thread.unarchived" ||
+        event.type === "thread.reverted" ||
+        event.type.startsWith("thread.move") ||
+        event.type.startsWith("thread.child-request") ||
+        event.type.startsWith("thread.child-requests-reset") ||
+        event.type.startsWith("thread.child-deliveries-cancelled") ||
+        event.type.startsWith("thread.remote-child-updated") ||
+        event.type.startsWith("thread.settings-change-") ||
+        event.type.startsWith("thread.secret-request-") ||
+        event.type.startsWith("thread.agent-request") ||
+        event.type.startsWith("thread.command-request") ||
+        event.type.startsWith("thread.command-run-")
+      ) {
+        return true;
+      }
+      return (
+        event.type === "thread.activity-appended" &&
+        (event.payload.activity.kind === "user-input.resolved" ||
+          event.payload.activity.kind === "provider.user-input.respond.failed")
+      );
+    };
+
     const processEvent = Effect.fn("processEvent")(function* (event: OrchestrationEvent) {
       if (event.type === "thread.turn-start-requested") {
         turnStartReceivedAt.set(turnStartKeyForEvent(event), yield* nowIso);
@@ -8313,7 +8689,30 @@ const make = Effect.gen(function* () {
         event.type === "thread.side-turn-interrupt-requested" ||
         event.type === "thread.side-turn-settled"
       ) {
-        return yield* worker.enqueue(String(event.aggregateId), event);
+        yield* worker.enqueue(String(event.aggregateId), event);
+        if (
+          providerService.dispatchManagedGoalTurn !== undefined &&
+          event.type === "thread.activity-appended" &&
+          isManagedGoalUnblockEvent(event)
+        ) {
+          yield* worker.enqueue(String(event.aggregateId), {
+            type: "continue",
+            run: maybeDispatchManagedGoalTurn(event.aggregateId as ThreadId),
+          });
+        }
+        return;
+      }
+      if (
+        providerService.dispatchManagedGoalTurn !== undefined &&
+        isManagedGoalUnblockEvent(event)
+      ) {
+        yield* worker.enqueue(String(event.aggregateId), {
+          type: "continue",
+          run: maybeDispatchManagedGoalTurn(
+            event.aggregateId as ThreadId,
+            event.type === "thread.unarchived" ? { onUnarchive: true } : undefined,
+          ),
+        });
       }
     });
 
@@ -8344,6 +8743,27 @@ const make = Effect.gen(function* () {
       );
     }
     yield* Effect.forkScoped(Stream.runForEach(domainEvents, processEvent));
+
+    if (Option.isSome(scheduledTasks) && providerService.dispatchManagedGoalTurn !== undefined) {
+      let previousWaiting = yield* scheduleWaitingThreadIds;
+      yield* Effect.forkScoped(
+        Stream.runForEach(scheduledTasks.value.changes.pipe(Stream.ignoreCause), () =>
+          Effect.gen(function* () {
+            const currentWaiting = yield* scheduleWaitingThreadIds;
+            const unblocked = [...previousWaiting].filter(
+              (threadId) => !currentWaiting.has(threadId),
+            );
+            previousWaiting = currentWaiting;
+            for (const threadId of unblocked) {
+              yield* worker.enqueue(String(threadId), {
+                type: "continue",
+                run: maybeDispatchManagedGoalTurn(threadId),
+              });
+            }
+          }),
+        ),
+      );
+    }
 
     yield* Effect.forkScoped(
       Stream.runForEach(

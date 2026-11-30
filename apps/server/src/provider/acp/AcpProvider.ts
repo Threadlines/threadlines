@@ -34,6 +34,7 @@ import {
   enrichProviderSnapshotWithVersionAdvisory,
   type ProviderMaintenanceCapabilities,
 } from "../providerMaintenance.ts";
+import { MANAGED_GOAL_CAPABILITIES_NO_BUDGET } from "../ManagedThreadGoals.ts";
 import { detectProviderBinary, undetectableProvider } from "../providerDetection.ts";
 import {
   buildServerProvider,
@@ -256,9 +257,11 @@ export function buildInitialAcpProviderSnapshot<Settings extends AcpProviderSett
       checkedAt,
       models: getAcpFallbackModels(descriptor, settings),
       goalCapabilities:
-        descriptor.threadGoals && descriptor.threadGoals.supportedForProbe === undefined
-          ? descriptor.threadGoals.capabilities
-          : null,
+        descriptor.threadGoals === undefined
+          ? MANAGED_GOAL_CAPABILITIES_NO_BUDGET
+          : descriptor.threadGoals.supportedForProbe === undefined
+            ? descriptor.threadGoals.capabilities
+            : null,
       probe: {
         installed: true,
         version: null,
@@ -647,12 +650,13 @@ export function buildAcpProviderSnapshot<Settings extends AcpProviderSettings>(i
     .join(" ");
   const discovered = input.discoveredModels ?? [];
   const goalCapabilities =
-    input.probe.goalCapabilities !== undefined
-      ? input.probe.goalCapabilities
-      : input.descriptor.threadGoals &&
-          (input.descriptor.threadGoals.supportedForProbe?.(input.probe) ?? true)
-        ? input.descriptor.threadGoals.capabilities
-        : null;
+    input.descriptor.threadGoals === undefined
+      ? MANAGED_GOAL_CAPABILITIES_NO_BUDGET
+      : input.probe.goalCapabilities !== undefined
+        ? input.probe.goalCapabilities
+        : (input.descriptor.threadGoals.supportedForProbe?.(input.probe) ?? true)
+          ? input.descriptor.threadGoals.capabilities
+          : null;
   return buildServerProvider({
     driver: input.descriptor.driverKind,
     presentation: input.descriptor.presentation,
