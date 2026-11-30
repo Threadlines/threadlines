@@ -255,6 +255,10 @@ export function buildInitialAcpProviderSnapshot<Settings extends AcpProviderSett
       enabled: true,
       checkedAt,
       models: getAcpFallbackModels(descriptor, settings),
+      goalCapabilities:
+        descriptor.threadGoals && descriptor.threadGoals.supportedForProbe === undefined
+          ? descriptor.threadGoals.capabilities
+          : null,
       probe: {
         installed: true,
         version: null,
@@ -642,6 +646,13 @@ export function buildAcpProviderSnapshot<Settings extends AcpProviderSettings>(i
     .filter((part): part is string => Boolean(part))
     .join(" ");
   const discovered = input.discoveredModels ?? [];
+  const goalCapabilities =
+    input.probe.goalCapabilities !== undefined
+      ? input.probe.goalCapabilities
+      : input.descriptor.threadGoals &&
+          (input.descriptor.threadGoals.supportedForProbe?.(input.probe) ?? true)
+        ? input.descriptor.threadGoals.capabilities
+        : null;
   return buildServerProvider({
     driver: input.descriptor.driverKind,
     presentation: input.descriptor.presentation,
@@ -653,6 +664,7 @@ export function buildAcpProviderSnapshot<Settings extends AcpProviderSettings>(i
       input.settings.customModels,
       EMPTY_ACP_MODEL_CAPABILITIES,
     ),
+    goalCapabilities,
     ...(discovered.length > 0 ? { modelCatalogSource: "live" as const } : {}),
     ...(input.skills ? { skills: input.skills } : {}),
     probe: {

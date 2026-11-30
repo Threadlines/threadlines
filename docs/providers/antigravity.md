@@ -74,6 +74,11 @@ mode waits for you, even if it names the plan file. A message
 that starts with one of Antigravity's own commands or skills goes as typed instead (see Commands and
 Skills in the Composer).
 
+Goals work through Antigravity's built-in `/goal` command and stop hook: typing `/goal <objective>`
+or using the goal bar starts the goal, shows token progress, marks it complete on
+`<!-- GOAL_COMPLETE -->`, and clears it on `<!-- GOAL_CANCELLED -->` (with no pause or token
+budget).
+
 ## Your Rules and Skills
 
 Each Antigravity account runs in its own profile, so Threadlines brings your own global setup from
@@ -133,9 +138,10 @@ list is the one of the agent the message goes to.
 - Before Antigravity runs in a thread, the list has the skills Threadlines found (above).
 - While it runs, it sends the commands that session offers (`available_commands_update`, the list
   Google fixed in 1.5.2 to be the session's agent's). They join the list, and where a command and a
-  skill share a name, Antigravity's entry is the one shown. `/goal` and `/compact` show only when
-  Antigravity offers them. The list lives only as long as the session: Threadlines doesn't save
-  it, and after a restart the skills fill the list until Antigravity sends its own again.
+  skill share a name, Antigravity's entry is the one shown. `/goal` is handled by Threadlines'
+  built-in goal bar; `/compact` shows only when Antigravity offers it. The list lives only as long
+  as the session: Threadlines doesn't save it, and after a restart the skills fill the list until
+  Antigravity sends its own again.
 - Antigravity's `/plan`, `/login` and `/logout` are left out: plan mode is the composer's `/plan`,
   and signing in or out is on the Antigravity row in Settings, where it also stops that account's
   chats. Typed by hand, they still go to Antigravity.

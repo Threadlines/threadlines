@@ -151,8 +151,18 @@ const program = Effect.gen(function* () {
         { id: "grok.com", name: "Grok", description: "Sign in with Grok" },
       ],
       _meta: {
-        agentVersion: "1.0.60",
+        agentVersion: "1.0.92",
         defaultAuthMethodId: "cached_token",
+        ...(scenario === "no-goal-command"
+          ? {}
+          : {
+              availableCommands: [
+                {
+                  name: "goal",
+                  description: "Set, manage, or check an autonomous goal",
+                },
+              ],
+            }),
         modelState: {
           currentModelId: "grok-4.7",
           availableModels: [
@@ -417,6 +427,59 @@ const program = Effect.gen(function* () {
           yield* turnEnded(wakeId, "end_turn");
         }).pipe(Effect.forkDetach);
         return { stopReason: "end_turn" as const };
+      } else if (scenario === "goals") {
+        const promptText = textOf(request.prompt).trim();
+        if (promptText === "/goal clear") {
+          yield* sessionNotice({
+            sessionUpdate: "goal_updated",
+            phase: "cleared",
+            last_event: "goal_cleared",
+          });
+          yield* say("Goal cleared.", promptId);
+        } else if (promptText === "/goal pause") {
+          yield* sessionNotice({
+            sessionUpdate: "goal_updated",
+            objective: "Ship the release",
+            phase: "user_paused",
+            token_budget: 50000,
+            tokens_used: 12000,
+            elapsed_ms: 45000,
+            last_event: "goal_paused",
+            pause_message: "Paused by user",
+          });
+          yield* say("Goal paused. Use /goal resume to continue.", promptId);
+        } else if (promptText === "/goal resume") {
+          yield* sessionNotice({
+            sessionUpdate: "goal_updated",
+            objective: "Ship the release",
+            phase: "executing",
+            token_budget: 50000,
+            tokens_used: 14000,
+            elapsed_ms: 50000,
+            last_event: "goal_resumed",
+          });
+          yield* say("Resuming goal work.", promptId);
+        } else if (promptText.startsWith("/goal ")) {
+          const budgetMatch = /\s--budget\s+(\d+)$/u.exec(promptText);
+          const budget = budgetMatch ? Number(budgetMatch[1]) : null;
+          const objective = promptText
+            .slice("/goal ".length)
+            .replace(/\s--budget\s+\d+$/u, "")
+            .trim();
+          yield* sessionNotice({
+            sessionUpdate: "goal_updated",
+            objective,
+            phase: "executing",
+            token_budget: budget,
+            tokens_used: 1500,
+            elapsed_ms: 5000,
+            classifier_runs_attempted: 1,
+            last_event: "goal_created",
+          });
+          yield* say(`Working on goal: ${objective}`, promptId);
+        } else {
+          yield* say("hello from grok", promptId);
+        }
       } else if (scenario === "remember") {
         // What this session remembers, oldest first, as its reply.
         yield* say(

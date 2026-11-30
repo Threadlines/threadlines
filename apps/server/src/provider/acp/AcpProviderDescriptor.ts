@@ -20,9 +20,11 @@ import type {
   ProviderSubagentTranscriptEntry,
   ProviderUserInputAnswers,
   RuntimeMode,
+  RuntimeThreadGoalSnapshot,
   RuntimeUsageLimit,
   ServerProvider,
   ServerProviderDetection,
+  ServerProviderGoalCapabilities,
   ServerProviderModel,
   ServerProviderSkill,
   SwarmSnapshot,
@@ -42,6 +44,7 @@ import type { ChildProcessSpawner } from "effect/process";
 import type * as EffectAcpErrors from "effect-acp/errors";
 import type * as EffectAcpSchema from "effect-acp/schema";
 
+import type { ProviderSetThreadGoalInput } from "../Services/ProviderAdapter.ts";
 import type {
   ProviderMaintenanceCapabilities,
   ProviderMaintenanceCommandDefinition,
@@ -73,6 +76,12 @@ export interface AcpProviderProbeOutcome extends ProviderProbeResult {
    * status check.
    */
   readonly models?: ReadonlyArray<ServerProviderModel>;
+  /**
+   * Goal capabilities detected by the probe (explicit `null` overrides a
+   * descriptor's default `threadGoals.capabilities` when an older CLI does not
+   * advertise `/goal`).
+   */
+  readonly goalCapabilities?: ServerProviderGoalCapabilities | null;
 }
 
 /**
@@ -409,6 +418,93 @@ export interface AcpExtensionContext {
   }) => Effect.Effect<void>;
   /** How the running prompt ended, by the agent's notice; a failed prompt shows its words. */
   readonly reportPromptOutcome: (outcome: AcpTurnOutcome) => Effect.Effect<void>;
+  /** The session's current projected goal snapshot, if any. */
+  readonly currentGoal: () => RuntimeThreadGoalSnapshot | null;
+  /** Report an authoritative goal snapshot from a vendor ACP notification. */
+  readonly reportGoalUpdated: (input: {
+    readonly method: string;
+    readonly payload: unknown;
+    readonly goal: RuntimeThreadGoalSnapshot;
+  }) => Effect.Effect<void>;
+  /** Report that the provider cleared the session's goal. */
+  readonly reportGoalCleared: (input: {
+    readonly method: string;
+    readonly payload: unknown;
+  }) => Effect.Effect<void>;
+}
+
+/** Command action an ACP descriptor builds for a goal mutation or clear. */
+export type AcpGoalCommandAction =
+  | {
+      /** Optional control prompt sent before `prompt` (for example `/goal clear` before replacing a goal). */
+      readonly prePrompt?: string;
+      /** Prompt sent to the ACP session. */
+      readonly prompt: string;
+      /** Cancel any running turn before issuing the command. */
+      readonly cancelRunning?: boolean;
+      /**
+       * True when the command kicks off a visible agent work turn (`sendTurn`);
+       * false when it is a short control command (`pause` / `clear`) run
+       * without opening a user-facing chat turn.
+       */
+      readonly startsWorkTurn: boolean;
+      /** Fallback snapshot when the agent does not push a structured `goal.updated` notification. */
+      readonly fallbackGoal?: (now: string) => RuntimeThreadGoalSnapshot;
+    }
+  | { readonly error: string };
+
+/** Native goal integration for an ACP provider descriptor. */
+export interface AcpThreadGoals {
+  /** Capabilities advertised on `ServerProvider.goalCapabilities` when supported. */
+  readonly capabilities: ServerProviderGoalCapabilities;
+  /** Optional probe gate; defaults to true when `probe.goalCapabilities` is not `null`. */
+  readonly supportedForProbe?: (probe: AcpProviderProbeOutcome) => boolean;
+  /** Build the ACP prompt action for `setThreadGoal`. */
+  readonly setGoal: (input: {
+    readonly input: ProviderSetThreadGoalInput;
+    readonly current: RuntimeThreadGoalSnapshot | null;
+  }) => AcpGoalCommandAction;
+  /**
+   * Build the ACP prompt action for `clearThreadGoal`. Returning `null` clears
+   * the session's goal without sending anything to the agent (for example,
+   * tidying up a goal that already finished).
+   */
+  readonly clearGoal: (input: {
+    readonly current: RuntimeThreadGoalSnapshot | null;
+  }) => AcpGoalCommandAction | null;
+  /**
+   * Wait briefly for an extension `reportGoalUpdated` / `reportGoalCleared`
+   * notification after sending a goal command before falling back.
+   */
+  readonly awaitsExtensionConfirmation?: boolean;
+  /**
+   * Optional reply check for a silent control command (`!startsWorkTurn`, such
+   * as `/goal pause`) when no extension notification confirmed the change.
+   * Return an error message to fail the mutation instead of falling back.
+   */
+  readonly validateControlReply?: (input: {
+    readonly input: ProviderSetThreadGoalInput;
+    readonly reply: string;
+  }) => string | undefined;
+  /**
+   * Optional reply check for a clear prompt (`clearGoal` or `prePrompt`).
+   * Return an error message when the agent refused or failed to confirm clear.
+   */
+  readonly validateClearReply?: (reply: string) => string | undefined;
+  /**
+   * Optional observer called when a user prompt is sent or when an assistant
+   * reply settles, for agents that drive goals through slash commands and
+   * reply markers without structured ACP goal notifications.
+   * Return `undefined` to leave the goal unchanged, `null` to clear it, or a
+   * snapshot to update it.
+   */
+  readonly observeTurn?: (input: {
+    readonly role: "user" | "assistant";
+    readonly text: string;
+    readonly current: RuntimeThreadGoalSnapshot | null;
+    readonly tokensUsed?: number;
+    readonly now: string;
+  }) => RuntimeThreadGoalSnapshot | null | undefined;
 }
 
 export interface AcpProviderExtensions {
@@ -973,6 +1069,8 @@ export interface AcpProviderDescriptor<Settings extends AcpProviderSettings> {
    */
   readonly resolveLatestVersion?: () => Effect.Effect<string | null, never, HttpClient.HttpClient>;
   readonly extensions?: AcpProviderExtensions;
+  /** Optional native `/goal` integration handled by the generic ACP adapter. */
+  readonly threadGoals?: AcpThreadGoals;
   /**
    * Optional on-disk native swarm reader (board, roster, overview, and
    * per-member transcripts). Works without a live session by reading from the

@@ -97,6 +97,7 @@ folder and its sign-in.
 - **Plan mode.** The plan toggle puts Grok in its plan mode. A finished plan shows as a plan card,
   and Grok waits until you build or revise it from there.
 - **Questions.** Questions Grok asks show as question cards.
+- **Goals.** On Grok builds that advertise `/goal`, the goal bar above the message box controls Grok's native `/goal` mode with optional token budgets, pause and resume, live status updates, and automatic wait-pause while the thread waits on a card or child threads.
 - **Background shells and subagents.** Commands Grok runs in the background and the subagents it
   starts show in the chat. When they finish, Grok picks the chat back up by itself. `Stop` also
   stops it waking up for work the stopped turn left behind.

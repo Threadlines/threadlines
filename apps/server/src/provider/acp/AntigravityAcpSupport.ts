@@ -130,6 +130,7 @@ import type {
   AcpModelOptions,
   AcpProviderDescriptor,
   AcpProviderProbeOutcome,
+  AcpThreadGoals,
 } from "./AcpProviderDescriptor.ts";
 import {
   acpThoughtLevelDescriptorId,
@@ -199,6 +200,102 @@ const ANTIGRAVITY_AGENT_COMMANDS = {
   hidden: new Set(["plan", "login", "logout"]),
   slashSkills: true,
 } as const;
+
+const ANTIGRAVITY_GOAL_COMPLETE_MARKER = "<!-- GOAL_COMPLETE -->";
+const ANTIGRAVITY_GOAL_CANCELLED_MARKER = "<!-- GOAL_CANCELLED -->";
+const ANTIGRAVITY_GOAL_CANCEL_PROMPT =
+  "Stop and cancel the active /goal now (or confirm no goal is active). Confirm by including <!-- GOAL_CANCELLED --> in your response.";
+
+export const ANTIGRAVITY_GOAL_CAPABILITIES = {
+  pause: false,
+  tokenBudget: false,
+  progress: "tokens",
+} as const;
+
+export const ANTIGRAVITY_THREAD_GOALS: AcpThreadGoals = {
+  capabilities: ANTIGRAVITY_GOAL_CAPABILITIES,
+  setGoal: ({ input, current }) => {
+    if (input.status === "paused") {
+      return { error: "Antigravity goals cannot be paused." };
+    }
+    const objective = (input.objective ?? current?.objective ?? "").trim();
+    if (objective.length === 0) {
+      return { error: "Goal objective cannot be empty." };
+    }
+    return {
+      prompt: `/goal ${objective}`,
+      cancelRunning: current !== null && current.status === "active",
+      startsWorkTurn: true,
+      fallbackGoal: (now) => ({
+        objective,
+        status: "active",
+        tokenBudget: null,
+        tokensUsed: 0,
+        timeUsedSeconds: 0,
+        createdAt: now,
+        updatedAt: now,
+      }),
+    };
+  },
+  clearGoal: ({ current }) => {
+    if (current !== null && current.status === "complete") {
+      return null;
+    }
+    return {
+      prompt: ANTIGRAVITY_GOAL_CANCEL_PROMPT,
+      cancelRunning: true,
+      startsWorkTurn: false,
+    };
+  },
+  validateClearReply: (reply) =>
+    reply.includes(ANTIGRAVITY_GOAL_CANCELLED_MARKER)
+      ? undefined
+      : "Antigravity did not confirm goal cancellation.",
+  observeTurn: ({ role, text, current, tokensUsed, now }) => {
+    if (role === "user") {
+      const match = /^\/goal(?:\s+([\s\S]+))?$/iu.exec(text.trim());
+      const objective = match?.[1]?.trim();
+      if (!objective) {
+        return undefined;
+      }
+      return {
+        objective,
+        status: "active",
+        tokenBudget: null,
+        tokensUsed: 0,
+        timeUsedSeconds: 0,
+        createdAt: now,
+        updatedAt: now,
+      };
+    }
+    if (current === null) {
+      return undefined;
+    }
+    if (text.includes(ANTIGRAVITY_GOAL_CANCELLED_MARKER)) {
+      return null;
+    }
+    if (text.includes(ANTIGRAVITY_GOAL_COMPLETE_MARKER)) {
+      return {
+        ...current,
+        status: "complete",
+        tokensUsed: tokensUsed ?? current.tokensUsed,
+        updatedAt: now,
+      };
+    }
+    if (
+      current.status === "active" &&
+      tokensUsed !== undefined &&
+      tokensUsed > current.tokensUsed
+    ) {
+      return {
+        ...current,
+        tokensUsed,
+        updatedAt: now,
+      };
+    }
+    return undefined;
+  },
+};
 
 export function meetsAntigravityMinimum(version: string): boolean | undefined {
   const parse = (value: string) => {
@@ -1603,6 +1700,7 @@ export function makeAntigravityDescriptor(
     },
     modelCapabilitiesVaryByModel: false,
     resolveModelId: resolveAntigravityModelId,
+    threadGoals: ANTIGRAVITY_THREAD_GOALS,
     swarm: {
       readState: (readInput) => readAntigravitySwarmState(paths.profileDir, readInput),
       readMemberTranscript: (readInput) =>

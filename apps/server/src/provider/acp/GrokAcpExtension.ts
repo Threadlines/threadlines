@@ -12,6 +12,8 @@
 import {
   type ProviderUserInputAnswers,
   RuntimeTaskId,
+  type RuntimeThreadGoalSnapshot,
+  type ThreadGoalStatus,
   type UserInputQuestion,
 } from "@threadlines/contracts";
 import * as Schema from "effect/Schema";
@@ -569,4 +571,136 @@ export function grokForkedSessionId(result: unknown): string | undefined {
   return decoded._tag === "Some" && decoded.value.newSessionId.trim()
     ? decoded.value.newSessionId.trim()
     : undefined;
+}
+
+// ── Goals (`goal_updated` on `_x.ai/session/update`) ──────────────────
+
+function nonNegativeNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+function grokGoalStatus(
+  phase: string | undefined,
+  lastEvent: string | undefined,
+): ThreadGoalStatus | "cleared" {
+  const normalizedPhase = phase?.trim().toLowerCase();
+  const normalizedEvent = lastEvent?.trim().toLowerCase();
+  if (
+    normalizedPhase === "cleared" ||
+    normalizedPhase === "cancelled" ||
+    normalizedPhase === "canceled" ||
+    normalizedEvent === "goal_cleared"
+  ) {
+    return "cleared";
+  }
+  if (
+    normalizedPhase === "budget_limited" ||
+    normalizedPhase === "budget_exceeded" ||
+    normalizedEvent === "budget_exceeded"
+  ) {
+    return "budgetLimited";
+  }
+  if (
+    normalizedPhase === "completed" ||
+    normalizedPhase === "achieved" ||
+    normalizedEvent === "goal_completed"
+  ) {
+    return "complete";
+  }
+  if (normalizedPhase === "blocked" || normalizedPhase === "failed") {
+    return "blocked";
+  }
+  if (
+    normalizedPhase === "paused" ||
+    normalizedPhase === "user_paused" ||
+    normalizedPhase === "back_off_paused" ||
+    normalizedPhase === "no_progress_paused" ||
+    normalizedPhase === "infra_paused" ||
+    normalizedPhase === "interrupted" ||
+    normalizedEvent === "goal_paused"
+  ) {
+    return "paused";
+  }
+  return "active";
+}
+
+export type GrokGoalChange =
+  | { readonly kind: "cleared" }
+  | { readonly kind: "updated"; readonly goal: RuntimeThreadGoalSnapshot };
+
+/**
+ * Maps a Grok `goal_updated` session notification onto Threadlines' goal
+ * snapshot, or `{ kind: "cleared" }` when the goal was cleared/cancelled.
+ * Returns `undefined` for any other session update kind.
+ */
+export function grokGoalChange(
+  update: Readonly<Record<string, unknown>>,
+  previous: RuntimeThreadGoalSnapshot | null,
+  now: string,
+): GrokGoalChange | undefined {
+  if (update.sessionUpdate !== "goal_updated") {
+    return undefined;
+  }
+  const phase = nonEmpty(update.phase);
+  const lastEvent = nonEmpty(update.last_event) ?? nonEmpty(update.lastEvent);
+  const mappedStatus = grokGoalStatus(phase, lastEvent);
+  if (mappedStatus === "cleared") {
+    return { kind: "cleared" };
+  }
+  const objective = nonEmpty(update.objective) ?? previous?.objective;
+  if (objective === undefined) {
+    return { kind: "cleared" };
+  }
+  const hasSnakeBudget = "token_budget" in update && update.token_budget !== undefined;
+  const hasCamelBudget = "tokenBudget" in update && update.tokenBudget !== undefined;
+  const rawBudget = hasSnakeBudget
+    ? update.token_budget
+    : hasCamelBudget
+      ? update.tokenBudget
+      : undefined;
+  const tokenBudget =
+    rawBudget === null ? null : (nonNegativeNumber(rawBudget) ?? previous?.tokenBudget ?? null);
+  const directTokens =
+    nonNegativeNumber(update.tokens_used_high_water) ??
+    nonNegativeNumber(update.tokens_used) ??
+    nonNegativeNumber(update.tokensUsed);
+  const finishedSubagent = nonNegativeNumber(update.finished_subagent_tokens) ?? 0;
+  const liveSubagent = nonNegativeNumber(update.live_subagent_tokens) ?? 0;
+  const summedSubagent = finishedSubagent + liveSubagent;
+  const tokensUsed = Math.floor(
+    directTokens ?? (summedSubagent > 0 ? summedSubagent : (previous?.tokensUsed ?? 0)),
+  );
+  const elapsedMs = nonNegativeNumber(update.elapsed_ms) ?? nonNegativeNumber(update.elapsedMs);
+  const timeUsedSeconds =
+    elapsedMs !== undefined ? Math.floor(elapsedMs / 1_000) : (previous?.timeUsedSeconds ?? 0);
+  const classifierRuns = nonNegativeNumber(update.classifier_runs_attempted);
+  const workerRounds = nonNegativeNumber(update.total_worker_rounds) ?? 0;
+  const verifyRounds = nonNegativeNumber(update.total_verify_rounds) ?? 0;
+  const checks =
+    classifierRuns !== undefined
+      ? Math.floor(classifierRuns)
+      : workerRounds + verifyRounds > 0
+        ? Math.floor(workerRounds + verifyRounds)
+        : previous?.checks;
+  const lastCheck =
+    nonEmpty(update.pause_message) ??
+    nonEmpty(update.last_event_detail) ??
+    nonEmpty(update.last_classifier_verdict) ??
+    previous?.lastCheck;
+  const createdAt = nonEmpty(update.created_at) ?? previous?.createdAt ?? now;
+  const updatedAt = nonEmpty(update.last_event_timestamp) ?? now;
+  return {
+    kind: "updated",
+    goal: {
+      objective,
+      status: mappedStatus,
+      tokenBudget: tokenBudget !== null ? Math.floor(tokenBudget) : null,
+      tokensUsed,
+      timeUsedSeconds,
+      ...(checks !== undefined ? { checks } : {}),
+      ...(lastCheck !== undefined ? { lastCheck } : {}),
+      createdAt,
+      updatedAt,
+    },
+  };
 }

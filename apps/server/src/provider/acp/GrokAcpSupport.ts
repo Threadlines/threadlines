@@ -53,6 +53,7 @@ import type {
   AcpModelOptionMapping,
   AcpProviderDescriptor,
   AcpProviderProbeOutcome,
+  AcpThreadGoals,
 } from "./AcpProviderDescriptor.ts";
 import { GENERIC_ACP_MODEL_OPTION_MAPPING } from "./AcpProviderModels.ts";
 import { makeAcpProviderRuntime } from "./AcpProviderRuntime.ts";
@@ -68,6 +69,7 @@ import {
   grokBackgroundChange,
   GrokExitPlanModeRequest,
   grokForkedSessionId,
+  grokGoalChange,
   grokOwnPromptOutcome,
   grokPlanMarkdown,
   GrokPromptComplete,
@@ -231,6 +233,7 @@ const GrokModel = Schema.Struct({
 const GrokInitializeMeta = Schema.Struct({
   agentVersion: Schema.optional(Schema.String),
   defaultAuthMethodId: Schema.optional(Schema.NullOr(Schema.String)),
+  availableCommands: Schema.optional(Schema.Array(Schema.Struct({ name: Schema.String }))),
   modelState: Schema.optional(
     Schema.Struct({
       currentModelId: Schema.optional(Schema.String),
@@ -238,6 +241,84 @@ const GrokInitializeMeta = Schema.Struct({
     }),
   ),
 });
+
+export const GROK_GOAL_CAPABILITIES = {
+  pause: true,
+  tokenBudget: true,
+  progress: "tokens",
+} as const;
+
+export const GROK_THREAD_GOALS: AcpThreadGoals = {
+  capabilities: GROK_GOAL_CAPABILITIES,
+  supportedForProbe: (probe) => probe.goalCapabilities != null,
+  awaitsExtensionConfirmation: true,
+  setGoal: ({ input, current }) => {
+    const isStatusOnly = input.objective === undefined && input.tokenBudget === undefined;
+    if (isStatusOnly && input.status === "paused") {
+      if (current === null) {
+        return { error: "No active Grok goal to pause." };
+      }
+      return {
+        prompt: "/goal pause",
+        cancelRunning: input.origin !== "automatic",
+        startsWorkTurn: false,
+        fallbackGoal: (now) => ({ ...current, status: "paused", updatedAt: now }),
+      };
+    }
+    if (isStatusOnly && input.status === "active") {
+      if (current === null) {
+        return { error: "No Grok goal to resume." };
+      }
+      return {
+        prompt: "/goal resume",
+        startsWorkTurn: true,
+        fallbackGoal: (now) => ({ ...current, status: "active", updatedAt: now }),
+      };
+    }
+    const objective = (input.objective ?? current?.objective ?? "").trim();
+    if (objective.length === 0) {
+      return { error: "Goal objective cannot be empty." };
+    }
+    const tokenBudget =
+      input.tokenBudget !== undefined ? input.tokenBudget : (current?.tokenBudget ?? null);
+    const prompt =
+      tokenBudget !== null ? `/goal ${objective} --budget ${tokenBudget}` : `/goal ${objective}`;
+    const needsPreClear = current !== null && current.status !== "complete";
+    return {
+      ...(needsPreClear ? { prePrompt: "/goal clear", cancelRunning: true } : {}),
+      prompt,
+      startsWorkTurn: true,
+      fallbackGoal: (now) => ({
+        objective,
+        status: input.status ?? "active",
+        tokenBudget,
+        tokensUsed: 0,
+        timeUsedSeconds: 0,
+        createdAt: now,
+        updatedAt: now,
+      }),
+    };
+  },
+  clearGoal: () => ({
+    prompt: "/goal clear",
+    cancelRunning: true,
+    startsWorkTurn: false,
+  }),
+  validateControlReply: ({ input, reply }) => {
+    if (
+      /could not|not available|no goal|not active|already complete|budget-limited|failed|error/i.test(
+        reply,
+      )
+    ) {
+      return reply;
+    }
+    if (input.status === "paused" && !/goal paused|already paused/i.test(reply)) {
+      return reply.length > 0 ? reply : "Grok did not confirm pausing the goal.";
+    }
+    return undefined;
+  },
+  validateClearReply: (reply) => (/could not|failed|error/i.test(reply) ? reply : undefined),
+};
 
 const GrokInitializeResult = Schema.Struct({
   _meta: Schema.optional(Schema.NullOr(GrokInitializeMeta)),
@@ -473,6 +554,9 @@ export const probeGrok = Effect.fn("probeGrok")(function* (
     signedIn && billing?._tag === "Some"
       ? grokAccountUsage(billing.value, DateTime.formatIso(yield* DateTime.now))
       : undefined;
+  const hasGoalCommand =
+    meta?.availableCommands?.some((command) => command.name.trim().toLowerCase() === "goal") ??
+    false;
   return {
     installed: true,
     version: meta?.agentVersion?.trim() || null,
@@ -484,6 +568,7 @@ export const probeGrok = Effect.fn("probeGrok")(function* (
         ? { message: GROK_SIGNED_OUT_MESSAGE }
         : {}),
     models: grokModelsFromModelState(meta?.modelState),
+    goalCapabilities: hasGoalCommand ? GROK_GOAL_CAPABILITIES : null,
     ...(accountUsage ? { accountUsage } : {}),
   };
 });
@@ -658,6 +743,7 @@ export const GROK_ACP_DESCRIPTOR: AcpProviderDescriptor<GrokSettings> = {
   notInstalledMessage: GROK_NOT_INSTALLED_MESSAGE,
   probe: probeGrok,
   modelOptions: GROK_MODEL_OPTION_MAPPING,
+  threadGoals: GROK_THREAD_GOALS,
   extensions: {
     source: "acp.grok.extension",
     register: (context) =>
@@ -731,6 +817,23 @@ export const GROK_ACP_DESCRIPTOR: AcpProviderDescriptor<GrokSettings> = {
                     payload: notification,
                     outcome: end.outcome,
                   });
+                  return;
+                }
+                const goalChange = grokGoalChange(
+                  notification.update,
+                  context.currentGoal(),
+                  DateTime.formatIso(yield* DateTime.now),
+                );
+                if (goalChange?.kind === "updated") {
+                  yield* context.reportGoalUpdated({
+                    method,
+                    payload: notification,
+                    goal: goalChange.goal,
+                  });
+                  return;
+                }
+                if (goalChange?.kind === "cleared") {
+                  yield* context.reportGoalCleared({ method, payload: notification });
                   return;
                 }
                 yield* applyBackground(method, notification, notification.update);
