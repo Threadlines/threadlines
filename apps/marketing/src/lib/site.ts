@@ -5,7 +5,15 @@ export const SITE_NAME = "Threadlines";
 export const DEFAULT_SITE_DESCRIPTION =
   "Threadlines is a free, open-source ADE (agentic development environment) for Claude Code, Codex, OpenCode, Cursor, and other coding agents. Run them in one desktop app, with pull requests, a live browser, and Git beside the chat.";
 
-export const SITE_SOCIAL_IMAGE = "/og.png";
+/**
+ * Link previews are cached by URL: bump this whenever the share images are
+ * rendered again (lib/shareImages.ts), so X, Slack and the rest fetch the new
+ * pictures.
+ */
+export const SHARE_IMAGE_VERSION = 2;
+
+/** The main share image, for every page without its own. */
+export const SITE_SOCIAL_IMAGE = `/og.png?v=${SHARE_IMAGE_VERSION}`;
 
 export const SITE_TWITTER_HANDLE = "@threadlinesdev";
 

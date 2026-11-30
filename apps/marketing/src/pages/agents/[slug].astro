@@ -10,6 +10,7 @@ import KitHeading from "../../components/kit/KitHeading.astro";
 import KitRules from "../../components/kit/KitRules.astro";
 import KitSteps from "../../components/kit/KitSteps.astro";
 import Layout from "../../layouts/Layout.astro";
+import { agentShareCard, shareImage } from "../../lib/shareImages";
 import {
   agentPath,
   AGENTS,
@@ -101,6 +102,7 @@ const structuredData = [
   description={agent.description}
   canonicalPath={canonicalPath}
   structuredData={structuredData}
+  shareImage={shareImage(agentShareCard(agent))}
 >
   <KitFrame line={agentThreadIndex(agent)}>
     <header class="k-head">

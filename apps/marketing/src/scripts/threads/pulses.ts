@@ -26,7 +26,7 @@ import { mk, motion, reducedMotion } from "./dom";
 const DOT = 1;
 const HEAD = DOT;
 /** The dot's width for a lane's line width: a bead on the thread, never smaller than 3.4px or larger than 5.4px. */
-const dotWidth = (line: number) => Math.min(5.4, Math.max(3.4, line * 1.8));
+export const dotWidth = (line: number) => Math.min(5.4, Math.max(3.4, line * 1.8));
 /** How much of a lane a pulse is drawn on at once. */
 const STRETCH = 160;
 /** At most 30 drawn frames a second, on any display. */
@@ -87,7 +87,7 @@ export interface Lane {
 }
 
 /** The pulse paths' core: the thread's own color, deeper on light paper and paler on dark, so it reads as that color. */
-const coreColor = (color: string) =>
+export const coreColor = (color: string) =>
   `light-dark(color-mix(in oklch, ${color}, black 22%), color-mix(in oklch, ${color}, white 70%))`;
 
 export interface Heartbeat {

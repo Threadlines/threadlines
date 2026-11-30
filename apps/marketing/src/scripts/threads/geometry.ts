@@ -193,25 +193,31 @@ export interface TwistSpec {
   readonly ringR: number;
 }
 
-/** The tuned twist (about 98px tall and 41px wide on wide screens). */
+/**
+ * The tuned twist (about 98px tall and 41px wide on wide screens). `scale`
+ * draws the same twist larger, for a picture made at another size (a share
+ * image): every length grows by it, so the lines keep their gaps.
+ */
 export function twistSpec(input: {
   x: number;
   ringY: number;
   phone: boolean;
   nLeft?: number;
   count?: number;
+  scale?: number;
 }): TwistSpec {
   const { phone } = input;
+  const k = input.scale ?? 1;
   return {
     x: input.x,
     ringY: input.ringY,
     nLeft: input.nLeft ?? 5,
     count: input.count ?? 9,
-    bandPitch: phone ? 3.1 : 3.7,
-    amplitude: phone ? 9.5 : 13.5,
-    height: phone ? 78 : 98,
-    tail: phone ? 28 : 34,
-    ringR: 10.5,
+    bandPitch: (phone ? 3.1 : 3.7) * k,
+    amplitude: (phone ? 9.5 : 13.5) * k,
+    height: (phone ? 78 : 98) * k,
+    tail: (phone ? 28 : 34) * k,
+    ringR: 10.5 * k,
   };
 }
 
@@ -316,6 +322,8 @@ export interface HeroDrawing {
   readonly spec: TwistSpec;
   readonly threads: HeroThread[];
   readonly strokeW: number;
+  /** The clear gap either side of a line where it passes under the other band. */
+  readonly gap: number;
   /** The ribbon's width at the logo, tapering to strokeW. */
   readonly drop: number;
   readonly taper: number;
@@ -413,10 +421,66 @@ export function heroDrawing(
   return {
     spec,
     threads,
-    strokeW: phone ? 1.5 : 1.9,
-    drop: phone ? 3.8 : 5,
-    taper: phone ? 8 : 11,
+    ...threadWeights(phone, 1),
     height: Math.ceil(w.t + 12),
+  };
+}
+
+/** The threads' line, the drop at each logo and its taper, and the gap at a crossing, at a scale. */
+function threadWeights(phone: boolean, k: number) {
+  return {
+    strokeW: (phone ? 1.5 : 1.9) * k,
+    gap: 1.6 * k,
+    drop: (phone ? 3.8 : 5) * k,
+    taper: (phone ? 8 : 11) * k,
+  };
+}
+
+/**
+ * A fan: with no headline to frame, each thread runs from its logo to its
+ * place at the top of the twist as one long S (`sbend`, vertical at both
+ * ends), then through the twist into the ring at (ringX, ringY). Every
+ * thread shares the same vertical easing, so at any height each is the same
+ * blend of its logo's x and its place's x: the threads keep their order and
+ * never cross before the twist. Used by the not found page and the share
+ * images; `scale` draws the twist and the lines larger (twistSpec).
+ */
+export function fanDrawing(input: {
+  readonly chips: ReadonlyArray<Pick<Box, "cx" | "b">>;
+  readonly ringX: number;
+  readonly ringY: number;
+  readonly phone: boolean;
+  readonly scale?: number;
+  readonly nLeft?: number;
+  /** How far down the S turns, as in `sbend`. */
+  readonly bend?: number;
+}): HeroDrawing {
+  const k = input.scale ?? 1;
+  const spec = twistSpec({
+    x: input.ringX,
+    ringY: input.ringY,
+    phone: input.phone,
+    nLeft: input.nLeft ?? 5,
+    count: input.chips.length,
+    scale: k,
+  });
+  const threads = input.chips.map((chip, j): HeroThread => {
+    const start: Pt = [chip.cx, chip.b - 2];
+    const slot = lineAt(spec, j, 0);
+    return {
+      j,
+      band: bandOf(spec, j),
+      start,
+      head: [start, ...sbend(start, slot, input.bend ?? 0.5)],
+      tail: twistAndInto(spec, j),
+      frontRuns: frontRuns(spec, j),
+    };
+  });
+  return {
+    spec,
+    threads,
+    ...threadWeights(input.phone, k),
+    height: Math.ceil(input.ringY + 12),
   };
 }
 

@@ -76,3 +76,19 @@
     0 0 0 2px var(--flash, transparent),
     0 0 18px 2px var(--flash, transparent);
 }
+
+/*
+ * An agent hovered or focused (the hero, the not found page): its thread
+ * comes forward, the others dim. A pulse dims through its paths, not its
+ * group, so the heartbeat's own opacity on the group (0 while the pulse is
+ * hidden) still holds and a hidden pulse never shows.
+ */
+.nt-s,
+g.nt-s > path {
+  transition: opacity 0.22s var(--ease);
+}
+
+svg[data-active] :is(path, circle).nt-s:not(.on),
+svg[data-active] g.nt-s:not(.on) > path {
+  opacity: 0.16;
+}

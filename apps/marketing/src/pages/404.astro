@@ -1,0 +1,257 @@
+---
+/**
+ * The page a broken link lands on. The homepage hero's composition: the nine
+ * logos, their threads fanning down and crossing in the twist, landing on a
+ * ring. Here the ring is the 0 of a large "404" (decoration; the h1 is the
+ * heading), and an ink trunk drops from it into the one button
+ * (scripts/threads/notFound.ts). Without script the numerals, ring, words and
+ * links all stand; the threads are drawn by the script.
+ */
+import HeroAgents from "../components/HeroAgents.astro";
+import Layout from "../layouts/Layout.astro";
+import "../styles/kit.css";
+import "../styles/threads.css";
+
+const links = [
+  { href: "/download", label: "Download" },
+  { href: "/agents", label: "Agents" },
+  { href: "/changelog", label: "Changelog" },
+];
+---
+
+<Layout
+  title="Page not found | Threadlines"
+  description="This page doesn't exist on threadlines.dev."
+  noindex
+>
+  <section class="nf-hero" aria-labelledby="nf-title">
+    <svg class="nf-art" aria-hidden="true"></svg>
+    <div class="nf-wrap">
+      <nav class="nf-agents" aria-label="Agents">
+        <HeroAgents />
+      </nav>
+      <div class="nf-num k-rise" aria-hidden="true">
+        <span class="nf-four">4</span><span class="nf-zero"><i></i></span><span class="nf-four"
+          >4</span
+        >
+      </div>
+      <div class="nf-copy">
+        <h1 id="nf-title" class="nf-title k-rise" style="--d: 80ms">That page isn't here.</h1>
+        <div class="nf-right k-rise" style="--d: 140ms">
+          <p class="nf-text">The link may be old, or the page moved.</p>
+          <a class="btn nf-btn" href="/">Go to the homepage<span class="nf-btn-ring" aria-hidden="true"></span></a>
+          <ul class="nf-links">
+            {
+              links.map((link) => (
+                <li>
+                  <a class="k-link" href={link.href}>
+                    {link.label}
+                  </a>
+                </li>
+              ))
+            }
+          </ul>
+        </div>
+      </div>
+    </div>
+  </section>
+</Layout>
+
+<script>
+  import "../scripts/threads/notFound";
+</script>
+
+<style>
+  /*
+   * The homepage hero's logo sizes (pages/index.astro): --clear is the clearing between the two
+   * groups, --pitch and --chip size the logos (components/HeroAgents.astro).
+   */
+  .nf-hero {
+    --h1: clamp(2.25rem, 2.9vw + 16px, 3.625rem);
+    --clear: calc(var(--h1) * 11.2 + 88px);
+    --pitch: min(52px, calc((100vw - 40px) / 9));
+    --chip: min(42px, calc(var(--pitch) - 6px));
+    /* The numerals: the site's display weight, as large as the screen allows. */
+    --num: clamp(136px, min(17vw, 25vh), 240px);
+    /* Measured from Schibsted Grotesk 600: cap height and stem width, in em. */
+    --cap: 0.703em;
+    --stem: 0.118em;
+    /* The trunk's gap to the text beside it: the kit's, 38px (12px less on phones). */
+    --side: 38px;
+    position: relative;
+    padding: 14px 0 clamp(56px, 7vw, 96px);
+    font-size: var(--k-b);
+    line-height: 1.6;
+  }
+
+  @media (width >= 1060px) {
+    .nf-hero {
+      --pitch: clamp(46px, calc((100vw - var(--clear)) / 11.2), 58px);
+      --chip: min(42px, calc(var(--pitch) - 10px));
+    }
+  }
+
+  .nf-art {
+    position: absolute;
+    left: 0;
+    top: 0;
+    z-index: 0;
+    pointer-events: none;
+    overflow: visible;
+  }
+
+  .nf-wrap {
+    position: relative;
+    z-index: 2;
+    width: 100%;
+    max-width: 1200px;
+    margin: 0 auto;
+    padding: 0 24px;
+    /* The threads around the text can be plucked; text, links and buttons stay what they are. */
+    pointer-events: none;
+  }
+
+  .nf-wrap :global(a),
+  .nf-wrap h1,
+  .nf-wrap p {
+    pointer-events: auto;
+  }
+
+  /* ---- 404: two 4s in type, and the ring between them as the 0 ---------------------------- */
+
+  .nf-num {
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    /* Room above for the curtains to gather and the twist (the threads' script measures it all). */
+    margin-top: clamp(220px, 40vh, 370px);
+    font-size: var(--num);
+    font-weight: 600;
+    line-height: 1;
+    letter-spacing: 0;
+    color: var(--nt-ink);
+    user-select: none;
+  }
+
+  .nf-four {
+    text-box: trim-both cap alphabetic;
+  }
+
+  .nf-zero {
+    position: relative;
+    flex: none;
+    width: var(--cap);
+    height: var(--cap);
+    margin-inline: 0.05em;
+    border: var(--stem) solid var(--nt-ink);
+    border-radius: 50%;
+  }
+
+  /* The flash: the ring takes the arriving pulse's color (--flash) and gives it back. Only
+     opacity and scale animate. */
+  .nf-zero i {
+    position: absolute;
+    inset: calc(-1 * var(--stem));
+    border: var(--stem) solid var(--flash, transparent);
+    border-radius: 50%;
+    opacity: 0;
+    box-shadow:
+      0 0 26px 2px var(--flash, transparent),
+      inset 0 0 22px 0 var(--flash, transparent);
+  }
+
+  /* ---- The words, the button and the links, either side of the trunk ---------------------- */
+
+  /* The heading right-aligned to the trunk, the rest to its right (the changelog's two columns). */
+  .nf-copy {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    column-gap: calc(var(--side) * 2);
+    margin-top: clamp(30px, 4vh, 44px);
+  }
+
+  .nf-title {
+    justify-self: end;
+    max-width: 12em;
+    font-size: var(--k-h2);
+    font-weight: 600;
+    line-height: 1.15;
+    letter-spacing: -0.03em;
+    text-align: right;
+    text-wrap: balance;
+  }
+
+  .nf-right {
+    max-width: 24em;
+  }
+
+  .nf-text {
+    color: var(--fg-muted);
+    text-wrap: pretty;
+    /* Level with the heading's first line. */
+    padding-top: calc((var(--k-h2) * 1.15 - 1lh) / 2);
+  }
+
+  .nf-btn {
+    position: relative;
+    margin-top: 26px;
+  }
+
+  /* The button takes each pulse that comes down the trunk: a ring whose color is set per pulse. */
+  .nf-btn-ring {
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    pointer-events: none;
+    opacity: 0;
+    box-shadow:
+      0 0 0 2px var(--flash, transparent),
+      0 0 18px 2px var(--flash, transparent);
+  }
+
+  .nf-links {
+    list-style: none;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 22px;
+    margin-top: 20px;
+    font-size: var(--k-s);
+  }
+
+  /* Phones and narrow windows: the trunk moves to the gutter and everything sits to its right. */
+  @media (width <= 760px) {
+    .nf-copy {
+      grid-template-columns: minmax(0, 1fr);
+      padding-left: calc(var(--gut) - 4px);
+      margin-top: 56px;
+    }
+
+    .nf-title {
+      justify-self: start;
+      text-align: left;
+    }
+
+    .nf-text {
+      padding-top: 0;
+      margin-top: 12px;
+    }
+  }
+
+  @media (width <= 640px) {
+    .nf-hero {
+      --side: 26px;
+    }
+
+    .nf-wrap {
+      padding: 0 20px;
+    }
+
+    .nf-num {
+      margin-top: 292px;
+    }
+
+    .nf-text {
+      font-size: 1rem;
+    }
+  }
+</style>
