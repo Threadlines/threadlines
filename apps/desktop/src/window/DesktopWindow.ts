@@ -1,5 +1,6 @@
 import type {
   DesktopMenuActionPayload,
+  DesktopPreviewCertificateTrusted,
   DesktopPreviewOpenTab,
   DesktopPreviewPopup,
   DesktopPreviewSiteAllowed,
@@ -46,6 +47,7 @@ import * as DesktopServerExposure from "../backend/DesktopServerExposure.ts";
 import * as PreviewSession from "../preview/PreviewSession.ts";
 import { isPreviewPartition } from "../preview/previewPartitions.ts";
 import * as PreviewAutomation from "../preview/PreviewAutomation.ts";
+import * as PreviewPopups from "../preview/PreviewPopups.ts";
 import * as PreviewScopes from "../preview/PreviewScopes.ts";
 import {
   isSignInPopupRequest,
@@ -579,6 +581,7 @@ const make = Effect.gen(function* () {
   const state = yield* DesktopState.DesktopState;
   const previewSession = yield* PreviewSession.PreviewSession;
   const previewAutomation = yield* PreviewAutomation.PreviewAutomation;
+  const previewPopups = yield* PreviewPopups.PreviewPopups;
   const previewScopes = yield* PreviewScopes.PreviewScopes;
   const electronDialog = yield* ElectronDialog.ElectronDialog;
   const context = yield* Effect.context<DesktopWindowRuntimeServices>();
@@ -927,6 +930,7 @@ const make = Effect.gen(function* () {
     // then never reports it here, so its own menu is left alone.
     let contextMenuRequestVersion = 0;
     const showEditContextMenu = (
+      menuWindow: Electron.BrowserWindow,
       contents: Electron.WebContents,
       isGone: () => boolean,
       params: Electron.ContextMenuParams,
@@ -969,7 +973,7 @@ const make = Effect.gen(function* () {
             menuTemplate.push({ type: "separator" });
           }
 
-          if (window.isDestroyed() || isGone()) {
+          if (menuWindow.isDestroyed() || isGone()) {
             return;
           }
 
@@ -1040,7 +1044,7 @@ const make = Effect.gen(function* () {
           );
 
           yield* electronMenu.popupTemplate({
-            window,
+            window: menuWindow,
             template: menuTemplate,
             frame: params.frame,
             sourceType: params.menuSourceType,
@@ -1051,7 +1055,7 @@ const make = Effect.gen(function* () {
 
     window.webContents.on("context-menu", (event, params) => {
       event.preventDefault();
-      showEditContextMenu(window.webContents, () => false, params);
+      showEditContextMenu(window, window.webContents, () => false, params);
     });
 
     const windowOpenBudget = makeWindowOpenBudget();
@@ -1091,6 +1095,35 @@ const make = Effect.gen(function* () {
           Effect.raceFirst(
             Effect.callback<SignInPopupAnswer>((resume) => {
               const withdraw = () => resume(Effect.succeed("decline"));
+              if (signal.aborted) withdraw();
+              else signal.addEventListener("abort", withdraw, { once: true });
+            }),
+          ),
+        );
+    const askAboutPopupCertificate = (
+      popup: Electron.BrowserWindow,
+      host: string,
+      error: string,
+      signal: AbortSignal,
+    ): Effect.Effect<boolean> =>
+      electronDialog
+        .showMessageBox(
+          {
+            type: "warning",
+            message: `Trust certificate for ${host}?`,
+            detail: `This local or private-network server presented a certificate the system does not trust (${error}). Trusting it remembers this certificate for this project.`,
+            buttons: ["Trust Certificate", "Cancel"],
+            defaultId: 1,
+            cancelId: 1,
+            noLink: true,
+          },
+          popup,
+        )
+        .pipe(
+          Effect.map(({ response }) => response === 0),
+          Effect.raceFirst(
+            Effect.callback<boolean>((resume) => {
+              const withdraw = () => resume(Effect.succeed(false));
               if (signal.aborted) withdraw();
               else signal.addEventListener("abort", withdraw, { once: true });
             }),
@@ -1162,83 +1195,133 @@ const make = Effect.gen(function* () {
 
       // The one exception: a sign-in pop-up gets a real window, so it can send
       // its result back to the page. See `signInPopups.ts`.
-      const openSignInPopup = (requested: SignInPopupWindowOptions, url: string) => {
+      const handlePopupWindowOpen = (
+        details: Electron.HandlerDetails,
+      ): Electron.WindowOpenHandlerResponse => {
+        if (isSignInPopupRequest(details)) {
+          const project = projectOf(guest);
+          if (
+            previewPopups.countForProject(project) >= MAX_SIGN_IN_POPUPS ||
+            !windowOpenBudget.take(project)
+          ) {
+            return { action: "deny" };
+          }
+          return {
+            action: "allow",
+            createWindow: (options) =>
+              openSignInPopup(options, details.url, {
+                postBody: details.postBody,
+                referrer: details.referrer,
+              }),
+          };
+        }
+        openInTabWithinBudget(details.url, details.disposition === "background-tab");
+        return { action: "deny" };
+      };
+
+      const openSignInPopup = (
+        requested: SignInPopupWindowOptions,
+        url: string,
+        initialRequest?: {
+          readonly postBody?: Electron.PostBody | null | undefined;
+          readonly referrer?: Electron.Referrer | null | undefined;
+        },
+      ) => {
+        const deferShow = previewPopups.isHoldingAbovePopups(window);
         const created = runSyncExit(
-          electronWindow.create(signInPopupWindowOptions(requested, window)),
+          electronWindow.create(signInPopupWindowOptions(requested, window, { deferShow })),
         );
         if (Exit.isFailure(created)) {
           throw new Error(`Could not open the sign-in window: ${String(created.cause)}`);
         }
         const popup = created.value;
-        presentIdentityInWindow(popup.webContents, browserIdentity(Electron.app));
-        setUpSignInPopup(popup, url, {
-          guard: (contents, onRefused) => {
-            if (
-              Exit.isFailure(
-                runSyncExit(previewAutomation.guardPopup(guest.id, contents, onRefused)),
-              )
-            ) {
-              // Its page is gone, and with it the sites it may visit.
-              popup.destroy();
-            }
-          },
-          ask: (popupWindow, site, signal) =>
-            runPromise(askAboutPopupSite(popupWindow, site, siteOf(guest.getURL()), signal)),
-          allow: (site, allowAll) => {
-            runSyncExit(previewAutomation.allowSite(guest.id, site, allowAll));
-            if (window.webContents.isDestroyed()) return;
-            const allowed: DesktopPreviewSiteAllowed = {
-              webContentsId: guest.id,
-              host: site,
-              allowAll,
-            };
-            window.webContents.send(IpcChannels.PREVIEW_SITE_ALLOWED_CHANNEL, allowed);
-          },
-          openInTab: openInTabWithinBudget,
-          showContextMenu: (contents, params) =>
-            showEditContextMenu(
-              contents,
-              () => contents.isDestroyed(),
-              params,
-              (link) => openInTab(link, true),
-            ),
-          report: (popupId, requestedUrl, open) => {
-            if (window.webContents.isDestroyed()) return;
-            const event: DesktopPreviewPopup = {
-              webContentsId: guest.id,
-              popupId,
-              url: requestedUrl,
-              open,
-            };
-            window.webContents.send(IpcChannels.PREVIEW_POPUP_CHANNEL, event);
-          },
+        const project = projectOf(guest);
+        previewPopups.register({
+          popup,
+          parent: window,
+          project,
+          openerWebContentsId: guest.id,
         });
+        presentIdentityInWindow(popup.webContents, browserIdentity(Electron.app));
+        setUpSignInPopup(
+          popup,
+          url,
+          {
+            guard: (contents, onRefused, onUntrustedCertificate) => {
+              if (
+                Exit.isFailure(
+                  runSyncExit(
+                    previewAutomation.guardPopup(
+                      guest.id,
+                      contents,
+                      onRefused,
+                      onUntrustedCertificate,
+                    ),
+                  ),
+                )
+              ) {
+                // Its page is gone, and with it the sites it may visit.
+                popup.destroy();
+              }
+            },
+            ask: (popupWindow, site, signal) =>
+              runPromise(askAboutPopupSite(popupWindow, site, siteOf(guest.getURL()), signal)),
+            askCertificate: (popupWindow, host, error, signal) =>
+              runPromise(askAboutPopupCertificate(popupWindow, host, error, signal)),
+            allow: (site, allowAll) => {
+              runSyncExit(previewAutomation.allowSite(guest.id, site, allowAll));
+              if (window.webContents.isDestroyed()) return;
+              const allowed: DesktopPreviewSiteAllowed = {
+                webContentsId: guest.id,
+                host: site,
+                allowAll,
+              };
+              window.webContents.send(IpcChannels.PREVIEW_SITE_ALLOWED_CHANNEL, allowed);
+            },
+            trustCertificate: (host, fingerprint) => {
+              runSyncExit(previewAutomation.trustCertificate(guest.id, host, fingerprint));
+              if (window.webContents.isDestroyed()) return;
+              const trusted: DesktopPreviewCertificateTrusted = {
+                webContentsId: guest.id,
+                host,
+                fingerprint,
+              };
+              window.webContents.send(IpcChannels.PREVIEW_CERTIFICATE_TRUSTED_CHANNEL, trusted);
+            },
+            openPopup: handlePopupWindowOpen,
+            openInTab: openInTabWithinBudget,
+            showContextMenu: (contents, params) =>
+              showEditContextMenu(
+                popup,
+                contents,
+                () => contents.isDestroyed(),
+                params,
+                (link) => openInTab(link, true),
+              ),
+            report: (popupId, requestedUrl, open) => {
+              if (window.webContents.isDestroyed()) return;
+              const event: DesktopPreviewPopup = {
+                webContentsId: guest.id,
+                popupId,
+                url: requestedUrl,
+                open,
+              };
+              window.webContents.send(IpcChannels.PREVIEW_POPUP_CHANNEL, event);
+            },
+          },
+          initialRequest,
+        );
         return popup.webContents;
       };
 
-      guest.setWindowOpenHandler((details) => {
-        if (isSignInPopupRequest(details)) {
-          const project = projectOf(guest);
-          const openForProject = window
-            .getChildWindows()
-            .filter((child) => !child.isDestroyed() && projectOf(child.webContents) === project);
-          if (openForProject.length >= MAX_SIGN_IN_POPUPS || !windowOpenBudget.take(project)) {
-            return { action: "deny" };
-          }
-          return {
-            action: "allow",
-            createWindow: (options) => openSignInPopup(options, details.url),
-          };
-        }
-        openInTabWithinBudget(details.url, details.disposition === "background-tab");
-        return { action: "deny" };
-      });
+      guest.setWindowOpenHandler(handlePopupWindowOpen);
 
       guest.on("context-menu", (event, params) => {
         event.preventDefault();
         // From the menu it opens behind, as it does in Chrome: you were
         // reading this page when you asked.
         showEditContextMenu(
+          window,
           guest,
           () => guest.isDestroyed(),
           params,

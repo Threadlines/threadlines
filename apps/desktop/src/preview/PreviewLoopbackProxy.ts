@@ -64,6 +64,11 @@ export interface PreviewLoopbackProxyShape {
     session: Session,
     environmentId: EnvironmentId | null,
   ) => Effect.Effect<void, PreviewLoopbackProxyError>;
+  /**
+   * Whether an Electron `login` auth challenge belongs to one of this
+   * service's local loopback tunnel proxies (and will be answered automatically).
+   */
+  readonly isLoopbackProxyAuth: (authInfo: Electron.AuthInfo) => boolean;
 }
 
 export class PreviewLoopbackProxy extends Context.Service<
@@ -191,6 +196,9 @@ export const make = Effect.gen(function* PreviewLoopbackProxyMake() {
     }
   };
 
+  const isLoopbackProxyAuth = (authInfo: Electron.AuthInfo): boolean =>
+    authInfo.isProxy && authInfo.host === "127.0.0.1" && listenerByPort.has(authInfo.port);
+
   const onLogin = (
     event: Electron.Event,
     _contents: WebContents | null,
@@ -198,7 +206,7 @@ export const make = Effect.gen(function* PreviewLoopbackProxyMake() {
     authInfo: Electron.AuthInfo,
     callback: (username?: string, password?: string) => void,
   ) => {
-    if (!authInfo.isProxy || authInfo.host !== "127.0.0.1") return;
+    if (!isLoopbackProxyAuth(authInfo)) return;
     const listener = listenerByPort.get(authInfo.port);
     if (listener === undefined) return;
     event.preventDefault();
@@ -259,7 +267,7 @@ export const make = Effect.gen(function* PreviewLoopbackProxyMake() {
       catch: (cause) => new PreviewLoopbackProxyError({ cause }),
     });
 
-  return PreviewLoopbackProxy.of({ route });
+  return PreviewLoopbackProxy.of({ route, isLoopbackProxyAuth });
 });
 
 export const layer = Layer.effect(PreviewLoopbackProxy, make);

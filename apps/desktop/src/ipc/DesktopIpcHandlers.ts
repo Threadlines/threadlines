@@ -84,6 +84,7 @@ import {
   previewSetColorScheme,
   previewSetLifecycle,
   previewMemory,
+  previewResolveAuthPrompt,
   previewSetNavigationPolicy,
   previewSetViewport,
   previewSnapshot,
@@ -143,6 +144,7 @@ export const installDesktopIpcHandlers = Effect.gen(function* () {
   yield* ipc.handle(previewRevealElement);
   yield* ipc.handle(previewSetViewport);
   yield* ipc.handle(previewSetNavigationPolicy);
+  yield* ipc.handle(previewResolveAuthPrompt);
   yield* ipc.handle(previewClearBrowsingData);
   yield* ipc.handle(previewClearCache);
   yield* ipc.handle(previewClearAllBrowsingData);

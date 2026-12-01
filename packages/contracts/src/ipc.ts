@@ -807,6 +807,60 @@ export const DesktopPreviewSiteAllowedSchema = Schema.Struct({
 export type DesktopPreviewSiteAllowed = typeof DesktopPreviewSiteAllowedSchema.Type;
 
 /**
+ * A private-network certificate the user trusted from a sign-in pop-up's own
+ * sheet. The pop-up's request has already proceeded; the panel records the
+ * trust for the page's project so future connections reuse it.
+ */
+export const DesktopPreviewCertificateTrustedSchema = Schema.Struct({
+  /** The page in the panel that opened the pop-up. */
+  webContentsId: Schema.Number,
+  host: Schema.String,
+  /** As Electron reports it: `sha256/` and the base64 digest. */
+  fingerprint: Schema.String,
+});
+export type DesktopPreviewCertificateTrusted = typeof DesktopPreviewCertificateTrustedSchema.Type;
+
+/**
+ * An HTTP authentication challenge (401 WWW-Authenticate or 407 proxy auth)
+ * from an in-app browser page or sign-in pop-up. Credentials are passed straight
+ * to Chromium's login callback and are not saved by Threadlines.
+ */
+export const DesktopPreviewAuthPromptRequestSchema = Schema.Struct({
+  requestId: Schema.String,
+  /** The requesting preview page or pop-up's WebContents id. */
+  webContentsId: Schema.Number,
+  /** The panel tab's WebContents id when different from webContentsId (e.g. a pop-up's opener). */
+  openerWebContentsId: Schema.optionalKey(Schema.Number),
+  url: Schema.String,
+  host: Schema.String,
+  port: Schema.Number,
+  realm: Schema.String,
+  scheme: Schema.String,
+  isProxy: Schema.Boolean,
+  firstAuthAttempt: Schema.Boolean,
+});
+export type DesktopPreviewAuthPromptRequest = typeof DesktopPreviewAuthPromptRequestSchema.Type;
+
+/** Dismisses a pending HTTP authentication prompt whose page went away or navigated. */
+export const DesktopPreviewAuthPromptDismissSchema = Schema.Struct({
+  requestId: Schema.String,
+});
+export type DesktopPreviewAuthPromptDismiss = typeof DesktopPreviewAuthPromptDismissSchema.Type;
+
+export const DesktopPreviewAuthCredentialsSchema = Schema.Struct({
+  username: Schema.String,
+  password: Schema.String,
+});
+export type DesktopPreviewAuthCredentials = typeof DesktopPreviewAuthCredentialsSchema.Type;
+
+export const DesktopPreviewAuthPromptResolutionInputSchema = Schema.Struct({
+  requestId: Schema.String,
+  credentials: Schema.NullOr(DesktopPreviewAuthCredentialsSchema),
+});
+export type DesktopPreviewAuthPromptResolutionInput =
+  typeof DesktopPreviewAuthPromptResolutionInputSchema.Type;
+
+/**
  * The in-app browser profile a project's tabs run in: the one its
  * environment's projects share, or the project's own (cookies, storage and
  * cache). The desktop names the partition; the renderer only asks for it.
@@ -1613,6 +1667,20 @@ export interface DesktopBridge {
   onPreviewPopup?: (listener: (event: DesktopPreviewPopup) => void) => () => void;
   /** Fires when the user allows a site from a sign-in pop-up's question. */
   onPreviewSiteAllowed?: (listener: (event: DesktopPreviewSiteAllowed) => void) => () => void;
+  /** Fires when the user trusts a private-network certificate from a sign-in pop-up's sheet. */
+  onPreviewCertificateTrusted?: (
+    listener: (event: DesktopPreviewCertificateTrusted) => void,
+  ) => () => void;
+  /** Fires when an in-app browser page or sign-in pop-up needs HTTP auth credentials. */
+  onPreviewAuthPrompt?: (
+    listener: (request: DesktopPreviewAuthPromptRequest) => void,
+  ) => () => void;
+  /** Fires when a pending HTTP auth prompt is cancelled because the page moved on or closed. */
+  onPreviewAuthPromptDismiss?: (
+    listener: (event: DesktopPreviewAuthPromptDismiss) => void,
+  ) => () => void;
+  /** Answers or cancels a pending HTTP auth prompt. */
+  resolvePreviewAuthPrompt?: (input: DesktopPreviewAuthPromptResolutionInput) => Promise<void>;
   /** Fires for genuine keyboard, pointer, or wheel input inside a guest page. */
   onPreviewUserControl?: (listener: (event: DesktopPreviewUserControl) => void) => () => void;
   /** Fires for browser gestures the renderer cannot see itself: the mouse's

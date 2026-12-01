@@ -29,6 +29,7 @@ import {
   approveBrowserHostForProject,
   pushNavigationPolicy,
   setBrowserSitePolicyForProject,
+  trustCertificateForProject,
 } from "./browserApprovals";
 import { nextBrowserApprovalId } from "./browserApprovalRequests";
 import { installBrowserFocusGuard } from "./browserFocusGuard";
@@ -442,6 +443,22 @@ export function useBrowserPageWatchers(): void {
       } else {
         approveBrowserHostForProject(page.live.projectId, allowed.host);
       }
+    });
+  }, []);
+
+  // A private-network certificate trusted from a sign-in pop-up's own sheet.
+  // The pop-up's connection has already proceeded; recording it here persists
+  // the trust for the project and pushes it to every page.
+  useEffect(() => {
+    const subscribe = window.desktopBridge?.onPreviewCertificateTrusted;
+    if (subscribe === undefined) return;
+    return subscribe((trusted) => {
+      const page = attachedPages().find((entry) => entry.webContentsId === trusted.webContentsId);
+      if (page === undefined) return;
+      trustCertificateForProject(page.live.projectId, {
+        host: trusted.host,
+        fingerprint: trusted.fingerprint,
+      });
     });
   }, []);
 

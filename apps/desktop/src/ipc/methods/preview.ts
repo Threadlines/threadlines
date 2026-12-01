@@ -20,6 +20,7 @@ import {
   DesktopPreviewStatusSchema,
   DesktopPreviewPickedElementSchema,
   DesktopPreviewAnnotateInputSchema,
+  DesktopPreviewAuthPromptResolutionInputSchema,
   DesktopPreviewDrawingSchema,
   DesktopPreviewPointSchema,
   DesktopPreviewPickInputSchema,
@@ -35,6 +36,7 @@ import * as Schema from "effect/Schema";
 import { powerMonitor } from "electron";
 
 import * as PreviewAutomation from "../../preview/PreviewAutomation.ts";
+import * as PreviewAuthPrompts from "../../preview/PreviewAuthPrompts.ts";
 import * as PreviewLoopbackProxy from "../../preview/PreviewLoopbackProxy.ts";
 import * as PreviewProfiles from "../../preview/PreviewProfiles.ts";
 import * as PreviewScopes from "../../preview/PreviewScopes.ts";
@@ -367,5 +369,15 @@ export const previewSetViewport = makeIpcMethod({
       width: input.width,
       height: input.height,
     });
+  }),
+});
+
+export const previewResolveAuthPrompt = makeIpcMethod({
+  channel: IpcChannels.PREVIEW_AUTH_PROMPT_RESOLVE_CHANNEL,
+  payload: DesktopPreviewAuthPromptResolutionInputSchema,
+  result: Schema.Void,
+  handler: Effect.fn("desktop.ipc.preview.resolveAuthPrompt")(function* (input) {
+    const authPrompts = yield* PreviewAuthPrompts.PreviewAuthPrompts;
+    yield* authPrompts.resolve(input);
   }),
 });

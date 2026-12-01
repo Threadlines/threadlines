@@ -15,6 +15,7 @@ import {
   type LifecyclePage,
   type PageRunState,
 } from "./browserLifecyclePlan";
+import { hasPendingPreviewAuthPrompt } from "../desktop/desktopDialogBridge";
 import { signInPopupsOf } from "./signInPopups";
 
 /**
@@ -248,11 +249,12 @@ export async function runBrowserLifecycleCheck(now = Date.now()): Promise<void> 
         drawn: page.drawn,
         state: runStateByPage.get(key) ?? "active",
         inFlight: activity?.inFlight ?? 0,
-        // A sign-in pop-up it opened waits on the user too, and the page must
-        // be awake and in memory to hear back from it.
+        // A sign-in pop-up or HTTP auth prompt waits on the user too, and the
+        // page must stay awake and in memory to hear back from it.
         awaitingUser:
           questions.some((question) => question.tabId === tab.id) ||
-          signInPopupsOf(webContentsId).length > 0,
+          signInPopupsOf(webContentsId).length > 0 ||
+          hasPendingPreviewAuthPrompt(webContentsId),
         lastAgentAt: activity?.lastAgentAt ?? 0,
         lastShownAt: lastShownAtByPage.get(key) ?? now,
         memoryKb: webContentsId === null ? null : (shareByWebContents.get(webContentsId) ?? null),
@@ -272,11 +274,13 @@ export async function runBrowserLifecycleCheck(now = Date.now()): Promise<void> 
   // wake asked for afterwards is always sent after the freeze it undoes.
   const agentIdle = (page: { key: string; threadRef: ScopedThreadRef; tabId: string }) => {
     const activity = activityByPage.get(page.key);
+    const webContentsId = webContentsIdOf(page.threadRef, page.tabId);
     return (
       (activity?.inFlight ?? 0) === 0 &&
       (activity?.lastAgentAt ?? 0) <= now &&
-      // Nor is one that opened a sign-in pop-up since: it waits on the user.
-      signInPopupsOf(webContentsIdOf(page.threadRef, page.tabId)).length === 0
+      // Nor is one that opened a sign-in pop-up or HTTP auth prompt since: it waits on the user.
+      signInPopupsOf(webContentsId).length === 0 &&
+      !hasPendingPreviewAuthPrompt(webContentsId)
     );
   };
   const stillIdle = (page: {
