@@ -106,7 +106,7 @@ describe("Antigravity tool text", () => {
         rawInput: { cmd: `make ${"y".repeat(9_000)}` },
         rawOutput: { newText: "z".repeat(9_000) },
       }),
-    ).update as { rawInput: { cmd: string }; rawOutput: { newText: string } };
+    ).update as unknown as { rawInput: { cmd: string }; rawOutput: { newText: string } };
     expect(out.rawInput.cmd.startsWith("make ")).toBe(true);
     expect(out.rawInput.cmd.length).toBeLessThanOrEqual(ANTIGRAVITY_TOOL_TEXT_LIMIT);
     expect(out.rawOutput.newText.length).toBeLessThanOrEqual(ANTIGRAVITY_TOOL_TEXT_LIMIT);
@@ -359,7 +359,7 @@ describe("Antigravity tool text, storage", () => {
       }),
     );
     expect(() => decodeNotification(out)).not.toThrow();
-    const update = out.update as {
+    const update = out.update as unknown as {
       rawInput: { CommandLine: string };
       content: ReadonlyArray<Record<string, unknown>>;
     };

@@ -2741,19 +2741,21 @@ const make = Effect.gen(function* () {
         commandTag: "side-answer-flush",
       });
       yield* clearAssistantMessageState(thread.id, messageId);
-      yield* orchestrationEngine
-        .dispatch({
-          type: "thread.message.assistant.complete",
-          commandId: providerCommandId(event, "side-answer-complete"),
-          threadId: thread.id,
-          messageId,
-          participantId: event.participantId ?? null,
-          sideTurnId,
-          completesTurn: false,
-          createdAt: now,
-        })
-        // Settled meanwhile (stopped or timed out): the settle closed it.
-        .pipe(Effect.catch(() => Effect.void));
+      yield* (
+        orchestrationEngine
+          .dispatch({
+            type: "thread.message.assistant.complete",
+            commandId: providerCommandId(event, "side-answer-complete"),
+            threadId: thread.id,
+            messageId,
+            participantId: event.participantId ?? null,
+            sideTurnId,
+            completesTurn: false,
+            createdAt: now,
+          })
+          // Settled meanwhile (stopped or timed out): the settle closed it.
+          .pipe(Effect.catch(() => Effect.void))
+      );
     }
     yield* orchestrationEngine
       .dispatch({

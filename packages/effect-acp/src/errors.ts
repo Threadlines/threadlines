@@ -60,7 +60,11 @@ export class AcpRequestError extends Schema.TaggedError<AcpRequestError>()("AcpR
     return this.errorMessage;
   }
 
-  static fromProtocolError(error: AcpSchema.Error) {
+  static fromProtocolError(error: {
+    readonly code: number;
+    readonly message: string;
+    readonly data?: unknown;
+  }) {
     return new AcpRequestError({
       code: error.code,
       errorMessage: error.message,
@@ -124,10 +128,11 @@ export class AcpRequestError extends Schema.TaggedError<AcpRequestError>()("AcpR
   }
 
   toProtocolError() {
+    const data = Schema.is(Schema.Json)(this.data) ? this.data : undefined;
     return AcpSchema.Error.make({
       code: this.code,
       message: this.errorMessage,
-      ...(this.data !== undefined ? { data: this.data } : {}),
+      ...(data !== undefined ? { data } : {}),
     });
   }
 }

@@ -57,11 +57,11 @@ export interface AcpAgentShape {
     ) => Effect.Effect<AcpSchema.RequestPermissionResponse, AcpError.AcpError>;
     /**
      * Requests structured user input from the client.
-     * @see https://agentclientprotocol.com/protocol/schema#session/elicitation
+     * @see https://agentclientprotocol.com/protocol/schema#elicitation/create
      */
     readonly elicit: (
-      payload: AcpSchema.ElicitationRequest,
-    ) => Effect.Effect<AcpSchema.ElicitationResponse, AcpError.AcpError>;
+      payload: AcpSchema.CreateElicitationRequest,
+    ) => Effect.Effect<AcpSchema.CreateElicitationResponse, AcpError.AcpError>;
     /**
      * Requests file contents from the client.
      * @see https://agentclientprotocol.com/protocol/schema#fs/read_text_file
@@ -91,11 +91,11 @@ export interface AcpAgentShape {
       payload: AcpSchema.SessionNotification,
     ) => Effect.Effect<void, AcpError.AcpError>;
     /**
-     * Sends a `session/elicitation/complete` notification to the client.
-     * @see https://agentclientprotocol.com/protocol/schema#session/elicitation/complete
+     * Sends an `elicitation/complete` notification to the client.
+     * @see https://agentclientprotocol.com/protocol/schema#elicitation/complete
      */
     readonly elicitationComplete: (
-      payload: AcpSchema.ElicitationCompleteNotification,
+      payload: AcpSchema.CompleteElicitationNotification,
     ) => Effect.Effect<void, AcpError.AcpError>;
     /**
      * Sends an ACP extension request to the client.
@@ -343,8 +343,8 @@ export const make = Effect.fn("effect-acp/AcpAgent.make")(function* (
         runHandler(coreHandlers.resumeSession, payload, AGENT_METHODS.session_resume),
       [AGENT_METHODS.session_close]: (payload) =>
         runHandler(coreHandlers.closeSession, payload, AGENT_METHODS.session_close),
-      [AGENT_METHODS.session_set_model]: (payload) =>
-        runHandler(coreHandlers.setSessionModel, payload, AGENT_METHODS.session_set_model),
+      [AcpRpcs.LEGACY_SESSION_SET_MODEL_METHOD]: (payload) =>
+        runHandler(coreHandlers.setSessionModel, payload, AcpRpcs.LEGACY_SESSION_SET_MODEL_METHOD),
       [AGENT_METHODS.session_set_config_option]: (payload) =>
         runHandler(
           coreHandlers.setSessionConfigOption,
@@ -376,7 +376,7 @@ export const make = Effect.fn("effect-acp/AcpAgent.make")(function* (
     client: {
       requestPermission: (payload) =>
         callRpc(rpc[CLIENT_METHODS.session_request_permission](payload)),
-      elicit: (payload) => callRpc(rpc[CLIENT_METHODS.session_elicitation](payload)),
+      elicit: (payload) => callRpc(rpc[CLIENT_METHODS.elicitation_create](payload)),
       readTextFile: (payload) => callRpc(rpc[CLIENT_METHODS.fs_read_text_file](payload)),
       writeTextFile: (payload) => callRpc(rpc[CLIENT_METHODS.fs_write_text_file](payload)),
       createTerminal: (payload) =>
@@ -414,7 +414,7 @@ export const make = Effect.fn("effect-acp/AcpAgent.make")(function* (
         ),
       sessionUpdate: (payload) => transport.notify(CLIENT_METHODS.session_update, payload),
       elicitationComplete: (payload) =>
-        transport.notify(CLIENT_METHODS.session_elicitation_complete, payload),
+        transport.notify(CLIENT_METHODS.elicitation_complete, payload),
       extRequest: transport.request,
       extNotification: transport.notify,
     },

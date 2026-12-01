@@ -109,9 +109,9 @@ export interface AcpSessionRuntimeOptions {
   ) => Effect.Effect<string, EffectAcpErrors.AcpError>;
   readonly clientCapabilities?: EffectAcpSchema.InitializeRequest["clientCapabilities"];
   /** `_meta` sent with `initialize`. */
-  readonly initializeMeta?: Readonly<Record<string, unknown>>;
+  readonly initializeMeta?: Readonly<Record<string, Schema.Json>>;
   /** `_meta` sent with `session/cancel`. */
-  readonly cancelMeta?: Readonly<Record<string, unknown>>;
+  readonly cancelMeta?: Readonly<Record<string, Schema.Json>>;
   readonly clientInfo: {
     readonly name: string;
     readonly title?: string;
@@ -155,7 +155,7 @@ export interface AcpSessionRuntimeOptions {
     readonly supportsAdditionalDirectories: boolean;
   }) =>
     | {
-        readonly meta?: Readonly<Record<string, unknown>>;
+        readonly meta?: Readonly<Record<string, Schema.Json>>;
         readonly additionalDirectories?: ReadonlyArray<string>;
         readonly systemPromptApplied?: boolean;
       }

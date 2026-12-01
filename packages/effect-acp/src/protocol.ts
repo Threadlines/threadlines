@@ -26,6 +26,8 @@ export interface AcpProtocolLogEvent {
   readonly payload: unknown;
 }
 
+const LEGACY_ELICITATION_COMPLETE_METHOD = "session/elicitation/complete" as const;
+
 export type AcpIncomingNotification =
   | {
       readonly _tag: "SessionUpdate";
@@ -34,8 +36,10 @@ export type AcpIncomingNotification =
     }
   | {
       readonly _tag: "ElicitationComplete";
-      readonly method: typeof CLIENT_METHODS.session_elicitation_complete;
-      readonly params: AcpSchema.ElicitationCompleteNotification;
+      readonly method:
+        | typeof CLIENT_METHODS.elicitation_complete
+        | typeof LEGACY_ELICITATION_COMPLETE_METHOD;
+      readonly params: AcpSchema.CompleteElicitationNotification;
     }
   | {
       readonly _tag: "ExtNotification";
@@ -90,7 +94,7 @@ export interface AcpPatchedProtocol {
 
 const decodeSessionUpdate = Schema.decodeUnknownEffect(AcpSchema.SessionNotification);
 const decodeElicitationComplete = Schema.decodeUnknownEffect(
-  AcpSchema.ElicitationCompleteNotification,
+  AcpSchema.CompleteElicitationNotification,
 );
 const parserFactory = RpcSerialization.ndJsonRpc();
 const textDecoder = new TextDecoder();
@@ -366,20 +370,24 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
           Effect.flatMap(dispatchNotification),
         );
       }
-      if (message.tag === CLIENT_METHODS.session_elicitation_complete) {
+      if (
+        message.tag === CLIENT_METHODS.elicitation_complete ||
+        message.tag === LEGACY_ELICITATION_COMPLETE_METHOD
+      ) {
+        const method = message.tag;
         return decodeElicitationComplete(message.payload).pipe(
           Effect.map(
             (params) =>
               ({
                 _tag: "ElicitationComplete",
-                method: CLIENT_METHODS.session_elicitation_complete,
+                method,
                 params,
               }) satisfies AcpIncomingNotification,
           ),
           Effect.mapError(
             (cause) =>
               new AcpError.AcpProtocolParseError({
-                detail: `Invalid ${CLIENT_METHODS.session_elicitation_complete} notification payload`,
+                detail: `Invalid ${method} notification payload`,
                 cause,
               }),
           ),

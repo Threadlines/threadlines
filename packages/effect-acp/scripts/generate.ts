@@ -13,7 +13,7 @@ import { Command, Flag } from "effect/cli";
 import { FetchHttpClient, HttpClient, HttpClientResponse } from "effect/http";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
-const CURRENT_SCHEMA_RELEASE = "v0.11.3";
+const CURRENT_SCHEMA_RELEASE = "schema-v1.35.0";
 
 interface GenerateCommandError {
   readonly _tag: "GenerateCommandError";
@@ -194,6 +194,253 @@ function normalizeNullableTypes(value: Schema.Json): Schema.Json {
   };
 }
 
+function isJsonObject(value: Schema.Json | undefined): value is Schema.JsonObject {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+const SUBSCHEMA_KEYS = new Set([
+  "items",
+  "prefixItems",
+  "additionalProperties",
+  "anyOf",
+  "oneOf",
+  "allOf",
+  "not",
+]);
+const SUBSCHEMA_MAP_KEYS = new Set(["properties", "patternProperties", "definitions", "$defs"]);
+
+function mapSubschemas(
+  schema: Schema.JsonObject,
+  transform: (child: Schema.Json) => Schema.Json,
+): Record<string, Schema.Json> {
+  return Object.fromEntries(
+    Object.entries(schema).map(([key, child]) => {
+      if (SUBSCHEMA_MAP_KEYS.has(key) && isJsonObject(child)) {
+        return [
+          key,
+          Object.fromEntries(Object.entries(child).map(([name, sub]) => [name, transform(sub)])),
+        ];
+      }
+      if (SUBSCHEMA_KEYS.has(key)) {
+        return [key, Array.isArray(child) ? child.map(transform) : transform(child)];
+      }
+      return [key, child];
+    }),
+  );
+}
+
+function rewriteDefsRefs(value: Schema.Json): Schema.Json {
+  if (Array.isArray(value)) {
+    return value.map(rewriteDefsRefs);
+  }
+  if (!isJsonObject(value)) {
+    return value;
+  }
+  return Object.fromEntries(
+    Object.entries(value).map(([key, child]) => {
+      if (key === "$ref" && typeof child === "string" && child.startsWith("#/$defs/")) {
+        return [key, `#/components/schemas/${child.slice("#/$defs/".length)}`];
+      }
+      return [key, rewriteDefsRefs(child)];
+    }),
+  ) as Schema.Json;
+}
+
+/**
+ * Effect 4.1 rejects JSON Schema keywords it cannot represent (`not` on
+ * fallback union variants, `if`/`then`/`else` cross-field checks, and
+ * `unevaluatedProperties`). Drop the exclusion/conditional checks (Effect
+ * unions try literal branches before fallbacks) and map
+ * `unevaluatedProperties: true` to `additionalProperties: true`, then close
+ * unspecified objects so they emit plain `Schema.Struct`s.
+ */
+function closeUnspecifiedObjects(value: Schema.Json): Schema.Json {
+  if (Array.isArray(value)) {
+    return value.map(closeUnspecifiedObjects);
+  }
+  if (!isJsonObject(value)) {
+    return value;
+  }
+
+  const next = mapSubschemas(value, closeUnspecifiedObjects);
+  delete next.not;
+  delete next.if;
+  delete next.then;
+  delete next.else;
+  if ("unevaluatedProperties" in next) {
+    const { unevaluatedProperties, ...rest } = next;
+    if (unevaluatedProperties === true && !("additionalProperties" in rest)) {
+      return { ...rest, additionalProperties: true };
+    }
+    return rest;
+  }
+  return isJsonObject(next.properties) && !("additionalProperties" in next)
+    ? { ...next, additionalProperties: false }
+    : next;
+}
+
+function mergeObjectWithAlternative(
+  shared: Record<string, Schema.Json>,
+  alternative: Schema.JsonObject,
+): Schema.JsonObject {
+  const sharedProperties = isJsonObject(shared.properties) ? shared.properties : {};
+  const altProperties = isJsonObject(alternative.properties) ? alternative.properties : {};
+  const sharedRequired = Array.isArray(shared.required) ? shared.required : [];
+  const altRequired = Array.isArray(alternative.required) ? alternative.required : [];
+  const required = [...new Set([...sharedRequired, ...altRequired])];
+  const sharedAllOf = Array.isArray(shared.allOf) ? shared.allOf : [];
+  const altAllOf = Array.isArray(alternative.allOf) ? alternative.allOf : [];
+  const allOf = [...sharedAllOf, ...altAllOf];
+
+  const merged: Record<string, Schema.Json> = {
+    ...shared,
+    ...alternative,
+    properties: {
+      ...sharedProperties,
+      ...altProperties,
+    },
+  };
+  delete merged.discriminator;
+  if (required.length > 0) {
+    merged.required = required;
+  } else {
+    delete merged.required;
+  }
+  if (allOf.length > 0) {
+    merged.allOf = allOf;
+  } else {
+    delete merged.allOf;
+  }
+  return merged;
+}
+
+const COMPONENT_REF_PREFIX = "#/components/schemas/";
+
+function refTargetName(entry: Schema.Json): string | undefined {
+  if (!isJsonObject(entry) || typeof entry.$ref !== "string") return undefined;
+  return entry.$ref.startsWith(COMPONENT_REF_PREFIX)
+    ? entry.$ref.slice(COMPONENT_REF_PREFIX.length)
+    : undefined;
+}
+
+/**
+ * Effect 4.1 refuses to intersect an object with choices (such as nullable
+ * fields) against a `oneOf`/`anyOf` union, and intersecting two closed objects
+ * via `allOf` yields `never` whenever either side adds a discriminator field.
+ * Flatten object `allOf` refs into the enclosing object and push shared object
+ * properties down into each `oneOf`/`anyOf` branch before closing objects.
+ */
+function distributeObjectAlternatives(
+  value: Schema.Json,
+  definitions: Readonly<Record<string, Schema.Json>>,
+  seen: ReadonlySet<string> = new Set(),
+): Schema.Json {
+  if (Array.isArray(value)) {
+    return value.map((entry) => distributeObjectAlternatives(entry, definitions, seen));
+  }
+  if (!isJsonObject(value)) {
+    return value;
+  }
+
+  const next: Record<string, Schema.Json> = mapSubschemas(value, (child) =>
+    distributeObjectAlternatives(child, definitions, seen),
+  );
+
+  // When an object schema combines its own `properties` with `allOf` refs
+  // (e.g. a tagged union variant `{ properties: { outcome: "selected" }, allOf: [$ref] }`),
+  // inline each non-cyclic ref so both sides share one flat `properties` map
+  // (or distribute across the target's union branches).
+  if (isJsonObject(next.properties) && Array.isArray(next.allOf)) {
+    const expandableIndex = next.allOf.findIndex((entry) => {
+      const targetName = refTargetName(entry);
+      if (!targetName || seen.has(targetName)) return false;
+      const target = definitions[targetName];
+      return (
+        isJsonObject(target) &&
+        (isJsonObject(target.properties) ||
+          Array.isArray(target.anyOf) ||
+          Array.isArray(target.oneOf))
+      );
+    });
+    if (expandableIndex !== -1) {
+      const targetName = refTargetName(next.allOf[expandableIndex]!)!;
+      const nextSeen = new Set(seen);
+      nextSeen.add(targetName);
+      const target = distributeObjectAlternatives(
+        definitions[targetName]!,
+        definitions,
+        nextSeen,
+      ) as Schema.JsonObject;
+      const remainingAllOf = next.allOf.filter((_, i) => i !== expandableIndex);
+      const base: Record<string, Schema.Json> = { ...next };
+      if (remainingAllOf.length > 0) {
+        base.allOf = remainingAllOf;
+      } else {
+        delete base.allOf;
+      }
+      const unionKey = Array.isArray(target.anyOf)
+        ? "anyOf"
+        : Array.isArray(target.oneOf)
+          ? "oneOf"
+          : undefined;
+      if (unionKey) {
+        return distributeObjectAlternatives(
+          {
+            [unionKey]: (target[unionKey] as ReadonlyArray<Schema.Json>).map((branch) =>
+              isJsonObject(branch) ? mergeObjectWithAlternative(base, branch) : branch,
+            ),
+          },
+          definitions,
+          nextSeen,
+        );
+      }
+      // Target is an object schema: keep the enclosing schema's discriminator
+      // fields first and let them take precedence over target's fields.
+      const baseProperties = isJsonObject(base.properties) ? base.properties : {};
+      const targetProperties = isJsonObject(target.properties) ? target.properties : {};
+      const merged = mergeObjectWithAlternative(target, base);
+      return distributeObjectAlternatives(
+        {
+          ...merged,
+          properties: {
+            ...baseProperties,
+            ...targetProperties,
+            ...baseProperties,
+          },
+        },
+        definitions,
+        nextSeen,
+      );
+    }
+  }
+
+  const alternativesKey = "anyOf" in next ? "anyOf" : "oneOf" in next ? "oneOf" : undefined;
+  const nested = alternativesKey ? next[alternativesKey] : undefined;
+  if (!alternativesKey || !Array.isArray(nested) || !isJsonObject(next.properties)) {
+    return next;
+  }
+
+  const alternatives = nested.flatMap((alternative) => {
+    if (!isJsonObject(alternative)) return [alternative];
+    const inner = alternative.anyOf ?? alternative.oneOf;
+    return Array.isArray(inner) && !("properties" in alternative) ? inner : [alternative];
+  });
+  if (!alternatives.every(isJsonObject)) {
+    return next;
+  }
+
+  const { [alternativesKey]: _alternatives, ...shared } = next;
+  return distributeObjectAlternatives(
+    {
+      [alternativesKey]: alternatives.map((alternative) =>
+        mergeObjectWithAlternative(shared, alternative),
+      ),
+    },
+    definitions,
+    seen,
+  );
+}
+
 const generateSchemas = Effect.fn("generateSchemas")(function* (skipDownload: boolean) {
   const { upstreamMetaPath, upstreamSchemaPath } = yield* getGeneratedPaths();
 
@@ -208,12 +455,56 @@ const generateSchemas = Effect.fn("generateSchemas")(function* (skipDownload: bo
     Effect.flatMap(decodeUpstreamSchema),
   );
   const upstreamMeta = yield* readFileString(upstreamMetaPath).pipe(Effect.flatMap(decodeMetaJson));
-  const normalizedDefinitions = Object.fromEntries(
+  const normalizedDefinitions: Record<string, Schema.Json> = Object.fromEntries(
     Object.entries(upstreamSchema.$defs).map(([name, schema]) => [
       name,
-      normalizeNullableTypes(schema),
+      rewriteDefsRefs(normalizeNullableTypes(schema)),
     ]),
   );
+
+  // Agents ship dialect stop reasons beyond the spec enum (fx says `refused`,
+  // `max_output_tokens`, `max_model_turns`); opening StopReason lets unknown
+  // labels pass through instead of failing the whole prompt response.
+  if (isJsonObject(normalizedDefinitions.StopReason)) {
+    const stopReason = normalizedDefinitions.StopReason;
+    normalizedDefinitions.StopReason = {
+      ...(stopReason.description !== undefined ? { description: stopReason.description } : {}),
+      anyOf: [stopReason, { type: "string" }],
+    };
+  }
+
+  // Usage is unstable and agents report only the counts they have (fx omits
+  // `totalTokens` and names its cache/reasoning counts differently). Make every
+  // count optional and retain fx's field names so decoding never drops them.
+  if (
+    isJsonObject(normalizedDefinitions.Usage) &&
+    isJsonObject(normalizedDefinitions.Usage.properties)
+  ) {
+    const { required: _required, ...usageRest } = normalizedDefinitions.Usage;
+    const nullableUint64 = (description: string): Schema.Json => ({
+      anyOf: [{ description, type: "integer", format: "uint64", minimum: 0 }, { type: "null" }],
+    });
+    normalizedDefinitions.Usage = {
+      ...usageRest,
+      properties: {
+        ...normalizedDefinitions.Usage.properties,
+        cacheReadTokens: nullableUint64("fx's name for cachedReadTokens."),
+        cacheWriteTokens: nullableUint64("fx's name for cachedWriteTokens."),
+        reasoningTokens: nullableUint64("fx's name for thoughtTokens."),
+      },
+    };
+  }
+
+  // Two passes so definitions referenced via `allOf` (like ElicitationFormMode)
+  // are already distributed into unions before their callers expand them.
+  for (let pass = 0; pass < 2; pass += 1) {
+    for (const [name, schema] of Object.entries(normalizedDefinitions)) {
+      normalizedDefinitions[name] = distributeObjectAlternatives(schema, normalizedDefinitions);
+    }
+  }
+  for (const [name, schema] of Object.entries(normalizedDefinitions)) {
+    normalizedDefinitions[name] = closeUnspecifiedObjects(schema);
+  }
 
   const sortedEntries = Object.entries(normalizedDefinitions).toSorted(([left], [right]) =>
     left.localeCompare(right),
