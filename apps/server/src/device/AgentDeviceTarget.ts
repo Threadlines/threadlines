@@ -73,7 +73,7 @@ const AgentCloseResult = Schema.Union([
  */
 export const releaseAgentDeviceSession =
   (http: HttpClient.HttpClient, endpoint: Pick<AgentDeviceEndpoint, "baseUrl" | "token">) =>
-  (session: string) =>
+  (session: string, options?: { readonly timeoutMs?: number }) =>
     HttpClientRequest.post(`${endpoint.baseUrl}/rpc`).pipe(
       HttpClientRequest.bearerToken(endpoint.token),
       HttpClientRequest.bodyJson({
@@ -87,7 +87,7 @@ export const releaseAgentDeviceSession =
       Effect.filterOrElse((response) => response.status === 404, HttpClientResponse.filterStatusOk),
       Effect.flatMap(HttpClientResponse.schemaBodyJson(AgentCloseResult)),
       Effect.scoped,
-      Effect.timeout(Duration.seconds(15)),
+      Effect.timeout(Duration.millis(options?.timeoutMs ?? 15_000)),
       Effect.asVoid,
       Effect.mapError(
         () => new DeviceOperationError({ operation: "close", reason: "request_failed" }),

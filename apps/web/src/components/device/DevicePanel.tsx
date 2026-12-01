@@ -178,6 +178,7 @@ export function DevicePanel(props: {
         onSelect={(deviceId) => selectThreadDevice(threadKey, deviceId)}
         onRename={(deviceId, name) => renameDeviceChip(threadKey, deviceId, name)}
         onClose={(deviceId) => close(deviceId, false)}
+        onPowerOff={(deviceId) => close(deviceId, true)}
       />
     ) : null;
 

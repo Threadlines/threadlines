@@ -1,9 +1,9 @@
-import { ChevronDownIcon, PictureInPicture2Icon, PlusIcon } from "lucide-react";
+import { ChevronDownIcon, PictureInPicture2Icon, PlusIcon, PowerIcon, XIcon } from "lucide-react";
 import { useRef, useState } from "react";
 
 import { cn } from "~/lib/utils";
 import { Button } from "../ui/button";
-import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
+import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "../ui/menu";
 import { DEVICE_CHIP_NAME_MAX_CHARS } from "./deviceViewStore";
 
 export interface DeviceChip {
@@ -27,6 +27,7 @@ export function DeviceChips(props: {
   readonly onSelect: (deviceId: string | null) => void;
   readonly onRename: (deviceId: string, name: string) => void;
   readonly onClose: (deviceId: string) => void;
+  readonly onPowerOff?: (deviceId: string) => void;
 }) {
   const [renaming, setRenaming] = useState<string | null>(null);
   // Rename from a menu: the menu must not take focus back from the new field.
@@ -112,7 +113,22 @@ export function DeviceChips(props: {
                 >
                   Rename…
                 </MenuItem>
-                <MenuItem onClick={() => props.onClose(chip.deviceId)}>Close device</MenuItem>
+                <MenuItem onClick={() => props.onClose(chip.deviceId)}>
+                  <XIcon />
+                  Close device
+                </MenuItem>
+                {props.onPowerOff ? (
+                  <>
+                    <MenuSeparator />
+                    <MenuItem
+                      variant="destructive"
+                      onClick={() => props.onPowerOff?.(chip.deviceId)}
+                    >
+                      <PowerIcon />
+                      Power off
+                    </MenuItem>
+                  </>
+                ) : null}
               </MenuPopup>
             </Menu>
           </div>

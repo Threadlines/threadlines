@@ -55,20 +55,45 @@ export interface DeviceOperations {
     DeviceOperationError
   >;
   /**
-   * Boots the device and prepares its stream. Android AVDs change id when they
-   * boot (AVD name to emulator serial), so the returned id is authoritative.
+   * Boots the device (without preparing its stream; callers follow with `attach`
+   * once ownership is recorded). Android AVDs change id when they boot (AVD
+   * name to emulator serial), so `id` is authoritative; `initiatedByThreadlines`
+   * is true only when this call started the boot rather than finding it running.
    */
   readonly boot: (
     device: DeviceSummary,
-  ) => Effect.Effect<string, DeviceOperationError | DeviceBootError | DeviceHostUnavailableError>;
+  ) => Effect.Effect<
+    { readonly id: string; readonly initiatedByThreadlines: boolean },
+    DeviceOperationError | DeviceBootError | DeviceHostUnavailableError
+  >;
   /** Prepares the stream of a device that is already booted. */
   readonly attach: (device: DeviceSummary) => Effect.Effect<void, DeviceOperationError>;
-  readonly shutdown: (device: {
-    readonly id: string;
-    readonly platform: DevicePlatform;
-  }) => Effect.Effect<void, DeviceOperationError>;
+  readonly shutdown: (
+    device: {
+      readonly id: string;
+      readonly platform: DevicePlatform;
+    },
+    options?: { readonly timeoutMs?: number },
+  ) => Effect.Effect<void, DeviceOperationError>;
   readonly screenshot: (device: DeviceSummary) => Effect.Effect<Uint8Array, DeviceOperationError>;
 }
+
+/**
+ * Identity of one running virtual-device boot:
+ * - `booted`: currently running with `instance`, unique to this boot.
+ * - `off`: confirmed not running.
+ * - `unknown`: could not inspect reliably (auto-shutdown must leave it alone).
+ */
+export type BootInstanceInspection =
+  | { readonly status: "booted"; readonly instance: string }
+  | { readonly status: "off" }
+  | { readonly status: "unknown" };
+
+export type OwnedDeviceShutdownOutcome =
+  | "shut_down"
+  | "already_off"
+  | "ownership_mismatch"
+  | "failed";
 
 export interface DeviceRunResult {
   readonly stdout: string;
@@ -145,13 +170,38 @@ export class DeviceHost extends Context.Service<
      * a live daemon did not confirm the close, so the caller keeps its claim
      * and can try again.
      */
-    readonly releaseAgentSession: (session: string) => Effect.Effect<boolean>;
+    readonly releaseAgentSession: (
+      session: string,
+      options?: { readonly timeoutMs?: number },
+    ) => Effect.Effect<boolean>;
     /**
      * Stops the agent-device daemon through its own CLI. True once no daemon
      * runs for this state folder; false when one may still be running.
      */
-    readonly stopAgent: Effect.Effect<boolean>;
-    /** Stops the hub and the daemon. Simulators and emulators keep running; the user owns those. */
-    readonly stop: Effect.Effect<void>;
+    readonly stopAgent: (options?: { readonly timeoutMs?: number }) => Effect.Effect<boolean>;
+    /**
+     * Reads the current boot-instance identity of a virtual device without
+     * starting the hub. Used to prove Threadlines initiated a specific boot
+     * and verify it is still the same instance before automatic shutdown.
+     */
+    readonly inspectBootInstance: (device: {
+      readonly id: string;
+      readonly platform: DevicePlatform;
+    }) => Effect.Effect<BootInstanceInspection>;
+    /**
+     * Shuts down a virtual device only if its live boot instance still matches
+     * `bootInstance`. Uses the running hub when available, otherwise falls back
+     * to `simctl shutdown` / `adb emu kill` directly without starting the hub.
+     */
+    readonly shutdownOwnedDevice: (
+      device: {
+        readonly id: string;
+        readonly platform: DevicePlatform;
+        readonly bootInstance: string;
+      },
+      options?: { readonly timeoutMs?: number },
+    ) => Effect.Effect<OwnedDeviceShutdownOutcome>;
+    /** Stops the hub and the daemon. */
+    readonly stop: (options?: { readonly timeoutMs?: number }) => Effect.Effect<void>;
   }
 >()("@threadlines/server/device/DeviceHost") {}

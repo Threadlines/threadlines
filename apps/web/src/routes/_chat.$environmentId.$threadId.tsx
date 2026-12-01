@@ -670,7 +670,7 @@ function ChatThreadRouteView() {
   // watching the thread (docs/design/devices.md). The device state is
   // followed while a thread whose computer has devices is on screen.
   const deviceTabAvailable = availableTabs.includes("device");
-  useDeviceState(threadRef?.environmentId ?? null, deviceTabAvailable);
+  const deviceState = useDeviceState(threadRef?.environmentId ?? null, deviceTabAvailable);
   useEffect(() => {
     if (!threadRef || !deviceTabAvailable || currentThreadKey === null) return;
     return onAgentOpenedDevice((environmentId, session) => {
@@ -763,6 +763,22 @@ function ChatThreadRouteView() {
         : null,
     [launcherChatMedia, launcherMediaEntries],
   );
+  const launcherDeviceState = useMemo(() => {
+    if (!deviceTabAvailable || !deviceState || !deviceState.enabled || !threadRef) return null;
+    const openCount = deviceState.sessions.filter(
+      (session) => session.threadId === threadRef.threadId,
+    ).length;
+    const bootedCount = deviceState.devices.filter((device) => device.booted).length;
+    const runningCount =
+      deviceState.hostStatus === "ready"
+        ? bootedCount > 0
+          ? bootedCount
+          : deviceState.incompletePlatforms.length === 0
+            ? 0
+            : null
+        : null;
+    return { openCount, runningCount };
+  }, [deviceState, deviceTabAvailable, threadRef]);
   // What the launcher's rows say. Only assembled while the launcher is the
   // thing on screen, since that is the only place it is read.
   const launcherSurfaceStates = useRightPanelLauncherStates({
@@ -776,6 +792,7 @@ function ChatThreadRouteView() {
     agents: agentsSource,
     pullRequest: leadPullRequestTarget?.pullRequest ?? null,
     media: launcherMediaCounts,
+    device: launcherDeviceState,
   });
   // Opening the Diff tab with nothing remembered means this thread's working
   // tree, which is also the freshest thing to look at, so it gets re-read.
