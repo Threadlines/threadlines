@@ -5,9 +5,12 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 
 import {
+  agentDeviceDaemonEnv,
   findAndroidSdk,
   hubArguments,
+  parseAndroidBootInstance,
   parseHubStartupLine,
+  parseIosBootInstance,
   platformReason,
 } from "./LocalDeviceHost.ts";
 
@@ -93,4 +96,34 @@ describe("findAndroidSdk", () => {
       expect(sdk.javaHome).toBe(javaHome);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
+});
+
+describe("agentDeviceDaemonEnv", () => {
+  it("disables iOS runner detach so stopping the daemon cleans up xcodebuild runners", () => {
+    const env = agentDeviceDaemonEnv({ PATH: "/usr/bin" }, "/state/agent-device");
+    expect(env.AGENT_DEVICE_IOS_RUNNER_DETACH).toBe("0");
+    expect(env.AGENT_DEVICE_STATE_DIR).toBe("/state/agent-device");
+    expect(env.AGENT_DEVICE_DAEMON_IDLE_TIMEOUT_MS).toBe("0");
+  });
+});
+
+describe("boot instance parsers", () => {
+  it("extracts the unique iOS launchd_sim pid and start time for a UDID", () => {
+    const psOutput = [
+      " 9657 Tue Dec  1 07:03:20 2026 launchd_sim /Users/will/Library/Developer/CoreSimulator/Devices/D47677A8-2989-49D3-B3E1-F7EA25E82B09/data/var/run/launchd_bootstrap.plist",
+      "62768 Tue Dec  1 08:04:12 2026 launchd_sim /Users/will/Library/Developer/CoreSimulator/Devices/F5C4EE5F-F461-44BC-AA80-37BE9A08221E/data/var/run/launchd_bootstrap.plist",
+    ].join("\n");
+    expect(parseIosBootInstance(psOutput, "d47677a8-2989-49d3-b3e1-f7ea25e82b09")).toBe(
+      "ios:9657:Tue Dec 1 07:03:20 2026",
+    );
+    expect(parseIosBootInstance(psOutput, "1D913FF1-DB11-403F-8033-3AAE56472723")).toBeNull();
+  });
+
+  it("parses Android kernel boot_id into a boot instance token", () => {
+    expect(parseAndroidBootInstance("a1b2c3d4-e5f6-7890-abcd-ef1234567890\n")).toBe(
+      "android:a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+    );
+    expect(parseAndroidBootInstance("")).toBeNull();
+    expect(parseAndroidBootInstance("error: device offline")).toBeNull();
+  });
 });

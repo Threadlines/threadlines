@@ -11,11 +11,15 @@
  * Sessions survive a crash. `<stateDir>/device/claims.json` records each one
  * before it is reported open and drops it on close; the next server loads
  * them back, and DeviceThreadReactor releases those whose thread was put away
- * while it was down. Closing never shuts a device down unless asked: a
- * simulator the user booted is theirs.
+ * while it was down. Virtual devices booted by Threadlines are tracked with
+ * their live boot-instance identity so they shut down automatically after 15
+ * minutes with no open viewer or active claiming turn, on server exit, and
+ * when "Use devices" turns off. Simulators the user booted outside Threadlines
+ * are never shut down automatically.
  */
 import {
   type DeviceActionInput,
+  DeviceChannelError,
   type DeviceCloseInput,
   type DeviceDetail,
   type DeviceDetailInput,
@@ -36,6 +40,8 @@ import {
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -84,12 +90,26 @@ export interface DeviceAgentOpened {
   readonly agentSession: string;
 }
 
+/** How long a Threadlines-booted virtual device stays up after viewers and turns stop. */
+export const DEVICE_IDLE_SHUTDOWN_MS = 15 * 60 * 1000;
+
 /** A session as claims.json keeps it: with the agent-device session it may hold. */
 const DeviceClaim = Schema.Struct({
   ...DeviceSession.fields,
   agentSession: Schema.String,
 });
 type DeviceClaim = typeof DeviceClaim.Type;
+
+/** A virtual device boot that Threadlines initiated, with proof of its boot instance. */
+const BootedDeviceRecord = Schema.Struct({
+  deviceId: Schema.String,
+  platform: Schema.Literals(["ios", "android"]),
+  bootInstance: Schema.String,
+  bootedAt: Schema.String,
+  lastActiveAt: Schema.String,
+});
+type BootedDeviceRecord = typeof BootedDeviceRecord.Type;
+
 const ClaimsFile = Schema.Struct({
   version: Schema.Literal(1),
   claims: Schema.Array(DeviceClaim),
@@ -97,6 +117,10 @@ const ClaimsFile = Schema.Struct({
   pendingReleases: Schema.Array(Schema.String).pipe(
     Schema.withDecodingDefault(Effect.succeed([] as ReadonlyArray<string>)),
   ),
+  /** Device each pending agent-device release belongs to, so auto-shutdown waits for it. */
+  pendingReleaseDevices: Schema.optional(Schema.Record(Schema.String, Schema.String)),
+  /** Virtual devices whose current boot was started by Threadlines. */
+  bootedDevices: Schema.optional(Schema.Array(BootedDeviceRecord)),
 });
 const decodeClaimsFile = Schema.decodeUnknownEffect(Schema.fromJsonString(ClaimsFile));
 const encodeClaimsFile = Schema.encodeUnknownEffect(Schema.fromJsonString(ClaimsFile));
@@ -134,8 +158,24 @@ export interface DeviceServiceShape {
   readonly sessionsForThread: (threadId: ThreadId) => Effect.Effect<ReadonlyArray<DeviceSession>>;
   /** The running hub, for the device channel. Never starts it. */
   readonly currentHub: Effect.Effect<DeviceHost.DeviceHubEndpoint | null>;
-  /** A thread was archived, deleted or moved: its sessions end, devices keep running. */
+  /** A thread was archived, deleted or moved: its sessions end; Threadlines-booted devices reap once idle. */
   readonly releaseThread: (threadId: ThreadId) => Effect.Effect<void>;
+  /**
+   * Holds a viewer channel lease on `deviceId` for the channel's scope. Refuses
+   * while `deviceId` is shutting down, and bumps activity on both open and close.
+   */
+  readonly acquireChannel: (
+    deviceId: DeviceId,
+  ) => Effect.Effect<void, DeviceChannelError, Scope.Scope>;
+  /** Marks any Threadlines-booted devices claimed by `threadId` as active now (e.g. turn ended). */
+  readonly touchThreadDevices: (threadId: ThreadId) => Effect.Effect<void>;
+  /**
+   * Shuts down any Threadlines-booted virtual device with no open channels, no
+   * active claiming thread, no unresolved agent release, and idle past the timeout.
+   */
+  readonly reapIdleBootedDevices: (
+    isThreadActive: (threadId: ThreadId) => Effect.Effect<boolean>,
+  ) => Effect.Effect<void>;
 }
 
 export class DeviceService extends Context.Service<DeviceService, DeviceServiceShape>()(
@@ -173,845 +213,1427 @@ const agentTargetArgs = (device: DeviceSummary): ReadonlyArray<string> =>
 const hostUnavailable = (error: DeviceHost.DeviceHostError) =>
   new DeviceHostUnavailableError({ reason: error.message });
 
-export const make = Effect.gen(function* () {
-  const host = yield* DeviceHost.DeviceHost;
-  const settings = yield* ServerSettingsService;
-  const config = yield* ServerConfig;
-  const fs = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
-  const scope = yield* Scope.Scope;
-  const analytics = yield* Effect.serviceOption(AnalyticsService);
-  const stateDir = config.stateDir;
-  const claimsPath = path.join(deviceStateDir(path, stateDir), "claims.json");
-  const services = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
-    effect.pipe(
-      Effect.provideService(FileSystem.FileSystem, fs),
-      Effect.provideService(Path.Path, path),
-    );
+const deviceKey = (deviceId: string) => deviceId.toUpperCase();
 
-  const readDeviceSettings = settings.getSettings.pipe(
-    Effect.map((value) => ({
-      enabled: value.enableDevices,
-      agentAccessEnabled: value.agentDeviceAccess,
-    })),
-    Effect.mapError(
-      () => new DeviceOperationError({ operation: "settings", reason: "settings_failed" }),
-    ),
-  );
-  const initialSettings = yield* readDeviceSettings.pipe(
-    Effect.orElseSucceed(() => ({ enabled: false, agentAccessEnabled: false })),
-  );
+export interface DeviceServiceOptions {
+  readonly idleShutdownMs?: number;
+}
 
-  // Claims a previous run left. A file that can't be read is kept as it is and treated as none.
-  const loaded = yield* fs.readFileString(claimsPath).pipe(
-    Effect.flatMap(decodeClaimsFile),
-    Effect.catch(() =>
-      Effect.succeed({
-        claims: [] as ReadonlyArray<DeviceClaim>,
-        pendingReleases: [] as ReadonlyArray<string>,
-      }),
-    ),
-  );
-  // What claims.json holds. Changed only once the file says the same, so a
-  // failed write never leaves memory and disk telling different stories.
-  let claims: ReadonlyMap<string, DeviceClaim> = new Map(
-    loaded.claims.map((claim) => [claim.agentSession, claim]),
-  );
-  let pendingReleases: ReadonlySet<string> = new Set(loaded.pendingReleases);
-  const claimsLock = yield* Semaphore.make(1);
-  const saveClaims = (update: {
-    readonly claims?: ReadonlyMap<string, DeviceClaim>;
-    readonly pendingReleases?: ReadonlySet<string>;
-  }) =>
-    Effect.gen(function* () {
-      const nextClaims = update.claims ?? claims;
-      const nextPending = update.pendingReleases ?? pendingReleases;
-      const contents = yield* encodeClaimsFile({
-        version: 1,
-        claims: [...nextClaims.values()],
-        pendingReleases: [...nextPending],
-      });
-      yield* writeFileStringAtomically({ filePath: claimsPath, contents }).pipe(services);
-      claims = nextClaims;
-      pendingReleases = nextPending;
-    }).pipe(
+export const makeWithOptions = (options?: DeviceServiceOptions) =>
+  Effect.gen(function* () {
+    const idleShutdownMs = Math.max(1, options?.idleShutdownMs ?? DEVICE_IDLE_SHUTDOWN_MS);
+    const host = yield* DeviceHost.DeviceHost;
+    const settings = yield* ServerSettingsService;
+    const config = yield* ServerConfig;
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const scope = yield* Scope.Scope;
+    const analytics = yield* Effect.serviceOption(AnalyticsService);
+    const stateDir = config.stateDir;
+    const claimsPath = path.join(deviceStateDir(path, stateDir), "claims.json");
+    const services = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+      effect.pipe(
+        Effect.provideService(FileSystem.FileSystem, fs),
+        Effect.provideService(Path.Path, path),
+      );
+
+    const readDeviceSettings = settings.getSettings.pipe(
+      Effect.map((value) => ({
+        enabled: value.enableDevices,
+        agentAccessEnabled: value.agentDeviceAccess,
+      })),
       Effect.mapError(
-        () => new DeviceOperationError({ operation: "save claim", reason: "settings_failed" }),
+        () => new DeviceOperationError({ operation: "settings", reason: "settings_failed" }),
       ),
     );
-  /** Changes the claims under their lock, from the latest ones. */
-  const changeClaims = (
-    change: (current: {
-      readonly claims: ReadonlyMap<string, DeviceClaim>;
-      readonly pendingReleases: ReadonlySet<string>;
-    }) => {
+    const initialSettings = yield* readDeviceSettings.pipe(
+      Effect.orElseSucceed(() => ({ enabled: false, agentAccessEnabled: false })),
+    );
+
+    // Claims a previous run left. A file that can't be read is kept as it is and treated as none.
+    const loaded = yield* fs.readFileString(claimsPath).pipe(
+      Effect.flatMap(decodeClaimsFile),
+      Effect.catch(() =>
+        Effect.succeed({
+          claims: [] as ReadonlyArray<DeviceClaim>,
+          pendingReleases: [] as ReadonlyArray<string>,
+          pendingReleaseDevices: undefined as Readonly<Record<string, string>> | undefined,
+          bootedDevices: undefined as ReadonlyArray<BootedDeviceRecord> | undefined,
+        }),
+      ),
+    );
+    // What claims.json holds. Changed only once the file says the same, so a
+    // failed write never leaves memory and disk telling different stories.
+    let claims: ReadonlyMap<string, DeviceClaim> = new Map(
+      loaded.claims.map((claim) => [claim.agentSession, claim]),
+    );
+    let pendingReleases: ReadonlySet<string> = new Set(loaded.pendingReleases);
+    let pendingReleaseDevices: ReadonlyMap<string, DeviceId> = new Map(
+      Object.entries(loaded.pendingReleaseDevices ?? {}).filter(([name]) =>
+        pendingReleases.has(name),
+      ),
+    );
+    let bootedDevices: ReadonlyMap<string, BootedDeviceRecord> = new Map(
+      (loaded.bootedDevices ?? []).map((record) => [deviceKey(record.deviceId), record]),
+    );
+    const activeChannels = new Map<string, number>();
+    const lastActivityMs = new Map<string, number>();
+    for (const [key, record] of bootedDevices) {
+      const parsed = Date.parse(record.lastActiveAt);
+      if (Number.isFinite(parsed)) lastActivityMs.set(key, parsed);
+    }
+    /** Devices currently reserved for shutdown; opens wait on the deferred and channels/RPCs refuse. */
+    const shuttingDown = new Map<string, Deferred.Deferred<void>>();
+
+    const bootedIds = () => [...bootedDevices.values()].map((record) => record.deviceId);
+
+    const claimsLock = yield* Semaphore.make(1);
+    const saveClaims = (update: {
       readonly claims?: ReadonlyMap<string, DeviceClaim>;
       readonly pendingReleases?: ReadonlySet<string>;
-    },
-  ) => claimsLock.withPermit(Effect.suspend(() => saveClaims(change({ claims, pendingReleases }))));
+      readonly pendingReleaseDevices?: ReadonlyMap<string, DeviceId>;
+      readonly bootedDevices?: ReadonlyMap<string, BootedDeviceRecord>;
+    }) =>
+      Effect.gen(function* () {
+        const nextClaims = update.claims ?? claims;
+        const nextPending = update.pendingReleases ?? pendingReleases;
+        const rawPendingDevices = update.pendingReleaseDevices ?? pendingReleaseDevices;
+        const nextPendingDevices = new Map(
+          [...rawPendingDevices.entries()].filter(([name]) => nextPending.has(name)),
+        );
+        const nextBooted = update.bootedDevices ?? bootedDevices;
+        const pendingDeviceRecord = Object.fromEntries(nextPendingDevices);
+        const bootedList = [...nextBooted.values()];
+        const contents = yield* encodeClaimsFile({
+          version: 1,
+          claims: [...nextClaims.values()],
+          pendingReleases: [...nextPending],
+          ...(Object.keys(pendingDeviceRecord).length > 0
+            ? { pendingReleaseDevices: pendingDeviceRecord }
+            : {}),
+          ...(bootedList.length > 0 ? { bootedDevices: bootedList } : {}),
+        });
+        yield* writeFileStringAtomically({ filePath: claimsPath, contents }).pipe(services);
+        claims = nextClaims;
+        pendingReleases = nextPending;
+        pendingReleaseDevices = nextPendingDevices;
+        bootedDevices = nextBooted;
+      }).pipe(
+        Effect.mapError(
+          () => new DeviceOperationError({ operation: "save claim", reason: "settings_failed" }),
+        ),
+      );
+    /** Changes the claims under their lock, from the latest ones. */
+    const changeClaims = (
+      change: (current: {
+        readonly claims: ReadonlyMap<string, DeviceClaim>;
+        readonly pendingReleases: ReadonlySet<string>;
+        readonly pendingReleaseDevices: ReadonlyMap<string, DeviceId>;
+        readonly bootedDevices: ReadonlyMap<string, BootedDeviceRecord>;
+      }) => {
+        readonly claims?: ReadonlyMap<string, DeviceClaim>;
+        readonly pendingReleases?: ReadonlySet<string>;
+        readonly pendingReleaseDevices?: ReadonlyMap<string, DeviceId>;
+        readonly bootedDevices?: ReadonlyMap<string, BootedDeviceRecord>;
+      },
+    ) =>
+      claimsLock.withPermit(
+        Effect.suspend(() =>
+          saveClaims(change({ claims, pendingReleases, pendingReleaseDevices, bootedDevices })),
+        ),
+      );
 
-  /**
-   * Ends every agent-device session on the pending list that the daemon now
-   * confirms. A session the daemon would not close stays listed, so the next
-   * close, agent tools starting, or the next server tries again.
-   */
-  const retryPendingReleases = Effect.suspend(() => {
-    const names = [...pendingReleases];
-    if (names.length === 0) return Effect.void;
-    return Effect.forEach(
-      names,
-      (name) => host.releaseAgentSession(name).pipe(Effect.map((done) => (done ? name : null))),
-      { concurrency: 4 },
-    ).pipe(
-      Effect.flatMap((results) => {
-        const done = new Set(results.filter((name): name is string => name !== null));
-        if (done.size === 0) return Effect.void;
-        return changeClaims((current) => ({
-          pendingReleases: new Set([...current.pendingReleases].filter((name) => !done.has(name))),
+    /**
+     * Ends every agent-device session on the pending list that the daemon now
+     * confirms. A session the daemon would not close stays listed, so the next
+     * close, agent tools starting, or the next server tries again.
+     */
+    const retryPendingReleasesWith = (options?: {
+      readonly timeoutMs?: number;
+      readonly batchBudgetMs?: number;
+    }) =>
+      Effect.suspend(() => {
+        const names = [...pendingReleases];
+        if (names.length === 0) return Effect.void;
+        const done = new Set<string>();
+        const releaseBatch = Effect.forEach(
+          names,
+          (name) =>
+            host
+              .releaseAgentSession(name, options)
+              .pipe(
+                Effect.tap((confirmed) =>
+                  confirmed ? Effect.sync(() => done.add(name)) : Effect.void,
+                ),
+              ),
+          { concurrency: 4, discard: true },
+        );
+        const bounded =
+          options?.batchBudgetMs !== undefined
+            ? releaseBatch.pipe(Effect.timeoutOption(Duration.millis(options.batchBudgetMs)))
+            : releaseBatch;
+        return bounded.pipe(
+          Effect.andThen(
+            Effect.suspend(() => {
+              if (done.size === 0) return Effect.void;
+              return changeClaims((current) => ({
+                pendingReleases: new Set(
+                  [...current.pendingReleases].filter((name) => !done.has(name)),
+                ),
+                pendingReleaseDevices: new Map(
+                  [...current.pendingReleaseDevices.entries()].filter(([name]) => !done.has(name)),
+                ),
+              }));
+            }),
+          ),
+          Effect.catch((error) =>
+            Effect.logWarning("Could not save device claims", { detail: error.message }),
+          ),
+        );
+      });
+    const retryPendingReleases = retryPendingReleasesWith();
+
+    /**
+     * True when `deviceId` (or an unattributed legacy entry) still awaits daemon
+     * confirmation for a session close. Automatic shutdown waits until this clears.
+     */
+    const hasPendingReleaseFor = (deviceId: DeviceId): boolean => {
+      const targetKey = deviceKey(deviceId);
+      for (const session of pendingReleases) {
+        const mapped = pendingReleaseDevices.get(session);
+        if (mapped === undefined || deviceKey(mapped) === targetKey) return true;
+      }
+      return false;
+    };
+
+    const toSession = ({ agentSession: _agentSession, ...session }: DeviceClaim): DeviceSession =>
+      session;
+
+    const initialSummary = yield* host.summary;
+    // Every state is a whole snapshot, so a subscriber that stops reading needs
+    // only the newest: older ones slide out instead of piling up in memory.
+    const statePubSub = yield* PubSub.sliding<DeviceServiceState>(2);
+    const stateRef = yield* SynchronizedRef.make<DeviceServiceState>({
+      enabled: initialSettings.enabled,
+      agentAccessEnabled: initialSettings.agentAccessEnabled,
+      hostStatus: initialSettings.enabled ? "idle" : "disabled",
+      platforms: initialSummary.platforms,
+      incompletePlatforms: [],
+      ...(initialSummary.tools ? { tools: initialSummary.tools } : {}),
+      ...(initialSummary.toolInspectionError
+        ? { toolInspectionError: initialSummary.toolInspectionError }
+        : {}),
+      hubInstalled: initialSummary.hubInstalled,
+      agentDeviceInstalled: initialSummary.agentDeviceInstalled,
+      devices: [],
+      sessions: [...claims.values()].map(toSession),
+      bootedByThreadlinesIds: bootedIds(),
+      bootingDevices: [],
+      revision: 0,
+    });
+    const lifecycleLock = yield* Semaphore.make(1);
+    const launcherLock = yield* Semaphore.make(1);
+
+    const publish = (update: (state: DeviceServiceState) => DeviceServiceState) =>
+      SynchronizedRef.modifyEffect(stateRef, (state) => {
+        const next = { ...update(state), revision: state.revision + 1 };
+        return PubSub.publish(statePubSub, next).pipe(Effect.as([next, next] as const));
+      }).pipe(Effect.uninterruptible);
+
+    const currentState = SynchronizedRef.get(stateRef);
+
+    const touchDeviceActivity = (deviceId: DeviceId, persist = false) =>
+      Effect.gen(function* () {
+        const key = deviceKey(deviceId);
+        const nowMs = yield* Clock.currentTimeMillis;
+        lastActivityMs.set(key, nowMs);
+        if (!persist || !bootedDevices.has(key)) return;
+        const nowIso = DateTime.formatIso(yield* DateTime.now);
+        yield* changeClaims((current) => {
+          const existing = current.bootedDevices.get(key);
+          if (!existing) return {};
+          return {
+            bootedDevices: new Map([
+              ...current.bootedDevices,
+              [key, { ...existing, lastActiveAt: nowIso }],
+            ]),
+          };
+        }).pipe(Effect.ignore);
+      });
+
+    const recordBootedDevice = (input: {
+      readonly deviceId: DeviceId;
+      readonly platform: DevicePlatform;
+      readonly bootInstance: string;
+    }) =>
+      Effect.gen(function* () {
+        const key = deviceKey(input.deviceId);
+        const nowMs = yield* Clock.currentTimeMillis;
+        const nowIso = DateTime.formatIso(yield* DateTime.now);
+        lastActivityMs.set(key, nowMs);
+        yield* changeClaims((current) => ({
+          bootedDevices: new Map([
+            ...current.bootedDevices,
+            [
+              key,
+              {
+                deviceId: input.deviceId,
+                platform: input.platform,
+                bootInstance: input.bootInstance,
+                bootedAt: nowIso,
+                lastActiveAt: nowIso,
+              },
+            ],
+          ]),
         }));
-      }),
-      Effect.catch((error) =>
-        Effect.logWarning("Could not save device claims", { detail: error.message }),
+        yield* publish((state) => ({
+          ...state,
+          bootedByThreadlinesIds: bootedIds(),
+        }));
+      });
+
+    const forgetBootedDevices = (keys: ReadonlyArray<string>) =>
+      Effect.gen(function* () {
+        const drop = new Set(keys.filter((key) => bootedDevices.has(key)));
+        if (drop.size === 0) return;
+        yield* changeClaims((current) => ({
+          bootedDevices: new Map(
+            [...current.bootedDevices.entries()].filter(([key]) => !drop.has(key)),
+          ),
+        })).pipe(Effect.ignore);
+        for (const key of drop) lastActivityMs.delete(key);
+        yield* publish((state) => ({
+          ...state,
+          bootedByThreadlinesIds: bootedIds(),
+        }));
+      });
+
+    const waitForDeviceShutdown = (deviceId: DeviceId) =>
+      Effect.gen(function* () {
+        const key = deviceKey(deviceId);
+        while (true) {
+          const pending = shuttingDown.get(key);
+          if (!pending) return;
+          yield* Deferred.await(pending);
+        }
+      });
+
+    const withShutdownReservation = <A, E, R>(
+      deviceId: DeviceId,
+      work: Effect.Effect<A, E, R>,
+    ): Effect.Effect<A, E, R> =>
+      Effect.gen(function* () {
+        const key = deviceKey(deviceId);
+        while (true) {
+          const existing = shuttingDown.get(key);
+          if (!existing) break;
+          yield* Deferred.await(existing);
+        }
+        const gate = yield* Deferred.make<void>();
+        shuttingDown.set(key, gate);
+        return yield* work.pipe(
+          Effect.ensuring(
+            Effect.gen(function* () {
+              if (shuttingDown.get(key) === gate) shuttingDown.delete(key);
+              yield* Deferred.succeed(gate, undefined);
+            }),
+          ),
+        );
+      });
+
+    const publishSummary = host.summary.pipe(
+      Effect.flatMap((summary) =>
+        publish((state) => {
+          const { tools: _tools, toolInspectionError: _error, ...rest } = state;
+          return {
+            ...rest,
+            platforms: summary.platforms,
+            hubInstalled: summary.hubInstalled,
+            agentDeviceInstalled: summary.agentDeviceInstalled,
+            ...(summary.tools ? { tools: summary.tools } : {}),
+            ...(summary.toolInspectionError
+              ? { toolInspectionError: summary.toolInspectionError }
+              : {}),
+          };
+        }),
       ),
     );
-  });
 
-  const toSession = ({ agentSession: _agentSession, ...session }: DeviceClaim): DeviceSession =>
-    session;
-
-  const initialSummary = yield* host.summary;
-  // Every state is a whole snapshot, so a subscriber that stops reading needs
-  // only the newest: older ones slide out instead of piling up in memory.
-  const statePubSub = yield* PubSub.sliding<DeviceServiceState>(2);
-  const stateRef = yield* SynchronizedRef.make<DeviceServiceState>({
-    enabled: initialSettings.enabled,
-    agentAccessEnabled: initialSettings.agentAccessEnabled,
-    hostStatus: initialSettings.enabled ? "idle" : "disabled",
-    platforms: initialSummary.platforms,
-    incompletePlatforms: [],
-    ...(initialSummary.tools ? { tools: initialSummary.tools } : {}),
-    ...(initialSummary.toolInspectionError
-      ? { toolInspectionError: initialSummary.toolInspectionError }
-      : {}),
-    hubInstalled: initialSummary.hubInstalled,
-    agentDeviceInstalled: initialSummary.agentDeviceInstalled,
-    devices: [],
-    sessions: [...claims.values()].map(toSession),
-    bootingDevices: [],
-    revision: 0,
-  });
-  const lifecycleLock = yield* Semaphore.make(1);
-  const launcherLock = yield* Semaphore.make(1);
-
-  const publish = (update: (state: DeviceServiceState) => DeviceServiceState) =>
-    SynchronizedRef.modifyEffect(stateRef, (state) => {
-      const next = { ...update(state), revision: state.revision + 1 };
-      return PubSub.publish(statePubSub, next).pipe(Effect.as([next, next] as const));
-    }).pipe(Effect.uninterruptible);
-
-  const currentState = SynchronizedRef.get(stateRef);
-
-  const publishSummary = host.summary.pipe(
-    Effect.flatMap((summary) =>
+    const setHostStatus = (status: DeviceServiceState["hostStatus"], detail?: string) =>
       publish((state) => {
-        const { tools: _tools, toolInspectionError: _error, ...rest } = state;
-        return {
-          ...rest,
-          platforms: summary.platforms,
-          hubInstalled: summary.hubInstalled,
-          agentDeviceInstalled: summary.agentDeviceInstalled,
-          ...(summary.tools ? { tools: summary.tools } : {}),
-          ...(summary.toolInspectionError
-            ? { toolInspectionError: summary.toolInspectionError }
-            : {}),
-        };
-      }),
-    ),
-  );
-
-  const setHostStatus = (status: DeviceServiceState["hostStatus"], detail?: string) =>
-    publish((state) => {
-      const { hostStatusDetail: _detail, ...rest } = state;
-      return { ...rest, hostStatus: status, ...(detail ? { hostStatusDetail: detail } : {}) };
-    });
-
-  const requireEnabled = Effect.gen(function* () {
-    if (!(yield* readDeviceSettings).enabled) {
-      return yield* new DeviceHostUnavailableError({
-        reason: "Devices are off. Turn on Use devices in Settings → Devices first.",
+        const { hostStatusDetail: _detail, ...rest } = state;
+        return { ...rest, hostStatus: status, ...(detail ? { hostStatusDetail: detail } : {}) };
       });
-    }
-  });
 
-  /**
-   * Runs `work` once in the service's own scope and lets any number of
-   * callers wait on it. A caller that goes away (a Device tab closed during
-   * the first install) stops waiting; the install and start carry on, so the
-   * hub never stays half-started with its status stuck on "installing".
-   */
-  const shared = <A>(work: Effect.Effect<A, DeviceError>) =>
-    Effect.gen(function* () {
-      const slot = yield* SynchronizedRef.make<Fiber.Fiber<A, DeviceError> | null>(null);
-      return SynchronizedRef.modifyEffect(slot, (running) =>
-        running !== null
-          ? Effect.succeed([running, running] as const)
-          : work.pipe(
-              Effect.ensuring(SynchronizedRef.set(slot, null)),
-              Effect.forkIn(scope),
-              Effect.map((fiber) => [fiber, fiber] as const),
-            ),
-      ).pipe(Effect.flatMap(Fiber.join));
-    });
-
-  const readiness = yield* shared(
-    Effect.gen(function* () {
-      yield* requireEnabled;
-      const ready = yield* host
-        .ensureReady((phase, detail) => setHostStatus(phase, detail).pipe(Effect.asVoid))
-        .pipe(
-          Effect.tapError((error) => setHostStatus("failed", error.message)),
-          Effect.mapError(hostUnavailable),
-        );
-      const { hostStatus } = yield* currentState;
-      if (hostStatus !== "ready") {
-        // The first listing and "ready" go out together; a failed listing still leaves the hub ready.
-        yield* refresh(ready, { markReady: true }).pipe(Effect.catch(() => setHostStatus("ready")));
-        yield* publishSummary;
-      }
-      return ready;
-    }).pipe(lifecycleLock.withPermit, Effect.withSpan("DeviceService.readiness")),
-  );
-
-  const agentReadiness = yield* shared(
-    Effect.gen(function* () {
-      const deviceSettings = yield* readDeviceSettings;
-      if (!deviceSettings.enabled || !deviceSettings.agentAccessEnabled) {
+    const requireEnabled = Effect.gen(function* () {
+      if (!(yield* readDeviceSettings).enabled) {
         return yield* new DeviceHostUnavailableError({
-          reason:
-            "Agents can't use devices on this computer. Ask the user to turn on Use devices and Agents can use devices in Settings → Devices.",
+          reason: "Devices are off. Turn on Use devices in Settings → Devices first.",
         });
       }
-      const wasReady = (yield* currentState).hostStatus === "ready";
-      const ready = yield* host
-        .ensureAgentReady((phase, detail) => setHostStatus(phase, detail).pipe(Effect.asVoid))
-        .pipe(
-          Effect.tapError((error) =>
-            wasReady
-              ? host.current.pipe(
-                  Effect.flatMap((hub) =>
-                    hub !== null ? setHostStatus("ready") : setHostStatus("failed", error.message),
-                  ),
-                )
-              : setHostStatus("failed", error.message),
-          ),
-          Effect.mapError(hostUnavailable),
-        );
-      yield* setHostStatus("ready");
-      yield* publishSummary;
-      yield* retryPendingReleases;
-      return ready;
-    }).pipe(lifecycleLock.withPermit, Effect.withSpan("DeviceService.agentReadiness")),
-  );
-
-  /**
-   * Lists the devices and publishes them. With `markReady`, the hub's "ready"
-   * goes out in the same state as the listing, so a client never sees a ready
-   * hub with no devices while the first listing is still on its way.
-   */
-  const refresh = Effect.fn("DeviceService.refresh")(function* (
-    ready: DeviceHost.DeviceHostReady,
-    options?: { readonly markReady?: boolean },
-  ) {
-    const { devices, detail, incompletePlatforms } = yield* ready.devices.list;
-    if (!(yield* readDeviceSettings).enabled) return yield* currentState;
-    return yield* publish((state) => {
-      const { hostStatusDetail: _detail, ...rest } = state;
-      return {
-        ...rest,
-        ...(options?.markReady ? { hostStatus: "ready" as const } : {}),
-        ...(detail ? { hostStatusDetail: detail } : {}),
-        incompletePlatforms: [...incompletePlatforms],
-        // A platform that could not be listed keeps its last known devices.
-        devices: [
-          ...state.devices.filter((device) => incompletePlatforms.includes(device.platform)),
-          ...devices.filter((device) => !incompletePlatforms.includes(device.platform)),
-        ],
-      };
     });
-  });
 
-  const list: DeviceServiceShape["list"] = (input) =>
-    Effect.gen(function* () {
-      if (!(yield* readDeviceSettings).enabled) return yield* currentState;
-      if (input.refresh !== true) return yield* currentState;
-      const platforms = (yield* host.summary).platforms;
-      if (!platforms.some((platform) => platform.available)) {
-        yield* publishSummary;
-        return yield* currentState;
-      }
-      const ready = yield* readiness;
-      return yield* refresh(ready);
-    }).pipe(Effect.withSpan("DeviceService.list"));
-
-  const ensurePlatform = Effect.fn("DeviceService.ensurePlatform")(function* (
-    platform: DevicePlatform,
-  ) {
-    const availability = yield* host.platformAvailability(platform);
-    if (!availability.available) {
-      return yield* new DevicePlatformUnavailableError({
-        platform,
-        reason: availability.reason ?? "This platform's tools are missing.",
+    /**
+     * Runs `work` once in the service's own scope and lets any number of
+     * callers wait on it. A caller that goes away (a Device tab closed during
+     * the first install) stops waiting; the install and start carry on, so the
+     * hub never stays half-started with its status stuck on "installing".
+     */
+    const shared = <A>(work: Effect.Effect<A, DeviceError>) =>
+      Effect.gen(function* () {
+        const slot = yield* SynchronizedRef.make<Fiber.Fiber<A, DeviceError> | null>(null);
+        return SynchronizedRef.modifyEffect(slot, (running) =>
+          running !== null
+            ? Effect.succeed([running, running] as const)
+            : work.pipe(
+                Effect.ensuring(SynchronizedRef.set(slot, null)),
+                Effect.forkIn(scope),
+                Effect.map((fiber) => [fiber, fiber] as const),
+              ),
+        ).pipe(Effect.flatMap(Fiber.join));
       });
-    }
-  });
 
-  const findDevice = (state: DeviceServiceState, deviceId: string) =>
-    state.devices.find((device) => device.id === deviceId);
+    const readiness = yield* shared(
+      Effect.gen(function* () {
+        yield* requireEnabled;
+        const ready = yield* host
+          .ensureReady((phase, detail) => setHostStatus(phase, detail).pipe(Effect.asVoid))
+          .pipe(
+            Effect.tapError((error) => setHostStatus("failed", error.message)),
+            Effect.mapError(hostUnavailable),
+          );
+        const { hostStatus } = yield* currentState;
+        if (hostStatus !== "ready") {
+          // The first listing and "ready" go out together; a failed listing still leaves the hub ready.
+          yield* refresh(ready, { markReady: true }).pipe(
+            Effect.catch(() => setHostStatus("ready")),
+          );
+          yield* publishSummary;
+        }
+        return ready;
+      }).pipe(lifecycleLock.withPermit, Effect.withSpan("DeviceService.readiness")),
+    );
 
-  /** serve-emu encodes emulator video with ffmpeg's libx264; without it there is nothing to show. */
-  const requireAndroidVideo = Effect.fn("DeviceService.requireAndroidVideo")(function* (
-    ready: DeviceHost.DeviceHostReady,
-  ) {
-    const encoders = yield* ready.run(ready.nodePath, [
-      "-e",
-      `const { spawnSync } = require("node:child_process");
+    const agentReadiness = yield* shared(
+      Effect.gen(function* () {
+        const deviceSettings = yield* readDeviceSettings;
+        if (!deviceSettings.enabled || !deviceSettings.agentAccessEnabled) {
+          return yield* new DeviceHostUnavailableError({
+            reason:
+              "Agents can't use devices on this computer. Ask the user to turn on Use devices and Agents can use devices in Settings → Devices.",
+          });
+        }
+        const wasReady = (yield* currentState).hostStatus === "ready";
+        const ready = yield* host
+          .ensureAgentReady((phase, detail) => setHostStatus(phase, detail).pipe(Effect.asVoid))
+          .pipe(
+            Effect.tapError((error) =>
+              wasReady
+                ? host.current.pipe(
+                    Effect.flatMap((hub) =>
+                      hub !== null
+                        ? setHostStatus("ready")
+                        : setHostStatus("failed", error.message),
+                    ),
+                  )
+                : setHostStatus("failed", error.message),
+            ),
+            Effect.mapError(hostUnavailable),
+          );
+        yield* setHostStatus("ready");
+        yield* publishSummary;
+        yield* retryPendingReleases;
+        return ready;
+      }).pipe(lifecycleLock.withPermit, Effect.withSpan("DeviceService.agentReadiness")),
+    );
+
+    /**
+     * Lists the devices and publishes them. With `markReady`, the hub's "ready"
+     * goes out in the same state as the listing, so a client never sees a ready
+     * hub with no devices while the first listing is still on its way.
+     */
+    const refresh = Effect.fn("DeviceService.refresh")(function* (
+      ready: DeviceHost.DeviceHostReady,
+      options?: { readonly markReady?: boolean },
+    ) {
+      // Snapshot before the async listing so a concurrent open that boots and
+      // records a device while `list` is in flight is never erased by a stale response.
+      const bootedBeforeList = new Map(bootedDevices);
+      const { devices, detail, incompletePlatforms } = yield* ready.devices.list;
+      if (!(yield* readDeviceSettings).enabled) return yield* currentState;
+      // Drop Threadlines-booted records that existed before the listing started and
+      // whose platform listed cleanly with the device off.
+      const goneBootedKeys: Array<string> = [];
+      for (const [key, beforeRecord] of bootedBeforeList) {
+        if (incompletePlatforms.includes(beforeRecord.platform)) continue;
+        if (shuttingDown.has(key)) continue;
+        const currentRecord = bootedDevices.get(key);
+        if (!currentRecord || currentRecord.bootInstance !== beforeRecord.bootInstance) continue;
+        const listed = devices.find(
+          (candidate) =>
+            candidate.platform === beforeRecord.platform && deviceKey(candidate.id) === key,
+        );
+        if (!listed || !listed.booted) goneBootedKeys.push(key);
+      }
+      if (goneBootedKeys.length > 0) {
+        yield* forgetBootedDevices(goneBootedKeys);
+      }
+      return yield* publish((state) => {
+        const { hostStatusDetail: _detail, ...rest } = state;
+        const mergedDevices = [
+          ...state.devices.filter((device) => incompletePlatforms.includes(device.platform)),
+          ...devices
+            .filter((device) => !incompletePlatforms.includes(device.platform))
+            .map((device) =>
+              shuttingDown.has(deviceKey(device.id)) ? { ...device, booted: false } : device,
+            ),
+        ];
+        return {
+          ...rest,
+          ...(options?.markReady ? { hostStatus: "ready" as const } : {}),
+          ...(detail ? { hostStatusDetail: detail } : {}),
+          incompletePlatforms: [...incompletePlatforms],
+          // A platform that could not be listed keeps its last known devices.
+          devices: mergedDevices,
+          bootedByThreadlinesIds: bootedIds(),
+        };
+      });
+    });
+
+    const list: DeviceServiceShape["list"] = (input) =>
+      Effect.gen(function* () {
+        if (!(yield* readDeviceSettings).enabled) return yield* currentState;
+        if (input.refresh !== true) return yield* currentState;
+        const platforms = (yield* host.summary).platforms;
+        if (!platforms.some((platform) => platform.available)) {
+          yield* publishSummary;
+          return yield* currentState;
+        }
+        const ready = yield* readiness;
+        return yield* refresh(ready);
+      }).pipe(Effect.withSpan("DeviceService.list"));
+
+    const ensurePlatform = Effect.fn("DeviceService.ensurePlatform")(function* (
+      platform: DevicePlatform,
+    ) {
+      const availability = yield* host.platformAvailability(platform);
+      if (!availability.available) {
+        return yield* new DevicePlatformUnavailableError({
+          platform,
+          reason: availability.reason ?? "This platform's tools are missing.",
+        });
+      }
+    });
+
+    const findDevice = (state: DeviceServiceState, deviceId: string) =>
+      state.devices.find((device) => device.id === deviceId);
+
+    /** serve-emu encodes emulator video with ffmpeg's libx264; without it there is nothing to show. */
+    const requireAndroidVideo = Effect.fn("DeviceService.requireAndroidVideo")(function* (
+      ready: DeviceHost.DeviceHostReady,
+    ) {
+      const encoders = yield* ready.run(ready.nodePath, [
+        "-e",
+        `const { spawnSync } = require("node:child_process");
 const result = spawnSync(process.env.SERVE_EMU_FFMPEG?.trim() || "ffmpeg", ["-hide_banner", "-encoders"], {
   stdio: "inherit", timeout: 10000, killSignal: "SIGKILL",
 });
 process.exitCode = result.error ? 1 : (result.status ?? 1);`,
-    ]);
-    if (encoders.code !== 0) {
-      return yield* new DevicePlatformUnavailableError({
-        platform: "android",
-        reason:
-          "Android emulator video needs ffmpeg with the libx264 encoder. Install it on this computer's PATH (or set SERVE_EMU_FFMPEG), restart Threadlines, then open the emulator again.",
-      });
-    }
-    if (!/^\s*V\S*[ \t]+libx264(?:[ \t]|$)/m.test(`${encoders.stdout}\n${encoders.stderr}`)) {
-      return yield* new DevicePlatformUnavailableError({
-        platform: "android",
-        reason:
-          "Android emulator video needs the libx264 encoder. Install an ffmpeg build that includes libx264, restart Threadlines, then open the emulator again.",
-      });
-    }
-  });
-
-  /** Records the claim, then publishes the session: a claim is on disk before anyone sees it open. */
-  /**
-   * How many times each thread has been released (archived, moved, deleted).
-   * An open notes the count when it starts and records nothing if it changed,
-   * so a thread put away while its device was still booting keeps no claim.
-   */
-  const releaseCounts = new Map<ThreadId, number>();
-
-  const recordSession = (session: DeviceSession, releasesAtStart: number) =>
-    Effect.gen(function* () {
-      const deviceSettings = yield* readDeviceSettings;
-      if (!deviceSettings.enabled) {
-        return yield* new DeviceHostUnavailableError({
-          reason: "Devices were turned off while the device was opening.",
+      ]);
+      if (encoders.code !== 0) {
+        return yield* new DevicePlatformUnavailableError({
+          platform: "android",
+          reason:
+            "Android emulator video needs ffmpeg with the libx264 encoder. Install it on this computer's PATH (or set SERVE_EMU_FFMPEG), restart Threadlines, then open the emulator again.",
         });
       }
-      if (session.openedBy === "agent" && !deviceSettings.agentAccessEnabled) {
-        return yield* new DeviceHostUnavailableError({
-          reason: "Agent device access was turned off while the device was opening.",
+      if (!/^\s*V\S*[ \t]+libx264(?:[ \t]|$)/m.test(`${encoders.stdout}\n${encoders.stderr}`)) {
+        return yield* new DevicePlatformUnavailableError({
+          platform: "android",
+          reason:
+            "Android emulator video needs the libx264 encoder. Install an ffmpeg build that includes libx264, restart Threadlines, then open the emulator again.",
         });
       }
-      if ((releaseCounts.get(session.threadId) ?? 0) !== releasesAtStart) {
-        return yield* new DeviceHostUnavailableError({
-          reason: "The thread was put away while the device was opening.",
-        });
-      }
-      const agentSession = agentDeviceSession(session.threadId, session.deviceId);
-      yield* changeClaims((current) => ({
-        claims: new Map([...current.claims, [agentSession, { ...session, agentSession }]]),
-      }));
-      yield* publish((state) => ({
-        ...state,
-        sessions: [
-          ...state.sessions.filter((existing) => !sameSession(existing, session)),
-          session,
-        ],
-      }));
-    }).pipe(lifecycleLock.withPermit);
-
-  const openInternal = (
-    input: DeviceOpenInput,
-    openedBy: "user" | "agent",
-    skipInitialRefresh = false,
-  ) =>
-    Effect.gen(function* () {
-      const startedNanos = yield* Clock.monotonicTimeNanos;
-      const elapsedMs = Clock.monotonicTimeNanos.pipe(
-        Effect.map((now) => Math.max(0, Math.round(Number(now - startedNanos) / 1_000_000))),
-      );
-      const recordAnalytics = (event: string, properties: Readonly<Record<string, unknown>>) =>
-        Option.isSome(analytics) ? analytics.value.record(event, properties) : Effect.void;
-
-      return yield* Effect.gen(function* () {
-        const releasesAtStart = releaseCounts.get(input.threadId) ?? 0;
-        yield* ensurePlatform(input.platform);
-        const ready = yield* readiness;
-        let state = yield* currentState;
-        let device = skipInitialRefresh ? findDevice(state, input.deviceId) : undefined;
-        if (!device) {
-          state = yield* refresh(ready);
-          device = findDevice(state, input.deviceId);
-        }
-        if (!device) return yield* new DeviceNotFoundError({ deviceId: input.deviceId });
-        if (device.platform === "android" && !device.physical) yield* requireAndroidVideo(ready);
-        let bootedNow = false;
-        if (!device.booted && input.boot !== false) {
-          const booting = { ...device, threadId: input.threadId };
-          yield* publish((current) => ({
-            ...current,
-            bootingDevices: [
-              ...current.bootingDevices.filter((entry) => entry.id !== booting.id),
-              booting,
-            ],
-          }));
-          const bootedId = yield* ready.devices.boot(device).pipe(
-            Effect.ensuring(
-              publish((current) => ({
-                ...current,
-                bootingDevices: current.bootingDevices.filter((entry) => entry.id !== booting.id),
-              })),
-            ),
-          );
-          bootedNow = true;
-          state = yield* refresh(ready);
-          // Retained entries predate the boot, so only a complete listing confirms the booted device.
-          device = state.incompletePlatforms.includes(device.platform)
-            ? undefined
-            : (findDevice(state, bootedId) ?? findDevice(state, device.id));
-          if (!device) return yield* new DeviceNotFoundError({ deviceId: input.deviceId });
-        } else if (device.booted) {
-          yield* ready.devices.attach(device);
-        }
-        const opened = device;
-        const earlier = (yield* currentState).sessions.find(
-          (session) => session.deviceId === opened.id && session.bootedByThreadlines,
-        );
-        const session: DeviceSession = {
-          threadId: input.threadId,
-          deviceId: opened.id,
-          platform: opened.platform,
-          openedAt: DateTime.formatIso(yield* DateTime.now),
-          bootedByThreadlines: bootedNow || earlier !== undefined,
-          openedBy,
-        };
-        yield* recordSession(session, releasesAtStart);
-        yield* recordAnalytics("device.session.opened", {
-          devicePlatform: opened.platform,
-          openedBy,
-          bootedNow,
-          physical: opened.physical,
-          durationMs: yield* elapsedMs,
-        });
-        return session;
-      }).pipe(
-        Effect.tapError((error) =>
-          Effect.flatMap(elapsedMs, (durationMs) =>
-            recordAnalytics("device.session.open_failed", {
-              devicePlatform: input.platform,
-              openedBy,
-              errorKind: error._tag,
-              durationMs,
-            }),
-          ),
-        ),
-      );
-    }).pipe(Effect.withSpan("DeviceService.open"));
-
-  const open: DeviceServiceShape["open"] = (input, openedBy = "user") =>
-    openInternal(input, openedBy, false);
-
-  /** Removes launchers whose session is gone. Under the launcher lock, so binding never races it. */
-  const pruneLaunchers = launcherLock.withPermit(
-    Effect.gen(function* () {
-      const { sessions } = yield* currentState;
-      const live = new Set(
-        sessions.map((session) => agentDeviceLauncherKey(session.threadId, session.deviceId)),
-      );
-      yield* pruneAgentDeviceLaunchers({ stateDir, live }).pipe(services);
-    }),
-  );
-
-  /**
-   * Ends sessions: drops their claims and queues their agent-device sessions on
-   * `pendingReleases` in one disk write, then updates state, prunes launchers,
-   * and tries to release them on the daemon.
-   */
-  const endSessions = (ending: ReadonlyArray<DeviceSession>) =>
-    Effect.gen(function* () {
-      if (ending.length === 0) return;
-      const names = ending.map((session) => agentDeviceSession(session.threadId, session.deviceId));
-      // The claims go first, and as one write: a session reported closed is closed on disk too.
-      // Their agent-device sessions wait on the pending list until the daemon confirms them.
-      yield* changeClaims((current) => ({
-        claims: new Map([...current.claims].filter(([name]) => !names.includes(name))),
-        pendingReleases: new Set([...current.pendingReleases, ...names]),
-      }));
-      yield* publish((state) => ({
-        ...state,
-        sessions: state.sessions.filter(
-          (session) => !ending.some((ended) => sameSession(ended, session)),
-        ),
-      }));
-      yield* pruneLaunchers;
-      yield* retryPendingReleases;
     });
 
-  const shutdownDevice = Effect.fn("DeviceService.shutdownDevice")(function* (
-    ready: DeviceHost.DeviceHostReady,
-    deviceId: DeviceId,
-    platform: DevicePlatform,
-  ) {
-    yield* ready.devices.shutdown({ id: deviceId, platform });
-    yield* publish((state) => ({
-      ...state,
-      devices: state.devices.map((device) =>
-        device.id === deviceId ? { ...device, booted: false } : device,
-      ),
-    }));
-  });
+    /** Records the claim, then publishes the session: a claim is on disk before anyone sees it open. */
+    /**
+     * How many times each thread has been released (archived, moved, deleted).
+     * An open notes the count when it starts and records nothing if it changed,
+     * so a thread put away while its device was still booting keeps no claim.
+     */
+    const releaseCounts = new Map<ThreadId, number>();
 
-  const refreshQuietly = (ready: DeviceHost.DeviceHostReady) =>
-    refresh(ready).pipe(
-      Effect.catch((cause) =>
-        Effect.logWarning("Device listing unavailable after shutdown", { cause }),
-      ),
+    const recordSession = (session: DeviceSession, releasesAtStart: number) =>
+      Effect.gen(function* () {
+        const deviceSettings = yield* readDeviceSettings;
+        if (!deviceSettings.enabled) {
+          return yield* new DeviceHostUnavailableError({
+            reason: "Devices were turned off while the device was opening.",
+          });
+        }
+        if (session.openedBy === "agent" && !deviceSettings.agentAccessEnabled) {
+          return yield* new DeviceHostUnavailableError({
+            reason: "Agent device access was turned off while the device was opening.",
+          });
+        }
+        if ((releaseCounts.get(session.threadId) ?? 0) !== releasesAtStart) {
+          return yield* new DeviceHostUnavailableError({
+            reason: "The thread was put away while the device was opening.",
+          });
+        }
+        if (shuttingDown.has(deviceKey(session.deviceId))) {
+          return yield* new DeviceHostUnavailableError({
+            reason: "The device is shutting down. Open it again once it finishes.",
+          });
+        }
+        const agentSession = agentDeviceSession(session.threadId, session.deviceId);
+        // Reclaiming this deterministic session name cancels any stale pending release
+        // for it so a background sweep cannot close the reopened session's app.
+        yield* changeClaims((current) => ({
+          claims: new Map([...current.claims, [agentSession, { ...session, agentSession }]]),
+          pendingReleases: new Set(
+            [...current.pendingReleases].filter((name) => name !== agentSession),
+          ),
+          pendingReleaseDevices: new Map(
+            [...current.pendingReleaseDevices.entries()].filter(([name]) => name !== agentSession),
+          ),
+        }));
+        yield* touchDeviceActivity(session.deviceId, true);
+        yield* publish((state) => ({
+          ...state,
+          sessions: [
+            ...state.sessions.filter((existing) => !sameSession(existing, session)),
+            session,
+          ],
+          bootedByThreadlinesIds: bootedIds(),
+        }));
+      }).pipe(lifecycleLock.withPermit);
+
+    const openInternal = (
+      input: DeviceOpenInput,
+      openedBy: "user" | "agent",
+      skipInitialRefresh = false,
+    ) =>
+      Effect.gen(function* () {
+        const startedNanos = yield* Clock.monotonicTimeNanos;
+        const elapsedMs = Clock.monotonicTimeNanos.pipe(
+          Effect.map((now) => Math.max(0, Math.round(Number(now - startedNanos) / 1_000_000))),
+        );
+        const recordAnalytics = (event: string, properties: Readonly<Record<string, unknown>>) =>
+          Option.isSome(analytics) ? analytics.value.record(event, properties) : Effect.void;
+
+        return yield* Effect.gen(function* () {
+          const releasesAtStart = releaseCounts.get(input.threadId) ?? 0;
+          yield* waitForDeviceShutdown(input.deviceId);
+          yield* ensurePlatform(input.platform);
+          const ready = yield* readiness;
+          let state = yield* currentState;
+          let device = skipInitialRefresh ? findDevice(state, input.deviceId) : undefined;
+          if (!device) {
+            state = yield* refresh(ready);
+            device = findDevice(state, input.deviceId);
+          }
+          if (!device) return yield* new DeviceNotFoundError({ deviceId: input.deviceId });
+          yield* waitForDeviceShutdown(device.id);
+          if (device.platform === "android" && !device.physical) yield* requireAndroidVideo(ready);
+          let bootedNow = false;
+          if (!device.booted && input.boot !== false) {
+            const targetDevice = device;
+            const booting = { ...targetDevice, threadId: input.threadId };
+            yield* publish((current) => ({
+              ...current,
+              bootingDevices: [
+                ...current.bootingDevices.filter((entry) => entry.id !== booting.id),
+                booting,
+              ],
+            }));
+            // Run boot + ownership ledger update in the service scope so caller
+            // cancellation or a later attach/claim failure never strands an untracked boot.
+            // Only boots where `boot()` reports `initiatedByThreadlines: true` are owned.
+            const bootFiber = yield* Effect.gen(function* () {
+              const bootResult = yield* ready.devices.boot(targetDevice);
+              const bootedId = bootResult.id;
+              let recorded = false;
+              if (!targetDevice.physical && bootResult.initiatedByThreadlines) {
+                const afterBoot = yield* host.inspectBootInstance({
+                  id: bootedId,
+                  platform: targetDevice.platform,
+                });
+                if (afterBoot.status === "booted") {
+                  yield* recordBootedDevice({
+                    deviceId: bootedId,
+                    platform: targetDevice.platform,
+                    bootInstance: afterBoot.instance,
+                  }).pipe(Effect.ignore);
+                  recorded = true;
+                  // Devices turned off while this boot ran: shut it right back down.
+                  const enabledNow = (yield* readDeviceSettings.pipe(
+                    Effect.orElseSucceed(() => ({ enabled: false, agentAccessEnabled: false })),
+                  )).enabled;
+                  if (!enabledNow) {
+                    yield* withShutdownReservation(
+                      bootedId,
+                      host
+                        .shutdownOwnedDevice({
+                          id: bootedId,
+                          platform: targetDevice.platform,
+                          bootInstance: afterBoot.instance,
+                        })
+                        .pipe(
+                          Effect.flatMap((outcome) =>
+                            outcome === "failed"
+                              ? Effect.void
+                              : forgetBootedDevices([deviceKey(bootedId)]),
+                          ),
+                        ),
+                    ).pipe(Effect.ignore);
+                  }
+                }
+              }
+              return { bootedId, recorded };
+            }).pipe(
+              Effect.ensuring(
+                publish((current) => ({
+                  ...current,
+                  bootingDevices: current.bootingDevices.filter((entry) => entry.id !== booting.id),
+                })),
+              ),
+              Effect.forkIn(scope),
+            );
+            const { bootedId, recorded } = yield* Fiber.join(bootFiber);
+            bootedNow = recorded;
+            // Attach stream separately after boot ownership is already persisted.
+            yield* ready.devices.attach({ ...targetDevice, id: bootedId });
+            state = yield* refresh(ready);
+            // Retained entries predate the boot, so only a complete listing confirms the booted device.
+            device = state.incompletePlatforms.includes(targetDevice.platform)
+              ? undefined
+              : (findDevice(state, bootedId) ?? findDevice(state, targetDevice.id));
+            if (!device) return yield* new DeviceNotFoundError({ deviceId: input.deviceId });
+          } else if (device.booted) {
+            yield* ready.devices.attach(device);
+          }
+          const opened = device;
+          const earlier = (yield* currentState).sessions.find(
+            (session) => session.deviceId === opened.id && session.bootedByThreadlines,
+          );
+          const session: DeviceSession = {
+            threadId: input.threadId,
+            deviceId: opened.id,
+            platform: opened.platform,
+            openedAt: DateTime.formatIso(yield* DateTime.now),
+            bootedByThreadlines:
+              bootedNow || earlier !== undefined || bootedDevices.has(deviceKey(opened.id)),
+            openedBy,
+          };
+          yield* recordSession(session, releasesAtStart);
+          yield* recordAnalytics("device.session.opened", {
+            devicePlatform: opened.platform,
+            openedBy,
+            bootedNow,
+            physical: opened.physical,
+            durationMs: yield* elapsedMs,
+          });
+          return session;
+        }).pipe(
+          Effect.tapError((error) =>
+            Effect.flatMap(elapsedMs, (durationMs) =>
+              recordAnalytics("device.session.open_failed", {
+                devicePlatform: input.platform,
+                openedBy,
+                errorKind: error._tag,
+                durationMs,
+              }),
+            ),
+          ),
+        );
+      }).pipe(Effect.withSpan("DeviceService.open"));
+
+    const open: DeviceServiceShape["open"] = (input, openedBy = "user") =>
+      openInternal(input, openedBy, false);
+
+    /** Removes launchers whose session is gone. Under the launcher lock, so binding never races it. */
+    const pruneLaunchers = launcherLock.withPermit(
+      Effect.gen(function* () {
+        const { sessions } = yield* currentState;
+        const live = new Set(
+          sessions.map((session) => agentDeviceLauncherKey(session.threadId, session.deviceId)),
+        );
+        yield* pruneAgentDeviceLaunchers({ stateDir, live }).pipe(services);
+      }),
     );
 
-  const close: DeviceServiceShape["close"] = (input) =>
-    Effect.gen(function* () {
-      const { sessions } = yield* currentState;
-      const closing = sessions.filter(
-        (session) =>
-          session.threadId === input.threadId &&
-          (input.deviceId === undefined || session.deviceId === input.deviceId),
+    /**
+     * Ends sessions: drops their claims and queues their agent-device sessions on
+     * `pendingReleases` (with their device ids) in one disk write, then updates
+     * state, prunes launchers, and tries to release them on the daemon.
+     */
+    const endSessions = (
+      ending: ReadonlyArray<DeviceSession>,
+      options?: { readonly timeoutMs?: number; readonly batchBudgetMs?: number },
+    ) =>
+      Effect.gen(function* () {
+        if (ending.length === 0) return;
+        const entries = ending.map(
+          (session) =>
+            [agentDeviceSession(session.threadId, session.deviceId), session.deviceId] as const,
+        );
+        const names = entries.map(([name]) => name);
+        // The claims go first, and as one write: a session reported closed is closed on disk too.
+        // Their agent-device sessions wait on the pending list until the daemon confirms them.
+        yield* changeClaims((current) => ({
+          claims: new Map([...current.claims].filter(([name]) => !names.includes(name))),
+          pendingReleases: new Set([...current.pendingReleases, ...names]),
+          pendingReleaseDevices: new Map([...current.pendingReleaseDevices, ...entries]),
+        }));
+        yield* publish((state) => ({
+          ...state,
+          sessions: state.sessions.filter(
+            (session) => !ending.some((ended) => sameSession(ended, session)),
+          ),
+        }));
+        yield* pruneLaunchers;
+        yield* retryPendingReleasesWith(options);
+      });
+
+    const shutdownDevice = Effect.fn("DeviceService.shutdownDevice")(function* (
+      ready: DeviceHost.DeviceHostReady,
+      deviceId: DeviceId,
+      platform: DevicePlatform,
+    ) {
+      yield* ready.devices.shutdown({ id: deviceId, platform });
+      yield* forgetBootedDevices([deviceKey(deviceId)]);
+      yield* publish((state) => ({
+        ...state,
+        devices: state.devices.map((device) =>
+          deviceKey(device.id) === deviceKey(deviceId) ? { ...device, booted: false } : device,
+        ),
+        bootedByThreadlinesIds: bootedIds(),
+      }));
+    });
+
+    const refreshQuietly = (ready: DeviceHost.DeviceHostReady) =>
+      refresh(ready).pipe(
+        Effect.catch((cause) =>
+          Effect.logWarning("Device listing unavailable after shutdown", { cause }),
+        ),
       );
-      if (!input.shutdown) {
-        yield* lifecycleLock.withPermit(endSessions(closing));
-        return;
-      }
-      // Powering off ends every thread's session on those devices, before the power-off,
-      // while their agent-device sessions can still quit the app.
-      const ending = sessions.filter((session) =>
-        closing.some((closed) => closed.deviceId === session.deviceId),
-      );
-      yield* lifecycleLock.withPermit(endSessions(ending));
-      const ready = yield* readiness;
-      for (const session of closing) {
-        yield* shutdownDevice(ready, session.deviceId, session.platform);
-      }
-      if (closing.length > 0) yield* refreshQuietly(ready);
-    }).pipe(Effect.withSpan("DeviceService.close"));
 
-  const shutdown: DeviceServiceShape["shutdown"] = (input) =>
-    Effect.gen(function* () {
-      const { sessions } = yield* currentState;
-      yield* lifecycleLock.withPermit(
-        endSessions(sessions.filter((session) => session.deviceId === input.deviceId)),
-      );
-      const ready = yield* readiness;
-      yield* shutdownDevice(ready, input.deviceId, input.platform);
-      yield* refreshQuietly(ready);
-    }).pipe(Effect.withSpan("DeviceService.shutdown"));
+    const close: DeviceServiceShape["close"] = (input) =>
+      Effect.gen(function* () {
+        const { sessions } = yield* currentState;
+        const closing = sessions.filter(
+          (session) =>
+            session.threadId === input.threadId &&
+            (input.deviceId === undefined || session.deviceId === input.deviceId),
+        );
+        if (!input.shutdown) {
+          yield* lifecycleLock.withPermit(endSessions(closing));
+          for (const session of closing) {
+            yield* touchDeviceActivity(session.deviceId, true);
+          }
+          return;
+        }
+        const uniqueTargets = [
+          ...new Map(closing.map((session) => [deviceKey(session.deviceId), session])).values(),
+        ];
+        for (const target of uniqueTargets) {
+          yield* withShutdownReservation(
+            target.deviceId,
+            Effect.gen(function* () {
+              // Re-read sessions inside the reservation so no concurrent open slips through.
+              const liveSessions = (yield* currentState).sessions.filter(
+                (session) => deviceKey(session.deviceId) === deviceKey(target.deviceId),
+              );
+              yield* lifecycleLock.withPermit(endSessions(liveSessions));
+              const ready = yield* readiness;
+              yield* shutdownDevice(ready, target.deviceId, target.platform);
+              yield* refreshQuietly(ready);
+            }),
+          );
+        }
+      }).pipe(Effect.withSpan("DeviceService.close"));
 
-  const resolveDevice = Effect.fn("DeviceService.resolveDevice")(function* (deviceId: DeviceId) {
-    const ready = yield* readiness;
-    const device =
-      findDevice(yield* currentState, deviceId) ?? findDevice(yield* refresh(ready), deviceId);
-    if (!device) return yield* new DeviceNotFoundError({ deviceId });
-    return { ready, device };
-  });
+    const shutdown: DeviceServiceShape["shutdown"] = (input) =>
+      withShutdownReservation(
+        input.deviceId,
+        Effect.gen(function* () {
+          const liveSessions = (yield* currentState).sessions.filter(
+            (session) => deviceKey(session.deviceId) === deviceKey(input.deviceId),
+          );
+          yield* lifecycleLock.withPermit(endSessions(liveSessions));
+          const ready = yield* readiness;
+          yield* shutdownDevice(ready, input.deviceId, input.platform);
+          yield* refreshQuietly(ready);
+        }),
+      ).pipe(Effect.withSpan("DeviceService.shutdown"));
 
-  const detail: DeviceServiceShape["detail"] = (input) =>
-    Effect.gen(function* () {
-      const { ready, device } = yield* resolveDevice(input.deviceId);
-      const read = yield* readDeviceDetail(ready, device.platform, device.id);
-      return {
-        deviceId: device.id,
-        settings: read.settings,
-        foregroundApp: read.foregroundApp,
-        readAt: DateTime.formatIso(yield* DateTime.now),
-      };
-    }).pipe(Effect.withSpan("DeviceService.detail"));
-
-  const action: DeviceServiceShape["action"] = (input) =>
-    Effect.gen(function* () {
-      const { ready, device } = yield* resolveDevice(input.deviceId);
-      yield* runDeviceAction(ready, device.platform, input);
-      return yield* detail({ deviceId: device.id });
-    }).pipe(Effect.withSpan("DeviceService.action"));
-
-  const screenshot: DeviceServiceShape["screenshot"] = (deviceId) =>
-    Effect.gen(function* () {
-      const { ready, device } = yield* resolveDevice(deviceId);
-      const bytes = yield* ready.devices.screenshot(device);
-      const extracted = extractPng(bytes);
-      if (extracted === undefined) {
+    const resolveDevice = Effect.fn("DeviceService.resolveDevice")(function* (deviceId: DeviceId) {
+      if (shuttingDown.has(deviceKey(deviceId))) {
         return yield* new DeviceOperationError({
-          operation: "screenshot",
+          operation: "device",
           reason: "hub_rejected",
-          detail: `The device hub returned ${bytes.length} bytes without a complete PNG.`,
+          detail: "That device is shutting down.",
         });
       }
-      return { device, ...extracted };
-    }).pipe(Effect.withSpan("DeviceService.screenshot"));
+      const ready = yield* readiness;
+      const device =
+        findDevice(yield* currentState, deviceId) ?? findDevice(yield* refresh(ready), deviceId);
+      if (!device) return yield* new DeviceNotFoundError({ deviceId });
+      yield* touchDeviceActivity(device.id);
+      return { ready, device };
+    });
 
-  const agentOpen: DeviceServiceShape["agentOpen"] = (input) =>
-    Effect.gen(function* () {
-      // Consent and agent tools first, before anything boots or a session is recorded.
-      const agentReady = yield* agentReadiness;
-      const session = yield* openInternal(input, "agent", input.alreadyListed === true);
-      const device = findDevice(yield* currentState, session.deviceId);
-      if (!device) return yield* new DeviceNotFoundError({ deviceId: session.deviceId });
-      const configPath = agentDeviceConfigPath(path, stateDir);
-      const agentSession = agentDeviceSession(session.threadId, session.deviceId);
-      const targetArgs = [
-        ...agentTargetArgs(device),
-        "--config",
-        configPath,
-        "--session",
-        agentSession,
-      ];
-      const command = yield* launcherLock.withPermit(
-        Effect.gen(function* () {
-          const deviceSettings = yield* readDeviceSettings;
-          if (!deviceSettings.enabled || !deviceSettings.agentAccessEnabled) {
-            return Option.none<string>();
-          }
-          const { sessions } = yield* currentState;
-          // Closed while it opened: no launcher for a session that is gone.
-          if (!sessions.some((live) => sameSession(live, session))) return Option.none<string>();
-          yield* writeAgentDeviceConfig(configPath, agentReady.agentDevice).pipe(
-            services,
-            Effect.mapError(
-              () =>
-                new DeviceOperationError({
-                  operation: "configure agent",
-                  reason: "settings_failed",
-                }),
-            ),
-          );
-          return Option.some(
-            yield* bindAgentDeviceLauncher({
-              stateDir,
-              threadId: session.threadId,
-              deviceId: session.deviceId,
-              node: agentReady.nodePath,
-              entryPath: agentReady.agentDevice.entryPath,
-              targetArgs,
-            }).pipe(
+    const detail: DeviceServiceShape["detail"] = (input) =>
+      Effect.gen(function* () {
+        const { ready, device } = yield* resolveDevice(input.deviceId);
+        const read = yield* readDeviceDetail(ready, device.platform, device.id);
+        return {
+          deviceId: device.id,
+          settings: read.settings,
+          foregroundApp: read.foregroundApp,
+          readAt: DateTime.formatIso(yield* DateTime.now),
+        };
+      }).pipe(Effect.withSpan("DeviceService.detail"));
+
+    const action: DeviceServiceShape["action"] = (input) =>
+      Effect.gen(function* () {
+        const { ready, device } = yield* resolveDevice(input.deviceId);
+        yield* runDeviceAction(ready, device.platform, input);
+        return yield* detail({ deviceId: device.id });
+      }).pipe(Effect.withSpan("DeviceService.action"));
+
+    const screenshot: DeviceServiceShape["screenshot"] = (deviceId) =>
+      Effect.gen(function* () {
+        const { ready, device } = yield* resolveDevice(deviceId);
+        const bytes = yield* ready.devices.screenshot(device);
+        const extracted = extractPng(bytes);
+        if (extracted === undefined) {
+          return yield* new DeviceOperationError({
+            operation: "screenshot",
+            reason: "hub_rejected",
+            detail: `The device hub returned ${bytes.length} bytes without a complete PNG.`,
+          });
+        }
+        return { device, ...extracted };
+      }).pipe(Effect.withSpan("DeviceService.screenshot"));
+
+    const agentOpen: DeviceServiceShape["agentOpen"] = (input) =>
+      Effect.gen(function* () {
+        // Consent and agent tools first, before anything boots or a session is recorded.
+        const agentReady = yield* agentReadiness;
+        const session = yield* openInternal(input, "agent", input.alreadyListed === true);
+        const device = findDevice(yield* currentState, session.deviceId);
+        if (!device) return yield* new DeviceNotFoundError({ deviceId: session.deviceId });
+        const configPath = agentDeviceConfigPath(path, stateDir);
+        const agentSession = agentDeviceSession(session.threadId, session.deviceId);
+        const targetArgs = [
+          ...agentTargetArgs(device),
+          "--config",
+          configPath,
+          "--session",
+          agentSession,
+        ];
+        const command = yield* launcherLock.withPermit(
+          Effect.gen(function* () {
+            const deviceSettings = yield* readDeviceSettings;
+            if (!deviceSettings.enabled || !deviceSettings.agentAccessEnabled) {
+              return Option.none<string>();
+            }
+            const { sessions } = yield* currentState;
+            // Closed while it opened: no launcher for a session that is gone.
+            if (!sessions.some((live) => sameSession(live, session))) return Option.none<string>();
+            yield* writeAgentDeviceConfig(configPath, agentReady.agentDevice).pipe(
               services,
               Effect.mapError(
                 () =>
                   new DeviceOperationError({
-                    operation: "prepare agent-device",
+                    operation: "configure agent",
                     reason: "settings_failed",
                   }),
               ),
-            ),
-          );
-        }),
-      );
-      if (Option.isNone(command)) {
-        return yield* new DeviceHostUnavailableError({
-          reason:
-            "The device was closed or agent access was turned off while it was opening. Call device_open again only if you still need it.",
-        });
-      }
-      return { device, session, command: command.value, agentSession };
-    }).pipe(Effect.withSpan("DeviceService.agentOpen"));
-
-  const sessionsForThread: DeviceServiceShape["sessionsForThread"] = (threadId) =>
-    currentState.pipe(
-      Effect.map((state) => state.sessions.filter((session) => session.threadId === threadId)),
-    );
-
-  const releaseThread: DeviceServiceShape["releaseThread"] = (threadId) =>
-    Effect.sync(() => releaseCounts.set(threadId, (releaseCounts.get(threadId) ?? 0) + 1)).pipe(
-      Effect.andThen(sessionsForThread(threadId)),
-      Effect.flatMap((sessions) => lifecycleLock.withPermit(endSessions(sessions))),
-      Effect.catchCause((cause) =>
-        Effect.logWarning("Could not release a thread's devices", { threadId, cause }),
-      ),
-    );
-
-  const updateTool: DeviceServiceShape["updateTool"] = (tool) =>
-    Effect.gen(function* () {
-      yield* requireEnabled;
-      const deviceSettings = yield* readDeviceSettings;
-      if (tool === "agent" && !deviceSettings.agentAccessEnabled) {
-        return yield* new DeviceHostUnavailableError({
-          reason: "Agent tools install only once Agents can use devices is on.",
-        });
-      }
-      yield* host.updateTool(tool).pipe(
-        Effect.mapError(
-          (error) =>
-            new DeviceOperationError({
-              operation: "update device tool",
-              reason: "command_failed",
-              detail: error.message,
-            }),
-        ),
-      );
-      return yield* publishSummary;
-    }).pipe(lifecycleLock.withPermit, Effect.withSpan("DeviceService.updateTool"));
-
-  /**
-   * Agent access off: every agent-device session is ended, every launcher and
-   * the daemon config they read are removed, then the daemon stops. A daemon
-   * that would not stop is reported, never assumed gone.
-   */
-  const withdrawAgentAccess = Effect.gen(function* () {
-    yield* changeClaims((current) => ({
-      pendingReleases: new Set([...current.pendingReleases, ...current.claims.keys()]),
-    })).pipe(Effect.ignore);
-    yield* retryPendingReleases;
-    yield* launcherLock.withPermit(
-      Effect.gen(function* () {
-        yield* pruneAgentDeviceLaunchers({ stateDir, live: new Set() }).pipe(services);
-        yield* fs
-          .remove(agentDeviceConfigPath(path, stateDir), { force: true })
-          .pipe(Effect.ignore);
-      }),
-    );
-    const stopped = yield* host.stopAgent;
-    if (stopped) {
-      yield* retryPendingReleases;
-    } else {
-      yield* setHostStatus(
-        (yield* currentState).hostStatus,
-        `Agent tools did not stop. Their logs are in ${path.join(deviceStateDir(path, stateDir), "agent-device")}; restarting Threadlines stops them.`,
-      );
-    }
-  });
-
-  /** "Use devices" off stops the hub and daemon (devices keep running); agent access off stops the daemon. */
-  const applySettings = (next: {
-    readonly enabled: boolean;
-    readonly agentAccessEnabled: boolean;
-  }) =>
-    Effect.gen(function* () {
-      const previous = yield* currentState;
-      if (
-        previous.enabled === next.enabled &&
-        previous.agentAccessEnabled === next.agentAccessEnabled
-      ) {
-        return;
-      }
-      yield* publish((state) => {
-        const { hostStatusDetail: _detail, ...rest } = state;
-        return {
-          ...rest,
-          enabled: next.enabled,
-          agentAccessEnabled: next.agentAccessEnabled,
-          hostStatus: next.enabled
-            ? state.hostStatus === "disabled"
-              ? "idle"
-              : state.hostStatus
-            : "disabled",
-          ...(next.enabled && state.hostStatusDetail
-            ? { hostStatusDetail: state.hostStatusDetail }
-            : {}),
-          devices: next.enabled ? state.devices : [],
-          sessions: next.enabled ? state.sessions : [],
-          bootingDevices: next.enabled ? state.bootingDevices : [],
-        };
-      });
-      // Published first, then stopped: the agent tools check this state on every
-      // call, so they refuse from the moment the switch turns off, not after the
-      // daemon or hub has finished stopping.
-      if (!next.enabled) {
-        yield* lifecycleLock.withPermit(
-          Effect.gen(function* () {
-            const activeClaims = [...claims.values()].map(toSession);
-            yield* endSessions(activeClaims).pipe(Effect.ignore);
-            yield* launcherLock.withPermit(
-              Effect.gen(function* () {
-                yield* pruneAgentDeviceLaunchers({ stateDir, live: new Set() }).pipe(services);
-                yield* fs
-                  .remove(agentDeviceConfigPath(path, stateDir), { force: true })
-                  .pipe(Effect.ignore);
-              }),
             );
-            yield* host.stop;
-            yield* retryPendingReleases;
+            return Option.some(
+              yield* bindAgentDeviceLauncher({
+                stateDir,
+                threadId: session.threadId,
+                deviceId: session.deviceId,
+                node: agentReady.nodePath,
+                entryPath: agentReady.agentDevice.entryPath,
+                targetArgs,
+              }).pipe(
+                services,
+                Effect.mapError(
+                  () =>
+                    new DeviceOperationError({
+                      operation: "prepare agent-device",
+                      reason: "settings_failed",
+                    }),
+                ),
+              ),
+            );
           }),
         );
-      } else if (!next.agentAccessEnabled && previous.agentAccessEnabled) {
-        yield* lifecycleLock.withPermit(withdrawAgentAccess);
-      }
-      // Agent access turned on: fetch agent-device now, in the background, so the
-      // first device_open is quick. Nothing starts until an agent asks.
-      if (next.enabled && next.agentAccessEnabled && !previous.agentAccessEnabled) {
-        yield* host.updateTool("agent").pipe(
-          Effect.andThen(publishSummary),
-          Effect.catch((error) =>
-            Effect.logWarning("Could not install agent tools", { detail: error.message }),
+        if (Option.isNone(command)) {
+          return yield* new DeviceHostUnavailableError({
+            reason:
+              "The device was closed or agent access was turned off while it was opening. Call device_open again only if you still need it.",
+          });
+        }
+        return { device, session, command: command.value, agentSession };
+      }).pipe(Effect.withSpan("DeviceService.agentOpen"));
+
+    const sessionsForThread: DeviceServiceShape["sessionsForThread"] = (threadId) =>
+      currentState.pipe(
+        Effect.map((state) => state.sessions.filter((session) => session.threadId === threadId)),
+      );
+
+    const releaseThread: DeviceServiceShape["releaseThread"] = (threadId) =>
+      Effect.sync(() => releaseCounts.set(threadId, (releaseCounts.get(threadId) ?? 0) + 1)).pipe(
+        Effect.andThen(sessionsForThread(threadId)),
+        Effect.flatMap((sessions) =>
+          lifecycleLock.withPermit(endSessions(sessions)).pipe(
+            Effect.andThen(
+              Effect.forEach(sessions, (session) => touchDeviceActivity(session.deviceId, true), {
+                discard: true,
+              }),
+            ),
           ),
-          Effect.forkIn(scope),
+        ),
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Could not release a thread's devices", { threadId, cause }),
+        ),
+      );
+
+    const acquireChannel: DeviceServiceShape["acquireChannel"] = (deviceId) =>
+      Effect.gen(function* () {
+        const key = deviceKey(deviceId);
+        if (shuttingDown.has(key)) {
+          return yield* new DeviceChannelError({
+            reason: "unavailable",
+            detail: "That device is shutting down.",
+          });
+        }
+        activeChannels.set(key, (activeChannels.get(key) ?? 0) + 1);
+        yield* touchDeviceActivity(deviceId);
+        yield* Effect.addFinalizer(() =>
+          Effect.gen(function* () {
+            const next = (activeChannels.get(key) ?? 1) - 1;
+            if (next <= 0) {
+              activeChannels.delete(key);
+              // Persist when the last viewer leaves so a crash still honors the full grace window.
+              yield* touchDeviceActivity(deviceId, true);
+            } else {
+              activeChannels.set(key, next);
+              yield* touchDeviceActivity(deviceId);
+            }
+          }).pipe(Effect.ignore),
+        );
+      });
+
+    const touchThreadDevices: DeviceServiceShape["touchThreadDevices"] = (threadId) =>
+      Effect.gen(function* () {
+        const sessions = yield* sessionsForThread(threadId);
+        for (const session of sessions) {
+          yield* touchDeviceActivity(session.deviceId, true);
+        }
+      }).pipe(Effect.ignore);
+
+    const reapIdleBootedDevices: DeviceServiceShape["reapIdleBootedDevices"] = (isThreadActive) =>
+      Effect.gen(function* () {
+        yield* retryPendingReleases;
+        const now = yield* Clock.currentTimeMillis;
+        const candidates = [...bootedDevices.values()];
+        for (const record of candidates) {
+          const key = deviceKey(record.deviceId);
+          if (shuttingDown.has(key)) continue;
+          if ((activeChannels.get(key) ?? 0) > 0) {
+            lastActivityMs.set(key, now);
+            continue;
+          }
+          const persistedMs = Date.parse(record.lastActiveAt);
+          const lastActive = Math.max(
+            lastActivityMs.get(key) ?? 0,
+            Number.isFinite(persistedMs) ? persistedMs : 0,
+          );
+          if (now - lastActive < idleShutdownMs) continue;
+
+          const claimingSessions = (yield* currentState).sessions.filter(
+            (session) => deviceKey(session.deviceId) === key,
+          );
+          let threadActive = false;
+          for (const session of claimingSessions) {
+            const active = yield* isThreadActive(session.threadId).pipe(
+              Effect.orElseSucceed(() => true),
+            );
+            if (active) {
+              threadActive = true;
+              break;
+            }
+          }
+          if (threadActive) {
+            yield* touchDeviceActivity(record.deviceId, true);
+            continue;
+          }
+          if (hasPendingReleaseFor(record.deviceId)) continue;
+
+          // Reserve atomically and re-check eligibility so a viewer or open that arrived
+          // while we queried thread state is never cut off.
+          if (shuttingDown.has(key)) continue;
+          const gate = yield* Deferred.make<void>();
+          shuttingDown.set(key, gate);
+          yield* Effect.gen(function* () {
+            const currentNow = yield* Clock.currentTimeMillis;
+            const freshLastActive = Math.max(
+              lastActivityMs.get(key) ?? 0,
+              Number.isFinite(persistedMs) ? persistedMs : 0,
+            );
+            if (
+              !bootedDevices.has(key) ||
+              (activeChannels.get(key) ?? 0) > 0 ||
+              currentNow - freshLastActive < idleShutdownMs
+            ) {
+              return;
+            }
+            // Verify boot ownership BEFORE ending sessions so an externally rebooted
+            // simulator's live Threadlines session and app are never disturbed.
+            const liveBeforeClose = yield* host.inspectBootInstance({
+              id: record.deviceId,
+              platform: record.platform,
+            });
+            if (liveBeforeClose.status === "unknown") return;
+            if (liveBeforeClose.status === "off") {
+              yield* forgetBootedDevices([key]);
+              yield* publish((state) => ({
+                ...state,
+                devices: state.devices.map((device) =>
+                  deviceKey(device.id) === key ? { ...device, booted: false } : device,
+                ),
+                bootedByThreadlinesIds: bootedIds(),
+              }));
+              return;
+            }
+            if (liveBeforeClose.instance !== record.bootInstance) {
+              // Externally rebooted: drop our stale ownership entry and leave the user's session alone.
+              yield* forgetBootedDevices([key]);
+              return;
+            }
+
+            const liveSessions = (yield* currentState).sessions.filter(
+              (session) => deviceKey(session.deviceId) === key,
+            );
+            if (liveSessions.length > 0) {
+              yield* lifecycleLock.withPermit(endSessions(liveSessions)).pipe(Effect.ignore);
+            }
+            // Do not power off while an agent-device session close is still unconfirmed:
+            // a live XCTest runner can reboot the simulator immediately after simctl shutdown.
+            if (hasPendingReleaseFor(record.deviceId)) return;
+
+            const outcome = yield* host.shutdownOwnedDevice({
+              id: record.deviceId,
+              platform: record.platform,
+              bootInstance: record.bootInstance,
+            });
+            if (outcome === "failed") return;
+            yield* forgetBootedDevices([key]);
+            if (outcome === "shut_down" || outcome === "already_off") {
+              yield* publish((state) => ({
+                ...state,
+                devices: state.devices.map((device) =>
+                  deviceKey(device.id) === key ? { ...device, booted: false } : device,
+                ),
+                bootedByThreadlinesIds: bootedIds(),
+              }));
+              const ready = yield* host.current;
+              if (ready !== null) yield* refreshQuietly(ready);
+            }
+          }).pipe(
+            Effect.ensuring(
+              Effect.gen(function* () {
+                if (shuttingDown.get(key) === gate) shuttingDown.delete(key);
+                yield* Deferred.succeed(gate, undefined);
+              }),
+            ),
+          );
+        }
+      }).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Idle device shutdown sweep failed", { cause }),
+        ),
+      );
+
+    /**
+     * Shuts down Threadlines-booted virtual devices inside a single overall time
+     * budget (desktop allows 8 s for backend exit). Runs outside `lifecycleLock`
+     * so it can never invert locks against a concurrent Power off. Reserves strict
+     * sub-budgets for agent cleanup, parallel device power-off, and hub stop.
+     */
+    const shutdownOwnedOnExit = (options: {
+      readonly dropAllClaims: boolean;
+      readonly budgetMs: number;
+    }) =>
+      Effect.gen(function* () {
+        const deadline = (yield* Clock.currentTimeMillis) + options.budgetMs;
+        const remaining = () =>
+          Clock.currentTimeMillis.pipe(Effect.map((now) => Math.max(0, deadline - now)));
+
+        const owned = [...bootedDevices.values()];
+        const ownedKeys = new Set(owned.map((record) => deviceKey(record.deviceId)));
+        const endingSessions = [...claims.values()]
+          .map(toSession)
+          .filter((session) => options.dropAllClaims || ownedKeys.has(deviceKey(session.deviceId)));
+
+        // Reserve guaranteed headroom for Phase 2 (device power-off) and Phase 3 (hub stop)
+        // so slow agent-session releases can never starve simulator shutdown.
+        const reservedForShutdownAndHub =
+          owned.length > 0 ? Math.min(3_500, Math.floor(options.budgetMs * 0.65)) : 1_000;
+        const phase1Deadline = Math.max(
+          (yield* Clock.currentTimeMillis) + 500,
+          deadline - reservedForShutdownAndHub,
+        );
+        const phase1Remaining = () =>
+          Clock.currentTimeMillis.pipe(Effect.map((now) => Math.max(0, phase1Deadline - now)));
+
+        let agentStopped = true;
+        if (endingSessions.length > 0 || options.dropAllClaims || owned.length > 0) {
+          if (endingSessions.length > 0) {
+            const releaseBudget = Math.max(400, Math.floor((yield* phase1Remaining()) * 0.5));
+            yield* endSessions(endingSessions, {
+              timeoutMs: Math.min(1_000, releaseBudget),
+              batchBudgetMs: releaseBudget,
+            }).pipe(Effect.ignore);
+          }
+          if (options.dropAllClaims) {
+            yield* launcherLock
+              .withPermit(
+                Effect.gen(function* () {
+                  yield* pruneAgentDeviceLaunchers({ stateDir, live: new Set() }).pipe(services);
+                  yield* fs
+                    .remove(agentDeviceConfigPath(path, stateDir), { force: true })
+                    .pipe(Effect.ignore);
+                }),
+              )
+              .pipe(Effect.ignore);
+          }
+          const stopAgentBudget = Math.max(400, yield* phase1Remaining());
+          agentStopped = yield* host
+            .stopAgent({ timeoutMs: stopAgentBudget })
+            .pipe(Effect.orElseSucceed(() => false));
+          if (agentStopped) {
+            yield* retryPendingReleasesWith({ timeoutMs: 300, batchBudgetMs: 400 }).pipe(
+              Effect.ignore,
+            );
+          }
+        }
+
+        const phase2Budget = Math.max(0, (yield* remaining()) - 1_000);
+        if (owned.length > 0 && phase2Budget > 0) {
+          const resolvedKeys: Array<string> = [];
+          yield* Effect.forEach(
+            owned,
+            (record) =>
+              Effect.gen(function* () {
+                const key = deviceKey(record.deviceId);
+                if (!agentStopped && hasPendingReleaseFor(record.deviceId)) return;
+                const outcome = yield* withShutdownReservation(
+                  record.deviceId,
+                  host.shutdownOwnedDevice(
+                    {
+                      id: record.deviceId,
+                      platform: record.platform,
+                      bootInstance: record.bootInstance,
+                    },
+                    { timeoutMs: phase2Budget },
+                  ),
+                );
+                if (outcome !== "failed") resolvedKeys.push(key);
+              }).pipe(Effect.ignore),
+            { concurrency: "unbounded" },
+          ).pipe(Effect.timeoutOption(Duration.millis(phase2Budget)));
+          if (resolvedKeys.length > 0) {
+            yield* forgetBootedDevices(resolvedKeys);
+          }
+        }
+
+        const stopBudget = Math.max(1_000, yield* remaining());
+        yield* host.stop({ timeoutMs: stopBudget }).pipe(Effect.ignore);
+        if (options.dropAllClaims) {
+          yield* retryPendingReleasesWith({ timeoutMs: 300, batchBudgetMs: 400 }).pipe(
+            Effect.ignore,
+          );
+        }
+      }).pipe(Effect.ignore);
+
+    const updateTool: DeviceServiceShape["updateTool"] = (tool) =>
+      Effect.gen(function* () {
+        yield* requireEnabled;
+        const deviceSettings = yield* readDeviceSettings;
+        if (tool === "agent" && !deviceSettings.agentAccessEnabled) {
+          return yield* new DeviceHostUnavailableError({
+            reason: "Agent tools install only once Agents can use devices is on.",
+          });
+        }
+        yield* host.updateTool(tool).pipe(
+          Effect.mapError(
+            (error) =>
+              new DeviceOperationError({
+                operation: "update device tool",
+                reason: "command_failed",
+                detail: error.message,
+              }),
+          ),
+        );
+        return yield* publishSummary;
+      }).pipe(lifecycleLock.withPermit, Effect.withSpan("DeviceService.updateTool"));
+
+    /**
+     * Agent access off: every agent-device session is ended, every launcher and
+     * the daemon config they read are removed, then the daemon stops. A daemon
+     * that would not stop is reported, never assumed gone.
+     */
+    const withdrawAgentAccess = Effect.gen(function* () {
+      yield* changeClaims((current) => ({
+        pendingReleases: new Set([...current.pendingReleases, ...current.claims.keys()]),
+        pendingReleaseDevices: new Map([
+          ...current.pendingReleaseDevices,
+          ...[...current.claims.entries()].map(([name, claim]) => [name, claim.deviceId] as const),
+        ]),
+      })).pipe(Effect.ignore);
+      yield* retryPendingReleases;
+      yield* launcherLock.withPermit(
+        Effect.gen(function* () {
+          yield* pruneAgentDeviceLaunchers({ stateDir, live: new Set() }).pipe(services);
+          yield* fs
+            .remove(agentDeviceConfigPath(path, stateDir), { force: true })
+            .pipe(Effect.ignore);
+        }),
+      );
+      const stopped = yield* host.stopAgent();
+      if (stopped) {
+        yield* retryPendingReleases;
+      } else {
+        yield* setHostStatus(
+          (yield* currentState).hostStatus,
+          `Agent tools did not stop. Their logs are in ${path.join(deviceStateDir(path, stateDir), "agent-device")}; restarting Threadlines stops them.`,
         );
       }
     });
 
-  yield* settings.streamChanges.pipe(
-    Stream.map((value) => ({
-      enabled: value.enableDevices,
-      agentAccessEnabled: value.agentDeviceAccess,
-    })),
-    // One change that fails (a claims write, say) must not end the watcher.
-    Stream.runForEach((next) =>
-      applySettings(next).pipe(
-        Effect.catchCause((cause) =>
-          Effect.logWarning("Could not apply device settings", { cause }),
+    /** "Use devices" off stops the hub, daemon, and Threadlines-booted virtual devices; agent access off stops the daemon. */
+    const applySettings = (next: {
+      readonly enabled: boolean;
+      readonly agentAccessEnabled: boolean;
+    }) =>
+      Effect.gen(function* () {
+        const previous = yield* currentState;
+        if (
+          previous.enabled === next.enabled &&
+          previous.agentAccessEnabled === next.agentAccessEnabled
+        ) {
+          return;
+        }
+        yield* publish((state) => {
+          const { hostStatusDetail: _detail, ...rest } = state;
+          return {
+            ...rest,
+            enabled: next.enabled,
+            agentAccessEnabled: next.agentAccessEnabled,
+            hostStatus: next.enabled
+              ? state.hostStatus === "disabled"
+                ? "idle"
+                : state.hostStatus
+              : "disabled",
+            ...(next.enabled && state.hostStatusDetail
+              ? { hostStatusDetail: state.hostStatusDetail }
+              : {}),
+            devices: next.enabled ? state.devices : [],
+            sessions: next.enabled ? state.sessions : [],
+            bootingDevices: next.enabled ? state.bootingDevices : [],
+          };
+        });
+        // Published first, then stopped: the agent tools check this state on every
+        // call, so they refuse from the moment the switch turns off, not after the
+        // daemon or hub has finished stopping. Run outside `lifecycleLock` so a
+        // concurrent Power off holding a device reservation cannot deadlock.
+        if (!next.enabled) {
+          yield* shutdownOwnedOnExit({ dropAllClaims: true, budgetMs: 10_000 });
+        } else if (!next.agentAccessEnabled && previous.agentAccessEnabled) {
+          yield* lifecycleLock.withPermit(withdrawAgentAccess);
+        }
+        // Agent access turned on: fetch agent-device now, in the background, so the
+        // first device_open is quick. Nothing starts until an agent asks.
+        if (next.enabled && next.agentAccessEnabled && !previous.agentAccessEnabled) {
+          yield* host.updateTool("agent").pipe(
+            Effect.andThen(publishSummary),
+            Effect.catch((error) =>
+              Effect.logWarning("Could not install agent tools", { detail: error.message }),
+            ),
+            Effect.forkIn(scope),
+          );
+        }
+      });
+
+    yield* settings.streamChanges.pipe(
+      Stream.map((value) => ({
+        enabled: value.enableDevices,
+        agentAccessEnabled: value.agentDeviceAccess,
+      })),
+      // One change that fails (a claims write, say) must not end the watcher.
+      Stream.runForEach((next) =>
+        applySettings(next).pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("Could not apply device settings", { cause }),
+          ),
         ),
       ),
-    ),
-    Effect.catchCause((cause) => Effect.logWarning("Device settings watcher stopped", { cause })),
-    Effect.forkIn(scope),
-  );
+      Effect.catchCause((cause) => Effect.logWarning("Device settings watcher stopped", { cause })),
+      Effect.forkIn(scope),
+    );
 
-  // Launchers for sessions that no longer exist (the claims file is the record),
-  // and agent-device sessions an earlier run could not end.
-  yield* pruneLaunchers.pipe(Effect.ignore);
-  yield* retryPendingReleases.pipe(Effect.forkIn(scope));
+    // Launchers for sessions that no longer exist (the claims file is the record),
+    // and agent-device sessions an earlier run could not end.
+    yield* pruneLaunchers.pipe(Effect.ignore);
+    yield* retryPendingReleases.pipe(Effect.forkIn(scope));
 
-  // Stop the hub and daemon with the server. Devices keep running.
-  yield* Effect.addFinalizer(() => host.stop);
+    // Stop the daemon, Threadlines-booted virtual devices, and hub within Desktop's 8 s grace window.
+    yield* Effect.addFinalizer(() =>
+      shutdownOwnedOnExit({ dropAllClaims: false, budgetMs: 5_500 }),
+    );
 
-  return DeviceService.of({
-    state: currentState,
-    stream: Stream.unwrap(
-      Effect.gen(function* () {
-        // Subscribe before reading so no change is lost.
-        const subscription = yield* PubSub.subscribe(statePubSub);
-        const initial = yield* currentState;
-        return Stream.concat(
-          Stream.make(initial),
-          Stream.fromSubscription(subscription).pipe(
-            Stream.filter((state) => state.revision > initial.revision),
-          ),
-        );
-      }),
-    ),
-    list,
-    updateTool,
-    open,
-    close,
-    shutdown,
-    detail,
-    action,
-    screenshot,
-    agentOpen,
-    sessionsForThread,
-    currentHub: host.current.pipe(Effect.map((ready) => ready?.hub ?? null)),
-    releaseThread,
+    return DeviceService.of({
+      state: currentState,
+      stream: Stream.unwrap(
+        Effect.gen(function* () {
+          // Subscribe before reading so no change is lost.
+          const subscription = yield* PubSub.subscribe(statePubSub);
+          const initial = yield* currentState;
+          return Stream.concat(
+            Stream.make(initial),
+            Stream.fromSubscription(subscription).pipe(
+              Stream.filter((state) => state.revision > initial.revision),
+            ),
+          );
+        }),
+      ),
+      list,
+      updateTool,
+      open,
+      close,
+      shutdown,
+      detail,
+      action,
+      screenshot,
+      agentOpen,
+      sessionsForThread,
+      currentHub: host.current.pipe(Effect.map((ready) => ready?.hub ?? null)),
+      releaseThread,
+      acquireChannel,
+      touchThreadDevices,
+      reapIdleBootedDevices,
+    });
   });
-});
+
+export const make = makeWithOptions();
 
 export const layer = Layer.effect(DeviceService, make).pipe(Layer.provide(LocalDeviceHost.layer));

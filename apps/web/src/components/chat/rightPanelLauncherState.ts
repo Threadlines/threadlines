@@ -233,6 +233,13 @@ function agentsState(agents: RightPanelLauncherAgentsInput | null): RightPanelSu
   return { description: `${pluralize(total, "agent")} so far.`, empty: false };
 }
 
+/** Just enough of the computer's device state to report open and running simulators/emulators. */
+export interface RightPanelLauncherDeviceInput {
+  readonly openCount: number;
+  /** Booted devices known on this computer, or null while the hub has not listed yet. */
+  readonly runningCount: number | null;
+}
+
 /**
  * Media counts what this thread's turns made, by kind. Unknown (the listing
  * has not come back) keeps the static copy and stays lit.
@@ -247,6 +254,32 @@ function mediaState(
   return description === null
     ? { description: "No pictures or files yet.", empty: true }
     : { description: `${description}.`, empty: false };
+}
+
+/**
+ * Device reports open devices in this thread and booted devices running on this
+ * computer so background simulators are not invisible once the tab closes.
+ */
+function deviceLauncherState(device: RightPanelLauncherDeviceInput | null): RightPanelSurfaceState {
+  if (device === null) {
+    return staticState("device");
+  }
+  if (device.openCount > 0) {
+    if (device.runningCount !== null && device.runningCount > device.openCount) {
+      return {
+        description: `${device.openCount} open, ${device.runningCount} running.`,
+        empty: false,
+      };
+    }
+    return { description: `${pluralize(device.openCount, "device")} open.`, empty: false };
+  }
+  if (device.runningCount === null) {
+    return staticState("device");
+  }
+  if (device.runningCount > 0) {
+    return { description: `${pluralize(device.runningCount, "device")} running.`, empty: false };
+  }
+  return { description: "No devices running.", empty: false };
 }
 
 export function buildRightPanelLauncherStates(input: {
@@ -267,6 +300,8 @@ export function buildRightPanelLauncherStates(input: {
   readonly checkoutMissing?: boolean;
   /** How many of each kind of media this thread made, or null while unknown. */
   readonly media?: Readonly<Record<OrchestrationMediaKind, number>> | null;
+  /** Open and running devices on this computer, or null while unknown/disabled. */
+  readonly device?: RightPanelLauncherDeviceInput | null;
 }): RightPanelLauncherStates {
   const checkoutMissing = input.checkoutMissing === true;
   return {
@@ -280,6 +315,7 @@ export function buildRightPanelLauncherStates(input: {
     pullRequest: pullRequestState(input.pullRequest ?? null),
     agents: agentsState(input.agents),
     media: mediaState(input.media ?? null),
+    device: deviceLauncherState(input.device ?? null),
   };
 }
 
@@ -305,10 +341,13 @@ export function useRightPanelLauncherStates(input: {
   readonly pullRequest?: RightPanelLauncherPullRequest | null;
   /** The thread's media counts, from the listing the Media tab shows. */
   readonly media?: Readonly<Record<OrchestrationMediaKind, number>> | null;
+  /** Open and running devices on this computer, from the route's existing device state. */
+  readonly device?: RightPanelLauncherDeviceInput | null;
 }): RightPanelLauncherStates | undefined {
   const { agents, enabled } = input;
   const pullRequest = input.pullRequest ?? null;
   const media = input.media ?? null;
+  const device = input.device ?? null;
   const gitStatus = useGitStatus({
     environmentId: enabled ? input.environmentId : null,
     cwd: enabled ? input.cwd : null,
@@ -328,11 +367,13 @@ export function useRightPanelLauncherStates(input: {
             pullRequest,
             checkoutMissing,
             media,
+            device,
           })
         : undefined,
     [
       agents,
       checkoutMissing,
+      device,
       diffHasExplicitTarget,
       enabled,
       media,

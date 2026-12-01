@@ -82,6 +82,67 @@ const AgentDeviceDaemonFile = Schema.Struct({
 const decodeDaemonFile = Schema.decodeUnknownEffect(Schema.fromJsonString(AgentDeviceDaemonFile));
 
 /**
+ * Records the environment properties Threadlines passed when starting the
+ * agent-device daemon (e.g. `iosRunnerDetach: false`), so an upgrade never
+ * adopts a pre-fix daemon whose environment still detaches iOS runners.
+ */
+const AgentDeviceDaemonEnvMarker = Schema.Struct({
+  pid: Schema.Int,
+  iosRunnerDetach: Schema.Boolean,
+});
+const decodeDaemonEnvMarker = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(AgentDeviceDaemonEnvMarker),
+);
+const encodeDaemonEnvMarker = Schema.encodeUnknownEffect(
+  Schema.fromJsonString(AgentDeviceDaemonEnvMarker),
+);
+
+/** Environment variables passed when starting Threadlines' agent-device daemon. */
+export const agentDeviceDaemonEnv = (
+  base: NodeJS.ProcessEnv,
+  stateDir: string,
+): NodeJS.ProcessEnv => ({
+  ...base,
+  AGENT_DEVICE_STATE_DIR: stateDir,
+  AGENT_DEVICE_DAEMON_SERVER_MODE: "http",
+  // No five-minute idle timeout: the server owns shutdown.
+  AGENT_DEVICE_DAEMON_IDLE_TIMEOUT_MS: "0",
+  // Stop iOS XCTest runners with the daemon instead of detaching them to PID 1
+  // (a detached xcodebuild runner lingers and can reboot a simulator on shutdown).
+  AGENT_DEVICE_IOS_RUNNER_DETACH: "0",
+  AGENT_DEVICE_NO_UPDATE_NOTIFIER: "1",
+  FORCE_COLOR: "0",
+  NO_COLOR: "1",
+});
+
+const PS_LSTART_LINE = /^\s*(\d+)\s+(\S+\s+\S+\s+\d+\s+\d+:\d+:\d+\s+\d+)\s+(.+)$/;
+
+/**
+ * Finds the live `launchd_sim` boot-instance identity for an iOS simulator UDID
+ * from `ps -axo pid=,lstart=,command=`. A reboot yields a new PID/start time.
+ */
+export const parseIosBootInstance = (psOutput: string, udid: string): string | null => {
+  const needle = `/coresimulator/devices/${udid.toLowerCase()}/data/var/run/launchd_bootstrap.plist`;
+  for (const line of psOutput.split(/\r?\n/)) {
+    if (!line.toLowerCase().includes(needle)) continue;
+    const match = PS_LSTART_LINE.exec(line);
+    if (!match) continue;
+    const command = match[3]!;
+    if (!/\blaunchd_sim\b/.test(command)) continue;
+    const lstart = match[2]!.trim().replace(/\s+/g, " ");
+    return `ios:${match[1]!}:${lstart}`;
+  }
+  return null;
+};
+
+/** Parses `/proc/sys/kernel/random/boot_id` from an Android emulator into a boot instance token. */
+export const parseAndroidBootInstance = (stdout: string): string | null => {
+  const trimmed = stdout.trim();
+  if (!/^[A-Za-z0-9-]{8,128}$/.test(trimmed)) return null;
+  return `android:${trimmed}`;
+};
+
+/**
  * The hub's startup line with `--require-token` (expo-device-hub 0.22.1,
  * `startupMessage` in its cli.mjs): `  Local:   http://localhost:<port>/?token=<token>`.
  * The token is 32 random bytes in base64url.
@@ -338,6 +399,7 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
   const restartDelayRef = yield* Ref.make(0);
   const hubStatePath = path.join(deviceStateDir(path, stateDir), "hub.json");
   const daemonFilePath = path.join(agentDeviceStateDir(path, stateDir), "daemon.json");
+  const daemonEnvMarkerPath = path.join(agentDeviceStateDir(path, stateDir), "daemon-env.json");
 
   const platformAvailability = Effect.fn("LocalDeviceHost.platformAvailability")(function* (
     platform: DevicePlatform,
@@ -654,17 +716,24 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
         );
 
   const daemonEnvironment = Effect.gen(function* () {
-    return {
-      ...(yield* currentHostEnvironment),
-      AGENT_DEVICE_STATE_DIR: agentDeviceStateDir(path, stateDir),
-      AGENT_DEVICE_DAEMON_SERVER_MODE: "http",
-      // No five-minute idle timeout: the server owns shutdown.
-      AGENT_DEVICE_DAEMON_IDLE_TIMEOUT_MS: "0",
-      AGENT_DEVICE_NO_UPDATE_NOTIFIER: "1",
-      FORCE_COLOR: "0",
-      NO_COLOR: "1",
-    } satisfies NodeJS.ProcessEnv;
+    return agentDeviceDaemonEnv(yield* currentHostEnvironment, agentDeviceStateDir(path, stateDir));
   });
+
+  const readDaemonEnvMarker = fs
+    .readFileString(daemonEnvMarkerPath)
+    .pipe(Effect.flatMap(decodeDaemonEnvMarker), Effect.option);
+
+  const writeDaemonEnvMarker = (pid: number | undefined) =>
+    pid === undefined
+      ? Effect.void
+      : encodeDaemonEnvMarker({ pid, iosRunnerDetach: false }).pipe(
+          Effect.flatMap((contents) =>
+            writeFileStringAtomically({ filePath: daemonEnvMarkerPath, contents }),
+          ),
+          services,
+          withPath,
+          Effect.ignore,
+        );
 
   const startAgentDeviceDaemon = Effect.fn("LocalDeviceHost.startAgentDeviceDaemon")(function* (
     entryPath: string,
@@ -681,24 +750,53 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
       return { baseUrl: `http://127.0.0.1:${file.httpPort}`, token: file.token, entryPath };
     };
     const existing = yield* readDaemonFile;
-    if (Option.isSome(existing) && existing.value.version !== AGENT_DEVICE_VERSION) {
-      // An earlier server's daemon on another pin: stop it with its own CLI and start ours.
-      yield* stopAgentDeviceDaemon;
-    } else if (Option.isSome(existing)) {
-      const alive = yield* httpClient
-        .pipe(HttpClient.withScope)
-        .get(`http://127.0.0.1:${existing.value.httpPort}/health`)
-        .pipe(
-          Effect.timeout(Duration.seconds(2)),
-          Effect.flatMap((response) =>
-            response.arrayBuffer.pipe(Effect.as(response.status === 200)),
-          ),
-          Effect.scoped,
-          Effect.orElseSucceed(() => false),
-        );
-      if (alive) return toEndpoint(existing.value);
-      yield* fs.remove(daemonFilePath, { force: true }).pipe(Effect.ignore);
+    let replacedPid: number | undefined;
+    if (Option.isSome(existing)) {
+      const marker = yield* readDaemonEnvMarker;
+      const envMatches =
+        existing.value.pid !== undefined &&
+        Option.isSome(marker) &&
+        marker.value.pid === existing.value.pid &&
+        marker.value.iosRunnerDetach === false;
+      if (existing.value.version !== AGENT_DEVICE_VERSION || !envMatches) {
+        // An earlier server's daemon on another pin or pre-fix env: confirm it stopped
+        // before launching a replacement, so we never certify the old PID with our marker.
+        replacedPid = existing.value.pid;
+        const stopped = yield* stopAgentDeviceDaemon();
+        if (!stopped) {
+          return yield* new DeviceHost.DeviceHostError({
+            step: "restarting agent tools",
+            detail: `An older agent-device daemon did not stop cleanly. Its log is in ${agentDeviceStateDir(path, stateDir)}.`,
+          });
+        }
+      } else {
+        const alive = yield* httpClient
+          .pipe(HttpClient.withScope)
+          .get(`http://127.0.0.1:${existing.value.httpPort}/health`)
+          .pipe(
+            Effect.timeout(Duration.seconds(2)),
+            Effect.flatMap((response) =>
+              response.arrayBuffer.pipe(Effect.as(response.status === 200)),
+            ),
+            Effect.scoped,
+            Effect.orElseSucceed(() => false),
+          );
+        if (alive) return toEndpoint(existing.value);
+        yield* fs.remove(daemonFilePath, { force: true }).pipe(Effect.ignore);
+        yield* fs.remove(daemonEnvMarkerPath, { force: true }).pipe(Effect.ignore);
+      }
     }
+    const acceptStarted = (file: typeof AgentDeviceDaemonFile.Type) =>
+      Effect.gen(function* () {
+        if (replacedPid !== undefined && file.pid === replacedPid) {
+          return yield* new DeviceHost.DeviceHostError({
+            step: "restarting agent tools",
+            detail: `agent-device reused the previous daemon (pid ${replacedPid}) instead of starting a new one.`,
+          });
+        }
+        yield* writeDaemonEnvMarker(file.pid);
+        return toEndpoint(file);
+      });
     // agent-device has no `daemon start`; `devices` is the cheapest command that starts and awaits it.
     const runResult = yield* runner
       .run({
@@ -711,7 +809,9 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
       .pipe(Effect.result);
     // Discovery may fail after startup; a published endpoint is enough.
     const started = yield* readDaemonFile;
-    if (Option.isSome(started)) return toEndpoint(started.value);
+    if (Option.isSome(started)) {
+      return yield* acceptStarted(started.value);
+    }
     if (runResult._tag === "Failure") {
       return yield* hostError("starting agent tools")(runResult.failure);
     }
@@ -730,7 +830,9 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
     const deadline = (yield* Clock.currentTimeMillis) + DAEMON_READY_TIMEOUT_MS;
     while (true) {
       const file = yield* readDaemonFile;
-      if (Option.isSome(file)) return toEndpoint(file.value);
+      if (Option.isSome(file)) {
+        return yield* acceptStarted(file.value);
+      }
       if ((yield* Clock.currentTimeMillis) > deadline) {
         return yield* new DeviceHost.DeviceHostError({
           step: "starting agent tools",
@@ -747,54 +849,62 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
    * possibly on an older pin). True once no daemon runs for this state
    * folder; false when one may still be running.
    */
-  const stopAgentDeviceDaemon: Effect.Effect<boolean> = Effect.gen(function* () {
-    const recorded = yield* readDaemonFile;
-    if (Option.isNone(recorded)) {
-      setOwnDeviceToolPort("agent", null);
-      return true;
-    }
-    const pid = recorded.value.pid;
-    const forget = Effect.gen(function* () {
-      setOwnDeviceToolPort("agent", null, recorded.value.httpPort);
-      yield* fs.remove(daemonFilePath, { force: true }).pipe(Effect.ignore);
-      return true;
-    });
-    if (pid !== undefined && !(yield* isProcessAlive(pid))) return yield* forget;
-    const entryPath = yield* installedAgentDeviceEntry(stateDir, [
-      ...(recorded.value.version ? [recorded.value.version] : []),
-      AGENT_DEVICE_VERSION,
-    ]).pipe(withPath, services);
-    if (!entryPath) return false;
-    const result = yield* Effect.scoped(
-      Effect.gen(function* () {
-        const node = yield* leaseDeviceNode(stateDir).pipe(services, withPath);
-        return yield* runner.run({
-          command: node.node,
-          args: [entryPath, "daemon", "stop", "--state-dir", agentDeviceStateDir(path, stateDir)],
-          env: { ...(yield* currentHostEnvironment), AGENT_DEVICE_NO_UPDATE_NOTIFIER: "1" },
-          timeout: Duration.seconds(10),
-          timeoutBehavior: "timedOutResult",
-        });
-      }),
-    ).pipe(Effect.option);
-    // The CLI's word is not enough: the daemon is stopped once its pid is gone.
-    if (pid === undefined) {
-      if (Option.isNone(result) || result.value.code !== 0) return false;
-    } else {
-      const deadline = (yield* Clock.currentTimeMillis) + 5_000;
-      while (yield* isProcessAlive(pid)) {
-        if ((yield* Clock.currentTimeMillis) > deadline) {
-          yield* Effect.logWarning("agent-device daemon did not stop", {
-            pid,
-            exitCode: Option.isSome(result) ? result.value.code : null,
-          });
-          return false;
-        }
-        yield* Effect.sleep(Duration.millis(100));
+  const stopAgentDeviceDaemon = (options?: {
+    readonly timeoutMs?: number;
+  }): Effect.Effect<boolean> =>
+    Effect.gen(function* () {
+      const recorded = yield* readDaemonFile;
+      if (Option.isNone(recorded)) {
+        setOwnDeviceToolPort("agent", null);
+        yield* fs.remove(daemonEnvMarkerPath, { force: true }).pipe(Effect.ignore);
+        return true;
       }
-    }
-    return yield* forget;
-  }).pipe(Effect.orElseSucceed(() => false));
+      const pid = recorded.value.pid;
+      const forget = Effect.gen(function* () {
+        setOwnDeviceToolPort("agent", null, recorded.value.httpPort);
+        yield* fs.remove(daemonFilePath, { force: true }).pipe(Effect.ignore);
+        yield* fs.remove(daemonEnvMarkerPath, { force: true }).pipe(Effect.ignore);
+        return true;
+      });
+      if (pid !== undefined && !(yield* isProcessAlive(pid))) return yield* forget;
+      const entryPath = yield* installedAgentDeviceEntry(stateDir, [
+        ...(recorded.value.version ? [recorded.value.version] : []),
+        AGENT_DEVICE_VERSION,
+      ]).pipe(withPath, services);
+      if (!entryPath) return false;
+      const totalBudgetMs = options?.timeoutMs ?? 15_000;
+      const overallDeadline = (yield* Clock.currentTimeMillis) + totalBudgetMs;
+      const cliTimeoutMs = Math.max(500, Math.min(10_000, Math.floor(totalBudgetMs * 0.75)));
+      const result = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const node = yield* leaseDeviceNode(stateDir).pipe(services, withPath);
+          return yield* runner.run({
+            command: node.node,
+            args: [entryPath, "daemon", "stop", "--state-dir", agentDeviceStateDir(path, stateDir)],
+            env: { ...(yield* currentHostEnvironment), AGENT_DEVICE_NO_UPDATE_NOTIFIER: "1" },
+            timeout: Duration.millis(cliTimeoutMs),
+            timeoutBehavior: "timedOutResult",
+          });
+        }),
+      ).pipe(Effect.option);
+      // The CLI's word is not enough: the daemon is stopped once its pid is gone.
+      if (pid === undefined) {
+        if (Option.isNone(result) || result.value.code !== 0) return false;
+      } else {
+        const deadline = Math.min(overallDeadline, (yield* Clock.currentTimeMillis) + 5_000);
+        while (yield* isProcessAlive(pid)) {
+          if ((yield* Clock.currentTimeMillis) > deadline) {
+            yield* Effect.logWarning("agent-device daemon did not stop", {
+              pid,
+              exitCode: Option.isSome(result) ? result.value.code : null,
+            });
+            return false;
+          }
+          yield* Effect.sleep(Duration.millis(100));
+        }
+      }
+      return yield* forget;
+    }).pipe(Effect.orElseSucceed(() => false));
 
   const serveSimHelpers = Effect.fn("LocalDeviceHost.serveSimHelpers")(function* (
     hubTool: DeviceToolPaths,
@@ -958,7 +1068,10 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
     ),
   );
 
-  const releaseAgentSession: DeviceHost.DeviceHost["Service"]["releaseAgentSession"] = (session) =>
+  const releaseAgentSession: DeviceHost.DeviceHost["Service"]["releaseAgentSession"] = (
+    session,
+    options,
+  ) =>
     Effect.gen(function* () {
       const file = yield* readDaemonFile;
       // No daemon for this state folder, or its process is gone: its sessions went with it.
@@ -966,6 +1079,7 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
       if (file.value.pid !== undefined && !(yield* isProcessAlive(file.value.pid))) {
         setOwnDeviceToolPort("agent", null, file.value.httpPort);
         yield* fs.remove(daemonFilePath, { force: true }).pipe(Effect.ignore);
+        yield* fs.remove(daemonEnvMarkerPath, { force: true }).pipe(Effect.ignore);
         yield* Ref.update(runningRef, (running) =>
           running ? { ...running, agentDevice: null } : running,
         );
@@ -976,10 +1090,7 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
         baseUrl: `http://127.0.0.1:${file.value.httpPort}`,
         token: file.value.token,
       };
-      return yield* releaseAgentDeviceSession(
-        httpClient,
-        endpoint,
-      )(session).pipe(
+      return yield* releaseAgentDeviceSession(httpClient, endpoint)(session, options).pipe(
         Effect.as(true),
         Effect.catch((cause) =>
           Effect.logWarning("Could not end the agent-device session", { session, cause }).pipe(
@@ -989,35 +1100,114 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
       );
     });
 
-  const stopAgent: DeviceHost.DeviceHost["Service"]["stopAgent"] = startLock.withPermits(1)(
+  const inspectBootInstance: DeviceHost.DeviceHost["Service"]["inspectBootInstance"] = (device) =>
     Effect.gen(function* () {
-      const stopped = yield* stopAgentDeviceDaemon;
-      yield* Ref.update(runningRef, (running) =>
-        running ? { ...running, agentDevice: null } : running,
+      if (device.platform === "ios") {
+        if (hostPlatform !== "darwin") return { status: "unknown" } as const;
+        const result = yield* runner
+          .run({
+            command: "ps",
+            args: ["-axo", "pid=,lstart=,command="],
+            timeout: Duration.seconds(5),
+            timeoutBehavior: "timedOutResult",
+            maxOutputBytes: 16 * 1024 * 1024,
+          })
+          .pipe(Effect.option);
+        if (Option.isNone(result) || result.value.timedOut || result.value.code !== 0) {
+          return { status: "unknown" } as const;
+        }
+        const instance = parseIosBootInstance(result.value.stdout, device.id);
+        return instance !== null
+          ? ({ status: "booted", instance } as const)
+          : ({ status: "off" } as const);
+      }
+      const result = yield* run(
+        "adb",
+        ["-s", device.id, "shell", "cat", "/proc/sys/kernel/random/boot_id"],
+        { timeoutMs: 5_000 },
       );
-      return stopped;
-    }),
-  );
+      if (result.code === 0) {
+        const instance = parseAndroidBootInstance(result.stdout);
+        return instance !== null
+          ? ({ status: "booted", instance } as const)
+          : ({ status: "unknown" } as const);
+      }
+      // Treat transient ADB offline/closed transports as unknown so a live emulator
+      // is never dropped from ownership tracking while reconnecting.
+      if (/device .* not found|no devices/i.test(`${result.stderr}\n${result.stdout}`)) {
+        return { status: "off" } as const;
+      }
+      return { status: "unknown" } as const;
+    });
 
-  const stop: DeviceHost.DeviceHost["Service"]["stop"] = startLock.withPermits(1)(
+  const shutdownOwnedDevice: DeviceHost.DeviceHost["Service"]["shutdownOwnedDevice"] = (
+    device,
+    options,
+  ) =>
     Effect.gen(function* () {
-      const running = yield* Ref.getAndSet(runningRef, null);
-      // Hub cleanup waits for its exit; it must not strand the detached agent daemon.
-      yield* Effect.all(
-        [
-          // No hub of ours: one an earlier run left may still be recorded, so reap it
-          // rather than forget its pid.
-          running
-            ? stopHub(running.hub).pipe(
-                Effect.andThen(fs.remove(hubStatePath, { force: true }).pipe(Effect.ignore)),
-              )
-            : reapStaleHub,
-          stopAgentDeviceDaemon,
-        ],
-        { concurrency: "unbounded", discard: true },
-      );
-    }),
-  );
+      const deadline = (yield* Clock.currentTimeMillis) + (options?.timeoutMs ?? 15_000);
+      const live = yield* inspectBootInstance({ id: device.id, platform: device.platform });
+      if (live.status === "off") return "already_off" as const;
+      if (live.status === "unknown") return "failed" as const;
+      if (live.instance !== device.bootInstance) return "ownership_mismatch" as const;
+
+      const remaining = () =>
+        Clock.currentTimeMillis.pipe(Effect.map((now) => Math.max(0, deadline - now)));
+      const budgetMs = yield* remaining();
+      if (budgetMs <= 0) return "failed" as const;
+
+      const ready = yield* current;
+      if (ready !== null) {
+        const hubShutdown = yield* ready.devices
+          .shutdown({ id: device.id, platform: device.platform }, { timeoutMs: budgetMs })
+          .pipe(Effect.result);
+        if (hubShutdown._tag === "Success") return "shut_down" as const;
+        const post = yield* inspectBootInstance({ id: device.id, platform: device.platform });
+        return post.status === "off" ? ("already_off" as const) : ("failed" as const);
+      }
+
+      // No hub running (startup recovery or "Use devices" off): shut down directly
+      // without booting the hub just to clean up an orphaned simulator or emulator.
+      const direct =
+        device.platform === "ios"
+          ? yield* run("xcrun", ["simctl", "shutdown", device.id], { timeoutMs: budgetMs })
+          : yield* run("adb", ["-s", device.id, "emu", "kill"], { timeoutMs: budgetMs });
+      if (direct.code === 0) return "shut_down" as const;
+      const post = yield* inspectBootInstance({ id: device.id, platform: device.platform });
+      return post.status === "off" ? ("already_off" as const) : ("failed" as const);
+    });
+
+  const stopAgent: DeviceHost.DeviceHost["Service"]["stopAgent"] = (options) =>
+    startLock.withPermits(1)(
+      Effect.gen(function* () {
+        const stopped = yield* stopAgentDeviceDaemon(options);
+        yield* Ref.update(runningRef, (running) =>
+          running ? { ...running, agentDevice: null } : running,
+        );
+        return stopped;
+      }),
+    );
+
+  const stop: DeviceHost.DeviceHost["Service"]["stop"] = (options) =>
+    startLock.withPermits(1)(
+      Effect.gen(function* () {
+        const running = yield* Ref.getAndSet(runningRef, null);
+        // Hub cleanup waits for its exit; it must not strand the detached agent daemon.
+        yield* Effect.all(
+          [
+            // No hub of ours: one an earlier run left may still be recorded, so reap it
+            // rather than forget its pid.
+            running
+              ? stopHub(running.hub).pipe(
+                  Effect.andThen(fs.remove(hubStatePath, { force: true }).pipe(Effect.ignore)),
+                )
+              : reapStaleHub,
+            stopAgentDeviceDaemon(options),
+          ],
+          { concurrency: "unbounded", discard: true },
+        );
+      }),
+    );
 
   /**
    * Installs the pinned version (a repair when its files went missing). The
@@ -1040,11 +1230,11 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
       if (!running?.agentDevice) return;
       const daemon = yield* readDaemonFile;
       if (Option.isSome(daemon) && daemon.value.version === AGENT_DEVICE_VERSION) return;
-      yield* stopAgent;
+      yield* stopAgent();
       yield* ensureAgentReady(() => Effect.void);
     });
 
-  yield* Effect.addFinalizer(() => stop);
+  yield* Effect.addFinalizer(() => stop({ timeoutMs: 2_000 }));
   // A hub an earlier run left behind holds a token nobody has any more: stop it now.
   yield* reapStaleHub.pipe(Effect.forkDetach);
 
@@ -1057,6 +1247,8 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
     current,
     releaseAgentSession,
     stopAgent,
+    inspectBootInstance,
+    shutdownOwnedDevice,
     stop,
   });
 });

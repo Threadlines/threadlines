@@ -21,23 +21,38 @@ const unused = Effect.die("not used in this test");
 
 /**
  * A host whose one simulator boots when asked, recording the agent sessions it
- * ends. With `bootGate`, booting signals `started` and waits for the gate.
+ * ends and the owned devices it shuts down. With `bootGate`, booting signals
+ * `started` and waits for the gate.
  */
 const fakeHost = (
   released: Array<string>,
   bootGate?: { readonly started: Deferred.Deferred<void>; readonly gate: Deferred.Deferred<void> },
   readyGate?: { readonly started: Deferred.Deferred<void>; readonly gate: Deferred.Deferred<void> },
+  options?: {
+    readonly initialBooted?: boolean;
+    readonly shutdowns?: Array<{ id: string; bootInstance?: string }>;
+    readonly shutdownOutcome?: DeviceHost.OwnedDeviceShutdownOutcome;
+    readonly shutdownGate?: {
+      readonly started: Deferred.Deferred<void>;
+      readonly gate: Deferred.Deferred<void>;
+    };
+    readonly attachError?: boolean;
+    readonly liveInstanceOverride?: () => DeviceHost.BootInstanceInspection | undefined;
+  },
 ) => {
+  let bootCounter = options?.initialBooted ? 1 : 0;
+  let liveInstance: string | null = options?.initialBooted ? "ios:100:boot-1" : null;
   const device: { current: DeviceSummary } = {
     current: {
       id: "SIM-1",
       platform: "ios",
       name: "iPhone",
       version: "iOS 27.2",
-      booted: false,
+      booted: options?.initialBooted ?? false,
       physical: false,
     },
   };
+  const shutdowns = options?.shutdowns ?? [];
   const ready: DeviceHost.DeviceHostReady = {
     nodePath: process.execPath,
     hub: { origin: "http://127.0.0.1:1", token: "token" },
@@ -53,11 +68,31 @@ const fakeHost = (
             yield* Deferred.succeed(bootGate.started, undefined);
             yield* Deferred.await(bootGate.gate);
           }
+          bootCounter += 1;
+          liveInstance = `ios:${100 + bootCounter}:boot-${bootCounter}`;
           device.current = { ...device.current, booted: true };
-          return target.id;
+          return { id: target.id, initiatedByThreadlines: true };
         }),
-      attach: () => Effect.void,
-      shutdown: () => unused,
+      attach: () =>
+        options?.attachError
+          ? Effect.fail(
+              new (class extends Error {
+                readonly _tag = "DeviceOperationError" as const;
+                readonly operation = "attach";
+                readonly reason = "request_failed" as const;
+              })("attach failed") as never,
+            )
+          : Effect.void,
+      shutdown: (target) =>
+        Effect.gen(function* () {
+          if (options?.shutdownGate) {
+            yield* Deferred.succeed(options.shutdownGate.started, undefined);
+            yield* Deferred.await(options.shutdownGate.gate);
+          }
+          shutdowns.push({ id: target.id });
+          liveInstance = null;
+          device.current = { ...device.current, booted: false };
+        }),
       screenshot: () => unused,
     },
     run: () => Effect.succeed({ stdout: "", stderr: "", code: 0 }),
@@ -83,8 +118,43 @@ const fakeHost = (
         : Effect.succeed(ready),
     current: Effect.succeed(ready),
     releaseAgentSession: (session) => Effect.sync(() => released.push(session) > 0),
-    stop: Effect.void,
-    stopAgent: Effect.succeed(true),
+    inspectBootInstance: () =>
+      Effect.sync(() => {
+        const overridden = options?.liveInstanceOverride?.();
+        if (overridden !== undefined) return overridden;
+        return liveInstance !== null
+          ? ({ status: "booted", instance: liveInstance } as const)
+          : ({ status: "off" } as const);
+      }),
+    shutdownOwnedDevice: (target) =>
+      Effect.gen(function* () {
+        if (options?.shutdownGate) {
+          yield* Deferred.succeed(options.shutdownGate.started, undefined);
+          yield* Deferred.await(options.shutdownGate.gate);
+        }
+        if (options?.shutdownOutcome) {
+          if (options.shutdownOutcome === "shut_down") {
+            shutdowns.push({ id: target.id, bootInstance: target.bootInstance });
+            liveInstance = null;
+            device.current = { ...device.current, booted: false };
+          }
+          return options.shutdownOutcome;
+        }
+        const inspected =
+          options?.liveInstanceOverride?.() ??
+          (liveInstance !== null
+            ? ({ status: "booted", instance: liveInstance } as const)
+            : ({ status: "off" } as const));
+        if (inspected.status === "off") return "already_off" as const;
+        if (inspected.status === "unknown") return "failed" as const;
+        if (inspected.instance !== target.bootInstance) return "ownership_mismatch" as const;
+        shutdowns.push({ id: target.id, bootInstance: target.bootInstance });
+        liveInstance = null;
+        device.current = { ...device.current, booted: false };
+        return "shut_down" as const;
+      }),
+    stop: () => Effect.void,
+    stopAgent: () => Effect.succeed(true),
   });
 };
 
@@ -93,46 +163,80 @@ const settingsLayer = Layer.mock(ServerSettingsService)({
   streamChanges: Stream.never,
 });
 
+const agentSettingsLayer = Layer.mock(ServerSettingsService)({
+  getSettings: Effect.succeed({ enableDevices: true, agentDeviceAccess: true } as never),
+  streamChanges: Stream.never,
+});
+
 describe("DeviceService claims", () => {
-  it.live("records a session before it is open, reloads it after a restart, and ends it", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const base = yield* fs.makeTempDirectoryScoped({ prefix: "tl-device-claims-" });
-      const released: Array<string> = [];
-      const layer = Layer.mergeAll(
-        fakeHost(released),
-        settingsLayer,
-        ServerConfig.layerTest(process.cwd(), base),
-      );
-      const claimsPath = path.join(base, "userdata", "device", "claims.json");
+  it.live(
+    "reloads user-booted claims across restart, and shuts down Threadlines-booted devices on clean exit",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const base = yield* fs.makeTempDirectoryScoped({ prefix: "tl-device-claims-" });
+        const released: Array<string> = [];
+        const shutdowns: Array<{ id: string; bootInstance?: string }> = [];
+        const userBootedLayer = Layer.mergeAll(
+          fakeHost(released, undefined, undefined, { initialBooted: true, shutdowns }),
+          settingsLayer,
+          ServerConfig.layerTest(process.cwd(), base),
+        );
+        const claimsPath = path.join(base, "userdata", "device", "claims.json");
 
-      // First server: the user opens a simulator that was off.
-      const session = yield* Effect.scoped(
-        Effect.gen(function* () {
-          const service = yield* DeviceService.make;
-          return yield* service.open({ threadId, deviceId: "SIM-1", platform: "ios" }, "user");
-        }),
-      ).pipe(Effect.provide(layer));
-      expect(session).toMatchObject({
-        deviceId: "SIM-1",
-        bootedByThreadlines: true,
-        openedBy: "user",
-      });
-      expect(yield* fs.readFileString(claimsPath)).toContain("SIM-1");
+        // User-booted simulator: clean exit leaves it running and preserves its claim.
+        const session = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const service = yield* DeviceService.make;
+            return yield* service.open({ threadId, deviceId: "SIM-1", platform: "ios" }, "user");
+          }),
+        ).pipe(Effect.provide(userBootedLayer));
+        expect(session).toMatchObject({
+          deviceId: "SIM-1",
+          bootedByThreadlines: false,
+          openedBy: "user",
+        });
+        expect(shutdowns).toEqual([]);
+        expect(yield* fs.readFileString(claimsPath)).toContain("SIM-1");
 
-      // Next server: the claim is a session again, and releasing the thread ends it.
-      yield* Effect.scoped(
-        Effect.gen(function* () {
-          const service = yield* DeviceService.make;
-          expect((yield* service.state).sessions).toEqual([session]);
-          yield* service.releaseThread(threadId);
-          expect((yield* service.state).sessions).toEqual([]);
-        }),
-      ).pipe(Effect.provide(layer));
-      expect(released).toEqual([agentDeviceSession(threadId, "SIM-1")]);
-      expect(yield* fs.readFileString(claimsPath)).not.toContain("SIM-1");
-    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+        // Next server: the claim is a session again, and releasing the thread ends it.
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const service = yield* DeviceService.make;
+            expect((yield* service.state).sessions).toEqual([session]);
+            yield* service.releaseThread(threadId);
+            expect((yield* service.state).sessions).toEqual([]);
+          }),
+        ).pipe(Effect.provide(userBootedLayer));
+        expect(released).toEqual([agentDeviceSession(threadId, "SIM-1")]);
+        expect(yield* fs.readFileString(claimsPath)).not.toContain("SIM-1");
+
+        // Threadlines-booted simulator: clean exit shuts it down and clears its claim and ledger.
+        const ownedBase = yield* fs.makeTempDirectoryScoped({ prefix: "tl-device-owned-exit-" });
+        const ownedShutdowns: Array<{ id: string; bootInstance?: string }> = [];
+        const ownedLayer = Layer.mergeAll(
+          fakeHost([], undefined, undefined, { initialBooted: false, shutdowns: ownedShutdowns }),
+          settingsLayer,
+          ServerConfig.layerTest(process.cwd(), ownedBase),
+        );
+        const ownedSession = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const service = yield* DeviceService.make;
+            const opened = yield* service.open(
+              { threadId, deviceId: "SIM-1", platform: "ios" },
+              "user",
+            );
+            expect((yield* service.state).bootedByThreadlinesIds).toEqual(["SIM-1"]);
+            return opened;
+          }),
+        ).pipe(Effect.provide(ownedLayer));
+        expect(ownedSession.bootedByThreadlines).toBe(true);
+        expect(ownedShutdowns).toEqual([{ id: "SIM-1", bootInstance: "ios:101:boot-1" }]);
+        expect(
+          yield* fs.readFileString(path.join(ownedBase, "userdata", "device", "claims.json")),
+        ).not.toContain("SIM-1");
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
   it.live("keeps unconfirmed daemon releases on pendingReleases and retries on next startup", () =>
@@ -185,12 +289,14 @@ describe("DeviceService claims", () => {
             attempts.push(session);
             return confirmRelease;
           }),
-        stop: Effect.void,
-        stopAgent: Effect.succeed(true),
+        inspectBootInstance: () => Effect.succeed({ status: "booted", instance: "ios:1:boot" }),
+        shutdownOwnedDevice: () => Effect.succeed("already_off"),
+        stop: () => Effect.void,
+        stopAgent: () => Effect.succeed(true),
       });
       const layer = Layer.mergeAll(
         host,
-        settingsLayer,
+        agentSettingsLayer,
         ServerConfig.layerTest(process.cwd(), base),
       );
 
@@ -209,6 +315,7 @@ describe("DeviceService claims", () => {
         version: 1,
         claims: [],
         pendingReleases: [expectedSession],
+        pendingReleaseDevices: { [expectedSession]: "SIM-1" },
       });
 
       confirmRelease = true;
@@ -269,8 +376,10 @@ describe("DeviceService claims", () => {
           ensureReady: () => unused,
           current: Effect.succeed(null),
           releaseAgentSession: () => Effect.succeed(true),
-          stop: Effect.void,
-          stopAgent: Effect.succeed(false),
+          inspectBootInstance: () => Effect.succeed({ status: "off" }),
+          shutdownOwnedDevice: () => Effect.succeed("already_off"),
+          stop: () => Effect.void,
+          stopAgent: () => Effect.succeed(false),
         });
         const layer = Layer.mergeAll(
           host,
@@ -299,39 +408,421 @@ describe("DeviceService claims", () => {
 });
 
 describe("DeviceService release during an open", () => {
-  it.live("a thread put away while its device boots keeps no claim", () =>
+  it.live(
+    "a thread put away while its device boots keeps no claim, while boot ownership is still tracked",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const base = yield* fs.makeTempDirectoryScoped({ prefix: "tl-device-release-" });
+        const bootGate = {
+          started: yield* Deferred.make<void>(),
+          gate: yield* Deferred.make<void>(),
+        };
+        const shutdowns: Array<{ id: string; bootInstance?: string }> = [];
+        const layer = Layer.mergeAll(
+          fakeHost([], bootGate, undefined, { shutdowns }),
+          settingsLayer,
+          ServerConfig.layerTest(process.cwd(), base),
+        );
+        const claimsPath = path.join(base, "userdata", "device", "claims.json");
+
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const service = yield* DeviceService.make;
+            const opening = yield* service
+              .open({ threadId, deviceId: "SIM-1", platform: "ios" }, "agent")
+              .pipe(Effect.forkScoped);
+            yield* Deferred.await(bootGate.started);
+            yield* service.releaseThread(threadId);
+            yield* Deferred.succeed(bootGate.gate, undefined);
+            const result = yield* Fiber.join(opening).pipe(Effect.flip);
+            expect(result._tag).toBe("DeviceHostUnavailableError");
+            expect((yield* service.state).sessions).toEqual([]);
+            // The boot itself is still accounted for so the reaper/exit shuts it down.
+            expect((yield* service.state).bootedByThreadlinesIds).toEqual(["SIM-1"]);
+          }),
+        ).pipe(Effect.provide(layer));
+        expect(shutdowns).toEqual([{ id: "SIM-1", bootInstance: "ios:101:boot-1" }]);
+        const claims = yield* fs.readFileString(claimsPath).pipe(Effect.orElseSucceed(() => ""));
+        expect(claims).not.toContain("SIM-1");
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+});
+
+describe("DeviceService auto-shutdown", () => {
+  it.live("records boot ownership even if stream attach fails after boot", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const base = yield* fs.makeTempDirectoryScoped({ prefix: "tl-device-release-" });
-      const bootGate = {
-        started: yield* Deferred.make<void>(),
-        gate: yield* Deferred.make<void>(),
-      };
+      const base = yield* fs.makeTempDirectoryScoped({ prefix: "tl-device-attach-fail-" });
+      const shutdowns: Array<{ id: string; bootInstance?: string }> = [];
       const layer = Layer.mergeAll(
-        fakeHost([], bootGate),
+        fakeHost([], undefined, undefined, { attachError: true, shutdowns }),
         settingsLayer,
         ServerConfig.layerTest(process.cwd(), base),
       );
-      const claimsPath = path.join(base, "userdata", "device", "claims.json");
-
       yield* Effect.scoped(
         Effect.gen(function* () {
           const service = yield* DeviceService.make;
-          const opening = yield* service
-            .open({ threadId, deviceId: "SIM-1", platform: "ios" }, "agent")
-            .pipe(Effect.forkScoped);
-          yield* Deferred.await(bootGate.started);
-          yield* service.releaseThread(threadId);
-          yield* Deferred.succeed(bootGate.gate, undefined);
-          const result = yield* Fiber.join(opening).pipe(Effect.flip);
-          expect(result._tag).toBe("DeviceHostUnavailableError");
+          const failure = yield* service
+            .open({ threadId, deviceId: "SIM-1", platform: "ios" }, "user")
+            .pipe(Effect.flip);
+          expect(failure._tag).toBe("DeviceOperationError");
           expect((yield* service.state).sessions).toEqual([]);
+          expect((yield* service.state).bootedByThreadlinesIds).toEqual(["SIM-1"]);
         }),
       ).pipe(Effect.provide(layer));
-      const claims = yield* fs.readFileString(claimsPath).pipe(Effect.orElseSucceed(() => ""));
-      expect(claims).not.toContain("SIM-1");
+      expect(shutdowns).toEqual([{ id: "SIM-1", bootInstance: "ios:101:boot-1" }]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live("protects open viewers and active turns, then reaps once both are gone", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const base = yield* fs.makeTempDirectoryScoped({ prefix: "tl-device-reap-" });
+      const shutdowns: Array<{ id: string; bootInstance?: string }> = [];
+      const layer = Layer.mergeAll(
+        fakeHost([], undefined, undefined, { shutdowns }),
+        agentSettingsLayer,
+        ServerConfig.layerTest(process.cwd(), base),
+      );
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const service = yield* DeviceService.makeWithOptions({ idleShutdownMs: 40 });
+          yield* service.open({ threadId, deviceId: "SIM-1", platform: "ios" }, "agent");
+
+          // Two viewers open: stays alive past idle threshold even when no turn is running.
+          const viewer1 = yield* Effect.scoped(
+            Effect.gen(function* () {
+              yield* service.acquireChannel("SIM-1");
+              const viewer2 = yield* Effect.scoped(
+                Effect.gen(function* () {
+                  yield* service.acquireChannel("SIM-1");
+                  yield* Effect.sleep("60 millis");
+                  yield* service.reapIdleBootedDevices(() => Effect.succeed(false));
+                  expect(shutdowns).toEqual([]);
+                }),
+              );
+              void viewer2;
+              // First viewer still watching after second disconnected.
+              yield* Effect.sleep("60 millis");
+              yield* service.reapIdleBootedDevices(() => Effect.succeed(false));
+              expect(shutdowns).toEqual([]);
+            }),
+          );
+          void viewer1;
+
+          // All viewers gone, but claiming thread has an active turn: stays alive.
+          yield* Effect.sleep("60 millis");
+          yield* service.reapIdleBootedDevices(() => Effect.succeed(true));
+          expect(shutdowns).toEqual([]);
+
+          // Active turn finishes: full idle window runs, then reaper shuts it down.
+          yield* service.touchThreadDevices(threadId);
+          yield* service.reapIdleBootedDevices(() => Effect.succeed(false));
+          expect(shutdowns).toEqual([]);
+          yield* Effect.sleep("60 millis");
+          yield* service.reapIdleBootedDevices(() => Effect.succeed(false));
+          expect(shutdowns).toEqual([{ id: "SIM-1", bootInstance: "ios:101:boot-1" }]);
+          expect((yield* service.state).sessions).toEqual([]);
+          expect((yield* service.state).bootedByThreadlinesIds).toEqual([]);
+        }),
+      ).pipe(Effect.provide(layer));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live("never shuts down an externally rebooted simulator on boot-instance mismatch", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const base = yield* fs.makeTempDirectoryScoped({ prefix: "tl-device-mismatch-" });
+      const shutdowns: Array<{ id: string; bootInstance?: string }> = [];
+      let bootedExternally = false;
+      const layer = Layer.mergeAll(
+        fakeHost([], undefined, undefined, {
+          shutdowns,
+          liveInstanceOverride: () =>
+            bootedExternally ? { status: "booted", instance: "ios:999:xcode-reboot" } : undefined,
+        }),
+        settingsLayer,
+        ServerConfig.layerTest(process.cwd(), base),
+      );
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const service = yield* DeviceService.makeWithOptions({ idleShutdownMs: 25 });
+          yield* service.open({ threadId, deviceId: "SIM-1", platform: "ios" }, "user");
+          expect((yield* service.state).bootedByThreadlinesIds).toEqual(["SIM-1"]);
+          // Developer shuts down and reboots SIM-1 in Xcode: different bootInstance.
+          bootedExternally = true;
+          yield* Effect.sleep("40 millis");
+          yield* service.reapIdleBootedDevices(() => Effect.succeed(false));
+          expect(shutdowns).toEqual([]);
+          expect((yield* service.state).bootedByThreadlinesIds).toEqual([]);
+          // Ownership was dropped without closing the developer's active session.
+          expect((yield* service.state).sessions).toHaveLength(1);
+        }),
+      ).pipe(Effect.provide(layer));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live(
+    "does not reap when a turn starts while the projection check is in flight, and clears stale pendingReleases on reopen",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const base = yield* fs.makeTempDirectoryScoped({ prefix: "tl-device-turn-race-" });
+        const shutdowns: Array<{ id: string; bootInstance?: string }> = [];
+        let confirmRelease = false;
+        const releaseCalls: Array<string> = [];
+        let liveInstance: string | null = null;
+        const device: { current: DeviceSummary } = {
+          current: {
+            id: "SIM-1",
+            platform: "ios",
+            name: "iPhone",
+            version: "iOS 27.2",
+            booted: false,
+            physical: false,
+          },
+        };
+        const ready: DeviceHost.DeviceHostReady = {
+          nodePath: process.execPath,
+          hub: { origin: "http://127.0.0.1:1", token: "token" },
+          devices: {
+            list: Effect.sync(() => ({
+              devices: [device.current],
+              detail: undefined,
+              incompletePlatforms: [],
+            })),
+            boot: (target) =>
+              Effect.sync(() => {
+                liveInstance = "ios:301:boot-1";
+                device.current = { ...device.current, booted: true };
+                return { id: target.id, initiatedByThreadlines: true };
+              }),
+            attach: () => Effect.void,
+            shutdown: () => Effect.void,
+            screenshot: () => unused,
+          },
+          run: () => Effect.succeed({ stdout: "", stderr: "", code: 0 }),
+          helpers: { serveSimAxSettings: null, serveSimCli: null },
+        };
+        const host = Layer.mock(DeviceHost.DeviceHost)({
+          summary: Effect.succeed({
+            platforms: [{ platform: "ios", available: true }],
+            hubInstalled: true,
+            agentDeviceInstalled: true,
+            tools: undefined,
+            toolInspectionError: undefined,
+          }),
+          platformAvailability: (platform) => Effect.succeed({ platform, available: true }),
+          ensureReady: () => Effect.succeed(ready),
+          current: Effect.succeed(ready),
+          releaseAgentSession: (session) =>
+            Effect.sync(() => {
+              releaseCalls.push(session);
+              return confirmRelease;
+            }),
+          inspectBootInstance: () =>
+            Effect.sync(() =>
+              liveInstance !== null
+                ? ({ status: "booted", instance: liveInstance } as const)
+                : ({ status: "off" } as const),
+            ),
+          shutdownOwnedDevice: (target) =>
+            Effect.sync(() => {
+              shutdowns.push({ id: target.id, bootInstance: target.bootInstance });
+              liveInstance = null;
+              device.current = { ...device.current, booted: false };
+              return "shut_down" as const;
+            }),
+          stop: () => Effect.void,
+          stopAgent: () => Effect.succeed(true),
+        });
+        const layer = Layer.mergeAll(
+          host,
+          agentSettingsLayer,
+          ServerConfig.layerTest(process.cwd(), base),
+        );
+
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const service = yield* DeviceService.makeWithOptions({ idleShutdownMs: 25 });
+            yield* service.open({ threadId, deviceId: "SIM-1", platform: "ios" }, "agent");
+            // Close fails on daemon, leaving a pending release, then reopen reclaims the session.
+            yield* service.close({ threadId, deviceId: "SIM-1" });
+            expect(releaseCalls).toHaveLength(1);
+            yield* service.open({ threadId, deviceId: "SIM-1", platform: "ios" }, "agent");
+            confirmRelease = true;
+
+            // Gate the projection check: a turn starts during it and refreshes activity.
+            yield* Effect.sleep("40 millis");
+            const checkStarted = yield* Deferred.make<void>();
+            const checkGate = yield* Deferred.make<void>();
+            const sweeping = yield* service
+              .reapIdleBootedDevices(() =>
+                Effect.gen(function* () {
+                  yield* Deferred.succeed(checkStarted, undefined);
+                  yield* Deferred.await(checkGate);
+                  return false;
+                }),
+              )
+              .pipe(Effect.forkScoped);
+            yield* Deferred.await(checkStarted);
+            yield* service.touchThreadDevices(threadId);
+            yield* Deferred.succeed(checkGate, undefined);
+            yield* Fiber.join(sweeping);
+
+            // The stale pending release was canceled on reopen (no second close call),
+            // and the turn-start touch invalidated the idle shutdown.
+            expect(releaseCalls).toHaveLength(1);
+            expect(shutdowns).toEqual([]);
+            expect((yield* service.state).sessions).toHaveLength(1);
+          }),
+        ).pipe(Effect.provide(layer));
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live("waits for unconfirmed pending agent releases before auto-shutting down", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const base = yield* fs.makeTempDirectoryScoped({ prefix: "tl-device-pending-reap-" });
+      const shutdowns: Array<{ id: string; bootInstance?: string }> = [];
+      let confirmRelease = false;
+      let liveInstance: string | null = null;
+      const device: { current: DeviceSummary } = {
+        current: {
+          id: "SIM-1",
+          platform: "ios",
+          name: "iPhone",
+          version: "iOS 27.2",
+          booted: false,
+          physical: false,
+        },
+      };
+      const ready: DeviceHost.DeviceHostReady = {
+        nodePath: process.execPath,
+        hub: { origin: "http://127.0.0.1:1", token: "token" },
+        devices: {
+          list: Effect.sync(() => ({
+            devices: [device.current],
+            detail: undefined,
+            incompletePlatforms: [],
+          })),
+          boot: (target) =>
+            Effect.sync(() => {
+              liveInstance = "ios:201:boot-1";
+              device.current = { ...device.current, booted: true };
+              return { id: target.id, initiatedByThreadlines: true };
+            }),
+          attach: () => Effect.void,
+          shutdown: () => Effect.void,
+          screenshot: () => unused,
+        },
+        run: () => Effect.succeed({ stdout: "", stderr: "", code: 0 }),
+        helpers: { serveSimAxSettings: null, serveSimCli: null },
+      };
+      const host = Layer.mock(DeviceHost.DeviceHost)({
+        summary: Effect.succeed({
+          platforms: [{ platform: "ios", available: true }],
+          hubInstalled: true,
+          agentDeviceInstalled: true,
+          tools: undefined,
+          toolInspectionError: undefined,
+        }),
+        platformAvailability: (platform) => Effect.succeed({ platform, available: true }),
+        ensureReady: () => Effect.succeed(ready),
+        current: Effect.succeed(ready),
+        releaseAgentSession: () => Effect.sync(() => confirmRelease),
+        inspectBootInstance: () =>
+          Effect.sync(() =>
+            liveInstance !== null
+              ? ({ status: "booted", instance: liveInstance } as const)
+              : ({ status: "off" } as const),
+          ),
+        shutdownOwnedDevice: (target) =>
+          Effect.sync(() => {
+            shutdowns.push({ id: target.id, bootInstance: target.bootInstance });
+            liveInstance = null;
+            device.current = { ...device.current, booted: false };
+            return "shut_down" as const;
+          }),
+        stop: () => Effect.void,
+        stopAgent: () => Effect.sync(() => confirmRelease),
+      });
+      const layer = Layer.mergeAll(
+        host,
+        agentSettingsLayer,
+        ServerConfig.layerTest(process.cwd(), base),
+      );
+
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const service = yield* DeviceService.makeWithOptions({ idleShutdownMs: 25 });
+          yield* service.open({ threadId, deviceId: "SIM-1", platform: "ios" }, "agent");
+          yield* Effect.sleep("40 millis");
+          // Daemon refuses session close: reaper must not power off SIM-1 yet.
+          yield* service.reapIdleBootedDevices(() => Effect.succeed(false));
+          expect(shutdowns).toEqual([]);
+          expect((yield* service.state).bootedByThreadlinesIds).toEqual(["SIM-1"]);
+
+          // Once daemon confirms the release, next sweep powers it off.
+          confirmRelease = true;
+          yield* service.reapIdleBootedDevices(() => Effect.succeed(false));
+          expect(shutdowns).toEqual([{ id: "SIM-1", bootInstance: "ios:201:boot-1" }]);
+        }),
+      ).pipe(Effect.provide(layer));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live(
+    "waits for an in-flight shutdown before reopening and refuses channels while shutting down",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const base = yield* fs.makeTempDirectoryScoped({ prefix: "tl-device-race-" });
+        const shutdownGate = {
+          started: yield* Deferred.make<void>(),
+          gate: yield* Deferred.make<void>(),
+        };
+        const shutdowns: Array<{ id: string; bootInstance?: string }> = [];
+        const layer = Layer.mergeAll(
+          fakeHost([], undefined, undefined, { shutdowns, shutdownGate }),
+          settingsLayer,
+          ServerConfig.layerTest(process.cwd(), base),
+        );
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const service = yield* DeviceService.makeWithOptions({ idleShutdownMs: 25 });
+            yield* service.open({ threadId, deviceId: "SIM-1", platform: "ios" }, "user");
+            yield* Effect.sleep("40 millis");
+
+            const reaping = yield* service
+              .reapIdleBootedDevices(() => Effect.succeed(false))
+              .pipe(Effect.forkScoped);
+            yield* Deferred.await(shutdownGate.started);
+
+            // Channel acquisition is refused while reserved for shutdown.
+            const channelError = yield* Effect.scoped(service.acquireChannel("SIM-1")).pipe(
+              Effect.flip,
+            );
+            expect(channelError.reason).toBe("unavailable");
+
+            // Reopening waits for shutdown to finish instead of racing onto the dying simulator.
+            const reopening = yield* service
+              .open({ threadId, deviceId: "SIM-1", platform: "ios" }, "user")
+              .pipe(Effect.forkScoped);
+            yield* Effect.sleep("20 millis");
+            expect((yield* service.state).sessions).toEqual([]);
+
+            yield* Deferred.succeed(shutdownGate.gate, undefined);
+            yield* Fiber.join(reaping);
+            const reopened = yield* Fiber.join(reopening);
+            expect(reopened.deviceId).toBe("SIM-1");
+            expect(reopened.bootedByThreadlines).toBe(true);
+            expect((yield* service.state).sessions).toHaveLength(1);
+          }),
+        ).pipe(Effect.provide(layer));
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });
 

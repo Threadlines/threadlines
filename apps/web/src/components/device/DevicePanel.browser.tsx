@@ -635,4 +635,40 @@ describe("DevicePanel", () => {
     await expect.element(page.getByRole("button", { name: "Close tools" })).toBeVisible();
     await expect.element(page.getByRole("button", { name: "Shake" })).not.toBeInTheDocument();
   });
+
+  it("powers off a device from its chip menu and shows Threadlines-booted ownership after the last session closes", async () => {
+    const runningIphone = { ...IPHONE, booted: true };
+    const computer = fakeComputer(
+      deviceState({
+        devices: [runningIphone, PIXEL],
+        sessions: [session(runningIphone.id, "ios", "user")],
+        bootedByThreadlinesIds: [runningIphone.id],
+      }),
+    );
+    selectThreadDevice(THREAD_KEY, runningIphone.id);
+    await render(<Host visible />);
+
+    await page.getByRole("button", { name: `${runningIphone.name} menu` }).click();
+    await page.getByRole("menuitem", { name: "Power off" }).click();
+    await vi.waitFor(() =>
+      expect(computer.device.close).toHaveBeenCalledWith({
+        threadId: THREAD_ID,
+        deviceId: runningIphone.id,
+        shutdown: true,
+      }),
+    );
+
+    // When a Threadlines-booted device has no active sessions (e.g. after Close device),
+    // the picker still labels it as started by Threadlines from bootedByThreadlinesIds.
+    computer.push(
+      deviceState({
+        devices: [runningIphone, PIXEL],
+        sessions: [],
+        bootedByThreadlinesIds: [runningIphone.id],
+        revision: 2,
+      }),
+    );
+    await expect.element(page.getByTestId("device-picker")).toBeVisible();
+    await expect.element(page.getByText("Running, started by Threadlines")).toBeVisible();
+  });
 });

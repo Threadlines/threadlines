@@ -482,6 +482,33 @@ export const makeDeviceHubOperations = (options: DeviceHubOperationsOptions): De
   }).pipe(Effect.withSpan("DeviceHubOperations.list"));
 
   const boot: DeviceOperations["boot"] = Effect.fn("DeviceHubOperations.boot")(function* (device) {
+    // On iOS, run `xcrun simctl boot` directly so we can distinguish a boot this
+    // call actually started (exit 0) from one Xcode started concurrently ("current state: Booted").
+    if (device.platform === "ios") {
+      const result = yield* run("xcrun", ["simctl", "boot", device.id], {
+        timeoutMs: Duration.toMillis(BOOT_TIMEOUT),
+      });
+      if (result.code === 0) {
+        return { id: device.id, initiatedByThreadlines: true };
+      }
+      const diagnostics = [result.stderr.trim(), result.stdout.trim()].filter(Boolean).join("\n");
+      if (/current state:\s*Booted/i.test(diagnostics)) {
+        return { id: device.id, initiatedByThreadlines: false };
+      }
+      return yield* new DeviceBootError({
+        deviceId: device.id,
+        reason:
+          result.code === 124 || /timed? out|timeout/i.test(diagnostics)
+            ? "timeout"
+            : /insufficient.*(?:disk|space)|not enough.*(?:disk|space)|no space left/i.test(
+                  diagnostics,
+                )
+              ? "disk_space"
+              : "launch_failed",
+        ...(diagnostics ? { diagnostics: boundDiagnostics(diagnostics) } : {}),
+      });
+    }
+
     const result = yield* postJson(
       "/api/devices/boot",
       { platform: device.platform, id: device.id, name: device.name },
@@ -495,6 +522,19 @@ export const makeDeviceHubOperations = (options: DeviceHubOperationsOptions): De
       ]
         .filter((text) => text?.trim())
         .join("\n\n");
+      // The hub spawns a detached Android emulator before waiting for ADB online;
+      // if it timed out without exiting, kill the serial we spawned so it never strands.
+      const spawnedSerial =
+        result.serial ?? (result.id?.startsWith("emulator-") ? result.id : undefined);
+      if (
+        device.platform === "android" &&
+        spawnedSerial &&
+        !/\b(exited|was killed)\b/i.test(diagnostics)
+      ) {
+        yield* run("adb", ["-s", spawnedSerial, "emu", "kill"], { timeoutMs: 5_000 }).pipe(
+          Effect.ignore,
+        );
+      }
       return yield* new DeviceBootError({
         deviceId: device.id,
         reason: /insufficient.*(?:disk|space)|not enough.*(?:disk|space)|no space left/i.test(
@@ -507,8 +547,7 @@ export const makeDeviceHubOperations = (options: DeviceHubOperationsOptions): De
         ...(diagnostics ? { diagnostics: boundDiagnostics(diagnostics) } : {}),
       });
     }
-    if (device.platform === "ios") yield* attachIosStream(device.id, "boot");
-    return result.serial ?? result.id ?? device.id;
+    return { id: result.serial ?? result.id ?? device.id, initiatedByThreadlines: true };
   });
 
   const attach: DeviceOperations["attach"] = (device) =>
@@ -517,10 +556,11 @@ export const makeDeviceHubOperations = (options: DeviceHubOperationsOptions): De
       : Effect.void;
 
   const shutdown: DeviceOperations["shutdown"] = Effect.fn("DeviceHubOperations.shutdown")(
-    function* (device) {
+    function* (device, options) {
+      const timeout = Duration.millis(options?.timeoutMs ?? 15_000);
       const postShutdown = (path: string, body: Record<string, string>) =>
         postJson(path, body, "shutdown").pipe(
-          Effect.flatMap((request) => hubJson(request, HubActionResult, "shutdown")),
+          Effect.flatMap((request) => hubJson(request, HubActionResult, "shutdown", timeout)),
           Effect.flatMap((result) =>
             result.ok
               ? Effect.void
@@ -541,11 +581,13 @@ export const makeDeviceHubOperations = (options: DeviceHubOperationsOptions): De
         ? postShutdown(`${vendorPrefix("ios")}/grid/api/shutdown`, { udid: device.id }).pipe(
             Effect.catch((cause) =>
               list.pipe(
+                Effect.timeout(timeout),
                 Effect.flatMap(({ devices }) =>
                   devices.find((candidate) => candidate.id === device.id)?.booted === false
                     ? Effect.logInfo("iOS simulator was already shut down", { deviceId: device.id })
                     : Effect.fail(cause),
                 ),
+                Effect.catch(() => Effect.fail(cause)),
               ),
             ),
           )

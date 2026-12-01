@@ -458,7 +458,7 @@ Open it from the right panel's + menu or its launcher, or with Open device in th
 
 iOS needs a Mac with Xcode, and Android needs the Android SDK with the emulator. Opening the tab downloads nothing: {place:devices.enable} has to be on first, and then the device hub installs the first time the tab or an agent asks. {place:devices.tools} shows the installed versions and an Update button when a newer one is needed.
 
-Agents get device tools only while {place:devices.agentAccess} is on, and only in sessions started after it was turned on. An agent that opens a device brings up the Device tab for anyone watching the thread. Closing a device leaves the simulator running; power off shuts it down.`,
+Agents get device tools only while {place:devices.agentAccess} is on, and only in sessions started after it was turned on. An agent that opens a device brings up the Device tab for anyone watching the thread. Closing the Device tab or a device chip hides it without powering off right away; Power off is in each chip's menu, the toolbar's More menu, and the device list. Virtual simulators and emulators that Threadlines booted shut down automatically after 15 minutes with no viewer open and no active turn on a claiming thread, when Threadlines quits, or when {place:devices.enable} turns off. Simulators you started outside Threadlines stay running.`,
   },
   {
     id: "file-viewer",

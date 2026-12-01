@@ -92,6 +92,19 @@ const areValidProtocols = (protocols: ReadonlyArray<string> | undefined): boolea
   return true;
 };
 
+/** Extracts the target device id from an allowed channel path/query, or null for host-wide routes. */
+export const deviceIdFromChannelPath = (
+  path: string,
+  query?: Readonly<Record<string, string>>,
+): string | null => {
+  const helperMatch = /^\/vendor\/serve-sim\/helper\/([^/]+)\//.exec(path);
+  if (helperMatch && helperMatch[1] && helperMatch[1] !== "ws") {
+    return helperMatch[1];
+  }
+  const fromQuery = query?.device?.trim();
+  return fromQuery ? fromQuery : null;
+};
+
 /**
  * Whether a client may open `path` this way. Control characters, whitespace,
  * query/fragment markers, and segments a URL parser would rewrite (`.`, `..`,
@@ -263,6 +276,10 @@ export const make = Effect.gen(function* () {
     if (!isAllowedDevicePath(input.method, input.path)) {
       return yield* failure("forbidden", "That device path is not available.");
     }
+    const targetDeviceId = deviceIdFromChannelPath(input.path, input.query);
+    if (targetDeviceId !== null) {
+      yield* devices.acquireChannel(targetDeviceId);
+    }
     const credited = yield* Latch.make(true);
     const channel: Channel = {
       unacknowledged: 0,
@@ -348,6 +365,10 @@ export const make = Effect.gen(function* () {
   ) {
     if (!isAllowedDevicePath("ws", input.path) || !areValidProtocols(input.protocols)) {
       return yield* failure("forbidden", "That device path is not available.");
+    }
+    const targetDeviceId = deviceIdFromChannelPath(input.path, input.query);
+    if (targetDeviceId !== null) {
+      yield* devices.acquireChannel(targetDeviceId);
     }
     const hub = yield* hubOrUnavailable;
     const url = yield* canonicalHubUrl(hub.origin.replace(/^http/, "ws"), input.path, input.query);

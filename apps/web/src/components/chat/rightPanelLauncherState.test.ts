@@ -327,3 +327,31 @@ describe("the Media row", () => {
     });
   });
 });
+
+describe("the Device row", () => {
+  it("reports open and background running devices, and keeps static copy while unknown", () => {
+    const base = { workingTreeFileCount: 0, diffHasExplicitTarget: false, ...EMPTY_THREAD };
+    expect(
+      buildRightPanelLauncherStates({
+        ...base,
+        device: { openCount: 1, runningCount: 3 },
+      }).device,
+    ).toEqual({ description: "1 open, 3 running.", empty: false });
+    expect(
+      buildRightPanelLauncherStates({
+        ...base,
+        device: { openCount: 0, runningCount: 2 },
+      }).device,
+    ).toEqual({ description: "2 devices running.", empty: false });
+    expect(
+      buildRightPanelLauncherStates({
+        ...base,
+        device: { openCount: 0, runningCount: 0 },
+      }).device,
+    ).toEqual({ description: "No devices running.", empty: false });
+    expect(buildRightPanelLauncherStates({ ...base, device: null }).device).toEqual({
+      description: "A simulator or emulator to tap and type on.",
+      empty: false,
+    });
+  });
+});

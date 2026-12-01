@@ -75,12 +75,16 @@ const startFakeHub = Effect.acquireRelease(
   (hub) => Effect.sync(() => hub.close()),
 );
 
-const channelsFor = (origin: string) =>
+const channelsFor = (
+  origin: string,
+  acquireChannel: DeviceService["Service"]["acquireChannel"] = () => Effect.void,
+) =>
   DeviceChannels.make.pipe(
     Effect.provide(
       Layer.mergeAll(
         Layer.mock(DeviceService)({
           currentHub: Effect.succeed({ origin, token: TOKEN }),
+          acquireChannel,
         }),
         FetchHttpClient.layer,
       ),
@@ -122,6 +126,19 @@ describe("isAllowedDevicePath", () => {
     expect(DeviceChannels.isAllowedDevicePath("POST", "/vendor/serve-emu/api/stream-mode")).toBe(
       true,
     );
+  });
+
+  it("extracts the target device id from helper paths and device query params", () => {
+    expect(
+      DeviceChannels.deviceIdFromChannelPath("/vendor/serve-sim/helper/SIM-1/stream.avcc"),
+    ).toBe("SIM-1");
+    expect(
+      DeviceChannels.deviceIdFromChannelPath("/vendor/serve-sim/helper/ws", { device: "SIM-1" }),
+    ).toBe("SIM-1");
+    expect(
+      DeviceChannels.deviceIdFromChannelPath("/vendor/serve-emu/ws", { device: "emulator-5554" }),
+    ).toBe("emulator-5554");
+    expect(DeviceChannels.deviceIdFromChannelPath("/api/devices")).toBeNull();
   });
 });
 

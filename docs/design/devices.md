@@ -270,14 +270,38 @@ SSH hosts removed:
   rest. A reactor releases claims on `thread.archived`, `thread.move-started`
   and `thread.deleted`. Ending a session ends its agent-device session on the
   daemon (`close` over the daemon's RPC, which quits the app it opened and
-  frees the device) and removes its launcher. Closing never shuts a simulator down unless asked
-  (`shutdown: true` or the power button), the same as T3: a simulator the user
-  booted is theirs. `bootedByThreadlines` is shown in the picker so the user
-  can tell which ones Threadlines started.
-- agent-device's daemon is started by its CLI, so the pid we spawn is the
-  launcher's. It is stopped through the CLI's own stop command with our
-  isolated state directory (T3's `LocalDeviceHost` daemon stop), never by pid
-  guess or name.
+  frees the device) and removes its launcher.
+- Auto-shutdown for Threadlines-booted virtual devices. Alongside `claims`,
+  `claims.json` persists `bootedDevices` (`{deviceId, platform, bootInstance,
+  bootedAt, lastActiveAt}`) whenever Threadlines itself initiates a boot of a
+  non-physical simulator or emulator (recorded right after boot, before stream
+  attachment or session claims, so failed attaches or archived threads never
+  strand an untracked boot). `bootInstance` proves the exact OS boot
+  (`launchd_sim` PID + start time on iOS; `/proc/sys/kernel/random/boot_id` on
+  Android), and automatic shutdown verifies it still matches before powering a
+  device off, so a simulator the user started or rebooted outside Threadlines
+  is never shut down automatically. Pre-upgrade claims lack a `bootInstance`
+  token and stay manual until powered off once.
+- When a Threadlines-booted virtual device shuts down automatically: after 15
+  minutes once no client holds an open device channel for it (neither the
+  visible Device tab nor a floating window) AND no claiming thread has a
+  running or starting turn (a 60-second sweep in `DeviceThreadReactor` checks
+  live channels, turn state, and `pendingReleaseDevices`), when Threadlines
+  quits cleanly (budgeted inside desktop's 8-second grace window; any device
+  that times out stays in `bootedDevices` for next startup recovery), or when
+  "Use devices" turns off. If the hub is not running (startup recovery or
+  devices disabled), shutdown falls back to `xcrun simctl shutdown` / `adb emu
+  kill` directly without booting the hub. `DeviceServiceState` exposes
+  `bootedByThreadlinesIds` (additive, optional) so the picker keeps showing
+  which running devices Threadlines started even after the last session closes.
+- agent-device's daemon is started by its CLI with
+  `AGENT_DEVICE_IOS_RUNNER_DETACH=0` so stopping the daemon terminates iOS
+  `xcodebuild` (`AgentDeviceRunnerUITests`) runners instead of detaching them
+  to PID 1 (a detached runner can immediately reboot a simulator after
+  `simctl shutdown`). A sidecar `daemon-env.json` marker ensures upgrades
+  restart a pre-fix same-version daemon instead of adopting it. It is stopped
+  through the CLI's own stop command with our isolated state directory (T3's
+  `LocalDeviceHost` daemon stop), never by pid guess or name.
 - `DeviceActions.ts`: the Tools drawer. Runs `simctl`, `adb` and serve-sim's
   helper binaries directly, one typed action per control. Nothing here goes
   through the hub's exec route.
@@ -432,8 +456,9 @@ Owner and paired clients may both use devices (same rule as terminals).
 
 `ServerSettings.enableDevices` (default false) and
 `ServerSettings.agentDeviceAccess` (default false), plus patch fields. Turning
-"Use devices" off ends every device session and stops the hub and daemon;
-simulators keep running. Turning "Agents can use devices" off stops the daemon
+"Use devices" off ends every device session, stops the hub and daemon, and
+shuts down virtual devices Threadlines booted (user-booted simulators keep
+running). Turning "Agents can use devices" off stops the daemon
 and makes the tools refuse at once; sessions started after do not get them.
 Turning it on fetches agent-device in the background (nothing starts until an
 agent asks), so the first `device_open` is quick.

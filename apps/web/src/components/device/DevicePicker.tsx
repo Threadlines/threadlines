@@ -38,8 +38,13 @@ export function DevicePicker(props: {
   const busy = isDeviceHostBusy(state);
   const booting = state.bootingDevices;
   const heldIds = new Set(props.sessions.map((session) => session.deviceId));
+  // Prefer the server's persisted boot-ownership list (survives after the last
+  // session closes); fall back to active sessions on older servers.
   const startedByUs = new Set(
-    state.sessions.filter((session) => session.bootedByThreadlines).map((s) => s.deviceId),
+    (
+      state.bootedByThreadlinesIds ??
+      state.sessions.filter((s) => s.bootedByThreadlines).map((s) => s.deviceId)
+    ).map((id) => id.toUpperCase()),
   );
 
   return (
@@ -126,7 +131,7 @@ export function DevicePicker(props: {
                           {held
                             ? "Open in this thread"
                             : device.booted
-                              ? startedByUs.has(device.id)
+                              ? startedByUs.has(device.id.toUpperCase())
                                 ? "Running, started by Threadlines"
                                 : "Running"
                               : "Off"}

@@ -108,6 +108,11 @@ export const DeviceServiceState = Schema.Struct({
   agentDeviceInstalled: Schema.Boolean,
   devices: Schema.Array(DeviceSummary),
   sessions: Schema.Array(DeviceSession),
+  /**
+   * Virtual devices whose current boot was started by Threadlines, including
+   * after their last thread session closes. Absent from older servers.
+   */
+  bootedByThreadlinesIds: Schema.optional(Schema.Array(DeviceId)),
   /** Devices booting right now, and the thread that asked. */
   bootingDevices: Schema.Array(Schema.Struct({ ...DeviceSummary.fields, threadId: ThreadId })),
   /** Rises with every change; clients drop states older than one they have. */

@@ -220,4 +220,51 @@ describe("DeviceHubOperations list", () => {
       Effect.provide(Layer.mergeAll(FetchHttpClient.layer, NodeServices.layer)),
     ),
   );
+
+  it.effect(
+    "distinguishes iOS boots Threadlines started from simulators already booted externally",
+    () =>
+      Effect.gen(function* () {
+        const hub = yield* startFakeHub({});
+        let alreadyBooted = false;
+        const operations = makeDeviceHubOperations({
+          origin: hub.origin,
+          token: "t",
+          modelCache: makeDeviceModelCache(),
+          http: yield* HttpClient.HttpClient,
+          platformAvailable: () => Effect.succeed(true),
+          scratchDir: "/nonexistent",
+          run: (command, args) => {
+            expect(command).toBe("xcrun");
+            expect(args).toEqual(["simctl", "boot", "SIM-1"]);
+            return Effect.succeed(
+              alreadyBooted
+                ? {
+                    code: 149,
+                    stdout: "",
+                    stderr: "Unable to boot device in current state: Booted",
+                  }
+                : { code: 0, stdout: "", stderr: "" },
+            );
+          },
+        });
+        const device = {
+          id: "SIM-1",
+          name: "iPhone",
+          version: "iOS 27.2",
+          platform: "ios" as const,
+          booted: false,
+          physical: false,
+        };
+        expect(yield* operations.boot(device)).toEqual({
+          id: "SIM-1",
+          initiatedByThreadlines: true,
+        });
+        alreadyBooted = true;
+        expect(yield* operations.boot(device)).toEqual({
+          id: "SIM-1",
+          initiatedByThreadlines: false,
+        });
+      }).pipe(Effect.scoped, Effect.provide(FetchHttpClient.layer)),
+  );
 });
