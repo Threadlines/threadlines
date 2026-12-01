@@ -57,7 +57,7 @@ import { ServerEnvironment } from "../environment/Services/ServerEnvironment.ts"
 import { ComputerLinkClient } from "../links/ComputerLinkClient.ts";
 import { ComputerLinks } from "../links/ComputerLinks.ts";
 import { OutsideAgentSignIn } from "../outsideAgents/OutsideAgentSignIn.ts";
-import { ComputerLinkRepository } from "../links/ComputerLinkRepository.ts";
+import { ComputerLinkRepository, isUsableLink } from "../links/ComputerLinkRepository.ts";
 import { makeThreadToolLinks } from "../links/threadToolLinks.ts";
 import { RepositoryIdentityResolver } from "../project/Services/RepositoryIdentityResolver.ts";
 import { ScheduledTasks } from "../scheduled/ScheduledTasks.ts";
@@ -232,9 +232,44 @@ function tailorInitializeInstructions(
   );
 }
 
+/** Checks whether a normalized MCP JSON-RPC response contains `initialize` or `tools/list`. */
+function inspectRoomMcpResponse(response: HttpServerResponse.HttpServerResponse): {
+  readonly hasInitialize: boolean;
+  readonly hasToolList: boolean;
+} {
+  const body = response.body;
+  if (body._tag !== "Uint8Array" || !body.contentType.includes("json")) {
+    return { hasInitialize: false, hasToolList: false };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(jsonDecoder.decode(body.body));
+  } catch {
+    return { hasInitialize: false, hasToolList: false };
+  }
+  let hasInitialize = false;
+  let hasToolList = false;
+  const check = (message: unknown): void => {
+    if (typeof message !== "object" || message === null || !("result" in message)) return;
+    const result = message.result;
+    if (typeof result !== "object" || result === null) return;
+    if ("protocolVersion" in result && "serverInfo" in result) hasInitialize = true;
+    if ("tools" in result && Array.isArray(result.tools)) hasToolList = true;
+  };
+  if (Array.isArray(parsed)) {
+    for (const message of parsed) check(message);
+  } else {
+    check(parsed);
+  }
+  return { hasInitialize, hasToolList };
+}
+
 const authenticate = Effect.gen(function* () {
   const settings = yield* ServerSettingsService;
   const snapshots = yield* Effect.serviceOption(ProjectionSnapshotQuery);
+  const linkRepo = yield* Effect.serviceOption(ComputerLinkRepository);
+  const assistantAlerts = yield* Effect.serviceOption(AssistantAlerts);
+  const projectContext = yield* Effect.serviceOption(ProjectContext);
   const limits = yield* makeOutsideToolLimits;
   return Effect.fn("McpRoomServer.authenticate")(function* (
     handler: Effect.Effect<
@@ -247,6 +282,23 @@ const authenticate = Effect.gen(function* () {
     const scope = yield* mcpSessionRegistry.resolve(readBearerToken(request));
     if (scope === null || scope.roomTools.size === 0) {
       return unauthorizedMcpResponse;
+    }
+    // Read per call: outside work can limit a credential while it lives.
+    const outsideLimit = yield* limits.forScope(scope);
+    const response = normalizeMcpHttpResponse(
+      yield* handler.pipe(
+        Effect.provideService(
+          McpRoomInvocation,
+          outsideLimit === null ? scope : { ...scope, outsideLimit },
+        ),
+      ),
+    );
+    // Only `initialize` and `tools/list` responses need the filtered tool set;
+    // ordinary `tools/call` requests skip the prerequisite queries and never
+    // overwrite the recorded `tools/list` scope.
+    const { hasInitialize, hasToolList } = inspectRoomMcpResponse(response);
+    if (!hasInitialize && !hasToolList) {
+      return response;
     }
     // Live settings hide tools whose feature is off so agents do not carry
     // unusable schemas on every turn (their handlers refuse calls too).
@@ -265,18 +317,65 @@ const authenticate = Effect.gen(function* () {
     });
     // Solo threads do not list multi-agent room tools; entering a room restarts
     // the runtime so it picks them up. Side runtimes keep their narrow grants.
-    const soloThread =
+    const threadShell =
       scope.side === undefined && Option.isSome(snapshots)
         ? yield* snapshots.value.getThreadShellById(scope.threadId).pipe(
-            Effect.map((shell) => Option.isSome(shell) && !hasAgentRecords(shell.value)),
+            Effect.map(Option.getOrUndefined),
+            Effect.orElseSucceed(() => undefined),
+          )
+        : undefined;
+    const soloThread = threadShell !== undefined && !hasAgentRecords(threadShell);
+    const isGeneralChat =
+      threadShell !== undefined && Option.isSome(snapshots)
+        ? yield* snapshots.value.getProjectShellById(threadShell.projectId).pipe(
+            Effect.map((project) => Option.getOrUndefined(project)?.kind === "general-chat"),
             Effect.orElseSucceed(() => false),
           )
         : false;
-    if (scope.side === undefined) {
+    // Hide tools whose environment prerequisites are absent so sessions do not
+    // carry schemas they cannot use; ProviderCommandReactor restarts with
+    // resume when any of these becomes available later.
+    const hasLinkedComputers =
+      scope.side === undefined &&
+      !threadsOff &&
+      scope.roomTools.has("thread_move") &&
+      Option.isSome(linkRepo)
+        ? yield* linkRepo.value.list.pipe(
+            Effect.map((rows) => rows.some(isUsableLink)),
+            Effect.orElseSucceed(() => true),
+          )
+        : true;
+    const hasAssistantReceivers =
+      scope.side === undefined &&
+      scope.roomTools.has(ALERT_ASSISTANTS_TOOL_NAME) &&
+      threadShell !== undefined
+        ? isGeneralChat
+          ? false
+          : Option.isSome(assistantAlerts)
+            ? yield* assistantAlerts.value.hasReceivers(threadShell.projectId)
+            : true
+        : true;
+    const hasProjectNotes =
+      scope.side === undefined &&
+      scope.roomTools.has(PROJECT_NOTE_READ_TOOL_NAME) &&
+      Option.isSome(projectContext) &&
+      threadShell !== undefined
+        ? yield* projectContext.value
+            .agentNotes(threadShell.projectId, threadShell.runtimeMode)
+            .pipe(
+              Effect.map((notes) => notes.length > 0),
+              Effect.orElseSucceed(() => true),
+            )
+        : true;
+    if (scope.side === undefined && hasToolList) {
       yield* mcpSessionRegistry.recordListedRoomScope(scope.sessionKey, scope.generation, {
         inRoom: !soloThread,
         invitesOn: !invitesOff,
         threadsOn: !threadsOff,
+        hasLinkedComputers,
+        hasAssistantReceivers,
+        hasProjectNotes,
+        noteWriteOn: !notesOff,
       });
     }
     const listed: ReadonlySet<string> = new Set(
@@ -289,22 +388,15 @@ const authenticate = Effect.gen(function* () {
             ((SCHEDULE_TOOL_NAMES as ReadonlyArray<string>).includes(tool) ||
               (THREAD_TOOL_NAMES as ReadonlyArray<string>).includes(tool))
           ) &&
+          !(!hasLinkedComputers && tool === "thread_move") &&
+          !(!hasAssistantReceivers && tool === ALERT_ASSISTANTS_TOOL_NAME) &&
+          !(!hasProjectNotes && tool === PROJECT_NOTE_READ_TOOL_NAME) &&
           !(notesOff && tool === PROJECT_NOTE_WRITE_TOOL_NAME),
       ),
     );
-    // Read per call: outside work can limit a credential while it lives.
-    const outsideLimit = yield* limits.forScope(scope);
-    return yield* handler.pipe(
-      Effect.provideService(
-        McpRoomInvocation,
-        outsideLimit === null ? scope : { ...scope, outsideLimit },
-      ),
-      Effect.map((response) =>
-        tailorInitializeInstructions(
-          listOnlyGrantedTools(normalizeMcpHttpResponse(response), listed),
-          roomInstructionsFor(listed),
-        ),
-      ),
+    return tailorInitializeInstructions(
+      listOnlyGrantedTools(response, listed),
+      roomInstructionsFor(listed),
     );
   });
 });

@@ -107,6 +107,10 @@ export interface McpListedRoomScope {
   readonly inRoom: boolean;
   readonly invitesOn: boolean;
   readonly threadsOn: boolean;
+  readonly hasLinkedComputers?: boolean | undefined;
+  readonly hasAssistantReceivers?: boolean | undefined;
+  readonly hasProjectNotes?: boolean | undefined;
+  readonly noteWriteOn?: boolean | undefined;
 }
 
 export interface McpSessionRegistryShape {
@@ -139,6 +143,11 @@ export interface McpSessionRegistryShape {
   readonly lastListedRoomScope: (
     sessionKey: ThreadId,
   ) => Effect.Effect<McpListedRoomScope | undefined>;
+  /** Clears a recorded room-endpoint listing when it still matches `expected` (if given). */
+  readonly clearListedRoomScope: (
+    sessionKey: ThreadId,
+    expected?: McpListedRoomScope,
+  ) => Effect.Effect<void>;
 }
 
 /**
@@ -194,6 +203,9 @@ export const makeMcpSessionRegistry = (): McpSessionRegistryShape => {
           ),
           ...(request.toolDirectory !== undefined ? { toolDirectory: request.toolDirectory } : {}),
         });
+        if (request.room && sideKind === undefined) {
+          listedRoomScopeBySession.delete(request.sessionKey);
+        }
         return { token, generation };
       }),
     resolve: (token) =>
@@ -239,6 +251,15 @@ export const makeMcpSessionRegistry = (): McpSessionRegistryShape => {
       }),
     lastListedRoomScope: (sessionKey) =>
       Effect.sync(() => listedRoomScopeBySession.get(sessionKey)?.scope),
+    clearListedRoomScope: (sessionKey, expected) =>
+      Effect.sync(() => {
+        if (
+          expected === undefined ||
+          listedRoomScopeBySession.get(sessionKey)?.scope === expected
+        ) {
+          listedRoomScopeBySession.delete(sessionKey);
+        }
+      }),
   };
 };
 

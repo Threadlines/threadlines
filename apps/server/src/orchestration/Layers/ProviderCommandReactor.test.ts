@@ -57,6 +57,7 @@ import * as Stream from "effect/Stream";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 
 import { deriveServerPaths, ServerConfig } from "../../config.ts";
+import { mcpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
 import {
   makeSecretScrubber,
   SecretScrubber,
@@ -237,6 +238,8 @@ describe("ProviderCommandReactor", () => {
     readonly beforeThreadRead?: (threadId: ThreadId) => Effect.Effect<void>;
     /** The seed builder finds no conversation to give while this says so. */
     readonly seedUnavailable?: () => boolean;
+    /** Simulate an adapter that could not attach the room/guide MCP endpoint. */
+    readonly failRoomToolsAttach?: boolean;
   }) {
     const now = "2026-01-01T00:00:00.000Z";
     const baseDir =
@@ -255,6 +258,7 @@ describe("ProviderCommandReactor", () => {
       model: "gpt-5-codex",
     };
     const failNativeForkStart = input?.failNativeForkStart === true;
+    const failRoomToolsAttach = input?.failRoomToolsAttach === true;
     const projectStartingDuringRestart = input?.projectStartingDuringRestart === true;
     let projectRestartStarting: ((session: ProviderSession) => Effect.Effect<void>) | null = null;
     const startSession = vi.fn(
@@ -329,13 +333,16 @@ describe("ProviderCommandReactor", () => {
             : {}),
           threadId,
           resumeCursor: resumeCursor ?? { opaque: `resume-${sessionIndex}` },
-          // Like the adapters: a runtime asked for the room tools reports them.
-          ...(typeof input === "object" &&
-          input !== null &&
-          "roomTools" in input &&
-          input.roomTools === true
-            ? { roomTools: true }
-            : {}),
+          // Like the adapters: a runtime asked for the room tools reports them,
+          // and a guide-only runtime that fails attachment reports `roomTools: false`.
+          ...(failRoomToolsAttach
+            ? { roomTools: false }
+            : typeof input === "object" &&
+                input !== null &&
+                "roomTools" in input &&
+                input.roomTools === true
+              ? { roomTools: true }
+              : {}),
           createdAt: now,
           updatedAt: now,
         };
@@ -5001,6 +5008,170 @@ describe("ProviderCommandReactor", () => {
     await waitFor(() => harness.sendTurn.mock.calls.length === 2);
     expect(harness.startSession.mock.calls.length).toBe(2);
     expect(harness.startSession.mock.calls[1]?.[1]).toMatchObject({ roomTools: true });
+  });
+
+  it("restarts a live session with resume when project notes are enabled after start", async () => {
+    const harness = await createHarness({
+      serverSettings: { agentInvites: "off", agentThreads: "off", projectNotes: "off" },
+    });
+    const now = "2026-01-01T00:00:00.000Z";
+    const threadId = ThreadId.make("thread-1");
+    const dispatch = (command: Parameters<typeof harness.engine.dispatch>[0]) =>
+      Effect.runPromise(harness.engine.dispatch(command));
+    const startTurn = (id: string) =>
+      dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make(`cmd-${id}`),
+        threadId,
+        message: { messageId: asMessageId(id), role: "user", text: "work", attachments: [] },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        createdAt: now,
+      });
+
+    await startTurn("turn-1");
+    await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+    expect(harness.startSession.mock.calls.length).toBe(1);
+
+    await dispatch({
+      type: "thread.session.set",
+      commandId: CommandId.make("cmd-session-ready"),
+      threadId,
+      session: {
+        threadId,
+        status: "ready",
+        providerName: "codex",
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        runtimeMode: "approval-required",
+        activeTurnId: null,
+        lastError: null,
+        updatedAt: now,
+      },
+      createdAt: now,
+    });
+    await harness.updateServerSettings({ projectNotes: "ask" });
+    await startTurn("turn-2");
+    await waitFor(() => harness.sendTurn.mock.calls.length === 2);
+    expect(harness.startSession.mock.calls.length).toBe(2);
+    expect(harness.startSession.mock.calls[1]?.[1]).toMatchObject({
+      resumeCursor: { opaque: "resume-1" },
+    });
+  });
+
+  it("does not restart a guide-only session that could not attach room tools when project notes turn on", async () => {
+    const harness = await createHarness({
+      serverSettings: { agentInvites: "off", agentThreads: "off", projectNotes: "off" },
+      failRoomToolsAttach: true,
+    });
+    const now = "2026-01-01T00:00:00.000Z";
+    const threadId = ThreadId.make("thread-1");
+    const dispatch = (command: Parameters<typeof harness.engine.dispatch>[0]) =>
+      Effect.runPromise(harness.engine.dispatch(command));
+    const startTurn = (id: string) =>
+      dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make(`cmd-${id}`),
+        threadId,
+        message: { messageId: asMessageId(id), role: "user", text: "work", attachments: [] },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        createdAt: now,
+      });
+
+    await startTurn("turn-1");
+    await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+    expect(harness.startSession.mock.calls.length).toBe(1);
+
+    await dispatch({
+      type: "thread.session.set",
+      commandId: CommandId.make("cmd-session-ready"),
+      threadId,
+      session: {
+        threadId,
+        status: "ready",
+        providerName: "codex",
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        runtimeMode: "approval-required",
+        activeTurnId: null,
+        lastError: null,
+        updatedAt: now,
+      },
+      createdAt: now,
+    });
+    await harness.updateServerSettings({ projectNotes: "ask" });
+    await startTurn("turn-2");
+    await waitFor(() => harness.sendTurn.mock.calls.length === 2);
+    expect(harness.startSession.mock.calls.length).toBe(1);
+  });
+
+  it("restarts once with resume when lastListedRoomScope missed a tool present at launch, without looping", async () => {
+    const harness = await createHarness({
+      serverSettings: { agentInvites: "off", agentThreads: "auto", projectNotes: "ask" },
+    });
+    const now = "2026-01-01T00:00:00.000Z";
+    const threadId = ThreadId.make("thread-1");
+    const dispatch = (command: Parameters<typeof harness.engine.dispatch>[0]) =>
+      Effect.runPromise(harness.engine.dispatch(command));
+    const markReady = (id: string) =>
+      dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make(`cmd-session-ready-${id}`),
+        threadId,
+        session: {
+          threadId,
+          status: "ready",
+          providerName: "codex",
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          runtimeMode: "approval-required",
+          activeTurnId: null,
+          lastError: null,
+          updatedAt: now,
+        },
+        createdAt: now,
+      });
+    const startTurn = (id: string) =>
+      dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make(`cmd-${id}`),
+        threadId,
+        message: { messageId: asMessageId(id), role: "user", text: "work", attachments: [] },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        createdAt: now,
+      });
+
+    await startTurn("turn-1");
+    await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+    expect(harness.startSession.mock.calls.length).toBe(1);
+
+    // Simulate the provider's actual `tools/list` happening while no linked
+    // computer was usable, even though the launch-time estimate saw `true`.
+    await Effect.runPromise(
+      mcpSessionRegistry.recordListedRoomScope(threadId, 1, {
+        inRoom: false,
+        invitesOn: false,
+        threadsOn: true,
+        hasLinkedComputers: false,
+        hasAssistantReceivers: true,
+        hasProjectNotes: true,
+        noteWriteOn: true,
+      }),
+    );
+
+    await markReady("1");
+    await startTurn("turn-2");
+    await waitFor(() => harness.sendTurn.mock.calls.length === 2);
+    expect(harness.startSession.mock.calls.length).toBe(2);
+    expect(harness.startSession.mock.calls[1]?.[1]).toMatchObject({
+      resumeCursor: { opaque: "resume-1" },
+    });
+
+    // A third turn must reuse the restarted session instead of looping.
+    await markReady("2");
+    await startTurn("turn-3");
+    await waitFor(() => harness.sendTurn.mock.calls.length === 3);
+    expect(harness.startSession.mock.calls.length).toBe(2);
+    await Effect.runPromise(mcpSessionRegistry.clearListedRoomScope(threadId));
   });
 
   it("answers on the side in a locked-down fork, without touching the agent at work", async () => {

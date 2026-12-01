@@ -70,6 +70,7 @@ import {
   type AlertDeliveryRow,
   AssistantAlertRepository,
   AssistantAlertRepositoryLive,
+  countFinishedAlertReceivers,
   type AlertTargetRow,
   type DeliveryOutcome,
   type TargetNote,
@@ -763,29 +764,27 @@ const make = (transport: AlertTransport) =>
             .pipe(Effect.orElseSucceed(() => "unknown" as const));
     };
 
-    const ask: AssistantAlertsShape["ask"] = (input) =>
+    const countReceivers = (projectId: ProjectId, now: number) =>
       Effect.gen(function* () {
         const rows = yield* repo.list.pipe(stored("read the alert addresses"));
+        return yield* countFinishedAlertReceivers({
+          rows,
+          projectId,
+          nowIso: iso(now),
+          resolveConnection: connectionOf,
+        });
+      });
+
+    const hasReceivers: AssistantAlertsShape["hasReceivers"] = (projectId) =>
+      Effect.gen(function* () {
         const now = yield* Clock.currentTimeMillis;
-        // The same rules the sender applies to a finished event of this project.
-        let receivers = 0;
-        for (const row of rows) {
-          if (row.state !== "on" || !row.names.includes("thread.finished")) continue;
-          if (row.projectIds !== null && !row.projectIds.includes(input.projectId)) continue;
-          if (row.kind === "subscription") {
-            if (row.expiresAt !== null && row.expiresAt <= iso(now)) continue;
-            const connection = yield* connectionOf(row);
-            if (connection === "removed") continue;
-            if (
-              connection !== "unknown" &&
-              connection.projectIds !== null &&
-              !connection.projectIds.includes(input.projectId)
-            ) {
-              continue;
-            }
-          }
-          receivers += 1;
-        }
+        return (yield* countReceivers(projectId, now)) > 0;
+      }).pipe(Effect.orElseSucceed(() => true));
+
+    const ask: AssistantAlertsShape["ask"] = (input) =>
+      Effect.gen(function* () {
+        const now = yield* Clock.currentTimeMillis;
+        const receivers = yield* countReceivers(input.projectId, now);
         if (receivers === 0) return { receivers, already: false };
         const added = yield* repo
           .addAsk({ threadId: input.threadId, turnId: input.turnId, now: iso(now) })
@@ -1446,6 +1445,7 @@ const make = (transport: AlertTransport) =>
       secret,
       subscribe,
       unsubscribe,
+      hasReceivers,
       ask,
       start,
     });

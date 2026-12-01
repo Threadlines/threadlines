@@ -301,6 +301,45 @@ export class AssistantAlertRepository extends Context.Service<
   AssistantAlertRepositoryShape
 >()("threadlines/assistants/AssistantAlertRepository") {}
 
+/**
+ * Counts enabled alert targets and active subscriptions that accept
+ * `thread.finished` alerts for `projectId` at `nowIso`. Shared by
+ * `AssistantAlerts` (gating `alert_assistants` and recording asks) and
+ * `ProviderCommandReactor` (detecting when a receiver becomes available).
+ */
+export const countFinishedAlertReceivers = <E>(input: {
+  readonly rows: ReadonlyArray<AlertTargetRow>;
+  readonly projectId: ProjectIdType;
+  readonly nowIso: string;
+  readonly resolveConnection: (
+    row: AlertTargetRow,
+  ) => Effect.Effect<
+    "removed" | "unknown" | { readonly projectIds: ReadonlyArray<ProjectIdType> | null },
+    E
+  >;
+}): Effect.Effect<number, E> =>
+  Effect.gen(function* () {
+    let receivers = 0;
+    for (const row of input.rows) {
+      if (row.state !== "on" || !row.names.includes("thread.finished")) continue;
+      if (row.projectIds !== null && !row.projectIds.includes(input.projectId)) continue;
+      if (row.kind === "subscription") {
+        if (row.expiresAt !== null && row.expiresAt <= input.nowIso) continue;
+        const connection = yield* input.resolveConnection(row);
+        if (connection === "removed") continue;
+        if (
+          connection !== "unknown" &&
+          connection.projectIds !== null &&
+          !connection.projectIds.includes(input.projectId)
+        ) {
+          continue;
+        }
+      }
+      receivers += 1;
+    }
+    return receivers;
+  });
+
 const fromDb = (row: typeof AlertTargetDbRow.Type): AlertTargetRow => ({
   ...row,
   skipViewed: row.skipViewed !== 0,

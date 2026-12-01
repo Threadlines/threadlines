@@ -71,7 +71,14 @@ import { isAgentOrigin } from "@threadlines/shared/roomAgentRequests";
 import { exceedsRuntimeMode, saferRuntimeMode } from "@threadlines/shared/runtimeMode";
 import { isOutsideMarked, outsideCeilingDetail, outsideWorkOf } from "../outsideTurns.ts";
 import { settingsChangeNote } from "../../settingsChanges/settingsChangeNotes.ts";
+import {
+  AssistantAlertRepository,
+  countFinishedAlertReceivers,
+} from "../../assistants/AssistantAlertRepository.ts";
+import { ComputerLinkRepository, isUsableLink } from "../../links/ComputerLinkRepository.ts";
+import { OutsideAgentConnectionRepository } from "../../outsideAgents/OutsideAgentConnectionRepository.ts";
 import { OutsideAgentConnections } from "../../outsideAgents/OutsideAgentConnections.ts";
+import { ProjectContext } from "../../projectContext/ProjectContext.ts";
 import { CLAUDE_GOALS_UPDATE_DETAIL } from "../../provider/Drivers/ClaudeGoals.ts";
 import {
   hasAgentRecords,
@@ -123,7 +130,7 @@ import { makeSessionLaunchGenerations, withoutLaunchMark } from "../sessionLaunc
 import { buildIndependentReviewPrompt } from "../roomReviewPrompt.ts";
 import { messageSentFromNote, previousMessageSentFrom } from "../messageSentFrom.ts";
 import { sameProviderOptionSelections } from "@threadlines/shared/model";
-import { mcpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
+import { type McpListedRoomScope, mcpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
 import { shouldSuggestNextMessage, turnMessageOrigin } from "../turnOrigin.ts";
 import { AnalyticsService } from "../../telemetry/Services/AnalyticsService.ts";
 import { agentMessageFrame, buildRoomCatchUp } from "../roomCatchUp.ts";
@@ -625,6 +632,7 @@ const make = Effect.gen(function* () {
   const projectionTurnRepository = yield* ProjectionTurnRepository;
   // Computer links, when this server has them: see RemoteRequestGate.
   const remoteRequestGate = yield* Effect.serviceOption(RemoteRequestGate);
+  const computerLinkRepository = yield* Effect.serviceOption(ComputerLinkRepository);
   // Scheduled tasks, when this server has them: see ScheduledTaskNotes.
   const scheduledTaskNotes = yield* Effect.serviceOption(ScheduledTaskNotes);
   const scheduledTasks = yield* Effect.serviceOption(ScheduledTasks);
@@ -634,6 +642,9 @@ const make = Effect.gen(function* () {
   // Outside agents' live grants, read again right before an answer of theirs
   // reaches an agent (docs/design/assistants.md, step 3).
   const outsideConnections = yield* Effect.serviceOption(OutsideAgentConnections);
+  const assistantAlertRepository = yield* Effect.serviceOption(AssistantAlertRepository);
+  const outsideConnectionRepository = yield* Effect.serviceOption(OutsideAgentConnectionRepository);
+  const projectContext = yield* Effect.serviceOption(ProjectContext);
   /** The scope start() runs in: timers for held turns live there. */
   let reactorScope: Scope.Scope | undefined;
   const providerService = yield* ProviderService;
@@ -747,14 +758,7 @@ const make = Effect.gen(function* () {
    * session is alive, `roomToolsMissing` restarts it with resume so the
    * provider's cached tool list picks them up. In memory only.
    */
-  const sessionsStartedRoomScope = new Map<
-    ThreadId,
-    {
-      readonly inRoom: boolean;
-      readonly invitesOn: boolean;
-      readonly threadsOn: boolean;
-    }
-  >();
+  const sessionsStartedRoomScope = new Map<ThreadId, McpListedRoomScope>();
 
   /**
    * Sessions that came up without their conversation (the provider couldn't
@@ -1632,17 +1636,67 @@ const make = Effect.gen(function* () {
     // (docs/design/outside-agents.md, "Fence"). Nor does one that moved here
     // with work from the other computer, until the user here sends it a
     // message (Part 3e).
+    const desiredRuntimeMode = early?.runtimeMode ?? thread.runtimeMode;
+    const requestedModelSelection = options?.modelSelection;
+
     const scheduledRunTools = (thread.scheduledRun ?? null) !== null && participantId === null;
     const fencedOff = isLinkFenced(thread) || (thread.outsideOrigin ?? null) !== null;
     const threadInRoom = hasAgentRecords(thread);
     const invitesOn = agentInvitesMode(toolSettings) !== "off";
     const threadsOn = agentThreadsMode(toolSettings) !== "off";
+    const noteWriteOn = toolSettings?.projectNotes !== "off";
     const roomToolsWanted =
       !fencedOff && (threadInRoom || invitesOn || threadsOn || scheduledRunTools);
     // Every other local thread still gets the app guide, alone: asked why
     // it can't start threads, its agent can say where that is turned on
     // (docs/design/app-guide.md, "The tool").
     const guideTools = !fencedOff && !roomToolsWanted;
+    const project = yield* resolveProject(thread.projectId);
+    const hasLinkedComputers =
+      !fencedOff && threadsOn && Option.isSome(computerLinkRepository)
+        ? yield* computerLinkRepository.value.list.pipe(
+            Effect.map((rows) => rows.some(isUsableLink)),
+            Effect.orElseSucceed(() => true),
+          )
+        : true;
+    const hasProjectNotes =
+      !fencedOff && Option.isSome(projectContext)
+        ? yield* projectContext.value.agentNotes(thread.projectId, desiredRuntimeMode).pipe(
+            Effect.map((notes) => notes.length > 0),
+            Effect.orElseSucceed(() => true),
+          )
+        : true;
+    const hasAssistantReceivers =
+      project?.kind === "general-chat"
+        ? false
+        : !fencedOff && Option.isSome(assistantAlertRepository)
+          ? yield* Effect.flatMap(Clock.currentTimeMillis, (now) =>
+              assistantAlertRepository.value.list.pipe(
+                Effect.flatMap((rows) =>
+                  countFinishedAlertReceivers({
+                    rows,
+                    projectId: thread.projectId,
+                    nowIso: new Date(now).toISOString(),
+                    resolveConnection: (row) =>
+                      row.connectionId === null
+                        ? Effect.succeed("removed" as const)
+                        : Option.isSome(outsideConnectionRepository)
+                          ? outsideConnectionRepository.value.get(row.connectionId).pipe(
+                              Effect.map((found) =>
+                                Option.isSome(found) && found.value.removedAt === null
+                                  ? found.value
+                                  : ("removed" as const),
+                              ),
+                              Effect.orElseSucceed(() => "unknown" as const),
+                            )
+                          : Effect.succeed("unknown" as const),
+                  }),
+                ),
+                Effect.map((count) => count > 0),
+                Effect.orElseSucceed(() => true),
+              ),
+            )
+          : true;
     // Automated/non-interactive threads have no human waiting in the composer,
     // so provider-native prompt suggestions (Claude) stay off there.
     const suppressPromptSuggestions =
@@ -1653,19 +1707,20 @@ const make = Effect.gen(function* () {
     const noteSessionFence = Effect.sync(() => {
       if (fencedOff) sessionsStartedFenced.add(sessionKey);
       else sessionsStartedFenced.delete(sessionKey);
-      if (roomToolsWanted) {
+      if (roomToolsWanted || guideTools) {
         sessionsStartedRoomScope.set(sessionKey, {
           inRoom: threadInRoom,
           invitesOn,
           threadsOn,
+          hasLinkedComputers,
+          hasAssistantReceivers,
+          hasProjectNotes,
+          noteWriteOn,
         });
       } else {
         sessionsStartedRoomScope.delete(sessionKey);
       }
     });
-
-    const desiredRuntimeMode = early?.runtimeMode ?? thread.runtimeMode;
-    const requestedModelSelection = options?.modelSelection;
 
     // A moved thread whose carried session fell back and still owes its
     // summary never resumes that session again (docs/design/fleet.md, Part
@@ -1793,7 +1848,6 @@ const make = Effect.gen(function* () {
         detail: `Thread '${threadId}' cannot switch from instance '${currentInstanceId}' to '${desiredInstanceId}' because their provider resume state is incompatible.`,
       });
     }
-    const project = yield* resolveProject(thread.projectId);
     const effectiveCwd =
       project?.kind === "general-chat"
         ? yield* ensureGeneralChatThreadScratchCwd({
@@ -1881,23 +1935,31 @@ const make = Effect.gen(function* () {
       },
       startKind: "fresh" | "restart" | "handoff" = "fresh",
     ) =>
-      markSessionLaunching({
-        threadId,
-        participantId,
-        providerInstanceId: desiredInstanceId,
-        launch,
-        allowReadyHandoff: startKind === "handoff",
-      }).pipe(
-        Effect.andThen(
-          providerService.startSession(sessionKey, sessionStartInput(input)).pipe(
-            Effect.tap(() => noteSessionFence),
-            withMetrics({
-              timer: providerSessionStartDuration,
-              attributes: { provider: preferredProvider, startKind },
-            }),
+      Effect.gen(function* () {
+        const listedBeforeStart = yield* mcpSessionRegistry.lastListedRoomScope(sessionKey);
+        yield* markSessionLaunching({
+          threadId,
+          participantId,
+          providerInstanceId: desiredInstanceId,
+          launch,
+          allowReadyHandoff: startKind === "handoff",
+        });
+        return yield* providerService.startSession(sessionKey, sessionStartInput(input)).pipe(
+          Effect.tap(() =>
+            noteSessionFence.pipe(
+              Effect.andThen(
+                listedBeforeStart !== undefined
+                  ? mcpSessionRegistry.clearListedRoomScope(sessionKey, listedBeforeStart)
+                  : Effect.void,
+              ),
+            ),
           ),
-        ),
-      );
+          withMetrics({
+            timer: providerSessionStartDuration,
+            attributes: { provider: preferredProvider, startKind },
+          }),
+        );
+      });
 
     // A session that could not reopen its conversation owes the thread's
     // history to its next turn (see `owedHistorySeeds`).
@@ -2239,15 +2301,25 @@ const make = Effect.gen(function* () {
       // with resume, once; an adapter that could not attach them reports
       // false, and restarting again would not help.
       const startedRoomScope =
-        sessionsStartedRoomScope.get(sessionKey) ??
-        (yield* mcpSessionRegistry.lastListedRoomScope(sessionKey));
+        (yield* mcpSessionRegistry.lastListedRoomScope(sessionKey)) ??
+        sessionsStartedRoomScope.get(sessionKey);
+      const appToolsExpanded =
+        (hasAssistantReceivers && startedRoomScope?.hasAssistantReceivers === false) ||
+        (hasProjectNotes && startedRoomScope?.hasProjectNotes === false) ||
+        (noteWriteOn && startedRoomScope?.noteWriteOn === false);
       const roomScopeExpanded =
-        roomToolsWanted &&
-        activeSession?.roomTools === true &&
         startedRoomScope !== undefined &&
-        ((threadInRoom && !startedRoomScope.inRoom) ||
-          (invitesOn && !startedRoomScope.invitesOn) ||
-          (threadsOn && !startedRoomScope.threadsOn));
+        ((roomToolsWanted &&
+          activeSession?.roomTools === true &&
+          ((threadInRoom && !startedRoomScope.inRoom) ||
+            (invitesOn && !startedRoomScope.invitesOn) ||
+            (threadsOn && !startedRoomScope.threadsOn) ||
+            (threadsOn && hasLinkedComputers && startedRoomScope.hasLinkedComputers === false) ||
+            appToolsExpanded)) ||
+          (guideTools &&
+            activeSession !== undefined &&
+            activeSession.roomTools !== false &&
+            appToolsExpanded));
       const roomToolsMissing =
         (roomToolsWanted && activeSession?.roomTools === undefined) ||
         roomScopeExpanded ||

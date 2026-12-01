@@ -133,6 +133,12 @@ export interface AssistantAlertsShape {
     input: AssistantSubscriptionKey,
   ) => Effect.Effect<void, AssistantSubscriptionError>;
   /**
+   * Whether at least one enabled alert target or active subscription takes
+   * `thread.finished` alerts for `projectId`. Used to hide `alert_assistants`
+   * when no receiver exists.
+   */
+  readonly hasReceivers: (projectId: ProjectId) => Effect.Effect<boolean>;
+  /**
    * An agent was asked to alert about this turn (`alert_assistants`). When
    * the turn finishes, its finished alert goes to every address and
    * subscription that takes finished alerts for the project, "only when I

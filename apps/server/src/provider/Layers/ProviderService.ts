@@ -372,6 +372,9 @@ function readPersistedModelSelection(
 function readPersistedRoomToolsRequest(
   runtimePayload: ProviderRuntimeBinding["runtimePayload"],
 ): boolean {
+  if (readPersistedStartToolFlag(runtimePayload, "guideTools")) {
+    return false;
+  }
   return (
     runtimePayload !== null &&
     typeof runtimePayload === "object" &&

@@ -3663,7 +3663,11 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
               threadId: input.threadId,
               resumeCursor: { schemaVersion: RESUME_SCHEMA_VERSION, sessionId: rootSessionId },
               providerThreadId: rootSessionId,
-              ...(roomTools ? { roomTools: canAttachLocalToolServers } : {}),
+              ...(roomTools
+                ? { roomTools: canAttachLocalToolServers }
+                : roomGrant.attach && !canAttachLocalToolServers
+                  ? { roomTools: false }
+                  : {}),
               ...(resumeFailed ? { resumeFailed: true } : {}),
               createdAt: yield* nowIso,
               updatedAt: yield* nowIso,
@@ -3789,7 +3793,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             );
             if (!attached) {
               ctx.localToolServers = false;
-              if (roomTools) {
+              if (roomTools || roomGrant.attach) {
                 ctx.session = { ...ctx.session, roomTools: false };
               }
               localToolWarning =
