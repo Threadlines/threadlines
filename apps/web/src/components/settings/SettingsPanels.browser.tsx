@@ -8456,4 +8456,156 @@ describe("ExtensionsSettingsPanel multi-provider support", () => {
       .toBeInTheDocument();
     await expect.element(page.getByText(/Shared through a symlink\./i)).toBeInTheDocument();
   });
+
+  it("shows Antigravity customization budget warnings and per-project override badges with reset to machine default", async () => {
+    const projectCwd = "/Users/will/code/GameIdea";
+    useStore.getState().syncServerShellSnapshot(
+      {
+        snapshotSequence: 1,
+        projects: [
+          {
+            id: ProjectId.make("proj-gameidea"),
+            kind: "workspace",
+            title: "GameIdea",
+            workspaceRoot: projectCwd,
+            defaultModelSelection: null,
+            scripts: [],
+            createdAt: "2026-01-01T00:00:00.000Z",
+            updatedAt: "2026-01-01T00:00:00.000Z",
+          },
+        ],
+        threads: [],
+        updatedAt: "2026-01-01T00:00:00.000Z",
+      },
+      envId,
+    );
+    setServerConfigSnapshot({
+      ...createBaseServerConfig(),
+      cwd: projectCwd,
+      providers: [{ ...createOutdatedProvider("antigravity"), displayName: "Antigravity" }],
+    });
+
+    const setExtensionPluginEnabled = vi.fn(async () => ({ effectiveEnabled: true }));
+    __setEnvironmentApiOverrideForTests(envId, {
+      providers: {
+        getExtensions: vi.fn(async () => ({
+          cwd: projectCwd,
+          generatedAt: "2026-01-01T00:00:00.000Z",
+          instructionFiles: [],
+          providers: [
+            {
+              instanceId: ProviderInstanceId.make("antigravity"),
+              driver: ProviderDriverKind.make("antigravity"),
+              displayName: "Antigravity",
+              status: "ready" as const,
+              capabilities: {
+                plugins: true,
+                mcpServers: true,
+                mcpServerManage: true,
+                pluginSourceInstall: true,
+                skillCreate: true,
+                projectOverrides: true,
+              },
+              plugins: [
+                {
+                  id: "vercel-plugin",
+                  name: "vercel-plugin",
+                  displayName: "Vercel Plugin",
+                  description: "Vercel platform skills",
+                  installed: true,
+                  enabled: false,
+                  scope: "user",
+                  projectOverride: true,
+                  defaultEnabled: true,
+                },
+              ],
+              marketplaces: [],
+              pluginCatalogStatus: "deferred" as const,
+              skills: [],
+              mcpServers: [],
+              mcpServersStatus: "ready" as const,
+              apps: [],
+              customizationBudget: {
+                estimatedTokens: 17_400,
+                limitTokens: 20_000,
+                status: "warning" as const,
+                scope: "project" as const,
+                segments: [
+                  {
+                    id: "threadlinesTools" as const,
+                    label: "Threadlines tools",
+                    tokens: 7_900,
+                    itemCount: 47,
+                  },
+                  { id: "plugins" as const, label: "Plugins", tokens: 7_500, itemCount: 40 },
+                  { id: "skills" as const, label: "Skills", tokens: 700, itemCount: 15 },
+                  { id: "builtin" as const, label: "Built-in", tokens: 1_300, itemCount: 16 },
+                ],
+                topContributors: [
+                  {
+                    kind: "plugin" as const,
+                    id: "supabase",
+                    label: "Supabase",
+                    tokens: 7_500,
+                    itemCount: 40,
+                  },
+                ],
+              },
+            },
+          ],
+        })),
+        setExtensionPluginEnabled,
+      },
+    } as unknown as EnvironmentApi);
+
+    await renderWithTestRouter(
+      <TestAppProviders>
+        <ExtensionsSettingsPanel />
+      </TestAppProviders>,
+    );
+
+    // Ensure the Plugins tab is active and select the project in the scope picker.
+    await page.getByRole("tab", { name: /Plugins/i }).click();
+    const scopePicker = page.getByRole("button", { name: /Scope/i });
+    await scopePicker.click();
+    await page.getByRole("menuitem", { name: /GameIdea/i }).click();
+
+    const budget = page.getByTestId("extensions-customization-budget");
+    await expect.element(budget).toBeInTheDocument();
+    await expect
+      .element(page.getByText(/Near Antigravity's 20k-token eager limit/i))
+      .toBeInTheDocument();
+    await expect
+      .element(page.getByText("This project", { exact: true }).first())
+      .toBeInTheDocument();
+
+    // Toggling the plugin row while scoped to a project sends overrideMode: "project".
+    await page.getByRole("switch", { name: /Vercel Plugin/i }).click();
+    await vi.waitFor(() => {
+      expect(setExtensionPluginEnabled).toHaveBeenCalledWith(
+        expect.objectContaining({
+          cwd: projectCwd,
+          pluginId: "vercel-plugin",
+          enabled: true,
+          overrideMode: "project",
+        }),
+      );
+    });
+
+    // Open the overridden plugin and reset it back to the machine default.
+    await page.getByText("Vercel Plugin", { exact: true }).click();
+    await expect
+      .element(page.getByText("Overridden for this project (machine default: On)."))
+      .toBeInTheDocument();
+    await page.getByRole("button", { name: "Use machine default" }).click();
+    await vi.waitFor(() => {
+      expect(setExtensionPluginEnabled).toHaveBeenCalledWith(
+        expect.objectContaining({
+          cwd: projectCwd,
+          pluginId: "vercel-plugin",
+          overrideMode: "clearProject",
+        }),
+      );
+    });
+  });
 });

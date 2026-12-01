@@ -2379,6 +2379,210 @@ Per-component (rounded)
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, spawnerLayer)));
   });
 
+  it.effect(
+    "overrides user-scoped Claude plugins and personal skills per project in .claude/settings.local.json without touching user settings",
+    () => {
+      const spawnerLayer = Layer.succeed(
+        ChildProcessSpawner.ChildProcessSpawner,
+        ChildProcessSpawner.make((command) => {
+          const args = (command as unknown as { readonly args: ReadonlyArray<string> }).args;
+          if (args[0] === "plugin" && args[1] === "list") {
+            return Effect.succeed(
+              makeProcessResult(
+                JSON.stringify({
+                  installed: [
+                    {
+                      id: "vercel@vercel-plugins",
+                      version: "1.0.0",
+                      scope: "user",
+                      enabled: true,
+                    },
+                  ],
+                  available: [],
+                }),
+              ),
+            );
+          }
+          return Effect.succeed(claudeInventoryProcessFor(args));
+        }),
+      );
+
+      return Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const cwd = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "threadlines-claude-proj-override-",
+        });
+        const claudeHome = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "threadlines-claude-proj-home-",
+        });
+        const settings = makeClaudeSkillSettings(claudeHome);
+        yield* fileSystem.makeDirectory(path.join(claudeHome, ".claude", "skills", "deploy-app"), {
+          recursive: true,
+        });
+        const skillPath = path.join(claudeHome, ".claude", "skills", "deploy-app", "SKILL.md");
+        yield* fileSystem.writeFileString(skillPath, "---\nname: deploy-app\n---\n");
+        const userSettingsPath = path.join(claudeHome, ".claude", "settings.json");
+        yield* fileSystem.writeFileString(
+          userSettingsPath,
+          JSON.stringify({ enabledPlugins: { "vercel@vercel-plugins": true } }),
+        );
+
+        // Disable both the plugin and the personal skill for this project only.
+        const pluginToggle = yield* setProviderExtensionPluginEnabled({
+          request: {
+            cwd,
+            providerInstanceId: CLAUDE_SKILL_PROVIDER,
+            pluginId: "vercel@vercel-plugins",
+            scope: "user",
+            enabled: false,
+          },
+          settings,
+        });
+        assert.equal(pluginToggle.effectiveEnabled, false);
+
+        const skillToggle = yield* setProviderExtensionSkillEnabled({
+          request: {
+            cwd,
+            providerInstanceId: CLAUDE_SKILL_PROVIDER,
+            path: skillPath,
+            enabled: false,
+          },
+          settings,
+        });
+        assert.equal(skillToggle.effectiveEnabled, false);
+
+        // User settings stayed untouched; .claude/settings.local.json holds both overrides.
+        const userSettingsAfter = JSON.parse(yield* fileSystem.readFileString(userSettingsPath));
+        assert.deepEqual(userSettingsAfter, { enabledPlugins: { "vercel@vercel-plugins": true } });
+        const localSettingsPath = path.join(cwd, ".claude", "settings.local.json");
+        const localSettings = JSON.parse(yield* fileSystem.readFileString(localSettingsPath));
+        assert.deepEqual(localSettings, {
+          enabledPlugins: {
+            "vercel@vercel-plugins": false,
+            "deploy-app@skills-dir": false,
+          },
+        });
+
+        // Project inventory reports projectOverride=true and defaultEnabled=true for both.
+        const inventory = yield* readProviderExtensionsInventory({
+          request: { cwd, providerInstanceId: CLAUDE_SKILL_PROVIDER },
+          settings,
+          providers: [],
+        });
+        const claudeProvider = inventory.providers[0];
+        assert.equal(claudeProvider?.capabilities?.projectOverrides, true);
+        const plugin = claudeProvider?.plugins.find(
+          (entry) => entry.id === "vercel@vercel-plugins",
+        );
+        assert.equal(plugin?.enabled, false);
+        assert.equal(plugin?.projectOverride, true);
+        assert.equal(plugin?.defaultEnabled, true);
+        const skill = claudeProvider?.skills.find((entry) => entry.path === skillPath);
+        assert.equal(skill?.enabled, false);
+        assert.equal(skill?.projectOverride, true);
+        assert.equal(skill?.defaultEnabled, true);
+
+        // Clearing the project override removes the entry and restores defaultEnabled.
+        const cleared = yield* setProviderExtensionPluginEnabled({
+          request: {
+            cwd,
+            providerInstanceId: CLAUDE_SKILL_PROVIDER,
+            pluginId: "vercel@vercel-plugins",
+            scope: "user",
+            enabled: true,
+            overrideMode: "clearProject",
+          },
+          settings,
+        });
+        assert.equal(cleared.effectiveEnabled, true);
+        const localAfterClear = JSON.parse(yield* fileSystem.readFileString(localSettingsPath));
+        assert.deepEqual(localAfterClear, {
+          enabledPlugins: {
+            "deploy-app@skills-dir": false,
+          },
+        });
+
+        // Concurrent project-scoped toggles on different items must serialize without dropping writes.
+        const [concurrentA, concurrentB] = yield* Effect.all(
+          [
+            setProviderExtensionPluginEnabled({
+              request: {
+                cwd,
+                providerInstanceId: CLAUDE_SKILL_PROVIDER,
+                pluginId: "alpha@team-plugins",
+                scope: "project",
+                enabled: false,
+                overrideMode: "project",
+              },
+              settings,
+            }),
+            setProviderExtensionPluginEnabled({
+              request: {
+                cwd,
+                providerInstanceId: CLAUDE_SKILL_PROVIDER,
+                pluginId: "beta@team-plugins",
+                scope: "user",
+                enabled: false,
+                overrideMode: "project",
+              },
+              settings,
+            }),
+          ],
+          { concurrency: "unbounded" },
+        );
+        assert.equal(concurrentA.effectiveEnabled, false);
+        assert.equal(concurrentB.effectiveEnabled, false);
+        const localAfterConcurrent = JSON.parse(
+          yield* fileSystem.readFileString(localSettingsPath),
+        );
+        assert.deepEqual(localAfterConcurrent, {
+          enabledPlugins: {
+            "deploy-app@skills-dir": false,
+            "alpha@team-plugins": false,
+            "beta@team-plugins": false,
+          },
+        });
+
+        // A shadowing worktree-local settings.local.json entry is cleared when resetting from the worktree.
+        const worktreeDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "threadlines-claude-wt-",
+        });
+        yield* fileSystem.makeDirectory(path.join(cwd, ".git", "worktrees", "wt1"), {
+          recursive: true,
+        });
+        yield* fileSystem.writeFileString(
+          path.join(cwd, ".git", "worktrees", "wt1", "commondir"),
+          "../..\n",
+        );
+        yield* fileSystem.makeDirectory(path.join(worktreeDir, ".claude"), { recursive: true });
+        yield* fileSystem.writeFileString(
+          path.join(worktreeDir, ".git"),
+          `gitdir: ${path.join(cwd, ".git", "worktrees", "wt1")}\n`,
+        );
+        const worktreeLocalPath = path.join(worktreeDir, ".claude", "settings.local.json");
+        yield* fileSystem.writeFileString(
+          worktreeLocalPath,
+          JSON.stringify({ enabledPlugins: { "alpha@team-plugins": false } }),
+        );
+        const clearedWorktree = yield* setProviderExtensionPluginEnabled({
+          request: {
+            cwd: worktreeDir,
+            providerInstanceId: CLAUDE_SKILL_PROVIDER,
+            pluginId: "alpha@team-plugins",
+            scope: "project",
+            enabled: true,
+            overrideMode: "clearProject",
+          },
+          settings,
+        });
+        assert.equal(clearedWorktree.effectiveEnabled, true);
+        const worktreeLocalAfter = JSON.parse(yield* fileSystem.readFileString(worktreeLocalPath));
+        assert.deepEqual(worktreeLocalAfter, {});
+      }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, spawnerLayer)));
+    },
+  );
+
   it.effect("refuses a skill name that is not kebab-case or already taken", () => {
     const spawnerLayer = Layer.succeed(
       ChildProcessSpawner.ChildProcessSpawner,
@@ -2548,9 +2752,10 @@ Per-component (rounded)
       yield* fileSystem.writeFileString(skillPath, "---\nname: note-taker\n---\n");
       const settings = makeClaudeSkillSettings(claudeHome);
 
+      // On machine scope (no project cwd), toggling a Claude personal skill runs
+      // `claude plugin disable <name>@skills-dir`.
       const result = yield* setProviderExtensionSkillEnabled({
         request: {
-          cwd,
           providerInstanceId: CLAUDE_SKILL_PROVIDER,
           path: skillPath,
           enabled: false,

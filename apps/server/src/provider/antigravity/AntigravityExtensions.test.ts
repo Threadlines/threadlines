@@ -8,6 +8,10 @@ import { assert, describe, it } from "@effect/vitest";
 import { ProviderInstanceId } from "@threadlines/contracts";
 
 import {
+  ANTIGRAVITY_EAGER_TOKEN_LIMIT,
+  computeAntigravityCustomizationBudget,
+} from "./AntigravityCustomizationBudget.ts";
+import {
   ANTIGRAVITY_MARKETPLACES,
   annotateAntigravityPluginSkills,
   antigravityProfileConfigPath,
@@ -32,6 +36,10 @@ import {
   setAntigravityPluginEnabled,
   uninstallAntigravityPlugin,
 } from "./AntigravityExtensions.ts";
+import {
+  materializeAntigravityProjectOverlay,
+  setAntigravityProjectSkillOverride,
+} from "./AntigravityProjectOverrides.ts";
 
 async function withTempProfile(
   run: (ctx: { profileDir: string; tempRoot: string; root: string }) => Promise<void>,
@@ -635,6 +643,250 @@ with zipfile.ZipFile(dst, "w") as zf:
       });
       const traversalServer = workspaceMcp.servers.find((s) => s.name === "../../outside");
       assert.equal(traversalServer?.toolCount, 0);
+    });
+  });
+
+  it("scopes Antigravity plugin and skill overrides per project, shares them across worktrees, and materializes a safe ephemeral overlay", async () => {
+    await withTempProfile(async ({ profileDir, tempRoot, root }) => {
+      // Seed profile with two plugins, two personal skills, and a sign-in token in antigravity-acp.
+      const pluginDir = join(antigravityProfilePluginsDir(profileDir), "heavy-plugin");
+      await fs.mkdir(join(pluginDir, "skills", "deploy"), { recursive: true });
+      await fs.writeFile(join(pluginDir, "plugin.json"), JSON.stringify({ name: "heavy-plugin" }));
+      await fs.writeFile(
+        join(pluginDir, "skills", "deploy", "SKILL.md"),
+        "---\nname: deploy\ndescription: Deploy services\n---\n",
+      );
+      await fs.mkdir(join(profileDir, "config", "skills", "keep-skill"), { recursive: true });
+      await fs.writeFile(
+        join(profileDir, "config", "skills", "keep-skill", "SKILL.md"),
+        "---\nname: keep-skill\ndescription: Keep me\n---\n",
+      );
+      await fs.mkdir(join(profileDir, "config", "skills", "hide-skill"), { recursive: true });
+      await fs.writeFile(
+        join(profileDir, "config", "skills", "hide-skill", "SKILL.md"),
+        "---\nname: hide-skill\ndescription: Hide me in project A\n---\n",
+      );
+      await fs.mkdir(join(profileDir, "antigravity-acp"), { recursive: true });
+      await fs.writeFile(join(profileDir, "antigravity-acp", "token.txt"), "keep-safe");
+
+      // Create a git repository and a linked worktree for project A, plus an unrelated project B.
+      const projectA = join(root, "project-a");
+      const worktreeA = join(root, "worktree-a");
+      const projectB = join(root, "project-b");
+      await fs.mkdir(join(projectA, ".git", "worktrees", "wt1"), { recursive: true });
+      await fs.writeFile(join(projectA, ".git", "worktrees", "wt1", "commondir"), "../..\n");
+      await fs.mkdir(worktreeA, { recursive: true });
+      await fs.writeFile(
+        join(worktreeA, ".git"),
+        `gitdir: ${join(projectA, ".git", "worktrees", "wt1")}\n`,
+      );
+      await fs.mkdir(projectB, { recursive: true });
+
+      // Disable heavy-plugin and hide-skill for project A only.
+      const pluginResult = await setAntigravityPluginEnabled({
+        profileDir,
+        pluginId: "heavy-plugin",
+        enabled: false,
+        projectCwd: projectA,
+      });
+      assert.equal(pluginResult.effectiveEnabled, false);
+      await setAntigravityProjectSkillOverride({
+        profileDir,
+        cwd: projectA,
+        skillDir: "config/skills",
+        skillFolder: "hide-skill",
+        enabled: false,
+        defaultEnabled: true,
+      });
+
+      // Project A and its linked worktree both see heavy-plugin disabled with projectOverride=true,
+      // while machine scope and Project B keep it enabled with no override.
+      const [machineList, projectAList, worktreeAList, projectBList] = await Promise.all([
+        listAntigravityPlugins({ profileDir, includeCatalog: false }),
+        listAntigravityPlugins({ profileDir, projectCwd: projectA, includeCatalog: false }),
+        listAntigravityPlugins({ profileDir, projectCwd: worktreeA, includeCatalog: false }),
+        listAntigravityPlugins({ profileDir, projectCwd: projectB, includeCatalog: false }),
+      ]);
+      assert.equal(machineList.plugins[0]?.enabled, true);
+      assert.equal(machineList.plugins[0]?.projectOverride, undefined);
+      assert.equal(projectAList.plugins[0]?.enabled, false);
+      assert.equal(projectAList.plugins[0]?.projectOverride, true);
+      assert.equal(projectAList.plugins[0]?.defaultEnabled, true);
+      assert.equal(worktreeAList.plugins[0]?.enabled, false);
+      assert.equal(worktreeAList.plugins[0]?.projectOverride, true);
+      assert.equal(projectBList.plugins[0]?.enabled, true);
+      assert.equal(projectBList.plugins[0]?.projectOverride, undefined);
+
+      // Project B has no overrides, so materialize returns profileDir unchanged.
+      const untouchedDir = await materializeAntigravityProjectOverlay({
+        profileDir,
+        cwd: projectB,
+        targetDir: join(tempRoot, "overlay-b"),
+        platform: process.platform,
+      });
+      assert.equal(untouchedDir, profileDir);
+
+      // Profile config.json with JSONC comments/trailing commas and another disabled plugin
+      // must be preserved intact when materializing a project overlay.
+      await fs.mkdir(join(profileDir, "config"), { recursive: true });
+      await fs.writeFile(
+        antigravityProfileConfigPath(profileDir),
+        `{\n  // keep disabled globally\n  "plugins": {\n    "other-disabled": { "enabled": false, },\n  },\n}\n`,
+      );
+
+      // Worktree A gets an ephemeral overlay with merged config.json and filtered skills.
+      const overlayTarget = join(tempRoot, "overlay-a");
+      const overlayDir = await materializeAntigravityProjectOverlay({
+        profileDir,
+        cwd: worktreeA,
+        targetDir: overlayTarget,
+        platform: process.platform,
+      });
+      assert.equal(overlayDir, overlayTarget);
+      const overlayConfig = JSON.parse(
+        await fs.readFile(join(overlayDir, "config", "config.json"), "utf8"),
+      ) as { plugins?: Record<string, { enabled?: boolean }> };
+      assert.equal(overlayConfig.plugins?.["heavy-plugin"]?.enabled, false);
+      assert.equal(overlayConfig.plugins?.["other-disabled"]?.enabled, false);
+      const overlaySkills = await fs.readdir(join(overlayDir, "config", "skills"));
+      assert.deepEqual(overlaySkills, ["keep-skill"]);
+      assert.equal(
+        await fs.readFile(join(overlayDir, "antigravity-acp", "token.txt"), "utf8"),
+        "keep-safe",
+      );
+
+      // Removing the ephemeral overlay must never delete anything inside profileDir.
+      await fs.rm(overlayTarget, { recursive: true, force: true });
+      assert.equal(
+        await fs.readFile(join(profileDir, "antigravity-acp", "token.txt"), "utf8"),
+        "keep-safe",
+      );
+
+      // Even if the machine default is later switched to match a stored project override,
+      // inventory keeps projectOverride=true so the user can still clear the stored key.
+      await setAntigravityPluginEnabled({
+        profileDir,
+        pluginId: "heavy-plugin",
+        enabled: false,
+        overrideMode: "global",
+      });
+      const pinnedList = await listAntigravityPlugins({
+        profileDir,
+        projectCwd: projectA,
+        includeCatalog: false,
+      });
+      assert.equal(pinnedList.plugins[0]?.enabled, false);
+      assert.equal(pinnedList.plugins[0]?.projectOverride, true);
+      assert.equal(pinnedList.plugins[0]?.defaultEnabled, false);
+      await setAntigravityPluginEnabled({
+        profileDir,
+        pluginId: "heavy-plugin",
+        enabled: true,
+        overrideMode: "global",
+      });
+
+      // A project plugin under .agents/plugins with disabled:true can be enabled per project.
+      const projDisabledDir = join(projectA, ".agents", "plugins", "opt-in-kit");
+      await fs.mkdir(projDisabledDir, { recursive: true });
+      await fs.writeFile(
+        join(projDisabledDir, "plugin.json"),
+        JSON.stringify({ name: "opt-in-kit", disabled: true }),
+      );
+      const enabledProjPlugin = await setAntigravityPluginEnabled({
+        profileDir,
+        pluginId: "opt-in-kit",
+        enabled: true,
+        projectCwd: projectA,
+        overrideMode: "project",
+      });
+      assert.equal(enabledProjPlugin.effectiveEnabled, true);
+      const withOptIn = await listAntigravityPlugins({
+        profileDir,
+        projectCwd: projectA,
+        projectBoundary: await fs.realpath(projectA),
+        includeCatalog: false,
+      });
+      const optInRecord = withOptIn.plugins.find((p) => p.id === "opt-in-kit");
+      assert.equal(optInRecord?.enabled, true);
+      assert.equal(optInRecord?.projectOverride, true);
+      assert.equal(optInRecord?.defaultEnabled, false);
+
+      // Clearing the project override restores the machine-wide default.
+      const cleared = await setAntigravityPluginEnabled({
+        profileDir,
+        pluginId: "heavy-plugin",
+        enabled: true,
+        projectCwd: projectA,
+        overrideMode: "clearProject",
+      });
+      assert.equal(cleared.effectiveEnabled, true);
+      const afterClear = await listAntigravityPlugins({
+        profileDir,
+        projectCwd: projectA,
+        includeCatalog: false,
+      });
+      const heavyAfterClear = afterClear.plugins.find((p) => p.id === "heavy-plugin");
+      assert.equal(heavyAfterClear?.enabled, true);
+      assert.equal(heavyAfterClear?.projectOverride, undefined);
+    });
+  });
+
+  it("computes Antigravity customization budget status, contributors, and drops cost when a plugin is disabled for a project", async () => {
+    await withTempProfile(async ({ profileDir, root }) => {
+      const projectDir = join(root, "proj");
+      await fs.mkdir(projectDir, { recursive: true });
+      const heavyDir = join(antigravityProfilePluginsDir(profileDir), "mega-plugin");
+      // 60 skills x ~900 bytes each => ~13.5k tokens on top of ~7.9k Threadlines tools => over 20k.
+      for (let i = 0; i < 60; i += 1) {
+        const skillDir = join(heavyDir, "skills", `skill-${String(i).padStart(2, "0")}`);
+        await fs.mkdir(skillDir, { recursive: true });
+        await fs.writeFile(
+          join(skillDir, "SKILL.md"),
+          `---\nname: skill-${i}\ndescription: ${"Detailed workflow instructions for deployment and diagnostics. ".repeat(14)}\n---\n`,
+        );
+      }
+      await fs.writeFile(join(heavyDir, "plugin.json"), JSON.stringify({ name: "mega-plugin" }));
+
+      const beforePlugins = await listAntigravityPlugins({
+        profileDir,
+        projectCwd: projectDir,
+        includeCatalog: false,
+      });
+      const overBudget = await computeAntigravityCustomizationBudget({
+        profileDir,
+        installedPlugins: beforePlugins.installedRecords,
+        skills: [],
+        mcpServers: [{ name: "uncached-mcp", enabled: true }],
+        scope: "project",
+      });
+      assert.equal(overBudget.limitTokens, ANTIGRAVITY_EAGER_TOKEN_LIMIT);
+      assert.equal(overBudget.status, "over");
+      assert.isAtLeast(overBudget.estimatedTokens, ANTIGRAVITY_EAGER_TOKEN_LIMIT);
+      assert.equal(overBudget.topContributors[0]?.id, "mega-plugin");
+      assert.equal(overBudget.unmeasuredMcpServers, 1);
+
+      // Disabling mega-plugin for this project brings the project safely back to "ok".
+      await setAntigravityPluginEnabled({
+        profileDir,
+        pluginId: "mega-plugin",
+        enabled: false,
+        projectCwd: projectDir,
+      });
+      const afterPlugins = await listAntigravityPlugins({
+        profileDir,
+        projectCwd: projectDir,
+        includeCatalog: false,
+      });
+      const okBudget = await computeAntigravityCustomizationBudget({
+        profileDir,
+        installedPlugins: afterPlugins.installedRecords,
+        skills: [],
+        mcpServers: [],
+        scope: "project",
+      });
+      assert.equal(okBudget.status, "ok");
+      assert.isBelow(okBudget.estimatedTokens, overBudget.estimatedTokens);
+      assert.equal(okBudget.topContributors.length, 0);
     });
   });
 });

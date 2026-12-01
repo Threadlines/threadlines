@@ -98,6 +98,7 @@ import {
   antigravitySupportsHomeAgentsSkills,
   makeAntigravitySkillsLister,
 } from "../antigravity/AntigravitySkills.ts";
+import { materializeAntigravityProjectOverlay } from "../antigravity/AntigravityProjectOverrides.ts";
 import { antigravityUserHome } from "../antigravity/AntigravityUserConfig.ts";
 import { holdLaunchGate, type LaunchGate } from "../managedRuntime/LaunchGate.ts";
 import {
@@ -1426,20 +1427,32 @@ export function makeAntigravityDescriptor(
           }
           executable = leased.executable;
         }
+        const userHome = userHomeFor(environment);
         yield* prepareAntigravityProfile(paths.profileDir, {
-          userHome: userHomeFor(environment),
+          userHome,
           platform,
         });
         const tempDir = yield* acquireAntigravityTempDir(paths.tempRoot).pipe(
           Effect.mapError(spawnFailure),
         );
+        const effectiveProfileDir = yield* Effect.tryPromise({
+          try: () =>
+            materializeAntigravityProjectOverlay({
+              profileDir: paths.profileDir,
+              cwd,
+              targetDir: join(tempDir, "gemini-home"),
+              userHome,
+              platform,
+            }),
+          catch: spawnFailure,
+        });
         return {
           command: executable,
-          args: [...antigravityLaunchArgs(paths.profileDir)],
+          args: [...antigravityLaunchArgs(effectiveProfileDir)],
           cwd,
           env: antigravityEnvironment({
             base: environment ?? process.env,
-            profileDir: paths.profileDir,
+            profileDir: effectiveProfileDir,
             tempDir,
             platform,
             credentials: antigravityCredentialEnvironment(signIn, environment ?? process.env),

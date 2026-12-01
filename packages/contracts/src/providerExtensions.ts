@@ -62,6 +62,10 @@ export const ProviderExtensionPlugin = Schema.Struct({
   iconPath: Schema.optional(TrimmedNonEmptyString),
   /** Promoted by the provider's catalog, used to seed browsing before the user searches. */
   featured: Schema.optional(Schema.Boolean),
+  /** True when the selected project overrides this plugin's machine-wide enabled state. */
+  projectOverride: Schema.optional(Schema.Boolean),
+  /** Machine-wide default enabled state when `projectOverride` is true. */
+  defaultEnabled: Schema.optional(Schema.Boolean),
 });
 export type ProviderExtensionPlugin = typeof ProviderExtensionPlugin.Type;
 
@@ -185,6 +189,10 @@ export const ProviderExtensionSkill = Schema.Struct({
    * (for example, Threadlines-only profile toggles or a project config overriding a user toggle).
    */
   toggleNotice: Schema.optional(TrimmedString),
+  /** True when the selected project overrides this skill's machine-wide enabled state. */
+  projectOverride: Schema.optional(Schema.Boolean),
+  /** Machine-wide default enabled state when `projectOverride` is true. */
+  defaultEnabled: Schema.optional(Schema.Boolean),
 });
 export type ProviderExtensionSkill = typeof ProviderExtensionSkill.Type;
 
@@ -355,9 +363,53 @@ export const ProviderExtensionProviderCapabilities = Schema.Struct({
   apps: Schema.optional(Schema.Boolean),
   hooks: Schema.optional(Schema.Boolean),
   skillCreate: Schema.optional(Schema.Boolean),
+  /** Supports per-project enable/disable overrides without changing the machine-wide default. */
+  projectOverrides: Schema.optional(Schema.Boolean),
 });
 export type ProviderExtensionProviderCapabilities =
   typeof ProviderExtensionProviderCapabilities.Type;
+
+export const ProviderExtensionBudgetSegmentId = Schema.Literals([
+  "threadlinesTools",
+  "plugins",
+  "skills",
+  "mcpServers",
+  "builtin",
+]);
+export type ProviderExtensionBudgetSegmentId = typeof ProviderExtensionBudgetSegmentId.Type;
+
+export const ProviderExtensionBudgetSegment = Schema.Struct({
+  id: ProviderExtensionBudgetSegmentId,
+  label: TrimmedNonEmptyString,
+  tokens: NonNegativeInt,
+  itemCount: NonNegativeInt,
+});
+export type ProviderExtensionBudgetSegment = typeof ProviderExtensionBudgetSegment.Type;
+
+export const ProviderExtensionBudgetContributor = Schema.Struct({
+  kind: Schema.Literals(["plugin", "mcpServer", "skill"]),
+  id: TrimmedNonEmptyString,
+  label: TrimmedNonEmptyString,
+  tokens: NonNegativeInt,
+  itemCount: NonNegativeInt,
+});
+export type ProviderExtensionBudgetContributor = typeof ProviderExtensionBudgetContributor.Type;
+
+/**
+ * Estimated eager customization token footprint against a provider's hard cap
+ * (Antigravity's 20,000-token eager budget across skills, agents, and MCP tools).
+ */
+export const ProviderExtensionCustomizationBudget = Schema.Struct({
+  estimatedTokens: NonNegativeInt,
+  limitTokens: NonNegativeInt,
+  status: Schema.Literals(["ok", "warning", "over"]),
+  segments: Schema.Array(ProviderExtensionBudgetSegment),
+  topContributors: Schema.Array(ProviderExtensionBudgetContributor),
+  /** Enabled MCP servers whose tool definitions were not cached locally yet. */
+  unmeasuredMcpServers: Schema.optional(NonNegativeInt),
+  scope: Schema.Literals(["machine", "project"]),
+});
+export type ProviderExtensionCustomizationBudget = typeof ProviderExtensionCustomizationBudget.Type;
 
 export const ProviderExtensionProviderInventory = Schema.Struct({
   instanceId: ProviderInstanceId,
@@ -391,6 +443,8 @@ export const ProviderExtensionProviderInventory = Schema.Struct({
   hooks: Schema.optional(Schema.Array(ProviderExtensionHook)),
   /** Config problems the provider reported while reading hooks. */
   hooksMessage: Schema.optional(TrimmedString),
+  /** Estimated eager customization token footprint when the provider enforces a hard cap. */
+  customizationBudget: Schema.optional(ProviderExtensionCustomizationBudget),
 });
 export type ProviderExtensionProviderInventory = typeof ProviderExtensionProviderInventory.Type;
 
@@ -569,11 +623,20 @@ export const ProviderExtensionMcpServerToggleResult = Schema.Struct({
 export type ProviderExtensionMcpServerToggleResult =
   typeof ProviderExtensionMcpServerToggleResult.Type;
 
+export const ProviderExtensionOverrideMode = Schema.Literals([
+  "auto",
+  "project",
+  "global",
+  "clearProject",
+]);
+export type ProviderExtensionOverrideMode = typeof ProviderExtensionOverrideMode.Type;
+
 export const ProviderExtensionSkillToggleInput = Schema.Struct({
   ...ProviderExtensionActionBaseInput,
   name: Schema.optional(TrimmedNonEmptyString),
   path: Schema.optional(TrimmedNonEmptyString),
   enabled: Schema.Boolean,
+  overrideMode: Schema.optional(ProviderExtensionOverrideMode),
 });
 export type ProviderExtensionSkillToggleInput = typeof ProviderExtensionSkillToggleInput.Type;
 
@@ -679,6 +742,7 @@ export const ProviderExtensionPluginToggleInput = Schema.Struct({
   pluginId: TrimmedNonEmptyString,
   scope: Schema.optional(TrimmedNonEmptyString),
   enabled: Schema.Boolean,
+  overrideMode: Schema.optional(ProviderExtensionOverrideMode),
 });
 export type ProviderExtensionPluginToggleInput = typeof ProviderExtensionPluginToggleInput.Type;
 

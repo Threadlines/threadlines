@@ -28,6 +28,7 @@ import {
   PiSettings,
   ProviderDriverKind,
   type ProviderExtensionMcpServer,
+  type ProviderExtensionOverrideMode,
   type ProviderExtensionProviderCapabilities,
   type ProviderExtensionProviderInventory,
   type ProviderExtensionSkill,
@@ -35,9 +36,11 @@ import {
   type ProviderInstanceId,
   type ServerProvider,
   type ServerProviderSkill,
+  type ServerSettings,
 } from "@threadlines/contracts";
 
 import { expandHomePath } from "../pathExpansion.ts";
+import { computeAntigravityCustomizationBudget } from "./antigravity/AntigravityCustomizationBudget.ts";
 import {
   annotateAntigravityPluginSkills,
   listAntigravityMcpServers,
@@ -45,6 +48,10 @@ import {
   parseJsoncObject,
 } from "./antigravity/AntigravityExtensions.ts";
 import { antigravityInstancePaths } from "./antigravity/AntigravityProfile.ts";
+import {
+  readAntigravityProjectOverrides,
+  setAntigravityProjectSkillOverride,
+} from "./antigravity/AntigravityProjectOverrides.ts";
 import {
   antigravitySupportsHomeAgentsSkills,
   makeAntigravitySkillsLister,
@@ -986,6 +993,7 @@ function readOnlyCapabilities(overrides?: {
   readonly pluginMarketplaces?: boolean;
   readonly pluginSourceInstall?: boolean;
   readonly skillCreate?: boolean;
+  readonly projectOverrides?: boolean;
 }): ProviderExtensionProviderCapabilities {
   return {
     plugins: overrides?.plugins ?? false,
@@ -998,6 +1006,9 @@ function readOnlyCapabilities(overrides?: {
       : {}),
     ...(overrides?.pluginSourceInstall !== undefined
       ? { pluginSourceInstall: overrides.pluginSourceInstall }
+      : {}),
+    ...(overrides?.projectOverrides !== undefined
+      ? { projectOverrides: overrides.projectOverrides }
       : {}),
     apps: false,
     hooks: false,
@@ -1017,6 +1028,7 @@ export const readOtherProviderInventory = Effect.fn(
   readonly repoRoot?: string | undefined;
   readonly projectBoundary?: string | undefined;
   readonly includePluginCatalog?: boolean | undefined;
+  readonly serverSettings?: ServerSettings | undefined;
 }): Effect.fn.Return<ProviderExtensionProviderInventory, never, FileSystem.FileSystem | Path.Path> {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -1109,6 +1121,10 @@ export const readOtherProviderInventory = Effect.fn(
               "antigravity-cli/skills": [],
             }),
       ]);
+    const projectOverrides =
+      profileDir && projectCwd
+        ? yield* Effect.promise(() => readAntigravityProjectOverrides(profileDir, projectCwd))
+        : undefined;
 
     const manageableSharedDirs = new Set<AntigravitySkillDir>();
     if (profileDir && managesConfigSkills) manageableSharedDirs.add("config/skills");
@@ -1150,8 +1166,27 @@ export const readOtherProviderInventory = Effect.fn(
         : []),
     ];
     const includeHomeAgentsSkills = antigravitySupportsHomeAgentsSkills(input.snapshot?.version);
-    const antigravityToggleNotice =
-      "Applies inside Threadlines only. Terminal agy sessions still load ~/.gemini/config/skills.";
+    const antigravityToggleNotice = projectCwd
+      ? "Applies to this project inside Threadlines only. Terminal agy sessions still load ~/.gemini/config/skills."
+      : "Applies inside Threadlines only. Terminal agy sessions still load ~/.gemini/config/skills.";
+
+    const resolveDirectSkillOverride = (
+      sharedDir: AntigravitySkillDir,
+      entryName: string,
+    ): {
+      readonly enabled: boolean;
+      readonly projectOverride: boolean;
+      readonly defaultEnabled: boolean;
+    } => {
+      const defaultEnabled = !disabledKeys.has(`${sharedDir}\0${entryName}`);
+      const overrideVal = projectOverrides?.skills[sharedDir]?.[entryName];
+      const projectOverride = overrideVal !== undefined;
+      return {
+        enabled: projectOverride ? overrideVal : defaultEnabled,
+        projectOverride,
+        defaultEnabled,
+      };
+    };
 
     const isFromHomeAgentsSkills = (skillPath: string) => {
       const key = normalizedPathKey(skillPath);
@@ -1176,11 +1211,12 @@ export const readOtherProviderInventory = Effect.fn(
         direct =
           candidates.find(
             (candidate) =>
-              !disabledKeys.has(`${candidate.sharedDir}\0${candidate.entryName}`) &&
+              resolveDirectSkillOverride(candidate.sharedDir, candidate.entryName).enabled &&
               candidate.entryName.toLowerCase() === skill.name.trim().toLowerCase(),
           ) ??
           candidates.find(
-            (candidate) => !disabledKeys.has(`${candidate.sharedDir}\0${candidate.entryName}`),
+            (candidate) =>
+              resolveDirectSkillOverride(candidate.sharedDir, candidate.entryName).enabled,
           ) ??
           candidates[0];
       }
@@ -1188,11 +1224,16 @@ export const readOtherProviderInventory = Effect.fn(
       const canToggle = manageableSharedDirs.has(direct.sharedDir);
       const hasDifferentTarget =
         normalizedPathKey(direct.realSkillPath) !== normalizedPathKey(direct.discoveredSkillPath);
+      const state = resolveDirectSkillOverride(direct.sharedDir, direct.entryName);
       return {
         ...skill,
         path: direct.discoveredSkillPath,
+        enabled: state.enabled,
         ...(hasDifferentTarget ? { resolvedPath: direct.realSkillPath } : {}),
         ...(canToggle ? { canToggle: true, toggleNotice: antigravityToggleNotice } : {}),
+        ...(state.projectOverride
+          ? { projectOverride: true, defaultEnabled: state.defaultEnabled }
+          : {}),
       };
     };
 
@@ -1288,13 +1329,12 @@ export const readOtherProviderInventory = Effect.fn(
       skills = dedupeSkillsByPriority(scanned.flat()).map((skill) => enrichAntigravitySkill(skill));
     }
 
-    // Surface profile-disabled personal skills so the user can see them and re-enable them.
+    // Surface profile-disabled or project-disabled personal skills so the user can see and re-enable them.
     const existingPaths = new Set(skills.map((skill) => normalizedPathKey(skill.path)));
-    const disabledEntries = directUserSkills.filter(
-      (entry) =>
-        disabledKeys.has(`${entry.sharedDir}\0${entry.entryName}`) &&
-        !existingPaths.has(normalizedPathKey(entry.discoveredSkillPath)),
-    );
+    const disabledEntries = directUserSkills.filter((entry) => {
+      const state = resolveDirectSkillOverride(entry.sharedDir, entry.entryName);
+      return !state.enabled && !existingPaths.has(normalizedPathKey(entry.discoveredSkillPath));
+    });
     if (disabledEntries.length > 0) {
       const disabledSkills = yield* Effect.forEach(
         disabledEntries,
@@ -1317,6 +1357,7 @@ export const readOtherProviderInventory = Effect.fn(
               normalizedPathKey(entry.realSkillPath) !==
               normalizedPathKey(entry.discoveredSkillPath);
             const canToggle = manageableSharedDirs.has(entry.sharedDir);
+            const state = resolveDirectSkillOverride(entry.sharedDir, entry.entryName);
             return {
               name,
               path: entry.discoveredSkillPath,
@@ -1327,6 +1368,9 @@ export const readOtherProviderInventory = Effect.fn(
               ...(description ? { description } : {}),
               ...(hasDifferentTarget ? { resolvedPath: entry.realSkillPath } : {}),
               ...(canToggle ? { canToggle: true, toggleNotice: antigravityToggleNotice } : {}),
+              ...(state.projectOverride
+                ? { projectOverride: true, defaultEnabled: state.defaultEnabled }
+                : {}),
             } satisfies ProviderExtensionSkill;
           }),
         { concurrency: 8 },
@@ -1382,6 +1426,18 @@ export const readOtherProviderInventory = Effect.fn(
 
     const mcpServers = mcpInventory?.servers ?? [];
     const mcpErrors = mcpInventory?.errors ?? [];
+    const customizationBudget = profileDir
+      ? yield* Effect.promise(() =>
+          computeAntigravityCustomizationBudget({
+            profileDir,
+            installedPlugins: pluginInventory?.installedRecords ?? [],
+            skills: skillsWithPlugins,
+            mcpServers,
+            serverSettings: input.serverSettings,
+            scope: projectCwd ? "project" : "machine",
+          }),
+        )
+      : undefined;
 
     return {
       ...base,
@@ -1393,6 +1449,7 @@ export const readOtherProviderInventory = Effect.fn(
         pluginMarketplaces: false,
         pluginSourceInstall: profileDir !== undefined,
         skillCreate: writableRoots !== null,
+        projectOverrides: profileDir !== undefined,
       }),
       plugins: pluginInventory?.plugins ?? [],
       marketplaces: pluginInventory?.marketplaces ?? [],
@@ -1407,6 +1464,7 @@ export const readOtherProviderInventory = Effect.fn(
             : "ready",
       ...(mcpErrors.length > 0 ? { mcpServersMessage: mcpErrors.join(" ") } : {}),
       apps: [],
+      ...(customizationBudget ? { customizationBudget } : {}),
     };
   }
 
@@ -2066,6 +2124,7 @@ export const setOtherProviderSkillEnabled = Effect.fn(
   readonly stateDir?: string | undefined;
   readonly skillPath: string;
   readonly enabled: boolean;
+  readonly overrideMode?: ProviderExtensionOverrideMode | undefined;
 }): Effect.fn.Return<boolean, string, FileSystem.FileSystem | Path.Path> {
   const path = yield* Path.Path;
   const inventory = yield* readOtherProviderInventory({
@@ -2179,6 +2238,34 @@ export const setOtherProviderSkillEnabled = Effect.fn(
     );
     if (!entry) {
       return yield* Effect.fail("Only personal Antigravity skills can be toggled here.");
+    }
+    const projectCwd = optionalText(input.projectCwd);
+    const useProjectOverride =
+      input.overrideMode === "clearProject" ||
+      input.overrideMode === "project" ||
+      (projectCwd !== undefined && input.overrideMode !== "global");
+    if (useProjectOverride) {
+      if (!projectCwd) {
+        return yield* Effect.fail("A project path is required to update a project skill override.");
+      }
+      const disabledByDir = yield* Effect.promise(() => readAntigravityDisabledSkills(profileDir));
+      const defaultEnabled = !disabledByDir[entry.sharedDir].includes(entry.entryName);
+      const updated = yield* Effect.tryPromise({
+        try: () =>
+          setAntigravityProjectSkillOverride({
+            profileDir,
+            cwd: projectCwd,
+            skillDir: entry.sharedDir,
+            skillFolder: entry.entryName,
+            enabled: input.overrideMode === "clearProject" ? null : input.enabled,
+            defaultEnabled,
+          }),
+        catch: (error) =>
+          error instanceof Error
+            ? error.message
+            : "Failed to update Antigravity project skill override.",
+      });
+      return updated.effectiveEnabled;
     }
     yield* writeAntigravitySkillToggle({
       profileDir,
