@@ -55,13 +55,30 @@ const scriptJson = (value: unknown) =>
     .replace(/</g, "\\u003c")
     .replace(/\u2028|\u2029/g, " ");
 
-/** The `@font-face` rule (embedded fonts only) and the stack for one font slot. */
+/** The CSS weight a font's primary face covers: a variable font's range, or its one weight. */
+const primaryFaceWeight = (font: ThemeFont) =>
+  font.weights
+    ? `${Math.min(font.weights.min, font.weights.max)} ${Math.max(font.weights.min, font.weights.max)}`
+    : String(font.weight ?? 400);
+
+/** The `@font-face` rules (embedded fonts only) and the stack for one font slot. */
 const fontFor = (font: ThemeFont | undefined, slot: "ui" | "mono", fallback: string) => {
   if (font === undefined) return { face: "", stack: fallback };
   const embedded = font.data !== undefined && BASE64.test(font.data);
-  const face = embedded
-    ? `@font-face{font-family:"tl-theme-${slot}";src:url(data:font/woff2;base64,${font.data}) format("woff2");font-weight:${font.weight ?? 400};}`
-    : "";
+  const rules: string[] = [];
+  if (embedded) {
+    rules.push(
+      `@font-face{font-family:"tl-theme-${slot}";src:url(data:font/woff2;base64,${font.data}) format("woff2");font-weight:${primaryFaceWeight(font)};}`,
+    );
+    for (const extra of font.faces ?? []) {
+      if (BASE64.test(extra.data)) {
+        rules.push(
+          `@font-face{font-family:"tl-theme-${slot}";src:url(data:font/woff2;base64,${extra.data}) format("woff2");font-weight:${extra.weight};}`,
+        );
+      }
+    }
+  }
+  const face = rules.join("");
   const named = cssFontFamilyList(font.family) ?? "";
   const stack = [embedded ? `"tl-theme-${slot}"` : "", named, fallback]
     .filter((part) => part.length > 0)

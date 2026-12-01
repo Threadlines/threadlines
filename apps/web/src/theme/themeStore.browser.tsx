@@ -303,7 +303,15 @@ describe("theme store, applied", () => {
     const bytes = new Uint8Array(await (await fetch(monoFontUrl)).arrayBuffer());
     const data = btoa(Array.from(bytes, (byte) => String.fromCharCode(byte)).join(""));
     const manifest = darkTheme("#e7ecff", {
-      fonts: { mono: { family: "Cascadia Mono", source: "google", weight: 400, data } },
+      fonts: {
+        mono: {
+          family: "Cascadia Mono",
+          source: "google",
+          weight: 400,
+          data,
+          faces: [{ weight: 700, data }],
+        },
+      },
     });
     const database = await new Promise<IDBDatabase>((resolve, reject) => {
       const request = indexedDB.open("threadlines-themes", 1);
@@ -339,11 +347,12 @@ describe("theme store, applied", () => {
     const family = embeddedFontFamily(HASH_C, "mono", manifest.fonts!.mono);
     await expect
       .poll(() =>
-        Array.from(document.fonts).some(
-          (face) => face.family === family && face.status === "loaded",
-        ),
+        Array.from(document.fonts)
+          .filter((face) => face.family === family && face.status === "loaded")
+          .map((face) => face.weight)
+          .toSorted(),
       )
-      .toBe(true);
+      .toEqual(["400", "700"]);
     expect(token("font-mono").startsWith(`"${family}"`)).toBe(true);
   });
 

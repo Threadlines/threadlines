@@ -144,7 +144,11 @@ export function startHeroWindow(): void {
   };
   // The page's CSS declares every theme font (heroThemeCss); this only waits for the picked theme's.
   const loadFonts = (payload: HeroArtPayload) =>
-    Promise.allSettled(payload.fonts.map((font) => document.fonts.load(`1em "${font.family}"`)));
+    Promise.allSettled(
+      payload.fonts.map((font) =>
+        document.fonts.load(`${font.weight.split(" ")[0]} 1em "${font.family}"`),
+      ),
+    );
 
   const setLive = (live: boolean) => {
     if (live) win.dataset.art = "live";

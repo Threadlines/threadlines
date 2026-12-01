@@ -7,7 +7,13 @@ import {
   WOFF2_MAX_DECOMPRESSED_BYTES,
   type FontNotice,
 } from "./fontNotice.ts";
-import { FIGTREE, JETBRAINS_MONO, M_PLUS_1_CODE, ZEN_KAKU_GOTHIC_NEW_500 } from "./starterFonts.ts";
+import {
+  FIGTREE,
+  JETBRAINS_MONO,
+  M_PLUS_1_CODE,
+  ZEN_KAKU_GOTHIC_NEW_500,
+  ZEN_KAKU_GOTHIC_NEW_700,
+} from "./starterFonts.ts";
 
 const brotli = (data: Uint8Array) =>
   brotliDecompressSync(data, { maxOutputLength: WOFF2_MAX_DECOMPRESSED_BYTES });
@@ -120,6 +126,14 @@ describe("readWoff2Notice", () => {
         font: ZEN_KAKU_GOTHIC_NEW_500,
         notice: {
           family: "Zen Kaku Gothic New Medium",
+          copyright: expect.stringMatching(/^Copyright 2022 The Zen Project Authors/),
+          licenseUrl: "https://scripts.sil.org/OFL",
+        },
+      },
+      {
+        font: ZEN_KAKU_GOTHIC_NEW_700,
+        notice: {
+          family: "Zen Kaku Gothic New",
           copyright: expect.stringMatching(/^Copyright 2022 The Zen Project Authors/),
           licenseUrl: "https://scripts.sil.org/OFL",
         },

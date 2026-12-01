@@ -27,6 +27,20 @@ function decodeBase64(data: string): Uint8Array<ArrayBuffer> | null {
   }
 }
 
+/** Every embedded face a font slot carries: its primary face plus any extra static weights. */
+function embeddedFaceEntries(
+  font: ThemeFont,
+): Array<{ readonly data: string; readonly weight: string | null }> {
+  if (!font.data) return [];
+  return [
+    { data: font.data, weight: faceWeight(font) },
+    ...(font.faces ?? []).map((face) => ({
+      data: face.data,
+      weight: String(face.weight),
+    })),
+  ];
+}
+
 const loadedFaces = new Map<string, Promise<boolean>>();
 
 /**
@@ -48,23 +62,24 @@ export function loadThemeFonts(
     const family = embeddedFontFamily(hash, slot, font);
     let load = loadedFaces.get(family);
     if (!load) {
-      const bytes = decodeBase64(font.data);
-      load = bytes
-        ? (async () => {
-            try {
-              const weight = faceWeight(font);
-              const face = new FontFace(family, bytes, {
-                ...(weight ? { weight } : {}),
-                display: "swap",
-              });
-              await face.load();
-              document.fonts.add(face);
-              return true;
-            } catch {
-              return false;
-            }
-          })()
-        : Promise.resolve(false);
+      const entries = embeddedFaceEntries(font);
+      load = Promise.all(
+        entries.map(async (entry) => {
+          const bytes = decodeBase64(entry.data);
+          if (!bytes) return false;
+          try {
+            const face = new FontFace(family, bytes, {
+              ...(entry.weight ? { weight: entry.weight } : {}),
+              display: "swap",
+            });
+            await face.load();
+            document.fonts.add(face);
+            return true;
+          } catch {
+            return false;
+          }
+        }),
+      ).then((results) => results.some(Boolean));
       loadedFaces.set(family, load);
     }
     loads.push(load);
@@ -82,13 +97,16 @@ export function themeFontFaceCss(fonts: ThemeFonts | undefined, hash: string | n
   const rules: string[] = [];
   for (const slot of ["ui", "mono"] as const) {
     const font = fonts?.[slot];
-    if (!font || font.source === "system" || !font.data || !/^[A-Za-z0-9+/=]+$/.test(font.data)) {
+    if (!font || font.source === "system" || !font.data) {
       continue;
     }
-    const weight = faceWeight(font);
-    rules.push(
-      `@font-face{font-family:"${embeddedFontFamily(hash, slot, font)}";src:url(data:font/woff2;base64,${font.data}) format("woff2");${weight ? `font-weight:${weight};` : ""}font-display:swap;}`,
-    );
+    const family = embeddedFontFamily(hash, slot, font);
+    for (const entry of embeddedFaceEntries(font)) {
+      if (!/^[A-Za-z0-9+/=]+$/.test(entry.data)) continue;
+      rules.push(
+        `@font-face{font-family:"${family}";src:url(data:font/woff2;base64,${entry.data}) format("woff2");${entry.weight ? `font-weight:${entry.weight};` : ""}font-display:swap;}`,
+      );
+    }
   }
   return rules.join("");
 }

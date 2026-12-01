@@ -155,17 +155,20 @@ export async function readShowcaseTheme(
       }
       continue;
     }
-    const read = readWoff2Notice(Buffer.from(font.data, "base64"), (data) =>
-      brotliDecompressSync(data, { maxOutputLength: WOFF2_MAX_DECOMPRESSED_BYTES }),
-    );
-    if (!read.ok) problems.push(`The ${slot} font can't be read: ${read.error}.`);
-    fonts.push({
-      slot,
-      family: font.family,
-      copyright: read.ok ? read.notice.copyright : null,
-      license: read.ok ? fontNoticeLicense(read.notice) : null,
-      notice: read.ok ? read.notice.licenseUrl : null,
-    });
+    const seen = new Set<string>();
+    for (const encoded of [font.data, ...(font.faces ?? []).map((face) => face.data)]) {
+      const read = readWoff2Notice(Buffer.from(encoded, "base64"), (data) =>
+        brotliDecompressSync(data, { maxOutputLength: WOFF2_MAX_DECOMPRESSED_BYTES }),
+      );
+      if (!read.ok) problems.push(`The ${slot} font can't be read: ${read.error}.`);
+      const copyright = read.ok ? read.notice.copyright : null;
+      const license = read.ok ? fontNoticeLicense(read.notice) : null;
+      const notice = read.ok ? read.notice.licenseUrl : null;
+      const key = `${copyright ?? ""}\0${license ?? ""}\0${notice ?? ""}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      fonts.push({ slot, family: font.family, copyright, license, notice });
+    }
   }
   problems.push(...showcaseFontProblems(fonts));
 

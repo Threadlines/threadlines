@@ -9,6 +9,7 @@ import {
   THEME_MAX_FONT_BYTES,
   ThemeError,
   type ThemeFont,
+  type ThemeFontFace,
   type ThemeManifest,
 } from "@threadlines/contracts";
 import * as Effect from "effect/Effect";
@@ -22,7 +23,8 @@ const isThemeError = Schema.is(ThemeError);
 export const THEME_FONT_HOSTS = ["fonts.googleapis.com", "fonts.gstatic.com", "fonts.bunny.net"];
 
 const FONT_TIMEOUT_MS = 10_000;
-const CSS_MAX_BYTES = 256 * 1024;
+// CJK families list ~120 unicode-range slices per weight (~340 KB for three weights).
+const CSS_MAX_BYTES = 1024 * 1024;
 // Google Fonts picks the font format by browser; this one gets woff2.
 const WOFF2_USER_AGENT =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
@@ -46,27 +48,52 @@ export function bunnyFontFileUrl(family: string, weight: number): string {
   return `https://fonts.bunny.net/${slug}/files/${slug}-latin-${weight}-normal.woff2`;
 }
 
+/** One `@font-face` entry parsed from a Google Fonts stylesheet's latin subset. */
+export interface LatinWoff2Face {
+  readonly url: string;
+  readonly minWeight: number | null;
+  readonly maxWeight: number | null;
+}
+
 /**
- * The latin subset's woff2 files in a font stylesheet, one per `@font-face`
- * block marked `/* latin *\/` (one per weight asked for), or the only block
- * when the host marks none. Empty when there is none, or when any points
- * anywhere but the fonts hosts.
+ * The latin subset's woff2 faces in a font stylesheet, one per `@font-face`
+ * block marked `/* latin *\/`, or the only block when the host marks none.
+ * Empty when there is none, or when any points anywhere but the fonts hosts.
  */
-export function latinWoff2Urls(css: string): Array<string> {
+export function latinWoff2Faces(css: string): Array<LatinWoff2Face> {
   const blocks = Array.from(
     css.matchAll(/(?:\/\*\s*([\w-]+)\s*\*\/\s*)?@font-face\s*\{([^}]*)\}/g),
     (match) => ({ subset: match[1], body: match[2] ?? "" }),
   );
   const latin = blocks.filter((entry) => entry.subset === "latin");
   const chosen =
-    latin.length > 0 ? latin : blocks.length === 1 && blocks[0]?.subset === undefined ? blocks : [];
-  const urls: Array<string> = [];
+    latin.length > 0
+      ? latin
+      : blocks.length > 0 && blocks.every((entry) => entry.subset === undefined)
+        ? blocks
+        : [];
+  const faces: Array<LatinWoff2Face> = [];
   for (const block of chosen) {
     const url = block.body.match(/url\(\s*['"]?(https:\/\/[^'")\s]+\.woff2)['"]?\s*\)/)?.[1];
     if (url === undefined || !THEME_FONT_HOSTS.includes(new URL(url).hostname)) return [];
-    urls.push(url);
+    const weightMatch = block.body.match(/font-weight\s*:\s*(\d+)(?:\s+(\d+))?/);
+    const first = weightMatch?.[1] === undefined ? null : Number(weightMatch[1]);
+    const second = weightMatch?.[2] === undefined ? first : Number(weightMatch[2]);
+    faces.push({
+      url,
+      minWeight: first !== null && second !== null ? Math.min(first, second) : null,
+      maxWeight: first !== null && second !== null ? Math.max(first, second) : null,
+    });
   }
-  return urls;
+  return faces;
+}
+
+/**
+ * The latin subset's woff2 URLs in a font stylesheet, in stylesheet order.
+ * Empty when there is none, or when any points anywhere but the fonts hosts.
+ */
+export function latinWoff2Urls(css: string): Array<string> {
+  return latinWoff2Faces(css).map((face) => face.url);
 }
 
 const fontError = (font: ThemeFont, reason: string) =>
@@ -102,10 +129,11 @@ export async function readCapped(response: Response, maxBytes: number): Promise<
 const isWoff2 = (bytes: Uint8Array) =>
   bytes.length > 4 && String.fromCharCode(bytes[0]!, bytes[1]!, bytes[2]!, bytes[3]!) === "wOF2";
 
-/** A downloaded font: its latin woff2, base64, and its weight range when it's variable. */
+/** A downloaded font: its latin woff2, base64, and its weight range or extra static faces. */
 export interface ThemeFontFile {
   readonly data: string;
   readonly weights?: { readonly min: number; readonly max: number };
+  readonly faces?: ReadonlyArray<ThemeFontFace>;
 }
 
 /** The weights a variable font is asked for: the app's regular and bold, and the theme's own. */
@@ -113,9 +141,36 @@ const spreadWeights = (weight: number) =>
   [...new Set([400, weight, 700])].toSorted((first, second) => first - second);
 
 /**
+ * Candidate Google Fonts weight lists in preference order: regular through bold
+ * first, then narrower pairs if a family lacks 400 or 700, and the requested
+ * weight alone only for genuinely single-weight families.
+ */
+function googleWeightAttempts(weight: number): Array<Array<number>> {
+  const attempts: Array<Array<number>> = [];
+  const add = (weights: ReadonlyArray<number>) => {
+    const sorted = [...new Set(weights)].toSorted((first, second) => first - second);
+    const key = sorted.join(",");
+    if (!attempts.some((existing) => existing.join(",") === key)) {
+      attempts.push(sorted);
+    }
+  };
+  add(spreadWeights(weight));
+  if (weight !== 400 && weight < 700) add([weight, 700]);
+  if (weight < 600) add([weight, 600]);
+  if (weight > 400) add([400, weight]);
+  add([weight]);
+  return attempts;
+}
+
+/** Bold weights to try alongside a static face whose weight is below 700. */
+const boldCandidates = (weight: number): ReadonlyArray<number> =>
+  weight < 600 ? [700, 600] : weight < 700 ? [700] : [];
+
+/**
  * Downloads one hosted font's latin woff2. From Google, a variable family
- * answers several weights with one file, which then carries them all; any
- * other family comes at its one weight.
+ * answers several weights with one file, which then carries them all; a
+ * static family (from Google or Bunny) embeds the requested weight plus a bold
+ * weight (700, or 600 if the family has no 700) so bold text keeps its weight.
  */
 const downloadFont = (fetch: DownloadFetch, font: ThemeFont & { source: HostedSource }) =>
   Effect.tryPromise({
@@ -126,59 +181,146 @@ const downloadFont = (fetch: DownloadFetch, font: ThemeFont & { source: HostedSo
         signal: AbortSignal.any([signal, timeout]),
       };
       const weight = font.weight ?? 400;
-      const listedFiles = async (weights: ReadonlyArray<number>) => {
+      const listedFaces = async (weights: ReadonlyArray<number>) => {
         const cssResponse = await fetch(googleFontCssUrl(font.family, weights), init);
-        if (!cssResponse.ok) return { status: cssResponse.status, urls: [] };
+        if (!cssResponse.ok) return { status: cssResponse.status, faces: [] };
         const cssBytes = await readCapped(cssResponse, CSS_MAX_BYTES);
-        const urls = cssBytes === null ? [] : latinWoff2Urls(new TextDecoder().decode(cssBytes));
-        return { status: cssResponse.status, urls };
+        const faces = cssBytes === null ? [] : latinWoff2Faces(new TextDecoder().decode(cssBytes));
+        return { status: cssResponse.status, faces };
       };
-      const download = async (url: string) => {
+      const downloadBytes = async (
+        url: string,
+        requestedWeight: number,
+        maxBytes: number,
+        allowNotFound = false,
+      ): Promise<Uint8Array | null> => {
         const fileResponse = await fetch(url, init);
         if (!fileResponse.ok) {
+          if (allowNotFound && fileResponse.status === 404) return null;
           throw fontError(
             font,
             fileResponse.status === 404
-              ? `it has no such family at weight ${weight}`
+              ? `it has no such family at weight ${requestedWeight}`
               : `the font file answered ${fileResponse.status}`,
           );
         }
-        const bytes = await readCapped(fileResponse, THEME_MAX_FONT_BYTES);
+        const bytes = await readCapped(fileResponse, maxBytes);
         if (bytes === null) {
           throw fontError(font, `the font is larger than ${THEME_MAX_FONT_BYTES / 1024} KB`);
         }
         if (!isWoff2(bytes))
           throw fontError(font, "the host sent something that isn't a woff2 font");
-        return Buffer.from(bytes).toString("base64");
+        return bytes;
       };
 
-      if (font.source === "bunny")
-        return { data: await download(bunnyFontFileUrl(font.family, weight)) };
-      const spread = spreadWeights(weight);
-      const variable = await listedFiles(spread);
-      const first = variable.urls[0];
-      if (
-        first !== undefined &&
-        variable.urls.length === spread.length &&
-        variable.urls.every((url) => url === first)
-      ) {
+      if (font.source === "bunny") {
+        const primaryBytes = await downloadBytes(
+          bunnyFontFileUrl(font.family, weight),
+          weight,
+          THEME_MAX_FONT_BYTES,
+        );
+        if (primaryBytes === null) {
+          throw fontError(font, `it has no such family at weight ${weight}`);
+        }
+        const extraFaces: Array<ThemeFontFace> = [];
+        for (const candidate of boldCandidates(weight)) {
+          const boldBytes = await downloadBytes(
+            bunnyFontFileUrl(font.family, candidate),
+            candidate,
+            THEME_MAX_FONT_BYTES - primaryBytes.byteLength,
+            true,
+          );
+          if (boldBytes !== null) {
+            extraFaces.push({
+              weight: candidate,
+              data: Buffer.from(boldBytes).toString("base64"),
+            });
+            break;
+          }
+        }
         return {
-          data: await download(first),
-          weights: { min: spread[0] ?? weight, max: spread.at(-1) ?? weight },
+          data: Buffer.from(primaryBytes).toString("base64"),
+          ...(extraFaces.length > 0 ? { faces: extraFaces } : {}),
         };
       }
-      const single = await listedFiles([weight]);
-      if (single.status !== 200) {
-        throw fontError(
-          font,
-          single.status === 400 || single.status === 404
-            ? `it has no such family at weight ${weight}`
-            : `the font host answered ${single.status}`,
+
+      for (const weights of googleWeightAttempts(weight)) {
+        const listed = await listedFaces(weights);
+        if (listed.status !== 200) {
+          // Only 400/404 means the family doesn't offer one of these weights;
+          // transient host errors must fail instead of silently dropping bold.
+          if (listed.status === 400 || listed.status === 404) continue;
+          throw fontError(font, `the font host answered ${listed.status}`);
+        }
+        const first = listed.faces[0];
+        if (first === undefined) {
+          throw fontError(font, "the host lists no latin woff2 file for it");
+        }
+        // Variable font: either one ranged @font-face, or one file shared across all requested weights.
+        if (
+          listed.faces.length === 1 &&
+          first.minWeight !== null &&
+          first.maxWeight !== null &&
+          first.minWeight < first.maxWeight
+        ) {
+          const bytes = await downloadBytes(first.url, weight, THEME_MAX_FONT_BYTES);
+          return {
+            data: Buffer.from(bytes!).toString("base64"),
+            weights: { min: first.minWeight, max: first.maxWeight },
+          };
+        }
+        if (
+          weights.length > 1 &&
+          listed.faces.length === weights.length &&
+          listed.faces.every((face) => face.url === first.url)
+        ) {
+          const bytes = await downloadBytes(first.url, weight, THEME_MAX_FONT_BYTES);
+          return {
+            data: Buffer.from(bytes!).toString("base64"),
+            weights: { min: weights[0] ?? weight, max: weights.at(-1) ?? weight },
+          };
+        }
+        // Static font: pick the requested weight plus the boldest available weight above it.
+        const primaryFace =
+          listed.faces.find((face) => face.minWeight === weight && face.maxWeight === weight) ??
+          (weights.length === 1 && listed.faces.length === 1 ? first : undefined);
+        if (primaryFace === undefined) {
+          throw fontError(font, "the host lists no latin woff2 file for it");
+        }
+        const boldFace =
+          weight < 700
+            ? boldCandidates(weight)
+                .map((candidate) =>
+                  listed.faces.find(
+                    (face) =>
+                      face.minWeight === candidate &&
+                      face.maxWeight === candidate &&
+                      face.url !== primaryFace.url,
+                  ),
+                )
+                .find((face) => face !== undefined)
+            : undefined;
+        const primaryBytes = await downloadBytes(primaryFace.url, weight, THEME_MAX_FONT_BYTES);
+        if (boldFace === undefined || boldFace.maxWeight === null) {
+          return { data: Buffer.from(primaryBytes!).toString("base64") };
+        }
+        const boldBytes = await downloadBytes(
+          boldFace.url,
+          boldFace.maxWeight,
+          THEME_MAX_FONT_BYTES - primaryBytes!.byteLength,
         );
+        return {
+          data: Buffer.from(primaryBytes!).toString("base64"),
+          faces: [
+            {
+              weight: boldFace.maxWeight,
+              data: Buffer.from(boldBytes!).toString("base64"),
+            },
+          ],
+        };
       }
-      const url = single.urls[0];
-      if (url === undefined) throw fontError(font, "the host lists no latin woff2 file for it");
-      return { data: await download(url) };
+
+      throw fontError(font, `it has no such family at weight ${weight}`);
     },
     catch: (cause) =>
       isThemeError(cause)

@@ -44,7 +44,7 @@ describe("hero themes", () => {
   it("loads theme fonts with the page and keeps a theme's scheme inside the window", () => {
     const themes = heroThemes();
     const css = heroThemeCss(themes);
-    const fonts = themes.flatMap((theme) => [theme.fonts.ui, theme.fonts.mono]).filter(Boolean);
+    const fonts = themes.flatMap((theme) => theme.fonts);
     expect(fonts.length).toBeGreaterThan(0);
     expect(css.match(/@font-face/g)?.length).toBe(fonts.length);
     for (const theme of themes.filter((candidate) => candidate.base !== null)) {

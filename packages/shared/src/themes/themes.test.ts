@@ -387,6 +387,78 @@ describe("files a theme embeds", () => {
       "The backdrop still is 30000×30000 pixels; the most is 4096 on a side and 9216000 in all.",
     ]);
   });
+
+  it("validates extra static font faces alongside the main face", () => {
+    const withFaces = (
+      font: NonNullable<NonNullable<ThemeManifest["fonts"]>["ui"]>,
+    ): ThemeManifest => ({
+      ...aurora,
+      fonts: { ui: font },
+    });
+    expect(
+      errors(
+        withFaces({
+          family: "Lato",
+          source: "google",
+          weight: 400,
+          data: woff2,
+          faces: [{ weight: 700, data: woff2 }],
+        }),
+      ),
+    ).toEqual([]);
+    expect(
+      errors(
+        withFaces({
+          family: "Lato",
+          source: "google",
+          weight: 400,
+          data: woff2,
+          faces: [{ weight: 700, data: "not base64!" }],
+        }),
+      ),
+    ).toEqual(["The ui font isn't a WOFF2 font file."]);
+    expect(
+      errors(
+        withFaces({
+          family: "Lato",
+          source: "google",
+          weight: 400,
+          data: woff2,
+          faces: [{ weight: 400, data: woff2 }],
+        }),
+      ),
+    ).toEqual(["The ui font carries more than one file for the same weight."]);
+    expect(
+      errors(
+        withFaces({
+          family: "DM Sans",
+          source: "google",
+          weight: 400,
+          weights: { min: 400, max: 700 },
+          data: woff2,
+          faces: [{ weight: 700, data: woff2 }],
+        }),
+      ),
+    ).toEqual(["The ui font carries more than one file for the same weight."]);
+    expect(
+      errors(
+        withFaces({
+          family: "Lato",
+          source: "google",
+          faces: [{ weight: 700, data: woff2 }],
+        }),
+      ),
+    ).toEqual(["The ui font carries extra faces without a main font file."]);
+    expect(
+      errors(
+        withFaces({
+          family: "system-ui",
+          source: "system",
+          faces: [{ weight: 700, data: woff2 }],
+        }),
+      ),
+    ).toEqual(["The ui font says it comes from the system but carries font data."]);
+  });
 });
 
 describe("fields a newer build added", () => {
