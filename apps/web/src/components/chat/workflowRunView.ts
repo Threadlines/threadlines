@@ -25,7 +25,7 @@ import { humanizeWorkflowName } from "@threadlines/shared/workflowScript";
 
 import { formatTokenCount } from "../../lib/formatTokenCount";
 import { formatDuration } from "../../session-logic";
-import type { StrandNodeState } from "./agentsStrandGeometry";
+import type { AgentStatusKind } from "./AgentStatusPrimitives";
 
 /** Past this many agents a phase shows them as a strip of dots, and only the
  *  ones running, retrying or failed get a line of their own. */
@@ -303,8 +303,8 @@ export function workflowAgentMeta(agent: WorkflowAgent, nowMs: number): string {
   return parts.join(" · ");
 }
 
-/** How an agent's node reads in the workflow view's drawings. */
-export function workflowAgentNodeState(agent: WorkflowAgent): StrandNodeState {
+/** How an agent's status indicator reads in the workflow view. */
+export function workflowAgentNodeState(agent: WorkflowAgent): AgentStatusKind {
   switch (workflowAgentDisplayState(agent)) {
     case "running":
       return "running";
@@ -321,9 +321,9 @@ export function workflowAgentNodeState(agent: WorkflowAgent): StrandNodeState {
   }
 }
 
-/** How a phase's node on the trunk reads: a phase none of whose agents has
- *  started yet waits, faint, on the dashed trunk. */
-export function workflowPhaseNodeState(group: WorkflowPhaseGroup): StrandNodeState {
+/** How a phase's status indicator reads: a phase none of whose agents has
+ *  started yet waits as queued. */
+export function workflowPhaseNodeState(group: WorkflowPhaseGroup): AgentStatusKind {
   switch (group.state) {
     case "live":
       return group.running > 0 || group.done + group.failed + group.skipped > 0

@@ -25,14 +25,13 @@ import {
   type ReactNode,
 } from "react";
 import { useRelativeTimeTick } from "../../hooks/useRelativeTimeTick";
-import { RelativeTimeLabel } from "../RelativeTimeLabel";
-
+import { formatContextWindowTokensCompact } from "../../lib/contextWindow";
+import { useServerProviders } from "../../rpc/serverState";
 import type {
   SubagentProgressItem,
   ThreadSubagentHistoryEntry,
   WorkLogEntry,
 } from "../../session-logic";
-import { useServerProviders } from "../../rpc/serverState";
 import { formatElapsedDurationLabel } from "../../timestampFormat";
 import { cn } from "~/lib/utils";
 import {
@@ -44,23 +43,20 @@ import {
   useSelectedSwarm,
   useSelectedWorkflow,
 } from "../../agentsPanelStore";
-import { SwarmPanel, formatSwarmSummaryMeta } from "./SwarmPanel";
-import { readSwarmState } from "./swarmClient";
-import { WorkflowRunPanel } from "./WorkflowRunPanel";
-import {
-  formatWorkflowClock,
-  formatWorkflowSpan,
-  workflowAgentDisplayState,
-  workflowLiveLineText,
-  workflowRunElapsedMs,
-  workflowRunEndWord,
-  workflowRunTitle,
-} from "./workflowRunView";
+import { RelativeTimeLabel } from "../RelativeTimeLabel";
 import { Button } from "../ui/button";
+import {
+  AgentSectionHeading,
+  AgentStatusDot,
+  GROUP_ROW_DIVIDER_CLASS,
+  RowLeadSlot,
+  WorkflowPhaseBar,
+  type AgentStatusKind,
+} from "./AgentStatusPrimitives";
 import { AgentProviderGlyph } from "./ProviderInstanceIcon";
 import { SubagentInspector } from "./SubagentInspector";
-import { resolveSubagentModelLabel } from "./subagentMeta";
-import { deriveSubagentDisplayDetails, type ThreadBackgroundRunItem } from "./threadActivity";
+import { SwarmPanel, formatSwarmSummaryMeta } from "./SwarmPanel";
+import { WorkflowRunPanel } from "./WorkflowRunPanel";
 import {
   buildAgentBranches,
   buildAgentsOverview,
@@ -73,26 +69,25 @@ import {
   type AgentSubagentBranch,
   type AgentsOverviewEntry,
 } from "./agentsPanel.logic";
+import { resolveSubagentModelLabel } from "./subagentMeta";
+import { readSwarmState } from "./swarmClient";
+import { deriveSubagentDisplayDetails, type ThreadBackgroundRunItem } from "./threadActivity";
 import {
-  layoutSeam,
-  layoutStops,
-  type SeamRow,
-  type StrandNodeState,
-} from "./agentsStrandGeometry";
-import { StrandArt, useStrandLayout, type MeasuredStrandRow } from "./StrandArt";
+  formatWorkflowClock,
+  formatWorkflowSpan,
+  workflowLiveLineText,
+  workflowRunElapsedMs,
+  workflowRunEndWord,
+  workflowRunTitle,
+} from "./workflowRunView";
 
 const EMPTY_WORK_ENTRIES: ReadonlyArray<WorkLogEntry> = [];
 const EMPTY_WORKFLOW_RUNS: ReadonlyArray<OrchestrationWorkflowRun> = [];
 const EMPTY_SWARMS: ReadonlyArray<SwarmSnapshot> = [];
 const noopStopWorkflow = () => {};
-const NO_KEYS: ReadonlySet<string> = new Set();
 
 /** Earlier shows this many rows until it is unfolded. */
 const EARLIER_FOLDED_ROWS = 3;
-/** Beads under the fold row before the rest become a count. */
-const FOLD_BEADS = 14;
-/** How long a strand that just tied back keeps its draw-in class. */
-const LANDING_MS = 600;
 
 export interface AgentsPanelProps {
   environmentId: EnvironmentId;
@@ -121,7 +116,7 @@ export interface AgentsPanelProps {
   /** The thread's latest turn. Workflow runs from it stay under "This turn"
    *  after they finish; older ones file under Earlier. */
   activeTurnId?: TurnId | null | undefined;
-  /** When that turn started, for the turn clock on the trunk. */
+  /** When that turn started, for the turn clock in the header. */
   turnStartedAt?: string | null | undefined;
   /** Whether the thread's data has loaded. Until it has, an empty roster only
    *  means nothing arrived yet, so the panel claims nothing. */
@@ -153,21 +148,88 @@ function providerAcceptsSubagentInput(
   return provider?.trim().toLowerCase().includes("codex") ?? false;
 }
 
-function strandState(status: AgentBranchStatus): StrandNodeState {
+function statusKind(status: AgentBranchStatus): AgentStatusKind {
   return status;
-}
-
-function workflowStrandState(run: OrchestrationWorkflowRun): StrandNodeState {
-  if (run.status === "running") {
-    return "running";
-  }
-  return run.status === "failed" || run.status === "lost" ? "failed" : "completed";
 }
 
 interface InspectorSibling {
   readonly agentThreadId: string;
   readonly name: string;
-  readonly state: StrandNodeState;
+  readonly status: AgentStatusKind;
+}
+
+type TurnAgentEntry = Extract<AgentsOverviewEntry, { kind: "agent" }>;
+type TurnWorkflowEntry = Extract<AgentsOverviewEntry, { kind: "workflow" }>;
+
+type TurnGroupNode =
+  | {
+      readonly kind: "agent";
+      readonly entry: TurnAgentEntry;
+      readonly children: ReadonlyArray<TurnAgentEntry>;
+    }
+  | {
+      readonly kind: "workflow";
+      readonly entry: TurnWorkflowEntry;
+    };
+
+interface WaitingTurnItem {
+  readonly entry: TurnAgentEntry;
+  readonly parentName: string | null;
+}
+
+/**
+ * Splits turn entries into waiting items (including waiting children, so
+ * nothing that needs the user is buried under Active) and active root trees
+ * with their non-waiting descendants nested underneath.
+ */
+function partitionTurnEntries(entries: ReadonlyArray<AgentsOverviewEntry>): {
+  readonly waiting: ReadonlyArray<WaitingTurnItem>;
+  readonly active: ReadonlyArray<TurnGroupNode>;
+} {
+  const waiting: WaitingTurnItem[] = [];
+  const active: Array<
+    | {
+        readonly kind: "agent";
+        readonly entry: TurnAgentEntry;
+        readonly children: TurnAgentEntry[];
+      }
+    | { readonly kind: "workflow"; readonly entry: TurnWorkflowEntry }
+  > = [];
+  let currentRootName: string | null = null;
+  let currentRootNode: {
+    readonly kind: "agent";
+    readonly entry: TurnAgentEntry;
+    readonly children: TurnAgentEntry[];
+  } | null = null;
+
+  for (const entry of entries) {
+    if (entry.kind === "workflow") {
+      currentRootName = null;
+      currentRootNode = null;
+      active.push({ kind: "workflow", entry });
+      continue;
+    }
+    if (entry.lane === 1) {
+      currentRootName = entry.branch.name;
+      if (entry.branch.status === "waiting") {
+        currentRootNode = null;
+        waiting.push({ entry, parentName: null });
+      } else {
+        const node = { kind: "agent" as const, entry, children: [] as TurnAgentEntry[] };
+        currentRootNode = node;
+        active.push(node);
+      }
+      continue;
+    }
+    if (entry.branch.status === "waiting") {
+      waiting.push({ entry, parentName: currentRootName });
+    } else if (currentRootNode !== null) {
+      currentRootNode.children.push(entry);
+    } else {
+      active.push({ kind: "agent", entry, children: [] });
+    }
+  }
+  return { waiting, active };
 }
 
 function ConnectedSubagentInspector({
@@ -236,82 +298,6 @@ function ConnectedSubagentInspector({
   );
 }
 
-/** A row the strand drawing measures. `lane` 0 sits on the trunk itself. */
-function strandRowProps(input: {
-  readonly key: string;
-  readonly kind: SeamRow["kind"];
-  readonly lane: number;
-  readonly state: StrandNodeState;
-  readonly shape?: "round" | "square";
-  readonly nodeOffset: number;
-}) {
-  return {
-    "data-strand-row": input.kind,
-    "data-strand-key": input.key,
-    "data-strand-lane": String(input.lane),
-    "data-strand-state": input.state,
-    "data-strand-shape": input.shape ?? "round",
-    "data-strand-node-offset": String(input.nodeOffset),
-  };
-}
-
-function seamRowsFromDom(
-  rows: ReadonlyArray<MeasuredStrandRow>,
-  landed: ReadonlySet<string>,
-): ReadonlyArray<SeamRow> {
-  return rows.map(({ element, top, height }) => {
-    const data = element.dataset;
-    const key = data.strandKey ?? "";
-    return {
-      key,
-      kind: (data.strandRow as SeamRow["kind"] | undefined) ?? "agent",
-      top,
-      height,
-      lane: Number(data.strandLane ?? 0),
-      state: (data.strandState as StrandNodeState | undefined) ?? "completed",
-      shape: data.strandShape === "square" ? "square" : "round",
-      nodeOffset: Number(data.strandNodeOffset ?? 15),
-      justLanded: landed.has(key),
-    };
-  });
-}
-
-/** A short thread of small nodes under a row: a workflow's agents, or the
- *  agents behind the Earlier fold. */
-function BeadStrip({
-  states,
-  gapsBefore,
-  overflow = 0,
-}: {
-  states: ReadonlyArray<StrandNodeState>;
-  gapsBefore?: ReadonlySet<number>;
-  overflow?: number;
-}) {
-  if (states.length === 0) {
-    return null;
-  }
-  const strip = layoutStops({
-    states,
-    pitch: 9,
-    y: 5,
-    startX: 3,
-    size: "small",
-    ...(gapsBefore ? { gapsBefore, gapWidth: 7 } : {}),
-  });
-  return (
-    <span className="flex items-center gap-1.5" data-agents-beads="true">
-      <span className="relative block h-2.5 shrink-0" style={{ width: strip.width }}>
-        <StrandArt drawing={{ ...strip, height: 10 }} width={strip.width} />
-      </span>
-      {overflow > 0 ? (
-        <span className="font-mono text-[11px] leading-4 text-muted-foreground tabular-nums">
-          +{overflow}
-        </span>
-      ) : null}
-    </span>
-  );
-}
-
 /** The time on a row's right edge, which gives its place to Stop on hover. */
 function RowTime({ children, stoppable }: { children: ReactNode; stoppable: boolean }) {
   return (
@@ -328,11 +314,60 @@ function RowTime({ children, stoppable }: { children: ReactNode; stoppable: bool
   );
 }
 
-const ROW_BUTTON_CLASS =
-  "grid w-full min-w-0 grid-cols-[minmax(0,1fr)_auto] gap-x-2 py-[7px] pr-3 text-left transition-colors duration-150 hover:bg-foreground/[0.04] focus-ring";
+function AgentDiffStats({ item }: { readonly item: SubagentProgressItem }) {
+  const additions = item.telemetry?.additions ?? 0;
+  const deletions = item.telemetry?.deletions ?? 0;
+  if (additions === 0 && deletions === 0) {
+    return null;
+  }
+  return (
+    <span className="shrink-0 font-mono text-[11px] leading-[15px] tabular-nums">
+      {additions > 0 ? (
+        <span className="text-success-foreground">+{additions.toLocaleString()}</span>
+      ) : null}
+      {additions > 0 && deletions > 0 ? " " : null}
+      {deletions > 0 ? (
+        <span className="text-destructive-foreground">−{deletions.toLocaleString()}</span>
+      ) : null}
+    </span>
+  );
+}
 
-function AgentRow({
+function agentActivityText(entry: TurnAgentEntry): string {
+  const { branch } = entry;
+  const { status } = branch;
+  if (status === "running" || status === "waiting") {
+    return branch.output ?? branch.statusLabel;
+  }
+  if (status === "completed") {
+    return entry.receipt ?? "Reported back";
+  }
+  if (status === "failed") {
+    return entry.receipt ?? branch.statusLabel;
+  }
+  return "Stopped";
+}
+
+function agentIdentityLine(
+  item: SubagentProgressItem,
+  modelLabel: string | null,
+  status: AgentBranchStatus,
+  fallbackProviderName: string | null,
+): string {
+  const live = status === "running" || status === "waiting";
+  return [
+    modelLabel ?? fallbackProviderName,
+    item.reasoningEffort?.trim() || null,
+    live && item.isBackgrounded === true ? "background" : null,
+    status === "failed" ? "failed" : status === "stopped" ? "stopped" : null,
+  ]
+    .filter((part): part is string => Boolean(part))
+    .join(" · ");
+}
+
+function NeedsYouRow({
   entry,
+  parentName,
   modelLabel,
   nowMs,
   threadInstanceId,
@@ -340,121 +375,113 @@ function AgentRow({
   onOpen,
   onStop,
 }: {
-  entry: Extract<AgentsOverviewEntry, { kind: "agent" }>;
-  modelLabel: string | null;
-  nowMs: number;
-  threadInstanceId: ProviderInstanceId | null | undefined;
-  threadDriverKind: string | null | undefined;
-  onOpen: (branch: AgentSubagentBranch) => void;
-  onStop: (branch: AgentSubagentBranch) => void;
+  readonly entry: TurnAgentEntry;
+  readonly parentName: string | null;
+  readonly modelLabel: string | null;
+  readonly nowMs: number;
+  readonly threadInstanceId: ProviderInstanceId | null | undefined;
+  readonly threadDriverKind: string | null | undefined;
+  readonly onOpen: (branch: AgentSubagentBranch) => void;
+  readonly onStop: (branch: AgentSubagentBranch) => void;
 }) {
-  const { branch, lane } = entry;
+  const { branch } = entry;
+  const { item } = branch;
   const detailId = useId();
-  const { item, status } = branch;
-  const live = status === "running" || status === "waiting";
   const stoppable = branch.stoppableRun !== null;
-  const identity = [modelLabel, item.reasoningEffort?.trim() || null]
+  const detail = agentActivityText(entry);
+  const agentProvider = resolveSubagentProvider(item);
+  const fallbackProviderName = providerDisplayLabel(agentProvider?.driverKind ?? threadDriverKind);
+  const identity = [
+    agentIdentityLine(item, modelLabel, branch.status, fallbackProviderName),
+    parentName ? `under ${parentName}` : null,
+  ]
     .filter((part): part is string => Boolean(part))
     .join(" · ");
-  const detail =
-    status === "running" || status === "waiting"
-      ? (branch.output ?? branch.statusLabel)
-      : status === "completed"
-        ? (entry.receipt ?? "Reported back")
-        : status === "failed"
-          ? (entry.receipt ?? branch.statusLabel)
-          : "Stopped";
-  const background = live && item.isBackgrounded === true ? " · in background" : "";
-  const agentProvider = resolveSubagentProvider(item);
   const showGlyph =
     agentProvider !== null || Boolean(threadInstanceId) || Boolean(threadDriverKind?.trim());
 
-  const body = (
+  const headerAndPrompt = (
     <>
-      <span className="flex min-w-0 items-center gap-1.5">
-        {showGlyph ? (
-          <span className="shrink-0 text-muted-foreground" data-agent-branch-provider="true">
-            <AgentProviderGlyph
-              agentProvider={agentProvider}
-              threadInstanceId={threadInstanceId}
-              threadDriverKind={threadDriverKind}
-              className="size-3"
-            />
+      <span className="flex min-w-0 items-center justify-between gap-2">
+        <span className="flex min-w-0 items-center gap-[7px]">
+          <RowLeadSlot>
+            <AgentStatusDot status="waiting" />
+          </RowLeadSlot>
+          <span className="min-w-0 truncate text-[13px] leading-[18px] font-medium text-foreground">
+            {branch.name}
           </span>
-        ) : null}
-        <span className="min-w-0 truncate text-[13px] leading-[18px] font-medium text-foreground">
-          {branch.name}
         </span>
+        <RowTime stoppable={stoppable}>{formatElapsedDurationLabel(item.createdAt, nowMs)}</RowTime>
       </span>
-      <RowTime stoppable={stoppable}>
-        {live ? (
-          formatElapsedDurationLabel(item.createdAt, nowMs)
-        ) : (
-          <RelativeTimeLabel at={item.updatedAt} />
-        )}
-      </RowTime>
       <span
         id={detailId}
-        className="col-span-2 block truncate text-[12px] leading-4 text-muted-foreground"
+        className="mt-0.5 line-clamp-2 block pl-[21px] text-[12px] leading-[16.5px] text-foreground"
         data-agent-branch-output="true"
       >
-        {identity ? <span>{identity} · </span> : null}
-        <span
-          className={cn(
-            status === "running" && "text-foreground",
-            status === "waiting" && "text-warning-foreground",
-            status === "failed" && "text-destructive-foreground",
-          )}
-        >
-          {detail}
-        </span>
-        {background}
+        {detail}
       </span>
     </>
   );
 
   return (
     <div
-      className="group/agent-row relative"
+      className={cn("group/agent-row relative", GROUP_ROW_DIVIDER_CLASS)}
       data-agent-branch="true"
-      data-agent-branch-status={status}
-      {...strandRowProps({
-        key: entry.key,
-        kind: "agent",
-        lane,
-        state: strandState(status),
-        nodeOffset: 16,
-      })}
+      data-agent-branch-key={entry.key}
+      data-agent-branch-status={branch.status}
     >
-      {branch.transcriptAvailable ? (
-        <button
-          type="button"
-          className={cn(ROW_BUTTON_CLASS, stoppable && "[@media(hover:none)]:pr-16")}
-          style={{ paddingLeft: 28 + lane * 16 }}
-          aria-label={`Open ${branch.name} transcript`}
-          aria-describedby={detailId}
-          onClick={() => onOpen(branch)}
-        >
-          {body}
-        </button>
-      ) : (
-        <div
-          className={cn(
-            ROW_BUTTON_CLASS,
-            "hover:bg-transparent",
-            stoppable && "[@media(hover:none)]:pr-16",
-          )}
-          style={{ paddingLeft: 28 + lane * 16 }}
-        >
-          {body}
+      <div className="px-3 py-2">
+        {branch.transcriptAvailable ? (
+          <button
+            type="button"
+            className={cn(
+              "block w-full min-w-0 rounded-sm text-left outline-none focus-ring",
+              stoppable && "[@media(hover:none)]:pr-14",
+            )}
+            aria-label={`Open ${branch.name} transcript`}
+            aria-describedby={detailId}
+            onClick={() => onOpen(branch)}
+          >
+            {headerAndPrompt}
+          </button>
+        ) : (
+          <div className={cn("min-w-0", stoppable && "[@media(hover:none)]:pr-14")}>
+            {headerAndPrompt}
+          </div>
+        )}
+        <div className="mt-1.5 flex items-center justify-between gap-2 pl-[21px]">
+          <span className="flex min-w-0 items-center gap-[5px] text-[11px] leading-[15px] text-muted-foreground">
+            {showGlyph ? (
+              <span className="shrink-0 text-muted-foreground" data-agent-branch-provider="true">
+                <AgentProviderGlyph
+                  agentProvider={agentProvider}
+                  threadInstanceId={threadInstanceId}
+                  threadDriverKind={threadDriverKind}
+                  className="size-3"
+                />
+              </span>
+            ) : null}
+            <span className="truncate">{identity || "Needs you"}</span>
+          </span>
+          {branch.transcriptAvailable ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              className="shrink-0 text-[12px]"
+              onClick={() => onOpen(branch)}
+            >
+              Review
+            </Button>
+          ) : null}
         </div>
-      )}
+      </div>
       {stoppable ? (
         <Button
           type="button"
           variant="ghost"
           size="xs"
-          className="absolute top-1 right-1.5 gap-1 text-[12px] text-muted-foreground hover:text-destructive-foreground can-hover:opacity-0 can-hover:group-hover/agent-row:opacity-100 can-hover:group-focus-within/agent-row:opacity-100"
+          className="absolute top-1.5 right-2 gap-1 text-[12px] text-muted-foreground hover:text-destructive-foreground can-hover:opacity-0 can-hover:group-hover/agent-row:opacity-100 can-hover:group-focus-within/agent-row:opacity-100"
           aria-label={`Stop ${branch.name}`}
           data-agent-branch-stop="true"
           onClick={() => onStop(branch)}
@@ -467,71 +494,426 @@ function AgentRow({
   );
 }
 
-function workflowBeads(run: OrchestrationWorkflowRun): {
-  readonly states: ReadonlyArray<StrandNodeState>;
-  readonly gapsBefore: ReadonlySet<number>;
-} {
-  const states: StrandNodeState[] = [];
-  const gapsBefore = new Set<number>();
-  let lastPhase: number | null | undefined;
-  const ordered = run.agents.toSorted(
-    (left, right) => (left.phaseIndex ?? -1) - (right.phaseIndex ?? -1),
+function NestedChildrenList({
+  childrenEntries,
+  modelLabelFor,
+  nowMs,
+  threadInstanceId,
+  threadDriverKind,
+  onOpen,
+  onStop,
+}: {
+  readonly childrenEntries: ReadonlyArray<TurnAgentEntry>;
+  readonly modelLabelFor: (item: SubagentProgressItem) => string | null;
+  readonly nowMs: number;
+  readonly threadInstanceId: ProviderInstanceId | null | undefined;
+  readonly threadDriverKind: string | null | undefined;
+  readonly onOpen: (branch: AgentSubagentBranch) => void;
+  readonly onStop: (branch: AgentSubagentBranch) => void;
+}) {
+  return (
+    <div className="mr-3 mb-2 ml-[33px] space-y-0.5 border-l border-border pl-2">
+      {childrenEntries.map((child) => (
+        <NestedChildRow
+          key={child.key}
+          entry={child}
+          modelLabel={modelLabelFor(child.branch.item)}
+          nowMs={nowMs}
+          threadInstanceId={threadInstanceId}
+          threadDriverKind={threadDriverKind}
+          onOpen={onOpen}
+          onStop={onStop}
+        />
+      ))}
+    </div>
   );
-  for (const agent of ordered) {
-    if (states.length > 0 && agent.phaseIndex !== lastPhase) {
-      gapsBefore.add(states.length);
-    }
-    lastPhase = agent.phaseIndex;
-    const shown = workflowAgentDisplayState(agent);
-    states.push(
-      shown === "running"
-        ? "running"
-        : shown === "retrying"
-          ? "retrying"
-          : shown === "failed"
-            ? "failed"
-            : shown === "queued"
-              ? "queued"
-              : shown === "skipped"
-                ? "stopped"
-                : "completed",
-    );
-  }
-  return { states, gapsBefore };
+}
+
+function NestedChildRow({
+  entry,
+  modelLabel,
+  nowMs,
+  threadInstanceId,
+  threadDriverKind,
+  onOpen,
+  onStop,
+}: {
+  readonly entry: TurnAgentEntry;
+  readonly modelLabel: string | null;
+  readonly nowMs: number;
+  readonly threadInstanceId: ProviderInstanceId | null | undefined;
+  readonly threadDriverKind: string | null | undefined;
+  readonly onOpen: (branch: AgentSubagentBranch) => void;
+  readonly onStop: (branch: AgentSubagentBranch) => void;
+}) {
+  const { branch } = entry;
+  const { item, status } = branch;
+  const detailId = useId();
+  const live = status === "running" || status === "waiting";
+  const stoppable = branch.stoppableRun !== null;
+  const detail = agentActivityText(entry);
+  const agentProvider = resolveSubagentProvider(item);
+  const fallbackProviderName = providerDisplayLabel(agentProvider?.driverKind ?? threadDriverKind);
+  const identity = agentIdentityLine(item, modelLabel, status, fallbackProviderName);
+  const showGlyph =
+    agentProvider !== null || Boolean(threadInstanceId) || Boolean(threadDriverKind?.trim());
+
+  const body = (
+    <>
+      <span className="flex min-w-0 items-center justify-between gap-2">
+        <span className="flex min-w-0 items-center gap-[7px]">
+          <RowLeadSlot>
+            <AgentStatusDot status={statusKind(status)} />
+          </RowLeadSlot>
+          <span className="min-w-0 truncate text-[12.5px] leading-[18px] font-medium text-foreground">
+            {branch.name}
+          </span>
+        </span>
+        <RowTime stoppable={stoppable}>
+          {live ? (
+            formatElapsedDurationLabel(item.createdAt, nowMs)
+          ) : (
+            <RelativeTimeLabel at={item.updatedAt} />
+          )}
+        </RowTime>
+      </span>
+      <span
+        id={detailId}
+        className={cn(
+          "block truncate pl-[21px] text-[11.5px] leading-4",
+          status === "running" && "text-foreground",
+          status === "waiting" && "text-warning-foreground",
+          status === "failed" && "text-destructive-foreground",
+          (status === "completed" || status === "stopped") && "text-muted-foreground",
+        )}
+        data-agent-branch-output="true"
+      >
+        {detail}
+      </span>
+      {identity ? (
+        <span className="mt-0.5 flex items-center gap-[5px] pl-[21px] text-[11px] leading-[15px] text-muted-foreground">
+          {showGlyph ? (
+            <span className="shrink-0 text-muted-foreground" data-agent-branch-provider="true">
+              <AgentProviderGlyph
+                agentProvider={agentProvider}
+                threadInstanceId={threadInstanceId}
+                threadDriverKind={threadDriverKind}
+                className="size-3"
+              />
+            </span>
+          ) : null}
+          <span className="truncate">{identity}</span>
+        </span>
+      ) : null}
+    </>
+  );
+
+  const extraIndentPx = Math.max(0, entry.lane - 2) * 12;
+
+  return (
+    <div
+      className="group/agent-row relative"
+      style={extraIndentPx > 0 ? { marginLeft: extraIndentPx } : undefined}
+      data-agent-branch="true"
+      data-agent-branch-key={entry.key}
+      data-agent-branch-status={status}
+    >
+      {branch.transcriptAvailable ? (
+        <button
+          type="button"
+          className={cn(
+            "block w-full min-w-0 rounded-md px-1.5 py-1 text-left transition-colors duration-150 hover:bg-foreground/[0.04] focus-ring",
+            stoppable && "[@media(hover:none)]:pr-16",
+          )}
+          aria-label={`Open ${branch.name} transcript`}
+          aria-describedby={detailId}
+          onClick={() => onOpen(branch)}
+        >
+          {body}
+        </button>
+      ) : (
+        <div className={cn("min-w-0 px-1.5 py-1", stoppable && "[@media(hover:none)]:pr-16")}>
+          {body}
+        </div>
+      )}
+      {stoppable ? (
+        <Button
+          type="button"
+          variant="ghost"
+          size="xs"
+          className="absolute top-0.5 right-0.5 gap-1 text-[12px] text-muted-foreground hover:text-destructive-foreground can-hover:opacity-0 can-hover:group-hover/agent-row:opacity-100 can-hover:group-focus-within/agent-row:opacity-100"
+          aria-label={`Stop ${branch.name}`}
+          data-agent-branch-stop="true"
+          onClick={() => onStop(branch)}
+        >
+          <SquareIcon className="size-2.5 fill-current" aria-hidden="true" />
+          Stop
+        </Button>
+      ) : null}
+    </div>
+  );
+}
+
+function ActiveAgentRow({
+  entry,
+  childrenEntries,
+  modelLabel,
+  modelLabelFor,
+  nowMs,
+  threadInstanceId,
+  threadDriverKind,
+  onOpen,
+  onStop,
+}: {
+  readonly entry: TurnAgentEntry;
+  readonly childrenEntries: ReadonlyArray<TurnAgentEntry>;
+  readonly modelLabel: string | null;
+  readonly modelLabelFor: (item: SubagentProgressItem) => string | null;
+  readonly nowMs: number;
+  readonly threadInstanceId: ProviderInstanceId | null | undefined;
+  readonly threadDriverKind: string | null | undefined;
+  readonly onOpen: (branch: AgentSubagentBranch) => void;
+  readonly onStop: (branch: AgentSubagentBranch) => void;
+}) {
+  const { branch } = entry;
+  const { item, status } = branch;
+  const detailId = useId();
+  const live = status === "running" || status === "waiting";
+  const stoppable = branch.stoppableRun !== null;
+  const detail = agentActivityText(entry);
+  const agentProvider = resolveSubagentProvider(item);
+  const fallbackProviderName = providerDisplayLabel(agentProvider?.driverKind ?? threadDriverKind);
+  const identity = agentIdentityLine(item, modelLabel, status, fallbackProviderName);
+  const tokens =
+    item.telemetry?.totalTokens != null && item.telemetry.totalTokens > 0
+      ? formatContextWindowTokensCompact(item.telemetry.totalTokens)
+      : null;
+  const hasDiff = (item.telemetry?.additions ?? 0) > 0 || (item.telemetry?.deletions ?? 0) > 0;
+  const showGlyph =
+    agentProvider !== null || Boolean(threadInstanceId) || Boolean(threadDriverKind?.trim());
+
+  const body = (
+    <>
+      <span className="flex min-w-0 items-center justify-between gap-2">
+        <span className="flex min-w-0 items-center gap-[7px]">
+          <RowLeadSlot>
+            <AgentStatusDot status={statusKind(status)} />
+          </RowLeadSlot>
+          <span className="min-w-0 truncate text-[13px] leading-[18px] font-medium text-foreground">
+            {branch.name}
+          </span>
+        </span>
+        <RowTime stoppable={stoppable}>
+          {live ? (
+            formatElapsedDurationLabel(item.createdAt, nowMs)
+          ) : (
+            <RelativeTimeLabel at={item.updatedAt} />
+          )}
+        </RowTime>
+      </span>
+      <span
+        id={detailId}
+        className={cn(
+          "mt-0.5 block truncate pl-[21px] text-[12px] leading-[16.5px]",
+          status === "running" && "text-foreground",
+          status === "waiting" && "text-warning-foreground",
+          status === "failed" && "text-destructive-foreground",
+          (status === "completed" || status === "stopped") && "text-muted-foreground",
+        )}
+        data-agent-branch-output="true"
+      >
+        {detail}
+      </span>
+      {identity || tokens || hasDiff ? (
+        <span className="mt-0.5 flex items-center justify-between gap-2 pl-[21px] text-[11px] leading-[15px] text-muted-foreground">
+          <span className="flex min-w-0 items-center gap-[5px]">
+            {showGlyph ? (
+              <span className="shrink-0 text-muted-foreground" data-agent-branch-provider="true">
+                <AgentProviderGlyph
+                  agentProvider={agentProvider}
+                  threadInstanceId={threadInstanceId}
+                  threadDriverKind={threadDriverKind}
+                  className="size-3"
+                />
+              </span>
+            ) : null}
+            <span className="truncate">{identity}</span>
+          </span>
+          <span className="flex shrink-0 items-center gap-2">
+            {hasDiff ? (
+              <AgentDiffStats item={item} />
+            ) : tokens ? (
+              <span className="font-mono text-[11px] tabular-nums">{tokens}</span>
+            ) : null}
+          </span>
+        </span>
+      ) : null}
+    </>
+  );
+
+  return (
+    <div
+      className={cn("group/agent-row relative", GROUP_ROW_DIVIDER_CLASS)}
+      data-agent-branch="true"
+      data-agent-branch-key={entry.key}
+      data-agent-branch-status={status}
+    >
+      {branch.transcriptAvailable ? (
+        <button
+          type="button"
+          className={cn(
+            "block w-full min-w-0 px-3 py-2 text-left transition-colors duration-150 hover:bg-foreground/[0.04] focus-ring",
+            stoppable && "[@media(hover:none)]:pr-16",
+          )}
+          aria-label={`Open ${branch.name} transcript`}
+          aria-describedby={detailId}
+          onClick={() => onOpen(branch)}
+        >
+          {body}
+        </button>
+      ) : (
+        <div className={cn("min-w-0 px-3 py-2", stoppable && "[@media(hover:none)]:pr-16")}>
+          {body}
+        </div>
+      )}
+      {stoppable ? (
+        <Button
+          type="button"
+          variant="ghost"
+          size="xs"
+          className="absolute top-1.5 right-2 gap-1 text-[12px] text-muted-foreground hover:text-destructive-foreground can-hover:opacity-0 can-hover:group-hover/agent-row:opacity-100 can-hover:group-focus-within/agent-row:opacity-100"
+          aria-label={`Stop ${branch.name}`}
+          data-agent-branch-stop="true"
+          onClick={() => onStop(branch)}
+        >
+          <SquareIcon className="size-2.5 fill-current" aria-hidden="true" />
+          Stop
+        </Button>
+      ) : null}
+      {childrenEntries.length > 0 ? (
+        <NestedChildrenList
+          childrenEntries={childrenEntries}
+          modelLabelFor={modelLabelFor}
+          nowMs={nowMs}
+          threadInstanceId={threadInstanceId}
+          threadDriverKind={threadDriverKind}
+          onOpen={onOpen}
+          onStop={onStop}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+function EarlierAgentRow({
+  entry,
+  modelLabel,
+  threadInstanceId,
+  threadDriverKind,
+  onOpen,
+}: {
+  readonly entry: TurnAgentEntry;
+  readonly modelLabel: string | null;
+  readonly threadInstanceId: ProviderInstanceId | null | undefined;
+  readonly threadDriverKind: string | null | undefined;
+  readonly onOpen: (branch: AgentSubagentBranch) => void;
+}) {
+  const { branch } = entry;
+  const { item, status } = branch;
+  const detailId = useId();
+  const detail = agentActivityText(entry);
+  const agentProvider = resolveSubagentProvider(item);
+  const showGlyph =
+    agentProvider !== null || Boolean(threadInstanceId) || Boolean(threadDriverKind?.trim());
+  const metaFallback = [modelLabel, item.reasoningEffort?.trim() || null]
+    .filter((part): part is string => Boolean(part))
+    .join(" · ");
+
+  const body = (
+    <>
+      <span className="flex min-w-0 items-center justify-between gap-2">
+        <span className="flex min-w-0 items-center gap-[7px]">
+          <RowLeadSlot>
+            {showGlyph ? (
+              <span className="text-muted-foreground" data-agent-branch-provider="true">
+                <AgentProviderGlyph
+                  agentProvider={agentProvider}
+                  threadInstanceId={threadInstanceId}
+                  threadDriverKind={threadDriverKind}
+                  className="size-3"
+                />
+              </span>
+            ) : (
+              <AgentStatusDot status={statusKind(status)} halo={false} />
+            )}
+          </RowLeadSlot>
+          <span className="min-w-0 truncate text-[12.5px] leading-[18px] font-medium text-foreground">
+            {branch.name}
+          </span>
+        </span>
+        <RowTime stoppable={false}>
+          <RelativeTimeLabel at={item.updatedAt} />
+        </RowTime>
+      </span>
+      <span
+        id={detailId}
+        className={cn(
+          "block truncate pl-[21px] text-[11.5px] leading-4",
+          status === "failed" ? "text-destructive-foreground" : "text-muted-foreground",
+        )}
+        data-agent-branch-output="true"
+      >
+        {detail || metaFallback}
+      </span>
+    </>
+  );
+
+  return (
+    <div
+      className={cn("relative", GROUP_ROW_DIVIDER_CLASS)}
+      data-agent-branch="true"
+      data-agent-branch-key={entry.key}
+      data-agent-branch-status={status}
+    >
+      {branch.transcriptAvailable ? (
+        <button
+          type="button"
+          className="block w-full min-w-0 px-3 py-[7px] text-left transition-colors duration-150 hover:bg-foreground/[0.04] focus-ring"
+          aria-label={`Open ${branch.name} transcript`}
+          aria-describedby={detailId}
+          onClick={() => onOpen(branch)}
+        >
+          {body}
+        </button>
+      ) : (
+        <div className="min-w-0 px-3 py-[7px]">{body}</div>
+      )}
+    </div>
+  );
 }
 
 function WorkflowRow({
   entry,
   nowMs,
-  showBeads,
+  showProgressBar,
 }: {
-  entry: Extract<AgentsOverviewEntry, { kind: "workflow" }>;
-  nowMs: number;
-  showBeads: boolean;
+  readonly entry: TurnWorkflowEntry;
+  readonly nowMs: number;
+  readonly showProgressBar: boolean;
 }) {
   const { run } = entry;
   const running = run.status === "running";
   const endWord = workflowRunEndWord(run);
-  const beads = useMemo(() => workflowBeads(run), [run]);
   const detailId = useId();
   const failed = run.status === "failed" || run.status === "lost";
   return (
     <div
-      className="relative"
+      className={cn("relative", GROUP_ROW_DIVIDER_CLASS)}
       data-agents-panel-workflow-run={run.taskId}
-      {...strandRowProps({
-        key: entry.key,
-        kind: "agent",
-        lane: entry.lane,
-        state: workflowStrandState(run),
-        shape: "square",
-        nodeOffset: 16,
-      })}
     >
       <button
         type="button"
-        className={ROW_BUTTON_CLASS}
-        style={{ paddingLeft: 28 + entry.lane * 16 }}
+        className="block w-full min-w-0 px-3 py-2 text-left transition-colors duration-150 hover:bg-foreground/[0.04] focus-ring"
         aria-label={`Open ${workflowRunTitle(run)} workflow`}
         aria-describedby={detailId}
         onClick={() =>
@@ -543,22 +925,26 @@ function WorkflowRow({
           })
         }
       >
-        <span className="flex min-w-0 items-center gap-1.5">
-          <WorkflowIcon aria-hidden="true" className="size-3 shrink-0 text-muted-foreground" />
-          <span className="min-w-0 truncate text-[13px] leading-[18px] font-medium text-foreground">
-            {workflowRunTitle(run)}
+        <span className="flex min-w-0 items-center justify-between gap-2">
+          <span className="flex min-w-0 items-center gap-[7px]">
+            <RowLeadSlot>
+              <WorkflowIcon aria-hidden="true" className="size-3 text-muted-foreground" />
+            </RowLeadSlot>
+            <span className="min-w-0 truncate text-[13px] leading-[18px] font-medium text-foreground">
+              {workflowRunTitle(run)}
+            </span>
           </span>
+          <RowTime stoppable={false}>
+            {running ? (
+              formatWorkflowClock(workflowRunElapsedMs(run, nowMs))
+            ) : (
+              <RelativeTimeLabel at={run.endedAt ?? run.updatedAt} />
+            )}
+          </RowTime>
         </span>
-        <RowTime stoppable={false}>
-          {running ? (
-            formatWorkflowClock(workflowRunElapsedMs(run, nowMs))
-          ) : (
-            <RelativeTimeLabel at={run.endedAt ?? run.updatedAt} />
-          )}
-        </RowTime>
         <span
           id={detailId}
-          className="col-span-2 block truncate text-[12px] leading-4 text-muted-foreground"
+          className="mt-0.5 block truncate pl-[21px] text-[12px] leading-[16.5px] text-muted-foreground"
         >
           <span>Workflow · </span>
           <span
@@ -569,9 +955,9 @@ function WorkflowRow({
               : `${endWord ?? "Ended"} · ${formatWorkflowSpan(workflowRunElapsedMs(run, nowMs))} · ${run.agents.length} agents`}
           </span>
         </span>
-        {showBeads && beads.states.length > 0 ? (
-          <span className="col-span-2 mt-1.5 mb-px block">
-            <BeadStrip states={beads.states} gapsBefore={beads.gapsBefore} />
+        {showProgressBar ? (
+          <span className="mt-1.5 block pl-[21px]">
+            <WorkflowPhaseBar run={run} nowMs={nowMs} />
           </span>
         ) : null}
       </button>
@@ -724,8 +1110,6 @@ function useThreadSwarms(input: {
   return { swarms, refresh };
 }
 
-/** An Antigravity swarm on the turn's line: a square node like a workflow's,
- *  opening its own view. */
 function SwarmRow({
   environmentId,
   threadId,
@@ -740,21 +1124,12 @@ function SwarmRow({
   const detailId = useId();
   return (
     <div
-      className="relative"
+      className={cn("relative", GROUP_ROW_DIVIDER_CLASS)}
       data-agents-panel-swarm={swarm.swarmId}
-      {...strandRowProps({
-        key: `swarm:${swarm.swarmId}`,
-        kind: "agent",
-        lane: 1,
-        state: live ? "running" : "completed",
-        shape: "square",
-        nodeOffset: 16,
-      })}
     >
       <button
         type="button"
-        className={ROW_BUTTON_CLASS}
-        style={{ paddingLeft: 44 }}
+        className="block w-full min-w-0 px-3 py-2 text-left transition-colors duration-150 hover:bg-foreground/[0.04] focus-ring"
         aria-label={`Open ${title} swarm`}
         aria-describedby={detailId}
         onClick={() =>
@@ -770,45 +1145,22 @@ function SwarmRow({
           })
         }
       >
-        <span className="flex min-w-0 items-center gap-1.5">
-          <NetworkIcon aria-hidden="true" className="size-3 shrink-0 text-muted-foreground" />
+        <span className="flex min-w-0 items-center gap-[7px]">
+          <RowLeadSlot>
+            <NetworkIcon aria-hidden="true" className="size-3 text-muted-foreground" />
+          </RowLeadSlot>
           <span className="min-w-0 truncate text-[13px] leading-[18px] font-medium text-foreground">
             {title}
           </span>
         </span>
-        <span />
         <span
           id={detailId}
-          className="col-span-2 block truncate text-[12px] leading-4 text-muted-foreground"
+          className="mt-0.5 block truncate pl-[21px] text-[12px] leading-[16.5px] text-muted-foreground"
         >
           {swarm.sessionLive ? "Swarm · " : "Swarm, last recorded · "}
           <span className={cn(live && "text-foreground")}>{formatSwarmSummaryMeta(swarm)}</span>
         </span>
       </button>
-    </div>
-  );
-}
-
-function HeadingRow({
-  rowKey,
-  kind = "heading",
-  state = "trunk",
-  children,
-  trailing,
-}: {
-  rowKey: string;
-  kind?: "heading" | "alone";
-  state?: StrandNodeState;
-  children: ReactNode;
-  trailing?: ReactNode;
-}) {
-  return (
-    <div
-      className="grid grid-cols-[minmax(0,1fr)_auto] gap-x-2 py-1.5 pr-3 pl-7 select-none"
-      {...strandRowProps({ key: rowKey, kind, lane: 0, state, nodeOffset: 15 })}
-    >
-      {children}
-      {trailing ? <span className="shrink-0">{trailing}</span> : <span />}
     </div>
   );
 }
@@ -892,45 +1244,13 @@ export const AgentsPanel = memo(function AgentsPanel({
   );
   const selectedSubagent = findAgentsPanelSubagent(view, selectedAgentId);
 
-  // An agent that reports back while the panel watches ties its strand home
-  // once. Seen only through a status change between renders, never on first
-  // paint; derived here rather than in an effect so the drawing and the row
-  // change in the same frame.
-  const [statusMemo, setStatusMemo] = useState<{
-    readonly branches: ReadonlyArray<AgentSubagentBranch>;
-    readonly landed: ReadonlySet<string>;
-  }>(() => ({ branches, landed: NO_KEYS }));
-  if (statusMemo.branches !== branches) {
-    const previous = new Map(statusMemo.branches.map((branch) => [branch.key, branch.status]));
-    const justLanded = branches
-      .filter(
-        (branch) =>
-          branch.status === "completed" &&
-          (previous.get(branch.key) === "running" || previous.get(branch.key) === "waiting"),
-      )
-      .map((branch) => branch.key);
-    setStatusMemo({
-      branches,
-      landed: justLanded.length > 0 ? new Set(justLanded) : statusMemo.landed,
-    });
-  }
-  const landed = statusMemo.landed;
-  useEffect(() => {
-    if (landed.size === 0) {
-      return;
-    }
-    const timer = setTimeout(
-      () => setStatusMemo((memo) => ({ ...memo, landed: NO_KEYS })),
-      LANDING_MS,
-    );
-    return () => clearTimeout(timer);
-  }, [landed]);
-
   const [earlierOpen, setEarlierOpen] = useState(false);
   // Opening a folded Earlier agent (from a receipt in the chat) unfolds Earlier,
   // so Back lands on its row rather than on a fold that hides it.
   const [revealedAgentId, setRevealedAgentId] = useState<string | null>(null);
-  if (selectedAgentId !== null && selectedAgentId !== revealedAgentId) {
+  if (selectedAgentId === null && revealedAgentId !== null) {
+    setRevealedAgentId(null);
+  } else if (selectedAgentId !== null && selectedAgentId !== revealedAgentId) {
     const index = overview.earlier.findIndex(
       (entry) => entry.kind === "agent" && entry.branch.item.agentThreadId === selectedAgentId,
     );
@@ -963,23 +1283,9 @@ export const AgentsPanel = memo(function AgentsPanel({
     : overview.earlier.slice(0, EARLIER_FOLDED_ROWS);
   const hiddenEarlier = overview.earlier.slice(shownEarlier.length);
   const turnEntries = overview.turn;
-  const structureKey = [
-    ...turnEntries.map((entry) => `${entry.key}:${entry.lane}:${entryState(entry)}`),
-    "|",
-    ...shownEarlier.map((entry) => `${entry.key}:${entryState(entry)}`),
-    hiddenEarlier.length,
-    turnInFlight ? "live" : "idle",
-    // The list unmounts while a drill-in covers it; coming back must measure.
-    selectedSubagent !== null || selectedRun !== undefined || selectedSwarmSnapshot !== undefined
-      ? "covered"
-      : "shown",
-    ...swarms.map(
-      (swarm) => `swarm:${swarm.swarmId}:${swarm.sessionLive && swarm.activeWorkerCount > 0}`,
-    ),
-    [...landed].join(","),
-  ].join(" ");
-  const strands = useStrandLayout(listRef, structureKey, (rows) =>
-    layoutSeam(seamRowsFromDom(rows, landed)),
+  const { waiting: waitingItems, active: activeNodes } = useMemo(
+    () => partitionTurnEntries(turnEntries),
+    [turnEntries],
   );
 
   const inspectorSiblings = useMemo((): ReadonlyArray<InspectorSibling> => {
@@ -998,7 +1304,7 @@ export const AgentsPanel = memo(function AgentsPanel({
             {
               agentThreadId: entry.branch.item.agentThreadId,
               name: entry.branch.name,
-              state: strandState(entry.branch.status),
+              status: statusKind(entry.branch.status),
             },
           ]
         : [],
@@ -1046,7 +1352,7 @@ export const AgentsPanel = memo(function AgentsPanel({
   if (selectedWorkflow && selectedRun) {
     return (
       <div
-        className={cn("flex h-full min-h-0 flex-col bg-rail", !embedded && "drag-region")}
+        className={cn("flex h-full w-full min-h-0 flex-col bg-rail", !embedded && "drag-region")}
         data-agents-panel="workflow-drill-in"
       >
         <WorkflowRunPanel
@@ -1068,7 +1374,7 @@ export const AgentsPanel = memo(function AgentsPanel({
   if (selectedSubagent) {
     return (
       <div
-        className={cn("flex h-full min-h-0 flex-col bg-rail", !embedded && "drag-region")}
+        className={cn("flex h-full w-full min-h-0 flex-col bg-rail", !embedded && "drag-region")}
         data-agents-panel="drill-in"
       >
         <ConnectedSubagentInspector
@@ -1101,7 +1407,7 @@ export const AgentsPanel = memo(function AgentsPanel({
       return;
     }
     const row = listRef.current?.querySelector<HTMLElement>(
-      `[data-strand-key="${CSS.escape(firstWaiting.key)}"]`,
+      `[data-agent-branch-key="${CSS.escape(firstWaiting.key)}"]`,
     );
     row?.scrollIntoView({ block: "nearest" });
     row?.focus();
@@ -1115,6 +1421,10 @@ export const AgentsPanel = memo(function AgentsPanel({
   const waitingOn = providerDisplayLabel(providerLabel);
   const showTurn = turnEntries.length > 0 || swarms.length > 0 || turnInFlight;
   const neverRan = !overview.hasAny && swarms.length === 0 && !turnInFlight;
+  const activeCount = activeNodes.length + swarms.length;
+  const hasRunningWork =
+    overview.runningCount > 0 ||
+    swarms.some((swarm) => swarm.sessionLive && swarm.activeWorkerCount > 0);
 
   return (
     <section
@@ -1146,70 +1456,59 @@ export const AgentsPanel = memo(function AgentsPanel({
         {neverRan ? (
           hydrated ? (
             <div
-              className="relative px-4 pt-[22px] pb-6 pl-8"
+              className="px-3 py-4"
               data-agents-panel-empty="true"
               data-agents-panel-empty-state="never-ran"
             >
-              <svg
-                aria-hidden="true"
-                className="absolute top-[22px] left-[9px] overflow-visible"
-                width={10}
-                height={18}
-              >
-                <circle
-                  cx={5}
-                  cy={9}
-                  r={4}
-                  className="fill-none stroke-(--agent-line) [stroke-width:2px]"
-                />
-              </svg>
-              <h3 className="text-[13px] leading-[18px] font-semibold text-foreground">
-                No agents on this thread yet
-              </h3>
-              <p className="mt-1 max-w-[34ch] text-[12px] leading-[17px] text-muted-foreground">
-                When an agent starts subagents or a workflow, each one branches off here and ties
-                back in when its result lands.
-              </p>
+              <div className="surface-group px-3 py-3">
+                <h3 className="text-[13px] leading-[18px] font-semibold text-foreground">
+                  No agents on this thread yet
+                </h3>
+                <p className="mt-1 text-[12px] leading-[17px] text-muted-foreground">
+                  When a turn starts subagents, a workflow, or a swarm, you can monitor progress and
+                  inspect transcripts here.
+                </p>
+              </div>
             </div>
           ) : null
         ) : (
-          <div ref={listRef} className="relative pt-1 pb-2.5" data-agents-panel-list="true">
+          <div ref={listRef} className="space-y-3 px-3 pt-2.5 pb-4" data-agents-panel-list="true">
             {showTurn ? (
               turnEntries.length === 0 && swarms.length === 0 ? (
-                <HeadingRow
-                  rowKey="turn"
-                  kind="alone"
-                  state="running"
-                  trailing={<TurnClock clock={turnClock} />}
+                <div
+                  className="space-y-2"
+                  data-agents-panel-empty="true"
+                  data-agents-panel-empty-state="waiting"
                 >
-                  <span
-                    className="min-w-0"
-                    data-agents-panel-empty="true"
-                    data-agents-panel-empty-state="waiting"
-                  >
-                    <span className="block text-[12px] leading-[18px] font-semibold text-muted-foreground">
+                  <div className="flex items-center justify-between gap-2 px-0.5 text-[12px] leading-4 select-none">
+                    <span className="flex items-center gap-[7px] font-semibold text-foreground">
+                      <RowLeadSlot>
+                        <AgentStatusDot status="running" />
+                      </RowLeadSlot>
                       This turn
                     </span>
-                    <span className="block text-[12px] leading-4 text-muted-foreground">
+                    <TurnClock clock={turnClock} />
+                  </div>
+                  <div className="surface-group px-3 py-2.5">
+                    <p className="text-[12px] leading-[17px] text-muted-foreground">
                       {waitingOn
-                        ? `Waiting on ${waitingOn}. Agents and workflows it starts branch off here.`
-                        : "Waiting on the turn. Agents and workflows it starts branch off here."}
-                    </span>
-                  </span>
-                </HeadingRow>
+                        ? `Waiting on ${waitingOn}. Subagents, workflows, and swarms started during this turn appear here.`
+                        : "Waiting on the turn. Subagents, workflows, and swarms started during this turn appear here."}
+                    </p>
+                  </div>
+                </div>
               ) : (
-                <HeadingRow rowKey="turn" trailing={<TurnClock clock={turnClock} />}>
-                  <span
-                    className="min-w-0 truncate text-[12px] leading-[18px] font-semibold text-muted-foreground"
-                    data-agents-panel-summary="true"
-                  >
-                    {turnInFlight ? "This turn" : "Last turn"}
+                <div className="flex items-center justify-between gap-2 px-0.5 text-[12px] leading-[18px] text-muted-foreground select-none">
+                  <span className="min-w-0 truncate" data-agents-panel-summary="true">
+                    <span className="font-semibold text-foreground">
+                      {turnInFlight ? "This turn" : "Last turn"}
+                    </span>
                     {overview.runningCount > 0 ? (
-                      <span className="font-normal"> · {overview.runningCount} running</span>
+                      <span> · {overview.runningCount} running</span>
                     ) : null}
                     {overview.waitingCount > 0 ? (
                       <>
-                        <span className="font-normal"> · </span>
+                        <span> · </span>
                         <button
                           type="button"
                           className="rounded-sm font-medium text-warning-foreground hover:underline focus-ring"
@@ -1221,50 +1520,23 @@ export const AgentsPanel = memo(function AgentsPanel({
                       </>
                     ) : null}
                   </span>
-                </HeadingRow>
+                  <TurnClock clock={turnClock} />
+                </div>
               )
             ) : null}
-            {swarms.map((swarm) => (
-              <SwarmRow
-                key={swarm.swarmId}
-                environmentId={environmentId}
-                threadId={threadId}
-                swarm={swarm}
-              />
-            ))}
-            {turnEntries.map((entry) =>
-              entry.kind === "agent" ? (
-                <AgentRow
-                  key={entry.key}
-                  entry={entry}
-                  modelLabel={modelLabelFor(entry.branch.item)}
-                  nowMs={nowMs}
-                  threadInstanceId={providerInstanceId}
-                  threadDriverKind={providerLabel}
-                  onOpen={handleOpen}
-                  onStop={handleStop}
+
+            {waitingItems.length > 0 ? (
+              <div className="space-y-1.5" data-agents-panel-needs-you-group="true">
+                <AgentSectionHeading
+                  title="Needs you"
+                  meta={waitingItems.length > 1 ? waitingItems.length : undefined}
                 />
-              ) : (
-                <WorkflowRow key={entry.key} entry={entry} nowMs={nowMs} showBeads />
-              ),
-            )}
-            {overview.earlier.length > 0 ? (
-              <>
-                {showTurn ? <div className="h-2.5" aria-hidden="true" /> : null}
-                <HeadingRow rowKey="earlier">
-                  <span
-                    className="truncate text-[12px] leading-[18px] font-semibold text-muted-foreground"
-                    data-agents-panel-earlier="true"
-                  >
-                    Earlier
-                    <span className="font-normal"> · {earlierCountLabel(overview.earlier)}</span>
-                  </span>
-                </HeadingRow>
-                {shownEarlier.map((entry) =>
-                  entry.kind === "agent" ? (
-                    <AgentRow
+                <div className="overflow-hidden surface-group">
+                  {waitingItems.map(({ entry, parentName }) => (
+                    <NeedsYouRow
                       key={entry.key}
                       entry={entry}
+                      parentName={parentName}
                       modelLabel={modelLabelFor(entry.branch.item)}
                       nowMs={nowMs}
                       threadInstanceId={providerInstanceId}
@@ -1272,60 +1544,109 @@ export const AgentsPanel = memo(function AgentsPanel({
                       onOpen={handleOpen}
                       onStop={handleStop}
                     />
-                  ) : (
-                    <WorkflowRow key={entry.key} entry={entry} nowMs={nowMs} showBeads={false} />
-                  ),
-                )}
-                {overview.earlier.length > EARLIER_FOLDED_ROWS ? (
-                  <div
-                    className="relative"
-                    {...strandRowProps({
-                      key: "fold",
-                      kind: "fold",
-                      lane: 0,
-                      state: "dot",
-                      nodeOffset: 14,
-                    })}
-                  >
-                    <button
-                      type="button"
-                      className="flex w-full min-w-0 items-center justify-between gap-2 py-1.5 pr-3 pl-7 text-left text-[12px] leading-4 text-muted-foreground transition-colors duration-150 hover:text-foreground focus-ring"
-                      aria-expanded={earlierOpen}
-                      onClick={() => setEarlierOpen((open) => !open)}
-                      data-agents-panel-fold="true"
-                    >
-                      <span className="flex items-center gap-1.5">
-                        {earlierOpen ? (
-                          <ChevronUpIcon className="size-3" aria-hidden="true" />
-                        ) : (
-                          <ChevronDownIcon className="size-3" aria-hidden="true" />
-                        )}
-                        {earlierOpen ? "Show fewer" : `Show ${hiddenEarlier.length} more`}
-                      </span>
-                      {earlierOpen ? null : (
-                        <BeadStrip
-                          states={hiddenEarlier
-                            .slice(0, FOLD_BEADS)
-                            .map((entry) => entryState(entry))}
-                          overflow={Math.max(0, hiddenEarlier.length - FOLD_BEADS)}
-                        />
-                      )}
-                    </button>
-                  </div>
-                ) : null}
-              </>
+                  ))}
+                </div>
+              </div>
             ) : null}
-            <StrandArt drawing={strands.drawing} width={strands.width} />
+
+            {activeCount > 0 ? (
+              <div className="space-y-1.5" data-agents-panel-active-group="true">
+                <AgentSectionHeading
+                  title={hasRunningWork ? "Active" : "Agents"}
+                  meta={activeCount}
+                />
+                <div className="overflow-hidden surface-group">
+                  {swarms.map((swarm) => (
+                    <SwarmRow
+                      key={swarm.swarmId}
+                      environmentId={environmentId}
+                      threadId={threadId}
+                      swarm={swarm}
+                    />
+                  ))}
+                  {activeNodes.map((node) =>
+                    node.kind === "agent" ? (
+                      <ActiveAgentRow
+                        key={node.entry.key}
+                        entry={node.entry}
+                        childrenEntries={node.children}
+                        modelLabel={modelLabelFor(node.entry.branch.item)}
+                        modelLabelFor={modelLabelFor}
+                        nowMs={nowMs}
+                        threadInstanceId={providerInstanceId}
+                        threadDriverKind={providerLabel}
+                        onOpen={handleOpen}
+                        onStop={handleStop}
+                      />
+                    ) : (
+                      <WorkflowRow
+                        key={node.entry.key}
+                        entry={node.entry}
+                        nowMs={nowMs}
+                        showProgressBar
+                      />
+                    ),
+                  )}
+                </div>
+              </div>
+            ) : null}
+
+            {overview.earlier.length > 0 ? (
+              <div className="space-y-1.5">
+                <AgentSectionHeading
+                  title="Earlier"
+                  meta={earlierCountLabel(overview.earlier)}
+                  data-agents-panel-earlier="true"
+                />
+                <div className="overflow-hidden surface-group">
+                  {shownEarlier.map((entry) =>
+                    entry.kind === "agent" ? (
+                      <EarlierAgentRow
+                        key={entry.key}
+                        entry={entry}
+                        modelLabel={modelLabelFor(entry.branch.item)}
+                        threadInstanceId={providerInstanceId}
+                        threadDriverKind={providerLabel}
+                        onOpen={handleOpen}
+                      />
+                    ) : (
+                      <WorkflowRow
+                        key={entry.key}
+                        entry={entry}
+                        nowMs={nowMs}
+                        showProgressBar={false}
+                      />
+                    ),
+                  )}
+                  {overview.earlier.length > EARLIER_FOLDED_ROWS ? (
+                    <div className={cn("relative", GROUP_ROW_DIVIDER_CLASS)}>
+                      <button
+                        type="button"
+                        className="flex w-full min-w-0 items-center justify-between gap-2 px-3 py-2 text-left text-[12px] leading-4 text-muted-foreground transition-colors duration-150 hover:bg-foreground/[0.04] hover:text-foreground focus-ring"
+                        aria-expanded={earlierOpen}
+                        onClick={() => setEarlierOpen((open) => !open)}
+                        data-agents-panel-fold="true"
+                      >
+                        <span>
+                          {earlierOpen ? "Show fewer" : `Show ${hiddenEarlier.length} more`}
+                        </span>
+                        {earlierOpen ? (
+                          <ChevronUpIcon className="size-3 shrink-0" aria-hidden="true" />
+                        ) : (
+                          <ChevronDownIcon className="size-3 shrink-0" aria-hidden="true" />
+                        )}
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+              </div>
+            ) : null}
           </div>
         )}
       </div>
     </section>
   );
 });
-
-function entryState(entry: AgentsOverviewEntry): StrandNodeState {
-  return entry.kind === "agent" ? strandState(entry.branch.status) : workflowStrandState(entry.run);
-}
 
 /** `14 agents`, or just the count when workflow runs are among them. */
 function earlierCountLabel(entries: ReadonlyArray<AgentsOverviewEntry>): string {
@@ -1341,7 +1662,7 @@ function TurnClock({ clock }: { clock: string | null }) {
   }
   return (
     <span
-      className="font-mono text-[11px] leading-[18px] text-muted-foreground tabular-nums"
+      className="shrink-0 font-mono text-[11px] leading-[18px] text-muted-foreground tabular-nums"
       data-agents-panel-clock="true"
     >
       {clock}

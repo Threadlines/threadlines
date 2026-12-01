@@ -23,8 +23,7 @@ import { cn } from "~/lib/utils";
 import ChatMarkdown from "../ChatMarkdown";
 import { Button } from "../ui/button";
 import { ActivityGroup } from "./ActivityGroup";
-import { isHollowNode, strandNodeRadius, type StrandNodeState } from "./agentsStrandGeometry";
-import { StrandNodeShape } from "./StrandArt";
+import { AgentStatusDot, RowLeadSlot } from "./AgentStatusPrimitives";
 import { readSubagentTranscriptPage } from "./subagentTranscriptClient";
 import {
   buildSubagentTranscriptView,
@@ -93,20 +92,12 @@ interface SubagentTranscriptProps {
   liveStep?: string | null | undefined;
   /** Whether the live step is working or waiting on the user, for its node. */
   liveState?: "running" | "waiting" | undefined;
-  /** How the run ended, shown as the thread's last stop after the provider
-   *  transcript. `tone` picks the node: a ring with a bar for stopped, red for
-   *  failed, a plain ring for an agent that reported back. */
+  /** How the run ended, shown at the end of the transcript. */
   terminalNotice?: {
     readonly label: string;
     readonly createdAt: string | null;
     readonly tone?: "stopped" | "failed" | "completed" | undefined;
   } | null;
-  /** The thread comes in from a block above (the agent's identity), so it
-   *  starts at the top edge rather than at the first stop. */
-  threadFromAbove?: boolean | undefined;
-  /** The thread runs on past the last stop into a control below (the message
-   *  field), so it reaches the bottom edge rather than ending at a node. */
-  threadContinuesBelow?: boolean | undefined;
   /** Child-owned work from the parent activity projection. Codex code-mode
    *  calls currently live here even when `thread/read` omits them. */
   activityEntries?: ReadonlyArray<WorkLogEntry> | undefined;
@@ -252,8 +243,6 @@ export function SubagentTranscript({
   liveStep = null,
   liveState = "running",
   terminalNotice = null,
-  threadFromAbove = false,
-  threadContinuesBelow = false,
   activityEntries = EMPTY_WORK_ENTRIES,
   onAgentResolved,
   onInstructionResolved,
@@ -583,10 +572,7 @@ export function SubagentTranscript({
 
   const timestampFormat = useSettings().timestampFormat;
 
-  // Every entry is a row on the agent's thread: a 2px line down the gutter
-  // with a node where the entry is a step (the prompt, a tool run, the live
-  // step, the ending). Prose sits on the line without a node of its own.
-  const rows: ThreadRowSpec[] = [];
+  const rows: TranscriptRowSpec[] = [];
   if (state.status === "loading") {
     rows.push({
       key: "loading",
@@ -637,8 +623,7 @@ export function SubagentTranscript({
       if (instruction) {
         rows.push({
           key: key("instruction"),
-          node: { state: "completed", y: INSTRUCTION_NODE_Y },
-          className: "pt-1.5 pb-2",
+          className: "pt-0.5 pb-1",
           content: (
             <TranscriptInstruction
               instruction={instruction}
@@ -680,13 +665,12 @@ export function SubagentTranscript({
         if (step.kind === "tool-run") {
           rows.push({
             key: key(step.id),
-            node: { state: "dot", y: ACTIVITY_NODE_Y },
             content: <ActivityGroup steps={step.steps} folded={foldedRuns.has(step.id)} />,
           });
         } else {
           rows.push({
             key: key(step.id),
-            className: "py-1.5",
+            className: "py-1",
             content: (
               <TranscriptItem
                 item={step.item}
@@ -702,7 +686,6 @@ export function SubagentTranscript({
       if (activityRun) {
         rows.push({
           key: key("activity"),
-          node: { state: "dot", y: ACTIVITY_NODE_Y },
           attributes: { "data-subagent-transcript-activity": "true" },
           content: <ActivityGroup steps={activityRun.steps} />,
         });
@@ -714,32 +697,36 @@ export function SubagentTranscript({
         const tone = terminalNotice.tone ?? "stopped";
         rows.push({
           key: key("terminal"),
-          node: { state: tone, y: LINE_NODE_Y },
           attributes: {
             "data-subagent-transcript-terminal": "true",
             "data-subagent-transcript-terminal-tone": tone,
           },
           content: (
-            <p
-              className={cn(
-                "text-[12.5px] leading-4",
-                tone === "failed" ? "text-destructive-foreground" : "text-muted-foreground",
-              )}
-            >
+            <div className="flex min-w-0 items-center justify-between gap-2 pt-0.5">
+              <span className="flex min-w-0 items-center gap-[7px]">
+                <RowLeadSlot>
+                  <AgentStatusDot status={tone} halo={false} />
+                </RowLeadSlot>
+                <span
+                  className={cn(
+                    "min-w-0 truncate text-[12px] leading-4",
+                    tone === "failed" ? "text-destructive-foreground" : "text-muted-foreground",
+                  )}
+                >
+                  {terminalNotice.label}
+                </span>
+              </span>
               <TranscriptTimestamp
                 at={terminalNotice.createdAt}
                 timestampFormat={timestampFormat}
-                float
               />
-              {terminalNotice.label}
-            </p>
+            </div>
           ),
         });
       }
       if (follow && lastSection) {
         rows.push({
           key: key("live-step"),
-          node: { state: liveState, y: LINE_NODE_Y },
           content: <TranscriptLiveLine label={liveStep?.trim() || "Working"} state={liveState} />,
         });
       }
@@ -767,10 +754,6 @@ export function SubagentTranscript({
       }
     });
   }
-  const threadRows = layoutThreadRows(rows, {
-    fromAbove: threadFromAbove,
-    continuesBelow: threadContinuesBelow,
-  });
 
   return (
     <div className={cn("relative", scrollable && "flex min-h-0 flex-1 flex-col", className)}>
@@ -782,26 +765,18 @@ export function SubagentTranscript({
       >
         <div
           ref={contentElementRef}
-          className={cn("flex flex-col", scrollable && "min-h-full")}
+          className={cn("flex flex-col px-3 pt-1 pb-3", scrollable && "min-h-full")}
           data-subagent-transcript-steps="true"
         >
-          {threadRows.map(({ spec, line }) => (
-            <ThreadRow
+          {rows.map((spec) => (
+            <div
               key={spec.key}
-              node={spec.node}
-              line={line}
-              className={spec.className}
-              attributes={spec.attributes}
+              className={cn("min-w-0 shrink-0 py-1", spec.className)}
+              {...spec.attributes}
             >
               {spec.content}
-            </ThreadRow>
+            </div>
           ))}
-          {/* Into the control below: the line runs on to the panel's foot. */}
-          {threadContinuesBelow ? (
-            <ThreadRow line={{ top: "edge", bottom: "edge" }} className="min-h-1.5 flex-1 py-0">
-              {null}
-            </ThreadRow>
-          ) : null}
         </div>
       </div>
       {hasUnseenUpdates ? (
@@ -821,172 +796,12 @@ export function SubagentTranscript({
   );
 }
 
-/** Where a row's node sits below its top, per kind of row: an activity line
- *  is 20px tall after 5px of padding, a one-line label 16px. */
-const ACTIVITY_NODE_Y = 15;
-const LINE_NODE_Y = 13;
-/** The "Asked to" label line inside its group: 6px of row padding, 8px of
- *  group padding, then half the 16px label line. */
-const INSTRUCTION_NODE_Y = 22;
-
-/** The x the thread runs down, shared by every drawing in the agent view. */
-const THREAD_LINE_CLASS = "absolute left-[13px] w-[2px] rounded-[1px] bg-muted-foreground";
-
-interface ThreadRowSpec {
+interface TranscriptRowSpec {
   readonly key: string;
-  readonly node?: { readonly state: StrandNodeState; readonly y: number } | undefined;
   /** Replaces the row's default vertical padding. */
   readonly className?: string | undefined;
   readonly attributes?: Readonly<Record<string, string>> | undefined;
   readonly content: ReactNode;
-}
-
-/** Which part of a row the line covers: from its top edge or its node, down to
- *  its bottom edge or its node. Null ends: the row carries no line. */
-export interface ThreadRowLine {
-  readonly top: "edge" | "node" | null;
-  readonly bottom: "edge" | "node" | null;
-}
-
-/**
- * Decides each row's share of the line. The thread starts at the first node
- * unless it comes in from above (the agent's identity block), and ends at the
- * last node unless it runs on into a control below.
- */
-function layoutThreadRows(
-  rows: ReadonlyArray<ThreadRowSpec>,
-  options: { readonly fromAbove: boolean; readonly continuesBelow: boolean },
-): ReadonlyArray<{ readonly spec: ThreadRowSpec; readonly line: ThreadRowLine }> {
-  const first = options.fromAbove ? -1 : rows.findIndex((row) => row.node !== undefined);
-  const last = options.continuesBelow
-    ? rows.length
-    : rows.findLastIndex((row) => row.node !== undefined);
-  return rows.map((spec, index) => {
-    const startsHere = !options.fromAbove && index === first;
-    const endsHere = !options.continuesBelow && index === last;
-    const covered = (options.fromAbove || (first !== -1 && index >= first)) && index <= last;
-    return {
-      spec,
-      line: covered
-        ? { top: startsHere ? "node" : "edge", bottom: endsHere ? "node" : "edge" }
-        : { top: null, bottom: null },
-    };
-  });
-}
-
-/** One node on the thread, drawn by the same rules as every strand drawing. */
-export function ThreadNode({
-  state,
-  y,
-  x = 14,
-}: {
-  state: StrandNodeState;
-  y: number;
-  x?: number;
-}) {
-  return (
-    <svg
-      aria-hidden="true"
-      width={20}
-      height={20}
-      viewBox="-10 -10 20 20"
-      className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 overflow-visible"
-      style={{ left: x, top: y }}
-      data-thread-node={state}
-    >
-      <StrandNodeShape node={{ key: "node", x: 0, y: 0, state, shape: "round", size: "row" }} />
-    </svg>
-  );
-}
-
-/** Rings and the attention ring keep the line out of their middles. */
-function lineGapRadius(state: StrandNodeState): number {
-  return isHollowNode(state) || state === "waiting"
-    ? strandNodeRadius({ state, size: "row" }) + 1
-    : 0;
-}
-
-/** A row on the thread: content on the 32px gutter, the line at 13px. */
-export function ThreadRow({
-  node,
-  line,
-  className,
-  attributes,
-  children,
-}: {
-  node?: { readonly state: StrandNodeState; readonly y: number } | undefined;
-  line: ThreadRowLine;
-  className?: string | undefined;
-  attributes?: Readonly<Record<string, string>> | undefined;
-  children: ReactNode;
-}) {
-  const gap = node ? lineGapRadius(node.state) : 0;
-  const segments: Array<{ top: number; bottom: number | null }> = [];
-  if (!node) {
-    if (line.top !== null) {
-      segments.push({ top: 0, bottom: null });
-    }
-  } else if (line.top === "edge" && line.bottom === "edge") {
-    if (gap > 0) {
-      segments.push({ top: 0, bottom: node.y - gap }, { top: node.y + gap, bottom: null });
-    } else {
-      segments.push({ top: 0, bottom: null });
-    }
-  } else if (line.top === "edge" && line.bottom === "node") {
-    segments.push({ top: 0, bottom: node.y - gap });
-  } else if (line.top === "node" && line.bottom === "edge") {
-    segments.push({ top: node.y + gap, bottom: null });
-  }
-  return (
-    <div
-      className={cn("relative min-w-0 shrink-0 py-[5px] pr-3 pl-8", className)}
-      data-thread-row="true"
-      {...attributes}
-    >
-      {segments.map((segment) => (
-        <span
-          key={segment.top}
-          aria-hidden="true"
-          className={THREAD_LINE_CLASS}
-          style={
-            segment.bottom === null
-              ? { top: segment.top, bottom: 0 }
-              : { top: segment.top, height: Math.max(0, segment.bottom - segment.top) }
-          }
-        />
-      ))}
-      {node ? <ThreadNode state={node.state} y={node.y} /> : null}
-      {children}
-    </div>
-  );
-}
-
-/**
- * The thread's ending: the line comes down the gutter and curves into the one
- * control at the panel's foot. Wrap the control; the parent clips the line
- * where the transcript above takes over.
- */
-export function ThreadEnd({ children, className }: { children: ReactNode; className?: string }) {
-  return (
-    <div className={cn("relative", className)} data-thread-end="true">
-      <span
-        aria-hidden="true"
-        className={cn(THREAD_LINE_CLASS, "-left-[19px] h-[2000px]")}
-        style={{ bottom: "calc(50% + 13px)" }}
-      />
-      <svg
-        aria-hidden="true"
-        viewBox="0 0 19 14"
-        className="absolute top-[calc(50%-13px)] -left-[19px] h-[14px] w-[19px] overflow-visible"
-      >
-        <path
-          d="M1 0C1 7.2 6.8 13 14 13H19"
-          className="fill-none stroke-muted-foreground [stroke-linecap:round] [stroke-width:2px]"
-        />
-      </svg>
-      {children}
-    </div>
-  );
 }
 
 function TranscriptTimestamp({
@@ -1261,18 +1076,25 @@ const TranscriptInstruction = memo(function TranscriptInstruction({
   );
 });
 
-/** What a live agent is doing right now, on the thread's live node. */
+/** What a live agent is doing right now, anchored with an inline status dot. */
 function TranscriptLiveLine({ label, state }: { label: string; state: "running" | "waiting" }) {
   return (
-    <p
-      className={cn(
-        "line-clamp-2 min-w-0 text-[12.5px] leading-4 font-medium wrap-break-word",
-        state === "waiting" ? "text-warning-foreground" : "text-foreground",
-      )}
+    <div
+      className="flex min-w-0 items-center gap-[7px] pt-0.5"
       data-subagent-transcript-live-step="true"
     >
-      {label}
-    </p>
+      <RowLeadSlot>
+        <AgentStatusDot status={state} />
+      </RowLeadSlot>
+      <p
+        className={cn(
+          "line-clamp-2 min-w-0 text-[12px] leading-4 font-medium wrap-break-word",
+          state === "waiting" ? "text-warning-foreground" : "text-foreground",
+        )}
+      >
+        {label}
+      </p>
+    </div>
   );
 }
 

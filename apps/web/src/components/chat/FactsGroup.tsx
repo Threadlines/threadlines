@@ -1,5 +1,7 @@
 import type { ReactNode } from "react";
 
+import { cn } from "~/lib/utils";
+
 export interface Fact {
   readonly label: string;
   readonly value: ReactNode;
@@ -12,21 +14,36 @@ export interface Fact {
  */
 export function FactsGroup({
   facts,
+  footer,
+  className,
   ...props
-}: { readonly facts: ReadonlyArray<Fact> } & Record<`data-${string}`, string>) {
-  if (facts.length === 0) {
+}: {
+  readonly facts: ReadonlyArray<Fact>;
+  readonly footer?: ReactNode;
+  readonly className?: string;
+} & Record<`data-${string}`, string>) {
+  if (facts.length === 0 && !footer) {
     return null;
   }
   return (
-    <dl className="mt-2.5 flex flex-wrap gap-x-4 gap-y-1.5 surface-group px-2.5 py-2" {...props}>
-      {facts.map((fact) => (
-        <div key={fact.label} className="min-w-0">
-          <dt className="text-[11.5px] leading-[15px] text-muted-foreground">{fact.label}</dt>
-          <dd className="font-mono text-[12px] leading-[18px] text-foreground tabular-nums">
-            {fact.value}
-          </dd>
+    <div className={cn("mt-2.5 overflow-hidden surface-group", className)} {...props}>
+      {facts.length > 0 ? (
+        <dl className="grid grid-cols-[repeat(auto-fit,minmax(56px,1fr))] gap-x-3 gap-y-1.5 px-2.5 py-2">
+          {facts.map((fact) => (
+            <div key={fact.label} className="min-w-0">
+              <dt className="text-[11px] leading-[14px] text-muted-foreground">{fact.label}</dt>
+              <dd className="truncate font-mono text-[12px] leading-[17px] font-medium text-foreground tabular-nums">
+                {fact.value}
+              </dd>
+            </div>
+          ))}
+        </dl>
+      ) : null}
+      {footer ? (
+        <div className={cn("px-2.5 py-2", facts.length > 0 && "border-t border-(--group-divider)")}>
+          {footer}
         </div>
-      ))}
-    </dl>
+      ) : null}
+    </div>
   );
 }
