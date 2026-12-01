@@ -22,6 +22,7 @@ import { SessionCredentialService } from "../auth/Services/SessionCredentialServ
 import { ServerConfig } from "../config.ts";
 import { ServerEnvironment } from "../environment/Services/ServerEnvironment.ts";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
+import { AnalyticsService } from "../telemetry/Services/AnalyticsService.ts";
 import { RelayDeviceRepository, RelayDeviceRepositoryLive } from "./RelayDeviceRepository.ts";
 import { RelayHostLink } from "./RelayHostLink.ts";
 import { RelayHooks } from "./RelayHooks.ts";
@@ -279,9 +280,22 @@ const startHost = <E = never>(
     );
     const stored = yield* Layer.build(storage);
     yield* prepare(stored as Context.Context<never>, relayOrigin);
+    const analyticsEvents: Array<{
+      readonly event: string;
+      readonly properties: Readonly<Record<string, unknown>> | undefined;
+    }> = [];
 
     const host = yield* Layer.build(
       RelayHostLive.pipe(
+        Layer.provide(
+          Layer.succeed(AnalyticsService, {
+            record: (event, properties) =>
+              Effect.sync(() => {
+                analyticsEvents.push({ event, properties });
+              }),
+            flush: Effect.void,
+          }),
+        ),
         Layer.provide(
           ServerEnvironment.layerTest({
             environmentId: EnvironmentId.make("env-mac-mini"),
@@ -299,6 +313,7 @@ const startHost = <E = never>(
     return {
       fake: fake.state,
       stored,
+      analyticsEvents,
       relayHost: Context.get(host, RelayHost),
       hooks: Context.get(host, RelayHooks),
       link: Context.get(host, RelayHostLink),
@@ -323,27 +338,29 @@ it.layer(NodeServices.layer)("RelayHost", (it) => {
     "gives a device approved before a crash the role its invite granted, never the joiner's say",
     () =>
       Effect.gen(function* () {
-        const { fake, stored, relayHost } = yield* startHost([HOST_ID], (stored, relayOrigin) =>
-          Effect.gen(function* () {
-            yield* registeredAs(HOST_ID)(stored, relayOrigin);
-            // The previous process recorded a computer link's claim with the
-            // grant its invite carried, and stopped before issuing the
-            // session. The joiner called itself a phone.
-            yield* Context.get(
-              stored as Context.Context<RelayDeviceRepository>,
-              RelayDeviceRepository,
-            ).insertApproving({
-              deviceId: "device-1",
-              requestId: "request-1",
-              relayOrigin,
-              label: "Windows PC",
-              kind: "phone",
-              platform: "Windows",
-              devicePublicKey: "key",
-              grant: "peer",
-              now: AT,
-            });
-          }),
+        const { fake, stored, analyticsEvents, relayHost } = yield* startHost(
+          [HOST_ID],
+          (stored, relayOrigin) =>
+            Effect.gen(function* () {
+              yield* registeredAs(HOST_ID)(stored, relayOrigin);
+              // The previous process recorded a computer link's claim with the
+              // grant its invite carried, and stopped before issuing the
+              // session. The joiner called itself a phone.
+              yield* Context.get(
+                stored as Context.Context<RelayDeviceRepository>,
+                RelayDeviceRepository,
+              ).insertApproving({
+                deviceId: "device-1",
+                requestId: "request-1",
+                relayOrigin,
+                label: "Windows PC",
+                kind: "phone",
+                platform: "Windows",
+                devicePublicKey: "key",
+                grant: "peer",
+                now: AT,
+              });
+            }),
         );
         const repo = Context.get(stored, RelayDeviceRepository);
         const sessions = Context.get(stored, SessionCredentialService);
@@ -365,6 +382,17 @@ it.layer(NodeServices.layer)("RelayHost", (it) => {
           (entry) => entry.sessionId === device.sessionId,
         );
         assert.equal(session?.role, "peer");
+        assert.deepEqual(analyticsEvents, [
+          {
+            event: "relay.device.paired",
+            properties: {
+              grant: "peer",
+              method: "computer_link",
+              deviceKind: "phone",
+              devicePlatform: "windows",
+            },
+          },
+        ]);
       }),
   );
 

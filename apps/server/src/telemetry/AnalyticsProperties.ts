@@ -1,7 +1,10 @@
 import {
   AcpRegistryAgentId,
+  type AnalyticsDevicePlatform,
   isProviderAvailable,
+  type MessageSentFrom,
   type ProviderFailureCategory,
+  type ProviderTurnClient,
   type ServerProvider,
   type ThemeManifest,
 } from "@threadlines/contracts";
@@ -857,4 +860,144 @@ export function stallDurationBucket(durationMs: number): AnalyticsStallDurationB
   if (durationMs >= 15_000) return "15s+";
   if (durationMs >= 5_000) return "5-15s";
   return "2-5s";
+}
+
+export type AnalyticsPairedDeviceKind = "phone" | "tablet" | "browser" | "computer" | "other";
+
+/**
+ * Closed allowlist for paired relay device kinds, so an untrusted or unexpected
+ * joiner string never leaves the machine.
+ */
+export function normalizePairedDeviceKind(
+  kind: string | null | undefined,
+): AnalyticsPairedDeviceKind {
+  switch (kind?.trim().toLowerCase()) {
+    case "phone":
+      return "phone";
+    case "tablet":
+      return "tablet";
+    case "browser":
+      return "browser";
+    case "computer":
+      return "computer";
+    default:
+      return "other";
+  }
+}
+
+/**
+ * Closed allowlist for OS platforms on paired devices, linked computers, and
+ * client sessions. Arbitrary or versioned strings collapse to `unknown`.
+ */
+export function normalizeDevicePlatform(
+  platform: string | null | undefined,
+): AnalyticsDevicePlatform {
+  switch (platform?.trim().toLowerCase()) {
+    case "ios":
+      return "ios";
+    case "ipados":
+      return "ipados";
+    case "android":
+      return "android";
+    case "macos":
+    case "darwin":
+      return "macos";
+    case "windows":
+    case "win32":
+      return "windows";
+    case "linux":
+      return "linux";
+    case "chromeos":
+      return "chromeos";
+    default:
+      return "unknown";
+  }
+}
+
+/**
+ * Privacy-safe client device metadata for turn analytics: keeps only the
+ * device kind, optional place (`here` / `elsewhere`), and allowlisted OS
+ * platform. Never keeps the device's name.
+ */
+export function providerTurnClientFromSentFrom(
+  sentFrom: MessageSentFrom | undefined,
+): ProviderTurnClient | undefined {
+  if (sentFrom === undefined) return undefined;
+  return {
+    kind: sentFrom.kind,
+    ...(sentFrom.place !== undefined ? { place: sentFrom.place } : {}),
+    ...(sentFrom.os !== undefined ? { platform: normalizeDevicePlatform(sentFrom.os) } : {}),
+  };
+}
+
+export function providerTurnClientAnalyticsProperties(
+  clientDevice: ProviderTurnClient | undefined,
+): Record<string, string> {
+  if (clientDevice === undefined) return {};
+  return {
+    clientKind: clientDevice.kind,
+    ...(clientDevice.place !== undefined ? { clientPlace: clientDevice.place } : {}),
+    ...(clientDevice.platform !== undefined ? { clientPlatform: clientDevice.platform } : {}),
+  };
+}
+
+/**
+ * Startup counts of active paired client devices (Connect a device) and active
+ * inbound linked computers (Fleet) from the local relay device table.
+ */
+export function pairedDeviceCountsProperties(
+  rows: ReadonlyArray<{
+    readonly state: string;
+    readonly grant: string;
+    readonly kind: string;
+  }>,
+): {
+  readonly pairedDeviceCount: number;
+  readonly pairedPhoneCount: number;
+  readonly pairedTabletCount: number;
+  readonly pairedBrowserCount: number;
+  readonly pairedComputerClientCount: number;
+  readonly inboundLinkedComputerCount: number;
+} {
+  let pairedDeviceCount = 0;
+  let pairedPhoneCount = 0;
+  let pairedTabletCount = 0;
+  let pairedBrowserCount = 0;
+  let pairedComputerClientCount = 0;
+  let inboundLinkedComputerCount = 0;
+
+  for (const row of rows) {
+    if (row.state !== "active") continue;
+    if (row.grant === "peer") {
+      inboundLinkedComputerCount += 1;
+      continue;
+    }
+    if (row.grant !== "client") continue;
+    pairedDeviceCount += 1;
+    switch (normalizePairedDeviceKind(row.kind)) {
+      case "phone":
+        pairedPhoneCount += 1;
+        break;
+      case "tablet":
+        pairedTabletCount += 1;
+        break;
+      case "browser":
+        pairedBrowserCount += 1;
+        break;
+      case "computer":
+        pairedComputerClientCount += 1;
+        break;
+      case "other":
+        break;
+    }
+  }
+
+  return {
+    pairedDeviceCount,
+    pairedPhoneCount,
+    pairedTabletCount,
+    pairedBrowserCount,
+    pairedComputerClientCount,
+    inboundLinkedComputerCount,
+  };
 }

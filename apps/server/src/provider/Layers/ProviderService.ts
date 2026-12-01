@@ -119,6 +119,7 @@ import {
   classifyModelRerouteReason,
   classifyProviderSessionStart,
   classifyProviderFailure,
+  providerTurnClientAnalyticsProperties,
 } from "../../telemetry/AnalyticsProperties.ts";
 
 const isProviderValidationError = Schema.is(ProviderValidationError);
@@ -2288,6 +2289,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           hasInput: typeof input.input === "string" && input.input.trim().length > 0,
           ...(input.origin !== undefined ? { origin: input.origin } : {}),
           ...(input.lane !== undefined ? { lane: input.lane } : {}),
+          ...providerTurnClientAnalyticsProperties(input.clientDevice),
         });
       }).pipe(
         Effect.catchCause((cause) =>
@@ -2388,6 +2390,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         }),
         attachmentCount: input.attachments.length,
         hasInput: typeof input.input === "string" && input.input.trim().length > 0,
+        ...providerTurnClientAnalyticsProperties(input.clientDevice),
       });
       return turn;
     }).pipe(

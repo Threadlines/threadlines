@@ -13,8 +13,13 @@ import {
   classifyModelRerouteReason,
   classifyProviderFailure,
   normalizeAnalyticsModel,
+  normalizeDevicePlatform,
+  normalizePairedDeviceKind,
+  pairedDeviceCountsProperties,
   providerChecksSettled,
   providerReadinessProperties,
+  providerTurnClientAnalyticsProperties,
+  providerTurnClientFromSentFrom,
   stallDurationBucket,
   themeAnalyticsProperties,
 } from "./AnalyticsProperties.ts";
@@ -626,5 +631,79 @@ describe("AnalyticsProperties", () => {
     assert.strictEqual(stallDurationBucket(5_000), "5-15s");
     assert.strictEqual(stallDurationBucket(14_999), "5-15s");
     assert.strictEqual(stallDurationBucket(15_000), "15s+");
+  });
+
+  it("normalizes paired device kinds, platforms, turn client metadata, and counts without leaking names", () => {
+    assert.strictEqual(normalizePairedDeviceKind("phone"), "phone");
+    assert.strictEqual(normalizePairedDeviceKind("TABLET"), "tablet");
+    assert.strictEqual(normalizePairedDeviceKind("browser"), "browser");
+    assert.strictEqual(normalizePairedDeviceKind("computer"), "computer");
+    assert.strictEqual(normalizePairedDeviceKind("Will's custom device"), "other");
+    assert.strictEqual(normalizePairedDeviceKind(null), "other");
+
+    assert.strictEqual(normalizeDevicePlatform("iOS"), "ios");
+    assert.strictEqual(normalizeDevicePlatform("iPadOS"), "ipados");
+    assert.strictEqual(normalizeDevicePlatform("Android"), "android");
+    assert.strictEqual(normalizeDevicePlatform("darwin"), "macos");
+    assert.strictEqual(normalizeDevicePlatform("macOS"), "macos");
+    assert.strictEqual(normalizeDevicePlatform("win32"), "windows");
+    assert.strictEqual(normalizeDevicePlatform("Windows"), "windows");
+    assert.strictEqual(normalizeDevicePlatform("Linux"), "linux");
+    assert.strictEqual(normalizeDevicePlatform("ChromeOS"), "chromeos");
+    assert.strictEqual(normalizeDevicePlatform("iOS 18.4.1 (Build 22E240)"), "unknown");
+    assert.strictEqual(normalizeDevicePlatform(undefined), "unknown");
+
+    const phoneClient = providerTurnClientFromSentFrom({
+      kind: "phone",
+      name: "Will's iPhone 16 Pro",
+      os: "iOS",
+    });
+    assert.deepStrictEqual(phoneClient, { kind: "phone", platform: "ios" });
+    assert.deepStrictEqual(providerTurnClientAnalyticsProperties(phoneClient), {
+      clientKind: "phone",
+      clientPlatform: "ios",
+    });
+
+    const remoteComputerClient = providerTurnClientFromSentFrom({
+      kind: "computer",
+      name: "Work MacBook",
+      os: "CustomCorpOS 9",
+      place: "elsewhere",
+    });
+    assert.deepStrictEqual(remoteComputerClient, {
+      kind: "computer",
+      place: "elsewhere",
+      platform: "unknown",
+    });
+    assert.deepStrictEqual(providerTurnClientAnalyticsProperties(remoteComputerClient), {
+      clientKind: "computer",
+      clientPlace: "elsewhere",
+      clientPlatform: "unknown",
+    });
+    assert.strictEqual(providerTurnClientFromSentFrom(undefined), undefined);
+    assert.deepStrictEqual(providerTurnClientAnalyticsProperties(undefined), {});
+
+    assert.deepStrictEqual(
+      pairedDeviceCountsProperties([
+        { state: "active", grant: "client", kind: "phone" },
+        { state: "active", grant: "client", kind: "phone" },
+        { state: "active", grant: "client", kind: "tablet" },
+        { state: "active", grant: "client", kind: "browser" },
+        { state: "active", grant: "client", kind: "computer" },
+        { state: "active", grant: "client", kind: "unexpected" },
+        { state: "revoked", grant: "client", kind: "phone" },
+        { state: "approving", grant: "client", kind: "phone" },
+        { state: "active", grant: "peer", kind: "computer" },
+        { state: "revoked", grant: "peer", kind: "computer" },
+      ]),
+      {
+        pairedDeviceCount: 6,
+        pairedPhoneCount: 2,
+        pairedTabletCount: 1,
+        pairedBrowserCount: 1,
+        pairedComputerClientCount: 1,
+        inboundLinkedComputerCount: 1,
+      },
+    );
   });
 });

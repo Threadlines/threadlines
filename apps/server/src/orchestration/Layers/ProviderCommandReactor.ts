@@ -126,6 +126,7 @@ import { sameProviderOptionSelections } from "@threadlines/shared/model";
 import { mcpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
 import { shouldSuggestNextMessage, turnMessageOrigin } from "../turnOrigin.ts";
 import { AnalyticsService } from "../../telemetry/Services/AnalyticsService.ts";
+import { providerTurnClientFromSentFrom } from "../../telemetry/AnalyticsProperties.ts";
 import { agentMessageFrame, buildRoomCatchUp } from "../roomCatchUp.ts";
 import { isContinueTrigger, latestTurnStartFor } from "../continueTurns.ts";
 
@@ -4287,6 +4288,7 @@ const make = Effect.gen(function* () {
       let contextDeferred = false;
       const suggestionThread =
         origin === "person" ? thread : ((yield* resolveThread(event.payload.threadId)) ?? thread);
+      const clientDevice = providerTurnClientFromSentFrom(message.sentFrom);
       yield* checkpointHandover.markPreTurnSent(event.payload.threadId, preTurnRequestKey);
       yield* providerService
         .sendTurn({
@@ -4294,6 +4296,7 @@ const make = Effect.gen(function* () {
           requestedAt,
           origin,
           lane: "main",
+          ...(clientDevice !== undefined ? { clientDevice } : {}),
           // The user reads the reply here: Codex and Antigravity suggest their next message.
           ...(shouldSuggestNextMessage({
             origin,
@@ -4554,6 +4557,7 @@ const make = Effect.gen(function* () {
       text: event.payload.text,
       steer: true,
     });
+    const steerClientDevice = providerTurnClientFromSentFrom(event.payload.sentFrom);
     const delivered = yield* providerService
       .steerTurn({
         threadId: steerSessionKey,
@@ -4567,6 +4571,7 @@ const make = Effect.gen(function* () {
           ? { typed: { text: normalizedInput } }
           : {}),
         ...(deviceNote !== undefined ? { deviceNote } : {}),
+        ...(steerClientDevice !== undefined ? { clientDevice: steerClientDevice } : {}),
       })
       .pipe(
         Effect.as(true),
@@ -5755,6 +5760,7 @@ const make = Effect.gen(function* () {
                 text: input,
                 steer: true,
               });
+              const answerClientDevice = providerTurnClientFromSentFrom(event.payload.sentFrom);
               steered = yield* providerService
                 .steerTurn({
                   threadId: participantSessionKey(thread.id, answeringAgentId),
@@ -5765,6 +5771,7 @@ const make = Effect.gen(function* () {
                       ? input
                       : `${outsideAnswerContext(fromOutside.name)}\n\n${input}`,
                   ...(deviceNote !== undefined ? { deviceNote } : {}),
+                  ...(answerClientDevice !== undefined ? { clientDevice: answerClientDevice } : {}),
                 })
                 .pipe(
                   Effect.as(true),
@@ -7781,6 +7788,7 @@ const make = Effect.gen(function* () {
         ? withContextSeedPreamble(note, question.text)
         : question.text;
     const providerInput = toNonEmptyProviderInput(text);
+    const sideClientDevice = providerTurnClientFromSentFrom(question.sentFrom);
     yield* providerService.sendTurn({
       threadId: key,
       messageId: sideTurn.messageId,
@@ -7793,6 +7801,7 @@ const make = Effect.gen(function* () {
         message: question,
         askedByAgent: sideTurn.askedBy !== undefined,
       }),
+      ...(sideClientDevice !== undefined ? { clientDevice: sideClientDevice } : {}),
     });
     yield* orchestrationEngine
       .dispatch({

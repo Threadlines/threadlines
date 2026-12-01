@@ -39,8 +39,11 @@ Threadlines sends product and reliability events such as:
   start in milliseconds and whether resuming the prior conversation failed and
   had to fall back to history re-seeding;
 - turn sent (including whether it ran in the main lane, as a room side answer,
-  or as an independent room review), steered, interrupted, native code review
-  started, and compact-requested events;
+  or as an independent room review, plus the client device kind such as `phone`,
+  `tablet`, or `computer`, optional `here`/`elsewhere` place, and allowlisted OS
+  platform, never the device name), steered (with the same optional client
+  device kind, place, and allowlisted OS platform), interrupted, native code
+  review started, and compact-requested events;
 - room side-answer settlements (outcome and whether they hit the 30-minute
   limit) and multi-agent council review starts (number of reviewers);
 - automatic recovery and wait events: how many interrupted turns were picked up
@@ -49,6 +52,16 @@ Threadlines sends product and reliability events such as:
   when a thread goal pauses or resumes for a wait;
 - thread goal events when a goal is set (with its status), cleared, or paused
   on stop, never the goal's text;
+- Connect a device and Fleet link events: when a device or linked computer
+  finishes pairing (`grant`, pairing method, allowlisted device kind, and
+  allowlisted OS platform), once a day how many authenticated device or
+  linked-computer connections opened (by `grant`, allowlisted device kind and OS
+  platform, and `direct` vs `relay` route), when an outbound Fleet computer link
+  is created (whether its end-to-end check succeeded and its allowlisted remote
+  OS platform), and once a day how many cross-computer Fleet thread starts,
+  sends, and Ask-first approval decisions were handled by outcome (never device
+  names, computer names, relay addresses, host/device ids, project names, or
+  thread titles);
 - thread moves between linked computers when a move finishes or aborts:
   outcome, abort code if aborted, whether it was a room, family, batch, or
   queued move, whether live work was interrupted, whether a parent link or
@@ -134,9 +147,10 @@ Threadlines sends product and reliability events such as:
   the theme's name, credit, GitHub account or pull request;
 - basic counts and feature flags on startup such as project count, thread
   count, lead chat count, projects with a brief, project notes, extra accounts,
-  linked computers, enabled scheduled/event tasks, connected outside agents and
-  assistants, how many themes are kept in the theme library, and whether
-  devices and restart continuation are enabled.
+  outbound and inbound linked computers, paired devices by kind (phones,
+  tablets, browsers, and remote desktop clients), enabled scheduled/event tasks,
+  connected outside agents and assistants, how many themes are kept in the theme
+  library, and whether devices and restart continuation are enabled.
 
 Each event includes basic environment properties such as operating system, CPU
 architecture, Threadlines version, whether the runtime is the desktop app or

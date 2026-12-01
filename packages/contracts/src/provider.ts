@@ -14,6 +14,7 @@ import {
 import {
   ChatAttachment,
   ChatSkillReferenceList,
+  MessageDeviceKind,
   ModelSelection,
   OrchestrationMessageRole,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
@@ -300,6 +301,30 @@ export type ProviderTurnOrigin = typeof ProviderTurnOrigin.Type;
 export const ProviderTurnLane = Schema.Literals(["main", "side", "side_review"]);
 export type ProviderTurnLane = typeof ProviderTurnLane.Type;
 
+/** Closed allowlist of OS platforms reported on paired-device and turn telemetry. */
+export const AnalyticsDevicePlatform = Schema.Literals([
+  "ios",
+  "ipados",
+  "android",
+  "macos",
+  "windows",
+  "linux",
+  "chromeos",
+  "unknown",
+]);
+export type AnalyticsDevicePlatform = typeof AnalyticsDevicePlatform.Type;
+
+/**
+ * Which kind of device a person sent a message from, for usage analytics only
+ * (never the device's name, and drivers ignore it).
+ */
+export const ProviderTurnClient = Schema.Struct({
+  kind: MessageDeviceKind,
+  place: Schema.optional(Schema.Literals(["here", "elsewhere"])),
+  platform: Schema.optional(AnalyticsDevicePlatform),
+});
+export type ProviderTurnClient = typeof ProviderTurnClient.Type;
+
 /**
  * How long the steps before the agent gets a message took, for usage analytics
  * only. `queueMs`: waiting behind the thread's earlier work. `prepareMs`: getting
@@ -343,6 +368,8 @@ export const ProviderSendTurnInput = Schema.Struct({
   origin: Schema.optional(ProviderTurnOrigin),
   /** See ProviderTurnLane. */
   lane: Schema.optional(ProviderTurnLane),
+  /** See ProviderTurnClient. */
+  clientDevice: Schema.optional(ProviderTurnClient),
   /**
    * A person sent this from the app and reads the reply: a driver that makes
    * its own suggestion of their next message (Codex) does so after this turn.
@@ -384,6 +411,8 @@ export const ProviderSteerTurnInput = Schema.Struct({
   typed: Schema.optional(ProviderTypedInput),
   /** See ProviderSendTurnInput.deviceNote. */
   deviceNote: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(1_000))),
+  /** See ProviderTurnClient. */
+  clientDevice: Schema.optional(ProviderTurnClient),
 });
 export type ProviderSteerTurnInput = typeof ProviderSteerTurnInput.Type;
 
