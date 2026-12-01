@@ -13,30 +13,73 @@
  */
 import {
   PreviewAutomationActionStatusSchema,
-  PreviewAutomationClickInputSchema,
   PreviewAutomationCloseTabInputSchema,
-  PreviewAutomationDragInputSchema,
   PreviewAutomationEmptyInputSchema,
   PreviewAutomationErrorSchema,
   PreviewAutomationEvaluateInputSchema,
   PreviewAutomationNavigateInputSchema,
-  PreviewAutomationMoveInputSchema,
   PreviewAutomationOpenTabInputSchema,
   PreviewAutomationPressInputSchema,
   PreviewAutomationResizeInputSchema,
   PreviewAutomationScreenshotSchema,
   PreviewAutomationSelectTabInputSchema,
   PreviewAutomationSetAppearanceInputSchema,
-  PreviewAutomationScrollInputSchema,
   PreviewAutomationSnapshotSchema,
   PreviewAutomationStatusSchema,
   PreviewAutomationTabsSchema,
-  PreviewAutomationTypeInputSchema,
-  PreviewAutomationWaitForInputSchema,
 } from "@threadlines/contracts";
 import * as Schema from "effect/Schema";
 import { Tool, Toolkit } from "effect/ai";
 import { loadedOnDemand } from "./toolLoading.ts";
+
+// Flat target struct for MCP JSON Schema: avoids repeating the 5-branch target
+// anyOf union across 6 tools (7 occurrences) and keeps providers that strip
+// anyOf from dropping the parameter schema. Handlers validate exactly one key.
+const BrowserTabField = { tabId: Schema.optionalKey(Schema.String) };
+const BrowserTargetParameter = Schema.Struct({
+  ref: Schema.optionalKey(Schema.String),
+  locator: Schema.optionalKey(Schema.String),
+  selector: Schema.optionalKey(Schema.String),
+  text: Schema.optionalKey(Schema.String),
+  point: Schema.optionalKey(Schema.Struct({ x: Schema.Finite, y: Schema.Finite })),
+}).annotate({
+  description: "One of ref, locator, selector, text, or point.",
+});
+
+const BrowserClickParameters = Schema.Struct({
+  ...BrowserTabField,
+  target: BrowserTargetParameter,
+  doubleClick: Schema.optionalKey(Schema.Boolean),
+});
+const BrowserMoveParameters = Schema.Struct({
+  ...BrowserTabField,
+  target: BrowserTargetParameter,
+});
+const BrowserDragParameters = Schema.Struct({
+  ...BrowserTabField,
+  from: BrowserTargetParameter,
+  to: BrowserTargetParameter,
+});
+const BrowserTypeParameters = Schema.Struct({
+  ...BrowserTabField,
+  target: BrowserTargetParameter,
+  text: Schema.String,
+  clear: Schema.optionalKey(Schema.Boolean),
+  submit: Schema.optionalKey(Schema.Boolean),
+});
+const BrowserScrollParameters = Schema.Struct({
+  ...BrowserTabField,
+  deltaX: Schema.optionalKey(Schema.Finite),
+  deltaY: Schema.optionalKey(Schema.Finite),
+  target: Schema.optionalKey(BrowserTargetParameter),
+});
+const BrowserWaitForParameters = Schema.Struct({
+  ...BrowserTabField,
+  target: Schema.optionalKey(BrowserTargetParameter),
+  text: Schema.optionalKey(Schema.String),
+  urlContains: Schema.optionalKey(Schema.String),
+  timeoutMs: Schema.optionalKey(Schema.Finite),
+});
 
 /** Everything here reaches out of the machine and into a live page. */
 const pageTool = <T extends Tool.Any>(tool: T): T => tool.annotate(Tool.OpenWorld, true) as T;
@@ -50,7 +93,7 @@ const changesThePage = <T extends Tool.Any>(tool: T): T =>
 export const BrowserSnapshotTool = readsOnly(
   Tool.make("browser_snapshot", {
     description:
-      'Read the page the user has open. Returns it as an accessibility tree -- nesting, roles, accessible names and the actual text -- with a `[ref=eN]` on every node, plus the URL, title, console output and failed requests. What a frame in the page shows is nested under its `iframe` line, with refs such as `f2e7` that work like any other. Call this before acting. Name things by their `ref` where you can; where you cannot, `locator` takes a Playwright locator and is the only way to say something like "the delete button in the third row". Console errors are included because they are usually the answer.',
+      "Read the open page as an accessibility tree with `[ref=eN]` (iframes nested, e.g. `f2e7`), plus URL, title, console output, and failed requests. Call before acting; prefer `ref`, or use a Playwright `locator` when a ref isn't enough.",
     parameters: PreviewAutomationEmptyInputSchema,
     success: PreviewAutomationSnapshotSchema,
     failure: PreviewAutomationErrorSchema,
@@ -60,7 +103,7 @@ export const BrowserSnapshotTool = readsOnly(
 export const BrowserScreenshotTool = readsOnly(
   Tool.make("browser_screenshot", {
     description:
-      "See what the page in the Threadlines browser panel currently looks like. Use this for anything visual -- layout, spacing, colour, whether something is actually on screen -- and use browser_snapshot instead when you need to act on an element or read an error.",
+      "Capture what the browser panel looks like visually (layout, spacing, color). Use browser_snapshot instead to act on elements or read console errors.",
     parameters: PreviewAutomationEmptyInputSchema,
     success: PreviewAutomationScreenshotSchema,
     failure: PreviewAutomationErrorSchema,
@@ -71,7 +114,7 @@ export const BrowserStatusTool = loadedOnDemand(
   readsOnly(
     Tool.make("browser_status", {
       description:
-        "Where the Threadlines browser panel is right now: its URL, title, size, and whether it is still loading. Cheap; use it to confirm a navigation landed rather than taking a whole snapshot.",
+        "Current URL, title, viewport size, and loading state. Cheap check after navigation.",
       parameters: PreviewAutomationEmptyInputSchema,
       success: PreviewAutomationStatusSchema,
       failure: PreviewAutomationErrorSchema,
@@ -83,7 +126,7 @@ export const BrowserTabsTool = loadedOnDemand(
   readsOnly(
     Tool.make("browser_tabs", {
       description:
-        "Every page open in the Threadlines browser panel, including each stable tab id, with the user's visible tab and your pinned tab marked. Use a tab id on any browser tool to act there without changing what the user sees.",
+        "List open browser tabs with stable tabIds (marking user-visible and agent-pinned tabs). Pass tabId to any browser tool to act without switching the user's view.",
       success: PreviewAutomationTabsSchema,
       failure: PreviewAutomationErrorSchema,
     }).annotate(Tool.Title, "List tabs"),
@@ -94,7 +137,7 @@ export const BrowserOpenTabTool = loadedOnDemand(
   changesThePage(
     Tool.make("browser_open_tab", {
       description:
-        "Create a browser tab owned by this agent and pin future browser actions to it. Give a URL to load it immediately; a site that needs the user's OK waits for their answer, as browser_navigate does. Set background true to leave the user's visible tab alone; the new tab is only brought to the front without it, or when it replaces the empty tab of a panel you opened.",
+        "Create a tab owned by this agent and pin future actions to it. Optional URL loads immediately (non-local sites may ask the user). Set background true to leave the user's visible tab alone.",
       parameters: PreviewAutomationOpenTabInputSchema,
       success: PreviewAutomationStatusSchema,
       failure: PreviewAutomationErrorSchema,
@@ -106,7 +149,7 @@ export const BrowserCloseTabTool = loadedOnDemand(
   changesThePage(
     Tool.make("browser_close_tab", {
       description:
-        "Close one of this agent's own browser tabs. Omit tabId to close the pinned tab, or use an owned stable id from browser_tabs. The result reports the closed page, remaining tabs, and whether the browser panel stayed open.",
+        "Close one of this agent's tabs (omit tabId for pinned tab). Returns remaining tabs.",
       parameters: PreviewAutomationCloseTabInputSchema,
       success: PreviewAutomationTabsSchema,
       failure: PreviewAutomationErrorSchema,
@@ -118,7 +161,7 @@ export const BrowserSelectTabTool = loadedOnDemand(
   changesThePage(
     Tool.make("browser_select_tab", {
       description:
-        "Pin your future browser actions to another open tab. Prefer its stable tabId from browser_tabs. Set background true to leave the user's visible tab alone; otherwise the tab is also brought to the front.",
+        "Pin future actions to another open tab (prefer tabId from browser_tabs). Set background true to keep the user's visible tab unchanged.",
       parameters: PreviewAutomationSelectTabInputSchema,
       success: PreviewAutomationStatusSchema,
       failure: PreviewAutomationErrorSchema,
@@ -129,7 +172,7 @@ export const BrowserSelectTabTool = loadedOnDemand(
 export const BrowserNavigateTool = changesThePage(
   Tool.make("browser_navigate", {
     description:
-      "Go to a URL in the Threadlines browser panel. This replaces the page in your tab, so navigate when you need to be somewhere else, not to reset state you can reach by clicking. Local and private addresses always work. Other sites may need the user's OK first; when they do, this call waits for their answer (up to five minutes) and then loads the page, or tells you they said no.",
+      "Navigate the browser tab to a URL. Local/private addresses load immediately; external sites may wait up to 5 minutes for user approval.",
     parameters: PreviewAutomationNavigateInputSchema,
     success: PreviewAutomationStatusSchema,
     failure: PreviewAutomationErrorSchema,
@@ -139,8 +182,8 @@ export const BrowserNavigateTool = changesThePage(
 export const BrowserClickTool = changesThePage(
   Tool.make("browser_click", {
     description:
-      'Click one thing, and get back the page state afterwards so you can see what changed. Name it with a `ref` from browser_snapshot where you can. `locator` takes a Playwright locator for anything a ref cannot reach -- `internal:role=button[name="Save"i]`, or `tbody > tr:nth-child(3) >> internal:role=button` for the third row\'s button -- and refuses rather than guessing when it matches more than one thing. `selector` is plain CSS and `text` matches visible text. A locator, selector or text is looked for in the page first and then in the frames inside it. The page is real: a button that deletes something will delete it, so do not retry a click that reported success. A link that opens a new tab opens it beside yours without moving you there; the result lists it under `openedTabs`, and browser_select_tab takes you to it. A sign-in pop-up opens as a window of its own for the user, listed under `openedWindows`: no browser tool acts in it, so ask the user to finish signing in there.',
-    parameters: PreviewAutomationClickInputSchema,
+      'Click an element and return updated page state. Prefer `ref` from browser_snapshot; `locator` takes a strict Playwright locator (e.g. `internal:role=button[name="Save"i]`), `selector` is CSS, `text` matches visible text (searches page then frames). Do not retry a succeeded destructive click. New tabs appear in `openedTabs` (use browser_select_tab); sign-in pop-ups appear in `openedWindows` (ask the user to complete them).',
+    parameters: BrowserClickParameters,
     success: PreviewAutomationActionStatusSchema,
     failure: PreviewAutomationErrorSchema,
   }).annotate(Tool.Title, "Click"),
@@ -150,8 +193,8 @@ export const BrowserMoveTool = loadedOnDemand(
   changesThePage(
     Tool.make("browser_move", {
       description:
-        'Move the pointer onto something without clicking it. Use it for menus, tooltips and controls that only appear on hover, and to show where you are about to work. Name the target the same way as browser_click, or give `{"point": {"x": 0, "y": 0}}` to move to a place rather than an element.',
-      parameters: PreviewAutomationMoveInputSchema,
+        "Hover the pointer over a target or `{point: {x, y}}` without clicking (for hover menus and tooltips).",
+      parameters: BrowserMoveParameters,
       success: PreviewAutomationStatusSchema,
       failure: PreviewAutomationErrorSchema,
     }).annotate(Tool.Title, "Move"),
@@ -162,8 +205,8 @@ export const BrowserDragTool = loadedOnDemand(
   changesThePage(
     Tool.make("browser_drag", {
       description:
-        'Press on one thing, drag to another, release. This is how you select a range of text, reorder an item in a list, or work a slider. Name both ends the same way as browser_click, or give `{"point": {"x": 0, "y": 0}}` for a place rather than an element -- a selection that starts and ends mid-word needs coordinates, which browser_evaluate can measure for you with a Range and getBoundingClientRect.',
-      parameters: PreviewAutomationDragInputSchema,
+        "Drag from one target or `{point: {x, y}}` to another (text selection, reordering, sliders). Measure sub-element coordinates with browser_evaluate when needed.",
+      parameters: BrowserDragParameters,
       success: PreviewAutomationStatusSchema,
       failure: PreviewAutomationErrorSchema,
     }).annotate(Tool.Title, "Drag"),
@@ -173,8 +216,8 @@ export const BrowserDragTool = loadedOnDemand(
 export const BrowserTypeTool = changesThePage(
   Tool.make("browser_type", {
     description:
-      "Type into a field. Set `clear` to replace what is already there rather than appending, and `submit` to press Enter afterwards, which is how most single-field forms are sent. Name the text field itself: the field is clicked first, and when that click lands on something that takes no text (a button, a label, a date picker), nothing is typed and the call fails.",
-    parameters: PreviewAutomationTypeInputSchema,
+      "Click and type into a text field (`clear` replaces existing text, `submit` presses Enter). Fails if the target does not accept text.",
+    parameters: BrowserTypeParameters,
     success: PreviewAutomationActionStatusSchema,
     failure: PreviewAutomationErrorSchema,
   }).annotate(Tool.Title, "Type"),
@@ -184,7 +227,7 @@ export const BrowserPressTool = loadedOnDemand(
   changesThePage(
     Tool.make("browser_press", {
       description:
-        "Press a key on whatever has focus: Enter, Escape, Tab, an arrow, or a shortcut with modifiers. For entering text into a field, use browser_type.",
+        "Press a key or shortcut on the focused element (Enter, Escape, Tab, arrows, modifiers). Use browser_type to enter text.",
       parameters: PreviewAutomationPressInputSchema,
       success: PreviewAutomationActionStatusSchema,
       failure: PreviewAutomationErrorSchema,
@@ -195,9 +238,8 @@ export const BrowserPressTool = loadedOnDemand(
 export const BrowserScrollTool = loadedOnDemand(
   changesThePage(
     Tool.make("browser_scroll", {
-      description:
-        "Scroll the page, either by an amount or until a given element is in view, and get back the page state afterwards. Worth doing before a screenshot when the thing you care about is below the fold. A page that has nothing to scroll succeeds and stays where it is.",
-      parameters: PreviewAutomationScrollInputSchema,
+      description: "Scroll by `deltaX`/`deltaY` or until `target` is in view.",
+      parameters: BrowserScrollParameters,
       success: PreviewAutomationStatusSchema,
       failure: PreviewAutomationErrorSchema,
     })
@@ -209,9 +251,8 @@ export const BrowserScrollTool = loadedOnDemand(
 export const BrowserWaitForTool = loadedOnDemand(
   readsOnly(
     Tool.make("browser_wait_for", {
-      description:
-        "Wait until the page catches up: an element appears, some text shows, or the URL changes. Use this after an action that kicks off a request, instead of taking snapshots until one happens to look right.",
-      parameters: PreviewAutomationWaitForInputSchema,
+      description: "Wait until all given conditions hold (`target`, `text`, `urlContains`).",
+      parameters: BrowserWaitForParameters,
       success: PreviewAutomationStatusSchema,
       failure: PreviewAutomationErrorSchema,
     }).annotate(Tool.Title, "Wait for the page"),
@@ -222,7 +263,7 @@ export const BrowserEvaluateTool = loadedOnDemand(
   changesThePage(
     Tool.make("browser_evaluate", {
       description:
-        "Run JavaScript in the page and get the result back, wrapped as {result}. The escape hatch for what the other tools cannot reach -- reading a computed style, inspecting app state, checking a global. Anything that survives JSON comes back, arrays and primitives included.",
+        "Evaluate JavaScript in the page and return `{result}` (JSON-serializable values).",
       parameters: PreviewAutomationEvaluateInputSchema,
       success: Schema.Struct({ result: Schema.Unknown }),
       failure: PreviewAutomationErrorSchema,
@@ -234,7 +275,7 @@ export const BrowserResizeTool = loadedOnDemand(
   changesThePage(
     Tool.make("browser_resize", {
       description:
-        "Set the page's CSS viewport, to check a layout at a given width. The panel scales the page down to fit beside the chat, so a desktop width stays whole on screen rather than cropped, and the user's window does not change. Pass null for both to let the page fill the panel and reflow with it. Returns the page state at the new size.",
+        "Set CSS viewport size to inspect responsive layouts (panel scales to fit). Pass null for both to refill the panel.",
       parameters: PreviewAutomationResizeInputSchema,
       success: PreviewAutomationStatusSchema,
       failure: PreviewAutomationErrorSchema,

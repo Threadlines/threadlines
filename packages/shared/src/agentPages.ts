@@ -474,6 +474,13 @@ export const AGENT_PAGE_NETWORK_GUIDE = [
   'Put data inline. For a picture, save the image file in this thread\'s page assets folder (named in your Threadlines instructions, and in the error when an image is anywhere else) and reference it by its absolute path (src="/abs/path.png", CSS url(/abs/path.png), Markdown ![](/abs/path.png) or a JS string); Threadlines inlines it when the page is published.',
 ].join(" ");
 
+/** Full authoring guide returned by `preview_page({ guide: true })`. */
+export const AGENT_PAGE_AUTHORING_GUIDE = [
+  AGENT_PAGE_NETWORK_GUIDE,
+  AGENT_PAGE_LAYOUT_GUIDE,
+  AGENT_PAGE_THEME_GUIDE,
+].join("\n\n");
+
 // ---------------------------------------------------------------------------
 // Bridge messages (MCP Apps names)
 

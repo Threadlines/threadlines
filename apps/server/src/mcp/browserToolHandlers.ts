@@ -20,6 +20,41 @@ import {
   type PreviewAutomationOperation,
 } from "@threadlines/contracts";
 
+const TARGET_KEYS = ["ref", "locator", "selector", "text", "point"] as const;
+
+const TARGET_FIELDS_BY_OPERATION: Partial<
+  Record<PreviewAutomationOperation, ReadonlyArray<"target" | "from" | "to">>
+> = {
+  click: ["target"],
+  move: ["target"],
+  drag: ["from", "to"],
+  type: ["target"],
+  scroll: ["target"],
+  waitFor: ["target"],
+};
+
+function validateBrowserTargets(
+  operation: PreviewAutomationOperation,
+  input: unknown,
+): string | null {
+  const fields = TARGET_FIELDS_BY_OPERATION[operation];
+  if (!fields || typeof input !== "object" || input === null) return null;
+  const record = input as Record<string, unknown>;
+  for (const field of fields) {
+    const value = record[field];
+    if (value === undefined) continue;
+    if (typeof value !== "object" || value === null) {
+      return `${field} must specify exactly one of ref, locator, selector, text, or point.`;
+    }
+    const targetRecord = value as Record<string, unknown>;
+    const present = TARGET_KEYS.filter((key) => targetRecord[key] !== undefined);
+    if (present.length !== 1) {
+      return `${field} must specify exactly one of ref, locator, selector, text, or point (got ${present.length === 0 ? "none" : present.join(", ")}).`;
+    }
+  }
+  return null;
+}
+
 /**
  * The broker is the server's, taken once when the handlers are built; only the
  * caller comes with each request (`requestService`). The broker answers with
@@ -37,6 +72,13 @@ const forwarder = Effect.gen(function* () {
           return yield* new PreviewAutomationExecutionError({
             operation,
             detail: outsideBrowserDetail(outsideLimit),
+          });
+        }
+        const targetProblem = validateBrowserTargets(operation, input);
+        if (targetProblem !== null) {
+          return yield* new PreviewAutomationExecutionError({
+            operation,
+            detail: targetProblem,
           });
         }
         return yield* broker.invoke({ threadId, agentId, operation, input });

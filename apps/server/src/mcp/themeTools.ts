@@ -15,32 +15,29 @@ export const THEME_SHOW_TOOL_NAME = "show_theme";
 export const THEME_FIND_VSCODE_TOOL_NAME = "find_vscode_theme";
 
 const Theme = Schema.Record(Schema.String, Schema.Unknown).annotate({
-  description:
-    "The theme as one JSON object. Call preview_theme({ guide: true }) for the full schema, backdrop art API, and design rules.",
+  description: "Theme JSON object. Call preview_theme({ guide: true }) for the full schema.",
 });
 const ThemePath = Schema.String.annotate({
-  description:
-    "Instead of theme: the absolute path of a .threadlines-theme or .json file in this thread's page assets folder.",
+  description: "Or absolute path to a .threadlines-theme/.json file in the page assets folder.",
 });
 
 export const PreviewThemeParameters = Schema.Struct({
-  theme: Schema.optional(Theme),
-  path: Schema.optional(ThemePath),
+  theme: Schema.optionalKey(Theme),
+  path: Schema.optionalKey(ThemePath),
   guide: Schema.optionalKey(
     Schema.Boolean.annotate({
       description:
-        "Set true to return the full theme format, threadlines.backdrop art API, performance rules, and design guide without rendering.",
+        "Return full theme format, backdrop draw API, performance rules, and design guide without rendering.",
     }),
   ),
 });
 
 export const ShowThemeParameters = Schema.Struct({
-  theme: Schema.optional(Theme),
-  path: Schema.optional(ThemePath),
-  pageId: Schema.optional(
+  theme: Schema.optionalKey(Theme),
+  path: Schema.optionalKey(ThemePath),
+  pageId: Schema.optionalKey(
     Schema.String.annotate({
-      description:
-        "Update a theme you showed earlier in this thread: pass the pageId show_theme returned. Within one turn it replaces that row; in a later turn the new version shows in that turn. Leave out for a new theme.",
+      description: "Existing pageId to update in place (same turn) or version (later turn).",
     }),
   ),
 });
@@ -55,12 +52,7 @@ export const ShowThemeResult = Schema.Struct({
 
 export const PreviewThemeTool = loadedOnDemand(
   Tool.make(THEME_PREVIEW_TOOL_NAME, {
-    description: [
-      "Render a Threadlines theme (colors, fonts, glass and optional live backdrop art) in a mock of the app at 1440×900 (thread, new-thread, and Settings layouts) and on a phone (390×844). Returns screenshots, readability checks, art cost/energy, and console errors. Iterate until it passes, then offer it with show_theme.",
-      `Give theme (a JSON object) or path (a ${THEME_FILE_EXTENSION} file). Minimal shape: {"format":"${THEME_FILE_FORMAT}","name":"...","base":"dark"|"light","colors":{"background":"#rrggbb","foreground":"#rrggbb","mutedForeground":"#rrggbb","accent":"#rrggbb","accentForeground":"#rrggbb"}}; optional: extra color seeds, code, terminal, fonts, glass, backdrop, prompt (omit credits).`,
-      "Before writing a theme (especially fonts, glass, or live backdrop art), call preview_theme({ guide: true }) for the full format, threadlines.backdrop draw API, art performance rules, and design guidance.",
-      "The first preview on a machine can report that Threadlines is still installing its preview browser; try again a minute later.",
-    ].join(" "),
+    description: `Preview a Threadlines theme (desktop & phone screenshots, readability, art cost, console). Pass theme or path (${THEME_FILE_EXTENSION}). Minimal: {"format":"${THEME_FILE_FORMAT}","name":"...","base":"dark"|"light","colors":{"background":"#rrggbb","foreground":"#rrggbb","mutedForeground":"#rrggbb","accent":"#rrggbb","accentForeground":"#rrggbb"}}. Call preview_theme({ guide: true }) first for full schema and backdrop API.`,
     parameters: PreviewThemeParameters,
     success: Schema.Struct({}),
   })
@@ -75,11 +67,8 @@ export const PreviewThemeTool = loadedOnDemand(
 // own thread, and nothing changes until the user tries and keeps the theme.
 export const ShowThemeTool = loadedOnDemand(
   Tool.make(THEME_SHOW_TOOL_NAME, {
-    description: [
-      "Offer the user a Threadlines theme: a row in this thread above your reply, with a still of it, its name and Try it, which lets the user try the theme and keep it. Check it with preview_theme first: a theme that fails the readability checks is refused.",
-      "Give the same theme object, or path, you previewed (call preview_theme({ guide: true }) for the full format). Threadlines embeds its fonts and captures a still of its art.",
-      "The user sees the row, so don't describe the theme again in your reply.",
-    ].join(" "),
+    description:
+      "Offer a Threadlines theme row above your reply with a preview still and Try it button. Check with preview_theme first (failing readability is refused). Pass the same theme object or path you previewed. Don't redescribe the theme in your reply.",
     parameters: ShowThemeParameters,
     success: ShowThemeResult,
   })
@@ -92,8 +81,7 @@ export const ShowThemeTool = loadedOnDemand(
 
 export const FindVsCodeThemeParameters = Schema.Struct({
   query: Schema.String.annotate({
-    description:
-      'The theme\'s name or words about it, as on the VS Code marketplace ("Dracula", "tokyo night").',
+    description: 'Theme name or keywords (e.g. "Dracula", "tokyo night").',
   }),
 });
 
@@ -101,11 +89,8 @@ export const FindVsCodeThemeParameters = Schema.Struct({
 // page assets folder, and nothing changes until the user tries one.
 export const FindVsCodeThemeTool = loadedOnDemand(
   Tool.make(THEME_FIND_VSCODE_TOOL_NAME, {
-    description: [
-      "Find a VS Code color theme on the Open VSX store, for when the user asks for a theme that exists for VS Code (Dracula, Catppuccin, Tokyo Night...). Only openly licensed extensions are searched.",
-      "Each theme in the best matches comes back as a .threadlines-theme file in this thread's page assets folder, already passing the readability checks, with its author credited. Offer one with show_theme and its path; no preview is needed unless you change it.",
-      "They carry colors only, no fonts or art.",
-    ].join(" "),
+    description:
+      "Search openly licensed VS Code color themes on Open VSX and save top matches as readable .threadlines-theme files in this thread's page assets folder. Offer a match via show_theme({ path }); no preview needed unless edited. Colors only.",
     parameters: FindVsCodeThemeParameters,
     success: Schema.Struct({}),
   })

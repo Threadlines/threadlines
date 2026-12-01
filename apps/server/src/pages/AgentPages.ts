@@ -40,6 +40,7 @@ import {
 } from "@threadlines/contracts";
 import { checkThemeManifest } from "@threadlines/shared/themeManifest";
 import {
+  AGENT_PAGE_AUTHORING_GUIDE,
   AGENT_PAGE_AUTO_HEIGHT_WIDTH,
   AGENT_PAGE_COLUMN_WIDTH,
   AGENT_PAGE_FALLBACK_THEMES,
@@ -124,16 +125,18 @@ export interface AdoptPageInput {
   readonly icon?: string | undefined;
 }
 
-/** What the agent asked to preview. Exactly one of `html` and `markdown`. */
+/** What the agent asked to preview. Exactly one of `html` and `markdown`, or `guide: true`. */
 export interface PreviewPageInput {
   readonly html?: string | undefined;
   readonly markdown?: string | undefined;
   readonly width?: number | undefined;
   readonly appearance?: "light" | "dark" | undefined;
+  readonly guide?: boolean | undefined;
 }
 
 export type PreviewPageOutcome =
   | { readonly outcome: "previewed"; readonly preview: PagePreviewResult }
+  | { readonly outcome: "guide"; readonly text: string }
   | { readonly outcome: "off" | "not_allowed" | "refused" | "failed"; readonly detail: string };
 
 /** A theme for the theme tools: exactly one of the object and a file in the assets folder. */
@@ -613,6 +616,9 @@ const make = Effect.gen(function* () {
     Effect.gen(function* () {
       if (!(yield* enabled)) return { outcome: "off" as const, detail: OFF_DETAIL };
       if (scope.side !== undefined) return { outcome: "not_allowed" as const, detail: SIDE_DETAIL };
+      if (input.guide === true) {
+        return { outcome: "guide" as const, text: AGENT_PAGE_AUTHORING_GUIDE };
+      }
       const page = pageOf(input);
       if (page === null) return { outcome: "refused" as const, detail: ONE_PAGE_DETAIL };
       const width = Math.min(

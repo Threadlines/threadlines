@@ -30,8 +30,7 @@ export class McpRoomInvocation extends Context.Service<McpRoomInvocation, McpInv
 ) {}
 
 const AgentName = Schema.String.annotate({
-  description:
-    'The agent: its key or participant id from room_agents, or an unambiguous name ("GPT-6 Astra 2", "Reviewer").',
+  description: "Agent key, participantId, or unambiguous name from room_agents.",
 });
 
 const AgentLabel = Schema.Struct({ key: Schema.String, name: Schema.String });
@@ -202,7 +201,7 @@ export const RoomReviewBasisParameter = Schema.Union([
   Schema.Literal("uncommitted"),
   Schema.Struct({
     base: Schema.String.annotate({
-      description: "A branch, tag or commit: the review covers base..HEAD.",
+      description: "Branch, tag, or commit for base..HEAD.",
     }),
   }),
 ]);
@@ -222,7 +221,7 @@ const asksAgent = <T extends Tool.Any>(tool: T): T =>
 export const RoomAgentsTool = readsRoom(
   Tool.make("room_agents", {
     description:
-      "Who is in this room: each agent's key, name, model, whether it is working, answering on the side or idle, whether it can answer on the side, and which one is you.",
+      "List agents in this room: key, name, model, status, whether it can answer on the side, and which is you.",
     success: RoomAgentsResult,
   }).annotate(Tool.Title, "List the room's agents"),
 );
@@ -230,10 +229,10 @@ export const RoomAgentsTool = readsRoom(
 export const RoomAskTool = asksAgent(
   Tool.make("room_ask", {
     description:
-      "Ask another agent in this room a question. It sees the room conversation and answers read-only. Its answer comes back to you here; one that takes longer than about 25 minutes (one minute on some agents), or that the user writes to you during, returns `continuing` and comes to you later as a message instead. Only while you are working in this room. Up to three agents answer on the side at once, one answer each.",
+      "Ask another room agent a read-only question (it sees room conversation). Long answers or user interruptions return `continuing` and arrive later as a message. Up to 3 side answers at once.",
     parameters: Schema.Struct({
       agent: AgentName,
-      question: Schema.String.annotate({ description: "The question, as you would ask it." }),
+      question: Schema.String.annotate({ description: "Question to ask." }),
     }),
     success: RoomAnswerResult,
   }).annotate(Tool.Title, "Ask another agent"),
@@ -243,18 +242,18 @@ export const RoomReviewTool = loadedOnDemand(
   asksAgent(
     Tool.make("room_review", {
       description:
-        "Get an independent review from another agent, or from several at once. It starts fresh: it sees none of this room's conversation, only your request and the code. Put the goal, the user's requirements and what to check in the request. Leave out your own conclusions. `basis` is what it reviews: the uncommitted changes (default) or { base } for base..HEAD, captured now. Name one agent in `agent`, or two or three in `agents` to have them review the same captured changes side by side; the result then lists each review in `reviews`. A review comes back to you here; one that takes longer than about 25 minutes (one minute on some agents), or that the user writes to you during, returns `continuing` and comes to you later as a message instead.",
+        "Request a fresh, independent code review from one agent (`agent`) or 2-3 agents in parallel (`agents`, returning `reviews`). Reviewer sees no room history, only `request` and code; omit your conclusions. `basis` defaults to uncommitted changes or `{ base }` for base..HEAD. Long reviews return `continuing` and arrive later.",
       parameters: Schema.Struct({
-        agent: Schema.optional(AgentName),
-        agents: Schema.optional(
-          Schema.Array(AgentName).annotate({
-            description: `Instead of \`agent\`: two or three agents to review at once (up to ${MAX_LIVE_SIDE_TURNS} answer on the side at a time).`,
+        agent: Schema.optionalKey(AgentName),
+        agents: Schema.optionalKey(
+          Schema.Array(Schema.String).annotate({
+            description: `2-${MAX_LIVE_SIDE_TURNS} agents from room_agents to review in parallel instead of \`agent\`.`,
           }),
         ),
         request: Schema.String.annotate({
-          description: "The goal, the user's requirements, and what to check.",
+          description: "Goal, requirements, and what to check (omit conclusions).",
         }),
-        basis: Schema.optional(RoomReviewBasisParameter),
+        basis: Schema.optionalKey(RoomReviewBasisParameter),
       }),
       success: RoomAnswerResult,
     }).annotate(Tool.Title, "Get an independent review"),
@@ -265,10 +264,10 @@ export const RoomHandOffTool = loadedOnDemand(
   asksAgent(
     Tool.make("room_hand_off", {
       description:
-        "Hand the next working turn to another agent. It sees the room conversation and can edit. End your turn after calling this; its reply will come back to you as a message.",
+        "Hand the next working turn to another room agent (it sees room conversation and can edit). End your turn after calling; its reply comes back as a message.",
       parameters: Schema.Struct({
         agent: AgentName,
-        message: Schema.String.annotate({ description: "What you want it to do." }),
+        message: Schema.String.annotate({ description: "What it should do." }),
       }),
       success: RoomHandOffResult,
     }).annotate(Tool.Title, "Hand off to another agent"),
@@ -277,11 +276,11 @@ export const RoomHandOffTool = loadedOnDemand(
 
 export const RoomHistoryTool = readsRoom(
   Tool.make("room_history", {
-    description: `Earlier messages in this room, oldest first, each with its author, who it was for, and whether the user or an agent wrote it. Side exchanges are included. Returns the newest page; pass the result's \`before\` for older ones. \`limit\` is at most ${ROOM_HISTORY_MAX_LIMIT}; \`query\` keeps messages containing that text. Long messages are clipped; attachments are listed, not shown.`,
+    description: `Read earlier room messages oldest-first (including side exchanges). Pass \`before\` for older pages, \`limit\` (max ${ROOM_HISTORY_MAX_LIMIT}), or \`query\` to filter text.`,
     parameters: Schema.Struct({
-      before: Schema.optional(Schema.Number),
-      limit: Schema.optional(Schema.Number),
-      query: Schema.optional(Schema.String),
+      before: Schema.optionalKey(Schema.Finite),
+      limit: Schema.optionalKey(Schema.Finite),
+      query: Schema.optionalKey(Schema.String),
     }),
     success: RoomHistoryResult,
   }).annotate(Tool.Title, "Read earlier room messages"),
@@ -290,11 +289,11 @@ export const RoomHistoryTool = readsRoom(
 export const RoomDiffTool = readsRoom(
   Tool.make("room_diff", {
     description:
-      "Read-only git views of this room's checkout. `status`: changed and untracked files. `diff`: the uncommitted changes, untracked files included, or with `base`, base..HEAD. `diff_stat`: the same as a summary. `log`: the last 20 commits, or with `base`, base..HEAD. `show`: one commit (`base`, default HEAD). `path` narrows any view to a file or folder, relative to the checkout. Output is bounded.",
+      "Read-only git views of this checkout: `status`, `diff` / `diff_stat` (uncommitted or `base..HEAD`), `log` (last 20 or `base..HEAD`), `show` (`base` or HEAD). `path` narrows to a relative path.",
     parameters: Schema.Struct({
       view: Schema.Literals(ROOM_DIFF_VIEWS),
-      base: Schema.optional(Schema.String),
-      path: Schema.optional(Schema.String),
+      base: Schema.optionalKey(Schema.String),
+      path: Schema.optionalKey(Schema.String),
     }),
     success: RoomDiffResult,
   }).annotate(Tool.Title, "Read the checkout's changes"),
@@ -304,7 +303,7 @@ export const RoomAvailableAgentsTool = loadedOnDemand(
   readsRoom(
     Tool.make("room_available_agents", {
       description:
-        "Other agents the user could bring into this thread, for room_invite: each signed-in Codex and Claude provider, how it is paid for, and its models, each with the reasoning levels it offers, with the ones already in this thread marked.",
+        "List other models available for room_invite: signed-in providers, billing, models, reasoning levels, and which are already in this thread.",
       success: RoomAvailableAgentsResult,
     }).annotate(Tool.Title, "List agents that could be brought in"),
   ),
@@ -314,26 +313,24 @@ export const RoomInviteTool = loadedOnDemand(
   asksAgent(
     Tool.make("room_invite", {
       description:
-        "Ask the user to bring another agent into this thread for an independent review of your work, a second opinion from a different model. Use it when a review would really help (a risky change, a hard bug, a call the user should not take on one model's word), not for routine work. The reviewer starts fresh: it sees none of this conversation, only your request and the code. Put the goal, the user's requirements and what to check in `request`; leave out your own conclusions. `reason` is one short sentence the user sees when deciding. `suggestion`: `review` (default) for a one-off review, or `teammate` to suggest it joins the thread for good. `reasoning` sets how hard it thinks, when the user or the work calls for a level; the user sees it when deciding. `basis` is what it reviews: the uncommitted changes (default) or { base } for base..HEAD, captured now. Returns at once. Keep working or end your turn; do not wait. If the review runs, it comes back to you as a message. If the user says no, you will not hear back; do not ask again unless the user asks you to.",
+        "Bring another model into this thread for a fresh, independent review (for risky changes or hard bugs, not routine work). Reviewer sees only `request` and code; omit your conclusions. `basis` defaults to uncommitted or `{ base }`. Returns immediately (keep working or end your turn); review arrives as a message if approved. If declined, do not ask again.",
       parameters: Schema.Struct({
         agent: Schema.String.annotate({
-          description:
-            'The model: its key from room_available_agents, or an unambiguous name ("GPT-6 Astra").',
+          description: "Model key or unambiguous name from room_available_agents.",
         }),
         request: Schema.String.annotate({
-          description: "The goal, the user's requirements, and what to check.",
+          description: "Goal, requirements, and what to check (omit conclusions).",
         }),
         reason: Schema.String.annotate({
-          description: "Why a second opinion helps here, in one short sentence, for the user.",
+          description: "One short sentence shown to the user.",
         }),
-        suggestion: Schema.optional(Schema.Literals(["review", "teammate"])),
-        reasoning: Schema.optional(
+        suggestion: Schema.optionalKey(Schema.Literals(["review", "teammate"])),
+        reasoning: Schema.optionalKey(
           Schema.String.annotate({
-            description:
-              "How hard the reviewer thinks: one of the model's `reasoning` levels from room_available_agents (\"xhigh\"). Leave out for the model's default.",
+            description: "Reasoning level from room_available_agents; omit for default.",
           }),
         ),
-        basis: Schema.optional(RoomReviewBasisParameter),
+        basis: Schema.optionalKey(RoomReviewBasisParameter),
       }),
       success: RoomInviteResult,
     }).annotate(Tool.Title, "Ask the user to bring in another agent"),

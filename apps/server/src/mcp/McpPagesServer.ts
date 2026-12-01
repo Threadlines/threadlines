@@ -157,6 +157,9 @@ const registerPageTools = Effect.fn("McpPagesServer.registerPageTools")(function
         decodePreview(payload).pipe(
           Effect.flatMap((input) => pages.preview(callerOf(fiber), input)),
           Effect.map((outcome) => {
+            if (outcome.outcome === "guide") {
+              return textResult(outcome.text, false);
+            }
             if (outcome.outcome !== "previewed") {
               return textResult(outcome.detail, true, { ...outcome });
             }
