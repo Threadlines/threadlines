@@ -48,6 +48,7 @@ import {
   PREVIEW_AGENT_KEYBOARD_HOLD_MS,
   PREVIEW_AGENT_KEYS_DEADLINE_MS,
   withBrowserApproval,
+  withTrustedCertificate,
   type BrowserSiteAccess,
 } from "@threadlines/shared/preview";
 import {
@@ -103,6 +104,7 @@ import {
   DRAW_OVERLAY_TEARDOWN_SCRIPT,
 } from "./drawOverlayScript.ts";
 import * as PreviewScopes from "./PreviewScopes.ts";
+import type { SignInPopupCertificateRefusal } from "./signInPopups.ts";
 import { buildRevealElementScript } from "./revealElementScript.ts";
 import {
   buildTextReceiverScript,
@@ -368,13 +370,15 @@ export class PreviewAutomation extends Context.Service<
     /**
      * Holds a page's sign-in pop-up to the page's own sites, live, so what the
      * project allows later reaches the pop-up too, and to web addresses only.
-     * A refused navigation goes to `onRefused` rather than to the panel, which
-     * cannot see the pop-up.
+     * A refused navigation goes to `onRefused`, and an untrusted private-network
+     * certificate goes to `onUntrustedCertificate` rather than to the panel,
+     * which cannot see the pop-up.
      */
     readonly guardPopup: (
       openerWebContentsId: number,
       popup: WebContents,
       onRefused: (url: string, host: string) => void,
+      onUntrustedCertificate?: SignInPopupCertificateRefusal,
     ) => Effect.Effect<void, PreviewAutomationError>;
     /**
      * Lets a page, and its pop-ups, go to a site now: the user allowed it from
@@ -385,6 +389,15 @@ export class PreviewAutomation extends Context.Service<
       webContentsId: number,
       host: string,
       allowAll: boolean,
+    ) => Effect.Effect<void, PreviewAutomationError>;
+    /**
+     * Trusts a private-network certificate for a page and its pop-ups right
+     * away, before the renderer's settings round trip pushes the updated policy.
+     */
+    readonly trustCertificate: (
+      webContentsId: number,
+      host: string,
+      fingerprint: string,
     ) => Effect.Effect<void, PreviewAutomationError>;
     readonly status: (
       webContentsId: number,
@@ -547,6 +560,7 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
    *  can release them. */
   const drawWaiters = new Map<number, () => void>();
   const navigationGuards = new Map<number, NavigationGuard>();
+  const popupCertificateHandlers = new Map<number, SignInPopupCertificateRefusal>();
 
   /**
    * Whether the screen is locked, from the system's own notices.
@@ -819,21 +833,32 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
       callback(true);
       return;
     }
-    callback(false);
-    if (
-      isMainFrame &&
-      host !== null &&
-      isPrivateNetworkHost(host) &&
-      contents.getType() === "webview"
-    ) {
-      reportUntrustedCertificate(contents, {
-        webContentsId: contents.id,
-        host,
-        url,
-        fingerprint: certificate.fingerprint,
-        error,
-      });
+    if (isMainFrame && host !== null && isPrivateNetworkHost(host)) {
+      const popupHandler = popupCertificateHandlers.get(contents.id);
+      if (popupHandler !== undefined) {
+        event.preventDefault();
+        let settled = false;
+        const decide = (trusted: boolean) => {
+          if (settled) return;
+          settled = true;
+          callback(trusted);
+        };
+        popupHandler(url, host, certificate.fingerprint, error, decide);
+        return;
+      }
+      callback(false);
+      if (contents.getType() === "webview") {
+        reportUntrustedCertificate(contents, {
+          webContentsId: contents.id,
+          host,
+          url,
+          fingerprint: certificate.fingerprint,
+          error,
+        });
+      }
+      return;
     }
+    callback(false);
   });
 
   const resolve = (webContentsId: number) =>
@@ -2517,6 +2542,7 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
       openerWebContentsId: number,
       popup: WebContents,
       onRefused: (url: string, host: string) => void,
+      onUntrustedCertificate?: SignInPopupCertificateRefusal,
     ) {
       const opener = yield* resolve(openerWebContentsId);
       // Its opener's project, for its certificates and for counting the
@@ -2525,6 +2551,10 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
       // The opener's own guard object, not a copy: a policy pushed to the page
       // later is the pop-up's policy too.
       armNavigationGuard(popup, ensureNavigationGuard(opener), onRefused, true);
+      if (onUntrustedCertificate !== undefined) {
+        popupCertificateHandlers.set(popup.id, onUntrustedCertificate);
+        popup.once("destroyed", () => popupCertificateHandlers.delete(popup.id));
+      }
     }),
     allowSite: Effect.fn("PreviewAutomation.allowSite")(function* (
       webContentsId: number,
@@ -2536,6 +2566,23 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
       const access: BrowserSiteAccess = allowAll
         ? { ...guard.access, allowAll: true }
         : { ...guard.access, approvedHosts: withBrowserApproval(guard.access.approvedHosts, host) };
+      guard.access = access;
+      recordScopeAccess(contents, access);
+    }),
+    trustCertificate: Effect.fn("PreviewAutomation.trustCertificate")(function* (
+      webContentsId: number,
+      host: string,
+      fingerprint: string,
+    ) {
+      const contents = yield* resolve(webContentsId);
+      const guard = ensureNavigationGuard(contents);
+      const access: BrowserSiteAccess = {
+        ...guard.access,
+        trustedCertificates: withTrustedCertificate(guard.access.trustedCertificates ?? [], {
+          host,
+          fingerprint,
+        }),
+      };
       guard.access = access;
       recordScopeAccess(contents, access);
     }),

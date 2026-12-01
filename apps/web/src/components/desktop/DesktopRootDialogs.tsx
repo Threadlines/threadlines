@@ -1,4 +1,5 @@
 import { DesktopUpdateInstallDialog } from "./DesktopUpdateInstallDialog";
+import { PreviewAuthPromptDialog } from "./PreviewAuthPromptDialog";
 import { QuitConfirmationDialog } from "./QuitConfirmationDialog";
 import { SshPasswordPromptDialog } from "./SshPasswordPromptDialog";
 
@@ -11,6 +12,7 @@ export function DesktopRootDialogs() {
   return (
     <>
       <SshPasswordPromptDialog />
+      <PreviewAuthPromptDialog />
       <QuitConfirmationDialog />
       <DesktopUpdateInstallDialog />
     </>

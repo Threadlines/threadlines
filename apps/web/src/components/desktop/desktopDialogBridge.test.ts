@@ -1,4 +1,6 @@
 import type {
+  DesktopPreviewAuthPromptDismiss,
+  DesktopPreviewAuthPromptRequest,
   DesktopQuitConfirmationRequest,
   DesktopSshPasswordPromptRequest,
   DesktopUpdateState,
@@ -15,7 +17,11 @@ import {
   attachDesktopDialogBridgeListeners,
   cancelBufferedDesktopDialogRequests,
   clearBufferedQuitConfirmation,
+  hasPendingPreviewAuthPrompt,
+  removeBufferedPreviewAuthPrompt,
   removeBufferedSshPasswordPrompt,
+  subscribePreviewAuthPrompt,
+  subscribePreviewAuthPromptDismiss,
   subscribeQuitConfirmation,
   subscribeSshPasswordPrompt,
 } from "./desktopDialogBridge";
@@ -25,8 +31,11 @@ const originalWindowDescriptor = Object.getOwnPropertyDescriptor(globalThis, "wi
 function installMockDesktopBridge() {
   let quitListener: ((request: DesktopQuitConfirmationRequest | null) => void) | null = null;
   let sshListener: ((request: DesktopSshPasswordPromptRequest) => void) | null = null;
+  let previewAuthListener: ((request: DesktopPreviewAuthPromptRequest) => void) | null = null;
+  let previewAuthDismissListener: ((event: DesktopPreviewAuthPromptDismiss) => void) | null = null;
   const resolveQuitConfirmation = vi.fn(async () => undefined);
   const resolveSshPasswordPrompt = vi.fn(async () => undefined);
+  const resolvePreviewAuthPrompt = vi.fn(async () => undefined);
 
   const mockBridge = {
     onQuitConfirmationRequested: vi.fn((listener: NonNullable<typeof quitListener>) => {
@@ -41,8 +50,23 @@ function installMockDesktopBridge() {
         if (sshListener === listener) sshListener = null;
       };
     }),
+    onPreviewAuthPrompt: vi.fn((listener: NonNullable<typeof previewAuthListener>) => {
+      previewAuthListener = listener;
+      return () => {
+        if (previewAuthListener === listener) previewAuthListener = null;
+      };
+    }),
+    onPreviewAuthPromptDismiss: vi.fn(
+      (listener: NonNullable<typeof previewAuthDismissListener>) => {
+        previewAuthDismissListener = listener;
+        return () => {
+          if (previewAuthDismissListener === listener) previewAuthDismissListener = null;
+        };
+      },
+    ),
     resolveQuitConfirmation,
     resolveSshPasswordPrompt,
+    resolvePreviewAuthPrompt,
   };
 
   Object.defineProperty(globalThis, "window", {
@@ -57,8 +81,12 @@ function installMockDesktopBridge() {
     mockBridge,
     emitQuit: (request: DesktopQuitConfirmationRequest | null) => quitListener?.(request),
     emitSsh: (request: DesktopSshPasswordPromptRequest) => sshListener?.(request),
+    emitPreviewAuth: (request: DesktopPreviewAuthPromptRequest) => previewAuthListener?.(request),
+    emitPreviewAuthDismiss: (event: DesktopPreviewAuthPromptDismiss) =>
+      previewAuthDismissListener?.(event),
     resolveQuitConfirmation,
     resolveSshPasswordPrompt,
+    resolvePreviewAuthPrompt,
   };
 }
 
@@ -149,7 +177,7 @@ describe("desktopDialogBridge", () => {
     expect(afterClear).toEqual([]);
   });
 
-  it("cancels buffered quit and SSH requests if the lazy dialog chunk fails to load", () => {
+  it("cancels buffered quit, SSH, and browser HTTP auth requests if the lazy dialog chunk fails to load", () => {
     const bridge = installMockDesktopBridge();
     cleanups.push(attachDesktopDialogBridgeListeners());
 
@@ -165,11 +193,68 @@ describe("desktopDialogBridge", () => {
       prompt: "Password:",
       expiresAt: new Date(Date.now() + 60_000).toISOString(),
     });
+    bridge.emitPreviewAuth({
+      requestId: "auth-fail",
+      webContentsId: 42,
+      url: "https://staging.example.com/",
+      host: "staging.example.com",
+      port: 443,
+      realm: "Staging",
+      scheme: "basic",
+      isProxy: false,
+      firstAuthAttempt: true,
+    });
+
+    expect(hasPendingPreviewAuthPrompt(42)).toBe(true);
 
     cancelBufferedDesktopDialogRequests();
 
     expect(bridge.resolveQuitConfirmation).toHaveBeenCalledWith(false);
     expect(bridge.resolveSshPasswordPrompt).toHaveBeenCalledWith("ssh-fail", null);
+    expect(bridge.resolvePreviewAuthPrompt).toHaveBeenCalledWith({
+      requestId: "auth-fail",
+      credentials: null,
+    });
+    expect(hasPendingPreviewAuthPrompt(42)).toBe(false);
+  });
+
+  it("buffers, tracks, and dismisses browser HTTP auth prompts for both tabs and pop-up openers", () => {
+    const bridge = installMockDesktopBridge();
+    cleanups.push(attachDesktopDialogBridgeListeners());
+
+    const prompt: DesktopPreviewAuthPromptRequest = {
+      requestId: "auth-1",
+      webContentsId: 99,
+      openerWebContentsId: 12,
+      url: "https://sso.internal/",
+      host: "sso.internal",
+      port: 443,
+      realm: "Corp",
+      scheme: "basic",
+      isProxy: false,
+      firstAuthAttempt: true,
+    };
+    bridge.emitPreviewAuth(prompt);
+
+    expect(hasPendingPreviewAuthPrompt(99)).toBe(true);
+    expect(hasPendingPreviewAuthPrompt(12)).toBe(true);
+    expect(hasPendingPreviewAuthPrompt(7)).toBe(false);
+
+    const received: DesktopPreviewAuthPromptRequest[] = [];
+    const dismissed: DesktopPreviewAuthPromptDismiss[] = [];
+    cleanups.push(subscribePreviewAuthPrompt((req) => received.push(req)));
+    cleanups.push(subscribePreviewAuthPromptDismiss((ev) => dismissed.push(ev)));
+    expect(received).toEqual([prompt]);
+
+    bridge.emitPreviewAuthDismiss({ requestId: "auth-1" });
+    expect(dismissed).toEqual([{ requestId: "auth-1" }]);
+    expect(hasPendingPreviewAuthPrompt(99)).toBe(false);
+    expect(hasPendingPreviewAuthPrompt(12)).toBe(false);
+
+    bridge.emitPreviewAuth({ ...prompt, requestId: "auth-2" });
+    expect(hasPendingPreviewAuthPrompt(12)).toBe(true);
+    removeBufferedPreviewAuthPrompt("auth-2");
+    expect(hasPendingPreviewAuthPrompt(12)).toBe(false);
   });
 
   it("waits for the lazy DesktopUpdateInstallDialog to mount before using window.confirm", async () => {

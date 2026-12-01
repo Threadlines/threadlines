@@ -32,6 +32,7 @@ import * as IpcChannels from "../ipc/channels.ts";
 import { PREVIEW_PROFILE_SCOPE_PREFERENCE } from "@threadlines/shared/preview";
 
 import * as PreviewAutomation from "../preview/PreviewAutomation.ts";
+import * as PreviewPopups from "../preview/PreviewPopups.ts";
 import * as PreviewScopes from "../preview/PreviewScopes.ts";
 import * as PreviewSession from "../preview/PreviewSession.ts";
 import { previewProfilePartition, previewSharedPartition } from "../preview/previewPartitions.ts";
@@ -379,8 +380,10 @@ function makeTestLayer(input: {
           attachAhead: () => Effect.die("no debugger on a fake page"),
           guardPopup: () => Effect.void,
           allowSite: () => Effect.void,
+          trustCertificate: () => Effect.void,
           ...input.previewAutomation,
         } as PreviewAutomation.PreviewAutomation["Service"]),
+        PreviewPopups.layer,
         Layer.succeed(ElectronDialog.ElectronDialog, {
           pickFolder: () => Effect.die("unexpected folder picker"),
           confirm: () => Effect.die("unexpected confirm"),
@@ -1056,14 +1059,17 @@ describe("DesktopWindow", () => {
         assert.deepEqual(pageOpens("https://example.com/later", "background-tab"), {
           action: "deny",
         });
-        // A pop-up with features is still a tab, and a bare window.open() has
-        // no address to open at all.
+        // A Shift-click (new-window without features or custom name) is still a
+        // panel tab, while an about:blank window.open() gets a real pop-up window
+        // so sign-in libraries can redirect it after an async fetch.
         assert.deepEqual(pageOpens("https://example.com/sign-in", "new-window"), {
           action: "deny",
         });
-        assert.deepEqual(pageOpens("about:blank", "foreground-tab"), { action: "deny" });
-        // A page opening tabs in a loop gets a burst, not one per call: four
-        // went above, so two more and then nothing.
+        const blankPopup = pageOpens("about:blank", "foreground-tab");
+        assert.equal(blankPopup.action, "allow");
+        assert.equal(typeof (blankPopup as { createWindow?: unknown }).createWindow, "function");
+        // A page opening tabs in a loop gets a burst, not one per call: five
+        // went above (two pop-ups + three tabs), so one more and then nothing.
         for (let index = 0; index < 20; index += 1) {
           pageOpens(`https://example.com/loop-${index}`, "foreground-tab");
         }
@@ -1096,7 +1102,6 @@ describe("DesktopWindow", () => {
           { webContentsId: 7, url: "https://example.com/later", background: true },
           { webContentsId: 7, url: "https://example.com/sign-in", background: false },
           { webContentsId: 7, url: "https://example.com/loop-0", background: false },
-          { webContentsId: 7, url: "https://example.com/loop-1", background: false },
           // The menu is the user asking, so it never runs out.
           { webContentsId: 7, url: "https://example.com/menu", background: true },
         ]);

@@ -259,6 +259,41 @@ contextBridge.exposeInMainWorld("desktopBridge", {
       ipcRenderer.removeListener(IpcChannels.PREVIEW_SITE_ALLOWED_CHANNEL, wrappedListener);
     };
   },
+  onPreviewCertificateTrusted: (listener) => {
+    const wrappedListener = (_event: Electron.IpcRendererEvent, trusted: unknown) => {
+      if (typeof trusted !== "object" || trusted === null) return;
+      listener(trusted as Parameters<typeof listener>[0]);
+    };
+
+    ipcRenderer.on(IpcChannels.PREVIEW_CERTIFICATE_TRUSTED_CHANNEL, wrappedListener);
+    return () => {
+      ipcRenderer.removeListener(IpcChannels.PREVIEW_CERTIFICATE_TRUSTED_CHANNEL, wrappedListener);
+    };
+  },
+  onPreviewAuthPrompt: (listener) => {
+    const wrappedListener = (_event: Electron.IpcRendererEvent, request: unknown) => {
+      if (typeof request !== "object" || request === null) return;
+      listener(request as Parameters<typeof listener>[0]);
+    };
+
+    ipcRenderer.on(IpcChannels.PREVIEW_AUTH_PROMPT_CHANNEL, wrappedListener);
+    return () => {
+      ipcRenderer.removeListener(IpcChannels.PREVIEW_AUTH_PROMPT_CHANNEL, wrappedListener);
+    };
+  },
+  onPreviewAuthPromptDismiss: (listener) => {
+    const wrappedListener = (_event: Electron.IpcRendererEvent, event: unknown) => {
+      if (typeof event !== "object" || event === null) return;
+      listener(event as Parameters<typeof listener>[0]);
+    };
+
+    ipcRenderer.on(IpcChannels.PREVIEW_AUTH_PROMPT_DISMISS_CHANNEL, wrappedListener);
+    return () => {
+      ipcRenderer.removeListener(IpcChannels.PREVIEW_AUTH_PROMPT_DISMISS_CHANNEL, wrappedListener);
+    };
+  },
+  resolvePreviewAuthPrompt: (input) =>
+    ipcRenderer.invoke(IpcChannels.PREVIEW_AUTH_PROMPT_RESOLVE_CHANNEL, input),
   onPreviewUserControl: (listener) => {
     const wrappedListener = (_event: Electron.IpcRendererEvent, control: unknown) => {
       if (typeof control !== "object" || control === null) return;
