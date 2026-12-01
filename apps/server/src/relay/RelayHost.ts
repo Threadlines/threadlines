@@ -1,4 +1,5 @@
 import {
+  type AnalyticsDevicePlatform,
   type AuthClientMetadataDeviceType,
   type AuthSessionId,
   RELAY_CLOSE_CODE_ACCESS_REMOVED,
@@ -64,6 +65,13 @@ import { ServerSecretStore } from "../auth/Services/ServerSecretStore.ts";
 import { DESKTOP_BOOTSTRAP_SUBJECT } from "../auth/utils.ts";
 import { ServerConfig } from "../config.ts";
 import { ServerEnvironment } from "../environment/Services/ServerEnvironment.ts";
+import {
+  type AnalyticsPairedDeviceKind,
+  normalizeDevicePlatform,
+  normalizePairedDeviceKind,
+} from "../telemetry/AnalyticsProperties.ts";
+import { makeDailyAnalyticsCounter } from "../telemetry/DailyCounter.ts";
+import { AnalyticsService } from "../telemetry/Services/AnalyticsService.ts";
 import {
   DEFAULT_RELAY_URL,
   isTransientRelayError,
@@ -229,6 +237,17 @@ const make = Effect.gen(function* () {
   const environment = yield* ServerEnvironment;
   const config = yield* ServerConfig;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const analytics = yield* Effect.serviceOption(AnalyticsService);
+  const connectionCounter = yield* makeDailyAnalyticsCounter<{
+    readonly grant: RelayDeviceGrant;
+    readonly deviceKind: AnalyticsPairedDeviceKind;
+    readonly devicePlatform: AnalyticsDevicePlatform;
+    readonly via: "direct" | "relay";
+  }>({
+    event: "relay.device.connected",
+    keyOf: ({ grant, deviceKind, devicePlatform, via }) =>
+      `${grant}\u0000${deviceKind}\u0000${devicePlatform}\u0000${via}`,
+  });
   const relayUrl = yield* Config.String("THREADLINES_RELAY_URL").pipe(
     Config.withDefault(DEFAULT_RELAY_URL),
   );
@@ -825,6 +844,7 @@ const make = Effect.gen(function* () {
               request.devicePublicKey,
               grantForInvitePurpose(local.purpose),
               local.joinerEnvironmentId,
+              local.purpose === "computer-link" ? "computer_link" : "qr",
             );
             if (decision.state === "approved") {
               local.approved = true;
@@ -964,8 +984,26 @@ const make = Effect.gen(function* () {
           detail: "That code ran out. Make a new one and try again.",
         });
       }
-      return yield* approveVerified(requestId, pairing.value.devicePublicKey, "client", null);
+      return yield* approveVerified(
+        requestId,
+        pairing.value.devicePublicKey,
+        "client",
+        null,
+        "code",
+      );
     });
+
+  type PairingTelemetryMethod = "qr" | "code" | "computer_link" | "unknown";
+
+  const recordDevicePaired = (row: RelayDeviceRow, method: PairingTelemetryMethod) =>
+    Option.isSome(analytics)
+      ? analytics.value.record("relay.device.paired", {
+          grant: row.grant,
+          method,
+          deviceKind: normalizePairedDeviceKind(row.kind),
+          devicePlatform: normalizeDevicePlatform(row.platform),
+        })
+      : Effect.void;
 
   /**
    * Approves a join whose device key this server already checked. `grant`
@@ -978,6 +1016,7 @@ const make = Effect.gen(function* () {
     devicePublicKey: string,
     grant: RelayDeviceGrant,
     linkEnvironmentId: string | null,
+    method: PairingTelemetryMethod,
   ) =>
     Effect.gen(function* () {
       const request = requests.get(requestId);
@@ -1000,7 +1039,7 @@ const make = Effect.gen(function* () {
       if (row.state === "revoking" || row.state === "revoked") {
         return yield* new RelayAccessError({ detail: "That device's access was already removed." });
       }
-      return yield* finishApproval(row, creds);
+      return yield* finishApproval(row, creds, method);
     });
 
   /**
@@ -1011,6 +1050,7 @@ const make = Effect.gen(function* () {
   const finishApproval = (
     row: RelayDeviceRow,
     creds: { readonly hostId: string; readonly hostSecret: string },
+    method: PairingTelemetryMethod,
   ) =>
     Effect.gen(function* () {
       if (row.sessionId === null) {
@@ -1047,6 +1087,9 @@ const make = Effect.gen(function* () {
           to: "active",
           now: nowIso(),
         });
+        if (activated) {
+          yield* recordDevicePaired(row, method);
+        }
         const current = activated ? null : yield* repo.getDevice(row.deviceId);
         // Already active means another pass got there first; anything else was
         // removed while approving, so the relay has to forget it too.
@@ -1125,12 +1168,15 @@ const make = Effect.gen(function* () {
         if (!usable) {
           yield* revokeAtRelay(relayDevice.deviceId).pipe(Effect.ignore);
         } else if (row.state === "approving") {
-          yield* repo.transition({
+          const activated = yield* repo.transition({
             deviceId: row.deviceId,
             from: ["approving"],
             to: "active",
             now: nowIso(),
           });
+          if (activated) {
+            yield* recordDevicePaired(row, row.grant === "peer" ? "computer_link" : "unknown");
+          }
         }
       }
 
@@ -1139,7 +1185,11 @@ const make = Effect.gen(function* () {
         if (row.state === "revoking") {
           yield* revokeAtRelay(row.deviceId).pipe(Effect.ignore);
         } else if (row.state === "approving") {
-          yield* finishApproval(row, creds).pipe(Effect.ignore);
+          yield* finishApproval(
+            row,
+            creds,
+            row.grant === "peer" ? "computer_link" : "unknown",
+          ).pipe(Effect.ignore);
         }
         // Revoked rows stay as tombstones (pruned by age): a replayed join
         // for the same request then finds them and can't be approved again.
@@ -1191,7 +1241,9 @@ const make = Effect.gen(function* () {
       const key = yield* hostKey;
       const creds = credentials;
       const origin = relayOrigin;
-      const grant = Option.isSome(row) ? row.value.grant : "client";
+      const device = Option.isSome(row)
+        ? row.value
+        : ({ grant: "client", kind: "other", platform: null } as const);
       const socket = yield* Effect.tryPromise(() =>
         openRelayPipeSocket({
           relayPipeUrl: relaySocketUrl(origin, `/v2/hosts/${creds.hostId}/pipes/${pipeId}`),
@@ -1214,7 +1266,7 @@ const make = Effect.gen(function* () {
         hostId: creds.hostId,
         deviceId,
         handshakeTimeoutMs: RELAY_HANDSHAKE_TIMEOUT_MS,
-        openLocal: () => runPromise(openDeviceSession(sessionId, grant)),
+        openLocal: () => runPromise(openDeviceSession(sessionId, device, "relay")),
         onClosed: () => {
           pipes.delete(pipeId);
         },
@@ -1235,7 +1287,11 @@ const make = Effect.gen(function* () {
    * serves only the peer methods). The session must still be usable; each
    * use extends it.
    */
-  const openDeviceSession = (sessionId: AuthSessionId, grant: RelayDeviceGrant) =>
+  const openDeviceSession = (
+    sessionId: AuthSessionId,
+    device: Pick<RelayDeviceRow, "grant" | "kind" | "platform">,
+    via: "direct" | "relay",
+  ) =>
     Effect.gen(function* () {
       const usable = yield* sessions
         .extendExpiry(sessionId, PAIRED_DEVICE_SESSION_TTL)
@@ -1244,10 +1300,17 @@ const make = Effect.gen(function* () {
         return yield* Effect.fail(new RelayAccessError({ detail: "This device's access ended." }));
       }
       const token = yield* sessions.issueWebSocketToken(sessionId);
-      const localUrl = new URL(grant === "peer" ? "/peer" : "/ws", localOrigin);
+      const localUrl = new URL(device.grant === "peer" ? "/peer" : "/ws", localOrigin);
       localUrl.protocol = localUrl.protocol === "https:" ? "wss:" : "ws:";
       localUrl.searchParams.set("wsToken", token.token);
-      return yield* Effect.tryPromise(() => openLoopbackSocket(localUrl.toString()));
+      const localSocket = yield* Effect.tryPromise(() => openLoopbackSocket(localUrl.toString()));
+      connectionCounter.increment({
+        grant: device.grant,
+        deviceKind: normalizePairedDeviceKind(device.kind),
+        devicePlatform: normalizeDevicePlatform(device.platform),
+        via,
+      });
+      return localSocket;
     });
 
   const admitDirect: RelayHostShape["admitDirect"] = (remoteAddress) => {
@@ -1286,7 +1349,9 @@ const make = Effect.gen(function* () {
         return null;
       }
       const key = yield* hostKey;
-      const grant = Option.isSome(row) ? row.value.grant : "client";
+      const device = Option.isSome(row)
+        ? row.value
+        : ({ grant: "client", kind: "other", platform: null } as const);
       directCounter += 1;
       const pipeId = `direct:${directCounter}`;
       const handle = openSecurePipe({
@@ -1297,7 +1362,7 @@ const make = Effect.gen(function* () {
         hostId: creds.hostId,
         deviceId: input.deviceId,
         handshakeTimeoutMs: DIRECT_HANDSHAKE_TIMEOUT_MS,
-        openLocal: () => runPromise(openDeviceSession(sessionId, grant)),
+        openLocal: () => runPromise(openDeviceSession(sessionId, device, "direct")),
         onHandshake: () => input.admission.release(),
         onClosed: () => {
           input.admission.release();
