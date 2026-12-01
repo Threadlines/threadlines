@@ -36,9 +36,9 @@ export const CLAUDE_DEVICE_TOOL_IDS = [
 // An empty struct serializes as `anyOf [object, array]`, which some providers
 // reject and then drop every tool on the server with it.
 export const DeviceToolListInput = Schema.Struct({
-  refresh: Schema.optional(
+  refresh: Schema.optionalKey(
     Schema.Boolean.annotate({
-      description: "Ask the device hub again instead of answering from the last listing.",
+      description: "Re-query the device hub instead of using the cached listing.",
     }),
   ),
 });

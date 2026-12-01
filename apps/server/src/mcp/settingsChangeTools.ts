@@ -37,20 +37,19 @@ export type SettingsChangeResult = typeof SettingsChangeResult.Type;
 
 export const SettingsChangeTool = loadedOnDemand(
   Tool.make(SETTINGS_CHANGE_TOOL_NAME, {
-    description: `Change Threadlines settings the user asked you to change: the theme, streaming replies, the model new threads start with, alert switches and the like. It shows the user a card above their message box with the changes, and nothing changes until they accept it; their answer reaches you at your next turn, so don't ask again meanwhile. Only settings ${GUIDE_TOOL_NAME} marks as ones an agent can change: look the setting up there first for its place id and the values it takes. Settings that give agents more reach (starting threads, rooms, access, linked computers, plugins) are the user's alone: give them the link instead. Use it only for a change the user asked for, never on your own initiative.`,
+    description: `Propose Threadlines settings changes the user explicitly asked for (theme, streaming, default model, alerts, etc.). Shows an approval card; nothing changes until accepted (answer arrives next turn). Look up the place id and allowed values in ${GUIDE_TOOL_NAME} first; settings giving agents more reach are user-only (link them instead).`,
     parameters: Schema.Struct({
       changes: Schema.Array(
         Schema.Struct({
           place: Schema.String.annotate({
-            description: `The setting's place id from ${GUIDE_TOOL_NAME} (its link is threadlines-place:<id>), e.g. "appearance.theme".`,
+            description: `Place id from ${GUIDE_TOOL_NAME} (e.g. "appearance.theme").`,
           }),
-          value: Schema.Union([Schema.Boolean, Schema.String, Schema.Number]).annotate({
-            description:
-              "The new value: true or false for a switch, a choice's value as the guide lists it, or a whole number.",
+          value: Schema.Union([Schema.Boolean, Schema.String, Schema.Finite]).annotate({
+            description: "Boolean, choice value from guide, or integer.",
           }),
         }),
       ).annotate({
-        description: `1 to ${MAX_SETTINGS_CHANGES} settings, each once. They go on one card.`,
+        description: `1-${MAX_SETTINGS_CHANGES} unique settings on one card.`,
       }),
     }),
     success: SettingsChangeResult,

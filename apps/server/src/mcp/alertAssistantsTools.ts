@@ -23,7 +23,7 @@ export type AlertAssistantsResult = typeof AlertAssistantsResult.Type;
 export const AlertAssistantsTool = loadedOnDemand(
   Tool.make(ALERT_ASSISTANTS_TOOL_NAME, {
     description:
-      "Alert the user's always-on assistants (Grok Bot, say) about this thread once your current turn ends. Use it only when the user asked you to tell, ping or notify their assistant, e.g. \"let Grok know when you're done\", and call it in the turn that finishes what they asked about. The alert carries only that this thread finished, its project and a link; the assistant then reads the thread itself, so make your final reply say what it needs to know. One alert per turn: calling it again in the same turn changes nothing.",
+      "Notify the user's always-on assistants when this turn ends (call only when the user asked to ping/notify them, on the finishing turn). Include what the assistant needs in your final reply. Idempotent per turn.",
     // No `parameters`: Tool.make's default lists as an empty object. An empty
     // `Schema.Struct({})` lists as "object or array", and Claude then rejects
     // the whole room endpoint's tool list.

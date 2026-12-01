@@ -703,6 +703,28 @@ it.layer(NodeServices.layer)("AgentPages.showTheme", (it) => {
   );
 
   it.effect(
+    "returns the full page authoring guide from preview({ guide: true }) without rendering",
+    () => {
+      const dispatched: Array<OrchestrationCommand> = [];
+      return Effect.gen(function* () {
+        const pages = yield* AgentPages;
+        const guide = yield* pages.preview(caller(), { guide: true });
+        assert.strictEqual(guide.outcome, "guide");
+        if (guide.outcome !== "guide") return;
+        assert.include(guide.text, "--background");
+        assert.include(guide.text, "cdnjs.cloudflare.com");
+      }).pipe(
+        Effect.provide(
+          makeLayer({
+            thread: threadWith({ participantId: null, activeTurnId: TURN }),
+            dispatched,
+          }),
+        ),
+      );
+    },
+  );
+
+  it.effect(
     "returns the full theme authoring guide from previewTheme({ guide: true }) without rendering",
     () => {
       const dispatched: Array<OrchestrationCommand> = [];

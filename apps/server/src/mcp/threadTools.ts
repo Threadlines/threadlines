@@ -187,18 +187,17 @@ export const ThreadMoveResult = Schema.Struct({
 export type ThreadMoveResult = typeof ThreadMoveResult.Type;
 
 const ThreadIdParameter = Schema.String.annotate({
-  description: "The thread's id, from thread_start or thread_list.",
+  description: "Thread id from thread_start or thread_list.",
 });
 
 /** thread_start's and thread_send's `checkout`: `what` says what the named thread's folder is for. */
 const checkoutParameter = (what: string) =>
   Schema.String.annotate({
-    description: `${what} \`self\` for your own, or the id of a thread you started (thread_list). That thread must not be working. The user allows this in Settings; a refusal says where.`,
+    description: `${what} \`self\` or an idle child thread id (needs Settings opt-in).`,
   });
 
 /** What a thread runs at when an agent in a room names a model but no reasoning. */
-export const ROOM_REASONING =
-  "the reasoning the user set for an agent in this room on the same model (you first), else their default for new threads on it, else the provider's";
+export const ROOM_REASONING = "room agent's reasoning or model default";
 
 /**
  * The `agent.reasoning` parameter: `listTool` lists the levels,
@@ -206,7 +205,7 @@ export const ROOM_REASONING =
  */
 export const reasoningParameter = (listTool: string, unnamedReasoning: string) =>
   Schema.String.annotate({
-    description: `A level from the model's \`reasoning\` in ${listTool} ("xhigh"), or "default" for the provider's own. Left out: ${unnamedReasoning}.`,
+    description: `Level from ${listTool} or "default" (omit: ${unnamedReasoning}).`,
   });
 
 /**
@@ -216,18 +215,18 @@ export const reasoningParameter = (listTool: string, unnamedReasoning: string) =
  */
 export const agentParameter = (listTool: string, unnamedReasoning: string) =>
   Schema.Struct({
-    instanceId: Schema.String.annotate({ description: `From ${listTool}.` }),
-    model: Schema.String.annotate({ description: `From ${listTool}.` }),
-    reasoning: Schema.optional(reasoningParameter(listTool, unnamedReasoning)),
-    options: Schema.optional(
+    instanceId: Schema.String,
+    model: Schema.String,
+    reasoning: Schema.optionalKey(reasoningParameter(listTool, unnamedReasoning)),
+    options: Schema.optionalKey(
       Schema.Array(
         Schema.Struct({
           id: Schema.String,
           value: Schema.Union([Schema.String, Schema.Boolean]),
         }),
-      ).annotate({ description: "Other model options; usually left out." }),
+      ),
     ),
-  });
+  }).annotate({ description: `Model from ${listTool}.` });
 
 const AgentParameter = agentParameter("thread_agents", ROOM_REASONING);
 
@@ -247,10 +246,10 @@ export const ThreadAgentsTool = loadedOnDemand(
   readsThreads(
     Tool.make("thread_agents", {
       description:
-        "The agents a thread you start can run on: each ready provider, how it is paid for, and its models with their reasoning levels. `yours` is your own model and reasoning, which threads use when you don't pick one; `room` lists the other agents in this room, each with the reasoning the user set for it. Pass one as thread_start's `agent`. A provider with a long model list shows its first ones and how many more it has; pass its `instanceId` to list them all. `computers` lists other computers linked to this one, each with its own agents: pass a computer's name as thread_start's `computer` and one of its agents as `agent`.",
+        "List providers, models, and reasoning levels available for thread_start (`yours` is default; `room` lists room agents with their set reasoning; `computers` lists linked computers). Pass `instanceId` to expand a truncated model list.",
       parameters: Schema.Struct({
-        instanceId: Schema.optional(
-          Schema.String.annotate({ description: "List only this provider, with every model." }),
+        instanceId: Schema.optionalKey(
+          Schema.String.annotate({ description: "Show all models for this provider." }),
         ),
       }),
       success: ThreadAgentsResult,
@@ -261,34 +260,22 @@ export const ThreadAgentsTool = loadedOnDemand(
 export const ThreadStartTool = loadedOnDemand(
   drivesThreads(
     Tool.make("thread_start", {
-      description:
-        "Start new threads in this project to work in parallel. Each gets its own agent session and its own git worktree off your current commit (in a project without git they share the project folder). Give each a short `title` and a self-contained `prompt`: the new thread sees none of this conversation, only its prompt. `agent` picks a model from thread_agents; leave it out to use your own model and reasoning. Unless the user asked for a model or reasoning, prefer your own model or one already in this room (thread_agents' `room`), here or on another computer: a thread on a room agent's model runs at the reasoning the user set for that agent. `agent.reasoning` sets a level instead. Threads get your current access and interaction modes, never more; `access` asks for less. `runSetup: false` skips the project's setup script, for quick research. `checkout` puts a thread in a checkout that already exists instead of a new worktree, so it sees the files as they are there, uncommitted changes included (a reviewer for work another thread just finished): no worktree or branch is made and the setup script is not run. It shares that folder with the thread it belongs to, so have only one of them work at a time. `computer` starts them on another linked computer (a name or id from thread_agents' `computers`) in its copy of this project: from your branch when you pushed it, otherwise from that computer's default branch, without your unpushed changes. With `reportBack` (default true) each thread's final reply comes back to you as a message when it finishes and wakes you, and so does the reply ending any later turn it takes on its own (a check-back, say); with false they run on their own and nothing comes back. Returns as soon as they are recorded and does not wait for them, so don't poll: carry on, or end your turn if you have nothing else to do. " +
-        `At most ${CHILD_THREADS_PER_CALL} threads per call; make more calls for more.`,
+      description: `Start up to ${CHILD_THREADS_PER_CALL} parallel threads. Each gets a fresh session and worktree off HEAD (shared folder without git) seeing only its self-contained \`prompt\`. Prefer your or a room agent's model (omit \`agent\` for yours); \`access\` clamps to yours; \`runSetup: false\` skips setup; \`checkout\` shares an idle folder; \`computer\` runs on a linked computer (from your pushed branch, else its default branch). \`reportBack\` (default true) wakes you with replies. Returns immediately; don't poll and end your turn when ready.`,
       parameters: Schema.Struct({
         threads: Schema.Array(
           Schema.Struct({
-            title: Schema.String.annotate({ description: "A few words naming the work." }),
-            prompt: Schema.String.annotate({
-              description: "Everything the thread needs to do the work, as its first message.",
-            }),
-            agent: Schema.optional(AgentParameter),
-            runSetup: Schema.optional(Schema.Boolean),
-            checkout: Schema.optional(
-              checkoutParameter("Work in an existing checkout instead of a new worktree:"),
-            ),
-            access: Schema.optional(
-              RuntimeMode.annotate({
-                description:
-                  "Its access: `approval-required` (Supervised: the user approves its commands and edits), `auto-accept-edits`, `auto` or `full-access`. Left out, or more than your own: your own.",
-              }),
-            ),
+            title: Schema.String,
+            prompt: Schema.String,
+            agent: Schema.optionalKey(AgentParameter),
+            runSetup: Schema.optionalKey(Schema.Boolean),
+            checkout: Schema.optionalKey(checkoutParameter("Existing checkout:")),
+            access: Schema.optionalKey(RuntimeMode),
           }),
         ),
-        reportBack: Schema.optional(Schema.Boolean),
-        computer: Schema.optional(
+        reportBack: Schema.optionalKey(Schema.Boolean),
+        computer: Schema.optionalKey(
           Schema.String.annotate({
-            description:
-              "A linked computer's name or id, from thread_agents. Leave out for this one.",
+            description: "Linked computer from thread_agents.",
           }),
         ),
       }),
@@ -301,9 +288,9 @@ export const ThreadListTool = loadedOnDemand(
   readsThreads(
     Tool.make("thread_list", {
       description:
-        'Threads you started (`scope: "mine"`, the default), including ones the user made their own and ones on linked computers (with `computer` set, status as last heard), or this project\'s open threads (`"project"`, most recently active first, at most 30). Each has its id, title, status (working, needs the user, waiting, failed, idle, wrapped), branch, model, whether its replies come back to the thread that started it, and who started it. The project\'s lead chat is marked `lead`; each also has when its work last moved and its pull requests as this computer knows them.',
+        'List threads you started (`scope: "mine"`, default, including linked computers) or open project threads (`"project"`, up to 30, newest first) with status, branch, model, PRs, and lead chat marker.',
       parameters: Schema.Struct({
-        scope: Schema.optional(Schema.Literals(["mine", "project"])),
+        scope: Schema.optionalKey(Schema.Literals(["mine", "project"])),
       }),
       success: ThreadListResult,
     }).annotate(Tool.Title, "List threads"),
@@ -312,15 +299,14 @@ export const ThreadListTool = loadedOnDemand(
 
 /** thread_read's way to read one message in full, the same for Threadlines' agents and outside ones. */
 export const ThreadReadMessageFields = {
-  messageId: Schema.optional(
+  messageId: Schema.optionalKey(
     Schema.String.annotate({
-      description:
-        "Read this one message (a `messageId` from an earlier read) instead of a page: its text from `offset`.",
+      description: "Read one message in full from `offset` (20k chars/page).",
     }),
   ),
-  offset: Schema.optional(
-    Schema.Number.annotate({
-      description: "With `messageId`: where to start, in characters. Default 0.",
+  offset: Schema.optionalKey(
+    Schema.Finite.annotate({
+      description: "Character offset with `messageId` (default 0).",
     }),
   ),
 };
@@ -329,11 +315,11 @@ export const ThreadReadTool = loadedOnDemand(
   readsThreads(
     Tool.make("thread_read", {
       description:
-        "Read another thread in this project, or one you started on a linked computer: its status and its recent messages, oldest first, each labelled with who wrote it (the user, an agent, or a request or report between threads). Messages are clipped at 4,000 characters (`clipped`, with the whole `length`); pass one's `messageId` to read all of it, 20,000 characters at a time, passing `nextOffset` as `offset` while it has one. Pass the result's `next` as `after` later to read only newer messages. `limit` defaults to 20.",
+        "Read status and recent messages of another project thread or remote child thread (oldest first; `limit` default 20). Messages clip at 4,000 chars: pass `messageId` and `offset` (`nextOffset`) to read in full, or pass `next` as `after` for newer messages.",
       parameters: Schema.Struct({
         threadId: ThreadIdParameter,
-        after: Schema.optional(Schema.Number),
-        limit: Schema.optional(Schema.Number),
+        after: Schema.optionalKey(Schema.Finite),
+        limit: Schema.optionalKey(Schema.Finite),
         ...ThreadReadMessageFields,
       }),
       success: ThreadReadResult,
@@ -345,13 +331,12 @@ export const ThreadSendTool = loadedOnDemand(
   drivesThreads(
     Tool.make("thread_send", {
       description:
-        "Send one of your threads a message: more work, a correction or a question. If it is idle it starts on it now; if it is busy it takes it after its current turn. Its reply comes back to you as a message and wakes you, like a start, and so does the reply ending any later turn it takes on its own. Only threads you started whose replies still come back to you. `checkout` first moves an idle thread into another thread's checkout, keeping its conversation, so it reads your message there (a thread that planned the work looks at what another thread built). The project's lead chat may also pass a message to an open thread in this project that it did not start (not a room, not one another thread owns, not one the user stopped): it works on it there, and nothing comes back. " +
-        "Don't poll; end your turn if you have nothing else to do.",
+        "Message a reporting thread you started (starts immediately if idle, queues if busy; replies wake you). `checkout` moves an idle thread into another checkout before reading. A lead chat can also message an unowned open project thread (no report back). Don't poll; end your turn when done.",
       parameters: Schema.Struct({
         threadId: ThreadIdParameter,
-        message: Schema.String.annotate({ description: "What you want it to do or answer." }),
-        checkout: Schema.optional(
-          checkoutParameter("Move the thread into another checkout before it reads the message:"),
+        message: Schema.String.annotate({ description: "Message to send." }),
+        checkout: Schema.optionalKey(
+          checkoutParameter("Move the idle thread into another checkout first:"),
         ),
       }),
       success: ThreadSendResult,
@@ -363,7 +348,7 @@ export const ThreadStopTool = loadedOnDemand(
   drivesThreads(
     Tool.make("thread_stop", {
       description:
-        "Stop one of your threads: its turn, its background work, its check-backs and its session. What you asked of it ends without an answer, and messages you queued for it are taken back. A later message starts it again. Only threads you started whose replies still come back to you.",
+        "Stop a reporting thread you started (turn, background work, queued messages, session). A later thread_send restarts it.",
       parameters: Schema.Struct({ threadId: ThreadIdParameter }),
       success: ThreadStopResult,
     }).annotate(Tool.Title, "Stop a thread"),
@@ -374,7 +359,7 @@ export const ThreadWrapTool = loadedOnDemand(
   drivesThreads(
     Tool.make("thread_wrap", {
       description:
-        "Wrap up finished threads you started, so they leave the user's list of active threads; the user can reopen them. One still working or waiting for the user is left as it is. A wrapped thread comes back on its own if it gets new work. Only threads you started whose replies still come back to you.",
+        "Wrap finished reporting threads you started so they leave the active list (working threads stay open; new work reopens them).",
       parameters: Schema.Struct({
         threadIds: Schema.Array(ThreadIdParameter),
       }),
@@ -387,17 +372,15 @@ export const ThreadMoveTool = loadedOnDemand(
   drivesThreads(
     Tool.make("thread_move", {
       description:
-        "Move this thread to another linked computer, to carry on there (the user may be shutting this one down). It moves when your turn ends, with its messages and code changes; you continue there in a fresh session with the conversation so far. Only your own thread. `computer` is a name or id from thread_agents' `computers`; `agent` is one of that computer's agents, left out for the one it suggests when the move starts. The user can cancel it, and that computer may ask its user first. After calling it, finish your reply and don't start more work.",
+        "Move your own thread (messages and changes) to another linked computer when this turn ends. After calling, finish your reply and don't start more work.",
       parameters: Schema.Struct({
         computer: Schema.String.annotate({
-          description: "The linked computer: a name or id from thread_agents' `computers`.",
+          description: "Linked computer name or id from thread_agents.",
         }),
-        agent: Schema.optional(
+        agent: Schema.optionalKey(
           Schema.Struct({
-            instanceId: Schema.String.annotate({
-              description: "From thread_agents' `computers`.",
-            }),
-            model: Schema.String.annotate({ description: "From thread_agents' `computers`." }),
+            instanceId: Schema.String.annotate({ description: "From thread_agents." }),
+            model: Schema.String.annotate({ description: "From thread_agents." }),
           }),
         ),
       }),

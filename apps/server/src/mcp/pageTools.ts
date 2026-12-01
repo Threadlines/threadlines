@@ -4,14 +4,11 @@
  */
 import {
   AGENT_PAGE_COLUMN_WIDTH,
-  AGENT_PAGE_LAYOUT_GUIDE,
   AGENT_PAGE_MAX_HEIGHT,
   AGENT_PAGE_MAX_TITLE_LENGTH,
   AGENT_PAGE_MIN_HEIGHT,
-  AGENT_PAGE_NETWORK_GUIDE,
   AGENT_PAGE_PREVIEW_TOOL_NAME,
   AGENT_PAGE_SHOW_TOOL_NAME,
-  AGENT_PAGE_THEME_GUIDE,
 } from "@threadlines/shared/agentPages";
 import * as Schema from "effect/Schema";
 import { Tool } from "effect/ai";
@@ -39,34 +36,32 @@ export const CLAUDE_PAGE_TOOL_IDS = [
 
 // The page itself: show_page and preview_page each take exactly one.
 const Html = Schema.String.annotate({
-  description: "A complete, self-contained HTML document or fragment.",
+  description: "Self-contained HTML.",
 });
 const Markdown = Schema.String.annotate({
-  description:
-    "A document in GitHub-flavored Markdown, shown as a styled page (raw HTML in it is shown as text). Give html or markdown, not both.",
+  description: "GFM Markdown (give html or markdown, not both).",
 });
 
 export const ShowPageParameters = Schema.Struct({
   title: Schema.String.check(
     Schema.isMinLength(1),
     Schema.isMaxLength(AGENT_PAGE_MAX_TITLE_LENGTH),
-  ).annotate({ description: "A short, distinctive name for the page." }),
-  html: Schema.optional(Html),
-  markdown: Schema.optional(Markdown),
-  height: Schema.optional(
+  ).annotate({ description: "Short page title." }),
+  html: Schema.optionalKey(Html),
+  markdown: Schema.optionalKey(Markdown),
+  height: Schema.optionalKey(
     Schema.Int.annotate({
-      description: `The frame height in CSS pixels, ${AGENT_PAGE_MIN_HEIGHT}-${AGENT_PAGE_MAX_HEIGHT}. Usually leave it out: Threadlines fits the frame to the page. Set it below the page's contentHeight (from preview_page) to make long content scroll inside the frame.`,
+      description: `Frame height (${AGENT_PAGE_MIN_HEIGHT}-${AGENT_PAGE_MAX_HEIGHT}px); omit to auto-fit.`,
     }),
   ),
-  pageId: Schema.optional(
+  pageId: Schema.optionalKey(
     Schema.String.annotate({
-      description:
-        "Update a page you showed earlier in this thread: pass the pageId show_page returned. Within one turn the page is replaced where it stands (a live status board); in a later turn the new version shows in that turn. Leave out for a new page.",
+      description: "Existing pageId to update.",
     }),
   ),
-  icon: Schema.optional(
+  icon: Schema.optionalKey(
     Schema.String.annotate({
-      description: "One generic word for the page, such as chart, table, diagram, mockup or doc.",
+      description: "chart, table, diagram, mockup, or doc.",
     }),
   ),
 });
@@ -80,16 +75,17 @@ export const ShowPageResult = Schema.Struct({
 });
 
 export const PreviewPageParameters = Schema.Struct({
-  html: Schema.optional(Html),
-  markdown: Schema.optional(Markdown),
-  width: Schema.optional(
+  html: Schema.optionalKey(Html),
+  markdown: Schema.optionalKey(Markdown),
+  width: Schema.optionalKey(
     Schema.Int.annotate({
-      description: `Viewport width in CSS pixels, 240-1600. Defaults to ${AGENT_PAGE_COLUMN_WIDTH}, the reply column; use about 300 to check phones.`,
+      description: `Width 240-1600px (default ${AGENT_PAGE_COLUMN_WIDTH}; ~300 phone).`,
     }),
   ),
-  appearance: Schema.optional(
-    Schema.Literals(["dark", "light"]).annotate({
-      description: "Theme to preview. Defaults to dark.",
+  appearance: Schema.optionalKey(Schema.Literals(["dark", "light"])),
+  guide: Schema.optionalKey(
+    Schema.Boolean.annotate({
+      description: "Return full layout, theme CSS vars, CDN, and image rules without rendering.",
     }),
   ),
 });
@@ -97,14 +93,8 @@ export const PreviewPageParameters = Schema.Struct({
 // Read-only in the MCP sense: a page shows in the caller's own thread and
 // touches no workspace, so plan mode and read-only sandboxes can use it.
 export const ShowPageTool = Tool.make(AGENT_PAGE_SHOW_TOOL_NAME, {
-  description: [
-    "Show a page inline in this thread, above your final text reply: a chart, table, diagram, image collage, UI mockup, or a written document (markdown). Use it when a visual says more than prose, or when the user asks for one. Call it before writing that reply.",
-    "The reader already sees the page, so the reply should not announce it, say where it is, or restate it: add only what the page doesn't say.",
-    "Check a page with preview_page first.",
-    AGENT_PAGE_NETWORK_GUIDE,
-    AGENT_PAGE_LAYOUT_GUIDE,
-    AGENT_PAGE_THEME_GUIDE,
-  ].join(" "),
+  description:
+    "Show an HTML or Markdown page inline above your reply (chart, table, diagram, mockup, or doc). Call before replying and don't restate it. Check with preview_page first; call preview_page({ guide: true }) before HTML for CSS theme vars, CDNs, and layout rules (fluid, no outer card/padding/100vh, local images from page assets folder).",
   parameters: ShowPageParameters,
   success: ShowPageResult,
 })
@@ -115,11 +105,8 @@ export const ShowPageTool = Tool.make(AGENT_PAGE_SHOW_TOOL_NAME, {
   .annotate(Tool.OpenWorld, false);
 
 export const PreviewPageTool = Tool.make(AGENT_PAGE_PREVIEW_TOOL_NAME, {
-  description: [
-    "Render an HTML or Markdown page exactly as show_page would show it and get back a PNG screenshot, contentHeight (the height the page needs at this width), and its console output: log, info, warning, error and uncaught exceptions. console.log is a fine way to report your own checks.",
-    "Use it to check and fix a page before show_page. The first preview on a machine can report that Threadlines is still installing its preview browser; try again a minute later.",
-    AGENT_PAGE_NETWORK_GUIDE,
-  ].join(" "),
+  description:
+    "Render an HTML/Markdown page and return a PNG screenshot, contentHeight, and console output. Call preview_page({ guide: true }) for full CSS theme vars, CDN, layout, and image rules without rendering.",
   parameters: PreviewPageParameters,
   success: Schema.Struct({}),
 })

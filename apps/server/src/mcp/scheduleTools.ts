@@ -112,22 +112,22 @@ export const AgentScheduleCadenceInput = Schema.Struct({
   kind: Schema.Literals(["manual", "once", "hourly", "daily", "weekdays", "weekly", "custom"]),
   date: Schema.optionalKey(
     ScheduledTaskDate.annotate({
-      description: 'For kind "once": "YYYY-MM-DD" (schedule_list gives the date and time now).',
+      description: "once: YYYY-MM-DD (schedule_list gives local time).",
     }),
   ),
   time: Schema.optionalKey(
     ScheduledTaskClock.annotate({
-      description: 'For kind "once", "daily", "weekdays", or "weekly".',
+      description: "once/daily/weekdays/weekly.",
     }),
   ),
   minute: Schema.optionalKey(
     Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 59 })).annotate({
-      description: 'For kind "hourly": minute past the hour (0-59).',
+      description: "hourly: 0-59.",
     }),
   ),
   weekday: Schema.optionalKey(
     Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 6 })).annotate({
-      description: 'For kind "weekly": 0 (Sunday) to 6 (Saturday).',
+      description: "weekly: 0=Sun..6=Sat.",
     }),
   ),
   cron: Schema.optionalKey(
@@ -135,20 +135,18 @@ export const AgentScheduleCadenceInput = Schema.Struct({
     // (transformation schemas like TrimmedNonEmptyString drop annotations on the
     // encoded JSON Schema side). parseScheduleCadence validates TrimmedNonEmptyString.
     Schema.String.annotate({
-      description:
-        'For kind "custom": 5-field cron expression (minute hour day-of-month month day-of-week).',
+      description: "custom: 5-field cron.",
     }),
   ),
 });
 export type AgentScheduleCadenceInput = typeof AgentScheduleCadenceInput.Type;
 
 const CadenceParameter = AgentScheduleCadenceInput.annotate({
-  description:
-    'When it runs, in its time zone ("once" runs once then marks the task done; "manual" runs only when started).',
+  description: "Schedule in task time zone.",
 });
 
 const TimeZoneParameter = Schema.String.annotate({
-  description: 'An IANA time zone such as "Europe/Madrid". Leave out for this computer\'s own.',
+  description: 'IANA zone (e.g. "Europe/Madrid"); omit for local.',
 });
 
 const changesSchedules = <T extends Tool.Any>(tool: T): T =>
@@ -160,7 +158,7 @@ const changesSchedules = <T extends Tool.Any>(tool: T): T =>
 export const ScheduleListTool = loadedOnDemand(
   Tool.make("schedule_list", {
     description:
-      "This project's scheduled tasks on this computer: each one's id, name, schedule, status (active, paused, done for a one-time task that ran, or error with why), next run, last run and its instructions, and the date and time now on this computer. Scheduled tasks start threads at set times while Threadlines is running on this computer.",
+      "List this project's scheduled tasks on this computer (id, name, schedule, status, next/last run, prompt) plus current local date and time.",
     // No `parameters`: Tool.make's default lists as an empty object. An empty
     // `Schema.Struct({})` lists as "object or array", and Claude then rejects
     // the whole room endpoint's tool list.
@@ -176,29 +174,24 @@ export const ScheduleCreateTool = loadedOnDemand(
   changesSchedules(
     Tool.make("schedule_create", {
       description:
-        "Create a scheduled task in this project. Use it whenever the user wants work done later or on a schedule: the task shows on Threadlines' Scheduled page, where the user manages it. At each scheduled time it starts a new thread with `prompt` as its first message (each run sees only the prompt, so make it self-contained), or with `each_run: \"this_thread\"` sends it to this thread as a follow-up. Runs use your model and reasoning unless `agent` names another (a model already in this room runs at the reasoning the user set for it there), and your current access, never more. It runs while Threadlines is running on this computer; a time missed while it was off or asleep gets one catch-up run. Depending on the user's settings the task is created at once or a card asks the user first (`asked_user`): tell the user it waits for their OK, and you'll hear their answer at your next turn.",
+        'Create a scheduled task on the Scheduled page. Runs start a new thread with self-contained `prompt` (or follow up here with `each_run: "this_thread"`), using your model/access unless `agent` is set (1 catch-up if missed). May return `asked_user`; tell the user if awaiting approval.',
       parameters: Schema.Struct({
-        name: Schema.String.annotate({ description: "A short name for the task." }),
-        prompt: Schema.String.annotate({ description: "What each run should do." }),
+        name: Schema.String,
+        prompt: Schema.String,
         schedule: CadenceParameter,
-        time_zone: Schema.optional(TimeZoneParameter),
-        each_run: Schema.optional(
-          Schema.Literals(["new_thread", "this_thread"]).annotate({
-            description: 'Default "new_thread".',
-          }),
-        ),
-        runs_in: Schema.optional(
+        time_zone: Schema.optionalKey(TimeZoneParameter),
+        each_run: Schema.optionalKey(Schema.Literals(["new_thread", "this_thread"])),
+        runs_in: Schema.optionalKey(
           Schema.Literals(["local", "worktree"]).annotate({
-            description:
-              'Where a new thread works: "local", the project folder as it is (the default), or "worktree", a new git worktree for each run.',
+            description: 'Default "local" or "worktree" per run.',
           }),
         ),
-        agent: Schema.optional(
+        agent: Schema.optionalKey(
           Schema.Struct({
-            instanceId: Schema.String.annotate({ description: "From thread_agents." }),
-            model: Schema.String.annotate({ description: "From thread_agents." }),
-            reasoning: Schema.optional(reasoningParameter("thread_agents", ROOM_REASONING)),
-          }),
+            instanceId: Schema.String,
+            model: Schema.String,
+            reasoning: Schema.optionalKey(reasoningParameter("thread_agents", ROOM_REASONING)),
+          }).annotate({ description: "From thread_agents (omit for yours)." }),
         ),
       }),
       success: ScheduleChangeResult,
@@ -210,16 +203,16 @@ export const ScheduleUpdateTool = loadedOnDemand(
   changesSchedules(
     Tool.make("schedule_update", {
       description:
-        "Change one of this project's scheduled tasks (an id from schedule_list): its name, instructions, schedule, time zone or where its threads work, or pause and resume it with `paused`. Fields left out stay as they are. Depending on the user's settings the change is made at once or a card asks the user first (`asked_user`): tell the user it waits for their OK, and you'll hear their answer at your next turn.",
+        "Update, pause, or resume a scheduled task (id from schedule_list). Omitted fields stay unchanged. May return `asked_user` for approval.",
       parameters: Schema.Struct({
-        id: Schema.String.annotate({ description: "The task's id, from schedule_list." }),
-        name: Schema.optional(Schema.String),
-        prompt: Schema.optional(Schema.String),
-        schedule: Schema.optional(CadenceParameter),
-        time_zone: Schema.optional(TimeZoneParameter),
-        runs_in: Schema.optional(Schema.Literals(["local", "worktree"])),
-        paused: Schema.optional(
-          Schema.Boolean.annotate({ description: "true pauses it, false resumes it." }),
+        id: Schema.String.annotate({ description: "Task id from schedule_list." }),
+        name: Schema.optionalKey(Schema.String),
+        prompt: Schema.optionalKey(Schema.String),
+        schedule: Schema.optionalKey(CadenceParameter),
+        time_zone: Schema.optionalKey(TimeZoneParameter),
+        runs_in: Schema.optionalKey(Schema.Literals(["local", "worktree"])),
+        paused: Schema.optionalKey(
+          Schema.Boolean.annotate({ description: "true pauses, false resumes." }),
         ),
       }),
       success: ScheduleChangeResult,
@@ -230,11 +223,11 @@ export const ScheduleUpdateTool = loadedOnDemand(
 export const ScheduledRunFinishTool = changesSchedules(
   Tool.make("scheduled_run_finish", {
     description:
-      "This thread is a scheduled task's run. When you are done, say whether there was anything worth the user's attention: `nothing_to_report: true` files this thread away as read when your turn ends, so a quiet run doesn't wait in the user's inbox; `summary` is one line for the task's history. Only from this run's own turn.",
+      "Record whether this scheduled run found anything worth attention (`nothing_to_report: true` files it away as read when your turn ends) plus a one-line `summary`.",
     parameters: Schema.Struct({
       nothing_to_report: Schema.Boolean,
-      summary: Schema.optional(
-        Schema.String.annotate({ description: "One line on what this run found or did." }),
+      summary: Schema.optionalKey(
+        Schema.String.annotate({ description: "One-line summary for task history." }),
       ),
     }),
     success: ScheduledRunFinishResult,

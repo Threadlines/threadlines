@@ -740,6 +740,107 @@ describe("MCP endpoints", () => {
     expect(preview.content.map((block) => block.type)).toEqual(["text", "image", "image"]);
   });
 
+  it("returns the page authoring guide from preview_page({ guide: true })", async () => {
+    const result = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const base = yield* serve(
+            McpPagesServer.layer.pipe(
+              Layer.provide(
+                Layer.mock(AgentPages)({
+                  assetsDirOf: () => null,
+                  preview: (_scope, input) =>
+                    Effect.succeed(
+                      input.guide === true
+                        ? { outcome: "guide", text: "CSS vars: --background, --foreground" }
+                        : { outcome: "refused", detail: "expected guide" },
+                    ),
+                }),
+              ),
+            ),
+          );
+          const credential = yield* mcpSessionRegistry.credentialFor({
+            sessionKey: THREAD,
+            browser: false,
+            room: false,
+            pages: true,
+          });
+          const res = yield* Effect.promise(() =>
+            callTool(`${base}/mcp/pages`, credential.token, "preview_page", { guide: true }),
+          );
+          yield* mcpSessionRegistry.revoke(THREAD, credential.generation);
+          return res;
+        }),
+      ).pipe(onLoopback),
+    );
+
+    expect(result.isError).toBe(false);
+    expect(result.content).toEqual([
+      { type: "text", text: "CSS vars: --background, --foreground" },
+    ]);
+  });
+
+  it("validates browser_click target has exactly one selector key before forwarding", async () => {
+    const forwarded: Array<unknown> = [];
+    const { empty, multi, valid } = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const base = yield* serve(
+            McpHttpServer.layer.pipe(
+              Layer.provide(
+                Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({
+                  invoke: ({ input }) =>
+                    Effect.sync(() => {
+                      forwarded.push(input);
+                      return {
+                        tabId: "tab-1",
+                        url: "http://localhost:3000",
+                        title: "App",
+                        loading: false,
+                        width: 800,
+                        height: 600,
+                      };
+                    }),
+                }),
+              ),
+              Layer.provide(
+                Layer.succeed(ProjectionSnapshotQuery, {
+                  getThreadShellById: () => Effect.succeed(Option.none()),
+                  getThreadDetailById: () => Effect.succeed(Option.none()),
+                } as never),
+              ),
+            ),
+          );
+          const credential = yield* mcpSessionRegistry.credentialFor({
+            sessionKey: THREAD,
+            browser: true,
+            room: false,
+            pages: false,
+          });
+          const url = `${base}/mcp`;
+          const empty = yield* Effect.promise(() =>
+            callTool(url, credential.token, "browser_click", { target: {} }),
+          );
+          const multi = yield* Effect.promise(() =>
+            callTool(url, credential.token, "browser_click", {
+              target: { ref: "e1", text: "Save" },
+            }),
+          );
+          const valid = yield* Effect.promise(() =>
+            callTool(url, credential.token, "browser_click", { target: { ref: "e1" } }),
+          );
+          yield* mcpSessionRegistry.revoke(THREAD, credential.generation);
+          return { empty, multi, valid };
+        }),
+      ).pipe(onLoopback),
+    );
+
+    expect(empty.isError).toBe(true);
+    expect(multi.isError).toBe(true);
+    expect(valid.isError).toBe(false);
+    expect(forwarded).toEqual([{ target: { ref: "e1" } }]);
+  });
+
   /**
    * Room asks wait minutes for an answer inside a tool call, and a request is
    * stopped only when its last waiter leaves. That needs the HTTP server to

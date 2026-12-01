@@ -25,13 +25,11 @@ export type AppGuideResult = typeof AppGuideResult.Type;
 
 export const AppGuideTool = Tool.make(GUIDE_TOOL_NAME, {
   description:
-    'Threadlines\' guide to itself, the app you are running in. Use it before answering any question about Threadlines from memory or the web: where a setting or page is, how a feature works (threads, worktrees, access levels, rooms, threads agents start, linked computers in Fleet, phones, scheduled tasks, outside agents, providers, plugins and skills, the browser panel), or why one of your Threadlines tools said no. `query` takes plain words ("link my windows pc", "turn off agent pages"); `topic` reads one topic; neither lists the pages and topics. Answers give each place\'s path as the screen shows it, what it does, its current value on this computer when the server can see it, and a markdown link: put those links in your reply, and the user can click straight to the place. The guide says which settings you may change for the user with settings_change (they accept a card); for the rest, give them the link.',
+    "Guide to Threadlines itself (settings, pages, features, worktrees, rooms, Fleet, schedules, browser panel, why a tool said no). Call before answering Threadlines questions from memory. Pass `query` (plain words), `topic` (topic id), or neither to list topics. Include returned markdown links in your reply; only settings marked agent-changeable can use settings_change.",
   parameters: Schema.Struct({
-    query: Schema.optional(
-      Schema.String.annotate({ description: "What the user asked about, in plain words." }),
-    ),
-    topic: Schema.optional(
-      Schema.String.annotate({ description: "A topic id from the guide's list." }),
+    query: Schema.optionalKey(Schema.String.annotate({ description: "Plain-word query." })),
+    topic: Schema.optionalKey(
+      Schema.String.annotate({ description: "Topic id from the guide list." }),
     ),
   }),
   success: AppGuideResult,

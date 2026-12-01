@@ -538,14 +538,14 @@ export const DeviceToolListResult = Schema.Struct({
 export type DeviceToolListResult = typeof DeviceToolListResult.Type;
 
 export const DeviceToolOpenInput = Schema.Struct({
-  deviceId: Schema.optional(
+  deviceId: Schema.optionalKey(
     DeviceId.annotate({
-      description: "Device id from `device_list`. Default: the booted or last used device.",
+      description: "Device id from `device_list` (default: booted or last used).",
     }),
   ),
-  platform: Schema.optional(
+  platform: Schema.optionalKey(
     DevicePlatform.annotate({
-      description: "Needed with no `deviceId` when both platforms exist.",
+      description: "Needed without `deviceId` when both platforms exist.",
     }),
   ),
 });
@@ -563,8 +563,8 @@ export const DeviceToolOpenResult = Schema.Struct({
 export type DeviceToolOpenResult = typeof DeviceToolOpenResult.Type;
 
 export const DeviceToolTargetInput = Schema.Struct({
-  deviceId: Schema.optional(
-    DeviceId.annotate({ description: "Device. Default: the last one opened here." }),
+  deviceId: Schema.optionalKey(
+    DeviceId.annotate({ description: "Device id (default: last opened here)." }),
   ),
 });
 export type DeviceToolTargetInput = typeof DeviceToolTargetInput.Type;
@@ -581,11 +581,11 @@ export const DeviceToolScreenshotResult = Schema.Struct({
 export type DeviceToolScreenshotResult = typeof DeviceToolScreenshotResult.Type;
 
 export const DeviceToolCloseInput = Schema.Struct({
-  deviceId: Schema.optional(
-    DeviceId.annotate({ description: "Device to close. None: close all here." }),
+  deviceId: Schema.optionalKey(
+    DeviceId.annotate({ description: "Device to close (omit to close all)." }),
   ),
-  shutdown: Schema.optional(
-    Schema.Boolean.annotate({ description: "Also turn it off. Default false." }),
+  shutdown: Schema.optionalKey(
+    Schema.Boolean.annotate({ description: "Also power it off (default false)." }),
   ),
 });
 export type DeviceToolCloseInput = typeof DeviceToolCloseInput.Type;
