@@ -20,6 +20,7 @@ import { AlertAssistantsToolkit } from "../mcp/alertAssistantsTools.ts";
 import { ProjectNoteToolkit } from "../mcp/projectNoteTools.ts";
 import { BrowserScreenshotToolkit, BrowserStandardToolkit } from "../mcp/browserTools.ts";
 import { AskUserToRunTool } from "../mcp/commandTools.ts";
+import { DEVICE_TOOLS } from "../mcp/deviceTools.ts";
 import { GuideToolkit } from "../mcp/guideTools.ts";
 import { PreviewPageTool, ShowPageTool } from "../mcp/pageTools.ts";
 import { roomToolsFor } from "../mcp/roomToolAccess.ts";
@@ -73,6 +74,15 @@ const threadTools: ReadonlyArray<Tool.Any> = [
 ].filter((tool) => tool.name !== "scheduled_run_finish");
 
 /** The fields of a definition the model reads. Annotations are protocol metadata. */
+const toolDefinitionBytes = (tool: Tool.Any) =>
+  utf8Bytes(
+    JSON.stringify({
+      name: tool.name,
+      description: Tool.getDescription(tool),
+      inputSchema: Tool.getJsonSchema(tool),
+    }),
+  );
+
 const definitionBytes = (tools: ReadonlyArray<Tool.Any>) =>
   utf8Bytes(
     JSON.stringify(
@@ -83,6 +93,13 @@ const definitionBytes = (tools: ReadonlyArray<Tool.Any>) =>
       })),
     ),
   );
+
+/**
+ * Antigravity CLI forces session MCP tools eager and evicts the largest tools
+ * first when customizations exceed its 20,000-token budget. Keeping every
+ * individual tool compact protects core tools from getting dropped first.
+ */
+const MAX_SINGLE_TOOL_DEFINITION_BYTES = 2048;
 
 it("what a Claude thread is sent on every request matches the committed budget", () => {
   const upFront = threadTools.filter(isLoadedUpFront);
@@ -110,10 +127,21 @@ it("what a Claude thread is sent on every request matches the committed budget",
     upFrontToolDefinitionBytes: definitionBytes(upFront),
     // Listed by name; Claude Code loads one when the model looks it up.
     onDemandToolDefinitionBytes: definitionBytes(onDemand),
+    // Separate MCP server attached when device access is enabled.
+    deviceToolDefinitionBytes: definitionBytes(DEVICE_TOOLS),
   };
 
   expect(
     measured,
     "Set agentContextBudget.json to the measured values, and say in the pull request why the change is worth its size.",
   ).toEqual(budget);
+});
+
+it("keeps every Threadlines MCP tool definition under the per-tool size ceiling", () => {
+  for (const tool of [...threadTools, ...DEVICE_TOOLS]) {
+    expect(
+      toolDefinitionBytes(tool),
+      `${tool.name} exceeds ${MAX_SINGLE_TOOL_DEFINITION_BYTES} bytes; trim its description or move long guides behind a guide: true parameter.`,
+    ).toBeLessThanOrEqual(MAX_SINGLE_TOOL_DEFINITION_BYTES);
+  }
 });

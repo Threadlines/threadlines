@@ -17,5 +17,6 @@
     "show_page"
   ],
   "upFrontToolDefinitionBytes": 8457,
-  "onDemandToolDefinitionBytes": 21989
+  "onDemandToolDefinitionBytes": 21989,
+  "deviceToolDefinitionBytes": 1448
 }

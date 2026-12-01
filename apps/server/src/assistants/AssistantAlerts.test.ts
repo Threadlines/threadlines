@@ -417,6 +417,26 @@ it.layer(NodeServices.layer)("AssistantAlerts", (it) => {
     }),
   );
 
+  it.effect(
+    "hasReceivers reflects whether an enabled thread.finished target matches the project",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness;
+        const { alerts, stop } = yield* harness.boot;
+        assert.strictEqual(yield* alerts.hasReceivers(PROJECT), false);
+
+        const targetId = yield* createTarget(alerts);
+        assert.strictEqual(yield* alerts.hasReceivers(PROJECT), true);
+
+        yield* alerts.setOn({ targetId, on: false });
+        assert.strictEqual(yield* alerts.hasReceivers(PROJECT), false);
+
+        yield* alerts.setOn({ targetId, on: true });
+        assert.strictEqual(yield* alerts.hasReceivers(PROJECT), true);
+        yield* stop;
+      }),
+  );
+
   it.effect("signs as Standard Webhooks' test vector says", () =>
     Effect.sync(() => {
       assert.strictEqual(

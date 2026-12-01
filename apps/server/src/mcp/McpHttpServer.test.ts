@@ -12,10 +12,13 @@ import type * as NetAddress from "effect/net/NetAddress";
 import * as NodeHttp from "node:http";
 import { describe, expect, it } from "vite-plus/test";
 
+import { AssistantAlerts, type AssistantAlertsShape } from "../assistants/AssistantAlerts.ts";
 import { CommandRuns } from "../commandRuns/CommandRuns.ts";
 import { DeviceService } from "../device/DeviceService.ts";
+import { ComputerLinkRepository } from "../links/ComputerLinkRepository.ts";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
+import { ProjectContext } from "../projectContext/ProjectContext.ts";
 import * as PreviewAutomationBroker from "../preview/PreviewAutomationBroker.ts";
 import { ProviderRegistry } from "../provider/Services/ProviderRegistry.ts";
 import { ProviderService } from "../provider/Services/ProviderService.ts";
@@ -37,10 +40,16 @@ import { ROOM_TOOL_NAMES } from "./roomToolAccess.ts";
 import { ConnectToolkit } from "../outsideAgents/connectTools.ts";
 import { BrowserScreenshotToolkit, BrowserStandardToolkit } from "./browserTools.ts";
 import { AskUserToRunTool } from "./commandTools.ts";
+import { DEVICE_TOOLS } from "./deviceTools.ts";
+import { GuideToolkit } from "./guideTools.ts";
+import { ProjectNoteToolkit } from "./projectNoteTools.ts";
+import { SecretRequestToolkit } from "./secretRequestTools.ts";
+import { SettingsChangeToolkit } from "./settingsChangeTools.ts";
+import { AlertAssistantsToolkit } from "./alertAssistantsTools.ts";
 import { AgentPages } from "../pages/AgentPages.ts";
 import * as McpPagesServer from "./McpPagesServer.ts";
 import { CLAUDE_PAGE_TOOL_IDS, PreviewPageTool, ShowPageTool } from "./pageTools.ts";
-import { PreviewThemeTool, ShowThemeTool } from "./themeTools.ts";
+import { FindVsCodeThemeTool, PreviewThemeTool, ShowThemeTool } from "./themeTools.ts";
 import { RoomToolkit } from "./roomTools.ts";
 import { ScheduleToolkit } from "./scheduleTools.ts";
 import { ThreadToolkit } from "./threadTools.ts";
@@ -210,6 +219,7 @@ const roomServerStubs = (
   settings?: Parameters<typeof ServerSettingsService.layerTest>[0],
   thread: object = ROOM_THREAD,
   secretScrubber: SecretScrubberShape = makeSecretScrubber(),
+  project: object | null = null,
 ) =>
   Layer.mergeAll(
     Layer.succeed(OrchestrationEngineService, {
@@ -222,6 +232,7 @@ const roomServerStubs = (
     Layer.succeed(ProjectionSnapshotQuery, {
       getThreadDetailById: () => Effect.succeed(Option.some(thread)),
       getThreadShellById: () => Effect.succeed(Option.some(thread)),
+      getProjectShellById: () => Effect.succeed(Option.fromNullishOr(project)),
     } as never),
     Layer.succeed(ProviderRegistry, { getProviders: Effect.succeed([]) } as never),
     Layer.succeed(ProviderService, { listSessions: () => Effect.succeed([]) } as never),
@@ -626,6 +637,100 @@ describe("MCP endpoints", () => {
     );
   });
 
+  it("hides thread_move, alert_assistants, and project_note_read when prerequisites are absent, and lists them when present", async () => {
+    const projectThread = {
+      ...ROOM_THREAD,
+      projectId: "project-1",
+      runtimeMode: "full-access",
+    };
+    const listWith = async (opts: {
+      readonly linked: boolean;
+      readonly receivers: boolean;
+      readonly notes: boolean;
+      readonly generalChat?: boolean;
+    }) =>
+      Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            let notesAvailable = opts.notes;
+            const base = yield* serve(
+              McpRoomServer.layer.pipe(
+                Layer.provide(
+                  Layer.mergeAll(
+                    roomServerStubs(
+                      undefined,
+                      projectThread,
+                      undefined,
+                      opts.generalChat ? { id: "project-1", kind: "general-chat" } : null,
+                    ),
+                    Layer.succeed(ComputerLinkRepository, {
+                      list: Effect.succeed(
+                        opts.linked ? [{ state: "active" }] : [{ state: "revoked" }],
+                      ),
+                    } as never),
+                    Layer.succeed(AssistantAlerts, {
+                      hasReceivers: () => Effect.succeed(opts.receivers),
+                    } as unknown as AssistantAlertsShape),
+                    Layer.succeed(ProjectContext, {
+                      agentNotes: () =>
+                        Effect.sync(() => (notesAvailable ? [{ title: "Test note" }] : [])),
+                    } as never),
+                  ),
+                ),
+              ),
+            );
+            const main = yield* mcpSessionRegistry.credentialFor({
+              sessionKey: THREAD,
+              browser: true,
+              room: true,
+            });
+            const listed = yield* Effect.promise(() => listTools(`${base}/mcp/room`, main.token));
+            // Flip notes on and make an ordinary tool call: it must not
+            // overwrite the recorded `tools/list` scope.
+            notesAvailable = true;
+            yield* Effect.promise(() => callTool(`${base}/mcp/room`, main.token, "app_guide"));
+            const scope = yield* mcpSessionRegistry.lastListedRoomScope(THREAD);
+            yield* mcpSessionRegistry.revoke(THREAD, main.generation);
+            return { tools: "tools" in listed ? listed.tools : [], scope };
+          }),
+        ).pipe(onLoopback),
+      );
+
+    const absent = await listWith({ linked: false, receivers: false, notes: false });
+    expect(absent.tools).not.toContain("thread_move");
+    expect(absent.tools).not.toContain("alert_assistants");
+    expect(absent.tools).not.toContain("project_note_read");
+    expect(absent.tools).toContain("thread_start");
+    expect(absent.tools).toContain("app_guide");
+    expect(absent.scope).toMatchObject({
+      hasLinkedComputers: false,
+      hasAssistantReceivers: false,
+      hasProjectNotes: false,
+    });
+
+    const generalChat = await listWith({
+      linked: false,
+      receivers: true,
+      notes: false,
+      generalChat: true,
+    });
+    expect(generalChat.tools).not.toContain("alert_assistants");
+    expect(generalChat.scope).toMatchObject({
+      hasAssistantReceivers: false,
+      hasProjectNotes: false,
+    });
+
+    const present = await listWith({ linked: true, receivers: true, notes: true });
+    expect(present.tools).toContain("thread_move");
+    expect(present.tools).toContain("alert_assistants");
+    expect(present.tools).toContain("project_note_read");
+    expect(present.scope).toMatchObject({
+      hasLinkedComputers: true,
+      hasAssistantReceivers: true,
+      hasProjectNotes: true,
+    });
+  });
+
   it("answers a screenshot with a picture of the type the browser sent", async () => {
     // A few bytes of JPEG header are enough: the server carries them, it does not decode them.
     const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]).toString("base64");
@@ -1014,17 +1119,143 @@ describe("tool input schemas", () => {
       ...Object.values(ThreadToolkit.tools),
       ...Object.values(RoomToolkit.tools),
       ...Object.values(ScheduleToolkit.tools),
+      ...Object.values(GuideToolkit.tools),
+      ...Object.values(SettingsChangeToolkit.tools),
+      ...Object.values(SecretRequestToolkit.tools),
+      ...Object.values(AlertAssistantsToolkit.tools),
+      ...Object.values(ProjectNoteToolkit.tools),
       ...Object.values(BrowserStandardToolkit.tools),
       ...Object.values(BrowserScreenshotToolkit.tools),
       ...Object.values(ConnectToolkit.tools),
+      ...DEVICE_TOOLS,
       AskUserToRunTool,
       ShowPageTool,
       PreviewPageTool,
       ShowThemeTool,
       PreviewThemeTool,
+      FindVsCodeThemeTool,
     ];
     for (const tool of tools) {
       expect(Tool.getJsonSchema(tool).type, tool.name).toBe("object");
     }
+  });
+
+  // `Schema.optional` wraps properties in `anyOf: [T, { type: "null" }]` and
+  // `Schema.Number` wraps numbers in `anyOf: [number, Infinity/NaN]`, which
+  // bloats tool schemas and causes providers that strip `anyOf` (Antigravity)
+  // to drop the field's type and description. Use `Schema.optionalKey` and
+  // `Schema.Finite` (or `Schema.Int`) instead.
+  it("avoids Schema.optional null-union and Schema.Number Infinity/NaN bloat on Threadlines MCP tool inputs", () => {
+    const tools: ReadonlyArray<Tool.Any> = [
+      ...Object.values(ThreadToolkit.tools),
+      ...Object.values(RoomToolkit.tools),
+      ...Object.values(ScheduleToolkit.tools),
+      ...Object.values(GuideToolkit.tools),
+      ...Object.values(SettingsChangeToolkit.tools),
+      ...Object.values(SecretRequestToolkit.tools),
+      ...Object.values(AlertAssistantsToolkit.tools),
+      ...Object.values(ProjectNoteToolkit.tools),
+      ...Object.values(BrowserStandardToolkit.tools),
+      ...Object.values(BrowserScreenshotToolkit.tools),
+      ...DEVICE_TOOLS,
+      AskUserToRunTool,
+      ShowPageTool,
+      PreviewPageTool,
+      ShowThemeTool,
+      PreviewThemeTool,
+      FindVsCodeThemeTool,
+    ];
+    // Explicitly nullable parameters (null has distinct runtime semantics).
+    const allowedNullablePaths = new Set(["browser_resize.width", "browser_resize.height"]);
+    const walk = (node: unknown, path: string) => {
+      if (!node || typeof node !== "object") return;
+      const obj = node as Record<string, unknown>;
+      if (Array.isArray(obj.anyOf)) {
+        const hasNull = obj.anyOf.some(
+          (branch) =>
+            typeof branch === "object" &&
+            branch !== null &&
+            (branch as { type?: unknown }).type === "null",
+        );
+        if (hasNull && !allowedNullablePaths.has(path)) {
+          throw new Error(
+            `${path} emits anyOf with null; use Schema.optionalKey instead of Schema.optional`,
+          );
+        }
+        const hasInfinity = obj.anyOf.some(
+          (branch) =>
+            typeof branch === "object" &&
+            branch !== null &&
+            Array.isArray((branch as { enum?: unknown }).enum) &&
+            (branch as { enum: Array<unknown> }).enum.includes("Infinity"),
+        );
+        if (hasInfinity) {
+          throw new Error(
+            `${path} emits Infinity/NaN enum; use Schema.Finite instead of Schema.Number`,
+          );
+        }
+        for (const branch of obj.anyOf) walk(branch, path);
+      }
+      if (obj.properties && typeof obj.properties === "object") {
+        for (const [key, value] of Object.entries(obj.properties as Record<string, unknown>)) {
+          walk(value, `${path}.${key}`);
+        }
+      }
+      if (obj.additionalProperties && typeof obj.additionalProperties === "object") {
+        walk(obj.additionalProperties, `${path}.*`);
+      }
+      if (obj.patternProperties && typeof obj.patternProperties === "object") {
+        for (const [pattern, value] of Object.entries(
+          obj.patternProperties as Record<string, unknown>,
+        )) {
+          walk(value, `${path}[${pattern}]`);
+        }
+      }
+      if (obj.items) walk(obj.items, `${path}[]`);
+      if (Array.isArray(obj.prefixItems)) {
+        for (const [index, item] of obj.prefixItems.entries()) {
+          walk(item, `${path}[${index}]`);
+        }
+      }
+      for (const keyword of ["oneOf", "allOf"] as const) {
+        if (Array.isArray(obj[keyword])) {
+          for (const branch of obj[keyword]) walk(branch, path);
+        }
+      }
+      for (const defsKey of ["$defs", "definitions"] as const) {
+        if (obj[defsKey] && typeof obj[defsKey] === "object") {
+          for (const [name, value] of Object.entries(obj[defsKey] as Record<string, unknown>)) {
+            walk(value, `${path}.${defsKey}.${name}`);
+          }
+        }
+      }
+    };
+    for (const tool of tools) {
+      walk(Tool.getJsonSchema(tool), tool.name);
+    }
+
+    // Negative fixtures: ensure nested record values and `$defs` are checked.
+    const badRecordTool = Tool.make("bad_record", {
+      parameters: Schema.Struct({
+        counts: Schema.Record(Schema.String, Schema.Number),
+      }),
+      success: Schema.Void,
+    });
+    expect(() => walk(Tool.getJsonSchema(badRecordTool), "bad_record")).toThrow(
+      /Infinity\/NaN enum/,
+    );
+    expect(() =>
+      walk(
+        {
+          type: "object",
+          $defs: {
+            Nested: {
+              anyOf: [{ type: "string" }, { type: "null" }],
+            },
+          },
+        },
+        "bad_defs",
+      ),
+    ).toThrow(/anyOf with null/);
   });
 });

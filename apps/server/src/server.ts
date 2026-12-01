@@ -116,6 +116,7 @@ import { AssistantMcpServerLive } from "./assistants/AssistantMcpServer.ts";
 import { OtherComputersLive } from "./outsideAgents/OtherComputers.ts";
 import { OutsideToolRunnerLive } from "./outsideAgents/OutsideToolRunner.ts";
 import { AssistantRelayLive } from "./assistants/AssistantRelayLive.ts";
+import { AssistantAlertRepositoryLive } from "./assistants/AssistantAlertRepository.ts";
 import { AssistantAlertsLive } from "./assistants/AssistantAlertsLive.ts";
 import { AssistantEventsLive } from "./assistants/AssistantEventsLive.ts";
 import { AssistantsLive } from "./assistants/AssistantsLive.ts";
@@ -750,6 +751,7 @@ const RuntimeCoreDependenciesLive = ReactorLayerLive.pipe(
       DictationLive,
       RelayLayerLive,
       OutsideAgentsLayerLive,
+      AssistantAlertRepositoryLive,
     ),
   ),
   Layer.provideMerge(PersistenceLayerLive),

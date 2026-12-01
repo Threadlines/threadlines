@@ -3052,7 +3052,11 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               resumedNewestPosition,
               projectBriefHash,
             ),
-            ...(roomToolsRequested ? { roomTools: roomToolsAttached } : {}),
+            ...(roomToolsRequested
+              ? { roomTools: roomToolsAttached }
+              : roomGrant.attach && !roomToolsAttached
+                ? { roomTools: false }
+                : {}),
             ...(resumeFailure !== undefined ? { resumeFailed: true } : {}),
             createdAt: now,
             updatedAt: now,
