@@ -1,12 +1,10 @@
 /**
  * A workflow run in the Agents tab: what the chat's run card opens.
  *
- * The header is threaded like an agent's: a nav row (back to Agents, and Stop
- * while it runs or Save as command once it ended), then the run's name and
- * status on a thread that starts at the workflow icon and runs on behind the
- * tabs into the tab below. Agents fans each phase out from that thread, one
- * lane per agent (workflowStrandGeometry.ts); Timeline maps the run against
- * time; Script and Result show the run's files.
+ * Header with back button, Stop (or Save as command once settled), run title,
+ * segmented phase progress bar, and quiet stats group. Below the underline
+ * tabs: Agents renders each phase as a quiet group, Timeline maps agents on
+ * full-width stacked bars, and Script/Result show the run's files.
  *
  * An agent's transcript is read from the run's own folder, through the run's
  * owner (workflowRunClient), so a run stays readable after a restart.
@@ -18,8 +16,14 @@ import type {
   WorkflowAgent,
 } from "@threadlines/contracts";
 import { countWorkflowAgents } from "@threadlines/shared/workflowRuns";
-import { ChevronLeftIcon, SquareIcon, WorkflowIcon } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  ChevronDownIcon,
+  ChevronLeftIcon,
+  ChevronUpIcon,
+  SquareIcon,
+  WorkflowIcon,
+} from "lucide-react";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 
 import { formatTokenCount } from "~/lib/formatTokenCount";
 import { cn } from "~/lib/utils";
@@ -28,12 +32,18 @@ import { formatDuration } from "../../session-logic";
 import { Button } from "../ui/button";
 import { moveBetweenTabs } from "../ui/page-tabs";
 import { TickingText } from "../ui/TickingText";
-import { layoutStops, type StrandNodeState } from "./agentsStrandGeometry";
-import { StrandArt, StrandNodeShape, useStrandLayout } from "./StrandArt";
+import {
+  AgentSectionHeading,
+  AgentStatusDot,
+  GROUP_ROW_DIVIDER_CLASS,
+  RowLeadSlot,
+  WorkflowPhaseBar,
+  type AgentStatusKind,
+} from "./AgentStatusPrimitives";
+import { FactsGroup } from "./FactsGroup";
 import { SubagentTranscript, type SubagentTranscriptPageReader } from "./SubagentTranscript";
 import type { WorkflowRunViewTab } from "./WorkflowRunCard";
 import { WorkflowRunFileView } from "./WorkflowRunFiles";
-import { FactsGroup } from "./FactsGroup";
 import { WorkflowRunTimeline } from "./WorkflowRunTimeline";
 import { WorkflowSaveDialog } from "./WorkflowSaveDialog";
 import { readWorkflowAgentTranscriptPage } from "./workflowRunClient";
@@ -56,14 +66,6 @@ import {
   workflowRunTitle,
   type WorkflowTone,
 } from "./workflowRunView";
-import {
-  fanGapHeight,
-  fanLanes,
-  fanTextInset,
-  fanTieBackCount,
-  layoutWorkflowFan,
-  type FanRow,
-} from "./workflowStrandGeometry";
 
 const TABS: ReadonlyArray<{ readonly id: WorkflowRunViewTab; readonly label: string }> = [
   { id: "agents", label: "Agents" },
@@ -78,9 +80,6 @@ const TONE_CLASS: Readonly<Record<WorkflowTone, string>> = {
   error: "text-destructive-foreground",
   muted: "text-muted-foreground",
 };
-
-/** The thread behind the header and the tabs, at the trunk's x. */
-const THREAD_LINE_CLASS = "absolute left-[13px] w-[2px] rounded-[1px] bg-(--agent-line)";
 
 function agentRunMs(agent: WorkflowAgent, nowMs: number): number | null {
   if (agent.startedAt === undefined) return null;
@@ -112,88 +111,58 @@ function AgentDuration({
 }
 
 /* ------------------------------------------------------------------------ */
-/* Agents: the fan                                                           */
+/* Agents: quiet phase groups                                                */
 /* ------------------------------------------------------------------------ */
 
-interface FanSection {
+interface PhaseSection {
   readonly key: string;
   readonly title: string;
   readonly meta: string;
-  readonly state: StrandNodeState;
+  readonly state: AgentStatusKind;
   readonly agents: ReadonlyArray<WorkflowAgent>;
   readonly shown: ReadonlyArray<WorkflowAgent>;
-  readonly lanes: ReadonlyArray<number>;
   readonly big: boolean;
   readonly open: boolean;
   readonly waitsOn: string | null;
-  readonly gap: number;
 }
 
-function fanRowsFromDom(
-  rows: ReadonlyArray<{ element: HTMLElement; top: number; height: number }>,
-) {
-  return rows.map((row): FanRow => ({
-    key: row.element.dataset.fanKey ?? "",
-    kind: (row.element.dataset.fanKind as FanRow["kind"] | undefined) ?? "other",
-    top: row.top,
-    height: row.height,
-    lane: Number(row.element.dataset.fanLane ?? 0),
-    started: row.element.dataset.fanStarted === "true",
-    state: (row.element.dataset.fanState as StrandNodeState | undefined) ?? "trunk",
-  }));
-}
-
-/** One bead per agent on short threads of up to 20, wrapping as the panel
- *  narrows. */
-const BEADS_PER_STRIP = 20;
-
-function FanBeads({ agents }: { readonly agents: ReadonlyArray<WorkflowAgent> }) {
-  const strips: Array<ReadonlyArray<WorkflowAgent>> = [];
-  for (let index = 0; index < agents.length; index += BEADS_PER_STRIP) {
-    strips.push(agents.slice(index, index + BEADS_PER_STRIP));
-  }
-  const done = countWorkflowAgents(agents).done;
+/** Compact progress bar summarizing a large folded phase without beads. */
+function PhaseFoldSummaryBar({ agents }: { readonly agents: ReadonlyArray<WorkflowAgent> }) {
+  const counts = countWorkflowAgents(agents);
+  const total = Math.max(1, counts.total);
+  const donePct = (counts.done / total) * 100;
+  const failedPct = (counts.failed / total) * 100;
+  const runningPct = (counts.running / total) * 100;
   return (
-    <div
-      role="img"
-      aria-label={`${done} of ${agents.length} agents done`}
-      className="flex flex-wrap gap-x-2 gap-y-1"
-      data-workflow-beads="true"
-    >
-      {strips.map((strip) => {
-        const drawing = layoutStops({
-          states: strip.map(workflowAgentNodeState),
-          pitch: 9,
-          y: 5,
-          startX: 3,
-          size: "small",
-        });
-        return (
-          <span
-            key={strip[0]?.index}
-            className="relative block h-2.5 shrink-0"
-            style={{ width: drawing.width }}
-          >
-            <StrandArt drawing={{ ...drawing, height: 10 }} width={drawing.width} />
-          </span>
-        );
-      })}
+    <div className="px-3 pt-2.5 pb-2">
+      <div
+        role="img"
+        aria-label={`${counts.done} of ${agents.length} agents done`}
+        data-workflow-phase-progress="true"
+        className="flex h-1.5 w-full overflow-hidden rounded-full bg-border"
+      >
+        {donePct > 0 ? (
+          <span className="h-full bg-muted-foreground/60" style={{ width: `${donePct}%` }} />
+        ) : null}
+        {runningPct > 0 ? (
+          <span className="h-full bg-primary-graph" style={{ width: `${runningPct}%` }} />
+        ) : null}
+        {failedPct > 0 ? (
+          <span className="h-full bg-destructive" style={{ width: `${failedPct}%` }} />
+        ) : null}
+      </div>
     </div>
   );
 }
 
-function FanAgentRow({
+function PhaseAgentRow({
   agent,
-  lane,
-  inset,
   live,
   waitsOn,
   runEnded,
   onOpenAgent,
 }: {
   readonly agent: WorkflowAgent;
-  readonly lane: number;
-  readonly inset: number;
   readonly live: boolean;
   readonly waitsOn: string | null;
   readonly runEnded: boolean;
@@ -203,38 +172,49 @@ function FanAgentRow({
   const sub = workflowAgentSubline(agent, { waitsOn, runEnded });
   const body = (
     <>
-      <span
-        className={cn(
-          "min-w-0 truncate text-[12.5px] leading-[18px]",
-          state === "queued" ? "text-muted-foreground" : "text-foreground",
+      <span className="flex min-w-0 items-center justify-between gap-2">
+        <span className="flex min-w-0 items-center gap-[7px]">
+          <RowLeadSlot>
+            <AgentStatusDot status={state} halo={state === "running"} />
+          </RowLeadSlot>
+          <span
+            className={cn(
+              "min-w-0 truncate text-[12.5px] leading-[18px] font-medium",
+              state === "queued" ? "font-normal text-muted-foreground" : "text-foreground",
+            )}
+          >
+            {agent.label}
+          </span>
+        </span>
+        {state === "queued" && !runEnded ? (
+          <span className="shrink-0 font-mono text-[11px] leading-[18px] text-muted-foreground">
+            Queued
+          </span>
+        ) : (
+          <AgentDuration
+            agent={agent}
+            live={live}
+            className="shrink-0 font-mono text-[11px] leading-[18px] text-muted-foreground tabular-nums"
+          />
         )}
-      >
-        {agent.label}
       </span>
-      <AgentDuration
-        agent={agent}
-        live={live}
-        className="font-mono text-[10.5px] leading-[18px] text-muted-foreground tabular-nums"
-      />
       {sub ? (
-        <span className={cn("col-span-2 truncate text-[12px] leading-4", TONE_CLASS[sub.tone])}>
+        <span
+          className={cn(
+            "mt-0.5 block truncate pl-[21px] text-[12px] leading-4",
+            TONE_CLASS[sub.tone],
+          )}
+        >
           {sub.text}
         </span>
       ) : null}
     </>
   );
-  const shared = {
-    "data-strand-row": "",
-    "data-fan-key": `agent:${agent.index}`,
-    "data-fan-kind": "agent",
-    "data-fan-lane": lane,
-    "data-fan-state": state,
-    "data-fan-started": agent.startedAt !== undefined ? "true" : "false",
-    "data-workflow-panel-agent": agent.index,
-    style: { paddingLeft: inset },
-  };
-  const rowClass =
-    "grid w-full min-w-0 grid-cols-[minmax(0,1fr)_auto] gap-x-2 py-1.5 pr-3 text-left";
+
+  const rowClass = cn(
+    "block w-full min-w-0 px-3 py-2 text-left outline-none focus-ring",
+    GROUP_ROW_DIVIDER_CLASS,
+  );
   if (!agent.agentId) {
     // Nothing to open yet, but still in the tab order so its name and state
     // are read out like every other agent's.
@@ -242,8 +222,8 @@ function FanAgentRow({
       <button
         type="button"
         aria-disabled="true"
-        {...shared}
-        className={cn(rowClass, "cursor-default focus-ring")}
+        data-workflow-panel-agent={agent.index}
+        className={cn(rowClass, "cursor-default")}
       >
         {body}
       </button>
@@ -253,11 +233,8 @@ function FanAgentRow({
   return (
     <button
       type="button"
-      {...shared}
-      className={cn(
-        rowClass,
-        "outline-none transition-colors duration-150 hover:bg-foreground/[0.04] focus-ring",
-      )}
+      data-workflow-panel-agent={agent.index}
+      className={cn(rowClass, "transition-colors duration-150 hover:bg-foreground/[0.04]")}
       onClick={() => onOpenAgent(agentId)}
     >
       {body}
@@ -265,7 +242,7 @@ function FanAgentRow({
   );
 }
 
-function AgentFan({
+function PhaseGroups({
   run,
   onOpenAgent,
 }: {
@@ -274,17 +251,15 @@ function AgentFan({
 }) {
   const running = run.status === "running";
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
-  const listRef = useRef<HTMLDivElement>(null);
   const groups = useMemo(() => workflowPhaseGroups(run, Date.now()), [run]);
   const sections = useMemo(
     () =>
-      groups.map((group, index): FanSection => {
+      groups.map((group, index): PhaseSection => {
         const key = group.phase ? String(group.phase.index) : "loose";
         const big = group.agents.length > WORKFLOW_PANEL_FAN_LIMIT;
         const open = expanded.has(key);
         const shown = big && !open ? workflowFoldedAgents(group.agents) : group.agents;
         const state = workflowPhaseNodeState(group);
-        const lanes = fanLanes(shown.length, state === "queued");
         const previous = index > 0 ? groups[index - 1] : undefined;
         return {
           key,
@@ -294,35 +269,12 @@ function AgentFan({
           state,
           agents: group.agents,
           shown,
-          lanes,
           big,
           open,
           waitsOn: state === "queued" && previous ? previous.title : null,
-          gap: fanGapHeight(
-            fanTieBackCount(
-              shown.map((agent, position) => ({
-                lane: lanes[position] ?? 1,
-                done: agent.state === "done" && agent.startedAt !== undefined,
-              })),
-            ),
-          ),
         };
       }),
     [expanded, groups],
-  );
-  const inset = fanTextInset(Math.max(1, ...sections.flatMap((section) => section.lanes)));
-  const structureKey = sections
-    .map(
-      (section) =>
-        `${section.key}:${section.state}:${section.open}:${section.shown
-          .map(
-            (agent) => `${agent.index}.${workflowAgentNodeState(agent)}.${agent.startedAt ?? ""}`,
-          )
-          .join(",")}`,
-    )
-    .join("|");
-  const strands = useStrandLayout(listRef, structureKey, (rows) =>
-    layoutWorkflowFan(fanRowsFromDom(rows)),
   );
   const toggle = (key: string) =>
     setExpanded((previous) => {
@@ -333,110 +285,48 @@ function AgentFan({
     });
 
   if (run.agents.length === 0) {
-    return <p className="py-6 pr-3 pl-8 text-[12px] text-muted-foreground">No agents yet.</p>;
+    return <p className="px-3 py-6 text-[12px] text-muted-foreground">No agents yet.</p>;
   }
   return (
-    <div ref={listRef} className="relative pt-1" data-workflow-fan="true">
+    <div className="space-y-3.5 px-3 pt-3 pb-4" data-workflow-phases="true">
       {sections.map((section) => (
-        <FanSectionRows
-          key={section.key}
-          section={section}
-          inset={inset}
-          live={running}
-          runEnded={!running}
-          onOpenAgent={onOpenAgent}
-          onToggle={() => toggle(section.key)}
-        />
+        <div key={section.key} className="space-y-1.5" data-workflow-phase-row={section.key}>
+          <AgentSectionHeading title={section.title} meta={section.meta} />
+          <div className="overflow-hidden surface-group">
+            {section.big && !section.open ? <PhaseFoldSummaryBar agents={section.agents} /> : null}
+            {section.shown.map((agent) => (
+              <PhaseAgentRow
+                key={agent.index}
+                agent={agent}
+                live={running}
+                waitsOn={section.waitsOn}
+                runEnded={!running}
+                onOpenAgent={onOpenAgent}
+              />
+            ))}
+            {section.big ? (
+              <div className={cn("relative", GROUP_ROW_DIVIDER_CLASS)}>
+                <button
+                  type="button"
+                  className="flex w-full min-w-0 items-center justify-between gap-2 px-3 py-2 text-left text-[12px] leading-4 text-muted-foreground transition-colors duration-150 outline-none hover:bg-foreground/[0.04] hover:text-foreground focus-ring"
+                  aria-expanded={section.open}
+                  onClick={() => toggle(section.key)}
+                >
+                  <span>
+                    {section.open ? "Show fewer" : `Show all ${section.agents.length} agents`}
+                  </span>
+                  {section.open ? (
+                    <ChevronUpIcon className="size-3 shrink-0" aria-hidden="true" />
+                  ) : (
+                    <ChevronDownIcon className="size-3 shrink-0" aria-hidden="true" />
+                  )}
+                </button>
+              </div>
+            ) : null}
+          </div>
+        </div>
       ))}
-      <StrandArt drawing={strands.drawing} width={strands.width} />
     </div>
-  );
-}
-
-/** One phase's rows, all direct children of the fan so they are measured. */
-function FanSectionRows({
-  section,
-  inset,
-  live,
-  runEnded,
-  onOpenAgent,
-  onToggle,
-}: {
-  readonly section: FanSection;
-  readonly inset: number;
-  readonly live: boolean;
-  readonly runEnded: boolean;
-  readonly onOpenAgent: (agentId: string) => void;
-  readonly onToggle: () => void;
-}) {
-  return (
-    <>
-      <div
-        data-strand-row=""
-        data-fan-key={`phase:${section.key}`}
-        data-fan-kind="phase"
-        data-fan-state={section.state}
-        data-fan-started={section.agents.some((agent) => agent.startedAt !== undefined)}
-        data-workflow-phase-row={section.key}
-        className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-baseline gap-x-2 py-1.5 pr-3"
-        style={{ paddingLeft: inset }}
-      >
-        <h3 className="truncate text-[12.5px] leading-[18px] font-semibold text-foreground">
-          {section.title}
-        </h3>
-        <span className="font-mono text-[10.5px] leading-[18px] text-muted-foreground tabular-nums">
-          {section.meta}
-        </span>
-      </div>
-      {section.big && !section.open ? (
-        <div
-          data-strand-row=""
-          data-fan-key={`beads:${section.key}`}
-          data-fan-kind="other"
-          className="pr-3 pb-1.5"
-          style={{ paddingLeft: inset }}
-        >
-          <FanBeads agents={section.agents} />
-        </div>
-      ) : null}
-      {section.shown.map((agent, position) => (
-        <FanAgentRow
-          key={agent.index}
-          agent={agent}
-          lane={section.lanes[position] ?? 1}
-          inset={inset}
-          live={live}
-          waitsOn={section.waitsOn}
-          runEnded={runEnded}
-          onOpenAgent={onOpenAgent}
-        />
-      ))}
-      {section.big ? (
-        <div
-          data-strand-row=""
-          data-fan-key={`fold:${section.key}`}
-          data-fan-kind="other"
-          className="pr-3"
-          style={{ paddingLeft: inset }}
-        >
-          <button
-            type="button"
-            className="rounded-sm py-1 text-[12px] leading-4 text-muted-foreground outline-none transition-colors duration-150 hover:text-foreground focus-ring"
-            aria-expanded={section.open}
-            onClick={onToggle}
-          >
-            {section.open ? "Show fewer" : `Show all ${section.agents.length} agents`}
-          </button>
-        </div>
-      ) : null}
-      <div
-        aria-hidden="true"
-        data-strand-row=""
-        data-fan-key={`gap:${section.key}`}
-        data-fan-kind="gap"
-        style={{ height: section.gap }}
-      />
-    </>
   );
 }
 
@@ -503,52 +393,34 @@ function AgentDetail({
   const retried = (agent.attempt ?? 1) > 1;
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-workflow-agent-detail={agent.index}>
-      <div className="relative flex min-h-9 shrink-0 items-center gap-1 px-2 pt-1.5">
-        <span aria-hidden="true" className={cn(THREAD_LINE_CLASS, "top-0 bottom-0")} />
+      <div className="flex min-h-9 shrink-0 items-center gap-1 px-2 pt-1.5">
         <Button
           type="button"
           variant="ghost"
           size="xs"
-          className="relative ml-5 shrink-0 gap-0.5 pr-1.5 pl-0.5 text-[12px] font-normal text-muted-foreground hover:text-foreground"
+          className="shrink-0 gap-0.5 pr-1.5 pl-0.5 text-[12px] font-normal text-muted-foreground hover:text-foreground"
           onClick={onBack}
         >
           <ChevronLeftIcon className="size-3.5 opacity-100" aria-hidden="true" />
           All agents
         </Button>
       </div>
-      <div className="relative shrink-0 pt-1 pr-3 pb-3 pl-8" data-workflow-agent-identity="true">
-        <span aria-hidden="true" className={cn(THREAD_LINE_CLASS, "top-0 h-[8px]")} />
-        <svg
-          aria-hidden="true"
-          width={14}
-          height={14}
-          className="absolute top-[7px] left-[7px] overflow-visible"
-        >
-          <StrandNodeShape
-            node={{
-              key: "agent",
-              x: 7,
-              y: 7,
-              state: workflowAgentNodeState(agent),
-              shape: "round",
-              size: "row",
-            }}
-          />
-        </svg>
-        <span
-          aria-hidden="true"
-          className="absolute top-[20px] bottom-0 left-[13px] w-[2px] rounded-[1px] bg-muted-foreground"
-        />
-        <h3 className="truncate text-[13.5px] leading-5 font-semibold text-foreground">
-          {agent.label}
-        </h3>
-        <p className="mt-px text-[12px] leading-4 text-muted-foreground">
+      <div className="shrink-0 px-3 pt-0.5 pb-2.5" data-workflow-agent-identity="true">
+        <div className="flex min-w-0 items-center gap-[7px]">
+          <RowLeadSlot>
+            <AgentStatusDot status={workflowAgentNodeState(agent)} />
+          </RowLeadSlot>
+          <h3 className="min-w-0 truncate text-[13.5px] leading-5 font-semibold text-foreground">
+            {agent.label}
+          </h3>
+        </div>
+        <p className="mt-0.5 text-[12px] leading-4 text-muted-foreground">
           <span className={cn("font-medium", status.className)}>{status.label}</span>
           {agent.model ? ` · ${agent.model}` : null}
           {agent.isolation === "worktree" ? " · own copy of the repo" : null}
         </p>
         {retried ? (
-          <p className="mt-px text-[12px] leading-4 text-muted-foreground">
+          <p className="mt-0.5 text-[12px] leading-4 text-muted-foreground">
             {workflowAgentRetryNote(agent)}
           </p>
         ) : null}
@@ -580,7 +452,7 @@ function AgentDetail({
           className="min-h-0 flex-1"
         />
       ) : (
-        <p className="py-6 pr-3 pl-8 text-[12px] text-muted-foreground">
+        <p className="px-3 py-6 text-[12px] text-muted-foreground">
           This agent has not started yet.
         </p>
       )}
@@ -705,20 +577,22 @@ export function WorkflowRunPanel({
           ) : null}
         </span>
       </div>
-      <div className="relative shrink-0 pt-1 pr-3 pb-3 pl-8" data-workflow-identity="true">
-        <span aria-hidden="true" className={cn(THREAD_LINE_CLASS, "top-[26px] bottom-0")} />
-        <WorkflowIcon
-          aria-hidden="true"
-          className="absolute top-[7px] left-[7px] size-3.5 text-muted-foreground"
-        />
-        <h2 className="truncate text-[13.5px] leading-5 font-semibold text-foreground">{title}</h2>
+      <div className="shrink-0 px-3 pt-0.5 pb-2.5" data-workflow-identity="true">
+        <div className="flex min-w-0 items-center gap-[7px]">
+          <RowLeadSlot>
+            <WorkflowIcon aria-hidden="true" className="size-3.5 text-muted-foreground" />
+          </RowLeadSlot>
+          <h2 className="min-w-0 truncate text-[14px] leading-5 font-semibold tracking-[-0.01em] text-foreground">
+            {title}
+          </h2>
+        </div>
         {subtitle ? (
-          <p className="mt-px line-clamp-2 text-[12px] leading-4 text-muted-foreground">
+          <p className="mt-0.5 line-clamp-2 text-[12px] leading-4 text-muted-foreground">
             {subtitle}
           </p>
         ) : null}
         <p
-          className="mt-px text-[12px] leading-4 text-muted-foreground"
+          className="mt-0.5 text-[12px] leading-4 text-muted-foreground"
           data-workflow-status="true"
         >
           <span className={cn("font-medium", STATUS_WORD_CLASS[statusLine.tone])}>
@@ -736,14 +610,14 @@ export function WorkflowRunPanel({
             {endNote}
           </p>
         ) : null}
+        <WorkflowPhaseBar run={run} className="mt-2.5" />
         <FactsGroup facts={facts} data-workflow-facts="true" />
       </div>
       <div
         role="tablist"
         aria-label="Workflow views"
-        className="relative flex shrink-0 gap-4 border-b border-border pr-3 pl-8"
+        className="flex shrink-0 gap-4 border-b border-border px-3"
       >
-        <span aria-hidden="true" className={cn(THREAD_LINE_CLASS, "top-0 -bottom-px")} />
         {TABS.map((tab) => {
           const active = selection.tab === tab.id;
           return (
@@ -780,7 +654,7 @@ export function WorkflowRunPanel({
               onBack={() => select({ agentId: null })}
             />
           ) : (
-            <AgentFan run={run} onOpenAgent={openAgent} />
+            <PhaseGroups run={run} onOpenAgent={openAgent} />
           )
         ) : null}
         {selection.tab === "timeline" ? (

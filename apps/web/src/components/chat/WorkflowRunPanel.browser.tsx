@@ -144,8 +144,10 @@ describe("WorkflowRunPanel", () => {
     await expect
       .element(page.getByRole("tab", { name: "Timeline" }))
       .toHaveAttribute("aria-selected", "true");
-    // Every strand is drawn, and every agent has a row.
-    await expect.poll(() => document.querySelectorAll("[data-loom-strand]").length).toBe(2);
+    // Every started agent has a full-width timeline bar, and every agent has a row.
+    await expect
+      .poll(() => document.querySelectorAll("[data-workflow-timeline-bar]").length)
+      .toBe(2);
 
     await page.getByRole("button", { name: /review:1/ }).click();
 
@@ -180,7 +182,9 @@ describe("WorkflowRunPanel", () => {
         </div>
       </QueryClientProvider>,
     );
-    await expect.poll(() => document.querySelectorAll("[data-loom-strand]").length).toBe(2);
+    await expect
+      .poll(() => document.querySelectorAll("[data-workflow-timeline-bar]").length)
+      .toBe(2);
   });
 
   it("keeps an agent with nothing to open yet in the keyboard's reach", async () => {
@@ -214,7 +218,7 @@ describe("WorkflowRunPanel", () => {
     await expect.element(page.getByRole("button", { name: "Save as command…" })).toBeVisible();
   });
 
-  it("folds a big phase to beads and the agents that need a look, and opens it all on request", async () => {
+  it("folds a big phase to a progress bar and the agents that need a look, and opens it all on request", async () => {
     const agents = Array.from({ length: 10 }, (_, index) =>
       agent({
         index,
@@ -227,7 +231,9 @@ describe("WorkflowRunPanel", () => {
       }),
     );
     await renderPanel(buildRun({ phases: [{ index: 0, title: "Review" }], agents }), {});
-    await expect.element(page.getByRole("img", { name: "8 of 10 agents done" })).toBeVisible();
+    await expect
+      .element(page.getByRole("img", { name: "8 of 10 agents done" }).first())
+      .toBeVisible();
     const rows = () =>
       [...document.querySelectorAll("[data-workflow-panel-agent]")].map((row) =>
         row.getAttribute("data-workflow-panel-agent"),
@@ -237,9 +243,7 @@ describe("WorkflowRunPanel", () => {
 
     await page.getByRole("button", { name: "Show all 10 agents" }).click();
     expect(rows()).toHaveLength(10);
-    await expect
-      .element(page.getByRole("img", { name: "8 of 10 agents done" }))
-      .not.toBeInTheDocument();
+    expect(document.querySelector("[data-workflow-phase-progress='true']")).toBeNull();
 
     await page.getByRole("button", { name: "Show fewer" }).click();
     expect(rows()).toEqual(["3", "4"]);

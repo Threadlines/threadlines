@@ -164,12 +164,11 @@ describe("AgentsPanel", () => {
       await expect.element(page.getByText("Router sweep")).toBeVisible();
 
       const branches = [...document.querySelectorAll("[data-agent-branch='true']")];
-      // Agents in the order they started (here all at once, so as listed);
-      // background command runs never draw a branch here — the header's
-      // activity chip is their surface.
+      // Waiting agents surface in the top "Needs you" group ahead of the rest
+      // of the turn; background command runs never draw a branch here.
       expect(branches.map((branch) => branch.getAttribute("data-agent-branch-status"))).toEqual([
-        "running",
         "waiting",
+        "running",
         "failed",
         "stopped",
         "completed",
@@ -197,17 +196,10 @@ describe("AgentsPanel", () => {
     try {
       const branch = document.querySelector("[data-agent-branch='true']");
       expect(branch?.getAttribute("data-agent-branch-status")).toBe("stopped");
-      // Its node is the barred hollow ring, never the red one.
-      await vi.waitFor(() => {
-        expect(
-          document
-            .querySelector("[data-strand-node='subagent:stopped']")
-            ?.getAttribute("data-strand-state"),
-        ).toBe("stopped");
-      });
-      expect(
-        document.querySelector("[data-strand-node='subagent:stopped'] .fill-destructive"),
-      ).toBeNull();
+      // Its status dot is the neutral stopped ring, never the red destructive dot.
+      const dot = branch?.querySelector("[data-agent-status-dot]");
+      expect(dot?.getAttribute("data-agent-status-dot")).toBe("stopped");
+      expect(dot?.className).not.toContain("bg-destructive");
 
       await page.getByRole("button", { name: "Open Production review transcript" }).click();
 
@@ -395,7 +387,7 @@ describe("AgentsPanel", () => {
       const siblings: SubagentInspectorSibling[] = agents.map((agent) => ({
         agentThreadId: agent.agentThreadId!,
         name: agent.label,
-        state: agent.status === "waiting" ? "waiting" : "running",
+        status: agent.status === "waiting" ? "waiting" : "running",
       }));
       return (
         <main style={{ boxSizing: "border-box", height: 640, width: 330 }}>
@@ -442,12 +434,12 @@ describe("AgentsPanel", () => {
         await expect.element(box).toBeVisible();
         await box.fill("Check the router first.");
 
-        await page.getByRole("button", { name: "Sweep 2, running" }).click();
+        await page.getByRole("button", { name: "Next agent" }).click();
         await expect.element(page.getByRole("heading", { name: "Sweep 2" })).toBeVisible();
         await expect.element(box).toHaveValue("");
         await box.fill("Look at the preview.");
 
-        await page.getByRole("button", { name: "Sweep 1, running" }).click();
+        await page.getByRole("button", { name: "Previous agent" }).click();
         await expect.element(page.getByRole("heading", { name: "Sweep 1" })).toBeVisible();
         await expect.element(box).toHaveValue("Check the router first.");
 
@@ -456,9 +448,9 @@ describe("AgentsPanel", () => {
         await box.click();
         await userEvent.keyboard("{Enter}");
         await expect.element(box).toHaveValue("");
-        await page.getByRole("button", { name: "Sweep 2, running" }).click();
+        await page.getByRole("button", { name: "Next agent" }).click();
         await expect.element(box).toHaveValue("Look at the preview.");
-        await page.getByRole("button", { name: "Sweep 1, running" }).click();
+        await page.getByRole("button", { name: "Previous agent" }).click();
         await expect.element(box).toHaveValue("");
       } finally {
         await mounted.unmount();
@@ -482,9 +474,9 @@ describe("AgentsPanel", () => {
         await expect.element(box).toBeDisabled();
 
         // Away and back while it is still on its way: still sending, not sendable twice.
-        await page.getByRole("button", { name: "Sweep 2, running" }).click();
+        await page.getByRole("button", { name: "Next agent" }).click();
         await expect.element(page.getByRole("heading", { name: "Sweep 2" })).toBeVisible();
-        await page.getByRole("button", { name: "Sweep 1, running" }).click();
+        await page.getByRole("button", { name: "Previous agent" }).click();
         await expect.element(page.getByRole("heading", { name: "Sweep 1" })).toBeVisible();
         await expect.element(box).toBeDisabled();
         expect(sendInputRpcMock).toHaveBeenCalledTimes(1);
@@ -493,26 +485,23 @@ describe("AgentsPanel", () => {
         await expect.element(box).toBeEnabled();
         await expect.element(box).toHaveValue("");
         await box.fill("Second message.");
-        await page.getByRole("button", { name: "Sweep 2, running" }).click();
-        await page.getByRole("button", { name: "Sweep 1, running" }).click();
+        await page.getByRole("button", { name: "Next agent" }).click();
+        await page.getByRole("button", { name: "Previous agent" }).click();
         await expect.element(box).toHaveValue("Second message.");
       } finally {
         await mounted.unmount();
       }
     });
 
-    it("steps between sibling agents on their stops, or previous and next past six", async () => {
+    it("switches between sibling agents from the named menu and with previous and next", async () => {
       const few = await render(<InspectorHarness agents={buildAgents(3)} initialId="agent-1" />);
 
       try {
-        const current = page.getByRole("button", { name: "Sweep 1, running" });
-        await expect.element(current).toHaveAttribute("aria-current", "true");
-        await page.getByRole("button", { name: "Sweep 3, running" }).click();
+        await expect.element(page.getByText("1 of 3")).toBeVisible();
+        await page.getByRole("button", { name: "Switch agent (1 of 3)" }).click();
+        await page.getByRole("menuitem", { name: "Sweep 3, running" }).click();
         await expect.element(page.getByRole("heading", { name: "Sweep 3" })).toBeVisible();
-        await expect
-          .element(page.getByRole("button", { name: "Sweep 3, running" }))
-          .toHaveAttribute("aria-current", "true");
-        expect(document.querySelector("[data-subagent-sibling-pager='true']")).toBeNull();
+        await expect.element(page.getByText("3 of 3")).toBeVisible();
       } finally {
         await few.unmount();
       }
@@ -520,7 +509,6 @@ describe("AgentsPanel", () => {
       const many = await render(<InspectorHarness agents={buildAgents(8)} initialId="agent-2" />);
       try {
         await expect.element(page.getByText("2 of 8")).toBeVisible();
-        expect(document.querySelector("[data-subagent-sibling-stops='true']")).toBeNull();
         await page.getByRole("button", { name: "Next agent" }).click();
         await expect.element(page.getByRole("heading", { name: "Sweep 3" })).toBeVisible();
         await expect.element(page.getByText("3 of 8")).toBeVisible();
@@ -541,6 +529,19 @@ describe("AgentsPanel", () => {
         await expect.element(page.getByRole("button", { name: "Previous agent" })).toBeDisabled();
       } finally {
         await many.unmount();
+      }
+
+      // At the last sibling, Next disables and focus falls back to Previous, not the menu.
+      const pair = await render(<InspectorHarness agents={buildAgents(2)} initialId="agent-1" />);
+      try {
+        (page.getByRole("button", { name: "Next agent" }).element() as HTMLElement).focus();
+        await userEvent.keyboard("{Enter}");
+        await expect.element(page.getByText("2 of 2")).toBeVisible();
+        await vi.waitFor(() =>
+          expect(document.activeElement?.getAttribute("aria-label")).toBe("Previous agent"),
+        );
+      } finally {
+        await pair.unmount();
       }
     });
 
@@ -742,24 +743,33 @@ describe("AgentsPanel", () => {
       await expect.element(page.getByText("Router sweep")).toBeVisible();
       expect(document.querySelector("[data-agents-panel-empty='true']")).toBeNull();
       expect(document.querySelector("[data-agents-panel-earlier='true']")?.textContent).toBe(
-        "Earlier · 1 agent",
+        "Earlier1 agent",
       );
-      // One line under the name: the model by its readable name, then the
-      // report, with the markdown that opened it stripped.
+      // Report line sits directly under the name with opening markdown stripped.
       const line = document.querySelector("[data-agent-branch-output='true']")?.textContent ?? "";
-      expect(line).toBe("Opus 5 · high · The route never mounted the panel.");
+      expect(line).toBe("The route never mounted the panel.");
     } finally {
       await mounted.unmount();
     }
   });
 
-  it("draws the turn and its history as strands on one trunk", async () => {
+  it("groups waiting, active, and earlier agents in quiet groups with full-width rows", async () => {
     const mounted = await render(
       <main style={{ boxSizing: "border-box", height: 640, width: 330 }}>
         <AgentsPanel
           environmentId={ENVIRONMENT_ID}
           threadId={THREAD_ID}
           subagents={[
+            buildSubagent({
+              id: "agent-wait",
+              agentThreadId: "agent-wait",
+              transcriptAgentId: "agent-wait",
+              label: "Check migration timing",
+              status: "waiting",
+              statusLabel: "Wants to run the backfill on a copy of your data",
+              model: "claude-opus-5",
+              reasoningEffort: "high",
+            }),
             buildSubagent({
               label: "Router sweep",
               model: "gpt-5.6-sol",
@@ -792,47 +802,66 @@ describe("AgentsPanel", () => {
 
     try {
       await expect.element(page.getByText("Panel audit")).toBeVisible();
+      expect(document.querySelector("[data-agents-panel-needs-you-group='true']")).not.toBeNull();
+      expect(document.querySelector("[data-agents-panel-active-group='true']")).not.toBeNull();
+      expect(document.querySelector("[data-agents-panel-earlier='true']")).not.toBeNull();
+      await expect.element(page.getByRole("button", { name: "Review" })).toBeVisible();
+
       const panel = document.querySelector("[data-agents-panel='tree']")!.getBoundingClientRect();
       const rows = [...document.querySelectorAll("[data-agent-branch='true']")] as HTMLElement[];
-      expect(rows).toHaveLength(2);
+      expect(rows).toHaveLength(3);
 
-      await vi.waitFor(() => {
-        // One trunk; the live agent's strand is still out, the finished one
-        // has tied back in.
-        expect(document.querySelector("[data-strand-path='trunk']")).not.toBeNull();
-        expect(document.querySelector("[data-strand-path='subagent:agent-1:back']")).toBeNull();
-        expect(
-          document.querySelector("[data-strand-path='history:agent-old:back']"),
-        ).not.toBeNull();
-      });
-      const states = [...document.querySelectorAll("[data-strand-node]")].map((node) => [
-        node.getAttribute("data-strand-node"),
-        node.getAttribute("data-strand-state"),
-      ]);
-      expect(states).toEqual([
-        ["turn", "trunk"],
-        ["subagent:agent-1", "running"],
-        ["earlier", "trunk"],
-        ["history:agent-old", "completed"],
-      ]);
+      // Every live row puts activity first on its output line instead of behind a model prefix.
+      const activeOutput = rows[1]!.querySelector(
+        "[data-agent-branch-output='true']",
+      ) as HTMLElement;
+      expect(activeOutput.textContent).toBe("Reading the strip's measurements.");
+      expect(getComputedStyle(activeOutput).fontSize).toBe("12px");
 
-      for (const row of rows) {
-        // Each agent's node sits level with its name.
-        const key = row.getAttribute("data-strand-key")!;
-        const node = document.querySelector(`[data-strand-node='${key}']`)!.getBoundingClientRect();
-        const name = row.querySelector("button span.truncate")!.getBoundingClientRect();
-        expect(Math.abs((node.top + node.bottom) / 2 - (name.top + name.bottom) / 2)).toBeLessThan(
-          2,
-        );
-        // Two lines and no more: the name, then one line of model and news.
-        expect(row.getBoundingClientRect().height).toBeLessThanOrEqual(52);
-        const line = row.querySelector("[data-agent-branch-output='true']") as HTMLElement;
-        expect(getComputedStyle(line).fontSize).toBe("12px");
-      }
-      // The time sits on the row's right edge.
-      const time = rows[1]!.querySelector("[data-agent-row-time='true']") as HTMLElement;
+      // The time sits near the right edge of the group.
+      const time = rows[2]!.querySelector("[data-agent-row-time='true']") as HTMLElement;
       expect(time.textContent).toMatch(/ago$/u);
-      expect(panel.right - time.getBoundingClientRect().right).toBeLessThanOrEqual(14);
+      expect(panel.right - time.getBoundingClientRect().right).toBeLessThanOrEqual(28);
+    } finally {
+      await mounted.unmount();
+    }
+  });
+
+  it("surfaces a waiting child in Needs you and keeps Stop on a waiting background agent", async () => {
+    const onStop = vi.fn();
+    const stoppable: ThreadBackgroundRunItem = { ...PROVIDER_RUN, id: "provider:wait-run" };
+    const mounted = await renderPanel({
+      subagents: [
+        buildSubagent({
+          id: "parent",
+          agentThreadId: "parent",
+          agentPath: "/root/parent",
+          label: "Parent sweep",
+          status: "running",
+        }),
+        buildSubagent({
+          id: "child-wait",
+          agentThreadId: "child-wait",
+          agentPath: "/root/parent/child-wait",
+          parentAgentPath: "/root/parent",
+          treeDepth: 1,
+          spawnCallId: "call-wait",
+          label: "Child check",
+          status: "waiting",
+          statusLabel: "Needs approval",
+        }),
+      ],
+      subagentRuns: new Map([["call-wait", stoppable]]),
+      onStopBackgroundRun: onStop,
+      turnInFlight: true,
+    });
+
+    try {
+      const needsYou = document.querySelector("[data-agents-panel-needs-you-group='true']");
+      expect(needsYou?.textContent).toContain("Child check");
+      expect(needsYou?.textContent).toContain("under Parent sweep");
+      await page.getByRole("button", { name: "Stop Child check" }).click({ force: true });
+      expect(onStop).toHaveBeenCalledWith(stoppable);
     } finally {
       await mounted.unmount();
     }
@@ -909,7 +938,7 @@ describe("AgentsPanel", () => {
     }
   });
 
-  it("folds Earlier to three rows and unfolds without the drawing lagging a frame", async () => {
+  it("folds Earlier to three rows and unfolds cleanly on click", async () => {
     const history = Array.from({ length: 6 }, (_, index) =>
       buildHistoryEntry({
         item: buildSubagent({
@@ -928,23 +957,12 @@ describe("AgentsPanel", () => {
     try {
       await expect.element(page.getByText("Old sweep 5")).toBeVisible();
       const agentRows = () => document.querySelectorAll("[data-agent-branch='true']").length;
-      const agentNodes = () =>
-        [...document.querySelectorAll("[data-strand-node^='history:']")].length;
       expect(agentRows()).toBe(3);
-      await vi.waitFor(() => expect(agentNodes()).toBe(3));
 
-      const samples: Array<readonly [number, number]> = [];
-      const stop = readAfterEachPaint(() => samples.push([agentRows(), agentNodes()]));
       await page.getByRole("button", { name: "Show 3 more" }).click();
       await expect.element(page.getByText("Old sweep 0")).toBeVisible();
-      await nextFrames(3);
-      stop();
-
-      // Every painted frame drew a node for every row: the strands never trail
-      // the list they hang from.
-      expect(samples.length).toBeGreaterThan(0);
-      expect(samples.filter(([rows, nodes]) => rows !== nodes)).toEqual([]);
       expect(agentRows()).toBe(6);
+
       await page.getByRole("button", { name: "Show fewer" }).click();
       await vi.waitFor(() => expect(agentRows()).toBe(3));
     } finally {
