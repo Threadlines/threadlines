@@ -178,9 +178,7 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv> = {
       );
 
       /** Installs (or updates to) Pi's newest npm release as Threadlines' own copy. */
-      const managedAction = (
-        verb: "Install" | "Update",
-      ): ProviderMaintenanceCommandAction | null =>
+      const managedAction = (verb: "Install" | "Update"): ProviderMaintenanceCommandAction | null =>
         managed && isDefaultPiCommand(settings.binaryPath)
           ? {
               command: `${verb} Pi (Threadlines installs its own copy from npm)`,

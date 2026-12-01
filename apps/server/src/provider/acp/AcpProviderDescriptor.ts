@@ -655,11 +655,11 @@ export interface AcpProviderDescriptor<Settings extends AcpProviderSettings> {
     input: AcpSideRuntimeInput<Settings>,
   ) => Effect.Effect<AcpSideRuntime, EffectAcpErrors.AcpError, Scope.Scope>;
   /** `_meta` sent with `initialize` (Grok asks a GUI client to say what it is). */
-  readonly initializeMeta?: Readonly<Record<string, unknown>>;
+  readonly initializeMeta?: Readonly<Record<string, Schema.Json>>;
   /** `_meta` sent with `session/cancel`. */
-  readonly cancelMeta?: Readonly<Record<string, unknown>>;
+  readonly cancelMeta?: Readonly<Record<string, Schema.Json>>;
   /** `_meta` for one turn's `session/prompt` (Grok echoes a `promptId` on its updates). */
-  readonly promptMeta?: (turnId: TurnId) => Readonly<Record<string, unknown>>;
+  readonly promptMeta?: (turnId: TurnId) => Readonly<Record<string, Schema.Json>>;
   /**
    * Standing system-prompt instructions delivered through session setup `_meta`
    * (`session/new`, `session/load`, `session/resume`) when `initialize` advertises
@@ -676,7 +676,7 @@ export interface AcpProviderDescriptor<Settings extends AcpProviderSettings> {
     readonly buildSessionMeta: (
       initializeResult: EffectAcpSchema.InitializeResponse,
       append: string,
-    ) => Readonly<Record<string, unknown>> | undefined;
+    ) => Readonly<Record<string, Schema.Json>> | undefined;
   };
   /**
    * The agent starts turns of its own between prompts, waking when its

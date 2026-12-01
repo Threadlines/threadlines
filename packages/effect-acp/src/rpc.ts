@@ -64,7 +64,9 @@ export const PromptRpc = Rpc.make(AGENT_METHODS.session_prompt, {
   error: AcpSchema.Error,
 });
 
-export const SetSessionModelRpc = Rpc.make(AGENT_METHODS.session_set_model, {
+export const LEGACY_SESSION_SET_MODEL_METHOD = "session/set_model" as const;
+
+export const SetSessionModelRpc = Rpc.make(LEGACY_SESSION_SET_MODEL_METHOD, {
   payload: AcpSchema.SetSessionModelRequest,
   success: AcpSchema.SetSessionModelResponse,
   error: AcpSchema.Error,
@@ -94,9 +96,9 @@ export const RequestPermissionRpc = Rpc.make(CLIENT_METHODS.session_request_perm
   error: AcpSchema.Error,
 });
 
-export const ElicitationRpc = Rpc.make(CLIENT_METHODS.session_elicitation, {
-  payload: AcpSchema.ElicitationRequest,
-  success: AcpSchema.ElicitationResponse,
+export const ElicitationRpc = Rpc.make(CLIENT_METHODS.elicitation_create, {
+  payload: AcpSchema.CreateElicitationRequest,
+  success: AcpSchema.CreateElicitationResponse,
   error: AcpSchema.Error,
 });
 

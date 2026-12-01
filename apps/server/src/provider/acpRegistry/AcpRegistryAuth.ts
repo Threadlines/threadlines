@@ -26,7 +26,6 @@ import * as NodePath from "node:path";
 import type { AcpRegistrySettings, ProviderAuthFlow } from "@threadlines/contracts";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
-import * as Schema from "effect/Schema";
 import * as Exit from "effect/Exit";
 import * as Scope from "effect/Scope";
 import type { ChildProcessSpawner } from "effect/process";
@@ -53,13 +52,6 @@ import { ProviderSetupError } from "../Errors.ts";
 
 const SIGN_IN_TIMEOUT = Duration.minutes(5);
 const SIGN_OUT_TIMEOUT = Duration.seconds(90);
-
-/** `elicitation/create`, as far as a sign-in needs it: a page to open. */
-const PageElicitation = Schema.Struct({
-  mode: Schema.optionalKey(Schema.String),
-  url: Schema.optionalKey(Schema.String),
-  message: Schema.optionalKey(Schema.String),
-});
 
 const failure = (message: string) => ({ message });
 
@@ -187,16 +179,22 @@ export function makeAcpRegistryAuthFlows(input: AcpRegistryAuthInput): ProviderI
     withScratchDir((scratch) =>
       Effect.gen(function* () {
         const acp = yield* runtime(scratch, methodId);
-        yield* acp.handleExtRequest("elicitation/create", PageElicitation, (request) =>
+        yield* acp.handleElicitation((request) =>
           Effect.gen(function* () {
-            const url = request.url?.trim() ?? "";
-            if (request.mode !== "url" || !/^https?:\/\//iu.test(url)) return { action: "decline" };
+            const url =
+              "url" in request && typeof request.url === "string" ? request.url.trim() : "";
+            if (request.mode !== "url" || !/^https?:\/\//iu.test(url)) {
+              return { action: "decline" as const };
+            }
             yield* emit(`${displayName} asked to open a sign-in page.`);
             const opened = yield* requestPage({
               url,
-              message: boundAgentText(request.message, 300),
+              message: boundAgentText(
+                typeof request.message === "string" ? request.message : undefined,
+                300,
+              ),
             });
-            return { action: opened ? "accept" : "decline" };
+            return { action: opened ? ("accept" as const) : ("decline" as const) };
           }),
         );
         yield* emit(`Starting ${displayName}…`);

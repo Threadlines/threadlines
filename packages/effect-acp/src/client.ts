@@ -149,13 +149,13 @@ export interface AcpClientShape {
     ) => Effect.Effect<AcpSchema.RequestPermissionResponse, AcpError.AcpError>,
   ) => Effect.Effect<void>;
   /**
-   * Registers a handler for `session/elicitation`.
-   * @see https://agentclientprotocol.com/protocol/schema#session/elicitation
+   * Registers a handler for `elicitation/create`.
+   * @see https://agentclientprotocol.com/protocol/schema#elicitation/create
    */
   readonly handleElicitation: (
     handler: (
-      request: AcpSchema.ElicitationRequest,
-    ) => Effect.Effect<AcpSchema.ElicitationResponse, AcpError.AcpError>,
+      request: AcpSchema.CreateElicitationRequest,
+    ) => Effect.Effect<AcpSchema.CreateElicitationResponse, AcpError.AcpError>,
   ) => Effect.Effect<void>;
   /**
    * Registers a handler for `fs/read_text_file`.
@@ -230,12 +230,12 @@ export interface AcpClientShape {
     ) => Effect.Effect<void, AcpError.AcpError>,
   ) => Effect.Effect<void>;
   /**
-   * Registers a handler for `session/elicitation/complete`.
-   * @see https://agentclientprotocol.com/protocol/schema#session/elicitation/complete
+   * Registers a handler for `elicitation/complete`.
+   * @see https://agentclientprotocol.com/protocol/schema#elicitation/complete
    */
   readonly handleElicitationComplete: (
     handler: (
-      notification: AcpSchema.ElicitationCompleteNotification,
+      notification: AcpSchema.CompleteElicitationNotification,
     ) => Effect.Effect<void, AcpError.AcpError>,
   ) => Effect.Effect<void>;
   /**
@@ -281,8 +281,8 @@ interface AcpCoreRequestHandlers {
     request: AcpSchema.RequestPermissionRequest,
   ) => Effect.Effect<AcpSchema.RequestPermissionResponse, AcpError.AcpError>;
   elicitation?: (
-    request: AcpSchema.ElicitationRequest,
-  ) => Effect.Effect<AcpSchema.ElicitationResponse, AcpError.AcpError>;
+    request: AcpSchema.CreateElicitationRequest,
+  ) => Effect.Effect<AcpSchema.CreateElicitationResponse, AcpError.AcpError>;
   readTextFile?: (
     request: AcpSchema.ReadTextFileRequest,
   ) => Effect.Effect<AcpSchema.ReadTextFileResponse, AcpError.AcpError>;
@@ -308,7 +308,7 @@ interface AcpCoreRequestHandlers {
 
 interface AcpNotificationHandlers {
   readonly sessionUpdate: BufferedNotificationHandler<AcpSchema.SessionNotification>;
-  readonly elicitationComplete: BufferedNotificationHandler<AcpSchema.ElicitationCompleteNotification>;
+  readonly elicitationComplete: BufferedNotificationHandler<AcpSchema.CompleteElicitationNotification>;
 }
 
 interface BufferedNotificationHandler<A> {
@@ -429,8 +429,8 @@ export const make = Effect.fn("effect-acp/AcpClient.make")(function* (
           payload,
           CLIENT_METHODS.session_request_permission,
         ),
-      [CLIENT_METHODS.session_elicitation]: (payload) =>
-        runHandler(coreHandlers.elicitation, payload, CLIENT_METHODS.session_elicitation),
+      [CLIENT_METHODS.elicitation_create]: (payload) =>
+        runHandler(coreHandlers.elicitation, payload, CLIENT_METHODS.elicitation_create),
       [CLIENT_METHODS.fs_read_text_file]: (payload) =>
         runHandler(coreHandlers.readTextFile, payload, CLIENT_METHODS.fs_read_text_file),
       [CLIENT_METHODS.fs_write_text_file]: (payload) =>
@@ -486,7 +486,7 @@ export const make = Effect.fn("effect-acp/AcpClient.make")(function* (
       forkSession: (payload) => callRpc(rpc[AGENT_METHODS.session_fork](payload)),
       resumeSession: (payload) => callRpc(rpc[AGENT_METHODS.session_resume](payload)),
       closeSession: (payload) => callRpc(rpc[AGENT_METHODS.session_close](payload)),
-      setSessionModel: (payload) => callRpc(rpc[AGENT_METHODS.session_set_model](payload)),
+      setSessionModel: (payload) => callRpc(rpc[AcpRpcs.LEGACY_SESSION_SET_MODEL_METHOD](payload)),
       setSessionConfigOption: (payload) =>
         callRpc(rpc[AGENT_METHODS.session_set_config_option](payload)),
       prompt: (payload) => callRpc(rpc[AGENT_METHODS.session_prompt](payload)),

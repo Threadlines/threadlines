@@ -157,10 +157,7 @@ const makeProjectionThreadCommandRepository = Effect.gen(function* () {
       Effect.mapError(fail("listRuns")),
     );
 
-  const deleteRuns: ProjectionThreadCommandRepositoryShape["deleteRuns"] = ({
-    threadId,
-    runIds,
-  }) =>
+  const deleteRuns: ProjectionThreadCommandRepositoryShape["deleteRuns"] = ({ threadId, runIds }) =>
     runIds.length === 0
       ? Effect.void
       : sql`

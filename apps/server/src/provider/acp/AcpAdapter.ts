@@ -2640,10 +2640,36 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             });
 
           const started = yield* Effect.gen(function* () {
-            yield* acp.handleExtRequest("elicitation/create", ElicitationCreatePayload, (params) =>
-              handleFormElicitation("elicitation/create", params),
-            );
-            yield* acp.handleElicitation((params) =>
+            yield* acp.handleElicitation((params) => {
+              if (
+                (params.mode !== undefined && params.mode !== null && params.mode !== "form") ||
+                typeof params.message !== "string"
+              ) {
+                return Effect.succeed({ action: "decline" as const });
+              }
+              const rawSchema =
+                "requestedSchema" in params &&
+                typeof params.requestedSchema === "object" &&
+                params.requestedSchema !== null
+                  ? (params.requestedSchema as {
+                      readonly type?: string | null;
+                      readonly title?: string | null;
+                      readonly description?: string | null;
+                      readonly properties?: Readonly<Record<string, unknown>> | null;
+                      readonly required?: ReadonlyArray<string> | null;
+                    })
+                  : null;
+              return handleFormElicitation("elicitation/create", {
+                ...("sessionId" in params && typeof params.sessionId === "string"
+                  ? { sessionId: params.sessionId }
+                  : {}),
+                ...(params.mode !== undefined ? { mode: params.mode } : {}),
+                message: params.message,
+                ...(rawSchema !== null ? { requestedSchema: rawSchema } : {}),
+              });
+            });
+            // Legacy ACP v0.11 `session/elicitation` uses a nested `{ action }` wrapper.
+            yield* acp.handleExtRequest("session/elicitation", ElicitationCreatePayload, (params) =>
               params.mode === "form"
                 ? handleFormElicitation("session/elicitation", params).pipe(
                     Effect.map((action) => ({ action })),

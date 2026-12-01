@@ -3357,10 +3357,10 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
       if (!candidate) {
         return yield* (
           lastError ??
-            new PtySpawnError({
-              adapter: "terminal-manager",
-              message: "No shell candidate available for PTY spawn.",
-            })
+          new PtySpawnError({
+            adapter: "terminal-manager",
+            message: "No shell candidate available for PTY spawn.",
+          })
         );
       }
 

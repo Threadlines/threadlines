@@ -35,8 +35,8 @@ const SessionUpdateNotification = jsonRpcNotification(
   AcpSchema.SessionNotification,
 );
 const ElicitationCompleteNotification = jsonRpcNotification(
-  "session/elicitation/complete",
-  AcpSchema.ElicitationCompleteNotification,
+  "elicitation/complete",
+  AcpSchema.CompleteElicitationNotification,
 );
 const RequestPermissionRequest = jsonRpcRequest(
   "session/request_permission",
@@ -122,7 +122,7 @@ it.layer(NodeServices.layer)("effect-acp protocol", (it) => {
           input,
           yield* encodeJsonl(ElicitationCompleteNotification, {
             jsonrpc: "2.0",
-            method: "session/elicitation/complete",
+            method: "elicitation/complete",
             params: {
               elicitationId: "elicitation-1",
             },

@@ -20,12 +20,12 @@ catalog:
   "@pierre/diffs": 1.6.2
   "@types/bun": ^1.4.5
   "@types/node": ^24.19.4
-  "@vitest/browser-playwright": 5.0.5
+  "@vitest/browser-playwright": 5.1.1
   effect: 4.1.2
   typescript: 7.0.2
-  vite: npm:@voidzero-dev/vite-plus-core@1.4.0
-  vite-plus: 1.4.0
-  vitest: 5.0.5
+  vite: npm:@voidzero-dev/vite-plus-core@8.3.8001
+  vite-plus: 1.8.0
+  vitest: 5.1.1
   yaml: ^2.9.1
 
 ignoredBuiltDependencies:
@@ -63,7 +63,7 @@ overrides:
   # Keep remark-math's nested KaTeX on the fixed version used by chat.
   "micromark-extension-math>katex": 0.19.1
   nanoid@3: 3.3.18
-  postcss: 8.5.31
+  postcss: 8.5.34
   sharp: 0.35.5
   tar: 7.5.24
   tinypool@2.1.0: 2.1.2
