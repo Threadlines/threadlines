@@ -2,7 +2,7 @@
 /**
  * The homepage's hero: a simplified Threadlines window drawn in the page's
  * own markup, wearing real themes (lib/heroThemes.ts), with the app's own
- * theme strip above its message box to try and pick them. A theme with art runs the app's own backdrop frame
+ * theme strip above its message box to pick them. A theme with art runs the app's own backdrop frame
  * behind the window's panels (scripts/heroWindow.ts).
  *
  * The window is one picture (`role="img"`): nothing inside it is a control.
@@ -1002,6 +1002,10 @@ const svg = (name: keyof typeof icon) =>
     color: var(--hw-foreground);
   }
 
+  .hw-tile:has(input:not(:checked)):hover .hw-tile-pic {
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--hw-foreground) 28%, transparent);
+  }
+
   /* The kept theme: a ring in its own accent. */
   .hw-tile:has(input:checked) {
     color: var(--hw-foreground);
@@ -1098,7 +1102,7 @@ const svg = (name: keyof typeof icon) =>
     color: var(--hw-foreground);
   }
 
-  /* What "Yours" typed shows instead of the theme's own draft, until a theme is tried or picked. */
+  /* What "Yours" typed shows instead of the theme's own draft, until a theme is picked. */
   .hw-yours {
     display: none;
   }

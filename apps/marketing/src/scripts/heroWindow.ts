@@ -2,11 +2,9 @@
  * The hero window's theme strip and live art (components/HeroWindow.astro).
  *
  * The strip: the app's own row of theme tiles, placed over the window just
- * above its message box. Pointing at a tile previews that theme at once (its
- * art after a short dwell); moving off the strip goes back to the kept theme
- * after a short grace; clicking, the arrow keys or a tap keep it. A preview
- * is never stored and never counts as the visitor's pick. "Yours" types an
- * example ask into the message box and leaves the theme alone.
+ * above its message box. Clicking, tapping, or using the arrow keys picks a
+ * theme and keeps it. "Yours" types an example ask into the message box and
+ * leaves the theme alone.
  *
  * The art runs in the app's own backdrop frame (a sandboxed iframe, scripts
  * only), driven the way the app's host drives it
@@ -44,10 +42,6 @@ const READY_TIMEOUT_MS = 8_000;
 /** How far the reading column's frost reaches past its text on each side (the app's value). */
 const COLUMN_MARGIN_PX = 48;
 const PICK_KEY = "tl-hero-theme";
-/** A previewed theme's art starts once the pointer stays this long. */
-const PREVIEW_ART_DWELL_MS = 200;
-/** Leaving the strip goes back to the kept theme after this, so sliding along the row doesn't flicker. */
-const PREVIEW_LEAVE_GRACE_MS = 150;
 /** The gap between the strip and the message box, and between the thread and the strip. */
 const STRIP_GAP_PX = 10;
 /** How long the strip's entrance runs, the last tile's delay included (see .hw-strip[data-entrance] in HeroWindow.astro). */
@@ -157,10 +151,8 @@ export function startHeroWindow(): void {
 
   let idle = false;
   let generation = 0;
-  let artTimer = 0;
   /** Stops the art; anything still loading for it is ignored (the generation moves on). */
   const stopArt = () => {
-    clearTimeout(artTimer);
     generation += 1;
     session?.dispose();
     session = null;
@@ -202,21 +194,11 @@ export function startHeroWindow(): void {
   let typing = 0;
 
   // ---- Picking ----
-  /** The theme kept: the checked tile, whether the visitor picked it or the page's scheme did. */
-  const kept = () => radios.find((radio) => radio.checked)?.value ?? "";
-  let previewing: string | null = null;
-  let leaveTimer = 0;
   const show = (id: string) => {
     if (!ids.has(id)) return;
-    clearTimeout(leaveTimer);
-    previewing = null;
     clearYours();
     for (const radio of radios) radio.checked = radio.value === id;
-    if (root.dataset.heroTheme === id && (session || !idle)) {
-      // Kept while its preview's art was still waiting for the dwell: start it now.
-      if (!session && idle) startArt();
-      return;
-    }
+    if (root.dataset.heroTheme === id && (session || !idle)) return;
     root.dataset.heroTheme = id;
     startArt();
   };
@@ -227,51 +209,15 @@ export function startHeroWindow(): void {
     } catch {}
     show(id);
   };
-  /**
-   * Shows a theme without keeping it: colors, fonts and words switch at once (the ring and the
-   * threads follow through the same measuring as any theme change), its art after a short dwell.
-   */
-  const preview = (id: string) => {
-    clearTimeout(leaveTimer);
-    if (!ids.has(id) || previewing === id) return;
-    if (id === kept()) {
-      // Back on the kept tile: nothing to preview, and nothing to undo when the pointer leaves.
-      if (previewing === null) return;
-      previewing = null;
-      clearYours();
-      root.dataset.heroTheme = id;
-      stopArt();
-      if (idle) artTimer = window.setTimeout(startArt, PREVIEW_ART_DWELL_MS);
-      return;
-    }
-    previewing = id;
-    clearYours();
-    root.dataset.heroTheme = id;
-    stopArt();
-    if (idle) artTimer = window.setTimeout(startArt, PREVIEW_ART_DWELL_MS);
-  };
-  /** Back to the kept theme, once the pointer has really left. */
-  const endPreview = () => {
-    clearTimeout(leaveTimer);
-    leaveTimer = window.setTimeout(() => {
-      if (previewing === null) return;
-      previewing = null;
-      root.dataset.heroTheme = kept();
-      startArt();
-    }, PREVIEW_LEAVE_GRACE_MS);
-  };
   for (const radio of radios) {
     radio.addEventListener("change", () => {
       if (radio.checked) choose(radio.value);
     });
-    // A mouse or pen pointing at a tile previews it; touch keeps on a tap instead.
-    radio.closest("label")?.addEventListener("pointerenter", (event) => {
-      if (event.pointerType !== "touch") preview(radio.value);
-    });
-    // Picking the theme already checked keeps it through scheme changes too, and ends any preview
-    // (a tap on a touchscreen laptop after the mouse left a preview showing).
+    // Clicking the already-checked theme keeps it through scheme changes and clears a "Yours" ask.
     radio.addEventListener("click", () => {
-      if (radio.checked && (picked !== radio.value || previewing !== null)) choose(radio.value);
+      if (radio.checked && (picked !== radio.value || "yours" in win.dataset)) {
+        choose(radio.value);
+      }
     });
   }
   // Restored from the back/forward cache: another page may have changed the pick.
@@ -281,10 +227,7 @@ export function startHeroWindow(): void {
     if (picked) show(picked);
     else followScheme();
   });
-  strip?.addEventListener("pointerleave", (event) => {
-    if (event.pointerType !== "touch") endPreview();
-  });
-  // Until the visitor picks, the window follows the page's light or dark. (A preview isn't a pick.)
+  // Until the visitor picks, the window follows the page's light or dark.
   const followScheme = () => {
     if (!picked) show(darkPage() ? first.dark : first.light);
   };
@@ -421,9 +364,7 @@ export function startHeroWindow(): void {
   const begin = () => {
     const go = () => {
       idle = true;
-      // Mid-preview, the art still waits out the dwell.
-      if (previewing === null) startArt();
-      else artTimer = window.setTimeout(startArt, PREVIEW_ART_DWELL_MS);
+      startArt();
     };
     if ("requestIdleCallback" in window) window.requestIdleCallback(go, { timeout: 2_500 });
     else setTimeout(go, 600);
