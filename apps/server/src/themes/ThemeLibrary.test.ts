@@ -52,6 +52,7 @@ const dunes: ThemeManifest = {
 };
 
 const FONT_BYTES = new Uint8Array([0x77, 0x4f, 0x46, 0x32, 1, 2, 3, 4]); // "wOF2…"
+const BOLD_FONT_BYTES = new Uint8Array([0x77, 0x4f, 0x46, 0x32, 5, 6, 7, 8]); // "wOF2…"
 const THUMBNAIL_PNG = "iVBORw0KGgo=";
 
 /** One weight's faces in a Google stylesheet: latin-ext, then latin. */
@@ -59,30 +60,117 @@ const googleFaces = (weight: number, latin: string) =>
   `/* latin-ext */\n@font-face { font-weight: ${weight}; src: url(https://fonts.gstatic.com/s/inter/ext.woff2) format('woff2'); }\n/* latin */\n@font-face { font-weight: ${weight}; src: url(${latin}) format('woff2'); }\n`;
 
 /**
- * The fonts hosts, faked, and nothing else: Inter is variable, so Google
- * answers any set of its weights with the one latin file.
+ * The fonts hosts, faked, and nothing else: Inter is variable (one file for
+ * all weights), Lato is static with 400/500/700, SemiOnly has 400/600,
+ * DisplayOne has only 400, and FlakyVar simulates a 503 on multi-weight CSS.
  */
 const fakeFonts =
   (asked: Array<string>): DownloadFetch =>
   (url) => {
     asked.push(url);
-    const weights = /^https:\/\/fonts\.googleapis\.com\/css2\?family=Inter:wght@([\d;]+)&/.exec(
-      url,
-    )?.[1];
-    if (weights !== undefined) {
-      return Promise.resolve(
-        new Response(
-          weights
-            .split(";")
-            .map((weight) =>
-              googleFaces(Number(weight), "https://fonts.gstatic.com/s/inter/latin.woff2"),
-            )
-            .join(""),
-        ),
-      );
+    const googleMatch =
+      /^https:\/\/fonts\.googleapis\.com\/css2\?family=([^:]+):wght@([\d;]+)&/.exec(url);
+    if (googleMatch !== null) {
+      const family = googleMatch[1]!;
+      const requested = googleMatch[2]!.split(";").map(Number);
+      if (family === "Inter") {
+        return Promise.resolve(
+          new Response(
+            requested
+              .map((weight) => googleFaces(weight, "https://fonts.gstatic.com/s/inter/latin.woff2"))
+              .join(""),
+          ),
+        );
+      }
+      if (family === "Lato") {
+        const offered = new Set([400, 500, 700]);
+        if (!requested.every((weight) => offered.has(weight))) {
+          return Promise.resolve(new Response("", { status: 400 }));
+        }
+        return Promise.resolve(
+          new Response(
+            requested
+              .map((weight) =>
+                googleFaces(weight, `https://fonts.gstatic.com/s/lato/latin-${weight}.woff2`),
+              )
+              .join(""),
+          ),
+        );
+      }
+      if (family === "SemiOnly") {
+        const offered = new Set([400, 600]);
+        if (!requested.every((weight) => offered.has(weight))) {
+          return Promise.resolve(new Response("", { status: 400 }));
+        }
+        return Promise.resolve(
+          new Response(
+            requested
+              .map((weight) =>
+                googleFaces(weight, `https://fonts.gstatic.com/s/semionly/latin-${weight}.woff2`),
+              )
+              .join(""),
+          ),
+        );
+      }
+      if (family === "DisplayOne") {
+        if (!requested.every((weight) => weight === 400)) {
+          return Promise.resolve(new Response("", { status: 400 }));
+        }
+        return Promise.resolve(
+          new Response(googleFaces(400, "https://fonts.gstatic.com/s/displayone/latin-400.woff2")),
+        );
+      }
+      if (family === "Unlabelled") {
+        const offered = new Set([400, 700]);
+        if (!requested.every((weight) => offered.has(weight))) {
+          return Promise.resolve(new Response("", { status: 400 }));
+        }
+        return Promise.resolve(
+          new Response(
+            requested
+              .map(
+                (weight) =>
+                  `@font-face { font-weight: ${weight}; src: url(https://fonts.gstatic.com/s/lato/latin-${weight}.woff2) format('woff2'); }\n`,
+              )
+              .join(""),
+          ),
+        );
+      }
+      if (family === "FlakyVar") {
+        if (requested.length > 1) {
+          return Promise.resolve(new Response("", { status: 503 }));
+        }
+        return Promise.resolve(
+          new Response(googleFaces(400, "https://fonts.gstatic.com/s/flaky/latin-400.woff2")),
+        );
+      }
+      return Promise.resolve(new Response("", { status: 400 }));
     }
-    if (url === "https://fonts.gstatic.com/s/inter/latin.woff2") {
+    if (
+      url === "https://fonts.gstatic.com/s/inter/latin.woff2" ||
+      url === "https://fonts.gstatic.com/s/lato/latin-400.woff2" ||
+      url === "https://fonts.gstatic.com/s/lato/latin-500.woff2" ||
+      url === "https://fonts.gstatic.com/s/semionly/latin-400.woff2" ||
+      url === "https://fonts.gstatic.com/s/displayone/latin-400.woff2" ||
+      url === "https://fonts.gstatic.com/s/flaky/latin-400.woff2" ||
+      url === "https://fonts.bunny.net/lato/files/lato-latin-400-normal.woff2" ||
+      url === "https://fonts.bunny.net/bunny-single/files/bunny-single-latin-400-normal.woff2" ||
+      url === "https://fonts.bunny.net/bunny-flaky/files/bunny-flaky-latin-400-normal.woff2"
+    ) {
       return Promise.resolve(new Response(FONT_BYTES));
+    }
+    if (
+      url === "https://fonts.gstatic.com/s/lato/latin-700.woff2" ||
+      url === "https://fonts.gstatic.com/s/semionly/latin-600.woff2" ||
+      url === "https://fonts.bunny.net/lato/files/lato-latin-700-normal.woff2"
+    ) {
+      return Promise.resolve(new Response(BOLD_FONT_BYTES));
+    }
+    if (url === "https://fonts.bunny.net/bunny-flaky/files/bunny-flaky-latin-700-normal.woff2") {
+      return Promise.resolve(new Response("", { status: 503 }));
+    }
+    if (url.startsWith("https://fonts.bunny.net/")) {
+      return Promise.resolve(new Response("", { status: 404 }));
     }
     return Promise.resolve(new Response("", { status: 400 }));
   };
@@ -287,6 +375,101 @@ it.layer(TestLayer)("ThemeLibrary", (it) => {
         }),
       );
       assert.include(missing, '"source": "system"');
+    }),
+  );
+
+  it.effect("embeds bold alongside static Google and Bunny fonts without silent degradation", () =>
+    Effect.gen(function* () {
+      const library = yield* ThemeLibrary;
+      const regular = Buffer.from(FONT_BYTES).toString("base64");
+      const bold = Buffer.from(BOLD_FONT_BYTES).toString("base64");
+
+      // Static multi-weight Google font (with non-400 base weight): embeds 500 + 700.
+      const staticSaved = yield* library.save({
+        manifest: {
+          ...aurora,
+          fonts: { ui: { family: "Lato", source: "google", weight: 500 } },
+        },
+      });
+      const staticManifest = (yield* library.read({ hash: staticSaved.hash })).manifest;
+      assert.strictEqual(staticManifest.fonts?.ui?.data, regular);
+      assert.isUndefined(staticManifest.fonts?.ui?.weights);
+      assert.deepStrictEqual(staticManifest.fonts?.ui?.faces, [{ weight: 700, data: bold }]);
+
+      // Static Google font without 700 falls back to 600 for bold.
+      const semiSaved = yield* library.save({
+        manifest: {
+          ...aurora,
+          fonts: { ui: { family: "SemiOnly", source: "google" } },
+        },
+      });
+      const semiManifest = (yield* library.read({ hash: semiSaved.hash })).manifest;
+      assert.strictEqual(semiManifest.fonts?.ui?.data, regular);
+      assert.deepStrictEqual(semiManifest.fonts?.ui?.faces, [{ weight: 600, data: bold }]);
+
+      // Genuinely single-weight Google font still embeds its one weight cleanly.
+      const singleSaved = yield* library.save({
+        manifest: {
+          ...aurora,
+          fonts: { ui: { family: "DisplayOne", source: "google" } },
+        },
+      });
+      const singleManifest = (yield* library.read({ hash: singleSaved.hash })).manifest;
+      assert.strictEqual(singleManifest.fonts?.ui?.data, regular);
+      assert.isUndefined(singleManifest.fonts?.ui?.faces);
+
+      // Unlabelled multi-weight Google stylesheet (no subset comments) still embeds both weights.
+      const unlabelledSaved = yield* library.save({
+        manifest: {
+          ...aurora,
+          fonts: { ui: { family: "Unlabelled", source: "google" } },
+        },
+      });
+      const unlabelledManifest = (yield* library.read({ hash: unlabelledSaved.hash })).manifest;
+      assert.strictEqual(unlabelledManifest.fonts?.ui?.data, regular);
+      assert.deepStrictEqual(unlabelledManifest.fonts?.ui?.faces, [{ weight: 700, data: bold }]);
+
+      // Transient 503 on multi-weight CSS fails instead of silently dropping bold.
+      const flakyError = yield* failure(
+        library.save({
+          manifest: {
+            ...aurora,
+            fonts: { ui: { family: "FlakyVar", source: "google" } },
+          },
+        }),
+      );
+      assert.include(flakyError, "503");
+
+      // Bunny font embeds 400 + 700 when available, omits faces when 404, fails on 503.
+      const bunnySaved = yield* library.save({
+        manifest: {
+          ...aurora,
+          fonts: { ui: { family: "Lato", source: "bunny" } },
+        },
+      });
+      const bunnyManifest = (yield* library.read({ hash: bunnySaved.hash })).manifest;
+      assert.strictEqual(bunnyManifest.fonts?.ui?.data, regular);
+      assert.deepStrictEqual(bunnyManifest.fonts?.ui?.faces, [{ weight: 700, data: bold }]);
+
+      const bunnySingle = yield* library.save({
+        manifest: {
+          ...aurora,
+          fonts: { ui: { family: "Bunny Single", source: "bunny" } },
+        },
+      });
+      const bunnySingleManifest = (yield* library.read({ hash: bunnySingle.hash })).manifest;
+      assert.strictEqual(bunnySingleManifest.fonts?.ui?.data, regular);
+      assert.isUndefined(bunnySingleManifest.fonts?.ui?.faces);
+
+      const bunnyFlaky = yield* failure(
+        library.save({
+          manifest: {
+            ...aurora,
+            fonts: { ui: { family: "Bunny Flaky", source: "bunny" } },
+          },
+        }),
+      );
+      assert.include(bunnyFlaky, "503");
     }),
   );
 

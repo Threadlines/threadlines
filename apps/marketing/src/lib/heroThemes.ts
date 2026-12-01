@@ -250,7 +250,7 @@ export interface HeroTheme {
   /** Present for themes with art and their manifests; never for Default. */
   readonly manifest: ThemeManifest | null;
   readonly tokens: ThemeTokens;
-  readonly fonts: { readonly ui?: HeroThemeFont; readonly mono?: HeroThemeFont };
+  readonly fonts: ReadonlyArray<HeroThemeFont>;
   readonly fontStacks: { readonly ui: string; readonly mono: string };
 }
 
@@ -276,7 +276,7 @@ const fontWeight = (font: ThemeFont) =>
   font.weights ? `${font.weights.min} ${font.weights.max}` : String(font.weight ?? 400);
 
 function themeFonts(id: string, manifest: ThemeManifest | null) {
-  const fonts: { ui?: HeroThemeFont; mono?: HeroThemeFont } = {};
+  const fonts: HeroThemeFont[] = [];
   const stacks = { ui: SANS_FALLBACK, mono: MONO_FALLBACK };
   for (const slot of ["ui", "mono"] as const) {
     const font = manifest?.fonts?.[slot];
@@ -285,7 +285,10 @@ function themeFonts(id: string, manifest: ThemeManifest | null) {
     const fallback = slot === "ui" ? SANS_FALLBACK : MONO_FALLBACK;
     if (font.data !== undefined) {
       const family = `tl-hero-${id}-${slot}`;
-      fonts[slot] = { family, url: heroFontPath(font.data), weight: fontWeight(font) };
+      fonts.push({ family, url: heroFontPath(font.data), weight: fontWeight(font) });
+      for (const extra of font.faces ?? []) {
+        fonts.push({ family, url: heroFontPath(extra.data), weight: String(extra.weight) });
+      }
       stacks[slot] = [`"${family}"`, named, fallback].filter(Boolean).join(", ");
     } else if (named) {
       stacks[slot] = `${named}, ${fallback}`;
@@ -328,7 +331,7 @@ function resolve(source: HeroThemeSource): HeroTheme {
       hasArt: false,
       manifest: null,
       tokens: light,
-      fonts: {},
+      fonts: [],
       fontStacks: { ui: SANS_FALLBACK, mono: MONO_FALLBACK },
     };
   }
@@ -458,7 +461,7 @@ export function heroArtPayload(theme: HeroTheme): HeroArtPayload {
       column: { tint: floors.column, color: solid("background") },
       composer: { tint: floors.composer, color: solid("card") },
     },
-    fonts: [theme.fonts.ui, theme.fonts.mono].filter((font) => font !== undefined),
+    fonts: theme.fonts,
   };
 }
 
@@ -467,8 +470,9 @@ export function heroFontFiles(): Map<string, Uint8Array<ArrayBuffer>> {
   const files = new Map<string, Uint8Array<ArrayBuffer>>();
   for (const theme of heroThemes()) {
     for (const slot of ["ui", "mono"] as const) {
-      const data = theme.manifest?.fonts?.[slot]?.data;
-      if (data !== undefined && theme.fonts[slot]) {
+      const font = theme.manifest?.fonts?.[slot];
+      if (!font?.data) continue;
+      for (const data of [font.data, ...(font.faces ?? []).map((face) => face.data)]) {
         files.set(heroFontPath(data), new Uint8Array(Buffer.from(data, "base64")));
       }
     }
@@ -491,12 +495,9 @@ const tokenCss = (tokens: ThemeTokens, dark?: ThemeTokens) =>
 export function heroThemeCss(themes: ReadonlyArray<HeroTheme>): string {
   // Declared here so the showing theme's fonts load with the page, not when its art starts.
   const faces = themes.flatMap((theme) =>
-    [theme.fonts.ui, theme.fonts.mono].flatMap((font) =>
-      font
-        ? [
-            `@font-face{font-family:"${font.family}";src:url(${font.url}) format("woff2");font-weight:${font.weight};font-display:swap;}`,
-          ]
-        : [],
+    theme.fonts.map(
+      (font) =>
+        `@font-face{font-family:"${font.family}";src:url(${font.url}) format("woff2");font-weight:${font.weight};font-display:swap;}`,
     ),
   );
   const rules = themes

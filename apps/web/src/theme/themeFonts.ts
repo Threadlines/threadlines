@@ -38,7 +38,8 @@ function hash53(text: string): string {
 
 /** A font's id: faces that would draw alike share it; different ones never do. */
 function fontFingerprint(font: ThemeFont): string {
-  const key = `${font.weight ?? ""}/${font.weights?.min ?? ""}-${font.weights?.max ?? ""}/${font.data ?? ""}`;
+  const extraFaces = (font.faces ?? []).map((face) => `${face.weight}:${face.data}`).join("|");
+  const key = `${font.weight ?? ""}/${font.weights?.min ?? ""}-${font.weights?.max ?? ""}/${font.data ?? ""}/${extraFaces}`;
   let known = fingerprints.get(key);
   if (known === undefined) {
     known = hash53(key);

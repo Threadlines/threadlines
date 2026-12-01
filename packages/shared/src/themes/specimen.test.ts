@@ -97,4 +97,49 @@ describe("buildThemeSpecimenDocument", () => {
       ),
     ).toBe(0);
   });
+
+  it("emits variable weight ranges and extra static font faces in specimen CSS", () => {
+    const variableDoc = buildThemeSpecimenDocument({
+      manifest: {
+        ...theme,
+        fonts: {
+          ui: {
+            family: "DM Sans",
+            source: "google",
+            weight: 400,
+            weights: { min: 400, max: 700 },
+            data: "d09GMgABAAAAAA==",
+          },
+        },
+      },
+      layout: "thread",
+      width: 1440,
+      height: 900,
+    });
+    expect(variableDoc).toContain("font-weight:400 700;");
+
+    const staticDoc = buildThemeSpecimenDocument({
+      manifest: {
+        ...theme,
+        fonts: {
+          ui: {
+            family: "Lato",
+            source: "google",
+            weight: 400,
+            data: "d09GMgABAAAAAA==",
+            faces: [{ weight: 700, data: "d09GMgACAAAAAA==" }],
+          },
+        },
+      },
+      layout: "thread",
+      width: 1440,
+      height: 900,
+    });
+    expect(staticDoc).toContain(
+      'font-family:"tl-theme-ui";src:url(data:font/woff2;base64,d09GMgABAAAAAA==) format("woff2");font-weight:400;',
+    );
+    expect(staticDoc).toContain(
+      'font-family:"tl-theme-ui";src:url(data:font/woff2;base64,d09GMgACAAAAAA==) format("woff2");font-weight:700;',
+    );
+  });
 });

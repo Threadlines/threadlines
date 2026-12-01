@@ -121,6 +121,14 @@ export type ThemeTerminalPalette = typeof ThemeTerminalPalette.Type;
  */
 const FontWeight = Schema.Int.check(Schema.isBetween({ minimum: 100, maximum: 900 }));
 
+export const ThemeFontFace = keepingUnknownKeys(
+  Schema.Struct({
+    weight: FontWeight,
+    data: Schema.String,
+  }),
+);
+export type ThemeFontFace = typeof ThemeFontFace.Type;
+
 export const ThemeFont = keepingUnknownKeys(
   Schema.Struct({
     family: TrimmedNonEmptyString.check(Schema.isMaxLength(80)),
@@ -130,6 +138,13 @@ export const ThemeFont = keepingUnknownKeys(
     /** Set when `data` is a variable font: the weights it draws, so bold text keeps its weight. */
     weights: Schema.optional(
       keepingUnknownKeys(Schema.Struct({ min: FontWeight, max: FontWeight })),
+    ),
+    /**
+     * Extra static faces embedded alongside `data` (typically weight 700) when
+     * the family isn't a variable font, so bold text keeps its weight.
+     */
+    faces: Schema.optional(
+      Schema.Array(ThemeFontFace).check(Schema.isMinLength(1), Schema.isMaxLength(4)),
     ),
   }),
 );

@@ -93,8 +93,13 @@ const KNOWN: Readonly<Record<string, ReadonlySet<string>>> = {
     weight: true,
     data: true,
     weights: true,
+    faces: true,
   }),
   weights: keys<NonNullable<NonNullable<Part<"fonts">["ui"]>["weights"]>>({ min: true, max: true }),
+  fontFace: keys<NonNullable<NonNullable<Part<"fonts">["ui"]>["faces"]>[number]>({
+    weight: true,
+    data: true,
+  }),
   glass: keys<Part<"glass">>({
     frame: true,
     list: true,
@@ -126,6 +131,9 @@ export function unknownThemeFields(manifest: ThemeManifest): string[] {
     const font = manifest.fonts?.[slot];
     scan(font, "font", `fonts.${slot}`);
     scan(font?.weights, "weights", `fonts.${slot}.weights`);
+    for (const [index, face] of (font?.faces ?? []).entries()) {
+      scan(face, "fontFace", `fonts.${slot}.faces[${index}]`);
+    }
   }
   return found;
 }

@@ -233,21 +233,24 @@ const inflatePicture = (data: Uint8Array) =>
 const pngDataUrl = (bytes: Uint8Array) =>
   `data:image/png;base64,${Buffer.from(bytes).toString("base64")}`;
 
-/** An embedded font's notice, read from the font itself. */
+/** An embedded font's notice, read from every WOFF2 face it carries. */
 function fontsOf(manifest: ThemeManifest): ThemeShowcaseFont[] {
   const fonts: ThemeShowcaseFont[] = [];
   for (const slot of ["ui", "mono"] as const) {
     const font = manifest.fonts?.[slot];
     if (font?.data === undefined) continue;
-    const read = readWoff2Notice(Buffer.from(font.data, "base64"), (data) =>
-      brotliDecompressSync(data, { maxOutputLength: WOFF2_MAX_DECOMPRESSED_BYTES }),
-    );
-    fonts.push({
-      slot,
-      family: font.family,
-      copyright: read.ok ? read.notice.copyright : null,
-      license: read.ok ? fontNoticeLicense(read.notice) : null,
-    });
+    const seen = new Set<string>();
+    for (const encoded of [font.data, ...(font.faces ?? []).map((face) => face.data)]) {
+      const read = readWoff2Notice(Buffer.from(encoded, "base64"), (data) =>
+        brotliDecompressSync(data, { maxOutputLength: WOFF2_MAX_DECOMPRESSED_BYTES }),
+      );
+      const copyright = read.ok ? read.notice.copyright : null;
+      const license = read.ok ? fontNoticeLicense(read.notice) : null;
+      const key = `${copyright ?? ""}\0${license ?? ""}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      fonts.push({ slot, family: font.family, copyright, license });
+    }
   }
   return fonts;
 }

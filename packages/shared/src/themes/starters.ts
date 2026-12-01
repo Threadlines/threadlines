@@ -18,7 +18,13 @@ import {
   SNOWFIELD_ART,
   TOKYO_RAIN_ART,
 } from "./backdropStarterArt.ts";
-import { FIGTREE, JETBRAINS_MONO, M_PLUS_1_CODE, ZEN_KAKU_GOTHIC_NEW_500 } from "./starterFonts.ts";
+import {
+  FIGTREE,
+  JETBRAINS_MONO,
+  M_PLUS_1_CODE,
+  ZEN_KAKU_GOTHIC_NEW_500,
+  ZEN_KAKU_GOTHIC_NEW_700,
+} from "./starterFonts.ts";
 
 export interface StarterTheme {
   /** Stable across releases: devices store a starter choice by this id. */
@@ -358,6 +364,7 @@ export const STARTER_THEMES: ReadonlyArray<StarterTheme> = [
         source: "google",
         weight: 500,
         data: ZEN_KAKU_GOTHIC_NEW_500,
+        faces: [{ weight: 700, data: ZEN_KAKU_GOTHIC_NEW_700 }],
       },
       mono: {
         family: "M PLUS 1 Code",

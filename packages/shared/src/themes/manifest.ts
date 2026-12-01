@@ -193,16 +193,52 @@ export function checkThemeManifest(input: unknown, options: ThemeCheckOptions = 
   for (const slot of THEME_FONT_SLOTS) {
     const font = manifest.fonts?.[slot];
     if (!font) continue;
-    if (font.data !== undefined && base64Bytes(font.data) > THEME_MAX_FONT_BYTES) {
-      errors.push(`The ${slot} font is larger than ${THEME_MAX_FONT_BYTES} bytes.`);
-    } else if (font.data !== undefined) {
-      const head = base64Head(font.data, WOFF2_SIGNATURE.length);
-      if (head === null || !startsWith(head, WOFF2_SIGNATURE)) {
-        errors.push(`The ${slot} font isn't a WOFF2 font file.`);
-      }
-    }
-    if (font.source === "system" && font.data !== undefined) {
+    const extraFaces = font.faces ?? [];
+    if (font.source === "system" && (font.data !== undefined || extraFaces.length > 0)) {
       errors.push(`The ${slot} font says it comes from the system but carries font data.`);
+      continue;
+    }
+    if (font.data === undefined && extraFaces.length > 0) {
+      errors.push(`The ${slot} font carries extra faces without a main font file.`);
+      continue;
+    }
+    let totalBytes = 0;
+    let invalidWoff2 = false;
+    const checkData = (data: string) => {
+      totalBytes += base64Bytes(data);
+      const head = base64Head(data, WOFF2_SIGNATURE.length);
+      if (head === null || !startsWith(head, WOFF2_SIGNATURE)) {
+        invalidWoff2 = true;
+      }
+    };
+    if (font.data !== undefined) checkData(font.data);
+    const seenWeights = new Set<number>(font.data !== undefined ? [font.weight ?? 400] : []);
+    const rangeMin =
+      font.data !== undefined && font.weights !== undefined
+        ? Math.min(font.weights.min, font.weights.max)
+        : null;
+    const rangeMax =
+      font.data !== undefined && font.weights !== undefined
+        ? Math.max(font.weights.min, font.weights.max)
+        : null;
+    let duplicateWeight = false;
+    for (const face of extraFaces) {
+      checkData(face.data);
+      const overlapsRange =
+        rangeMin !== null &&
+        rangeMax !== null &&
+        face.weight >= rangeMin &&
+        face.weight <= rangeMax;
+      if (seenWeights.has(face.weight) || overlapsRange) duplicateWeight = true;
+      seenWeights.add(face.weight);
+    }
+    if (totalBytes > THEME_MAX_FONT_BYTES) {
+      errors.push(`The ${slot} font is larger than ${THEME_MAX_FONT_BYTES} bytes.`);
+    } else if (invalidWoff2) {
+      errors.push(`The ${slot} font isn't a WOFF2 font file.`);
+    }
+    if (duplicateWeight) {
+      errors.push(`The ${slot} font carries more than one file for the same weight.`);
     }
   }
   if (manifest.backdrop && !manifest.glass) {
