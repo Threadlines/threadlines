@@ -91,6 +91,11 @@ export function composerProviderSlashList(input: {
   readonly provider: Pick<ServerProvider, "slashCommands" | "skills" | "slashSkills"> | null;
   /** The list the agent's running session reported, if any (`sessionSlashCommands`). */
   readonly sessionCommands: ReadonlyArray<ServerProviderSlashCommand> | undefined;
+  /**
+   * Project-scoped skills for the current workspace when loaded, taking precedence
+   * over the instance-wide `provider.skills` snapshot so per-project overrides apply.
+   */
+  readonly projectSkills?: ReadonlyArray<ServerProviderSkill> | undefined;
   readonly threadlinesCommands: ReadonlySet<string>;
 }): ComposerProviderSlashList {
   const provider = input.provider;
@@ -101,7 +106,8 @@ export function composerProviderSlashList(input: {
     (command) => !input.threadlinesCommands.has(command.name),
   );
   const named = new Set(commands.map((command) => command.name));
-  const slashSkills = provider.skills.filter(
+  const candidateSkills = input.projectSkills ?? provider.skills;
+  const slashSkills = candidateSkills.filter(
     (skill) =>
       skill.enabled &&
       !named.has(skill.name) &&

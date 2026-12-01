@@ -25,15 +25,18 @@ import {
   WrenchIcon,
 } from "lucide-react";
 import { formatTokenCount } from "../../lib/formatTokenCount";
+import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useSearch } from "@tanstack/react-router";
 import { scopedThreadKey, scopeThreadRef } from "@threadlines/client-runtime";
 import type {
   EnvironmentApi,
   EnvironmentId,
   ProviderExtensionApp,
+  ProviderExtensionCustomizationBudget,
   ProviderExtensionHook,
   ProviderExtensionMcpServer,
   ProviderExtensionMcpTool,
+  ProviderExtensionOverrideMode,
   ProviderExtensionPlugin,
   ProviderExtensionPluginComponent,
   ProviderExtensionPluginDetail,
@@ -1040,6 +1043,14 @@ function actionBaseInput(item: ExtensionItem, cwd: string) {
   };
 }
 
+function overrideModeForToggle(
+  provider: ProviderExtensionProviderInventory,
+  cwd: string,
+): ProviderExtensionOverrideMode | undefined {
+  if (provider.capabilities?.projectOverrides !== true) return undefined;
+  return cwd.trim().length > 0 ? "project" : "global";
+}
+
 function pluginSelectorInput(plugin: ProviderExtensionPlugin) {
   return {
     pluginName: plugin.name,
@@ -1856,14 +1867,36 @@ function ExtensionDetailDialog({
   const toggleSkill = useCallback(() => {
     if (!item || item.kind !== "skill") return;
     const nextEnabled = !(item.skill.enabled ?? true);
+    const overrideMode = overrideModeForToggle(item.provider, cwd);
+    const projectScoped = overrideMode === "project";
     void runDialogAction(nextEnabled ? "Enable skill" : "Disable skill", async () => {
       const result = await providersApi().setExtensionSkillEnabled({
         ...actionBaseInput(item, cwd),
         path: item.skill.path,
         enabled: nextEnabled,
+        ...(overrideMode ? { overrideMode } : {}),
       });
       await onInventoryMutated(inventoryChangeFor(item, false));
-      return `Skill ${result.effectiveEnabled ? "enabled" : "disabled"}.`;
+      const scopeSuffix = projectScoped ? " for this project" : "";
+      const antigravityNote =
+        projectScoped && item.provider.driver === EXTENSIONS_ANTIGRAVITY_DRIVER
+          ? " New Antigravity sessions pick it up."
+          : "";
+      return `Skill ${result.effectiveEnabled ? "enabled" : "disabled"}${scopeSuffix}.${antigravityNote}`;
+    });
+  }, [cwd, item, onInventoryMutated, providersApi, runDialogAction]);
+
+  const clearSkillProjectOverride = useCallback(() => {
+    if (!item || item.kind !== "skill" || cwd.trim().length === 0) return;
+    void runDialogAction("Reset skill override", async () => {
+      const result = await providersApi().setExtensionSkillEnabled({
+        ...actionBaseInput(item, cwd),
+        path: item.skill.path,
+        enabled: item.skill.defaultEnabled ?? true,
+        overrideMode: "clearProject",
+      });
+      await onInventoryMutated(inventoryChangeFor(item, false));
+      return `Reset to machine default (${result.effectiveEnabled ? "enabled" : "disabled"}).`;
     });
   }, [cwd, item, onInventoryMutated, providersApi, runDialogAction]);
 
@@ -1916,15 +1949,38 @@ function ExtensionDetailDialog({
   const togglePlugin = useCallback(() => {
     if (!item || item.kind !== "plugin") return;
     const nextEnabled = !(item.plugin.enabled ?? true);
+    const overrideMode = overrideModeForToggle(item.provider, cwd);
+    const projectScoped = overrideMode === "project";
     void runDialogAction(nextEnabled ? "Enable plugin" : "Disable plugin", async () => {
       const result = await providersApi().setExtensionPluginEnabled({
         ...actionBaseInput(item, cwd),
         pluginId: item.plugin.id,
         ...(item.plugin.scope ? { scope: item.plugin.scope } : {}),
         enabled: nextEnabled,
+        ...(overrideMode ? { overrideMode } : {}),
       });
       await onInventoryMutated(inventoryChangeFor(item, true));
-      return `Plugin ${result.effectiveEnabled ? "enabled" : "disabled"}.`;
+      const scopeSuffix = projectScoped ? " for this project" : "";
+      const antigravityNote =
+        projectScoped && item.provider.driver === EXTENSIONS_ANTIGRAVITY_DRIVER
+          ? " New Antigravity sessions pick it up."
+          : "";
+      return `Plugin ${result.effectiveEnabled ? "enabled" : "disabled"}${scopeSuffix}.${antigravityNote}`;
+    });
+  }, [cwd, item, onInventoryMutated, providersApi, runDialogAction]);
+
+  const clearPluginProjectOverride = useCallback(() => {
+    if (!item || item.kind !== "plugin" || cwd.trim().length === 0) return;
+    void runDialogAction("Reset plugin override", async () => {
+      const result = await providersApi().setExtensionPluginEnabled({
+        ...actionBaseInput(item, cwd),
+        pluginId: item.plugin.id,
+        ...(item.plugin.scope ? { scope: item.plugin.scope } : {}),
+        enabled: item.plugin.defaultEnabled ?? true,
+        overrideMode: "clearProject",
+      });
+      await onInventoryMutated(inventoryChangeFor(item, true));
+      return `Reset to machine default (${result.effectiveEnabled ? "enabled" : "disabled"}).`;
     });
   }, [cwd, item, onInventoryMutated, providersApi, runDialogAction]);
 
@@ -1946,12 +2002,14 @@ function ExtensionDetailDialog({
   const toggleSkillOwningPlugin = useCallback(() => {
     if (!item || !skillOwningPlugin) return;
     const nextEnabled = !(skillOwningPlugin.enabled ?? true);
+    const overrideMode = overrideModeForToggle(item.provider, cwd);
     void runDialogAction(nextEnabled ? "Enable plugin" : "Disable plugin", async () => {
       const result = await providersApi().setExtensionPluginEnabled({
         ...actionBaseInput(item, cwd),
         pluginId: skillOwningPlugin.id,
         ...(skillOwningPlugin.scope ? { scope: skillOwningPlugin.scope } : {}),
         enabled: nextEnabled,
+        ...(overrideMode ? { overrideMode } : {}),
       });
       await onInventoryMutated(inventoryChangeFor(item, true));
       return `Plugin ${result.effectiveEnabled ? "enabled" : "disabled"}.`;
@@ -1972,12 +2030,14 @@ function ExtensionDetailDialog({
   const toggleManagedClaudePlugin = useCallback(() => {
     if (!item || !managedClaudePlugin) return;
     const nextEnabled = !(managedClaudePlugin.enabled ?? true);
+    const overrideMode = overrideModeForToggle(item.provider, cwd);
     void runDialogAction(nextEnabled ? "Enable plugin" : "Disable plugin", async () => {
       const result = await providersApi().setExtensionPluginEnabled({
         ...actionBaseInput(item, cwd),
         pluginId: managedClaudePlugin.id,
         ...(managedClaudePlugin.scope ? { scope: managedClaudePlugin.scope } : {}),
         enabled: nextEnabled,
+        ...(overrideMode ? { overrideMode } : {}),
       });
       await onInventoryMutated(inventoryChangeFor(item, true));
       return `Plugin ${result.effectiveEnabled ? "enabled" : "disabled"}.`;
@@ -2500,6 +2560,25 @@ function ExtensionDetailDialog({
                 ) : null}
               </>
             ) : null}
+            {(item.kind === "plugin" && item.plugin.projectOverride === true) ||
+            (item.kind === "skill" && item.skill.projectOverride === true) ? (
+              <p className="text-xs text-muted-foreground">
+                {(
+                  item.kind === "plugin"
+                    ? (item.plugin.enabled ?? true) === (item.plugin.defaultEnabled ?? true)
+                    : (item.skill.enabled ?? true) === (item.skill.defaultEnabled ?? true)
+                )
+                  ? "Pinned for this project"
+                  : "Overridden for this project"}{" "}
+                (machine default:{" "}
+                {(item.kind === "plugin"
+                  ? item.plugin.defaultEnabled
+                  : item.skill.defaultEnabled) === false
+                  ? "Off"
+                  : "On"}
+                ).
+              </p>
+            ) : null}
             <ExtensionActionSummary entry={lastAction} />
             <ExtensionActionOutput value={actionOutput} />
           </DialogPanel>
@@ -2606,19 +2685,36 @@ function ExtensionDetailDialog({
               </>
             ) : null}
             {item.kind === "skill" && item.skill.canToggle === true ? (
-              <Button
-                size="xs"
-                variant="outline"
-                disabled={busyAction !== null}
-                onClick={toggleSkill}
-              >
-                {busyAction === "Enable skill" || busyAction === "Disable skill" ? (
-                  <LoaderIcon className="size-3.5 animate-spin" />
-                ) : (
-                  <PowerIcon className="size-3.5" />
-                )}
-                {item.skill.enabled === false ? "Enable" : "Disable"}
-              </Button>
+              <>
+                <Button
+                  size="xs"
+                  variant="outline"
+                  disabled={busyAction !== null}
+                  onClick={toggleSkill}
+                >
+                  {busyAction === "Enable skill" || busyAction === "Disable skill" ? (
+                    <LoaderIcon className="size-3.5 animate-spin" />
+                  ) : (
+                    <PowerIcon className="size-3.5" />
+                  )}
+                  {item.skill.enabled === false ? "Enable" : "Disable"}
+                </Button>
+                {item.skill.projectOverride === true && cwd.trim().length > 0 ? (
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    disabled={busyAction !== null}
+                    onClick={clearSkillProjectOverride}
+                  >
+                    {busyAction === "Reset skill override" ? (
+                      <LoaderIcon className="size-3.5 animate-spin" />
+                    ) : (
+                      <RefreshCwIcon className="size-3.5" />
+                    )}
+                    Use machine default
+                  </Button>
+                ) : null}
+              </>
             ) : null}
             {item.kind === "skill" && skillOwningPlugin ? (
               <>
@@ -2730,6 +2826,21 @@ function ExtensionDetailDialog({
                       )}
                       {item.plugin.enabled === false ? "Enable" : "Disable"}
                     </Button>
+                    {item.plugin.projectOverride === true && cwd.trim().length > 0 ? (
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        disabled={busyAction !== null}
+                        onClick={clearPluginProjectOverride}
+                      >
+                        {busyAction === "Reset plugin override" ? (
+                          <LoaderIcon className="size-3.5 animate-spin" />
+                        ) : (
+                          <RefreshCwIcon className="size-3.5" />
+                        )}
+                        Use machine default
+                      </Button>
+                    ) : null}
                     <Button
                       size="xs"
                       variant="outline"
@@ -2791,6 +2902,21 @@ function ExtensionDetailDialog({
                       )}
                       {item.plugin.enabled === false ? "Enable" : "Disable"}
                     </Button>
+                    {item.plugin.projectOverride === true && cwd.trim().length > 0 ? (
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        disabled={busyAction !== null}
+                        onClick={clearPluginProjectOverride}
+                      >
+                        {busyAction === "Reset plugin override" ? (
+                          <LoaderIcon className="size-3.5 animate-spin" />
+                        ) : (
+                          <RefreshCwIcon className="size-3.5" />
+                        )}
+                        Use machine default
+                      </Button>
+                    ) : null}
                     {item.plugin.scope !== "project" ? (
                       <Button
                         size="xs"
@@ -3239,6 +3365,11 @@ function InstalledPluginRow({
           ) : null}
         </span>
       </button>
+      {item.plugin.projectOverride === true ? (
+        <Badge size="sm" variant="outline" className="shrink-0">
+          This project
+        </Badge>
+      ) : null}
       <span
         className="flex shrink-0 items-center text-muted-foreground"
         title={providerName}
@@ -3260,6 +3391,115 @@ function InstalledPluginRow({
       />
       <ChevronRightIcon className="size-3.5 shrink-0 text-muted-foreground/45 transition-colors group-hover:text-muted-foreground" />
     </div>
+  );
+}
+
+/**
+ * Displays a provider's estimated eager customization footprint against its
+ * hard token cap (Antigravity's 20,000-token eager tool and skill budget), with
+ * a clear warning when approaching or exceeding the limit.
+ */
+function CustomizationBudgetStrip({
+  provider,
+  budget,
+}: {
+  provider: ProviderExtensionProviderInventory;
+  budget: ProviderExtensionCustomizationBudget;
+}) {
+  const ratio = budget.limitTokens > 0 ? budget.estimatedTokens / budget.limitTokens : 0;
+  const percent = Math.min(100, Math.max(0, Math.round(ratio * 100)));
+  const isOver = budget.status === "over";
+  const isWarning = budget.status === "warning";
+  const scopeLabel = budget.scope === "project" ? "This project" : "All projects";
+  const valueTone = isOver
+    ? "text-destructive"
+    : isWarning
+      ? "text-warning-foreground"
+      : "text-muted-foreground";
+  const fillTone = isOver ? "bg-destructive" : isWarning ? "bg-warning" : "bg-foreground/45";
+  const showContributors =
+    budget.topContributors.length > 0 &&
+    (budget.status !== "ok" || (budget.topContributors[0]?.tokens ?? 0) >= 1_000);
+
+  return (
+    <SettingsGroup
+      className="space-y-2 px-3.5 py-2.5"
+      data-testid="extensions-customization-budget"
+      data-budget-status={budget.status}
+    >
+      <div className="flex items-center justify-between gap-3">
+        <div className="flex min-w-0 items-center gap-2">
+          <ProviderGlyph
+            instanceId={provider.instanceId}
+            driverKind={String(provider.driver)}
+            className="size-3.5 shrink-0 text-muted-foreground"
+          />
+          <span className="truncate text-[13px] font-medium text-foreground">
+            {providerTitle(provider)} tool &amp; skill budget
+          </span>
+          <span className="shrink-0 text-xs text-muted-foreground" aria-hidden="true">
+            ·
+          </span>
+          <span className="shrink-0 text-xs text-muted-foreground">{scopeLabel}</span>
+        </div>
+        <span className={cn("shrink-0 font-mono text-[11px] tabular-nums", valueTone)}>
+          ~{formatTokenCount(budget.estimatedTokens)} / {formatTokenCount(budget.limitTokens)}{" "}
+          tokens ({percent}%)
+        </span>
+      </div>
+      <div
+        className="h-1.5 w-full overflow-hidden rounded-full bg-foreground/10"
+        role="progressbar"
+        aria-label={`${providerTitle(provider)} customization budget`}
+        aria-valuemin={0}
+        aria-valuemax={budget.limitTokens}
+        aria-valuenow={budget.estimatedTokens}
+      >
+        <div
+          className={cn("h-full rounded-full transition-[width]", fillTone)}
+          style={{ width: `${percent}%` }}
+        />
+      </div>
+      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs text-muted-foreground">
+        {budget.segments.map((segment, index) => (
+          <span key={segment.id} className="inline-flex items-center gap-1 tabular-nums">
+            {index > 0 ? <span aria-hidden="true">·</span> : null}
+            <span>{segment.label}</span>
+            <span className="font-mono text-[11px]">~{formatTokenCount(segment.tokens)}</span>
+          </span>
+        ))}
+        {budget.unmeasuredMcpServers && budget.unmeasuredMcpServers > 0 ? (
+          <span className="inline-flex items-center gap-1">
+            <span aria-hidden="true">·</span>
+            <span>
+              +{budget.unmeasuredMcpServers} unmeasured{" "}
+              {budget.unmeasuredMcpServers === 1 ? "MCP server" : "MCP servers"}
+            </span>
+          </span>
+        ) : null}
+      </div>
+      {isOver || isWarning ? (
+        <p className={cn("text-xs", isOver ? "text-destructive" : "text-foreground")}>
+          {isOver
+            ? "Over Antigravity's 20k-token eager limit. Antigravity drops its largest MCP tools when over budget; disable unused plugins or skills for this project."
+            : "Near Antigravity's 20k-token eager limit. Disable unused plugins or skills for this project so MCP tools stay available."}
+        </p>
+      ) : null}
+      {showContributors ? (
+        <div className="truncate text-xs text-muted-foreground">
+          Largest:{" "}
+          {budget.topContributors.slice(0, 3).map((contributor, index) => (
+            <span key={`${contributor.kind}:${contributor.id}`} className="tabular-nums">
+              {index > 0 ? ", " : ""}
+              {contributor.label}{" "}
+              <span className="font-mono text-[11px]">
+                (~{formatTokenCount(contributor.tokens)})
+              </span>
+            </span>
+          ))}
+        </div>
+      ) : null}
+    </SettingsGroup>
   );
 }
 
@@ -4321,6 +4561,11 @@ function SkillListRow({
           <span className="block truncate text-xs text-muted-foreground">{description}</span>
         </span>
       </button>
+      {item.skill.projectOverride === true ? (
+        <Badge size="sm" variant="outline" className="shrink-0">
+          This project
+        </Badge>
+      ) : null}
       {item.skill.canToggle === true && onToggle ? (
         <Switch
           size="sm"
@@ -4414,6 +4659,11 @@ function SkillPluginGroup({
             <span className="block truncate text-xs text-muted-foreground">{countLabel}</span>
           </span>
         </button>
+        {plugin?.projectOverride === true ? (
+          <Badge size="sm" variant="outline" className="shrink-0">
+            This project
+          </Badge>
+        ) : null}
         {provider ? (
           <span
             className="flex shrink-0 items-center text-muted-foreground"
@@ -4968,6 +5218,7 @@ export function ExtensionsSettingsPanel() {
   );
   const [pageQuery, setPageQuery] = useState("");
   const deferredPageQuery = useDeferredValue(pageQuery);
+  const queryClient = useQueryClient();
   const refreshRequestRef = useRef(0);
   const inventoryRequestKeyRef = useRef("");
   const selectedProviderOption = useMemo(
@@ -5239,8 +5490,9 @@ export function ExtensionsSettingsPanel() {
       if (includePluginCatalog) {
         pluginCatalogRequestedRef.current = true;
       }
-      if (options?.invalidateCache && requestKey) {
-        extensionInventoryCache.delete(requestKey);
+      if (options?.invalidateCache) {
+        if (requestKey) extensionInventoryCache.delete(requestKey);
+        void queryClient.invalidateQueries({ queryKey: ["provider-skills"] });
       }
       const startedMs = performance.now();
       try {
@@ -5324,6 +5576,7 @@ export function ExtensionsSettingsPanel() {
       effectiveProviderThreadId,
       inventoryRequestKey,
       providerInstanceId,
+      queryClient,
       scopeCwd,
       scopeEnvironmentId,
       // Not read here: it is what makes a reconnect retry the load.
@@ -5515,11 +5768,13 @@ export function ExtensionsSettingsPanel() {
       if (!providersApi || !plugin) return;
       setBusySkillPluginId(plugin.id);
       try {
+        const overrideMode = overrideModeForToggle(item.provider, cwd);
         await providersApi.setExtensionPluginEnabled({
           ...actionBaseInput(item, cwd),
           pluginId: plugin.id,
           ...(plugin.scope ? { scope: plugin.scope } : {}),
           enabled: nextEnabled,
+          ...(overrideMode ? { overrideMode } : {}),
         });
         await refresh({ invalidateCache: true });
       } catch (toggleError) {
@@ -5600,10 +5855,12 @@ export function ExtensionsSettingsPanel() {
       const busyKey = `${item.provider.instanceId}:${item.skill.path}`;
       setBusySkillPath(busyKey);
       try {
+        const overrideMode = overrideModeForToggle(item.provider, cwd);
         await providersApi.setExtensionSkillEnabled({
           ...actionBaseInput(item, cwd),
           path: item.skill.path,
           enabled: nextEnabled,
+          ...(overrideMode ? { overrideMode } : {}),
         });
         await refresh({ invalidateCache: true });
       } catch (toggleError) {
@@ -5687,6 +5944,26 @@ export function ExtensionsSettingsPanel() {
     setIsBrowsingApps(true);
     if (appsCatalogPending && appsCatalogProvider) void loadApps(appsCatalogProvider);
   }, [appsCatalogPending, appsCatalogProvider, loadApps]);
+  const customizationBudgets = useMemo(
+    () =>
+      providerScopedInventory.flatMap((provider) =>
+        provider.customizationBudget ? [{ provider, budget: provider.customizationBudget }] : [],
+      ),
+    [providerScopedInventory],
+  );
+  const projectOverrideProvidersLabel = useMemo(() => {
+    if (scopeCwd === null) return null;
+    const names = [
+      ...new Set(
+        providerScopedInventory
+          .filter((provider) => provider.capabilities?.projectOverrides === true)
+          .map((provider) => providerTitle(provider)),
+      ),
+    ];
+    if (names.length === 0) return null;
+    if (names.length === 1) return names[0]!;
+    return `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+  }, [providerScopedInventory, scopeCwd]);
   const searchedInstalledPlugins = useMemo(
     () =>
       sortExtensionItems(
@@ -5703,11 +5980,13 @@ export function ExtensionsSettingsPanel() {
       if (!providersApi) return;
       setBusyPluginId(item.plugin.id);
       try {
+        const overrideMode = overrideModeForToggle(item.provider, cwd);
         await providersApi.setExtensionPluginEnabled({
           ...actionBaseInput(item, cwd),
           pluginId: item.plugin.id,
           ...(item.plugin.scope ? { scope: item.plugin.scope } : {}),
           enabled: nextEnabled,
+          ...(overrideMode ? { overrideMode } : {}),
         });
         await refresh({ invalidateCache: true });
       } catch (toggleError) {
@@ -5955,6 +6234,17 @@ export function ExtensionsSettingsPanel() {
               />
             ) : null}
           </div>
+          {customizationBudgets.length > 0 ? (
+            <div className="space-y-2">
+              {customizationBudgets.map(({ provider, budget }) => (
+                <CustomizationBudgetStrip
+                  key={provider.instanceId}
+                  provider={provider}
+                  budget={budget}
+                />
+              ))}
+            </div>
+          ) : null}
         </div>
 
         {tab === "plugins" ? (
@@ -5962,7 +6252,11 @@ export function ExtensionsSettingsPanel() {
             <SettingsSection
               bare
               place="plugins.installed"
-              description="Plugin packages installed on this machine. They can bundle skills, commands, and connections."
+              description={
+                projectOverrideProvidersLabel
+                  ? `Plugin packages installed on this machine. Toggles for ${projectOverrideProvidersLabel} apply only to this project.`
+                  : "Plugin packages installed on this machine. They can bundle skills, commands, and connections."
+              }
               headerAction={
                 pluginCapableProviders.length > 0 || pluginSourceInstallProviders.length > 0 ? (
                   <div className="flex items-center gap-1.5">
@@ -6039,7 +6333,11 @@ export function ExtensionsSettingsPanel() {
         ) : (
           <SettingsSection
             place="plugins.skills"
-            description="Instruction files that teach an agent one kind of task. Stored as folders on this machine."
+            description={
+              projectOverrideProvidersLabel
+                ? `Instruction files that teach an agent one kind of task. Toggles for ${projectOverrideProvidersLabel} apply only to this project.`
+                : "Instruction files that teach an agent one kind of task. Stored as folders on this machine."
+            }
             headerAction={
               <div className="flex items-center gap-2">
                 {hasInventory && isLoading ? (

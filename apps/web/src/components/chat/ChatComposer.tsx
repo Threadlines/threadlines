@@ -1350,17 +1350,26 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const slashProviderStatus = slashAgent.status;
   const slashProvider = slashAgent.driverKind;
   const slashProviderLabel = slashAgent.label;
+  const slashProjectSkillsQuery = useQuery(
+    providerSkillsQueryOptions({
+      environmentId,
+      cwd: gitCwd,
+      providerInstanceId: slashProviderStatus?.instanceId ?? null,
+      enabled: slashProviderStatus?.slashSkills === true,
+    }),
+  );
   const sessionCommands = sessionSlashCommands(slashProviderStatus, slashAgent.sessionKey);
   const providerSlashList = useMemo(
     () =>
       composerProviderSlashList({
         provider: slashProviderStatus,
         sessionCommands,
+        projectSkills: slashProjectSkillsQuery.data,
         threadlinesCommands: goalSupported
           ? THREADLINES_SLASH_COMMANDS_WITH_GOAL
           : THREADLINES_SLASH_COMMANDS,
       }),
-    [goalSupported, sessionCommands, slashProviderStatus],
+    [goalSupported, sessionCommands, slashProjectSkillsQuery.data, slashProviderStatus],
   );
   // Codex's `$` skills belong to the thread's own Codex, not an added agent.
   const slashListCodexSkills = slashAgent.addedAgent ? EMPTY_PROVIDER_SKILLS : composerSkills;
