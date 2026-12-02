@@ -362,6 +362,9 @@ export interface WsRpcClient {
     readonly setProviderExtensionMcpToolPolicy: RpcUnaryMethod<
       typeof WS_METHODS.serverSetProviderExtensionMcpToolPolicy
     >;
+    readonly setProviderExtensionMcpServerPreload: RpcUnaryMethod<
+      typeof WS_METHODS.serverSetProviderExtensionMcpServerPreload
+    >;
     readonly setProviderExtensionSkillEnabled: RpcUnaryMethod<
       typeof WS_METHODS.serverSetProviderExtensionSkillEnabled
     >;
@@ -1214,6 +1217,12 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
       setProviderExtensionMcpToolPolicy: (input) =>
         transport.request((client) =>
           client[WS_METHODS.serverSetProviderExtensionMcpToolPolicy](input).pipe(
+            Effect.withTracerEnabled(false),
+          ),
+        ),
+      setProviderExtensionMcpServerPreload: (input) =>
+        transport.request((client) =>
+          client[WS_METHODS.serverSetProviderExtensionMcpServerPreload](input).pipe(
             Effect.withTracerEnabled(false),
           ),
         ),

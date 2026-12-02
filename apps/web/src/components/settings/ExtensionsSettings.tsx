@@ -1246,12 +1246,29 @@ function ExtensionActionSummary({ entry }: { entry?: ExtensionActionHistoryEntry
   );
 }
 
+function estimateEagerMcpServerTokens(tools: ReadonlyArray<ProviderExtensionMcpTool>): number {
+  if (tools.length === 0) return 0;
+  const encoder = new TextEncoder();
+  let bytes = 0;
+  for (const tool of tools) {
+    bytes += encoder.encode(
+      JSON.stringify({
+        name: tool.name,
+        ...(tool.description ? { description: tool.description } : {}),
+        ...(tool.inputSchema !== undefined ? { inputSchema: tool.inputSchema } : {}),
+      }),
+    ).length;
+  }
+  return bytes <= 0 ? 0 : Math.ceil(bytes / 4);
+}
+
 function ExtensionToolsList({
   tools,
   onSelectTool,
   eagerTools,
   enabledTools,
   disabledTools,
+  forceAllEager,
   canManagePolicies,
   busyToolName,
   scopeNote,
@@ -1263,6 +1280,7 @@ function ExtensionToolsList({
   eagerTools?: ReadonlyArray<string>;
   enabledTools?: ReadonlyArray<string>;
   disabledTools?: ReadonlyArray<string>;
+  forceAllEager?: boolean;
   canManagePolicies?: boolean;
   busyToolName?: string | null;
   scopeNote?: string;
@@ -1271,15 +1289,18 @@ function ExtensionToolsList({
 }) {
   if (tools.length === 0) return null;
 
-  const enabledAllowlist = enabledTools && enabledTools.length > 0 ? new Set(enabledTools) : null;
-  const disabledSet = new Set(disabledTools ?? []);
+  const editablePolicies = canManagePolicies === true && forceAllEager !== true;
+  const enabledAllowlist =
+    !forceAllEager && enabledTools && enabledTools.length > 0 ? new Set(enabledTools) : null;
+  const disabledSet = forceAllEager ? new Set<string>() : new Set(disabledTools ?? []);
   const eagerSet = new Set(eagerTools ?? []);
   let activeCount = 0;
   let eagerCount = 0;
   const rows = tools.map((tool) => {
     const isEnabled =
-      !disabledSet.has(tool.name) && (!enabledAllowlist || enabledAllowlist.has(tool.name));
-    const isEager = eagerSet.has(tool.name);
+      forceAllEager === true ||
+      (!disabledSet.has(tool.name) && (!enabledAllowlist || enabledAllowlist.has(tool.name)));
+    const isEager = forceAllEager === true || eagerSet.has(tool.name);
     if (isEnabled) {
       activeCount += 1;
       if (isEager) eagerCount += 1;
@@ -1288,13 +1309,15 @@ function ExtensionToolsList({
   });
   const countSummary =
     activeCount === tools.length ? String(tools.length) : `${activeCount} of ${tools.length} on`;
+  const eagerSummary =
+    forceAllEager === true ? ", all eager" : eagerCount > 0 ? `, ${eagerCount} eager` : "";
 
   return (
     <div className="space-y-2 border-t border-group-divider pt-3">
       <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5">
         <div className="text-[11.5px] font-medium text-muted-foreground">
           Tools ({countSummary}
-          {eagerCount > 0 ? `, ${eagerCount} eager` : ""})
+          {eagerSummary})
         </div>
         {scopeNote ? <div className="text-[11px] text-muted-foreground">{scopeNote}</div> : null}
       </div>
@@ -1311,12 +1334,12 @@ function ExtensionToolsList({
                 >
                   {tool.name}
                 </span>
-                {!canManagePolicies && !isEnabled ? (
+                {!editablePolicies && !isEnabled ? (
                   <Badge size="sm" variant="outline" className="shrink-0">
                     Off
                   </Badge>
                 ) : null}
-                {!canManagePolicies && isEnabled && isEager ? (
+                {!editablePolicies && isEnabled && isEager ? (
                   <Badge size="sm" variant="outline" className="shrink-0">
                     Eager
                   </Badge>
@@ -1328,7 +1351,7 @@ function ExtensionToolsList({
                 </div>
               ) : null}
             </div>
-            {canManagePolicies && onToggleToolEager ? (
+            {editablePolicies && onToggleToolEager ? (
               <Tooltip>
                 <TooltipTrigger
                   render={
@@ -1390,7 +1413,7 @@ function ExtensionToolsList({
                 <TooltipPopup side="top">Use tool</TooltipPopup>
               </Tooltip>
             ) : null}
-            {canManagePolicies && onToggleToolEnabled ? (
+            {editablePolicies && onToggleToolEnabled ? (
               <Switch
                 size="sm"
                 checked={isEnabled}
@@ -1691,6 +1714,7 @@ function ExtensionDetailDialog({
       : null;
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [busyToolName, setBusyToolName] = useState<string | null>(null);
+  const [busyPreload, setBusyPreload] = useState(false);
   const [actionOutput, setActionOutput] = useState<string | null>(null);
   const [selectedTool, setSelectedTool] = useState<ProviderExtensionMcpTool | null>(null);
   const [toolArguments, setToolArguments] = useState("{}");
@@ -1715,6 +1739,7 @@ function ExtensionDetailDialog({
   useEffect(() => {
     setBusyAction(null);
     setBusyToolName(null);
+    setBusyPreload(false);
     setActionOutput(null);
     setSelectedTool(null);
     setToolArguments("{}");
@@ -2012,6 +2037,35 @@ function ExtensionDetailDialog({
     [cwd, item, onInventoryMutated, providersApi],
   );
 
+  const toggleMcpPreload = useCallback(
+    async (nextPreload: boolean) => {
+      if (!item || item.kind !== "mcp") return;
+      setBusyPreload(true);
+      try {
+        const api = providersApi();
+        if (!api.setExtensionMcpServerPreload) {
+          throw new Error("This server does not support Turn-1 MCP preloading.");
+        }
+        await api.setExtensionMcpServerPreload({
+          ...actionBaseInput(item, cwd),
+          serverName: item.server.configuredName ?? item.server.name,
+          loadBeforeFirstTurn: nextPreload,
+        });
+        await onInventoryMutated(inventoryChangeFor(item, true));
+      } catch (preloadError) {
+        toastManager.add(
+          failureNotice({
+            title: `Couldn't update ${item.server.name}`,
+            error: preloadError,
+          }),
+        );
+      } finally {
+        setBusyPreload(false);
+      }
+    },
+    [cwd, item, onInventoryMutated, providersApi],
+  );
+
   const removeMcpServer = useCallback(() => {
     if (!item || item.kind !== "mcp") return;
     void runDialogAction("Remove connection", async () => {
@@ -2295,6 +2349,12 @@ function ExtensionDetailDialog({
     item.server.canEdit === true &&
     item.provider.capabilities?.mcpToolPolicies === true &&
     readScopedProvidersApi(scopedEnvironmentId)?.setExtensionMcpToolPolicy !== undefined;
+  const canToggleMcpPreload =
+    antigravityActionsAvailable &&
+    item?.kind === "mcp" &&
+    item.server.canLoadBeforeFirstTurn === true &&
+    item.provider.capabilities?.mcpPreloadBeforeFirstTurn === true &&
+    readScopedProvidersApi(scopedEnvironmentId)?.setExtensionMcpServerPreload !== undefined;
   const mcpTools =
     item?.kind === "mcp"
       ? (item.server.toolDefinitions ??
@@ -2302,6 +2362,17 @@ function ExtensionDetailDialog({
           (tool) => ({ name: tool }) satisfies ProviderExtensionMcpTool,
         ))
       : [];
+  const mcpEagerTokenEstimate = useMemo(
+    () =>
+      item?.kind === "mcp" && item.server.toolDefinitions
+        ? estimateEagerMcpServerTokens(item.server.toolDefinitions)
+        : 0,
+    [item],
+  );
+  const mcpForcesAllToolsEager =
+    item?.kind === "mcp" &&
+    item.server.loadBeforeFirstTurn === true &&
+    item.server.status !== "Needs auth";
   const selectTool = useCallback((tool: ProviderExtensionMcpTool) => {
     const formFields = deriveExtensionJsonSchemaFormFields(tool.inputSchema);
     setSelectedTool(tool);
@@ -2580,6 +2651,35 @@ function ExtensionDetailDialog({
             ) : null}
             {item.kind === "mcp" ? (
               <>
+                {canToggleMcpPreload ? (
+                  <div className="surface-group flex items-center justify-between gap-3 px-3 py-2.5">
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="text-xs font-medium text-foreground">
+                        Load before first turn
+                      </div>
+                      <p className="text-[11px] leading-relaxed text-muted-foreground">
+                        Wait for this connection before the first turn starts.{" "}
+                        {mcpEagerTokenEstimate > 0 && item.server.toolDefinitionsTruncated !== true
+                          ? `Loads all ${mcpTools.length} ${mcpTools.length === 1 ? "tool" : "tools"} eagerly (~${formatTokenCount(mcpEagerTokenEstimate)} tokens toward the 20k budget).`
+                          : "Loads all tools eagerly toward the 20k budget."}{" "}
+                        {cwd.trim().length > 0
+                          ? "Profile-wide. Applies to new sessions."
+                          : "Applies to new sessions."}
+                        {item.server.loadBeforeFirstTurn === true &&
+                        item.server.status === "Needs auth"
+                          ? " Sign in first before Turn-1 preloading takes effect."
+                          : ""}
+                      </p>
+                    </div>
+                    <Switch
+                      size="sm"
+                      checked={item.server.loadBeforeFirstTurn === true}
+                      disabled={busyPreload || busyAction !== null}
+                      aria-label={`Load ${item.server.name} before first turn`}
+                      onCheckedChange={(checked) => void toggleMcpPreload(Boolean(checked))}
+                    />
+                  </div>
+                ) : null}
                 <ExtensionToolsList
                   tools={mcpTools}
                   {...(item.server.eagerTools ? { eagerTools: item.server.eagerTools } : {})}
@@ -2587,20 +2687,25 @@ function ExtensionDetailDialog({
                   {...(item.server.disabledTools
                     ? { disabledTools: item.server.disabledTools }
                     : {})}
-                  {...(canManageToolPolicies
+                  {...(mcpForcesAllToolsEager
                     ? {
-                        canManagePolicies: true,
-                        busyToolName,
-                        scopeNote:
-                          cwd.trim().length > 0
-                            ? "Profile-wide. Applies to new sessions."
-                            : "Applies to new sessions.",
-                        onToggleToolEnabled: (toolName, nextEnabled) =>
-                          void updateToolPolicy(toolName, { enabled: nextEnabled }),
-                        onToggleToolEager: (toolName, nextEager) =>
-                          void updateToolPolicy(toolName, { eager: nextEager }),
+                        forceAllEager: true,
+                        scopeNote: "All tools load eagerly while Load before first turn is on.",
                       }
-                    : {})}
+                    : canManageToolPolicies
+                      ? {
+                          canManagePolicies: true,
+                          busyToolName,
+                          scopeNote:
+                            cwd.trim().length > 0
+                              ? "Profile-wide. Applies to new sessions."
+                              : "Applies to new sessions.",
+                          onToggleToolEnabled: (toolName, nextEnabled) =>
+                            void updateToolPolicy(toolName, { enabled: nextEnabled }),
+                          onToggleToolEager: (toolName, nextEager) =>
+                            void updateToolPolicy(toolName, { eager: nextEager }),
+                        }
+                      : {})}
                   {...(codexActionsAvailable ? { onSelectTool: selectTool } : {})}
                 />
                 <ExtensionResourcesList server={item.server} onReadResource={readResource} />
@@ -4039,6 +4144,13 @@ function ConnectionsTable({
                       {item.server.projectOverride === true ? (
                         <Badge size="sm" variant="outline" className="shrink-0">
                           This project
+                        </Badge>
+                      ) : null}
+                      {item.server.loadBeforeFirstTurn === true &&
+                      enabled &&
+                      item.server.status !== "Needs auth" ? (
+                        <Badge size="sm" variant="outline" className="shrink-0">
+                          Turn 1
                         </Badge>
                       ) : null}
                     </span>

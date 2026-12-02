@@ -35,8 +35,14 @@ import type {
   ProviderExtensionPluginDetail,
   ProviderExtensionSkill,
 } from "@threadlines/contracts";
+import type * as EffectAcpSchema from "effect-acp/schema";
 import { hideWindowsConsole } from "@threadlines/shared/childProcess";
 
+import { COMMANDS_MCP_SERVER_NAME } from "../../mcp/commandTools.ts";
+import { DEVICE_MCP_SERVER_NAME } from "../../mcp/deviceTools.ts";
+import { BROWSER_MCP_SERVER_NAME } from "../../mcp/McpHttpServer.ts";
+import { PAGES_MCP_SERVER_NAME } from "../../mcp/pageTools.ts";
+import { ROOM_MCP_SERVER_NAME } from "../../mcp/roomToolAccess.ts";
 import { ArchiveError, extractArchive } from "../managedRuntime/ArchiveExtractor.ts";
 import { makeHttpsFetch } from "../managedRuntime/HttpsFetch.ts";
 import type { DownloadFetch } from "../managedRuntime/VerifiedDownload.ts";
@@ -45,7 +51,9 @@ import { antigravityAgentDir } from "./AntigravityProfile.ts";
 import {
   cleanupAntigravityProjectMcpServerOverrides,
   parseJsoncObject,
+  readAntigravityPreloadMcpServers,
   readAntigravityProjectOverrides,
+  setAntigravityPreloadMcpServer,
   setAntigravityProjectMcpServerOverride,
   setAntigravityProjectPluginOverride,
   stripJsoncAndBom,
@@ -2306,6 +2314,63 @@ function parseAntigravityMcpToolPolicies(rawEntry: Record<string, unknown>): {
   };
 }
 
+const RESERVED_THREADLINES_MCP_SERVER_NAMES = new Set<string>([
+  BROWSER_MCP_SERVER_NAME.toLowerCase(),
+  ROOM_MCP_SERVER_NAME.toLowerCase(),
+  PAGES_MCP_SERVER_NAME.toLowerCase(),
+  COMMANDS_MCP_SERVER_NAME.toLowerCase(),
+  DEVICE_MCP_SERVER_NAME.toLowerCase(),
+]);
+
+/**
+ * Checks whether a user-managed Antigravity MCP server entry can be attached
+ * synchronously over ACP `session/new` (`loadBeforeFirstTurn`).
+ */
+export function evaluateAntigravityMcpPreloadEligibility(input: {
+  readonly name: string;
+  readonly rawEntry: Record<string, unknown>;
+  readonly profileDir: string;
+  readonly runtimeEnv?: NodeJS.ProcessEnv | undefined;
+}): { readonly eligible: true } | { readonly eligible: false; readonly reason: string } {
+  const normalizedName = input.name.trim().toLowerCase();
+  if (!normalizedName || RESERVED_THREADLINES_MCP_SERVER_NAMES.has(normalizedName)) {
+    return {
+      eligible: false,
+      reason:
+        "Connections using a reserved Threadlines server name cannot load before the first turn.",
+    };
+  }
+  const mcpRemote = detectMcpRemoteEntry(input.rawEntry, input.profileDir, input.runtimeEnv);
+  if (mcpRemote) {
+    return { eligible: true };
+  }
+  const url = optionalText(input.rawEntry.serverUrl) ?? optionalText(input.rawEntry.url);
+  if (url) {
+    if (input.rawEntry.authProviderType === "google_credentials") {
+      return {
+        eligible: false,
+        reason: "Google ADC connections cannot load before the first turn over ACP.",
+      };
+    }
+    return { eligible: true };
+  }
+  const command = optionalText(input.rawEntry.command);
+  if (command) {
+    if (optionalText(input.rawEntry.cwd)) {
+      return {
+        eligible: false,
+        reason:
+          "Stdio connections with a custom working directory cannot load before the first turn over ACP.",
+      };
+    }
+    return { eligible: true };
+  }
+  return {
+    eligible: false,
+    reason: "Connection is missing a supported HTTP or stdio transport configuration.",
+  };
+}
+
 function parseAntigravityMcpConfigEntry(input: {
   readonly name: string;
   readonly configuredName?: string | undefined;
@@ -2315,6 +2380,7 @@ function parseAntigravityMcpConfigEntry(input: {
   readonly canManage: boolean;
   readonly profileDir: string;
   readonly projectOverrideEnabled?: boolean | undefined;
+  readonly preloadEnabled?: boolean | undefined;
 }): Promise<ProviderExtensionMcpServer> {
   return (async () => {
     const defaultEnabled = input.rawEntry.disabled !== true;
@@ -2323,6 +2389,19 @@ function parseAntigravityMcpConfigEntry(input: {
     const disabled = !effectiveEnabled;
     const overrideFields = hasProjectOverride
       ? { projectOverride: true as const, defaultEnabled }
+      : {};
+    const preloadEligibility = input.canManage
+      ? evaluateAntigravityMcpPreloadEligibility({
+          name: input.name,
+          rawEntry: input.rawEntry,
+          profileDir: input.profileDir,
+        })
+      : { eligible: false as const, reason: "" };
+    const preloadFields = preloadEligibility.eligible
+      ? {
+          canLoadBeforeFirstTurn: true as const,
+          ...(input.preloadEnabled === true ? { loadBeforeFirstTurn: true as const } : {}),
+        }
       : {};
     const timeoutSeconds =
       typeof input.rawEntry.timeoutSeconds === "number" &&
@@ -2367,6 +2446,7 @@ function parseAntigravityMcpConfigEntry(input: {
         canToggle: input.canManage,
         canEdit: input.canManage,
         ...overrideFields,
+        ...preloadFields,
         configPath: input.configPath,
         config,
         transport: "oauth (mcp-remote)",
@@ -2414,6 +2494,7 @@ function parseAntigravityMcpConfigEntry(input: {
         canToggle: input.canManage,
         canEdit: input.canManage,
         ...overrideFields,
+        ...preloadFields,
         configPath: input.configPath,
         config,
         transport: "http",
@@ -2457,6 +2538,7 @@ function parseAntigravityMcpConfigEntry(input: {
       canToggle: input.canManage,
       canEdit: input.canManage,
       ...overrideFields,
+      ...preloadFields,
       configPath: input.configPath,
       ...(config ? { config } : {}),
       ...(command ? { transport: "stdio" } : {}),
@@ -2482,7 +2564,7 @@ export async function listAntigravityMcpServers(input: {
       ? join(input.projectCwd, ".agents", "mcp_config.json")
       : undefined;
 
-  const [userResult, projectResult, projectOverrides] = await Promise.all([
+  const [userResult, projectResult, projectOverrides, preloadedServers] = await Promise.all([
     readJsoncFile(userConfigPath),
     projectConfigPath
       ? readJsoncFile(projectConfigPath, { confineBoundary: input.projectBoundary })
@@ -2490,6 +2572,7 @@ export async function listAntigravityMcpServers(input: {
     input.projectCwd
       ? readAntigravityProjectOverrides(input.profileDir, input.projectCwd)
       : Promise.resolve(undefined),
+    readAntigravityPreloadMcpServers(input.profileDir),
   ]);
   const projectMcpOverrides = projectOverrides?.mcpServers;
 
@@ -2534,6 +2617,7 @@ export async function listAntigravityMcpServers(input: {
           canManage: true,
           profileDir: input.profileDir,
           ...(projectOverrideEnabled !== undefined ? { projectOverrideEnabled } : {}),
+          preloadEnabled: preloadedServers.has(name),
         }),
       );
     }
@@ -2881,6 +2965,11 @@ export async function saveAntigravityMcpServer(input: {
       ["config", "mcp_config.json"],
       doc,
     );
+    const nextPreloadEligible = evaluateAntigravityMcpPreloadEligibility({
+      name,
+      rawEntry: nextEntry,
+      profileDir: input.profileDir,
+    }).eligible;
     if (existingEntry !== null && !keepToolPolicies) {
       await clearCachedMcpTools(input.profileDir, name);
     }
@@ -2890,6 +2979,13 @@ export async function saveAntigravityMcpServer(input: {
         profileDir: input.profileDir,
         serverName: previousName,
         ...(keepToolPolicies ? { renameTo: name } : {}),
+        clearPreload: !keepToolPolicies || !nextPreloadEligible,
+      });
+    } else if (existingEntry !== null && (!keepToolPolicies || !nextPreloadEligible)) {
+      await setAntigravityPreloadMcpServer({
+        profileDir: input.profileDir,
+        serverName: name,
+        loadBeforeFirstTurn: false,
       });
     }
     if (previousRemote) {
@@ -3064,6 +3160,179 @@ export async function setAntigravityMcpToolPolicy(input: {
       eager: effectiveEager,
     };
   });
+}
+
+export async function setAntigravityMcpServerPreload(input: {
+  readonly profileDir: string;
+  readonly serverName: string;
+  readonly loadBeforeFirstTurn: boolean;
+}): Promise<{ readonly serverName: string; readonly loadBeforeFirstTurn: boolean }> {
+  const name = input.serverName.trim();
+  if (!name || FORBIDDEN_MCP_KEYS.has(name)) {
+    throw new Error(`Invalid Antigravity MCP server name: ${input.serverName}`);
+  }
+  return enqueueProfileWrite(input.profileDir, async () => {
+    const configPath = antigravityProfileMcpConfigPath(input.profileDir);
+    const existingResult = await readJsoncFile(configPath);
+    if (existingResult.kind === "error") throw new Error(existingResult.message);
+    if (existingResult.kind !== "ok" || !isRecord(existingResult.doc.mcpServers)) {
+      throw new Error(`MCP server "${name}" was not found in this Antigravity profile.`);
+    }
+    const mcpServers = existingResult.doc.mcpServers;
+    if (!Object.prototype.hasOwnProperty.call(mcpServers, name) || !isRecord(mcpServers[name])) {
+      throw new Error(`MCP server "${name}" was not found in this Antigravity profile.`);
+    }
+    if (input.loadBeforeFirstTurn) {
+      const eligibility = evaluateAntigravityMcpPreloadEligibility({
+        name,
+        rawEntry: mcpServers[name] as Record<string, unknown>,
+        profileDir: input.profileDir,
+      });
+      if (!eligibility.eligible) {
+        throw new Error(eligibility.reason);
+      }
+    }
+    return setAntigravityPreloadMcpServer({
+      profileDir: input.profileDir,
+      serverName: name,
+      loadBeforeFirstTurn: input.loadBeforeFirstTurn,
+    });
+  });
+}
+
+/**
+ * Resolves enabled user-managed Antigravity MCP servers opted into synchronous
+ * Turn-1 preloading into ACP `McpServer` entries for `session/new`, `session/resume`,
+ * and `session/load`. Skips disabled servers, project-overridden-off servers,
+ * servers shadowed by `.agents/mcp_config.json`, reserved Threadlines names, and
+ * unauthenticated `mcp-remote` servers (so session startup never hangs on OAuth login).
+ */
+export async function resolveAntigravityPreloadMcpServers(input: {
+  readonly profileDir: string;
+  readonly cwd: string;
+  readonly runtimeEnv?: NodeJS.ProcessEnv | undefined;
+}): Promise<{
+  readonly servers: ReadonlyArray<EffectAcpSchema.McpServer>;
+  readonly serverNames: ReadonlySet<string>;
+}> {
+  const preloaded = await readAntigravityPreloadMcpServers(input.profileDir);
+  if (preloaded.size === 0) {
+    return { servers: [], serverNames: new Set() };
+  }
+
+  const userConfigPath = antigravityProfileMcpConfigPath(input.profileDir);
+  const projectBoundary = await fs.realpath(input.cwd).catch(() => input.cwd);
+  const projectConfigPath = join(input.cwd, ".agents", "mcp_config.json");
+  const [userResult, projectResult, projectOverrides] = await Promise.all([
+    readJsoncFile(userConfigPath),
+    readJsoncFile(projectConfigPath, { confineBoundary: projectBoundary }),
+    readAntigravityProjectOverrides(input.profileDir, input.cwd),
+  ]);
+  if (userResult.kind !== "ok" || !isRecord(userResult.doc.mcpServers)) {
+    return { servers: [], serverNames: new Set() };
+  }
+
+  const projectShadowedNames = new Set<string>();
+  if (projectResult.kind === "ok" && isRecord(projectResult.doc.mcpServers)) {
+    for (const rawName of Object.keys(projectResult.doc.mcpServers)) {
+      const trimmed = optionalText(rawName);
+      if (trimmed) projectShadowedNames.add(trimmed.toLowerCase());
+    }
+  }
+
+  const servers: Array<EffectAcpSchema.McpServer> = [];
+  const serverNames = new Set<string>();
+  const seenLower = new Set<string>();
+
+  for (const [rawName, rawEntry] of Object.entries(userResult.doc.mcpServers)) {
+    const name = optionalText(rawName);
+    if (!name || !preloaded.has(name) || !isRecord(rawEntry)) continue;
+    const lower = name.toLowerCase();
+    if (
+      seenLower.has(lower) ||
+      RESERVED_THREADLINES_MCP_SERVER_NAMES.has(lower) ||
+      projectShadowedNames.has(lower)
+    ) {
+      continue;
+    }
+
+    const hasProjectOverride = Object.prototype.hasOwnProperty.call(
+      projectOverrides.mcpServers,
+      name,
+    );
+    const effectiveEnabled = hasProjectOverride
+      ? projectOverrides.mcpServers[name]!
+      : rawEntry.disabled !== true;
+    if (!effectiveEnabled) continue;
+
+    const eligibility = evaluateAntigravityMcpPreloadEligibility({
+      name,
+      rawEntry,
+      profileDir: input.profileDir,
+      runtimeEnv: input.runtimeEnv,
+    });
+    if (!eligibility.eligible) continue;
+
+    const mcpRemote = detectMcpRemoteEntry(rawEntry, input.profileDir, input.runtimeEnv);
+    if (mcpRemote) {
+      const hasTokens = await hasAntigravityMcpRemoteTokens(input.profileDir, mcpRemote.urlHash);
+      if (!hasTokens) continue;
+      const authDir = await resolveSafeProfileMcpRemoteAuthDir(input.profileDir);
+      if (!authDir) continue;
+      const command = optionalText(rawEntry.command) ?? "npx";
+      const args = Array.isArray(rawEntry.args)
+        ? rawEntry.args.filter((value): value is string => typeof value === "string")
+        : ["-y", "mcp-remote", mcpRemote.url];
+      const mergedEnv: Record<string, string> = {
+        ...extractStringRecord(rawEntry.env),
+        MCP_REMOTE_CONFIG_DIR: authDir,
+      };
+      servers.push({
+        name,
+        command,
+        args,
+        env: Object.entries(mergedEnv).map(([envName, value]) => ({ name: envName, value })),
+      });
+      serverNames.add(name);
+      seenLower.add(lower);
+      continue;
+    }
+
+    const url = optionalText(rawEntry.serverUrl) ?? optionalText(rawEntry.url);
+    if (url) {
+      const headers = extractStringRecord(rawEntry.headers);
+      servers.push({
+        type: "http",
+        name,
+        url,
+        headers: Object.entries(headers).map(([headerName, value]) => ({
+          name: headerName,
+          value,
+        })),
+      });
+      serverNames.add(name);
+      seenLower.add(lower);
+      continue;
+    }
+
+    const command = optionalText(rawEntry.command);
+    if (command) {
+      const args = Array.isArray(rawEntry.args)
+        ? rawEntry.args.filter((value): value is string => typeof value === "string")
+        : [];
+      const env = extractStringRecord(rawEntry.env);
+      servers.push({
+        name,
+        command,
+        args,
+        env: Object.entries(env).map(([envName, value]) => ({ name: envName, value })),
+      });
+      serverNames.add(name);
+      seenLower.add(lower);
+    }
+  }
+
+  return { servers, serverNames };
 }
 
 export async function removeAntigravityMcpServer(input: {

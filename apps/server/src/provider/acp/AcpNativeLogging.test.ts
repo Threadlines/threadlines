@@ -75,6 +75,95 @@ describe("redactAcpLogCredentials", () => {
       prompt: [{ type: "image", mimeType: "image/png", data: "Bearer [redacted]" }],
     });
   });
+
+  it("redacts user preloaded MCP HTTP headers, stdio env vars, and mcp-remote flags in decoded and raw payloads", () => {
+    const sessionNew = {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "session/new",
+      params: {
+        cwd: "/repo",
+        mcpServers: [
+          {
+            type: "http",
+            name: "internal-api",
+            url: "https://api.example.com/mcp",
+            headers: [
+              { name: "X-API-Key", value: "sk_live_super_secret" },
+              { name: "X-Tricky", value: "Bearer123NoSpace" },
+              { name: "Authorization", value: "Bearer tok_xyz_987" },
+            ],
+          },
+          {
+            name: "supabase-staging",
+            command: "npx",
+            args: [
+              "-y",
+              "mcp-remote",
+              "https://mcp.supabase.com/mcp",
+              "--header",
+              "X-Tenant-Key: secret-tenant-value",
+              "--header=Authorization: Bearer oauth_hdr_secret",
+              "--header-file",
+              "/tmp/secret-headers.json",
+              '--static-oauth-client-info={"client_secret":"top-secret"}',
+            ],
+            env: [
+              { name: "MCP_REMOTE_CONFIG_DIR", value: "/profile/mcp-remote-auth" },
+              { name: "DB_PASSWORD", value: "p@ssword123" },
+            ],
+          },
+        ],
+      },
+    };
+
+    const redacted = redactAcpLogCredentials(sessionNew) as typeof sessionNew;
+    expect(redacted.params.mcpServers[0]).toEqual({
+      type: "http",
+      name: "internal-api",
+      url: "https://api.example.com/mcp",
+      headers: [
+        { name: "X-API-Key", value: "[redacted]" },
+        { name: "X-Tricky", value: "[redacted]" },
+        { name: "Authorization", value: "Bearer [redacted]" },
+      ],
+    });
+    expect(redacted.params.mcpServers[1]).toEqual({
+      name: "supabase-staging",
+      command: "npx",
+      args: [
+        "-y",
+        "mcp-remote",
+        "https://mcp.supabase.com/mcp",
+        "--header",
+        "X-Tenant-Key: [redacted]",
+        "--header=Authorization: [redacted]",
+        "--header-file",
+        "[redacted]",
+        "--static-oauth-client-info=[redacted]",
+      ],
+      env: [
+        { name: "MCP_REMOTE_CONFIG_DIR", value: "/profile/mcp-remote-auth" },
+        { name: "DB_PASSWORD", value: "[redacted]" },
+      ],
+    });
+
+    const redactedRaw = redactAcpLogCredentials(`${JSON.stringify(sessionNew)}\n`) as string;
+    for (const secret of [
+      "sk_live_super_secret",
+      "Bearer123NoSpace",
+      "tok_xyz_987",
+      "secret-tenant-value",
+      "oauth_hdr_secret",
+      "/tmp/secret-headers.json",
+      "top-secret",
+      "p@ssword123",
+    ]) {
+      expect(redactedRaw).not.toContain(secret);
+    }
+    expect(redactedRaw).toContain("/profile/mcp-remote-auth");
+    expect(redactedRaw).toContain("X-API-Key");
+  });
 });
 
 describe("makeAcpNativeLoggers", () => {

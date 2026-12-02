@@ -55,6 +55,8 @@ interface StoredProjectOverrideEntry {
 
 interface StoredProjectOverridesFile {
   projects: Record<string, StoredProjectOverrideEntry>;
+  /** Profile-wide MCP servers opted into synchronous Turn-1 preloading over ACP. */
+  preloadMcpServers?: Record<string, boolean>;
 }
 
 const EMPTY_OVERRIDES: AntigravityProjectOverrideEntry = {
@@ -177,44 +179,57 @@ export async function resolveAntigravityProjectKey(cwd: string): Promise<string>
 
 function parseOverridesFile(raw: unknown): StoredProjectOverridesFile {
   const out: StoredProjectOverridesFile = { projects: {} };
-  if (!isRecord(raw) || !isRecord(raw.projects)) return out;
-  for (const [projectKey, entry] of Object.entries(raw.projects)) {
-    if (!isRecord(entry) || projectKey.trim().length === 0) continue;
-    const parsed: StoredProjectOverrideEntry = {};
-    if (isRecord(entry.plugins)) {
-      const plugins: Record<string, boolean> = {};
-      for (const [name, value] of Object.entries(entry.plugins)) {
-        if (SAFE_PLUGIN_NAME_PATTERN.test(name) && typeof value === "boolean") {
-          plugins[name] = value;
-        }
-      }
-      if (Object.keys(plugins).length > 0) parsed.plugins = plugins;
-    }
-    if (isRecord(entry.skills)) {
-      const skills: Record<string, Record<string, boolean>> = {};
-      for (const [skillDir, map] of Object.entries(entry.skills)) {
-        if (!SKILL_DIR_SET.has(skillDir) || !isRecord(map)) continue;
-        const inner: Record<string, boolean> = {};
-        for (const [folder, value] of Object.entries(map)) {
-          if (isSafeEntryName(folder) && typeof value === "boolean") {
-            inner[folder] = value;
+  if (!isRecord(raw)) return out;
+  if (isRecord(raw.projects)) {
+    for (const [projectKey, entry] of Object.entries(raw.projects)) {
+      if (!isRecord(entry) || projectKey.trim().length === 0) continue;
+      const parsed: StoredProjectOverrideEntry = {};
+      if (isRecord(entry.plugins)) {
+        const plugins: Record<string, boolean> = {};
+        for (const [name, value] of Object.entries(entry.plugins)) {
+          if (SAFE_PLUGIN_NAME_PATTERN.test(name) && typeof value === "boolean") {
+            plugins[name] = value;
           }
         }
-        if (Object.keys(inner).length > 0) skills[skillDir] = inner;
+        if (Object.keys(plugins).length > 0) parsed.plugins = plugins;
       }
-      if (Object.keys(skills).length > 0) parsed.skills = skills;
-    }
-    if (isRecord(entry.mcpServers)) {
-      const mcpServers: Record<string, boolean> = {};
-      for (const [name, value] of Object.entries(entry.mcpServers)) {
-        if (isSafeMcpServerName(name) && typeof value === "boolean") {
-          mcpServers[name] = value;
+      if (isRecord(entry.skills)) {
+        const skills: Record<string, Record<string, boolean>> = {};
+        for (const [skillDir, map] of Object.entries(entry.skills)) {
+          if (!SKILL_DIR_SET.has(skillDir) || !isRecord(map)) continue;
+          const inner: Record<string, boolean> = {};
+          for (const [folder, value] of Object.entries(map)) {
+            if (isSafeEntryName(folder) && typeof value === "boolean") {
+              inner[folder] = value;
+            }
+          }
+          if (Object.keys(inner).length > 0) skills[skillDir] = inner;
         }
+        if (Object.keys(skills).length > 0) parsed.skills = skills;
       }
-      if (Object.keys(mcpServers).length > 0) parsed.mcpServers = mcpServers;
+      if (isRecord(entry.mcpServers)) {
+        const mcpServers: Record<string, boolean> = {};
+        for (const [name, value] of Object.entries(entry.mcpServers)) {
+          if (isSafeMcpServerName(name) && typeof value === "boolean") {
+            mcpServers[name] = value;
+          }
+        }
+        if (Object.keys(mcpServers).length > 0) parsed.mcpServers = mcpServers;
+      }
+      if (parsed.plugins || parsed.skills || parsed.mcpServers) {
+        out.projects[projectKey] = parsed;
+      }
     }
-    if (parsed.plugins || parsed.skills || parsed.mcpServers) {
-      out.projects[projectKey] = parsed;
+  }
+  if (isRecord(raw.preloadMcpServers)) {
+    const preload: Record<string, boolean> = {};
+    for (const [name, value] of Object.entries(raw.preloadMcpServers)) {
+      if (isSafeMcpServerName(name) && value === true) {
+        preload[name] = true;
+      }
+    }
+    if (Object.keys(preload).length > 0) {
+      out.preloadMcpServers = preload;
     }
   }
   return out;
@@ -436,14 +451,59 @@ export async function setAntigravityProjectMcpServerOverride(input: {
   });
 }
 
+/** Reads the set of user-managed MCP server names opted into Turn-1 ACP preloading. */
+export async function readAntigravityPreloadMcpServers(
+  profileDir: string,
+): Promise<ReadonlySet<string>> {
+  const doc = await readOverridesFile(profileDir);
+  if (!doc.preloadMcpServers) return new Set();
+  const names = new Set<string>();
+  for (const [name, enabled] of Object.entries(doc.preloadMcpServers)) {
+    if (enabled === true) names.add(name);
+  }
+  return names;
+}
+
+/** Sets or clears profile-wide Turn-1 ACP preloading for a user-managed MCP server. */
+export async function setAntigravityPreloadMcpServer(input: {
+  readonly profileDir: string;
+  readonly serverName: string;
+  readonly loadBeforeFirstTurn: boolean;
+}): Promise<{ readonly serverName: string; readonly loadBeforeFirstTurn: boolean }> {
+  const serverName = input.serverName.trim();
+  if (!isSafeMcpServerName(serverName)) {
+    throw new Error(`Invalid Antigravity MCP server name: ${input.serverName}`);
+  }
+  return enqueueOverrideWrite(input.profileDir, async () => {
+    const doc = await readOverridesFile(input.profileDir);
+    const nextPreload: Record<string, boolean> = { ...doc.preloadMcpServers };
+    const hadKey = Object.prototype.hasOwnProperty.call(nextPreload, serverName);
+    if (input.loadBeforeFirstTurn) {
+      nextPreload[serverName] = true;
+    } else {
+      delete nextPreload[serverName];
+    }
+    if (Object.keys(nextPreload).length > 0) {
+      doc.preloadMcpServers = nextPreload;
+    } else {
+      delete doc.preloadMcpServers;
+    }
+    if (input.loadBeforeFirstTurn || hadKey) {
+      await writeOverridesFile(input.profileDir, doc);
+    }
+    return { serverName, loadBeforeFirstTurn: input.loadBeforeFirstTurn };
+  });
+}
+
 /**
- * Removes or renames per-project MCP server override keys across every project
- * in the profile after a server is removed or renamed.
+ * Removes or renames per-project MCP server override keys and Turn-1 preload
+ * flags across the profile after a server is removed, renamed, or retargeted.
  */
 export async function cleanupAntigravityProjectMcpServerOverrides(input: {
   readonly profileDir: string;
   readonly serverName: string;
   readonly renameTo?: string | undefined;
+  readonly clearPreload?: boolean | undefined;
 }): Promise<void> {
   const serverName = input.serverName.trim();
   const renameTo = input.renameTo?.trim();
@@ -472,6 +532,22 @@ export async function cleanupAntigravityProjectMcpServerOverrides(input: {
       } else {
         delete doc.projects[projectKey];
       }
+    }
+    if (
+      doc.preloadMcpServers &&
+      Object.prototype.hasOwnProperty.call(doc.preloadMcpServers, serverName)
+    ) {
+      const nextPreload: Record<string, boolean> = { ...doc.preloadMcpServers };
+      delete nextPreload[serverName];
+      if (renameTo && renameTo !== serverName && input.clearPreload !== true) {
+        nextPreload[renameTo] = true;
+      }
+      if (Object.keys(nextPreload).length > 0) {
+        doc.preloadMcpServers = nextPreload;
+      } else {
+        delete doc.preloadMcpServers;
+      }
+      changed = true;
     }
     if (changed) {
       await writeOverridesFile(input.profileDir, doc);
@@ -698,9 +774,17 @@ export async function materializeAntigravityProjectOverlay(input: {
   readonly targetDir: string;
   readonly userHome?: string | undefined;
   readonly platform: NodeJS.Platform;
+  /**
+   * User MCP server names attached synchronously over ACP session setup for this
+   * session. Disabled inside the overlay's `config/mcp_config.json` so Antigravity
+   * does not spawn duplicate background copies.
+   */
+  readonly disableMcpServers?: ReadonlySet<string> | undefined;
 }): Promise<string> {
   const overrides = await readAntigravityProjectOverrides(input.profileDir, input.cwd);
-  if (!hasAnyAntigravityProjectOverrides(overrides)) {
+  const hasPreloadDisabledServers =
+    input.disableMcpServers !== undefined && input.disableMcpServers.size > 0;
+  if (!hasAnyAntigravityProjectOverrides(overrides) && !hasPreloadDisabledServers) {
     return input.profileDir;
   }
 
@@ -736,7 +820,8 @@ export async function materializeAntigravityProjectOverlay(input: {
   const overlayConfigDir = join(input.targetDir, "config");
   await fs.mkdir(overlayConfigDir, { recursive: true, mode: 0o700 });
   const hasConfigSkillOverrides = Object.keys(overrides.skills["config/skills"]).length > 0;
-  const hasMcpServerOverrides = Object.keys(overrides.mcpServers).length > 0;
+  const hasMcpServerOverrides =
+    Object.keys(overrides.mcpServers).length > 0 || hasPreloadDisabledServers;
   const profileConfigDir = join(input.profileDir, "config");
   const configEntries = await fs.readdir(profileConfigDir).catch(() => []);
   for (const name of configEntries) {
@@ -779,6 +864,16 @@ export async function materializeAntigravityProjectOverlay(input: {
         const existing = mergedMcpServers[serverName];
         if (!isRecord(existing)) continue;
         mergedMcpServers[serverName] = { ...existing, disabled: !enabled };
+      }
+      if (input.disableMcpServers) {
+        for (const key of Object.keys(mergedMcpServers)) {
+          if (!input.disableMcpServers.has(key) && !input.disableMcpServers.has(key.trim())) {
+            continue;
+          }
+          const existing = mergedMcpServers[key];
+          if (!isRecord(existing)) continue;
+          mergedMcpServers[key] = { ...existing, disabled: true };
+        }
       }
       const mergedMcpConfig: Record<string, unknown> = {
         ...baseMcpConfig,

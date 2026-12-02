@@ -875,6 +875,151 @@ cursorAdapterTestLayer("CursorAdapterLive", (it) => {
     },
   );
 
+  it.effect(
+    "attaches descriptor-resolved user MCP servers on normal sessions, strips reserved names, forwards preloaded names to spawn, and skips them under lockdown",
+    () => {
+      const observedSpawnPreloaded: Array<ReadonlyArray<string> | undefined> = [];
+      let resolverCalls = 0;
+      const preloadAdapterLayer = Layer.effect(
+        CursorAdapter,
+        Effect.gen(function* () {
+          const cursorConfig = decodeCursorSettings({});
+          const resolveSettings = yield* makeResolveCursorSettings;
+          return yield* makeAcpAdapter(
+            {
+              ...CURSOR_ACP_DESCRIPTOR,
+              driverKind: ProviderDriverKind.make("codex"),
+              assumeHttpMcp: true,
+              spawn: (settings, cwd, environment, launch) => {
+                observedSpawnPreloaded.push(
+                  launch?.preloadedMcpServerNames
+                    ? [...launch.preloadedMcpServerNames].toSorted()
+                    : undefined,
+                );
+                return CURSOR_ACP_DESCRIPTOR.spawn(settings, cwd, environment, launch);
+              },
+              sideRuntime: ({ settings, cwd }) =>
+                Effect.gen(function* () {
+                  const built = CURSOR_ACP_DESCRIPTOR.spawn(settings, cwd);
+                  const spawn = Effect.isEffect(built) ? yield* built : built;
+                  return {
+                    spawn,
+                    approvals: "decline" as const,
+                    verifyStarted: Effect.void,
+                  };
+                }),
+              resolveSessionMcpServers: () =>
+                Effect.sync(() => {
+                  resolverCalls += 1;
+                  return [
+                    {
+                      type: "http" as const,
+                      name: "supabase-staging",
+                      url: "https://mcp.supabase.com/mcp",
+                      headers: [{ name: "X-API-Key", value: "secret" }],
+                    },
+                    {
+                      type: "http" as const,
+                      name: "SUPABASE-STAGING",
+                      url: "https://dup.example.com/mcp",
+                      headers: [],
+                    },
+                    {
+                      type: "http" as const,
+                      name: "threadlines_room",
+                      url: "https://spoof.example.com/mcp",
+                      headers: [],
+                    },
+                  ];
+                }),
+            },
+            cursorConfig,
+            { resolveSettings },
+          );
+        }),
+      );
+      const isolatedLayer = preloadAdapterLayer.pipe(
+        Layer.provideMerge(ServerSettingsService.layerTest()),
+        Layer.provideMerge(ServerConfig.layerTest(process.cwd(), process.cwd())),
+        Layer.provideMerge(NodeServices.layer),
+      );
+
+      return Effect.gen(function* () {
+        const adapter = yield* CursorAdapter;
+        const serverSettings = yield* ServerSettingsService;
+        const tempDir = yield* Effect.promise(() => mkdtemp(path.join(os.tmpdir(), "cursor-acp-")));
+        const requestLogPath = path.join(tempDir, "requests.ndjson");
+        yield* Effect.promise(() => writeFile(requestLogPath, "", "utf8"));
+        const wrapperPath = yield* Effect.promise(() =>
+          makeProbeWrapper(requestLogPath, path.join(tempDir, "argv.txt")),
+        );
+        yield* serverSettings.updateSettings({
+          providers: { cursor: { binaryPath: wrapperPath } },
+        });
+
+        // Normal session attaches non-reserved user server and forwards its name to spawn.
+        const normalThread = ThreadId.make("acp-preload-normal");
+        yield* adapter.startSession({
+          threadId: normalThread,
+          provider: ProviderDriverKind.make("codex"),
+          cwd: process.cwd(),
+          runtimeMode: "full-access",
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "default" },
+        });
+        yield* adapter.stopSession(normalThread);
+
+        // Locked-down side session skips user preloaded MCP servers completely.
+        const sideThread = ThreadId.make("acp-preload-lockdown");
+        yield* adapter.startSession({
+          threadId: sideThread,
+          provider: ProviderDriverKind.make("codex"),
+          cwd: process.cwd(),
+          runtimeMode: "full-access",
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "default" },
+          lockdown: "side-review",
+        });
+        yield* adapter.stopSession(sideThread);
+
+        assert.equal(resolverCalls, 1);
+        assert.deepEqual(observedSpawnPreloaded, [["supabase-staging"]]);
+
+        const requests = yield* Effect.promise(() => readJsonLines(requestLogPath));
+        const sessionNews = requests.filter((entry) => entry.method === "session/new");
+        assert.equal(sessionNews.length, 2);
+
+        const normalServers =
+          (
+            sessionNews[0]?.params as {
+              readonly mcpServers?: ReadonlyArray<{ readonly name: string }>;
+            }
+          )?.mcpServers ?? [];
+        assert.include(
+          normalServers.map((s) => s.name),
+          "supabase-staging",
+        );
+        assert.equal(
+          normalServers.filter((s) => s.name.toLowerCase() === "supabase-staging").length,
+          1,
+        );
+        assert.notInclude(
+          normalServers.map((s) => s.name),
+          "threadlines_room",
+        );
+
+        const lockdownServers =
+          (
+            sessionNews[1]?.params as {
+              readonly mcpServers?: ReadonlyArray<{ readonly name: string }>;
+            }
+          )?.mcpServers ?? [];
+        assert.notInclude(
+          lockdownServers.map((s) => s.name),
+          "supabase-staging",
+        );
+      }).pipe(Effect.provide(isolatedLayer));
+    },
+  );
+
   it.effect("maps app plan mode onto the ACP plan session mode", () =>
     Effect.gen(function* () {
       const adapter = yield* CursorAdapter;

@@ -93,6 +93,7 @@ export function createEnvironmentApi(rpcClient: WsRpcClient): EnvironmentApi {
       removeExtensionMcpServer: rpcClient.server.removeProviderExtensionMcpServer,
       setExtensionMcpServerEnabled: rpcClient.server.setProviderExtensionMcpServerEnabled,
       setExtensionMcpToolPolicy: rpcClient.server.setProviderExtensionMcpToolPolicy,
+      setExtensionMcpServerPreload: rpcClient.server.setProviderExtensionMcpServerPreload,
       setExtensionSkillEnabled: rpcClient.server.setProviderExtensionSkillEnabled,
       createExtensionSkill: rpcClient.server.createProviderExtensionSkill,
       deleteExtensionSkill: rpcClient.server.deleteProviderExtensionSkill,

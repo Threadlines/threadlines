@@ -34,6 +34,8 @@ import {
   type ProviderExtensionMcpServerToggleResult,
   type ProviderExtensionMcpToolPolicyInput,
   type ProviderExtensionMcpToolPolicyResult,
+  type ProviderExtensionMcpServerPreloadInput,
+  type ProviderExtensionMcpServerPreloadResult,
   type ProviderExtensionMcpResource,
   type ProviderExtensionMcpResourceReadInput,
   type ProviderExtensionMcpResourceReadResult,
@@ -136,6 +138,7 @@ import {
   restoreAntigravityMcpRemoteCredentials,
   saveAntigravityMcpServer,
   setAntigravityMcpServerEnabled,
+  setAntigravityMcpServerPreload,
   setAntigravityMcpToolPolicy,
   setAntigravityPluginEnabled,
   snapshotAntigravityMcpRemoteCredentials,
@@ -5377,6 +5380,44 @@ export const setProviderExtensionMcpToolPolicy = Effect.fn(
         toolName: input.request.toolName,
         ...(input.request.enabled !== undefined ? { enabled: input.request.enabled } : {}),
         ...(input.request.eager !== undefined ? { eager: input.request.eager } : {}),
+      }),
+    catch: toProviderExtensionsError,
+  });
+});
+
+export const setProviderExtensionMcpServerPreload = Effect.fn(
+  "providerExtensions.setProviderExtensionMcpServerPreload",
+)(function* (input: {
+  readonly request: ProviderExtensionMcpServerPreloadInput;
+  readonly settings: ServerSettings;
+  readonly stateDir?: string | undefined;
+}): Effect.fn.Return<
+  ProviderExtensionMcpServerPreloadResult,
+  ProviderExtensionsError,
+  FileSystem.FileSystem | Path.Path
+> {
+  const providerConfig = yield* resolveProviderActionConfig({
+    providerInstanceId: input.request.providerInstanceId,
+    settings: input.settings,
+  });
+  if (providerConfig.driver !== ANTIGRAVITY_DRIVER) {
+    return yield* unsupportedProviderExtensionAction(
+      providerConfig.driver,
+      "MCP Turn-1 preloading",
+    );
+  }
+  const context = yield* resolveAntigravityActionContext({
+    cwd: input.request.cwd,
+    providerInstanceId: input.request.providerInstanceId,
+    settings: input.settings,
+    stateDir: input.stateDir,
+  });
+  return yield* Effect.tryPromise({
+    try: () =>
+      setAntigravityMcpServerPreload({
+        profileDir: context.profileDir,
+        serverName: input.request.serverName,
+        loadBeforeFirstTurn: input.request.loadBeforeFirstTurn,
       }),
     catch: toProviderExtensionsError,
   });

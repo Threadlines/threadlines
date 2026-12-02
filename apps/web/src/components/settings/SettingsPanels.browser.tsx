@@ -8495,6 +8495,12 @@ describe("ExtensionsSettingsPanel multi-provider support", () => {
       enabled: input.enabled ?? true,
       eager: input.eager ?? false,
     }));
+    const setExtensionMcpServerPreload = vi.fn(async (input) => ({
+      serverName: input.serverName,
+      loadBeforeFirstTurn: input.loadBeforeFirstTurn,
+    }));
+    let supabasePreload = false;
+    let supabaseEnabled = false;
     __setEnvironmentApiOverrideForTests(envId, {
       providers: {
         getExtensions: vi.fn(async () => ({
@@ -8516,6 +8522,7 @@ describe("ExtensionsSettingsPanel multi-provider support", () => {
                 projectOverrides: true,
                 mcpProjectOverrides: true,
                 mcpToolPolicies: true,
+                mcpPreloadBeforeFirstTurn: true,
               },
               plugins: [
                 {
@@ -8539,10 +8546,12 @@ describe("ExtensionsSettingsPanel multi-provider support", () => {
                   origin: { kind: "user" as const },
                   transport: "oauth (mcp-remote)",
                   authStatus: "OAuth",
-                  status: "Disabled",
-                  enabled: false,
+                  status: supabaseEnabled ? "Ready" : "Disabled",
+                  enabled: supabaseEnabled,
                   canToggle: true,
                   canEdit: true,
+                  canLoadBeforeFirstTurn: true,
+                  ...(supabasePreload ? { loadBeforeFirstTurn: true } : {}),
                   projectOverride: true,
                   defaultEnabled: true,
                   tools: ["execute_sql", "list_tables", "deploy_edge_function"],
@@ -8604,6 +8613,7 @@ describe("ExtensionsSettingsPanel multi-provider support", () => {
         setExtensionPluginEnabled,
         setExtensionMcpServerEnabled,
         setExtensionMcpToolPolicy,
+        setExtensionMcpServerPreload,
       },
     } as unknown as EnvironmentApi);
 
@@ -8685,7 +8695,7 @@ describe("ExtensionsSettingsPanel multi-provider support", () => {
       .toBeInTheDocument();
     await expect.element(page.getByText("Tools (2 of 3 on, 1 eager)")).toBeInTheDocument();
     await expect
-      .element(page.getByText("Profile-wide. Applies to new sessions."))
+      .element(page.getByText("Profile-wide. Applies to new sessions.", { exact: true }))
       .toBeInTheDocument();
 
     await page.getByRole("button", { name: "Load on demand execute_sql" }).click();
@@ -8722,6 +8732,31 @@ describe("ExtensionsSettingsPanel multi-provider support", () => {
         }),
       );
     });
+
+    // Enable Load before first turn: calls RPC, switches Tools list to read-only all-eager mode,
+    // and shows the Turn 1 badge on the enabled connection row.
+    await expect.element(page.getByText("Load before first turn")).toBeInTheDocument();
+    await expect
+      .element(page.getByText(/Loads all 3 tools eagerly \(~.*tokens toward the 20k budget\)\./i))
+      .toBeInTheDocument();
+    supabaseEnabled = true;
+    supabasePreload = true;
+    await page.getByRole("switch", { name: "Load supabase-staging before first turn" }).click();
+    await vi.waitFor(() => {
+      expect(setExtensionMcpServerPreload).toHaveBeenCalledWith(
+        expect.objectContaining({
+          cwd: projectCwd,
+          serverName: "supabase-staging",
+          loadBeforeFirstTurn: true,
+        }),
+      );
+    });
+    await expect.element(page.getByText("Tools (3, all eager)")).toBeInTheDocument();
+    await expect
+      .element(page.getByText("All tools load eagerly while Load before first turn is on."))
+      .toBeInTheDocument();
+    await page.getByRole("button", { name: "Close" }).click();
+    await expect.element(page.getByText("Turn 1", { exact: true })).toBeInTheDocument();
   });
 
   it("validates MCP header rows, reloads only the toggled provider on MCP switch toggle, and keeps dialog drafts across refreshes", async () => {

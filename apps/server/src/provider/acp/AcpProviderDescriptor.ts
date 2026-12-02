@@ -564,6 +564,11 @@ export interface AcpConversationHistory {
 /** What an agent process is started for. A chat session carries its thread's runtime mode. */
 export interface AcpLaunch {
   readonly runtimeMode?: RuntimeMode;
+  /**
+   * User MCP server names attached synchronously via ACP session setup for this
+   * session so the provider can suppress duplicate config-file loading.
+   */
+  readonly preloadedMcpServerNames?: ReadonlySet<string>;
 }
 
 /** What a descriptor's `sideRuntime` hook is handed. */
@@ -846,6 +851,17 @@ export interface AcpProviderDescriptor<Settings extends AcpProviderSettings> {
    * (Antigravity's 20,000-token `customization_token_budget`).
    */
   readonly compactDeferredMcpTools?: boolean;
+  /**
+   * Optional provider-managed user MCP servers to attach synchronously on ACP
+   * `session/new`, `session/resume`, and `session/load` for normal (non-side,
+   * non-lockdown) chat sessions. Names colliding with Threadlines' own MCP
+   * servers are ignored by the adapter.
+   */
+  readonly resolveSessionMcpServers?: (input: {
+    readonly settings: Settings;
+    readonly cwd: string;
+    readonly environment: NodeJS.ProcessEnv | undefined;
+  }) => Effect.Effect<ReadonlyArray<EffectAcpSchema.McpServer>, never>;
   /**
    * Called after an ephemeral probe, sign-in verification, or text-generation
    * session has closed and its process has exited, so the descriptor can clean

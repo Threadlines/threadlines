@@ -57,8 +57,12 @@ sessions expose on-demand room and theme tools through compact `tool_help` and `
 dispatchers on `threadlines_room` and `threadlines_pages` while keeping up-front tools and browser
 tools direct. In `Settings -> Plugins & Skills`, you can also toggle Antigravity plugins, personal
 skills, and user-managed MCP connections per project (stored beside the profile and materialized
-into a per-session `GEMINI_HOME` overlay, shared across linked git worktrees) and enable, disable,
-or mark individual tools on user-managed MCP servers eager vs on demand. When `agy acp` advertises
+into a per-session `GEMINI_HOME` overlay, shared across linked git worktrees), enable, disable,
+or mark individual tools on user-managed MCP servers eager vs on demand, and opt supported HTTP,
+stdio, or signed-in OAuth (`mcp-remote`) connections into `Load before first turn` (suppressing
+the duplicate entry in the overlay `mcp_config.json` and attaching it synchronously over ACP
+session setup so it is ready on Turn 1 while counting all of its tools eagerly against the 20k
+budget). When `agy acp` advertises
 `_meta.antigravity.systemPrompt.append`, Threadlines passes its standing instructions (browser
 panel, pages, command requests, devices, schedules, guide, file links, managed worktree, and the
 project brief) in session setup `_meta` on `session/new`, `session/resume`, and `session/load`

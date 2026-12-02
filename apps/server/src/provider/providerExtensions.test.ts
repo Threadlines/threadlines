@@ -54,6 +54,7 @@ import {
   removeProviderExtensionMcpServer,
   saveProviderExtensionMcpServer,
   setProviderExtensionMcpServerEnabled,
+  setProviderExtensionMcpServerPreload,
   setProviderExtensionMcpToolPolicy,
   setProviderExtensionPluginEnabled,
   setProviderExtensionSkillEnabled,
@@ -4152,6 +4153,7 @@ Per-component (rounded)
         assert.equal(agy.capabilities?.mcpServerManage, true);
         assert.equal(agy.capabilities?.mcpProjectOverrides, true);
         assert.equal(agy.capabilities?.mcpToolPolicies, true);
+        assert.equal(agy.capabilities?.mcpPreloadBeforeFirstTurn, true);
         assert.equal(agy.capabilities?.pluginSourceInstall, true);
         assert.deepEqual(
           agy.mcpServers.map((s) => [s.name, s.transport, s.status]),
@@ -4212,6 +4214,30 @@ Per-component (rounded)
         assert.deepEqual(
           afterToolPolicy.providers[0]!.mcpServers.find((s) => s.name === "internal")?.eagerTools,
           ["query"],
+        );
+
+        // Toggle Turn-1 preload and verify inventory reflects it.
+        const preloadRes = yield* setProviderExtensionMcpServerPreload({
+          request: {
+            cwd: project,
+            providerInstanceId: instanceId,
+            serverName: "internal",
+            loadBeforeFirstTurn: true,
+          },
+          settings,
+          stateDir,
+        });
+        assert.deepEqual(preloadRes, { serverName: "internal", loadBeforeFirstTurn: true });
+        const afterPreload = yield* readProviderExtensionsInventory({
+          request: { cwd: project, providerInstanceId: instanceId, includePluginCatalog: false },
+          settings,
+          providers: [],
+          stateDir,
+        });
+        assert.equal(
+          afterPreload.providers[0]!.mcpServers.find((s) => s.name === "internal")
+            ?.loadBeforeFirstTurn,
+          true,
         );
 
         // Clear project override and toggle globally.
