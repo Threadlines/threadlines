@@ -839,6 +839,14 @@ export interface AcpProviderDescriptor<Settings extends AcpProviderSettings> {
    */
   readonly assumeHttpMcp?: boolean;
   /**
+   * Collapse `loadedOnDemand` tools on Threadlines' pre-approved `room` and
+   * `pages` MCP servers behind per-endpoint `tool_help` and `tool_call`
+   * dispatchers for normal sessions. Useful when the provider forces every
+   * dynamic ACP `session/new` MCP tool eager against a shared token cap
+   * (Antigravity's 20,000-token `customization_token_budget`).
+   */
+  readonly compactDeferredMcpTools?: boolean;
+  /**
    * Called after an ephemeral probe, sign-in verification, or text-generation
    * session has closed and its process has exited, so the descriptor can clean
    * up throwaway conversation records the agent wrote to its profile.

@@ -237,6 +237,46 @@ describe("Antigravity direct Threadlines MCP tools", () => {
       arguments: { command: "git push", reason: "Needs auth" },
     });
 
+    for (const { server, targetTool } of [
+      { server: "threadlines_room", targetTool: "schedule_list" },
+      { server: "threadlines_pages", targetTool: "preview_theme" },
+    ] as const) {
+      for (const tool of ["tool_help", "tool_call"] as const) {
+        const direct = {
+          title: `Run mcp_${server}_${tool}`,
+          kind: "other" as const,
+          rawInput: { tool: targetTool },
+        };
+        expect(antigravityDirectMcpTool(direct)).toEqual({
+          server,
+          tool,
+          arguments: { tool: targetTool },
+        });
+      }
+    }
+
+    // Rejects external server collisions (e.g. `threadlines_room_tool` calling `call`) whose inputs do not match dispatcher schema.
+    expect(
+      antigravityDirectMcpTool({
+        title: "Run mcp_threadlines_room_tool_call",
+        kind: "other",
+        rawInput: { query: "SELECT 1" },
+      }),
+    ).toBeUndefined();
+    expect(
+      antigravityDirectMcpTool({
+        title: "Run mcp_threadlines_room_tool_call",
+        kind: "other",
+      }),
+    ).toBeUndefined();
+    expect(
+      antigravityDirectMcpTool({
+        title: "Run mcp_threadlines_pages_tool_call",
+        kind: "other",
+        rawInput: { tool: "schedule_list" },
+      }),
+    ).toBeUndefined();
+
     // Rejects wrong kind, unknown server, prefix-colliding external server, whitespace, edits, locations, or unexpected command fields.
     const rejected = [
       { ...roomDiff, kind: "execute" },

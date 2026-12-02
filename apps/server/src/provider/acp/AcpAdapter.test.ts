@@ -2650,6 +2650,55 @@ it.effect(
         projectInstructions: briefV1,
       });
       assert.equal(lockdownAppend, FILE_LINK_INSTRUCTIONS);
+
+      // Compact deferred tool mode points on-demand tools at per-endpoint tool_help/tool_call
+      // while keeping up-front page, guide, browser, command, and device tools direct.
+      const compactAppend = buildAcpSystemPromptAppend({
+        lockdown: false,
+        previewPanelProvider: "antigravity",
+        mcpToolPrefix: (serverName) => `mcp_${serverName}_`,
+        browserAttached: true,
+        pageAssetsDir: "/tmp/page-assets/thread",
+        commandRequests: true,
+        deviceTools: true,
+        scheduleTools: true,
+        guide: true,
+        compactDeferredTools: true,
+        managedWorktree: true,
+        projectInstructions: briefV1,
+      });
+      assert.include(compactAppend, "mcp_threadlines_browser_browser_snapshot");
+      assert.include(compactAppend, "mcp_threadlines_pages_show_page");
+      assert.include(compactAppend, "mcp_threadlines_pages_tool_help");
+      assert.include(compactAppend, "mcp_threadlines_pages_tool_call");
+      assert.notInclude(compactAppend, "mcp_threadlines_pages_preview_theme");
+      assert.include(compactAppend, "mcp_threadlines_room_app_guide");
+      assert.include(compactAppend, "mcp_threadlines_room_secret_request");
+      assert.include(compactAppend, "mcp_threadlines_room_tool_help");
+      assert.include(compactAppend, "mcp_threadlines_room_tool_call");
+      assert.notInclude(compactAppend, "mcp_threadlines_room_schedule_create");
+      assert.notInclude(compactAppend, "mcp_threadlines_room_settings_change");
+      assert.isTrue(compactAppend.endsWith(briefV1));
+
+      // Guide-only sessions omit room dispatcher instructions when no deferred room tools are granted.
+      const guideOnlyCompactAppend = buildAcpSystemPromptAppend({
+        lockdown: false,
+        previewPanelProvider: "antigravity",
+        mcpToolPrefix: (serverName) => `mcp_${serverName}_`,
+        browserAttached: true,
+        pageAssetsDir: "/tmp/page-assets/thread",
+        commandRequests: false,
+        deviceTools: false,
+        scheduleTools: false,
+        guide: true,
+        roomGuideOnly: true,
+        compactDeferredTools: true,
+        managedWorktree: false,
+      });
+      assert.include(guideOnlyCompactAppend, "mcp_threadlines_room_app_guide");
+      assert.notInclude(guideOnlyCompactAppend, "mcp_threadlines_room_tool_help");
+      assert.notInclude(guideOnlyCompactAppend, "mcp_threadlines_room_tool_call");
+      assert.include(guideOnlyCompactAppend, "mcp_threadlines_pages_tool_help");
     }).pipe(
       Effect.scoped,
       Effect.provide(

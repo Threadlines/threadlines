@@ -10,6 +10,7 @@ import { ProviderInstanceId } from "@threadlines/contracts";
 import {
   ANTIGRAVITY_EAGER_TOKEN_LIMIT,
   computeAntigravityCustomizationBudget,
+  measureThreadlinesEagerMcpTools,
 } from "./AntigravityCustomizationBudget.ts";
 import {
   ANTIGRAVITY_MARKETPLACES,
@@ -168,8 +169,19 @@ describe("AntigravityExtensions", () => {
       assert.equal(await hasAntigravityMcpRemoteTokens(profileDir, oauthTarget.urlHash), true);
 
       const afterAuth = await listAntigravityMcpServers({ profileDir, installedPlugins: [] });
-      assert.equal(afterAuth.servers.find((s) => s.name === "posthog")?.status, "Ready");
+      assert.equal(afterAuth.servers.find((s) => s.name === "posthog")?.status, "Configured");
       assert.equal(afterAuth.servers.find((s) => s.name === "posthog")?.authStatus, "OAuth");
+
+      // Once Antigravity discovers and caches tools for the OAuth server, status becomes "Ready".
+      const posthogCacheDir = join(antigravityProfileMcpCacheDir(profileDir), "posthog");
+      await fs.mkdir(posthogCacheDir, { recursive: true });
+      await fs.writeFile(
+        join(posthogCacheDir, "query_events.json"),
+        JSON.stringify({ name: "query_events", description: "Query PostHog events" }),
+      );
+      const afterTools = await listAntigravityMcpServers({ profileDir, installedPlugins: [] });
+      assert.equal(afterTools.servers.find((s) => s.name === "posthog")?.status, "Ready");
+      assert.equal(afterTools.servers.find((s) => s.name === "posthog")?.toolCount, 1);
 
       // Adding a server with an existing name without previousName must fail instead of overwriting.
       let duplicateError: unknown;
@@ -1018,8 +1030,8 @@ with zipfile.ZipFile(dst, "w") as zf:
       const projectDir = join(root, "proj");
       await fs.mkdir(projectDir, { recursive: true });
       const heavyDir = join(antigravityProfilePluginsDir(profileDir), "mega-plugin");
-      // 60 skills x ~900 bytes each => ~13.5k tokens on top of ~7.9k Threadlines tools => over 20k.
-      for (let i = 0; i < 60; i += 1) {
+      // 80 skills x ~900 bytes each => ~18k tokens on top of compact Threadlines tools => over 20k.
+      for (let i = 0; i < 80; i += 1) {
         const skillDir = join(heavyDir, "skills", `skill-${String(i).padStart(2, "0")}`);
         await fs.mkdir(skillDir, { recursive: true });
         await fs.writeFile(
@@ -1069,6 +1081,303 @@ with zipfile.ZipFile(dst, "w") as zf:
       assert.equal(okBudget.status, "ok");
       assert.isBelow(okBudget.estimatedTokens, overBudget.estimatedTokens);
       assert.equal(okBudget.topContributors.length, 0);
+    });
+  });
+
+  it("bills lazy MCP tools by bare name, eager tools by full schema, respects tool filters/truncation, and counts workflows and agents", async () => {
+    await withTempProfile(async ({ profileDir, root }) => {
+      const projectDir = join(root, "proj");
+      const outsideDir = join(root, "outside");
+      await fs.mkdir(join(projectDir, ".agents", "workflows"), { recursive: true });
+      await fs.mkdir(join(projectDir, ".agents", "agents"), { recursive: true });
+      await fs.mkdir(join(profileDir, "config", "workflows", "release"), { recursive: true });
+      await fs.mkdir(outsideDir, { recursive: true });
+
+      await fs.writeFile(
+        join(projectDir, ".agents", "workflows", "deploy.md"),
+        "---\nname: deploy-app\ndescription: Deploy staging builds safely.\n---\n",
+      );
+      await fs.writeFile(
+        join(profileDir, "config", "workflows", "release", "workflow.json"),
+        JSON.stringify({ name: "release-cut", description: "Cut a release tag." }),
+      );
+      await fs.writeFile(
+        join(projectDir, ".agents", "agents", "reviewer.md"),
+        "---\nname: security-reviewer\ndescription: Review auth and permission checks.\n---\n",
+      );
+      await fs.writeFile(
+        join(profileDir, "config", "agents.json"),
+        JSON.stringify({
+          agents: {
+            triage: { description: "Triage incoming issues." },
+            disabledAgent: { description: "Should not count.", disabled: true },
+          },
+        }),
+      );
+      // Symlinked workflow outside projectBoundary must be ignored.
+      await fs.writeFile(join(outsideDir, "escape.md"), "---\nname: escape\n---\n");
+      await fs.symlink(
+        join(outsideDir, "escape.md"),
+        join(projectDir, ".agents", "workflows", "escape.md"),
+      );
+
+      // Configure two MCP servers: one lazy-by-default with 25 large schemas and 1 eager + 2 disabled tools,
+      // and one whose tool cache has a corrupt JSON file (partial/truncated).
+      const bigSchema = {
+        type: "object",
+        properties: {
+          query: { type: "string", description: "SQL statement. ".repeat(45) },
+          params: { type: "array", description: "Bind values. ".repeat(45) },
+        },
+      };
+      await fs.writeFile(
+        antigravityProfileMcpConfigPath(profileDir),
+        JSON.stringify(
+          {
+            mcpServers: {
+              "supabase-staging": {
+                serverUrl: "https://mcp.supabase.example/mcp",
+                disabledTools: ["drop_table"],
+                tools: {
+                  execute_sql: { eager: true },
+                  reset_db: { disabled: true },
+                },
+              },
+              "partial-mcp": {
+                serverUrl: "https://partial.example/mcp",
+              },
+            },
+          },
+          null,
+          2,
+        ),
+      );
+      const supaCache = join(antigravityProfileMcpCacheDir(profileDir), "supabase-staging");
+      await fs.mkdir(supaCache, { recursive: true });
+      const toolNames = [
+        "execute_sql",
+        "drop_table",
+        "reset_db",
+        ...Array.from({ length: 22 }, (_, i) => `tool_${String(i).padStart(2, "0")}`),
+      ];
+      for (const toolName of toolNames) {
+        await fs.writeFile(
+          join(supaCache, `${toolName}.json`),
+          JSON.stringify({
+            name: toolName,
+            description: `Run ${toolName} against staging.`,
+            inputSchema: bigSchema,
+          }),
+        );
+      }
+      const partialCache = join(antigravityProfileMcpCacheDir(profileDir), "partial-mcp");
+      await fs.mkdir(partialCache, { recursive: true });
+      await fs.writeFile(join(partialCache, "ok.json"), JSON.stringify({ name: "ok" }));
+      await fs.writeFile(join(partialCache, "broken.json"), "{not-valid-json");
+
+      const mcpList = await listAntigravityMcpServers({
+        profileDir,
+        projectCwd: projectDir,
+        projectBoundary: projectDir,
+        installedPlugins: [],
+      });
+      const supa = mcpList.servers.find((s) => s.name === "supabase-staging")!;
+      assert.deepEqual(supa.eagerTools, ["execute_sql"]);
+      assert.deepEqual(supa.disabledTools, ["drop_table", "reset_db"]);
+      assert.equal(supa.toolDefinitionsTruncated, undefined);
+      const partial = mcpList.servers.find((s) => s.name === "partial-mcp")!;
+      assert.equal(partial.toolDefinitionsTruncated, true);
+
+      const budget = await computeAntigravityCustomizationBudget({
+        profileDir,
+        installedPlugins: [],
+        skills: [],
+        mcpServers: mcpList.servers,
+        projectCwd: projectDir,
+        projectBoundary: projectDir,
+        scope: "project",
+      });
+      // 25 tools total minus 2 disabled = 23 active on supabase-staging (1 eager + 22 lazy) + 1 lazy on partial-mcp.
+      const mcpSegment = budget.segments.find((s) => s.id === "mcpServers")!;
+      assert.equal(mcpSegment.itemCount, 24);
+      // 1 eager (~380 tok) + 23 lazy (~160 tok) should be well under 1,000 tokens (whereas counting all 25 full schemas would exceed 8,000 tokens).
+      assert.isBelow(mcpSegment.tokens, 1_000);
+      assert.isAbove(mcpSegment.tokens, 300);
+      assert.equal(budget.unmeasuredMcpServers, 1);
+
+      const wfSegment = budget.segments.find((s) => s.id === "workflows")!;
+      assert.equal(wfSegment.itemCount, 2);
+      const agentsSegment = budget.segments.find((s) => s.id === "agents")!;
+      assert.equal(agentsSegment.itemCount, 2);
+      assert.isFalse(budget.topContributors.some((c) => c.id === "escape"));
+
+      // Compact Threadlines tool baseline stays well under 5,500 tokens on a default solo chat.
+      const threadlinesBaseline = measureThreadlinesEagerMcpTools(undefined);
+      assert.isBelow(Math.ceil(threadlinesBaseline.bytes / 4), 5_500);
+    });
+  });
+
+  it("saveAntigravityMcpServer preserves unknown fields and same-target tool policies, resets policies on target change, and drops stale transport/secret keys", async () => {
+    await withTempProfile(async ({ profileDir }) => {
+      const instanceId = ProviderInstanceId.make("antigravity");
+      await fs.mkdir(join(profileDir, "config"), { recursive: true });
+      await fs.writeFile(
+        antigravityProfileMcpConfigPath(profileDir),
+        JSON.stringify(
+          {
+            mcpServers: {
+              api: {
+                serverUrl: "https://api.example.com/mcp",
+                headers: {
+                  Authorization: "Bearer old-secret",
+                  "X-Drop-Me": "should-not-survive",
+                },
+                tools: { search: { eager: true } },
+                enabledTools: ["search", "read"],
+                disabledTools: ["delete"],
+                customHint: "keep-me",
+                timeoutSeconds: 45,
+                disabled: false,
+              },
+            },
+          },
+          null,
+          2,
+        ),
+      );
+
+      // Same URL edit: preserve tools/enabledTools/disabledTools and customHint, drop unkept header secret.
+      await saveAntigravityMcpServer({
+        profileDir,
+        request: {
+          providerInstanceId: instanceId,
+          name: "api",
+          previousName: "api",
+          mode: "http",
+          url: "https://api.example.com/mcp",
+          keepHeaderKeys: ["Authorization"],
+        },
+      });
+      const afterSameTarget = JSON.parse(
+        await fs.readFile(antigravityProfileMcpConfigPath(profileDir), "utf8"),
+      ) as { mcpServers: Record<string, Record<string, unknown>> };
+      assert.deepEqual(afterSameTarget.mcpServers.api?.tools, { search: { eager: true } });
+      assert.deepEqual(afterSameTarget.mcpServers.api?.enabledTools, ["search", "read"]);
+      assert.deepEqual(afterSameTarget.mcpServers.api?.disabledTools, ["delete"]);
+      assert.equal(afterSameTarget.mcpServers.api?.customHint, "keep-me");
+      assert.deepEqual(afterSameTarget.mcpServers.api?.headers, {
+        Authorization: "Bearer old-secret",
+      });
+
+      // Changing target URL resets tool policies while preserving customHint.
+      await saveAntigravityMcpServer({
+        profileDir,
+        request: {
+          providerInstanceId: instanceId,
+          name: "api",
+          previousName: "api",
+          mode: "http",
+          url: "https://other.example.com/mcp",
+        },
+      });
+      const afterNewUrl = JSON.parse(
+        await fs.readFile(antigravityProfileMcpConfigPath(profileDir), "utf8"),
+      ) as { mcpServers: Record<string, Record<string, unknown>> };
+      assert.isUndefined(afterNewUrl.mcpServers.api?.tools);
+      assert.isUndefined(afterNewUrl.mcpServers.api?.enabledTools);
+      assert.isUndefined(afterNewUrl.mcpServers.api?.disabledTools);
+      assert.isUndefined(afterNewUrl.mcpServers.api?.headers);
+      assert.equal(afterNewUrl.mcpServers.api?.customHint, "keep-me");
+
+      // Switching transport mode from http to stdio strips serverUrl and leaves no stale HTTP fields.
+      const apiCacheDir = join(antigravityProfileMcpCacheDir(profileDir), "api");
+      await fs.mkdir(apiCacheDir, { recursive: true });
+      await fs.writeFile(
+        join(apiCacheDir, "stale_tool.json"),
+        JSON.stringify({ name: "stale_tool" }),
+      );
+      await saveAntigravityMcpServer({
+        profileDir,
+        request: {
+          providerInstanceId: instanceId,
+          name: "api",
+          previousName: "api",
+          mode: "stdio",
+          command: "npx",
+          args: ["-y", "my-local-mcp"],
+          serverCwd: "/tmp/server-a",
+        },
+      });
+      const afterModeSwitch = JSON.parse(
+        await fs.readFile(antigravityProfileMcpConfigPath(profileDir), "utf8"),
+      ) as { mcpServers: Record<string, Record<string, unknown>> };
+      assert.equal(afterModeSwitch.mcpServers.api?.command, "npx");
+      assert.isUndefined(afterModeSwitch.mcpServers.api?.serverUrl);
+      assert.isUndefined(afterModeSwitch.mcpServers.api?.url);
+      assert.isUndefined(afterModeSwitch.mcpServers.api?.headers);
+      assert.equal(afterModeSwitch.mcpServers.api?.customHint, "keep-me");
+      // Retargeting cleared the stale cached tool directory.
+      const listedAfterRetarget = await listAntigravityMcpServers({
+        profileDir,
+        installedPlugins: [],
+      });
+      assert.equal(listedAfterRetarget.servers.find((s) => s.name === "api")?.toolCount, 0);
+      assert.equal(listedAfterRetarget.servers.find((s) => s.name === "api")?.status, "Configured");
+
+      // Changing stdio cwd resets tool policies even when command and args stay the same.
+      const withStdioPolicies = JSON.parse(
+        await fs.readFile(antigravityProfileMcpConfigPath(profileDir), "utf8"),
+      ) as { mcpServers: Record<string, Record<string, unknown>> };
+      withStdioPolicies.mcpServers.api!.disabledTools = ["old_tool"];
+      await fs.writeFile(
+        antigravityProfileMcpConfigPath(profileDir),
+        JSON.stringify(withStdioPolicies, null, 2),
+      );
+      await saveAntigravityMcpServer({
+        profileDir,
+        request: {
+          providerInstanceId: instanceId,
+          name: "api",
+          previousName: "api",
+          mode: "stdio",
+          command: "npx",
+          args: ["-y", "my-local-mcp"],
+          serverCwd: "/tmp/server-b",
+        },
+      });
+      const afterCwdChange = JSON.parse(
+        await fs.readFile(antigravityProfileMcpConfigPath(profileDir), "utf8"),
+      ) as { mcpServers: Record<string, Record<string, unknown>> };
+      assert.isUndefined(afterCwdChange.mcpServers.api?.disabledTools);
+
+      // Switching from oauth to http preserves headers selected in keepHeaderKeys.
+      await saveAntigravityMcpServer({
+        profileDir,
+        request: {
+          providerInstanceId: instanceId,
+          name: "oauth-to-http",
+          mode: "oauth",
+          url: "https://mcp.oauth.example/mcp",
+          headers: { "X-Tenant": "acme-secret" },
+        },
+      });
+      await saveAntigravityMcpServer({
+        profileDir,
+        request: {
+          providerInstanceId: instanceId,
+          name: "oauth-to-http",
+          previousName: "oauth-to-http",
+          mode: "http",
+          url: "https://mcp.oauth.example/mcp",
+          keepHeaderKeys: ["X-Tenant"],
+        },
+      });
+      const afterOAuthToHttp = JSON.parse(
+        await fs.readFile(antigravityProfileMcpConfigPath(profileDir), "utf8"),
+      ) as { mcpServers: Record<string, Record<string, unknown>> };
+      assert.deepEqual(afterOAuthToHttp.mcpServers["oauth-to-http"]?.headers, {
+        "X-Tenant": "acme-secret",
+      });
     });
   });
 });

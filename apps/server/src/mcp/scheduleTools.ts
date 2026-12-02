@@ -20,6 +20,7 @@ import * as Schema from "effect/Schema";
 import { Tool, Toolkit } from "effect/ai";
 
 import { reasoningParameter, ROOM_REASONING } from "./threadTools.ts";
+import { DEFERRED_TOOL_CALL_NAME, DEFERRED_TOOL_HELP_NAME } from "./deferredToolDispatch.ts";
 import { loadedOnDemand } from "./toolLoading.ts";
 
 export const AgentScheduledTask = Schema.Struct({
@@ -243,12 +244,18 @@ export const ScheduledRunFinishTool = changesSchedules(
 export function buildScheduleInstructions(input: {
   /** What precedes the tools' names for this provider. */
   readonly toolPrefix: string;
+  /** True when schedule tools live behind `tool_help` and `tool_call` on the room endpoint. */
+  readonly compactDeferredTools?: boolean;
   /** Claude: its own schedulers would keep the work out of Threadlines. */
   readonly claude?: boolean;
 }): string {
   const tool = (name: string) => `\`${input.toolPrefix}${name}\``;
+  const firstLine =
+    input.compactDeferredTools === true
+      ? `When the user wants work done later or on a schedule ("every weekday at 9", "each Monday", "tomorrow at 8am"), make it a Threadlines scheduled task by inspecting \`schedule_create\` with ${tool(DEFERRED_TOOL_HELP_NAME)} and calling it via ${tool(DEFERRED_TOOL_CALL_NAME)}. At each time it starts an agent on your prompt while Threadlines is running on this computer, and the user sees and manages it on the Scheduled page. \`schedule_list\` and \`schedule_update\` (via the same dispatcher) find, change, pause and resume the ones that exist.`
+      : `When the user wants work done later or on a schedule ("every weekday at 9", "each Monday", "tomorrow at 8am"), make it a Threadlines scheduled task with ${tool("schedule_create")}. At each time it starts an agent on your prompt while Threadlines is running on this computer, and the user sees and manages it on the Scheduled page. ${tool("schedule_list")} and ${tool("schedule_update")} find, change, pause and resume the ones that exist.`;
   const lines = [
-    `When the user wants work done later or on a schedule ("every weekday at 9", "each Monday", "tomorrow at 8am"), make it a Threadlines scheduled task with ${tool("schedule_create")}. At each time it starts an agent on your prompt while Threadlines is running on this computer, and the user sees and manages it on the Scheduled page. ${tool("schedule_list")} and ${tool("schedule_update")} find, change, pause and resume the ones that exist.`,
+    firstLine,
     ...(input.claude === true
       ? [
           "Don't use CronCreate, ScheduleWakeup or cloud routines (the schedule skill) for that: they live only in this conversation or outside Threadlines, where the user won't find them. They are still the way to check back on your own work later in this conversation.",

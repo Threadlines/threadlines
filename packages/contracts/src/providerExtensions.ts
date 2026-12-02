@@ -287,6 +287,14 @@ export const ProviderExtensionMcpServer = Schema.Struct({
   config: Schema.optional(ProviderExtensionMcpServerConfigSummary),
   tools: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
   toolDefinitions: Schema.optional(Schema.Array(ProviderExtensionMcpTool)),
+  /** Tool names explicitly configured as eager (full schema charged to provider budget). */
+  eagerTools: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
+  /** Tool allowlist when configured (`enabledTools`); absent means all non-disabled tools are enabled. */
+  enabledTools: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
+  /** Tool names explicitly disabled (`disabledTools` or per-tool `disabled: true`). */
+  disabledTools: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
+  /** True when local cached tool discovery hit a limit or unreadable files, so toolDefinitions is incomplete. */
+  toolDefinitionsTruncated: Schema.optional(Schema.Boolean),
   resources: Schema.optional(Schema.Array(ProviderExtensionMcpResource)),
   resourceTemplates: Schema.optional(Schema.Array(ProviderExtensionMcpResourceTemplate)),
   toolCount: Schema.optional(NonNegativeInt),
@@ -373,6 +381,8 @@ export const ProviderExtensionBudgetSegmentId = Schema.Literals([
   "threadlinesTools",
   "plugins",
   "skills",
+  "workflows",
+  "agents",
   "mcpServers",
   "builtin",
 ]);
@@ -387,7 +397,7 @@ export const ProviderExtensionBudgetSegment = Schema.Struct({
 export type ProviderExtensionBudgetSegment = typeof ProviderExtensionBudgetSegment.Type;
 
 export const ProviderExtensionBudgetContributor = Schema.Struct({
-  kind: Schema.Literals(["plugin", "mcpServer", "skill"]),
+  kind: Schema.Literals(["plugin", "mcpServer", "skill", "workflow", "agent"]),
   id: TrimmedNonEmptyString,
   label: TrimmedNonEmptyString,
   tokens: NonNegativeInt,

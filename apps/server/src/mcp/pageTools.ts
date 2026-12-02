@@ -13,6 +13,7 @@ import {
 import * as Schema from "effect/Schema";
 import { Tool } from "effect/ai";
 
+import { DEFERRED_TOOL_CALL_NAME, DEFERRED_TOOL_HELP_NAME } from "./deferredToolDispatch.ts";
 import {
   THEME_FIND_VSCODE_TOOL_NAME,
   THEME_PREVIEW_TOOL_NAME,
@@ -131,13 +132,19 @@ export function buildAgentPageInstructions(input: {
   readonly assetsDirListedAs?: string;
   /** What precedes each page tool's name for this provider. */
   readonly toolPrefix?: string;
+  /** True when deferred theme tools live behind `tool_help` and `tool_call` on this endpoint. */
+  readonly compactDeferredTools?: boolean;
   /** This provider's own way of showing visuals, which Threadlines does not display. */
   readonly rival?: string;
 }): string {
   const prefix = input.toolPrefix ?? `mcp__${PAGES_MCP_SERVER_NAME}__`;
+  const themeLine =
+    input.compactDeferredTools === true
+      ? `When the user wants Threadlines itself to look different (a theme: colors, fonts, live art behind the app), inspect and run \`${THEME_PREVIEW_TOOL_NAME}\`, \`${THEME_SHOW_TOOL_NAME}\`, or \`${THEME_FIND_VSCODE_TOOL_NAME}\` via \`${prefix}${DEFERRED_TOOL_HELP_NAME}\` and \`${prefix}${DEFERRED_TOOL_CALL_NAME}\`; theme files go in the same folder.`
+      : `When the user wants Threadlines itself to look different (a theme: colors, fonts, live art behind the app), make it with \`${prefix}${THEME_PREVIEW_TOOL_NAME}\` and offer it with \`${prefix}${THEME_SHOW_TOOL_NAME}\`; theme files go in the same folder.`;
   return `<threadlines_pages>
 When a chart, table, diagram, image collage, UI mockup or written document would say more than prose, show it as a page with \`${prefix}${AGENT_PAGE_SHOW_TOOL_NAME}\` (check it first with \`${prefix}${AGENT_PAGE_PREVIEW_TOOL_NAME}\`); it appears in the chat above your reply. Do not write HTML files for the user to open instead.${input.rival !== undefined ? ` ${input.rival}` : ""} Local images for a page go in ${input.assetsDirListedAs ?? input.assetsDir}; reference them there by absolute path.
-When the user wants Threadlines itself to look different (a theme: colors, fonts, live art behind the app), make it with \`${prefix}${THEME_PREVIEW_TOOL_NAME}\` and offer it with \`${prefix}${THEME_SHOW_TOOL_NAME}\`; theme files go in the same folder.
+${themeLine}
 </threadlines_pages>`;
 }
 

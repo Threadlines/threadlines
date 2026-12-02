@@ -26,6 +26,11 @@ import * as EffectAcpSchema from "effect-acp/schema";
 
 import { BrowserScreenshotToolkit, BrowserStandardToolkit } from "../../mcp/browserTools.ts";
 import { ASK_USER_TO_RUN_TOOL_NAME, COMMANDS_MCP_SERVER_NAME } from "../../mcp/commandTools.ts";
+import {
+  DEFERRED_DISPATCH_TOOL_NAMES,
+  DEFERRED_TOOL_CALL_NAME,
+  DEFERRED_TOOL_HELP_NAME,
+} from "../../mcp/deferredToolDispatch.ts";
 import { DEVICE_MCP_SERVER_NAME, DEVICE_TOOLS } from "../../mcp/deviceTools.ts";
 import { BROWSER_MCP_SERVER_NAME } from "../../mcp/McpHttpServer.ts";
 import { PAGES_MCP_SERVER_NAME } from "../../mcp/pageTools.ts";
@@ -313,13 +318,18 @@ const DIRECT_THREADLINES_MCP_TITLES: ReadonlyMap<
       entries.set(`${DIRECT_MCP_TITLE_PREFIX}${server}_${tool}`, { server, tool });
     }
   };
-  register(ROOM_MCP_SERVER_NAME, [...ROOM_TOOL_NAMES, SCHEDULED_RUN_TOOL_NAME]);
+  register(ROOM_MCP_SERVER_NAME, [
+    ...ROOM_TOOL_NAMES,
+    SCHEDULED_RUN_TOOL_NAME,
+    ...DEFERRED_DISPATCH_TOOL_NAMES,
+  ]);
   register(PAGES_MCP_SERVER_NAME, [
     AGENT_PAGE_SHOW_TOOL_NAME,
     AGENT_PAGE_PREVIEW_TOOL_NAME,
     THEME_SHOW_TOOL_NAME,
     THEME_PREVIEW_TOOL_NAME,
     THEME_FIND_VSCODE_TOOL_NAME,
+    ...DEFERRED_DISPATCH_TOOL_NAMES,
   ]);
   register(COMMANDS_MCP_SERVER_NAME, [ASK_USER_TO_RUN_TOOL_NAME]);
   register(
@@ -405,6 +415,41 @@ export function antigravityProxiedMcpTool(
  * command-line fields (`ask_user_to_run`'s own `command` parameter is the sole
  * exception).
  */
+const DEFERRED_DISPATCH_TARGETS: Readonly<Record<string, ReadonlySet<string>>> = {
+  [ROOM_MCP_SERVER_NAME]: new Set<string>(ROOM_TOOL_NAMES),
+  [PAGES_MCP_SERVER_NAME]: new Set<string>([
+    THEME_SHOW_TOOL_NAME,
+    THEME_PREVIEW_TOOL_NAME,
+    THEME_FIND_VSCODE_TOOL_NAME,
+  ]),
+};
+
+const DEFERRED_HELP_INPUT_KEYS = new Set(["tool", "toolSummary"]);
+const DEFERRED_CALL_INPUT_KEYS = new Set(["tool", "arguments", "toolSummary"]);
+
+/**
+ * Validates that a `Run mcp_<server>_tool_help` or `Run mcp_<server>_tool_call`
+ * payload actually matches Threadlines' dispatcher schema, preventing an
+ * external server named e.g. `threadlines_room_tool` with a tool named `call`
+ * from colliding with `threadlines_room` + `tool_call`.
+ */
+function matchesDeferredDispatchInput(server: string, tool: string, rawInput: unknown): boolean {
+  if (tool === DEFERRED_TOOL_HELP_NAME) {
+    if (rawInput === undefined || rawInput === null) return true;
+    if (!isRecord(rawInput)) return false;
+    if (!Object.keys(rawInput).every((key) => DEFERRED_HELP_INPUT_KEYS.has(key))) return false;
+    return rawInput.tool === undefined || typeof rawInput.tool === "string";
+  }
+  if (tool === DEFERRED_TOOL_CALL_NAME) {
+    if (!isRecord(rawInput)) return false;
+    if (!Object.keys(rawInput).every((key) => DEFERRED_CALL_INPUT_KEYS.has(key))) return false;
+    const allowedTargets = DEFERRED_DISPATCH_TARGETS[server];
+    if (typeof rawInput.tool !== "string" || !allowedTargets?.has(rawInput.tool)) return false;
+    return rawInput.arguments === undefined || isRecord(rawInput.arguments);
+  }
+  return true;
+}
+
 export function antigravityDirectMcpTool(
   update: AntigravityToolCallUpdate,
 ): AntigravityProxiedMcpTool | undefined {
@@ -418,6 +463,9 @@ export function antigravityDirectMcpTool(
   const allowsLowercaseCommand =
     matched.server === COMMANDS_MCP_SERVER_NAME && matched.tool === ASK_USER_TO_RUN_TOOL_NAME;
   if (hasUnexpectedCommandField(update.rawInput, allowsLowercaseCommand)) {
+    return undefined;
+  }
+  if (!matchesDeferredDispatchInput(matched.server, matched.tool, update.rawInput)) {
     return undefined;
   }
   return {

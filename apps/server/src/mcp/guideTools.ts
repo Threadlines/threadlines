@@ -10,6 +10,7 @@
 import * as Schema from "effect/Schema";
 import { Tool, Toolkit } from "effect/ai";
 
+import { DEFERRED_TOOL_CALL_NAME, DEFERRED_TOOL_HELP_NAME } from "./deferredToolDispatch.ts";
 import {
   GUIDE_TOOL_NAME,
   SECRET_REQUEST_TOOL_NAME,
@@ -50,6 +51,12 @@ export const GuideToolkit = Toolkit.make(AppGuideTool);
 export function buildGuideInstructions(input: {
   /** What precedes the tool's name for this provider. */
   readonly toolPrefix: string;
+  /** True when `settings_change` lives behind `tool_help` and `tool_call` on the room endpoint. */
+  readonly compactDeferredTools?: boolean;
 }): string {
-  return `<threadlines_guide>\nYou run inside Threadlines, the app the user drives you from. Questions about it (its threads, settings, linked computers, what you can or can't do here and why) are answered by \`${input.toolPrefix}${GUIDE_TOOL_NAME}\`, which knows this computer's actual settings; your memory and the web don't. Call it directly, before answering, and link the places it names with the links it gives. To change a setting the user asks for, call \`${input.toolPrefix}${SETTINGS_CHANGE_TOOL_NAME}\`; they accept it on a card. When you need an API key, token or password from the user, call \`${input.toolPrefix}${SECRET_REQUEST_TOOL_NAME}\`. Never ask them to paste one into chat.\n</threadlines_guide>`;
+  const settingsChangeSentence =
+    input.compactDeferredTools === true
+      ? `To change a setting the user asks for, inspect and call \`${SETTINGS_CHANGE_TOOL_NAME}\` via \`${input.toolPrefix}${DEFERRED_TOOL_HELP_NAME}\` and \`${input.toolPrefix}${DEFERRED_TOOL_CALL_NAME}\`; they accept it on a card.`
+      : `To change a setting the user asks for, call \`${input.toolPrefix}${SETTINGS_CHANGE_TOOL_NAME}\`; they accept it on a card.`;
+  return `<threadlines_guide>\nYou run inside Threadlines, the app the user drives you from. Questions about it (its threads, settings, linked computers, what you can or can't do here and why) are answered by \`${input.toolPrefix}${GUIDE_TOOL_NAME}\`, which knows this computer's actual settings; your memory and the web don't. Call it directly, before answering, and link the places it names with the links it gives. ${settingsChangeSentence} When you need an API key, token or password from the user, call \`${input.toolPrefix}${SECRET_REQUEST_TOOL_NAME}\`. Never ask them to paste one into chat.\n</threadlines_guide>`;
 }

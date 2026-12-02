@@ -655,31 +655,50 @@ function isSinglePathSegment(value: string): boolean {
 async function readCachedMcpTools(
   profileDir: string,
   serverName: string,
-): Promise<Array<ProviderExtensionMcpTool>> {
-  if (!isSinglePathSegment(serverName)) return [];
+): Promise<{
+  readonly tools: Array<ProviderExtensionMcpTool>;
+  readonly truncated: boolean;
+}> {
+  if (!isSinglePathSegment(serverName)) return { tools: [], truncated: false };
   const cacheRoot = antigravityProfileMcpCacheDir(profileDir);
   const realCacheRoot = await fs.realpath(cacheRoot).catch(() => null);
-  if (!realCacheRoot) return [];
+  if (!realCacheRoot) return { tools: [], truncated: false };
   const dir = join(realCacheRoot, serverName);
   const lstat = await fs.lstat(dir).catch(() => null);
-  if (!lstat || lstat.isSymbolicLink() || !lstat.isDirectory()) return [];
+  if (!lstat || lstat.isSymbolicLink() || !lstat.isDirectory()) {
+    return { tools: [], truncated: false };
+  }
   const realDir = await fs.realpath(dir).catch(() => null);
-  if (!realDir || realDir !== join(realCacheRoot, serverName)) return [];
+  if (!realDir || realDir !== join(realCacheRoot, serverName)) {
+    return { tools: [], truncated: false };
+  }
 
   const entries = await fs.readdir(realDir, { withFileTypes: true }).catch(() => []);
+  const jsonEntries = entries.filter(
+    (entry) => !entry.isSymbolicLink() && entry.isFile() && entry.name.endsWith(".json"),
+  );
+  let truncated = jsonEntries.length > MAX_TOOL_CACHE_FILES;
   const tools: Array<ProviderExtensionMcpTool> = [];
-  for (const entry of entries.slice(0, MAX_TOOL_CACHE_FILES)) {
-    if (entry.isSymbolicLink() || !entry.isFile() || !entry.name.endsWith(".json")) continue;
+  for (const entry of jsonEntries.slice(0, MAX_TOOL_CACHE_FILES)) {
     const raw = await readRegularFile(join(realDir, entry.name), {
       maxBytes: MAX_TOOL_CACHE_FILE_BYTES,
       followLink: false,
     });
-    if (!raw) continue;
+    if (!raw) {
+      truncated = true;
+      continue;
+    }
     try {
       const parsed: unknown = JSON.parse(raw.toString("utf8"));
-      if (!isRecord(parsed)) continue;
+      if (!isRecord(parsed)) {
+        truncated = true;
+        continue;
+      }
       const name = optionalText(parsed.name) ?? entry.name.slice(0, -".json".length);
-      if (!name) continue;
+      if (!name) {
+        truncated = true;
+        continue;
+      }
       const title = optionalText(parsed.title);
       const description = optionalText(parsed.description);
       const inputSchema = parsed.inputSchema ?? parsed.parameters;
@@ -690,10 +709,27 @@ async function readCachedMcpTools(
         ...(inputSchema !== undefined ? { inputSchema } : {}),
       });
     } catch {
+      truncated = true;
       continue;
     }
   }
-  return tools.toSorted((left, right) => left.name.localeCompare(right.name));
+  return {
+    tools: tools.toSorted((left, right) => left.name.localeCompare(right.name)),
+    truncated,
+  };
+}
+
+async function clearCachedMcpTools(profileDir: string, serverName: string): Promise<void> {
+  if (!isSinglePathSegment(serverName)) return;
+  const cacheRoot = antigravityProfileMcpCacheDir(profileDir);
+  const realCacheRoot = await fs.realpath(cacheRoot).catch(() => null);
+  if (!realCacheRoot) return;
+  const dir = join(realCacheRoot, serverName);
+  const lstat = await fs.lstat(dir).catch(() => null);
+  if (!lstat || lstat.isSymbolicLink() || !lstat.isDirectory()) return;
+  const realDir = await fs.realpath(dir).catch(() => null);
+  if (!realDir || realDir !== join(realCacheRoot, serverName)) return;
+  await fs.rm(realDir, { recursive: true, force: true }).catch(() => undefined);
 }
 
 // ── Antigravity Plugins ──────────────────────────────────────────────
@@ -2231,6 +2267,43 @@ export async function refreshAntigravityPluginCatalog(options?: {
 
 // ── Antigravity MCP Connections ──────────────────────────────────────
 
+function parseStringListField(raw: unknown): Array<string> {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    const trimmed = optionalText(item);
+    if (trimmed) seen.add(trimmed);
+  }
+  return [...seen].toSorted();
+}
+
+function parseAntigravityMcpToolPolicies(rawEntry: Record<string, unknown>): {
+  readonly eagerTools: Array<string>;
+  readonly enabledTools: Array<string>;
+  readonly disabledTools: Array<string>;
+} {
+  const enabledTools = parseStringListField(rawEntry.enabledTools);
+  const disabledSet = new Set<string>(parseStringListField(rawEntry.disabledTools));
+  const eagerSet = new Set<string>();
+  if (isRecord(rawEntry.tools)) {
+    for (const [rawToolName, rawToolConfig] of Object.entries(rawEntry.tools)) {
+      const toolName = optionalText(rawToolName);
+      if (!toolName || !isRecord(rawToolConfig)) continue;
+      if (rawToolConfig.eager === true) {
+        eagerSet.add(toolName);
+      }
+      if (rawToolConfig.disabled === true) {
+        disabledSet.add(toolName);
+      }
+    }
+  }
+  return {
+    eagerTools: [...eagerSet].toSorted(),
+    enabledTools,
+    disabledTools: [...disabledSet].toSorted(),
+  };
+}
+
 function parseAntigravityMcpConfigEntry(input: {
   readonly name: string;
   readonly configuredName?: string | undefined;
@@ -2248,8 +2321,22 @@ function parseAntigravityMcpConfigEntry(input: {
         ? input.rawEntry.timeoutSeconds
         : undefined;
     const cachedToolName = input.configuredName ?? input.name;
-    const toolDefinitions = await readCachedMcpTools(input.profileDir, cachedToolName);
+    const cachedTools = await readCachedMcpTools(input.profileDir, cachedToolName);
+    const toolDefinitions = cachedTools.tools;
     const tools = toolDefinitions.map((tool) => tool.name);
+    const toolPolicies = parseAntigravityMcpToolPolicies(input.rawEntry);
+    const sharedToolFields = {
+      ...(tools.length > 0 ? { tools } : {}),
+      ...(toolDefinitions.length > 0 ? { toolDefinitions } : {}),
+      ...(toolPolicies.eagerTools.length > 0 ? { eagerTools: toolPolicies.eagerTools } : {}),
+      ...(toolPolicies.enabledTools.length > 0 ? { enabledTools: toolPolicies.enabledTools } : {}),
+      ...(toolPolicies.disabledTools.length > 0
+        ? { disabledTools: toolPolicies.disabledTools }
+        : {}),
+      ...(cachedTools.truncated ? { toolDefinitionsTruncated: true } : {}),
+      toolCount: tools.length,
+      resourceCount: 0,
+    };
 
     const mcpRemote = detectMcpRemoteEntry(input.rawEntry, input.profileDir);
     if (mcpRemote) {
@@ -2274,12 +2361,15 @@ function parseAntigravityMcpConfigEntry(input: {
         config,
         transport: "oauth (mcp-remote)",
         authStatus: hasTokens ? "OAuth" : "Not logged in",
-        status: disabled ? "Disabled" : hasTokens ? "Ready" : "Needs auth",
+        status: disabled
+          ? "Disabled"
+          : !hasTokens
+            ? "Needs auth"
+            : tools.length > 0
+              ? "Ready"
+              : "Configured",
         detail: mcpRemote.url,
-        ...(tools.length > 0 ? { tools } : {}),
-        ...(toolDefinitions.length > 0 ? { toolDefinitions } : {}),
-        toolCount: tools.length,
-        resourceCount: 0,
+        ...sharedToolFields,
       };
     }
 
@@ -2319,10 +2409,7 @@ function parseAntigravityMcpConfigEntry(input: {
         authStatus,
         status: disabled ? "Disabled" : tools.length > 0 ? "Ready" : "Configured",
         detail: url,
-        ...(tools.length > 0 ? { tools } : {}),
-        ...(toolDefinitions.length > 0 ? { toolDefinitions } : {}),
-        toolCount: tools.length,
-        resourceCount: 0,
+        ...sharedToolFields,
       };
     }
 
@@ -2363,10 +2450,7 @@ function parseAntigravityMcpConfigEntry(input: {
       ...(command ? { transport: "stdio" } : {}),
       status: disabled ? "Disabled" : tools.length > 0 ? "Ready" : "Configured",
       ...(detail ? { detail } : {}),
-      ...(tools.length > 0 ? { tools } : {}),
-      ...(toolDefinitions.length > 0 ? { toolDefinitions } : {}),
-      toolCount: tools.length,
-      resourceCount: 0,
+      ...sharedToolFields,
     };
   })();
 }
@@ -2561,6 +2645,49 @@ function collectReferencedMcpRemoteHashes(
   return hashes;
 }
 
+const MANAGED_MCP_CONFIG_KEYS = new Set<string>([
+  "command",
+  "args",
+  "env",
+  "cwd",
+  "serverUrl",
+  "url",
+  "headers",
+  "authProviderType",
+  "timeoutSeconds",
+  "disabled",
+]);
+
+const MCP_TOOL_POLICY_KEYS = ["tools", "enabledTools", "disabledTools"] as const;
+const MCP_TOOL_POLICY_KEY_SET = new Set<string>(MCP_TOOL_POLICY_KEYS);
+
+function preserveUnknownAndPolicyMcpFields(input: {
+  readonly existingEntry: Record<string, unknown> | null;
+  readonly keepToolPolicies: boolean;
+}): Record<string, unknown> {
+  if (!input.existingEntry) return {};
+  const preserved: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(input.existingEntry)) {
+    if (MANAGED_MCP_CONFIG_KEYS.has(key)) continue;
+    if (MCP_TOOL_POLICY_KEY_SET.has(key)) {
+      if (input.keepToolPolicies) {
+        preserved[key] = value;
+      }
+      continue;
+    }
+    preserved[key] = value;
+  }
+  return preserved;
+}
+
+function sameStringArray(left: ReadonlyArray<string>, right: ReadonlyArray<string>): boolean {
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i += 1) {
+    if (left[i] !== right[i]) return false;
+  }
+  return true;
+}
+
 export async function saveAntigravityMcpServer(input: {
   readonly profileDir: string;
   readonly request: ProviderExtensionMcpServerSaveInput;
@@ -2615,6 +2742,7 @@ export async function saveAntigravityMcpServer(input: {
     const timeoutSeconds = input.request.timeoutSeconds ?? existingTimeoutSeconds;
 
     let nextEntry: Record<string, unknown>;
+    let keepToolPolicies = false;
     if (input.request.mode === "stdio") {
       const command = optionalText(input.request.command);
       if (!command) {
@@ -2628,7 +2756,22 @@ export async function saveAntigravityMcpServer(input: {
       });
       const args = (input.request.args ?? []).filter((arg) => arg.length > 0);
       const serverCwd = optionalText(input.request.serverCwd);
+      const existingCommand = existingEntry ? optionalText(existingEntry.command) : undefined;
+      const existingArgs =
+        existingEntry && Array.isArray(existingEntry.args)
+          ? existingEntry.args.filter((value): value is string => typeof value === "string")
+          : [];
+      const existingCwd = existingEntry ? optionalText(existingEntry.cwd) : undefined;
+      keepToolPolicies =
+        existingEntry !== null &&
+        previousRemote === null &&
+        optionalText(existingEntry.serverUrl) === undefined &&
+        optionalText(existingEntry.url) === undefined &&
+        existingCommand === command &&
+        existingCwd === serverCwd &&
+        sameStringArray(existingArgs, args);
       nextEntry = {
+        ...preserveUnknownAndPolicyMcpFields({ existingEntry, keepToolPolicies }),
         command,
         ...(args.length > 0 ? { args } : {}),
         ...(Object.keys(mergedEnv).length > 0 ? { env: mergedEnv } : {}),
@@ -2649,7 +2792,12 @@ export async function saveAntigravityMcpServer(input: {
         updates: input.request.headers,
       });
       validateHttpHeaders(mergedHeaders, "http");
+      const existingUrl = existingEntry
+        ? (optionalText(existingEntry.serverUrl) ?? optionalText(existingEntry.url))
+        : undefined;
+      keepToolPolicies = existingEntry !== null && previousRemote === null && existingUrl === url;
       nextEntry = {
+        ...preserveUnknownAndPolicyMcpFields({ existingEntry, keepToolPolicies }),
         serverUrl: url,
         ...(Object.keys(mergedHeaders).length > 0 ? { headers: mergedHeaders } : {}),
         ...(input.request.authProviderType
@@ -2690,7 +2838,9 @@ export async function saveAntigravityMcpServer(input: {
           headerArgs.push("--header", `${key}: \${${envKey}}`);
         }
       }
+      keepToolPolicies = previousRemote !== null && previousRemote.url === url;
       nextEntry = {
+        ...preserveUnknownAndPolicyMcpFields({ existingEntry, keepToolPolicies }),
         command: "npx",
         args: ["-y", "mcp-remote", url, ...headerArgs],
         env,
@@ -2710,6 +2860,12 @@ export async function saveAntigravityMcpServer(input: {
       ["config", "mcp_config.json"],
       doc,
     );
+    if (existingEntry !== null && !keepToolPolicies) {
+      await clearCachedMcpTools(input.profileDir, name);
+    }
+    if (previousName && previousName !== name) {
+      await clearCachedMcpTools(input.profileDir, previousName);
+    }
     if (previousRemote) {
       const stillReferenced = collectReferencedMcpRemoteHashes(mcpServers, input.profileDir);
       if (!stillReferenced.has(previousRemote.urlHash)) {

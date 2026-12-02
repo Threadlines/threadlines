@@ -1,18 +1,19 @@
-// @effect-diagnostics nodeBuiltinImport:off - reads built-in Antigravity skill metadata from profileDir
+// @effect-diagnostics nodeBuiltinImport:off - reads Antigravity skill, workflow, and custom agent metadata from disk
 /**
- * AntigravityCustomizationBudget — estimates a profile/project's eager
- * customization token footprint against Antigravity CLI's 20,000-token cap.
+ * AntigravityCustomizationBudget estimates a profile/project's customization
+ * token footprint against Antigravity CLI's 20,000-token cap.
  *
- * Antigravity CLI (`agy acp`) attaches dynamic session MCP servers eagerly and
- * shares one 20,000-token `customization_token_budget` across eager MCP tools,
- * skills, workflows, and subagents (rules have their own 20,000-token budget in
- * 1.5.21+). When the eager set exceeds 20,000 tokens, `agy` evicts the largest
- * items first, silently dropping MCP tools or skills.
+ * Antigravity CLI (`agy acp`) attaches dynamic ACP `session/new` MCP servers
+ * eagerly and shares one 20,000-token `customization_token_budget` across MCP
+ * tools (full schema when eager, bare server + tool name when lazy), skills,
+ * workflows, and custom subagents (rules have a separate 20,000-token budget
+ * in 1.5.21+). When over 20,000 tokens, `agy` evicts the largest items first,
+ * disabling evicted MCP tools completely.
  *
  * @module provider/antigravity/AntigravityCustomizationBudget
  */
 import * as fs from "node:fs/promises";
-import { join } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
 
 import type {
   ProviderExtensionBudgetContributor,
@@ -27,6 +28,7 @@ import { Tool } from "effect/ai";
 
 import { BrowserScreenshotToolkit, BrowserStandardToolkit } from "../../mcp/browserTools.ts";
 import { AskUserToRunTool } from "../../mcp/commandTools.ts";
+import { measureDeferredDispatchPairBytes } from "../../mcp/deferredToolDispatch.ts";
 import { DEVICE_TOOLS } from "../../mcp/deviceTools.ts";
 import { RoomEndpointToolkit } from "../../mcp/McpRoomServer.ts";
 import { PreviewPageTool, ShowPageTool } from "../../mcp/pageTools.ts";
@@ -39,6 +41,7 @@ import {
   THREAD_TOOL_NAMES,
 } from "../../mcp/roomToolAccess.ts";
 import { FindVsCodeThemeTool, PreviewThemeTool, ShowThemeTool } from "../../mcp/themeTools.ts";
+import { isLoadedUpFront } from "../../mcp/toolLoading.ts";
 import type { AntigravityInstalledPluginRecord } from "./AntigravityExtensions.ts";
 import { readRegularFile } from "./AntigravityFileReads.ts";
 import { antigravityAgentDir } from "./AntigravityProfile.ts";
@@ -49,13 +52,22 @@ export const ANTIGRAVITY_EAGER_TOKEN_LIMIT = 20_000;
 export const ANTIGRAVITY_EAGER_WARNING_THRESHOLD = 16_000;
 /** Conservative 4 UTF-8 bytes/token estimate matching Antigravity's truncation boundary. */
 const BYTES_PER_TOKEN = 4;
+/** Conservative minimum byte cost per lazy MCP tool (server + tool name listing overhead in `agy`). */
+const LAZY_MCP_TOOL_MIN_BYTES = 24;
 const MAX_BUILTIN_SKILL_BYTES = 32_000;
+const MAX_CUSTOM_ENTRY_FILES = 200;
+const MAX_CUSTOM_JSON_BYTES = 128_000;
 const MAX_TOP_CONTRIBUTORS = 5;
 
 const INVITE_SET = new Set<string>(INVITE_TOOL_NAMES);
 const MULTI_AGENT_ROOM_SET = new Set<string>(MULTI_AGENT_ROOM_TOOL_NAMES);
 const THREAD_SET = new Set<string>(THREAD_TOOL_NAMES);
 const SCHEDULE_SET = new Set<string>(SCHEDULE_TOOL_NAMES);
+
+function isInside(root: string, candidate: string): boolean {
+  const rel = relative(root, candidate);
+  return rel === "" || (!isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`));
+}
 
 function measureToolBytes(tool: Tool.Any): number {
   return Buffer.byteLength(
@@ -70,10 +82,14 @@ function measureToolBytes(tool: Tool.Any): number {
 
 let cachedToolBytes: Readonly<{
   browser: { readonly bytes: number; readonly count: number };
-  pages: { readonly bytes: number; readonly count: number };
+  pagesCompact: { readonly bytes: number; readonly count: number };
   commands: { readonly bytes: number; readonly count: number };
   device: { readonly bytes: number; readonly count: number };
-  roomByName: ReadonlyMap<string, number>;
+  roomTools: ReadonlyArray<{
+    readonly name: string;
+    readonly bytes: number;
+    readonly upFront: boolean;
+  }>;
 }> | null = null;
 
 function threadlinesToolBytesTable() {
@@ -82,30 +98,45 @@ function threadlinesToolBytesTable() {
     bytes: tools.reduce((total, tool) => total + measureToolBytes(tool), 0),
     count: tools.length,
   });
-  const roomByName = new Map<string, number>();
-  for (const tool of Object.values(RoomEndpointToolkit.tools)) {
-    roomByName.set(tool.name, measureToolBytes(tool));
-  }
+  const roomTools = Object.values(RoomEndpointToolkit.tools).map((tool) => ({
+    name: tool.name,
+    bytes: measureToolBytes(tool),
+    upFront: isLoadedUpFront(tool),
+  }));
+  const pageTools = [
+    ShowPageTool,
+    PreviewPageTool,
+    ShowThemeTool,
+    PreviewThemeTool,
+    FindVsCodeThemeTool,
+  ];
+  const upFrontPageTools = pageTools.filter((tool) => isLoadedUpFront(tool));
+  const deferredPageNames = pageTools
+    .filter((tool) => !isLoadedUpFront(tool))
+    .map((tool) => tool.name);
+  const pagesUpFront = sumToolkit(upFrontPageTools);
+  const pagesDispatchBytes = measureDeferredDispatchPairBytes(deferredPageNames);
   cachedToolBytes = {
     browser: sumToolkit([
       ...Object.values(BrowserStandardToolkit.tools),
       ...Object.values(BrowserScreenshotToolkit.tools),
     ]),
-    pages: sumToolkit([
-      ShowPageTool,
-      PreviewPageTool,
-      ShowThemeTool,
-      PreviewThemeTool,
-      FindVsCodeThemeTool,
-    ]),
+    pagesCompact: {
+      bytes: pagesUpFront.bytes + pagesDispatchBytes,
+      count: pagesUpFront.count + (deferredPageNames.length > 0 ? 2 : 0),
+    },
     commands: sumToolkit([AskUserToRunTool]),
     device: sumToolkit(DEVICE_TOOLS),
-    roomByName,
+    roomTools,
   };
   return cachedToolBytes;
 }
 
-/** Measures Threadlines' own eager MCP tools enabled by `settings` for a typical chat session. */
+/**
+ * Measures Threadlines' own eager MCP tools enabled by `settings` for a
+ * typical Antigravity chat session (compact on-demand dispatch on
+ * `threadlines_room` and `threadlines_pages`, direct tools elsewhere).
+ */
 export function measureThreadlinesEagerMcpTools(settings: ServerSettings | undefined): {
   readonly bytes: number;
   readonly count: number;
@@ -115,8 +146,8 @@ export function measureThreadlinesEagerMcpTools(settings: ServerSettings | undef
   let count = table.browser.count;
 
   if (settings?.enableAgentPages !== false) {
-    bytes += table.pages.bytes;
-    count += table.pages.count;
+    bytes += table.pagesCompact.bytes;
+    count += table.pagesCompact.count;
   }
   if (settings?.enableCommandRequests !== false) {
     bytes += table.commands.bytes;
@@ -130,15 +161,24 @@ export function measureThreadlinesEagerMcpTools(settings: ServerSettings | undef
   const invitesOn = settings ? agentInvitesMode(settings) !== "off" : true;
   const threadsOn = settings ? agentThreadsMode(settings) !== "off" : true;
   const noteWriteOn = settings?.projectNotes !== "off";
-  for (const [name, size] of table.roomByName) {
-    if (name === SCHEDULED_RUN_TOOL_NAME) continue;
+  const deferredRoomNames: Array<string> = [];
+  for (const tool of table.roomTools) {
+    if (tool.name === SCHEDULED_RUN_TOOL_NAME) continue;
     // Standard solo chats do not attach multi-agent room coordination tools.
-    if (MULTI_AGENT_ROOM_SET.has(name)) continue;
-    if (!invitesOn && INVITE_SET.has(name)) continue;
-    if (!threadsOn && (THREAD_SET.has(name) || SCHEDULE_SET.has(name))) continue;
-    if (!noteWriteOn && name === PROJECT_NOTE_WRITE_TOOL_NAME) continue;
-    bytes += size;
-    count += 1;
+    if (MULTI_AGENT_ROOM_SET.has(tool.name)) continue;
+    if (!invitesOn && INVITE_SET.has(tool.name)) continue;
+    if (!threadsOn && (THREAD_SET.has(tool.name) || SCHEDULE_SET.has(tool.name))) continue;
+    if (!noteWriteOn && tool.name === PROJECT_NOTE_WRITE_TOOL_NAME) continue;
+    if (tool.upFront) {
+      bytes += tool.bytes;
+      count += 1;
+    } else {
+      deferredRoomNames.push(tool.name);
+    }
+  }
+  if (deferredRoomNames.length > 0) {
+    bytes += measureDeferredDispatchPairBytes(deferredRoomNames);
+    count += 2;
   }
   return { bytes, count };
 }
@@ -161,23 +201,46 @@ function mcpServerToolBytes(server: ProviderExtensionMcpServer): {
   readonly bytes: number;
   readonly toolCount: number;
   readonly measured: boolean;
+  readonly partial: boolean;
 } {
   const defs = server.toolDefinitions;
   if (!defs || defs.length === 0) {
-    return { bytes: 0, toolCount: server.toolCount ?? 0, measured: false };
+    return { bytes: 0, toolCount: server.toolCount ?? 0, measured: false, partial: false };
   }
+  const enabledSet =
+    server.enabledTools && server.enabledTools.length > 0 ? new Set(server.enabledTools) : null;
+  const disabledSet = new Set(server.disabledTools ?? []);
+  const eagerSet = new Set(server.eagerTools ?? []);
+  const serverLabel = server.configuredName ?? server.name;
+
   let bytes = 0;
+  let activeCount = 0;
   for (const tool of defs) {
-    bytes += Buffer.byteLength(
-      JSON.stringify({
-        name: tool.name,
-        ...(tool.description ? { description: tool.description } : {}),
-        ...(tool.inputSchema !== undefined ? { inputSchema: tool.inputSchema } : {}),
-      }),
-      "utf8",
-    );
+    if (enabledSet && !enabledSet.has(tool.name)) continue;
+    if (disabledSet.has(tool.name)) continue;
+    activeCount += 1;
+    if (eagerSet.has(tool.name)) {
+      bytes += Buffer.byteLength(
+        JSON.stringify({
+          name: tool.name,
+          ...(tool.description ? { description: tool.description } : {}),
+          ...(tool.inputSchema !== undefined ? { inputSchema: tool.inputSchema } : {}),
+        }),
+        "utf8",
+      );
+    } else {
+      // Lazy MCP tools count only bare server + tool name in Antigravity's
+      // customization budget (`SplitEnabledToolsByEagerLazy`).
+      const lineBytes = Buffer.byteLength(`${serverLabel} ${tool.name}\n`, "utf8");
+      bytes += Math.max(LAZY_MCP_TOOL_MIN_BYTES, lineBytes);
+    }
   }
-  return { bytes, toolCount: defs.length, measured: true };
+  return {
+    bytes,
+    toolCount: activeCount,
+    measured: true,
+    partial: server.toolDefinitionsTruncated === true,
+  };
 }
 
 function parseSimpleFrontMatter(raw: string): {
@@ -217,6 +280,221 @@ function parseSimpleFrontMatter(raw: string): {
   };
 }
 
+interface MeasuredCustomizationItem {
+  readonly name: string;
+  readonly bytes: number;
+}
+
+async function scanMarkdownItemsInDir(input: {
+  readonly dir: string;
+  readonly confineBoundary: string;
+  readonly includeWorkflowJsonSubdirs: boolean;
+  readonly seen: Set<string>;
+  readonly out: Array<MeasuredCustomizationItem>;
+}): Promise<void> {
+  const realBoundary = await fs.realpath(input.confineBoundary).catch(() => null);
+  if (!realBoundary) return;
+  const realDir = await fs.realpath(input.dir).catch(() => null);
+  if (!realDir || !isInside(realBoundary, realDir)) return;
+  const entries = await fs.readdir(realDir, { withFileTypes: true }).catch(() => []);
+  const candidateEntries = entries.filter(
+    (entry) =>
+      !entry.name.startsWith(".") &&
+      (entry.name.toLowerCase().endsWith(".md") ||
+        (input.includeWorkflowJsonSubdirs && (entry.isDirectory() || entry.isSymbolicLink()))),
+  );
+  for (const entry of candidateEntries
+    .toSorted((left, right) => left.name.localeCompare(right.name))
+    .slice(0, MAX_CUSTOM_ENTRY_FILES)) {
+    const entryPath = join(realDir, entry.name);
+    const realEntry = await fs.realpath(entryPath).catch(() => null);
+    if (!realEntry || !isInside(realBoundary, realEntry)) continue;
+    const stat = await fs.stat(realEntry).catch(() => null);
+    if (!stat) continue;
+
+    if (stat.isFile() && entry.name.toLowerCase().endsWith(".md")) {
+      const raw = await readRegularFile(realEntry, {
+        maxBytes: MAX_BUILTIN_SKILL_BYTES,
+        followLink: false,
+      });
+      if (!raw) continue;
+      const fm = parseSimpleFrontMatter(raw.toString("utf8"));
+      const name = fm.name ?? entry.name.replace(/\.md$/i, "");
+      if (!name || input.seen.has(name)) continue;
+      input.seen.add(name);
+      input.out.push({
+        name,
+        bytes: skillEntryBytes({ name, path: realEntry, description: fm.description }),
+      });
+    } else if (input.includeWorkflowJsonSubdirs && stat.isDirectory()) {
+      const wfPath = join(realEntry, "workflow.json");
+      const realWfPath = await fs.realpath(wfPath).catch(() => null);
+      if (!realWfPath || !isInside(realBoundary, realWfPath)) continue;
+      const raw = await readRegularFile(realWfPath, {
+        maxBytes: MAX_CUSTOM_JSON_BYTES,
+        followLink: false,
+      });
+      if (!raw) continue;
+      try {
+        const parsed: unknown = JSON.parse(raw.toString("utf8"));
+        if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) continue;
+        const record = parsed as Record<string, unknown>;
+        const name =
+          typeof record.name === "string" && record.name.trim().length > 0
+            ? record.name.trim()
+            : entry.name;
+        const description =
+          typeof record.description === "string" && record.description.trim().length > 0
+            ? record.description.trim()
+            : undefined;
+        if (!name || input.seen.has(name)) continue;
+        input.seen.add(name);
+        input.out.push({
+          name,
+          bytes: skillEntryBytes({ name, path: realWfPath, description }),
+        });
+      } catch {
+        continue;
+      }
+    }
+  }
+}
+
+async function scanAgentsJsonFile(input: {
+  readonly filePath: string;
+  readonly confineBoundary: string;
+  readonly seen: Set<string>;
+  readonly out: Array<MeasuredCustomizationItem>;
+}): Promise<void> {
+  const realBoundary = await fs.realpath(input.confineBoundary).catch(() => null);
+  if (!realBoundary) return;
+  const realFile = await fs.realpath(input.filePath).catch(() => null);
+  if (!realFile || !isInside(realBoundary, realFile)) return;
+  const raw = await readRegularFile(realFile, {
+    maxBytes: MAX_CUSTOM_JSON_BYTES,
+    followLink: false,
+  });
+  if (!raw) return;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw.toString("utf8"));
+  } catch {
+    return;
+  }
+  const addAgent = (name: string, description: string | undefined) => {
+    const trimmed = name.trim();
+    if (!trimmed || input.seen.has(trimmed)) return;
+    input.seen.add(trimmed);
+    input.out.push({
+      name: trimmed,
+      bytes: skillEntryBytes({ name: trimmed, path: realFile, description }),
+    });
+  };
+  if (Array.isArray(parsed)) {
+    for (const item of parsed.slice(0, MAX_CUSTOM_ENTRY_FILES)) {
+      if (typeof item !== "object" || item === null || Array.isArray(item)) continue;
+      const record = item as Record<string, unknown>;
+      if (record.disabled === true || record.enabled === false) continue;
+      if (typeof record.name === "string") {
+        addAgent(
+          record.name,
+          typeof record.description === "string"
+            ? record.description.trim() || undefined
+            : undefined,
+        );
+      }
+    }
+  } else if (typeof parsed === "object" && parsed !== null) {
+    const root = parsed as Record<string, unknown>;
+    const agentsMap =
+      typeof root.agents === "object" && root.agents !== null && !Array.isArray(root.agents)
+        ? (root.agents as Record<string, unknown>)
+        : root;
+    for (const [key, value] of Object.entries(agentsMap).slice(0, MAX_CUSTOM_ENTRY_FILES)) {
+      if (
+        key === "$schema" ||
+        typeof value !== "object" ||
+        value === null ||
+        Array.isArray(value)
+      ) {
+        continue;
+      }
+      const record = value as Record<string, unknown>;
+      if (record.disabled === true || record.enabled === false) continue;
+      const name =
+        typeof record.name === "string" && record.name.trim().length > 0 ? record.name.trim() : key;
+      const description =
+        typeof record.description === "string" ? record.description.trim() || undefined : undefined;
+      addAgent(name, description);
+    }
+  }
+}
+
+async function measureStandaloneWorkflowsAndAgents(input: {
+  readonly profileDir: string;
+  readonly projectCwd?: string | undefined;
+  readonly projectBoundary?: string | undefined;
+  readonly scope: "machine" | "project";
+}): Promise<{
+  readonly workflows: ReadonlyArray<MeasuredCustomizationItem>;
+  readonly agents: ReadonlyArray<MeasuredCustomizationItem>;
+}> {
+  const workflows: Array<MeasuredCustomizationItem> = [];
+  const agents: Array<MeasuredCustomizationItem> = [];
+  const seenWorkflows = new Set<string>();
+  const seenAgents = new Set<string>();
+
+  if (input.scope === "project" && input.projectCwd) {
+    const boundary = input.projectBoundary ?? input.projectCwd;
+    for (const folder of [".agents", ".agent"]) {
+      await scanMarkdownItemsInDir({
+        dir: join(input.projectCwd, folder, "workflows"),
+        confineBoundary: boundary,
+        includeWorkflowJsonSubdirs: true,
+        seen: seenWorkflows,
+        out: workflows,
+      });
+      await scanMarkdownItemsInDir({
+        dir: join(input.projectCwd, folder, "agents"),
+        confineBoundary: boundary,
+        includeWorkflowJsonSubdirs: false,
+        seen: seenAgents,
+        out: agents,
+      });
+      await scanAgentsJsonFile({
+        filePath: join(input.projectCwd, folder, "agents.json"),
+        confineBoundary: boundary,
+        seen: seenAgents,
+        out: agents,
+      });
+    }
+  }
+
+  const configDir = join(input.profileDir, "config");
+  await scanMarkdownItemsInDir({
+    dir: join(configDir, "workflows"),
+    confineBoundary: input.profileDir,
+    includeWorkflowJsonSubdirs: true,
+    seen: seenWorkflows,
+    out: workflows,
+  });
+  await scanMarkdownItemsInDir({
+    dir: join(configDir, "agents"),
+    confineBoundary: input.profileDir,
+    includeWorkflowJsonSubdirs: false,
+    seen: seenAgents,
+    out: agents,
+  });
+  await scanAgentsJsonFile({
+    filePath: join(configDir, "agents.json"),
+    confineBoundary: input.profileDir,
+    seen: seenAgents,
+    out: agents,
+  });
+
+  return { workflows, agents };
+}
+
 /** Measures Antigravity's built-in skills unpacked under `<profileDir>/antigravity-acp/builtin/skills`. */
 async function measureBuiltinAntigravitySkills(profileDir: string): Promise<{
   readonly bytes: number;
@@ -246,9 +524,11 @@ async function measureBuiltinAntigravitySkills(profileDir: string): Promise<{
 }
 
 /**
- * Computes the estimated Antigravity eager customization budget for a profile
- * and optional project scope, breaking down Threadlines MCP tools, enabled
- * plugins, standalone skills, standalone MCP servers, and built-in skills.
+ * Computes the estimated Antigravity customization budget for a profile and
+ * optional project scope, breaking down Threadlines MCP tools, enabled
+ * plugins, standalone skills, standalone workflows and custom agents,
+ * standalone MCP servers (charging full schemas only for eager tools), and
+ * built-in skills.
  */
 export async function computeAntigravityCustomizationBudget(input: {
   readonly profileDir: string;
@@ -256,11 +536,19 @@ export async function computeAntigravityCustomizationBudget(input: {
   readonly skills: ReadonlyArray<ProviderExtensionSkill>;
   readonly mcpServers: ReadonlyArray<ProviderExtensionMcpServer>;
   readonly serverSettings?: ServerSettings | undefined;
+  readonly projectCwd?: string | undefined;
+  readonly projectBoundary?: string | undefined;
   readonly scope: "machine" | "project";
 }): Promise<ProviderExtensionCustomizationBudget> {
-  const [threadlines, builtin] = await Promise.all([
+  const [threadlines, builtin, standaloneCustom] = await Promise.all([
     Promise.resolve(measureThreadlinesEagerMcpTools(input.serverSettings)),
     measureBuiltinAntigravitySkills(input.profileDir),
+    measureStandaloneWorkflowsAndAgents({
+      profileDir: input.profileDir,
+      projectCwd: input.projectCwd,
+      projectBoundary: input.projectBoundary,
+      scope: input.scope,
+    }),
   ]);
 
   const contributors: Array<ProviderExtensionBudgetContributor> = [];
@@ -303,6 +591,9 @@ export async function computeAntigravityCustomizationBudget(input: {
       if (measured.measured) {
         bytes += measured.bytes;
         itemCount += measured.toolCount;
+        if (measured.partial) {
+          unmeasuredMcpServers += 1;
+        }
       } else {
         unmeasuredMcpServers += 1;
       }
@@ -333,6 +624,36 @@ export async function computeAntigravityCustomizationBudget(input: {
     standaloneSkillsCount += 1;
   }
 
+  let standaloneWorkflowsBytes = 0;
+  for (const workflow of standaloneCustom.workflows) {
+    standaloneWorkflowsBytes += workflow.bytes;
+    const tokens = bytesToTokens(workflow.bytes);
+    if (tokens > 0) {
+      contributors.push({
+        kind: "workflow",
+        id: workflow.name,
+        label: workflow.name,
+        tokens,
+        itemCount: 1,
+      });
+    }
+  }
+
+  let standaloneAgentsBytes = 0;
+  for (const agent of standaloneCustom.agents) {
+    standaloneAgentsBytes += agent.bytes;
+    const tokens = bytesToTokens(agent.bytes);
+    if (tokens > 0) {
+      contributors.push({
+        kind: "agent",
+        id: agent.name,
+        label: agent.name,
+        tokens,
+        itemCount: 1,
+      });
+    }
+  }
+
   let standaloneMcpBytes = 0;
   let standaloneMcpToolsCount = 0;
   for (const server of standaloneMcpServers) {
@@ -340,6 +661,9 @@ export async function computeAntigravityCustomizationBudget(input: {
     if (measured.measured) {
       standaloneMcpBytes += measured.bytes;
       standaloneMcpToolsCount += measured.toolCount;
+      if (measured.partial) {
+        unmeasuredMcpServers += 1;
+      }
       const tokens = bytesToTokens(measured.bytes);
       if (tokens > 0) {
         contributors.push({
@@ -379,6 +703,26 @@ export async function computeAntigravityCustomizationBudget(input: {
             label: "Skills",
             tokens: bytesToTokens(standaloneSkillsBytes),
             itemCount: standaloneSkillsCount,
+          },
+        ]
+      : []),
+    ...(standaloneWorkflowsBytes > 0 || standaloneCustom.workflows.length > 0
+      ? [
+          {
+            id: "workflows" as const,
+            label: "Workflows",
+            tokens: bytesToTokens(standaloneWorkflowsBytes),
+            itemCount: standaloneCustom.workflows.length,
+          },
+        ]
+      : []),
+    ...(standaloneAgentsBytes > 0 || standaloneCustom.agents.length > 0
+      ? [
+          {
+            id: "agents" as const,
+            label: "Agents",
+            tokens: bytesToTokens(standaloneAgentsBytes),
+            itemCount: standaloneCustom.agents.length,
           },
         ]
       : []),
