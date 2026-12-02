@@ -112,4 +112,22 @@ it.layer(NodeServices.layer)("ServerAuthPolicyLive", (it) => {
       ),
     ),
   );
+
+  it.effect("uses remote-reachable policy when Tailscale Serve is enabled on loopback", () =>
+    Effect.gen(function* () {
+      const policy = yield* ServerAuthPolicy;
+      const descriptor = yield* policy.getDescriptor();
+
+      expect(descriptor.policy).toBe("remote-reachable");
+      expect(descriptor.bootstrapMethods).toEqual(["desktop-bootstrap", "one-time-token"]);
+    }).pipe(
+      Effect.provide(
+        makeServerAuthPolicyLayer({
+          mode: "desktop",
+          host: "127.0.0.1",
+          tailscaleServeEnabled: true,
+        }),
+      ),
+    ),
+  );
 });

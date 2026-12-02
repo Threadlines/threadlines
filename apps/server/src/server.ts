@@ -287,6 +287,15 @@ export function disableLoopbackWebsocketCompression(
 ): NodeHttpServerInstance {
   server.on("upgrade", (request) => {
     if (!isLoopbackRemoteAddress(request.socket.remoteAddress)) return;
+    // Keep compression for remote peers arriving via a local reverse proxy
+    // such as Tailscale Serve.
+    if (
+      request.headers["x-forwarded-for"] !== undefined ||
+      request.headers.forwarded !== undefined ||
+      request.headers["tailscale-user-login"] !== undefined
+    ) {
+      return;
+    }
     const raw = request.headers["sec-websocket-extensions"];
     if (raw === undefined) return;
     const values = (Array.isArray(raw) ? raw : [raw])

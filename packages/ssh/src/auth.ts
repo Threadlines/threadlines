@@ -1,5 +1,8 @@
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
@@ -71,8 +74,14 @@ function joinSshAskpassPath(
 
 export const ASKPASS_POSIX_SCRIPT = `#!/bin/sh
 # Invoked by ssh via SSH_ASKPASS when Threadlines re-runs ssh with a cached password
-# from the renderer's in-app prompt. We never expose a native dialog here - if
-# THREADLINES_SSH_AUTH_SECRET is missing, that's a caller bug and we fail loudly.
+# from the renderer's in-app prompt. Refuse host-key confirmation prompts so a
+# password is never echoed into them, and fail loudly if the secret is missing.
+case "$(printf '%s' "\${1:-}" | tr '[:upper:]' '[:lower:]')" in
+  *"are you sure you want to continue connecting"*|*"yes/no"*|*"authenticity of host"*|*"host key"*)
+    printf 'Threadlines ssh-askpass refused a host-key prompt.\\n' >&2
+    exit 1
+    ;;
+esac
 if [ "\${THREADLINES_SSH_AUTH_SECRET+x}" = "x" ]; then
   printf "%s\\n" "$THREADLINES_SSH_AUTH_SECRET"
   exit 0
@@ -86,9 +95,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0ssh-askpass.ps1" %*\r
 `;
 
 export const ASKPASS_WINDOWS_SCRIPT = `# Invoked by ssh via SSH_ASKPASS (through ssh-askpass.cmd) when Threadlines re-runs\r
-# ssh with a cached password from the renderer's in-app prompt. We never expose\r
-# a native dialog here - if THREADLINES_SSH_AUTH_SECRET is missing, that's a caller bug\r
-# and we fail loudly.\r
+# ssh with a cached password from the renderer's in-app prompt. Refuse host-key\r
+# confirmation prompts so a password is never echoed into them, and fail loudly\r
+# if the secret is missing.\r
+$prompt = ($args -join " ").ToLowerInvariant()\r
+if ($prompt.Contains("are you sure you want to continue connecting") -or $prompt.Contains("yes/no") -or $prompt.Contains("authenticity of host") -or $prompt.Contains("host key")) {\r
+  [Console]::Error.WriteLine("Threadlines ssh-askpass refused a host-key prompt.")\r
+  exit 1\r
+}\r
 if ($null -ne $env:THREADLINES_SSH_AUTH_SECRET) {\r
   [Console]::Out.WriteLine($env:THREADLINES_SSH_AUTH_SECRET)\r
   exit 0\r
@@ -97,12 +111,52 @@ if ($null -ne $env:THREADLINES_SSH_AUTH_SECRET) {\r
 exit 1\r
 `;
 
+let cachedDefaultSshAskpassDirectory: string | null = null;
+let pendingDefaultSshAskpassDirectory: Deferred.Deferred<
+  string,
+  PlatformError.PlatformError
+> | null = null;
+
 export const getDefaultSshAskpassDirectory = Effect.fn("ssh/auth.getDefaultSshAskpassDirectory")(
   function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const parentDirectory = yield* fs.makeTempDirectory({ prefix: "threadlines-ssh-runtime-" });
-    return path.join(parentDirectory, SSH_ASKPASS_DIR_NAME);
+    for (;;) {
+      if (
+        cachedDefaultSshAskpassDirectory !== null &&
+        (yield* fs.exists(cachedDefaultSshAskpassDirectory))
+      ) {
+        return cachedDefaultSshAskpassDirectory;
+      }
+      const existing = pendingDefaultSshAskpassDirectory;
+      if (existing !== null) {
+        const joined = yield* Effect.exit(Deferred.await(existing));
+        if (Exit.isSuccess(joined)) {
+          return joined.value;
+        }
+        if (!Cause.hasInterruptsOnly(joined.cause)) {
+          return yield* Effect.failCause(joined.cause);
+        }
+        continue;
+      }
+      const created = yield* Deferred.make<string, PlatformError.PlatformError>();
+      pendingDefaultSshAskpassDirectory = created;
+      return yield* Effect.gen(function* () {
+        const parentDirectory = yield* fs.makeTempDirectory({ prefix: "threadlines-ssh-runtime-" });
+        const directory = path.join(parentDirectory, SSH_ASKPASS_DIR_NAME);
+        yield* fs.makeDirectory(directory, { recursive: true });
+        cachedDefaultSshAskpassDirectory = directory;
+        return directory;
+      }).pipe(
+        Effect.onExit((exit) =>
+          Effect.sync(() => {
+            if (pendingDefaultSshAskpassDirectory === created) {
+              pendingDefaultSshAskpassDirectory = null;
+            }
+          }).pipe(Effect.andThen(Deferred.done(created, exit)), Effect.ignore),
+        ),
+      );
+    }
   },
 );
 

@@ -510,8 +510,8 @@ const make = Effect.gen(function* () {
    * Tells the other computer about an unlink: null once its half is done
    * (now or before), else why not, and whether it answered at all.
    */
-  const tellUnlinkedResult = (row: ComputerLinkRow) =>
-    client.unlinkPeer(row.linkId, UNLINK).pipe(
+  const tellUnlinkedResult = (row: ComputerLinkRow, options?: { readonly bypassHold?: boolean }) =>
+    client.unlinkPeer(row.linkId, UNLINK, options).pipe(
       Effect.as(null),
       Effect.catch((error) =>
         Effect.succeed(
@@ -523,8 +523,8 @@ const make = Effect.gen(function* () {
     );
 
   /** Tells the other computer about an unlink; true once its half is done (now or before). */
-  const tellUnlinked = (row: ComputerLinkRow) =>
-    Effect.map(tellUnlinkedResult(row), (failure) => failure === null);
+  const tellUnlinked = (row: ComputerLinkRow, options?: { readonly bypassHold?: boolean }) =>
+    Effect.map(tellUnlinkedResult(row, options), (failure) => failure === null);
 
   /** Deletes a link here, its other half done. */
   const forgetLink = (linkId: ComputerLinkId) =>
@@ -820,7 +820,7 @@ const make = Effect.gen(function* () {
           // As it is now: a link being made meanwhile may have finished it.
           const row = yield* repo.get(listed.linkId);
           if (Option.isNone(row) || row.value.state !== "unlinking") return;
-          if (yield* tellUnlinked(row.value)) {
+          if (yield* tellUnlinked(row.value, { bypassHold: false })) {
             yield* forgetLink(row.value.linkId);
             yield* Effect.logInfo("links.unlink.finished", { linkId: row.value.linkId });
           }

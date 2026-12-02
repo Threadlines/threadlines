@@ -3,6 +3,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
+import { HttpClient, HttpClientResponse } from "effect/http";
 import { ChildProcessSpawner } from "effect/process";
 
 import {
@@ -12,6 +13,7 @@ import {
   isTailscaleIpv4Address,
   parseTailscaleMagicDnsName,
   parseTailscaleStatus,
+  probeTailscaleHttpsEndpoint,
   readTailscaleStatus,
   TAILSCALE_COMMAND,
 } from "./tailscale.ts";
@@ -98,7 +100,7 @@ describe("tailscale", () => {
   it.effect("reads tailscale status through the process spawner service", () => {
     const layer = mockSpawnerLayer((command, args) => {
       assert.equal(command, TAILSCALE_COMMAND);
-      assert.deepEqual(args, ["status", "--json"]);
+      assert.deepEqual(args, ["status", "--json", "--peers=false"]);
       return {
         stdout: tailscaleStatusWithSingleIpJson,
       };
@@ -112,6 +114,46 @@ describe("tailscale", () => {
       });
     });
   });
+
+  it.effect("verifies the Threadlines environment payload when probing Tailscale HTTPS", () =>
+    Effect.gen(function* () {
+      const validClient = HttpClient.make((request) =>
+        Effect.succeed(
+          HttpClientResponse.fromWeb(
+            request,
+            new Response(JSON.stringify({ environmentId: "env-mac", label: "Mac" }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            }),
+          ),
+        ),
+      );
+      const foreignSpaClient = HttpClient.make((request) =>
+        Effect.succeed(
+          HttpClientResponse.fromWeb(
+            request,
+            new Response("<html><body>Other app</body></html>", {
+              status: 200,
+              headers: { "content-type": "text/html" },
+            }),
+          ),
+        ),
+      );
+
+      assert.equal(
+        yield* probeTailscaleHttpsEndpoint({ baseUrl: "https://desktop.tail.ts.net/" }).pipe(
+          Effect.provide(Layer.succeed(HttpClient.HttpClient, validClient)),
+        ),
+        true,
+      );
+      assert.equal(
+        yield* probeTailscaleHttpsEndpoint({ baseUrl: "https://desktop.tail.ts.net/" }).pipe(
+          Effect.provide(Layer.succeed(HttpClient.HttpClient, foreignSpaClient)),
+        ),
+        false,
+      );
+    }),
+  );
 
   it.effect("configures tailscale serve through the process spawner service", () => {
     const layer = mockSpawnerLayer((command, args) => {

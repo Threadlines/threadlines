@@ -38,7 +38,6 @@ export class PeerSocket extends EventTarget {
   readonly url: string;
   readonly protocol = "";
   readonly extensions = "";
-  readonly bufferedAmount = 0;
   binaryType: "arraybuffer" | "blob" = "arraybuffer";
   onopen = null;
   onmessage = null;
@@ -76,6 +75,10 @@ export class PeerSocket extends EventTarget {
 
   get readyState(): number {
     return this.channel.readyState;
+  }
+
+  get bufferedAmount(): number {
+    return this.channel.bufferedAmount;
   }
 
   send(data: unknown): void {

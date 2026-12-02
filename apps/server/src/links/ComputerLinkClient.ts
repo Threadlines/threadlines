@@ -169,6 +169,7 @@ export interface ComputerLinkClientShape {
   readonly unlinkPeer: (
     linkId: ComputerLinkId,
     input: PeerUnlinkInput,
+    options?: { readonly bypassHold?: boolean },
   ) => Effect.Effect<void, PeerRpcError | ComputerLinkUnavailableError>;
   /** Closes a link's connection and deletes it with its keys. */
   readonly forget: (linkId: ComputerLinkId) => Effect.Effect<void, ComputerLinkRepositoryError>;
@@ -196,6 +197,12 @@ interface OfflineHold {
   readonly detail: string;
 }
 
+interface RelayHold {
+  readonly environmentId: EnvironmentId;
+  readonly until: number;
+  readonly detail: string;
+}
+
 const isOfflineCloseCode = (code: number) =>
   code === RELAY_CLOSE_CODE_HOST_OFFLINE ||
   code === SECURE_CLOSE_CODE_NO_ROUTE ||
@@ -217,12 +224,26 @@ const make = Effect.gen(function* () {
 
   const connections = new Map<string, Connection>();
   const opening = new Map<string, Promise<Connection>>();
+  const connectionGenerations = new Map<string, number>();
+  const connectedEpochs = new Map<string, number>();
+  const forgetting = new Set<string>();
+  let disposed = false;
+  const bumpGeneration = (linkId: string) => {
+    const next = (connectionGenerations.get(linkId) ?? 0) + 1;
+    connectionGenerations.set(linkId, next);
+    return next;
+  };
   /**
-   * Links whose far computer recently answered offline or relay-limited.
+   * Links whose far computer recently answered offline or unreachable.
    * Holding them closed between retries prevents background watches from
    * hammering the relay and SQLite every minute while the peer is off.
    */
   const offlineHolds = new Map<string, OfflineHold>();
+  /**
+   * Links whose relay route is temporarily rate-limited or busy. Direct LAN
+   * or Tailscale routes remain usable while this hold suppresses relay dials.
+   */
+  const relayHolds = new Map<string, RelayHold>();
   /** Last error written to `computer_links`, so repeated offline retries skip redundant writes. */
   const lastWrittenError = new Map<string, string | null>();
   /** Each computer's last description; `askedAt` orders it against the others and labelNotes. */
@@ -326,6 +347,9 @@ const make = Effect.gen(function* () {
    */
   const markRevoked = (row: ComputerLinkRow) =>
     Effect.gen(function* () {
+      offlineHolds.delete(row.linkId);
+      relayHolds.delete(row.linkId);
+      describeCache.delete(row.remoteEnvironmentId);
       yield* repo
         .update({
           linkId: row.linkId,
@@ -351,18 +375,38 @@ const make = Effect.gen(function* () {
    * device: a direct route can't carry a close code before the upgrade.
    */
   const directRoutesSayRevoked = (row: ComputerLinkRow) =>
-    Effect.promise(async () => {
-      for (const route of row.directRoutes) {
+    Effect.gen(function* () {
+      const current = yield* repo
+        .get(row.linkId)
+        .pipe(Effect.orElseSucceed(() => Option.none<ComputerLinkRow>()));
+      const routes = Option.getOrElse(current, () => row).directRoutes;
+      if (routes.length === 0) return false;
+      return yield* Effect.promise(async () => {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 2_000);
         try {
-          const url = new URL(route);
-          url.protocol = url.protocol === "wss:" ? "https:" : "http:";
-          const response = await fetch(url, { signal: AbortSignal.timeout(2_000) });
-          if (response.status === 410) return true;
-        } catch {
-          // Not reachable this way.
+          const results = await Promise.all(
+            routes.map(async (route) => {
+              try {
+                const url = new URL(route);
+                url.protocol = url.protocol === "wss:" ? "https:" : "http:";
+                const response = await fetch(url, { signal: controller.signal });
+                void response.body?.cancel().catch(() => undefined);
+                if (response.status === 410) {
+                  controller.abort();
+                  return true;
+                }
+              } catch {
+                // Not reachable this way.
+              }
+              return false;
+            }),
+          );
+          return results.some(Boolean);
+        } finally {
+          clearTimeout(timeout);
         }
-      }
-      return false;
+      });
     });
 
   /** When each link's direct routes were last asked whether it was removed. */
@@ -371,23 +415,34 @@ const make = Effect.gen(function* () {
   const holdOffline = (row: ComputerLinkRow, code: number, reason: string) =>
     Effect.gen(function* () {
       const isLimit = code === RELAY_CLOSE_CODE_DAILY_LIMIT || code === RELAY_CLOSE_CODE_RELAY_BUSY;
-      const previous = offlineHolds.get(row.linkId);
-      const attempts = (previous?.attempts ?? 0) + 1;
-      const delayMs = isLimit
-        ? LIMIT_RETRY_DELAY_MS
-        : OFFLINE_RETRY_DELAYS_MS[Math.min(attempts - 1, OFFLINE_RETRY_DELAYS_MS.length - 1)]!;
       const detail =
         reason.length > 0
           ? reason.slice(0, 300)
           : isLimit
             ? "The relay is unavailable right now."
             : `${row.remoteLabel} is offline.`;
-      offlineHolds.set(row.linkId, {
-        environmentId: row.remoteEnvironmentId,
-        until: Date.now() + delayMs,
-        attempts,
-        detail,
-      });
+      if (isLimit) {
+        // Hold only the relay route so known or newly learned direct LAN/Tailscale
+        // routes remain immediately usable with `relay: null`. If direct routes
+        // also fail, SecureChannel closes with SECURE_CLOSE_CODE_NO_ROUTE and
+        // installs the offline hold below.
+        relayHolds.set(row.linkId, {
+          environmentId: row.remoteEnvironmentId,
+          until: Date.now() + LIMIT_RETRY_DELAY_MS,
+          detail,
+        });
+      } else {
+        const previous = offlineHolds.get(row.linkId);
+        const attempts = (previous?.attempts ?? 0) + 1;
+        const delayMs =
+          OFFLINE_RETRY_DELAYS_MS[Math.min(attempts - 1, OFFLINE_RETRY_DELAYS_MS.length - 1)]!;
+        offlineHolds.set(row.linkId, {
+          environmentId: row.remoteEnvironmentId,
+          until: Date.now() + delayMs,
+          attempts,
+          detail,
+        });
+      }
       yield* closeConnection(row.linkId);
       yield* setStatus(row, { connection: "offline", route: null });
       yield* recordLastError(row.linkId, detail);
@@ -402,26 +457,57 @@ const make = Effect.gen(function* () {
   const onSocketClose = (row: ComputerLinkRow, code: number, reason: string) => {
     if (code === RELAY_CLOSE_CODE_ACCESS_REMOVED) {
       offlineHolds.delete(row.linkId);
+      relayHolds.delete(row.linkId);
       runFork(markRevoked(row));
       return;
     }
     if (isOfflineCloseCode(code)) {
       runFork(holdOffline(row, code, reason));
     }
-    if (code === 1000 || row.directRoutes.length === 0) return;
+    if (code === 1000) return;
     const now = Date.now();
     if (now - (lastProbeAt.get(row.linkId) ?? 0) < LINK_REVOKED_PROBE_EVERY_MS) return;
     lastProbeAt.set(row.linkId, now);
+    const epochAtClose = connectedEpochs.get(row.linkId) ?? 0;
     runFork(
       directRoutesSayRevoked(row).pipe(
-        Effect.flatMap((revoked) => (revoked ? markRevoked(row) : Effect.void)),
+        Effect.flatMap((revoked) => {
+          if (
+            !revoked ||
+            disposed ||
+            forgetting.has(row.linkId) ||
+            (connectedEpochs.get(row.linkId) ?? 0) !== epochAtClose ||
+            connections.get(row.linkId)?.connected === true
+          ) {
+            return Effect.void;
+          }
+          return markRevoked(row);
+        }),
       ),
     );
   };
 
   const openConnection = (row: ComputerLinkRow) =>
     Effect.gen(function* () {
+      if (disposed || forgetting.has(row.linkId)) {
+        return yield* unavailable(
+          row.remoteEnvironmentId,
+          `Couldn't connect to ${row.remoteLabel}.`,
+        );
+      }
+      const generation = bumpGeneration(row.linkId);
+      const isCurrent = () =>
+        !disposed &&
+        !forgetting.has(row.linkId) &&
+        connectionGenerations.get(row.linkId) === generation;
+
       const stored = yield* readSecrets(row.linkId);
+      if (!isCurrent()) {
+        return yield* unavailable(
+          row.remoteEnvironmentId,
+          `Couldn't connect to ${row.remoteLabel}.`,
+        );
+      }
       if (Option.isNone(stored)) {
         return yield* unavailable(
           row.remoteEnvironmentId,
@@ -430,123 +516,171 @@ const make = Effect.gen(function* () {
       }
       const linkSecrets = stored.value;
       const deviceKey: StoredKeyPair = linkSecrets.deviceKey;
+      let latestRow = row;
       const resolveTarget = async () => {
         // The latest routes the other computer reported.
         const current = await Effect.runPromiseWith(context)(
           repo.get(row.linkId).pipe(Effect.orElseSucceed(() => Option.none())),
         );
         const latest = Option.getOrElse(current, () => row);
+        latestRow = latest;
+        const relayHold = relayHolds.get(row.linkId);
+        const relayHeld = relayHold !== undefined && relayHold.until > Date.now();
+        if (relayHold !== undefined && !relayHeld) {
+          relayHolds.delete(row.linkId);
+        }
         return {
           hostId: latest.hostId,
           deviceId: latest.deviceId,
           hostPublicKey: latest.hostPublicKey,
           deviceKey,
           directRoutes: latest.directRoutes,
-          relay: {
-            url: relayDeviceSocketUrl({
-              relayOrigin: latest.relayOrigin,
-              hostId: latest.hostId,
-              deviceId: latest.deviceId,
-            }),
-            protocols: [
-              RELAY_WEBSOCKET_PROTOCOL,
-              `${RELAY_TOKEN_PROTOCOL_PREFIX}${linkSecrets.deviceSecret}`,
-            ],
-          },
+          relay: relayHeld
+            ? null
+            : {
+                url: relayDeviceSocketUrl({
+                  relayOrigin: latest.relayOrigin,
+                  hostId: latest.hostId,
+                  deviceId: latest.deviceId,
+                }),
+                protocols: [
+                  RELAY_WEBSOCKET_PROTOCOL,
+                  `${RELAY_TOKEN_PROTOCOL_PREFIX}${linkSecrets.deviceSecret}`,
+                ],
+              },
         };
       };
       const scope = yield* Scope.make();
-      const socketLayer = Layer.effect(
-        Socket.Socket,
-        Socket.fromWebSocket(
-          Effect.acquireRelease(
-            Effect.sync(() => {
-              runFork(setStatus(row, { connection: "connecting" }));
-              const socket = new PeerSocket(`peer://${row.remoteEnvironmentId}`, {
-                resolveTarget,
-                onOpen: (route) => {
-                  offlineHolds.delete(row.linkId);
-                  lastWrittenError.set(row.linkId, null);
-                  const live = connections.get(row.linkId);
-                  if (live !== undefined) {
-                    live.connected = true;
-                    live.lastUsedAt = Date.now();
-                  }
-                  runFork(
-                    Effect.gen(function* () {
-                      yield* setStatus(row, { connection: "connected", route });
-                      yield* repo
-                        .update({
-                          linkId: row.linkId,
-                          lastConnectedAt: yield* nowIso,
-                          lastError: null,
-                        })
-                        .pipe(Effect.ignore);
-                      // A failed link works again; one being unlinked here,
-                      // or removed there, never comes back by connecting.
-                      yield* repo
-                        .update({ linkId: row.linkId, state: "active", onlyFrom: ["failed"] })
-                        .pipe(Effect.ignore);
-                    }),
-                  );
-                },
-                onClose: (code, reason) => {
-                  const live = connections.get(row.linkId);
-                  if (live !== undefined) live.connected = false;
-                  onSocketClose(row, code, reason);
-                  if (
-                    (code === 1000 && live === undefined) ||
-                    code === RELAY_CLOSE_CODE_ACCESS_REMOVED ||
-                    isOfflineCloseCode(code)
-                  ) {
-                    return;
-                  }
-                  runFork(
-                    Effect.gen(function* () {
-                      yield* setStatus(row, { connection: "reconnecting", route: null });
-                      if (reason.length > 0) {
-                        yield* recordLastError(row.linkId, reason.slice(0, 300));
-                      }
-                    }),
-                  );
-                },
-              });
-              return socket as unknown as globalThis.WebSocket;
-            }),
-            (socket) => Effect.sync(() => socket.close(1000)),
+      let scopeOwnedByConnection = false;
+      let socketConnected = false;
+      let reconnectAttempt = 0;
+      const retryPolicy = Schedule.addDelay(Schedule.forever, () =>
+        Effect.sync(() => {
+          const baseDelayMs = Math.min(60_000, 1_000 * 2 ** reconnectAttempt);
+          reconnectAttempt += 1;
+          const jitteredDelayMs = Math.max(
+            250,
+            Math.round(baseDelayMs * (0.85 + Math.random() * 0.15)),
+          );
+          return Duration.millis(jitteredDelayMs);
+        }),
+      );
+      return yield* Effect.gen(function* () {
+        const socketLayer = Layer.effect(
+          Socket.Socket,
+          Socket.fromWebSocket(
+            Effect.acquireRelease(
+              Effect.sync(() => {
+                if (isCurrent()) runFork(setStatus(row, { connection: "connecting" }));
+                const socket = new PeerSocket(`peer://${row.remoteEnvironmentId}`, {
+                  resolveTarget,
+                  onOpen: (route) => {
+                    if (!isCurrent()) return;
+                    socketConnected = true;
+                    connectedEpochs.set(row.linkId, (connectedEpochs.get(row.linkId) ?? 0) + 1);
+                    reconnectAttempt = 0;
+                    offlineHolds.delete(row.linkId);
+                    if (route === "relay") relayHolds.delete(row.linkId);
+                    lastWrittenError.set(row.linkId, null);
+                    const live = connections.get(row.linkId);
+                    if (live !== undefined) {
+                      live.connected = true;
+                      live.lastUsedAt = Date.now();
+                    }
+                    runFork(
+                      Effect.gen(function* () {
+                        if (!isCurrent()) return;
+                        yield* setStatus(row, { connection: "connected", route });
+                        yield* repo
+                          .update({
+                            linkId: row.linkId,
+                            lastConnectedAt: yield* nowIso,
+                            lastError: null,
+                          })
+                          .pipe(Effect.ignore);
+                        // A failed link works again; one being unlinked here,
+                        // or removed there, never comes back by connecting.
+                        yield* repo
+                          .update({ linkId: row.linkId, state: "active", onlyFrom: ["failed"] })
+                          .pipe(Effect.ignore);
+                      }),
+                    );
+                  },
+                  onClose: (code, reason) => {
+                    if (!isCurrent()) return;
+                    socketConnected = false;
+                    const live = connections.get(row.linkId);
+                    if (live !== undefined) live.connected = false;
+                    onSocketClose(latestRow, code, reason);
+                    if (
+                      (code === 1000 && live === undefined) ||
+                      code === RELAY_CLOSE_CODE_ACCESS_REMOVED ||
+                      isOfflineCloseCode(code)
+                    ) {
+                      return;
+                    }
+                    runFork(
+                      Effect.gen(function* () {
+                        if (!isCurrent()) return;
+                        yield* setStatus(row, { connection: "reconnecting", route: null });
+                        if (reason.length > 0) {
+                          yield* recordLastError(row.linkId, reason.slice(0, 300));
+                        }
+                      }),
+                    );
+                  },
+                });
+                return socket as unknown as globalThis.WebSocket;
+              }),
+              (socket) => Effect.sync(() => socket.close(1000)),
+            ),
+            { openTimeout: Duration.millis(SECURE_OPEN_TIMEOUT_MS) },
           ),
-          { openTimeout: Duration.millis(SECURE_OPEN_TIMEOUT_MS) },
+        );
+        const protocolLayer = Layer.effect(
+          RpcClient.Protocol,
+          RpcClient.makeProtocolSocket({
+            pingInterval: Duration.seconds(10),
+            pingTimeout: Duration.seconds(25),
+            retryPolicy,
+          }),
+        ).pipe(Layer.provide(Layer.mergeAll(socketLayer, RpcSerialization.layerJson)));
+        const built = yield* Layer.buildWithScope(protocolLayer, scope);
+        const client: PeerClient = yield* RpcClient.make(PeerRpcGroup).pipe(
+          Effect.provide(built),
+          Scope.provide(scope),
+        );
+        if (!isCurrent()) {
+          return yield* unavailable(
+            row.remoteEnvironmentId,
+            `Couldn't connect to ${row.remoteLabel}.`,
+          );
+        }
+        const connection: Connection = {
+          linkId: row.linkId,
+          environmentId: row.remoteEnvironmentId,
+          scope,
+          client,
+          inUse: 0,
+          connected: socketConnected,
+          lastUsedAt: Date.now(),
+        };
+        scopeOwnedByConnection = true;
+        connections.set(row.linkId, connection);
+        return connection;
+      }).pipe(
+        Effect.onExit((exit) =>
+          scopeOwnedByConnection && Exit.isSuccess(exit)
+            ? Effect.void
+            : Scope.close(scope, Exit.void),
         ),
       );
-      const protocolLayer = Layer.effect(
-        RpcClient.Protocol,
-        RpcClient.makeProtocolSocket({
-          retryPolicy: Schedule.min([
-            Schedule.exponential("1 second", 2),
-            Schedule.spaced("1 minute"),
-          ]),
-        }),
-      ).pipe(Layer.provide(Layer.mergeAll(socketLayer, RpcSerialization.layerJson)));
-      const built = yield* Layer.buildWithScope(protocolLayer, scope);
-      const client: PeerClient = yield* RpcClient.make(PeerRpcGroup).pipe(
-        Effect.provide(built),
-        Scope.provide(scope),
-      );
-      const connection: Connection = {
-        linkId: row.linkId,
-        environmentId: row.remoteEnvironmentId,
-        scope,
-        client,
-        inUse: 0,
-        connected: false,
-        lastUsedAt: Date.now(),
-      };
-      connections.set(row.linkId, connection);
-      return connection;
     });
 
   const closeConnection = (linkId: string) =>
     Effect.gen(function* () {
+      bumpGeneration(linkId);
+      opening.delete(linkId);
       const connection = connections.get(linkId);
       if (connection === undefined) return;
       connections.delete(linkId);
@@ -556,23 +690,58 @@ const make = Effect.gen(function* () {
   /** The link's open connection, or a new one. */
   const connectionForRow = (row: ComputerLinkRow, options?: { readonly bypassHold?: boolean }) =>
     Effect.gen(function* () {
+      if (disposed || forgetting.has(row.linkId)) {
+        return yield* unavailable(
+          row.remoteEnvironmentId,
+          `Couldn't connect to ${row.remoteLabel}.`,
+        );
+      }
       const existing = connections.get(row.linkId);
-      if (existing !== undefined) return existing;
-      const hold = offlineHolds.get(row.linkId);
-      if (hold !== undefined) {
+      if (existing !== undefined) {
         if (options?.bypassHold === true) {
           offlineHolds.delete(row.linkId);
-        } else if (hold.until > Date.now()) {
-          return yield* unavailable(row.remoteEnvironmentId, hold.detail);
+          relayHolds.delete(row.linkId);
+          if (!existing.connected && existing.inUse === 0) {
+            yield* closeConnection(row.linkId);
+          } else {
+            return existing;
+          }
+        } else {
+          return existing;
+        }
+      }
+      const hold = offlineHolds.get(row.linkId);
+      const relayHold = relayHolds.get(row.linkId);
+      if (options?.bypassHold === true) {
+        offlineHolds.delete(row.linkId);
+        relayHolds.delete(row.linkId);
+      } else {
+        const now = Date.now();
+        if (hold !== undefined) {
+          if (hold.until > now) {
+            return yield* unavailable(row.remoteEnvironmentId, hold.detail);
+          }
+          offlineHolds.delete(row.linkId);
+        }
+        if (relayHold !== undefined) {
+          if (relayHold.until <= now) {
+            relayHolds.delete(row.linkId);
+          } else if (row.directRoutes.length === 0) {
+            return yield* unavailable(row.remoteEnvironmentId, relayHold.detail);
+          }
         }
       }
       // One connection per link, even when two callers race to open it.
       let pending = opening.get(row.linkId);
       if (pending === undefined) {
-        pending = Effect.runPromiseWith(context)(openConnection(row)).finally(() =>
-          opening.delete(row.linkId),
-        );
-        opening.set(row.linkId, pending);
+        const started = Effect.runPromiseWith(context)(openConnection(row));
+        const tracked = started.finally(() => {
+          if (opening.get(row.linkId) === tracked) {
+            opening.delete(row.linkId);
+          }
+        });
+        opening.set(row.linkId, tracked);
+        pending = tracked;
       }
       const opened = pending;
       return yield* Effect.tryPromise({
@@ -661,11 +830,11 @@ const make = Effect.gen(function* () {
 
   const describe: ComputerLinkClientShape["describe"] = (environmentId, options) =>
     Effect.gen(function* () {
+      const row = yield* linkFor(environmentId);
       const cached = describeCache.get(environmentId);
       if (options?.fresh !== true && cached && Date.now() - cached.at < LINK_DESCRIBE_TTL_MS) {
         return cached.value;
       }
-      const row = yield* linkFor(environmentId);
       labelClock += 1;
       const askedAt = labelClock;
       const answered = yield* withPeer(
@@ -685,13 +854,14 @@ const make = Effect.gen(function* () {
       const value =
         noted !== undefined && noted.at > askedAt ? { ...answered, label: noted.label } : answered;
       describeCache.set(environmentId, { at: Date.now(), askedAt, value });
-      // What the other computer says about itself is kept for next time.
+      // What the other computer says about itself is kept for next time,
+      // including an empty directRoutes list so removed LAN/Tailscale routes clear.
       yield* repo
         .update({
           linkId: row.linkId,
           remoteLabel: value.label,
           remotePlatform: value.platform,
-          ...(value.directRoutes.length > 0 ? { directRoutes: value.directRoutes } : {}),
+          directRoutes: value.directRoutes,
         })
         .pipe(Effect.ignore);
       if (value.label !== row.remoteLabel) {
@@ -745,10 +915,20 @@ const make = Effect.gen(function* () {
   const disconnect: ComputerLinkClientShape["disconnect"] = (linkId) =>
     Effect.gen(function* () {
       offlineHolds.delete(linkId);
+      relayHolds.delete(linkId);
       lastWrittenError.delete(linkId);
-      const connection = connections.get(linkId);
-      if (connection !== undefined) describeCache.delete(connection.environmentId);
+      const knownEnvironmentId = connections.get(linkId)?.environmentId;
       yield* closeConnection(linkId);
+      if (knownEnvironmentId !== undefined) {
+        describeCache.delete(knownEnvironmentId);
+      } else {
+        const row = yield* repo
+          .get(linkId)
+          .pipe(Effect.orElseSucceed(() => Option.none<ComputerLinkRow>()));
+        if (Option.isSome(row)) {
+          describeCache.delete(row.value.remoteEnvironmentId);
+        }
+      }
       yield* SubscriptionRef.update(statusRef, (current) => {
         if (!current.has(linkId)) return current;
         const next = new Map(current);
@@ -759,12 +939,20 @@ const make = Effect.gen(function* () {
 
   const forget: ComputerLinkClientShape["forget"] = (linkId) =>
     Effect.gen(function* () {
+      forgetting.add(linkId);
       yield* disconnect(linkId);
       yield* repo.remove(linkId);
       yield* secrets.remove(computerLinkSecretName(linkId)).pipe(Effect.ignore);
-    });
+      yield* disconnect(linkId);
+    }).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          forgetting.delete(linkId);
+        }),
+      ),
+    );
 
-  const unlinkPeer: ComputerLinkClientShape["unlinkPeer"] = (linkId, input) =>
+  const unlinkPeer: ComputerLinkClientShape["unlinkPeer"] = (linkId, input, options) =>
     Effect.gen(function* () {
       const found = yield* repo.get(linkId).pipe(Effect.orElseSucceed(() => Option.none()));
       if (Option.isNone(found) || found.value.state === "revoked") {
@@ -775,7 +963,9 @@ const make = Effect.gen(function* () {
         );
       }
       const row = found.value;
-      const attempt = yield* connectionForRow(row, { bypassHold: true }).pipe(
+      const attempt = yield* connectionForRow(row, {
+        bypassHold: options?.bypassHold ?? true,
+      }).pipe(
         Effect.flatMap((connection) =>
           callOn(connection, (peer) => peer["peer.unlink"](input), LINK_UNLINK_WAIT_MS),
         ),
@@ -823,7 +1013,14 @@ const make = Effect.gen(function* () {
   );
 
   yield* Effect.addFinalizer(() =>
-    Effect.forEach([...connections.keys()], closeConnection, { discard: true }),
+    Effect.gen(function* () {
+      disposed = true;
+      for (const linkId of opening.keys()) {
+        bumpGeneration(linkId);
+      }
+      opening.clear();
+      yield* Effect.forEach([...connections.keys()], closeConnection, { discard: true });
+    }),
   );
 
   return ComputerLinkClient.of({

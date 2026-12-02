@@ -363,12 +363,21 @@ export const peerRpcRouteLayer = Layer.unwrap(
       Effect.gen(function* () {
         const request = yield* HttpServerRequest.HttpServerRequest;
         // The relay host opens this socket from this server itself, on the
-        // address it listens on.
+        // address it listens on. Proxy headers mean the request crossed a
+        // reverse proxy (such as Tailscale Serve) instead of loopback splice.
+        const hasProxyHeaders =
+          request.headers["x-forwarded-for"] !== undefined ||
+          request.headers["x-forwarded-host"] !== undefined ||
+          request.headers["x-forwarded-proto"] !== undefined ||
+          request.headers.forwarded !== undefined ||
+          request.headers["tailscale-user-login"] !== undefined;
         const remote = Option.getOrNull(request.remoteAddress)?.replace(/^::ffff:/u, "") ?? null;
+        const normalizedBindHost = config.host?.replace(/^\[(.*)\]$/u, "$1");
         if (
-          remote !== null &&
-          !isLoopbackHost(remote) &&
-          (config.host === undefined || remote !== config.host)
+          hasProxyHeaders ||
+          (remote !== null &&
+            !isLoopbackHost(remote) &&
+            (normalizedBindHost === undefined || remote !== normalizedBindHost))
         ) {
           return yield* new AuthError({
             message: "Linked computers connect through this server's own relay link.",

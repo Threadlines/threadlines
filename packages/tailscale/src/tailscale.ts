@@ -11,6 +11,8 @@ export const TAILSCALE_STATUS_TIMEOUT_MS = 1_500;
 export const TAILSCALE_SERVE_TIMEOUT_MS = 10_000;
 export const TAILSCALE_PROBE_TIMEOUT_MS = 2_500;
 export const TAILSCALE_COMMAND = process.platform === "win32" ? "tailscale.exe" : "tailscale";
+const MACOS_TAILSCALE_APP_COMMAND = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
+const TAILSCALE_STATUS_ARGS = ["status", "--json", "--peers=false"] as const;
 
 export class TailscaleCommandError extends Data.TaggedError("TailscaleCommandError")<{
   readonly command: readonly string[];
@@ -126,24 +128,53 @@ export const parseTailscaleStatus = (
     }),
   );
 
+const isMissingExecutableError = (cause: unknown): boolean => {
+  if (typeof cause !== "object" || cause === null) return false;
+  const record = cause as {
+    readonly code?: unknown;
+    readonly message?: unknown;
+    readonly reason?: { readonly _tag?: unknown; readonly cause?: unknown };
+  };
+  if (record.code === "ENOENT" || record.reason?._tag === "NotFound") return true;
+  if (record.reason?.cause !== undefined && isMissingExecutableError(record.reason.cause)) {
+    return true;
+  }
+  return typeof record.message === "string" && record.message.includes("ENOENT");
+};
+
+const spawnTailscale = (args: readonly string[]) =>
+  Effect.gen(function* () {
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const makeCommand = (executable: string) =>
+      ChildProcess.make(executable, args, {
+        stdin: { stream: Stream.empty, endOnDone: true },
+      });
+    return yield* spawner
+      .spawn(makeCommand(TAILSCALE_COMMAND))
+      .pipe(
+        Effect.catch((cause) =>
+          process.platform === "darwin" && isMissingExecutableError(cause)
+            ? spawner.spawn(makeCommand(MACOS_TAILSCALE_APP_COMMAND))
+            : Effect.fail(cause),
+        ),
+      );
+  });
+
 export const readTailscaleStatus: Effect.Effect<
   TailscaleStatus,
   TailscaleCommandError | TailscaleStatusParseError,
   ChildProcessSpawner.ChildProcessSpawner
 > = Effect.gen(function* () {
-  const args = ["status", "--json"];
-  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-  const child = yield* spawner
-    .spawn(ChildProcess.make(TAILSCALE_COMMAND, args))
-    .pipe(
-      Effect.mapError((cause) =>
-        tailscaleCommandError(
-          args,
-          cause instanceof Error ? cause.message : "Failed to spawn tailscale status.",
-          null,
-        ),
+  const args = TAILSCALE_STATUS_ARGS;
+  const child = yield* spawnTailscale(args).pipe(
+    Effect.mapError((cause) =>
+      tailscaleCommandError(
+        args,
+        cause instanceof Error ? cause.message : "Failed to spawn tailscale status.",
+        null,
       ),
-    );
+    ),
+  );
   const [stdout, stderr, exitCode] = yield* Effect.all(
     [
       collectStdout(child.stdout),
@@ -176,7 +207,7 @@ export const readTailscaleStatus: Effect.Effect<
     Option.match(result, {
       onNone: () =>
         Effect.fail(
-          tailscaleCommandError(["status", "--json"], "Tailscale status timed out.", null),
+          tailscaleCommandError(TAILSCALE_STATUS_ARGS, "Tailscale status timed out.", null),
         ),
       onSome: Effect.succeed,
     }),
@@ -207,20 +238,21 @@ const runTailscaleCommand = (
   },
 ): Effect.Effect<void, TailscaleCommandError, ChildProcessSpawner.ChildProcessSpawner> =>
   Effect.gen(function* () {
-    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-    const child = yield* spawner
-      .spawn(ChildProcess.make(TAILSCALE_COMMAND, args))
-      .pipe(
-        Effect.mapError((cause) =>
-          tailscaleCommandError(
-            args,
-            cause instanceof Error ? cause.message : input.spawnMessage,
-            null,
-          ),
+    const child = yield* spawnTailscale(args).pipe(
+      Effect.mapError((cause) =>
+        tailscaleCommandError(
+          args,
+          cause instanceof Error ? cause.message : input.spawnMessage,
+          null,
         ),
-      );
-    const [stderr, exitCode] = yield* Effect.all(
-      [collectStderr(child.stderr), child.exitCode.pipe(Effect.map(Number))],
+      ),
+    );
+    const [, stderr, exitCode] = yield* Effect.all(
+      [
+        Stream.runDrain(child.stdout),
+        collectStderr(child.stderr),
+        child.exitCode.pipe(Effect.map(Number)),
+      ],
       { concurrency: "unbounded" },
     ).pipe(
       Effect.mapError((cause) =>
@@ -284,16 +316,24 @@ export const probeTailscaleHttpsEndpoint = (input: {
 }): Effect.Effect<boolean, never, HttpClient.HttpClient> =>
   Effect.gen(function* () {
     const client = yield* HttpClient.HttpClient;
-    const response = yield* Effect.gen(function* () {
+    const probed = yield* Effect.gen(function* () {
       const url = new URL("/.well-known/threadlines/environment", input.baseUrl);
       const request = HttpClientRequest.get(url.toString());
-      return yield* client.execute(request);
+      const httpResponse = yield* client.execute(request);
+      if (httpResponse.status < 200 || httpResponse.status >= 300) {
+        yield* httpResponse.text.pipe(Effect.ignore);
+        return false;
+      }
+      const body = yield* httpResponse.json.pipe(Effect.orElseSucceed(() => null));
+      return (
+        typeof body === "object" &&
+        body !== null &&
+        typeof (body as { readonly environmentId?: unknown }).environmentId === "string" &&
+        (body as { readonly environmentId: string }).environmentId.trim().length > 0
+      );
     }).pipe(Effect.timeoutOption(input.timeoutMs ?? TAILSCALE_PROBE_TIMEOUT_MS));
 
-    return Option.match(response, {
-      onNone: () => false,
-      onSome: (httpResponse) => httpResponse.status >= 200 && httpResponse.status < 300,
-    });
+    return Option.getOrElse(probed, () => false);
   }).pipe(Effect.orElseSucceed(() => false));
 
 export const resolveTailscaleHttpsBaseUrl = (

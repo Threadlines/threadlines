@@ -6,8 +6,11 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 
 import {
+  ASKPASS_POSIX_SCRIPT,
+  ASKPASS_WINDOWS_SCRIPT,
   buildSshAskpassHelperDescriptor,
   buildSshChildEnvironment,
+  getDefaultSshAskpassDirectory,
   isSshAuthFailure,
 } from "./auth.ts";
 
@@ -69,5 +72,20 @@ describe("ssh auth", () => {
         ["ssh-askpass.cmd", "ssh-askpass.ps1"],
       );
     }),
+  );
+
+  it.effect(
+    "refuses host-key verification prompts in askpass helpers and reuses default directory",
+    () =>
+      Effect.gen(function* () {
+        assert.include(ASKPASS_POSIX_SCRIPT, "refused a host-key prompt");
+        assert.include(ASKPASS_WINDOWS_SCRIPT, "refused a host-key prompt");
+
+        const [first, second] = yield* Effect.all(
+          [getDefaultSshAskpassDirectory(), getDefaultSshAskpassDirectory()],
+          { concurrency: "unbounded" },
+        );
+        assert.equal(first, second);
+      }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

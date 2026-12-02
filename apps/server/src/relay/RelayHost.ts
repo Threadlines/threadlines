@@ -102,6 +102,7 @@ const REVOKED_RETENTION_MS = 30 * 24 * 60 * 60_000;
 /** How long after its invite expires a join on it may still be decided (the relay's request lifetime). */
 const JOIN_GRACE_MS = 5 * 60_000;
 const TAILSCALE_CACHE_MS = 5 * 60_000;
+const TAILSCALE_RETRY_CACHE_MS = 15_000;
 const RELAY_HANDSHAKE_TIMEOUT_MS = 15_000;
 const DIRECT_HANDSHAKE_TIMEOUT_MS = 5_000;
 const DIRECT_MAX_PENDING = 32;
@@ -1323,7 +1324,8 @@ const make = Effect.gen(function* () {
 
   const tailscaleHttpsBaseUrl = Effect.gen(function* () {
     if (!config.tailscaleServeEnabled) return null;
-    if (tailscaleCache && Date.now() - tailscaleCache.at < TAILSCALE_CACHE_MS) {
+    const ttlMs = tailscaleCache?.value === null ? TAILSCALE_RETRY_CACHE_MS : TAILSCALE_CACHE_MS;
+    if (tailscaleCache && Date.now() - tailscaleCache.at < ttlMs) {
       return tailscaleCache.value;
     }
     const value = yield* resolveTailscaleHttpsBaseUrl({

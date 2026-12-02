@@ -24,14 +24,14 @@ describe("ssh config", () => {
       const path = yield* Path.Path;
       const homeDir = yield* makeTempHomeDir();
       const sshDir = path.join(homeDir, ".ssh");
-      yield* fs.makeDirectory(path.join(sshDir, "config.d"), { recursive: true });
+      yield* fs.makeDirectory(path.join(sshDir, "config.d", "nested-dir"), { recursive: true });
       yield* fs.writeFileString(
         path.join(sshDir, "config"),
         [
           "Host devbox",
           "  HostName devbox.example.com",
           "Host=equalsbox",
-          "Include=config.d/*.conf",
+          "Include=config.d/*",
           "",
         ].join("\n"),
       );

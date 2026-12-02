@@ -71,7 +71,14 @@ export function buildSshHostSpec(target: DesktopSshEnvironmentTarget): string {
   if (destination.length === 0) {
     throw new Error("SSH target is missing its alias/hostname.");
   }
-  return target.username ? `${target.username}@${destination}` : destination;
+  if (destination.startsWith("-") || /\s/u.test(destination)) {
+    throw new Error("SSH destination cannot start with '-' or contain whitespace.");
+  }
+  const username = target.username?.trim() ?? "";
+  if (username.startsWith("-") || /\s/u.test(username)) {
+    throw new Error("SSH username cannot start with '-' or contain whitespace.");
+  }
+  return username.length > 0 ? `${username}@${destination}` : destination;
 }
 
 export const buildSshHostSpecEffect = (
@@ -296,6 +303,11 @@ export const resolveSshTarget = Effect.fn("ssh/command.resolveSshTarget")(functi
   const trimmedAlias = alias.trim();
   if (trimmedAlias.length === 0) {
     return yield* new SshInvalidTargetError({ message: "SSH host alias is required." });
+  }
+  if (trimmedAlias.startsWith("-") || /\s/u.test(trimmedAlias)) {
+    return yield* new SshInvalidTargetError({
+      message: "SSH host alias cannot start with '-' or contain whitespace.",
+    });
   }
 
   yield* Effect.logDebug("ssh.target.resolve.start", { alias: trimmedAlias });

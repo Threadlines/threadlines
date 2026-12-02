@@ -134,6 +134,10 @@ describe("loopbackAddresses", () => {
       "example.com",
       "localhost.example.com",
       "::",
+      "1::",
+      "0:1::",
+      "0:0:1::",
+      "::1:0",
       "1::1",
       "::ffff:10.0.0.1",
       "fe80::1",
@@ -356,6 +360,62 @@ describe("PreviewTunnel", () => {
           .write("session-b", { tunnelId: "t7", seq: 0, data: "aGk=" })
           .pipe(Effect.flip);
         assert.strictEqual(failure.reason, "unknownTunnel");
+      }),
+    ),
+  );
+
+  it.live("rejects concurrent duplicate tunnel opens before the first connect completes", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { port } = yield* listen(() => {});
+        const tunnels = yield* makePreviewTunnel({ ownPort: -1 });
+        const [first, second] = yield* Effect.all(
+          [
+            Effect.result(tunnels.open(sessionId, { tunnelId: "dup", host: "127.0.0.1", port })),
+            Effect.result(tunnels.open(sessionId, { tunnelId: "dup", host: "127.0.0.1", port })),
+          ],
+          { concurrency: "unbounded" },
+        );
+        const failures = [first, second].filter((entry) => entry._tag === "Failure");
+        assert.strictEqual(failures.length, 1);
+        assert.strictEqual(failures[0]?.failure.reason, "limit");
+      }),
+    ),
+  );
+
+  it.live("breaks the tunnel if a queued out-of-order write is interrupted", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        let received = "";
+        const { port } = yield* listen((socket) => {
+          socket.on("data", (chunk) => {
+            received += chunk.toString("utf8");
+          });
+        });
+        const tunnels = yield* makePreviewTunnel({ ownPort: -1 });
+        const events = yield* tunnels.open(sessionId, { tunnelId: "t8", host: "127.0.0.1", port });
+        const next = yield* pullEvents(events);
+        assert.strictEqual((yield* next)._tag, "opened");
+
+        const queued = yield* tunnels
+          .write(sessionId, {
+            tunnelId: "t8",
+            seq: 1,
+            data: Buffer.from("cancelled").toString("base64"),
+          })
+          .pipe(Effect.forkChild);
+        yield* Effect.yieldNow;
+        yield* Fiber.interrupt(queued);
+
+        const failed = yield* tunnels
+          .write(sessionId, {
+            tunnelId: "t8",
+            seq: 0,
+            data: Buffer.from("first").toString("base64"),
+          })
+          .pipe(Effect.flip);
+        assert.strictEqual(failed.reason, "broken");
+        assert.strictEqual(received, "");
       }),
     ),
   );
