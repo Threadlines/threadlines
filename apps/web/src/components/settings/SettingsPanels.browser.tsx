@@ -8488,6 +8488,13 @@ describe("ExtensionsSettingsPanel multi-provider support", () => {
     });
 
     const setExtensionPluginEnabled = vi.fn(async () => ({ effectiveEnabled: true }));
+    const setExtensionMcpServerEnabled = vi.fn(async () => ({ effectiveEnabled: true }));
+    const setExtensionMcpToolPolicy = vi.fn(async (input) => ({
+      serverName: input.serverName,
+      toolName: input.toolName,
+      enabled: input.enabled ?? true,
+      eager: input.eager ?? false,
+    }));
     __setEnvironmentApiOverrideForTests(envId, {
       providers: {
         getExtensions: vi.fn(async () => ({
@@ -8507,6 +8514,8 @@ describe("ExtensionsSettingsPanel multi-provider support", () => {
                 pluginSourceInstall: true,
                 skillCreate: true,
                 projectOverrides: true,
+                mcpProjectOverrides: true,
+                mcpToolPolicies: true,
               },
               plugins: [
                 {
@@ -8524,7 +8533,43 @@ describe("ExtensionsSettingsPanel multi-provider support", () => {
               marketplaces: [],
               pluginCatalogStatus: "deferred" as const,
               skills: [],
-              mcpServers: [],
+              mcpServers: [
+                {
+                  name: "supabase-staging",
+                  origin: { kind: "user" as const },
+                  transport: "oauth (mcp-remote)",
+                  authStatus: "OAuth",
+                  status: "Disabled",
+                  enabled: false,
+                  canToggle: true,
+                  canEdit: true,
+                  projectOverride: true,
+                  defaultEnabled: true,
+                  tools: ["execute_sql", "list_tables", "deploy_edge_function"],
+                  toolDefinitions: [
+                    {
+                      name: "execute_sql",
+                      description: "Run SQL queries against staging.",
+                      inputSchema: { type: "object" },
+                    },
+                    {
+                      name: "list_tables",
+                      description: "List tables in a schema.",
+                      inputSchema: { type: "object" },
+                    },
+                    {
+                      name: "deploy_edge_function",
+                      description: "Deploy a Supabase Edge Function.",
+                      inputSchema: { type: "object" },
+                    },
+                  ],
+                  eagerTools: ["execute_sql"],
+                  disabledTools: ["deploy_edge_function"],
+                  toolCount: 3,
+                  resourceCount: 0,
+                  detail: "https://mcp.supabase.com/mcp",
+                },
+              ],
               mcpServersStatus: "ready" as const,
               apps: [],
               customizationBudget: {
@@ -8557,6 +8602,8 @@ describe("ExtensionsSettingsPanel multi-provider support", () => {
           ],
         })),
         setExtensionPluginEnabled,
+        setExtensionMcpServerEnabled,
+        setExtensionMcpToolPolicy,
       },
     } as unknown as EnvironmentApi);
 
@@ -8605,6 +8652,72 @@ describe("ExtensionsSettingsPanel multi-provider support", () => {
         expect.objectContaining({
           cwd: projectCwd,
           pluginId: "vercel-plugin",
+          overrideMode: "clearProject",
+        }),
+      );
+    });
+    await page.getByRole("button", { name: "Close" }).click();
+
+    // Toggling the MCP connection row while scoped to a project sends overrideMode: "project".
+    await expect
+      .element(
+        page.getByText(
+          /MCP servers your agents can use\. Toggles for Antigravity apply only to this project\./i,
+        ),
+      )
+      .toBeInTheDocument();
+    await page.getByRole("switch", { name: /Enable supabase-staging/i }).click();
+    await vi.waitFor(() => {
+      expect(setExtensionMcpServerEnabled).toHaveBeenCalledWith(
+        expect.objectContaining({
+          cwd: projectCwd,
+          serverName: "supabase-staging",
+          enabled: true,
+          overrideMode: "project",
+        }),
+      );
+    });
+
+    // Open the overridden MCP server to verify per-project reset and per-tool controls.
+    await page.getByText("supabase-staging", { exact: true }).click();
+    await expect
+      .element(page.getByText("Overridden for this project (machine default: On)."))
+      .toBeInTheDocument();
+    await expect.element(page.getByText("Tools (2 of 3 on, 1 eager)")).toBeInTheDocument();
+    await expect
+      .element(page.getByText("Profile-wide. Applies to new sessions."))
+      .toBeInTheDocument();
+
+    await page.getByRole("button", { name: "Load on demand execute_sql" }).click();
+    await vi.waitFor(() => {
+      expect(setExtensionMcpToolPolicy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          cwd: projectCwd,
+          serverName: "supabase-staging",
+          toolName: "execute_sql",
+          eager: false,
+        }),
+      );
+    });
+
+    await page.getByRole("switch", { name: "Enable deploy_edge_function" }).click();
+    await vi.waitFor(() => {
+      expect(setExtensionMcpToolPolicy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          cwd: projectCwd,
+          serverName: "supabase-staging",
+          toolName: "deploy_edge_function",
+          enabled: true,
+        }),
+      );
+    });
+
+    await page.getByRole("button", { name: "Use machine default" }).click();
+    await vi.waitFor(() => {
+      expect(setExtensionMcpServerEnabled).toHaveBeenCalledWith(
+        expect.objectContaining({
+          cwd: projectCwd,
+          serverName: "supabase-staging",
           overrideMode: "clearProject",
         }),
       );

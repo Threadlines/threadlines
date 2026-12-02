@@ -401,6 +401,8 @@ import {
   ProviderExtensionMcpServerSaveResult,
   ProviderExtensionMcpServerToggleInput,
   ProviderExtensionMcpServerToggleResult,
+  ProviderExtensionMcpToolPolicyInput,
+  ProviderExtensionMcpToolPolicyResult,
   ProviderExtensionMcpResourceReadInput,
   ProviderExtensionMcpResourceReadResult,
   ProviderExtensionMcpToolCallInput,
@@ -738,6 +740,7 @@ export const WS_METHODS = {
   serverSaveProviderExtensionMcpServer: "server.saveProviderExtensionMcpServer",
   serverRemoveProviderExtensionMcpServer: "server.removeProviderExtensionMcpServer",
   serverSetProviderExtensionMcpServerEnabled: "server.setProviderExtensionMcpServerEnabled",
+  serverSetProviderExtensionMcpToolPolicy: "server.setProviderExtensionMcpToolPolicy",
   serverSetProviderExtensionSkillEnabled: "server.setProviderExtensionSkillEnabled",
   serverReadProviderExtensionSkill: "server.readProviderExtensionSkill",
   serverCreateProviderExtensionSkill: "server.createProviderExtensionSkill",
@@ -1241,6 +1244,15 @@ export const WsServerSetProviderExtensionMcpServerEnabledRpc = Rpc.make(
   {
     payload: ProviderExtensionMcpServerToggleInput,
     success: ProviderExtensionMcpServerToggleResult,
+    error: ProviderExtensionsError,
+  },
+);
+
+export const WsServerSetProviderExtensionMcpToolPolicyRpc = Rpc.make(
+  WS_METHODS.serverSetProviderExtensionMcpToolPolicy,
+  {
+    payload: ProviderExtensionMcpToolPolicyInput,
+    success: ProviderExtensionMcpToolPolicyResult,
     error: ProviderExtensionsError,
   },
 );
@@ -3315,6 +3327,7 @@ export const WsProviderExtensionsRpcGroup = RpcGroup.make(
   WsServerSaveProviderExtensionMcpServerRpc,
   WsServerRemoveProviderExtensionMcpServerRpc,
   WsServerSetProviderExtensionMcpServerEnabledRpc,
+  WsServerSetProviderExtensionMcpToolPolicyRpc,
   WsServerSetProviderExtensionSkillEnabledRpc,
   WsServerReadProviderExtensionSkillRpc,
   WsServerCreateProviderExtensionSkillRpc,

@@ -994,6 +994,8 @@ function readOnlyCapabilities(overrides?: {
   readonly pluginSourceInstall?: boolean;
   readonly skillCreate?: boolean;
   readonly projectOverrides?: boolean;
+  readonly mcpProjectOverrides?: boolean;
+  readonly mcpToolPolicies?: boolean;
 }): ProviderExtensionProviderCapabilities {
   return {
     plugins: overrides?.plugins ?? false,
@@ -1009,6 +1011,12 @@ function readOnlyCapabilities(overrides?: {
       : {}),
     ...(overrides?.projectOverrides !== undefined
       ? { projectOverrides: overrides.projectOverrides }
+      : {}),
+    ...(overrides?.mcpProjectOverrides !== undefined
+      ? { mcpProjectOverrides: overrides.mcpProjectOverrides }
+      : {}),
+    ...(overrides?.mcpToolPolicies !== undefined
+      ? { mcpToolPolicies: overrides.mcpToolPolicies }
       : {}),
     apps: false,
     hooks: false,
@@ -1452,6 +1460,8 @@ export const readOtherProviderInventory = Effect.fn(
         pluginSourceInstall: profileDir !== undefined,
         skillCreate: writableRoots !== null,
         projectOverrides: profileDir !== undefined,
+        mcpProjectOverrides: profileDir !== undefined,
+        mcpToolPolicies: profileDir !== undefined,
       }),
       plugins: pluginInventory?.plugins ?? [],
       marketplaces: pluginInventory?.marketplaces ?? [],

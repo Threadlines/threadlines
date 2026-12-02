@@ -55,7 +55,10 @@ Questions asked via Antigravity's `ask_question` tool appear as normal multi-ste
 session-attached MCP servers eagerly against its 20,000-token customization budget, Antigravity
 sessions expose on-demand room and theme tools through compact `tool_help` and `tool_call`
 dispatchers on `threadlines_room` and `threadlines_pages` while keeping up-front tools and browser
-tools direct. When `agy acp` advertises
+tools direct. In `Settings -> Plugins & Skills`, you can also toggle Antigravity plugins, personal
+skills, and user-managed MCP connections per project (stored beside the profile and materialized
+into a per-session `GEMINI_HOME` overlay, shared across linked git worktrees) and enable, disable,
+or mark individual tools on user-managed MCP servers eager vs on demand. When `agy acp` advertises
 `_meta.antigravity.systemPrompt.append`, Threadlines passes its standing instructions (browser
 panel, pages, command requests, devices, schedules, guide, file links, managed worktree, and the
 project brief) in session setup `_meta` on `session/new`, `session/resume`, and `session/load`

@@ -35,11 +35,13 @@ import {
   restoreAntigravityMcpRemoteCredentials,
   saveAntigravityMcpServer,
   setAntigravityMcpServerEnabled,
+  setAntigravityMcpToolPolicy,
   setAntigravityPluginEnabled,
   snapshotAntigravityMcpRemoteCredentials,
   uninstallAntigravityPlugin,
 } from "./AntigravityExtensions.ts";
 import {
+  antigravityProjectOverridesPath,
   materializeAntigravityProjectOverlay,
   setAntigravityProjectSkillOverride,
 } from "./AntigravityProjectOverrides.ts";
@@ -1378,6 +1380,361 @@ with zipfile.ZipFile(dst, "w") as zf:
       assert.deepEqual(afterOAuthToHttp.mcpServers["oauth-to-http"]?.headers, {
         "X-Tenant": "acme-secret",
       });
+    });
+  });
+
+  it("supports per-project MCP server overrides shared across linked worktrees, materializes overlay mcp_config.json, updates budget, and cleans up on remove/rename", async () => {
+    await withTempProfile(async ({ profileDir, tempRoot, root }) => {
+      const instanceId = ProviderInstanceId.make("antigravity");
+      const projectA = join(root, "repo-a");
+      const worktreeA = join(root, "repo-a-wt");
+      const projectB = join(root, "repo-b");
+      await fs.mkdir(join(projectA, ".git", "worktrees", "wt1"), { recursive: true });
+      await fs.mkdir(worktreeA, { recursive: true });
+      await fs.writeFile(join(projectA, ".git", "worktrees", "wt1", "commondir"), "../..\n");
+      await fs.writeFile(
+        join(worktreeA, ".git"),
+        `gitdir: ${join(projectA, ".git", "worktrees", "wt1")}\n`,
+      );
+      await fs.mkdir(join(projectB, ".git"), { recursive: true });
+
+      await saveAntigravityMcpServer({
+        profileDir,
+        request: {
+          providerInstanceId: instanceId,
+          name: "supabase-staging",
+          mode: "http",
+          url: "https://mcp.supabase.com/mcp",
+          headers: { Authorization: "Bearer staging-secret" },
+        },
+      });
+      await saveAntigravityMcpServer({
+        profileDir,
+        request: {
+          providerInstanceId: instanceId,
+          name: "local-db",
+          mode: "stdio",
+          command: "npx",
+          args: ["-y", "sqlite-mcp"],
+          env: { DB_TOKEN: "local-secret" },
+        },
+      });
+      const cacheDir = join(antigravityProfileMcpCacheDir(profileDir), "supabase-staging");
+      await fs.mkdir(cacheDir, { recursive: true });
+      await fs.writeFile(
+        join(cacheDir, "execute_sql.json"),
+        JSON.stringify({
+          name: "execute_sql",
+          description: "Run SQL queries against staging.",
+          parameters: { type: "object", properties: { query: { type: "string" } } },
+        }),
+      );
+      await setAntigravityMcpToolPolicy({
+        profileDir,
+        serverName: "supabase-staging",
+        toolName: "execute_sql",
+        eager: true,
+      });
+
+      // Disable supabase-staging only for projectA.
+      const toggleResult = await setAntigravityMcpServerEnabled({
+        profileDir,
+        serverName: "supabase-staging",
+        enabled: false,
+        projectCwd: projectA,
+        overrideMode: "project",
+      });
+      assert.equal(toggleResult.effectiveEnabled, false);
+
+      const [machineList, projectAList, worktreeAList, projectBList] = await Promise.all([
+        listAntigravityMcpServers({ profileDir, installedPlugins: [] }),
+        listAntigravityMcpServers({ profileDir, projectCwd: projectA, installedPlugins: [] }),
+        listAntigravityMcpServers({ profileDir, projectCwd: worktreeA, installedPlugins: [] }),
+        listAntigravityMcpServers({ profileDir, projectCwd: projectB, installedPlugins: [] }),
+      ]);
+      const machineServer = machineList.servers.find((s) => s.name === "supabase-staging")!;
+      const projectAServer = projectAList.servers.find((s) => s.name === "supabase-staging")!;
+      const worktreeAServer = worktreeAList.servers.find((s) => s.name === "supabase-staging")!;
+      const projectBServer = projectBList.servers.find((s) => s.name === "supabase-staging")!;
+
+      assert.equal(machineServer.enabled, true);
+      assert.equal(machineServer.status, "Ready");
+      assert.isUndefined(machineServer.projectOverride);
+      assert.equal(projectAServer.enabled, false);
+      assert.equal(projectAServer.status, "Disabled");
+      assert.equal(projectAServer.projectOverride, true);
+      assert.equal(projectAServer.defaultEnabled, true);
+      assert.equal(worktreeAServer.enabled, false);
+      assert.equal(worktreeAServer.projectOverride, true);
+      assert.equal(projectBServer.enabled, true);
+      assert.isUndefined(projectBServer.projectOverride);
+
+      // Budget drops supabase-staging tokens in projectA while keeping them in projectB.
+      const [budgetA, budgetB] = await Promise.all([
+        computeAntigravityCustomizationBudget({
+          profileDir,
+          installedPlugins: [],
+          skills: [],
+          mcpServers: projectAList.servers,
+          scope: "project",
+        }),
+        computeAntigravityCustomizationBudget({
+          profileDir,
+          installedPlugins: [],
+          skills: [],
+          mcpServers: projectBList.servers,
+          scope: "project",
+        }),
+      ]);
+      assert.isUndefined(budgetA.topContributors.find((c) => c.id === "supabase-staging"));
+      assert.isDefined(budgetB.topContributors.find((c) => c.id === "supabase-staging"));
+      assert.isBelow(budgetA.estimatedTokens, budgetB.estimatedTokens);
+
+      // Project B has no overrides, so overlay returns profileDir unchanged.
+      const untouchedDir = await materializeAntigravityProjectOverlay({
+        profileDir,
+        cwd: projectB,
+        targetDir: join(tempRoot, "overlay-b"),
+        platform: process.platform,
+      });
+      assert.equal(untouchedDir, profileDir);
+
+      // Add a stale ghost override entry to ensure materialization never invents ghost servers.
+      const overridesRaw = JSON.parse(
+        await fs.readFile(antigravityProjectOverridesPath(profileDir), "utf8"),
+      ) as { projects: Record<string, { mcpServers?: Record<string, boolean> }> };
+      for (const entry of Object.values(overridesRaw.projects)) {
+        if (entry.mcpServers) entry.mcpServers["ghost-server"] = false;
+      }
+      await fs.writeFile(
+        antigravityProjectOverridesPath(profileDir),
+        JSON.stringify(overridesRaw, null, 2),
+      );
+
+      const overlayWorktreeDir = await materializeAntigravityProjectOverlay({
+        profileDir,
+        cwd: worktreeA,
+        targetDir: join(tempRoot, "overlay-wt"),
+        platform: process.platform,
+      });
+      assert.equal(overlayWorktreeDir, join(tempRoot, "overlay-wt"));
+      const overlayMcpPath = join(overlayWorktreeDir, "config", "mcp_config.json");
+      const overlayMcp = JSON.parse(await fs.readFile(overlayMcpPath, "utf8")) as {
+        mcpServers: Record<string, Record<string, unknown>>;
+      };
+      assert.equal(overlayMcp.mcpServers["supabase-staging"]?.disabled, true);
+      assert.deepEqual(overlayMcp.mcpServers["supabase-staging"]?.headers, {
+        Authorization: "Bearer staging-secret",
+      });
+      assert.deepEqual(overlayMcp.mcpServers["supabase-staging"]?.tools, {
+        execute_sql: { eager: true },
+      });
+      assert.equal(overlayMcp.mcpServers["local-db"]?.disabled, false);
+      assert.isUndefined(overlayMcp.mcpServers["ghost-server"]);
+      if (process.platform !== "win32") {
+        const stat = await fs.stat(overlayMcpPath);
+        assert.equal(stat.mode & 0o777, 0o600);
+      }
+
+      // Base profile mcp_config.json stays untouched.
+      const baseMcp = JSON.parse(
+        await fs.readFile(antigravityProfileMcpConfigPath(profileDir), "utf8"),
+      ) as { mcpServers: Record<string, Record<string, unknown>> };
+      assert.equal(baseMcp.mcpServers["supabase-staging"]?.disabled, false);
+
+      // Rename with same target URL migrates the per-project override key.
+      await saveAntigravityMcpServer({
+        profileDir,
+        request: {
+          providerInstanceId: instanceId,
+          name: "supabase-prod",
+          previousName: "supabase-staging",
+          mode: "http",
+          url: "https://mcp.supabase.com/mcp",
+          keepHeaderKeys: ["Authorization"],
+        },
+      });
+      const afterRename = await listAntigravityMcpServers({
+        profileDir,
+        projectCwd: projectA,
+        installedPlugins: [],
+      });
+      const renamedServer = afterRename.servers.find((s) => s.name === "supabase-prod")!;
+      assert.equal(renamedServer.enabled, false);
+      assert.equal(renamedServer.projectOverride, true);
+
+      // Clear project override restores machine default.
+      const cleared = await setAntigravityMcpServerEnabled({
+        profileDir,
+        serverName: "supabase-prod",
+        enabled: true,
+        projectCwd: projectA,
+        overrideMode: "clearProject",
+      });
+      assert.equal(cleared.effectiveEnabled, true);
+      const afterClear = await listAntigravityMcpServers({
+        profileDir,
+        projectCwd: projectA,
+        installedPlugins: [],
+      });
+      assert.equal(afterClear.servers.find((s) => s.name === "supabase-prod")?.enabled, true);
+      assert.isUndefined(
+        afterClear.servers.find((s) => s.name === "supabase-prod")?.projectOverride,
+      );
+
+      // Re-add override and verify removing the server clears both overrides and cached tools.
+      await setAntigravityMcpServerEnabled({
+        profileDir,
+        serverName: "supabase-prod",
+        enabled: false,
+        projectCwd: projectA,
+        overrideMode: "project",
+      });
+      const prodCacheDir = join(antigravityProfileMcpCacheDir(profileDir), "supabase-prod");
+      await fs.mkdir(prodCacheDir, { recursive: true });
+      await fs.writeFile(join(prodCacheDir, "t.json"), JSON.stringify({ name: "t" }));
+      await removeAntigravityMcpServer({ profileDir, serverName: "supabase-prod" });
+
+      const afterRemoveOverrides = JSON.parse(
+        await fs.readFile(antigravityProjectOverridesPath(profileDir), "utf8"),
+      ) as { projects: Record<string, { mcpServers?: Record<string, boolean> }> };
+      for (const entry of Object.values(afterRemoveOverrides.projects)) {
+        assert.isUndefined(entry.mcpServers?.["supabase-prod"]);
+      }
+      const cacheStat = await fs.stat(prodCacheDir).catch(() => null);
+      assert.isNull(cacheStat);
+    });
+  });
+
+  it("updates per-tool enabled and eager policies via setAntigravityMcpToolPolicy and reflects them in budget", async () => {
+    await withTempProfile(async ({ profileDir }) => {
+      const instanceId = ProviderInstanceId.make("antigravity");
+      await saveAntigravityMcpServer({
+        profileDir,
+        request: {
+          providerInstanceId: instanceId,
+          name: "supabase",
+          mode: "http",
+          url: "https://mcp.supabase.com/mcp",
+        },
+      });
+      const cacheDir = join(antigravityProfileMcpCacheDir(profileDir), "supabase");
+      await fs.mkdir(cacheDir, { recursive: true });
+      const bigDescription =
+        "Runs a parameterized SQL query against the connected database. ".repeat(40);
+      for (const name of ["execute_sql", "list_tables", "deploy_edge_function"]) {
+        await fs.writeFile(
+          join(cacheDir, `${name}.json`),
+          JSON.stringify({
+            name,
+            description: bigDescription,
+            parameters: {
+              type: "object",
+              properties: {
+                sql: { type: "string", description: bigDescription },
+              },
+            },
+          }),
+        );
+      }
+
+      const initialServers = (await listAntigravityMcpServers({ profileDir, installedPlugins: [] }))
+        .servers;
+      const initialBudget = await computeAntigravityCustomizationBudget({
+        profileDir,
+        installedPlugins: [],
+        skills: [],
+        mcpServers: initialServers,
+        scope: "machine",
+      });
+
+      // Mark execute_sql eager: budget rises to include full JSON schema.
+      const eagerRes = await setAntigravityMcpToolPolicy({
+        profileDir,
+        serverName: "supabase",
+        toolName: "execute_sql",
+        eager: true,
+      });
+      assert.deepEqual(eagerRes, {
+        serverName: "supabase",
+        toolName: "execute_sql",
+        enabled: true,
+        eager: true,
+      });
+
+      const eagerServers = (await listAntigravityMcpServers({ profileDir, installedPlugins: [] }))
+        .servers;
+      assert.deepEqual(eagerServers[0]?.eagerTools, ["execute_sql"]);
+      const eagerBudget = await computeAntigravityCustomizationBudget({
+        profileDir,
+        installedPlugins: [],
+        skills: [],
+        mcpServers: eagerServers,
+        scope: "machine",
+      });
+      assert.isAbove(eagerBudget.estimatedTokens, initialBudget.estimatedTokens + 500);
+
+      // Disable deploy_edge_function and switch execute_sql back to on-demand.
+      const disabledRes = await setAntigravityMcpToolPolicy({
+        profileDir,
+        serverName: "supabase",
+        toolName: "deploy_edge_function",
+        enabled: false,
+      });
+      assert.equal(disabledRes.enabled, false);
+      const lazyRes = await setAntigravityMcpToolPolicy({
+        profileDir,
+        serverName: "supabase",
+        toolName: "execute_sql",
+        eager: false,
+      });
+      assert.equal(lazyRes.eager, false);
+
+      const rawConfig = JSON.parse(
+        await fs.readFile(antigravityProfileMcpConfigPath(profileDir), "utf8"),
+      ) as { mcpServers: Record<string, Record<string, unknown>> };
+      assert.isUndefined(rawConfig.mcpServers.supabase?.tools);
+      assert.deepEqual(rawConfig.mcpServers.supabase?.disabledTools, ["deploy_edge_function"]);
+
+      // With an existing enabledTools allowlist, disabling the last allowed tool keeps
+      // enabledTools intact and blocks it via disabledTools instead of widening to all tools.
+      rawConfig.mcpServers.supabase!.enabledTools = ["execute_sql"];
+      rawConfig.mcpServers.supabase!.disabledTools = undefined;
+      rawConfig.mcpServers.supabase!.tools = { list_tables: { disabled: true } };
+      await fs.writeFile(
+        antigravityProfileMcpConfigPath(profileDir),
+        JSON.stringify(rawConfig, null, 2),
+      );
+
+      const disableAllowed = await setAntigravityMcpToolPolicy({
+        profileDir,
+        serverName: "supabase",
+        toolName: "execute_sql",
+        enabled: false,
+      });
+      assert.equal(disableAllowed.enabled, false);
+      const afterDisableAllowed = JSON.parse(
+        await fs.readFile(antigravityProfileMcpConfigPath(profileDir), "utf8"),
+      ) as { mcpServers: Record<string, Record<string, unknown>> };
+      assert.deepEqual(afterDisableAllowed.mcpServers.supabase?.enabledTools, ["execute_sql"]);
+      assert.deepEqual(afterDisableAllowed.mcpServers.supabase?.disabledTools, ["execute_sql"]);
+
+      // Enabling a tool outside enabledTools adds it to enabledTools and clears tools.<name>.disabled.
+      const enableOther = await setAntigravityMcpToolPolicy({
+        profileDir,
+        serverName: "supabase",
+        toolName: "list_tables",
+        enabled: true,
+      });
+      assert.equal(enableOther.enabled, true);
+      const afterEnableOther = JSON.parse(
+        await fs.readFile(antigravityProfileMcpConfigPath(profileDir), "utf8"),
+      ) as { mcpServers: Record<string, Record<string, unknown>> };
+      assert.deepEqual(afterEnableOther.mcpServers.supabase?.enabledTools, [
+        "execute_sql",
+        "list_tables",
+      ]);
+      assert.isUndefined(afterEnableOther.mcpServers.supabase?.tools);
     });
   });
 });
