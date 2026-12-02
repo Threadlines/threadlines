@@ -187,6 +187,16 @@ function subscribedThreadIds(): string[] {
   return mockSubscribeThread.mock.calls.map(([input]) => input.threadId);
 }
 
+/**
+ * Lets `ensureSavedEnvironmentConnection` finish under fake timers without
+ * relying on `vi.waitFor`'s real-clock polling loop to advance past
+ * `INITIAL_SERVER_CONFIG_SNAPSHOT_WAIT_MS` (150ms) inside its 1s wall timeout.
+ */
+async function flushSavedEnvironmentConnect(): Promise<void> {
+  await vi.advanceTimersByTimeAsync(0);
+  await vi.advanceTimersByTimeAsync(200);
+}
+
 /** Answers a thread's open detail stream with its (empty) snapshot. */
 function deliverThreadSnapshot(threadId: ThreadId): void {
   const call = mockSubscribeThread.mock.calls.findLast(([input]) => input.threadId === threadId);
@@ -782,14 +792,11 @@ describe("retainThreadDetailSubscription", () => {
 
     const stop = startEnvironmentConnectionService(new QueryClient());
     savedEnvironmentRegistryListener?.();
-    await vi.waitFor(() => {
-      expect(mockCreateEnvironmentConnection).toHaveBeenCalledTimes(2);
-      expect(
-        listEnvironmentConnections().some(
-          (connection) => connection.environmentId === environmentId,
-        ),
-      ).toBe(true);
-    });
+    await flushSavedEnvironmentConnect();
+    expect(mockCreateEnvironmentConnection).toHaveBeenCalledTimes(2);
+    expect(
+      listEnvironmentConnections().some((connection) => connection.environmentId === environmentId),
+    ).toBe(true);
 
     const release = retainThreadDetailSubscription(environmentId, threadId);
     expect(mockSubscribeThread).toHaveBeenCalledTimes(1);
@@ -1110,13 +1117,10 @@ describe("retainThreadDetailSubscription", () => {
 
     const stop = startEnvironmentConnectionService(new QueryClient());
     savedEnvironmentRegistryListener?.();
-    await vi.waitFor(() => {
-      expect(
-        listEnvironmentConnections().some(
-          (connection) => connection.environmentId === environmentId,
-        ),
-      ).toBe(true);
-    });
+    await flushSavedEnvironmentConnect();
+    expect(
+      listEnvironmentConnections().some((connection) => connection.environmentId === environmentId),
+    ).toBe(true);
     mockCreateEnvironmentConnection.mock.calls[1]?.[0].syncShellSnapshot(
       makeShellSnapshot([
         { threadId: openThreadId },
@@ -1562,13 +1566,10 @@ describe("retainThreadDetailSubscription", () => {
       EnvironmentId.make("env-1"),
     );
     savedEnvironmentRegistryListener?.();
-    await vi.waitFor(() => {
-      expect(
-        listEnvironmentConnections().some(
-          (connection) => connection.environmentId === environmentId,
-        ),
-      ).toBe(true);
-    });
+    await flushSavedEnvironmentConnect();
+    expect(
+      listEnvironmentConnections().some((connection) => connection.environmentId === environmentId),
+    ).toBe(true);
     mockCreateEnvironmentConnection.mock.calls[1]?.[0].syncShellSnapshot(
       makeShellSnapshot([
         { threadId: launchThreadId },
