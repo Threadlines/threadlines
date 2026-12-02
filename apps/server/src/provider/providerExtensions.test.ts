@@ -4496,4 +4496,131 @@ Per-component (rounded)
         assert.equal(linkedOwn?.canToggle, true);
       }).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  it.effect(
+    "preserves the original Antigravity OAuth credential backup when a second attempt supersedes a running attempt",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({
+          prefix: "threadlines-ag-oauth-supersede-",
+        });
+        const stateDir = path.join(root, "state");
+        const { antigravityInstancePaths } = yield* Effect.promise(
+          () => import("./antigravity/AntigravityProfile.ts"),
+        );
+        const {
+          antigravityProfileMcpConfigPath,
+          antigravityProfileMcpRemoteAuthDir,
+          mcpRemoteServerUrlHash,
+        } = yield* Effect.promise(() => import("./antigravity/AntigravityExtensions.ts"));
+        const profileDir = antigravityInstancePaths(stateDir, "antigravity").profileDir;
+        const authDir = antigravityProfileMcpRemoteAuthDir(profileDir);
+        const url = "https://mcp.supersede-test.example/mcp";
+        const urlHash = mcpRemoteServerUrlHash(url);
+        const tokenPath = path.join(authDir, `${urlHash}_tokens.json`);
+        const lockPath = path.join(authDir, `${urlHash}_lock.json`);
+        const attemptMarker = path.join(root, "attempt-count.txt");
+        const fakeMcpRemote = path.join(root, "mcp-remote");
+
+        yield* fs.makeDirectory(authDir, { recursive: true });
+        yield* fs.makeDirectory(path.dirname(antigravityProfileMcpConfigPath(profileDir)), {
+          recursive: true,
+        });
+        yield* fs.writeFileString(tokenPath, JSON.stringify({ access_token: "original-token" }));
+        yield* fs.writeFileString(
+          fakeMcpRemote,
+          [
+            `#!${process.execPath}`,
+            'const fs = require("node:fs");',
+            `const marker = ${JSON.stringify(attemptMarker)};`,
+            `const lockPath = ${JSON.stringify(lockPath)};`,
+            'const count = fs.existsSync(marker) ? Number(fs.readFileSync(marker, "utf8")) + 1 : 1;',
+            "fs.writeFileSync(marker, String(count));",
+            "if (count === 1) {",
+            "  fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid }));",
+            '  process.stderr.write("Please authorize this client by visiting: https://auth.example/run-1\\n");',
+            "  setInterval(() => {}, 10_000);",
+            "} else {",
+            '  process.stderr.write("simulated sign-in failure\\n");',
+            "  process.exit(1);",
+            "}",
+          ].join("\n"),
+        );
+        yield* fs.chmod(fakeMcpRemote, 0o755);
+
+        yield* fs.writeFileString(
+          antigravityProfileMcpConfigPath(profileDir),
+          JSON.stringify({
+            mcpServers: {
+              posthog: {
+                command: fakeMcpRemote,
+                args: [url],
+                env: { MCP_REMOTE_CONFIG_DIR: authDir },
+              },
+            },
+          }),
+        );
+
+        const settings = makeSettings({
+          providers: {
+            codex: { enabled: false },
+            claudeAgent: { enabled: false },
+            cursor: { enabled: false },
+            opencode: { enabled: false },
+          },
+          providerInstances: {
+            antigravity: {
+              driver: "antigravity",
+              displayName: "Antigravity",
+              enabled: true,
+              config: { enabled: true },
+            },
+          },
+        });
+
+        const run1 = yield* startProviderExtensionMcpOAuth({
+          request: {
+            providerInstanceId: ProviderInstanceId.make("antigravity"),
+            serverName: "posthog",
+            timeoutSecs: 30,
+          },
+          settings,
+          stateDir,
+        });
+        assert.equal(run1.authorizationUrl, "https://auth.example/run-1");
+        assert.isTrue(yield* fs.exists(lockPath));
+        assert.isFalse(yield* fs.exists(tokenPath));
+
+        // Second attempt supersedes run1 while lock.json sits on disk, then fails.
+        const run2 = yield* startProviderExtensionMcpOAuth({
+          request: {
+            providerInstanceId: ProviderInstanceId.make("antigravity"),
+            serverName: "posthog",
+            timeoutSecs: 30,
+          },
+          settings,
+          stateDir,
+        });
+        const status2 = yield* settleOperation(run2.operationId);
+        assert.equal(status2.status, "failed");
+
+        // Original tokens must be restored and stray lock.json removed.
+        assert.isTrue(yield* fs.exists(tokenPath));
+        assert.include(yield* fs.readFileString(tokenPath), "original-token");
+        assert.isFalse(yield* fs.exists(lockPath));
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            NodeServices.layer,
+            Layer.succeed(
+              ChildProcessSpawner.ChildProcessSpawner,
+              ChildProcessSpawner.make(() => Effect.die("unused")),
+            ),
+            makeStubPtyLayer({ calls: [] }),
+          ),
+        ),
+      ),
+  );
 });

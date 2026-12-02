@@ -7,7 +7,7 @@ import type {
   ProviderExtensionProviderInventory,
   ProviderInstanceId,
 } from "@threadlines/contracts";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { Button } from "../ui/button";
 import {
@@ -35,6 +35,8 @@ interface KeyValueDraft {
 }
 
 const SERVER_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const HTTP_HEADER_NAME_PATTERN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const MCP_REMOTE_HEADER_NAME_PATTERN = /^[A-Za-z0-9_-]+$/;
 
 function providerLabel(provider: ProviderExtensionProviderInventory): string {
   return provider.displayName ?? (provider.driver === "claudeAgent" ? "Claude" : provider.driver);
@@ -172,6 +174,8 @@ export function McpServerDialog({
   const [envRows, setEnvRows] = useState<Array<KeyValueDraft>>([]);
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const providersRef = useRef(providers);
+  providersRef.current = providers;
 
   useEffect(() => {
     if (!open) return;
@@ -204,7 +208,7 @@ export function McpServerDialog({
         })),
       );
     } else {
-      setProviderInstanceId(String(providers[0]?.instanceId ?? ""));
+      setProviderInstanceId(String(providersRef.current[0]?.instanceId ?? ""));
       setMode("oauth");
       setName("");
       setUrl("");
@@ -215,6 +219,16 @@ export function McpServerDialog({
       setHeaderRows([]);
       setEnvRows([]);
     }
+  }, [editing, open]);
+
+  useEffect(() => {
+    if (!open || editing) return;
+    setProviderInstanceId((current) => {
+      if (current && providers.some((provider) => String(provider.instanceId) === current)) {
+        return current;
+      }
+      return String(providers[0]?.instanceId ?? "");
+    });
   }, [editing, open, providers]);
 
   const trimmedName = name.trim();
@@ -234,25 +248,70 @@ export function McpServerDialog({
     try {
       const headers: Record<string, string> = {};
       const keepHeaderKeys: Array<string> = [];
-      for (const row of headerRows) {
-        const key = row.key.trim();
-        if (!key) continue;
-        if (row.saved && row.value.length === 0) {
-          keepHeaderKeys.push(key);
-        } else if (row.value.length > 0) {
-          headers[key] = row.value;
+      const seenHeaderKeys = new Set<string>();
+      if (mode !== "stdio") {
+        for (const row of headerRows) {
+          const key = row.key.trim();
+          if (!key && row.value.length === 0) continue;
+          if (!key) {
+            setError("Enter a name for every HTTP header row, or remove the empty row.");
+            return;
+          }
+          const headerPattern =
+            mode === "oauth" ? MCP_REMOTE_HEADER_NAME_PATTERN : HTTP_HEADER_NAME_PATTERN;
+          if (!headerPattern.test(key)) {
+            setError(
+              mode === "oauth"
+                ? `Invalid OAuth HTTP header name "${key}". Use only letters, digits, hyphens, and underscores.`
+                : `Invalid HTTP header name "${key}".`,
+            );
+            return;
+          }
+          const lowerKey = key.toLowerCase();
+          if (seenHeaderKeys.has(lowerKey)) {
+            setError(`Duplicate HTTP header "${key}".`);
+            return;
+          }
+          seenHeaderKeys.add(lowerKey);
+          if (row.saved && row.value.length === 0) {
+            keepHeaderKeys.push(key);
+          } else if (row.value.length > 0) {
+            if (/[\r\n]/.test(row.value)) {
+              setError(`HTTP header "${key}" cannot contain newlines.`);
+              return;
+            }
+            headers[key] = row.value;
+          } else {
+            setError(`Enter a value for HTTP header "${key}", or remove the row.`);
+            return;
+          }
         }
       }
 
       const env: Record<string, string> = {};
       const keepEnvKeys: Array<string> = [];
-      for (const row of envRows) {
-        const key = row.key.trim();
-        if (!key) continue;
-        if (row.saved && row.value.length === 0) {
-          keepEnvKeys.push(key);
-        } else if (row.value.length > 0) {
-          env[key] = row.value;
+      const seenEnvKeys = new Set<string>();
+      if (mode === "stdio") {
+        for (const row of envRows) {
+          const key = row.key.trim();
+          if (!key && row.value.length === 0) continue;
+          if (!key) {
+            setError("Enter a name for every environment variable row, or remove the empty row.");
+            return;
+          }
+          if (seenEnvKeys.has(key)) {
+            setError(`Duplicate environment variable "${key}".`);
+            return;
+          }
+          seenEnvKeys.add(key);
+          if (row.saved && row.value.length === 0) {
+            keepEnvKeys.push(key);
+          } else if (row.value.length > 0) {
+            env[key] = row.value;
+          } else {
+            setError(`Enter a value for environment variable "${key}", or remove the row.`);
+            return;
+          }
         }
       }
 
@@ -326,193 +385,202 @@ export function McpServerDialog({
   return (
     <Dialog open={open} onOpenChange={(next) => (next ? undefined : onClose())}>
       <DialogPopup className="sm:max-w-lg">
-        <DialogHeader>
-          <DialogTitle>{isEditing ? `Edit ${editing.server.name}` : "Add connection"}</DialogTitle>
-          <DialogDescription>
-            Saved inside this Antigravity profile only, separate from ~/.gemini/config.
-          </DialogDescription>
-        </DialogHeader>
-        <DialogPanel>
-          <div className="space-y-3">
-            {!isEditing && providers.length > 1 ? (
-              <label className="block space-y-1">
-                <span className="text-[11.5px] font-medium text-muted-foreground">Account</span>
-                <Select
-                  value={providerInstanceId}
-                  onValueChange={(value) => setProviderInstanceId(String(value))}
-                >
-                  <SelectTrigger className="w-full" aria-label="Account">
-                    <SelectValue>
-                      {providerLabel(
-                        providers.find(
-                          (provider) => String(provider.instanceId) === providerInstanceId,
-                        ) ?? providers[0]!,
-                      )}
-                    </SelectValue>
-                  </SelectTrigger>
-                  <SelectPopup align="start" alignItemWithTrigger={false}>
-                    {providers.map((provider) => (
-                      <SelectItem key={provider.instanceId} value={String(provider.instanceId)}>
-                        {providerLabel(provider)}
-                      </SelectItem>
-                    ))}
-                  </SelectPopup>
-                </Select>
-              </label>
-            ) : null}
-
-            <div className="space-y-1">
-              <span className="block text-[11.5px] font-medium text-muted-foreground">
-                Transport
-              </span>
-              <SegmentedControl
-                value={mode}
-                onValueChange={(next) => {
-                  if (next === "oauth" || next === "http" || next === "stdio") {
-                    setMode(next);
-                  }
-                }}
-                aria-label="MCP transport"
-              >
-                <SegmentedControlItem value="oauth">Remote OAuth</SegmentedControlItem>
-                <SegmentedControlItem value="http">Streamable HTTP</SegmentedControlItem>
-                <SegmentedControlItem value="stdio">Local stdio</SegmentedControlItem>
-              </SegmentedControl>
-            </div>
-
-            <label className="block space-y-1">
-              <span className="text-[11.5px] font-medium text-muted-foreground">Name</span>
-              <Input
-                nativeInput
-                autoFocus={!isEditing}
-                value={name}
-                placeholder={
-                  mode === "oauth" ? "posthog" : mode === "http" ? "internal-api" : "sqlite"
-                }
-                onChange={(event) => setName(event.currentTarget.value)}
-              />
-              <span className="block text-[11px] text-muted-foreground">
-                Letters, digits, dots, underscores, or hyphens.
-              </span>
-            </label>
-
-            {mode === "oauth" || mode === "http" ? (
-              <>
+        <form
+          onSubmit={(event) => {
+            event.preventDefault();
+            void save();
+          }}
+        >
+          <DialogHeader>
+            <DialogTitle>
+              {isEditing ? `Edit ${editing.server.name}` : "Add connection"}
+            </DialogTitle>
+            <DialogDescription>
+              Saved inside this Antigravity profile only, separate from ~/.gemini/config.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogPanel>
+            <div className="space-y-3">
+              {!isEditing && providers.length > 1 ? (
                 <label className="block space-y-1">
-                  <span className="text-[11.5px] font-medium text-muted-foreground">
-                    Server URL
-                  </span>
-                  <Input
-                    nativeInput
-                    value={url}
-                    placeholder={
-                      mode === "oauth"
-                        ? "https://mcp.posthog.com/mcp"
-                        : "https://api.example.com/mcp"
-                    }
-                    onChange={(event) => setUrl(event.currentTarget.value)}
-                  />
-                  {mode === "oauth" ? (
-                    <span className="block text-[11px] text-muted-foreground">
-                      Uses mcp-remote with OAuth tokens kept inside this Antigravity profile.
-                    </span>
-                  ) : null}
+                  <span className="text-[11.5px] font-medium text-muted-foreground">Account</span>
+                  <Select
+                    value={providerInstanceId}
+                    onValueChange={(value) => setProviderInstanceId(String(value))}
+                  >
+                    <SelectTrigger className="w-full" aria-label="Account">
+                      <SelectValue>
+                        {providerLabel(
+                          providers.find(
+                            (provider) => String(provider.instanceId) === providerInstanceId,
+                          ) ?? providers[0]!,
+                        )}
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectPopup align="start" alignItemWithTrigger={false}>
+                      {providers.map((provider) => (
+                        <SelectItem key={provider.instanceId} value={String(provider.instanceId)}>
+                          {providerLabel(provider)}
+                        </SelectItem>
+                      ))}
+                    </SelectPopup>
+                  </Select>
                 </label>
+              ) : null}
 
-                {mode === "http" ? (
+              <div className="space-y-1">
+                <span className="block text-[11.5px] font-medium text-muted-foreground">
+                  Transport
+                </span>
+                <SegmentedControl
+                  value={mode}
+                  onValueChange={(next) => {
+                    if (next === "oauth" || next === "http" || next === "stdio") {
+                      setMode(next);
+                    }
+                  }}
+                  aria-label="MCP transport"
+                >
+                  <SegmentedControlItem value="oauth">Remote OAuth</SegmentedControlItem>
+                  <SegmentedControlItem value="http">Streamable HTTP</SegmentedControlItem>
+                  <SegmentedControlItem value="stdio">Local stdio</SegmentedControlItem>
+                </SegmentedControl>
+              </div>
+
+              <label className="block space-y-1">
+                <span className="text-[11.5px] font-medium text-muted-foreground">Name</span>
+                <Input
+                  nativeInput
+                  autoFocus={!isEditing}
+                  value={name}
+                  placeholder={
+                    mode === "oauth" ? "posthog" : mode === "http" ? "internal-api" : "sqlite"
+                  }
+                  onChange={(event) => setName(event.currentTarget.value)}
+                />
+                <span className="block text-[11px] text-muted-foreground">
+                  Letters, digits, dots, underscores, or hyphens.
+                </span>
+              </label>
+
+              {mode === "oauth" || mode === "http" ? (
+                <>
                   <label className="block space-y-1">
                     <span className="text-[11.5px] font-medium text-muted-foreground">
-                      Authentication
+                      Server URL
                     </span>
-                    <Select
-                      value={authProviderType}
-                      onValueChange={(value) =>
-                        setAuthProviderType(
-                          value === "google_credentials" ? "google_credentials" : "none",
-                        )
+                    <Input
+                      nativeInput
+                      value={url}
+                      placeholder={
+                        mode === "oauth"
+                          ? "https://mcp.posthog.com/mcp"
+                          : "https://api.example.com/mcp"
                       }
-                    >
-                      <SelectTrigger className="w-full" aria-label="Authentication">
-                        <SelectValue>
-                          {authProviderType === "google_credentials"
-                            ? "Google ADC (google_credentials)"
-                            : "None or custom headers"}
-                        </SelectValue>
-                      </SelectTrigger>
-                      <SelectPopup align="start" alignItemWithTrigger={false}>
-                        <SelectItem value="none">None or custom headers</SelectItem>
-                        <SelectItem value="google_credentials">
-                          Google ADC (google_credentials)
-                        </SelectItem>
-                      </SelectPopup>
-                    </Select>
+                      onChange={(event) => setUrl(event.currentTarget.value)}
+                    />
+                    {mode === "oauth" ? (
+                      <span className="block text-[11px] text-muted-foreground">
+                        Uses mcp-remote with OAuth tokens kept inside this Antigravity profile.
+                      </span>
+                    ) : null}
                   </label>
-                ) : null}
 
-                <KeyValueListEditor
-                  label="HTTP headers"
-                  keyPlaceholder="Authorization"
-                  valuePlaceholder="Bearer ..."
-                  rows={headerRows}
-                  onChange={setHeaderRows}
-                />
-              </>
-            ) : (
-              <>
-                <label className="block space-y-1">
-                  <span className="text-[11.5px] font-medium text-muted-foreground">Command</span>
-                  <Input
-                    nativeInput
-                    value={command}
-                    placeholder="npx"
-                    onChange={(event) => setCommand(event.currentTarget.value)}
-                  />
-                </label>
-                <label className="block space-y-1">
-                  <span className="text-[11.5px] font-medium text-muted-foreground">
-                    Arguments (one per line)
-                  </span>
-                  <Textarea
-                    value={argsText}
-                    rows={3}
-                    className="font-mono text-xs"
-                    placeholder={"-y\n@modelcontextprotocol/server-filesystem\n/path/to/dir"}
-                    onChange={(event) => setArgsText(event.currentTarget.value)}
-                  />
-                </label>
-                <label className="block space-y-1">
-                  <span className="text-[11.5px] font-medium text-muted-foreground">
-                    Working directory (optional)
-                  </span>
-                  <Input
-                    nativeInput
-                    value={serverCwd}
-                    placeholder="/path/to/workspace"
-                    onChange={(event) => setServerCwd(event.currentTarget.value)}
-                  />
-                </label>
-                <KeyValueListEditor
-                  label="Environment variables"
-                  keyPlaceholder="API_KEY"
-                  valuePlaceholder="value"
-                  rows={envRows}
-                  onChange={setEnvRows}
-                />
-              </>
-            )}
+                  {mode === "http" ? (
+                    <label className="block space-y-1">
+                      <span className="text-[11.5px] font-medium text-muted-foreground">
+                        Authentication
+                      </span>
+                      <Select
+                        value={authProviderType}
+                        onValueChange={(value) =>
+                          setAuthProviderType(
+                            value === "google_credentials" ? "google_credentials" : "none",
+                          )
+                        }
+                      >
+                        <SelectTrigger className="w-full" aria-label="Authentication">
+                          <SelectValue>
+                            {authProviderType === "google_credentials"
+                              ? "Google ADC (google_credentials)"
+                              : "None or custom headers"}
+                          </SelectValue>
+                        </SelectTrigger>
+                        <SelectPopup align="start" alignItemWithTrigger={false}>
+                          <SelectItem value="none">None or custom headers</SelectItem>
+                          <SelectItem value="google_credentials">
+                            Google ADC (google_credentials)
+                          </SelectItem>
+                        </SelectPopup>
+                      </Select>
+                    </label>
+                  ) : null}
 
-            {error ? <p className="text-[11px] text-destructive">{error}</p> : null}
-          </div>
-        </DialogPanel>
-        <DialogFooter>
-          <Button size="xs" variant="ghost" onClick={onClose}>
-            Cancel
-          </Button>
-          <Button size="xs" disabled={!canSave} onClick={() => void save()}>
-            {isSaving ? <LoaderIcon className="size-3.5 animate-spin" /> : null}
-            {isEditing ? "Save changes" : "Add connection"}
-          </Button>
-        </DialogFooter>
+                  <KeyValueListEditor
+                    label="HTTP headers"
+                    keyPlaceholder="Authorization"
+                    valuePlaceholder="Bearer ..."
+                    rows={headerRows}
+                    onChange={setHeaderRows}
+                  />
+                </>
+              ) : (
+                <>
+                  <label className="block space-y-1">
+                    <span className="text-[11.5px] font-medium text-muted-foreground">Command</span>
+                    <Input
+                      nativeInput
+                      value={command}
+                      placeholder="npx"
+                      onChange={(event) => setCommand(event.currentTarget.value)}
+                    />
+                  </label>
+                  <label className="block space-y-1">
+                    <span className="text-[11.5px] font-medium text-muted-foreground">
+                      Arguments (one per line)
+                    </span>
+                    <Textarea
+                      value={argsText}
+                      rows={3}
+                      className="font-mono text-xs"
+                      placeholder={"-y\n@modelcontextprotocol/server-filesystem\n/path/to/dir"}
+                      onChange={(event) => setArgsText(event.currentTarget.value)}
+                    />
+                  </label>
+                  <label className="block space-y-1">
+                    <span className="text-[11.5px] font-medium text-muted-foreground">
+                      Working directory (optional)
+                    </span>
+                    <Input
+                      nativeInput
+                      value={serverCwd}
+                      placeholder="/path/to/workspace"
+                      onChange={(event) => setServerCwd(event.currentTarget.value)}
+                    />
+                  </label>
+                  <KeyValueListEditor
+                    label="Environment variables"
+                    keyPlaceholder="API_KEY"
+                    valuePlaceholder="value"
+                    rows={envRows}
+                    onChange={setEnvRows}
+                  />
+                </>
+              )}
+
+              {error ? <p className="text-[11px] text-destructive">{error}</p> : null}
+            </div>
+          </DialogPanel>
+          <DialogFooter>
+            <Button type="button" size="xs" variant="ghost" onClick={onClose}>
+              Cancel
+            </Button>
+            <Button type="submit" size="xs" disabled={!canSave}>
+              {isSaving ? <LoaderIcon className="size-3.5 animate-spin" /> : null}
+              {isEditing ? "Save changes" : "Add connection"}
+            </Button>
+          </DialogFooter>
+        </form>
       </DialogPopup>
     </Dialog>
   );
@@ -537,13 +605,25 @@ export function InstallPluginSourceDialog({
   const [source, setSource] = useState("");
   const [isInstalling, setIsInstalling] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const providersRef = useRef(providers);
+  providersRef.current = providers;
 
   useEffect(() => {
     if (!open) return;
     setSource("");
     setError(null);
     setIsInstalling(false);
-    setProviderInstanceId(String(providers[0]?.instanceId ?? ""));
+    setProviderInstanceId(String(providersRef.current[0]?.instanceId ?? ""));
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    setProviderInstanceId((current) => {
+      if (current && providers.some((provider) => String(provider.instanceId) === current)) {
+        return current;
+      }
+      return String(providers[0]?.instanceId ?? "");
+    });
   }, [open, providers]);
 
   const trimmedSource = source.trim();

@@ -406,6 +406,8 @@ interface AcpSessionContext {
   readonly threadId: ThreadId;
   /** Done once a stop has closed the session's process scope (`whenStopped`). */
   readonly closed: Deferred.Deferred<void>;
+  /** Extensions generation when this runtime started (`noteExtensionsChanged`). */
+  readonly extensionsGeneration: number;
   session: ProviderSession;
   /** A room's side runtime: read-only, every request declined, its mode never changed. */
   readonly lockdown: "side-answer" | "side-review" | undefined;
@@ -983,6 +985,8 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
       options?.nativeEventLogger === undefined ? nativeEventLogger : undefined;
 
     const sessions = new Map<ThreadId, AcpSessionContext>();
+    /** Monotonic counter bumped when MCP servers, plugins, or skills change from Settings. */
+    let extensionsGeneration = 0;
     /** Each agent process it started, until proven gone (confirmThreadStopped). */
     const processes = yield* makeAgentProcessLedger();
     /**
@@ -1931,6 +1935,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           if (existing && !existing.stopped) {
             yield* stopSessionInternal(existing);
           }
+          const startedExtensionsGeneration = extensionsGeneration;
 
           const pendingApprovals = new Map<ApprovalRequestId, PendingApproval>();
           /**
@@ -3064,6 +3069,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
 
           ctx = {
             threadId: input.threadId,
+            extensionsGeneration: startedExtensionsGeneration,
             session,
             lockdown,
             scope: sessionScope,
@@ -5275,11 +5281,21 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             c.activeTurnId !== undefined && c.session.status === "ready"
               ? ("running" as const)
               : c.session.status;
-          return pendingBackgroundTaskCount > 0
-            ? { ...c.session, status, pendingBackgroundTaskCount }
-            : { ...c.session, status };
+          const extensionsStale =
+            c.lockdown === undefined && c.extensionsGeneration !== extensionsGeneration;
+          return {
+            ...c.session,
+            status,
+            ...(pendingBackgroundTaskCount > 0 ? { pendingBackgroundTaskCount } : {}),
+            ...(extensionsStale ? { extensionsStale: true } : {}),
+          };
         }),
       );
+
+    const noteExtensionsChanged: NonNullable<AcpAdapterShape["noteExtensionsChanged"]> = () =>
+      Effect.sync(() => {
+        extensionsGeneration += 1;
+      });
 
     /** `ProviderAdapterShape.whenStopped`: the stopping session stays in `sessions` until its scope closed. */
     const whenStopped = (threadId: ThreadId): Effect.Effect<void> =>
@@ -5703,6 +5719,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
       hasSession,
       whenStopped,
       stopAll,
+      noteExtensionsChanged,
       noteBeforeStop: processes.beforeStop,
       confirmThreadStopped: processes.confirm,
       listProcesses: processes.owners,

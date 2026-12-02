@@ -2329,6 +2329,7 @@ const make = Effect.gen(function* () {
       // that isn't from outside: the old runtime, and whatever it left
       // running, loses its token.
       const outsideWorkToShed = shedsOutsideWork;
+      const extensionsStale = activeSession?.extensionsStale === true;
 
       if (
         !runtimeModeChanged &&
@@ -2336,7 +2337,8 @@ const make = Effect.gen(function* () {
         !instanceChanged &&
         !shouldRestartForModelChange &&
         !roomToolsMissing &&
-        !outsideWorkToShed
+        !outsideWorkToShed &&
+        !extensionsStale
       ) {
         deferredCheckoutSwitchThreads.delete(threadId);
         deferredAccessRaiseThreads.delete(threadId);
@@ -2360,16 +2362,23 @@ const make = Effect.gen(function* () {
         (runtimeModeChanged && !runtimeModeRaiseWaits) ||
         instanceChanged ||
         shouldRestartForModelChange;
-      // Picking up room tools can wait the same way, and also for a turn in
-      // flight: a goal or access change can get here mid-turn, and restarting
-      // then would cut the turn short. The next turn picks them up. Shedding
-      // outside work waits alike: the turn runs with the agent still marked.
-      const turnInFlight = (projectedSession?.activeTurnId ?? null) !== null;
+      // Picking up room tools or updated MCP/plugin extensions can wait the same
+      // way, and also for a turn in flight: restarting mid-turn would cut the
+      // turn short. The next idle turn picks them up. Shedding outside work
+      // waits alike: the turn runs with the agent still marked.
+      const turnInFlight =
+        (projectedSession?.activeTurnId ?? null) !== null ||
+        (activeSession?.activeTurnId ?? null) !== null ||
+        activeSession?.status === "running";
       if (
-        (cwdChanged || roomToolsMissing || runtimeModeRaiseWaits || outsideWorkToShed) &&
+        (cwdChanged ||
+          roomToolsMissing ||
+          runtimeModeRaiseWaits ||
+          outsideWorkToShed ||
+          extensionsStale) &&
         !restartRequiredBeyondCwd &&
         (pendingBackgroundTaskCount > 0 ||
-          ((roomToolsMissing || outsideWorkToShed) &&
+          ((roomToolsMissing || outsideWorkToShed || extensionsStale) &&
             !cwdChanged &&
             !runtimeModeChanged &&
             turnInFlight))
@@ -2416,7 +2425,9 @@ const make = Effect.gen(function* () {
               ? "model"
               : roomToolsMissing
                 ? "room_tools"
-                : "outside_work";
+                : extensionsStale
+                  ? "extensions"
+                  : "outside_work";
       yield* increment(providerSessionRestartsTotal, {
         provider: preferredProvider,
         reason: restartReason,
@@ -5101,8 +5112,31 @@ const make = Effect.gen(function* () {
       threadModelSelections.get(goalHolderSessionKey) ??
       thread.participants.find((entry) => entry.id === goalHolderId)?.modelSelection ??
       thread.modelSelection;
-    const liveSessions = yield* providerService.listSessions().pipe(Effect.orElseSucceed(() => []));
-    const activeSession = liveSessions.find((entry) => entry.threadId === goalHolderSessionKey);
+    let liveSessions = yield* providerService.listSessions().pipe(Effect.orElseSucceed(() => []));
+    let activeSession = liveSessions.find((entry) => entry.threadId === goalHolderSessionKey);
+    if (
+      activeSession?.extensionsStale === true &&
+      (activeSession.activeTurnId ?? null) === null &&
+      activeSession.status !== "running" &&
+      (activeSession.pendingBackgroundTaskCount ?? 0) === 0
+    ) {
+      const restarted = yield* ensureSessionForThread(threadId, yield* nowIso, {
+        participantId: goalHolderId,
+        modelSelection: goalModelSelection,
+      }).pipe(
+        Effect.as(true),
+        Effect.catch((error) =>
+          Effect.logWarning(
+            "provider command reactor failed to restart stale session before managed goal turn",
+            { threadId, detail: String(error) },
+          ).pipe(Effect.as(false)),
+        ),
+      );
+      if (restarted) {
+        liveSessions = yield* providerService.listSessions().pipe(Effect.orElseSucceed(() => []));
+        activeSession = liveSessions.find((entry) => entry.threadId === goalHolderSessionKey);
+      }
+    }
     const leadContext = yield* leadChatContext(thread, activeSession?.roomTools).pipe(
       Effect.orElseSucceed(() => undefined),
     );

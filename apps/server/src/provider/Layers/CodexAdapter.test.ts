@@ -472,6 +472,16 @@ class FakeCodexRuntime implements CodexSessionRuntimeShape {
 
   renewSignIn = Effect.promise(() => this.renewSignInImpl());
 
+  public readonly reloadMcpServersImpl = vi.fn((): Promise<void> => Promise.resolve(undefined));
+
+  reloadMcpServers = Effect.tryPromise({
+    try: () => this.reloadMcpServersImpl(),
+    catch: (cause) =>
+      CodexErrors.CodexAppServerRequestError.internalError(
+        cause instanceof Error ? cause.message : String(cause),
+      ),
+  });
+
   setGoal = (input: CodexSessionRuntimeSetGoalInput) =>
     Effect.promise(() => this.setGoalImpl(input));
 
@@ -3616,4 +3626,64 @@ it.effect("flushes managed native logs when the adapter layer shuts down", () =>
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
   }),
+);
+
+it.effect(
+  "noteExtensionsChanged reloads MCP servers on live Codex sessions before the next turn and retries after failure",
+  () =>
+    Effect.gen(function* () {
+      const runtimeFactory = makeRuntimeFactory();
+      const layer = Layer.effect(
+        CodexAdapter,
+        Effect.gen(function* () {
+          const codexConfig = decodeCodexSettings({});
+          return yield* makeCodexAdapter(codexConfig, {
+            makeRuntime: runtimeFactory.factory,
+          });
+        }),
+      ).pipe(
+        Layer.provideMerge(ServerConfig.layerTest(process.cwd(), process.cwd())),
+        Layer.provideMerge(ServerSettingsService.layerTest()),
+        Layer.provideMerge(providerSessionDirectoryTestLayer),
+        Layer.provideMerge(NodeServices.layer),
+      );
+
+      yield* Effect.gen(function* () {
+        const adapter = yield* CodexAdapter;
+        const threadId = asThreadId("thread-mcp-reload");
+        yield* adapter.startSession({
+          provider: ProviderDriverKind.make("codex"),
+          threadId,
+          runtimeMode: "full-access",
+        });
+
+        const runtime = runtimeFactory.lastRuntime;
+        assert.ok(runtime);
+
+        // No reload before noteExtensionsChanged is called.
+        yield* adapter.sendTurn({ threadId, input: "first turn", attachments: [] });
+        assert.equal(runtime.reloadMcpServersImpl.mock.calls.length, 0);
+
+        // After noteExtensionsChanged, a failed reload logs and keeps the turn going, then retries on the next turn.
+        yield* adapter.noteExtensionsChanged!();
+        runtime.reloadMcpServersImpl.mockRejectedValueOnce(new Error("temporary reload error"));
+        yield* adapter.sendTurn({ threadId, input: "second turn", attachments: [] });
+        assert.equal(runtime.reloadMcpServersImpl.mock.calls.length, 1);
+
+        // Retry succeeds and clears staleness so a subsequent turn does not reload again.
+        yield* adapter.sendTurn({ threadId, input: "third turn", attachments: [] });
+        assert.equal(runtime.reloadMcpServersImpl.mock.calls.length, 2);
+
+        yield* adapter.sendTurn({ threadId, input: "fourth turn", attachments: [] });
+        assert.equal(runtime.reloadMcpServersImpl.mock.calls.length, 2);
+
+        // startReview also reloads stale MCP servers before running.
+        yield* adapter.noteExtensionsChanged!();
+        yield* adapter.startReview!({
+          threadId,
+          target: { type: "uncommittedChanges" },
+        });
+        assert.equal(runtime.reloadMcpServersImpl.mock.calls.length, 3);
+      }).pipe(Effect.provide(layer));
+    }),
 );

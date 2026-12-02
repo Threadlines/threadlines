@@ -1523,6 +1523,78 @@ it.effect(
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.effect(
+  "noteExtensionsChanged retires waiting early sessions without blocking future early starts",
+  () =>
+    Effect.gen(function* () {
+      const codex = makeFakeCodexAdapter();
+      let noted = 0;
+      const codexWithNotes = {
+        ...codex.adapter,
+        noteExtensionsChanged: () =>
+          Effect.sync(() => {
+            noted += 1;
+          }),
+      };
+      const registry = makeAdapterRegistryMock({
+        [ProviderDriverKind.make("codex")]: codexWithNotes,
+      });
+      const runtimeRepositoryLayer = ProviderSessionRuntimeRepositoryLive.pipe(
+        Layer.provide(SqlitePersistenceMemory),
+      );
+      const directoryLayer = ProviderSessionDirectoryLive.pipe(
+        Layer.provide(runtimeRepositoryLayer),
+      );
+      const layer = makeProviderServiceWithScrubber().pipe(
+        Layer.provide(ThreadSessionAdmissionPermissive),
+        Layer.provide(Layer.succeed(ProviderAdapterRegistry, registry)),
+        Layer.provide(directoryLayer),
+        Layer.provide(defaultServerSettingsLayer),
+        Layer.provide(
+          Layer.succeed(AnalyticsService, {
+            record: () => Effect.void,
+            flush: Effect.void,
+          }),
+        ),
+        Layer.provide(Layer.succeed(ProviderEventLoggers, NoOpProviderEventLoggers)),
+      );
+
+      yield* Effect.gen(function* () {
+        const provider = yield* ProviderService;
+        const threadId = asThreadId("thread-early-ext");
+        const nextThreadId = asThreadId("thread-early-ext-2");
+        const earlyInput = (id: ThreadId) => ({
+          threadId: id,
+          provider: ProviderDriverKind.make("codex"),
+          providerInstanceId: codexInstanceId,
+          cwd: "/tmp/early-ext",
+          runtimeMode: "full-access" as const,
+        });
+
+        assert.equal(yield* provider.startEarlySession(threadId, earlyInput(threadId)), "started");
+        yield* advanceTestClock(10);
+        assert.equal(yield* provider.isEarlySession(threadId), true);
+
+        yield* provider.noteExtensionsChanged({
+          providerInstanceId: codexInstanceId,
+        });
+
+        assert.equal(noted, 1);
+        assert.equal(codex.stopSession.mock.calls.length, 1);
+        assert.equal(
+          (yield* provider.listSessions()).some((entry) => entry.threadId === threadId),
+          false,
+        );
+
+        // Future early starts in the same checkout must NOT be blocked.
+        assert.equal(
+          yield* provider.startEarlySession(nextThreadId, earlyInput(nextThreadId)),
+          "started",
+        );
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect("ProviderServiceLive keeps persisted resumable sessions on startup", () =>
   Effect.gen(function* () {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "t3-provider-service-"));

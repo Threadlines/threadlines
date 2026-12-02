@@ -8610,4 +8610,130 @@ describe("ExtensionsSettingsPanel multi-provider support", () => {
       );
     });
   });
+
+  it("validates MCP header rows, reloads only the toggled provider on MCP switch toggle, and keeps dialog drafts across refreshes", async () => {
+    useStore.getState().syncServerShellSnapshot(
+      {
+        snapshotSequence: 2,
+        projects: [],
+        threads: [],
+        updatedAt: "2026-01-01T00:00:01.000Z",
+      },
+      envId,
+    );
+    setServerConfigSnapshot({
+      ...createBaseServerConfig(),
+      cwd: "/tmp/mcp-validation-workspace",
+      providers: [
+        { ...createOutdatedProvider("codex"), displayName: "Codex" },
+        { ...createOutdatedProvider("antigravity"), displayName: "Antigravity" },
+      ],
+    });
+
+    const getExtensions = vi.fn(async () => ({
+      generatedAt: new Date().toISOString(),
+      instructionFiles: [],
+      providers: [
+        {
+          instanceId: ProviderInstanceId.make("antigravity"),
+          driver: ProviderDriverKind.make("antigravity"),
+          displayName: "Antigravity",
+          status: "ready" as const,
+          capabilities: {
+            plugins: true,
+            mcpServers: true,
+            mcpServerManage: true,
+            pluginSourceInstall: true,
+            skillCreate: true,
+          },
+          plugins: [],
+          marketplaces: [],
+          skills: [],
+          mcpServers: [
+            {
+              name: "posthog",
+              origin: { kind: "user" as const },
+              transport: "oauth (mcp-remote)",
+              status: "Needs auth",
+              authStatus: "Not logged in",
+              enabled: true,
+              canToggle: true,
+              canEdit: true,
+              config: { mode: "oauth" as const, url: "https://mcp.posthog.com/mcp" },
+            },
+          ],
+          mcpServersStatus: "ready" as const,
+          apps: [],
+        },
+      ],
+    }));
+    const setExtensionMcpServerEnabled = vi.fn(async () => ({ effectiveEnabled: false }));
+    const saveExtensionMcpServer = vi.fn(async () => ({
+      name: "posthog",
+      configPath: "/tmp/mcp_config.json",
+    }));
+
+    __setEnvironmentApiOverrideForTests(envId, {
+      providers: {
+        getExtensions,
+        setExtensionMcpServerEnabled,
+        saveExtensionMcpServer,
+      },
+    } as unknown as EnvironmentApi);
+
+    await renderWithTestRouter(
+      <TestAppProviders>
+        <ExtensionsSettingsPanel />
+      </TestAppProviders>,
+    );
+
+    await page.getByRole("tab", { name: /Plugins/i }).click();
+    await expect.element(page.getByText("posthog", { exact: true })).toBeInTheDocument();
+
+    // Toggling an Antigravity MCP switch reloads only the antigravity provider, not all providers.
+    getExtensions.mockClear();
+    await page.getByRole("switch", { name: "Disable posthog" }).click();
+    await vi.waitFor(() => {
+      expect(setExtensionMcpServerEnabled).toHaveBeenCalledWith(
+        expect.objectContaining({
+          providerInstanceId: ProviderInstanceId.make("antigravity"),
+          serverName: "posthog",
+          enabled: false,
+        }),
+      );
+      expect(getExtensions).toHaveBeenCalledWith(
+        expect.objectContaining({
+          providerInstanceId: ProviderInstanceId.make("antigravity"),
+          includeMcpServers: true,
+        }),
+      );
+    });
+
+    // Opening Add connection and entering a header with a blank value shows a validation error instead of silently dropping it.
+    await page.getByRole("button", { name: "Add connection" }).click();
+    const nameInput = page.getByPlaceholder("posthog", { exact: true });
+    await nameInput.fill("my-api");
+    await page
+      .getByPlaceholder("https://mcp.posthog.com/mcp", { exact: true })
+      .fill("https://api.example.com/mcp");
+
+    // A background config update with a fresh providers array must not wipe the open draft.
+    setServerConfigSnapshot({
+      ...createBaseServerConfig(),
+      cwd: "/tmp/mcp-validation-workspace",
+      providers: [
+        { ...createOutdatedProvider("codex"), displayName: "Codex" },
+        { ...createOutdatedProvider("antigravity"), displayName: "Antigravity" },
+      ],
+    });
+    await expect.element(nameInput).toHaveValue("my-api");
+
+    await page.getByRole("button", { name: "Add", exact: true }).click();
+    await page.getByLabelText("HTTP headers name").fill("Authorization");
+    await page.getByRole("button", { name: "Add connection" }).last().click();
+    await expect
+      .element(page.getByText('Enter a value for HTTP header "Authorization", or remove the row.'))
+      .toBeInTheDocument();
+    expect(saveExtensionMcpServer).not.toHaveBeenCalled();
+  });
 });

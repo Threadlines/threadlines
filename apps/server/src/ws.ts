@@ -1113,6 +1113,7 @@ const ProviderExtensionsRpcLayer = WsProviderExtensionsRpcGroup.toLayer(
               request: input,
               settings,
               stateDir: config.stateDir,
+              onCompleted: () => noteExtensionsChanged(input),
             });
           }),
           { "rpc.aggregate": "server" },
@@ -1128,7 +1129,9 @@ const ProviderExtensionsRpcLayer = WsProviderExtensionsRpcGroup.toLayer(
           WS_METHODS.serverReloadProviderExtensionMcpServers,
           Effect.gen(function* () {
             const settings = yield* loadProviderExtensionSettings;
-            return yield* reloadProviderExtensionMcpServers({ request: input, settings });
+            return yield* reloadProviderExtensionMcpServers({ request: input, settings }).pipe(
+              Effect.tap(() => noteExtensionsChanged(input)),
+            );
           }),
           { "rpc.aggregate": "server" },
         ),

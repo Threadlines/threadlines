@@ -420,6 +420,8 @@ export interface CodexSessionRuntimeShape {
   readonly listMcpServerTools: (
     server: string,
   ) => Effect.Effect<EffectCodexSchema.V2ListMcpServerStatusResponse, CodexSessionRuntimeError>;
+  /** Reloads configured MCP servers on this live app-server process. */
+  readonly reloadMcpServers: Effect.Effect<void, CodexSessionRuntimeError>;
   /**
    * Have this runtime's own auth manager refresh the sign-in (managed auth:
    * it rewrites `auth.json` and serializes against its own refreshes). A
@@ -3405,6 +3407,10 @@ const makeCodexSessionRuntimeIn = (
       renewSignIn: withCodexRequestTimeout(
         "renew the Codex sign-in",
         client.request("account/read", { refreshToken: true }),
+      ).pipe(Effect.asVoid),
+      reloadMcpServers: withCodexRequestTimeout(
+        "reload Codex MCP servers",
+        client.request("config/mcpServer/reload", undefined),
       ).pipe(Effect.asVoid),
       compactContext: Effect.gen(function* () {
         const providerThreadId = yield* readProviderThreadId;

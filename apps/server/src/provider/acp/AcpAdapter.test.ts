@@ -2659,3 +2659,48 @@ it.effect(
       ),
     ),
 );
+
+it.effect("noteExtensionsChanged marks live ACP sessions stale until restarted", () =>
+  Effect.gen(function* () {
+    const wrapperPath = yield* Effect.promise(() => makeMockAgentWrapper());
+    const adapter = yield* makeAcpAdapter(
+      CURSOR_ACP_DESCRIPTOR,
+      decodeCursorSettings({ enabled: true, binaryPath: wrapperPath }),
+    );
+    const threadId = ThreadId.make("acp-extensions-stale-thread");
+
+    yield* adapter.startSession({
+      provider: ProviderDriverKind.make("cursor"),
+      threadId,
+      cwd: process.cwd(),
+      runtimeMode: "full-access",
+    });
+
+    const before = (yield* adapter.listSessions()).find((s) => s.threadId === threadId);
+    assert.isUndefined(before?.extensionsStale);
+
+    yield* adapter.noteExtensionsChanged!();
+    const afterChange = (yield* adapter.listSessions()).find((s) => s.threadId === threadId);
+    assert.equal(afterChange?.extensionsStale, true);
+
+    // Restarting with resume clears staleness.
+    yield* adapter.startSession({
+      provider: ProviderDriverKind.make("cursor"),
+      threadId,
+      cwd: process.cwd(),
+      runtimeMode: "full-access",
+      resumeCursor: afterChange?.resumeCursor,
+    });
+    const afterRestart = (yield* adapter.listSessions()).find((s) => s.threadId === threadId);
+    assert.isUndefined(afterRestart?.extensionsStale);
+
+    yield* adapter.stopSession(threadId);
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(
+      ServerConfig.layerTest(process.cwd(), {
+        prefix: "threadlines-acp-extensions-stale-test-",
+      }).pipe(Layer.provideMerge(NodeServices.layer)),
+    ),
+  ),
+);

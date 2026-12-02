@@ -1776,13 +1776,14 @@ function ExtensionDetailDialog({
       });
       // The browser prompt opens where the user is sitting, not on the machine
       // running the provider, so this stays a local-shell call.
-      if (result.authorizationUrl) {
-        await ensureLocalApi().shell.openExternal(result.authorizationUrl);
+      let openedAuthorizationUrl = result.authorizationUrl ?? null;
+      if (openedAuthorizationUrl) {
+        await ensureLocalApi().shell.openExternal(openedAuthorizationUrl);
       }
       const pollId = pollRef.current + 1;
       pollRef.current = pollId;
       setActionOutput(
-        result.authorizationUrl
+        openedAuthorizationUrl
           ? `Opened OAuth for ${item.server.name}.\n\nFallback:\n${result.terminalCommand}`
           : `Started login for ${item.server.name}. Complete the browser prompt if one opens.\n\nFallback:\n${result.terminalCommand}`,
       );
@@ -1794,6 +1795,10 @@ function ExtensionDetailDialog({
         const status = await providers.getExtensionOperationStatus({
           operationId: result.operationId,
         });
+        if (!openedAuthorizationUrl && status.authorizationUrl) {
+          openedAuthorizationUrl = status.authorizationUrl;
+          await ensureLocalApi().shell.openExternal(openedAuthorizationUrl);
+        }
         setActionOutput(
           `${status.message ?? status.status}\n\nFallback:\n${result.terminalCommand}`,
         );
@@ -5314,6 +5319,7 @@ export function ExtensionsSettingsPanel() {
   const pendingSelectMcpRef = useRef<{
     readonly providerInstanceId: string;
     readonly serverName: string;
+    readonly afterGeneratedAt?: string | undefined;
   } | null>(null);
   const [actionHistoryByItem, setActionHistoryByItem] = useState<
     Record<string, ExtensionActionHistoryEntry>
@@ -5822,7 +5828,10 @@ export function ExtensionsSettingsPanel() {
           serverName: item.server.configuredName ?? item.server.name,
           enabled: nextEnabled,
         });
-        await refresh({ invalidateCache: true, includeMcpServers: true });
+        await refreshAfterMutation({
+          providerInstanceId: String(item.provider.instanceId),
+          affectsConnections: true,
+        });
       } catch (toggleError) {
         toastManager.add(
           failureNotice({
@@ -5834,17 +5843,24 @@ export function ExtensionsSettingsPanel() {
         setBusyMcpKey((current) => (current === busyKey ? null : current));
       }
     },
-    [cwd, refresh, scopeEnvironmentId],
+    [cwd, refreshAfterMutation, scopeEnvironmentId],
   );
   useEffect(() => {
     const pending = pendingSelectMcpRef.current;
     if (!pending || !inventory) return;
+    if (
+      pending.afterGeneratedAt !== undefined &&
+      inventory.generatedAt === pending.afterGeneratedAt
+    ) {
+      return;
+    }
     const provider = inventory.providers.find(
       (entry) => String(entry.instanceId) === pending.providerInstanceId,
     );
-    const server = provider?.mcpServers.find((entry) => entry.name === pending.serverName);
-    if (provider && server) {
-      pendingSelectMcpRef.current = null;
+    if (!provider) return;
+    pendingSelectMcpRef.current = null;
+    const server = provider.mcpServers.find((entry) => entry.name === pending.serverName);
+    if (server) {
       setSelectedItem(mcpExtensionItem(provider, server));
     }
   }, [inventory]);
@@ -6698,6 +6714,7 @@ export function ExtensionsSettingsPanel() {
               pendingSelectMcpRef.current = {
                 providerInstanceId: saved.providerInstanceId,
                 serverName: saved.serverName,
+                afterGeneratedAt: inventory?.generatedAt,
               };
             }
             await refreshAfterMutation({

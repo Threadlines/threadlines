@@ -422,7 +422,16 @@ function detectMcpRemoteEntry(
     ? rawEntry.args.filter((value): value is string => typeof value === "string")
     : [];
   const baseCommand = basename(command).toLowerCase();
-  const isNpx = baseCommand === "npx" || baseCommand === "npx.cmd" || baseCommand === "npx.exe";
+  const isPackageRunner =
+    baseCommand === "npx" ||
+    baseCommand === "npx.cmd" ||
+    baseCommand === "npx.exe" ||
+    baseCommand === "pnpx" ||
+    baseCommand === "pnpx.cmd" ||
+    baseCommand === "pnpx.exe" ||
+    baseCommand === "bunx" ||
+    baseCommand === "bunx.cmd" ||
+    baseCommand === "bunx.exe";
   const isDirectMcpRemote =
     baseCommand === "mcp-remote" ||
     baseCommand === "mcp-remote.cmd" ||
@@ -431,7 +440,7 @@ function detectMcpRemoteEntry(
   let urlIndex = -1;
   if (isDirectMcpRemote) {
     urlIndex = args.findIndex((arg) => /^https?:\/\//i.test(arg.trim()));
-  } else if (isNpx) {
+  } else if (isPackageRunner) {
     const pkgIndex = args.findIndex((arg) => {
       const cleaned = arg.trim();
       return cleaned === "mcp-remote" || cleaned.startsWith("mcp-remote@");
@@ -454,8 +463,10 @@ function detectMcpRemoteEntry(
     ...(runtimeEnv ?? {}),
     ...entryEnv,
   };
+  const resolvedEntryHeaders: Record<string, string> = {};
   const expandedHeaders: Record<string, string> = {};
   for (const [key, value] of Object.entries(parsed.headers)) {
+    resolvedEntryHeaders[key] = substituteMcpRemoteEnvVars(value, entryEnv);
     expandedHeaders[key] = substituteMcpRemoteEnvVars(value, mergedEnv);
   }
   // Always isolate OAuth credential storage inside the active Antigravity profile rather than
@@ -463,7 +474,7 @@ function detectMcpRemoteEntry(
   const authDir = antigravityProfileMcpRemoteAuthDir(profileDir);
   return {
     url,
-    headers: parsed.headers,
+    headers: resolvedEntryHeaders,
     authDir,
     urlHash: mcpRemoteServerUrlHash(url, expandedHeaders, {
       authorizeResource: parsed.authorizeResource,
@@ -556,6 +567,59 @@ export async function hasAntigravityMcpRemoteTokens(
     }
   }
   return false;
+}
+
+export interface AntigravityMcpRemoteCredentialBackup {
+  readonly urlHash: string;
+  readonly files: ReadonlyArray<{
+    readonly path: string;
+    readonly content: Buffer;
+  }>;
+}
+
+/** Captures existing `mcp-remote` credential files for `urlHash` so a failed re-auth can restore them. */
+export async function snapshotAntigravityMcpRemoteCredentials(
+  profileDir: string,
+  urlHash: string,
+): Promise<AntigravityMcpRemoteCredentialBackup> {
+  const dirs = await listSafeMcpRemoteAuthDirs(profileDir);
+  const prefix = `${urlHash}_`;
+  const files: Array<{ readonly path: string; readonly content: Buffer }> = [];
+  for (const dir of dirs) {
+    const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      if (!entry.isSymbolicLink() && entry.isFile() && entry.name.startsWith(prefix)) {
+        const filePath = join(dir, entry.name);
+        const content = await readRegularFile(filePath, {
+          maxBytes: 128 * 1024,
+          followLink: false,
+        });
+        if (content) {
+          files.push({ path: filePath, content });
+        }
+      }
+    }
+  }
+  return { urlHash, files };
+}
+
+/** Restores a credential snapshot captured before re-auth when the new flow did not complete. */
+export async function restoreAntigravityMcpRemoteCredentials(
+  profileDir: string,
+  backup: AntigravityMcpRemoteCredentialBackup,
+): Promise<void> {
+  if (backup.files.length === 0) return;
+  const realAuthDir = await resolveSafeProfileMcpRemoteAuthDir(profileDir);
+  if (!realAuthDir) return;
+  await clearAntigravityMcpRemoteCredentials(profileDir, backup.urlHash);
+  for (const file of backup.files) {
+    if (!isInside(realAuthDir, file.path)) continue;
+    const parent = dirname(file.path);
+    await fs.mkdir(parent, { recursive: true, mode: 0o700 }).catch(() => undefined);
+    const lstat = await fs.lstat(file.path).catch(() => null);
+    if (lstat?.isSymbolicLink()) continue;
+    await fs.writeFile(file.path, file.content, { mode: 0o600 }).catch(() => undefined);
+  }
 }
 
 /** Removes cached `mcp-remote` token and client registration files for `urlHash` inside `profileDir`. */
@@ -2282,7 +2346,9 @@ function parseAntigravityMcpConfigEntry(input: {
           ...(timeoutSeconds !== undefined ? { timeoutSeconds } : {}),
         }
       : undefined;
-    const detail = command ? [command, ...args].join(" ") : undefined;
+    const detail = command
+      ? [command, ...redactMcpRemoteArgsForDisplay(args)].join(" ")
+      : undefined;
     return {
       name: input.name,
       ...(input.configuredName && input.configuredName !== input.name
@@ -2404,6 +2470,29 @@ export async function listAntigravityMcpServers(input: {
   };
 }
 
+const VALID_HTTP_HEADER_NAME_PATTERN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const VALID_MCP_REMOTE_HEADER_NAME_PATTERN = /^[A-Za-z0-9_-]+$/;
+
+function validateHttpHeaders(
+  headers: Readonly<Record<string, string>>,
+  mode: "http" | "oauth" = "http",
+): void {
+  const pattern =
+    mode === "oauth" ? VALID_MCP_REMOTE_HEADER_NAME_PATTERN : VALID_HTTP_HEADER_NAME_PATTERN;
+  for (const [key, value] of Object.entries(headers)) {
+    if (!pattern.test(key)) {
+      throw new Error(
+        mode === "oauth"
+          ? `Invalid OAuth HTTP header name: "${key}". Use only letters, digits, hyphens, and underscores.`
+          : `Invalid HTTP header name: "${key}".`,
+      );
+    }
+    if (/[\r\n]/.test(value)) {
+      throw new Error(`HTTP header "${key}" cannot contain newlines.`);
+    }
+  }
+}
+
 function validateHttpUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim();
   let parsed: URL;
@@ -2494,14 +2583,21 @@ export async function saveAntigravityMcpServer(input: {
       ? { ...doc.mcpServers }
       : {};
 
-    const hasOwnName = Object.prototype.hasOwnProperty.call(mcpServers, name);
-    if (!previousName && hasOwnName) {
-      throw new Error(`An MCP server named "${name}" already exists.`);
-    }
-    if (previousName && previousName !== name && hasOwnName) {
-      throw new Error(`An MCP server named "${name}" already exists.`);
+    const lowerName = name.toLowerCase();
+    const conflictingName = Object.keys(mcpServers).find(
+      (existingKey) => existingKey.toLowerCase() === lowerName && existingKey !== previousName,
+    );
+    if (conflictingName !== undefined) {
+      throw new Error(`An MCP server named "${conflictingName}" already exists.`);
     }
 
+    if (
+      previousName &&
+      (!Object.prototype.hasOwnProperty.call(mcpServers, previousName) ||
+        !isRecord(mcpServers[previousName]))
+    ) {
+      throw new Error(`MCP server "${previousName}" was not found in this Antigravity profile.`);
+    }
     const existingEntry =
       previousName && isRecord(mcpServers[previousName]) ? mcpServers[previousName] : null;
     const previousRemote = existingEntry
@@ -2542,12 +2638,17 @@ export async function saveAntigravityMcpServer(input: {
       };
     } else if (input.request.mode === "http") {
       const url = validateHttpUrl(input.request.url ?? "");
-      const existingHeaders = existingEntry ? extractStringRecord(existingEntry.headers) : {};
+      const existingHeaders = previousRemote
+        ? previousRemote.headers
+        : existingEntry
+          ? extractStringRecord(existingEntry.headers)
+          : {};
       const mergedHeaders = mergeSecretMap({
         existing: existingHeaders,
         keepKeys: input.request.keepHeaderKeys,
         updates: input.request.headers,
       });
+      validateHttpHeaders(mergedHeaders, "http");
       nextEntry = {
         serverUrl: url,
         ...(Object.keys(mergedHeaders).length > 0 ? { headers: mergedHeaders } : {}),
@@ -2570,17 +2671,29 @@ export async function saveAntigravityMcpServer(input: {
         keepKeys: input.request.keepHeaderKeys,
         updates: input.request.headers,
       });
+      validateHttpHeaders(mergedHeaders, "oauth");
       const authDir = await resolveSafeProfileMcpRemoteAuthDir(input.profileDir, { create: true });
-      const headerArgs = Object.entries(mergedHeaders).flatMap(([key, value]) => [
-        "--header",
-        `${key}: ${value}`,
-      ]);
+      const env: Record<string, string> = {
+        MCP_REMOTE_CONFIG_DIR: authDir!,
+      };
+      const headerArgs: Array<string> = [];
+      let headerEnvIndex = 0;
+      for (const [key, value] of Object.entries(mergedHeaders)) {
+        // Keep header secrets in env vars instead of process argv (`ps`).
+        // Leave user-authored `${VAR}` references verbatim so mcp-remote expands them directly.
+        if (value.includes("${")) {
+          headerArgs.push("--header", `${key}: ${value}`);
+        } else {
+          const envKey = `THREADLINES_MCP_HEADER_${headerEnvIndex}`;
+          headerEnvIndex += 1;
+          env[envKey] = value;
+          headerArgs.push("--header", `${key}: \${${envKey}}`);
+        }
+      }
       nextEntry = {
         command: "npx",
         args: ["-y", "mcp-remote", url, ...headerArgs],
-        env: {
-          MCP_REMOTE_CONFIG_DIR: authDir!,
-        },
+        env,
         ...(timeoutSeconds !== undefined ? { timeoutSeconds } : {}),
         disabled: !enabled,
       };

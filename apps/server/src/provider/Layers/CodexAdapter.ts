@@ -724,6 +724,8 @@ interface CodexAdapterSessionContext {
   stopped: boolean;
   /** A room's side answer: never asked to act for the user's own Codex. */
   readonly lockdown: boolean;
+  /** Last extension generation applied on this live app-server process. */
+  extensionsGeneration: number;
   readonly turnProgress: CodexTurnProgress;
   readonly suggestions: CodexSuggestionState;
 }
@@ -3305,6 +3307,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     options?.nativeEventLogger === undefined ? nativeEventLogger : undefined;
   const runtimeEventQueue = yield* Queue.unbounded<ProviderRuntimeEvent>();
   const sessions = new Map<ThreadId, CodexAdapterSessionContext>();
+  /** Monotonic counter bumped when MCP servers or plugins change from Settings. */
+  let extensionsGeneration = 0;
   /** Each app-server it started, until proven gone (confirmThreadStopped). */
   const processes = yield* makeAgentProcessLedger();
   /**
@@ -3372,6 +3376,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         if (existing && !existing.stopped) {
           yield* Effect.suspend(() => stopSessionInternal(existing));
         }
+        const startedExtensionsGeneration = extensionsGeneration;
 
         const serviceTier = resolveCodexAppServerServiceTier(input.modelSelection, {
           instanceId: boundInstanceId,
@@ -3708,6 +3713,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               : undefined,
           stopped: false,
           lockdown: input.lockdown !== undefined,
+          extensionsGeneration: startedExtensionsGeneration,
           turnProgress,
           suggestions,
         });
@@ -3767,6 +3773,30 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     };
   });
 
+  // Reload MCP servers in-session when Settings changed them after this
+  // app-server started. Best-effort: on failure, keep the old generation so
+  // the next request retries without blocking this turn.
+  const reloadMcpServersIfStale = (session: CodexAdapterSessionContext) =>
+    Effect.gen(function* () {
+      if (session.lockdown || session.extensionsGeneration === extensionsGeneration) {
+        return;
+      }
+      const targetGeneration = extensionsGeneration;
+      yield* session.runtime.reloadMcpServers.pipe(
+        Effect.tap(() =>
+          Effect.sync(() => {
+            session.extensionsGeneration = targetGeneration;
+          }),
+        ),
+        Effect.catch((error) =>
+          Effect.logWarning("codex adapter failed to reload MCP servers in-session", {
+            threadId: session.threadId,
+            error: error.message,
+          }),
+        ),
+      );
+    });
+
   const sendTurn: CodexAdapterShape["sendTurn"] = Effect.fn("sendTurn")(function* (input) {
     const codexAttachments = yield* Effect.forEach(
       input.attachments ?? [],
@@ -3775,6 +3805,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     );
 
     const session = yield* requireSession(input.threadId);
+    yield* reloadMcpServersIfStale(session);
     // The last turn's suggestion is moot once another message goes.
     yield* dropSuggestion(session.suggestions);
     // Cross-driver handoff: lead the first turn with the rendered seed, then
@@ -3888,6 +3919,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
   const startReview: NonNullable<CodexAdapterShape["startReview"]> = Effect.fn("startReview")(
     function* (input: ProviderStartReviewInput) {
       const session = yield* requireSession(input.threadId);
+      yield* reloadMcpServersIfStale(session);
       return yield* session.runtime
         .startReview({
           target: input.target,
@@ -3986,6 +4018,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
 
   const readMcpResource: NonNullable<CodexAdapterShape["readMcpResource"]> = (threadId, input) =>
     requireSession(threadId).pipe(
+      Effect.tap(reloadMcpServersIfStale),
       Effect.flatMap((session) => session.runtime.readMcpResource(input)),
       Effect.map((response) =>
         response.contents.map((content) => ({
@@ -4001,6 +4034,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
 
   const callMcpTool: NonNullable<CodexAdapterShape["callMcpTool"]> = (threadId, input) =>
     requireSession(threadId).pipe(
+      Effect.tap(reloadMcpServersIfStale),
       Effect.flatMap((session) =>
         session.runtime.callMcpTool({
           server: input.server,
@@ -4022,6 +4056,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
 
   const readMcpToolUi: NonNullable<CodexAdapterShape["readMcpToolUi"]> = (threadId, input) =>
     requireSession(threadId).pipe(
+      Effect.tap(reloadMcpServersIfStale),
       Effect.flatMap((session) => session.runtime.listMcpServerTools(input.server)),
       Effect.map((response) => {
         const server = response.data.find((entry) => entry.name === input.server);
@@ -4149,6 +4184,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         ...(code ? { code } : {}),
       });
     const context = yield* requireSession(threadId);
+    yield* reloadMcpServersIfStale(context);
     const candidate = yield* authorizeSubagentThread(context, threadId, input.agentId, {
       requestError,
       parentThreadDetail: "Send to the parent thread through the composer instead.",
@@ -4657,6 +4693,11 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
       }
     });
 
+  const noteExtensionsChanged: NonNullable<CodexAdapterShape["noteExtensionsChanged"]> = () =>
+    Effect.sync(() => {
+      extensionsGeneration += 1;
+    });
+
   yield* Effect.acquireRelease(Effect.void, () =>
     stopAll().pipe(
       Effect.andThen(Queue.shutdown(runtimeEventQueue)),
@@ -4706,6 +4747,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     listSessions,
     hasSession,
     stopAll,
+    noteExtensionsChanged,
     // The home this instance's own sessions live in, found as its runtime finds it.
     exportNativeSession: ({ resumeCursor }) =>
       exportCodexNativeSession({
