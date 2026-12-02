@@ -16,11 +16,13 @@ import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 
 import { ServerConfig } from "./config.ts";
+import { ComputerLinkRepository } from "./links/ComputerLinkRepository.ts";
 import {
   OrchestrationEngineService,
   type OrchestrationEngineShape,
 } from "./orchestration/Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "./orchestration/Services/ProjectionSnapshotQuery.ts";
+import { RelayDeviceRepository } from "./relay/RelayDeviceRepository.ts";
 import { ServerSettingsService } from "./serverSettings.ts";
 import { AnalyticsService } from "./telemetry/Services/AnalyticsService.ts";
 import { ThemeLibrary } from "./themes/ThemeLibrary.ts";
@@ -201,6 +203,17 @@ it.effect("recordStartupHeartbeat includes feature adoption counts and flags", (
             },
           }),
           Layer.mock(ThemeLibrary)({ snapshot: Effect.succeed({ entries: [] }) }),
+          Layer.mock(ComputerLinkRepository)({
+            list: Effect.succeed([{ state: "active" } as never, { state: "revoked" } as never]),
+          }),
+          Layer.mock(RelayDeviceRepository)({
+            listDevices: Effect.succeed([
+              { state: "active", grant: "client", kind: "phone", label: "Will's iPhone" } as never,
+              { state: "active", grant: "client", kind: "browser", label: "Work Chrome" } as never,
+              { state: "revoked", grant: "client", kind: "phone", label: "Old iPhone" } as never,
+              { state: "active", grant: "peer", kind: "computer", label: "Mac mini" } as never,
+            ]),
+          }),
         ),
       ),
     );
@@ -219,6 +232,13 @@ it.effect("recordStartupHeartbeat includes feature adoption counts and flags", (
         devicesEnabled: true,
         agentDeviceAccess: true,
         continueAfterRestart: false,
+        linkedComputerCount: 1,
+        pairedDeviceCount: 2,
+        pairedPhoneCount: 1,
+        pairedTabletCount: 0,
+        pairedBrowserCount: 1,
+        pairedComputerClientCount: 0,
+        inboundLinkedComputerCount: 1,
       },
     });
   }),

@@ -29,6 +29,7 @@ import type {
   ProviderExtensionMcpServerSaveInput,
   ProviderExtensionMcpServerSaveResult,
   ProviderExtensionMcpTool,
+  ProviderExtensionOverrideMode,
   ProviderExtensionPlugin,
   ProviderExtensionPluginComponent,
   ProviderExtensionPluginDetail,
@@ -41,6 +42,14 @@ import { makeHttpsFetch } from "../managedRuntime/HttpsFetch.ts";
 import type { DownloadFetch } from "../managedRuntime/VerifiedDownload.ts";
 import { readRegularFile } from "./AntigravityFileReads.ts";
 import { antigravityAgentDir } from "./AntigravityProfile.ts";
+import {
+  parseJsoncObject,
+  readAntigravityProjectOverrides,
+  setAntigravityProjectPluginOverride,
+  stripJsoncAndBom,
+} from "./AntigravityProjectOverrides.ts";
+
+export { parseJsoncObject, stripJsoncAndBom };
 import { antigravityAssetKey } from "./AntigravityRelease.ts";
 
 export interface AntigravityMarketplaceSpec {
@@ -174,99 +183,6 @@ function normalizePluginDirName(rawId: string): string {
   const trimmed = rawId.trim();
   const atIndex = trimmed.indexOf("@");
   return atIndex > 0 ? trimmed.slice(0, atIndex).trim() : trimmed;
-}
-
-/**
- * Strips a UTF-8 BOM, JSONC comments (`//` and `/* ... *\/`), and trailing commas
- * outside JSON string literals so configs written by Antigravity or users parse cleanly.
- */
-export function stripJsoncAndBom(raw: string): string {
-  const text = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
-  let withoutComments = "";
-  let inString = false;
-  let escaped = false;
-  let i = 0;
-  while (i < text.length) {
-    const ch = text[i]!;
-    const next = text[i + 1];
-    if (inString) {
-      withoutComments += ch;
-      if (escaped) {
-        escaped = false;
-      } else if (ch === "\\") {
-        escaped = true;
-      } else if (ch === '"') {
-        inString = false;
-      }
-      i += 1;
-      continue;
-    }
-    if (ch === '"') {
-      inString = true;
-      withoutComments += ch;
-      i += 1;
-      continue;
-    }
-    if (ch === "/" && next === "/") {
-      i += 2;
-      while (i < text.length && text[i] !== "\n") i += 1;
-      continue;
-    }
-    if (ch === "/" && next === "*") {
-      i += 2;
-      while (i + 1 < text.length && !(text[i] === "*" && text[i + 1] === "/")) i += 1;
-      i += 2;
-      continue;
-    }
-    withoutComments += ch;
-    i += 1;
-  }
-
-  // Strip trailing commas before `}` or `]` outside strings.
-  let out = "";
-  inString = false;
-  escaped = false;
-  for (let idx = 0; idx < withoutComments.length; idx += 1) {
-    const ch = withoutComments[idx]!;
-    if (inString) {
-      out += ch;
-      if (escaped) {
-        escaped = false;
-      } else if (ch === "\\") {
-        escaped = true;
-      } else if (ch === '"') {
-        inString = false;
-      }
-      continue;
-    }
-    if (ch === '"') {
-      inString = true;
-      out += ch;
-      continue;
-    }
-    if (ch === ",") {
-      let lookahead = idx + 1;
-      while (lookahead < withoutComments.length && /\s/.test(withoutComments[lookahead]!)) {
-        lookahead += 1;
-      }
-      if (withoutComments[lookahead] === "}" || withoutComments[lookahead] === "]") {
-        continue;
-      }
-    }
-    out += ch;
-  }
-  return out;
-}
-
-export function parseJsoncObject(raw: string): Record<string, unknown> | null {
-  const cleaned = stripJsoncAndBom(raw).trim();
-  if (cleaned.length === 0) return {};
-  try {
-    const parsed: unknown = JSON.parse(cleaned);
-    return isRecord(parsed) ? parsed : null;
-  } catch {
-    return null;
-  }
 }
 
 async function readJsoncFile(
@@ -1206,6 +1122,7 @@ async function readInstalledPluginFromDir(input: {
   readonly scope: "user" | "project";
   readonly removable: boolean;
   readonly enabledStates: ReadonlyMap<string, boolean>;
+  readonly projectPluginOverrides?: Readonly<Record<string, boolean>> | undefined;
   readonly importManifest: ParsedImportManifest;
   readonly confineBoundary?: string | undefined;
 }): Promise<AntigravityInstalledPluginRecord | null> {
@@ -1235,8 +1152,11 @@ async function readInstalledPluginFromDir(input: {
     realInstallPath,
     optionalText(manifest.doc.logo),
   );
-  const defaultEnabled = manifest.doc.disabled !== true;
-  const enabled = input.enabledStates.get(dirName) ?? defaultEnabled;
+  const manifestDefaultEnabled = manifest.doc.disabled !== true;
+  const defaultEnabled = input.enabledStates.get(dirName) ?? manifestDefaultEnabled;
+  const projectOverrideValue = input.projectPluginOverrides?.[dirName];
+  const hasProjectOverride = projectOverrideValue !== undefined;
+  const enabled = hasProjectOverride ? projectOverrideValue : defaultEnabled;
   const marketplaceName =
     importInfo?.source &&
     ANTIGRAVITY_MARKETPLACES.some((marketplace) => marketplace.name === importInfo.source)
@@ -1272,6 +1192,7 @@ async function readInstalledPluginFromDir(input: {
     ...(icon.iconUrl ? { iconUrl: icon.iconUrl } : {}),
     ...(icon.iconPath ? { iconPath: icon.iconPath } : {}),
     ...(FEATURED_ANTIGRAVITY_PLUGINS.has(dirName) ? { featured: true } : {}),
+    ...(hasProjectOverride ? { projectOverride: true, defaultEnabled } : {}),
   };
 
   return {
@@ -1293,6 +1214,7 @@ async function scanPluginsFolder(input: {
   readonly scope: "user" | "project";
   readonly removable: boolean;
   readonly enabledStates: ReadonlyMap<string, boolean>;
+  readonly projectPluginOverrides?: Readonly<Record<string, boolean>> | undefined;
   readonly importManifest: ParsedImportManifest;
   readonly confineBoundary?: string | undefined;
 }): Promise<Array<AntigravityInstalledPluginRecord>> {
@@ -1306,6 +1228,7 @@ async function scanPluginsFolder(input: {
       scope: input.scope,
       removable: input.removable,
       enabledStates: input.enabledStates,
+      projectPluginOverrides: input.projectPluginOverrides,
       importManifest: input.importManifest,
       ...(input.confineBoundary ? { confineBoundary: input.confineBoundary } : {}),
     });
@@ -1319,6 +1242,7 @@ async function scanPluginsManifest(input: {
   readonly baseDir: string;
   readonly scope: "user" | "project";
   readonly enabledStates: ReadonlyMap<string, boolean>;
+  readonly projectPluginOverrides?: Readonly<Record<string, boolean>> | undefined;
   readonly importManifest: ParsedImportManifest;
   readonly confineBoundary?: string | undefined;
 }): Promise<Array<AntigravityInstalledPluginRecord>> {
@@ -1347,6 +1271,7 @@ async function scanPluginsManifest(input: {
       scope: input.scope,
       removable: false,
       enabledStates: input.enabledStates,
+      projectPluginOverrides: input.projectPluginOverrides,
       importManifest: input.importManifest,
       ...(input.confineBoundary ? { confineBoundary: input.confineBoundary } : {}),
     });
@@ -1364,6 +1289,7 @@ async function scanPluginsManifest(input: {
       scope: input.scope,
       removable: false,
       enabledStates: input.enabledStates,
+      projectPluginOverrides: input.projectPluginOverrides,
       importManifest: input.importManifest,
       ...(input.confineBoundary ? { confineBoundary: input.confineBoundary } : {}),
     });
@@ -1384,10 +1310,14 @@ async function listInstalledAntigravityPluginRecords(input: {
   readonly projectCwd?: string | undefined;
   readonly projectBoundary?: string | undefined;
 }): Promise<Array<AntigravityInstalledPluginRecord>> {
-  const [enabledStates, importManifest] = await Promise.all([
+  const [enabledStates, importManifest, projectOverrides] = await Promise.all([
     readPluginEnabledStates(input.profileDir),
     readImportManifest(input.profileDir),
+    input.projectCwd
+      ? readAntigravityProjectOverrides(input.profileDir, input.projectCwd)
+      : Promise.resolve(undefined),
   ]);
+  const projectPluginOverrides = projectOverrides?.plugins;
 
   const [userPlugins, userManifestPlugins, projectPlugins, projectManifestPlugins] =
     await Promise.all([
@@ -1396,6 +1326,7 @@ async function listInstalledAntigravityPluginRecords(input: {
         scope: "user",
         removable: true,
         enabledStates,
+        projectPluginOverrides,
         importManifest,
       }),
       scanPluginsManifest({
@@ -1403,6 +1334,7 @@ async function listInstalledAntigravityPluginRecords(input: {
         baseDir: dirname(antigravityProfilePluginsManifestPath(input.profileDir)),
         scope: "user",
         enabledStates,
+        projectPluginOverrides,
         importManifest,
       }),
       input.projectCwd && input.projectBoundary
@@ -1411,6 +1343,7 @@ async function listInstalledAntigravityPluginRecords(input: {
             scope: "project",
             removable: false,
             enabledStates,
+            projectPluginOverrides,
             importManifest,
             confineBoundary: input.projectBoundary,
           })
@@ -1421,6 +1354,7 @@ async function listInstalledAntigravityPluginRecords(input: {
             baseDir: input.projectCwd,
             scope: "project",
             enabledStates,
+            projectPluginOverrides,
             importManifest,
             confineBoundary: input.projectBoundary,
           })
@@ -1678,10 +1612,43 @@ export async function setAntigravityPluginEnabled(input: {
   readonly profileDir: string;
   readonly pluginId: string;
   readonly enabled: boolean;
+  readonly projectCwd?: string | undefined;
+  readonly overrideMode?: ProviderExtensionOverrideMode | undefined;
 }): Promise<{ readonly effectiveEnabled: boolean }> {
   const dirName = normalizePluginDirName(input.pluginId);
   if (!isSafeAntigravityEntryName(dirName)) {
     throw new Error(`Invalid Antigravity plugin name: ${input.pluginId}`);
+  }
+  const projectCwd = optionalText(input.projectCwd);
+  const useProjectOverride =
+    input.overrideMode === "clearProject" ||
+    input.overrideMode === "project" ||
+    (projectCwd !== undefined && input.overrideMode !== "global");
+  if (useProjectOverride) {
+    if (!projectCwd) {
+      throw new Error("A project path is required to update a project plugin override.");
+    }
+    const projectBoundary = await fs.realpath(projectCwd).catch(() => projectCwd);
+    const installed = await listInstalledAntigravityPluginRecords({
+      profileDir: input.profileDir,
+      projectCwd,
+      projectBoundary,
+    });
+    const matched = installed.find((record) => record.plugin.id === dirName);
+    let defaultEnabled: boolean;
+    if (matched) {
+      defaultEnabled = matched.plugin.defaultEnabled ?? matched.plugin.enabled ?? true;
+    } else {
+      const enabledStates = await readPluginEnabledStates(input.profileDir);
+      defaultEnabled = enabledStates.get(dirName) ?? true;
+    }
+    return setAntigravityProjectPluginOverride({
+      profileDir: input.profileDir,
+      cwd: projectCwd,
+      pluginId: dirName,
+      enabled: input.overrideMode === "clearProject" ? null : input.enabled,
+      defaultEnabled,
+    });
   }
   return enqueueProfileWrite(input.profileDir, async () => {
     const configPath = antigravityProfileConfigPath(input.profileDir);

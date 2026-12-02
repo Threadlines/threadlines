@@ -78,6 +78,25 @@ describe("composerProviderSlashList", () => {
     });
   });
 
+  it("prefers project-scoped skills over the instance-wide status snapshot", () => {
+    const provider = {
+      slashCommands: [],
+      skills: [skill("deploy", true), skill("review", true)],
+      slashSkills: true,
+    };
+    expect(
+      composerProviderSlashList({
+        provider,
+        sessionCommands: undefined,
+        projectSkills: [skill("deploy", false), skill("review", true), skill("local-only", true)],
+        threadlinesCommands: THREADLINES,
+      }),
+    ).toEqual({
+      commands: [],
+      slashSkills: [skill("review", true), skill("local-only", true)],
+    });
+  });
+
   it("finds the list of the session the next message goes to, a room agent's included", () => {
     const thread = ThreadId.make("thread-1");
     const agent = ThreadParticipantId.make("7a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d");

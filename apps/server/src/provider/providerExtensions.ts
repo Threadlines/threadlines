@@ -9,6 +9,7 @@ import * as Path from "effect/Path";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
+import * as Semaphore from "effect/Semaphore";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { hideWindowsConsole } from "@threadlines/shared/childProcess";
 import { spawn as spawnNodeProcess } from "node:child_process";
@@ -3070,22 +3071,255 @@ export function parseClaudeEnabledPlugins(contents: string): Map<string, boolean
 }
 
 /**
- * `claude plugin list --json` does not report skills-dir entries (checked on 2.1.239), so the
- * enabled state for a user skill comes from the settings.json map the CLI writes. A missing entry
- * means the skill is enabled.
+ * Reads Claude's user, project, and local `enabledPlugins` layers so a project scope
+ * knows both the effective enabled state and whether `.claude/settings.local.json`
+ * overrides the base default.
  */
-const readClaudeEnabledPlugins = Effect.fn("providerExtensions.readClaudeEnabledPlugins")(
-  function* (
-    claudeConfigDir: string,
-  ): Effect.fn.Return<Map<string, boolean>, never, FileSystem.FileSystem | Path.Path> {
+const readClaudeEnabledPluginLayers = Effect.fn("providerExtensions.readClaudeEnabledPluginLayers")(
+  function* (input: {
+    readonly claudeConfigDir: string;
+    readonly claudeHome: string;
+    readonly cwd: string;
+    readonly includeProjectRoots: boolean;
+  }): Effect.fn.Return<
+    {
+      readonly baseEnabledPlugins: Map<string, boolean>;
+      readonly localOverrides: Map<string, boolean>;
+      readonly effectiveEnabledPlugins: Map<string, boolean>;
+    },
+    never,
+    FileSystem.FileSystem | Path.Path
+  > {
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const contents = yield* fileSystem
-      .readFileString(path.join(claudeConfigDir, "settings.json"))
-      .pipe(Effect.catch(() => Effect.succeed("")));
-    return parseClaudeEnabledPlugins(contents);
+    const readMap = (filePath: string) =>
+      fileSystem.readFileString(filePath).pipe(
+        Effect.map(parseClaudeEnabledPlugins),
+        Effect.catch(() => Effect.succeed(new Map<string, boolean>())),
+      );
+    const projectDirectory = path.resolve(input.cwd);
+    const isHome = normalizedPathKey(projectDirectory) === normalizedPathKey(input.claudeHome);
+    const useProject = input.includeProjectRoots && !isHome;
+    const localFiles = useProject
+      ? yield* claudeLocalSettingsFiles({ cwd: projectDirectory, home: input.claudeHome })
+      : [];
+    const [userMap, projectMap, localMaps] = yield* Effect.all(
+      [
+        readMap(path.join(input.claudeConfigDir, "settings.json")),
+        useProject
+          ? readMap(path.join(projectDirectory, ".claude", "settings.json"))
+          : Effect.succeed(new Map<string, boolean>()),
+        Effect.forEach(localFiles, readMap, { concurrency: 4 }),
+      ],
+      { concurrency: "unbounded" },
+    );
+    const baseEnabledPlugins = new Map<string, boolean>(userMap);
+    for (const [key, value] of projectMap) baseEnabledPlugins.set(key, value);
+    const localOverrides = new Map<string, boolean>();
+    for (const map of localMaps) {
+      for (const [key, value] of map) localOverrides.set(key, value);
+    }
+    const effectiveEnabledPlugins = new Map<string, boolean>(baseEnabledPlugins);
+    for (const [key, value] of localOverrides) effectiveEnabledPlugins.set(key, value);
+    return { baseEnabledPlugins, localOverrides, effectiveEnabledPlugins };
   },
 );
+
+const claudeLocalWriteSemaphores = new Map<string, Semaphore.Semaphore>();
+
+function enqueueClaudeLocalWrite<A, E, R>(
+  queueKey: string,
+  effect: Effect.Effect<A, E, R>,
+): Effect.Effect<A, E, R> {
+  let semaphore = claudeLocalWriteSemaphores.get(queueKey);
+  if (!semaphore) {
+    semaphore = Semaphore.makeUnsafe(1);
+    claudeLocalWriteSemaphores.set(queueKey, semaphore);
+  }
+  return semaphore.withPermits(1)(effect);
+}
+
+const isNotFoundFileError = (cause: unknown): boolean =>
+  typeof cause === "object" &&
+  cause !== null &&
+  "reason" in cause &&
+  typeof (cause as { reason?: { _tag?: unknown } }).reason === "object" &&
+  (cause as { reason?: { _tag?: unknown } }).reason !== null &&
+  (cause as { reason?: { _tag?: unknown } }).reason?._tag === "NotFound";
+
+const readClaudeLocalSettingsDocument = Effect.fn(
+  "providerExtensions.readClaudeLocalSettingsDocument",
+)(function* (
+  targetPath: string,
+): Effect.fn.Return<
+  { readonly exists: boolean; readonly doc: Record<string, unknown> },
+  ProviderExtensionsError,
+  FileSystem.FileSystem
+> {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const existingRaw = yield* fileSystem.readFileString(targetPath).pipe(
+    Effect.catch((cause) =>
+      isNotFoundFileError(cause)
+        ? Effect.succeed<string | null>(null)
+        : Effect.fail(
+            new ProviderExtensionsError({
+              message: `Could not read ${targetPath}.`,
+              cause,
+            }),
+          ),
+    ),
+  );
+  if (existingRaw === null) {
+    return { exists: false, doc: {} };
+  }
+  if (existingRaw.trim().length === 0) {
+    return { exists: true, doc: {} };
+  }
+  try {
+    const parsed: unknown = JSON.parse(existingRaw);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return yield* new ProviderExtensionsError({
+        message: `${targetPath} must contain a JSON object.`,
+      });
+    }
+    return { exists: true, doc: { ...(parsed as Record<string, unknown>) } };
+  } catch (cause) {
+    return yield* new ProviderExtensionsError({
+      message: `Could not parse ${targetPath} as JSON.`,
+      cause,
+    });
+  }
+});
+
+const writeClaudeLocalSettingsDocument = Effect.fn(
+  "providerExtensions.writeClaudeLocalSettingsDocument",
+)(function* (
+  targetPath: string,
+  doc: Record<string, unknown>,
+): Effect.fn.Return<void, ProviderExtensionsError, FileSystem.FileSystem | Path.Path> {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const parentDir = path.dirname(targetPath);
+  yield* fileSystem.makeDirectory(parentDir, { recursive: true }).pipe(
+    Effect.mapError(
+      (cause) =>
+        new ProviderExtensionsError({
+          message: `Could not create ${parentDir}.`,
+          cause,
+        }),
+    ),
+  );
+  const tempPath = `${targetPath}.${randomUUID().slice(0, 8)}.tmp`;
+  yield* fileSystem.writeFileString(tempPath, `${JSON.stringify(doc, null, 2)}\n`).pipe(
+    Effect.andThen(fileSystem.rename(tempPath, targetPath)),
+    Effect.tapError(() => fileSystem.remove(tempPath).pipe(Effect.ignore)),
+    Effect.mapError(
+      (cause) =>
+        new ProviderExtensionsError({
+          message: `Could not update ${targetPath}.`,
+          cause,
+        }),
+    ),
+  );
+});
+
+const updateClaudeLocalEnabledPluginFile = Effect.fn(
+  "providerExtensions.updateClaudeLocalEnabledPluginFile",
+)(function* (input: {
+  readonly targetPath: string;
+  readonly pluginId: string;
+  readonly nextValue: boolean | null;
+  readonly skipIfMissingKey: boolean;
+}): Effect.fn.Return<void, ProviderExtensionsError, FileSystem.FileSystem | Path.Path> {
+  const { exists, doc } = yield* readClaudeLocalSettingsDocument(input.targetPath);
+  const existingEnabled =
+    typeof doc.enabledPlugins === "object" &&
+    doc.enabledPlugins !== null &&
+    !Array.isArray(doc.enabledPlugins)
+      ? { ...(doc.enabledPlugins as Record<string, unknown>) }
+      : {};
+  const hasKey = Object.prototype.hasOwnProperty.call(existingEnabled, input.pluginId);
+  if (input.nextValue === null && (!exists || (input.skipIfMissingKey && !hasKey))) {
+    return;
+  }
+  if (input.nextValue === null) {
+    delete existingEnabled[input.pluginId];
+  } else {
+    existingEnabled[input.pluginId] = input.nextValue;
+  }
+  if (Object.keys(existingEnabled).length > 0) {
+    doc.enabledPlugins = existingEnabled;
+  } else {
+    delete doc.enabledPlugins;
+  }
+  yield* writeClaudeLocalSettingsDocument(input.targetPath, doc);
+});
+
+/**
+ * Writes or clears one `enabledPlugins` entry in the project's `.claude/settings.local.json`
+ * (preferring the main repository checkout's shared local file for linked worktrees, and
+ * clearing any shadowing entry in a worktree-local file so the new state takes effect).
+ */
+const writeClaudeProjectLocalEnabledPlugin = Effect.fn(
+  "providerExtensions.writeClaudeProjectLocalEnabledPlugin",
+)(function* (input: {
+  readonly claudeConfigDir: string;
+  readonly claudeHome: string;
+  readonly cwd: string;
+  readonly pluginId: string;
+  readonly enabled: boolean;
+  readonly clear: boolean;
+}): Effect.fn.Return<
+  ProviderExtensionPluginToggleResult,
+  ProviderExtensionsError,
+  FileSystem.FileSystem | Path.Path
+> {
+  const path = yield* Path.Path;
+  const projectDirectory = path.resolve(input.cwd);
+  const localFiles = yield* claudeLocalSettingsFiles({
+    cwd: projectDirectory,
+    home: input.claudeHome,
+  });
+  const primaryPath =
+    localFiles[0] ?? path.join(projectDirectory, ".claude", "settings.local.json");
+  const shadowingPaths = localFiles.slice(1);
+  return yield* enqueueClaudeLocalWrite(
+    normalizedPathKey(primaryPath),
+    Effect.gen(function* () {
+      const layers = yield* readClaudeEnabledPluginLayers({
+        claudeConfigDir: input.claudeConfigDir,
+        claudeHome: input.claudeHome,
+        cwd: projectDirectory,
+        includeProjectRoots: true,
+      });
+      const defaultEnabled = layers.baseEnabledPlugins.get(input.pluginId) ?? true;
+      const shouldClear = input.clear || input.enabled === defaultEnabled;
+      yield* updateClaudeLocalEnabledPluginFile({
+        targetPath: primaryPath,
+        pluginId: input.pluginId,
+        nextValue: shouldClear ? null : input.enabled,
+        skipIfMissingKey: true,
+      });
+      for (const shadowPath of shadowingPaths) {
+        yield* updateClaudeLocalEnabledPluginFile({
+          targetPath: shadowPath,
+          pluginId: input.pluginId,
+          nextValue: null,
+          skipIfMissingKey: true,
+        });
+      }
+      const afterLayers = yield* readClaudeEnabledPluginLayers({
+        claudeConfigDir: input.claudeConfigDir,
+        claudeHome: input.claudeHome,
+        cwd: projectDirectory,
+        includeProjectRoots: true,
+      });
+      return {
+        effectiveEnabled: afterLayers.effectiveEnabledPlugins.get(input.pluginId) ?? defaultEnabled,
+      };
+    }),
+  );
+});
 
 const CLAUDE_HOOK_HANDLERS: Readonly<Record<string, ProviderExtensionHookHandler>> = {
   command: "command",
@@ -3223,6 +3457,8 @@ export function annotateClaudeSkillCapabilities(
     readonly userSkillsRoot: string;
     readonly writableRoots: ReadonlyArray<string>;
     readonly enabledPlugins: ReadonlyMap<string, boolean>;
+    readonly baseEnabledPlugins?: ReadonlyMap<string, boolean> | undefined;
+    readonly localOverrides?: ReadonlyMap<string, boolean> | undefined;
   },
 ): ProviderExtensionSkill[] {
   return skills.map((skill) => {
@@ -3238,9 +3474,17 @@ export function annotateClaudeSkillCapabilities(
       : null;
     const canDelete =
       skillDirectoryUnderRoots(input.path, input.writableRoots, skill.path) !== null;
+    const defaultEnabled = pluginId ? (input.baseEnabledPlugins?.get(pluginId) ?? true) : undefined;
+    const localOverride = pluginId ? input.localOverrides?.get(pluginId) : undefined;
+    const hasProjectOverride =
+      pluginId !== null &&
+      localOverride !== undefined &&
+      defaultEnabled !== undefined &&
+      localOverride !== defaultEnabled;
     return {
       ...skill,
       ...(pluginId ? { enabled: input.enabledPlugins.get(pluginId) ?? true, canToggle: true } : {}),
+      ...(hasProjectOverride ? { projectOverride: true, defaultEnabled } : {}),
       ...(canDelete ? { canDelete: true } : {}),
     };
   });
@@ -3947,7 +4191,7 @@ const readClaudeInventory = Effect.fn("providerExtensions.readClaudeInventory")(
   const pluginListArgs = includePluginCatalog
     ? ["plugin", "list", "--available", "--json"]
     : ["plugin", "list", "--json"];
-  const [pluginResult, marketplaceResult, mcpResult, writableRoots, enabledPlugins] =
+  const [pluginResult, marketplaceResult, mcpResult, writableRoots, enabledPluginLayers] =
     yield* Effect.all(
       [
         runClaudeCommand({
@@ -3999,7 +4243,12 @@ const readClaudeInventory = Effect.fn("providerExtensions.readClaudeInventory")(
         claudeWritableSkillRoots(claudeConfigDir, input.cwd, {
           includeProjectRoots: input.includeProjectRoots ?? true,
         }),
-        readClaudeEnabledPlugins(claudeConfigDir),
+        readClaudeEnabledPluginLayers({
+          claudeConfigDir,
+          claudeHome: resolvedClaudeHome,
+          cwd: input.cwd,
+          includeProjectRoots: input.includeProjectRoots ?? true,
+        }),
       ],
       { concurrency: "unbounded" },
     );
@@ -4029,7 +4278,18 @@ const readClaudeInventory = Effect.fn("providerExtensions.readClaudeInventory")(
     describedPlugins,
     marketplaces,
     marketplaceManifests,
-  );
+  ).map((plugin) => {
+    if (plugin.installed !== true) return plugin;
+    const localOverride = enabledPluginLayers.localOverrides.get(plugin.id);
+    if (localOverride === undefined) return plugin;
+    const defaultEnabled = enabledPluginLayers.baseEnabledPlugins.get(plugin.id) ?? true;
+    return {
+      ...plugin,
+      enabled: localOverride,
+      projectOverride: true,
+      defaultEnabled,
+    };
+  });
   // Without the store, counting plugins per marketplace would count only installed ones; each
   // manifest (already read for the icons above) knows the real size.
   const countedMarketplaces = includePluginCatalog
@@ -4057,7 +4317,9 @@ const readClaudeInventory = Effect.fn("providerExtensions.readClaudeInventory")(
         path,
         userSkillsRoot: claudeUserSkillsRoot(path, claudeConfigDir),
         writableRoots: writableRoots.map((root) => root.root),
-        enabledPlugins,
+        enabledPlugins: enabledPluginLayers.effectiveEnabledPlugins,
+        baseEnabledPlugins: enabledPluginLayers.baseEnabledPlugins,
+        localOverrides: enabledPluginLayers.localOverrides,
       })
     : [];
   return {
@@ -4127,6 +4389,7 @@ const CLAUDE_CAPABILITIES = {
   apps: false,
   hooks: true,
   skillCreate: true,
+  projectOverrides: true,
 } as const;
 
 const readProviderInventory = Effect.fn("providerExtensions.readProviderInventory")(
@@ -4145,6 +4408,7 @@ const readProviderInventory = Effect.fn("providerExtensions.readProviderInventor
     readonly includeMcpServers?: boolean | undefined;
     readonly includeApps?: boolean | undefined;
     readonly includePluginCatalog?: boolean | undefined;
+    readonly serverSettings?: ServerSettings | undefined;
   }) {
     const processEnv = mergeProviderInstanceEnvironment(input.config.environment ?? []);
     const base = {
@@ -4262,6 +4526,7 @@ const readProviderInventory = Effect.fn("providerExtensions.readProviderInventor
       ...(input.includePluginCatalog !== undefined
         ? { includePluginCatalog: input.includePluginCatalog }
         : {}),
+      ...(input.serverSettings !== undefined ? { serverSettings: input.serverSettings } : {}),
     });
   },
 );
@@ -5234,10 +5499,34 @@ export const setProviderExtensionSkillEnabled = Effect.fn(
         message: "Claude can only enable or disable skills in your personal skills folder.",
       });
     }
+    const pluginId = `${path.basename(directory)}${CLAUDE_SKILLS_DIR_PLUGIN_SUFFIX}`;
+    const projectCwd = optionalText(input.request.cwd);
+    const claudeHome = path.resolve(context.environment.HOME ?? homedir());
+    const useProjectOverride =
+      input.request.overrideMode === "clearProject" ||
+      input.request.overrideMode === "project" ||
+      (projectCwd !== undefined &&
+        normalizedPathKey(path.resolve(projectCwd)) !== normalizedPathKey(claudeHome) &&
+        input.request.overrideMode !== "global");
+    if (useProjectOverride) {
+      if (!projectCwd) {
+        return yield* new ProviderExtensionsError({
+          message: "A project path is required to update a project skill override.",
+        });
+      }
+      return yield* writeClaudeProjectLocalEnabledPlugin({
+        claudeConfigDir,
+        claudeHome,
+        cwd: projectCwd,
+        pluginId,
+        enabled: input.request.enabled,
+        clear: input.request.overrideMode === "clearProject",
+      });
+    }
     yield* runClaudePluginAction(context, [
       "plugin",
       input.request.enabled ? "enable" : "disable",
-      `${path.basename(directory)}${CLAUDE_SKILLS_DIR_PLUGIN_SUFFIX}`,
+      pluginId,
     ]);
     return { effectiveEnabled: input.request.enabled };
   }
@@ -5258,6 +5547,7 @@ export const setProviderExtensionSkillEnabled = Effect.fn(
       stateDir: input.stateDir,
       skillPath,
       enabled: input.request.enabled,
+      overrideMode: input.request.overrideMode,
     }).pipe(Effect.mapError((message) => new ProviderExtensionsError({ message })));
     return { effectiveEnabled };
   }
@@ -5700,6 +5990,8 @@ export const setProviderExtensionPluginEnabled = Effect.fn(
           profileDir: context.profileDir,
           pluginId: input.request.pluginId,
           enabled: input.request.enabled,
+          projectCwd: optionalText(input.request.cwd),
+          overrideMode: input.request.overrideMode,
         }),
       catch: toProviderExtensionsError,
     });
@@ -5729,6 +6021,33 @@ export const setProviderExtensionPluginEnabled = Effect.fn(
     providerInstanceId: input.request.providerInstanceId,
     settings: input.settings,
   });
+  const path = yield* Path.Path;
+  const projectCwd = optionalText(input.request.cwd);
+  const claudeHome = path.resolve(context.environment.HOME ?? homedir());
+  const normalizedScope = optionalText(input.request.scope)?.toLowerCase();
+  const useProjectOverride =
+    input.request.overrideMode === "clearProject" ||
+    input.request.overrideMode === "project" ||
+    (projectCwd !== undefined &&
+      normalizedPathKey(path.resolve(projectCwd)) !== normalizedPathKey(claudeHome) &&
+      input.request.overrideMode !== "global" &&
+      (normalizedScope === undefined || normalizedScope === "user"));
+  if (useProjectOverride) {
+    if (!projectCwd) {
+      return yield* new ProviderExtensionsError({
+        message: "A project path is required to update a project plugin override.",
+      });
+    }
+    const claudeConfigDir = yield* resolveClaudeConfigDir(context.config, context.environment);
+    return yield* writeClaudeProjectLocalEnabledPlugin({
+      claudeConfigDir,
+      claudeHome,
+      cwd: projectCwd,
+      pluginId: input.request.pluginId,
+      enabled: input.request.enabled,
+      clear: input.request.overrideMode === "clearProject",
+    });
+  }
   yield* runClaudePluginAction(context, [
     "plugin",
     input.request.enabled ? "enable" : "disable",
@@ -6139,6 +6458,7 @@ export const readProviderExtensionsInventory = Effect.fn(
             includeMcpServers: input.request.includeMcpServers,
             includeApps: input.request.includeApps,
             includePluginCatalog: input.request.includePluginCatalog,
+            serverSettings: input.settings,
           }).pipe(
             Effect.catch((error: ProviderExtensionsError) =>
               Effect.succeed({

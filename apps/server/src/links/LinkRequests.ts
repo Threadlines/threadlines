@@ -112,6 +112,7 @@ import { findProjectByPlace } from "../project/projectPlace.ts";
 import { ProviderRegistry } from "../provider/Services/ProviderRegistry.ts";
 import { RelayDeviceRepository, type RelayDeviceRow } from "../relay/RelayDeviceRepository.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
+import { makeDailyAnalyticsCounter } from "../telemetry/DailyCounter.ts";
 import {
   READ_MESSAGE_NOT_FOUND,
   readThreadPage,
@@ -366,6 +367,19 @@ const make = Effect.gen(function* () {
   const identities = yield* RepositoryIdentityResolver;
   const git = yield* GitVcsDriver;
   const environment = yield* ServerEnvironment;
+  const requestCounter = yield* makeDailyAnalyticsCounter<{
+    readonly action: "start" | "send" | "approval";
+    readonly outcome:
+      | "started"
+      | "queued"
+      | "awaiting_approval"
+      | "approved"
+      | "refused"
+      | "cancelled";
+  }>({
+    event: "fleet.request.handled",
+    keyOf: ({ action, outcome }) => `${action}\u0000${outcome}`,
+  });
   // Read at each use: the computer can be renamed while this runs.
   const ownLabel = environment.currentLabel;
   const sql = yield* SqlClient.SqlClient;
@@ -1040,17 +1054,21 @@ const make = Effect.gen(function* () {
         return startAnswer(row);
       }
       if (isTerminalLinkRequest(row)) {
+        const answer = startAnswer(row);
+        requestCounter.increment({ action: "start", outcome: answer.status });
         yield* publishRow(link.deviceId, input.requestId);
-        return startAnswer(row);
+        return answer;
       }
       // Refused early when this computer can't do it at all.
       if ((yield* projectForKey(input.projectKey, input.projectSubdirectory)) === undefined) {
         const reason = `${ownLabel()} doesn't have this project.`;
+        requestCounter.increment({ action: "start", outcome: "refused" });
         yield* settle(row, "failed", reason, { error: reason });
         return { status: "refused", reason } as const;
       }
       const agent = yield* resolveAgent(input, { checkReasoning: true });
       if ("refused" in agent) {
+        requestCounter.increment({ action: "start", outcome: "refused" });
         yield* settle(row, "failed", agent.refused, { error: agent.refused });
         return { status: "refused", reason: agent.refused } as const;
       }
@@ -1058,9 +1076,11 @@ const make = Effect.gen(function* () {
         .touchLink({ deviceId: link.deviceId, environmentId: input.parent.environmentId, now })
         .pipe(Effect.ignore);
       if (row.status === "awaiting_approval") {
+        requestCounter.increment({ action: "start", outcome: "awaiting_approval" });
         yield* publishRow(link.deviceId, input.requestId);
         return { status: "awaiting_approval", threadId } as const;
       }
+      requestCounter.increment({ action: "start", outcome: "started" });
       yield* bootstrapRequest(link.deviceId, input.requestId).pipe(Effect.forkDetach);
       return { status: "started", threadId } as const;
     });
@@ -1218,10 +1238,13 @@ const make = Effect.gen(function* () {
         const row = inserted.value;
         if (row.createdAt !== now || row.payload?.kind !== "send") return sendAnswer(row);
         if (isTerminalLinkRequest(row)) {
+          const answer = sendAnswer(row);
+          requestCounter.increment({ action: "send", outcome: answer.status });
           yield* publishRow(link.deviceId, input.requestId);
-          return sendAnswer(row);
+          return answer;
         }
         const answer = yield* deliverSend(link.deviceId, input.requestId);
+        requestCounter.increment({ action: "send", outcome: answer.status });
         yield* publishRow(link.deviceId, input.requestId);
         return answer;
       }),
@@ -1686,9 +1709,11 @@ const make = Effect.gen(function* () {
       }
       const row = found.value;
       if (!input.allow) {
+        requestCounter.increment({ action: "approval", outcome: "refused" });
         yield* settle(row, "denied", `${ownLabel()} didn't allow it.`);
         return;
       }
+      requestCounter.increment({ action: "approval", outcome: "approved" });
       yield* progress(row, { status: "received" });
       yield* bootstrapRequest(row.linkDeviceId, row.requestId).pipe(Effect.forkDetach);
     });

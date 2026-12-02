@@ -27,7 +27,7 @@ import { finished, pipeline } from "node:stream/promises";
 import { createGunzip } from "node:zlib";
 
 import * as Data from "effect/Data";
-import { Parser, type ReadEntry } from "tar";
+import { type EntryData, Parser } from "tar";
 import unbzip2 from "unbzip2-stream";
 import yauzl from "yauzl";
 
@@ -115,10 +115,6 @@ const MAX_LINK_TARGET_BYTES = 4096;
 const MAX_NAME_LENGTH = 1024;
 /** Decompressed tar bytes allowed per entry on top of file contents: headers, padding, long names. */
 const TAR_OVERHEAD_PER_ENTRY = 4096;
-/** Tar bytes handed to the parser at a time: at most this many headers' worth of new files. */
-const TAR_FEED_BYTES = 16 * 1024;
-/** Files allowed to be open (written, or still closing) before the tar walk waits. */
-const MAX_OPEN_FILES = 32;
 /** Filesystem lookups the link check may spend on one archive. */
 const LINK_CHECK_STEP_BUDGET = 1_000_000;
 
@@ -625,7 +621,7 @@ async function extractZip(input: Required<Omit<ExtractArchiveInput, "kind">>) {
   }
 }
 
-function tarEntryHeader(entry: ReadEntry): ArchiveEntryHeader {
+function tarEntryHeader(entry: EntryData): ArchiveEntryHeader {
   const base = {
     path: entry.path,
     size: entry.size,
@@ -720,119 +716,99 @@ async function decodeBzip2(
 
 /**
  * Feeds the decompressed archive through the tar parser, one entry at a
- * time, and waits for `onEntry`'s work on each to finish. Fails on the first
- * invalid header, an entry type the parser skips (a sparse file), or a
- * stream that runs past `maxStreamBytes`.
+ * time. Fails on the first invalid header, an entry type the parser skips
+ * (a sparse file), or a stream that runs past `maxStreamBytes`.
  */
 async function walkTar(input: {
   readonly source: TarSource;
   readonly signal: AbortSignal;
   readonly maxStreamBytes: number;
-  /**
-   * Must consume `entry` (pipe it or `resume()` it). The promise is awaited
-   * before the walk ends, and must settle once `stopped` aborts (the walk
-   * failed or was cancelled).
-   */
-  readonly onEntry: (entry: ReadEntry, index: number, stopped: AbortSignal) => Promise<void> | void;
+  readonly onEntry: (entry: EntryData, index: number) => Promise<void> | void;
+  readonly onBody?: (chunk: Uint8Array) => Promise<void> | void;
+  readonly onEntryEnd?: () => Promise<void> | void;
 }): Promise<void> {
-  // Aborted on the first failure, so nothing keeps waiting on a stream that
-  // will never drain.
-  const failed = new AbortController();
-  let failure: unknown;
-  const fail = (cause: unknown) => {
-    if (failure !== undefined) return;
-    failure = cause;
-    failed.abort();
-  };
-  const signal = AbortSignal.any([input.signal, failed.signal]);
-  // What `onEntry` started and hasn't finished: files being written or closed.
-  const work = new Set<Promise<void>>();
-  let index = 0;
   const parser = new Parser({
     strict: true,
-    // What arrives here is already plain tar.
-    zstd: false,
-    onReadEntry: (entry) => {
-      const entryIndex = index;
-      index += 1;
+    platform: "posix",
+  });
+  let index = 0;
+
+  const drainParser = async () => {
+    while (true) {
+      input.signal.throwIfAborted();
+      let event: ReturnType<Parser["next"]>;
       try {
-        const result = input.onEntry(entry, entryIndex, signal);
-        if (result) {
-          const tracked: Promise<void> = result.catch(fail).finally(() => work.delete(tracked));
-          work.add(tracked);
-        }
+        event = parser.next();
       } catch (cause) {
-        entry.resume();
-        fail(cause);
+        throw archiveError("format", "The download isn't a readable tar archive.", cause);
       }
-    },
-  });
-  parser.on("ignoredEntry", (entry: ReadEntry) => {
-    fail(
-      archiveError("unsafe", `Entry "${entry.path}" is a ${entry.type}, which can't be unpacked.`),
-    );
-  });
-  parser.on("error", (cause: unknown) => {
-    fail(archiveError("format", "The download isn't a readable tar archive.", cause));
-  });
-  const ended = once(parser, "end", { signal });
-  // Rejections surface through `failure`, below.
-  ended.catch(() => undefined);
+      if (!event) return;
+      switch (event.type) {
+        case "entry": {
+          if (event.entry.ignore) {
+            throw archiveError(
+              "unsafe",
+              `Entry "${event.entry.path}" is a ${event.entry.type}, which can't be unpacked.`,
+            );
+          }
+          const entryIndex = index;
+          index += 1;
+          await input.onEntry(event.entry, entryIndex);
+          break;
+        }
+        case "body":
+          await input.onBody?.(event.data);
+          break;
+        case "entryEnd":
+          await input.onEntryEnd?.();
+          break;
+        case "end":
+          return;
+      }
+    }
+  };
 
   const source = openTarStream(input.source);
-  signal.addEventListener("abort", source.close, { once: true });
+  input.signal.addEventListener("abort", source.close, { once: true });
   let streamBytes = 0;
   let head = Buffer.alloc(0);
+  const iterator = (source.stream as AsyncIterable<Buffer>)[Symbol.asyncIterator]();
   try {
-    for await (const chunk of source.stream as AsyncIterable<Buffer>) {
-      if (signal.aborted) break;
+    while (true) {
+      input.signal.throwIfAborted();
+      let step: IteratorResult<Buffer>;
+      try {
+        step = await iterator.next();
+      } catch (cause) {
+        if (input.signal.aborted) throw cause;
+        throw archiveError("format", "The download couldn't be decompressed.", cause);
+      }
+      if (step.done) break;
+      const chunk = step.value;
       if (head.length < 2) {
-        // The parser would quietly decompress a second gzip layer, past the
-        // byte count kept here.
+        // Guard against a second gzip layer that would bypass the byte count
+        // kept here if a consumer ever enabled decompression.
         head = Buffer.concat([head, chunk.subarray(0, 2)]);
         if (head.length >= 2 && head[0] === 0x1f && head[1] === 0x8b) {
-          fail(archiveError("format", "The download is compressed twice."));
-          break;
+          throw archiveError("format", "The download is compressed twice.");
         }
       }
       streamBytes += chunk.length;
       if (streamBytes > input.maxStreamBytes) {
-        fail(
-          archiveError(
-            "tooLarge",
-            `The archive unpacks to more than ${input.maxStreamBytes} bytes.`,
-          ),
+        throw archiveError(
+          "tooLarge",
+          `The archive unpacks to more than ${input.maxStreamBytes} bytes.`,
         );
-        break;
       }
-      // Small pieces, and a wait whenever many files are open: a run of tiny
-      // entries otherwise opens a file each before the first has closed.
-      for (let offset = 0; offset < chunk.length && !signal.aborted; offset += TAR_FEED_BYTES) {
-        if (!parser.write(chunk.subarray(offset, offset + TAR_FEED_BYTES))) {
-          await once(parser, "drain", { signal });
-        }
-        while (work.size > MAX_OPEN_FILES && !signal.aborted) await Promise.race(work);
-      }
+      parser.push(chunk);
+      await drainParser();
     }
-    if (!signal.aborted) {
-      parser.end();
-      await ended;
-    }
-  } catch (cause) {
-    // After an earlier failure this is only the abort it caused.
-    fail(
-      cause instanceof ArchiveError
-        ? cause
-        : archiveError("format", "The download couldn't be decompressed.", cause),
-    );
+    parser.end();
+    await drainParser();
   } finally {
-    signal.removeEventListener("abort", source.close);
+    input.signal.removeEventListener("abort", source.close);
     source.close();
   }
-  // Files that were mid-write close before the caller cleans up.
-  await Promise.all(work);
-  input.signal.throwIfAborted();
-  if (failure !== undefined) throw failure;
 }
 
 async function extractTar(
@@ -867,7 +843,6 @@ async function extractTarSource(
   await walkTar({
     ...walk,
     onEntry: (entry) => {
-      entry.resume();
       if (headers.length >= limits.maxEntries) {
         throw archiveError("tooLarge", `The archive has more than ${limits.maxEntries} entries.`);
       }
@@ -888,35 +863,74 @@ async function extractTarSource(
   });
 
   await writeDirectories(outDir, plan);
-  await walkTar({
-    ...walk,
-    onEntry: (entry, index, stopped) => {
-      const planned = headers[index];
-      if (!planned || planned.path !== entry.path || planned.size !== tarEntryHeader(entry).size) {
-        entry.resume();
-        throw archiveError("format", "The archive changed while it was being unpacked.");
+  let activeFile:
+    | {
+        readonly target: string;
+        readonly mode: number;
+        readonly output: ReturnType<typeof createWriteStream>;
+        readonly done: Promise<void>;
+        readonly closed: AbortController;
       }
-      const file = plan.files.get(index);
-      if (!file) {
-        entry.resume();
-        return;
-      }
-      const target = nativePath(outDir, file.path);
-      const output = createWriteStream(target, { flags: "wx", mode: file.mode });
-      // A write that lands after the stream is closed must not crash the process.
-      output.on("error", () => undefined);
-      const close = () => {
-        entry.unpipe(output);
-        output.destroy();
-      };
-      stopped.addEventListener("abort", close, { once: true });
-      // Minipass: pauses the entry, and with it the parser, while the file is behind.
-      entry.pipe(output);
-      return finished(output)
-        .then(() => (platform === "win32" ? undefined : NodeFS.chmod(target, file.mode)))
-        .finally(() => stopped.removeEventListener("abort", close));
-    },
-  });
+    | undefined;
+  let seenEntries = 0;
+  try {
+    await walkTar({
+      ...walk,
+      onEntry: (entry, index) => {
+        seenEntries += 1;
+        const planned = headers[index];
+        if (
+          !planned ||
+          planned.path !== entry.path ||
+          planned.size !== tarEntryHeader(entry).size
+        ) {
+          throw archiveError("format", "The archive changed while it was being unpacked.");
+        }
+        const file = plan.files.get(index);
+        if (!file) return;
+        const target = nativePath(outDir, file.path);
+        const output = createWriteStream(target, { flags: "wx", mode: file.mode });
+        const closed = new AbortController();
+        const done = finished(output);
+        // Rejections surface when the file closes or on the next write/drain.
+        void done.then(
+          () => closed.abort(),
+          () => closed.abort(),
+        );
+        activeFile = { target, mode: file.mode, output, done, closed };
+      },
+      onBody: async (chunk) => {
+        if (!activeFile) return;
+        const { output, closed } = activeFile;
+        if (output.errored) throw output.errored;
+        if (!output.write(chunk)) {
+          try {
+            await once(output, "drain", { signal: AbortSignal.any([signal, closed.signal]) });
+          } catch (cause) {
+            if (output.errored) throw output.errored;
+            signal.throwIfAborted();
+            throw cause;
+          }
+        }
+      },
+      onEntryEnd: async () => {
+        if (!activeFile) return;
+        const current = activeFile;
+        activeFile = undefined;
+        current.output.end();
+        await current.done;
+        if (platform !== "win32") await NodeFS.chmod(current.target, current.mode);
+      },
+    });
+  } finally {
+    if (activeFile) {
+      activeFile.output.destroy();
+      await activeFile.done.catch(() => undefined);
+    }
+  }
+  if (seenEntries !== headers.length) {
+    throw archiveError("format", "The archive changed while it was being unpacked.");
+  }
   await writeLinks(outDir, plan, platform, signal);
   return { entries: headers.length, bytes: plan.totalBytes };
 }

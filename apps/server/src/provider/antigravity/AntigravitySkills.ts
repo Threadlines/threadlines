@@ -51,6 +51,8 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import { openRegularFile, readOpenedRegularFile } from "./AntigravityFileReads.ts";
+import { readAntigravityProjectOverrides } from "./AntigravityProjectOverrides.ts";
+import { antigravityUserGeminiDir } from "./AntigravityUserConfig.ts";
 
 const MAX_SKILL_BYTES = 1_000_000;
 const MAX_SCAN_BYTES = 8_000_000;
@@ -411,8 +413,11 @@ class SkillScan {
     }
   }
 
-  /** Skills of plugins installed in the profile, unless turned off in its settings. */
-  async scanPlugins(profileDir: string) {
+  /** Skills of plugins installed in the profile, unless turned off in its settings or project overrides. */
+  async scanPlugins(
+    profileDir: string,
+    projectPluginOverrides?: Readonly<Record<string, boolean>>,
+  ) {
     const pluginsDir = join(profileDir, "config", "plugins");
     const plugins = await this.readDir(pluginsDir);
     if (!plugins || plugins.length === 0) return;
@@ -421,7 +426,8 @@ class SkillScan {
     const states = Option.isSome(parsed) ? (parsed.value.plugins ?? {}) : {};
     for (const plugin of plugins.toSorted()) {
       if (this.exhausted) return;
-      if (states[plugin]?.enabled === false) continue;
+      const enabled = projectPluginOverrides?.[plugin] ?? states[plugin]?.enabled !== false;
+      if (!enabled) continue;
       await this.scanFolder(join(pluginsDir, plugin, "skills"), "user", NO_FILTER);
     }
   }
@@ -495,10 +501,39 @@ export async function listAntigravitySkillsNow(
     return real !== undefined && isInside(realRoot, real);
   };
 
-  const roots: ReadonlyArray<readonly [dir: string, scope: Scope, keepDiscoveredPath?: boolean]> = [
-    [join(profile, "config", "skills"), "user"],
+  const projectOverrides = includeProject
+    ? await readAntigravityProjectOverrides(profile, cwd)
+    : undefined;
+  const userGeminiDir = input.userHome?.trim()
+    ? antigravityUserGeminiDir(resolve(input.userHome))
+    : undefined;
+  const skillFilterFor = (dir: "config/skills" | "antigravity-cli/skills"): NameFilter => {
+    const overrides = projectOverrides?.skills[dir];
+    if (!overrides) return NO_FILTER;
+    const exclude = Object.entries(overrides)
+      .filter(([, enabled]) => enabled === false)
+      .map(([name]) => name);
+    return exclude.length > 0 ? { includeGroups: [], exclude } : NO_FILTER;
+  };
+  const reEnabledSkillsFor = (dir: "config/skills" | "antigravity-cli/skills"): Array<string> => {
+    const overrides = projectOverrides?.skills[dir];
+    if (!overrides) return [];
+    return Object.entries(overrides)
+      .filter(([, enabled]) => enabled === true)
+      .map(([name]) => name);
+  };
+
+  const roots: ReadonlyArray<
+    readonly [
+      dir: string,
+      scope: Scope,
+      keepDiscoveredPath?: boolean,
+      sharedDir?: "config/skills" | "antigravity-cli/skills",
+    ]
+  > = [
+    [join(profile, "config", "skills"), "user", false, "config/skills"],
     ...(includeProject ? ([[join(cwd, ".gemini", "skills"), "project"]] as const) : []),
-    [join(profile, "antigravity-cli", "skills"), "user"],
+    [join(profile, "antigravity-cli", "skills"), "user", false, "antigravity-cli/skills"],
     ...(includeProject
       ? ([
           [join(cwd, ".agents", "skills"), "project"],
@@ -508,14 +543,23 @@ export async function listAntigravitySkillsNow(
     // CLI 1.5.16+: user-global cross-tool skills, after `~/.gemini` and project skills.
     ...(homeAgentsSkillsDir ? ([[homeAgentsSkillsDir, "user", true]] as const) : []),
   ];
-  for (const [dir, scope, keepDiscoveredPath] of roots) {
+  for (const [dir, scope, keepDiscoveredPath, sharedDir] of roots) {
     await scan.scanFolder(
       dir,
       scope,
-      NO_FILTER,
+      sharedDir ? skillFilterFor(sharedDir) : NO_FILTER,
       scope === "project" ? insideProject : undefined,
       keepDiscoveredPath ? { keepDiscoveredPath: true } : undefined,
     );
+    if (sharedDir && userGeminiDir) {
+      const reEnabled = reEnabledSkillsFor(sharedDir);
+      if (reEnabled.length > 0) {
+        await scan.scanFolder(join(userGeminiDir, ...sharedDir.split("/")), "user", {
+          includeGroups: [reEnabled],
+          exclude: [],
+        });
+      }
+    }
   }
 
   // The CLI skips project manifest entries leaving the project or its repository root.
@@ -538,7 +582,7 @@ export async function listAntigravitySkillsNow(
     scope: "user",
     filter: NO_FILTER,
   });
-  await scan.scanPlugins(profile);
+  await scan.scanPlugins(profile, projectOverrides?.plugins);
 
   return {
     skills: [...scan.skills.values()].toSorted((left, right) =>

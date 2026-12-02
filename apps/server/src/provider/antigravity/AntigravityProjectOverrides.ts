@@ -1,0 +1,656 @@
+// @effect-diagnostics nodeBuiltinImport:off - reads/writes profile-local Antigravity project overrides and ephemeral overlays
+/**
+ * AntigravityProjectOverrides — per-project plugin and skill enablement
+ * overrides for Antigravity instances inside Threadlines.
+ *
+ * Antigravity CLI reads plugin enablement from `<GEMINI_HOME>/config/config.json`
+ * and personal skills from `<GEMINI_HOME>/config/skills` and
+ * `<GEMINI_HOME>/antigravity-cli/skills`. Because one Antigravity profile is
+ * shared across all projects, disabling a heavy plugin globally would also turn
+ * it off in projects that need it.
+ *
+ * Overrides are stored beside the profile (`<profileDir>.project-overrides.json`,
+ * keyed by the canonical main repository root so linked git worktrees share the
+ * same overrides as their project checkout). When a session starts in a project
+ * with active overrides, `materializeAntigravityProjectOverlay` builds a tiny
+ * ephemeral `GEMINI_HOME` inside the process's `tempDir`: `antigravity-acp`
+ * links straight back to the real profile (keeping sign-in, conversations,
+ * brain, swarms, and MCP caches intact), `config/config.json` merges the
+ * project's plugin overrides, and overridden skill folders are materialized as
+ * per-skill links. Projects with no overrides launch directly against
+ * `profileDir` with zero overhead.
+ *
+ * @module provider/antigravity/AntigravityProjectOverrides
+ */
+import { randomBytes } from "node:crypto";
+import * as fs from "node:fs/promises";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+
+import { readRegularFile } from "./AntigravityFileReads.ts";
+import { ANTIGRAVITY_APP_DATA_DIR } from "./AntigravityRelease.ts";
+import {
+  ANTIGRAVITY_SKILL_DIRS,
+  type AntigravitySkillDir,
+  antigravityUserGeminiDir,
+} from "./AntigravityUserConfig.ts";
+
+const MAX_OVERRIDES_BYTES = 1024 * 1024;
+const SAFE_PLUGIN_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const SKILL_DIR_SET = new Set<string>(ANTIGRAVITY_SKILL_DIRS);
+
+export interface AntigravityProjectOverrideEntry {
+  readonly plugins: Readonly<Record<string, boolean>>;
+  readonly skills: Readonly<Record<AntigravitySkillDir, Readonly<Record<string, boolean>>>>;
+}
+
+interface StoredProjectOverrideEntry {
+  plugins?: Record<string, boolean>;
+  skills?: Record<string, Record<string, boolean>>;
+}
+
+interface StoredProjectOverridesFile {
+  projects: Record<string, StoredProjectOverrideEntry>;
+}
+
+const EMPTY_OVERRIDES: AntigravityProjectOverrideEntry = {
+  plugins: {},
+  skills: {
+    "config/skills": {},
+    "antigravity-cli/skills": {},
+  },
+};
+
+/** Beside the profile, outside `GEMINI_HOME`, matching `.shared-config.json`. */
+export const antigravityProjectOverridesPath = (profileDir: string) =>
+  `${profileDir}.project-overrides.json`;
+
+/** Per-profile mutation lock so concurrent project override updates never race. */
+const overrideWriteQueue = new Map<string, Promise<unknown>>();
+
+function enqueueOverrideWrite<T>(profileDir: string, task: () => Promise<T>): Promise<T> {
+  const key = resolve(profileDir);
+  const previous = overrideWriteQueue.get(key) ?? Promise.resolve();
+  const next = previous.catch(() => undefined).then(task);
+  const settled = next.catch(() => undefined);
+  overrideWriteQueue.set(key, settled);
+  void settled.then(() => {
+    if (overrideWriteQueue.get(key) === settled) overrideWriteQueue.delete(key);
+  });
+  return next;
+}
+
+function normalizedPathKey(filePath: string): string {
+  const normalized = filePath.replaceAll("\\", "/").replace(/\/+$/, "");
+  return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+}
+
+function isSafeEntryName(name: string): boolean {
+  return (
+    name.length > 0 &&
+    name !== "." &&
+    name !== ".." &&
+    !name.includes("/") &&
+    !name.includes("\\") &&
+    !name.includes("\0")
+  );
+}
+
+function normalizePluginDirName(rawId: string): string {
+  const trimmed = rawId.trim();
+  const atIndex = trimmed.indexOf("@");
+  return atIndex > 0 ? trimmed.slice(0, atIndex).trim() : trimmed;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Resolves a git worktree checkout back to its main repository checkout without
+ * spawning `git`, matching `resolveLinkedWorktreeMainCheckout` in `CheckoutPresence.ts`.
+ */
+async function resolveMainCheckoutIfWorktree(repoTop: string): Promise<string | undefined> {
+  const dotGit = join(repoTop, ".git");
+  const stat = await fs.lstat(dotGit).catch(() => null);
+  if (!stat?.isFile()) return undefined;
+  const raw = await readRegularFile(dotGit, { maxBytes: 16_384, followLink: false });
+  if (!raw) return undefined;
+  const match = raw.toString("utf8").match(/^gitdir:\s*(.+)$/im);
+  const gitdirRaw = match?.[1]?.trim();
+  if (!gitdirRaw) return undefined;
+  const gitdir = isAbsolute(gitdirRaw) ? gitdirRaw : resolve(repoTop, gitdirRaw);
+  const commondirRaw = await readRegularFile(join(gitdir, "commondir"), {
+    maxBytes: 16_384,
+    followLink: false,
+  });
+  if (!commondirRaw) return undefined;
+  const commondirRel = commondirRaw.toString("utf8").trim();
+  if (!commondirRel) return undefined;
+  const commonGitDir = isAbsolute(commondirRel) ? commondirRel : resolve(gitdir, commondirRel);
+  const realCommonGitDir = await fs.realpath(commonGitDir).catch(() => commonGitDir);
+  return dirname(realCommonGitDir);
+}
+
+/**
+ * Canonical project key for `cwd`: resolves through symlinks, walks up to the
+ * git repository root, and maps linked git worktrees to their main checkout so
+ * every worktree thread shares the project's plugin and skill overrides.
+ */
+export async function resolveAntigravityProjectKey(cwd: string): Promise<string> {
+  const resolved = resolve(cwd);
+  const realCwd = await fs.realpath(resolved).catch(() => resolved);
+  let cursor: string | undefined = realCwd;
+  while (cursor !== undefined) {
+    const dotGit = join(cursor, ".git");
+    const exists = await fs
+      .lstat(dotGit)
+      .then(() => true)
+      .catch(() => false);
+    if (exists) {
+      const mainCheckout = await resolveMainCheckoutIfWorktree(cursor);
+      const target = mainCheckout
+        ? await fs.realpath(mainCheckout).catch(() => mainCheckout)
+        : cursor;
+      return normalizedPathKey(target);
+    }
+    const parent = dirname(cursor);
+    cursor = parent === cursor ? undefined : parent;
+  }
+  return normalizedPathKey(realCwd);
+}
+
+function parseOverridesFile(raw: unknown): StoredProjectOverridesFile {
+  const out: StoredProjectOverridesFile = { projects: {} };
+  if (!isRecord(raw) || !isRecord(raw.projects)) return out;
+  for (const [projectKey, entry] of Object.entries(raw.projects)) {
+    if (!isRecord(entry) || projectKey.trim().length === 0) continue;
+    const parsed: StoredProjectOverrideEntry = {};
+    if (isRecord(entry.plugins)) {
+      const plugins: Record<string, boolean> = {};
+      for (const [name, value] of Object.entries(entry.plugins)) {
+        if (SAFE_PLUGIN_NAME_PATTERN.test(name) && typeof value === "boolean") {
+          plugins[name] = value;
+        }
+      }
+      if (Object.keys(plugins).length > 0) parsed.plugins = plugins;
+    }
+    if (isRecord(entry.skills)) {
+      const skills: Record<string, Record<string, boolean>> = {};
+      for (const [skillDir, map] of Object.entries(entry.skills)) {
+        if (!SKILL_DIR_SET.has(skillDir) || !isRecord(map)) continue;
+        const inner: Record<string, boolean> = {};
+        for (const [folder, value] of Object.entries(map)) {
+          if (isSafeEntryName(folder) && typeof value === "boolean") {
+            inner[folder] = value;
+          }
+        }
+        if (Object.keys(inner).length > 0) skills[skillDir] = inner;
+      }
+      if (Object.keys(skills).length > 0) parsed.skills = skills;
+    }
+    if (parsed.plugins || parsed.skills) {
+      out.projects[projectKey] = parsed;
+    }
+  }
+  return out;
+}
+
+async function readOverridesFile(profileDir: string): Promise<StoredProjectOverridesFile> {
+  const raw = await readRegularFile(antigravityProjectOverridesPath(profileDir), {
+    maxBytes: MAX_OVERRIDES_BYTES,
+    followLink: false,
+  });
+  if (!raw) return { projects: {} };
+  try {
+    return parseOverridesFile(JSON.parse(raw.toString("utf8")));
+  } catch {
+    return { projects: {} };
+  }
+}
+
+async function writeOverridesFile(
+  profileDir: string,
+  doc: StoredProjectOverridesFile,
+): Promise<void> {
+  const target = antigravityProjectOverridesPath(profileDir);
+  const existingLstat = await fs.lstat(target).catch(() => null);
+  if (existingLstat?.isSymbolicLink()) {
+    throw new Error(`Refusing to overwrite symbolic link: ${target}`);
+  }
+  await fs.mkdir(dirname(target), { recursive: true, mode: 0o700 });
+  const payload = `${JSON.stringify(doc, null, 2)}\n`;
+  if (Buffer.byteLength(payload, "utf8") > MAX_OVERRIDES_BYTES) {
+    throw new Error("Antigravity project overrides file exceeded the maximum safe size.");
+  }
+  const temp = `${target}.${randomBytes(4).toString("hex")}.tmp`;
+  await fs.writeFile(temp, payload, { mode: 0o600, flag: "wx" });
+  try {
+    await fs.rename(temp, target);
+  } catch (error) {
+    await fs.rm(temp, { force: true }).catch(() => undefined);
+    throw error;
+  }
+}
+
+export function hasAnyAntigravityProjectOverrides(
+  overrides: AntigravityProjectOverrideEntry,
+): boolean {
+  if (Object.keys(overrides.plugins).length > 0) return true;
+  return ANTIGRAVITY_SKILL_DIRS.some((dir) => Object.keys(overrides.skills[dir]).length > 0);
+}
+
+/** Reads per-project plugin and skill overrides for `cwd` (shared across linked git worktrees). */
+export async function readAntigravityProjectOverrides(
+  profileDir: string,
+  cwd: string | undefined,
+): Promise<AntigravityProjectOverrideEntry> {
+  if (!cwd?.trim()) return EMPTY_OVERRIDES;
+  const [file, key] = await Promise.all([
+    readOverridesFile(profileDir),
+    resolveAntigravityProjectKey(cwd),
+  ]);
+  const entry = file.projects[key];
+  if (!entry) return EMPTY_OVERRIDES;
+  return {
+    plugins: entry.plugins ?? {},
+    skills: {
+      "config/skills": entry.skills?.["config/skills"] ?? {},
+      "antigravity-cli/skills": entry.skills?.["antigravity-cli/skills"] ?? {},
+    },
+  };
+}
+
+/**
+ * Sets or clears a per-project plugin override for `cwd`. Passing `enabled: null`
+ * or an `enabled` value matching `defaultEnabled` clears the override so the
+ * project inherits the profile's machine-wide default again.
+ */
+export async function setAntigravityProjectPluginOverride(input: {
+  readonly profileDir: string;
+  readonly cwd: string;
+  readonly pluginId: string;
+  readonly enabled: boolean | null;
+  readonly defaultEnabled: boolean;
+}): Promise<{ readonly effectiveEnabled: boolean }> {
+  const dirName = normalizePluginDirName(input.pluginId);
+  if (!SAFE_PLUGIN_NAME_PATTERN.test(dirName)) {
+    throw new Error(`Invalid Antigravity plugin name: ${input.pluginId}`);
+  }
+  const projectKey = await resolveAntigravityProjectKey(input.cwd);
+  return enqueueOverrideWrite(input.profileDir, async () => {
+    const doc = await readOverridesFile(input.profileDir);
+    const current: StoredProjectOverrideEntry = doc.projects[projectKey]
+      ? {
+          ...(doc.projects[projectKey]!.plugins
+            ? { plugins: { ...doc.projects[projectKey]!.plugins } }
+            : {}),
+          ...(doc.projects[projectKey]!.skills
+            ? { skills: { ...doc.projects[projectKey]!.skills } }
+            : {}),
+        }
+      : {};
+    const nextPlugins: Record<string, boolean> = { ...current.plugins };
+    const effectiveEnabled = input.enabled === null ? input.defaultEnabled : input.enabled;
+    if (input.enabled === null || input.enabled === input.defaultEnabled) {
+      delete nextPlugins[dirName];
+    } else {
+      nextPlugins[dirName] = input.enabled;
+    }
+    if (Object.keys(nextPlugins).length > 0) {
+      current.plugins = nextPlugins;
+    } else {
+      delete current.plugins;
+    }
+    if (current.plugins || current.skills) {
+      doc.projects[projectKey] = current;
+    } else {
+      delete doc.projects[projectKey];
+    }
+    await writeOverridesFile(input.profileDir, doc);
+    return { effectiveEnabled };
+  });
+}
+
+/**
+ * Sets or clears a per-project personal skill override for `cwd`. Passing
+ * `enabled: null` or an `enabled` value matching `defaultEnabled` clears the
+ * override so the project inherits the profile's machine-wide default.
+ */
+export async function setAntigravityProjectSkillOverride(input: {
+  readonly profileDir: string;
+  readonly cwd: string;
+  readonly skillDir: AntigravitySkillDir;
+  readonly skillFolder: string;
+  readonly enabled: boolean | null;
+  readonly defaultEnabled: boolean;
+}): Promise<{ readonly effectiveEnabled: boolean }> {
+  if (!SKILL_DIR_SET.has(input.skillDir) || !isSafeEntryName(input.skillFolder)) {
+    throw new Error(`Invalid Antigravity skill override target: ${input.skillFolder}`);
+  }
+  const projectKey = await resolveAntigravityProjectKey(input.cwd);
+  return enqueueOverrideWrite(input.profileDir, async () => {
+    const doc = await readOverridesFile(input.profileDir);
+    const existing = doc.projects[projectKey];
+    const nextSkills: Record<string, Record<string, boolean>> = {};
+    if (existing?.skills) {
+      for (const [dir, map] of Object.entries(existing.skills)) {
+        nextSkills[dir] = { ...map };
+      }
+    }
+    const dirMap: Record<string, boolean> = { ...nextSkills[input.skillDir] };
+    const effectiveEnabled = input.enabled === null ? input.defaultEnabled : input.enabled;
+    if (input.enabled === null || input.enabled === input.defaultEnabled) {
+      delete dirMap[input.skillFolder];
+    } else {
+      dirMap[input.skillFolder] = input.enabled;
+    }
+    if (Object.keys(dirMap).length > 0) {
+      nextSkills[input.skillDir] = dirMap;
+    } else {
+      delete nextSkills[input.skillDir];
+    }
+    const nextEntry: StoredProjectOverrideEntry = {
+      ...(existing?.plugins ? { plugins: { ...existing.plugins } } : {}),
+      ...(Object.keys(nextSkills).length > 0 ? { skills: nextSkills } : {}),
+    };
+    if (nextEntry.plugins || nextEntry.skills) {
+      doc.projects[projectKey] = nextEntry;
+    } else {
+      delete doc.projects[projectKey];
+    }
+    await writeOverridesFile(input.profileDir, doc);
+    return { effectiveEnabled };
+  });
+}
+
+async function linkOrCopyEntry(input: {
+  readonly source: string;
+  readonly destination: string;
+  readonly platform: NodeJS.Platform;
+}): Promise<void> {
+  const stat = await fs.stat(input.source).catch(() => null);
+  if (!stat) return;
+  if (stat.isDirectory()) {
+    const target = await fs.realpath(input.source).catch(() => input.source);
+    await fs.symlink(target, input.destination, input.platform === "win32" ? "junction" : "dir");
+    return;
+  }
+  if (stat.isFile()) {
+    if (input.platform === "win32") {
+      await fs.copyFile(input.source, input.destination);
+    } else {
+      const target = await fs.realpath(input.source).catch(() => input.source);
+      await fs.symlink(target, input.destination, "file");
+    }
+  }
+}
+
+async function materializeFilteredSkillDir(input: {
+  readonly profileSkillDir: string;
+  readonly userSkillDir: string | undefined;
+  readonly destinationDir: string;
+  readonly overrides: Readonly<Record<string, boolean>>;
+  readonly platform: NodeJS.Platform;
+}): Promise<void> {
+  await fs.mkdir(input.destinationDir, { recursive: true, mode: 0o700 });
+  const candidates = new Map<string, string>();
+  const profileEntries = await fs.readdir(input.profileSkillDir).catch(() => []);
+  for (const name of profileEntries) {
+    if (!isSafeEntryName(name) || name.startsWith(".")) continue;
+    if (input.overrides[name] === false) continue;
+    candidates.set(name, join(input.profileSkillDir, name));
+  }
+  // If a skill was disabled globally in the profile but explicitly enabled for
+  // this project, link it back from the user's source folder.
+  if (input.userSkillDir) {
+    for (const [name, enabled] of Object.entries(input.overrides)) {
+      if (enabled !== true || candidates.has(name) || !isSafeEntryName(name)) continue;
+      const sourcePath = join(input.userSkillDir, name);
+      const stat = await fs.stat(sourcePath).catch(() => null);
+      if (stat?.isDirectory()) {
+        candidates.set(name, sourcePath);
+      }
+    }
+  }
+  for (const [name, source] of candidates) {
+    await linkOrCopyEntry({
+      source,
+      destination: join(input.destinationDir, name),
+      platform: input.platform,
+    });
+  }
+}
+
+/**
+ * Strips a UTF-8 BOM, JSONC comments (`//` and `/* ... *\/`), and trailing commas
+ * outside JSON string literals so configs written by Antigravity or users parse cleanly.
+ */
+export function stripJsoncAndBom(raw: string): string {
+  const text = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
+  let withoutComments = "";
+  let inString = false;
+  let escaped = false;
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i]!;
+    const next = text[i + 1];
+    if (inString) {
+      withoutComments += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      withoutComments += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      i += 2;
+      while (i < text.length && text[i] !== "\n") i += 1;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i + 1 < text.length && !(text[i] === "*" && text[i + 1] === "/")) i += 1;
+      i += 2;
+      continue;
+    }
+    withoutComments += ch;
+    i += 1;
+  }
+
+  // Strip trailing commas before `}` or `]` outside strings.
+  let out = "";
+  inString = false;
+  escaped = false;
+  for (let idx = 0; idx < withoutComments.length; idx += 1) {
+    const ch = withoutComments[idx]!;
+    if (inString) {
+      out += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === ",") {
+      let lookahead = idx + 1;
+      while (lookahead < withoutComments.length && /\s/.test(withoutComments[lookahead]!)) {
+        lookahead += 1;
+      }
+      if (withoutComments[lookahead] === "}" || withoutComments[lookahead] === "]") {
+        continue;
+      }
+    }
+    out += ch;
+  }
+  return out;
+}
+
+export function parseJsoncObject(raw: string): Record<string, unknown> | null {
+  const cleaned = stripJsoncAndBom(raw).trim();
+  if (cleaned.length === 0) return {};
+  try {
+    const parsed: unknown = JSON.parse(cleaned);
+    return isRecord(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+async function readProfileConfigDoc(profileDir: string): Promise<Record<string, unknown>> {
+  const configPath = join(profileDir, "config", "config.json");
+  let stat: Awaited<ReturnType<typeof fs.stat>>;
+  try {
+    stat = await fs.stat(configPath);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return {};
+    throw error;
+  }
+  if (!stat.isFile()) {
+    throw new Error(`${configPath} is not a regular file.`);
+  }
+  const raw = await readRegularFile(configPath, {
+    maxBytes: 2 * 1024 * 1024,
+    followLink: true,
+  });
+  if (raw === undefined) {
+    throw new Error(`Could not read ${configPath}.`);
+  }
+  const parsed = parseJsoncObject(raw.toString("utf8"));
+  if (!parsed) {
+    throw new Error(`${configPath} contains invalid JSON.`);
+  }
+  return parsed;
+}
+
+/**
+ * Materializes an ephemeral `GEMINI_HOME` overlay inside `targetDir` when `cwd`
+ * has per-project Antigravity overrides, or returns `profileDir` unchanged when
+ * there are none. `antigravity-acp` is linked directly to the real profile so
+ * sign-in, conversations, brain, swarms, and MCP caches never diverge.
+ */
+export async function materializeAntigravityProjectOverlay(input: {
+  readonly profileDir: string;
+  readonly cwd: string;
+  readonly targetDir: string;
+  readonly userHome?: string | undefined;
+  readonly platform: NodeJS.Platform;
+}): Promise<string> {
+  const overrides = await readAntigravityProjectOverrides(input.profileDir, input.cwd);
+  if (!hasAnyAntigravityProjectOverrides(overrides)) {
+    return input.profileDir;
+  }
+
+  const userGeminiDir = input.userHome ? antigravityUserGeminiDir(input.userHome) : undefined;
+  await fs.mkdir(input.targetDir, { recursive: true, mode: 0o700 });
+
+  // 1. Always link `antigravity-acp` straight to the real profile (create it
+  //    first if missing so sign-in/brain/swarms write directly into profileDir).
+  const realAppDataDir = join(input.profileDir, ANTIGRAVITY_APP_DATA_DIR);
+  await fs.mkdir(realAppDataDir, { recursive: true, mode: 0o700 });
+  await linkOrCopyEntry({
+    source: realAppDataDir,
+    destination: join(input.targetDir, ANTIGRAVITY_APP_DATA_DIR),
+    platform: input.platform,
+  });
+
+  // 2. Link top-level entries from `profileDir` other than `config`,
+  //    `antigravity-acp`, and (when overridden) `antigravity-cli`.
+  const hasCliSkillOverrides = Object.keys(overrides.skills["antigravity-cli/skills"]).length > 0;
+  const topEntries = await fs.readdir(input.profileDir).catch(() => []);
+  for (const name of topEntries) {
+    if (name === "config" || name === ANTIGRAVITY_APP_DATA_DIR) continue;
+    if (name === "antigravity-cli" && hasCliSkillOverrides) continue;
+    await linkOrCopyEntry({
+      source: join(input.profileDir, name),
+      destination: join(input.targetDir, name),
+      platform: input.platform,
+    });
+  }
+
+  // 3. Materialize `config/` with merged `config.json` and optional filtered `skills/`.
+  const overlayConfigDir = join(input.targetDir, "config");
+  await fs.mkdir(overlayConfigDir, { recursive: true, mode: 0o700 });
+  const hasConfigSkillOverrides = Object.keys(overrides.skills["config/skills"]).length > 0;
+  const profileConfigDir = join(input.profileDir, "config");
+  const configEntries = await fs.readdir(profileConfigDir).catch(() => []);
+  for (const name of configEntries) {
+    if (name === "config.json") continue;
+    if (name === "skills" && hasConfigSkillOverrides) continue;
+    await linkOrCopyEntry({
+      source: join(profileConfigDir, name),
+      destination: join(overlayConfigDir, name),
+      platform: input.platform,
+    });
+  }
+
+  const baseConfig = await readProfileConfigDoc(input.profileDir);
+  const mergedPlugins: Record<string, unknown> = isRecord(baseConfig.plugins)
+    ? { ...baseConfig.plugins }
+    : {};
+  for (const [pluginName, enabled] of Object.entries(overrides.plugins)) {
+    const existing = isRecord(mergedPlugins[pluginName]) ? { ...mergedPlugins[pluginName] } : {};
+    mergedPlugins[pluginName] = { ...existing, enabled };
+  }
+  const mergedConfig: Record<string, unknown> = {
+    ...baseConfig,
+    ...(Object.keys(mergedPlugins).length > 0 ? { plugins: mergedPlugins } : {}),
+  };
+  await fs.writeFile(
+    join(overlayConfigDir, "config.json"),
+    `${JSON.stringify(mergedConfig, null, 2)}\n`,
+    { mode: 0o600 },
+  );
+
+  if (hasConfigSkillOverrides) {
+    await materializeFilteredSkillDir({
+      profileSkillDir: join(profileConfigDir, "skills"),
+      userSkillDir: userGeminiDir ? join(userGeminiDir, "config", "skills") : undefined,
+      destinationDir: join(overlayConfigDir, "skills"),
+      overrides: overrides.skills["config/skills"],
+      platform: input.platform,
+    });
+  }
+
+  if (hasCliSkillOverrides) {
+    const profileCliDir = join(input.profileDir, "antigravity-cli");
+    const overlayCliDir = join(input.targetDir, "antigravity-cli");
+    await fs.mkdir(overlayCliDir, { recursive: true, mode: 0o700 });
+    const cliEntries = await fs.readdir(profileCliDir).catch(() => []);
+    for (const name of cliEntries) {
+      if (name === "skills") continue;
+      await linkOrCopyEntry({
+        source: join(profileCliDir, name),
+        destination: join(overlayCliDir, name),
+        platform: input.platform,
+      });
+    }
+    await materializeFilteredSkillDir({
+      profileSkillDir: join(profileCliDir, "skills"),
+      userSkillDir: userGeminiDir ? join(userGeminiDir, "antigravity-cli", "skills") : undefined,
+      destinationDir: join(overlayCliDir, "skills"),
+      overrides: overrides.skills["antigravity-cli/skills"],
+      platform: input.platform,
+    });
+  }
+
+  return input.targetDir;
+}

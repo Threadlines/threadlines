@@ -67,6 +67,8 @@ import {
 } from "./ComputerLinkRepository.ts";
 import { makeKeyedLock } from "./keyedLock.ts";
 import { OutsideAgentLinks } from "../outsideAgents/OutsideAgentLinks.ts";
+import { normalizeDevicePlatform } from "../telemetry/AnalyticsProperties.ts";
+import { AnalyticsService } from "../telemetry/Services/AnalyticsService.ts";
 import { LinkMoves } from "./LinkMoves.ts";
 import { LinkRequests, PEER_LINK_REMOVED, type PeerLink, peerLinkOf } from "./LinkRequests.ts";
 
@@ -172,6 +174,7 @@ const make = Effect.gen(function* () {
   const linkMoves = yield* LinkMoves;
   // Outside agents from linked computers, when this server takes them.
   const outsideAgentLinks = yield* Effect.serviceOption(OutsideAgentLinks);
+  const analytics = yield* Effect.serviceOption(AnalyticsService);
   const sql = yield* SqlClient.SqlClient;
   const descriptor = yield* environment.getDescriptor;
   const changed = yield* PubSub.sliding<void>(1);
@@ -462,6 +465,16 @@ const make = Effect.gen(function* () {
         const saved = yield* repo.get(linkId).pipe(Effect.orElseSucceed(Option.none));
         if (Option.isNone(saved) || saved.value.state === "unlinking") {
           return yield* linkError(`${invite.label} was unlinked while the link was being made.`);
+        }
+        if (Option.isSome(analytics)) {
+          yield* analytics.value.record("fleet.link.created", {
+            confirmed: confirmed._tag === "Success",
+            remotePlatform: normalizeDevicePlatform(
+              confirmed._tag === "Success"
+                ? confirmed.success.platform
+                : saved.value.remotePlatform,
+            ),
+          });
         }
         return outboundOf(saved.value, yield* client.currentStatuses);
       }).pipe(

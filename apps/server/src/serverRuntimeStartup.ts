@@ -35,6 +35,8 @@ import {
 import { OrchestrationReactor } from "./orchestration/Services/OrchestrationReactor.ts";
 import { ComputerLinkReactors } from "./links/ComputerLinkReactors.ts";
 import { ComputerLinkRepository, isUsableLink } from "./links/ComputerLinkRepository.ts";
+import { RelayDeviceRepository } from "./relay/RelayDeviceRepository.ts";
+import { pairedDeviceCountsProperties } from "./telemetry/AnalyticsProperties.ts";
 import { AssistantAlerts } from "./assistants/AssistantAlerts.ts";
 import { AssistantEvents } from "./assistants/AssistantEvents.ts";
 import { OutsideAgentConnectionRepository } from "./outsideAgents/OutsideAgentConnectionRepository.ts";
@@ -153,6 +155,7 @@ export const recordStartupHeartbeat = Effect.gen(function* () {
   const themeLibrary = yield* ThemeLibrary;
   const serverSettings = yield* Effect.serviceOption(ServerSettingsService);
   const computerLinks = yield* Effect.serviceOption(ComputerLinkRepository);
+  const relayDevices = yield* Effect.serviceOption(RelayDeviceRepository);
   const scheduledTaskRepo = yield* Effect.serviceOption(ScheduledTaskRepository);
   const outsideAgentRepo = yield* Effect.serviceOption(OutsideAgentConnectionRepository);
 
@@ -204,6 +207,13 @@ export const recordStartupHeartbeat = Effect.gen(function* () {
       )
     : undefined;
 
+  const pairedDeviceCounts = Option.isSome(relayDevices)
+    ? yield* relayDevices.value.listDevices.pipe(
+        Effect.map(pairedDeviceCountsProperties),
+        Effect.catch(() => Effect.succeed(undefined)),
+      )
+    : undefined;
+
   const scheduledTaskCount = Option.isSome(scheduledTaskRepo)
     ? yield* scheduledTaskRepo.value.listTasks.pipe(
         Effect.map((rows) => rows.filter((row) => row.status === "active").length),
@@ -232,6 +242,7 @@ export const recordStartupHeartbeat = Effect.gen(function* () {
     savedThemeCount,
     ...(settingsSummary ?? {}),
     ...(linkedComputerCount !== undefined ? { linkedComputerCount } : {}),
+    ...(pairedDeviceCounts ?? {}),
     ...(scheduledTaskCount !== undefined ? { scheduledTaskCount } : {}),
     ...(connectionCounts ?? {}),
   });
