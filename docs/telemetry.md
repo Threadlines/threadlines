@@ -58,10 +58,11 @@ Threadlines sends product and reliability events such as:
   linked-computer connections opened (by `grant`, allowlisted device kind and OS
   platform, and `direct` vs `relay` route), when an outbound Fleet computer link
   is created (whether its end-to-end check succeeded and its allowlisted remote
-  OS platform), and once a day how many cross-computer Fleet thread starts,
-  sends, and Ask-first approval decisions were handled by outcome (never device
-  names, computer names, relay addresses, host/device ids, project names, or
-  thread titles);
+  OS platform), once a day how many cross-computer Fleet thread starts, sends,
+  and Ask-first approval decisions were handled by outcome, and once a day how
+  many times the Fleet screen was opened by client device kind and place (never
+  route paths, device names, computer names, relay addresses, host/device ids,
+  project names, or thread titles);
 - thread moves between linked computers when a move finishes or aborts:
   outcome, abort code if aborted, whether it was a room, family, batch, or
   queued move, whether live work was interrupted, whether a parent link or
@@ -154,8 +155,8 @@ Threadlines sends product and reliability events such as:
 
 Each event includes basic environment properties such as operating system, CPU
 architecture, Threadlines version, whether the runtime is the desktop app or
-CLI/web server, and the WSL distribution name (`WSL_DISTRO_NAME`) when running
-under WSL.
+CLI/web server, and on server events whether it is running under WSL (`isWsl`,
+never the distribution name).
 
 ## What We Do Not Collect
 
@@ -171,8 +172,7 @@ Threadlines does not send:
 - raw provider error messages or stack traces (except the scrubbed startup
   failure report above when the desktop app's background service cannot boot);
 - provider API keys, auth tokens, secrets, or arbitrary environment variable
-  values (the desktop startup failure report scrubs common credential shapes,
-  and `WSL_DISTRO_NAME` is sent when running under WSL);
+  values (the desktop startup failure report scrubs common credential shapes);
 - Codex, Claude, GitHub, or other third-party account identifiers, including
   the account name or email shown next to a signed-in agent.
 

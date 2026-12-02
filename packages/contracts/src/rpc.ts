@@ -821,6 +821,7 @@ export const WS_METHODS = {
   linksRemove: "links.remove",
   linksRespondRequest: "links.respondRequest",
   linksReadThread: "links.readThread",
+  linksNoteFleetViewed: "links.noteFleetViewed",
 
   // Scheduled tasks (docs/design/fleet.md, Part 6). Owner and client sessions alike.
   projectContextSubscribe: "projectContext.subscribe",
@@ -2228,6 +2229,10 @@ export const WsLinksListRpc = Rpc.make(WS_METHODS.linksList, {
   error: ComputerLinkError,
 });
 
+export const WsLinksNoteFleetViewedRpc = Rpc.make(WS_METHODS.linksNoteFleetViewed, {
+  payload: Schema.Struct({}),
+});
+
 /** Outbound links with their state, inbound links with access, and requests waiting here. */
 export const WsLinksSubscribeRpc = Rpc.make(WS_METHODS.linksSubscribe, {
   payload: Schema.Struct({}),
@@ -3149,6 +3154,7 @@ export const WsCoreRpcGroup = RpcGroup.make(
   WsLinksSetAccessRpc,
   WsLinksRemoveRpc,
   WsLinksRespondRequestRpc,
+  WsLinksNoteFleetViewedRpc,
   WsProjectContextSubscribeRpc,
   WsProjectContextSetBriefRpc,
   WsProjectContextReadNoteRpc,

@@ -1100,7 +1100,7 @@ export async function saveFleetComputers(
 }
 
 /** Adds `capabilities` to this computer's server, in its config and its welcome alike. */
-function withPrimaryCapabilities(
+export function withPrimaryCapabilities(
   nextFixture: TestFixture,
   capabilities: Partial<ServerConfig["environment"]["capabilities"]>,
 ): void {
@@ -1199,12 +1199,14 @@ export function fakeComputerLinksClient() {
   const remove = vi.fn(async () => ({ otherComputer: "confirmed" as const }));
   const respondRequest = vi.fn(async () => undefined);
   const createInvite = vi.fn(async () => fleetInvite(FLEET_REMOTE_ENVIRONMENT_ID, "Windows PC"));
+  const noteFleetViewed = vi.fn(async () => undefined);
   return {
     setAccess,
     accept,
     remove,
     respondRequest,
     createInvite,
+    noteFleetViewed,
     client: {
       subscribe: () => () => undefined,
       setAccess,
@@ -1212,6 +1214,7 @@ export function fakeComputerLinksClient() {
       remove,
       respondRequest,
       createInvite,
+      noteFleetViewed,
     } as unknown as ComputerLinksClient,
   };
 }

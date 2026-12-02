@@ -77,14 +77,26 @@ const TelemetryEnvConfig = Config.all({
 const DEFAULT_FLUSH_INTERVAL_MS = 15_000;
 const DEFAULT_MAX_FLUSH_BACKOFF_MS = 300_000;
 
+export function isWslRuntime(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (platform !== "linux") return false;
+  return Boolean(env.WSL_DISTRO_NAME?.trim() || env.WSL_INTEROP?.trim());
+}
+
 export interface AnalyticsServiceLayerOptions {
   readonly tempDir: string;
   readonly flushIntervalMs?: number;
   readonly maxFlushBackoffMs?: number;
+  readonly platform?: NodeJS.Platform;
+  readonly env?: NodeJS.ProcessEnv;
 }
 
 const makeAnalyticsService = Effect.fnUntraced(function* (options: AnalyticsServiceLayerOptions) {
   const { tempDir } = options;
+  const runtimePlatform = options.platform ?? process.platform;
+  const isWsl = isWslRuntime(runtimePlatform, options.env ?? process.env);
   const flushIntervalMs = Math.max(1, options.flushIntervalMs ?? DEFAULT_FLUSH_INTERVAL_MS);
   const maxFlushBackoffMs = Math.max(
     flushIntervalMs,
@@ -267,8 +279,8 @@ const makeAnalyticsService = Effect.fnUntraced(function* (options: AnalyticsServ
         properties: {
           ...event.properties,
           $process_person_profile: false,
-          platform: process.platform,
-          wsl: process.env.WSL_DISTRO_NAME,
+          platform: runtimePlatform,
+          isWsl,
           arch: process.arch,
           threadlinesVersion: serverConfig.appVersion,
           clientType,

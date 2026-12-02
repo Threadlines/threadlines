@@ -23,6 +23,7 @@ import {
   type LinksRemoveResult,
   type LinksRespondRequestInput,
   type LinksSetAccessInput,
+  type MessageDeviceKind,
   type OutboundComputerLink,
   type PeerRpcError,
   type PeerUnlinkInput,
@@ -68,6 +69,7 @@ import {
 import { makeKeyedLock } from "./keyedLock.ts";
 import { OutsideAgentLinks } from "../outsideAgents/OutsideAgentLinks.ts";
 import { normalizeDevicePlatform } from "../telemetry/AnalyticsProperties.ts";
+import { makeDailyAnalyticsCounter } from "../telemetry/DailyCounter.ts";
 import { AnalyticsService } from "../telemetry/Services/AnalyticsService.ts";
 import { LinkMoves } from "./LinkMoves.ts";
 import { LinkRequests, PEER_LINK_REMOVED, type PeerLink, peerLinkOf } from "./LinkRequests.ts";
@@ -154,6 +156,11 @@ export interface ComputerLinksShape {
     readonly environmentId: string | null;
     readonly label: string;
   }) => Effect.Effect<void>;
+  /** Records an anonymous Fleet screen visit for daily usage analytics. */
+  readonly noteFleetViewed: (input: {
+    readonly clientKind: MessageDeviceKind | "unknown";
+    readonly clientPlace: "here" | "elsewhere" | "unknown";
+  }) => Effect.Effect<void>;
 }
 
 export class ComputerLinks extends Context.Service<ComputerLinks, ComputerLinksShape>()(
@@ -175,6 +182,13 @@ const make = Effect.gen(function* () {
   // Outside agents from linked computers, when this server takes them.
   const outsideAgentLinks = yield* Effect.serviceOption(OutsideAgentLinks);
   const analytics = yield* Effect.serviceOption(AnalyticsService);
+  const fleetViewCounter = yield* makeDailyAnalyticsCounter<{
+    readonly clientKind: MessageDeviceKind | "unknown";
+    readonly clientPlace: "here" | "elsewhere" | "unknown";
+  }>({
+    event: "fleet.screen.viewed",
+    keyOf: ({ clientKind, clientPlace }) => `${clientKind}\u0000${clientPlace}`,
+  });
   const sql = yield* SqlClient.SqlClient;
   const descriptor = yield* environment.getDescriptor;
   const changed = yield* PubSub.sliding<void>(1);
@@ -973,6 +987,11 @@ const make = Effect.gen(function* () {
     Effect.forkScoped,
   );
 
+  const noteFleetViewed: ComputerLinksShape["noteFleetViewed"] = (input) =>
+    Effect.sync(() => {
+      fleetViewCounter.increment(input);
+    });
+
   return ComputerLinks.of({
     createInvite,
     accept,
@@ -984,6 +1003,7 @@ const make = Effect.gen(function* () {
     unlinkedByPeer,
     linkInUse,
     noteRemoteLabel,
+    noteFleetViewed,
   });
 });
 

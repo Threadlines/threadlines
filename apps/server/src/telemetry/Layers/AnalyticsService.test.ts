@@ -13,7 +13,11 @@ import { ServerConfig } from "../../config.ts";
 import { ServerSettingsLive, ServerSettingsService } from "../../serverSettings.ts";
 import { getTelemetryIdentifier } from "../Identify.ts";
 import { AnalyticsService } from "../Services/AnalyticsService.ts";
-import { AnalyticsServiceLayerLive, makeAnalyticsServiceLayer } from "./AnalyticsService.ts";
+import {
+  AnalyticsServiceLayerLive,
+  isWslRuntime,
+  makeAnalyticsServiceLayer,
+} from "./AnalyticsService.ts";
 
 // The scratch data folders below live in the real temp folder, which marks a
 // throwaway run. Tests about the settings opt-out point the temp check at a
@@ -30,6 +34,8 @@ interface RecordedBatchRequest {
         readonly index?: number;
         readonly clientType?: string;
         readonly threadlinesVersion?: string;
+        readonly isWsl?: boolean;
+        readonly wsl?: unknown;
       };
     }>;
   } | null;
@@ -485,6 +491,49 @@ it.layer(NodeServices.layer)("AnalyticsService test", (it) => {
           .filter((index): index is number => typeof index === "number"),
       );
       assert.deepEqual(deliveredIndexes, [2, 3, 4]);
+    }),
+  );
+
+  it.effect("reports boolean isWsl without ever sending the raw WSL_DISTRO_NAME string", () =>
+    Effect.gen(function* () {
+      assert.equal(isWslRuntime("linux", { WSL_DISTRO_NAME: "Acme-Secret-Distro" }), true);
+      assert.equal(isWslRuntime("linux", { WSL_INTEROP: "/run/WSL/123_interop" }), true);
+      assert.equal(isWslRuntime("linux", { WSL_DISTRO_NAME: "   " }), false);
+      assert.equal(isWslRuntime("darwin", { WSL_DISTRO_NAME: "Ubuntu" }), false);
+      assert.equal(isWslRuntime("win32", { WSL_DISTRO_NAME: "Ubuntu" }), false);
+
+      const capturedRequests: Array<RecordedBatchRequest> = [];
+      const serverConfigLayer = ServerConfig.layerTest(process.cwd(), {
+        prefix: "threadlines-telemetry-wsl-",
+      });
+      const telemetryLayer = makeAnalyticsServiceLayer({
+        tempDir: "/threadlines-test-no-temp-dir",
+        platform: "linux",
+        env: { WSL_DISTRO_NAME: "Acme-Secret-Distro" },
+      }).pipe(Layer.provideMerge(serverConfigLayer));
+      const configLayer = ConfigProvider.layer(
+        ConfigProvider.fromUnknown({
+          THREADLINES_TELEMETRY_ENABLED: true,
+          THREADLINES_POSTHOG_KEY: "phc_test_key",
+          THREADLINES_POSTHOG_HOST: ".",
+        }),
+      );
+      const runtimeLayer = telemetryLayer.pipe(
+        Layer.provide(configLayer),
+        Layer.provideMerge(NodeHttpServer.layerTest),
+      );
+
+      yield* Effect.gen(function* () {
+        yield* Layer.launch(makeBatchServerLayer(capturedRequests)).pipe(Effect.forkScoped);
+        const analytics = yield* AnalyticsService;
+        yield* analytics.record("test.wsl.privacy", {});
+        yield* analytics.flush;
+      }).pipe(Effect.provide(runtimeLayer));
+
+      const properties = capturedRequests[0]?.body?.batch?.[0]?.properties;
+      assert.equal(properties?.isWsl, true);
+      assert.equal(properties?.wsl, undefined);
+      assert.equal(JSON.stringify(capturedRequests).includes("Acme-Secret-Distro"), false);
     }),
   );
 });

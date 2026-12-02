@@ -99,6 +99,7 @@ import { normalizeDispatchCommand, toDispatchCommandError } from "./orchestratio
 import {
   type DeviceSession,
   messageSentFromSession,
+  sessionDeviceKind,
   sessionIsComputer,
   sessionDevicePlace,
   withMessageSentFrom,
@@ -3692,6 +3693,16 @@ const makeCoreRpcLayer = (
           observeRpcEffect(WS_METHODS.linksRespondRequest, computerLinks.respondRequest(input), {
             "rpc.aggregate": "links",
           }),
+        [WS_METHODS.linksNoteFleetViewed]: (_input) => {
+          const clientKind = sessionDeviceKind(currentSession) ?? "unknown";
+          const clientPlace =
+            clientKind === "computer"
+              ? (devicePlace ?? "unknown")
+              : clientKind === "unknown"
+                ? "unknown"
+                : "elsewhere";
+          return computerLinks.noteFleetViewed({ clientKind, clientPlace });
+        },
         // Scheduled tasks (docs/design/fleet.md, Part 6): open to paired
         // devices, which can already start threads here.
         // A client that can't show event tasks (no "webhook" in `supports`)

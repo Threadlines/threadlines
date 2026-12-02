@@ -17,9 +17,11 @@ import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
 import { RpcTest } from "effect/rpc";
@@ -39,6 +41,7 @@ import {
 } from "../relay/RelayDeviceRepository.ts";
 import { RelayHost } from "../relay/RelayHost.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
+import { AnalyticsService } from "../telemetry/Services/AnalyticsService.ts";
 import {
   ComputerLinkClient,
   ComputerLinkClientLive,
@@ -869,5 +872,47 @@ it.layer(NodeServices.layer)("ComputerLinks names", (it) => {
           { "device-windows": "Windows PC", "device-unconfirmed": "Not Windows" },
         );
       }),
+  );
+
+  it.effect("aggregates anonymous Fleet screen views per client kind and place", () =>
+    Effect.gen(function* () {
+      const recorded: Array<{
+        readonly event: string;
+        readonly properties: Readonly<Record<string, unknown>> | undefined;
+      }> = [];
+      const childScope = yield* Scope.make();
+      const computer = yield* makeComputer;
+      const analyticsLayer = Layer.succeed(AnalyticsService, {
+        record: (event, properties) =>
+          Effect.sync(() => {
+            recorded.push({ event, properties });
+          }),
+        flush: Effect.void,
+        consent: {
+          isEnabledSync: () => true,
+          onDisabled: () => () => {},
+        },
+      });
+      const built = yield* Layer.buildWithScope(
+        ComputerLinksLive.pipe(Layer.provide(Layer.mergeAll(computer.services, analyticsLayer))),
+        childScope,
+      );
+      const links = Context.get(built, ComputerLinks);
+      yield* links.noteFleetViewed({ clientKind: "computer", clientPlace: "here" });
+      yield* links.noteFleetViewed({ clientKind: "computer", clientPlace: "here" });
+      yield* links.noteFleetViewed({ clientKind: "phone", clientPlace: "elsewhere" });
+      yield* Scope.close(childScope, Exit.void);
+
+      assert.deepEqual(recorded, [
+        {
+          event: "fleet.screen.viewed",
+          properties: { clientKind: "computer", clientPlace: "here", count: 2 },
+        },
+        {
+          event: "fleet.screen.viewed",
+          properties: { clientKind: "phone", clientPlace: "elsewhere", count: 1 },
+        },
+      ]);
+    }),
   );
 });

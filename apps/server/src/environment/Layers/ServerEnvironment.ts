@@ -98,6 +98,7 @@ export const makeServerEnvironment = Effect.fn("makeServerEnvironment")(function
       followsInsertedCommands: true,
       computerLinks: true,
       linkedThreadRead: true,
+      fleetViewTelemetry: true,
       scheduledTasks: true,
       themes: true,
       themeShowcase: true,
