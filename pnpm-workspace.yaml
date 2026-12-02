@@ -85,6 +85,8 @@ packageExtensions:
 
 patchedDependencies:
   "@legendapp/list@3.7.1": patches/@legendapp__list@3.7.1.patch
+  # Strip the leading space from non-italic ctx.font strings rejected by Chromium 156+ / Electron 45.2.3 (xterm.js #6297).
+  "@xterm/addon-webgl@0.19.0": patches/@xterm__addon-webgl@0.19.0.patch
   brace-expansion@5.0.12: patches/brace-expansion@5.0.12.patch
 
 peerDependencyRules:
