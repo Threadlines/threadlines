@@ -3,6 +3,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
@@ -39,6 +40,7 @@ import {
   buildThreadTitlePrompt,
 } from "./TextGenerationPrompts.ts";
 import {
+  formatCliExitStatusError,
   normalizeCliError,
   sanitizeCommitSubject,
   sanitizePrTitle,
@@ -399,19 +401,32 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
           ),
         );
 
-      const [stdout, stderr, exitCode] = yield* Effect.all(
+      const [stdout, stderr, exitCodeResult] = yield* Effect.all(
         [
           readStreamAsString(operation, child.stdout),
           readStreamAsString(operation, child.stderr),
-          child.exitCode.pipe(
-            Effect.mapError((cause) =>
-              normalizeCliError("codex", operation, cause, "Failed to read Codex CLI exit code"),
-            ),
-          ),
+          Effect.result(child.exitCode),
         ],
         { concurrency: "unbounded" },
       );
 
+      if (Result.isFailure(exitCodeResult)) {
+        const stderrDetail = stderr.trim();
+        const stdoutDetail = stdout.trim();
+        const detail = redactCodexProviderSecrets(
+          stderrDetail.length > 0 ? stderrDetail : stdoutDetail,
+          gatewayLaunch,
+        );
+        return yield* formatCliExitStatusError({
+          cliName: "codex",
+          displayName: "Codex",
+          operation,
+          cause: exitCodeResult.failure,
+          outputDetail: detail,
+        });
+      }
+
+      const exitCode = Number(exitCodeResult.success);
       if (exitCode !== 0) {
         const stderrDetail = stderr.trim();
         const stdoutDetail = stdout.trim();

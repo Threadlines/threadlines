@@ -31,3 +31,43 @@ export function makeCommandWithShell(
     ? ChildProcess.make([command, ...args].join(" "), [], options)
     : ChildProcess.make(command, args, options);
 }
+
+const SIGNAL_EXIT_PATTERN = /receipt of signal:\s*'([^']+)'/i;
+
+/**
+ * Extracts the OS signal name (e.g. `SIGABRT`, `SIGKILL`) when Effect's
+ * `ChildProcessHandle.exitCode` fails because the child was terminated by a
+ * signal rather than exiting with a numeric code.
+ */
+export function parseChildProcessExitSignal(error: unknown): string | undefined {
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  while (current !== undefined && current !== null && !seen.has(current)) {
+    seen.add(current);
+    if (typeof current === "string") {
+      const match = SIGNAL_EXIT_PATTERN.exec(current);
+      if (match?.[1]) return match[1];
+      break;
+    }
+    if (typeof current !== "object") break;
+    if ("message" in current && typeof current.message === "string") {
+      const match = SIGNAL_EXIT_PATTERN.exec(current.message);
+      if (match?.[1]) return match[1];
+    }
+    if ("cause" in current && current.cause !== undefined) {
+      current = current.cause;
+      continue;
+    }
+    if (
+      "reason" in current &&
+      typeof current.reason === "object" &&
+      current.reason !== null &&
+      "cause" in current.reason
+    ) {
+      current = current.reason.cause;
+      continue;
+    }
+    break;
+  }
+  return undefined;
+}

@@ -41,6 +41,7 @@ function makeFakeCodexBinary(
   input: {
     output: string;
     exitCode?: number;
+    killSignal?: string;
     stderr?: string;
     requireImage?: boolean;
     requireFastServiceTier?: boolean;
@@ -458,7 +459,9 @@ function makeFakeCodexBinary(
         input.output,
         "__THREADLINES_FAKE_CODEX_OUTPUT__",
         "fi",
-        `exit ${input.exitCode ?? 0}`,
+        ...(input.killSignal !== undefined
+          ? [`kill -${input.killSignal} $$`]
+          : [`exit ${input.exitCode ?? 0}`]),
         "",
       ].join("\n"),
     );
@@ -471,6 +474,7 @@ function withFakeCodexEnv<A, E, R>(
   input: {
     output: string;
     exitCode?: number;
+    killSignal?: string;
     stderr?: string;
     requireImage?: boolean;
     requireFastServiceTier?: boolean;
@@ -1294,4 +1298,37 @@ it.layer(CodexTextGenerationTestLayer)("CodexTextGeneration", (it) => {
         }),
     ),
   );
+
+  it.effect("surfaces signal and stderr when codex aborts on POSIX", () => {
+    if (process.platform === "win32") return Effect.void;
+    return withFakeCodexEnv(
+      {
+        output: "",
+        killSignal: "ABRT",
+        stderr:
+          "dyld[123]: Library not loaded: /opt/homebrew/opt/simdjson/lib/libsimdjson.34.dylib",
+      },
+      (textGeneration) =>
+        Effect.gen(function* () {
+          const result = yield* textGeneration
+            .generateBranchName({
+              cwd: process.cwd(),
+              message: "Fix startup crash",
+              modelSelection: DEFAULT_TEST_MODEL_SELECTION,
+            })
+            .pipe(Effect.result);
+
+          expect(Result.isFailure(result)).toBe(true);
+          if (Result.isFailure(result)) {
+            expect(result.failure).toBeInstanceOf(TextGenerationError);
+            expect(result.failure.message).toContain(
+              "Codex CLI command exited with signal SIGABRT",
+            );
+            expect(result.failure.message).toContain(
+              "dyld[123]: Library not loaded: /opt/homebrew/opt/simdjson/lib/libsimdjson.34.dylib",
+            );
+          }
+        }),
+    );
+  });
 });

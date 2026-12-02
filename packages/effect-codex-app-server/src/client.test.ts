@@ -5,6 +5,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Effect from "effect/Effect";
 import * as Ref from "effect/Ref";
+import * as Result from "effect/Result";
 import * as Scope from "effect/Scope";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
@@ -194,6 +195,97 @@ it.layer(NodeServices.layer)("effect-codex-app-server client", (it) => {
       );
 
       assert.equal(initialized.userAgent, "mock-codex-app-server");
+    }),
+  );
+
+  it.effect("surfaces stderr when the child process exits before responding", () =>
+    Effect.gen(function* () {
+      const scope = yield* Scope.make();
+      const stderrLines = yield* Ref.make<Array<string>>([]);
+      const clientLayer = CodexClient.layerCommand({
+        command: process.execPath,
+        args: [
+          "-e",
+          'process.stderr.write("dyld[123]: Library not loaded: libsimdjson.34.dylib\\n"); process.exit(1);',
+        ],
+        onStderrLine: (line) => Ref.update(stderrLines, (lines) => [...lines, line]),
+      });
+      const context = yield* Layer.buildWithScope(clientLayer, scope);
+
+      const result = yield* Effect.gen(function* () {
+        const client = yield* CodexClient.CodexAppServerClient;
+        return yield* client.request("initialize", {
+          clientInfo: {
+            name: "effect-codex-app-server-test",
+            title: "Effect Codex App Server Test",
+            version: "0.0.0",
+          },
+          capabilities: {
+            experimentalApi: true,
+            optOutNotificationMethods: null,
+          },
+        });
+      }).pipe(
+        Effect.result,
+        Effect.provide(context),
+        Effect.ensuring(Scope.close(scope, Exit.void)),
+      );
+
+      assert.equal(Result.isFailure(result), true);
+      if (Result.isFailure(result)) {
+        assert.instanceOf(result.failure, CodexErrors.CodexAppServerProcessExitedError);
+        const exitError = result.failure as CodexErrors.CodexAppServerProcessExitedError;
+        assert.equal(exitError.code, 1);
+        assert.equal(exitError.stderr, "dyld[123]: Library not loaded: libsimdjson.34.dylib");
+        assert.include(exitError.message, "dyld[123]: Library not loaded: libsimdjson.34.dylib");
+      }
+      assert.deepEqual(yield* Ref.get(stderrLines), [
+        "dyld[123]: Library not loaded: libsimdjson.34.dylib",
+      ]);
+    }),
+  );
+
+  it.effect("surfaces signal and stderr when the child process aborts on POSIX", () =>
+    Effect.gen(function* () {
+      if (process.platform === "win32") return;
+      const scope = yield* Scope.make();
+      const clientLayer = CodexClient.layerCommand({
+        command: process.execPath,
+        args: [
+          "-e",
+          'process.stderr.write("dyld[123]: Library not loaded: libsimdjson.34.dylib\\n"); process.kill(process.pid, "SIGABRT");',
+        ],
+      });
+      const context = yield* Layer.buildWithScope(clientLayer, scope);
+
+      const result = yield* Effect.gen(function* () {
+        const client = yield* CodexClient.CodexAppServerClient;
+        return yield* client.request("initialize", {
+          clientInfo: {
+            name: "effect-codex-app-server-test",
+            title: "Effect Codex App Server Test",
+            version: "0.0.0",
+          },
+          capabilities: {
+            experimentalApi: true,
+            optOutNotificationMethods: null,
+          },
+        });
+      }).pipe(
+        Effect.result,
+        Effect.provide(context),
+        Effect.ensuring(Scope.close(scope, Exit.void)),
+      );
+
+      assert.equal(Result.isFailure(result), true);
+      if (Result.isFailure(result)) {
+        assert.instanceOf(result.failure, CodexErrors.CodexAppServerProcessExitedError);
+        const exitError = result.failure as CodexErrors.CodexAppServerProcessExitedError;
+        assert.equal(exitError.signal, "SIGABRT");
+        assert.equal(exitError.stderr, "dyld[123]: Library not loaded: libsimdjson.34.dylib");
+        assert.include(exitError.message, "exited with signal SIGABRT");
+        assert.include(exitError.message, "dyld[123]: Library not loaded: libsimdjson.34.dylib");
+      }
     }),
   );
 });

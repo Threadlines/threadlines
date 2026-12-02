@@ -455,7 +455,9 @@ export const makeProviderAccounts = Effect.fn("makeProviderAccounts")(function* 
       if (result.value.code !== 0) {
         return yield* Effect.fail(
           new ProviderSetupError({
-            detail: `${command.file} sign-out exited ${result.value.code}`,
+            detail: result.value.signal
+              ? `${command.file} sign-out exited with signal ${result.value.signal}`
+              : `${command.file} sign-out exited ${result.value.code}`,
           }),
         );
       }

@@ -24,13 +24,20 @@ export class CodexAppServerProcessExitedError extends Schema.TaggedError<CodexAp
   "CodexAppServerProcessExitedError",
   {
     code: Schema.optional(Schema.Number),
+    signal: Schema.optional(Schema.String),
+    stderr: Schema.optional(Schema.String),
     cause: Schema.optional(Schema.Defect()),
   },
 ) {
   override get message() {
-    return this.code === undefined
-      ? "Codex App Server process exited"
-      : `Codex App Server process exited with code ${this.code}`;
+    const base =
+      this.code !== undefined
+        ? `Codex App Server process exited with code ${this.code}`
+        : this.signal !== undefined
+          ? `Codex App Server process exited with signal ${this.signal}`
+          : "Codex App Server process exited";
+    const stderr = this.stderr?.trim();
+    return stderr ? `${base}: ${stderr}` : base;
   }
 }
 

@@ -17,13 +17,20 @@ export class AcpProcessExitedError extends Schema.TaggedError<AcpProcessExitedEr
   "AcpProcessExitedError",
   {
     code: Schema.optional(Schema.Number),
+    signal: Schema.optional(Schema.String),
+    stderr: Schema.optional(Schema.String),
     cause: Schema.optional(Schema.Defect()),
   },
 ) {
   override get message() {
-    return this.code === undefined
-      ? "ACP process exited"
-      : `ACP process exited with code ${this.code}`;
+    const base =
+      this.code !== undefined
+        ? `ACP process exited with code ${this.code}`
+        : this.signal !== undefined
+          ? `ACP process exited with signal ${this.signal}`
+          : "ACP process exited";
+    const stderr = this.stderr?.trim();
+    return stderr ? `${base}: ${stderr}` : base;
   }
 }
 

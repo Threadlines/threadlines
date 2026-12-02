@@ -54,7 +54,7 @@ import {
   ThreadId,
   TurnId,
 } from "@threadlines/contracts";
-import { hideWindowsConsole } from "@threadlines/shared/childProcess";
+import { hideWindowsConsole, parseChildProcessExitSignal } from "@threadlines/shared/childProcess";
 import { planCliSpawn } from "../../cliSpawn.ts";
 import { isLinkedWorktreeCheckout } from "../../vcs/CheckoutPresence.ts";
 import { MANAGED_WORKTREE_INSTRUCTION } from "@threadlines/shared/contextSeed";
@@ -101,16 +101,11 @@ import {
 } from "../codexAppServerArgs.ts";
 
 const isCodexAppServerRequestError = Schema.is(CodexErrors.CodexAppServerRequestError);
-const SIGNAL_EXIT_PATTERN = /receipt of signal:\s*'([^']+)'/i;
 
 function formatCodexExitError(error: unknown): string {
-  const detail =
-    error instanceof Error
-      ? `${error.message} ${error.cause instanceof Error ? error.cause.message : ""}`
-      : String(error);
-  const match = SIGNAL_EXIT_PATTERN.exec(detail);
-  if (match?.[1]) {
-    return `Codex App Server exited with signal ${match[1]}.`;
+  const signal = parseChildProcessExitSignal(error);
+  if (signal) {
+    return `Codex App Server exited with signal ${signal}.`;
   }
   return "Codex App Server exited unexpectedly.";
 }
@@ -2246,15 +2241,42 @@ const makeCodexSessionRuntimeIn = (
         ),
       );
 
+    const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
+    const offerEvent = (event: ProviderEvent) => Queue.offer(events, event).pipe(Effect.asVoid);
+
+    const emitEvent = (event: Omit<ProviderEvent, "id" | "provider" | "createdAt">) =>
+      Effect.gen(function* () {
+        const id = yield* randomUUIDv4;
+        return yield* offerEvent({
+          id: EventId.make(id),
+          provider: PROVIDER,
+          ...(options.providerInstanceId ? { providerInstanceId: options.providerInstanceId } : {}),
+          createdAt: yield* nowIso,
+          ...event,
+        });
+      });
+
+    const stderrClassifier = makeCodexStderrLineClassifier();
     const clientContext = yield* CodexClient.layerChildProcess(child, {
       bufferNotifications: false,
       bufferRequests: false,
+      onStderrLine: (line) => {
+        const classified = stderrClassifier.classify(line);
+        if (!classified) {
+          return Effect.void;
+        }
+        return emitEvent({
+          kind: "notification",
+          threadId: options.threadId,
+          method: "process/stderr",
+          message: classified.message,
+        });
+      },
     }).pipe(Layer.build, Effect.provideService(Scope.Scope, runtimeScope));
     const client = yield* Effect.service(CodexClient.CodexAppServerClient).pipe(
       Effect.provide(clientContext),
     );
     const serverNotifications = yield* Queue.unbounded<CodexServerNotification>();
-    const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
 
     const sessionCreatedAt = yield* nowIso;
     const initialSession = {
@@ -2271,19 +2293,6 @@ const makeCodexSessionRuntimeIn = (
       updatedAt: sessionCreatedAt,
     } satisfies ProviderSession;
     const sessionRef = yield* Ref.make<ProviderSession>(initialSession);
-    const offerEvent = (event: ProviderEvent) => Queue.offer(events, event).pipe(Effect.asVoid);
-
-    const emitEvent = (event: Omit<ProviderEvent, "id" | "provider" | "createdAt">) =>
-      Effect.gen(function* () {
-        const id = yield* randomUUIDv4;
-        return yield* offerEvent({
-          id: EventId.make(id),
-          provider: PROVIDER,
-          ...(options.providerInstanceId ? { providerInstanceId: options.providerInstanceId } : {}),
-          createdAt: yield* nowIso,
-          ...event,
-        });
-      });
     const emitSessionEvent = (method: string, message: string) =>
       emitEvent({
         kind: "session",
@@ -2897,40 +2906,6 @@ const makeCodexSessionRuntimeIn = (
 
     yield* Stream.fromQueue(serverNotifications).pipe(
       Stream.runForEach(handleRawNotification),
-      Effect.forkIn(runtimeScope),
-    );
-
-    const stderrRemainderRef = yield* Ref.make("");
-    const stderrClassifier = makeCodexStderrLineClassifier();
-    yield* child.stderr.pipe(
-      Stream.decodeText(),
-      Stream.runForEach((chunk) =>
-        Ref.modify(stderrRemainderRef, (current) => {
-          const combined = current + chunk;
-          const lines = combined.split("\n");
-          const remainder = lines.pop() ?? "";
-          return [lines.map((line) => line.replace(/\r$/, "")), remainder] as const;
-        }).pipe(
-          Effect.flatMap((lines) =>
-            Effect.forEach(
-              lines,
-              (line) => {
-                const classified = stderrClassifier.classify(line);
-                if (!classified) {
-                  return Effect.void;
-                }
-                return emitEvent({
-                  kind: "notification",
-                  threadId: options.threadId,
-                  method: "process/stderr",
-                  message: classified.message,
-                });
-              },
-              { discard: true },
-            ),
-          ),
-        ),
-      ),
       Effect.forkIn(runtimeScope),
     );
 

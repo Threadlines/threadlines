@@ -1,4 +1,5 @@
 import { TextGenerationError } from "@threadlines/contracts";
+import { parseChildProcessExitSignal } from "@threadlines/shared/childProcess";
 import * as Schema from "effect/Schema";
 
 const isTextGenerationError = Schema.is(TextGenerationError);
@@ -112,5 +113,40 @@ export function normalizeCliError(
     operation,
     detail: fallback,
     cause: error,
+  });
+}
+
+/**
+ * Formats a `TextGenerationError` when reading a CLI child's `exitCode` fails
+ * (typically because the OS killed it with a signal like `SIGABRT` on a broken
+ * dynamic library), preserving any stderr/stdout already collected.
+ */
+export function formatCliExitStatusError(input: {
+  readonly cliName: string;
+  readonly displayName: string;
+  readonly operation: string;
+  readonly cause: unknown;
+  readonly outputDetail: string;
+}): TextGenerationError {
+  const signal = parseChildProcessExitSignal(input.cause);
+  if (signal) {
+    return new TextGenerationError({
+      operation: input.operation,
+      detail:
+        input.outputDetail.length > 0
+          ? `${input.displayName} CLI command exited with signal ${signal}: ${input.outputDetail}`
+          : `${input.displayName} CLI command exited with signal ${signal}.`,
+      cause: input.cause,
+    });
+  }
+  const fallback = `Failed to read ${input.displayName} CLI exit code`;
+  const normalized = normalizeCliError(input.cliName, input.operation, input.cause, fallback);
+  if (input.outputDetail.length === 0) {
+    return normalized;
+  }
+  return new TextGenerationError({
+    operation: input.operation,
+    detail: `${normalized.detail}: ${input.outputDetail}`,
+    cause: input.cause,
   });
 }
