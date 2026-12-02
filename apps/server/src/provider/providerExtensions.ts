@@ -32,6 +32,8 @@ import {
   type ProviderExtensionMcpServerSaveResult,
   type ProviderExtensionMcpServerToggleInput,
   type ProviderExtensionMcpServerToggleResult,
+  type ProviderExtensionMcpToolPolicyInput,
+  type ProviderExtensionMcpToolPolicyResult,
   type ProviderExtensionMcpResource,
   type ProviderExtensionMcpResourceReadInput,
   type ProviderExtensionMcpResourceReadResult,
@@ -134,6 +136,7 @@ import {
   restoreAntigravityMcpRemoteCredentials,
   saveAntigravityMcpServer,
   setAntigravityMcpServerEnabled,
+  setAntigravityMcpToolPolicy,
   setAntigravityPluginEnabled,
   snapshotAntigravityMcpRemoteCredentials,
   terminateAntigravityChildProcessGroup,
@@ -5332,6 +5335,48 @@ export const setProviderExtensionMcpServerEnabled = Effect.fn(
         profileDir: context.profileDir,
         serverName: input.request.serverName,
         enabled: input.request.enabled,
+        ...(context.projectCwd ? { projectCwd: context.projectCwd } : {}),
+        ...(input.request.overrideMode ? { overrideMode: input.request.overrideMode } : {}),
+      }),
+    catch: toProviderExtensionsError,
+  });
+});
+
+export const setProviderExtensionMcpToolPolicy = Effect.fn(
+  "providerExtensions.setProviderExtensionMcpToolPolicy",
+)(function* (input: {
+  readonly request: ProviderExtensionMcpToolPolicyInput;
+  readonly settings: ServerSettings;
+  readonly stateDir?: string | undefined;
+}): Effect.fn.Return<
+  ProviderExtensionMcpToolPolicyResult,
+  ProviderExtensionsError,
+  FileSystem.FileSystem | Path.Path
+> {
+  const providerConfig = yield* resolveProviderActionConfig({
+    providerInstanceId: input.request.providerInstanceId,
+    settings: input.settings,
+  });
+  if (providerConfig.driver !== ANTIGRAVITY_DRIVER) {
+    return yield* unsupportedProviderExtensionAction(
+      providerConfig.driver,
+      "MCP tool policy updates",
+    );
+  }
+  const context = yield* resolveAntigravityActionContext({
+    cwd: input.request.cwd,
+    providerInstanceId: input.request.providerInstanceId,
+    settings: input.settings,
+    stateDir: input.stateDir,
+  });
+  return yield* Effect.tryPromise({
+    try: () =>
+      setAntigravityMcpToolPolicy({
+        profileDir: context.profileDir,
+        serverName: input.request.serverName,
+        toolName: input.request.toolName,
+        ...(input.request.enabled !== undefined ? { enabled: input.request.enabled } : {}),
+        ...(input.request.eager !== undefined ? { eager: input.request.eager } : {}),
       }),
     catch: toProviderExtensionsError,
   });

@@ -1,13 +1,14 @@
 // @effect-diagnostics nodeBuiltinImport:off - reads/writes profile-local Antigravity project overrides and ephemeral overlays
 /**
- * AntigravityProjectOverrides — per-project plugin and skill enablement
- * overrides for Antigravity instances inside Threadlines.
+ * AntigravityProjectOverrides — per-project plugin, skill, and MCP server
+ * enablement overrides for Antigravity instances inside Threadlines.
  *
- * Antigravity CLI reads plugin enablement from `<GEMINI_HOME>/config/config.json`
- * and personal skills from `<GEMINI_HOME>/config/skills` and
+ * Antigravity CLI reads plugin enablement from `<GEMINI_HOME>/config/config.json`,
+ * user MCP servers from `<GEMINI_HOME>/config/mcp_config.json`, and personal
+ * skills from `<GEMINI_HOME>/config/skills` and
  * `<GEMINI_HOME>/antigravity-cli/skills`. Because one Antigravity profile is
- * shared across all projects, disabling a heavy plugin globally would also turn
- * it off in projects that need it.
+ * shared across all projects, disabling a heavy plugin or MCP server globally
+ * would also turn it off in projects that need it.
  *
  * Overrides are stored beside the profile (`<profileDir>.project-overrides.json`,
  * keyed by the canonical main repository root so linked git worktrees share the
@@ -16,7 +17,8 @@
  * ephemeral `GEMINI_HOME` inside the process's `tempDir`: `antigravity-acp`
  * links straight back to the real profile (keeping sign-in, conversations,
  * brain, swarms, and MCP caches intact), `config/config.json` merges the
- * project's plugin overrides, and overridden skill folders are materialized as
+ * project's plugin overrides, `config/mcp_config.json` merges the project's
+ * MCP server overrides, and overridden skill folders are materialized as
  * per-skill links. Projects with no overrides launch directly against
  * `profileDir` with zero overhead.
  *
@@ -37,15 +39,18 @@ import {
 const MAX_OVERRIDES_BYTES = 1024 * 1024;
 const SAFE_PLUGIN_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const SKILL_DIR_SET = new Set<string>(ANTIGRAVITY_SKILL_DIRS);
+const FORBIDDEN_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 export interface AntigravityProjectOverrideEntry {
   readonly plugins: Readonly<Record<string, boolean>>;
   readonly skills: Readonly<Record<AntigravitySkillDir, Readonly<Record<string, boolean>>>>;
+  readonly mcpServers: Readonly<Record<string, boolean>>;
 }
 
 interface StoredProjectOverrideEntry {
   plugins?: Record<string, boolean>;
   skills?: Record<string, Record<string, boolean>>;
+  mcpServers?: Record<string, boolean>;
 }
 
 interface StoredProjectOverridesFile {
@@ -58,6 +63,7 @@ const EMPTY_OVERRIDES: AntigravityProjectOverrideEntry = {
     "config/skills": {},
     "antigravity-cli/skills": {},
   },
+  mcpServers: {},
 };
 
 /** Beside the profile, outside `GEMINI_HOME`, matching `.shared-config.json`. */
@@ -91,6 +97,16 @@ function isSafeEntryName(name: string): boolean {
     name !== ".." &&
     !name.includes("/") &&
     !name.includes("\\") &&
+    !name.includes("\0")
+  );
+}
+
+function isSafeMcpServerName(name: string): boolean {
+  return (
+    name.length > 0 &&
+    name.length <= 128 &&
+    name === name.trim() &&
+    !FORBIDDEN_OBJECT_KEYS.has(name) &&
     !name.includes("\0")
   );
 }
@@ -188,7 +204,16 @@ function parseOverridesFile(raw: unknown): StoredProjectOverridesFile {
       }
       if (Object.keys(skills).length > 0) parsed.skills = skills;
     }
-    if (parsed.plugins || parsed.skills) {
+    if (isRecord(entry.mcpServers)) {
+      const mcpServers: Record<string, boolean> = {};
+      for (const [name, value] of Object.entries(entry.mcpServers)) {
+        if (isSafeMcpServerName(name) && typeof value === "boolean") {
+          mcpServers[name] = value;
+        }
+      }
+      if (Object.keys(mcpServers).length > 0) parsed.mcpServers = mcpServers;
+    }
+    if (parsed.plugins || parsed.skills || parsed.mcpServers) {
       out.projects[projectKey] = parsed;
     }
   }
@@ -236,10 +261,11 @@ export function hasAnyAntigravityProjectOverrides(
   overrides: AntigravityProjectOverrideEntry,
 ): boolean {
   if (Object.keys(overrides.plugins).length > 0) return true;
+  if (Object.keys(overrides.mcpServers).length > 0) return true;
   return ANTIGRAVITY_SKILL_DIRS.some((dir) => Object.keys(overrides.skills[dir]).length > 0);
 }
 
-/** Reads per-project plugin and skill overrides for `cwd` (shared across linked git worktrees). */
+/** Reads per-project plugin, skill, and MCP server overrides for `cwd` (shared across linked git worktrees). */
 export async function readAntigravityProjectOverrides(
   profileDir: string,
   cwd: string | undefined,
@@ -257,6 +283,7 @@ export async function readAntigravityProjectOverrides(
       "config/skills": entry.skills?.["config/skills"] ?? {},
       "antigravity-cli/skills": entry.skills?.["antigravity-cli/skills"] ?? {},
     },
+    mcpServers: entry.mcpServers ?? {},
   };
 }
 
@@ -287,6 +314,9 @@ export async function setAntigravityProjectPluginOverride(input: {
           ...(doc.projects[projectKey]!.skills
             ? { skills: { ...doc.projects[projectKey]!.skills } }
             : {}),
+          ...(doc.projects[projectKey]!.mcpServers
+            ? { mcpServers: { ...doc.projects[projectKey]!.mcpServers } }
+            : {}),
         }
       : {};
     const nextPlugins: Record<string, boolean> = { ...current.plugins };
@@ -301,7 +331,7 @@ export async function setAntigravityProjectPluginOverride(input: {
     } else {
       delete current.plugins;
     }
-    if (current.plugins || current.skills) {
+    if (current.plugins || current.skills || current.mcpServers) {
       doc.projects[projectKey] = current;
     } else {
       delete doc.projects[projectKey];
@@ -352,14 +382,100 @@ export async function setAntigravityProjectSkillOverride(input: {
     const nextEntry: StoredProjectOverrideEntry = {
       ...(existing?.plugins ? { plugins: { ...existing.plugins } } : {}),
       ...(Object.keys(nextSkills).length > 0 ? { skills: nextSkills } : {}),
+      ...(existing?.mcpServers ? { mcpServers: { ...existing.mcpServers } } : {}),
     };
-    if (nextEntry.plugins || nextEntry.skills) {
+    if (nextEntry.plugins || nextEntry.skills || nextEntry.mcpServers) {
       doc.projects[projectKey] = nextEntry;
     } else {
       delete doc.projects[projectKey];
     }
     await writeOverridesFile(input.profileDir, doc);
     return { effectiveEnabled };
+  });
+}
+
+/**
+ * Sets or clears a per-project MCP server override for `cwd`. Passing
+ * `enabled: null` or an `enabled` value matching `defaultEnabled` clears the
+ * override so the project inherits the profile's machine-wide default.
+ */
+export async function setAntigravityProjectMcpServerOverride(input: {
+  readonly profileDir: string;
+  readonly cwd: string;
+  readonly serverName: string;
+  readonly enabled: boolean | null;
+  readonly defaultEnabled: boolean;
+}): Promise<{ readonly effectiveEnabled: boolean }> {
+  const serverName = input.serverName.trim();
+  if (!isSafeMcpServerName(serverName)) {
+    throw new Error(`Invalid Antigravity MCP server name: ${input.serverName}`);
+  }
+  const projectKey = await resolveAntigravityProjectKey(input.cwd);
+  return enqueueOverrideWrite(input.profileDir, async () => {
+    const doc = await readOverridesFile(input.profileDir);
+    const existing = doc.projects[projectKey];
+    const nextMcpServers: Record<string, boolean> = { ...existing?.mcpServers };
+    const effectiveEnabled = input.enabled === null ? input.defaultEnabled : input.enabled;
+    if (input.enabled === null || input.enabled === input.defaultEnabled) {
+      delete nextMcpServers[serverName];
+    } else {
+      nextMcpServers[serverName] = input.enabled;
+    }
+    const nextEntry: StoredProjectOverrideEntry = {
+      ...(existing?.plugins ? { plugins: { ...existing.plugins } } : {}),
+      ...(existing?.skills ? { skills: { ...existing.skills } } : {}),
+      ...(Object.keys(nextMcpServers).length > 0 ? { mcpServers: nextMcpServers } : {}),
+    };
+    if (nextEntry.plugins || nextEntry.skills || nextEntry.mcpServers) {
+      doc.projects[projectKey] = nextEntry;
+    } else {
+      delete doc.projects[projectKey];
+    }
+    await writeOverridesFile(input.profileDir, doc);
+    return { effectiveEnabled };
+  });
+}
+
+/**
+ * Removes or renames per-project MCP server override keys across every project
+ * in the profile after a server is removed or renamed.
+ */
+export async function cleanupAntigravityProjectMcpServerOverrides(input: {
+  readonly profileDir: string;
+  readonly serverName: string;
+  readonly renameTo?: string | undefined;
+}): Promise<void> {
+  const serverName = input.serverName.trim();
+  const renameTo = input.renameTo?.trim();
+  if (!isSafeMcpServerName(serverName)) return;
+  if (renameTo !== undefined && !isSafeMcpServerName(renameTo)) return;
+  await enqueueOverrideWrite(input.profileDir, async () => {
+    const doc = await readOverridesFile(input.profileDir);
+    let changed = false;
+    for (const [projectKey, entry] of Object.entries(doc.projects)) {
+      if (!entry.mcpServers) continue;
+      if (!Object.prototype.hasOwnProperty.call(entry.mcpServers, serverName)) continue;
+      const value = entry.mcpServers[serverName]!;
+      const nextMcpServers: Record<string, boolean> = { ...entry.mcpServers };
+      delete nextMcpServers[serverName];
+      if (renameTo && renameTo !== serverName) {
+        nextMcpServers[renameTo] = value;
+      }
+      changed = true;
+      const nextEntry: StoredProjectOverrideEntry = {
+        ...(entry.plugins ? { plugins: { ...entry.plugins } } : {}),
+        ...(entry.skills ? { skills: { ...entry.skills } } : {}),
+        ...(Object.keys(nextMcpServers).length > 0 ? { mcpServers: nextMcpServers } : {}),
+      };
+      if (nextEntry.plugins || nextEntry.skills || nextEntry.mcpServers) {
+        doc.projects[projectKey] = nextEntry;
+      } else {
+        delete doc.projects[projectKey];
+      }
+    }
+    if (changed) {
+      await writeOverridesFile(input.profileDir, doc);
+    }
   });
 }
 
@@ -541,6 +657,35 @@ async function readProfileConfigDoc(profileDir: string): Promise<Record<string, 
   return parsed;
 }
 
+async function readProfileMcpConfigDoc(
+  profileDir: string,
+): Promise<Record<string, unknown> | null> {
+  const configPath = join(profileDir, "config", "mcp_config.json");
+  let stat: Awaited<ReturnType<typeof fs.stat>>;
+  try {
+    stat = await fs.stat(configPath);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return null;
+    throw error;
+  }
+  if (!stat.isFile()) {
+    throw new Error(`${configPath} is not a regular file.`);
+  }
+  const raw = await readRegularFile(configPath, {
+    maxBytes: 2 * 1024 * 1024,
+    followLink: true,
+  });
+  if (raw === undefined) {
+    throw new Error(`Could not read ${configPath}.`);
+  }
+  const parsed = parseJsoncObject(raw.toString("utf8"));
+  if (!parsed) {
+    throw new Error(`${configPath} contains invalid JSON.`);
+  }
+  return parsed;
+}
+
 /**
  * Materializes an ephemeral `GEMINI_HOME` overlay inside `targetDir` when `cwd`
  * has per-project Antigravity overrides, or returns `profileDir` unchanged when
@@ -586,14 +731,17 @@ export async function materializeAntigravityProjectOverlay(input: {
     });
   }
 
-  // 3. Materialize `config/` with merged `config.json` and optional filtered `skills/`.
+  // 3. Materialize `config/` with merged `config.json`, optional merged
+  //    `mcp_config.json`, and optional filtered `skills/`.
   const overlayConfigDir = join(input.targetDir, "config");
   await fs.mkdir(overlayConfigDir, { recursive: true, mode: 0o700 });
   const hasConfigSkillOverrides = Object.keys(overrides.skills["config/skills"]).length > 0;
+  const hasMcpServerOverrides = Object.keys(overrides.mcpServers).length > 0;
   const profileConfigDir = join(input.profileDir, "config");
   const configEntries = await fs.readdir(profileConfigDir).catch(() => []);
   for (const name of configEntries) {
     if (name === "config.json") continue;
+    if (name === "mcp_config.json" && hasMcpServerOverrides) continue;
     if (name === "skills" && hasConfigSkillOverrides) continue;
     await linkOrCopyEntry({
       source: join(profileConfigDir, name),
@@ -619,6 +767,30 @@ export async function materializeAntigravityProjectOverlay(input: {
     `${JSON.stringify(mergedConfig, null, 2)}\n`,
     { mode: 0o600 },
   );
+
+  if (hasMcpServerOverrides) {
+    const baseMcpConfig = await readProfileMcpConfigDoc(input.profileDir);
+    if (baseMcpConfig !== null) {
+      const mergedMcpServers: Record<string, unknown> = isRecord(baseMcpConfig.mcpServers)
+        ? { ...baseMcpConfig.mcpServers }
+        : {};
+      for (const [serverName, enabled] of Object.entries(overrides.mcpServers)) {
+        if (!Object.prototype.hasOwnProperty.call(mergedMcpServers, serverName)) continue;
+        const existing = mergedMcpServers[serverName];
+        if (!isRecord(existing)) continue;
+        mergedMcpServers[serverName] = { ...existing, disabled: !enabled };
+      }
+      const mergedMcpConfig: Record<string, unknown> = {
+        ...baseMcpConfig,
+        ...(isRecord(baseMcpConfig.mcpServers) ? { mcpServers: mergedMcpServers } : {}),
+      };
+      await fs.writeFile(
+        join(overlayConfigDir, "mcp_config.json"),
+        `${JSON.stringify(mergedMcpConfig, null, 2)}\n`,
+        { mode: 0o600 },
+      );
+    }
+  }
 
   if (hasConfigSkillOverrides) {
     await materializeFilteredSkillDir({

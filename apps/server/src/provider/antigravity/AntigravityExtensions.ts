@@ -43,8 +43,10 @@ import type { DownloadFetch } from "../managedRuntime/VerifiedDownload.ts";
 import { readRegularFile } from "./AntigravityFileReads.ts";
 import { antigravityAgentDir } from "./AntigravityProfile.ts";
 import {
+  cleanupAntigravityProjectMcpServerOverrides,
   parseJsoncObject,
   readAntigravityProjectOverrides,
+  setAntigravityProjectMcpServerOverride,
   setAntigravityProjectPluginOverride,
   stripJsoncAndBom,
 } from "./AntigravityProjectOverrides.ts";
@@ -2312,9 +2314,16 @@ function parseAntigravityMcpConfigEntry(input: {
   readonly configPath: string;
   readonly canManage: boolean;
   readonly profileDir: string;
+  readonly projectOverrideEnabled?: boolean | undefined;
 }): Promise<ProviderExtensionMcpServer> {
   return (async () => {
-    const disabled = input.rawEntry.disabled === true;
+    const defaultEnabled = input.rawEntry.disabled !== true;
+    const hasProjectOverride = input.projectOverrideEnabled !== undefined;
+    const effectiveEnabled = hasProjectOverride ? input.projectOverrideEnabled! : defaultEnabled;
+    const disabled = !effectiveEnabled;
+    const overrideFields = hasProjectOverride
+      ? { projectOverride: true as const, defaultEnabled }
+      : {};
     const timeoutSeconds =
       typeof input.rawEntry.timeoutSeconds === "number" &&
       Number.isInteger(input.rawEntry.timeoutSeconds)
@@ -2354,9 +2363,10 @@ function parseAntigravityMcpConfigEntry(input: {
           ? { configuredName: input.configuredName }
           : {}),
         origin: input.origin,
-        enabled: !disabled,
+        enabled: effectiveEnabled,
         canToggle: input.canManage,
         canEdit: input.canManage,
+        ...overrideFields,
         configPath: input.configPath,
         config,
         transport: "oauth (mcp-remote)",
@@ -2400,9 +2410,10 @@ function parseAntigravityMcpConfigEntry(input: {
           ? { configuredName: input.configuredName }
           : {}),
         origin: input.origin,
-        enabled: !disabled,
+        enabled: effectiveEnabled,
         canToggle: input.canManage,
         canEdit: input.canManage,
+        ...overrideFields,
         configPath: input.configPath,
         config,
         transport: "http",
@@ -2442,9 +2453,10 @@ function parseAntigravityMcpConfigEntry(input: {
         ? { configuredName: input.configuredName }
         : {}),
       origin: input.origin,
-      enabled: !disabled,
+      enabled: effectiveEnabled,
       canToggle: input.canManage,
       canEdit: input.canManage,
+      ...overrideFields,
       configPath: input.configPath,
       ...(config ? { config } : {}),
       ...(command ? { transport: "stdio" } : {}),
@@ -2470,12 +2482,16 @@ export async function listAntigravityMcpServers(input: {
       ? join(input.projectCwd, ".agents", "mcp_config.json")
       : undefined;
 
-  const [userResult, projectResult] = await Promise.all([
+  const [userResult, projectResult, projectOverrides] = await Promise.all([
     readJsoncFile(userConfigPath),
     projectConfigPath
       ? readJsoncFile(projectConfigPath, { confineBoundary: input.projectBoundary })
       : Promise.resolve({ kind: "missing" as const }),
+    input.projectCwd
+      ? readAntigravityProjectOverrides(input.profileDir, input.projectCwd)
+      : Promise.resolve(undefined),
   ]);
+  const projectMcpOverrides = projectOverrides?.mcpServers;
 
   const errors: Array<string> = [];
   const entries: Array<Promise<ProviderExtensionMcpServer>> = [];
@@ -2505,6 +2521,10 @@ export async function listAntigravityMcpServers(input: {
     for (const [rawName, rawEntry] of Object.entries(serversMap)) {
       const name = optionalText(rawName);
       if (!name || !isRecord(rawEntry)) continue;
+      const projectOverrideEnabled =
+        projectMcpOverrides && Object.prototype.hasOwnProperty.call(projectMcpOverrides, name)
+          ? projectMcpOverrides[name]
+          : undefined;
       entries.push(
         parseAntigravityMcpConfigEntry({
           name,
@@ -2513,6 +2533,7 @@ export async function listAntigravityMcpServers(input: {
           configPath: userConfigPath,
           canManage: true,
           profileDir: input.profileDir,
+          ...(projectOverrideEnabled !== undefined ? { projectOverrideEnabled } : {}),
         }),
       );
     }
@@ -2865,6 +2886,11 @@ export async function saveAntigravityMcpServer(input: {
     }
     if (previousName && previousName !== name) {
       await clearCachedMcpTools(input.profileDir, previousName);
+      await cleanupAntigravityProjectMcpServerOverrides({
+        profileDir: input.profileDir,
+        serverName: previousName,
+        ...(keepToolPolicies ? { renameTo: name } : {}),
+      });
     }
     if (previousRemote) {
       const stillReferenced = collectReferencedMcpRemoteHashes(mcpServers, input.profileDir);
@@ -2876,12 +2902,24 @@ export async function saveAntigravityMcpServer(input: {
   });
 }
 
+const FORBIDDEN_MCP_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
 export async function setAntigravityMcpServerEnabled(input: {
   readonly profileDir: string;
   readonly serverName: string;
   readonly enabled: boolean;
+  readonly projectCwd?: string | undefined;
+  readonly overrideMode?: ProviderExtensionOverrideMode | undefined;
 }): Promise<{ readonly effectiveEnabled: boolean }> {
   const name = input.serverName.trim();
+  if (!name || FORBIDDEN_MCP_KEYS.has(name)) {
+    throw new Error(`Invalid Antigravity MCP server name: ${input.serverName}`);
+  }
+  const projectCwd = optionalText(input.projectCwd);
+  const useProjectOverride =
+    input.overrideMode === "clearProject" ||
+    input.overrideMode === "project" ||
+    (projectCwd !== undefined && input.overrideMode !== "global");
   return enqueueProfileWrite(input.profileDir, async () => {
     const configPath = antigravityProfileMcpConfigPath(input.profileDir);
     const existingResult = await readJsoncFile(configPath);
@@ -2890,9 +2928,25 @@ export async function setAntigravityMcpServerEnabled(input: {
       throw new Error(`MCP server "${name}" was not found in this Antigravity profile.`);
     }
     const mcpServers = { ...existingResult.doc.mcpServers };
+    if (!Object.prototype.hasOwnProperty.call(mcpServers, name)) {
+      throw new Error(`MCP server "${name}" was not found in this Antigravity profile.`);
+    }
     const entry = mcpServers[name];
     if (!isRecord(entry)) {
       throw new Error(`MCP server "${name}" was not found in this Antigravity profile.`);
+    }
+    if (useProjectOverride) {
+      if (!projectCwd) {
+        throw new Error("A project path is required to update a project MCP server override.");
+      }
+      const defaultEnabled = entry.disabled !== true;
+      return setAntigravityProjectMcpServerOverride({
+        profileDir: input.profileDir,
+        cwd: projectCwd,
+        serverName: name,
+        enabled: input.overrideMode === "clearProject" ? null : input.enabled,
+        defaultEnabled,
+      });
     }
     mcpServers[name] = { ...entry, disabled: !input.enabled };
     await writeProfileJsonAtomic(input.profileDir, ["config", "mcp_config.json"], {
@@ -2903,11 +2957,123 @@ export async function setAntigravityMcpServerEnabled(input: {
   });
 }
 
+export async function setAntigravityMcpToolPolicy(input: {
+  readonly profileDir: string;
+  readonly serverName: string;
+  readonly toolName: string;
+  readonly enabled?: boolean | undefined;
+  readonly eager?: boolean | undefined;
+}): Promise<{
+  readonly serverName: string;
+  readonly toolName: string;
+  readonly enabled: boolean;
+  readonly eager: boolean;
+}> {
+  const serverName = input.serverName.trim();
+  const toolName = input.toolName.trim();
+  if (!serverName || FORBIDDEN_MCP_KEYS.has(serverName)) {
+    throw new Error(`Invalid Antigravity MCP server name: ${input.serverName}`);
+  }
+  if (!toolName || FORBIDDEN_MCP_KEYS.has(toolName)) {
+    throw new Error(`Invalid Antigravity MCP tool name: ${input.toolName}`);
+  }
+  if (input.enabled === undefined && input.eager === undefined) {
+    throw new Error("At least one tool policy setting (enabled or eager) must be provided.");
+  }
+  return enqueueProfileWrite(input.profileDir, async () => {
+    const configPath = antigravityProfileMcpConfigPath(input.profileDir);
+    const existingResult = await readJsoncFile(configPath);
+    if (existingResult.kind === "error") throw new Error(existingResult.message);
+    if (existingResult.kind !== "ok" || !isRecord(existingResult.doc.mcpServers)) {
+      throw new Error(`MCP server "${serverName}" was not found in this Antigravity profile.`);
+    }
+    const mcpServers = { ...existingResult.doc.mcpServers };
+    if (!Object.prototype.hasOwnProperty.call(mcpServers, serverName)) {
+      throw new Error(`MCP server "${serverName}" was not found in this Antigravity profile.`);
+    }
+    const entry = mcpServers[serverName];
+    if (!isRecord(entry)) {
+      throw new Error(`MCP server "${serverName}" was not found in this Antigravity profile.`);
+    }
+
+    const nextEntry: Record<string, unknown> = { ...entry };
+    const parsedEnabledTools = parseStringListField(nextEntry.enabledTools);
+    const hasEnabledAllowlist = parsedEnabledTools.length > 0;
+    const enabledList = new Set<string>(parsedEnabledTools);
+    const disabledList = new Set<string>(parseStringListField(nextEntry.disabledTools));
+    const rawTools: Record<string, unknown> = isRecord(nextEntry.tools)
+      ? { ...nextEntry.tools }
+      : {};
+    const existingToolEntry: Record<string, unknown> =
+      Object.prototype.hasOwnProperty.call(rawTools, toolName) && isRecord(rawTools[toolName])
+        ? { ...(rawTools[toolName] as Record<string, unknown>) }
+        : {};
+
+    if (input.enabled === true) {
+      disabledList.delete(toolName);
+      delete existingToolEntry.disabled;
+      if (hasEnabledAllowlist) {
+        enabledList.add(toolName);
+      }
+    } else if (input.enabled === false) {
+      disabledList.add(toolName);
+      delete existingToolEntry.disabled;
+    }
+
+    if (input.eager === true) {
+      existingToolEntry.eager = true;
+    } else if (input.eager === false) {
+      delete existingToolEntry.eager;
+    }
+
+    if (Object.keys(existingToolEntry).length > 0) {
+      rawTools[toolName] = existingToolEntry;
+    } else {
+      delete rawTools[toolName];
+    }
+    if (Object.keys(rawTools).length > 0) {
+      nextEntry.tools = rawTools;
+    } else {
+      delete nextEntry.tools;
+    }
+
+    if (hasEnabledAllowlist) {
+      nextEntry.enabledTools = [...enabledList].toSorted();
+    }
+    if (disabledList.size > 0) {
+      nextEntry.disabledTools = [...disabledList].toSorted();
+    } else {
+      delete nextEntry.disabledTools;
+    }
+
+    mcpServers[serverName] = nextEntry;
+    await writeProfileJsonAtomic(input.profileDir, ["config", "mcp_config.json"], {
+      ...existingResult.doc,
+      mcpServers,
+    });
+
+    const effectiveEnabled =
+      !disabledList.has(toolName) &&
+      existingToolEntry.disabled !== true &&
+      (!hasEnabledAllowlist || enabledList.has(toolName));
+    const effectiveEager = existingToolEntry.eager === true;
+    return {
+      serverName,
+      toolName,
+      enabled: effectiveEnabled,
+      eager: effectiveEager,
+    };
+  });
+}
+
 export async function removeAntigravityMcpServer(input: {
   readonly profileDir: string;
   readonly serverName: string;
 }): Promise<{ readonly removed: boolean }> {
   const name = input.serverName.trim();
+  if (!name || FORBIDDEN_MCP_KEYS.has(name)) {
+    throw new Error(`Invalid Antigravity MCP server name: ${input.serverName}`);
+  }
   return enqueueProfileWrite(input.profileDir, async () => {
     const configPath = antigravityProfileMcpConfigPath(input.profileDir);
     const existingResult = await readJsoncFile(configPath);
@@ -2916,6 +3082,9 @@ export async function removeAntigravityMcpServer(input: {
       throw new Error(`MCP server "${name}" was not found in this Antigravity profile.`);
     }
     const mcpServers = { ...existingResult.doc.mcpServers };
+    if (!Object.prototype.hasOwnProperty.call(mcpServers, name)) {
+      throw new Error(`MCP server "${name}" was not found in this Antigravity profile.`);
+    }
     const entry = mcpServers[name];
     if (!isRecord(entry)) {
       throw new Error(`MCP server "${name}" was not found in this Antigravity profile.`);
@@ -2925,6 +3094,11 @@ export async function removeAntigravityMcpServer(input: {
     await writeProfileJsonAtomic(input.profileDir, ["config", "mcp_config.json"], {
       ...existingResult.doc,
       mcpServers,
+    });
+    await clearCachedMcpTools(input.profileDir, name);
+    await cleanupAntigravityProjectMcpServerOverrides({
+      profileDir: input.profileDir,
+      serverName: name,
     });
     if (remote) {
       const stillReferenced = collectReferencedMcpRemoteHashes(mcpServers, input.profileDir);

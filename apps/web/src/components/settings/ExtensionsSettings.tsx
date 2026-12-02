@@ -1051,6 +1051,14 @@ function overrideModeForToggle(
   return cwd.trim().length > 0 ? "project" : "global";
 }
 
+function overrideModeForMcpToggle(
+  provider: ProviderExtensionProviderInventory,
+  cwd: string,
+): ProviderExtensionOverrideMode | undefined {
+  if (provider.capabilities?.mcpProjectOverrides !== true) return undefined;
+  return cwd.trim().length > 0 ? "project" : "global";
+}
+
 function pluginSelectorInput(plugin: ProviderExtensionPlugin) {
   return {
     pluginName: plugin.name,
@@ -1241,26 +1249,114 @@ function ExtensionActionSummary({ entry }: { entry?: ExtensionActionHistoryEntry
 function ExtensionToolsList({
   tools,
   onSelectTool,
+  eagerTools,
+  enabledTools,
+  disabledTools,
+  canManagePolicies,
+  busyToolName,
+  scopeNote,
+  onToggleToolEnabled,
+  onToggleToolEager,
 }: {
   tools: ReadonlyArray<ProviderExtensionMcpTool>;
   onSelectTool?: (tool: ProviderExtensionMcpTool) => void;
+  eagerTools?: ReadonlyArray<string>;
+  enabledTools?: ReadonlyArray<string>;
+  disabledTools?: ReadonlyArray<string>;
+  canManagePolicies?: boolean;
+  busyToolName?: string | null;
+  scopeNote?: string;
+  onToggleToolEnabled?: (toolName: string, nextEnabled: boolean) => void;
+  onToggleToolEager?: (toolName: string, nextEager: boolean) => void;
 }) {
   if (tools.length === 0) return null;
 
+  const enabledAllowlist = enabledTools && enabledTools.length > 0 ? new Set(enabledTools) : null;
+  const disabledSet = new Set(disabledTools ?? []);
+  const eagerSet = new Set(eagerTools ?? []);
+  let activeCount = 0;
+  let eagerCount = 0;
+  const rows = tools.map((tool) => {
+    const isEnabled =
+      !disabledSet.has(tool.name) && (!enabledAllowlist || enabledAllowlist.has(tool.name));
+    const isEager = eagerSet.has(tool.name);
+    if (isEnabled) {
+      activeCount += 1;
+      if (isEager) eagerCount += 1;
+    }
+    return { tool, isEnabled, isEager };
+  });
+  const countSummary =
+    activeCount === tools.length ? String(tools.length) : `${activeCount} of ${tools.length} on`;
+
   return (
     <div className="space-y-2 border-t border-group-divider pt-3">
-      <div className="text-[11.5px] font-medium text-muted-foreground">Tools</div>
+      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5">
+        <div className="text-[11.5px] font-medium text-muted-foreground">
+          Tools ({countSummary}
+          {eagerCount > 0 ? `, ${eagerCount} eager` : ""})
+        </div>
+        {scopeNote ? <div className="text-[11px] text-muted-foreground">{scopeNote}</div> : null}
+      </div>
       <div className="divide-y divide-group-divider surface-group">
-        {tools.map((tool) => (
+        {rows.map(({ tool, isEnabled, isEager }) => (
           <div key={tool.name} className="flex min-w-0 items-center gap-2 px-2.5 py-2">
             <div className="min-w-0 flex-1">
-              <div className="truncate font-mono text-[11px] text-foreground/90">{tool.name}</div>
+              <div className="flex min-w-0 items-center gap-1.5">
+                <span
+                  className={cn(
+                    "truncate font-mono text-[11px]",
+                    isEnabled ? "text-foreground/90" : "text-muted-foreground line-through",
+                  )}
+                >
+                  {tool.name}
+                </span>
+                {!canManagePolicies && !isEnabled ? (
+                  <Badge size="sm" variant="outline" className="shrink-0">
+                    Off
+                  </Badge>
+                ) : null}
+                {!canManagePolicies && isEnabled && isEager ? (
+                  <Badge size="sm" variant="outline" className="shrink-0">
+                    Eager
+                  </Badge>
+                ) : null}
+              </div>
               {tool.description || tool.title ? (
                 <div className="truncate text-[11px] text-muted-foreground">
                   {tool.description ?? tool.title}
                 </div>
               ) : null}
             </div>
+            {canManagePolicies && onToggleToolEager ? (
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <Button
+                      size="xs"
+                      variant={isEager && isEnabled ? "outline" : "ghost"}
+                      disabled={!isEnabled || busyToolName !== null}
+                      aria-pressed={isEager}
+                      aria-label={`${isEager ? "Load on demand" : "Always load"} ${tool.name}`}
+                      className={cn(
+                        "min-w-20 shrink-0 justify-center",
+                        isEager && isEnabled
+                          ? "text-foreground"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                      onClick={() => onToggleToolEager(tool.name, !isEager)}
+                    >
+                      {isEager ? "Eager" : "On demand"}
+                    </Button>
+                  }
+                />
+                <TooltipPopup side="top">
+                  {isEager
+                    ? "Loaded eagerly with its full schema. Click to load on demand and save token budget."
+                    : "Loaded on demand to save token budget. Click to load eagerly on every turn."}
+                </TooltipPopup>
+              </Tooltip>
+            ) : null}
             <Tooltip>
               <TooltipTrigger
                 render={
@@ -1269,7 +1365,7 @@ function ExtensionToolsList({
                     what="tool schema"
                     size="icon-xs"
                     variant="ghost"
-                    className="size-6 rounded-sm text-muted-foreground hover:text-foreground"
+                    className="size-6 shrink-0 rounded-sm text-muted-foreground hover:text-foreground"
                     aria-label={`Copy ${tool.name} schema`}
                   />
                 }
@@ -1283,7 +1379,7 @@ function ExtensionToolsList({
                     <Button
                       size="icon-xs"
                       variant="ghost"
-                      className="size-6 rounded-sm text-muted-foreground hover:text-foreground"
+                      className="size-6 shrink-0 rounded-sm text-muted-foreground hover:text-foreground"
                       onClick={() => onSelectTool(tool)}
                       aria-label={`Prepare ${tool.name}`}
                     >
@@ -1293,6 +1389,15 @@ function ExtensionToolsList({
                 />
                 <TooltipPopup side="top">Use tool</TooltipPopup>
               </Tooltip>
+            ) : null}
+            {canManagePolicies && onToggleToolEnabled ? (
+              <Switch
+                size="sm"
+                checked={isEnabled}
+                disabled={busyToolName !== null}
+                aria-label={`${isEnabled ? "Disable" : "Enable"} ${tool.name}`}
+                onCheckedChange={(checked) => onToggleToolEnabled(tool.name, Boolean(checked))}
+              />
             ) : null}
           </div>
         ))}
@@ -1585,6 +1690,7 @@ function ExtensionDetailDialog({
       ? item.server.configPath
       : null;
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [busyToolName, setBusyToolName] = useState<string | null>(null);
   const [actionOutput, setActionOutput] = useState<string | null>(null);
   const [selectedTool, setSelectedTool] = useState<ProviderExtensionMcpTool | null>(null);
   const [toolArguments, setToolArguments] = useState("{}");
@@ -1608,6 +1714,7 @@ function ExtensionDetailDialog({
 
   useEffect(() => {
     setBusyAction(null);
+    setBusyToolName(null);
     setActionOutput(null);
     setSelectedTool(null);
     setToolArguments("{}");
@@ -1833,6 +1940,8 @@ function ExtensionDetailDialog({
   const toggleMcpServer = useCallback(() => {
     if (!item || item.kind !== "mcp") return;
     const nextEnabled = item.server.enabled === false;
+    const overrideMode = overrideModeForMcpToggle(item.provider, cwd);
+    const projectScoped = overrideMode === "project";
     void runDialogAction(nextEnabled ? "Enable connection" : "Disable connection", async () => {
       const api = providersApi();
       if (!api.setExtensionMcpServerEnabled) {
@@ -1842,11 +1951,66 @@ function ExtensionDetailDialog({
         ...actionBaseInput(item, cwd),
         serverName: item.server.configuredName ?? item.server.name,
         enabled: nextEnabled,
+        ...(overrideMode ? { overrideMode } : {}),
       });
       await onInventoryMutated(inventoryChangeFor(item, true));
-      return `Connection ${result.effectiveEnabled ? "enabled" : "disabled"}.`;
+      const scopeSuffix = projectScoped ? " for this project" : "";
+      const antigravityNote =
+        projectScoped && item.provider.driver === EXTENSIONS_ANTIGRAVITY_DRIVER
+          ? " New Antigravity sessions pick it up."
+          : "";
+      return `Connection ${result.effectiveEnabled ? "enabled" : "disabled"}${scopeSuffix}.${antigravityNote}`;
     });
   }, [cwd, item, onInventoryMutated, providersApi, runDialogAction]);
+
+  const clearMcpProjectOverride = useCallback(() => {
+    if (!item || item.kind !== "mcp" || cwd.trim().length === 0) return;
+    void runDialogAction("Reset connection override", async () => {
+      const api = providersApi();
+      if (!api.setExtensionMcpServerEnabled) {
+        throw new Error("This server does not support toggling MCP connections.");
+      }
+      const result = await api.setExtensionMcpServerEnabled({
+        ...actionBaseInput(item, cwd),
+        serverName: item.server.configuredName ?? item.server.name,
+        enabled: item.server.defaultEnabled ?? true,
+        overrideMode: "clearProject",
+      });
+      await onInventoryMutated(inventoryChangeFor(item, true));
+      return `Reset to machine default (${result.effectiveEnabled ? "enabled" : "disabled"}).`;
+    });
+  }, [cwd, item, onInventoryMutated, providersApi, runDialogAction]);
+
+  const updateToolPolicy = useCallback(
+    async (toolName: string, patch: { readonly enabled?: boolean; readonly eager?: boolean }) => {
+      if (!item || item.kind !== "mcp") return;
+      setBusyToolName(toolName);
+      try {
+        const api = providersApi();
+        if (!api.setExtensionMcpToolPolicy) {
+          throw new Error("This server does not support updating MCP tool settings.");
+        }
+        await api.setExtensionMcpToolPolicy({
+          ...actionBaseInput(item, cwd),
+          serverName: item.server.configuredName ?? item.server.name,
+          toolName,
+          ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
+          ...(patch.eager !== undefined ? { eager: patch.eager } : {}),
+        });
+        await onInventoryMutated(inventoryChangeFor(item, true));
+      } catch (policyError) {
+        toastManager.add(
+          failureNotice({
+            title: `Couldn't update ${toolName}`,
+            error: policyError,
+          }),
+        );
+      } finally {
+        setBusyToolName((current) => (current === toolName ? null : current));
+      }
+    },
+    [cwd, item, onInventoryMutated, providersApi],
+  );
 
   const removeMcpServer = useCallback(() => {
     if (!item || item.kind !== "mcp") return;
@@ -2124,6 +2288,13 @@ function ExtensionDetailDialog({
   const codexActionsAvailable = item ? isCodexProvider(item.provider) : false;
   const claudeActionsAvailable = item ? isClaudeProvider(item.provider) : false;
   const antigravityActionsAvailable = item ? isAntigravityProvider(item.provider) : false;
+  const scopedEnvironmentId = useContext(ExtensionsScopeContext)?.environmentId ?? environmentId;
+  const canManageToolPolicies =
+    antigravityActionsAvailable &&
+    item?.kind === "mcp" &&
+    item.server.canEdit === true &&
+    item.provider.capabilities?.mcpToolPolicies === true &&
+    readScopedProvidersApi(scopedEnvironmentId)?.setExtensionMcpToolPolicy !== undefined;
   const mcpTools =
     item?.kind === "mcp"
       ? (item.server.toolDefinitions ??
@@ -2411,6 +2582,25 @@ function ExtensionDetailDialog({
               <>
                 <ExtensionToolsList
                   tools={mcpTools}
+                  {...(item.server.eagerTools ? { eagerTools: item.server.eagerTools } : {})}
+                  {...(item.server.enabledTools ? { enabledTools: item.server.enabledTools } : {})}
+                  {...(item.server.disabledTools
+                    ? { disabledTools: item.server.disabledTools }
+                    : {})}
+                  {...(canManageToolPolicies
+                    ? {
+                        canManagePolicies: true,
+                        busyToolName,
+                        scopeNote:
+                          cwd.trim().length > 0
+                            ? "Profile-wide. Applies to new sessions."
+                            : "Applies to new sessions.",
+                        onToggleToolEnabled: (toolName, nextEnabled) =>
+                          void updateToolPolicy(toolName, { enabled: nextEnabled }),
+                        onToggleToolEager: (toolName, nextEager) =>
+                          void updateToolPolicy(toolName, { eager: nextEager }),
+                      }
+                    : {})}
                   {...(codexActionsAvailable ? { onSelectTool: selectTool } : {})}
                 />
                 <ExtensionResourcesList server={item.server} onReadResource={readResource} />
@@ -2566,19 +2756,24 @@ function ExtensionDetailDialog({
               </>
             ) : null}
             {(item.kind === "plugin" && item.plugin.projectOverride === true) ||
-            (item.kind === "skill" && item.skill.projectOverride === true) ? (
+            (item.kind === "skill" && item.skill.projectOverride === true) ||
+            (item.kind === "mcp" && item.server.projectOverride === true) ? (
               <p className="text-xs text-muted-foreground">
                 {(
                   item.kind === "plugin"
                     ? (item.plugin.enabled ?? true) === (item.plugin.defaultEnabled ?? true)
-                    : (item.skill.enabled ?? true) === (item.skill.defaultEnabled ?? true)
+                    : item.kind === "skill"
+                      ? (item.skill.enabled ?? true) === (item.skill.defaultEnabled ?? true)
+                      : (item.server.enabled ?? true) === (item.server.defaultEnabled ?? true)
                 )
                   ? "Pinned for this project"
                   : "Overridden for this project"}{" "}
                 (machine default:{" "}
                 {(item.kind === "plugin"
                   ? item.plugin.defaultEnabled
-                  : item.skill.defaultEnabled) === false
+                  : item.kind === "skill"
+                    ? item.skill.defaultEnabled
+                    : item.server.defaultEnabled) === false
                   ? "Off"
                   : "On"}
                 ).
@@ -2607,19 +2802,36 @@ function ExtensionDetailDialog({
                   </Button>
                 ) : null}
                 {item.server.canToggle === true ? (
-                  <Button
-                    size="xs"
-                    variant="outline"
-                    disabled={busyAction !== null}
-                    onClick={toggleMcpServer}
-                  >
-                    {busyAction === "Enable connection" || busyAction === "Disable connection" ? (
-                      <LoaderIcon className="size-3.5 animate-spin" />
-                    ) : (
-                      <PowerIcon className="size-3.5" />
-                    )}
-                    {item.server.enabled === false ? "Enable" : "Disable"}
-                  </Button>
+                  <>
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      disabled={busyAction !== null}
+                      onClick={toggleMcpServer}
+                    >
+                      {busyAction === "Enable connection" || busyAction === "Disable connection" ? (
+                        <LoaderIcon className="size-3.5 animate-spin" />
+                      ) : (
+                        <PowerIcon className="size-3.5" />
+                      )}
+                      {item.server.enabled === false ? "Enable" : "Disable"}
+                    </Button>
+                    {item.server.projectOverride === true && cwd.trim().length > 0 ? (
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        disabled={busyAction !== null}
+                        onClick={clearMcpProjectOverride}
+                      >
+                        {busyAction === "Reset connection override" ? (
+                          <LoaderIcon className="size-3.5 animate-spin" />
+                        ) : (
+                          <RefreshCwIcon className="size-3.5" />
+                        )}
+                        Use machine default
+                      </Button>
+                    ) : null}
+                  </>
                 ) : null}
                 {item.server.canEdit === true ? (
                   <>
@@ -3822,7 +4034,14 @@ function ConnectionsTable({
                   </span>
                   <ExtensionItemGlyph item={item} environmentId={environmentId} />
                   <span className="min-w-0">
-                    <span className="block truncate text-xs text-foreground">{item.title}</span>
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <span className="truncate text-xs text-foreground">{item.title}</span>
+                      {item.server.projectOverride === true ? (
+                        <Badge size="sm" variant="outline" className="shrink-0">
+                          This project
+                        </Badge>
+                      ) : null}
+                    </span>
                     {origin?.kind === "plugin" ? (
                       <span className="block truncate text-[11px] text-muted-foreground">
                         Provided by the {origin.pluginName ?? origin.pluginId} plugin
@@ -5823,10 +6042,12 @@ export function ExtensionsSettingsPanel() {
       const busyKey = `${item.provider.instanceId}:${item.id}`;
       setBusyMcpKey(busyKey);
       try {
+        const overrideMode = overrideModeForMcpToggle(item.provider, cwd);
         await providersApi.setExtensionMcpServerEnabled({
           ...actionBaseInput(item, cwd),
           serverName: item.server.configuredName ?? item.server.name,
           enabled: nextEnabled,
+          ...(overrideMode ? { overrideMode } : {}),
         });
         await refreshAfterMutation({
           providerInstanceId: String(item.provider.instanceId),
@@ -5973,6 +6194,19 @@ export function ExtensionsSettingsPanel() {
       ...new Set(
         providerScopedInventory
           .filter((provider) => provider.capabilities?.projectOverrides === true)
+          .map((provider) => providerTitle(provider)),
+      ),
+    ];
+    if (names.length === 0) return null;
+    if (names.length === 1) return names[0]!;
+    return `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+  }, [providerScopedInventory, scopeCwd]);
+  const mcpProjectOverrideProvidersLabel = useMemo(() => {
+    if (scopeCwd === null) return null;
+    const names = [
+      ...new Set(
+        providerScopedInventory
+          .filter((provider) => provider.capabilities?.mcpProjectOverrides === true)
           .map((provider) => providerTitle(provider)),
       ),
     ];
@@ -6480,6 +6714,11 @@ export function ExtensionsSettingsPanel() {
           <>
             <SettingsSection
               place="plugins.connections"
+              description={
+                mcpProjectOverrideProvidersLabel
+                  ? `MCP servers your agents can use. Toggles for ${mcpProjectOverrideProvidersLabel} apply only to this project.`
+                  : undefined
+              }
               headerAction={
                 mcpAuthCheckProvider || mcpManageProviders.length > 0 ? (
                   <div className="flex items-center gap-1.5">

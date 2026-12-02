@@ -54,6 +54,7 @@ import {
   removeProviderExtensionMcpServer,
   saveProviderExtensionMcpServer,
   setProviderExtensionMcpServerEnabled,
+  setProviderExtensionMcpToolPolicy,
   setProviderExtensionPluginEnabled,
   setProviderExtensionSkillEnabled,
   uninstallProviderExtensionPlugin,
@@ -4149,6 +4150,8 @@ Per-component (rounded)
         assert.equal(agy.capabilities?.plugins, true);
         assert.equal(agy.capabilities?.mcpServers, true);
         assert.equal(agy.capabilities?.mcpServerManage, true);
+        assert.equal(agy.capabilities?.mcpProjectOverrides, true);
+        assert.equal(agy.capabilities?.mcpToolPolicies, true);
         assert.equal(agy.capabilities?.pluginSourceInstall, true);
         assert.deepEqual(
           agy.mcpServers.map((s) => [s.name, s.transport, s.status]),
@@ -4158,7 +4161,73 @@ Per-component (rounded)
           ],
         );
 
-        // Toggle & remove MCP servers via RPC functions.
+        // Toggle MCP server per-project via overrideMode and verify machine scope stays enabled.
+        const projectDisabled = yield* setProviderExtensionMcpServerEnabled({
+          request: {
+            cwd: project,
+            providerInstanceId: instanceId,
+            serverName: "internal",
+            enabled: false,
+            overrideMode: "project",
+          },
+          settings,
+          stateDir,
+        });
+        assert.equal(projectDisabled.effectiveEnabled, false);
+
+        const projectInventory = yield* readProviderExtensionsInventory({
+          request: { cwd: project, providerInstanceId: instanceId, includePluginCatalog: false },
+          settings,
+          providers: [],
+          stateDir,
+        });
+        const projectInternal = projectInventory.providers[0]!.mcpServers.find(
+          (s) => s.name === "internal",
+        )!;
+        assert.equal(projectInternal.enabled, false);
+        assert.equal(projectInternal.projectOverride, true);
+        assert.equal(projectInternal.defaultEnabled, true);
+
+        // Update per-tool policy and verify it is reflected in inventory.
+        const toolPolicy = yield* setProviderExtensionMcpToolPolicy({
+          request: {
+            cwd: project,
+            providerInstanceId: instanceId,
+            serverName: "internal",
+            toolName: "query",
+            eager: true,
+          },
+          settings,
+          stateDir,
+        });
+        assert.equal(toolPolicy.eager, true);
+        assert.equal(toolPolicy.enabled, true);
+
+        const afterToolPolicy = yield* readProviderExtensionsInventory({
+          request: { cwd: project, providerInstanceId: instanceId, includePluginCatalog: false },
+          settings,
+          providers: [],
+          stateDir,
+        });
+        assert.deepEqual(
+          afterToolPolicy.providers[0]!.mcpServers.find((s) => s.name === "internal")?.eagerTools,
+          ["query"],
+        );
+
+        // Clear project override and toggle globally.
+        const projectCleared = yield* setProviderExtensionMcpServerEnabled({
+          request: {
+            cwd: project,
+            providerInstanceId: instanceId,
+            serverName: "internal",
+            enabled: true,
+            overrideMode: "clearProject",
+          },
+          settings,
+          stateDir,
+        });
+        assert.equal(projectCleared.effectiveEnabled, true);
+
         const toggled = yield* setProviderExtensionMcpServerEnabled({
           request: { providerInstanceId: instanceId, serverName: "internal", enabled: false },
           settings,

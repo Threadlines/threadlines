@@ -340,7 +340,9 @@ export function McpServerDialog({
               ...(keepHeaderKeys.length > 0 ? { keepHeaderKeys } : {}),
               ...(mode === "http" && authProviderType !== "none" ? { authProviderType } : {}),
             }),
-        ...(editing?.server.enabled !== undefined ? { enabled: editing.server.enabled } : {}),
+        ...((editing?.server.defaultEnabled ?? editing?.server.enabled) !== undefined
+          ? { enabled: editing?.server.defaultEnabled ?? editing?.server.enabled }
+          : {}),
       });
 
       toastManager.add({

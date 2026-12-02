@@ -131,6 +131,8 @@ import type {
   ProviderExtensionMcpServerSaveResult,
   ProviderExtensionMcpServerToggleInput,
   ProviderExtensionMcpServerToggleResult,
+  ProviderExtensionMcpToolPolicyInput,
+  ProviderExtensionMcpToolPolicyResult,
   ProviderExtensionMcpResourceReadInput,
   ProviderExtensionMcpResourceReadResult,
   ProviderExtensionMcpToolCallInput,
@@ -1912,6 +1914,9 @@ export interface LocalApi {
     setProviderExtensionMcpServerEnabled: (
       input: ProviderExtensionMcpServerToggleInput,
     ) => Promise<ProviderExtensionMcpServerToggleResult>;
+    setProviderExtensionMcpToolPolicy: (
+      input: ProviderExtensionMcpToolPolicyInput,
+    ) => Promise<ProviderExtensionMcpToolPolicyResult>;
     setProviderExtensionSkillEnabled: (
       input: ProviderExtensionSkillToggleInput,
     ) => Promise<ProviderExtensionSkillToggleResult>;
@@ -2129,6 +2134,9 @@ export interface EnvironmentApi {
     setExtensionMcpServerEnabled?: (
       input: ProviderExtensionMcpServerToggleInput,
     ) => Promise<ProviderExtensionMcpServerToggleResult>;
+    setExtensionMcpToolPolicy?: (
+      input: ProviderExtensionMcpToolPolicyInput,
+    ) => Promise<ProviderExtensionMcpToolPolicyResult>;
     setExtensionSkillEnabled: (
       input: ProviderExtensionSkillToggleInput,
     ) => Promise<ProviderExtensionSkillToggleResult>;

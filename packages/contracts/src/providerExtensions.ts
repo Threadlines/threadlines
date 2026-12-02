@@ -283,6 +283,10 @@ export const ProviderExtensionMcpServer = Schema.Struct({
   enabled: Schema.optional(Schema.Boolean),
   canToggle: Schema.optional(Schema.Boolean),
   canEdit: Schema.optional(Schema.Boolean),
+  /** True when the selected project overrides this server's machine-wide enabled state. */
+  projectOverride: Schema.optional(Schema.Boolean),
+  /** Machine-wide default enabled state when `projectOverride` is true. */
+  defaultEnabled: Schema.optional(Schema.Boolean),
   configPath: Schema.optional(TrimmedNonEmptyString),
   config: Schema.optional(ProviderExtensionMcpServerConfigSummary),
   tools: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
@@ -371,8 +375,12 @@ export const ProviderExtensionProviderCapabilities = Schema.Struct({
   apps: Schema.optional(Schema.Boolean),
   hooks: Schema.optional(Schema.Boolean),
   skillCreate: Schema.optional(Schema.Boolean),
-  /** Supports per-project enable/disable overrides without changing the machine-wide default. */
+  /** Supports per-project enable/disable overrides for plugins and skills without changing the machine-wide default. */
   projectOverrides: Schema.optional(Schema.Boolean),
+  /** Supports per-project enable/disable overrides for user-managed MCP servers. */
+  mcpProjectOverrides: Schema.optional(Schema.Boolean),
+  /** Supports per-tool enabled and eager policies on user-managed MCP servers. */
+  mcpToolPolicies: Schema.optional(Schema.Boolean),
 });
 export type ProviderExtensionProviderCapabilities =
   typeof ProviderExtensionProviderCapabilities.Type;
@@ -620,10 +628,19 @@ export const ProviderExtensionMcpServerRemoveResult = Schema.Struct({
 export type ProviderExtensionMcpServerRemoveResult =
   typeof ProviderExtensionMcpServerRemoveResult.Type;
 
+export const ProviderExtensionOverrideMode = Schema.Literals([
+  "auto",
+  "project",
+  "global",
+  "clearProject",
+]);
+export type ProviderExtensionOverrideMode = typeof ProviderExtensionOverrideMode.Type;
+
 export const ProviderExtensionMcpServerToggleInput = Schema.Struct({
   ...ProviderExtensionActionBaseInput,
   serverName: TrimmedNonEmptyString,
   enabled: Schema.Boolean,
+  overrideMode: Schema.optional(ProviderExtensionOverrideMode),
 });
 export type ProviderExtensionMcpServerToggleInput =
   typeof ProviderExtensionMcpServerToggleInput.Type;
@@ -634,13 +651,22 @@ export const ProviderExtensionMcpServerToggleResult = Schema.Struct({
 export type ProviderExtensionMcpServerToggleResult =
   typeof ProviderExtensionMcpServerToggleResult.Type;
 
-export const ProviderExtensionOverrideMode = Schema.Literals([
-  "auto",
-  "project",
-  "global",
-  "clearProject",
-]);
-export type ProviderExtensionOverrideMode = typeof ProviderExtensionOverrideMode.Type;
+export const ProviderExtensionMcpToolPolicyInput = Schema.Struct({
+  ...ProviderExtensionActionBaseInput,
+  serverName: TrimmedNonEmptyString,
+  toolName: TrimmedNonEmptyString,
+  enabled: Schema.optional(Schema.Boolean),
+  eager: Schema.optional(Schema.Boolean),
+});
+export type ProviderExtensionMcpToolPolicyInput = typeof ProviderExtensionMcpToolPolicyInput.Type;
+
+export const ProviderExtensionMcpToolPolicyResult = Schema.Struct({
+  serverName: TrimmedNonEmptyString,
+  toolName: TrimmedNonEmptyString,
+  enabled: Schema.Boolean,
+  eager: Schema.Boolean,
+});
+export type ProviderExtensionMcpToolPolicyResult = typeof ProviderExtensionMcpToolPolicyResult.Type;
 
 export const ProviderExtensionSkillToggleInput = Schema.Struct({
   ...ProviderExtensionActionBaseInput,
