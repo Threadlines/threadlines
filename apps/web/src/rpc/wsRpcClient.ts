@@ -576,6 +576,8 @@ export interface WsRpcClient {
     readonly respondRequest: RpcUnaryMethod<typeof WS_METHODS.linksRespondRequest>;
     /** A parent's child on a linked computer, read through the link, where the descriptor reports `linkedThreadRead`. */
     readonly readThread: RpcUnaryMethod<typeof WS_METHODS.linksReadThread>;
+    /** Records an anonymous Fleet screen visit when the descriptor reports `fleetViewTelemetry`. */
+    readonly noteFleetViewed: RpcUnaryNoArgMethod<typeof WS_METHODS.linksNoteFleetViewed>;
   };
   /**
    * Moving a thread to a linked computer (docs/design/fleet.md, Part 3), on
@@ -1506,6 +1508,8 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
         transport.request((client) => client[WS_METHODS.linksRespondRequest](input)),
       readThread: (input) =>
         transport.request((client) => client[WS_METHODS.linksReadThread](input)),
+      noteFleetViewed: () =>
+        transport.request((client) => client[WS_METHODS.linksNoteFleetViewed]({})),
     },
     // Never replayed on a new socket: the user answers what is on screen, and
     // after a reconnect the fresh snapshot says what still waits.

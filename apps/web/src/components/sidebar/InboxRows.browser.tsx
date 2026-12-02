@@ -962,6 +962,7 @@ describe("a thread another computer asked to start", () => {
       remove: unused,
       respondRequest,
       readThread: unused,
+      noteFleetViewed: unused,
     });
     useComputerLinksStore.getState().put(MAC_MINI, { outbound: [], inbound: [], pending });
   }

@@ -50,6 +50,7 @@ import {
   saveFleetComputers,
   setPrimaryLinksSnapshot,
   withComputerLinksFixture,
+  withPrimaryCapabilities,
   fleetLinksSnapshot,
   fleetOutboundLink,
   fleetPendingRequest,
@@ -1153,6 +1154,56 @@ describe("ChatView (full app): Fleet and computer links", () => {
       releaseAttachmentReads();
       vi.restoreAllMocks();
       await mounted.cleanup();
+    }
+  });
+
+  it("reports a Fleet screen visit once per mount only when the server advertises fleetViewTelemetry", async () => {
+    const localLinks = fakeComputerLinksClient();
+    const snapshot = createSnapshotForTargetUser({
+      targetMessageId: "msg-fleet-view" as MessageId,
+      targetText: "Fleet check",
+    });
+    __setComputerLinksClientForTests(LOCAL_ENVIRONMENT_ID, localLinks.client);
+
+    const unsupported = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot,
+      configureFixture: withComputerLinksFixture,
+      initialPath: "/fleet",
+    });
+    try {
+      await waitForServerConfigToApply();
+      expect(localLinks.noteFleetViewed).not.toHaveBeenCalled();
+    } finally {
+      await unsupported.cleanup();
+    }
+
+    __setComputerLinksClientForTests(LOCAL_ENVIRONMENT_ID, localLinks.client);
+    const supported = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot,
+      configureFixture: (nextFixture) => {
+        withPrimaryCapabilities(nextFixture, {
+          computerLinks: true,
+          fleetViewTelemetry: true,
+        });
+      },
+      initialPath: "/fleet",
+    });
+    try {
+      await waitForServerConfigToApply();
+      await vi.waitFor(() => {
+        expect(localLinks.noteFleetViewed).toHaveBeenCalledTimes(1);
+      });
+      await supported.router.navigate({ to: `/fleet/${LOCAL_ENVIRONMENT_ID}` });
+      await waitForURL(
+        supported.router,
+        (pathname) => pathname === `/fleet/${LOCAL_ENVIRONMENT_ID}`,
+        "Navigating within Fleet should open the computer's page.",
+      );
+      expect(localLinks.noteFleetViewed).toHaveBeenCalledTimes(1);
+    } finally {
+      await supported.cleanup();
     }
   });
 });
