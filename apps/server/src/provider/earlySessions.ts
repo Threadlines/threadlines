@@ -16,7 +16,7 @@ export const EARLY_SESSION_LIMIT = 2;
 export const EARLY_SESSION_IDLE_MS = 3 * 60_000;
 
 /** Why an early session went unused. */
-export type EarlySessionEndReason = "idle" | "turn_started" | "asked_user";
+export type EarlySessionEndReason = "idle" | "turn_started" | "asked_user" | "extensions_changed";
 
 export type EarlyReservation = "reserved" | "renewed" | "limit" | "blocked";
 
@@ -133,6 +133,17 @@ export const makeEarlySessionLedger = <Held>() => {
     waiting: (sessionKey: string) => {
       const entry = entries.get(sessionKey);
       return waiting(entry) ? entry : undefined;
+    },
+
+    /** Session keys with a waiting early session on `instanceId`. */
+    waitingForInstance: (instanceId: string): ReadonlyArray<string> => {
+      const keys: Array<string> = [];
+      for (const [sessionKey, entry] of entries) {
+        if (waiting(entry) && entry.instanceId === instanceId) {
+          keys.push(sessionKey);
+        }
+      }
+      return keys;
     },
 
     /** Keeps `item` for the thread if the key's session is waiting to be used. */

@@ -5058,6 +5058,89 @@ describe("ProviderCommandReactor", () => {
     });
   });
 
+  it("restarts a live session with resume when extensionsStale is set, deferring while background tasks run", async () => {
+    const harness = await createHarness();
+    const now = "2026-01-01T00:00:00.000Z";
+    const threadId = ThreadId.make("thread-1");
+    const dispatch = (command: Parameters<typeof harness.engine.dispatch>[0]) =>
+      Effect.runPromise(harness.engine.dispatch(command));
+    const startTurn = (id: string) =>
+      dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make(`cmd-${id}`),
+        threadId,
+        message: { messageId: asMessageId(id), role: "user", text: "work", attachments: [] },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        createdAt: now,
+      });
+
+    await startTurn("turn-1");
+    await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+    expect(harness.startSession.mock.calls.length).toBe(1);
+
+    const setReadySession = async (pendingBackgroundTaskCount: number) => {
+      await dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make(
+          `cmd-session-ready-${pendingBackgroundTaskCount}-${Math.random()}`,
+        ),
+        threadId,
+        session: {
+          threadId,
+          status: "ready",
+          providerName: "codex",
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          runtimeMode: "approval-required",
+          activeTurnId: null,
+          pendingBackgroundTaskCount,
+          lastError: null,
+          updatedAt: now,
+        },
+        createdAt: now,
+      });
+    };
+
+    // Mark the live runtime stale while a background task is still running: must defer restart.
+    const current = harness.runtimeSessions[0]!;
+    harness.runtimeSessions[0] = {
+      ...current,
+      extensionsStale: true,
+      pendingBackgroundTaskCount: 1,
+    };
+    await setReadySession(1);
+    await startTurn("turn-2");
+    await waitFor(() => harness.sendTurn.mock.calls.length === 2);
+    expect(harness.startSession.mock.calls.length).toBe(1);
+
+    // Live adapter turn in flight (even before turn.started projects) also defers restart.
+    harness.runtimeSessions[0] = {
+      ...harness.runtimeSessions[0]!,
+      extensionsStale: true,
+      pendingBackgroundTaskCount: 0,
+      activeTurnId: asTurnId("live-agent-turn"),
+    };
+    await setReadySession(0);
+    await startTurn("turn-2b");
+    await waitFor(() => harness.sendTurn.mock.calls.length === 3);
+    expect(harness.startSession.mock.calls.length).toBe(1);
+
+    // Once idle, the next turn restarts with resume to pick up updated MCP servers.
+    harness.runtimeSessions[0] = {
+      ...harness.runtimeSessions[0]!,
+      extensionsStale: true,
+      pendingBackgroundTaskCount: 0,
+      activeTurnId: undefined,
+    };
+    await setReadySession(0);
+    await startTurn("turn-3");
+    await waitFor(() => harness.sendTurn.mock.calls.length === 4);
+    expect(harness.startSession.mock.calls.length).toBe(2);
+    expect(harness.startSession.mock.calls[1]?.[1]).toMatchObject({
+      resumeCursor: { opaque: "resume-1" },
+    });
+  });
+
   it("does not restart a guide-only session that could not attach room tools when project notes turn on", async () => {
     const harness = await createHarness({
       serverSettings: { agentInvites: "off", agentThreads: "off", projectNotes: "off" },

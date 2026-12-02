@@ -122,6 +122,7 @@ import {
   syncOtherProviderAfterSkillMutation,
 } from "./otherProviderExtensions.ts";
 import {
+  type AntigravityMcpRemoteCredentialBackup,
   clearAntigravityMcpRemoteCredentials,
   extractMcpRemoteAuthorizationUrl,
   hasAntigravityMcpRemoteTokens,
@@ -130,9 +131,11 @@ import {
   refreshAntigravityPluginCatalog,
   removeAntigravityMcpServer,
   resolveAntigravityMcpOAuthTarget,
+  restoreAntigravityMcpRemoteCredentials,
   saveAntigravityMcpServer,
   setAntigravityMcpServerEnabled,
   setAntigravityPluginEnabled,
+  snapshotAntigravityMcpRemoteCredentials,
   terminateAntigravityChildProcessGroup,
   uninstallAntigravityPlugin,
 } from "./antigravity/AntigravityExtensions.ts";
@@ -1373,6 +1376,13 @@ type ClaudeProviderExtensionActionContext = {
 };
 
 const providerExtensionOperations = new Map<string, ProviderExtensionOperationStatusResult>();
+interface ActiveAntigravityOAuthRun {
+  readonly cancel: () => Promise<void>;
+  backup: AntigravityMcpRemoteCredentialBackup;
+  backupCaptured: boolean;
+}
+const activeAntigravityOAuthRunsByHash = new Map<string, ActiveAntigravityOAuthRun>();
+const activeAntigravityOAuthRunsByServer = new Map<string, ActiveAntigravityOAuthRun>();
 const isProviderExtensionsError = Schema.is(ProviderExtensionsError);
 
 /**
@@ -4601,6 +4611,7 @@ export const startProviderExtensionMcpOAuth = Effect.fn(
   readonly request: ProviderExtensionMcpOAuthStartInput;
   readonly settings: ServerSettings;
   readonly stateDir?: string | undefined;
+  readonly onCompleted?: () => Effect.Effect<void>;
 }): Effect.fn.Return<
   ProviderExtensionMcpOAuthStartResult,
   ProviderExtensionsError,
@@ -4611,6 +4622,7 @@ export const startProviderExtensionMcpOAuth = Effect.fn(
     settings: input.settings,
   });
   if (providerConfig.driver === ANTIGRAVITY_DRIVER) {
+    const path = yield* Path.Path;
     const context = yield* resolveAntigravityActionContext({
       cwd: input.request.cwd,
       providerInstanceId: input.request.providerInstanceId,
@@ -4629,11 +4641,157 @@ export const startProviderExtensionMcpOAuth = Effect.fn(
     const timeoutSecs = boundedOAuthTimeoutSeconds(input.request.timeoutSecs);
     const operationId = randomUUID();
     const expiresAt = yield* isoStringAfterSeconds(timeoutSecs);
+    const resolvedProfileDir = path.resolve(context.profileDir);
+    const serverRunKey = `${resolvedProfileDir}\0${input.request.serverName.trim().toLowerCase()}`;
+    const hashRunKey = `${resolvedProfileDir}\0${target.urlHash}`;
+
+    // Cancel any earlier OAuth attempt for this server or token hash synchronously before
+    // registering the new run so concurrent starts never fight over the callback port or backup.
+    const previousByHash = activeAntigravityOAuthRunsByHash.get(hashRunKey);
+    const previousByServer = activeAntigravityOAuthRunsByServer.get(serverRunKey);
+    const inheritedFromActiveRun =
+      previousByHash !== undefined &&
+      previousByHash.backup.urlHash === target.urlHash &&
+      previousByHash.backupCaptured;
+    const cancelWaits: Array<Promise<void>> = [];
+    if (previousByServer && previousByServer !== previousByHash) {
+      cancelWaits.push(previousByServer.cancel());
+    }
+    if (previousByHash) {
+      cancelWaits.push(previousByHash.cancel());
+    }
+
+    let combinedOutput = "";
+    let resolvedUrl: string | undefined;
+    let urlWaitResolve: ((url: string | undefined) => void) | null = null;
+    let settled = false;
+    let pollTimer: ReturnType<typeof setTimeout> | null = null;
+    let childProcess: ReturnType<typeof spawnNodeProcess> | null = null;
+    let credentialBackup: AntigravityMcpRemoteCredentialBackup = inheritedFromActiveRun
+      ? previousByHash.backup
+      : { urlHash: target.urlHash, files: [] };
+
+    const finishChild = (): Promise<void> => {
+      if (pollTimer !== null) {
+        clearTimeout(pollTimer);
+        pollTimer = null;
+      }
+      if (!childProcess) return Promise.resolve();
+      const currentChild = childProcess;
+      childProcess = null;
+      try {
+        currentChild.stdin?.end();
+      } catch {
+        // Ignore pipe shutdown errors.
+      }
+      return terminateAntigravityChildProcessGroup(currentChild);
+    };
+
+    const clearActiveRun = () => {
+      if (activeAntigravityOAuthRunsByHash.get(hashRunKey) === activeRun) {
+        activeAntigravityOAuthRunsByHash.delete(hashRunKey);
+      }
+      if (activeAntigravityOAuthRunsByServer.get(serverRunKey) === activeRun) {
+        activeAntigravityOAuthRunsByServer.delete(serverRunKey);
+      }
+    };
+
+    const notifyCompleted = () => {
+      if (input.onCompleted) {
+        void Effect.runPromise(input.onCompleted().pipe(Effect.ignore));
+      }
+    };
+
+    const restoreBackupIfNeeded = async () => {
+      if (credentialBackup.files.length === 0) return;
+      await restoreAntigravityMcpRemoteCredentials(context.profileDir, credentialBackup).catch(
+        () => undefined,
+      );
+    };
+
+    const cancelRun = (): Promise<void> => {
+      if (settled) return Promise.resolve();
+      settled = true;
+      urlWaitResolve?.(undefined);
+      urlWaitResolve = null;
+      clearActiveRun();
+      const stopPromise = finishChild();
+      recordProviderExtensionOperation({
+        operationId,
+        kind: "mcp-oauth",
+        status: "failed",
+        message: `${input.request.serverName} sign-in was superseded by a newer attempt.`,
+        completedAt: new Date().toISOString(),
+      });
+      return stopPromise;
+    };
+
+    const activeRun: ActiveAntigravityOAuthRun = {
+      cancel: cancelRun,
+      backup: credentialBackup,
+      backupCaptured: inheritedFromActiveRun,
+    };
+    activeAntigravityOAuthRunsByHash.set(hashRunKey, activeRun);
+    activeAntigravityOAuthRunsByServer.set(serverRunKey, activeRun);
+
+    const failBeforeSpawn = (error: ProviderExtensionsError) =>
+      Effect.gen(function* () {
+        if (!settled) {
+          settled = true;
+          clearActiveRun();
+          yield* Effect.promise(() => restoreBackupIfNeeded());
+        }
+        return yield* Effect.fail(error);
+      });
+
+    // Wait for any superseded `mcp-remote` process to exit before touching the token dir so it
+    // cannot write stray lock/client files across our clear and spawn.
+    if (cancelWaits.length > 0) {
+      yield* Effect.promise(() => Promise.all(cancelWaits).catch(() => undefined));
+      if (settled) {
+        return {
+          operationId,
+          serverName: input.request.serverName,
+          terminalCommand: target.terminalCommand,
+          expiresAt,
+        } satisfies ProviderExtensionMcpOAuthStartResult;
+      }
+    }
+
+    // Only snapshot disk credentials when no active run for this hash was superseded; an active
+    // run already cleared the original tokens and may have left partial lock/client_info files.
+    if (!inheritedFromActiveRun) {
+      const currentSnapshot = yield* Effect.tryPromise({
+        try: () => snapshotAntigravityMcpRemoteCredentials(context.profileDir, target.urlHash),
+        catch: toProviderExtensionsError,
+      }).pipe(Effect.catch(failBeforeSpawn));
+      if (settled) {
+        return {
+          operationId,
+          serverName: input.request.serverName,
+          terminalCommand: target.terminalCommand,
+          expiresAt,
+        } satisfies ProviderExtensionMcpOAuthStartResult;
+      }
+      if (currentSnapshot.files.length > 0) {
+        credentialBackup = currentSnapshot;
+        activeRun.backup = currentSnapshot;
+      }
+      activeRun.backupCaptured = true;
+    }
 
     yield* Effect.tryPromise({
       try: () => clearAntigravityMcpRemoteCredentials(context.profileDir, target.urlHash),
       catch: toProviderExtensionsError,
-    });
+    }).pipe(Effect.catch(failBeforeSpawn));
+    if (settled) {
+      return {
+        operationId,
+        serverName: input.request.serverName,
+        terminalCommand: target.terminalCommand,
+        expiresAt,
+      } satisfies ProviderExtensionMcpOAuthStartResult;
+    }
 
     recordProviderExtensionOperation({
       operationId,
@@ -4642,27 +4800,21 @@ export const startProviderExtensionMcpOAuth = Effect.fn(
       message: `Starting ${input.request.serverName} OAuth sign-in via mcp-remote.`,
     });
 
-    const child = spawnNodeProcess(target.command, [...target.args], {
-      cwd: context.projectCwd ?? machineScopeCwd(),
-      env: { ...context.env, ...target.env },
-      stdio: ["pipe", "pipe", "pipe"],
-      detached: process.platform !== "win32",
-      ...hideWindowsConsole,
-    });
-
-    let combinedOutput = "";
-    let resolvedUrl: string | undefined;
-    let urlWaitResolve: ((url: string | undefined) => void) | null = null;
-    let settled = false;
-
-    const finishChild = () => {
-      try {
-        child.stdin?.end();
-      } catch {
-        // Ignore pipe shutdown errors.
-      }
-      void terminateAntigravityChildProcessGroup(child);
-    };
+    const spawnEnv = { ...context.env, ...target.env };
+    const spawnPlan = planCliSpawn(target.command, [...target.args], spawnEnv);
+    const child = yield* Effect.try({
+      try: () =>
+        spawnNodeProcess(spawnPlan.command, [...spawnPlan.args], {
+          cwd: context.projectCwd ?? machineScopeCwd(),
+          env: spawnEnv,
+          stdio: ["pipe", "pipe", "pipe"],
+          detached: process.platform !== "win32",
+          ...spawnPlan.options,
+          ...hideWindowsConsole,
+        }),
+      catch: toProviderExtensionsError,
+    }).pipe(Effect.catch(failBeforeSpawn));
+    childProcess = child;
 
     const onOutput = (chunk: Buffer) => {
       combinedOutput += chunk.toString("utf8");
@@ -4673,6 +4825,15 @@ export const startProviderExtensionMcpOAuth = Effect.fn(
         const extracted = extractMcpRemoteAuthorizationUrl(combinedOutput);
         if (extracted) {
           resolvedUrl = extracted;
+          if (!settled) {
+            recordProviderExtensionOperation({
+              operationId,
+              kind: "mcp-oauth",
+              status: "running",
+              authorizationUrl: extracted,
+              message: `Waiting for ${input.request.serverName} OAuth completion.`,
+            });
+          }
           urlWaitResolve?.(extracted);
           urlWaitResolve = null;
         }
@@ -4687,13 +4848,17 @@ export const startProviderExtensionMcpOAuth = Effect.fn(
       settled = true;
       urlWaitResolve?.(undefined);
       urlWaitResolve = null;
-      recordProviderExtensionOperation({
-        operationId,
-        kind: "mcp-oauth",
-        status: "failed",
-        message: `${input.request.serverName} sign-in failed to start.`,
-        error: toErrorMessage(error),
-        completedAt: new Date().toISOString(),
+      clearActiveRun();
+      finishChild();
+      void restoreBackupIfNeeded().finally(() => {
+        recordProviderExtensionOperation({
+          operationId,
+          kind: "mcp-oauth",
+          status: "failed",
+          message: `${input.request.serverName} sign-in failed to start.`,
+          error: toErrorMessage(error),
+          completedAt: new Date().toISOString(),
+        });
       });
     });
 
@@ -4701,30 +4866,36 @@ export const startProviderExtensionMcpOAuth = Effect.fn(
       urlWaitResolve?.(undefined);
       urlWaitResolve = null;
       if (settled) return;
-      void hasAntigravityMcpRemoteTokens(context.profileDir, target.urlHash).then((hasTokens) => {
-        if (settled) return;
-        settled = true;
-        if (hasTokens) {
-          recordProviderExtensionOperation({
-            operationId,
-            kind: "mcp-oauth",
-            status: "completed",
-            message: `${input.request.serverName} OAuth completed.`,
-            completedAt: new Date().toISOString(),
-          });
-        } else {
-          recordProviderExtensionOperation({
-            operationId,
-            kind: "mcp-oauth",
-            status: "failed",
-            message: `${input.request.serverName} sign-in did not complete.`,
-            error:
-              sanitizeErrorMessage(combinedOutput) ||
-              `mcp-remote exited with code ${code ?? "unknown"}.`,
-            completedAt: new Date().toISOString(),
-          });
-        }
-      });
+      void hasAntigravityMcpRemoteTokens(context.profileDir, target.urlHash).then(
+        async (hasTokens) => {
+          if (settled) return;
+          settled = true;
+          clearActiveRun();
+          finishChild();
+          if (hasTokens) {
+            recordProviderExtensionOperation({
+              operationId,
+              kind: "mcp-oauth",
+              status: "completed",
+              message: `${input.request.serverName} OAuth completed.`,
+              completedAt: new Date().toISOString(),
+            });
+            notifyCompleted();
+          } else {
+            await restoreBackupIfNeeded();
+            recordProviderExtensionOperation({
+              operationId,
+              kind: "mcp-oauth",
+              status: "failed",
+              message: `${input.request.serverName} sign-in did not complete.`,
+              error:
+                sanitizeErrorMessage(combinedOutput) ||
+                `mcp-remote exited with code ${code ?? "unknown"}.`,
+              completedAt: new Date().toISOString(),
+            });
+          }
+        },
+      );
     });
 
     // Wait briefly so we can hand the authorization URL straight to the client when available.
@@ -4747,38 +4918,44 @@ export const startProviderExtensionMcpOAuth = Effect.fn(
     const deadlineMs = Date.now() + timeoutSecs * 1_000;
     const poll = () => {
       if (settled) return;
-      void hasAntigravityMcpRemoteTokens(context.profileDir, target.urlHash).then((hasTokens) => {
-        if (settled) return;
-        if (hasTokens) {
-          settled = true;
-          finishChild();
-          recordProviderExtensionOperation({
-            operationId,
-            kind: "mcp-oauth",
-            status: "completed",
-            message: `${input.request.serverName} OAuth completed.`,
-            completedAt: new Date().toISOString(),
-          });
-          return;
-        }
-        if (Date.now() >= deadlineMs) {
-          settled = true;
-          finishChild();
-          recordProviderExtensionOperation({
-            operationId,
-            kind: "mcp-oauth",
-            status: "expired",
-            message: `${input.request.serverName} OAuth timed out.`,
-            completedAt: new Date().toISOString(),
-          });
-          return;
-        }
-        const nextTimer = setTimeout(poll, 1_500);
-        nextTimer.unref?.();
-      });
+      void hasAntigravityMcpRemoteTokens(context.profileDir, target.urlHash).then(
+        async (hasTokens) => {
+          if (settled) return;
+          if (hasTokens) {
+            settled = true;
+            clearActiveRun();
+            finishChild();
+            recordProviderExtensionOperation({
+              operationId,
+              kind: "mcp-oauth",
+              status: "completed",
+              message: `${input.request.serverName} OAuth completed.`,
+              completedAt: new Date().toISOString(),
+            });
+            notifyCompleted();
+            return;
+          }
+          if (Date.now() >= deadlineMs) {
+            settled = true;
+            clearActiveRun();
+            finishChild();
+            await restoreBackupIfNeeded();
+            recordProviderExtensionOperation({
+              operationId,
+              kind: "mcp-oauth",
+              status: "expired",
+              message: `${input.request.serverName} OAuth timed out.`,
+              completedAt: new Date().toISOString(),
+            });
+            return;
+          }
+          pollTimer = setTimeout(poll, 1_500);
+          pollTimer.unref?.();
+        },
+      );
     };
-    const firstPoll = setTimeout(poll, 1_000);
-    firstPoll.unref?.();
+    pollTimer = setTimeout(poll, 1_000);
+    pollTimer.unref?.();
 
     return {
       operationId,
@@ -4845,6 +5022,9 @@ export const startProviderExtensionMcpOAuth = Effect.fn(
                 message: verification.message,
                 completedAt,
               });
+              if (input.onCompleted) {
+                yield* input.onCompleted().pipe(Effect.ignore);
+              }
             } else {
               recordProviderExtensionOperation({
                 operationId,
@@ -4943,6 +5123,9 @@ export const startProviderExtensionMcpOAuth = Effect.fn(
           ...(payload.error ? { error: payload.error } : {}),
           completedAt,
         });
+        if (payload.success && input.onCompleted) {
+          yield* input.onCompleted().pipe(Effect.ignore);
+        }
         yield* Scope.close(scope, Exit.void).pipe(Effect.ignore);
       });
     });

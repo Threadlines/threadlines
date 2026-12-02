@@ -1074,6 +1074,19 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         if (!matchesEntry || entry.snapshot.status !== "active") {
           return;
         }
+        // Keep the goal active across an intentional same-instance restart
+        // (for example reloading MCP/plugin extensions or switching checkouts).
+        const inFlight = startingInstancesByThread.get(event.threadId);
+        const restartingSameInstance =
+          inFlight !== undefined &&
+          inFlight.fromInstanceId === source.instanceId &&
+          inFlight.toInstanceId === source.instanceId;
+        const adapter = yield* registry.getByInstance(source.instanceId).pipe(Effect.option);
+        const replacedOnSameInstance =
+          Option.isSome(adapter) && (yield* adapter.value.hasSession(event.threadId));
+        if (restartingSameInstance || replacedOnSameInstance) {
+          return;
+        }
         flushManagedGoalTurnTokens(entry);
         const nowMs = yield* Clock.currentTimeMillis;
         const createdAt = yield* nowIso;
@@ -1873,16 +1886,23 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
 
   /**
    * Gives up the key's waiting early session in one step, so no use can
-   * adopt it afterwards, and blocks early starts in its checkout: what it did
-   * on its own would happen again on the next one. Says how its runtime is
-   * to be stopped: by the start still running (which cleans up behind itself
-   * once ended), under `gate` (taken now when nothing holds the key), or once
-   * whatever holds the key (a recovery, an ordinary start) lets go.
+   * adopt it afterwards. When `block` is true (default), also blocks early
+   * starts in its checkout: what it did on its own would happen again on the
+   * next one. Says how its runtime is to be stopped: by the start still
+   * running (which cleans up behind itself once ended), under `gate` (taken
+   * now when nothing holds the key), or once whatever holds the key (a
+   * recovery, an ordinary start) lets go.
    */
-  const giveUpEarlySession = (threadId: ThreadId, gate: Deferred.Deferred<void>) => {
+  const giveUpEarlySession = (
+    threadId: ThreadId,
+    gate: Deferred.Deferred<void>,
+    options?: { readonly block?: boolean },
+  ) => {
     const retired = earlySessions.retire(threadId);
     if (retired === undefined) return undefined;
-    earlySessions.block(retired.instanceId, retired.cwd);
+    if (options?.block !== false) {
+      earlySessions.block(retired.instanceId, retired.cwd);
+    }
     earlyStartedSessions.delete(threadId);
     if (earlyStartRuns.has(threadId)) return { retired, stop: "end-start" as const };
     if (earlyGates.has(threadId)) return { retired, stop: "after-holder" as const };
@@ -2823,6 +2843,19 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
   const noteExtensionsChanged: ProviderServiceShape["noteExtensionsChanged"] = Effect.fn(
     "noteExtensionsChanged",
   )(function* (input) {
+    // Retire any unused pre-warmed sessions for this instance so new threads
+    // start fresh with the updated MCP servers, plugins, and skills.
+    const waitingEarlyKeys = earlySessions.waitingForInstance(input.providerInstanceId);
+    for (const rawKey of waitingEarlyKeys) {
+      const threadId = ThreadId.make(rawKey);
+      const gate = yield* Deferred.make<void>();
+      const plan = yield* Effect.sync(() => giveUpEarlySession(threadId, gate, { block: false }));
+      if (plan !== undefined) {
+        yield* stopGivenUpEarlySession(threadId, plan, "extensions_changed").pipe(
+          Effect.ignoreCause({ log: true }),
+        );
+      }
+    }
     // An instance that is not running has no sessions to tell.
     const adapter = yield* registry
       .getByInstance(input.providerInstanceId)

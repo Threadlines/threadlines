@@ -4567,8 +4567,9 @@ export default function ChatView(props: ChatViewProps) {
           timeoutSecs: 300,
         });
         fallbackCommand = result.terminalCommand || fallbackCommand;
-        if (result.authorizationUrl) {
-          await ensureLocalApi().shell.openExternal(result.authorizationUrl);
+        let openedAuthorizationUrl = result.authorizationUrl ?? null;
+        if (openedAuthorizationUrl) {
+          await ensureLocalApi().shell.openExternal(openedAuthorizationUrl);
         }
 
         const expiresAtMs = Date.parse(result.expiresAt);
@@ -4582,6 +4583,11 @@ export default function ChatView(props: ChatViewProps) {
           const status = await providersApi.getExtensionOperationStatus({
             operationId: result.operationId,
           });
+
+          if (!openedAuthorizationUrl && status.authorizationUrl) {
+            openedAuthorizationUrl = status.authorizationUrl;
+            await ensureLocalApi().shell.openExternal(openedAuthorizationUrl);
+          }
 
           if (status.status === "running") {
             continue;

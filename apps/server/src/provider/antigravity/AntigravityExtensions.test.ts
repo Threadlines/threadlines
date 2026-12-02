@@ -31,9 +31,11 @@ import {
   readAntigravityPluginDetail,
   removeAntigravityMcpServer,
   resolveAntigravityMcpOAuthTarget,
+  restoreAntigravityMcpRemoteCredentials,
   saveAntigravityMcpServer,
   setAntigravityMcpServerEnabled,
   setAntigravityPluginEnabled,
+  snapshotAntigravityMcpRemoteCredentials,
   uninstallAntigravityPlugin,
 } from "./AntigravityExtensions.ts";
 import {
@@ -245,6 +247,184 @@ describe("AntigravityExtensions", () => {
       "[1234] Please authorize this client by visiting: https://app.posthog.com/oauth/authorize?client_id=abc&state=xyz\n",
     );
     assert.equal(url, "https://app.posthog.com/oauth/authorize?client_id=abc&state=xyz");
+  });
+
+  it("keeps OAuth headers in env vars, preserves them when switching to HTTP, rejects case-variant duplicates, and restores failed re-auth backups", async () => {
+    await withTempProfile(async ({ profileDir }) => {
+      const instanceId = ProviderInstanceId.make("antigravity");
+
+      // Save an OAuth connection with a secret header: secret must live in env, not CLI args.
+      await saveAntigravityMcpServer({
+        profileDir,
+        request: {
+          providerInstanceId: instanceId,
+          name: "PostHog",
+          mode: "oauth",
+          url: "https://mcp.posthog.com/mcp",
+          headers: { Authorization: "Bearer secret-oauth-header" },
+        },
+      });
+      const rawOAuth = JSON.parse(
+        await fs.readFile(antigravityProfileMcpConfigPath(profileDir), "utf8"),
+      ) as {
+        mcpServers: Record<string, { args?: string[]; env?: Record<string, string> }>;
+      };
+      const oauthArgs = rawOAuth.mcpServers.PostHog?.args ?? [];
+      assert.isFalse(oauthArgs.some((arg) => arg.includes("secret-oauth-header")));
+      assert.equal(
+        rawOAuth.mcpServers.PostHog?.env?.THREADLINES_MCP_HEADER_0,
+        "Bearer secret-oauth-header",
+      );
+
+      // Token hash still uses the expanded secret header so mcp-remote token checks match.
+      const oauthTarget = await resolveAntigravityMcpOAuthTarget({
+        profileDir,
+        serverName: "PostHog",
+      });
+      assert.equal(
+        oauthTarget.urlHash,
+        mcpRemoteServerUrlHash("https://mcp.posthog.com/mcp", {
+          Authorization: "Bearer secret-oauth-header",
+        }),
+      );
+
+      // Backup and restore preserves tokens when re-auth fails.
+      const tokenDir = join(oauthTarget.authDir, "mcp-remote-v1");
+      await fs.mkdir(tokenDir, { recursive: true });
+      await fs.writeFile(
+        join(tokenDir, `${oauthTarget.urlHash}_tokens.json`),
+        JSON.stringify({ access_token: "working-token" }),
+      );
+      const backup = await snapshotAntigravityMcpRemoteCredentials(profileDir, oauthTarget.urlHash);
+      await clearAntigravityMcpRemoteCredentials(profileDir, oauthTarget.urlHash);
+      assert.equal(await hasAntigravityMcpRemoteTokens(profileDir, oauthTarget.urlHash), false);
+      await restoreAntigravityMcpRemoteCredentials(profileDir, backup);
+      assert.equal(await hasAntigravityMcpRemoteTokens(profileDir, oauthTarget.urlHash), true);
+
+      // Case-insensitive duplicate name is rejected.
+      let caseDuplicateError: unknown;
+      try {
+        await saveAntigravityMcpServer({
+          profileDir,
+          request: {
+            providerInstanceId: instanceId,
+            name: "posthog",
+            mode: "http",
+            url: "https://other.example/mcp",
+          },
+        });
+      } catch (error) {
+        caseDuplicateError = error;
+      }
+      assert.isTrue(caseDuplicateError instanceof Error);
+      assert.include((caseDuplicateError as Error).message, "already exists");
+
+      // Missing previousName fails instead of silently creating a new entry.
+      let missingPrevError: unknown;
+      try {
+        await saveAntigravityMcpServer({
+          profileDir,
+          request: {
+            providerInstanceId: instanceId,
+            name: "renamed",
+            previousName: "does-not-exist",
+            mode: "http",
+            url: "https://other.example/mcp",
+          },
+        });
+      } catch (error) {
+        missingPrevError = error;
+      }
+      assert.isTrue(missingPrevError instanceof Error);
+      assert.include((missingPrevError as Error).message, "was not found");
+
+      // Invalid HTTP header name is rejected.
+      let invalidHeaderError: unknown;
+      try {
+        await saveAntigravityMcpServer({
+          profileDir,
+          request: {
+            providerInstanceId: instanceId,
+            name: "bad-header",
+            mode: "http",
+            url: "https://other.example/mcp",
+            headers: { "Bad Header": "value" },
+          },
+        });
+      } catch (error) {
+        invalidHeaderError = error;
+      }
+      assert.isTrue(invalidHeaderError instanceof Error);
+      assert.include((invalidHeaderError as Error).message, "Invalid HTTP header name");
+
+      // OAuth mode rejects header names with characters that mcp-remote silently ignores (e.g. dots).
+      let invalidOAuthHeaderError: unknown;
+      try {
+        await saveAntigravityMcpServer({
+          profileDir,
+          request: {
+            providerInstanceId: instanceId,
+            name: "oauth-dot-header",
+            mode: "oauth",
+            url: "https://other.example/mcp",
+            headers: { "X.Api-Key": "value" },
+          },
+        });
+      } catch (error) {
+        invalidOAuthHeaderError = error;
+      }
+      assert.isTrue(invalidOAuthHeaderError instanceof Error);
+      assert.include((invalidOAuthHeaderError as Error).message, "Invalid OAuth HTTP header name");
+
+      // HTTP mode still accepts RFC 7230 token characters such as dots.
+      await saveAntigravityMcpServer({
+        profileDir,
+        request: {
+          providerInstanceId: instanceId,
+          name: "http-dot-header",
+          mode: "http",
+          url: "https://other.example/mcp",
+          headers: { "X.Api-Key": "value" },
+        },
+      });
+
+      // Switching OAuth -> HTTP with keepHeaderKeys preserves the saved secret header.
+      await saveAntigravityMcpServer({
+        profileDir,
+        request: {
+          providerInstanceId: instanceId,
+          name: "PostHog",
+          previousName: "PostHog",
+          mode: "http",
+          url: "https://mcp.posthog.com/mcp",
+          keepHeaderKeys: ["Authorization"],
+        },
+      });
+      const rawHttp = JSON.parse(
+        await fs.readFile(antigravityProfileMcpConfigPath(profileDir), "utf8"),
+      ) as { mcpServers: Record<string, { serverUrl?: string; headers?: Record<string, string> }> };
+      assert.equal(
+        rawHttp.mcpServers.PostHog?.headers?.Authorization,
+        "Bearer secret-oauth-header",
+      );
+
+      // Custom stdio wrappers with --header have secrets redacted in detail.
+      await saveAntigravityMcpServer({
+        profileDir,
+        request: {
+          providerInstanceId: instanceId,
+          name: "custom-wrapper",
+          mode: "stdio",
+          command: "node",
+          args: ["proxy.js", "--header", "Authorization: Bearer super-secret"],
+        },
+      });
+      const listed = await listAntigravityMcpServers({ profileDir, installedPlugins: [] });
+      const wrapper = listed.servers.find((s) => s.name === "custom-wrapper");
+      assert.isDefined(wrapper?.detail);
+      assert.notInclude(wrapper!.detail!, "super-secret");
+      assert.include(wrapper!.detail!, "Authorization: <redacted>");
+    });
   });
 
   it("lists, inspects, toggles, installs from verified catalog archive, and uninstalls plugins", async () => {
@@ -484,7 +664,7 @@ with zipfile.ZipFile(dst, "w") as zf:
           .catch(() => false),
       );
 
-      // 3. Redact secret headers in OAuth terminalCommand while keeping real args server-side.
+      // 3. Redact secret headers in OAuth terminalCommand and keep secret values in env, not argv.
       await saveAntigravityMcpServer({
         profileDir,
         request: {
@@ -501,7 +681,9 @@ with zipfile.ZipFile(dst, "w") as zf:
       });
       assert.isFalse(oauthTarget.terminalCommand.includes("super-secret-oauth-value"));
       assert.include(oauthTarget.terminalCommand, "Authorization: <redacted>");
-      assert.isTrue(oauthTarget.args.some((arg) => arg.includes("super-secret-oauth-value")));
+      assert.isFalse(oauthTarget.args.some((arg) => arg.includes("super-secret-oauth-value")));
+      assert.isTrue(oauthTarget.args.some((arg) => arg.includes("${THREADLINES_MCP_HEADER_")));
+      assert.isTrue(Object.values(oauthTarget.env).includes("Bearer super-secret-oauth-value"));
 
       // 4. Shared OAuth token hash: removing one of two entries keeps tokens; editing URL retires old hash.
       await saveAntigravityMcpServer({

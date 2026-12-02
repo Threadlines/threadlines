@@ -70,6 +70,12 @@ export const ProviderSession = Schema.Struct({
    */
   roomTools: Schema.optional(Schema.Boolean),
   /**
+   * Extensions (MCP connections, plugins, or skills) changed after this
+   * runtime started, and this driver reloads them by restarting the process
+   * with resume before the next idle turn.
+   */
+  extensionsStale: Schema.optional(Schema.Boolean),
+  /**
    * A resume was asked for but the provider could not reopen that
    * conversation, so this session starts without it. The next turn carries
    * the thread's history (see ProviderCommandReactor).

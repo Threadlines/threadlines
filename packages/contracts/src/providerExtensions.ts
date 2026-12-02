@@ -546,6 +546,7 @@ export const ProviderExtensionOperationStatusResult = Schema.Struct({
   operationId: TrimmedNonEmptyString,
   kind: TrimmedNonEmptyString,
   status: ProviderExtensionOperationStatus,
+  authorizationUrl: Schema.optional(TrimmedNonEmptyString),
   message: Schema.optional(TrimmedString),
   error: Schema.optional(TrimmedString),
   completedAt: Schema.optional(IsoDateTime),
