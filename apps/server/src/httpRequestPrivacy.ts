@@ -31,6 +31,7 @@ import { LOCAL_HOOK_ROUTE_PREFIX } from "./scheduled/EventTaskHooks.ts";
 
 /** Path prefixes whose remainder is a credential. */
 const SECRET_PATH_PREFIXES: ReadonlyArray<string> = [LOCAL_HOOK_ROUTE_PREFIX];
+const SECRET_QUERY_PARAM = /(?:^|[?&;])wsToken=/iu;
 
 /** The secret prefix a request URL's path falls under, if any. */
 const secretPrefixOf = makeRoutePatternMatcher(
@@ -40,9 +41,24 @@ const secretPrefixOf = makeRoutePatternMatcher(
 /** Whether a request URL's path carries a credential. */
 export const hasSecretPath = (url: string): boolean => secretPrefixOf(url) !== undefined;
 
+/** Whether a request URL's query carries a credential (such as `/ws?wsToken=...`). */
+export const hasSecretQuery = (url: string): boolean => {
+  const queryStart = url.indexOf("?");
+  if (queryStart === -1) return false;
+  const queryEnd = url.indexOf("#", queryStart + 1);
+  const query = queryEnd === -1 ? url.slice(queryStart + 1) : url.slice(queryStart + 1, queryEnd);
+  if (SECRET_QUERY_PARAM.test(query)) return true;
+  if (!query.includes("%")) return false;
+  try {
+    return new URLSearchParams(query).has("wsToken");
+  } catch {
+    return false;
+  }
+};
+
 /** Whether a request URL's path or query carries a credential. */
 const carriesCredential = (url: string): boolean =>
-  hasSecretPath(url) || isOutsideAgentSignInPath(url);
+  hasSecretPath(url) || hasSecretQuery(url) || isOutsideAgentSignInPath(url);
 
 /** A request URL's path as logs may show it: a credential-carrying one cut to its prefix. */
 export const redactedRequestPath = (url: string): string => {

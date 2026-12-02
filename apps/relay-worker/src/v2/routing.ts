@@ -1,15 +1,79 @@
 // @effect-diagnostics globalDate:off cryptoRandomUUID:off globalConsole:off
 import { generateToken, sha256Base64Url } from "../crypto.ts";
-import { createJsonResponse } from "../protocol.ts";
+import { createJsonResponse, parseBearerToken, parseRelayTokenProtocol } from "../protocol.ts";
 import { codeShardName } from "./codeShardCore.ts";
 import { assistantsInfo } from "./assistants/config.ts";
 import { isPushEnabled, isRelayV2Enabled, type RelayV2Env } from "./env.ts";
 import { routeHook } from "./hookRoute.ts";
 import { joinErrorStatus, parseJoinBody } from "./http.ts";
-import { RELAY_LEDGER_NAME } from "./RelayLedger.ts";
-import { loadVapidKeyring, PUSH_KEY_CHANNELS } from "./webPush.ts";
+import { RELAY_LEDGER_NAME } from "./ledgerCore.ts";
+import { loadVapidKeyring, PUSH_KEY_CHANNELS, readCappedJson } from "./webPush.ts";
 
-const HOST_ROUTE = /^\/v2\/hosts\/([0-9a-f-]{36})(?:\/|$)/u;
+const HOST_ROUTE =
+  /^\/v2\/hosts\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\/|$)/u;
+const MAX_JSON_BODY_BYTES = 256 * 1024;
+
+/**
+ * Classifies `/v2/hosts/{h}/*` at the edge before instantiating a Durable Object.
+ * Rejecting unknown shapes and missing credentials here stops unauthenticated
+ * UUID probes from waking Durable Objects.
+ */
+function classifyHostRoute(
+  method: string,
+  rest: ReadonlyArray<string>,
+): "ws" | "bearer" | "claim" | null {
+  const [section, id, action] = rest;
+  if (section === "control" && rest.length === 1) return method === "GET" ? "ws" : null;
+  if (section === "hooks" && rest.length === 1) {
+    return method === "POST" || method === "PUT" || method === "GET" ? "bearer" : null;
+  }
+  if (section === "hooks" && id === "deliveries" && action && rest.length === 3) {
+    return method === "GET" ? "bearer" : null;
+  }
+  if (section === "invites" && rest.length === 1) {
+    return method === "POST" ? "bearer" : null;
+  }
+  if (section === "invites" && id && rest.length === 2) {
+    return method === "DELETE" ? "bearer" : null;
+  }
+  if (section === "invites" && id && action === "claim" && rest.length === 3) {
+    return method === "POST" ? "claim" : null;
+  }
+  if (section === "requests" && id && rest.length === 2) {
+    return method === "GET" ? "bearer" : null;
+  }
+  if (section === "requests" && id && rest.length === 3) {
+    if (action === "watch") return method === "GET" ? "ws" : null;
+    if (
+      method === "POST" &&
+      (action === "cancel" ||
+        action === "host-nonce" ||
+        action === "reveal" ||
+        action === "approve" ||
+        action === "deny")
+    ) {
+      return "bearer";
+    }
+    return null;
+  }
+  if (section === "devices" && id && rest.length === 3) {
+    if (action === "connect") return method === "GET" ? "ws" : null;
+    if (action === "status" && method === "GET") return "bearer";
+    if (action === "revoke" && method === "POST") return "bearer";
+    if (action === "push" && (method === "PUT" || method === "DELETE")) return "bearer";
+    if (action === "alert" && method === "POST") return "bearer";
+    return null;
+  }
+  if (section === "pipes" && id && rest.length === 2) return method === "GET" ? "ws" : null;
+  if (section === "assistants" && rest.length <= 2) {
+    if (id === undefined && method === "GET") return "bearer";
+    if (id === "socket") return method === "GET" ? "ws" : null;
+    if (id === "code" && (method === "POST" || method === "DELETE")) return "bearer";
+    if ((id === "route-tags" || id === "revocations") && method === "POST") return "bearer";
+    return null;
+  }
+  return null;
+}
 /**
  * Joiner-reachable POSTs that share the per-IP join budget with code joins.
  * Split the way the host object splits paths (empty segments dropped), so a
@@ -81,6 +145,23 @@ export async function routeV2(
 
   const hostMatch = HOST_ROUTE.exec(url.pathname);
   if (hostMatch) {
+    const parts = url.pathname.split("/").filter(Boolean);
+    const authKind = classifyHostRoute(request.method, parts.slice(3));
+    if (authKind === null) {
+      return withCors(origin, json({ error: "Not found." }, 404));
+    }
+    if (authKind === "ws") {
+      if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
+        return withCors(origin, json({ error: "Expected WebSocket upgrade." }, 400));
+      }
+      if (!parseRelayTokenProtocol(request.headers.get("Sec-WebSocket-Protocol")).token) {
+        return withCors(origin, json({ error: "Missing relay token." }, 401));
+      }
+    } else if (authKind === "bearer") {
+      if (!parseBearerToken(request.headers.get("Authorization"))) {
+        return withCors(origin, json({ error: "Missing relay token." }, 401));
+      }
+    }
     if (request.method === "POST" && isJoinLimitedPath(url.pathname)) {
       const limited = await limitJoins(request, env);
       if (limited) return withCors(origin, limited);
@@ -213,9 +294,5 @@ function json(body: unknown, status = 200): Response {
 }
 
 async function readJson(request: Request): Promise<unknown> {
-  try {
-    return await request.json();
-  } catch {
-    return null;
-  }
+  return readCappedJson(request, MAX_JSON_BODY_BYTES);
 }

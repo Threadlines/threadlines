@@ -485,4 +485,63 @@ it.layer(NodeServices.layer)("ServerAuthLive", (it) => {
       expect(ownerSocket.role).toBe("owner");
     }).pipe(Effect.provide(makeServerAuthLayer())),
   );
+
+  it.effect("enforces same-origin on cookie-authenticated WebSocket upgrades", () =>
+    Effect.gen(function* () {
+      const serverAuth = yield* ServerAuth;
+      const pairing = yield* serverAuth.issuePairingCredential();
+      const exchanged = yield* serverAuth.exchangeBootstrapCredential(
+        pairing.credential,
+        requestMetadata,
+      );
+      const cookieUpgrade = (headers: Record<string, string>, remoteAddress = "127.0.0.1") =>
+        ({
+          url: "/ws",
+          cookies: { threadlines_session: exchanged.sessionToken },
+          headers,
+          source: { socket: { remoteAddress } },
+        }) as unknown as ServerAuthRequest;
+
+      // Same origin, proxied HTTPS origin, and absent Origin all succeed.
+      const sameOrigin = yield* serverAuth.authenticateWebSocketUpgrade(
+        cookieUpgrade({ host: "127.0.0.1:3773", origin: "http://127.0.0.1:3773" }),
+      );
+      expect(sameOrigin.role).toBe("client");
+      const proxied = yield* serverAuth.authenticateWebSocketUpgrade(
+        cookieUpgrade({
+          host: "mac.tail123.ts.net",
+          "x-forwarded-proto": "https",
+          origin: "https://mac.tail123.ts.net",
+        }),
+      );
+      expect(proxied.role).toBe("client");
+      const noOrigin = yield* serverAuth.authenticateWebSocketUpgrade(
+        cookieUpgrade({ host: "127.0.0.1:3773" }),
+      );
+      expect(noOrigin.role).toBe("client");
+
+      // Cross-site and same-site cross-port cookie upgrades are rejected with 403.
+      const crossSite = yield* Effect.flip(
+        serverAuth.authenticateWebSocketUpgrade(
+          cookieUpgrade({ host: "127.0.0.1:3773", origin: "https://evil.example" }),
+        ),
+      );
+      expect(crossSite.status).toBe(403);
+      const crossPort = yield* Effect.flip(
+        serverAuth.authenticateWebSocketUpgrade(
+          cookieUpgrade({ host: "127.0.0.1:3773", origin: "http://127.0.0.1:9999" }),
+        ),
+      );
+      expect(crossPort.status).toBe(403);
+
+      // Explicit wsToken auth stays origin-independent (used by hosted app and relay pipes).
+      const wsToken = yield* serverAuth.issueWebSocketToken(sameOrigin);
+      const tokenUpgrade = yield* serverAuth.authenticateWebSocketUpgrade({
+        url: `/ws?wsToken=${encodeURIComponent(wsToken.token)}`,
+        cookies: {},
+        headers: { host: "127.0.0.1:3773", origin: "https://app.threadlines.dev" },
+      } as unknown as ServerAuthRequest);
+      expect(tokenUpgrade.sessionId).toBe(sameOrigin.sessionId);
+    }).pipe(Effect.provide(makeServerAuthLayer())),
+  );
 });

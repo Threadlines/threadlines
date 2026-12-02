@@ -2,6 +2,7 @@ import { RELAY_HOOK_HOLD_MS, RELAY_HOOK_INLINE_SEALED_BYTES } from "@threadlines
 import { describe, expect, it } from "vite-plus/test";
 
 import { CodeShardCore } from "./codeShardCore.ts";
+import type { RelayV2Env } from "./env.ts";
 import {
   DEFAULT_HOST_CORE_LIMITS,
   HostCore,
@@ -11,6 +12,7 @@ import {
   RETIRED_HOOK_KEEP_MS,
 } from "./hostCore.ts";
 import { LedgerCore } from "./ledgerCore.ts";
+import { routeV2 } from "./routing.ts";
 import { makeTestSql } from "./testSql.ts";
 
 const T0 = Date.UTC(2026, 9, 3, 12, 0, 0);
@@ -687,5 +689,173 @@ describe("push alerts", () => {
     expect(admit(T0 + 5 * MINUTE)).toBe("send");
     expect(admit(T0 + 6 * MINUTE)).toBe("limited");
     expect(admit(T0 + DAY)).toBe("send");
+  });
+});
+
+describe("lazy schema, daily row pruning, and edge host gating", () => {
+  it("leaves SQLite untouched until a host is initialized, and prunes prior-day rows on wake", () => {
+    const sql = makeTestSql();
+    const empty = new HostCore(sql, DEFAULT_HOST_CORE_LIMITS, T0);
+    expect(empty.host()).toBeNull();
+    expect(empty.verifyHostSecretHash("anything")).toBe(false);
+    expect(empty.expireDue(T0)).toEqual([]);
+    expect(empty.nextDeadline()).toBeNull();
+    expect(sql.exec("SELECT name FROM sqlite_master WHERE type = 'table'").toArray()).toEqual([]);
+
+    empty.initialize({
+      hostId: "host-1",
+      secretHash: "secret-hash",
+      label: "Mac",
+      environmentId: "env-1",
+      now: T0,
+    });
+    empty.commitUsage(T0, { messages: 15, awakeSeconds: 20 });
+    expect(sql.exec("SELECT day FROM usage").toArray()).toHaveLength(1);
+
+    // Waking up on the next UTC day prunes prior-day rows without waiting for a new write.
+    const nextDay = new HostCore(sql, DEFAULT_HOST_CORE_LIMITS, T0 + 24 * 60 * MINUTE);
+    expect(nextDay.usage(T0 + 24 * 60 * MINUTE)).toMatchObject({ messages: 0, awakeSeconds: 0 });
+    expect(sql.exec("SELECT day FROM usage").toArray()).toEqual([]);
+
+    const ledgerSql = makeTestSql();
+    const ledgerDay1 = new LedgerCore(
+      ledgerSql,
+      { dailyMessageBudget: 100, registrationsPerIpPerDay: 5, dailyAlertBudget: 10 },
+      T0,
+    );
+    ledgerDay1.report(12, T0);
+    ledgerDay1.allowRegistration("ip-hash", T0);
+    ledgerDay1.chargeAlert(T0);
+    expect(ledgerSql.exec("SELECT day FROM totals").toArray()).toHaveLength(1);
+    expect(ledgerSql.exec("SELECT day FROM registrations").toArray()).toHaveLength(1);
+    expect(ledgerSql.exec("SELECT day FROM alert_totals").toArray()).toHaveLength(1);
+
+    const ledgerDay2 = new LedgerCore(
+      ledgerSql,
+      { dailyMessageBudget: 100, registrationsPerIpPerDay: 5, dailyAlertBudget: 10 },
+      T0 + 24 * 60 * MINUTE,
+    );
+    expect(ledgerDay2.isBusy(T0 + 24 * 60 * MINUTE)).toBe(false);
+    expect(ledgerSql.exec("SELECT day FROM totals").toArray()).toEqual([]);
+    expect(ledgerSql.exec("SELECT day FROM registrations").toArray()).toEqual([]);
+    expect(ledgerSql.exec("SELECT day FROM alert_totals").toArray()).toEqual([]);
+  });
+
+  it("rejects unknown paths and missing credentials at the edge without touching RELAY_HOST", async () => {
+    const hostId = "8911ad8a-f546-45e5-a2e8-7a6a8adfc65c";
+    const reached: string[] = [];
+    const env = {
+      THREADLINES_RELAY_V2_ENABLED: "true",
+      JOIN_RATE_LIMITER: { limit: async () => ({ success: true }) },
+      RELAY_HOST: {
+        getByName: (name: string) => ({
+          fetch: async (request: Request) => {
+            reached.push(`${name}:${new URL(request.url).pathname}`);
+            return new Response(JSON.stringify({ ok: true }), { status: 200 });
+          },
+        }),
+      },
+    } as unknown as RelayV2Env;
+    const allowedOrigins = new Set(["https://app.threadlines.dev"]);
+
+    // Unknown subpath, wrong method, missing Bearer, and missing WS upgrade/token stay at the edge.
+    expect(
+      (
+        await routeV2(
+          new Request(`https://relay.test/v2/hosts/${hostId}/not-a-route`),
+          env,
+          allowedOrigins,
+        )
+      )?.status,
+    ).toBe(404);
+    expect(
+      (
+        await routeV2(
+          new Request(`https://relay.test/v2/hosts/${hostId}/devices/dev-1/status`),
+          env,
+          allowedOrigins,
+        )
+      )?.status,
+    ).toBe(401);
+    expect(
+      (
+        await routeV2(
+          new Request(`https://relay.test/v2/hosts/${hostId}/control`),
+          env,
+          allowedOrigins,
+        )
+      )?.status,
+    ).toBe(400);
+    expect(
+      (
+        await routeV2(
+          new Request(`https://relay.test/v2/hosts/${hostId}/control`, {
+            headers: { Upgrade: "websocket" },
+          }),
+          env,
+          allowedOrigins,
+        )
+      )?.status,
+    ).toBe(401);
+    expect(
+      (
+        await routeV2(
+          new Request(`https://relay.test/v2/hosts/${hostId}/control`, {
+            method: "POST",
+            headers: {
+              Upgrade: "websocket",
+              "Sec-WebSocket-Protocol": "threadlines.relay.v1, threadlines-token.host-secret",
+            },
+          }),
+          env,
+          allowedOrigins,
+        )
+      )?.status,
+    ).toBe(404);
+    expect(reached).toEqual([]);
+
+    // Requests with required credentials (and rate-limited invite claims) reach the host object.
+    expect(
+      (
+        await routeV2(
+          new Request(`https://relay.test/v2/hosts/${hostId}/devices/dev-1/status`, {
+            headers: { Authorization: "Bearer device-secret" },
+          }),
+          env,
+          allowedOrigins,
+        )
+      )?.status,
+    ).toBe(200);
+    expect(
+      (
+        await routeV2(
+          new Request(`https://relay.test/v2/hosts/${hostId}/control`, {
+            headers: {
+              Upgrade: "websocket",
+              "Sec-WebSocket-Protocol": "threadlines.relay.v1, threadlines-token.host-secret",
+            },
+          }),
+          env,
+          allowedOrigins,
+        )
+      )?.status,
+    ).toBe(200);
+    expect(
+      (
+        await routeV2(
+          new Request(`https://relay.test/v2/hosts/${hostId}/invites/inv-1/claim`, {
+            method: "POST",
+            body: "{}",
+          }),
+          env,
+          allowedOrigins,
+        )
+      )?.status,
+    ).toBe(200);
+    expect(reached).toEqual([
+      `${hostId}:/v2/hosts/${hostId}/devices/dev-1/status`,
+      `${hostId}:/v2/hosts/${hostId}/control`,
+      `${hostId}:/v2/hosts/${hostId}/invites/inv-1/claim`,
+    ]);
   });
 });

@@ -570,6 +570,11 @@ export class SecureStream {
     this.partBytes = 0;
   }
 
+  /** Resolves once all currently queued outbound records have been encrypted and sent. */
+  flush(): Promise<void> {
+    return this.sendQueue.then(() => undefined);
+  }
+
   private fail(reason: string): void {
     if (this.stopped) return;
     this.stop();

@@ -357,6 +357,8 @@ export const projectFaviconRouteLayer = HttpRouter.add(
         contentType: "image/svg+xml",
         headers: {
           "Cache-Control": PROJECT_FAVICON_FALLBACK_CACHE_CONTROL,
+          "X-Content-Type-Options": "nosniff",
+          "Content-Security-Policy": "sandbox",
         },
       });
     }
@@ -365,6 +367,8 @@ export const projectFaviconRouteLayer = HttpRouter.add(
       status: 200,
       headers: {
         "Cache-Control": PROJECT_FAVICON_CACHE_CONTROL,
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "sandbox",
       },
     }).pipe(
       Effect.catch(() =>
@@ -412,6 +416,7 @@ export const pluginIconRouteLayer = HttpRouter.add(
       headers: {
         "Content-Type": contentType,
         "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "sandbox",
       },
     }).pipe(
       Effect.catch(() => Effect.succeed(HttpServerResponse.text("Not Found", { status: 404 }))),

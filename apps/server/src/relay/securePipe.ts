@@ -21,6 +21,8 @@ import {
   startKKResponder,
 } from "@threadlines/shared/relaySecure";
 
+import { attachBufferedSocket, discardBufferedSocket } from "./relayPipe.ts";
+
 /** One socket to a device, as the pipe needs it: relay pipe or direct connection. */
 export interface SecureDuplex {
   readonly send: (data: Uint8Array) => void;
@@ -119,18 +121,31 @@ export function openSecurePipe(input: {
     try {
       const socket = await input.openLocal();
       if (closed) {
+        discardBufferedSocket(socket);
         socket.close(1000, "Connection closed.");
         return;
       }
       local = socket;
-      socket.addEventListener("message", (event: MessageEvent) => {
-        if (typeof event.data === "string") stream?.sendText(event.data);
-      });
-      socket.addEventListener("close", () => close("The server ended the connection."));
-      socket.addEventListener("error", () => close("The server ended the connection."));
       const buffered = pendingApp ?? [];
       pendingApp = null;
-      for (const text of buffered) socket.send(text);
+      attachBufferedSocket(socket, {
+        onMessage: (data) => {
+          if (typeof data === "string") stream?.sendText(data);
+        },
+        onClose: () => {
+          local = null;
+          if (!stream) {
+            close("The server ended the connection.");
+            return;
+          }
+          // Wait for queued outbound frames (such as buffered responses sent
+          // right before loopback closed) to finish encrypting and sending.
+          void stream.flush().then(() => close("The server ended the connection."));
+        },
+      });
+      if (!closed && socket.readyState === WebSocket.OPEN) {
+        for (const text of buffered) socket.send(text);
+      }
     } catch {
       close("Couldn't reach this server.", 1011);
     }

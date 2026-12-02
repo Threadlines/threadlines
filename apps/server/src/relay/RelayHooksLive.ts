@@ -115,6 +115,8 @@ export interface RelayHookLink {
   readonly isConnected: () => boolean;
   /** Opens the control socket if it should be open and isn't. */
   readonly wake: () => void;
+  /** Override the retry delay for failed syncs while connected (tests shorten it). */
+  readonly syncRetryMs?: number;
 }
 
 /** The hook client as RelayHost drives it. */
@@ -282,20 +284,20 @@ export const makeRelayHooks = (
 
     // ----- wanted state ---------------------------------------------------------------
 
-    /** Sends the wanted state if the relay may not hold it. Lock held. */
+    /** Sends the wanted state if the relay may not hold it. Lock held. Returns true when synced or no sync was needed. */
     const syncLocked = Effect.gen(function* () {
-      if (unsaved && !(yield* save(state))) return;
+      if (unsaved && !(yield* save(state))) return false;
       const origin = link.relayOrigin;
       const creds = yield* link.credentials;
-      if (!origin || !creds) return;
+      if (!origin || !creds) return false;
       yield* noticeHostLocked(creds);
       const key = yield* hookKey;
       const keyChanged = state.publicKey !== null && state.publicKey !== key.publicKey;
-      if (state.syncedRevision >= state.revision && !keyChanged) return;
+      if (state.syncedRevision >= state.revision && !keyChanged) return true;
       for (let attempt = 0; attempt <= STALE_RETRIES; attempt += 1) {
         const revision = state.revision + 1;
         // Never send a revision this computer might not remember.
-        if (!(yield* save({ ...state, revision }))) return;
+        if (!(yield* save({ ...state, revision }))) return false;
         const sent = yield* relayApi
           .setHooks(origin, creds.hostId, creds.hostSecret, {
             revision,
@@ -307,33 +309,48 @@ export const makeRelayHooks = (
           const error = sent.failure;
           if (isRelayHostGone(error)) {
             yield* recoverHostLocked(creds);
-            return;
+            return false;
           }
           if (error.status === 404 && !error.code && state.active.length === 0) {
             // A relay without hooks has nothing to retire.
             yield* save({ ...state, syncedRevision: revision });
-            return;
+            return true;
           }
           yield* Effect.logInfo("relay.hooks.sync-failed", { detail: error.detail });
           if (isTransientRelayError(error)) scheduleSyncRetry();
-          return;
+          return false;
         }
         if (sent.success.applied) {
           yield* save({ ...state, syncedRevision: revision, publicKey: key.publicKey });
-          return;
+          return true;
         }
         // The relay applied a newer revision than this computer remembers
         // (restored from a backup): go past it.
         yield* save({ ...state, revision: Math.max(state.revision, sent.success.revision) });
       }
-    }).pipe(Effect.catchCause((cause) => Effect.logWarning("relay.hooks.sync-failed", { cause })));
+      return false;
+    }).pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("relay.hooks.sync-failed", { cause }).pipe(Effect.as(false)),
+      ),
+    );
 
     const sync = lock.withPermits(1)(syncLocked);
+
+    const retrySync = Effect.gen(function* () {
+      const synced = yield* sync;
+      if (synced && mintWanted && link.isConnected()) {
+        // The control socket stayed up across the transient mint failure, so
+        // `connected` will not fire again: nudge callers to retry minting now.
+        mintWanted = false;
+        yield* PubSub.publish(changes, { kind: "reachable" });
+      }
+    });
 
     /**
      * A mint failed for a passing reason: keep the link trying (`reachable`
      * follows once it connects), and if it is up, send the state again soon
-     * so a mint that went through unanswered is retired.
+     * so a mint that went through unanswered is retired and callers retry.
      */
     function wantMint(): void {
       mintWanted = true;
@@ -349,8 +366,8 @@ export const makeRelayHooks = (
       if (syncRetryTimer || (!always && !link.isConnected())) return;
       syncRetryTimer = setTimeout(() => {
         syncRetryTimer = null;
-        runFork(sync);
-      }, SYNC_RETRY_MS);
+        runFork(retrySync);
+      }, link.syncRetryMs ?? SYNC_RETRY_MS);
     }
 
     const mint: RelayHooksShape["mint"] = (input) =>

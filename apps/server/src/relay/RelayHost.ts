@@ -85,7 +85,7 @@ import { RelayHooks } from "./RelayHooks.ts";
 import { RelayHostLink, RelayRegisterError } from "./RelayHostLink.ts";
 import { makeRelayHooks, RelayHookRegisterError, type RelayHooksClient } from "./RelayHooksLive.ts";
 import { RelayHookStateRepositoryLive } from "./RelayHookStateRepository.ts";
-import { openLoopbackSocket, openRelayPipeSocket } from "./relayPipe.ts";
+import { attachBufferedSocket, openLoopbackSocket, openRelayPipeSocket } from "./relayPipe.ts";
 import { openSecurePipe, type SecureDuplex, type SecurePipeHandle } from "./securePipe.ts";
 import { loadOrCreateStoredKeyPair } from "./storedKeys.ts";
 
@@ -410,6 +410,9 @@ const make = Effect.gen(function* () {
           yield* secrets.remove(HOST_SECRET_NAME);
           yield* repo.clearHost;
           dropControl("Registering this computer with the relay again.");
+          if (onlineReasons.size > 0) {
+            scheduleReconnect();
+          }
         }),
       )
       .pipe(Effect.catchCause((cause) => Effect.logWarning("relay.host.forget-failed", { cause })));
@@ -456,7 +459,9 @@ const make = Effect.gen(function* () {
         const had = onlineReasons.has(reason);
         if (on) onlineReasons.add(reason);
         else onlineReasons.delete(reason);
-        if (on && !had) runFork(ensureControl);
+        if (on && (!had || (control === null && reconnectTimer === null))) {
+          runFork(ensureControl);
+        }
       }),
   });
 
@@ -615,7 +620,7 @@ const make = Effect.gen(function* () {
         setStatus("offline", "Another Threadlines on this computer took over the relay link.");
         return;
       }
-      if (event?.code === 1008 || event?.code === 4404) {
+      if (event?.code === 4404) {
         setStatus("offline", "The relay no longer knows this computer.");
         return;
       }
@@ -1219,10 +1224,11 @@ const make = Effect.gen(function* () {
           pipes.delete(pipeId);
         },
       });
-      socket.addEventListener("message", (event: MessageEvent) => handle.receive(event.data));
-      socket.addEventListener("close", () => handle.closed());
-      socket.addEventListener("error", () => handle.closed());
       pipes.set(pipeId, { deviceId, sessionId, handle });
+      attachBufferedSocket(socket, {
+        onMessage: (data) => handle.receive(data),
+        onClose: () => handle.closed(),
+      });
     }).pipe(
       Effect.catchCause((cause) =>
         Effect.logWarning("relay.pipe.open-failed", { deviceId, cause }),

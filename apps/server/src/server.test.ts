@@ -1702,6 +1702,8 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
       assert.equal(response.status, 200);
       assert.equal(yield* response.text, "<svg>router-project-favicon</svg>");
+      assert.equal(response.headers["x-content-type-options"], "nosniff");
+      assert.equal(response.headers["content-security-policy"], "sandbox");
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
@@ -1728,6 +1730,8 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       assert.equal(response.status, 200);
       assert.include(yield* response.text, 'data-fallback="project-favicon"');
       assert.equal(response.headers["cache-control"], "no-store");
+      assert.equal(response.headers["x-content-type-options"], "nosniff");
+      assert.equal(response.headers["content-security-policy"], "sandbox");
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 

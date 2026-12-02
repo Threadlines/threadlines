@@ -19,6 +19,7 @@ import { Buffer } from "node:buffer";
 
 import {
   RELAY_ASSISTANT_FRAME_MAX_BYTES,
+  RELAY_CLOSE_CODE_REPLACED,
   RELAY_HEARTBEAT_PING_FRAME,
   RELAY_HEARTBEAT_PONG_FRAME,
   RELAY_TOKEN_PROTOCOL_PREFIX,
@@ -103,6 +104,7 @@ export const makeAssistantRelayWith = (timing: AssistantSocketTiming) =>
     let attempt = 0;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let pingTimer: ReturnType<typeof setInterval> | null = null;
+    let errorTimer: ReturnType<typeof setTimeout> | null = null;
     let lastHostCheckAt = 0;
 
     /** Runs a call with this computer's credentials; a host the relay forgot is dropped. */
@@ -157,6 +159,8 @@ export const makeAssistantRelayWith = (timing: AssistantSocketTiming) =>
     const clearTimers = () => {
       if (pingTimer !== null) clearInterval(pingTimer);
       pingTimer = null;
+      if (errorTimer !== null) clearTimeout(errorTimer);
+      errorTimer = null;
     };
 
     const closeSocket = (reason: string) => {
@@ -194,12 +198,19 @@ export const makeAssistantRelayWith = (timing: AssistantSocketTiming) =>
 
     const connect: Effect.Effect<void> = Effect.gen(function* () {
       if (!wanted || socket !== null || origin === null) return;
-      const creds = yield* link.credentials;
+      let creds = yield* link.credentials;
       if (creds === null) {
-        // Not registered (again) yet: look again, as a reconnect would.
-        scheduleReconnect();
-        return;
+        // After a forgotten host (or before first registration), register again
+        // instead of polling null credentials forever.
+        creds = yield* link.register.pipe(Effect.orElseSucceed(() => null));
+        if (!wanted || socket !== null) return;
+        if (creds === null) {
+          scheduleReconnect();
+          return;
+        }
+        yield* link.keepOnline(ONLINE_REASON, true);
       }
+      if (!wanted || socket !== null) return;
       const opened = new WebSocket(
         relaySocketUrl(origin, `/v2/hosts/${creds.hostId}/assistants/socket`),
         [RELAY_WEBSOCKET_PROTOCOL, `${RELAY_TOKEN_PROTOCOL_PREFIX}${creds.hostSecret}`],
@@ -234,15 +245,27 @@ export const makeAssistantRelayWith = (timing: AssistantSocketTiming) =>
         const frame = decodeFrame(event.data);
         if (Option.isSome(frame)) Queue.offerUnsafe(events, { type: "frame", frame: frame.value });
       });
-      const onGone = () => {
+      const onGone = (event?: CloseEvent) => {
         if (socket !== opened) return;
         closeSocket("Reconnecting.");
         if (isOpen) Queue.offerUnsafe(events, { type: "closed" });
         else runFork(checkHost);
+        if (event?.code === RELAY_CLOSE_CODE_REPLACED) {
+          // Another process registered as this host took over; don't fight it.
+          return;
+        }
         scheduleReconnect();
       };
-      opened.addEventListener("close", onGone);
-      opened.addEventListener("error", onGone);
+      opened.addEventListener("close", (event) => onGone(event));
+      opened.addEventListener("error", () => {
+        if (socket !== opened || errorTimer !== null) return;
+        // WebSockets fire `error` before `close`; wait briefly so `close` can
+        // deliver 4001 (replaced) instead of scheduling a reconnect fight.
+        errorTimer = setTimeout(() => {
+          errorTimer = null;
+          onGone();
+        }, 50);
+      });
     }).pipe(
       Effect.catchCause((cause) =>
         Effect.logWarning("assistants.socket.connect-failed", { cause }).pipe(

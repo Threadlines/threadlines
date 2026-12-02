@@ -108,6 +108,9 @@ import {
 
 /** A host that has not sent a lease frame for this long counts as offline (it leases every 60 s). */
 const HOST_LEASE_MS = 150_000;
+/** Grace window after an abnormal control-socket drop before tearing down active pipes. */
+const CONTROL_DROP_GRACE_MS = 5_000;
+const MAX_CONTROL_RETURN_WAITERS = 32;
 /** Pending usage held on sockets is committed to storage at most this often. */
 const USAGE_COMMIT_INTERVAL_MS = 60_000;
 /** How long a device's connect waits for the host to attach its end of the pipe. */
@@ -119,6 +122,13 @@ const MAX_BUFFERED_PIPE_FRAMES = 200;
 const CODE_CLAIM_ATTEMPTS = 8;
 /** Whole deliveries replayed on one (re)connect, in sealed bytes; the rest are announced and fetched. */
 const HOOK_REPLAY_INLINE_BYTES = 4 * 1024 * 1024;
+/** In-memory mirror of RELAY_MESSAGE_RATE_LIMITER so data-pipe forwarding never awaits. */
+const MESSAGE_RATE_WINDOW_MS = 60_000;
+const MESSAGE_RATE_LIMIT_PER_MINUTE = 3_000;
+/** Per-device connect cap so a flapping device cannot flood the host control socket. */
+const DEVICE_CONNECT_RATE_WINDOW_MS = 60_000;
+const DEVICE_CONNECT_LIMIT_PER_MINUTE = 20;
+const MAX_JSON_BODY_BYTES = 256 * 1024;
 
 type SocketRole = "control" | "device" | "host-pipe" | "watch" | "assistant";
 
@@ -187,14 +197,22 @@ export type RelayHostJoinOutcome =
  */
 export class RelayHost extends DurableObject<RelayV2Env> {
   private readonly core: HostCore;
-  private readonly assistants: AssistantHostCore;
-  private readonly door: AssistantDoor;
+  private assistantsCache: AssistantHostCore | null = null;
+  private doorCache: AssistantDoor | null = null;
   /** Holds a request a moment while the computer's sockets come back (presence.ts). */
   private readonly presence = new AssistantPresence();
   /** Sign-ins whose decision is being passed to their shard right now. */
   private readonly decidingSignIns = new Set<string>();
   private readonly reservations = new Map<string, PipeReservation>();
   private readonly earlyPipeFrames = new Map<string, Array<string | ArrayBuffer>>();
+  private readonly messageRateWindows = new Map<string, { window: number; count: number }>();
+  private readonly deviceConnectWindows = new Map<string, { window: number; count: number }>();
+  private controlGraceTimer: ReturnType<typeof setTimeout> | null = null;
+  private controlGraceUntil = 0;
+  private readonly controlWaiters = new Map<
+    string,
+    (control: WebSocket | "replaced" | "revoked" | null) => void
+  >();
   private ledgerBusy = false;
   private ledgerCheckedAt = 0;
   private ledgerRefreshing = false;
@@ -214,11 +232,23 @@ export class RelayHost extends DurableObject<RelayV2Env> {
   constructor(ctx: DurableObjectState, env: RelayV2Env) {
     super(ctx, env);
     this.core = new HostCore(ctx.storage.sql, hostLimitsFromEnv(env));
-    this.assistants = new AssistantHostCore(ctx.storage.sql);
-    this.door = new AssistantDoor(this.assistants);
     ctx.setWebSocketAutoResponse(
       new WebSocketRequestResponsePair(RELAY_HEARTBEAT_PING_FRAME, RELAY_HEARTBEAT_PONG_FRAME),
     );
+  }
+
+  private get assistants(): AssistantHostCore {
+    if (this.assistantsCache === null) {
+      this.assistantsCache = new AssistantHostCore(this.ctx.storage.sql);
+    }
+    return this.assistantsCache;
+  }
+
+  private get door(): AssistantDoor {
+    if (this.doorCache === null) {
+      this.doorCache = new AssistantDoor(this.assistants);
+    }
+    return this.doorCache;
   }
 
   // ----- RPC from the worker ---------------------------------------------------
@@ -463,6 +493,9 @@ export class RelayHost extends DurableObject<RelayV2Env> {
     for (const event of this.core.hookReplay(now, HOOK_REPLAY_INLINE_BYTES)) {
       this.send(server, event);
     }
+    // Cancel any abnormal-drop grace timer and wake queued device connects now
+    // that the host has received its snapshot.
+    this.clearControlGraceTimer(server);
     return upgradeResponse(client, request);
   }
 
@@ -863,7 +896,7 @@ export class RelayHost extends DurableObject<RelayV2Env> {
   /** Fails what's in flight on the socket, keeps its tally, and closes it. */
   private closeAssistantSocket(socket: WebSocket, code: number, reason: string): void {
     const socketId = readAttachment(socket)?.socketId;
-    if (socketId) this.door.dropSocket(socketId);
+    if (socketId) this.doorCache?.dropSocket(socketId);
     this.commitAssistantUsage(socket, Date.now(), true);
     try {
       socket.close(code, reason);
@@ -1268,15 +1301,39 @@ export class RelayHost extends DurableObject<RelayV2Env> {
       return upgradeResponse(pair[0], request);
     };
     if (state === "revoked") return refuse(RELAY_CLOSE_CODE_ACCESS_REMOVED, "Access removed.");
+    // Rate-limit connects per device before entering any grace queue or waking
+    // the host control socket (in-memory + persistent across hibernation).
+    if (!(await this.allowDeviceConnect(deviceId, now))) {
+      return refuse(1013, "Too many connection attempts.");
+    }
     // Check local host liveness before waking the global ledger singleton:
     // an offline host has no control socket to cache the ledger answer across hibernation.
-    const control = this.liveControlSocket(now);
+    let control = this.liveControlSocket(now);
+    if (!control && this.inControlGraceWindow(now)) {
+      const waited = await this.waitForControlReturn(deviceId);
+      if (waited === "replaced") {
+        return refuse(RELAY_CLOSE_CODE_REPLACED, "Replaced by a newer connection.");
+      }
+      if (waited === "revoked") {
+        return refuse(RELAY_CLOSE_CODE_ACCESS_REMOVED, "Access removed.");
+      }
+      if (!waited) return refuse(RELAY_CLOSE_CODE_HOST_OFFLINE, "The computer is offline.");
+      control = waited;
+      const rechecked = await this.deviceState(request, deviceId, true);
+      if (rechecked === null) return json({ error: "Unknown device." }, 401);
+      if (rechecked === "revoked") {
+        return refuse(RELAY_CLOSE_CODE_ACCESS_REMOVED, "Access removed.");
+      }
+    }
     if (!control) return refuse(RELAY_CLOSE_CODE_HOST_OFFLINE, "The computer is offline.");
-    if (this.core.isLimited(now, this.pendingUsage())) {
+    const connectNow = Date.now();
+    if (this.core.isLimited(connectNow, this.pendingUsage())) {
       return refuse(RELAY_CLOSE_CODE_DAILY_LIMIT, "Daily relay allowance used.");
     }
-    if (await this.isRelayBusy(now))
+    if (await this.isRelayBusy(connectNow))
       return refuse(RELAY_CLOSE_CODE_RELAY_BUSY, "The relay is busy.");
+    control = this.liveControlSocket(Date.now());
+    if (!control) return refuse(RELAY_CLOSE_CODE_HOST_OFFLINE, "The computer is offline.");
 
     // One pending-or-open pipe per device: a newer connect replaces the older one.
     this.reservations.get(deviceId)?.settle("replaced");
@@ -1363,9 +1420,18 @@ export class RelayHost extends DurableObject<RelayV2Env> {
         if (await this.allowHookAck()) this.handleHookAck(parsed);
         return;
       }
-      // A host sends a lease a minute and the odd refusal; anything more is a flood.
+      if (parsed?.type === "pipe.refuse") {
+        // Refusals track incoming device connect volume, kept separate from the
+        // 10/min lease budget so a flapping device can't disconnect the host.
+        if (await this.allowPipeRefuse()) {
+          this.handleControlMessage(ws, attachment, parsed, now);
+        }
+        return;
+      }
+      // A host sends a lease a minute; close with 1013 (retryable) on floods so
+      // transient bursts don't look like permanent host removal.
       if (!(await this.allowControlMessage())) {
-        ws.close(1008, "Too many control messages.");
+        ws.close(1013, "Too many control messages.");
         return;
       }
       if (parsed) this.handleControlMessage(ws, attachment, parsed, now);
@@ -1381,10 +1447,20 @@ export class RelayHost extends DurableObject<RelayV2Env> {
       attachment.role === "device"
         ? `device:${attachment.deviceId}`
         : `host:${this.core.host()?.host_id}`;
-    if (!(await this.allowMessage(rateKey))) {
+    if (!this.allowMessageSync(rateKey, now)) {
       ws.close(1013, "Relay message rate limit exceeded.");
       return;
     }
+    // Check the persistent limiter in the background without awaiting before
+    // partner.send: awaiting here would let later frames overtake this one and
+    // break sequential Noise AEAD nonces.
+    this.ctx.waitUntil(
+      this.allowMessage(rateKey).then((allowed) => {
+        if (!allowed && ws.readyState === WebSocket.OPEN) {
+          ws.close(1013, "Relay message rate limit exceeded.");
+        }
+      }),
+    );
 
     const pipeId = attachment.pipeId;
     if (!pipeId) {
@@ -1392,7 +1468,11 @@ export class RelayHost extends DurableObject<RelayV2Env> {
       return;
     }
 
-    if (attachment.role === "device" && !this.liveControlSocket(now)) {
+    if (
+      attachment.role === "device" &&
+      !this.liveControlSocket(now) &&
+      !this.inControlGraceWindow(now)
+    ) {
       this.closePipe(pipeId, RELAY_CLOSE_CODE_HOST_OFFLINE, "The computer went offline.");
       return;
     }
@@ -1461,7 +1541,7 @@ export class RelayHost extends DurableObject<RelayV2Env> {
   }
 
   override async webSocketClose(ws: WebSocket, code: number, reason: string): Promise<void> {
-    this.handleSocketGone(ws);
+    this.handleSocketGone(ws, code);
     try {
       ws.close(code, reason);
     } catch {
@@ -1470,10 +1550,10 @@ export class RelayHost extends DurableObject<RelayV2Env> {
   }
 
   override async webSocketError(ws: WebSocket): Promise<void> {
-    this.handleSocketGone(ws);
+    this.handleSocketGone(ws, null);
   }
 
-  private handleSocketGone(ws: WebSocket): void {
+  private handleSocketGone(ws: WebSocket, closeCode: number | null): void {
     const attachment = readAttachment(ws);
     if (!attachment) return;
     const now = Date.now();
@@ -1523,26 +1603,21 @@ export class RelayHost extends DurableObject<RelayV2Env> {
         .getWebSockets("control")
         .some((socket) => socket !== ws && socket.readyState === WebSocket.OPEN);
       if (!successor) {
-        for (const reservation of this.reservations.values()) {
-          reservation.settle("host-offline");
-        }
-        // Drop active pipes promptly so connected clients don't wait up to
-        // 150 s for their encrypted keepalive watchdog to notice shutdown.
-        const pipeIds = new Set<string>();
-        for (const socket of this.ctx.getWebSockets()) {
-          const att = readAttachment(socket);
-          if ((att?.role === "device" || att?.role === "host-pipe") && att.pipeId) {
-            pipeIds.add(att.pipeId);
-          }
-        }
-        for (const pipeId of pipeIds) {
-          this.closePipe(pipeId, RELAY_CLOSE_CODE_HOST_OFFLINE, "The computer went offline.");
+        const cleanShutdown = closeCode === 1000 || closeCode === 1001;
+        const leased = now - (attachment.leaseAt ?? 0) <= HOST_LEASE_MS;
+        if (cleanShutdown || !leased) {
+          this.dropHostConnections();
+        } else {
+          // Abnormal drop while leased (network blip, edge recycle): give the
+          // host a short grace window to reconnect before tearing down pipes.
+          this.startControlGraceTimer(now);
         }
       }
     }
   }
 
   override async alarm(): Promise<void> {
+    if (!this.core.host()) return;
     const now = Date.now();
     await this.applyEffects(this.core.expireDue(now));
     for (const signInId of this.assistants.expireDue(now)) {
@@ -1569,19 +1644,108 @@ export class RelayHost extends DurableObject<RelayV2Env> {
   }
 
   private liveControlSocket(now: number): WebSocket | null {
+    let live: WebSocket | null = null;
+    const lapsed: WebSocket[] = [];
     for (const socket of this.ctx.getWebSockets("control")) {
       if (socket.readyState !== WebSocket.OPEN) continue;
       const leaseAt = readAttachment(socket)?.leaseAt ?? 0;
-      if (now - leaseAt <= HOST_LEASE_MS) return socket;
-      // The host stopped renewing: treat it as gone and drop its pipes too.
-      socket.close(RELAY_CLOSE_CODE_HOST_OFFLINE, "Host lease lapsed.");
-      for (const pipe of this.ctx.getWebSockets("host-pipe")) {
-        const pipeId = readAttachment(pipe)?.pipeId;
-        if (pipeId)
-          this.closePipe(pipeId, RELAY_CLOSE_CODE_HOST_OFFLINE, "The computer went offline.");
+      if (now - leaseAt <= HOST_LEASE_MS) {
+        if (live === null) live = socket;
+      } else {
+        lapsed.push(socket);
       }
     }
+    for (const socket of lapsed) {
+      try {
+        socket.close(RELAY_CLOSE_CODE_HOST_OFFLINE, "Host lease lapsed.");
+      } catch {
+        // Already closing.
+      }
+    }
+    if (live !== null) return live;
+    if (lapsed.length > 0) {
+      this.dropHostConnections();
+    }
     return null;
+  }
+
+  private inControlGraceWindow(now: number): boolean {
+    return this.controlGraceTimer !== null && now < this.controlGraceUntil;
+  }
+
+  private startControlGraceTimer(now: number): void {
+    if (this.controlGraceTimer !== null) return;
+    this.controlGraceUntil = now + CONTROL_DROP_GRACE_MS;
+    this.controlGraceTimer = setTimeout(() => {
+      this.controlGraceTimer = null;
+      this.controlGraceUntil = 0;
+      const live = this.liveControlSocket(Date.now());
+      if (live !== null) {
+        this.resolveControlWaiters(live);
+        return;
+      }
+      this.dropHostConnections();
+    }, CONTROL_DROP_GRACE_MS);
+  }
+
+  private clearControlGraceTimer(control: WebSocket | null): void {
+    if (this.controlGraceTimer !== null) {
+      clearTimeout(this.controlGraceTimer);
+      this.controlGraceTimer = null;
+      this.controlGraceUntil = 0;
+    }
+    this.resolveControlWaiters(control);
+  }
+
+  private resolveControlWaiters(control: WebSocket | null): void {
+    if (this.controlWaiters.size === 0) return;
+    const waiters = [...this.controlWaiters.values()];
+    this.controlWaiters.clear();
+    for (const resolve of waiters) {
+      resolve(control);
+    }
+  }
+
+  private waitForControlReturn(
+    deviceId: string,
+  ): Promise<WebSocket | "replaced" | "revoked" | null> {
+    const existing = this.controlWaiters.get(deviceId);
+    if (existing) {
+      this.controlWaiters.delete(deviceId);
+      existing("replaced");
+    }
+    if (this.controlWaiters.size >= MAX_CONTROL_RETURN_WAITERS) {
+      return Promise.resolve(null);
+    }
+    return new Promise((resolve) => {
+      this.controlWaiters.set(deviceId, resolve);
+    });
+  }
+
+  private dropHostConnections(): void {
+    this.clearControlGraceTimer(null);
+    for (const reservation of this.reservations.values()) {
+      reservation.settle("host-offline");
+    }
+    // Drop active pipes promptly so connected clients don't wait up to
+    // 150 s for their encrypted keepalive watchdog to notice shutdown.
+    const pipeIds = new Set<string>();
+    for (const socket of this.ctx.getWebSockets()) {
+      const att = readAttachment(socket);
+      if ((att?.role === "device" || att?.role === "host-pipe") && att.pipeId) {
+        pipeIds.add(att.pipeId);
+      }
+    }
+    for (const pipeId of pipeIds) {
+      this.closePipe(pipeId, RELAY_CLOSE_CODE_HOST_OFFLINE, "The computer went offline.");
+    }
+    for (const socket of this.ctx.getWebSockets("assistant")) {
+      this.closeAssistantSocket(
+        socket,
+        RELAY_CLOSE_CODE_HOST_OFFLINE,
+        "The computer went offline.",
+      );
+    }
   }
 
   /**
@@ -1601,7 +1765,7 @@ export class RelayHost extends DurableObject<RelayV2Env> {
   }
 
   private isHostOnline(now: number): boolean {
-    return this.liveControlSocket(now) !== null;
+    return this.liveControlSocket(now) !== null || this.inControlGraceWindow(now);
   }
 
   private socketsForPipe(pipeId: string, role: SocketRole): WebSocket[] {
@@ -1654,10 +1818,16 @@ export class RelayHost extends DurableObject<RelayV2Env> {
             );
           }
           break;
-        case "close-device":
+        case "close-device": {
           this.reservations.get(effect.deviceId)?.settle("revoked");
+          const waiting = this.controlWaiters.get(effect.deviceId);
+          if (waiting) {
+            this.controlWaiters.delete(effect.deviceId);
+            waiting("revoked");
+          }
           this.closeDeviceSockets(effect.deviceId, effect.code, effect.reason);
           break;
+        }
       }
     }
   }
@@ -1870,6 +2040,50 @@ export class RelayHost extends DurableObject<RelayV2Env> {
     }
   }
 
+  private async allowPipeRefuse(): Promise<boolean> {
+    try {
+      return (
+        await this.env.HOOK_ACK_RATE_LIMITER.limit({ key: `refuse:${this.core.host()?.host_id}` })
+      ).success;
+    } catch {
+      return true;
+    }
+  }
+
+  private allowMessageSync(key: string, now: number): boolean {
+    return takeFixedWindowQuota(
+      this.messageRateWindows,
+      key,
+      now,
+      MESSAGE_RATE_WINDOW_MS,
+      MESSAGE_RATE_LIMIT_PER_MINUTE,
+    );
+  }
+
+  private async allowDeviceConnect(deviceId: string, now: number): Promise<boolean> {
+    if (
+      !takeFixedWindowQuota(
+        this.deviceConnectWindows,
+        deviceId,
+        now,
+        DEVICE_CONNECT_RATE_WINDOW_MS,
+        DEVICE_CONNECT_LIMIT_PER_MINUTE,
+      )
+    ) {
+      return false;
+    }
+    // Persistent fallback so hibernation resets within a minute can't bypass the cap.
+    try {
+      return (
+        await this.env.HOOK_RATE_LIMITER.limit({
+          key: `connect:${this.core.host()?.host_id}:${deviceId}`,
+        })
+      ).success;
+    } catch {
+      return true;
+    }
+  }
+
   private async allowMessage(key: string): Promise<boolean> {
     try {
       return (await this.env.RELAY_MESSAGE_RATE_LIMITER.limit({ key })).success;
@@ -1989,10 +2203,28 @@ function retryAfterSeconds(header: string | null): number | undefined {
   return Number.isInteger(seconds) && seconds >= 0 ? Math.min(seconds, 60 * 60) : undefined;
 }
 
-async function readJson(request: Request): Promise<unknown> {
-  try {
-    return await request.json();
-  } catch {
-    return null;
+function takeFixedWindowQuota(
+  windows: Map<string, { window: number; count: number }>,
+  key: string,
+  now: number,
+  windowMs: number,
+  limit: number,
+): boolean {
+  const window = Math.floor(now / windowMs);
+  const entry = windows.get(key);
+  if (!entry || entry.window !== window) {
+    if (windows.size > 200) {
+      for (const [entryKey, value] of windows) {
+        if (value.window !== window) windows.delete(entryKey);
+      }
+    }
+    windows.set(key, { window, count: 1 });
+    return true;
   }
+  entry.count += 1;
+  return entry.count <= limit;
+}
+
+async function readJson(request: Request): Promise<unknown> {
+  return readCappedJson(request, MAX_JSON_BODY_BYTES);
 }
