@@ -81,6 +81,9 @@ patchedDependencies:
   '@legendapp/list@3.7.1':
     hash: d5065639242da42fa2815e2c646f53ef0b1dc9a7ba296cb22776ed9ba1fcb820
     path: patches/@legendapp__list@3.7.1.patch
+  '@xterm/addon-webgl@0.19.0':
+    hash: b53ad286bcf02c2778bce5d8e4d7077319bee8d47a1d876b4e61f89e2cf37183
+    path: patches/@xterm__addon-webgl@0.19.0.patch
   brace-expansion@5.0.12:
     hash: 0e03496f6903d2d5279ca778c42ee3a5195a2d1f8f522bb39e87db16857f3674
     path: patches/brace-expansion@5.0.12.patch
@@ -370,8 +373,8 @@ importers:
         specifier: ^0.16.0
         version: 0.16.0
       '@xterm/addon-webgl':
-        specifier: ^0.19.0
-        version: 0.19.0
+        specifier: 0.19.0
+        version: 0.19.0(patch_hash=b53ad286bcf02c2778bce5d8e4d7077319bee8d47a1d876b4e61f89e2cf37183)
       '@xterm/xterm':
         specifier: ^6.0.0
         version: 6.0.0
@@ -10186,7 +10189,7 @@ snapshots:
 
   '@xterm/addon-search@0.16.0': {}
 
-  '@xterm/addon-webgl@0.19.0': {}
+  '@xterm/addon-webgl@0.19.0(patch_hash=b53ad286bcf02c2778bce5d8e4d7077319bee8d47a1d876b4e61f89e2cf37183)': {}
 
   '@xterm/headless@6.0.0': {}
 

@@ -44,6 +44,11 @@ updates:
       # production-dependencies job on every run. Bump manually, re-cutting
       # the patch, and check the chat timeline in a browser.
       - dependency-name: "@legendapp/list"
+      # @xterm/addon-webgl is patched to omit the leading space on non-italic
+      # ctx.font strings (patches/@xterm__addon-webgl@0.19.0.patch, upstream
+      # xterm.js #6297) and pinned to 0.19.0. Bump manually once an upstream
+      # release ships the fix and drop the patch.
+      - dependency-name: "@xterm/addon-webgl"
       # TypeScript is pinned to an exact version @effect/tsgo ships a patched
       # compiler for (`effect-tsgo patch` fails the install on any other), so
       # it moves only together with @effect/tsgo. This also holds the
