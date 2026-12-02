@@ -1719,6 +1719,7 @@ export function makeAntigravityDescriptor(
       readMemberTranscript: (readInput) =>
         readAntigravitySwarmMemberTranscript(paths.profileDir, readInput),
     },
+    compactDeferredMcpTools: true,
     systemPromptAppend: {
       previewPanelProvider: "antigravity",
       mcpToolPrefix: (serverName) => `mcp_${serverName}_`,

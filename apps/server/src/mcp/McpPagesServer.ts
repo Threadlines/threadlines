@@ -32,8 +32,13 @@ import {
   readBearerToken,
   unauthorizedMcpResponse,
 } from "./McpHttpServer.ts";
+import {
+  inspectMcpJsonRpcResponse,
+  registerDeferredToolDispatch,
+  rewriteCompactMcpResponse,
+} from "./deferredToolDispatch.ts";
 import { type McpInvocationScope, mcpSessionRegistry } from "./McpSessionRegistry.ts";
-import { toolMeta } from "./toolLoading.ts";
+import { isLoadedUpFront, toolMeta } from "./toolLoading.ts";
 import {
   PreviewPageParameters,
   PreviewPageTool,
@@ -54,6 +59,25 @@ export class McpPagesInvocation extends Context.Service<McpPagesInvocation, McpI
   "@threadlines/server/mcp/McpPagesInvocation",
 ) {}
 
+const ALL_PAGE_TOOLS = [
+  ShowPageTool,
+  PreviewPageTool,
+  ShowThemeTool,
+  PreviewThemeTool,
+  FindVsCodeThemeTool,
+] as const;
+
+const UP_FRONT_PAGE_TOOLS: ReadonlySet<string> = new Set(
+  ALL_PAGE_TOOLS.filter((tool) => isLoadedUpFront(tool)).map((tool) => tool.name),
+);
+
+const DEFERRED_PAGE_TOOLS: ReadonlySet<string> = new Set(
+  ALL_PAGE_TOOLS.filter((tool) => !isLoadedUpFront(tool)).map((tool) => tool.name),
+);
+
+const PAGES_COMPACT_MCP_SERVER_INSTRUCTIONS =
+  "Show inline HTML or Markdown pages (show_page, preview_page). Custom theme tools (preview_theme, show_theme, find_vscode_theme) are available on demand via tool_help and tool_call.";
+
 const authenticate = Effect.succeed(
   Effect.fn("McpPagesServer.authenticate")(function* (
     handler: Effect.Effect<
@@ -67,10 +91,20 @@ const authenticate = Effect.succeed(
     if (scope === null || !scope.pages) {
       return unauthorizedMcpResponse;
     }
-    return yield* handler.pipe(
-      Effect.provideService(McpPagesInvocation, scope),
-      Effect.map(normalizeMcpHttpResponse),
+    const response = normalizeMcpHttpResponse(
+      yield* handler.pipe(Effect.provideService(McpPagesInvocation, scope)),
     );
+    const { hasInitialize, hasToolList } = inspectMcpJsonRpcResponse(response);
+    if (!hasInitialize && !hasToolList) {
+      return response;
+    }
+    const compactDeferredTools = scope.compactDeferredTools === true;
+    return rewriteCompactMcpResponse(response, {
+      upFront: UP_FRONT_PAGE_TOOLS,
+      deferred: DEFERRED_PAGE_TOOLS,
+      compactDeferredTools,
+      ...(compactDeferredTools ? { instructions: PAGES_COMPACT_MCP_SERVER_INSTRUCTIONS } : {}),
+    });
   }),
 );
 
@@ -270,6 +304,15 @@ const registerPageTools = Effect.fn("McpPagesServer.registerPageTools")(function
           Effect.catch((error) => Effect.succeed(invalidInput(error))),
         ),
       ),
+  });
+
+  yield* registerDeferredToolDispatch({
+    readScope: callerOf,
+    resolveSessionTools: () =>
+      Effect.succeed({
+        upFront: UP_FRONT_PAGE_TOOLS,
+        deferred: DEFERRED_PAGE_TOOLS,
+      }),
   });
 });
 

@@ -1434,6 +1434,8 @@ export const readOtherProviderInventory = Effect.fn(
             skills: skillsWithPlugins,
             mcpServers,
             serverSettings: input.serverSettings,
+            ...(projectCwd ? { projectCwd } : {}),
+            ...(projectBoundary ? { projectBoundary } : {}),
             scope: projectCwd ? "project" : "machine",
           }),
         )

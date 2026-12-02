@@ -885,6 +885,268 @@ describe("MCP endpoints", () => {
     ]);
   });
 
+  it("compacts on-demand room tools behind tool_help and tool_call while enforcing live scope, outside limits, and secret scrubbing", async () => {
+    const soloThread = { ...ROOM_THREAD, participants: [] };
+    const outsideMarked = {
+      ...ROOM_THREAD,
+      projectId: "project-1",
+      outsideWork: [
+        {
+          participantId: null,
+          connections: [{ connectionId: "connection-1", name: "Grok Bot" }],
+        },
+      ],
+    };
+    const scrubber = makeSecretScrubber();
+    scrubber.watch("LIVE_KEY", "super-secret-value-12345");
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const soloBase = yield* serve(
+            McpRoomServer.layer.pipe(
+              Layer.provide(roomServerStubs(undefined, soloThread, scrubber)),
+            ),
+          );
+          const soloUrl = `${soloBase}/mcp/room`;
+
+          // Compact credential on a solo thread: only up-front tools + tool_help + tool_call.
+          const compact = yield* mcpSessionRegistry.credentialFor({
+            sessionKey: THREAD,
+            browser: true,
+            room: true,
+            compactDeferredTools: true,
+          });
+          // Non-compact credential: never sees tool_help/tool_call and cannot call them.
+          const standard = yield* mcpSessionRegistry.credentialFor({
+            sessionKey: participantSessionKey(THREAD, AGENT),
+            browser: true,
+            room: true,
+          });
+          // Side runtime never enables compactDeferredTools even if requested.
+          const side = yield* mcpSessionRegistry.credentialFor({
+            sessionKey: sideSessionKey(THREAD, SIDE_TURN, AGENT),
+            browser: false,
+            room: true,
+            sideKind: "review",
+            compactDeferredTools: true,
+          });
+
+          const compactListed = yield* Effect.promise(() => listTools(soloUrl, compact.token));
+          const standardListed = yield* Effect.promise(() => listTools(soloUrl, standard.token));
+          const sideListed = yield* Effect.promise(() => listTools(soloUrl, side.token));
+
+          const compactTools = "tools" in compactListed ? compactListed.tools : [];
+          expect(compactTools).toEqual(["app_guide", "secret_request", "tool_call", "tool_help"]);
+
+          const standardTools = "tools" in standardListed ? standardListed.tools : [];
+          expect(standardTools).not.toContain("tool_help");
+          expect(standardTools).not.toContain("tool_call");
+          expect(standardTools).toContain("schedule_create");
+
+          const sideTools = "tools" in sideListed ? sideListed.tools : [];
+          expect(sideTools).not.toContain("tool_help");
+          expect(sideTools).not.toContain("tool_call");
+
+          // tool_help lists only live deferred tools for this solo thread (no room_review/room_hand_off).
+          const helpAll = yield* Effect.promise(() =>
+            callTool(soloUrl, compact.token, "tool_help"),
+          );
+          expect(helpAll.isError).toBe(false);
+          const listedDeferredNames = (
+            helpAll.structuredContent.tools as Array<{ name: string }>
+          ).map((item) => item.name);
+          expect(listedDeferredNames).toContain("schedule_create");
+          expect(listedDeferredNames).toContain("settings_change");
+          expect(listedDeferredNames).not.toContain("room_review");
+          expect(listedDeferredNames).not.toContain("app_guide");
+
+          // tool_help({ tool }) returns the exact parameter schema.
+          const helpOne = yield* Effect.promise(() =>
+            callTool(soloUrl, compact.token, "tool_help", { tool: "schedule_create" }),
+          );
+          expect(helpOne.isError).toBe(false);
+          expect(helpOne.structuredContent.name).toBe("schedule_create");
+          expect(helpOne.structuredContent.inputSchema).toBeTruthy();
+
+          // Hidden multi-agent tool and direct up-front tool are both refused by tool_help and tool_call.
+          const hiddenHelp = yield* Effect.promise(() =>
+            callTool(soloUrl, compact.token, "tool_help", { tool: "room_review" }),
+          );
+          expect(hiddenHelp.isError).toBe(true);
+          const directCall = yield* Effect.promise(() =>
+            callTool(soloUrl, compact.token, "tool_call", { tool: "app_guide", arguments: {} }),
+          );
+          expect(directCall.isError).toBe(true);
+          expect(directCall.content[0]?.text).toContain("directly");
+
+          // Invalid arguments return an error with a tool_help hint.
+          const badArgs = yield* Effect.promise(() =>
+            callTool(soloUrl, compact.token, "tool_call", {
+              tool: "schedule_create",
+              arguments: {},
+            }),
+          );
+          expect(badArgs.isError).toBe(true);
+          expect(badArgs.content[0]?.text).toContain("tool_help");
+
+          // Secret scrubber still fires inside RoomToolHandlersLive when dispatched via tool_call.
+          const leakedSecret = yield* Effect.promise(() =>
+            callTool(soloUrl, compact.token, "tool_call", {
+              tool: "project_note_write",
+              arguments: {
+                title: "Leak",
+                summary: "Should fail",
+                text: "Contains super-secret-value-12345",
+              },
+            }),
+          );
+          expect(leakedSecret.isError).toBe(false);
+          expect(leakedSecret.structuredContent.outcome).toBe("refused");
+          expect(String(leakedSecret.structuredContent.detail)).toContain("LIVE_KEY");
+
+          // Successful deferred tool call runs through RoomToolHandlersLive with full output.
+          const available = yield* Effect.promise(() =>
+            callTool(soloUrl, compact.token, "tool_call", {
+              tool: "room_available_agents",
+              arguments: {},
+            }),
+          );
+          expect(available.isError).toBe(false);
+          expect(Array.isArray(available.structuredContent.providers)).toBe(true);
+
+          // Non-compact credentials are refused if they invoke tool_help or tool_call directly.
+          const refusedStandard = yield* Effect.promise(() =>
+            callTool(soloUrl, standard.token, "tool_help"),
+          );
+          expect(refusedStandard.isError).toBe(true);
+
+          yield* mcpSessionRegistry.revoke(THREAD, compact.generation);
+          yield* mcpSessionRegistry.revoke(
+            participantSessionKey(THREAD, AGENT),
+            standard.generation,
+          );
+          yield* mcpSessionRegistry.revoke(
+            sideSessionKey(THREAD, SIDE_TURN, AGENT),
+            side.generation,
+          );
+        }),
+      ).pipe(onLoopback),
+    );
+
+    // Outside work limit is enforced through tool_call just like a direct call.
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const limitedBase = yield* serve(
+            McpRoomServer.layer.pipe(
+              Layer.provide(roomServerStubs(undefined, outsideMarked, scrubber)),
+            ),
+          );
+          const compact = yield* mcpSessionRegistry.credentialFor({
+            sessionKey: THREAD,
+            browser: true,
+            room: true,
+            compactDeferredTools: true,
+          });
+          const limitedCall = yield* Effect.promise(() =>
+            callTool(`${limitedBase}/mcp/room`, compact.token, "tool_call", {
+              tool: "project_note_write",
+              arguments: {
+                title: "Blocked",
+                summary: "Outside limit",
+                text: "Safe text",
+              },
+            }),
+          );
+          expect(limitedCall.isError).toBe(false);
+          expect(limitedCall.structuredContent.outcome).toBe("refused");
+          expect(String(limitedCall.structuredContent.detail)).toContain("Grok Bot");
+          yield* mcpSessionRegistry.revoke(THREAD, compact.generation);
+        }),
+      ).pipe(onLoopback),
+    );
+  });
+
+  it("compacts theme tools behind tool_help and tool_call on /mcp/pages while preserving image blocks", async () => {
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString("base64");
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const base = yield* serve(
+            McpPagesServer.layer.pipe(
+              Layer.provide(
+                Layer.mock(AgentPages)({
+                  assetsDirOf: () => null,
+                  previewTheme: () =>
+                    Effect.succeed({
+                      outcome: "previewed",
+                      text: "Checks: every readability check passes.",
+                      shots: [
+                        { layout: "thread", png },
+                        { layout: "new-thread", png },
+                      ],
+                    }),
+                }),
+              ),
+            ),
+          );
+          const url = `${base}/mcp/pages`;
+          const compact = yield* mcpSessionRegistry.credentialFor({
+            sessionKey: THREAD,
+            browser: false,
+            room: false,
+            pages: true,
+            compactDeferredTools: true,
+          });
+          const standard = yield* mcpSessionRegistry.credentialFor({
+            sessionKey: participantSessionKey(THREAD, AGENT),
+            browser: false,
+            room: false,
+            pages: true,
+          });
+
+          const compactListed = yield* Effect.promise(() => listTools(url, compact.token));
+          expect("tools" in compactListed ? compactListed.tools : []).toEqual([
+            "preview_page",
+            "show_page",
+            "tool_call",
+            "tool_help",
+          ]);
+
+          const help = yield* Effect.promise(() =>
+            callTool(url, compact.token, "tool_help", { tool: "preview_theme" }),
+          );
+          expect(help.isError).toBe(false);
+          expect(help.structuredContent.name).toBe("preview_theme");
+
+          const preview = yield* Effect.promise(() =>
+            callTool(url, compact.token, "tool_call", {
+              tool: "preview_theme",
+              arguments: { theme: {} },
+            }),
+          );
+          expect(preview.isError).toBe(false);
+          expect(preview.content.map((block) => block.type)).toEqual(["text", "image", "image"]);
+
+          const refusedStandard = yield* Effect.promise(() =>
+            callTool(url, standard.token, "tool_call", {
+              tool: "preview_theme",
+              arguments: { theme: {} },
+            }),
+          );
+          expect(refusedStandard.isError).toBe(true);
+
+          yield* mcpSessionRegistry.revoke(THREAD, compact.generation);
+          yield* mcpSessionRegistry.revoke(
+            participantSessionKey(THREAD, AGENT),
+            standard.generation,
+          );
+        }),
+      ).pipe(onLoopback),
+    );
+  });
+
   it("validates browser_click target has exactly one selector key before forwarding", async () => {
     const forwarded: Array<unknown> = [];
     const { empty, multi, valid } = await Effect.runPromise(

@@ -24,13 +24,14 @@ import {
 } from "@threadlines/shared/serverSettings";
 import type { ModelSelection, ThreadId } from "@threadlines/contracts";
 import { runtimeModeOnAgent } from "@threadlines/shared/runtimeMode";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import type * as Types from "effect/Types";
 import { McpProtocol, McpServer, Tool, Toolkit } from "effect/ai";
-import { HttpBody, HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
+import { HttpRouter, HttpServerRequest, type HttpServerResponse } from "effect/http";
 
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
@@ -64,13 +65,22 @@ import { ScheduledTasks } from "../scheduled/ScheduledTasks.ts";
 import { MoveQueue } from "../moves/MoveQueue.ts";
 
 import {
-  listOnlyGrantedTools,
   MCP_ROOM_ROUTE_PATH,
   normalizeMcpHttpResponse,
   readBearerToken,
   unauthorizedMcpResponse,
 } from "./McpHttpServer.ts";
-import { type McpInvocationScope, mcpSessionRegistry } from "./McpSessionRegistry.ts";
+import {
+  inspectMcpJsonRpcResponse,
+  registerDeferredToolDispatch,
+  rewriteCompactMcpResponse,
+} from "./deferredToolDispatch.ts";
+import {
+  type McpInvocationScope,
+  type McpListedRoomScope,
+  mcpSessionRegistry,
+} from "./McpSessionRegistry.ts";
+import { isLoadedUpFront } from "./toolLoading.ts";
 import { limitReaches, makeOutsideToolLimits, outsideLimitDetail } from "./outsideToolLimit.ts";
 import { makeRoomRequestRegistry } from "./roomRequests.ts";
 import { makeRoomToolHandlers } from "./roomToolHandlers.ts";
@@ -168,11 +178,17 @@ type ToolsReaching<R> = {
   [K in keyof typeof ROOM_TOOL_REACH]: (typeof ROOM_TOOL_REACH)[K] extends R ? K : never;
 }[keyof typeof ROOM_TOOL_REACH];
 
-const jsonDecoder = new TextDecoder();
-const jsonEncoder = new TextEncoder();
+const UP_FRONT_ROOM_TOOL_NAMES: ReadonlySet<string> = new Set(
+  Object.values(RoomEndpointToolkit.tools)
+    .filter((tool) => isLoadedUpFront(tool))
+    .map((tool) => tool.name),
+);
 
 /** One-line MCP initialize instructions tailored to the tools this session may call. */
-export function roomInstructionsFor(listed: ReadonlySet<string>): string {
+export function roomInstructionsFor(
+  listed: ReadonlySet<string>,
+  options?: { readonly compactDeferredTools?: boolean | undefined },
+): string {
   const groups: Array<string> = [];
   if (listed.has(GUIDE_TOOL_NAME)) groups.push("app guide");
   if (listed.has(SETTINGS_CHANGE_TOOL_NAME)) groups.push("settings changes");
@@ -192,114 +208,23 @@ export function roomInstructionsFor(listed: ReadonlySet<string>): string {
     if (listed.has("room_history")) groups.push("room history");
     if (listed.has("room_diff")) groups.push("checkout git diff");
   }
-  if (groups.length === 0) return ROOM_MCP_SERVER_INSTRUCTIONS;
-  return `Threadlines workspace tools for this session: ${groups.join(", ")}.`;
+  const base =
+    groups.length === 0
+      ? ROOM_MCP_SERVER_INSTRUCTIONS
+      : `Threadlines workspace tools for this session: ${groups.join(", ")}.`;
+  return options?.compactDeferredTools === true
+    ? `${base} Use tool_help and tool_call for on-demand tools.`
+    : base;
 }
 
-/** Tailors `initialize` `result.instructions` to the credential's granted tools. */
-function tailorInitializeInstructions(
-  response: HttpServerResponse.HttpServerResponse,
-  instructions: string,
-): HttpServerResponse.HttpServerResponse {
-  const body = response.body;
-  if (body._tag !== "Uint8Array" || !body.contentType.includes("json")) return response;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(jsonDecoder.decode(body.body));
-  } catch {
-    return response;
-  }
-  let changed = false;
-  const rewrite = (message: unknown): unknown => {
-    if (typeof message !== "object" || message === null || !("result" in message)) return message;
-    const result = message.result;
-    if (
-      typeof result !== "object" ||
-      result === null ||
-      !("protocolVersion" in result) ||
-      !("serverInfo" in result)
-    ) {
-      return message;
-    }
-    changed = true;
-    return { ...message, result: { ...result, instructions } };
-  };
-  const updated = Array.isArray(parsed) ? parsed.map(rewrite) : rewrite(parsed);
-  if (!changed) return response;
-  return HttpServerResponse.setBody(
-    response,
-    HttpBody.uint8Array(jsonEncoder.encode(JSON.stringify(updated)), body.contentType),
-  );
-}
-
-/** Checks whether a normalized MCP JSON-RPC response contains `initialize` or `tools/list`. */
-function inspectRoomMcpResponse(response: HttpServerResponse.HttpServerResponse): {
-  readonly hasInitialize: boolean;
-  readonly hasToolList: boolean;
-} {
-  const body = response.body;
-  if (body._tag !== "Uint8Array" || !body.contentType.includes("json")) {
-    return { hasInitialize: false, hasToolList: false };
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(jsonDecoder.decode(body.body));
-  } catch {
-    return { hasInitialize: false, hasToolList: false };
-  }
-  let hasInitialize = false;
-  let hasToolList = false;
-  const check = (message: unknown): void => {
-    if (typeof message !== "object" || message === null || !("result" in message)) return;
-    const result = message.result;
-    if (typeof result !== "object" || result === null) return;
-    if ("protocolVersion" in result && "serverInfo" in result) hasInitialize = true;
-    if ("tools" in result && Array.isArray(result.tools)) hasToolList = true;
-  };
-  if (Array.isArray(parsed)) {
-    for (const message of parsed) check(message);
-  } else {
-    check(parsed);
-  }
-  return { hasInitialize, hasToolList };
-}
-
-const authenticate = Effect.gen(function* () {
+const makeRoomListingResolver = Effect.gen(function* () {
   const settings = yield* ServerSettingsService;
   const snapshots = yield* Effect.serviceOption(ProjectionSnapshotQuery);
   const linkRepo = yield* Effect.serviceOption(ComputerLinkRepository);
   const assistantAlerts = yield* Effect.serviceOption(AssistantAlerts);
   const projectContext = yield* Effect.serviceOption(ProjectContext);
-  const limits = yield* makeOutsideToolLimits;
-  return Effect.fn("McpRoomServer.authenticate")(function* (
-    handler: Effect.Effect<
-      HttpServerResponse.HttpServerResponse,
-      Types.unhandled,
-      McpRoomInvocation
-    >,
-  ) {
-    const request = yield* HttpServerRequest.HttpServerRequest;
-    const scope = yield* mcpSessionRegistry.resolve(readBearerToken(request));
-    if (scope === null || scope.roomTools.size === 0) {
-      return unauthorizedMcpResponse;
-    }
-    // Read per call: outside work can limit a credential while it lives.
-    const outsideLimit = yield* limits.forScope(scope);
-    const response = normalizeMcpHttpResponse(
-      yield* handler.pipe(
-        Effect.provideService(
-          McpRoomInvocation,
-          outsideLimit === null ? scope : { ...scope, outsideLimit },
-        ),
-      ),
-    );
-    // Only `initialize` and `tools/list` responses need the filtered tool set;
-    // ordinary `tools/call` requests skip the prerequisite queries and never
-    // overwrite the recorded `tools/list` scope.
-    const { hasInitialize, hasToolList } = inspectRoomMcpResponse(response);
-    if (!hasInitialize && !hasToolList) {
-      return response;
-    }
+
+  return Effect.fn("McpRoomServer.resolveRoomListing")(function* (scope: McpInvocationScope) {
     // Live settings hide tools whose feature is off so agents do not carry
     // unusable schemas on every turn (their handlers refuse calls too).
     const currentSettings = yield* settings.getSettings.pipe(Effect.option);
@@ -367,37 +292,107 @@ const authenticate = Effect.gen(function* () {
               Effect.orElseSucceed(() => true),
             )
         : true;
-    if (scope.side === undefined && hasToolList) {
-      yield* mcpSessionRegistry.recordListedRoomScope(scope.sessionKey, scope.generation, {
-        inRoom: !soloThread,
-        invitesOn: !invitesOff,
-        threadsOn: !threadsOff,
-        hasLinkedComputers,
-        hasAssistantReceivers,
-        hasProjectNotes,
-        noteWriteOn: !notesOff,
-      });
+
+    const listed = new Set<string>();
+    const upFront = new Set<string>();
+    const deferred = new Set<string>();
+    for (const tool of scope.roomTools) {
+      if (soloThread && (MULTI_AGENT_ROOM_TOOL_NAMES as ReadonlyArray<string>).includes(tool)) {
+        continue;
+      }
+      if (invitesOff && (INVITE_TOOL_NAMES as ReadonlyArray<string>).includes(tool)) continue;
+      if (
+        threadsOff &&
+        ((SCHEDULE_TOOL_NAMES as ReadonlyArray<string>).includes(tool) ||
+          (THREAD_TOOL_NAMES as ReadonlyArray<string>).includes(tool))
+      ) {
+        continue;
+      }
+      if (!hasLinkedComputers && tool === "thread_move") continue;
+      if (!hasAssistantReceivers && tool === ALERT_ASSISTANTS_TOOL_NAME) continue;
+      if (!hasProjectNotes && tool === PROJECT_NOTE_READ_TOOL_NAME) continue;
+      if (notesOff && tool === PROJECT_NOTE_WRITE_TOOL_NAME) continue;
+      listed.add(tool);
+      if (UP_FRONT_ROOM_TOOL_NAMES.has(tool)) {
+        upFront.add(tool);
+      } else {
+        deferred.add(tool);
+      }
     }
-    const listed: ReadonlySet<string> = new Set(
-      [...scope.roomTools].filter(
-        (tool) =>
-          !(soloThread && (MULTI_AGENT_ROOM_TOOL_NAMES as ReadonlyArray<string>).includes(tool)) &&
-          !(invitesOff && (INVITE_TOOL_NAMES as ReadonlyArray<string>).includes(tool)) &&
-          !(
-            threadsOff &&
-            ((SCHEDULE_TOOL_NAMES as ReadonlyArray<string>).includes(tool) ||
-              (THREAD_TOOL_NAMES as ReadonlyArray<string>).includes(tool))
-          ) &&
-          !(!hasLinkedComputers && tool === "thread_move") &&
-          !(!hasAssistantReceivers && tool === ALERT_ASSISTANTS_TOOL_NAME) &&
-          !(!hasProjectNotes && tool === PROJECT_NOTE_READ_TOOL_NAME) &&
-          !(notesOff && tool === PROJECT_NOTE_WRITE_TOOL_NAME),
+    const listedRoomScope: McpListedRoomScope = {
+      inRoom: !soloThread,
+      invitesOn: !invitesOff,
+      threadsOn: !threadsOff,
+      hasLinkedComputers,
+      hasAssistantReceivers,
+      hasProjectNotes,
+      noteWriteOn: !notesOff,
+    };
+    return { listed, upFront, deferred, listedRoomScope };
+  });
+});
+
+const authenticate = Effect.gen(function* () {
+  const resolveRoomListing = yield* makeRoomListingResolver;
+  const limits = yield* makeOutsideToolLimits;
+  return Effect.fn("McpRoomServer.authenticate")(function* (
+    handler: Effect.Effect<
+      HttpServerResponse.HttpServerResponse,
+      Types.unhandled,
+      McpRoomInvocation
+    >,
+  ) {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const scope = yield* mcpSessionRegistry.resolve(readBearerToken(request));
+    if (scope === null || scope.roomTools.size === 0) {
+      return unauthorizedMcpResponse;
+    }
+    // Read per call: outside work can limit a credential while it lives.
+    const outsideLimit = yield* limits.forScope(scope);
+    const response = normalizeMcpHttpResponse(
+      yield* handler.pipe(
+        Effect.provideService(
+          McpRoomInvocation,
+          outsideLimit === null ? scope : { ...scope, outsideLimit },
+        ),
       ),
     );
-    return tailorInitializeInstructions(
-      listOnlyGrantedTools(response, listed),
-      roomInstructionsFor(listed),
-    );
+    // Only `initialize` and `tools/list` responses need the filtered tool set;
+    // ordinary `tools/call` requests skip the prerequisite queries and never
+    // overwrite the recorded `tools/list` scope.
+    const { hasInitialize, hasToolList } = inspectMcpJsonRpcResponse(response);
+    if (!hasInitialize && !hasToolList) {
+      return response;
+    }
+    const { listed, upFront, deferred, listedRoomScope } = yield* resolveRoomListing(scope);
+    if (scope.side === undefined && hasToolList) {
+      yield* mcpSessionRegistry.recordListedRoomScope(
+        scope.sessionKey,
+        scope.generation,
+        listedRoomScope,
+      );
+    }
+    const compactDeferredTools = scope.compactDeferredTools === true;
+    return rewriteCompactMcpResponse(response, {
+      upFront,
+      deferred,
+      compactDeferredTools,
+      instructions: roomInstructionsFor(listed, {
+        compactDeferredTools: compactDeferredTools && deferred.size > 0,
+      }),
+    });
+  });
+});
+
+const registerCompactRoomTools = Effect.gen(function* () {
+  const resolveRoomListing = yield* makeRoomListingResolver;
+  yield* registerDeferredToolDispatch({
+    readScope: (fiber) =>
+      Context.getUnsafe(fiber.context as Context.Context<McpRoomInvocation>, McpRoomInvocation),
+    resolveSessionTools: (scope) =>
+      resolveRoomListing(scope).pipe(
+        Effect.map(({ upFront, deferred }) => ({ upFront, deferred })),
+      ),
   });
 });
 
@@ -866,7 +861,9 @@ export const makeLayer = <E, R>(
   handlers: Layer.Layer<Tool.HandlersFor<typeof RoomEndpointToolkit.tools>, E, R>,
 ) =>
   Layer.fresh(
-    McpServer.toolkit(RoomEndpointToolkit).pipe(
+    Layer.effectDiscard(
+      McpServer.registerToolkit(RoomEndpointToolkit).pipe(Effect.andThen(registerCompactRoomTools)),
+    ).pipe(
       Layer.provide(handlers),
       Layer.provideMerge(
         McpServer.layerHttp({

@@ -59,6 +59,12 @@ export interface McpInvocationScope {
   /** Room tools this credential may call at `/mcp/room`. Empty: none. */
   readonly roomTools: ReadonlySet<RoomToolName>;
   /**
+   * Collapses `loadedOnDemand` tools on `/mcp/room` and `/mcp/pages` behind
+   * compact per-endpoint `tool_help` / `tool_call` dispatchers (used for
+   * providers that force dynamic MCP servers eager against a tight tool cap).
+   */
+  readonly compactDeferredTools?: boolean | undefined;
+  /**
    * Set when the provider registers its tool servers for a whole folder
    * (OpenCode), so every session there can call this credential's servers:
    * a limit on any of them limits all of them.
@@ -95,6 +101,8 @@ export interface McpCredentialRequest {
   readonly guideOnly?: boolean | undefined;
   /** See McpInvocationScope.toolDirectory. */
   readonly toolDirectory?: string | undefined;
+  /** See McpInvocationScope.compactDeferredTools. Never enabled on side runtimes. */
+  readonly compactDeferredTools?: boolean | undefined;
 }
 
 export interface McpCredential {
@@ -202,6 +210,9 @@ export const makeMcpSessionRegistry = (): McpSessionRegistryShape => {
               : [],
           ),
           ...(request.toolDirectory !== undefined ? { toolDirectory: request.toolDirectory } : {}),
+          ...(request.compactDeferredTools === true && sideKind === undefined
+            ? { compactDeferredTools: true }
+            : {}),
         });
         if (request.room && sideKind === undefined) {
           listedRoomScopeBySession.delete(request.sessionKey);

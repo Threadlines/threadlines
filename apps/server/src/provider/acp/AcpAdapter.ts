@@ -91,6 +91,10 @@ import {
   COMMANDS_MCP_SERVER_NAME,
 } from "../../mcp/commandTools.ts";
 import { DEVICE_MCP_SERVER_NAME } from "../../mcp/deviceTools.ts";
+import {
+  DEFERRED_TOOL_CALL_NAME,
+  DEFERRED_TOOL_HELP_NAME,
+} from "../../mcp/deferredToolDispatch.ts";
 import { buildGuideInstructions } from "../../mcp/guideTools.ts";
 import { mcpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
 import {
@@ -266,6 +270,10 @@ export function buildAcpSystemPromptAppend(input: {
   readonly deviceTools: boolean;
   readonly scheduleTools: boolean;
   readonly guide: boolean;
+  /** True when the room endpoint only exposes `app_guide` (no deferred room tools). */
+  readonly roomGuideOnly?: boolean;
+  /** True when deferred room and pages tools live behind per-endpoint `tool_help` and `tool_call`. */
+  readonly compactDeferredTools?: boolean;
   readonly managedWorktree: boolean;
   readonly projectInstructions?: string;
   /** Hash of a project brief/notes preface sitting in Turn 1 of a resumed legacy session. */
@@ -273,6 +281,8 @@ export function buildAcpSystemPromptAppend(input: {
 }): string {
   const prefixFor = (serverName: string) =>
     input.mcpToolPrefix ? input.mcpToolPrefix(serverName) : `mcp__${serverName}__`;
+  const compactDeferredTools = input.compactDeferredTools === true;
+  const compactRoomTools = compactDeferredTools && input.roomGuideOnly !== true;
   const hasProjectInstructions =
     input.projectInstructions !== undefined && input.projectInstructions.length > 0;
   const projectInstructionsSection: ReadonlyArray<string> =
@@ -285,6 +295,13 @@ export function buildAcpSystemPromptAppend(input: {
         : hashProjectBrief(input.projectInstructions) === input.legacyProjectBriefHash
           ? [input.projectInstructions]
           : [`${PROJECT_BRIEF_SUPERSEDED_NOTE}\n\n${input.projectInstructions}`];
+  const roomPrefix = prefixFor(ROOM_MCP_SERVER_NAME);
+  const compactRoomDispatchSection: ReadonlyArray<string> =
+    compactRoomTools && (input.guide || input.scheduleTools)
+      ? [
+          `<threadlines_room_tools>\nOn-demand Threadlines workspace tools (project notes such as \`project_note_read\` and \`project_note_write\`, child threads${input.scheduleTools ? ", schedules" : ""}, settings changes, and room coordination) are available through \`${roomPrefix}${DEFERRED_TOOL_HELP_NAME}\` and \`${roomPrefix}${DEFERRED_TOOL_CALL_NAME}\`. Call \`${roomPrefix}${DEFERRED_TOOL_HELP_NAME}\` with the tool name before \`${roomPrefix}${DEFERRED_TOOL_CALL_NAME}\`.\n</threadlines_room_tools>`,
+        ]
+      : [];
   const parts = input.lockdown
     ? [FILE_LINK_INSTRUCTIONS]
     : [
@@ -301,6 +318,7 @@ export function buildAcpSystemPromptAppend(input: {
               buildAgentPageInstructions({
                 assetsDir: input.pageAssetsDir,
                 toolPrefix: prefixFor(PAGES_MCP_SERVER_NAME),
+                ...(compactDeferredTools ? { compactDeferredTools: true } : {}),
               }),
             ]
           : []),
@@ -313,11 +331,22 @@ export function buildAcpSystemPromptAppend(input: {
           : []),
         ...(input.deviceTools ? [buildDeviceInstructions(prefixFor(DEVICE_MCP_SERVER_NAME))] : []),
         ...(input.scheduleTools
-          ? [buildScheduleInstructions({ toolPrefix: prefixFor(ROOM_MCP_SERVER_NAME) })]
+          ? [
+              buildScheduleInstructions({
+                toolPrefix: roomPrefix,
+                ...(compactRoomTools ? { compactDeferredTools: true } : {}),
+              }),
+            ]
           : []),
         ...(input.guide
-          ? [buildGuideInstructions({ toolPrefix: prefixFor(ROOM_MCP_SERVER_NAME) })]
+          ? [
+              buildGuideInstructions({
+                toolPrefix: roomPrefix,
+                ...(compactRoomTools ? { compactDeferredTools: true } : {}),
+              }),
+            ]
           : []),
+        ...compactRoomDispatchSection,
         FILE_LINK_INSTRUCTIONS,
         ...(input.managedWorktree ? [MANAGED_WORKTREE_INSTRUCTION] : []),
         ...projectInstructionsSection,
@@ -2041,6 +2070,9 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                   ...(sideKind !== undefined ? { sideKind } : {}),
                   scheduledRun: lockdown === undefined && input.scheduledRunTools === true,
                   guideOnly: roomGrant.guideOnly,
+                  ...(descriptor.compactDeferredMcpTools === true && lockdown === undefined
+                    ? { compactDeferredTools: true }
+                    : {}),
                 })
               : undefined;
           if (credential !== undefined) {
@@ -2239,6 +2271,10 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                   roomToolsRequested &&
                   input.scheduleTools === true,
                 guide: lockdown === undefined && roomAttached,
+                ...(roomGrant.guideOnly ? { roomGuideOnly: true } : {}),
+                ...(descriptor.compactDeferredMcpTools === true && lockdown === undefined
+                  ? { compactDeferredTools: true }
+                  : {}),
                 managedWorktree: runsInManagedWorktree,
                 ...(sessionProjectInstructions !== undefined
                   ? { projectInstructions: sessionProjectInstructions }
