@@ -18,7 +18,7 @@ import {
 } from "@threadlines/shared/relaySecure";
 import { describe, expect, it, vi } from "vite-plus/test";
 
-import { computeDirectRoutes } from "./directRoutes.ts";
+import { computeDirectRoutes, resolveOriginPort } from "./directRoutes.ts";
 import { openSecurePipe } from "./securePipe.ts";
 
 /** The loopback `/ws`, as much of it as the pipe uses. */
@@ -187,5 +187,42 @@ describe("computeDirectRoutes", () => {
         interfaces,
       }),
     ).toEqual([]);
+  });
+
+  it("ignores container and VM virtual interfaces while keeping LAN, bridges, external switches, and Tailscale", () => {
+    const withVirtuals = {
+      ...interfaces,
+      bridge0: [{ address: "192.168.2.10", family: "IPv4", internal: false }],
+      "vEthernet (External)": [{ address: "10.0.0.42", family: "IPv4", internal: false }],
+      docker0: [{ address: "172.17.0.1", family: "IPv4", internal: false }],
+      "br-8f3c1e2a9012": [{ address: "172.18.0.1", family: "IPv4", internal: false }],
+      veth1a2b3c: [{ address: "172.19.0.1", family: "IPv4", internal: false }],
+      vmnet1: [{ address: "192.168.56.1", family: "IPv4", internal: false }],
+      vboxnet0: [{ address: "192.168.99.1", family: "IPv4", internal: false }],
+      "vEthernet (WSL)": [{ address: "172.24.0.1", family: "IPv4", internal: false }],
+      "vEthernet (Default Switch)": [{ address: "172.25.0.1", family: "IPv4", internal: false }],
+    } as unknown as NonNullable<Parameters<typeof computeDirectRoutes>[0]["interfaces"]>;
+
+    expect(
+      computeDirectRoutes({
+        bindHost: "0.0.0.0",
+        port: 3773,
+        deviceId: "device-1",
+        tailscaleHttpsBaseUrl: null,
+        interfaces: withVirtuals,
+      }),
+    ).toEqual([
+      "ws://192.168.1.44:3773/relay/direct/device-1",
+      "ws://100.101.102.103:3773/relay/direct/device-1",
+      "ws://192.168.2.10:3773/relay/direct/device-1",
+      "ws://10.0.0.42:3773/relay/direct/device-1",
+    ]);
+  });
+
+  it("resolves default and explicit ports from server origins", () => {
+    expect(resolveOriginPort("http://127.0.0.1")).toBe(80);
+    expect(resolveOriginPort("https://example.test")).toBe(443);
+    expect(resolveOriginPort("http://127.0.0.1:3773")).toBe(3773);
+    expect(resolveOriginPort("not-a-url")).toBeNull();
   });
 });

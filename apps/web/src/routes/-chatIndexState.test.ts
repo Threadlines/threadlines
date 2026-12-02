@@ -32,6 +32,7 @@ function runtime(input: Partial<SavedEnvironmentRuntimeState> = {}): SavedEnviro
     route: null,
     waitingToReconnect: false,
     disconnectedByUser: false,
+    replacedByAnotherWindow: false,
     ...input,
   };
 }

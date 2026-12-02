@@ -67,6 +67,7 @@ import {
   getSavedEnvironmentRecord,
   hasSavedEnvironmentRegistryHydrated,
   listSavedEnvironmentRecords,
+  persistSavedEnvironmentDirectRoutes,
   persistSavedEnvironmentRecord,
   readSavedEnvironmentBearerToken,
   removeSavedEnvironmentBearerToken,
@@ -106,7 +107,7 @@ import { resolveThreadStatusPill } from "../../components/Sidebar.logic";
 import { applyServerConfigStreamEvent } from "../../rpc/serverConfigEvents";
 import { getServerConfig } from "../../rpc/serverState";
 import { TransportRequestRetriesExhaustedError } from "../../rpc/transportError";
-import { getWsReconnectDelayMsForRetry } from "../../rpc/wsConnectionState";
+import { getWsConnectionStatus, getWsReconnectDelayMsForRetry } from "../../rpc/wsConnectionState";
 import { WsTransport } from "../../rpc/wsTransport";
 import { createWsRpcClient, type WsRpcClient } from "../../rpc/wsRpcClient";
 import { relayWebSocketProtocols } from "../../relayTransport";
@@ -116,6 +117,7 @@ import {
   SECURE_CLOSE_CODE_PROTOCOL,
   SECURE_OPEN_TIMEOUT_MS,
   SecureRelaySocket,
+  usableDirectRoutes,
   type SecureRelayTarget,
 } from "../../rpc/secureRelaySocket";
 import { readRelayDeviceCredentials } from "./relayCredentials";
@@ -151,6 +153,8 @@ function isSavedEnvironmentConnectionCancelledError(
 
 interface PendingSavedEnvironmentConnection {
   cancelled: boolean;
+  /** Disposes the unregistered client/connection immediately if cancelled before registration. */
+  disposeInFlight: (() => void) | null;
   readonly promise: Promise<EnvironmentConnection>;
 }
 
@@ -783,6 +787,7 @@ function isCurrentSavedEnvironmentClient(environmentId: EnvironmentId, client: W
 function setRuntimeConnecting(environmentId: EnvironmentId) {
   useSavedEnvironmentRuntimeStore.getState().patch(environmentId, {
     connectionState: "connecting",
+    replacedByAnotherWindow: false,
     lastError: null,
     lastErrorAt: null,
   });
@@ -795,6 +800,7 @@ function setRuntimeConnected(environmentId: EnvironmentId) {
     authState: "authenticated",
     connectedAt,
     disconnectedAt: null,
+    replacedByAnotherWindow: false,
     lastError: null,
     lastErrorAt: null,
   });
@@ -819,22 +825,36 @@ function isRelayV2Record(record: SavedEnvironmentRecord | null | undefined): boo
   return Boolean(relay && "version" in relay && relay.version === 2);
 }
 
+type RelayHoldKind = "offline" | "limit" | "replaced" | "access-removed";
+
+interface RelayHoldEntry {
+  readonly kind: RelayHoldKind;
+  until: number;
+  timer: ReturnType<typeof setTimeout> | null;
+  /** While the relay route is held, its direct routes are still tried now and then. */
+  probe: ReturnType<typeof setInterval> | null;
+  probeInFlight: boolean;
+}
+
 /**
  * Relay ("Connect a device") computers the client should leave alone for a
  * while. Every connect attempt costs the shared free relay allowance, so an
  * offline host is retried slowly, a used-up allowance waits, and a removed
  * device waits until it pairs again. Cleared by an explicit Connect.
  */
-const relayHolds = new Map<
-  EnvironmentId,
-  {
-    until: number;
-    timer: ReturnType<typeof setTimeout> | null;
-    /** While the relay route is held, its direct routes are still tried now and then. */
-    probe: ReturnType<typeof setInterval> | null;
-  }
->();
+const relayHolds = new Map<EnvironmentId, RelayHoldEntry>();
 const RELAY_HOLD_DIRECT_PROBE_MS = 60_000;
+/** How often a live relay session checks whether a direct route came back into reach. */
+const RELAY_DIRECT_UPGRADE_PROBE_MS = 2 * 60_000;
+/** Only disrupt an active relay when a direct route answers well inside the normal race budget. */
+const DIRECT_UPGRADE_PROBE_TIMEOUT_MS = 1_000;
+const RELAY_RESUME_WAKE_MIN_HIDDEN_MS = 5_000;
+const relayDirectUpgradeProbes = new Map<EnvironmentId, ReturnType<typeof setInterval>>();
+const relayDirectUpgradeInFlight = new Set<EnvironmentId>();
+const relayDirectUpgradePending = new Set<EnvironmentId>();
+const relayDirectUpgradeSuppressed = new Set<EnvironmentId>();
+/** Tracks the active v2 pairing deviceId per computer so cross-tab re-pairs reset stale holds. */
+const knownRelayDeviceIds = new Map<EnvironmentId, string>();
 const relayOfflineAttempts = new Map<EnvironmentId, number>();
 const RELAY_OFFLINE_RETRY_MS = [30_000, 60_000, 120_000, 300_000] as const;
 const RELAY_LIMIT_RETRY_MS = 15 * 60_000;
@@ -854,6 +874,77 @@ function clearRelayHold(environmentId: EnvironmentId): boolean {
     useSavedEnvironmentRuntimeStore.getState().patch(environmentId, { waitingToReconnect: false });
   }
   return true;
+}
+
+function clearRelayDirectUpgradeProbe(environmentId: EnvironmentId): void {
+  const timer = relayDirectUpgradeProbes.get(environmentId);
+  if (timer === undefined) return;
+  clearInterval(timer);
+  relayDirectUpgradeProbes.delete(environmentId);
+}
+
+function runRelayDirectUpgradeProbe(environmentId: EnvironmentId): void {
+  if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+  if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+  if (
+    relayDirectUpgradeInFlight.has(environmentId) ||
+    relayDirectUpgradeSuppressed.has(environmentId)
+  ) {
+    return;
+  }
+  const runtime = useSavedEnvironmentRuntimeStore.getState().byId[environmentId];
+  if (runtime?.connectionState !== "connected" || runtime.route !== "relay") return;
+  const record = getSavedEnvironmentRecord(environmentId);
+  if (!record || !isRelayV2Record(record)) return;
+  const relay = record.relay;
+  if (
+    !relay ||
+    !("version" in relay) ||
+    usableDirectRoutes(relay.directRoutes ?? []).length === 0
+  ) {
+    return;
+  }
+  relayDirectUpgradeInFlight.add(environmentId);
+  void resolveSecureRelayTarget(environmentId)
+    .then((target) => probeDirectRoutes(target, undefined, DIRECT_UPGRADE_PROBE_TIMEOUT_MS))
+    .then((route) => {
+      if (!route) return;
+      const latest = useSavedEnvironmentRuntimeStore.getState().byId[environmentId];
+      if (latest?.connectionState === "connected" && latest.route === "relay") {
+        relayDirectUpgradePending.add(environmentId);
+        void reconnectSavedEnvironment(environmentId).catch(() => {
+          relayDirectUpgradePending.delete(environmentId);
+        });
+      }
+    })
+    .catch(() => undefined)
+    .finally(() => {
+      relayDirectUpgradeInFlight.delete(environmentId);
+    });
+}
+
+function scheduleRelayDirectUpgradeProbe(environmentId: EnvironmentId): void {
+  clearRelayDirectUpgradeProbe(environmentId);
+  if (relayDirectUpgradeSuppressed.has(environmentId)) return;
+  const record = getSavedEnvironmentRecord(environmentId);
+  const relay = record?.relay;
+  if (
+    !record ||
+    !relay ||
+    !("version" in relay) ||
+    relay.version !== 2 ||
+    usableDirectRoutes(relay.directRoutes ?? []).length === 0
+  ) {
+    return;
+  }
+  const timer = setInterval(() => {
+    runRelayDirectUpgradeProbe(environmentId);
+  }, RELAY_DIRECT_UPGRADE_PROBE_MS);
+  relayDirectUpgradeProbes.set(environmentId, timer);
+}
+
+function isHttpsPage(): boolean {
+  return typeof globalThis.location !== "undefined" && globalThis.location?.protocol === "https:";
 }
 
 function cantReachComputerMessage(label: string): string {
@@ -1026,32 +1117,56 @@ async function saveDirectRoutes(
   const record = getSavedEnvironmentRecord(environmentId);
   const relay = record?.relay;
   if (!record || !relay || !("version" in relay) || relay.version !== 2) return;
-  const current = relay.directRoutes ?? [];
+  const changed = await persistSavedEnvironmentDirectRoutes(environmentId, relay.deviceId, routes);
+  if (changed) {
+    relayDirectUpgradeSuppressed.delete(environmentId);
+  }
+}
+
+function probeHeldRelayDirectRoutes(environmentId: EnvironmentId, hold: RelayHoldEntry): void {
+  if (relayHolds.get(environmentId) !== hold || hold.probeInFlight) return;
+  if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+  if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+  const record = getSavedEnvironmentRecord(environmentId);
+  const relay = record?.relay;
   if (
-    current.length === routes.length &&
-    current.every((route, index) => route === routes[index])
+    !record ||
+    !relay ||
+    !("version" in relay) ||
+    relay.version !== 2 ||
+    usableDirectRoutes(relay.directRoutes ?? []).length === 0
   ) {
     return;
   }
-  const next: SavedEnvironmentRecord = {
-    ...record,
-    relay: { ...relay, directRoutes: [...routes] },
-  };
-  await persistSavedEnvironmentRecord(next);
-  useSavedEnvironmentRegistryStore.getState().upsert(next);
+  hold.probeInFlight = true;
+  void resolveSecureRelayTarget(environmentId)
+    .then((target) => probeDirectRoutes(target))
+    .then((route) => {
+      if (!route || relayHolds.get(environmentId) !== hold) return;
+      clearRelayHold(environmentId);
+      void reconnectSavedEnvironment(environmentId).catch(() => undefined);
+    })
+    .catch(() => undefined)
+    .finally(() => {
+      hold.probeInFlight = false;
+    });
 }
 
-function holdRelayEnvironment(environmentId: EnvironmentId, delayMs: number, reason: string): void {
+function holdRelayEnvironment(
+  environmentId: EnvironmentId,
+  kind: RelayHoldKind,
+  delayMs: number,
+  reason: string,
+): void {
   clearRelayHold(environmentId);
+  clearRelayDirectUpgradeProbe(environmentId);
   const willRetry = Number.isFinite(delayMs);
-  const hold: {
-    until: number;
-    timer: ReturnType<typeof setTimeout> | null;
-    probe: ReturnType<typeof setInterval> | null;
-  } = {
+  const hold: RelayHoldEntry = {
+    kind,
     until: Date.now() + delayMs,
     timer: null,
     probe: null,
+    probeInFlight: false,
   };
   if (willRetry) {
     hold.timer = setTimeout(() => {
@@ -1062,47 +1177,91 @@ function holdRelayEnvironment(environmentId: EnvironmentId, delayMs: number, rea
       }
     }, delayMs);
   }
-  // A retryable relay hold doesn't stop a computer on the same network: keep
-  // checking its direct routes while the app is visible and come back as soon
+  // A retryable relay hold doesn't stop a computer reachable over a usable
+  // direct route: keep checking while the app is visible and come back as soon
   // as one answers. Non-retryable holds (access removed, replaced by another
   // window) never probe direct routes.
   const record = getSavedEnvironmentRecord(environmentId);
-  const hasDirectRoutes =
+  if (record?.relay && "version" in record.relay && record.relay.version === 2) {
+    knownRelayDeviceIds.set(environmentId, record.relay.deviceId);
+  }
+  const hasUsableDirectRoutes =
     willRetry &&
     record?.relay !== undefined &&
     "version" in record.relay &&
     record.relay.version === 2 &&
-    (record.relay.directRoutes?.length ?? 0) > 0;
-  if (hasDirectRoutes) {
+    usableDirectRoutes(record.relay.directRoutes ?? []).length > 0;
+  if (hasUsableDirectRoutes) {
     hold.probe = setInterval(() => {
       if (relayHolds.get(environmentId) !== hold) {
         if (hold.probe) clearInterval(hold.probe);
         return;
       }
-      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
-        return;
-      }
-      void resolveSecureRelayTarget(environmentId)
-        .then((target) => probeDirectRoutes(target))
-        .then((route) => {
-          if (!route || relayHolds.get(environmentId) !== hold) return;
-          clearRelayHold(environmentId);
-          void reconnectSavedEnvironment(environmentId).catch(() => undefined);
-        })
-        .catch(() => undefined);
+      probeHeldRelayDirectRoutes(environmentId, hold);
     }, RELAY_HOLD_DIRECT_PROBE_MS);
   }
   relayHolds.set(environmentId, hold);
   void disconnectSavedEnvironment(environmentId)
     .catch(() => undefined)
     .then(() => {
+      if (relayHolds.get(environmentId) !== hold) return;
       setRuntimeDisconnected(environmentId, reason);
-      if (willRetry && relayHolds.get(environmentId) === hold) {
+      if (kind === "replaced") {
+        useSavedEnvironmentRuntimeStore
+          .getState()
+          .patch(environmentId, { replacedByAnotherWindow: true, waitingToReconnect: false });
+      } else if (kind === "access-removed") {
+        useSavedEnvironmentRuntimeStore.getState().patch(environmentId, {
+          authState: "requires-auth",
+          role: null,
+          waitingToReconnect: false,
+        });
+      } else if (willRetry) {
         useSavedEnvironmentRuntimeStore
           .getState()
           .patch(environmentId, { waitingToReconnect: true });
       }
     });
+}
+
+/**
+ * Reconnects a held relay computer immediately once a status probe confirms
+ * the computer is online again, avoiding up to 5 minutes of backoff spin.
+ */
+export function wakeRelayEnvironmentIfHostOnline(environmentId: EnvironmentId): void {
+  if (isDisconnectedByUser(environmentId)) return;
+  const hold = relayHolds.get(environmentId);
+  if (!hold || hold.kind !== "offline") return;
+  if (
+    environmentConnections.has(environmentId) ||
+    pendingSavedEnvironmentConnections.has(environmentId)
+  ) {
+    return;
+  }
+  relayOfflineAttempts.delete(environmentId);
+  clearRelayHold(environmentId);
+  void reconnectSavedEnvironment(environmentId).catch(() => undefined);
+}
+
+/**
+ * Stops retries for a v2 relay device whose credentials the relay rejected
+ * (401/404 or revoked), surfacing the terminal re-pair state immediately.
+ */
+export function markRelayV2AccessRemoved(environmentId: EnvironmentId): void {
+  const record = getSavedEnvironmentRecord(environmentId);
+  if (!record || !isRelayV2Record(record)) return;
+  const label = record.label;
+  holdRelayEnvironment(
+    environmentId,
+    "access-removed",
+    Number.POSITIVE_INFINITY,
+    `${label} removed this computer's access. Connect again with a new code.`,
+  );
+  useSavedEnvironmentRuntimeStore.getState().patch(environmentId, {
+    authState: "requires-auth",
+    role: null,
+    waitingToReconnect: false,
+  });
 }
 
 /** Maps a relay v2 close code to what the client does next. Returns true if handled. */
@@ -1112,6 +1271,7 @@ function handleRelayV2Close(environmentId: EnvironmentId, code: number): boolean
     case RELAY_CLOSE_CODE_ACCESS_REMOVED:
       holdRelayEnvironment(
         environmentId,
+        "access-removed",
         Number.POSITIVE_INFINITY,
         `${label} removed this computer's access. Connect again with a new code.`,
       );
@@ -1123,23 +1283,39 @@ function handleRelayV2Close(environmentId: EnvironmentId, code: number): boolean
     case RELAY_CLOSE_CODE_DAILY_LIMIT:
       holdRelayEnvironment(
         environmentId,
+        "limit",
         RELAY_LIMIT_RETRY_MS,
-        `Today's relay allowance for ${label} is used up. It resets at midnight UTC. On the same network? Turn on Same network on that computer for unlimited use.`,
+        isHttpsPage()
+          ? `Today's relay allowance for ${label} is used up. It resets at midnight UTC. Set up Tailscale HTTPS on ${label} for unlimited direct use.`
+          : `Today's relay allowance for ${label} is used up. It resets at midnight UTC. On the same network? Turn on Same network on that computer for unlimited use.`,
       );
       return true;
     case RELAY_CLOSE_CODE_RELAY_BUSY:
       holdRelayEnvironment(
         environmentId,
+        "limit",
         RELAY_LIMIT_RETRY_MS,
         "The relay is busy today. Threadlines will try again later.",
       );
       return true;
     case RELAY_CLOSE_CODE_HOST_OFFLINE:
     case SECURE_CLOSE_CODE_NO_ROUTE: {
+      // Never let a follow-up NO_ROUTE (from a retry seeing an active hold)
+      // downgrade a stronger terminal or quota hold.
+      const activeHold = relayHolds.get(environmentId);
+      if (
+        code === SECURE_CLOSE_CODE_NO_ROUTE &&
+        activeHold !== undefined &&
+        activeHold.kind !== "offline" &&
+        activeHold.until > Date.now()
+      ) {
+        return true;
+      }
       const attempt = relayOfflineAttempts.get(environmentId) ?? 0;
       relayOfflineAttempts.set(environmentId, attempt + 1);
       holdRelayEnvironment(
         environmentId,
+        "offline",
         RELAY_OFFLINE_RETRY_MS[Math.min(attempt, RELAY_OFFLINE_RETRY_MS.length - 1)]!,
         cantReachComputerMessage(label),
       );
@@ -1152,6 +1328,7 @@ function handleRelayV2Close(environmentId: EnvironmentId, code: number): boolean
       relayOfflineAttempts.set(environmentId, attempt + 1);
       holdRelayEnvironment(
         environmentId,
+        "offline",
         RELAY_OFFLINE_RETRY_MS[Math.min(attempt, RELAY_OFFLINE_RETRY_MS.length - 1)]!,
         `The secure connection to ${label} failed. Threadlines will try again shortly.`,
       );
@@ -1160,9 +1337,13 @@ function handleRelayV2Close(environmentId: EnvironmentId, code: number): boolean
     case RELAY_CLOSE_CODE_REPLACED:
       holdRelayEnvironment(
         environmentId,
+        "replaced",
         Number.POSITIVE_INFINITY,
         `This computer connected to ${label} from another window.`,
       );
+      useSavedEnvironmentRuntimeStore
+        .getState()
+        .patch(environmentId, { replacedByAnotherWindow: true, waitingToReconnect: false });
       return true;
     default:
       return false;
@@ -1683,6 +1864,15 @@ function createSavedEnvironmentClient(
           if (isSecureRelay) {
             relayOfflineAttempts.delete(environmentId);
             setRuntimeConnected(environmentId);
+            // Refresh direct routes after in-session reconnects too so new
+            // LAN/Tailscale routes take effect without a full reload.
+            const liveClient = currentSavedEnvironmentClients.get(environmentId);
+            if (liveClient === client) {
+              void liveClient.relay
+                .directRoutes()
+                .then(({ routes }) => saveDirectRoutes(environmentId, routes))
+                .catch(() => undefined);
+            }
             return;
           }
           // The relay accepts device sockets whether or not the desktop is
@@ -1764,11 +1954,33 @@ function createSavedEnvironmentClient(
         ? {
             preservePath: true,
             openTimeoutMs: SECURE_OPEN_TIMEOUT_MS,
-            secureSocket: (socketUrl) =>
+            // Cellular uplinks and multi-chunk encrypted transfers can delay a
+            // pong beyond the 5 s local default; keep pings every 5 s while
+            // allowing 25 s before dropping the socket.
+            pingIntervalMs: 5_000,
+            pingTimeoutMs: 25_000,
+            secureSocket: (socketUrl, hooks) =>
               new SecureRelaySocket(socketUrl, {
                 resolveTarget: () => resolveSecureRelayTarget(environmentId),
-                onRoute: (route) =>
-                  useSavedEnvironmentRuntimeStore.getState().patch(environmentId, { route }),
+                onRoute: (route) => {
+                  useSavedEnvironmentRuntimeStore.getState().patch(environmentId, { route });
+                  if (route === "relay") {
+                    if (relayDirectUpgradePending.delete(environmentId)) {
+                      // An upgrade reconnect landed back on relay: stop
+                      // interrupting the session until the network or routes
+                      // change.
+                      relayDirectUpgradeSuppressed.add(environmentId);
+                      clearRelayDirectUpgradeProbe(environmentId);
+                    } else {
+                      scheduleRelayDirectUpgradeProbe(environmentId);
+                    }
+                  } else {
+                    relayDirectUpgradePending.delete(environmentId);
+                    relayDirectUpgradeSuppressed.delete(environmentId);
+                    clearRelayDirectUpgradeProbe(environmentId);
+                  }
+                },
+                onHostActivity: hooks.onHostActivity,
               }),
           }
         : isRelay
@@ -1807,9 +2019,11 @@ async function refreshSavedEnvironmentMetadata(
   }
 
   if (record.relay) {
+    const existingConfig =
+      useSavedEnvironmentRuntimeStore.getState().byId[record.environmentId]?.serverConfig ?? null;
     const serverConfig = streamedOrFetched(
       record.environmentId,
-      configHint ?? (await client.server.getConfig()),
+      configHint ?? existingConfig ?? (await client.server.getConfig()),
     );
     useSavedEnvironmentRuntimeStore.getState().patch(record.environmentId, {
       authState: "authenticated",
@@ -1824,7 +2038,14 @@ async function refreshSavedEnvironmentMetadata(
       // servers don't have this; their computers just stay on the relay.
       void client.relay
         .directRoutes()
-        .then(({ routes }) => saveDirectRoutes(record.environmentId, routes))
+        .then(async ({ routes }) => {
+          await saveDirectRoutes(record.environmentId, routes);
+          if (
+            useSavedEnvironmentRuntimeStore.getState().byId[record.environmentId]?.route === "relay"
+          ) {
+            scheduleRelayDirectUpgradeProbe(record.environmentId);
+          }
+        })
         .catch(() => undefined);
     }
     useSavedEnvironmentRegistryStore
@@ -1935,6 +2156,7 @@ async function ensureSavedEnvironmentConnection(
 
   const pendingEntry: PendingSavedEnvironmentConnection = {
     cancelled: false,
+    disposeInFlight: null,
     promise: Promise.resolve().then(async () => {
       let activeRecord = record;
       let roleHint = options?.role ?? null;
@@ -2037,6 +2259,21 @@ async function ensureSavedEnvironmentConnection(
         },
         ...createEnvironmentConnectionHandlers(),
       });
+      let disposedInFlight = false;
+      const disposeConnectionOnce = () => {
+        if (disposedInFlight) {
+          return Promise.resolve();
+        }
+        disposedInFlight = true;
+        return connection.dispose().catch(() => undefined);
+      };
+      pendingEntry.disposeInFlight = () => {
+        void disposeConnectionOnce();
+      };
+      if (pendingEntry.cancelled) {
+        await disposeConnectionOnce();
+        throw new SavedEnvironmentConnectionCancelledError(activeRecord.environmentId);
+      }
 
       try {
         try {
@@ -2073,7 +2310,7 @@ async function ensureSavedEnvironmentConnection(
           activeRecord = issued.record;
           bearerToken = issued.bearerToken;
           roleHint = issued.role;
-          await connection.dispose().catch(() => undefined);
+          await disposeConnectionOnce();
           pendingSavedEnvironmentConnections.delete(activeRecord.environmentId);
           return await ensureSavedEnvironmentConnection(activeRecord, {
             bearerToken,
@@ -2085,9 +2322,10 @@ async function ensureSavedEnvironmentConnection(
           pendingEntry.cancelled ||
           pendingSavedEnvironmentConnections.get(activeRecord.environmentId) !== pendingEntry
         ) {
-          await connection.dispose().catch(() => undefined);
+          await disposeConnectionOnce();
           throw new SavedEnvironmentConnectionCancelledError(activeRecord.environmentId);
         }
+        pendingEntry.disposeInFlight = null;
         registerConnection(connection);
         return connection;
       } catch (error) {
@@ -2103,7 +2341,7 @@ async function ensureSavedEnvironmentConnection(
           environmentConnections.get(activeRecord.environmentId) === connection &&
           (await removeConnection(activeRecord.environmentId).catch(() => false));
         if (!removed) {
-          await connection.dispose().catch(() => undefined);
+          await disposeConnectionOnce();
         }
         // Disconnected while this attempt was out or cleaning up, so its
         // failure no longer says anything about the computer.
@@ -2127,13 +2365,48 @@ async function syncSavedEnvironmentConnections(
   records: ReadonlyArray<SavedEnvironmentRecord>,
 ): Promise<void> {
   const expectedEnvironmentIds = new Set(records.map((record) => record.environmentId));
+  for (const environmentId of Array.from(knownRelayDeviceIds.keys())) {
+    if (!expectedEnvironmentIds.has(environmentId)) {
+      knownRelayDeviceIds.delete(environmentId);
+    }
+  }
   const staleEnvironmentIds = [...environmentConnections.values()]
     .filter((connection) => connection.kind === "saved")
     .map((connection) => connection.environmentId)
     .filter((environmentId) => !expectedEnvironmentIds.has(environmentId));
 
+  // If another tab re-paired a v2 relay computer with a new deviceId, lift any
+  // old hold / auth-expired state and drop the old connection so this tab
+  // connects immediately with the new pairing.
+  const repairedEnvironmentIds: Array<EnvironmentId> = [];
+  for (const record of records) {
+    if (record.relay && "version" in record.relay && record.relay.version === 2) {
+      if (isPendingRelayJoin(record)) continue;
+      const previousDeviceId = knownRelayDeviceIds.get(record.environmentId);
+      knownRelayDeviceIds.set(record.environmentId, record.relay.deviceId);
+      if (previousDeviceId !== undefined && previousDeviceId !== record.relay.deviceId) {
+        clearRelayHold(record.environmentId);
+        relayOfflineAttempts.delete(record.environmentId);
+        relayDirectUpgradeSuppressed.delete(record.environmentId);
+        relayDirectUpgradePending.delete(record.environmentId);
+        stopWaitingForUnreachableSavedEnvironment(record.environmentId);
+        liftUserDisconnect(record.environmentId);
+        useSavedEnvironmentRuntimeStore.getState().patch(record.environmentId, {
+          authState: "unknown",
+          replacedByAnotherWindow: false,
+          waitingToReconnect: false,
+          lastError: null,
+          lastErrorAt: null,
+        });
+        repairedEnvironmentIds.push(record.environmentId);
+      }
+    }
+  }
+
   await Promise.all(
-    staleEnvironmentIds.map((environmentId) => disconnectSavedEnvironment(environmentId)),
+    [...staleEnvironmentIds, ...repairedEnvironmentIds].map((environmentId) =>
+      disconnectSavedEnvironment(environmentId),
+    ),
   );
   await Promise.all(
     records
@@ -2142,7 +2415,9 @@ async function syncSavedEnvironmentConnections(
           !isPendingRelayJoin(record) &&
           !isRelayHeld(record.environmentId) &&
           !unreachableSavedEnvironments.has(record.environmentId) &&
-          !isDisconnectedByUser(record.environmentId),
+          !isDisconnectedByUser(record.environmentId) &&
+          useSavedEnvironmentRuntimeStore.getState().byId[record.environmentId]?.authState !==
+            "requires-auth",
       )
       .map((record) =>
         ensureSavedEnvironmentConnection(record).catch((error: unknown) =>
@@ -2157,19 +2432,77 @@ function stopActiveService() {
   activeService = null;
 }
 
-function reconnectEnvironmentConnectionsAfterBrowserResume(reason: string): void {
+function wakeHeldRelayEnvironments(reason: "resume" | "online", hiddenDurationMs: number): void {
   const now = Date.now();
-  if (now - lastBrowserResumeReconnectAt < BROWSER_RESUME_RECONNECT_COOLDOWN_MS) {
+  for (const [environmentId, hold] of Array.from(relayHolds.entries())) {
+    if (!getSavedEnvironmentRecord(environmentId) || isDisconnectedByUser(environmentId)) {
+      continue;
+    }
+    if (hold.kind === "access-removed" || hold.kind === "replaced") {
+      continue;
+    }
+    if (hold.kind === "limit") {
+      // Relay quota or busy holds keep the relay closed, but a network change
+      // or resume may have brought a direct LAN/Tailscale route into reach.
+      probeHeldRelayDirectRoutes(environmentId, hold);
+      continue;
+    }
+    // Offline holds: wake immediately on network recovery, once a frozen iOS
+    // timer has already expired, or after returning from backgrounding.
+    if (
+      reason === "online" ||
+      hold.until <= now ||
+      hiddenDurationMs >= RELAY_RESUME_WAKE_MIN_HIDDEN_MS
+    ) {
+      relayOfflineAttempts.delete(environmentId);
+      clearRelayHold(environmentId);
+      void reconnectSavedEnvironment(environmentId).catch(() => undefined);
+    }
+  }
+}
+
+function reconnectEnvironmentConnectionsAfterBrowserResume(
+  reason: string,
+  hiddenDurationMs = 0,
+): void {
+  const now = Date.now();
+  const isOnlineEvent = reason === "online";
+  if (!isOnlineEvent && now - lastBrowserResumeReconnectAt < BROWSER_RESUME_RECONNECT_COOLDOWN_MS) {
     return;
   }
   checkUnreachableSavedEnvironmentsNow();
+  wakeHeldRelayEnvironments(isOnlineEvent ? "online" : "resume", hiddenDurationMs);
+  if (isOnlineEvent) {
+    relayDirectUpgradeSuppressed.clear();
+  }
 
   for (const connection of environmentConnections.values()) {
     if (connection.client.isHeartbeatFresh()) {
+      // Even when the edge heartbeat looks fresh (for example a short iOS
+      // switch or Wi-Fi/cellular handoff), gently probe encrypted host
+      // liveness and check whether a direct route is now available.
+      connection.client.probeHostLiveness?.(10_000);
+      if (isOnlineEvent && connection.kind === "saved") {
+        runRelayDirectUpgradeProbe(connection.environmentId);
+      }
+      continue;
+    }
+    // WebSocketConnectionCoordinator already reconnects a non-connected primary
+    // on `online`; only reconnect primary here when its phase still reads
+    // "connected" with a stale heartbeat.
+    if (
+      isOnlineEvent &&
+      connection.kind === "primary" &&
+      getWsConnectionStatus().phase !== "connected"
+    ) {
       continue;
     }
     lastBrowserResumeReconnectAt = now;
-    void connection.reconnect().catch((error) => {
+    const reconnectPromise =
+      connection.kind === "saved"
+        ? reconnectSavedEnvironment(connection.environmentId)
+        : connection.reconnect();
+    void reconnectPromise.catch((error) => {
       console.warn("Environment reconnect after browser resume failed", {
         environmentId: connection.environmentId,
         reason,
@@ -2190,20 +2523,28 @@ function subscribeBrowserResumeReconnects(): () => void {
       return;
     }
     if (document.visibilityState === "visible" && lastBrowserHiddenAt !== null) {
+      const hiddenDurationMs = Math.max(0, Date.now() - lastBrowserHiddenAt);
       lastBrowserHiddenAt = null;
-      reconnectEnvironmentConnectionsAfterBrowserResume("visibilitychange");
+      reconnectEnvironmentConnectionsAfterBrowserResume("visibilitychange", hiddenDurationMs);
     }
   };
 
   const handlePageShow = (event: PageTransitionEvent) => {
     if (event.persisted || lastBrowserHiddenAt !== null) {
+      const hiddenDurationMs =
+        lastBrowserHiddenAt !== null
+          ? Math.max(0, Date.now() - lastBrowserHiddenAt)
+          : RELAY_RESUME_WAKE_MIN_HIDDEN_MS;
       lastBrowserHiddenAt = null;
-      reconnectEnvironmentConnectionsAfterBrowserResume("pageshow");
+      reconnectEnvironmentConnectionsAfterBrowserResume("pageshow", hiddenDurationMs);
     }
   };
 
-  // Back on a network: a computer that was out of reach may answer now.
-  const handleOnline = () => checkUnreachableSavedEnvironmentsNow();
+  // Back on a network (or switched Wi-Fi <-> cellular): wake unreachable direct
+  // and held relay computers, verify active sockets, and check direct upgrades.
+  const handleOnline = () => {
+    reconnectEnvironmentConnectionsAfterBrowserResume("online", RELAY_RESUME_WAKE_MIN_HIDDEN_MS);
+  };
 
   document.addEventListener("visibilitychange", handleVisibilityChange);
   window.addEventListener("pageshow", handlePageShow);
@@ -2263,11 +2604,13 @@ export function readBackendEnvironmentConnection(): EnvironmentConnection | null
 export async function disconnectSavedEnvironment(environmentId: EnvironmentId): Promise<void> {
   const wasWaiting = unreachableSavedEnvironments.has(environmentId);
   stopWaitingForUnreachableSavedEnvironment(environmentId);
+  clearRelayDirectUpgradeProbe(environmentId);
   const record = getSavedEnvironmentRecord(environmentId);
   const pendingConnection = pendingSavedEnvironmentConnections.get(environmentId);
   if (pendingConnection) {
     pendingConnection.cancelled = true;
     pendingSavedEnvironmentConnections.delete(environmentId);
+    pendingConnection.disposeInFlight?.();
   }
   const connection = environmentConnections.get(environmentId);
 
@@ -2315,6 +2658,7 @@ export async function reconnectSavedEnvironment(environmentId: EnvironmentId): P
   }
   liftUserDisconnect(environmentId);
   clearRelayHold(environmentId);
+  relayDirectUpgradeSuppressed.delete(environmentId);
 
   const connection = environmentConnections.get(environmentId);
   if (!connection) {
@@ -2637,6 +2981,9 @@ export function startEnvironmentConnectionService(
       for (const environmentId of [...relayHolds.keys()]) {
         clearRelayHold(environmentId);
       }
+      for (const environmentId of [...relayDirectUpgradeProbes.keys()]) {
+        clearRelayDirectUpgradeProbe(environmentId);
+      }
     },
   };
 
@@ -2656,7 +3003,14 @@ export async function resetEnvironmentServiceForTests(): Promise<void> {
   for (const environmentId of [...relayHolds.keys()]) {
     clearRelayHold(environmentId);
   }
+  for (const environmentId of [...relayDirectUpgradeProbes.keys()]) {
+    clearRelayDirectUpgradeProbe(environmentId);
+  }
   relayOfflineAttempts.clear();
+  relayDirectUpgradeInFlight.clear();
+  relayDirectUpgradePending.clear();
+  relayDirectUpgradeSuppressed.clear();
+  knownRelayDeviceIds.clear();
   lastBrowserHiddenAt = null;
   lastBrowserResumeReconnectAt = Number.NEGATIVE_INFINITY;
   lastAppliedProjectionVersionByEnvironment.clear();

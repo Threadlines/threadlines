@@ -1900,4 +1900,210 @@ describe("WsTransport.requestWithReconnectRetry", () => {
     await expect(requestPromise).rejects.toBeInstanceOf(TransportRequestRetriesExhaustedError);
     await transport.dispose();
   });
+
+  it("resets protocol reconnect backoff after a socket opens instead of staying stuck at 30s", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const transport = createTransport("ws://localhost:3020");
+
+    // Fail 6 consecutive opens to push backoff toward its 30s ceiling, then succeed.
+    const waitForNextSocket = async (expectedCount: number) => {
+      for (let waited = 0; sockets.length < expectedCount && waited < 40_000; waited += 500) {
+        await vi.advanceTimersByTimeAsync(500);
+      }
+      expect(sockets.length).toBeGreaterThanOrEqual(expectedCount);
+    };
+    for (let attempt = 1; attempt <= 6; attempt += 1) {
+      await waitForNextSocket(attempt);
+      getSocket().close(1006, "offline");
+    }
+
+    await waitForNextSocket(7);
+    const connectedSocket = getSocket();
+    connectedSocket.open();
+    const countAtOpen = sockets.length;
+
+    // After a real open, a fresh drop must reconnect near the 500ms base delay, not 30s.
+    connectedSocket.close(1006, "dropped after open");
+    await vi.advanceTimersByTimeAsync(1_200);
+    expect(sockets.length).toBeGreaterThan(countAtOpen);
+
+    await transport.dispose();
+  }, 10_000);
+
+  it("re-subscribes immediately without failure backoff after an explicit transport.reconnect()", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const transport = createTransport("ws://localhost:3020");
+    await waitFor(() => {
+      expect(sockets).toHaveLength(1);
+    });
+    const firstSocket = getSocket();
+    firstSocket.open();
+
+    const onResubscribe = vi.fn();
+    const unsubscribe = transport.subscribe(
+      (client) => client[WS_METHODS.subscribeServerLifecycle]({}),
+      () => undefined,
+      { onResubscribe },
+    );
+
+    await waitFor(() => {
+      expect(firstSocket.sent.length).toBeGreaterThanOrEqual(1);
+    });
+    const initialSub = JSON.parse(firstSocket.sent[0] ?? "{}") as { id: string };
+    firstSocket.serverMessage(
+      JSON.stringify({
+        _tag: "Chunk",
+        requestId: initialSub.id,
+        values: [
+          {
+            version: 1,
+            sequence: 1,
+            type: "welcome",
+            payload: {
+              environment: {
+                environmentId: "environment-local",
+                label: "Local environment",
+                platform: { os: "darwin", arch: "arm64" },
+                serverVersion: "0.0.0-test",
+                capabilities: { repositoryIdentity: true },
+              },
+              cwd: "/tmp/workspace",
+              projectName: "workspace",
+            },
+          },
+        ],
+      }),
+    );
+    await vi.advanceTimersByTimeAsync(25);
+
+    // Repeated explicit reconnects should cancel streams as intentional swaps
+    // and resubscribe promptly instead of accumulating exponential backoff.
+    for (let swap = 0; swap < 4; swap += 1) {
+      const before = sockets.length;
+      const reconnectPromise = transport.reconnect();
+      await waitFor(() => {
+        expect(sockets.length).toBeGreaterThan(before);
+      });
+      getSocket().open();
+      await reconnectPromise;
+    }
+
+    await waitFor(() => {
+      const latest = getSocket();
+      expect(
+        latest.sent.some((raw) => {
+          const parsed = JSON.parse(raw) as { tag?: string };
+          return parsed.tag === WS_METHODS.subscribeServerLifecycle;
+        }),
+      ).toBe(true);
+    }, 1_000);
+    expect(onResubscribe).toHaveBeenCalledTimes(4);
+
+    unsubscribe();
+    await transport.dispose();
+  }, 10_000);
+
+  it("rejects requestStream with TransportRequestLostError when the socket drops mid-stream", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const transport = createTransport("ws://localhost:3020");
+    await waitFor(() => {
+      expect(sockets).toHaveLength(1);
+    });
+    const firstSocket = getSocket();
+    firstSocket.open();
+
+    const streamPromise = transport.requestStream(
+      (client) => client[WS_METHODS.subscribeServerLifecycle]({}),
+      () => undefined,
+    );
+    await waitFor(() => {
+      expect(firstSocket.sent).toHaveLength(1);
+    });
+
+    // No pong comes back; the heartbeat timeout must fail the in-flight stream
+    // with TransportRequestLostError instead of leaving callers hanging forever.
+    const failure = expect(streamPromise).rejects.toBeInstanceOf(TransportRequestLostError);
+    await vi.advanceTimersByTimeAsync(11_000);
+    await failure;
+
+    await transport.dispose();
+  }, 5_000);
+
+  it("keeps secondary transports out of primary slow-RPC ack tracking", async () => {
+    setSlowRpcAckThresholdMsForTests(25);
+    const primary = createTransport("ws://localhost:3020");
+    const secondary = createTransport("ws://localhost:3021", {
+      reportsAppConnection: false,
+    });
+
+    const primaryReq = primary.request((client) =>
+      client[WS_METHODS.serverUpsertKeybinding](KEYBINDING_INPUT),
+    );
+    await waitFor(() => {
+      expect(sockets).toHaveLength(2);
+    });
+    const [primarySocket, secondarySocket] = sockets as [MockWebSocket, MockWebSocket];
+    primarySocket.open();
+    secondarySocket.open();
+
+    await waitFor(() => {
+      expect(primarySocket.sent).toHaveLength(1);
+    });
+    await waitFor(() => {
+      expect(getSlowRpcAckRequests()).toHaveLength(1);
+    });
+
+    // Reconnecting a secondary computer must not clear the primary computer's slow RPC alert.
+    const reconnectSecondary = secondary.reconnect();
+    await waitFor(() => {
+      expect(sockets.length).toBeGreaterThan(2);
+    });
+    getSocket().open();
+    await reconnectSecondary;
+
+    expect(getSlowRpcAckRequests()).toHaveLength(1);
+
+    const requestMessage = JSON.parse(primarySocket.sent[0] ?? "{}") as { id: string };
+    primarySocket.serverMessage(
+      JSON.stringify({
+        _tag: "Exit",
+        requestId: requestMessage.id,
+        exit: { _tag: "Success", value: KEYBINDING_RESULT },
+      }),
+    );
+    await expect(primaryReq).resolves.toEqual(KEYBINDING_RESULT);
+    await secondary.dispose();
+    await primary.dispose();
+  }, 5_000);
+
+  it("preserves fast close events on the replacement session while reconnect closes the previous session", async () => {
+    const onClose = vi.fn();
+    const transport = createTransport("ws://localhost:3020", {
+      reportsAppConnection: false,
+      onClose,
+    });
+    await waitFor(() => {
+      expect(sockets).toHaveLength(1);
+    });
+    const firstSocket = getSocket();
+    firstSocket.open();
+
+    // Closing the old socket during reconnect must not suppress a fast close on
+    // the new replacement socket (e.g. relay 4006 Host offline).
+    const reconnectPromise = transport.reconnect();
+    await waitFor(() => {
+      expect(sockets).toHaveLength(2);
+    });
+    const secondSocket = getSocket();
+    secondSocket.close(4006, "Host offline.");
+
+    await reconnectPromise.catch(() => undefined);
+    await waitFor(() => {
+      expect(onClose).toHaveBeenCalledWith(
+        expect.objectContaining({ code: 4006, reason: "Host offline." }),
+        { intentional: false },
+      );
+    });
+    await transport.dispose();
+  });
 });

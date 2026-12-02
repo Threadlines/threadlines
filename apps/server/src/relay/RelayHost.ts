@@ -80,7 +80,7 @@ import {
   type RelayInvitePurpose,
   type RelayPairingRow,
 } from "./RelayDeviceRepository.ts";
-import { computeDirectOrigins, computeDirectRoutes } from "./directRoutes.ts";
+import { computeDirectOrigins, computeDirectRoutes, resolveOriginPort } from "./directRoutes.ts";
 import { RelayHooks } from "./RelayHooks.ts";
 import { RelayHostLink, RelayRegisterError } from "./RelayHostLink.ts";
 import { makeRelayHooks, RelayHookRegisterError, type RelayHooksClient } from "./RelayHooksLive.ts";
@@ -1334,8 +1334,8 @@ const make = Effect.gen(function* () {
     Effect.gen(function* () {
       const row = yield* repo.getDeviceBySession(sessionId);
       if (Option.isNone(row) || row.value.state !== "active" || !localOrigin) return [];
-      const port = Number(new URL(localOrigin).port);
-      if (!Number.isInteger(port) || port <= 0) return [];
+      const port = resolveOriginPort(localOrigin);
+      if (port === null) return [];
       return computeDirectRoutes({
         bindHost: config.host,
         port,
@@ -1417,9 +1417,9 @@ const make = Effect.gen(function* () {
       const made = yield* makeInvite("computer-link", joinerEnvironmentId);
       // The control socket has to be up to hear the claim.
       yield* ensureControl;
-      const port = localOrigin ? Number(new URL(localOrigin).port) : Number.NaN;
+      const port = localOrigin ? resolveOriginPort(localOrigin) : null;
       const directOrigins =
-        Number.isInteger(port) && port > 0
+        port !== null
           ? computeDirectOrigins({
               bindHost: config.host,
               port,

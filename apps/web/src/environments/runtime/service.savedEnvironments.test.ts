@@ -19,7 +19,13 @@ const mockRemoveSavedEnvironmentBearerToken = vi.fn();
 
 interface CapturedTransport {
   readonly url: () => Promise<string>;
-  readonly handlers: { readonly onError: (message: string) => void };
+  readonly handlers: {
+    readonly onError: (message: string) => void;
+    readonly onClose?: (
+      event: { readonly code: number; readonly reason: string },
+      context: { readonly intentional: boolean },
+    ) => void;
+  };
 }
 const transports: CapturedTransport[] = [];
 
@@ -57,6 +63,7 @@ vi.mock("./catalog", () => ({
   getSavedEnvironmentRecord: mockGetSavedEnvironmentRecord,
   hasSavedEnvironmentRegistryHydrated: vi.fn(() => true),
   listSavedEnvironmentRecords: mockListSavedEnvironmentRecords,
+  persistSavedEnvironmentDirectRoutes: vi.fn(async () => false),
   persistSavedEnvironmentRecord: vi.fn(),
   readSavedEnvironmentBearerToken: mockReadSavedEnvironmentBearerToken,
   removeSavedEnvironmentBearerToken: mockRemoveSavedEnvironmentBearerToken,
@@ -251,6 +258,9 @@ function createClient() {
       init: vi.fn(async () => undefined),
       resolvePullRequest: vi.fn(async () => undefined),
       preparePullRequestThread: vi.fn(async () => undefined),
+    },
+    relay: {
+      directRoutes: vi.fn(async () => ({ routes: [] })),
     },
   };
 }
@@ -750,6 +760,93 @@ describe("saved environment startup", () => {
     await reconnectSavedEnvironment(savedRecord.environmentId);
     expect(readEnvironmentConnection(savedRecord.environmentId)).not.toBeNull();
     expect(savedEnvironmentRuntimeById[savedRecord.environmentId]?.disconnectedByUser).toBe(false);
+    stop();
+  });
+
+  it("preserves relay v2 terminal and quota holds against follow-up NO_ROUTE, and wakes offline holds when host is online", async () => {
+    const relayRecord = {
+      ...savedRecord,
+      wsBaseUrl: "wss://relay.example.test/v2/hosts/host-1/connect",
+      relay: {
+        version: 2 as const,
+        relayOrigin: "https://relay.example.test",
+        hostId: "host-1",
+        deviceId: "device-1",
+        hostPublicKey: "pk-1",
+      },
+    };
+    mockListSavedEnvironmentRecords.mockReturnValue([relayRecord]);
+    mockGetSavedEnvironmentRecord.mockImplementation((environmentId: EnvironmentId) =>
+      environmentId === relayRecord.environmentId ? relayRecord : null,
+    );
+
+    const {
+      startEnvironmentConnectionService,
+      wakeRelayEnvironmentIfHostOnline,
+      markRelayV2AccessRemoved,
+      readEnvironmentConnection,
+    } = await import("./service");
+
+    const stop = startEnvironmentConnectionService(new QueryClient());
+    await vi.advanceTimersByTimeAsync(600);
+    expect(readEnvironmentConnection(relayRecord.environmentId)).not.toBeNull();
+
+    // 4004 DAILY_LIMIT sets a 15-minute quota hold; a subsequent 4103 NO_ROUTE
+    // must not downgrade it into an offline hold.
+    const transport = transports.at(-1);
+    transport?.handlers.onClose?.({ code: 4004, reason: "Daily limit." }, { intentional: false });
+    await vi.advanceTimersByTimeAsync(50);
+    const limitReason = savedEnvironmentRuntimeById[relayRecord.environmentId]?.lastError;
+    expect(String(limitReason)).toContain("allowance");
+
+    transport?.handlers.onClose?.({ code: 4103, reason: "No route." }, { intentional: false });
+    await vi.advanceTimersByTimeAsync(50);
+    expect(savedEnvironmentRuntimeById[relayRecord.environmentId]?.lastError).toBe(limitReason);
+
+    // 4001 REPLACED sets replacedByAnotherWindow without waitingToReconnect.
+    transport?.handlers.onClose?.({ code: 4001, reason: "Replaced." }, { intentional: false });
+    await vi.advanceTimersByTimeAsync(50);
+    expect(savedEnvironmentRuntimeById[relayRecord.environmentId]).toMatchObject({
+      replacedByAnotherWindow: true,
+      waitingToReconnect: false,
+    });
+
+    // 4006 HOST_OFFLINE enters an offline hold; wakeRelayEnvironmentIfHostOnline
+    // clears it and reconnects right away without waiting for backoff.
+    transport?.handlers.onClose?.({ code: 4006, reason: "Host offline." }, { intentional: false });
+    await vi.advanceTimersByTimeAsync(50);
+    expect(savedEnvironmentRuntimeById[relayRecord.environmentId]?.waitingToReconnect).toBe(true);
+    expect(readEnvironmentConnection(relayRecord.environmentId)).toBeNull();
+
+    wakeRelayEnvironmentIfHostOnline(relayRecord.environmentId);
+    await vi.advanceTimersByTimeAsync(600);
+    expect(readEnvironmentConnection(relayRecord.environmentId)).not.toBeNull();
+
+    // markRelayV2AccessRemoved transitions into terminal requires-auth state.
+    markRelayV2AccessRemoved(relayRecord.environmentId);
+    await vi.advanceTimersByTimeAsync(50);
+    expect(savedEnvironmentRuntimeById[relayRecord.environmentId]).toMatchObject({
+      authState: "requires-auth",
+      waitingToReconnect: false,
+    });
+    expect(readEnvironmentConnection(relayRecord.environmentId)).toBeNull();
+
+    // When another tab re-pairs the computer with a new deviceId, the stale
+    // revocation hold and requires-auth state lift and this tab reconnects.
+    const repairedRecord = {
+      ...relayRecord,
+      relay: { ...relayRecord.relay, deviceId: "device-2" },
+    };
+    mockListSavedEnvironmentRecords.mockReturnValue([repairedRecord]);
+    mockGetSavedEnvironmentRecord.mockImplementation((environmentId: EnvironmentId) =>
+      environmentId === repairedRecord.environmentId ? repairedRecord : null,
+    );
+    mockSavedEnvironmentRegistrySubscribe.mock.calls[0]?.[0]?.();
+    await vi.advanceTimersByTimeAsync(600);
+    expect(readEnvironmentConnection(repairedRecord.environmentId)).not.toBeNull();
+    expect(savedEnvironmentRuntimeById[repairedRecord.environmentId]?.authState).toBe(
+      "authenticated",
+    );
     stop();
   });
 });

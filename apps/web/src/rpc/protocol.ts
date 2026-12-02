@@ -53,10 +53,20 @@ export interface WsProtocolLifecycleHandlers {
   readonly onFirstMessage?: () => void;
   /**
    * Every inbound frame, heartbeat replies included. Any frame proves the
-   * server is still answering; the protocol's own heartbeat counts liveness
-   * the same way.
+   * socket edge is still answering; the protocol's own heartbeat counts
+   * liveness the same way.
    */
   readonly onMessage?: () => void;
+  /**
+   * Authenticated activity from the remote computer itself (never a plaintext
+   * relay edge Pong), used to detect silently dead host pipes.
+   */
+  readonly onHostActivity?: () => void;
+  /**
+   * Gives the transport a handle to the active socket (for example to probe
+   * encrypted host liveness on foreground resume without tearing it down).
+   */
+  readonly onSocketChange?: (socket: WebSocket | null) => void;
   /**
    * The heartbeat found the connection silent. Runs after the protocol has
    * dropped the socket and before it opens a replacement.
@@ -95,6 +105,11 @@ export const makeWsRpcProtocolClient: Effect.Effect<
 > = RpcClient.make(WsRpcGroup);
 export type WsRpcProtocolSocketUrlProvider = string | (() => Promise<string>);
 
+export interface SecureSocketFactoryHooks {
+  /** Called only when an authenticated encrypted record arrives from the host. */
+  readonly onHostActivity: () => void;
+}
+
 export interface WsRpcProtocolOptions {
   readonly preservePath?: boolean;
   readonly protocols?: string | readonly string[];
@@ -109,9 +124,13 @@ export interface WsRpcProtocolOptions {
    * (route choice and handshake) in place of a plain WebSocket. It frames its
    * own messages, so `chunkFrames` and `protocols` don't apply.
    */
-  readonly secureSocket?: (socketUrl: string) => WebSocket;
+  readonly secureSocket?: (socketUrl: string, hooks: SecureSocketFactoryHooks) => WebSocket;
   /** How long to wait for `open`; effect's default is 10 seconds. */
   readonly openTimeoutMs?: number;
+  /** How often the RPC protocol sends a heartbeat ping; effect's default is 5 seconds. */
+  readonly pingIntervalMs?: number;
+  /** How long to wait for a heartbeat reply before dropping the socket; effect's default is 5 seconds. */
+  readonly pingTimeoutMs?: number;
 }
 
 function formatSocketErrorMessage(error: unknown): string {
@@ -152,7 +171,15 @@ function normalizeProtocols(
 type ComposedWsProtocolLifecycleHandlers = Required<
   Pick<
     WsProtocolLifecycleHandlers,
-    "isActive" | "onAttempt" | "onOpen" | "onFirstMessage" | "onMessage" | "onError" | "onClose"
+    | "isActive"
+    | "onAttempt"
+    | "onOpen"
+    | "onFirstMessage"
+    | "onMessage"
+    | "onHostActivity"
+    | "onSocketChange"
+    | "onError"
+    | "onClose"
   >
 >;
 
@@ -174,12 +201,18 @@ function defaultLifecycleHandlers(
     },
     onFirstMessage: () => undefined,
     onMessage: () => undefined,
+    onHostActivity: () => undefined,
+    onSocketChange: () => undefined,
     onError: (message) => {
-      clearAllTrackedRpcRequests();
-      if (reports) recordWsConnectionErrored(message, resolveConnectionMetadata(handlers));
+      if (reports) {
+        clearAllTrackedRpcRequests();
+        recordWsConnectionErrored(message, resolveConnectionMetadata(handlers));
+      }
     },
     onClose: (details, context) => {
-      clearAllTrackedRpcRequests();
+      if (reports) {
+        clearAllTrackedRpcRequests();
+      }
       if (context.intentional || !reports) {
         return;
       }
@@ -221,6 +254,18 @@ function composeLifecycleHandlers(
         return;
       }
       handlers?.onMessage?.();
+    },
+    onHostActivity: () => {
+      if (!isActive()) {
+        return;
+      }
+      handlers?.onHostActivity?.();
+    },
+    onSocketChange: (socket) => {
+      if (!isActive() && socket !== null) {
+        return;
+      }
+      handlers?.onSocketChange?.(socket);
     },
     onError: (message) => {
       if (!isActive()) {
@@ -276,18 +321,30 @@ export function createWsRpcProtocolLayer(
         )
       : Effect.succeed(resolveWsRpcSocketUrl(url, options));
 
+  const reports = reportsAppConnection(handlers);
+  let reconnectAttempt = 0;
+  let currentSocket: WebSocket | null = null;
+
   const openSocket = (socketUrl: string) => {
     lifecycle.onAttempt(socketUrl);
+    const usesSecureSocket = options?.secureSocket !== undefined;
     const socket = options?.secureSocket
-      ? options.secureSocket(socketUrl)
+      ? options.secureSocket(socketUrl, {
+          onHostActivity: () => {
+            lifecycle.onHostActivity();
+          },
+        })
       : new globalThis.WebSocket(socketUrl, normalizeProtocols(options?.protocols));
-    if (options?.chunkFrames && !options.secureSocket) {
+    if (options?.chunkFrames && !usesSecureSocket) {
       applyRelayFrameChunking(socket);
     }
+    currentSocket = socket;
+    lifecycle.onSocketChange(socket);
 
     socket.addEventListener(
       "open",
       () => {
+        reconnectAttempt = 0;
         lifecycle.onOpen();
       },
       { once: true },
@@ -297,6 +354,9 @@ export function createWsRpcProtocolLayer(
     let sawFirstMessage = false;
     socket.addEventListener("message", () => {
       lifecycle.onMessage();
+      if (!usesSecureSocket) {
+        lifecycle.onHostActivity();
+      }
       if (sawFirstMessage) {
         return;
       }
@@ -313,6 +373,10 @@ export function createWsRpcProtocolLayer(
     socket.addEventListener(
       "close",
       (event) => {
+        if (currentSocket === socket) {
+          currentSocket = null;
+          lifecycle.onSocketChange(null);
+        }
         lifecycle.onClose(
           {
             code: event.code,
@@ -332,7 +396,13 @@ export function createWsRpcProtocolLayer(
     Socket.Socket,
     Socket.fromWebSocket(
       Effect.acquireRelease(Effect.map(resolvedUrl, openSocket), (socket) =>
-        Effect.sync(() => socket.close(1000)),
+        Effect.sync(() => {
+          if (currentSocket === socket) {
+            currentSocket = null;
+            lifecycle.onSocketChange(null);
+          }
+          socket.close(1000);
+        }),
       ),
       options?.openTimeoutMs === undefined
         ? undefined
@@ -341,9 +411,19 @@ export function createWsRpcProtocolLayer(
   );
   // Retry forever with capped backoff: giving up permanently meant mobile
   // browsers that dropped the socket while backgrounded came back to a dead
-  // page. The online/visibility handlers reset the loop with a fresh session.
-  const retryPolicy = Schedule.addDelay(Schedule.forever, ({ output: retryCount }) =>
-    Effect.succeed(Duration.millis(getWsReconnectDelayMsForRetry(retryCount))),
+  // page. Reset `reconnectAttempt` on `open` so transient drops later in a
+  // long-lived session don't stay stuck at the 30 s ceiling, and apply small
+  // downward jitter to spread reconnect bursts.
+  const retryPolicy = Schedule.addDelay(Schedule.forever, () =>
+    Effect.sync(() => {
+      const baseDelayMs = getWsReconnectDelayMsForRetry(reconnectAttempt);
+      reconnectAttempt += 1;
+      const jitteredDelayMs = Math.max(
+        250,
+        Math.round(baseDelayMs * (0.85 + Math.random() * 0.15)),
+      );
+      return Duration.millis(jitteredDelayMs);
+    }),
   );
   // A heartbeat timeout should fail only the requests in flight on the silent
   // socket, whose answers are lost; WsTransport does that in
@@ -393,13 +473,19 @@ export function createWsRpcProtocolLayer(
       RpcClient.makeProtocolSocket({
         retryPolicy,
         retryTransientErrors: true,
+        ...(options?.pingIntervalMs === undefined
+          ? {}
+          : { pingInterval: Duration.millis(options.pingIntervalMs) }),
+        ...(options?.pingTimeoutMs === undefined
+          ? {}
+          : { pingTimeout: Duration.millis(options.pingTimeoutMs) }),
         onPingTimeout: Effect.sync(() => {
           heldUntilConnected ??= Latch.makeUnsafe(false);
           if (!lifecycle.isActive()) {
             return;
           }
-          clearAllTrackedRpcRequests();
-          if (reportsAppConnection(handlers)) {
+          if (reports) {
+            clearAllTrackedRpcRequests();
             recordWsConnectionErrored(
               "WebSocket heartbeat timed out.",
               resolveConnectionMetadata(handlers),
@@ -417,7 +503,7 @@ export function createWsRpcProtocolLayer(
               return send;
             }
             if (request._tag === "Interrupt") {
-              acknowledgeRpcRequest(String(request.requestId));
+              if (reports) acknowledgeRpcRequest(String(request.requestId));
               return send;
             }
             if (request._tag !== "Request") {
@@ -429,6 +515,9 @@ export function createWsRpcProtocolLayer(
               tag: request.tag,
               stream: STREAM_RPC_TAGS.has(request.tag),
             });
+            if (!reports) {
+              return send;
+            }
             trackRpcRequestSent(id, request.tag);
             // A send the protocol refused never gets an answer to wait for.
             return Effect.onError(send, () => Effect.sync(() => acknowledgeRpcRequest(id)));
@@ -442,13 +531,15 @@ export function createWsRpcProtocolLayer(
               }
               releaseHeld();
             }
-            if (response._tag === "ClientProtocolError" || response._tag === "Defect") {
-              clearAllTrackedRpcRequests();
-            } else if (
-              (response._tag === "Chunk" || response._tag === "Exit") &&
-              lifecycle.isActive()
-            ) {
-              acknowledgeRpcRequest(String(response.requestId));
+            if (reports) {
+              if (response._tag === "ClientProtocolError" || response._tag === "Defect") {
+                clearAllTrackedRpcRequests();
+              } else if (
+                (response._tag === "Chunk" || response._tag === "Exit") &&
+                lifecycle.isActive()
+              ) {
+                acknowledgeRpcRequest(String(response.requestId));
+              }
             }
             return writeResponse(response);
           }),

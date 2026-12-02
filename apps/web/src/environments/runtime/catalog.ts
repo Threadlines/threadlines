@@ -8,6 +8,10 @@ import type {
 } from "@threadlines/contracts";
 import { create } from "zustand";
 
+import {
+  mutateBrowserSavedEnvironmentRegistry,
+  subscribeBrowserSavedEnvironmentRegistry,
+} from "../../clientPersistenceStorage";
 import { ensureLocalApi } from "../../localApi";
 import {
   getPrimaryKnownEnvironment,
@@ -40,6 +44,9 @@ interface SavedEnvironmentRegistryStore extends SavedEnvironmentRegistryState {
 
 let savedEnvironmentRegistryHydrated = false;
 let savedEnvironmentRegistryHydrationPromise: Promise<void> | null = null;
+let unsubscribeCrossTabRegistry: (() => void) | null = null;
+let pendingBrowserRegistryMutations = 0;
+let browserRegistryGeneration = 0;
 
 export function toPersistedSavedEnvironmentRecord(
   record: SavedEnvironmentRecord,
@@ -62,6 +69,15 @@ function valuesOfSavedEnvironmentRegistry(
   return Object.values(byId) as ReadonlyArray<SavedEnvironmentRecord>;
 }
 
+function usesBrowserLocalStoragePersistence(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    window.desktopBridge === undefined &&
+    window.nativeApi === undefined &&
+    typeof window.localStorage !== "undefined"
+  );
+}
+
 function persistSavedEnvironmentRegistryState(
   byId: Record<EnvironmentId, SavedEnvironmentRecord>,
 ): void {
@@ -78,6 +94,82 @@ function persistSavedEnvironmentRegistryState(
   } catch (error) {
     console.error("[SAVED_ENVIRONMENTS] persist failed", error);
   }
+}
+
+function sameSavedEnvironmentRecord(
+  left: SavedEnvironmentRecord,
+  right: PersistedSavedEnvironmentRecord,
+): boolean {
+  return (
+    left.environmentId === right.environmentId &&
+    left.label === right.label &&
+    left.httpBaseUrl === right.httpBaseUrl &&
+    left.wsBaseUrl === right.wsBaseUrl &&
+    left.createdAt === right.createdAt &&
+    left.lastConnectedAt === right.lastConnectedAt &&
+    JSON.stringify(left.desktopSsh ?? null) === JSON.stringify(right.desktopSsh ?? null) &&
+    JSON.stringify(left.relay ?? null) === JSON.stringify(right.relay ?? null)
+  );
+}
+
+function syncStoreFromBrowserRecords(
+  records: ReadonlyArray<PersistedSavedEnvironmentRecord>,
+): void {
+  const currentById = useSavedEnvironmentRegistryStore.getState().byId;
+  const currentKeys = Object.keys(currentById);
+  if (
+    currentKeys.length === records.length &&
+    records.every((record) => {
+      const existing = currentById[record.environmentId];
+      return existing !== undefined && sameSavedEnvironmentRecord(existing, record);
+    })
+  ) {
+    return;
+  }
+  const nextById = Object.fromEntries(
+    records.map((record) => [record.environmentId, record]),
+  ) as Record<EnvironmentId, SavedEnvironmentRecord>;
+  useSavedEnvironmentRegistryStore.setState({ byId: nextById });
+}
+
+function persistBrowserRegistryMutation(
+  mutate: Parameters<typeof mutateBrowserSavedEnvironmentRegistry>[0],
+  fallbackById: Record<EnvironmentId, SavedEnvironmentRecord>,
+): void {
+  if (!usesBrowserLocalStoragePersistence()) {
+    persistSavedEnvironmentRegistryState(fallbackById);
+    return;
+  }
+  const generation = browserRegistryGeneration;
+  pendingBrowserRegistryMutations += 1;
+  void mutateBrowserSavedEnvironmentRegistry(mutate)
+    .then((records) => {
+      if (generation !== browserRegistryGeneration) return;
+      pendingBrowserRegistryMutations = Math.max(0, pendingBrowserRegistryMutations - 1);
+      if (pendingBrowserRegistryMutations === 0) {
+        syncStoreFromBrowserRecords(records);
+      }
+    })
+    .catch((error) => {
+      if (generation === browserRegistryGeneration) {
+        pendingBrowserRegistryMutations = Math.max(0, pendingBrowserRegistryMutations - 1);
+      }
+      console.error("[SAVED_ENVIRONMENTS] persist failed", error);
+    });
+}
+
+/**
+ * Keeps browser tabs in sync when another tab adds, re-pairs, or removes a
+ * saved computer in localStorage.
+ */
+export function subscribeCrossTabSavedEnvironmentRegistry(): () => void {
+  if (!usesBrowserLocalStoragePersistence()) {
+    return () => undefined;
+  }
+  return subscribeBrowserSavedEnvironmentRegistry((records) => {
+    if (!savedEnvironmentRegistryHydrated || pendingBrowserRegistryMutations > 0) return;
+    syncStoreFromBrowserRecords(records);
+  });
 }
 
 function replaceSavedEnvironmentRegistryState(
@@ -109,6 +201,9 @@ async function hydrateSavedEnvironmentRegistry(): Promise<void> {
       console.error("[SAVED_ENVIRONMENTS] hydrate failed", error);
     } finally {
       savedEnvironmentRegistryHydrated = true;
+      if (unsubscribeCrossTabRegistry === null) {
+        unsubscribeCrossTabRegistry = subscribeCrossTabSavedEnvironmentRegistry();
+      }
     }
   })();
 
@@ -130,13 +225,24 @@ export const useSavedEnvironmentRegistryStore = create<SavedEnvironmentRegistryS
         ...state.byId,
         [record.environmentId]: record,
       };
-      persistSavedEnvironmentRegistryState(byId);
+      const persisted = toPersistedSavedEnvironmentRecord(record);
+      persistBrowserRegistryMutation((current) => {
+        const existing = current.find((entry) => entry.environmentId === record.environmentId);
+        const nextEntry = existing?.bearerToken
+          ? { ...persisted, bearerToken: existing.bearerToken }
+          : persisted;
+        const without = current.filter((entry) => entry.environmentId !== record.environmentId);
+        return [...without, nextEntry];
+      }, byId);
       return { byId };
     }),
   remove: (environmentId) =>
     set((state) => {
       const { [environmentId]: _removed, ...remaining } = state.byId;
-      persistSavedEnvironmentRegistryState(remaining);
+      persistBrowserRegistryMutation(
+        (current) => current.filter((entry) => entry.environmentId !== environmentId),
+        remaining,
+      );
       return {
         byId: remaining,
       };
@@ -154,7 +260,15 @@ export const useSavedEnvironmentRegistryStore = create<SavedEnvironmentRegistryS
           lastConnectedAt: connectedAt,
         },
       };
-      persistSavedEnvironmentRegistryState(byId);
+      persistBrowserRegistryMutation(
+        (current) =>
+          current.map((entry) =>
+            entry.environmentId === environmentId
+              ? { ...entry, lastConnectedAt: connectedAt }
+              : entry,
+          ),
+        byId,
+      );
       return { byId };
     }),
   rename: (environmentId, label) =>
@@ -171,11 +285,17 @@ export const useSavedEnvironmentRegistryStore = create<SavedEnvironmentRegistryS
           label: nextLabel,
         },
       };
-      persistSavedEnvironmentRegistryState(byId);
+      persistBrowserRegistryMutation(
+        (current) =>
+          current.map((entry) =>
+            entry.environmentId === environmentId ? { ...entry, label: nextLabel } : entry,
+          ),
+        byId,
+      );
       return { byId };
     }),
   reset: () => {
-    persistSavedEnvironmentRegistryState({});
+    persistBrowserRegistryMutation(() => [], {});
     set({
       byId: {},
     });
@@ -250,6 +370,10 @@ export function resolveEnvironmentHttpUrl(input: {
 }
 
 export function resetSavedEnvironmentRegistryStoreForTests() {
+  unsubscribeCrossTabRegistry?.();
+  unsubscribeCrossTabRegistry = null;
+  browserRegistryGeneration += 1;
+  pendingBrowserRegistryMutations = 0;
   savedEnvironmentRegistryHydrated = false;
   savedEnvironmentRegistryHydrationPromise = null;
   useSavedEnvironmentRegistryStore.setState({ byId: {} });
@@ -262,6 +386,30 @@ export function resetSavedEnvironmentRegistryStoreForTests() {
  */
 export async function persistSavedEnvironmentRecord(record: SavedEnvironmentRecord): Promise<void> {
   await waitForSavedEnvironmentRegistryHydration();
+  if (usesBrowserLocalStoragePersistence()) {
+    const persisted = toPersistedSavedEnvironmentRecord(record);
+    const generation = browserRegistryGeneration;
+    pendingBrowserRegistryMutations += 1;
+    let records: ReadonlyArray<PersistedSavedEnvironmentRecord>;
+    try {
+      records = await mutateBrowserSavedEnvironmentRegistry((current) => {
+        const existing = current.find((entry) => entry.environmentId === record.environmentId);
+        const nextEntry = existing?.bearerToken
+          ? { ...persisted, bearerToken: existing.bearerToken }
+          : persisted;
+        const without = current.filter((entry) => entry.environmentId !== record.environmentId);
+        return [...without, nextEntry];
+      });
+    } finally {
+      if (generation === browserRegistryGeneration) {
+        pendingBrowserRegistryMutations = Math.max(0, pendingBrowserRegistryMutations - 1);
+      }
+    }
+    if (generation === browserRegistryGeneration && pendingBrowserRegistryMutations === 0) {
+      syncStoreFromBrowserRecords(records);
+    }
+    return;
+  }
   const byId = {
     ...useSavedEnvironmentRegistryStore.getState().byId,
     [record.environmentId]: record,
@@ -270,6 +418,78 @@ export async function persistSavedEnvironmentRecord(record: SavedEnvironmentReco
   await ensureLocalApi().persistence.setSavedEnvironmentRegistry(
     valuesOfSavedEnvironmentRegistry(byId).map((entry) => toPersistedSavedEnvironmentRecord(entry)),
   );
+}
+
+/**
+ * Updates only a v2 relay record's cached direct routes, refusing to overwrite
+ * a newer pairing if another tab re-paired the same computer concurrently.
+ */
+export async function persistSavedEnvironmentDirectRoutes(
+  environmentId: EnvironmentId,
+  expectedDeviceId: string,
+  routes: ReadonlyArray<string>,
+): Promise<boolean> {
+  await waitForSavedEnvironmentRegistryHydration();
+  const routesMatch = (existing: ReadonlyArray<string> | undefined) =>
+    (existing?.length ?? 0) === routes.length &&
+    (existing ?? []).every((route, index) => route === routes[index]);
+
+  if (usesBrowserLocalStoragePersistence()) {
+    const generation = browserRegistryGeneration;
+    pendingBrowserRegistryMutations += 1;
+    let changed = false;
+    let records: ReadonlyArray<PersistedSavedEnvironmentRecord>;
+    try {
+      records = await mutateBrowserSavedEnvironmentRegistry((current) =>
+        current.map((entry) => {
+          if (entry.environmentId !== environmentId) return entry;
+          const relay = entry.relay;
+          if (!relay || !("version" in relay) || relay.version !== 2) return entry;
+          if (relay.deviceId !== expectedDeviceId) return entry;
+          if (routesMatch(relay.directRoutes)) return entry;
+          changed = true;
+          return {
+            ...entry,
+            relay: { ...relay, directRoutes: [...routes] },
+          };
+        }),
+      );
+    } finally {
+      if (generation === browserRegistryGeneration) {
+        pendingBrowserRegistryMutations = Math.max(0, pendingBrowserRegistryMutations - 1);
+      }
+    }
+    if (generation === browserRegistryGeneration && pendingBrowserRegistryMutations === 0) {
+      syncStoreFromBrowserRecords(records);
+    }
+    return changed;
+  }
+
+  const latest = useSavedEnvironmentRegistryStore.getState().byId[environmentId];
+  const relay = latest?.relay;
+  if (
+    !latest ||
+    !relay ||
+    !("version" in relay) ||
+    relay.version !== 2 ||
+    relay.deviceId !== expectedDeviceId ||
+    routesMatch(relay.directRoutes)
+  ) {
+    return false;
+  }
+  const next: SavedEnvironmentRecord = {
+    ...latest,
+    relay: { ...relay, directRoutes: [...routes] },
+  };
+  const byId = {
+    ...useSavedEnvironmentRegistryStore.getState().byId,
+    [environmentId]: next,
+  };
+  await ensureLocalApi().persistence.setSavedEnvironmentRegistry(
+    valuesOfSavedEnvironmentRegistry(byId).map((entry) => toPersistedSavedEnvironmentRecord(entry)),
+  );
+  useSavedEnvironmentRegistryStore.getState().upsert(next);
+  return true;
 }
 
 export async function readSavedEnvironmentBearerToken(
@@ -318,6 +538,8 @@ export interface SavedEnvironmentRuntimeState {
    * connects it as usual.
    */
   readonly disconnectedByUser: boolean;
+  /** Another browser tab or window took over this device's relay connection (`4001`). */
+  readonly replacedByAnotherWindow: boolean;
 }
 
 interface SavedEnvironmentRuntimeStoreState {
@@ -344,6 +566,7 @@ const DEFAULT_SAVED_ENVIRONMENT_RUNTIME_STATE: SavedEnvironmentRuntimeState = Ob
   route: null,
   waitingToReconnect: false,
   disconnectedByUser: false,
+  replacedByAnotherWindow: false,
 });
 
 function createDefaultSavedEnvironmentRuntimeState(): SavedEnvironmentRuntimeState {

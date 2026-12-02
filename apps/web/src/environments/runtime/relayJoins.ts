@@ -359,12 +359,18 @@ function stopWatching(environmentId: EnvironmentId): void {
 async function settle(
   environmentId: EnvironmentId,
   state: RelayRequestState | "failed",
-  message?: string,
+  options?: { readonly message?: string; readonly expectedRequestId?: string },
 ): Promise<void> {
   if (state === "pending") return;
   const record = getSavedEnvironmentRecord(environmentId);
   const link = record ? relayLink(record) : null;
   if (!record || !link?.pendingRequest) return;
+  if (
+    options?.expectedRequestId !== undefined &&
+    link.pendingRequest.requestId !== options.expectedRequestId
+  ) {
+    return;
+  }
   stopWatching(environmentId);
   const pending = link.pendingRequest;
   // An allowed join without the computer's key (or, for codes, without a
@@ -380,7 +386,10 @@ async function settle(
     ...(pending.matchNumber ? { matchNumber: pending.matchNumber } : {}),
     state: finalState,
     ...(finalState === "failed"
-      ? { message: message ?? "This device couldn't confirm it reached the right computer." }
+      ? {
+          message:
+            options?.message ?? "This device couldn't confirm it reached the right computer.",
+        }
       : {}),
   };
   if (finalState === "approved") {
@@ -424,11 +433,10 @@ async function receiveHostNonce(
   if (!record || !link || !pending?.deviceNonce) return "done";
   if (pending.hostNonce !== undefined) {
     if (pending.hostNonce !== received.hostNonce || link.hostPublicKey !== received.hostPublicKey) {
-      await settle(
-        environmentId,
-        "failed",
-        "The computer's answer changed partway. Try a new code.",
-      );
+      await settle(environmentId, "failed", {
+        message: "The computer's answer changed partway. Try a new code.",
+        expectedRequestId: pending.requestId,
+      });
       return "aborted";
     }
     return "reveal";
@@ -445,11 +453,10 @@ async function receiveHostNonce(
     !deviceNonce ||
     !devicePublicKey
   ) {
-    await settle(
-      environmentId,
-      "failed",
-      "The computer's answer didn't make sense. Try a new code.",
-    );
+    await settle(environmentId, "failed", {
+      message: "The computer's answer didn't make sense. Try a new code.",
+      expectedRequestId: pending.requestId,
+    });
     return "aborted";
   }
   const matchNumber = await pairingMatchNumber({
@@ -531,47 +538,95 @@ export function watchPendingJoin(environmentId: EnvironmentId): void {
     return nonceQueue;
   };
 
+  let pollInFlight = false;
+  let openTimer: ReturnType<typeof setTimeout> | null = null;
+  const expectedRequestId = pending.requestId;
   const poll = async () => {
-    if (stopped) return;
+    if (stopped || pollInFlight) return;
+    pollInFlight = true;
+    if (pollTimer) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
     try {
       const status = await getRelayRequestStatus({
         ...target,
         requestSecret: pending.requestSecret,
       });
+      if (stopped) return;
       if (status.state !== "pending") {
-        await settle(environmentId, status.state);
+        await settle(environmentId, status.state, { expectedRequestId });
         return;
       }
       if (status.hostNonce) await onHostNonce(status.hostNonce);
     } catch (error) {
+      if (stopped) return;
       if ((error as { status?: unknown }).status === 403) {
         // The relay no longer knows this request: treat it as expired.
-        await settle(environmentId, "expired");
+        await settle(environmentId, "expired", { expectedRequestId });
         return;
       }
+    } finally {
+      pollInFlight = false;
     }
+    if (stopped) return;
     if (Date.parse(pending.expiresAt) + 60_000 < Date.now()) {
-      await settle(environmentId, "expired");
+      await settle(environmentId, "expired", { expectedRequestId });
       return;
     }
     if (!stopped) pollTimer = setTimeout(() => void poll(), POLL_INTERVAL_MS);
   };
 
+  // Mobile browsers suspend open WebSockets when backgrounded without firing
+  // `close`, so poll immediately when returning to the app or regaining network.
+  const handleResumePoll = () => {
+    if (stopped) return;
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+    void poll();
+  };
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", handleResumePoll);
+  }
+  if (typeof window !== "undefined") {
+    window.addEventListener("online", handleResumePoll);
+  }
+
   try {
     socket = new WebSocket(relayRequestWatchUrl(target), [
       ...relayWebSocketProtocols(pending.requestSecret),
     ]);
+    openTimer = setTimeout(() => {
+      openTimer = null;
+      if (!stopped && socket && socket.readyState !== WebSocket.OPEN) {
+        try {
+          socket.close();
+        } catch {
+          // Already closed.
+        }
+        void poll();
+      }
+    }, 10_000);
+    socket.addEventListener("open", () => {
+      if (openTimer) {
+        clearTimeout(openTimer);
+        openTimer = null;
+      }
+    });
     socket.addEventListener("message", (event: MessageEvent) => {
       if (typeof event.data !== "string") return;
       const decoded = decodeWatchEvent(event.data.replace(RELAY_RAW_CONTROL_PREFIX, ""));
       if (Option.isNone(decoded)) return;
       if (decoded.value.type === "request.state") {
-        void settle(environmentId, decoded.value.state);
+        void settle(environmentId, decoded.value.state, { expectedRequestId });
       } else {
         void onHostNonce(decoded.value.hostNonce);
       }
     });
     socket.addEventListener("close", () => {
+      if (openTimer) {
+        clearTimeout(openTimer);
+        openTimer = null;
+      }
       if (!stopped) void poll();
     });
   } catch {
@@ -580,7 +635,14 @@ export function watchPendingJoin(environmentId: EnvironmentId): void {
 
   watchers.set(environmentId, () => {
     stopped = true;
+    if (openTimer) clearTimeout(openTimer);
     if (pollTimer) clearTimeout(pollTimer);
+    if (typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", handleResumePoll);
+    }
+    if (typeof window !== "undefined") {
+      window.removeEventListener("online", handleResumePoll);
+    }
     socket?.close();
   });
 }

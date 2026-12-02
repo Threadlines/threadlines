@@ -2322,6 +2322,7 @@ describe("GeneralSettingsPanel observability", () => {
       route: null,
       waitingToReconnect: false,
       disconnectedByUser: false,
+      replacedByAnotherWindow: false,
     };
     setServerConfigSnapshot(createBaseServerConfig());
     const showGroup = async (
@@ -2553,6 +2554,7 @@ describe("GeneralSettingsPanel observability", () => {
       route: "relay",
       waitingToReconnect: false,
       disconnectedByUser: false,
+      replacedByAnotherWindow: false,
     });
     const savedRecord = (environmentId: EnvironmentId, label: string) => ({
       environmentId,

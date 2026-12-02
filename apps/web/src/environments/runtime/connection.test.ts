@@ -267,4 +267,73 @@ describe("createEnvironmentConnection", () => {
 
     await connection.dispose();
   });
+
+  it("resolves reconnect even if onResubscribe fires while reconnect is awaiting the fresh snapshot", async () => {
+    const environmentId = EnvironmentId.make("env-1");
+    const { client, emitShellSnapshot } = createTestClient();
+    let triggerLateResubscribe: (() => void) | undefined;
+    vi.mocked(client.orchestration.subscribeShell).mockImplementation(
+      (listener: (event: any) => void, options?: { onResubscribe?: () => void }) => {
+        triggerLateResubscribe = options?.onResubscribe;
+        queueMicrotask(() => {
+          listener({
+            kind: "snapshot",
+            snapshot: {
+              snapshotSequence: 1,
+              projects: [],
+              threads: [],
+              updatedAt: "2026-04-12T00:00:00.000Z",
+            },
+          });
+        });
+        return () => undefined;
+      },
+    );
+    vi.mocked(client.reconnect).mockImplementation(async () => undefined);
+
+    const connection = createEnvironmentConnection({
+      kind: "saved",
+      knownEnvironment: {
+        id: "env-1",
+        label: "Remote env",
+        source: "manual",
+        target: {
+          httpBaseUrl: "http://example.test",
+          wsBaseUrl: "ws://example.test",
+        },
+        environmentId,
+      },
+      client,
+      applyShellEvent: vi.fn(),
+      syncShellSnapshot: vi.fn(),
+      applyTerminalEvent: vi.fn(),
+    });
+
+    await connection.ensureBootstrapped();
+
+    // Start reconnect (resets bootstrapGate), then simulate a delayed
+    // onResubscribe arriving while reconnect is already awaiting bootstrapGate.wait().
+    const reconnectPromise = connection.reconnect();
+    await Promise.resolve();
+    triggerLateResubscribe?.();
+
+    // Delivering the snapshot must resolve the original reconnectPromise instead
+    // of leaving it orphaned behind a second gate promise.
+    const subscribeCall = (client.orchestration.subscribeShell as ReturnType<typeof vi.fn>).mock
+      .calls[0];
+    const shellListener = subscribeCall?.[0] as ((event: any) => void) | undefined;
+    shellListener?.({
+      kind: "snapshot",
+      snapshot: {
+        snapshotSequence: 2,
+        projects: [],
+        threads: [],
+        updatedAt: "2026-04-12T00:00:00.000Z",
+      },
+    });
+    expect(emitShellSnapshot).toBeTypeOf("function");
+
+    await expect(reconnectPromise).resolves.toBeUndefined();
+    await connection.dispose();
+  });
 });

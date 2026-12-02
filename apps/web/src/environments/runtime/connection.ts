@@ -53,10 +53,18 @@ interface EnvironmentConnectionInput extends OrchestrationHandlers {
 function createBootstrapGate() {
   let resolve: (() => void) | null = null;
   let reject: ((error: unknown) => void) | null = null;
-  let promise = new Promise<void>((nextResolve, nextReject) => {
-    resolve = nextResolve;
-    reject = nextReject;
-  });
+  const allocate = () => {
+    const next = new Promise<void>((nextResolve, nextReject) => {
+      resolve = nextResolve;
+      reject = nextReject;
+    });
+    // Rejecting before any caller awaits `wait()` (for example when reconnect
+    // fails before waiting) must not emit an unhandled rejection; callers who
+    // later await `wait()` still receive the rejection.
+    void next.catch(() => undefined);
+    return next;
+  };
+  let promise = allocate();
 
   return {
     wait: () => promise,
@@ -71,10 +79,13 @@ function createBootstrapGate() {
       reject = null;
     },
     reset: () => {
-      promise = new Promise<void>((nextResolve, nextReject) => {
-        resolve = nextResolve;
-        reject = nextReject;
-      });
+      // Keep the existing unsettled promise when a reset arrives while waiters
+      // are already waiting on it (e.g. `onResubscribe` firing during
+      // `connection.reconnect()`), so callers are never orphaned.
+      if (resolve !== null) {
+        return;
+      }
+      promise = allocate();
     },
   };
 }

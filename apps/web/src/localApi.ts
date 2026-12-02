@@ -17,11 +17,11 @@ import {
   readBrowserClientSettings,
   readBrowserSavedEnvironmentRegistry,
   readBrowserSavedEnvironmentSecret,
-  removeBrowserSavedEnvironmentSecret,
+  removeBrowserSavedEnvironmentSecretLocked,
   subscribeBrowserClientSettings,
   updateBrowserClientSettings,
   writeBrowserSavedEnvironmentRegistry,
-  writeBrowserSavedEnvironmentSecret,
+  writeBrowserSavedEnvironmentSecretLocked,
 } from "./clientPersistenceStorage";
 
 let cachedApi: LocalApi | undefined;
@@ -129,13 +129,13 @@ function createBrowserLocalApi(resolveRpcClient?: () => WsRpcClient | null): Loc
         if (window.desktopBridge) {
           return window.desktopBridge.setSavedEnvironmentSecret(environmentId, secret);
         }
-        return writeBrowserSavedEnvironmentSecret(environmentId, secret);
+        return writeBrowserSavedEnvironmentSecretLocked(environmentId, secret);
       },
       removeSavedEnvironmentSecret: async (environmentId) => {
         if (window.desktopBridge) {
           return window.desktopBridge.removeSavedEnvironmentSecret(environmentId);
         }
-        removeBrowserSavedEnvironmentSecret(environmentId);
+        await removeBrowserSavedEnvironmentSecretLocked(environmentId);
       },
     },
     server: {

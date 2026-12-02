@@ -233,4 +233,44 @@ describe("describeSavedEnvironmentOverlay", () => {
     expect(copy.showRetry).toBe(true);
     expect(copy.description).toContain("Open Threadlines on it");
   });
+
+  it("shows a calm replaced state without a spinner when another window took over", () => {
+    expect(
+      deriveSavedEnvironmentOverlayPhase(
+        makeInput({
+          replacedByAnotherWindow: true,
+          hasConnectedThisLoad: true,
+          msSinceDisconnect: 0,
+        }),
+      ),
+    ).toBe("replaced");
+    expect(
+      describeSavedEnvironmentOverlay("replaced", {
+        label: "MacBook",
+        isRelay: true,
+      }),
+    ).toMatchObject({
+      title: "Connected in another window",
+      showSpinner: false,
+      showRetry: true,
+      retryLabel: "Reconnect here",
+    });
+  });
+
+  it("recommends Tailscale HTTPS instead of mixed-content Same network on https pages", () => {
+    const httpsCopy = describeSavedEnvironmentOverlay("daily-limit", {
+      label: "MacBook",
+      isRelay: true,
+      isHttpsPage: true,
+    });
+    expect(httpsCopy.description).toContain("Tailscale HTTPS");
+    expect(httpsCopy.description).not.toContain("Same network");
+
+    const httpCopy = describeSavedEnvironmentOverlay("daily-limit", {
+      label: "MacBook",
+      isRelay: true,
+      isHttpsPage: false,
+    });
+    expect(httpCopy.description).toContain("Same network");
+  });
 });
