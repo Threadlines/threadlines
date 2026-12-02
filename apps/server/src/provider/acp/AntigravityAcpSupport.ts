@@ -98,6 +98,7 @@ import {
   antigravitySupportsHomeAgentsSkills,
   makeAntigravitySkillsLister,
 } from "../antigravity/AntigravitySkills.ts";
+import { resolveAntigravityPreloadMcpServers } from "../antigravity/AntigravityExtensions.ts";
 import { materializeAntigravityProjectOverlay } from "../antigravity/AntigravityProjectOverrides.ts";
 import { antigravityUserHome } from "../antigravity/AntigravityUserConfig.ts";
 import { holdLaunchGate, type LaunchGate } from "../managedRuntime/LaunchGate.ts";
@@ -1397,7 +1398,7 @@ export function makeAntigravityDescriptor(
           ? { ...MANUAL_ONLY, update: runtimeAction(runtime, "Update", offer) }
           : MANUAL_ONLY;
       }),
-    spawn: (settings, cwd, environment) =>
+    spawn: (settings, cwd, environment, launch) =>
       Effect.gen(function* () {
         // Checked and taken in one step, and held for the process's lifetime
         // (this runs in the runtime's scope), so a sign-in can wait it out.
@@ -1443,6 +1444,9 @@ export function makeAntigravityDescriptor(
               targetDir: join(tempDir, "gemini-home"),
               userHome,
               platform,
+              ...(launch?.preloadedMcpServerNames && launch.preloadedMcpServerNames.size > 0
+                ? { disableMcpServers: launch.preloadedMcpServerNames }
+                : {}),
             }),
           catch: spawnFailure,
         });
@@ -1488,6 +1492,19 @@ export function makeAntigravityDescriptor(
     // `session/resume` / `session/load` while omitting `mcpCapabilities.http`
     // in `initialize` (google-antigravity/antigravity-cli#1604).
     assumeHttpMcp: true,
+    resolveSessionMcpServers: ({ cwd, environment }) =>
+      Effect.tryPromise({
+        try: () =>
+          resolveAntigravityPreloadMcpServers({
+            profileDir: paths.profileDir,
+            cwd,
+            runtimeEnv: environment,
+          }),
+        catch: () => undefined,
+      }).pipe(
+        Effect.map((result) => result.servers),
+        Effect.catch(() => Effect.succeed([])),
+      ),
     // `agy acp` treats `session/close` as `ForceStopCascadeTree`, which injects
     // a permanent cancellation notice and kills parked swarm workers. Explicit
     // Stop and revert already send `session/cancel`.

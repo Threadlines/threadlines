@@ -61,6 +61,8 @@ export interface AcpProviderRuntimeInput<Settings extends AcpProviderSettings> e
   readonly authMethodId?: string;
   /** The thread's runtime mode, for a chat session's process. */
   readonly runtimeMode?: RuntimeMode;
+  /** User MCP server names attached synchronously over ACP so the provider can disable duplicates in config files. */
+  readonly preloadedMcpServerNames?: ReadonlySet<string>;
 }
 
 /** What a runtime that meets a sign-in prompt fails with. */
@@ -80,14 +82,19 @@ export const makeAcpProviderRuntime = <Settings extends AcpProviderSettings>(
       authMethodId,
       onStderrLine,
       runtimeMode,
+      preloadedMcpServerNames,
       ...runtimeOptions
     } = input;
-    const planned = descriptor.spawn(
-      settings,
-      input.cwd,
-      environment,
-      runtimeMode ? { runtimeMode } : undefined,
-    );
+    const launch =
+      runtimeMode || (preloadedMcpServerNames && preloadedMcpServerNames.size > 0)
+        ? {
+            ...(runtimeMode ? { runtimeMode } : {}),
+            ...(preloadedMcpServerNames && preloadedMcpServerNames.size > 0
+              ? { preloadedMcpServerNames }
+              : {}),
+          }
+        : undefined;
+    const planned = descriptor.spawn(settings, input.cwd, environment, launch);
     const spawn = Effect.isEffect(planned) ? yield* planned : planned;
     const signInUrlFromStderr = descriptor.signInUrlFromStderr;
     const resolvedAuthMethodId =

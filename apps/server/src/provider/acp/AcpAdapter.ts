@@ -2139,6 +2139,34 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                       ]
                     : []),
                 ];
+          const reservedMcpNames = new Set<string>([
+            BROWSER_MCP_SERVER_NAME.toLowerCase(),
+            ROOM_MCP_SERVER_NAME.toLowerCase(),
+            PAGES_MCP_SERVER_NAME.toLowerCase(),
+            COMMANDS_MCP_SERVER_NAME.toLowerCase(),
+            DEVICE_MCP_SERVER_NAME.toLowerCase(),
+            ...mcpServers.map((server) => server.name.toLowerCase()),
+          ]);
+          const preloadedUserMcpServers =
+            lockdown === undefined && descriptor.resolveSessionMcpServers !== undefined
+              ? (yield* descriptor.resolveSessionMcpServers({
+                  settings: effectiveSettings,
+                  cwd,
+                  environment: options?.environment,
+                })).filter((server) => {
+                  const lower = server.name.trim().toLowerCase();
+                  if (!lower || reservedMcpNames.has(lower)) return false;
+                  reservedMcpNames.add(lower);
+                  return true;
+                })
+              : [];
+          const preloadedMcpServerNames = new Set(
+            preloadedUserMcpServers.map((server) => server.name),
+          );
+          const sessionMcpServers: ReadonlyArray<EffectAcpSchema.McpServer> =
+            preloadedUserMcpServers.length > 0
+              ? [...mcpServers, ...preloadedUserMcpServers]
+              : mcpServers;
 
           // A side runtime's process is the descriptor's locked-down one; what
           // it sets up (a throwaway home) goes with the session's scope.
@@ -2200,7 +2228,8 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                 ? { resumeSessionId }
                 : {}),
             clientInfo: THREADLINES_ACP_CLIENT_INFO,
-            mcpServers,
+            mcpServers: sessionMcpServers,
+            ...(preloadedMcpServerNames.size > 0 ? { preloadedMcpServerNames } : {}),
             resolveSessionSetup: ({
               initializeResult,
               attachedMcpServerNames,

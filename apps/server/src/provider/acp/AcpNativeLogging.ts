@@ -111,16 +111,172 @@ function writeNativeAcpLog(input: {
 import { ACP_MCP_BRIDGE_AUTH_ENV } from "./acpMcpStdioBridge.ts";
 
 const BEARER_TOKEN = /Bearer\s+[^\s"\\]+/gu;
+const SAFE_MCP_ENV_NAMES = new Set(["THREADLINES_MCP_URL", "MCP_REMOTE_CONFIG_DIR"]);
+const SENSITIVE_MCP_ARG_FLAGS = new Set([
+  "--header",
+  "--header-file",
+  "--static-oauth-client-info",
+]);
+
+function redactMcpHeaderValue(value: string): string {
+  return /^Bearer\s+\S+/iu.test(value.trim()) ? "Bearer [redacted]" : "[redacted]";
+}
+
+function redactMcpHeaderArgValue(raw: string): string {
+  const colonIndex = raw.indexOf(":");
+  return colonIndex > 0 ? `${raw.slice(0, colonIndex).trim()}: [redacted]` : "[redacted]";
+}
+
+function redactMcpServerEntry(entry: unknown): unknown {
+  if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+    return redactAcpLogCredentials(entry);
+  }
+  const record = entry as Record<string, unknown>;
+  let next: Record<string, unknown> | undefined;
+  const ensureCopy = () => {
+    if (next === undefined) next = { ...record };
+    return next;
+  };
+
+  if (Array.isArray(record.headers)) {
+    let headersCopy: Array<unknown> | undefined;
+    for (let i = 0; i < record.headers.length; i += 1) {
+      const header = record.headers[i];
+      if (
+        typeof header === "object" &&
+        header !== null &&
+        !Array.isArray(header) &&
+        typeof (header as Record<string, unknown>).value === "string"
+      ) {
+        const h = header as Record<string, unknown>;
+        const redactedVal = redactMcpHeaderValue(h.value as string);
+        if (redactedVal !== h.value) {
+          headersCopy ??= record.headers.slice(0, i);
+          headersCopy.push({ ...h, value: redactedVal });
+          continue;
+        }
+      }
+      if (headersCopy !== undefined) headersCopy.push(redactAcpLogCredentials(header));
+    }
+    if (headersCopy !== undefined) {
+      ensureCopy().headers = headersCopy;
+    }
+  }
+
+  if (Array.isArray(record.env)) {
+    let envCopy: Array<unknown> | undefined;
+    for (let i = 0; i < record.env.length; i += 1) {
+      const envItem = record.env[i];
+      if (
+        typeof envItem === "object" &&
+        envItem !== null &&
+        !Array.isArray(envItem) &&
+        typeof (envItem as Record<string, unknown>).name === "string" &&
+        typeof (envItem as Record<string, unknown>).value === "string"
+      ) {
+        const e = envItem as Record<string, unknown>;
+        const name = e.name as string;
+        const value = e.value as string;
+        if (!SAFE_MCP_ENV_NAMES.has(name) && value !== "[redacted]") {
+          envCopy ??= record.env.slice(0, i);
+          envCopy.push({ ...e, value: "[redacted]" });
+          continue;
+        }
+      }
+      if (envCopy !== undefined) envCopy.push(redactAcpLogCredentials(envItem));
+    }
+    if (envCopy !== undefined) {
+      ensureCopy().env = envCopy;
+    }
+  }
+
+  if (Array.isArray(record.args)) {
+    let argsCopy: Array<unknown> | undefined;
+    for (let i = 0; i < record.args.length; i += 1) {
+      const arg = record.args[i];
+      if (typeof arg === "string") {
+        const eqIdx = arg.indexOf("=");
+        const flagPart = eqIdx > 0 ? arg.slice(0, eqIdx) : arg;
+        if (eqIdx > 0 && SENSITIVE_MCP_ARG_FLAGS.has(flagPart)) {
+          const valPart = arg.slice(eqIdx + 1);
+          const redacted =
+            flagPart === "--header"
+              ? `${flagPart}=${redactMcpHeaderArgValue(valPart)}`
+              : `${flagPart}=[redacted]`;
+          if (redacted !== arg) {
+            argsCopy ??= record.args.slice(0, i);
+            argsCopy.push(redacted);
+            continue;
+          }
+        } else if (SENSITIVE_MCP_ARG_FLAGS.has(arg) && i + 1 < record.args.length) {
+          const nextArg = record.args[i + 1];
+          if (typeof nextArg === "string") {
+            const redactedNext =
+              arg === "--header" ? redactMcpHeaderArgValue(nextArg) : "[redacted]";
+            if (redactedNext !== nextArg) {
+              argsCopy ??= record.args.slice(0, i);
+              argsCopy.push(arg, redactedNext);
+              i += 1;
+              continue;
+            }
+          }
+        } else if (arg.includes("Bearer")) {
+          const redacted = arg.replace(BEARER_TOKEN, "Bearer [redacted]");
+          if (redacted !== arg) {
+            argsCopy ??= record.args.slice(0, i);
+            argsCopy.push(redacted);
+            continue;
+          }
+        }
+      }
+      if (argsCopy !== undefined) argsCopy.push(arg);
+    }
+    if (argsCopy !== undefined) {
+      ensureCopy().args = argsCopy;
+    }
+  }
+
+  return next ?? entry;
+}
+
+function redactRawStringCredentials(value: string): string {
+  if (value.includes('"mcpServers"')) {
+    const lines = value.split("\n");
+    let changed = false;
+    const out = lines.map((line) => {
+      if (!line.includes('"mcpServers"')) {
+        return line.includes("Bearer") ? line.replace(BEARER_TOKEN, "Bearer [redacted]") : line;
+      }
+      try {
+        const parsed = JSON.parse(line) as unknown;
+        const redacted = redactAcpLogCredentials(parsed);
+        if (redacted !== parsed) {
+          changed = true;
+          return JSON.stringify(redacted);
+        }
+        return line;
+      } catch {
+        const fallback = line.includes("Bearer")
+          ? line.replace(BEARER_TOKEN, "Bearer [redacted]")
+          : line;
+        if (fallback !== line) changed = true;
+        return fallback;
+      }
+    });
+    if (changed) return out.join("\n");
+  }
+  return value.includes("Bearer") ? value.replace(BEARER_TOKEN, "Bearer [redacted]") : value;
+}
 
 /**
- * session/new and session/load carry Threadlines' MCP servers with a bearer
- * credential for the thread (in HTTP headers or stdio-bridge env). Provider
- * logs keep the header/env name, never the token: whoever holds it can drive
- * that thread's tools.
+ * session/new, session/load, and session/resume carry Threadlines' MCP servers
+ * (with a bearer credential) and any opt-in user MCP servers (with custom HTTP
+ * headers, stdio env vars, or mcp-remote flags). Provider logs keep header and
+ * env names, never secret values.
  */
 export function redactAcpLogCredentials(value: unknown): unknown {
   if (typeof value === "string") {
-    return value.includes("Bearer") ? value.replace(BEARER_TOKEN, "Bearer [redacted]") : value;
+    return redactRawStringCredentials(value);
   }
   if (Array.isArray(value)) {
     let next: Array<unknown> | undefined;
@@ -150,7 +306,23 @@ export function redactAcpLogCredentials(value: unknown): unknown {
     for (let index = 0; index < keys.length; index += 1) {
       const key = keys[index]!;
       const entry = record[key];
-      const redacted = redactAcpLogCredentials(entry);
+      let redacted: unknown;
+      if (key === "mcpServers" && Array.isArray(entry)) {
+        let serversCopy: Array<unknown> | undefined;
+        for (let i = 0; i < entry.length; i += 1) {
+          const s = entry[i];
+          const r = redactMcpServerEntry(s);
+          if (r !== s) {
+            serversCopy ??= entry.slice(0, i);
+          }
+          if (serversCopy !== undefined) {
+            serversCopy.push(r);
+          }
+        }
+        redacted = serversCopy ?? entry;
+      } else {
+        redacted = redactAcpLogCredentials(entry);
+      }
       if (redacted !== entry) {
         if (result === undefined) {
           result = {};

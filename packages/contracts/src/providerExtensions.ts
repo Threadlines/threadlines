@@ -287,6 +287,10 @@ export const ProviderExtensionMcpServer = Schema.Struct({
   projectOverride: Schema.optional(Schema.Boolean),
   /** Machine-wide default enabled state when `projectOverride` is true. */
   defaultEnabled: Schema.optional(Schema.Boolean),
+  /** True when this connection preloads synchronously before Turn 1 over ACP session setup. */
+  loadBeforeFirstTurn: Schema.optional(Schema.Boolean),
+  /** True when this connection supports the "Load before first turn" toggle. */
+  canLoadBeforeFirstTurn: Schema.optional(Schema.Boolean),
   configPath: Schema.optional(TrimmedNonEmptyString),
   config: Schema.optional(ProviderExtensionMcpServerConfigSummary),
   tools: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
@@ -381,6 +385,8 @@ export const ProviderExtensionProviderCapabilities = Schema.Struct({
   mcpProjectOverrides: Schema.optional(Schema.Boolean),
   /** Supports per-tool enabled and eager policies on user-managed MCP servers. */
   mcpToolPolicies: Schema.optional(Schema.Boolean),
+  /** Supports opting user-managed MCP servers into synchronous Turn-1 preloading over ACP. */
+  mcpPreloadBeforeFirstTurn: Schema.optional(Schema.Boolean),
 });
 export type ProviderExtensionProviderCapabilities =
   typeof ProviderExtensionProviderCapabilities.Type;
@@ -667,6 +673,21 @@ export const ProviderExtensionMcpToolPolicyResult = Schema.Struct({
   eager: Schema.Boolean,
 });
 export type ProviderExtensionMcpToolPolicyResult = typeof ProviderExtensionMcpToolPolicyResult.Type;
+
+export const ProviderExtensionMcpServerPreloadInput = Schema.Struct({
+  ...ProviderExtensionActionBaseInput,
+  serverName: TrimmedNonEmptyString,
+  loadBeforeFirstTurn: Schema.Boolean,
+});
+export type ProviderExtensionMcpServerPreloadInput =
+  typeof ProviderExtensionMcpServerPreloadInput.Type;
+
+export const ProviderExtensionMcpServerPreloadResult = Schema.Struct({
+  serverName: TrimmedNonEmptyString,
+  loadBeforeFirstTurn: Schema.Boolean,
+});
+export type ProviderExtensionMcpServerPreloadResult =
+  typeof ProviderExtensionMcpServerPreloadResult.Type;
 
 export const ProviderExtensionSkillToggleInput = Schema.Struct({
   ...ProviderExtensionActionBaseInput,

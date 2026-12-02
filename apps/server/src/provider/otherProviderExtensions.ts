@@ -996,6 +996,7 @@ function readOnlyCapabilities(overrides?: {
   readonly projectOverrides?: boolean;
   readonly mcpProjectOverrides?: boolean;
   readonly mcpToolPolicies?: boolean;
+  readonly mcpPreloadBeforeFirstTurn?: boolean;
 }): ProviderExtensionProviderCapabilities {
   return {
     plugins: overrides?.plugins ?? false,
@@ -1017,6 +1018,9 @@ function readOnlyCapabilities(overrides?: {
       : {}),
     ...(overrides?.mcpToolPolicies !== undefined
       ? { mcpToolPolicies: overrides.mcpToolPolicies }
+      : {}),
+    ...(overrides?.mcpPreloadBeforeFirstTurn !== undefined
+      ? { mcpPreloadBeforeFirstTurn: overrides.mcpPreloadBeforeFirstTurn }
       : {}),
     apps: false,
     hooks: false,
@@ -1462,6 +1466,7 @@ export const readOtherProviderInventory = Effect.fn(
         projectOverrides: profileDir !== undefined,
         mcpProjectOverrides: profileDir !== undefined,
         mcpToolPolicies: profileDir !== undefined,
+        mcpPreloadBeforeFirstTurn: profileDir !== undefined,
       }),
       plugins: pluginInventory?.plugins ?? [],
       marketplaces: pluginInventory?.marketplaces ?? [],

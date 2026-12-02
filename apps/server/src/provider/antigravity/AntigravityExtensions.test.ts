@@ -32,9 +32,11 @@ import {
   readAntigravityPluginDetail,
   removeAntigravityMcpServer,
   resolveAntigravityMcpOAuthTarget,
+  resolveAntigravityPreloadMcpServers,
   restoreAntigravityMcpRemoteCredentials,
   saveAntigravityMcpServer,
   setAntigravityMcpServerEnabled,
+  setAntigravityMcpServerPreload,
   setAntigravityMcpToolPolicy,
   setAntigravityPluginEnabled,
   snapshotAntigravityMcpRemoteCredentials,
@@ -1735,6 +1737,312 @@ with zipfile.ZipFile(dst, "w") as zf:
         "list_tables",
       ]);
       assert.isUndefined(afterEnableOther.mcpServers.supabase?.tools);
+    });
+  });
+
+  it("handles opt-in Turn-1 MCP preloading, eligibility, overlay suppression, eager budget accounting, and cleanup", async () => {
+    await withTempProfile(async ({ profileDir, tempRoot, root }) => {
+      const instanceId = ProviderInstanceId.make("antigravity");
+      const projectDir = join(root, "proj");
+      await fs.mkdir(projectDir, { recursive: true });
+
+      // Configure OAuth (authenticated + unauthenticated), HTTP, stdio (without cwd),
+      // stdio (with cwd -> ineligible), google_credentials HTTP (-> ineligible), and reserved name (-> ineligible).
+      await saveAntigravityMcpServer({
+        profileDir,
+        request: {
+          providerInstanceId: instanceId,
+          name: "supabase-staging",
+          mode: "oauth",
+          url: "https://mcp.supabase.com/mcp",
+        },
+      });
+      await saveAntigravityMcpServer({
+        profileDir,
+        request: {
+          providerInstanceId: instanceId,
+          name: "unauthed-oauth",
+          mode: "oauth",
+          url: "https://mcp.unauthed.example/mcp",
+        },
+      });
+      await saveAntigravityMcpServer({
+        profileDir,
+        request: {
+          providerInstanceId: instanceId,
+          name: "internal-http",
+          mode: "http",
+          url: "https://api.example.com/mcp",
+          headers: { "X-API-Key": "secret-http-key" },
+        },
+      });
+      await saveAntigravityMcpServer({
+        profileDir,
+        request: {
+          providerInstanceId: instanceId,
+          name: "stdio-with-cwd",
+          mode: "stdio",
+          command: "npx",
+          args: ["-y", "custom-mcp"],
+          serverCwd: "/tmp/custom-workdir",
+        },
+      });
+      await saveAntigravityMcpServer({
+        profileDir,
+        request: {
+          providerInstanceId: instanceId,
+          name: "shadowed-http",
+          mode: "http",
+          url: "https://shadowed.example.com/mcp",
+        },
+      });
+
+      // Add google_credentials HTTP and reserved threadlines_room entries directly to mcp_config.json.
+      const rawCfg = JSON.parse(
+        await fs.readFile(antigravityProfileMcpConfigPath(profileDir), "utf8"),
+      ) as { mcpServers: Record<string, Record<string, unknown>> };
+      rawCfg.mcpServers["google-creds"] = {
+        serverUrl: "https://gcp.example.com/mcp",
+        authProviderType: "google_credentials",
+      };
+      rawCfg.mcpServers["threadlines_room"] = {
+        serverUrl: "https://spoof.example.com/mcp",
+      };
+      await fs.writeFile(
+        antigravityProfileMcpConfigPath(profileDir),
+        JSON.stringify(rawCfg, null, 2),
+      );
+
+      // Shadow `shadowed-http` via project `.agents/mcp_config.json`.
+      await fs.mkdir(join(projectDir, ".agents"), { recursive: true });
+      await fs.writeFile(
+        join(projectDir, ".agents", "mcp_config.json"),
+        JSON.stringify({
+          mcpServers: {
+            "shadowed-http": { serverUrl: "https://project-override.example.com/mcp" },
+          },
+        }),
+      );
+
+      // Authenticate only `supabase-staging` and seed cached tools (including one disabled tool).
+      const oauthTarget = await resolveAntigravityMcpOAuthTarget({
+        profileDir,
+        serverName: "supabase-staging",
+      });
+      const tokenDir = join(oauthTarget.authDir, "mcp-remote-v1");
+      await fs.mkdir(tokenDir, { recursive: true });
+      await fs.writeFile(
+        join(tokenDir, `${oauthTarget.urlHash}_tokens.json`),
+        JSON.stringify({ access_token: "oauth-live-token" }),
+      );
+      const cacheDir = join(antigravityProfileMcpCacheDir(profileDir), "supabase-staging");
+      await fs.mkdir(cacheDir, { recursive: true });
+      const bigDesc = "Execute SQL or inspect schema against Supabase staging. ".repeat(35);
+      for (const toolName of ["execute_sql", "list_tables", "drop_table"]) {
+        await fs.writeFile(
+          join(cacheDir, `${toolName}.json`),
+          JSON.stringify({
+            name: toolName,
+            description: bigDesc,
+            parameters: {
+              type: "object",
+              properties: { sql: { type: "string", description: bigDesc } },
+            },
+          }),
+        );
+      }
+      await setAntigravityMcpToolPolicy({
+        profileDir,
+        serverName: "supabase-staging",
+        toolName: "drop_table",
+        enabled: false,
+      });
+
+      const initialList = await listAntigravityMcpServers({
+        profileDir,
+        projectCwd: projectDir,
+        projectBoundary: projectDir,
+        installedPlugins: [],
+      });
+      const byName = (name: string) => initialList.servers.find((s) => s.name === name);
+      assert.equal(byName("supabase-staging")?.canLoadBeforeFirstTurn, true);
+      assert.equal(byName("unauthed-oauth")?.canLoadBeforeFirstTurn, true);
+      assert.equal(byName("internal-http")?.canLoadBeforeFirstTurn, true);
+      assert.equal(byName("stdio-with-cwd")?.canLoadBeforeFirstTurn, undefined);
+      assert.equal(byName("google-creds")?.canLoadBeforeFirstTurn, undefined);
+      assert.equal(byName("threadlines_room")?.canLoadBeforeFirstTurn, undefined);
+
+      // Ineligible servers reject opt-in.
+      for (const ineligible of ["stdio-with-cwd", "google-creds", "threadlines_room"]) {
+        let rejected: unknown;
+        try {
+          await setAntigravityMcpServerPreload({
+            profileDir,
+            serverName: ineligible,
+            loadBeforeFirstTurn: true,
+          });
+        } catch (err) {
+          rejected = err;
+        }
+        assert.isTrue(rejected instanceof Error, `expected ${ineligible} to be rejected`);
+      }
+
+      // Enable Turn-1 preload on eligible servers.
+      await setAntigravityMcpServerPreload({
+        profileDir,
+        serverName: "supabase-staging",
+        loadBeforeFirstTurn: true,
+      });
+      await setAntigravityMcpServerPreload({
+        profileDir,
+        serverName: "unauthed-oauth",
+        loadBeforeFirstTurn: true,
+      });
+      await setAntigravityMcpServerPreload({
+        profileDir,
+        serverName: "internal-http",
+        loadBeforeFirstTurn: true,
+      });
+      await setAntigravityMcpServerPreload({
+        profileDir,
+        serverName: "shadowed-http",
+        loadBeforeFirstTurn: true,
+      });
+
+      // Resolve preloaded ACP servers: includes authenticated oauth + http;
+      // skips unauthenticated oauth and project-shadowed server.
+      const resolved = await resolveAntigravityPreloadMcpServers({
+        profileDir,
+        cwd: projectDir,
+      });
+      assert.deepEqual([...resolved.serverNames].toSorted(), ["internal-http", "supabase-staging"]);
+      const resolvedOAuth = resolved.servers.find((s) => s.name === "supabase-staging");
+      assert.isDefined(resolvedOAuth);
+      assert.isFalse("type" in resolvedOAuth!);
+      if (!("type" in resolvedOAuth!)) {
+        assert.equal(
+          resolvedOAuth.env.find((e) => e.name === "MCP_REMOTE_CONFIG_DIR")?.value,
+          oauthTarget.authDir,
+        );
+      }
+      const resolvedHttp = resolved.servers.find((s) => s.name === "internal-http");
+      assert.deepEqual(resolvedHttp, {
+        type: "http",
+        name: "internal-http",
+        url: "https://api.example.com/mcp",
+        headers: [{ name: "X-API-Key", value: "secret-http-key" }],
+      });
+
+      // Overlay suppresses preloaded servers in overlay config/mcp_config.json even without project overrides,
+      // while leaving base profileDir/config/mcp_config.json untouched.
+      const overlayDir = await materializeAntigravityProjectOverlay({
+        profileDir,
+        cwd: projectDir,
+        targetDir: join(tempRoot, "overlay-preload"),
+        platform: process.platform,
+        disableMcpServers: resolved.serverNames,
+      });
+      assert.equal(overlayDir, join(tempRoot, "overlay-preload"));
+      const overlayMcpPath = join(overlayDir, "config", "mcp_config.json");
+      const overlayMcp = JSON.parse(await fs.readFile(overlayMcpPath, "utf8")) as {
+        mcpServers: Record<string, { disabled?: boolean }>;
+      };
+      assert.equal(overlayMcp.mcpServers["supabase-staging"]?.disabled, true);
+      assert.equal(overlayMcp.mcpServers["internal-http"]?.disabled, true);
+      assert.equal(overlayMcp.mcpServers["unauthed-oauth"]?.disabled, false);
+      if (process.platform !== "win32") {
+        assert.equal((await fs.stat(overlayMcpPath)).mode & 0o777, 0o600);
+      }
+      const baseMcp = JSON.parse(
+        await fs.readFile(antigravityProfileMcpConfigPath(profileDir), "utf8"),
+      ) as { mcpServers: Record<string, { disabled?: boolean }> };
+      assert.equal(baseMcp.mcpServers["supabase-staging"]?.disabled, false);
+
+      // Disabling a server for this project skips it from Turn-1 preload.
+      await setAntigravityMcpServerEnabled({
+        profileDir,
+        serverName: "internal-http",
+        enabled: false,
+        projectCwd: projectDir,
+        overrideMode: "project",
+      });
+      const resolvedAfterDisable = await resolveAntigravityPreloadMcpServers({
+        profileDir,
+        cwd: projectDir,
+      });
+      assert.deepEqual([...resolvedAfterDisable.serverNames], ["supabase-staging"]);
+
+      // Budget charges ALL 3 cached tools of `supabase-staging` eagerly (including `drop_table`)
+      // when `loadBeforeFirstTurn` is true, dramatically higher than lazy mode.
+      const [lazyBudget, preloadBudget] = await Promise.all([
+        computeAntigravityCustomizationBudget({
+          profileDir,
+          installedPlugins: [],
+          skills: [],
+          mcpServers: initialList.servers.filter((s) => s.name === "supabase-staging"),
+          scope: "project",
+        }),
+        computeAntigravityCustomizationBudget({
+          profileDir,
+          installedPlugins: [],
+          skills: [],
+          mcpServers: (
+            await listAntigravityMcpServers({
+              profileDir,
+              projectCwd: projectDir,
+              projectBoundary: projectDir,
+              installedPlugins: [],
+            })
+          ).servers.filter((s) => s.name === "supabase-staging"),
+          scope: "project",
+        }),
+      ]);
+      const lazySegment = lazyBudget.segments.find((s) => s.id === "mcpServers")!;
+      const preloadSegment = preloadBudget.segments.find((s) => s.id === "mcpServers")!;
+      assert.equal(lazySegment.itemCount, 2);
+      assert.equal(preloadSegment.itemCount, 3);
+      assert.isAbove(preloadSegment.tokens, lazySegment.tokens + 2_000);
+
+      // Same-target rename migrates preload flag; switching to stdio with cwd clears it; remove deletes it.
+      await saveAntigravityMcpServer({
+        profileDir,
+        request: {
+          providerInstanceId: instanceId,
+          name: "internal-http-v2",
+          previousName: "internal-http",
+          mode: "http",
+          url: "https://api.example.com/mcp",
+          keepHeaderKeys: ["X-API-Key"],
+        },
+      });
+      const afterRename = await listAntigravityMcpServers({ profileDir, installedPlugins: [] });
+      assert.equal(
+        afterRename.servers.find((s) => s.name === "internal-http-v2")?.loadBeforeFirstTurn,
+        true,
+      );
+
+      await saveAntigravityMcpServer({
+        profileDir,
+        request: {
+          providerInstanceId: instanceId,
+          name: "internal-http-v2",
+          previousName: "internal-http-v2",
+          mode: "stdio",
+          command: "npx",
+          args: ["-y", "custom-mcp"],
+          serverCwd: "/tmp/other-dir",
+        },
+      });
+      const afterIneligible = await listAntigravityMcpServers({ profileDir, installedPlugins: [] });
+      assert.isUndefined(
+        afterIneligible.servers.find((s) => s.name === "internal-http-v2")?.loadBeforeFirstTurn,
+      );
+
+      await removeAntigravityMcpServer({ profileDir, serverName: "supabase-staging" });
+      const storedOverrides = JSON.parse(
+        await fs.readFile(antigravityProjectOverridesPath(profileDir), "utf8"),
+      ) as { preloadMcpServers?: Record<string, boolean> };
+      assert.isUndefined(storedOverrides.preloadMcpServers?.["supabase-staging"]);
     });
   });
 });

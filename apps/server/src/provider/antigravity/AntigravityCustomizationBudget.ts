@@ -207,9 +207,12 @@ function mcpServerToolBytes(server: ProviderExtensionMcpServer): {
   if (!defs || defs.length === 0) {
     return { bytes: 0, toolCount: server.toolCount ?? 0, measured: false, partial: false };
   }
+  const forceAllEager = server.loadBeforeFirstTurn === true && server.status !== "Needs auth";
   const enabledSet =
-    server.enabledTools && server.enabledTools.length > 0 ? new Set(server.enabledTools) : null;
-  const disabledSet = new Set(server.disabledTools ?? []);
+    !forceAllEager && server.enabledTools && server.enabledTools.length > 0
+      ? new Set(server.enabledTools)
+      : null;
+  const disabledSet = forceAllEager ? new Set<string>() : new Set(server.disabledTools ?? []);
   const eagerSet = new Set(server.eagerTools ?? []);
   const serverLabel = server.configuredName ?? server.name;
 
@@ -219,7 +222,7 @@ function mcpServerToolBytes(server: ProviderExtensionMcpServer): {
     if (enabledSet && !enabledSet.has(tool.name)) continue;
     if (disabledSet.has(tool.name)) continue;
     activeCount += 1;
-    if (eagerSet.has(tool.name)) {
+    if (forceAllEager || eagerSet.has(tool.name)) {
       bytes += Buffer.byteLength(
         JSON.stringify({
           name: tool.name,

@@ -160,6 +160,7 @@ import {
   reloadProviderExtensionMcpServers,
   saveProviderExtensionMcpServer,
   setProviderExtensionMcpServerEnabled,
+  setProviderExtensionMcpServerPreload,
   setProviderExtensionMcpToolPolicy,
   setProviderExtensionPluginEnabled,
   setProviderExtensionSkillEnabled,
@@ -1181,6 +1182,19 @@ const ProviderExtensionsRpcLayer = WsProviderExtensionsRpcGroup.toLayer(
           Effect.gen(function* () {
             const settings = yield* loadProviderExtensionSettings;
             return yield* setProviderExtensionMcpToolPolicy({
+              request: input,
+              settings,
+              stateDir: config.stateDir,
+            }).pipe(Effect.tap(() => noteExtensionsChanged(input)));
+          }),
+          { "rpc.aggregate": "server" },
+        ),
+      [WS_METHODS.serverSetProviderExtensionMcpServerPreload]: (input) =>
+        observeRpcEffect(
+          WS_METHODS.serverSetProviderExtensionMcpServerPreload,
+          Effect.gen(function* () {
+            const settings = yield* loadProviderExtensionSettings;
+            return yield* setProviderExtensionMcpServerPreload({
               request: input,
               settings,
               stateDir: config.stateDir,
