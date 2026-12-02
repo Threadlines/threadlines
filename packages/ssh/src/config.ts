@@ -2,6 +2,7 @@ import type { DesktopDiscoveredSshHost } from "@threadlines/contracts";
 
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 
@@ -57,8 +58,13 @@ function globToRegExp(pattern: string): RegExp {
 const expandGlob = Effect.fnUntraced(function* (pattern: string) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const isRegularFile = (filePath: string) =>
+    fs.stat(filePath).pipe(
+      Effect.map((info) => info.type === "File"),
+      Effect.orElseSucceed(() => false),
+    );
   if (!pattern.includes("*") && !pattern.includes("?")) {
-    return (yield* fs.exists(pattern)) ? [pattern] : NO_HOSTS;
+    return (yield* isRegularFile(pattern)) ? [pattern] : NO_HOSTS;
   }
 
   const directory = path.dirname(pattern);
@@ -68,14 +74,14 @@ const expandGlob = Effect.fnUntraced(function* (pattern: string) {
   }
 
   const matcher = globToRegExp(basePattern);
-  const entries = yield* fs.readDirectory(directory);
+  const entries = yield* fs.readDirectory(directory).pipe(Effect.orElseSucceed(() => NO_HOSTS));
   const matchedPaths: string[] = [];
   for (const entry of entries) {
     if (!matcher.test(entry)) {
       continue;
     }
     const entryPath = path.join(directory, entry);
-    if (yield* fs.exists(entryPath)) {
+    if (yield* isRegularFile(entryPath)) {
       matchedPaths.push(entryPath);
     }
   }
@@ -95,6 +101,10 @@ export const collectSshConfigAliasesFromFile = Effect.fnUntraced(function* (
   const path = yield* Path.Path;
   const resolvedPath = path.resolve(filePath);
   if (visited.has(resolvedPath) || !(yield* fs.exists(resolvedPath))) {
+    return NO_HOSTS;
+  }
+  const stat = yield* fs.stat(resolvedPath).pipe(Effect.option);
+  if (Option.isNone(stat) || stat.value.type !== "File") {
     return NO_HOSTS;
   }
   visited.add(resolvedPath);

@@ -121,4 +121,51 @@ describe("clientPersistenceStorage", () => {
       ],
     });
   });
+
+  it("merges concurrent browser registry mutations against latest localStorage and notifies on storage events", async () => {
+    const listeners = new Map<string, Set<EventListener>>();
+    const localStorage = createLocalStorageStub();
+    const testWindow = {
+      localStorage,
+      addEventListener: (type: string, listener: EventListener) => {
+        const set = listeners.get(type) ?? new Set<EventListener>();
+        set.add(listener);
+        listeners.set(type, set);
+      },
+      removeEventListener: (type: string, listener: EventListener) => {
+        listeners.get(type)?.delete(listener);
+      },
+    } as unknown as Window & typeof globalThis;
+    vi.stubGlobal("window", testWindow);
+    vi.stubGlobal("localStorage", localStorage);
+
+    const {
+      SAVED_ENVIRONMENT_REGISTRY_STORAGE_KEY,
+      mutateBrowserSavedEnvironmentRegistry,
+      readBrowserSavedEnvironmentRegistry,
+      subscribeBrowserSavedEnvironmentRegistry,
+    } = await import("./clientPersistenceStorage");
+
+    const secondRecord: PersistedSavedEnvironmentRecord = {
+      ...savedRegistryRecord,
+      environmentId: EnvironmentId.make("environment-2"),
+      label: "Studio Mac",
+    };
+
+    // Tab A writes record 1, then Tab B writes record 2 through mutate; neither clobbers the other.
+    await mutateBrowserSavedEnvironmentRegistry((records) => [...records, savedRegistryRecord]);
+    await mutateBrowserSavedEnvironmentRegistry((records) => [...records, secondRecord]);
+    expect(readBrowserSavedEnvironmentRegistry().map((record) => record.environmentId)).toEqual([
+      savedRegistryRecord.environmentId,
+      secondRecord.environmentId,
+    ]);
+
+    const onUpdate = vi.fn();
+    const unsubscribe = subscribeBrowserSavedEnvironmentRegistry(onUpdate);
+    for (const listener of listeners.get("storage") ?? []) {
+      listener({ key: SAVED_ENVIRONMENT_REGISTRY_STORAGE_KEY } as StorageEvent);
+    }
+    expect(onUpdate).toHaveBeenCalledTimes(1);
+    unsubscribe();
+  });
 });

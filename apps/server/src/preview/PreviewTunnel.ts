@@ -44,6 +44,8 @@ export const PREVIEW_TUNNEL_MAX_PER_SESSION = 256;
 export const PREVIEW_TUNNEL_CONNECT_TIMEOUT_MS = 10_000;
 /** Writes that may wait for one sent ahead of them before the tunnel is given up. */
 const MAX_WRITES_OUT_OF_ORDER = 64;
+/** Maximum valid base64 length for one PREVIEW_TUNNEL_CHUNK_BYTES chunk. */
+const MAX_WRITE_BASE64_LENGTH = Math.ceil(PREVIEW_TUNNEL_CHUNK_BYTES / 3) * 4;
 /**
  * What the socket may hold unwritten. The client waits for each write's
  * answer once it has a window's worth out, so reaching this means it did not.
@@ -82,17 +84,30 @@ export function loopbackAddresses(host: string): ReadonlyArray<string> | null {
 }
 
 function isIpv6Loopback(address: string): boolean {
-  // `::1` in any of its spellings: every group zero but the last, which is one.
-  const [head = "", tail] = address.split("::");
-  const groups = [
-    ...head.split(":").filter((group) => group !== ""),
-    ...(tail === undefined ? [] : ["::"]),
-    ...(tail ?? "").split(":").filter((group) => group !== ""),
-  ];
-  const explicit = groups.filter((group) => group !== "::");
-  const last = explicit.at(-1);
-  if (last === undefined || Number.parseInt(last, 16) !== 1) return false;
-  return explicit.slice(0, -1).every((group) => Number.parseInt(group, 16) === 0);
+  // `::1` in any of its spellings: 7 zero 16-bit groups followed by 1.
+  if (address.includes("::")) {
+    const parts = address.split("::");
+    if (parts.length !== 2) return false;
+    const [head = "", tail = ""] = parts;
+    const headGroups = head === "" ? [] : head.split(":");
+    const tailGroups = tail === "" ? [] : tail.split(":");
+    // Trailing `::` (for example `1::` or `0:1::`) leaves the final group 0.
+    if (tailGroups.length === 0 || headGroups.length + tailGroups.length >= 8) {
+      return false;
+    }
+    const last = tailGroups.at(-1);
+    if (last === undefined || Number.parseInt(last, 16) !== 1) return false;
+    return (
+      headGroups.every((group) => Number.parseInt(group, 16) === 0) &&
+      tailGroups.slice(0, -1).every((group) => Number.parseInt(group, 16) === 0)
+    );
+  }
+  const groups = address.split(":");
+  if (groups.length !== 8) return false;
+  return (
+    Number.parseInt(groups[7] ?? "", 16) === 1 &&
+    groups.slice(0, 7).every((group) => Number.parseInt(group, 16) === 0)
+  );
 }
 
 interface PendingWrite {
@@ -195,6 +210,7 @@ export const makePreviewTunnel = (options: { readonly ownPort: number }) =>
 
 const makeTunnels = (options: { readonly ownPort: number }): PreviewTunnelShape => {
   const tunnels = new Map<string, Tunnel>();
+  const openingKeys = new Set<string>();
   const openBySession = new Map<string, number>();
   const keyOf = (sessionId: string, tunnelId: string) => `${sessionId}\u0000${tunnelId}`;
 
@@ -285,19 +301,22 @@ const makeTunnels = (options: { readonly ownPort: number }): PreviewTunnelShape 
     }
     const key = keyOf(sessionId, input.tunnelId);
     const held = openBySession.get(sessionId) ?? 0;
-    if (tunnels.has(key) || held >= PREVIEW_TUNNEL_MAX_PER_SESSION) {
+    const duplicateKey = tunnels.has(key) || openingKeys.has(key);
+    if (duplicateKey || held >= PREVIEW_TUNNEL_MAX_PER_SESSION) {
       return yield* new PreviewTunnelError({
         reason: "limit",
-        detail: tunnels.has(key)
+        detail: duplicateKey
           ? "That tunnel is already open."
           : `Too many connections are open to this computer (${held}).`,
       });
     }
-    // The slot is held from the first attempt, so a page opening hundreds at
-    // once cannot get past the limit while they are all still connecting.
+    // The slot and tunnel key are held from the first attempt, so concurrent
+    // opens cannot exceed the per-session limit or collide on one tunnelId.
+    openingKeys.add(key);
     openBySession.set(sessionId, held + 1);
     yield* Effect.addFinalizer(() =>
       Effect.sync(() => {
+        openingKeys.delete(key);
         const remaining = (openBySession.get(sessionId) ?? 1) - 1;
         if (remaining <= 0) openBySession.delete(sessionId);
         else openBySession.set(sessionId, remaining);
@@ -317,20 +336,25 @@ const makeTunnels = (options: { readonly ownPort: number }): PreviewTunnelShape 
       });
     }
 
-    let lastError: unknown = null;
-    let socket: Net.Socket | null = null;
-    for (const address of addresses) {
-      const attempt = yield* Effect.exit(connectTo(address, input.port));
-      if (Exit.isSuccess(attempt)) {
-        socket = attempt.value;
-        break;
-      }
-      lastError = Cause.squash(attempt.cause);
-    }
-    if (socket === null) {
-      return yield* unreachable(input.host, input.port, lastError);
-    }
-    const connected = socket;
+    const connected = yield* Effect.acquireRelease(
+      Effect.interruptible(
+        Effect.gen(function* () {
+          let lastError: unknown = null;
+          for (const address of addresses) {
+            const attempt = yield* Effect.exit(connectTo(address, input.port));
+            if (Exit.isSuccess(attempt)) {
+              return attempt.value;
+            }
+            if (Cause.hasInterruptsOnly(attempt.cause)) {
+              return yield* Effect.interrupt;
+            }
+            lastError = Cause.squash(attempt.cause);
+          }
+          return yield* unreachable(input.host, input.port, lastError);
+        }),
+      ),
+      (sock) => Effect.sync(() => sock.destroy()),
+    );
     const tunnel: Tunnel = {
       socket: connected,
       unacknowledged: 0,
@@ -340,6 +364,7 @@ const makeTunnels = (options: { readonly ownPort: number }): PreviewTunnelShape 
       waiting: new Map(),
       writing: new Set(),
     };
+    openingKeys.delete(key);
     tunnels.set(key, tunnel);
     yield* Effect.addFinalizer(() =>
       Effect.sync(() => {
@@ -405,13 +430,22 @@ const makeTunnels = (options: { readonly ownPort: number }): PreviewTunnelShape 
         detail: "That tunnel is not open.",
       });
     }
-    const data = input.data === undefined ? undefined : Buffer.from(input.data, "base64");
     if (
       input.seq < tunnel.nextSeq ||
       tunnel.waiting.has(input.seq) ||
       tunnel.waiting.size >= MAX_WRITES_OUT_OF_ORDER ||
-      (data?.length ?? 0) > PREVIEW_TUNNEL_CHUNK_BYTES
+      (input.data !== undefined && input.data.length > MAX_WRITE_BASE64_LENGTH)
     ) {
+      const error = new PreviewTunnelError({
+        reason: "limit",
+        detail: "The tunnel's writes arrived out of all order.",
+      });
+      settleWaiting(tunnel, error);
+      tunnel.socket.destroy();
+      return yield* error;
+    }
+    const data = input.data === undefined ? undefined : Buffer.from(input.data, "base64");
+    if ((data?.length ?? 0) > PREVIEW_TUNNEL_CHUNK_BYTES) {
       const error = new PreviewTunnelError({
         reason: "limit",
         detail: "The tunnel's writes arrived out of all order.",
@@ -423,7 +457,24 @@ const makeTunnels = (options: { readonly ownPort: number }): PreviewTunnelShape 
     const done = yield* Deferred.make<void, PreviewTunnelError>();
     tunnel.waiting.set(input.seq, { data, end: input.end === true, done });
     drain(tunnel);
-    yield* Deferred.await(done);
+    yield* Deferred.await(done).pipe(
+      Effect.onInterrupt(() =>
+        Effect.sync(() => {
+          tunnel.writing.delete(done);
+          if (tunnel.waiting.get(input.seq)?.done === done) {
+            tunnel.waiting.delete(input.seq);
+            // Skipping a cancelled write in the middle of a TCP byte stream
+            // would corrupt subsequent writes; break the tunnel cleanly.
+            const error = new PreviewTunnelError({
+              reason: "broken",
+              detail: "A pending write was cancelled.",
+            });
+            settleWaiting(tunnel, error);
+            tunnel.socket.destroy();
+          }
+        }),
+      ),
+    );
   });
 
   const credit = (sessionId: string, input: PreviewTunnelCredit) =>

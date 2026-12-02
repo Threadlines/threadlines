@@ -137,11 +137,15 @@ export function subscribeBrowserClientSettings(
   };
   window.addEventListener("storage", onStorage);
   window.addEventListener("pageshow", onPageShow);
-  document.addEventListener("visibilitychange", onVisibilityChange);
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", onVisibilityChange);
+  }
   return () => {
     window.removeEventListener("storage", onStorage);
     window.removeEventListener("pageshow", onPageShow);
-    document.removeEventListener("visibilitychange", onVisibilityChange);
+    if (typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    }
   };
 }
 
@@ -187,6 +191,68 @@ function writeBrowserSavedEnvironmentRecords(
     version: 1,
     records,
   });
+}
+
+function withSavedEnvironmentStorageLock<A>(run: () => A): Promise<A> {
+  const locks = typeof navigator === "undefined" ? undefined : navigator.locks;
+  return locks === undefined
+    ? Promise.resolve().then(run)
+    : locks.request(SAVED_ENVIRONMENT_REGISTRY_STORAGE_KEY, run);
+}
+
+/**
+ * Applies one tab's mutation against the latest stored saved-environment list
+ * under the browser's cross-tab lock, preserving computers added or re-paired
+ * in another tab (such as a `/join` QR tab).
+ */
+export function mutateBrowserSavedEnvironmentRegistry(
+  mutate: (
+    current: ReadonlyArray<BrowserSavedEnvironmentRecord>,
+  ) => ReadonlyArray<BrowserSavedEnvironmentRecord>,
+): Promise<ReadonlyArray<PersistedSavedEnvironmentRecord>> {
+  return withSavedEnvironmentStorageLock(() => {
+    const current = readBrowserSavedEnvironmentRecordsWithSecrets();
+    const next = mutate(current);
+    writeBrowserSavedEnvironmentRecords(next);
+    return next.map((record) => toPersistedSavedEnvironmentRecord(record));
+  });
+}
+
+/**
+ * Calls the listener with the latest saved-environment records when another
+ * tab changes localStorage or when a frozen mobile tab becomes visible again.
+ */
+export function subscribeBrowserSavedEnvironmentRegistry(
+  listener: (records: ReadonlyArray<PersistedSavedEnvironmentRecord>) => void,
+): () => void {
+  if (!hasWindow()) {
+    return () => undefined;
+  }
+
+  const lookAgain = () => {
+    listener(readBrowserSavedEnvironmentRegistry());
+  };
+  const onStorage = (event: StorageEvent) => {
+    if (event.key === SAVED_ENVIRONMENT_REGISTRY_STORAGE_KEY) lookAgain();
+  };
+  const onPageShow = (event: PageTransitionEvent) => {
+    if (event.persisted) lookAgain();
+  };
+  const onVisibilityChange = () => {
+    if (document.visibilityState === "visible") lookAgain();
+  };
+  window.addEventListener("storage", onStorage);
+  window.addEventListener("pageshow", onPageShow);
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", onVisibilityChange);
+  }
+  return () => {
+    window.removeEventListener("storage", onStorage);
+    window.removeEventListener("pageshow", onPageShow);
+    if (typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    }
+  };
 }
 
 export function readBrowserSavedEnvironmentRegistry(): ReadonlyArray<PersistedSavedEnvironmentRecord> {
@@ -268,6 +334,15 @@ export function writeBrowserSavedEnvironmentSecret(
   return found;
 }
 
+export function writeBrowserSavedEnvironmentSecretLocked(
+  environmentId: EnvironmentIdValue,
+  secret: string,
+): Promise<boolean> {
+  return withSavedEnvironmentStorageLock(() =>
+    writeBrowserSavedEnvironmentSecret(environmentId, secret),
+  );
+}
+
 export function removeBrowserSavedEnvironmentSecret(environmentId: EnvironmentIdValue): void {
   const document = readBrowserSavedEnvironmentRegistryDocument();
   writeBrowserSavedEnvironmentRegistryDocument({
@@ -278,5 +353,13 @@ export function removeBrowserSavedEnvironmentSecret(environmentId: EnvironmentId
       }
       return toPersistedSavedEnvironmentRecord(record);
     }),
+  });
+}
+
+export function removeBrowserSavedEnvironmentSecretLocked(
+  environmentId: EnvironmentIdValue,
+): Promise<void> {
+  return withSavedEnvironmentStorageLock(() => {
+    removeBrowserSavedEnvironmentSecret(environmentId);
   });
 }

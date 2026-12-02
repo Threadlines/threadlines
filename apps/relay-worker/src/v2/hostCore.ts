@@ -385,6 +385,7 @@ export class HostCore {
   private usageMessages = 0;
   private usageAwakeSeconds = 0;
   private usageHooks = 0;
+  private schemaReady = false;
   private readonly sql: SqlLike;
   private readonly limits: HostCoreLimits;
 
@@ -395,20 +396,24 @@ export class HostCore {
   ) {
     this.sql = sql;
     this.limits = limits;
+    this.usageDay = utcDay(now);
+    const hasHostTable =
+      sqlRows<{ readonly name: string }>(
+        this.sql,
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'host'",
+      ).length > 0;
+    if (hasHostTable) {
+      this.ensureSchema();
+      this.loadUsageDay(this.usageDay);
+    }
+  }
+
+  private ensureSchema(): void {
+    if (this.schemaReady) return;
     for (const statement of SCHEMA) {
       this.sql.exec(statement);
     }
-    this.usageDay = utcDay(now);
-    const stored = sqlRows<UsageRow>(
-      this.sql,
-      "SELECT day, messages, awake_seconds FROM usage WHERE day = ?",
-      this.usageDay,
-    )[0];
-    if (stored) {
-      this.usageMessages = stored.messages;
-      this.usageAwakeSeconds = stored.awake_seconds;
-    }
-    this.usageHooks = this.storedHookCount(this.usageDay);
+    this.schemaReady = true;
   }
 
   // ----- host -----------------------------------------------------------------
@@ -420,9 +425,11 @@ export class HostCore {
     readonly environmentId: string;
     readonly now: number;
   }): void {
+    this.ensureSchema();
     if (this.host()) {
       throw new HostCoreError("forbidden", "Relay host already exists.");
     }
+    this.usageDay = utcDay(input.now);
     this.sql.exec(
       `INSERT INTO host (id, host_id, secret_hash, label, environment_id, created_at)
        VALUES (1, ?, ?, ?, ?, ?)`,
@@ -435,6 +442,7 @@ export class HostCore {
   }
 
   host(): HostRow | null {
+    if (!this.schemaReady) return null;
     return (
       sqlRows<HostRow>(
         this.sql,
@@ -959,6 +967,7 @@ export class HostCore {
   // ----- deadlines ------------------------------------------------------------
 
   expireDue(now: number): ReadonlyArray<HostEffect> {
+    if (!this.schemaReady) return [];
     const effects: HostEffect[] = [];
     for (const invite of sqlRows<InviteRow>(
       this.sql,
@@ -979,6 +988,7 @@ export class HostCore {
   }
 
   nextDeadline(): number | null {
+    if (!this.schemaReady) return null;
     const row = sqlRows<{ readonly deadline: number | null }>(
       this.sql,
       `SELECT MIN(deadline) AS deadline FROM (
@@ -1023,6 +1033,7 @@ export class HostCore {
 
   /** Adds tallies to today's stored usage (one row write). */
   commitUsage(now: number, delta: PendingUsage): void {
+    this.ensureSchema();
     this.rollUsageDay(now);
     if (delta.messages === 0 && delta.awakeSeconds === 0) return;
     this.usageMessages += delta.messages;
@@ -1040,10 +1051,20 @@ export class HostCore {
   private rollUsageDay(now: number): void {
     const day = utcDay(now);
     if (day === this.usageDay) return;
+    this.usageDay = day;
+    if (!this.schemaReady) {
+      this.usageMessages = 0;
+      this.usageAwakeSeconds = 0;
+      this.usageHooks = 0;
+      return;
+    }
+    this.loadUsageDay(day);
+  }
+
+  private loadUsageDay(day: string): void {
     this.sql.exec("DELETE FROM usage WHERE day < ?", day);
     this.sql.exec("DELETE FROM hook_usage WHERE day < ?", day);
     this.sql.exec("DELETE FROM push_usage WHERE day < ?", day);
-    this.usageDay = day;
     const stored = sqlRows<UsageRow>(
       this.sql,
       "SELECT day, messages, awake_seconds FROM usage WHERE day = ?",

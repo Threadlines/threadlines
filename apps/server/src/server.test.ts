@@ -92,7 +92,11 @@ import { DictationLive } from "./dictation/DictationService.ts";
 import { ProviderCommandReactor } from "./orchestration/Services/ProviderCommandReactor.ts";
 import { OutsideAgentConnections } from "./outsideAgents/OutsideAgentConnections.ts";
 import { OutsideAgentRequests } from "./outsideAgents/OutsideAgentRequests.ts";
-import { answerRequestsWhileStarting, makeRoutesLayer } from "./server.ts";
+import {
+  answerRequestsWhileStarting,
+  disableLoopbackWebsocketCompression,
+  makeRoutesLayer,
+} from "./server.ts";
 import { PushAlerts, type PushAlertsShape } from "./pushAlerts/PushAlerts.ts";
 import { relayDirectRouteLayer } from "./relay/directRoute.ts";
 import { RelayHost, type RelayHostShape } from "./relay/RelayHost.ts";
@@ -1527,6 +1531,135 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     ),
   );
 
+  it.effect(
+    "skips direct handshake allocation on plain HTTP probes and keys proxied loopback upgrades by client IP",
+    () =>
+      Effect.gen(function* () {
+        const admitted: Array<string | null> = [];
+        let acceptCount = 0;
+        yield* relayDirectRouteLayer.pipe(
+          HttpRouter.serve,
+          Layer.provide(
+            Layer.mock(RelayHost)({
+              admitDirect: (address) => {
+                admitted.push(address);
+                return { release: () => undefined };
+              },
+              acceptDirect: ({ duplex }) => {
+                acceptCount += 1;
+                return Effect.succeed({
+                  receive: (data) => duplex.send(new TextEncoder().encode(String(data))),
+                  closed: () => undefined,
+                  close: () => undefined,
+                });
+              },
+              isRevokedDevice: (deviceId) => Effect.succeed(deviceId === "revoked-1"),
+            }),
+          ),
+          Layer.build,
+        );
+
+        const server = yield* HttpServer.HttpServer;
+        const address = server.address as NetAddress.InetAddress;
+        const unknownProbe = yield* Effect.promise(() =>
+          fetch(`http://127.0.0.1:${address.port}/relay/direct/device-1`),
+        );
+        assert.strictEqual(unknownProbe.status, 404);
+        const revokedProbe = yield* Effect.promise(() =>
+          fetch(`http://127.0.0.1:${address.port}/relay/direct/revoked-1`),
+        );
+        assert.strictEqual(revokedProbe.status, 410);
+        assert.deepStrictEqual(admitted, []);
+        assert.strictEqual(acceptCount, 0);
+
+        const socket = yield* Effect.acquireRelease(
+          Effect.callback<NodeWS.WebSocket, Error>((resume) => {
+            const ws = new NodeWS.WebSocket(
+              `ws://127.0.0.1:${address.port}/relay/direct/device-1`,
+              { headers: { "x-forwarded-for": "198.51.100.1, 100.64.0.9" } },
+            );
+            ws.once("open", () => resume(Effect.succeed(ws)));
+            ws.once("error", (error) => resume(Effect.fail(error)));
+          }),
+          (ws) => Effect.sync(() => ws.close()),
+        );
+        assert.strictEqual(socket.readyState, NodeWS.WebSocket.OPEN);
+        assert.deepStrictEqual(admitted, ["100.64.0.9"]);
+        assert.strictEqual(acceptCount, 1);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.unwrap(
+            Effect.promise(async () => {
+              const NodeHttp = await import("node:http");
+              return NodeHttpServer.layer(NodeHttp.createServer, { port: 0 });
+            }),
+          ),
+        ),
+      ),
+  );
+
+  it.effect(
+    "strips permessage-deflate on direct loopback upgrades while keeping it for Tailscale Serve proxied upgrades",
+    () =>
+      Effect.gen(function* () {
+        yield* HttpRouter.add(
+          "GET",
+          "/ws-compression-check",
+          Effect.gen(function* () {
+            const request = yield* HttpServerRequest.HttpServerRequest;
+            const socket = yield* Effect.orDie(request.upgrade);
+            const { pull } = yield* Effect.orDie(socket.reader);
+            yield* Effect.forever(pull).pipe(Effect.ignore);
+            return HttpServerResponse.empty();
+          }),
+        ).pipe(HttpRouter.serve, Layer.build);
+
+        const server = yield* HttpServer.HttpServer;
+        const address = server.address as NetAddress.InetAddress;
+        const directLoopback = yield* Effect.acquireRelease(
+          Effect.callback<NodeWS.WebSocket, Error>((resume) => {
+            const ws = new NodeWS.WebSocket(`ws://127.0.0.1:${address.port}/ws-compression-check`, {
+              perMessageDeflate: true,
+            });
+            ws.once("open", () => resume(Effect.succeed(ws)));
+            ws.once("error", (error) => resume(Effect.fail(error)));
+          }),
+          (ws) => Effect.sync(() => ws.close()),
+        );
+        assert.strictEqual(directLoopback.extensions, "");
+
+        const proxiedLoopback = yield* Effect.acquireRelease(
+          Effect.callback<NodeWS.WebSocket, Error>((resume) => {
+            const ws = new NodeWS.WebSocket(`ws://127.0.0.1:${address.port}/ws-compression-check`, {
+              perMessageDeflate: true,
+              headers: { "x-forwarded-for": "100.64.0.9" },
+            });
+            ws.once("open", () => resume(Effect.succeed(ws)));
+            ws.once("error", (error) => resume(Effect.fail(error)));
+          }),
+          (ws) => Effect.sync(() => ws.close()),
+        );
+        assert.include(proxiedLoopback.extensions, "permessage-deflate");
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.unwrap(
+            Effect.promise(async () => {
+              const NodeHttp = await import("node:http");
+              return NodeHttpServer.layer(
+                () => disableLoopbackWebsocketCompression(NodeHttp.createServer()),
+                {
+                  port: 0,
+                  websocket: { perMessageDeflate: true },
+                },
+              );
+            }),
+          ),
+        ),
+      ),
+  );
+
   it.effect("answers 503 before the router attaches instead of leaving requests hanging", () =>
     Effect.gen(function* () {
       const server = yield* HttpServer.HttpServer;
@@ -1702,6 +1835,8 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
       assert.equal(response.status, 200);
       assert.equal(yield* response.text, "<svg>router-project-favicon</svg>");
+      assert.equal(response.headers["x-content-type-options"], "nosniff");
+      assert.equal(response.headers["content-security-policy"], "sandbox");
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
@@ -1728,6 +1863,8 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       assert.equal(response.status, 200);
       assert.include(yield* response.text, 'data-fallback="project-favicon"');
       assert.equal(response.headers["cache-control"], "no-store");
+      assert.equal(response.headers["x-content-type-options"], "nosniff");
+      assert.equal(response.headers["content-security-policy"], "sandbox");
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
@@ -1963,9 +2100,13 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         fetch(`${peerUrl}?wsToken=${encodeURIComponent(wsTokenBody.token)}`),
       );
       const withoutToken = yield* Effect.promise(() => fetch(peerUrl));
+      const viaProxy = yield* Effect.promise(() =>
+        fetch(peerUrl, { headers: { "x-forwarded-for": "100.64.0.9" } }),
+      );
 
       assert.equal(withOwnerToken.status, 403);
       assert.equal(withoutToken.status, 401);
+      assert.equal(viaProxy.status, 403);
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 

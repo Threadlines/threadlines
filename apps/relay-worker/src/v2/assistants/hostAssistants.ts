@@ -47,9 +47,10 @@ export function parseRevokeRequest(body: unknown): string[] | null {
 export class AssistantHostCore {
   private readonly sql: SqlLike;
 
-  constructor(sql: SqlLike) {
+  constructor(sql: SqlLike, now: number = Date.now()) {
     this.sql = sql;
     for (const statement of SCHEMA) this.sql.exec(statement);
+    this.sql.exec("DELETE FROM assistant_usage WHERE day < ?", utcDay(now));
   }
 
   // ----- the sign-in code ------------------------------------------------------

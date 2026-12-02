@@ -5,12 +5,14 @@ import { useEffect, useRef, useState } from "react";
 import { APP_DISPLAY_NAME } from "../branding";
 import {
   markRelaySavedEnvironmentLinkExpired,
+  markRelayV2AccessRemoved,
   readRelayDeviceCredentials,
   readSavedEnvironmentBearerToken,
   reconnectSavedEnvironment,
   savedEnvironmentSignInEndedMessage,
   useSavedEnvironmentRegistryStore,
   useSavedEnvironmentRuntimeStore,
+  wakeRelayEnvironmentIfHostOnline,
   type SavedEnvironmentRecord,
   type SavedEnvironmentRuntimeState,
 } from "../environments/runtime";
@@ -34,6 +36,7 @@ const RELAY_STATUS_PROBE_INTERVAL_MS = 10_000;
 export type SavedEnvironmentOverlayPhase =
   | "hidden"
   | "disconnected-by-user"
+  | "replaced"
   | "connecting"
   | "reconnecting"
   | "desktop-offline"
@@ -58,6 +61,8 @@ export interface SavedEnvironmentOverlayInput {
   readonly awaitingApproval?: boolean;
   /** The user disconnected it, so it stays disconnected until they connect. */
   readonly disconnectedByUser?: boolean;
+  /** Another window or tab replaced this device's relay connection (`4001`). */
+  readonly replacedByAnotherWindow?: boolean;
 }
 
 export function deriveSavedEnvironmentOverlayPhase(
@@ -89,6 +94,9 @@ export function deriveSavedEnvironmentOverlayPhase(
   // After the states only a new pairing fixes, which Connect cannot.
   if (input.disconnectedByUser) {
     return "disconnected-by-user";
+  }
+  if (input.replacedByAnotherWindow) {
+    return "replaced";
   }
   if (device?.kind === "status" && device.status.limited) {
     return "daily-limit";
@@ -129,7 +137,12 @@ interface OverlayCopy {
 
 export function describeSavedEnvironmentOverlay(
   phase: Exclude<SavedEnvironmentOverlayPhase, "hidden">,
-  input: { readonly label: string; readonly isRelay: boolean; readonly matchNumber?: string },
+  input: {
+    readonly label: string;
+    readonly isRelay: boolean;
+    readonly matchNumber?: string;
+    readonly isHttpsPage?: boolean;
+  },
 ): OverlayCopy {
   const target = input.isRelay ? "your computer" : input.label;
   switch (phase) {
@@ -140,6 +153,14 @@ export function describeSavedEnvironmentOverlay(
         showSpinner: false,
         showRetry: true,
         retryLabel: "Connect",
+      };
+    case "replaced":
+      return {
+        title: "Connected in another window",
+        description: `Another window or tab took over the connection to ${input.label}.`,
+        showSpinner: false,
+        showRetry: true,
+        retryLabel: "Reconnect here",
       };
     case "awaiting-approval":
       return {
@@ -181,13 +202,19 @@ export function describeSavedEnvironmentOverlay(
         showSpinner: false,
         showRetry: false,
       };
-    case "daily-limit":
+    case "daily-limit": {
+      const httpsPage =
+        input.isHttpsPage ??
+        (typeof globalThis.location !== "undefined" && globalThis.location?.protocol === "https:");
       return {
         title: "Today's relay allowance is used up",
-        description: `${input.label} used its free relay time for today. It resets at midnight UTC. On the same network? Turn on Same network on your computer for unlimited use.`,
+        description: httpsPage
+          ? `${input.label} used its free relay time for today. It resets at midnight UTC. Set up Tailscale HTTPS on your computer for unlimited direct use.`
+          : `${input.label} used its free relay time for today. It resets at midnight UTC. On the same network? Turn on Same network on your computer for unlimited use.`,
         showSpinner: false,
         showRetry: true,
       };
+    }
     case "relay-busy":
       return {
         title: "The relay is busy",
@@ -299,12 +326,19 @@ function ComputerConnectionOverlay({
       : null;
   const relayHostId = relayDevice?.hostId ?? null;
   const relayDeviceId = relayDevice?.deviceId ?? null;
+  const terminalProbe =
+    (deviceProbe?.kind === "status" && deviceProbe.status.revoked) ||
+    deviceProbe?.kind === "unauthorized" ||
+    assessRelaySessionProbe(probe) === "link-invalid";
   const shouldProbe =
     shownEnvironmentId !== null &&
     relayOrigin !== null &&
     (relaySessionId !== null || relayDeviceId !== null) &&
     !isConnected &&
     runtime?.disconnectedByUser !== true &&
+    runtime?.replacedByAnotherWindow !== true &&
+    runtime?.authState !== "requires-auth" &&
+    !terminalProbe &&
     online;
 
   useEffect(() => {
@@ -313,42 +347,70 @@ function ComputerConnectionOverlay({
     }
 
     let disposed = false;
+    let inFlight = false;
     const controller = new AbortController();
     const runProbe = async () => {
-      if (relayHostId && relayDeviceId) {
-        // Only the relay secret goes to the relay; the device's end-to-end
-        // key stays on this device.
-        const credentials = await readRelayDeviceCredentials(shownEnvironmentId).catch(() => null);
-        if (!credentials || disposed) return;
-        const result = await probeRelayDeviceStatus({
+      if (disposed || inFlight) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      inFlight = true;
+      try {
+        if (relayHostId && relayDeviceId) {
+          // Only the relay secret goes to the relay; the device's end-to-end
+          // key stays on this device.
+          const credentials = await readRelayDeviceCredentials(shownEnvironmentId).catch(
+            () => null,
+          );
+          if (!credentials || disposed) return;
+          const result = await probeRelayDeviceStatus({
+            relayOrigin,
+            hostId: relayHostId,
+            deviceId: relayDeviceId,
+            deviceSecret: credentials.deviceSecret,
+            signal: controller.signal,
+          });
+          if (disposed) return;
+          setDeviceProbe(result);
+          if (
+            result.kind === "status" &&
+            result.status.hostOnline &&
+            !result.status.revoked &&
+            !result.status.limited &&
+            !result.status.relayBusy
+          ) {
+            wakeRelayEnvironmentIfHostOnline(shownEnvironmentId);
+          }
+          return;
+        }
+        const token = await readSavedEnvironmentBearerToken(shownEnvironmentId).catch(() => null);
+        if (!token || disposed || !relaySessionId) return;
+        const result = await probeRelaySessionStatus({
           relayOrigin,
-          hostId: relayHostId,
-          deviceId: relayDeviceId,
-          deviceSecret: credentials.deviceSecret,
+          sessionId: relaySessionId,
+          token,
           signal: controller.signal,
         });
-        if (!disposed) setDeviceProbe(result);
-        return;
+        if (!disposed) {
+          setProbe(result);
+        }
+      } finally {
+        inFlight = false;
       }
-      const token = await readSavedEnvironmentBearerToken(shownEnvironmentId).catch(() => null);
-      if (!token || disposed || !relaySessionId) return;
-      const result = await probeRelaySessionStatus({
-        relayOrigin,
-        sessionId: relaySessionId,
-        token,
-        signal: controller.signal,
-      });
-      if (!disposed) {
-        setProbe(result);
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        void runProbe();
       }
     };
 
     void runProbe();
     const intervalId = window.setInterval(() => void runProbe(), RELAY_STATUS_PROBE_INTERVAL_MS);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
     return () => {
       disposed = true;
       controller.abort();
       window.clearInterval(intervalId);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
   }, [shouldProbe, shownEnvironmentId, relayOrigin, relaySessionId, relayHostId, relayDeviceId]);
 
@@ -366,10 +428,11 @@ function ComputerConnectionOverlay({
           deviceProbe,
           awaitingApproval: pendingApproval !== null,
           disconnectedByUser: runtime?.disconnectedByUser === true,
+          replacedByAnotherWindow: runtime?.replacedByAnotherWindow === true,
         });
 
   useEffect(() => {
-    if (phase !== "link-expired") {
+    if (phase !== "link-expired" && phase !== "access-removed") {
       expiredHandledRef.current = false;
       return;
     }
@@ -377,11 +440,16 @@ function ComputerConnectionOverlay({
       return;
     }
     expiredHandledRef.current = true;
-    if (relaySessionId !== null && runtime?.authState !== "requires-auth") {
+    if (runtime?.authState === "requires-auth") {
+      return;
+    }
+    if (relaySessionId !== null) {
       // Stop the transport from retrying a handshake that can never succeed.
       void markRelaySavedEnvironmentLinkExpired(shownEnvironmentId);
+    } else if (relayDeviceId !== null) {
+      markRelayV2AccessRemoved(shownEnvironmentId);
     }
-  }, [phase, shownEnvironmentId, relay !== null, runtime?.authState]);
+  }, [phase, shownEnvironmentId, relaySessionId, relayDeviceId, runtime?.authState]);
 
   if (phase === "hidden" || record === null) {
     return null;
@@ -422,7 +490,10 @@ function ComputerConnectionOverlay({
         </div>
         <p className="mt-2 text-sm leading-relaxed text-muted-foreground">{copy.description}</p>
 
-        {runtime?.lastError && phase !== "link-expired" ? (
+        {runtime?.lastError &&
+        phase !== "link-expired" &&
+        phase !== "replaced" &&
+        phase !== "access-removed" ? (
           <div className="mt-5 rounded-lg border border-border/70 bg-background/55 px-3 py-3 text-xs leading-relaxed text-muted-foreground">
             {runtime.lastError}
           </div>

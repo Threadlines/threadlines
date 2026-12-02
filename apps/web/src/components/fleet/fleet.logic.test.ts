@@ -202,6 +202,7 @@ describe("a saved computer whose sign-in ended", () => {
     route: null,
     waitingToReconnect: false,
     disconnectedByUser: false,
+    replacedByAnotherWindow: false,
   } as const;
 
   it("reads as needing a new code, not as offline", () => {
@@ -265,6 +266,7 @@ describe("savedComputerInput", () => {
         route: connected ? "direct" : null,
         waitingToReconnect: false,
         disconnectedByUser: false,
+        replacedByAnotherWindow: false,
       },
     );
   }
@@ -315,6 +317,7 @@ describe("savedComputerInput", () => {
         route: null,
         waitingToReconnect: true,
         disconnectedByUser: false,
+        replacedByAnotherWindow: false,
       },
     );
     expect(heldRelay.connection).toBe("offline");

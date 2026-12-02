@@ -325,20 +325,24 @@ export function parseDeviceAlertBody(body: unknown): DeviceAlertBody | null {
 /** The request's JSON body, or null when it is missing, malformed or larger than `maxBytes`. */
 export async function readCappedJson(request: Request, maxBytes: number): Promise<unknown> {
   const declared = Number(request.headers.get("Content-Length") ?? "0");
-  if (declared > maxBytes) return null;
+  if (Number.isFinite(declared) && declared > maxBytes) return null;
   const reader = request.body?.getReader();
   if (!reader) return null;
   const chunks: Uint8Array[] = [];
   let size = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    size += value.byteLength;
-    if (size > maxBytes) {
-      await reader.cancel();
-      return null;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        return null;
+      }
+      chunks.push(value);
     }
-    chunks.push(value);
+  } catch {
+    return null;
   }
   const bytes = new Uint8Array(size);
   let offset = 0;

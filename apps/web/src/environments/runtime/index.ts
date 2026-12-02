@@ -28,6 +28,7 @@ export {
   getPrimaryEnvironmentConnection,
   listEnvironmentConnections,
   markRelaySavedEnvironmentLinkExpired,
+  markRelayV2AccessRemoved,
   readBackendEnvironmentConnection,
   readEnvironmentConnection,
   readLocalEnvironmentId,
@@ -39,6 +40,7 @@ export {
   resetEnvironmentServiceForTests,
   startEnvironmentConnectionService,
   subscribeEnvironmentConnections,
+  wakeRelayEnvironmentIfHostOnline,
 } from "./service";
 
 export { readRelayDeviceCredentials } from "./relayCredentials";

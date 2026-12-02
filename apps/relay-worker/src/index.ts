@@ -75,24 +75,37 @@ const DEFAULT_ALLOWED_ORIGINS = [
 const DEFAULT_SESSION_TTL_SECONDS = 12 * 60 * 60;
 const MAX_SESSION_TTL_SECONDS = 24 * 60 * 60;
 const MAX_DEVICE_CONNECTIONS = 4;
+const SESSION_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 
 export class RelaySession extends DurableObject<ThreadlinesRelayEnv> {
+  private schemaReady = false;
+
   constructor(ctx: DurableObjectState, env: ThreadlinesRelayEnv) {
     super(ctx, env);
-    ctx.blockConcurrencyWhile(async () => {
-      this.ctx.storage.sql.exec(`
-        CREATE TABLE IF NOT EXISTS relay_sessions (
-          session_id TEXT PRIMARY KEY,
-          desktop_token_hash TEXT NOT NULL,
-          device_token_hash TEXT NOT NULL,
-          created_at INTEGER NOT NULL,
-          expires_at INTEGER NOT NULL
+    this.schemaReady =
+      this.ctx.storage.sql
+        .exec<{ readonly name: string }>(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'relay_sessions'",
         )
-      `);
-    });
+        .toArray().length > 0;
+  }
+
+  private ensureSchema(): void {
+    if (this.schemaReady) return;
+    this.ctx.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS relay_sessions (
+        session_id TEXT PRIMARY KEY,
+        desktop_token_hash TEXT NOT NULL,
+        device_token_hash TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+      )
+    `);
+    this.schemaReady = true;
   }
 
   async initialize(input: InitializeRelaySessionInput): Promise<void> {
+    this.ensureSchema();
     const existing = this.readSession();
     if (existing) {
       throw new Error("Relay session already exists.");
@@ -315,6 +328,9 @@ export class RelaySession extends DurableObject<ThreadlinesRelayEnv> {
   // retire their old link, so paired phones see "link no longer works" right
   // away instead of "computer offline" until the session would have expired.
   private async handleDeleteRequest(request: Request): Promise<Response> {
+    if (!isAllowedOrigin(request, this.env)) {
+      return createJsonResponse({ error: "Origin is not allowed." }, { status: 403 });
+    }
     const token = parseBearerToken(request.headers.get("Authorization"));
     if (!token) {
       return createJsonResponse({ error: "Missing relay token." }, { status: 401 });
@@ -451,6 +467,9 @@ export class RelaySession extends DurableObject<ThreadlinesRelayEnv> {
   }
 
   private readSession(): StoredSessionRow | null {
+    if (!this.schemaReady) {
+      return null;
+    }
     return (
       this.ctx.storage.sql
         .exec<StoredSessionRow>(
@@ -609,7 +628,9 @@ export class RelaySession extends DurableObject<ThreadlinesRelayEnv> {
       this.sendError(socket, "session-expired", "This relay session has expired.");
       socket.close(RELAY_CLOSE_CODE_SESSION_EXPIRED, reason);
     }
-    this.ctx.storage.sql.exec("DELETE FROM relay_sessions");
+    if (this.schemaReady) {
+      this.ctx.storage.sql.exec("DELETE FROM relay_sessions");
+    }
     await this.ctx.storage.deleteAlarm();
   }
 }
@@ -689,10 +710,22 @@ export default {
       }
 
       const connectMatch = /^\/v1\/sessions\/([^/]+)\/connect$/u.exec(url.pathname);
-      if (connectMatch) {
+      if (request.method === "GET" && connectMatch) {
         const sessionId = connectMatch[1];
-        if (!sessionId) {
-          return createJsonResponse({ error: "Missing relay session." }, { status: 400 });
+        if (!sessionId || !SESSION_ID_PATTERN.test(sessionId)) {
+          return createJsonResponse({ error: "Invalid relay session." }, { status: 400 });
+        }
+        if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
+          return createJsonResponse({ error: "Expected WebSocket upgrade." }, { status: 400 });
+        }
+        if (!isAllowedOrigin(request, env)) {
+          return createJsonResponse({ error: "Origin is not allowed." }, { status: 403 });
+        }
+        if (!isRelayConnectionRole(url.searchParams.get("role"))) {
+          return createJsonResponse({ error: "Missing or invalid relay role." }, { status: 400 });
+        }
+        if (!readConnectionToken(request)) {
+          return createJsonResponse({ error: "Missing relay token." }, { status: 401 });
         }
         const stub = env.RELAY_SESSION.getByName(sessionId);
         return stub.fetch(request);
@@ -701,8 +734,26 @@ export default {
       const statusMatch = /^\/v1\/sessions\/([^/]+)\/status$/u.exec(url.pathname);
       if (request.method === "GET" && statusMatch) {
         const sessionId = statusMatch[1];
-        if (!sessionId) {
-          return createJsonResponse({ error: "Missing relay session." }, { status: 400 });
+        if (!sessionId || !SESSION_ID_PATTERN.test(sessionId)) {
+          return withCors(
+            request,
+            env,
+            createJsonResponse({ error: "Invalid relay session." }, { status: 400 }),
+          );
+        }
+        if (!isAllowedOrigin(request, env)) {
+          return withCors(
+            request,
+            env,
+            createJsonResponse({ error: "Origin is not allowed." }, { status: 403 }),
+          );
+        }
+        if (!parseBearerToken(request.headers.get("Authorization"))) {
+          return withCors(
+            request,
+            env,
+            createJsonResponse({ error: "Missing relay token." }, { status: 401 }),
+          );
         }
         const stub = env.RELAY_SESSION.getByName(sessionId);
         return withCors(request, env, await stub.fetch(request));
@@ -711,8 +762,26 @@ export default {
       const deleteMatch = /^\/v1\/sessions\/([^/]+)$/u.exec(url.pathname);
       if (request.method === "DELETE" && deleteMatch) {
         const sessionId = deleteMatch[1];
-        if (!sessionId) {
-          return createJsonResponse({ error: "Missing relay session." }, { status: 400 });
+        if (!sessionId || !SESSION_ID_PATTERN.test(sessionId)) {
+          return withCors(
+            request,
+            env,
+            createJsonResponse({ error: "Invalid relay session." }, { status: 400 }),
+          );
+        }
+        if (!isAllowedOrigin(request, env)) {
+          return withCors(
+            request,
+            env,
+            createJsonResponse({ error: "Origin is not allowed." }, { status: 403 }),
+          );
+        }
+        if (!parseBearerToken(request.headers.get("Authorization"))) {
+          return withCors(
+            request,
+            env,
+            createJsonResponse({ error: "Missing relay token." }, { status: 401 }),
+          );
         }
         const stub = env.RELAY_SESSION.getByName(sessionId);
         return withCors(request, env, await stub.fetch(request));
@@ -721,8 +790,26 @@ export default {
       const renewMatch = /^\/v1\/sessions\/([^/]+)\/renew$/u.exec(url.pathname);
       if (request.method === "POST" && renewMatch) {
         const sessionId = renewMatch[1];
-        if (!sessionId) {
-          return createJsonResponse({ error: "Missing relay session." }, { status: 400 });
+        if (!sessionId || !SESSION_ID_PATTERN.test(sessionId)) {
+          return withCors(
+            request,
+            env,
+            createJsonResponse({ error: "Invalid relay session." }, { status: 400 }),
+          );
+        }
+        if (!isAllowedOrigin(request, env)) {
+          return withCors(
+            request,
+            env,
+            createJsonResponse({ error: "Origin is not allowed." }, { status: 403 }),
+          );
+        }
+        if (!parseBearerToken(request.headers.get("Authorization"))) {
+          return withCors(
+            request,
+            env,
+            createJsonResponse({ error: "Missing relay token." }, { status: 401 }),
+          );
         }
         const stub = env.RELAY_SESSION.getByName(sessionId);
         return withCors(request, env, await stub.fetch(request));

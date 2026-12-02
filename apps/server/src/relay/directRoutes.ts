@@ -4,6 +4,30 @@ import { formatHostForUrl, isLoopbackHost, isWildcardHost } from "../startupAcce
 
 type NetworkInterfacesMap = ReturnType<typeof networkInterfaces>;
 
+/**
+ * Container and VM plumbing adapters whose subnets are only reachable on this
+ * host. Mesh VPN adapters such as Tailscale (`utun*`) and host-bridged LAN
+ * adapters (macOS `bridge0`, Hyper-V external switches) are kept.
+ */
+const CONTAINER_OR_VM_INTERFACE_PATTERN =
+  /^(?:docker\d*|br-[0-9a-f]+|veth(?!ernet)|vmnet|vboxnet|virbr|podman|cni|flannel|kube)|vethernet\s*\((?:wsl|default\s+switch)|\bwsl\b|vmware|virtualbox|\bvbox\b/i;
+
+/** Resolves the explicit or scheme-default TCP port from an HTTP(S) origin. */
+export function resolveOriginPort(origin: string): number | null {
+  try {
+    const url = new URL(origin);
+    if (url.port.length > 0) {
+      const explicit = Number(url.port);
+      return Number.isInteger(explicit) && explicit > 0 ? explicit : null;
+    }
+    if (url.protocol === "http:" || url.protocol === "ws:") return 80;
+    if (url.protocol === "https:" || url.protocol === "wss:") return 443;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 /** The direct-connection endpoint a device dials, under this server's address. */
 export function directRoutePath(deviceId: string): string {
   return `/relay/direct/${encodeURIComponent(deviceId)}`;
@@ -25,7 +49,8 @@ export function computeDirectOrigins(input: {
   const origins: Array<string> = [];
   if (input.bindHost === undefined || isWildcardHost(input.bindHost)) {
     const interfaces = input.interfaces ?? networkInterfaces();
-    for (const entries of Object.values(interfaces)) {
+    for (const [name, entries] of Object.entries(interfaces)) {
+      if (CONTAINER_OR_VM_INTERFACE_PATTERN.test(name)) continue;
       for (const entry of entries ?? []) {
         // Older Node versions report the family as a number.
         const family = String(entry.family);

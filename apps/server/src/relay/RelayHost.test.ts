@@ -26,6 +26,7 @@ import { AnalyticsService } from "../telemetry/Services/AnalyticsService.ts";
 import { RelayDeviceRepository, RelayDeviceRepositoryLive } from "./RelayDeviceRepository.ts";
 import { RelayHostLink } from "./RelayHostLink.ts";
 import { RelayHooks } from "./RelayHooks.ts";
+import { makeRelayHooks } from "./RelayHooksLive.ts";
 import {
   RelayHookStateRepository,
   RelayHookStateRepositoryLive,
@@ -68,6 +69,8 @@ function makeFakeRelay(knownHosts: ReadonlyArray<string>) {
     failPuts: false,
     /** Registrations answer 503 while set. */
     failRegister: false,
+    /** Mint calls answer 503 while set. */
+    failMints: false,
     /** This many delivery fetches answer 503 before they work. */
     failFetches: 0,
     fetchable: new Map<string, unknown>(),
@@ -165,6 +168,9 @@ function makeFakeRelay(knownHosts: ReadonlyArray<string>) {
             const input = yield* body;
             const revision = input.revision as number;
             state.revisions.push(revision);
+            if (state.failMints) {
+              return HttpServerResponse.jsonUnsafe({ error: "Down." }, { status: 503 });
+            }
             if (revision <= host.revision) {
               return HttpServerResponse.jsonUnsafe(
                 { error: "Stale.", code: "stale-revision" },
@@ -619,6 +625,79 @@ it.layer(NodeServices.layer)("RelayHost", (it) => {
       const state = yield* Context.get(stored, RelayHookStateRepository).get;
       assert.deepEqual(state.active, []);
       assert.equal(fake.registered.length, 1);
+    }),
+  );
+
+  it.effect("re-registers and reconnects after forgetHost when keepOnline is active", () =>
+    Effect.gen(function* () {
+      const { fake, relayHost, link, hooks } = yield* startHost([HOST_ID], registeredAs(HOST_ID));
+      yield* relayHost.start("http://127.0.0.1:1");
+      const seenReachable = yield* hooks.changes.pipe(
+        Stream.filter((entry) => entry.kind === "reachable"),
+        Stream.take(2),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+      yield* Effect.yieldNow;
+      yield* link.keepOnline("assistants", true);
+      yield* waitFor("initial control socket", () => fake.controls.includes(HOST_ID));
+
+      yield* link.forgetHost(HOST_ID);
+      const events = yield* Fiber.join(seenReachable).pipe(withinWallClock(5_000));
+      assert.equal(events.length, 2);
+      assert.equal(fake.registered.length, 1);
+      assert.isTrue(fake.controls.includes(fake.registered[0]!));
+    }),
+  );
+
+  it.effect("publishes reachable after syncing a transient mint failure while connected", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeRelay([HOST_ID]);
+      const relay = yield* Layer.build(fake.layer);
+      const relayPort = (
+        Context.get(relay, HttpServer.HttpServer).address as { readonly port: number }
+      ).port;
+      const relayOrigin = `http://127.0.0.1:${relayPort}`;
+      const creds = { hostId: HOST_ID, hostSecret: "host-secret" };
+
+      const stored = yield* Layer.build(
+        Layer.mergeAll(RelayHookStateRepositoryLive, ServerSecretStoreLive).pipe(
+          Layer.provideMerge(SqlitePersistenceMemory),
+          Layer.provideMerge(
+            ServerConfig.layerTest(process.cwd(), { prefix: "relay-hooks-mint-" }),
+          ),
+        ),
+      );
+      const hookClient = yield* makeRelayHooks({
+        relayOrigin,
+        credentials: Effect.succeed(creds),
+        register: Effect.succeed(creds),
+        forgetHost: () => Effect.void,
+        sendControl: () => true,
+        isConnected: () => true,
+        wake: () => undefined,
+        syncRetryMs: 30,
+      }).pipe(Effect.provide(Layer.succeedContext(stored)));
+
+      const reachable = yield* hookClient.service.changes.pipe(
+        Stream.filter((entry) => entry.kind === "reachable"),
+        Stream.take(1),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+      yield* Effect.yieldNow;
+
+      fake.state.failMints = true;
+      const failed = yield* Effect.flip(hookClient.service.mint({ keptHeaders: [] }));
+      assert.equal(failed.detail, "Down.");
+
+      // Control socket stays connected: the scheduled sync retries, retires any
+      // orphaned revision, and notifies callers to retry minting.
+      fake.state.failMints = false;
+      const changes = yield* Fiber.join(reachable).pipe(withinWallClock(3_000));
+      assert.deepEqual(changes, [{ kind: "reachable" }]);
+      const minted = yield* hookClient.service.mint({ keptHeaders: [] });
+      assert.equal(minted.hostId, HOST_ID);
     }),
   );
 });

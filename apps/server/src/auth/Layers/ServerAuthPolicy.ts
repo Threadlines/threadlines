@@ -9,7 +9,8 @@ import { isLoopbackHost, isWildcardHost } from "../../startupAccess.ts";
 
 export const makeServerAuthPolicy = Effect.gen(function* () {
   const config = yield* ServerConfig;
-  const isRemoteReachable = isWildcardHost(config.host) || !isLoopbackHost(config.host);
+  const isRemoteReachable =
+    isWildcardHost(config.host) || !isLoopbackHost(config.host) || config.tailscaleServeEnabled;
 
   const policy =
     config.mode === "desktop"

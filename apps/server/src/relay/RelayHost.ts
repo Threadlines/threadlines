@@ -88,12 +88,12 @@ import {
   type RelayInvitePurpose,
   type RelayPairingRow,
 } from "./RelayDeviceRepository.ts";
-import { computeDirectOrigins, computeDirectRoutes } from "./directRoutes.ts";
+import { computeDirectOrigins, computeDirectRoutes, resolveOriginPort } from "./directRoutes.ts";
 import { RelayHooks } from "./RelayHooks.ts";
 import { RelayHostLink, RelayRegisterError } from "./RelayHostLink.ts";
 import { makeRelayHooks, RelayHookRegisterError, type RelayHooksClient } from "./RelayHooksLive.ts";
 import { RelayHookStateRepositoryLive } from "./RelayHookStateRepository.ts";
-import { openLoopbackSocket, openRelayPipeSocket } from "./relayPipe.ts";
+import { attachBufferedSocket, openLoopbackSocket, openRelayPipeSocket } from "./relayPipe.ts";
 import { openSecurePipe, type SecureDuplex, type SecurePipeHandle } from "./securePipe.ts";
 import { loadOrCreateStoredKeyPair } from "./storedKeys.ts";
 
@@ -110,6 +110,7 @@ const REVOKED_RETENTION_MS = 30 * 24 * 60 * 60_000;
 /** How long after its invite expires a join on it may still be decided (the relay's request lifetime). */
 const JOIN_GRACE_MS = 5 * 60_000;
 const TAILSCALE_CACHE_MS = 5 * 60_000;
+const TAILSCALE_RETRY_CACHE_MS = 15_000;
 const RELAY_HANDSHAKE_TIMEOUT_MS = 15_000;
 const DIRECT_HANDSHAKE_TIMEOUT_MS = 5_000;
 const DIRECT_MAX_PENDING = 32;
@@ -429,6 +430,9 @@ const make = Effect.gen(function* () {
           yield* secrets.remove(HOST_SECRET_NAME);
           yield* repo.clearHost;
           dropControl("Registering this computer with the relay again.");
+          if (onlineReasons.size > 0) {
+            scheduleReconnect();
+          }
         }),
       )
       .pipe(Effect.catchCause((cause) => Effect.logWarning("relay.host.forget-failed", { cause })));
@@ -475,7 +479,9 @@ const make = Effect.gen(function* () {
         const had = onlineReasons.has(reason);
         if (on) onlineReasons.add(reason);
         else onlineReasons.delete(reason);
-        if (on && !had) runFork(ensureControl);
+        if (on && (!had || (control === null && reconnectTimer === null))) {
+          runFork(ensureControl);
+        }
       }),
   });
 
@@ -634,7 +640,7 @@ const make = Effect.gen(function* () {
         setStatus("offline", "Another Threadlines on this computer took over the relay link.");
         return;
       }
-      if (event?.code === 1008 || event?.code === 4404) {
+      if (event?.code === 4404) {
         setStatus("offline", "The relay no longer knows this computer.");
         return;
       }
@@ -1271,10 +1277,11 @@ const make = Effect.gen(function* () {
           pipes.delete(pipeId);
         },
       });
-      socket.addEventListener("message", (event: MessageEvent) => handle.receive(event.data));
-      socket.addEventListener("close", () => handle.closed());
-      socket.addEventListener("error", () => handle.closed());
       pipes.set(pipeId, { deviceId, sessionId, handle });
+      attachBufferedSocket(socket, {
+        onMessage: (data) => handle.receive(data),
+        onClose: () => handle.closed(),
+      });
     }).pipe(
       Effect.catchCause((cause) =>
         Effect.logWarning("relay.pipe.open-failed", { deviceId, cause }),
@@ -1382,7 +1389,8 @@ const make = Effect.gen(function* () {
 
   const tailscaleHttpsBaseUrl = Effect.gen(function* () {
     if (!config.tailscaleServeEnabled) return null;
-    if (tailscaleCache && Date.now() - tailscaleCache.at < TAILSCALE_CACHE_MS) {
+    const ttlMs = tailscaleCache?.value === null ? TAILSCALE_RETRY_CACHE_MS : TAILSCALE_CACHE_MS;
+    if (tailscaleCache && Date.now() - tailscaleCache.at < ttlMs) {
       return tailscaleCache.value;
     }
     const value = yield* resolveTailscaleHttpsBaseUrl({
@@ -1399,8 +1407,8 @@ const make = Effect.gen(function* () {
     Effect.gen(function* () {
       const row = yield* repo.getDeviceBySession(sessionId);
       if (Option.isNone(row) || row.value.state !== "active" || !localOrigin) return [];
-      const port = Number(new URL(localOrigin).port);
-      if (!Number.isInteger(port) || port <= 0) return [];
+      const port = resolveOriginPort(localOrigin);
+      if (port === null) return [];
       return computeDirectRoutes({
         bindHost: config.host,
         port,
@@ -1482,9 +1490,9 @@ const make = Effect.gen(function* () {
       const made = yield* makeInvite("computer-link", joinerEnvironmentId);
       // The control socket has to be up to hear the claim.
       yield* ensureControl;
-      const port = localOrigin ? Number(new URL(localOrigin).port) : Number.NaN;
+      const port = localOrigin ? resolveOriginPort(localOrigin) : null;
       const directOrigins =
-        Number.isInteger(port) && port > 0
+        port !== null
           ? computeDirectOrigins({
               bindHost: config.host,
               port,

@@ -2,7 +2,9 @@
 import { DurableObject } from "cloudflare:workers";
 
 import { ledgerLimitsFromEnv, type RelayV2Env } from "./env.ts";
-import { LedgerCore } from "./ledgerCore.ts";
+import { LedgerCore, RELAY_LEDGER_NAME } from "./ledgerCore.ts";
+
+export { RELAY_LEDGER_NAME };
 
 /** Singleton relay-wide budget (`getByName("ledger")`). */
 export class RelayLedger extends DurableObject<RelayV2Env> {
@@ -29,5 +31,3 @@ export class RelayLedger extends DurableObject<RelayV2Env> {
     return this.core.allowRegistration(ipHash, Date.now());
   }
 }
-
-export const RELAY_LEDGER_NAME = "ledger";

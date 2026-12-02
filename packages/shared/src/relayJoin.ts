@@ -47,23 +47,61 @@ export class RelayRequestError extends Error {
 const decodeErrorResponse = Schema.decodeUnknownOption(RelayErrorResponse);
 const decodeJoinResult = Schema.decodeUnknownOption(RelayJoinResult);
 const decodeRequestStatus = Schema.decodeUnknownOption(RelayRequestStatusResult);
+const DEFAULT_RELAY_FETCH_TIMEOUT_MS = 15_000;
+
+/** Combines an optional caller AbortSignal with a per-request deadline. */
+function createFetchTimeoutSignal(
+  callerSignal: AbortSignal | null | undefined,
+  timeoutMs: number,
+): { readonly signal: AbortSignal; readonly cleanup: () => void } {
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new Error("Request timed out."));
+  }, timeoutMs);
+  const onCallerAbort = () => {
+    controller.abort(callerSignal?.reason);
+  };
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      clearTimeout(timer);
+      controller.abort(callerSignal.reason);
+    } else {
+      callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+    }
+  }
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      callerSignal?.removeEventListener("abort", onCallerAbort);
+    },
+  };
+}
 
 export async function relayFetch<A>(
   url: string,
   init: RequestInit,
   decode: (value: unknown) => Option.Option<A>,
+  timeoutMs: number = DEFAULT_RELAY_FETCH_TIMEOUT_MS,
 ): Promise<A> {
+  const timeout = createFetchTimeoutSignal(init.signal, timeoutMs);
   let response: Response;
   try {
-    response = await fetch(url, init);
+    response = await fetch(url, { ...init, signal: timeout.signal });
   } catch (error) {
+    timeout.cleanup();
     throw new RelayRequestError(
       `Couldn't reach the relay. ${error instanceof Error ? error.message : ""}`.trim(),
       null,
       "relay-unavailable",
     );
   }
-  const body: unknown = await response.json().catch(() => null);
+  let body: unknown;
+  try {
+    body = await response.json().catch(() => null);
+  } finally {
+    timeout.cleanup();
+  }
   if (!response.ok) {
     const parsed = decodeErrorResponse(body);
     throw new RelayRequestError(

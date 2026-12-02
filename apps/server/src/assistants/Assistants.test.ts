@@ -11,6 +11,7 @@ import {
   OutsideAgentRequestId,
   RELAY_ASSISTANT_MAX_IN_FLIGHT,
   RELAY_ASSISTANT_REQUEST_TIMEOUT_MS,
+  RELAY_CLOSE_CODE_REPLACED,
   type RelayAssistantHostFrame,
   type RelayAssistantRelayFrame,
   type RelayAssistantRequestFrame,
@@ -1529,6 +1530,70 @@ describe("the assistant socket", () => {
       yield* relay.setWanted(true);
       for (let waited = 0; waited < 5_000 && held.length < 2; waited += 10) yield* Effect.sleep(10);
       expect(held.length).toBeGreaterThanOrEqual(2);
+      yield* relay.setWanted(false);
+    }).pipe(Effect.provide(Layer.fresh(NodeServices.layer)), Effect.scoped),
+  );
+
+  it.live("stops reconnecting on 4001 replaced and re-registers when credentials are missing", () =>
+    Effect.gen(function* () {
+      let sockets = 0;
+      let registerCalls = 0;
+      let creds: { readonly hostId: string; readonly hostSecret: string } | null = null;
+      const server = yield* HttpRouter.serve(
+        HttpRouter.add(
+          "GET",
+          "/v2/hosts/:hostId/assistants/socket",
+          Effect.gen(function* () {
+            const request = yield* HttpServerRequest.HttpServerRequest;
+            const socket = yield* request.upgrade;
+            const reader = yield* socket.reader;
+            const writer = yield* socket.writer;
+            sockets += 1;
+            const running = yield* Effect.gen(function* () {
+              while (true) yield* reader.pull;
+            }).pipe(Effect.ignore, Effect.forkChild);
+            yield* writer.write(new Socket.CloseEvent(RELAY_CLOSE_CODE_REPLACED, "Replaced."));
+            yield* Fiber.join(running);
+            return HttpServerResponse.empty();
+          }).pipe(Effect.scoped),
+        ),
+        { disableListenLog: true, disableLogger: true },
+      ).pipe(
+        Layer.provideMerge(
+          NodeHttpServer.layer(() => NodeHttp.createServer(), { port: 0, host: "127.0.0.1" }),
+        ),
+        Layer.build,
+      );
+      const port = (Context.get(server, HttpServer.HttpServer).address as NetAddress.InetAddress)
+        .port;
+      const relay = yield* makeAssistantRelay.pipe(
+        Effect.provideService(RelayHostLink, {
+          relayOrigin: `http://127.0.0.1:${port}`,
+          credentials: Effect.sync(() => creds),
+          register: Effect.sync(() => {
+            registerCalls += 1;
+            creds = { hostId: HOST, hostSecret: "host-secret-reborn" };
+            return creds;
+          }),
+          forgetHost: () => Effect.void,
+          keepOnline: () => Effect.void,
+        }),
+      );
+      const seen: Array<AssistantRelayEvent> = [];
+      yield* relay.events.pipe(
+        Stream.runForEach((event) => Effect.sync(() => seen.push(event))),
+        Effect.forkScoped,
+      );
+
+      yield* relay.setWanted(true);
+      for (let waited = 0; waited < 5_000 && !seen.some((e) => e.type === "closed"); waited += 10) {
+        yield* Effect.sleep(10);
+      }
+      expect(registerCalls).toBe(1);
+      expect(sockets).toBe(1);
+      // Wait past the 500ms first reconnect delay: 4001 must not trigger a reconnect fight.
+      yield* Effect.sleep(700);
+      expect(sockets).toBe(1);
       yield* relay.setWanted(false);
     }).pipe(Effect.provide(Layer.fresh(NodeServices.layer)), Effect.scoped),
   );

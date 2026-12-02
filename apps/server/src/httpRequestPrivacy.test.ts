@@ -15,6 +15,7 @@ import type * as NetAddress from "effect/net/NetAddress";
 import { browserApiCorsLayer } from "./http.ts";
 import {
   hasSecretPath,
+  hasSecretQuery,
   redactedRequestPath,
   requestPrivacy,
   requestTracingLayer,
@@ -43,6 +44,12 @@ describe("request privacy", () => {
     }
     assert.isFalse(hasSecretPath("/api/auth/session"));
     assert.equal(redactedRequestPath("/api/auth/session?x=1"), "/api/auth/session");
+
+    assert.isTrue(hasSecretQuery(`/ws?wsToken=${TOKEN}`));
+    assert.isTrue(hasSecretQuery(`/peer?foo=1&wsToken=${TOKEN}`));
+    assert.isTrue(hasSecretQuery(`/ws?ws%54oken=${TOKEN}`));
+    assert.isFalse(hasSecretQuery("/ws?foo=bar"));
+    assert.equal(redactedRequestPath(`/ws?wsToken=${TOKEN}`), "/ws");
   });
 
   it.effect("never logs an event address's token, not even for a CORS preflight", () =>
@@ -139,6 +146,7 @@ describe("request privacy", () => {
           "/oauth/authorize/status",
           Effect.succeed(HttpServerResponse.text("{}")),
         ),
+        HttpRouter.add("GET", "/ws", Effect.succeed(HttpServerResponse.text("ok"))),
       );
       yield* HttpRouter.serve(routes.pipe(Layer.provide(browserApiCorsLayer)), {
         middleware: requestPrivacy(true),
@@ -150,6 +158,13 @@ describe("request privacy", () => {
       );
       const server = yield* HttpServer.HttpServer;
       const origin = `http://127.0.0.1:${(server.address as NetAddress.InetAddress).port}`;
+      const WS_TOKEN = "ws-token-that-must-never-be-traced-or-logged";
+      const wsRes = yield* Effect.promise(() => fetch(`${origin}/ws?wsToken=${WS_TOKEN}`));
+      assert.equal(wsRes.status, 200);
+      const wsWrongMethod = yield* Effect.promise(() =>
+        fetch(`${origin}/ws?wsToken=${WS_TOKEN}`, { method: "POST" }),
+      );
+      assert.equal(wsWrongMethod.status, 404);
       const connect = yield* Effect.promise(() =>
         fetch(`${origin}/mcp/connect`, {
           method: "POST",
@@ -185,8 +200,10 @@ describe("request privacy", () => {
       assert.isFalse(
         spans.some((span) => String(span.attributes.get("url.path")).startsWith("/oauth")),
       );
+      assert.isFalse(spans.some((span) => String(span.attributes.get("url.path")) === "/ws"));
       // Still logged, with the query left out.
       assert.isTrue(lines.some((line) => line.includes('"http.url":"/oauth/authorize/status"')));
+      assert.isTrue(lines.some((line) => line.includes('"http.url":"/ws"')));
       const recorded = [
         ...lines,
         ...spans.map((span) =>
@@ -196,6 +213,7 @@ describe("request privacy", () => {
       for (const entry of recorded) {
         assert.notInclude(entry, AGENT_TOKEN);
         assert.notInclude(entry, POLL_SECRET);
+        assert.notInclude(entry, WS_TOKEN);
       }
     }).pipe(
       Effect.provide(NodeHttpServer.layer(() => NodeHttp.createServer(), { port: 0 })),

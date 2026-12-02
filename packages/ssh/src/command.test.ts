@@ -12,9 +12,11 @@ import { ChildProcessSpawner } from "effect/process";
 
 import {
   baseSshArgs,
+  buildSshHostSpec,
   getLastNonEmptyOutputLine,
   parseSshResolveOutput,
   resolveRemoteThreadlinesCliPackageSpec,
+  resolveSshTarget,
   runSshCommand,
 } from "./command.ts";
 
@@ -151,6 +153,37 @@ describe("ssh command", () => {
       assert.isTrue(Result.isFailure(result));
       if (Result.isFailure(result)) {
         assert.include(result.failure.message, "SSH command timed out after 1ms.");
+      }
+    }).pipe(Effect.provide(processLayer));
+  });
+
+  it.effect("rejects option-like or whitespace-containing SSH destinations and usernames", () => {
+    const spawner = ChildProcessSpawner.make(() => Effect.succeed(makeNeverFinishingProcess()));
+    const processLayer = Layer.mergeAll(
+      NodeServices.layer,
+      Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
+    );
+    return Effect.gen(function* () {
+      assert.throws(() =>
+        buildSshHostSpec({
+          alias: "-oProxyCommand=evil",
+          hostname: "example.com",
+          username: null,
+          port: null,
+        }),
+      );
+      assert.throws(() =>
+        buildSshHostSpec({
+          alias: "devbox",
+          hostname: "devbox.example.com",
+          username: "-oProxyCommand=evil",
+          port: null,
+        }),
+      );
+      const resolved = yield* Effect.result(resolveSshTarget("-oProxyCommand=evil"));
+      assert.isTrue(Result.isFailure(resolved));
+      if (Result.isFailure(resolved)) {
+        assert.equal(resolved.failure._tag, "SshInvalidTargetError");
       }
     }).pipe(Effect.provide(processLayer));
   });

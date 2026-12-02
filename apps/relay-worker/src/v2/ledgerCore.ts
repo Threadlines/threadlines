@@ -1,6 +1,9 @@
 import { utcDay } from "./hostCore.ts";
 import { type SqlLike, sqlRows } from "./sql.ts";
 
+/** Singleton relay-wide budget Durable Object name (`getByName(RELAY_LEDGER_NAME)`). */
+export const RELAY_LEDGER_NAME = "ledger";
+
 export interface LedgerLimits {
   /** Relay-wide forwarded messages per UTC day before new data sockets are refused. */
   readonly dailyMessageBudget: number;
@@ -50,6 +53,9 @@ export class LedgerCore {
        )`,
     );
     this.day = utcDay(now);
+    this.sql.exec("DELETE FROM totals WHERE day < ?", this.day);
+    this.sql.exec("DELETE FROM registrations WHERE day < ?", this.day);
+    this.sql.exec("DELETE FROM alert_totals WHERE day < ?", this.day);
     this.messages =
       sqlRows<{ readonly messages: number }>(
         this.sql,

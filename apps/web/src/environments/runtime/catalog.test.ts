@@ -7,6 +7,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import {
+  persistSavedEnvironmentDirectRoutes,
   persistSavedEnvironmentRecord,
   resetSavedEnvironmentRegistryStoreForTests,
   resetSavedEnvironmentRuntimeStoreForTests,
@@ -189,5 +190,73 @@ describe("environment runtime catalog stores", () => {
         ?.map((record) => record.environmentId)
         .toSorted(),
     ).toEqual(["environment-new", "environment-saved"]);
+  });
+
+  it("updates directRoutes only when the pairing deviceId still matches", async () => {
+    const environmentId = EnvironmentId.make("environment-relay");
+    const store = new Map<string, string>();
+    const localStorageStub = {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        store.set(key, value);
+      },
+      removeItem: (key: string) => {
+        store.delete(key);
+      },
+      clear: () => {
+        store.clear();
+      },
+      key: (index: number) => [...store.keys()][index] ?? null,
+      get length() {
+        return store.size;
+      },
+    } as Storage;
+    vi.stubGlobal("window", {
+      localStorage: localStorageStub,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    });
+    vi.stubGlobal("localStorage", localStorageStub);
+
+    await persistSavedEnvironmentRecord({
+      environmentId,
+      label: "Studio Mac",
+      httpBaseUrl: "https://relay.example.test/",
+      wsBaseUrl: "wss://relay.example.test/v2/hosts/host-1/connect",
+      createdAt: "2026-04-10T00:00:00.000Z",
+      lastConnectedAt: null,
+      relay: {
+        version: 2,
+        relayOrigin: "https://relay.example.test",
+        hostId: "host-1",
+        deviceId: "device-2",
+        hostPublicKey: "pk-new",
+        directRoutes: ["wss://new.example.test/relay/direct/device-2"],
+      },
+    });
+
+    // A stale route refresh from device-1 must not overwrite device-2's pairing.
+    expect(
+      await persistSavedEnvironmentDirectRoutes(environmentId, "device-1", [
+        "wss://old.example.test/relay/direct/device-1",
+      ]),
+    ).toBe(false);
+    expect(useSavedEnvironmentRegistryStore.getState().byId[environmentId]?.relay).toMatchObject({
+      deviceId: "device-2",
+      hostPublicKey: "pk-new",
+      directRoutes: ["wss://new.example.test/relay/direct/device-2"],
+    });
+
+    // Matching device-2 updates only directRoutes.
+    expect(
+      await persistSavedEnvironmentDirectRoutes(environmentId, "device-2", [
+        "wss://updated.example.test/relay/direct/device-2",
+      ]),
+    ).toBe(true);
+    expect(useSavedEnvironmentRegistryStore.getState().byId[environmentId]?.relay).toMatchObject({
+      deviceId: "device-2",
+      hostPublicKey: "pk-new",
+      directRoutes: ["wss://updated.example.test/relay/direct/device-2"],
+    });
   });
 });

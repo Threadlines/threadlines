@@ -113,6 +113,8 @@ interface TransportSession {
   readonly clientPromise: Promise<WsRpcProtocolClient>;
   readonly clientScope: Scope.Closeable;
   readonly runtime: ManagedRuntime.ManagedRuntime<RpcClient.Protocol, never>;
+  /** True once this session is intentionally being torn down. */
+  closing: boolean;
   /**
    * Aborts for the unary requests still waiting on an answer. A missed
    * heartbeat counts as a transient error, so the protocol opens a new socket
@@ -134,6 +136,18 @@ interface StreamRequestStartInfo {
  */
 interface RunningStreamRegistration {
   cancel: () => void;
+  /** True when interrupted because the transport reconnected onto a replacement socket. */
+  reconnecting: boolean;
+}
+
+function isLivenessProbableSocket(
+  socket: WebSocket | null,
+): socket is WebSocket & { readonly probeLiveness: (minQuietMs?: number) => void } {
+  return (
+    socket !== null &&
+    "probeLiveness" in socket &&
+    typeof (socket as { readonly probeLiveness?: unknown }).probeLiveness === "function"
+  );
 }
 
 function formatErrorMessage(error: unknown): string {
@@ -149,12 +163,13 @@ export class WsTransport {
   private readonly protocolOptions: WsRpcProtocolOptions | undefined;
   private disposed = false;
   private hasReportedTransportDisconnect = false;
-  private intentionalCloseDepth = 0;
   private reconnectChain: Promise<void> = Promise.resolve();
   private nextSessionId = 0;
   private activeSessionId = 0;
   private session: TransportSession;
+  private activeSocket: WebSocket | null = null;
   private lastInboundMessageAt = 0;
+  private lastHostActivityAt = 0;
   private readonly streamRequestStartListeners = new Set<(info: StreamRequestStartInfo) => void>();
   // Session-replacement invariant: no subscription stream may keep awaiting a
   // session that is no longer `this.session`. A half-open socket never fails
@@ -260,7 +275,7 @@ export class WsTransport {
         if (
           !(error instanceof TransportRequestLostError) &&
           session === this.session &&
-          !this.isHeartbeatFresh(REQUEST_RETRY_HEARTBEAT_FRESH_MS)
+          !this.isHostActivityFresh(REQUEST_RETRY_HEARTBEAT_FRESH_MS)
         ) {
           recordStreamDiagnostic(STREAM_DIAGNOSTIC_NAMES.transportReconnect, "zombie-socket", {
             "rpc.reconnect.trigger": "zombie-socket",
@@ -285,7 +300,8 @@ export class WsTransport {
 
     const session = this.session;
     const client = await session.clientPromise;
-    await session.runtime.runPromise(
+    await this.runOnSession(
+      session,
       Stream.runForEach(connect(client), (value) =>
         Effect.sync(() => {
           try {
@@ -323,8 +339,13 @@ export class WsTransport {
         }
 
         const session = this.session;
+        let runningStream: {
+          readonly cancel: () => void;
+          readonly completed: Promise<void>;
+          readonly wasReconnecting: () => boolean;
+        } | null = null;
         try {
-          const runningStream = this.runStreamOnSession(
+          runningStream = this.runStreamOnSession(
             session,
             connect,
             listener,
@@ -386,7 +407,7 @@ export class WsTransport {
             // Swallow retry hook errors so the stream can still recover.
           }
 
-          if (session !== this.session) {
+          if (session !== this.session || runningStream?.wasReconnecting() === true) {
             continue;
           }
 
@@ -443,15 +464,19 @@ export class WsTransport {
         throw new Error("Transport disposed");
       }
 
-      clearAllTrackedRpcRequests();
+      if (this.reportsAppConnection) {
+        clearAllTrackedRpcRequests();
+      }
       this.lastInboundMessageAt = 0;
+      this.lastHostActivityAt = 0;
+      this.activeSocket = null;
       const previousSession = this.session;
       this.session = this.createSession();
       // Interrupt before closing: a half-open socket may never fail its
       // streams, and every subscribe loop stays parked on `completed` until
       // its stream ends. Cancelling here is what lets them pick up the new
       // session instead of waiting on the replaced one forever.
-      this.cancelStreamsForSession(previousSession);
+      this.cancelStreamsForSession(previousSession, { reconnecting: true });
       await this.closeSession(previousSession);
     });
 
@@ -460,11 +485,28 @@ export class WsTransport {
   }
 
   /**
-   * Whether the server sent anything in the last `maxAgeMs`. A live socket
-   * answers the protocol's heartbeat every 5 seconds even when idle.
+   * Whether the socket received anything (including an edge heartbeat pong) in
+   * the last `maxAgeMs`.
    */
   isHeartbeatFresh(maxAgeMs = 15_000): boolean {
     return this.lastInboundMessageAt > 0 && Date.now() - this.lastInboundMessageAt <= maxAgeMs;
+  }
+
+  /**
+   * Whether the remote computer itself sent authenticated traffic in the last
+   * `maxAgeMs`. On relay connections this excludes Cloudflare edge pongs, so a
+   * silently dead host pipe isn't mistaken for healthy.
+   */
+  isHostActivityFresh(maxAgeMs = 12_000): boolean {
+    return this.lastHostActivityAt > 0 && Date.now() - this.lastHostActivityAt <= maxAgeMs;
+  }
+
+  /** Probes encrypted host liveness on a secure relay socket without tearing it down. */
+  probeHostLiveness(minQuietMs = 0): void {
+    if (this.disposed) return;
+    if (isLivenessProbableSocket(this.activeSocket)) {
+      this.activeSocket.probeLiveness(minQuietMs);
+    }
   }
 
   /** Whether this socket is the app's own connection (see `reportsAppConnection`). */
@@ -477,16 +519,23 @@ export class WsTransport {
       return;
     }
     this.disposed = true;
+    this.activeSocket = null;
     await this.closeSession(this.session);
   }
 
-  private cancelStreamsForSession(session: TransportSession): void {
+  private cancelStreamsForSession(
+    session: TransportSession,
+    options?: { readonly reconnecting?: boolean },
+  ): void {
     const running = this.runningStreamsBySession.get(session);
     if (!running) {
       return;
     }
     this.runningStreamsBySession.delete(session);
     for (const registration of running) {
+      if (options?.reconnecting) {
+        registration.reconnecting = true;
+      }
       try {
         registration.cancel();
       } catch {
@@ -522,10 +571,10 @@ export class WsTransport {
   }
 
   private closeSession(session: TransportSession) {
+    session.closing = true;
+    abortSessionPendingRequests(session);
     this.cancelStreamsForSession(session);
-    this.intentionalCloseDepth += 1;
     return session.runtime.runPromise(Scope.close(session.clientScope, Exit.void)).finally(() => {
-      this.intentionalCloseDepth -= 1;
       session.runtime.dispose();
     });
   }
@@ -545,7 +594,7 @@ export class WsTransport {
             isActive: () => !this.disposed && this.activeSessionId === sessionId,
             isCloseIntentional: () =>
               this.disposed ||
-              this.intentionalCloseDepth > 0 ||
+              session?.closing === true ||
               this.lifecycleHandlers?.isCloseIntentional?.() === true,
             onOpen: () => {
               // The Effect RPC protocol retries physical WebSockets inside a
@@ -554,7 +603,7 @@ export class WsTransport {
               // loops bind to the live connection. Waiting for open avoids
               // waking every stream while the transport is still offline.
               if (hasOpenedPhysicalSocket && session !== null) {
-                this.cancelStreamsForSession(session);
+                this.cancelStreamsForSession(session, { reconnecting: true });
               }
               hasOpenedPhysicalSocket = true;
               this.lifecycleHandlers?.onOpen?.();
@@ -563,16 +612,23 @@ export class WsTransport {
               this.lastInboundMessageAt = Date.now();
               this.lifecycleHandlers?.onMessage?.();
             },
+            onHostActivity: () => {
+              this.lastHostActivityAt = Date.now();
+              this.lifecycleHandlers?.onHostActivity?.();
+            },
+            onSocketChange: (socket) => {
+              if (this.activeSessionId === sessionId) {
+                this.activeSocket = socket;
+              }
+              this.lifecycleHandlers?.onSocketChange?.(socket);
+            },
             onHeartbeatTimeout: () => {
               // Runs once the protocol has dropped the socket and before it
               // opens a replacement, so every request still pending here went
               // out on the dead one. A request made from now on waits for the
               // replacement socket and is left alone.
               if (session !== null) {
-                for (const abort of session.pendingRequests) {
-                  abort();
-                }
-                session.pendingRequests.clear();
+                abortSessionPendingRequests(session);
               }
               this.lifecycleHandlers?.onHeartbeatTimeout?.();
             },
@@ -596,6 +652,7 @@ export class WsTransport {
       runtime,
       clientScope,
       clientPromise: runtime.runPromise(Scope.provide(clientScope)(makeWsRpcProtocolClient)),
+      closing: false,
       pendingRequests: new Set(),
     };
     return session;
@@ -614,6 +671,7 @@ export class WsTransport {
   ): {
     readonly cancel: () => void;
     readonly completed: Promise<void>;
+    readonly wasReconnecting: () => boolean;
   } {
     let resolveCompleted!: () => void;
     let rejectCompleted!: (error: unknown) => void;
@@ -638,7 +696,7 @@ export class WsTransport {
       };
       this.streamRequestStartListeners.add(requestStartListener);
     }
-    const registration: RunningStreamRegistration = { cancel: NOOP };
+    const registration: RunningStreamRegistration = { cancel: NOOP, reconnecting: false };
     let hasExited = false;
     const cancel = session.runtime.runCallback(
       Effect.promise(() => session.clientPromise).pipe(
@@ -685,8 +743,19 @@ export class WsTransport {
     return {
       cancel,
       completed,
+      wasReconnecting: () => registration.reconnecting,
     };
   }
+}
+
+function abortSessionPendingRequests(session: TransportSession): void {
+  if (!session.pendingRequests) {
+    return;
+  }
+  for (const abort of session.pendingRequests) {
+    abort();
+  }
+  session.pendingRequests.clear();
 }
 
 function sleep(ms: number): Promise<void> {

@@ -5,6 +5,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as PlatformError from "effect/PlatformError";
 import * as Result from "effect/Result";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
@@ -19,6 +20,7 @@ import {
   buildRemoteStopScript,
   buildRemoteThreadlinesRunnerScript,
   describeReadinessCause,
+  fetchLoopbackSshJson,
   issueRemotePairingToken,
   launchOrReuseRemoteServer,
   REMOTE_PICK_PORT_SCRIPT,
@@ -402,8 +404,206 @@ describe("ssh tunnel scripts", () => {
 
       yield* manager.ensureEnvironment(target);
 
-      assert.equal(spawnedCommands.filter((args) => args.includes("-N")).length, 2);
+      const tunnelArgs = spawnedCommands.filter((args) => args.includes("-N"));
+      assert.equal(tunnelArgs.length, 2);
       assert.equal(tunnelKillCount, 1);
+      assert.include(tunnelArgs[0]!, "ControlMaster=no");
+      assert.include(tunnelArgs[0]!, "ControlPath=none");
+      assert.include(tunnelArgs[0]!, "127.0.0.1:41773:127.0.0.1:3773");
+      assert.include(tunnelArgs[0]!, "--");
     }).pipe(Effect.provide(layer), Effect.scoped);
   });
+
+  it.effect("replaces a dead local tunnel without stopping the remote server", () => {
+    let tunnelSpawnCount = 0;
+    let stopCommandCount = 0;
+    let finishFirstTunnel: ((exitCode: ChildProcessSpawner.ExitCode) => void) | null = null;
+    const spawner = ChildProcessSpawner.make((command) =>
+      Effect.sync(() => {
+        const args = commandArgs(command);
+        if (args.includes("-N")) {
+          tunnelSpawnCount += 1;
+          if (tunnelSpawnCount === 1) {
+            return ChildProcessSpawner.makeHandle({
+              pid: ChildProcessSpawner.ProcessId(123),
+              stdout: Stream.empty,
+              stderr: Stream.empty,
+              all: Stream.empty,
+              exitCode: Effect.callback<ChildProcessSpawner.ExitCode>((resume) => {
+                finishFirstTunnel = (exitCode) => resume(Effect.succeed(exitCode));
+                return Effect.sync(() => {
+                  finishFirstTunnel = null;
+                });
+              }),
+              isRunning: Effect.succeed(true),
+              kill: () => Effect.void,
+              stdin: Sink.drain,
+              getInputFd: () => Sink.drain,
+              getOutputFd: () => Stream.empty,
+              unref: Effect.succeed(Effect.void),
+            });
+          }
+          return makeRunningProcess(() => undefined);
+        }
+        if (args.includes("sh") && args.includes("--")) {
+          return makeSuccessfulProcess('{"remotePort":3773}\n');
+        }
+        if (args.includes("sh")) {
+          stopCommandCount += 1;
+          return makeSuccessfulProcess('{"stopped":true}\n');
+        }
+        return makeSuccessfulProcess("\n");
+      }),
+    );
+    const layer = Layer.mergeAll(
+      NodeServices.layer,
+      Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      Layer.succeed(HttpClient.HttpClient, testHttpClient),
+      Layer.succeed(NetService.NetService, testNetService),
+      SshPasswordPrompt.disabledLayer,
+      SshEnvironmentManager.layer(),
+    );
+    const target = {
+      alias: "devbox",
+      hostname: "devbox.example.com",
+      username: "julius",
+      port: 2222,
+    } as const;
+
+    return Effect.gen(function* () {
+      const manager = yield* SshEnvironmentManager;
+      yield* manager.ensureEnvironment(target);
+      assert.equal(tunnelSpawnCount, 1);
+
+      // Local ssh process dies unexpectedly: cached entry is evicted without stopping the remote server.
+      finishFirstTunnel?.(ChildProcessSpawner.ExitCode(255));
+      yield* Effect.yieldNow;
+      yield* Effect.yieldNow;
+
+      yield* manager.ensureEnvironment(target);
+      assert.equal(tunnelSpawnCount, 2);
+      assert.equal(stopCommandCount, 0);
+    }).pipe(Effect.provide(layer), Effect.scoped);
+  });
+
+  it("guards own managed server against self-kill in remote launch script", () => {
+    const launch = buildRemoteLaunchScript({ nodeEngineRange: TEST_NODE_ENGINE_RANGE });
+    assert.include(launch, "IS_OWN_MANAGED=0");
+    assert.include(launch, 'if [ -n "$DEFAULT_REMOTE_PORT" ] && [ "$IS_OWN_MANAGED" -eq 0 ]; then');
+    assert.include(
+      launch,
+      'if [ -n "$PID_TO_STOP" ] && [ "$PID_TO_STOP" != "$DEFAULT_RUNTIME_PID" ] && kill -0 "$PID_TO_STOP" 2>/dev/null; then',
+    );
+    assert.include(launch, "has_compatible_node()");
+    assert.include(launch, "if ! has_compatible_node && command -v mise");
+  });
+
+  it.effect("evicts a cached SSH tunnel when the ssh process dies by signal", () => {
+    let tunnelSpawnCount = 0;
+    let failFirstTunnel: (() => void) | null = null;
+    const spawner = ChildProcessSpawner.make((command) =>
+      Effect.sync(() => {
+        const args = commandArgs(command);
+        if (args.includes("-N")) {
+          tunnelSpawnCount += 1;
+          if (tunnelSpawnCount === 1) {
+            return ChildProcessSpawner.makeHandle({
+              pid: ChildProcessSpawner.ProcessId(123),
+              stdout: Stream.empty,
+              stderr: Stream.empty,
+              all: Stream.empty,
+              exitCode: Effect.callback<ChildProcessSpawner.ExitCode, PlatformError.PlatformError>(
+                (resume) => {
+                  failFirstTunnel = () =>
+                    resume(
+                      Effect.fail(
+                        PlatformError.systemError({
+                          _tag: "Unknown",
+                          module: "ChildProcess",
+                          method: "exitCode",
+                          description: "Process terminated by signal SIGKILL",
+                        }),
+                      ),
+                    );
+                  return Effect.sync(() => {
+                    failFirstTunnel = null;
+                  });
+                },
+              ),
+              isRunning: Effect.succeed(true),
+              kill: () => Effect.void,
+              stdin: Sink.drain,
+              getInputFd: () => Sink.drain,
+              getOutputFd: () => Stream.empty,
+              unref: Effect.succeed(Effect.void),
+            });
+          }
+          return makeRunningProcess(() => undefined);
+        }
+        if (args.includes("sh") && args.includes("--")) {
+          return makeSuccessfulProcess('{"remotePort":3773}\n');
+        }
+        return makeSuccessfulProcess("\n");
+      }),
+    );
+    const layer = Layer.mergeAll(
+      NodeServices.layer,
+      Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      Layer.succeed(HttpClient.HttpClient, testHttpClient),
+      Layer.succeed(NetService.NetService, testNetService),
+      SshPasswordPrompt.disabledLayer,
+      SshEnvironmentManager.layer(),
+    );
+    const target = {
+      alias: "devbox",
+      hostname: "devbox.example.com",
+      username: "julius",
+      port: 2222,
+    } as const;
+
+    return Effect.gen(function* () {
+      const manager = yield* SshEnvironmentManager;
+      yield* manager.ensureEnvironment(target);
+      assert.equal(tunnelSpawnCount, 1);
+
+      failFirstTunnel?.();
+      yield* Effect.yieldNow;
+      yield* Effect.yieldNow;
+
+      yield* manager.ensureEnvironment(target);
+      assert.equal(tunnelSpawnCount, 2);
+    }).pipe(Effect.provide(layer), Effect.scoped);
+  });
+
+  it.effect("rejects non-HTTP(S) URLs and times out stalled loopback SSH JSON requests", () =>
+    Effect.gen(function* () {
+      const badProtocol = yield* Effect.result(
+        fetchLoopbackSshJson({
+          httpBaseUrl: "file://127.0.0.1/etc/passwd",
+          pathname: "/api/test",
+        }),
+      );
+      assert.isTrue(Result.isFailure(badProtocol));
+
+      const fiber = yield* Effect.forkChild(
+        Effect.result(
+          fetchLoopbackSshJson({
+            httpBaseUrl: "http://127.0.0.1:41773/",
+            pathname: "/api/test",
+          }),
+        ),
+      );
+      yield* Effect.yieldNow;
+      yield* TestClock.adjust(Duration.seconds(15));
+      const timedOut = yield* Fiber.join(fiber);
+      assert.isTrue(Result.isFailure(timedOut));
+      if (Result.isFailure(timedOut)) {
+        assert.include(timedOut.failure.message, "timed out");
+      }
+    }).pipe(
+      Effect.provide(
+        Layer.merge(TestClock.layer(), Layer.succeed(HttpClient.HttpClient, hangingHttpClient)),
+      ),
+    ),
+  );
 });

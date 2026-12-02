@@ -75,6 +75,15 @@ function normalizeNonEmptyHeader(value: string | undefined): string | null {
   return trimmed && trimmed.length > 0 ? trimmed : null;
 }
 
+function firstCommaHeaderValue(value: string | undefined): string | null {
+  const normalized = normalizeNonEmptyHeader(value);
+  if (!normalized) {
+    return null;
+  }
+  const first = normalized.split(",", 1)[0]?.trim();
+  return first && first.length > 0 ? first : null;
+}
+
 function parseHostnameFromHeader(value: string | undefined): string | null {
   const trimmed = normalizeNonEmptyHeader(value);
   if (!trimmed) {
@@ -574,6 +583,59 @@ export const makeServerAuth = Effect.gen(function* () {
       ),
     );
 
+  const isAllowedWebSocketOrigin = (
+    request: HttpServerRequest.HttpServerRequest,
+    requestUrl: Option.Option<URL>,
+  ): boolean => {
+    const originHeader = normalizeNonEmptyHeader(request.headers.origin);
+    if (!originHeader) {
+      return true;
+    }
+    if (isTrustedLoopbackBrowserDevRequest(request)) {
+      return true;
+    }
+
+    let originUrl: URL;
+    try {
+      originUrl = new URL(originHeader);
+    } catch {
+      return false;
+    }
+    if (originUrl.protocol !== "http:" && originUrl.protocol !== "https:") {
+      return false;
+    }
+
+    const remoteAddress = readRequestRemoteAddress(request);
+    const fromLoopbackProxy = remoteAddress === null || isLoopbackHost(remoteAddress);
+    const forwardedProto = firstCommaHeaderValue(
+      request.headers["x-forwarded-proto"],
+    )?.toLowerCase();
+    const expectedProtocol =
+      forwardedProto === "https" || forwardedProto === "http"
+        ? `${forwardedProto}:`
+        : Option.isSome(requestUrl)
+          ? requestUrl.value.protocol
+          : "http:";
+    const expectedHost =
+      (fromLoopbackProxy ? firstCommaHeaderValue(request.headers["x-forwarded-host"]) : null) ??
+      normalizeNonEmptyHeader(request.headers.host) ??
+      (Option.isSome(requestUrl) ? requestUrl.value.host : null);
+    if (!expectedHost) {
+      return false;
+    }
+
+    try {
+      const expectedUrl = new URL(`${expectedProtocol}//${expectedHost}`);
+      return (
+        originUrl.protocol === expectedUrl.protocol &&
+        originUrl.hostname === expectedUrl.hostname &&
+        getUrlPort(originUrl) === getUrlPort(expectedUrl)
+      );
+    } catch {
+      return false;
+    }
+  };
+
   const authenticateWebSocketUpgrade: ServerAuthShape["authenticateWebSocketUpgrade"] = (request) =>
     Effect.gen(function* () {
       const requestUrl = HttpServerRequest.toURL(request);
@@ -593,6 +655,20 @@ export const makeServerAuth = Effect.gen(function* () {
             Effect.flatMap(asClientSession),
           );
         }
+      }
+
+      // Cookie-authenticated WebSocket upgrades carry ambient browser
+      // credentials, so enforce same-origin (or trusted local dev origin) to
+      // block cross-site and cross-port WebSocket hijacking.
+      const hasCookie = request.cookies[sessions.cookieName] !== undefined;
+      if (
+        (hasCookie || !parseBearerToken(request)) &&
+        !isAllowedWebSocketOrigin(request, requestUrl)
+      ) {
+        return yield* new AuthError({
+          message: "WebSocket origin is not allowed.",
+          status: 403,
+        });
       }
 
       return yield* authenticateRequest(request);

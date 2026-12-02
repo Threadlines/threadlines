@@ -1,10 +1,32 @@
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as Socket from "effect/socket/Socket";
 
+import { isLoopbackHost } from "../startupAccess.ts";
 import { RelayHost } from "./RelayHost.ts";
 import type { SecureDuplex } from "./securePipe.ts";
+
+const resolveDirectAdmissionAddress = (
+  request: HttpServerRequest.HttpServerRequest,
+): string | null => {
+  const remote = Option.getOrNull(request.remoteAddress)?.replace(/^::ffff:/u, "") ?? null;
+  if (remote !== null && isLoopbackHost(remote)) {
+    const forwardedFor = request.headers["x-forwarded-for"];
+    if (typeof forwardedFor === "string" && forwardedFor.trim().length > 0) {
+      const entries = forwardedFor
+        .split(",")
+        .map((entry) => entry.trim())
+        .filter((entry) => entry.length > 0);
+      const rightmost = entries[entries.length - 1];
+      if (rightmost) {
+        return rightmost.replace(/^::ffff:/u, "");
+      }
+    }
+  }
+  return remote;
+};
 
 /**
  * Direct connections from "Connect a device" devices on the same network or
@@ -23,7 +45,17 @@ export const relayDirectRouteLayer = HttpRouter.add(
     const deviceId = params.deviceId;
     if (!deviceId) return HttpServerResponse.empty({ status: 404 });
     const relay = yield* RelayHost;
-    const admission = relay.admitDirect(Option.getOrNull(request.remoteAddress));
+
+    // Plain HTTP probes (for example revocation checks) must not allocate a
+    // handshake keypair or consume a pending direct admission slot.
+    const upgradeHeader = request.headers.upgrade;
+    if (typeof upgradeHeader !== "string" || upgradeHeader.toLowerCase() !== "websocket") {
+      return HttpServerResponse.empty({
+        status: (yield* relay.isRevokedDevice(deviceId)) ? 410 : 404,
+      });
+    }
+
+    const admission = relay.admitDirect(resolveDirectAdmissionAddress(request));
     if (!admission) return HttpServerResponse.empty({ status: 503 });
 
     const runFork = Effect.runForkWith(yield* Effect.context<never>());
@@ -44,7 +76,10 @@ export const relayDirectRouteLayer = HttpRouter.add(
       },
     };
 
-    const handle = yield* relay.acceptDirect({ deviceId, duplex, admission });
+    const handle = yield* Effect.acquireRelease(
+      relay.acceptDirect({ deviceId, duplex, admission }),
+      (acquired) => Effect.sync(() => acquired?.closed()),
+    );
     if (!handle) {
       // A device this server removed hears so (410), so a linked computer
       // can mark its link removed instead of retrying a wrong address.
@@ -54,7 +89,9 @@ export const relayDirectRouteLayer = HttpRouter.add(
     }
 
     const socket = yield* request.upgrade.pipe(
-      Effect.tapError(() => Effect.sync(() => handle.close("Upgrade failed."))),
+      Effect.onExit((exit) =>
+        Exit.isSuccess(exit) ? Effect.void : Effect.sync(() => handle.close("Upgrade failed.")),
+      ),
     );
     // Writes wait until the socket is being read, so take the reader first.
     // `closed` is a no-op once the pipe has closed itself.

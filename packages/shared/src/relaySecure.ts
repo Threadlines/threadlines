@@ -533,12 +533,15 @@ export class SecureStream {
   private stopped = false;
   private readonly transport: SecureTransport;
   private readonly sendFrame: (frame: Bytes) => void;
+  private readonly waitForDrain: (() => Promise<void>) | undefined;
   private readonly onRecord: (type: number, body: Bytes) => void;
   private readonly onError: (reason: string) => void;
 
   constructor(input: {
     readonly transport: SecureTransport;
     readonly sendFrame: (frame: Bytes) => void;
+    /** Optional backpressure pause before queuing another encrypted part onto the socket. */
+    readonly waitForDrain?: () => Promise<void>;
     readonly onRecord: (type: number, body: Bytes) => void;
     readonly onError: (reason: string) => void;
     /**
@@ -552,6 +555,7 @@ export class SecureStream {
     this.guardFirstRecord = input.firstMessageMaxBytes !== undefined;
     this.transport = input.transport;
     this.sendFrame = input.sendFrame;
+    this.waitForDrain = input.waitForDrain;
     this.onRecord = input.onRecord;
     this.onError = input.onError;
   }
@@ -566,13 +570,18 @@ export class SecureStream {
     this.partBytes = 0;
   }
 
+  /** Resolves once all currently queued outbound records have been encrypted and sent. */
+  flush(): Promise<void> {
+    return this.sendQueue.then(() => undefined);
+  }
+
   private fail(reason: string): void {
     if (this.stopped) return;
     this.stop();
     this.onError(reason);
   }
 
-  sendRecord(type: number, body: Uint8Array = EMPTY): void {
+  sendRecord(type: number, body: Uint8Array = EMPTY, onSent?: () => void): void {
     const record = prependByte(type, body);
     this.sendQueue = this.sendQueue.then(async () => {
       if (this.stopped) return;
@@ -585,11 +594,16 @@ export class SecureStream {
       }
       if (this.stopped) return;
       for (let offset = 0; offset < ciphertext.length; offset += SECURE_PART_BYTES) {
+        if (this.waitForDrain) {
+          await this.waitForDrain();
+          if (this.stopped) return;
+        }
         const end = Math.min(offset + SECURE_PART_BYTES, ciphertext.length);
         const frameType =
           end === ciphertext.length ? SECURE_FRAME_DATA_FINAL : SECURE_FRAME_DATA_PART;
         this.sendFrame(prependByte(frameType, ciphertext.subarray(offset, end)));
       }
+      onSent?.();
     });
   }
 

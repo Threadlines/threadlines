@@ -33,8 +33,12 @@ export function usableDirectRoutes(
  * Checks whether any direct route reaches the computer right now, without
  * opening a session there. Returns the route that answered, or null.
  */
-export function probeDirectRoutes(target: SecureRelayTarget): Promise<string | null> {
-  return probeSharedDirectRoutes(target, pageProtocol());
+export function probeDirectRoutes(
+  target: SecureRelayTarget,
+  signal?: AbortSignal,
+  timeoutMs?: number,
+): Promise<string | null> {
+  return probeSharedDirectRoutes(target, pageProtocol(), signal, timeoutMs);
 }
 
 /**
@@ -56,7 +60,6 @@ export class SecureRelaySocket extends EventTarget implements WebSocket {
   readonly url: string;
   readonly protocol = "";
   readonly extensions = "";
-  readonly bufferedAmount = 0;
   binaryType: BinaryType = "arraybuffer";
   onopen = null;
   onmessage = null;
@@ -70,6 +73,7 @@ export class SecureRelaySocket extends EventTarget implements WebSocket {
     options: {
       readonly resolveTarget: () => Promise<SecureRelayTarget>;
       readonly onRoute?: (route: SecureRoute) => void;
+      readonly onHostActivity?: () => void;
     },
   ) {
     super();
@@ -83,6 +87,7 @@ export class SecureRelaySocket extends EventTarget implements WebSocket {
           this.dispatchEvent(new Event("open"));
         },
         onMessage: (text) => this.dispatchEvent(new MessageEvent("message", { data: text })),
+        ...(options.onHostActivity ? { onHostActivity: options.onHostActivity } : {}),
         onClose: (code, reason) =>
           this.dispatchEvent(new CloseEvent("close", { code, reason, wasClean: code === 1000 })),
       },
@@ -91,6 +96,18 @@ export class SecureRelaySocket extends EventTarget implements WebSocket {
 
   get readyState(): WebSocket["readyState"] {
     return this.channel.readyState as WebSocket["readyState"];
+  }
+
+  get bufferedAmount(): number {
+    return this.channel.bufferedAmount;
+  }
+
+  get route(): SecureRoute | null {
+    return this.channel.route;
+  }
+
+  probeLiveness(minQuietMs = 0): void {
+    this.channel.probeLiveness(minQuietMs);
   }
 
   send(data: string | ArrayBufferLike | Blob | ArrayBufferView): void {

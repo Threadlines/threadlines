@@ -122,7 +122,11 @@ const makeComputer = Effect.gen(function* () {
   const answers = new Map<string, Answer>();
   /** Whether a computer, asked over this computer's own link, still takes it. */
   const takesLinkBack = new Map<string, boolean>([["takes", true]]);
-  const told: Array<{ readonly linkId: string; readonly input: PeerUnlinkInput }> = [];
+  const told: Array<{
+    readonly linkId: string;
+    readonly input: PeerUnlinkInput;
+    readonly bypassHold?: boolean;
+  }> = [];
   const dropped: Array<{ readonly deviceId: string; readonly stopRunning: boolean }> = [];
   const revoked: Array<string> = [];
   /** Links whose unlink still owes stops. */
@@ -160,9 +164,17 @@ const makeComputer = Effect.gen(function* () {
               : describeAs(answer ? "takes" : "refuses");
           }),
         ),
-    unlinkPeer: (linkId: ComputerLinkId, input: PeerUnlinkInput) =>
+    unlinkPeer: (
+      linkId: ComputerLinkId,
+      input: PeerUnlinkInput,
+      options?: { readonly bypassHold?: boolean },
+    ) =>
       Effect.suspend((): Effect.Effect<void, PeerRpcError | ComputerLinkUnavailableError> => {
-        told.push({ linkId, input });
+        told.push({
+          linkId,
+          input,
+          ...(options?.bypassHold === undefined ? {} : { bypassHold: options.bypassHold }),
+        });
         const hold = unlinkHolds.shift();
         return hold === undefined
           ? answer(linkId)
@@ -368,12 +380,15 @@ it.layer(NodeServices.layer)("ComputerLinks unlink", (it) => {
         );
         assert.deepEqual((yield* links.snapshot).outbound, []);
         // Every try asked for the whole unlink: stop its work there, and
-        // forget that computer's own link back.
+        // forget that computer's own link back. Background retries respect holds
+        // instead of bypassing backoff every minute.
         assert.isTrue(
           computer.told.every(
             (call) => call.input.stopRunning === true && call.input.reverse === true,
           ),
         );
+        assert.isTrue(computer.told.slice(0, 2).every((call) => call.bypassHold === undefined));
+        assert.isTrue(computer.told.slice(2).every((call) => call.bypassHold === false));
       }),
   );
 

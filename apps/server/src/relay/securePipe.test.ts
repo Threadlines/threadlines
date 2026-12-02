@@ -18,7 +18,18 @@ import {
 } from "@threadlines/shared/relaySecure";
 import { describe, expect, it, vi } from "vite-plus/test";
 
-import { computeDirectRoutes } from "./directRoutes.ts";
+import * as NodeHttp from "node:http";
+
+import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
+import { HttpRouter, HttpServer, HttpServerRequest, HttpServerResponse } from "effect/http";
+import { Socket } from "effect/socket";
+
+import { computeDirectRoutes, resolveOriginPort } from "./directRoutes.ts";
+import { attachBufferedSocket, openLoopbackSocket } from "./relayPipe.ts";
 import { openSecurePipe } from "./securePipe.ts";
 
 /** The loopback `/ws`, as much of it as the pipe uses. */
@@ -187,5 +198,154 @@ describe("computeDirectRoutes", () => {
         interfaces,
       }),
     ).toEqual([]);
+  });
+
+  it("ignores container and VM virtual interfaces while keeping LAN, bridges, external switches, and Tailscale", () => {
+    const withVirtuals = {
+      ...interfaces,
+      bridge0: [{ address: "192.168.2.10", family: "IPv4", internal: false }],
+      "vEthernet (External)": [{ address: "10.0.0.42", family: "IPv4", internal: false }],
+      docker0: [{ address: "172.17.0.1", family: "IPv4", internal: false }],
+      "br-8f3c1e2a9012": [{ address: "172.18.0.1", family: "IPv4", internal: false }],
+      veth1a2b3c: [{ address: "172.19.0.1", family: "IPv4", internal: false }],
+      vmnet1: [{ address: "192.168.56.1", family: "IPv4", internal: false }],
+      vboxnet0: [{ address: "192.168.99.1", family: "IPv4", internal: false }],
+      "vEthernet (WSL)": [{ address: "172.24.0.1", family: "IPv4", internal: false }],
+      "vEthernet (Default Switch)": [{ address: "172.25.0.1", family: "IPv4", internal: false }],
+    } as unknown as NonNullable<Parameters<typeof computeDirectRoutes>[0]["interfaces"]>;
+
+    expect(
+      computeDirectRoutes({
+        bindHost: "0.0.0.0",
+        port: 3773,
+        deviceId: "device-1",
+        tailscaleHttpsBaseUrl: null,
+        interfaces: withVirtuals,
+      }),
+    ).toEqual([
+      "ws://192.168.1.44:3773/relay/direct/device-1",
+      "ws://100.101.102.103:3773/relay/direct/device-1",
+      "ws://192.168.2.10:3773/relay/direct/device-1",
+      "ws://10.0.0.42:3773/relay/direct/device-1",
+    ]);
+  });
+
+  it("resolves default and explicit ports from server origins", () => {
+    expect(resolveOriginPort("http://127.0.0.1")).toBe(80);
+    expect(resolveOriginPort("https://example.test")).toBe(443);
+    expect(resolveOriginPort("http://127.0.0.1:3773")).toBe(3773);
+    expect(resolveOriginPort("not-a-url")).toBeNull();
+  });
+});
+
+describe("openLoopbackSocket + attachBufferedSocket", () => {
+  it("delivers frames and closes that arrive before listeners attach", async () => {
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const server = yield* HttpRouter.serve(
+            HttpRouter.add(
+              "GET",
+              "/ws",
+              Effect.gen(function* () {
+                const request = yield* HttpServerRequest.HttpServerRequest;
+                const socket = yield* request.upgrade;
+                const reader = yield* socket.reader;
+                const writer = yield* socket.writer;
+                const drain = yield* Effect.gen(function* () {
+                  while (true) yield* reader.pull;
+                }).pipe(Effect.ignore, Effect.forkChild);
+                // Send immediately on upgrade, then close right after.
+                yield* writer.write("first-frame");
+                yield* writer.write("second-frame");
+                yield* writer.write(new Socket.CloseEvent(1000, "done"));
+                yield* Fiber.join(drain);
+                return HttpServerResponse.empty();
+              }).pipe(Effect.scoped),
+            ),
+            { disableListenLog: true, disableLogger: true },
+          ).pipe(
+            Layer.provideMerge(
+              NodeHttpServer.layer(() => NodeHttp.createServer(), { port: 0, host: "127.0.0.1" }),
+            ),
+            Layer.build,
+          );
+          const port = (
+            Context.get(server, HttpServer.HttpServer).address as { readonly port: number }
+          ).port;
+
+          const socket = yield* Effect.promise(() =>
+            openLoopbackSocket(`ws://127.0.0.1:${port}/ws`),
+          );
+          // Simulate async work between socket open and attaching pipe listeners.
+          yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 40)));
+
+          const received: Array<unknown> = [];
+          let closed = 0;
+          attachBufferedSocket(socket, {
+            onMessage: (data) => received.push(data),
+            onClose: () => {
+              closed += 1;
+            },
+          });
+          yield* Effect.promise(() => vi.waitFor(() => expect(closed).toBe(1), UNTIL));
+          expect(received).toEqual(["first-frame", "second-frame"]);
+
+          // Also verify end-to-end through openSecurePipe: buffered responses sent
+          // right before loopback closes must finish encrypting before duplex closes.
+          const [host, device] = yield* Effect.promise(() =>
+            Promise.all([P256.generateKeyPair(), P256.generateKeyPair()]),
+          );
+          const toDevice: Array<Uint8Array> = [];
+          const closes: Array<number> = [];
+          const pipe = openSecurePipe({
+            duplex: { send: (data) => toDevice.push(data), close: (code) => closes.push(code) },
+            via: "direct",
+            hostKeyPair: host,
+            devicePublicKey: device.publicKey,
+            hostId: "host-1",
+            deviceId: "device-1",
+            handshakeTimeoutMs: 1_000,
+            openLocal: async () => {
+              const local = await openLoopbackSocket(`ws://127.0.0.1:${port}/ws`);
+              await new Promise((resolve) => setTimeout(resolve, 40));
+              return local;
+            },
+            onClosed: () => undefined,
+          });
+          const initiator = yield* Effect.promise(() =>
+            startKKInitiator({
+              staticKeyPair: device,
+              remoteStaticPublicKey: host.publicKey,
+              prologue: securePrologue("host-1", "device-1"),
+            }),
+          );
+          const message1 = yield* Effect.promise(() => initiator.writeMessage1());
+          pipe.receive(handshakeFrame(message1));
+          yield* Effect.promise(() =>
+            vi.waitFor(() => expect(toDevice.length).toBeGreaterThan(0), UNTIL),
+          );
+          const reply = readHandshakeFrame(toDevice.shift()!, kkMessageLength());
+          const { transport } = yield* Effect.promise(() => initiator.readMessage2(reply!));
+          const decrypted: Array<string> = [];
+          const deviceStream = new SecureStream({
+            transport,
+            sendFrame: (frame) => pipe.receive(frame.buffer),
+            onRecord: (_type, body) => decrypted.push(fromUtf8(body)),
+            onError: () => undefined,
+          });
+          deviceStream.sendRecord(SECURE_RECORD_CONFIRM, new Uint8Array([SECURE_CONFIRM_SESSION]));
+          yield* Effect.promise(() =>
+            vi.waitFor(() => {
+              while (toDevice.length > 0) {
+                deviceStream.receiveFrame(binaryFrameBytes(toDevice.shift())!);
+              }
+              expect(closes.length).toBe(1);
+              expect(decrypted).toEqual(["first-frame", "second-frame"]);
+            }, UNTIL),
+          );
+        }),
+      ),
+    );
   });
 });
