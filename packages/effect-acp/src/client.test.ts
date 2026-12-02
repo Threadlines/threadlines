@@ -628,4 +628,43 @@ it.layer(NodeServices.layer)("effect-acp client", (it) => {
         yield* Scope.close(scope, Exit.void);
       }),
   );
+
+  it.effect("surfaces signal and stderr when the ACP child process crashes before responding", () =>
+    Effect.gen(function* () {
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const script =
+        process.platform === "win32"
+          ? 'process.stderr.write("fatal startup error\\n"); process.exit(1);'
+          : 'process.stderr.write("fatal startup error\\n"); process.kill(process.pid, "SIGABRT");';
+      const handle = yield* spawner.spawn(ChildProcess.make(process.execPath, ["-e", script]));
+      const scope = yield* Scope.make();
+      const context = yield* Layer.buildWithScope(AcpClient.layerChildProcess(handle), scope);
+
+      const exit = yield* Effect.gen(function* () {
+        const acp = yield* AcpClient.AcpClient;
+        return yield* acp.agent.initialize({
+          protocolVersion: 1,
+          clientCapabilities: {
+            fs: { readTextFile: false, writeTextFile: false },
+            terminal: false,
+          },
+          clientInfo: {
+            name: "effect-acp-test",
+            version: "0.0.0",
+          },
+        });
+      }).pipe(Effect.exit, Effect.provide(context), Effect.ensuring(Scope.close(scope, Exit.void)));
+
+      assert.equal(Exit.isFailure(exit), true);
+      const failure = Exit.isFailure(exit) ? Cause.findErrorOption(exit.cause) : undefined;
+      assert.equal(failure?._tag, "Some");
+      if (failure && failure._tag === "Some") {
+        assert.instanceOf(failure.value, AcpError.AcpTransportError);
+        assert.include(failure.value.message, "fatal startup error");
+        if (process.platform !== "win32") {
+          assert.include(failure.value.message, "ACP process exited with signal SIGABRT");
+        }
+      }
+    }),
+  );
 });

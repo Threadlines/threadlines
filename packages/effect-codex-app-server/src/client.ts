@@ -4,7 +4,6 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stdio from "effect/Stdio";
-import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import * as CodexRpc from "./_generated/meta.gen.ts";
@@ -16,7 +15,11 @@ import {
   encodeOptionalPayload,
   runHandler,
 } from "./_internal/shared.ts";
-import { makeChildStdio, makeTerminationError } from "./_internal/stdio.ts";
+import {
+  makeChildStdio,
+  makeTerminationError,
+  startChildStderrCapture,
+} from "./_internal/stdio.ts";
 
 const DEFAULT_APP_SERVER_FORCE_KILL_AFTER = "2 seconds" as const;
 
@@ -42,6 +45,8 @@ export interface CodexAppServerClientOptions {
   readonly bufferNotifications?: boolean;
   /** Set `false` when using handlers without reading `raw.requests`. */
   readonly bufferRequests?: boolean;
+  /** Called with each line the child process writes to stderr. */
+  readonly onStderrLine?: (line: string) => Effect.Effect<void, never>;
 }
 
 interface CodexAppServerClientRaw {
@@ -322,8 +327,8 @@ export const layerChildProcess = (
 const makeChildProcessClient = Effect.fn(
   "effect-codex-app-server/CodexAppServerClient.makeChildProcessClient",
 )(function* (handle: ChildProcessSpawner.ChildProcessHandle, options: CodexAppServerClientOptions) {
-  yield* Stream.runDrain(handle.stderr).pipe(Effect.ignore, Effect.forkScoped);
-  return yield* make(makeChildStdio(handle), options, makeTerminationError(handle));
+  const { readStderr } = yield* startChildStderrCapture(handle, options);
+  return yield* make(makeChildStdio(handle), options, makeTerminationError(handle, readStderr));
 });
 
 export interface CodexAppServerCommandLayerOptions extends CodexAppServerClientOptions {

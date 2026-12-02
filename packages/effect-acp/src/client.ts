@@ -20,7 +20,11 @@ import {
   decodeExtRequestRegistration,
   runHandler,
 } from "./_internal/shared.ts";
-import { makeChildStdio, makeTerminationError } from "./_internal/stdio.ts";
+import {
+  makeChildStdio,
+  makeTerminationError,
+  startChildStderrCapture,
+} from "./_internal/stdio.ts";
 
 export interface AcpClientOptions {
   readonly logIncoming?: boolean;
@@ -583,16 +587,7 @@ export const layerChildProcess = (
       // Agent CLI diagnostics can exceed the child stderr pipe capacity;
       // without a reader the child blocks mid-write and JSON-RPC responses
       // never arrive.
-      const onStderrLine = options.onStderrLine;
-      yield* (
-        onStderrLine
-          ? handle.stderr.pipe(
-              Stream.decodeText(),
-              Stream.splitLines,
-              Stream.runForEach((line) => onStderrLine(line)),
-            )
-          : Stream.runDrain(handle.stderr)
-      ).pipe(Effect.ignore, Effect.forkScoped);
-      return yield* make(makeChildStdio(handle), options, makeTerminationError(handle));
+      const { readStderr } = yield* startChildStderrCapture(handle, options);
+      return yield* make(makeChildStdio(handle), options, makeTerminationError(handle, readStderr));
     }),
   );

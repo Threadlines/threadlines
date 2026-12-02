@@ -1,8 +1,15 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Effect from "effect/Effect";
+import { ChildProcess } from "effect/process";
 import { describe, expect, it } from "vite-plus/test";
 import { ProviderDriverKind, type ModelCapabilities } from "@threadlines/contracts";
 import { createModelCapabilities } from "@threadlines/shared/model";
 
-import { cliStartFailureFrom, providerModelsFromSettings } from "./providerSnapshot.ts";
+import {
+  cliStartFailureFrom,
+  providerModelsFromSettings,
+  spawnAndCollect,
+} from "./providerSnapshot.ts";
 
 const OPENCODE_CUSTOM_MODEL_CAPABILITIES: ModelCapabilities = createModelCapabilities({
   optionDescriptors: [
@@ -42,6 +49,34 @@ describe("cliStartFailureFrom", () => {
     expect(cliStartFailureFrom({ stdout: "", stderr: "", code: 126 })).toEqual({
       reason: "Command exited with code 126.",
     });
+    expect(
+      cliStartFailureFrom({
+        stdout: "",
+        stderr: [
+          "dyld[65581]: Library not loaded: /opt/homebrew/opt/simdjson/lib/libsimdjson.34.dylib",
+          "  Referenced from: <ID> /opt/homebrew/Cellar/node@22/22.23.4/bin/node",
+          "  Reason: tried: '/opt/homebrew/opt/simdjson/lib/libsimdjson.34.dylib' (no such file)",
+        ].join("\n"),
+        code: -1,
+        signal: "SIGABRT",
+      }),
+    ).toEqual({
+      reason:
+        "dyld[65581]: Library not loaded: /opt/homebrew/opt/simdjson/lib/libsimdjson.34.dylib",
+    });
+    expect(cliStartFailureFrom({ stdout: "", stderr: "", code: -1, signal: "SIGABRT" })).toEqual({
+      reason: "Command exited with signal SIGABRT.",
+    });
+    expect(
+      cliStartFailureFrom({
+        stdout: "",
+        stderr: "Usage: tool [OPTIONS]\naborting",
+        code: -1,
+        signal: "SIGABRT",
+      }),
+    ).toEqual({
+      reason: "aborting",
+    });
     // It started and answered, or started and did not know the flag.
     expect(cliStartFailureFrom({ stdout: "tool 1.2.3\n", stderr: "", code: 0 })).toBeNull();
     expect(
@@ -71,5 +106,23 @@ describe("providerModelsFromSettings", () => {
         capabilities: OPENCODE_CUSTOM_MODEL_CAPABILITIES,
       },
     ]);
+  });
+});
+
+describe("spawnAndCollect", () => {
+  it("preserves stderr and signal when a child process aborts on POSIX", async () => {
+    if (process.platform === "win32") return;
+    const result = await Effect.runPromise(
+      spawnAndCollect(
+        process.execPath,
+        ChildProcess.make(process.execPath, [
+          "-e",
+          'process.stderr.write("dyld[1]: Library not loaded: libfoo.dylib\\n"); process.kill(process.pid, "SIGABRT");',
+        ]),
+      ).pipe(Effect.provide(NodeServices.layer)),
+    );
+    expect(result.signal).toBe("SIGABRT");
+    expect(result.code).toBe(-1);
+    expect(result.stderr).toContain("dyld[1]: Library not loaded: libfoo.dylib");
   });
 });

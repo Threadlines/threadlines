@@ -18,9 +18,10 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Data from "effect/Data";
 import * as Option from "effect/Option";
+import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
-import { hideWindowsConsole } from "@threadlines/shared/childProcess";
+import { hideWindowsConsole, parseChildProcessExitSignal } from "@threadlines/shared/childProcess";
 import { normalizeModelSlug } from "@threadlines/shared/model";
 import { sameSlashCommands } from "@threadlines/shared/slashCommands";
 import { planCliSpawn } from "../cliSpawn.ts";
@@ -36,6 +37,7 @@ export interface CommandResult {
   readonly stdout: string;
   readonly stderr: string;
   readonly code: number;
+  readonly signal?: string;
 }
 
 export class ProviderCommandExecutionError extends Data.TaggedError(
@@ -92,15 +94,24 @@ export const spawnAndCollect = (binaryPath: string, command: ChildProcess.Comman
   Effect.gen(function* () {
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const child = yield* spawner.spawn(command);
-    const [stdout, stderr, exitCode] = yield* Effect.all(
+    const [stdout, stderr, exitResult] = yield* Effect.all(
       [
         collectStreamAsString(child.stdout),
         collectStreamAsString(child.stderr),
-        child.exitCode.pipe(Effect.map(Number)),
+        Effect.result(child.exitCode),
       ],
       { concurrency: "unbounded" },
     );
 
+    if (Result.isFailure(exitResult)) {
+      const signal = parseChildProcessExitSignal(exitResult.failure);
+      if (signal) {
+        return { stdout, stderr, code: -1, signal } satisfies CommandResult;
+      }
+      return yield* Effect.fail(exitResult.failure);
+    }
+
+    const exitCode = Number(exitResult.success);
     const result: CommandResult = { stdout, stderr, code: exitCode };
     if (isWindowsCommandNotFound(exitCode, stderr)) {
       return yield* new ProviderCommandExecutionError({ message: `spawn ${binaryPath} ENOENT` });
@@ -116,6 +127,9 @@ export function detailFromResult(
   if (stderr) return stderr;
   const stdout = nonEmptyTrimmed(result.stdout);
   if (stdout) return stdout;
+  if (result.signal) {
+    return `Command exited with signal ${result.signal}.`;
+  }
   if (result.code !== 0) {
     return `Command exited with code ${result.code}.`;
   }
@@ -131,14 +145,16 @@ const USAGE_ERROR =
 
 /**
  * The line of a failed command's output that says what went wrong: the first
- * `Error:` line of a Node stack trace (npm's launcher throws one), else the
- * last line printed.
+ * macOS dynamic linker error (`dyld[pid]: ...`), the first `Error:` line of a
+ * Node stack trace (npm's launcher throws one), else the last line printed.
  */
 function startFailureReason(output: string | undefined): string | undefined {
   const lines = (output ?? "")
     .split("\n")
     .map((line) => line.trim())
     .filter((line) => line.length > 0);
+  const dyldLine = lines.find((line) => /^dyld(?:\[\d+\])?:\s*/.test(line));
+  if (dyldLine) return dyldLine;
   const errorLine = lines.find((line) => /^\w*Error: /.test(line));
   return errorLine ? errorLine.replace(/^\w*Error: /, "") : lines.at(-1);
 }
@@ -155,7 +171,10 @@ export interface CliStartFailure {
  * when it only complained about the flag.
  */
 export function cliStartFailureFrom(result: CommandResult): CliStartFailure | null {
-  if (result.code === 0 || USAGE_ERROR.test(`${result.stdout}\n${result.stderr}`)) {
+  if (
+    result.code === 0 ||
+    (!result.signal && USAGE_ERROR.test(`${result.stdout}\n${result.stderr}`))
+  ) {
     return null;
   }
   return { reason: startFailureReason(detailFromResult(result)) };

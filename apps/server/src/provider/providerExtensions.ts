@@ -4015,11 +4015,15 @@ function claudeCommandFailureMessage(input: {
   readonly stdout: string;
   readonly stderr: string;
   readonly code: number;
+  readonly signal?: string;
 }): string {
   const detail = optionalText(input.stderr) ?? optionalText(input.stdout);
   const command = `claude ${input.args.join(" ")}`;
-  return detail
-    ? `${command} failed: ${detail}`
+  if (detail) {
+    return `${command} failed: ${detail}`;
+  }
+  return input.signal
+    ? `${command} exited with signal ${input.signal}.`
     : `${command} failed with exit code ${input.code}.`;
 }
 
@@ -4029,6 +4033,7 @@ function claudeMcpLoginFailureMessage(input: {
   readonly stdout: string;
   readonly stderr: string;
   readonly code: number;
+  readonly signal?: string;
 }): string {
   const base = claudeCommandFailureMessage(input);
   if (

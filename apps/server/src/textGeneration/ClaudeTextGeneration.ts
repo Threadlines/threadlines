@@ -9,6 +9,7 @@
  */
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
@@ -30,6 +31,7 @@ import {
   buildThreadTitlePrompt,
 } from "./TextGenerationPrompts.ts";
 import {
+  formatCliExitStatusError,
   normalizeCliError,
   sanitizeCommitSubject,
   sanitizePrTitle,
@@ -244,19 +246,28 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
           ),
         );
 
-      const [stdout, stderr, exitCode] = yield* Effect.all(
+      const [stdout, stderr, exitCodeResult] = yield* Effect.all(
         [
           readStreamAsString(operation, child.stdout),
           readStreamAsString(operation, child.stderr),
-          child.exitCode.pipe(
-            Effect.mapError((cause) =>
-              normalizeCliError("claude", operation, cause, "Failed to read Claude CLI exit code"),
-            ),
-          ),
+          Effect.result(child.exitCode),
         ],
         { concurrency: "unbounded" },
       );
 
+      if (Result.isFailure(exitCodeResult)) {
+        const stderrDetail = stderr.trim();
+        const stdoutDetail = stdout.trim();
+        return yield* formatCliExitStatusError({
+          cliName: "claude",
+          displayName: "Claude",
+          operation,
+          cause: exitCodeResult.failure,
+          outputDetail: stderrDetail.length > 0 ? stderrDetail : stdoutDetail,
+        });
+      }
+
+      const exitCode = Number(exitCodeResult.success);
       if (exitCode !== 0) {
         const stderrDetail = stderr.trim();
         const stdoutDetail = stdout.trim();

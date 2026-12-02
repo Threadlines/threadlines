@@ -799,7 +799,9 @@ const readClaudeMacOSKeychainCredentials = Effect.fn("readClaudeMacOSKeychainCre
           Effect.timeoutOption(KEYCHAIN_READ_TIMEOUT_MS),
           Effect.catch(() => Effect.succeed(Option.none())),
         );
-        if (Option.isNone(result)) return { _tag: "Failed", transient: true } as const;
+        if (Option.isNone(result) || result.value.signal) {
+          return { _tag: "Failed", transient: true } as const;
+        }
         if (result.value.code === 0) {
           return { _tag: "Secret", secret: result.value.stdout.trim() } as const;
         }
