@@ -82,6 +82,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
 import { resolveAttachmentPath } from "../../attachmentStore.ts";
+import { mergeTurnAttachments } from "../contextAttachments.ts";
 import { buildFileAttachmentNote, isLargeTextAttachment } from "../fileAttachmentPrompt.ts";
 import { ServerConfig } from "../../config.ts";
 import {
@@ -4063,7 +4064,6 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
                 threadId: input.threadId,
               });
             }
-            const content = yield* promptContent(input.threadId, input);
             const targetAgent =
               input.interactionMode === "plan" ? PLAN_AGENT : yield* resolveDefaultAgent(ctx);
             yield* switchAgent(ctx, targetAgent);
@@ -4090,9 +4090,10 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             // `/name args` runs one of the project's commands. OpenCode gives
             // a command no prompt id, so its turn has no fork or rollback point.
             // Check `typed.text` when present so server-prepended context does
-            // not hide a typed command; if it runs, context stays deferred.
+            // not hide a typed command; if it runs, context (and any carried
+            // contextAttachments) stays deferred.
             const commandSource =
-              input.typed !== undefined ? input.typed.text.trim() : content.text;
+              input.typed !== undefined ? input.typed.text.trim() : (input.input?.trim() ?? "");
             const command = /^\/(\S+)(?:\s+([\s\S]*))?$/u.exec(commandSource);
             const commands = command
               ? yield* loadCommands(ctx.client, ctx.directory, ctx.generation)
@@ -4103,9 +4104,19 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
                 threadId: input.threadId,
               });
             }
-            if (command && commands?.names.has(command[1]!)) {
+            const runsCommand = Boolean(command && commands?.names.has(command[1]!));
+            const mergedAttachments = runsCommand
+              ? input.attachments
+              : mergeTurnAttachments(input.attachments, input.contextAttachments);
+            const content = yield* promptContent(input.threadId, {
+              ...input,
+              ...(mergedAttachments !== undefined ? { attachments: mergedAttachments } : {}),
+            });
+            if (runsCommand && command) {
               const contextDeferred =
-                input.typed?.context !== undefined || ctx.pendingSeed !== undefined;
+                input.typed?.context !== undefined ||
+                ctx.pendingSeed !== undefined ||
+                (input.contextAttachments !== undefined && input.contextAttachments.length > 0);
               const commandText = [command[2]?.trim() ?? "", ...content.notes]
                 .filter(Boolean)
                 .join("\n\n");
@@ -5377,6 +5388,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
         threadGoalBudget: "supported",
       },
       startSession,
+      defersContextAttachments: true,
       sendTurn,
       steerTurn,
       interruptTurn,

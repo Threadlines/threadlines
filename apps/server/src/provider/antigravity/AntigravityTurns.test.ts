@@ -1124,6 +1124,61 @@ describe("Antigravity commands and edits", () => {
     }).pipe(Effect.scoped, Effect.provide(testServices)),
   );
 
+  it.live(
+    "withholds contextAttachments on a deferred slash command and sends them on the next regular turn",
+    () =>
+      Effect.gen(function* () {
+        const config = yield* ServerConfig;
+        const earlierImage: ChatAttachment = {
+          type: "image",
+          id: "ctx-img-1",
+          name: "screenshot.png",
+          mimeType: "image/png",
+          sizeBytes: 4,
+        };
+        const file = resolveAttachmentPath({
+          attachmentsDir: config.attachmentsDir,
+          attachment: earlierImage,
+        })!;
+        yield* Effect.promise(async () => {
+          await mkdir(path.dirname(file), { recursive: true });
+          await writeFile(file, Uint8Array.from([0x89, 0x50, 0x4e, 0x47]));
+        });
+
+        const agy = yield* startAgy("simple");
+        yield* agy.waitFor(() => agy.commandReports.length > 0);
+
+        const deferred = yield* agy.adapter.sendTurn({
+          threadId: agy.threadId,
+          input: "Earlier turns\n\n---\n\n/compact",
+          typed: { text: "/compact", context: "Earlier turns" },
+          attachments: [],
+          contextAttachments: [earlierImage],
+        });
+        expect(deferred.contextDeferred).toBe(true);
+        yield* agy.waitFor((events) => completedTurns(events).length === 1);
+
+        const normal = yield* agy.adapter.sendTurn({
+          threadId: agy.threadId,
+          input: "Earlier turns\n\n---\n\ncontinue",
+          typed: { text: "continue", context: "Earlier turns" },
+          attachments: [],
+          contextAttachments: [earlierImage],
+        });
+        expect(normal.contextDeferred).toBeUndefined();
+        yield* agy.waitFor((events) => completedTurns(events).length === 2);
+
+        const prompts = (yield* agy.frames())
+          .filter((frame) => frame.method === "session/prompt")
+          .map(
+            (frame) => (frame.params as { prompt: ReadonlyArray<Record<string, unknown>> }).prompt,
+          );
+        expect(prompts).toHaveLength(2);
+        expect(prompts[0]!.some((block) => block.type === "image")).toBe(false);
+        expect(prompts[1]!.some((block) => block.type === "image")).toBe(true);
+      }).pipe(Effect.scoped, Effect.provide(testServices)),
+  );
+
   it.live("ends the session on a revert, its running work and turn stopped first", () =>
     Effect.gen(function* () {
       const agy = yield* startAgy("hang");

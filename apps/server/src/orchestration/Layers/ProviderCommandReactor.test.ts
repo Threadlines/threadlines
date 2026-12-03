@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 
 import {
+  type ChatAttachment,
   ChildRequestId,
   CommandRequestId,
   CommandRunId,
@@ -238,6 +239,8 @@ describe("ProviderCommandReactor", () => {
     readonly beforeThreadRead?: (threadId: ThreadId) => Effect.Effect<void>;
     /** The seed builder finds no conversation to give while this says so. */
     readonly seedUnavailable?: () => boolean;
+    /** Earlier attachments returned by the test seed builder. */
+    readonly seedAttachments?: ReadonlyArray<ChatAttachment>;
     /** Simulate an adapter that could not attach the room/guide MCP endpoint. */
     readonly failRoomToolsAttach?: boolean;
   }) {
@@ -726,6 +729,9 @@ describe("ProviderCommandReactor", () => {
                 version: 1,
                 fromProvider: seedInput.fromProvider,
                 entries: [{ kind: "message", role: "user", text: "prior context" }],
+                ...(input?.seedAttachments !== undefined && input.seedAttachments.length > 0
+                  ? { attachments: input.seedAttachments }
+                  : {}),
               } satisfies ThreadContextSeed),
             );
           },
@@ -2301,6 +2307,34 @@ describe("ProviderCommandReactor", () => {
       await harness.drain();
       expect(harness.sendTurn.mock.calls.length).toBe(2);
       expect(harness.dropResumeCursor).toHaveBeenCalledTimes(1);
+    });
+
+    it("delivers earlier conversation attachments via contextAttachments once on a moved thread's first turn", async () => {
+      const earlierImage: ChatAttachment = {
+        type: "image",
+        id: "thread-moved-carried-00000000-0000-4000-8000-000000000001",
+        name: "image.png",
+        mimeType: "image/png",
+        sizeBytes: 256,
+      };
+      const harness = await createHarness({ seedAttachments: [earlierImage] });
+      const send = await importMoved(harness, false);
+      await send("1", "can you continue on this");
+      await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+
+      const firstCall = harness.sendTurn.mock.calls[0]?.[0] as {
+        readonly input?: string;
+        readonly contextAttachments?: ReadonlyArray<ChatAttachment>;
+      };
+      expect(firstCall?.input).toContain("prior context");
+      expect(firstCall?.contextAttachments).toEqual([earlierImage]);
+
+      await send("2", "next question");
+      await waitFor(() => harness.sendTurn.mock.calls.length === 2);
+      const secondCall = harness.sendTurn.mock.calls[1]?.[0] as {
+        readonly contextAttachments?: ReadonlyArray<ChatAttachment>;
+      };
+      expect(secondCall?.contextAttachments).toBeUndefined();
     });
 
     it("a resend that can't go says so, and one with no known message isn't tried", async () => {

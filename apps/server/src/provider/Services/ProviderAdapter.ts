@@ -219,6 +219,13 @@ export interface ProviderAdapterShape<TError> {
    * adapter sees it (`withDeviceNoteInFront`).
    */
   readonly sendsDeviceNote?: true;
+  /**
+   * `sendTurn` handles `contextAttachments` itself (so it can withhold them
+   * whenever it defers the context preamble on a typed slash command).
+   * Absent: the provider service merges `contextAttachments` into `attachments`
+   * before the adapter sees the turn (`withMergedContextAttachments`).
+   */
+  readonly defersContextAttachments?: true;
 
   /**
    * Start a provider-backed session.

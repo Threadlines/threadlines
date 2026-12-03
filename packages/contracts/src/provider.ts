@@ -124,6 +124,12 @@ export type ThreadContextSeedEntry = typeof ThreadContextSeedEntry.Type;
  * optionally compacted into `olderSummary`, and the shared working tree is
  * referenced (not embedded) via `workspacePointer`.
  */
+export const ThreadContextSeedMovedFrom = Schema.Struct({
+  label: TrimmedNonEmptyString,
+  sourceOs: Schema.optional(TrimmedNonEmptyString),
+});
+export type ThreadContextSeedMovedFrom = typeof ThreadContextSeedMovedFrom.Type;
+
 export const ThreadContextSeed = Schema.Struct({
   version: Schema.Literal(1),
   // Driver the conversation is being handed off *from*, for orientation copy.
@@ -133,6 +139,19 @@ export const ThreadContextSeed = Schema.Struct({
   olderSummary: Schema.optional(TrimmedNonEmptyString),
   // Recent verbatim entries (messages + tool summaries), oldest-first.
   entries: Schema.Array(ThreadContextSeedEntry),
+  // Earlier conversation attachments available on disk to send alongside this
+  // handoff turn (newest-first priority when over cap, ordered oldest-first).
+  attachments: Schema.optional(
+    Schema.Array(ChatAttachment).check(Schema.isMaxLength(PROVIDER_SEND_TURN_MAX_ATTACHMENTS)),
+  ),
+  // Count of earlier attachments from included messages that could not be
+  // attached (missing on disk or past the turn attachment cap).
+  omittedAttachmentCount: Schema.optional(NonNegativeInt),
+  // Source computer and OS when this thread moved from another machine.
+  movedFrom: Schema.optional(ThreadContextSeedMovedFrom),
+  // True when the previous turn ran tools after the latest user message and
+  // stopped before writing an assistant reply.
+  interruptedTurn: Schema.optional(Schema.Boolean),
   // One-line orientation pointing the new provider at the shared working tree.
   workspacePointer: Schema.optional(TrimmedNonEmptyString),
 });
@@ -353,6 +372,15 @@ export const ProviderSendTurnInput = Schema.Struct({
     TrimmedNonEmptyString.check(Schema.isMaxLength(PROVIDER_SEND_TURN_MAX_INPUT_CHARS)),
   ),
   attachments: Schema.optional(
+    Schema.Array(ChatAttachment).check(Schema.isMaxLength(PROVIDER_SEND_TURN_MAX_ATTACHMENTS)),
+  ),
+  /**
+   * Earlier conversation attachments carried with a handoff or moved-thread
+   * summary. Drivers that can defer context on typed slash commands (ACP,
+   * OpenCode) withhold these whenever they withhold the context preamble;
+   * `ProviderService` merges them into `attachments` for every other driver.
+   */
+  contextAttachments: Schema.optional(
     Schema.Array(ChatAttachment).check(Schema.isMaxLength(PROVIDER_SEND_TURN_MAX_ATTACHMENTS)),
   ),
   skills: Schema.optional(ChatSkillReferenceList),

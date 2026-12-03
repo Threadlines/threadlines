@@ -741,6 +741,68 @@ describe("exportThreadHistory", () => {
       ["Run the migration.", true],
     ]);
   });
+
+  it("drops ephemeral tool streaming rows and trims oversized payloads without wiping metadata", () => {
+    const bigOutput = "x".repeat(20_000);
+    const thread = {
+      messages: [],
+      activities: [
+        {
+          id: "act-1",
+          tone: "tool",
+          kind: "tool.output.updated",
+          summary: "Command output",
+          payload: { itemType: "command_execution", toolCallId: "call-1", detail: "stream chunk" },
+          turnId: null,
+          createdAt: "2026-01-01T00:00:01.000Z",
+        },
+        {
+          id: "act-2",
+          tone: "tool",
+          kind: "tool.progress",
+          summary: "Tool progress",
+          payload: { itemType: "mcp_tool_call", toolCallId: "call-2", detail: "working..." },
+          turnId: null,
+          createdAt: "2026-01-01T00:00:02.000Z",
+        },
+        {
+          id: "act-3",
+          tone: "tool",
+          kind: "tool.completed",
+          summary: "Ran command",
+          payload: {
+            itemType: "command_execution",
+            toolCallId: "call-1",
+            status: "failed",
+            title: "Ran command",
+            detail: "node scratch/bisect.mjs",
+            data: {
+              command: "node scratch/bisect.mjs",
+              rawOutput: { exit_code: 1 },
+              content: [
+                { type: "content", content: { type: "text", text: `${bigOutput}\nFINAL_LINE` } },
+              ],
+            },
+          },
+          turnId: null,
+          createdAt: "2026-01-01T00:00:03.000Z",
+        },
+      ],
+    } as unknown as OrchestrationThread;
+
+    const exported = exportThreadHistory(thread);
+    expect(exported.activities).toHaveLength(1);
+    const payload = exported.activities[0]?.payload as Record<string, unknown>;
+    expect(payload.itemType).toBe("command_execution");
+    expect(payload.toolCallId).toBe("call-1");
+    expect(payload.status).toBe("failed");
+    expect(payload.detail).toBe("node scratch/bisect.mjs");
+    expect(payload.data).toMatchObject({
+      command: "node scratch/bisect.mjs",
+      exitCode: 1,
+    });
+    expect((payload.data as { outputExcerpt?: string }).outputExcerpt).toContain("FINAL_LINE");
+  });
 });
 
 describe("how far a room agent's own session got (Part 3f, (i))", () => {
