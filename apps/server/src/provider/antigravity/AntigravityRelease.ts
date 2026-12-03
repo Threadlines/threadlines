@@ -20,12 +20,13 @@
 /**
  * The oldest `agy` Threadlines starts sessions with, managed or custom.
  * From Google's changelog: 1.5.10 delivers what the agent does after a turn
- * ends (a background task or subagent waking it), 1.5.13 honors attached
- * file contents and runs commands in the session's folder, and 1.5.14
- * stops a network path in a file mention or rule from sending Windows
- * credentials to a remote host.
+ * ends, 1.5.13 honors attached file contents and runs commands in the
+ * session's folder, 1.5.14 stops a network path in a file mention or rule
+ * from sending Windows credentials to a remote host, 1.5.22 adds `agy usage
+ * --json` for account quota reads without starting a conversation, and 1.5.23
+ * adds standard ACP `session/fork` and `-32002` unknown-session errors.
  */
-export const ANTIGRAVITY_MIN_VERSION = "1.5.14";
+export const ANTIGRAVITY_MIN_VERSION = "1.5.23";
 
 export type AntigravityAssetKey =
   | "darwin-arm64"
@@ -153,70 +154,70 @@ const asset = (
   };
 };
 
-const BUILD_1_5_20 = "1.5.20-6722198040346624";
+const BUILD_1_5_23 = "1.5.23-4790387785728000";
 
 /**
- * Google's 1.5.20 builds, from the update feed on 2026-11-29. Archive sizes
+ * Google's 1.5.23 builds, from the update feed on 2026-12-03. Archive sizes
  * were measured from Google's download headers (`Content-Length`); Unix
  * executables are size-capped and measured by the installer.
  */
 export const ANTIGRAVITY_RELEASE: AntigravityRelease = {
-  version: "1.5.20",
+  version: "1.5.23",
   assets: {
     "darwin-arm64": asset(
       "darwin-arm64",
-      BUILD_1_5_20,
-      "06e86a6cf6d7a23b81228675603bd7550bdb5d491d78fb01100dad8880b07e87435c40f636399bf3437ab377712d5d35f180041c7324b8a1c4860428e60779c0",
-      85_995_047,
+      BUILD_1_5_23,
+      "cb909cb8f3d72d2681b7f024fb7d95b58ef7fdffbca8f762bb839685b3f17ad537c15b4633aa3fb33fbd41f3414f59e14d7d637582a9186e817d901cf0e1ff90",
+      87_513_136,
       undefined,
     ),
     "darwin-x64": asset(
       "darwin-x64",
-      BUILD_1_5_20,
-      "3f273dbc3c672ca1b60e70eb817518cad09a382c5db4b418bb9d58ac2a791e0a07be4983a14a8f85ec008c64d2bdb620a7f2be55a6e763a3d69489bf7402472a",
-      91_584_652,
+      BUILD_1_5_23,
+      "ad6fe054c3a8023e2d6faed5bc40b493a86173bfe5ea8e93fcfd4c64c620da8201dd2acef128ef49f11379080852d16188d6d587a0a8ce37f0d39b4de4b64dcf",
+      93_239_524,
       undefined,
     ),
     "linux-arm64": asset(
       "linux-arm64",
-      BUILD_1_5_20,
-      "03b1ead36217ab57eb10ab7ddeb2957133da12011b8b579786419a35c51a94757a66240af2cbd0e6de20a29020f9c8447d46baf8e812330f3f351e247f3755df",
-      94_461_381,
+      BUILD_1_5_23,
+      "88cae256113f33260a6bff218c23e69724f07d2e62a50637b0195b5082abd73e7d2189fde58ed7ee8d6014b1720e71feab529f9a3579ddc26834c3c9eeeaa4e3",
+      96_008_628,
       undefined,
     ),
     "linux-x64": asset(
       "linux-x64",
-      BUILD_1_5_20,
-      "18f3e9fde2aa605762b1b0950915fa6675ec19c2fbc207119ef20b1e8ff02ff6a85e5c7b90e3db44004127dc32bd0b5da717284624d339b7c559a143a30f2f4c",
-      103_733_851,
+      BUILD_1_5_23,
+      "cc4e39f1b45ea810ffebb0616d0d411202462429078fc95bd70ca944f6d9845c55b07c2a768107b19460aa8b7cdd83ec6894d050d43eba56dcee36414ca88397",
+      105_384_468,
       undefined,
     ),
     "linux-arm64-musl": asset(
       "linux-arm64-musl",
-      BUILD_1_5_20,
-      "f474818339e97175d43f31a543bd700f5614ca1b6dfae7794677ecbcd2ab355a2ac1baef9e4294e11f1af33dc219d0d83cd88738d36201c3b5e8ee25c520c645",
-      90_144_546,
+      BUILD_1_5_23,
+      "9445fbd6c82a7a8f3e3caaae802ce70f85aa297475fcacbc7133f904ec44fd3ff53a9309bb1dd1db0aa9361e0b751968d646269e59da6b97a23c83db0f0c1925",
+      91_637_021,
       undefined,
     ),
     "linux-x64-musl": asset(
       "linux-x64-musl",
-      BUILD_1_5_20,
-      "0d25dec7e1dc0cb27ad18bafcf9ed49a8989f6c5d2449e39f41ea68ec174aaeb841ca8d1164c7615a1fd390bd629f35963d27ff1f9008c31aef85052d4b69b33",
-      96_029_114,
+      BUILD_1_5_23,
+      "3961d85550a72b5f4a38b095fdcb13fd6ca3a407e2e7bed3b7096be8c32d545a751af2f729f990db9eb5b57946c67b7496f33596759b7d26ef4d158c10abeeb0",
+      97_650_655,
       undefined,
     ),
     "win32-arm64": asset(
       "win32-arm64",
-      BUILD_1_5_20,
-      "ad77171faa9b01395535d38fab0caaa2917bb7811fccb4babe91150a5c68e27653c6e99b1949c82d3fb03b7f6e736d24ceb471c03e12f9623c5452fbf32b9b3c",
-      233_542_968,
+      BUILD_1_5_23,
+      "7af4453ad70175783a99074e3e969f16be94767ee5e365f48444ed6c159b03054c6970b1d24847a3439af8e60e306f4de128e2e4a7e270c2290130c975e4278a",
+      238_004_576,
       undefined,
     ),
     "win32-x64": asset(
       "win32-x64",
-      BUILD_1_5_20,
-      "6211afaf34960ef8b25650297d160362e1cc3fdab13747f84da1c33f32869a44165666f3fdbf813dc11796fcb9bbe7f7c0eac43d1ccee535bce86b95d0ad3fc5",
-      246_657_264,
+      BUILD_1_5_23,
+      "8c87ca1fa199422588b0de45d246f959e37afc070093c3e31a0961b74ab687039d605f182ac1cbd8b1af14413f0546074b96319d58e8900246c324d060199cdd",
+      251_428_128,
       undefined,
     ),
   },
