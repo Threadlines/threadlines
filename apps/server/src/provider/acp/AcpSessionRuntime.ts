@@ -107,6 +107,18 @@ export interface AcpSessionRuntimeOptions {
   readonly forkSession?: (
     request: (method: string, payload: unknown) => Effect.Effect<unknown, EffectAcpErrors.AcpError>,
   ) => Effect.Effect<string, EffectAcpErrors.AcpError>;
+  /**
+   * Open the session via standard ACP `session/fork` (`sessionCapabilities.fork`).
+   * Creates and activates the forked session in one step (like `session/new`),
+   * without calling `session/resume` or `session/load`. Fails the start rather
+   * than falling back to `session/new` when unsupported or rejected.
+   */
+  readonly standardForkSession?: {
+    readonly sessionId: string;
+    readonly cursorId?: string | null;
+  };
+  /** Called right after `initialize` and `verifyInitialize` succeed, before session setup. */
+  readonly onInitialized?: (initializeResult: EffectAcpSchema.InitializeResponse) => void;
   readonly clientCapabilities?: EffectAcpSchema.InitializeRequest["clientCapabilities"];
   /** `_meta` sent with `initialize`. */
   readonly initializeMeta?: Readonly<Record<string, Schema.Json>>;
@@ -222,7 +234,8 @@ export interface AcpSessionRuntimeOptions {
       setup:
         | EffectAcpSchema.NewSessionResponse
         | EffectAcpSchema.LoadSessionResponse
-        | EffectAcpSchema.ResumeSessionResponse,
+        | EffectAcpSchema.ResumeSessionResponse
+        | EffectAcpSchema.ForkSessionResponse,
     ) => number | undefined;
   };
 }
@@ -241,9 +254,10 @@ export interface AcpSessionRuntimeStartResult {
   readonly sessionSetupResult:
     | EffectAcpSchema.LoadSessionResponse
     | EffectAcpSchema.NewSessionResponse
-    | EffectAcpSchema.ResumeSessionResponse;
+    | EffectAcpSchema.ResumeSessionResponse
+    | EffectAcpSchema.ForkSessionResponse;
   readonly modelConfigId: string | undefined;
-  /** Names of MCP servers actually passed in `session/new`, `session/resume`, or `session/load`. */
+  /** Names of MCP servers actually passed in `session/new`, `session/fork`, `session/resume`, or `session/load`. */
   readonly attachedMcpServerNames: ReadonlyArray<string>;
   /** True when standing system instructions were sent via session setup `_meta`. */
   readonly systemPromptApplied?: boolean;
@@ -911,6 +925,14 @@ const makeAcpSessionRuntime = (
 
       yield* Ref.set(initializeResultRef, initializeResult);
       if (options.verifyInitialize) yield* options.verifyInitialize(initializeResult);
+      options.onInitialized?.(initializeResult);
+
+      const canStandardFork =
+        initializeResult.agentCapabilities?.sessionCapabilities?.fork !== undefined &&
+        initializeResult.agentCapabilities?.sessionCapabilities?.fork !== null;
+      if (options.standardForkSession !== undefined && !canStandardFork) {
+        return yield* Effect.fail(EffectAcpErrors.AcpRequestError.methodNotFound("session/fork"));
+      }
 
       if (shouldAuthenticate(options.authMethodId, initializeResult.authMethods)) {
         const authenticatePayload = {
@@ -970,47 +992,84 @@ const makeAcpSessionRuntime = (
       let sessionSetupResult:
         | EffectAcpSchema.LoadSessionResponse
         | EffectAcpSchema.NewSessionResponse
-        | EffectAcpSchema.ResumeSessionResponse;
+        | EffectAcpSchema.ResumeSessionResponse
+        | EffectAcpSchema.ForkSessionResponse;
       let resumeFailure: string | undefined;
-      const forkedSessionId = options.forkSession
-        ? yield* options.forkSession((method, payload) =>
-            runLoggedRequest(method, payload, acp.raw.request(method, payload)),
-          )
-        : undefined;
-      const reopenSessionId = forkedSessionId ?? options.resumeSessionId;
-      if (reopenSessionId) {
-        const reopenPayload = {
-          sessionId: reopenSessionId,
+      if (options.standardForkSession !== undefined) {
+        const forkPayload = {
+          sessionId: options.standardForkSession.sessionId,
+          ...(options.standardForkSession.cursorId !== undefined
+            ? { cursorId: options.standardForkSession.cursorId }
+            : {}),
           cwd: options.cwd,
           mcpServers,
           ...sessionExtraFields,
-        } satisfies EffectAcpSchema.LoadSessionRequest & EffectAcpSchema.ResumeSessionRequest;
-        // `session/resume` reopens without replaying the conversation, which
-        // `session/load` streams back update by update; prefer it when offered.
-        const canResume =
-          initializeResult.agentCapabilities?.sessionCapabilities?.resume !== undefined &&
-          initializeResult.agentCapabilities?.sessionCapabilities?.resume !== null;
-        const resumed = yield* (
-          canResume
-            ? runLoggedRequest(
-                "session/resume",
-                reopenPayload,
-                acp.agent.resumeSession(reopenPayload),
-              )
-            : runLoggedRequest("session/load", reopenPayload, acp.agent.loadSession(reopenPayload))
-        ).pipe(Effect.exit);
-        if (Exit.isSuccess(resumed)) {
-          sessionId = reopenSessionId;
-          sessionSetupResult = resumed.value;
-        } else if (forkedSessionId !== undefined) {
-          return yield* Effect.failCause(resumed.cause);
+        } satisfies EffectAcpSchema.ForkSessionRequest;
+        const forked = yield* runLoggedRequest(
+          "session/fork",
+          forkPayload,
+          acp.agent.forkSession(forkPayload),
+        );
+        sessionId = forked.sessionId;
+        sessionSetupResult = forked;
+      } else {
+        const forkedSessionId = options.forkSession
+          ? yield* options.forkSession((method, payload) =>
+              runLoggedRequest(method, payload, acp.raw.request(method, payload)),
+            )
+          : undefined;
+        const reopenSessionId = forkedSessionId ?? options.resumeSessionId;
+        if (reopenSessionId) {
+          const reopenPayload = {
+            sessionId: reopenSessionId,
+            cwd: options.cwd,
+            mcpServers,
+            ...sessionExtraFields,
+          } satisfies EffectAcpSchema.LoadSessionRequest & EffectAcpSchema.ResumeSessionRequest;
+          // `session/resume` reopens without replaying the conversation, which
+          // `session/load` streams back update by update; prefer it when offered.
+          const canResume =
+            initializeResult.agentCapabilities?.sessionCapabilities?.resume !== undefined &&
+            initializeResult.agentCapabilities?.sessionCapabilities?.resume !== null;
+          const resumed = yield* (
+            canResume
+              ? runLoggedRequest(
+                  "session/resume",
+                  reopenPayload,
+                  acp.agent.resumeSession(reopenPayload),
+                )
+              : runLoggedRequest(
+                  "session/load",
+                  reopenPayload,
+                  acp.agent.loadSession(reopenPayload),
+                )
+          ).pipe(Effect.exit);
+          if (Exit.isSuccess(resumed)) {
+            sessionId = reopenSessionId;
+            sessionSetupResult = resumed.value;
+          } else if (forkedSessionId !== undefined) {
+            return yield* Effect.failCause(resumed.cause);
+          } else {
+            const failure = Cause.squash(resumed.cause);
+            resumeFailure =
+              failure instanceof Error && failure.message ? failure.message : "unknown error";
+            // The replacement session's id is unknown until it answers; its
+            // early updates (its controls) must not be dropped as a stranger's.
+            yield* Ref.set(ownSessionIdRef, undefined);
+            const createPayload = {
+              cwd: options.cwd,
+              mcpServers,
+              ...sessionExtraFields,
+            } satisfies EffectAcpSchema.NewSessionRequest;
+            const created = yield* runLoggedRequest(
+              "session/new",
+              createPayload,
+              acp.agent.createSession(createPayload),
+            );
+            sessionId = created.sessionId;
+            sessionSetupResult = created;
+          }
         } else {
-          const failure = Cause.squash(resumed.cause);
-          resumeFailure =
-            failure instanceof Error && failure.message ? failure.message : "unknown error";
-          // The replacement session's id is unknown until it answers; its
-          // early updates (its controls) must not be dropped as a stranger's.
-          yield* Ref.set(ownSessionIdRef, undefined);
           const createPayload = {
             cwd: options.cwd,
             mcpServers,
@@ -1024,19 +1083,6 @@ const makeAcpSessionRuntime = (
           sessionId = created.sessionId;
           sessionSetupResult = created;
         }
-      } else {
-        const createPayload = {
-          cwd: options.cwd,
-          mcpServers,
-          ...sessionExtraFields,
-        } satisfies EffectAcpSchema.NewSessionRequest;
-        const created = yield* runLoggedRequest(
-          "session/new",
-          createPayload,
-          acp.agent.createSession(createPayload),
-        );
-        sessionId = created.sessionId;
-        sessionSetupResult = created;
       }
 
       yield* Ref.set(modeStateRef, parseSessionModeState(sessionSetupResult));
@@ -1049,7 +1095,10 @@ const makeAcpSessionRuntime = (
         yield* Ref.set(configOptionsRef, sessionConfigOptionsFromSetup(sessionSetupResult));
       }
       if (nativeControls) {
-        yield* Ref.set(legacyModelStateRef, sessionSetupResult.models ?? undefined);
+        yield* Ref.set(
+          legacyModelStateRef,
+          "models" in sessionSetupResult ? (sessionSetupResult.models ?? undefined) : undefined,
+        );
       }
 
       yield* Ref.set(ownSessionIdRef, sessionId);

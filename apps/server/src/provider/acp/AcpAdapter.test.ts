@@ -3068,3 +3068,283 @@ it.effect("routes POST /mcp/elicitation through AcpAdapter user-input events", (
     ),
   ),
 );
+
+it.effect(
+  "forks natively via standard ACP session/fork at the latest turn, rejects mid-thread cuts before spawning, and supports persisted source cursors",
+  () =>
+    Effect.gen(function* () {
+      const logDir = yield* Effect.promise(() => mkdtemp(path.join(os.tmpdir(), "acp-fork-log-")));
+      const requestLogPath = path.join(logDir, "requests.jsonl");
+      const argvLogPath = path.join(logDir, "argv.log");
+      const wrapperPath = yield* Effect.promise(() =>
+        makeProbeWrapper(requestLogPath, argvLogPath, {
+          T3_ACP_ADVERTISE_FORK: "1",
+          T3_ACP_ADVERTISE_HTTP_MCP: "1",
+          T3_ACP_ADVERTISE_ADDITIONAL_DIRECTORIES: "1",
+        }),
+      );
+      const adapter = yield* makeAcpAdapter(
+        CURSOR_ACP_DESCRIPTOR,
+        decodeCursorSettings({ enabled: true, binaryPath: wrapperPath }),
+      );
+      const sourceThreadId = ThreadId.make("acp-fork-source");
+      const forkThreadId = ThreadId.make("acp-fork-child");
+
+      assert.equal(adapter.capabilities.nativeThreadFork, "supported");
+
+      // Run two completed turns on the source session so historyBySession records both.
+      const sourceSession = yield* adapter.startSession({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId: sourceThreadId,
+        cwd: process.cwd(),
+        runtimeMode: "full-access",
+      });
+      const firstWait = yield* Effect.forkChild(
+        Stream.runHead(
+          Stream.filter(
+            adapter.streamEvents,
+            (event) => event.threadId === sourceThreadId && event.type === "turn.completed",
+          ),
+        ),
+      );
+      const turn1 = yield* adapter.sendTurn({
+        threadId: sourceThreadId,
+        input: "turn one",
+        attachments: [],
+      });
+      yield* Fiber.join(firstWait);
+
+      const secondWait = yield* Effect.forkChild(
+        Stream.runHead(
+          Stream.filter(
+            adapter.streamEvents,
+            (event) => event.threadId === sourceThreadId && event.type === "turn.completed",
+          ),
+        ),
+      );
+      const turn2 = yield* adapter.sendTurn({
+        threadId: sourceThreadId,
+        input: "turn two",
+        attachments: [],
+      });
+      yield* Fiber.join(secondWait);
+
+      const sourceSnapshot = (yield* adapter.listSessions()).find(
+        (entry) => entry.threadId === sourceThreadId,
+      );
+      const persistedSourceCursor = sourceSnapshot?.resumeCursor;
+      assert.isDefined(persistedSourceCursor);
+
+      const spawnsBeforeRefusals = (yield* Effect.promise(() => readArgvLog(argvLogPath))).length;
+
+      // Mid-thread boundaries must fail validation BEFORE spawning a subprocess.
+      const earlierTurnErr = yield* adapter
+        .startSession({
+          provider: ProviderDriverKind.make("cursor"),
+          threadId: forkThreadId,
+          cwd: process.cwd(),
+          runtimeMode: "full-access",
+          forkFrom: {
+            providerThreadId: sourceSession.providerThreadId!,
+            lastTurnId: turn1.turnId,
+          },
+        })
+        .pipe(Effect.flip);
+      assert.include(earlierTurnErr.message, "can't be forked at that turn");
+
+      const beforeTurnErr = yield* adapter
+        .startSession({
+          provider: ProviderDriverKind.make("cursor"),
+          threadId: forkThreadId,
+          cwd: process.cwd(),
+          runtimeMode: "full-access",
+          forkFrom: {
+            providerThreadId: sourceSession.providerThreadId!,
+            beforeTurnId: turn2.turnId,
+            lastTurnId: turn1.turnId,
+          },
+        })
+        .pipe(Effect.flip);
+      assert.include(beforeTurnErr.message, "can't be forked at that turn");
+
+      assert.equal(
+        (yield* Effect.promise(() => readArgvLog(argvLogPath))).length,
+        spawnsBeforeRefusals,
+      );
+
+      // Forking at the latest turn calls standard ACP `session/fork` directly without
+      // `session/new`, `session/resume`, or `session/load`, and does not prepend contextSeed.
+      const forkedSession = yield* adapter.startSession({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId: forkThreadId,
+        cwd: process.cwd(),
+        runtimeMode: "full-access",
+        agentPages: true,
+        contextSeed: {
+          version: 1,
+          fromProvider: ProviderDriverKind.make("cursor"),
+          entries: [{ kind: "message", role: "user", text: "should not be prepended" }],
+        },
+        forkFrom: {
+          providerThreadId: sourceSession.providerThreadId!,
+          lastTurnId: turn2.turnId,
+        },
+      });
+      assert.equal(forkedSession.providerThreadId, `${sourceSession.providerThreadId}-fork`);
+
+      const forkWait = yield* Effect.forkChild(
+        Stream.runHead(
+          Stream.filter(
+            adapter.streamEvents,
+            (event) => event.threadId === forkThreadId && event.type === "turn.completed",
+          ),
+        ),
+      );
+      const turn3 = yield* adapter.sendTurn({
+        threadId: forkThreadId,
+        input: "continue on branch",
+        attachments: [],
+      });
+      yield* Fiber.join(forkWait);
+      assert.isDefined(turn3.turnId);
+
+      const requests = yield* Effect.promise(() => readJsonLines(requestLogPath));
+      const forkRequests = requests.filter((entry) => entry.method === "session/fork");
+      assert.equal(forkRequests.length, 1);
+      assert.equal(
+        (forkRequests[0]?.params as { readonly sessionId?: string })?.sessionId,
+        sourceSession.providerThreadId,
+      );
+      assert.equal(requests.filter((entry) => entry.method === "session/new").length, 1);
+      assert.equal(
+        requests.filter(
+          (entry) => entry.method === "session/resume" || entry.method === "session/load",
+        ).length,
+        0,
+      );
+      const forkPrompt = requests.findLast((entry) => entry.method === "session/prompt")
+        ?.params as { readonly sessionId?: string; readonly prompt?: Array<{ text?: string }> };
+      assert.equal(forkPrompt?.sessionId, `${sourceSession.providerThreadId}-fork`);
+      assert.notInclude(
+        forkPrompt?.prompt?.map((part) => part.text ?? "").join("") ?? "",
+        "should not be prepended",
+      );
+
+      yield* adapter.stopSession(forkThreadId);
+      yield* adapter.stopSession(sourceThreadId);
+
+      // Fresh adapter (simulating a server restart): forks via persisted sourceResumeCursor.
+      const restartedAdapter = yield* makeAcpAdapter(
+        CURSOR_ACP_DESCRIPTOR,
+        decodeCursorSettings({ enabled: true, binaryPath: wrapperPath }),
+      );
+      const restartedForkId = ThreadId.make("acp-fork-after-restart");
+      const restartedFork = yield* restartedAdapter.startSession({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId: restartedForkId,
+        cwd: process.cwd(),
+        runtimeMode: "full-access",
+        forkFrom: {
+          providerThreadId: sourceSession.providerThreadId!,
+          lastTurnId: turn2.turnId,
+          sourceResumeCursor: persistedSourceCursor,
+        },
+      });
+      assert.equal(restartedFork.providerThreadId, `${sourceSession.providerThreadId}-fork`);
+      yield* restartedAdapter.stopSession(restartedForkId);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), {
+          prefix: "threadlines-acp-standard-fork-test-",
+        }).pipe(Layer.provideMerge(NodeServices.layer)),
+      ),
+    ),
+);
+
+it.effect(
+  "marks nativeThreadFork unsupported after initialize omits sessionCapabilities.fork and never falls back to session/new on fork errors",
+  () =>
+    Effect.gen(function* () {
+      const logDir = yield* Effect.promise(() =>
+        mkdtemp(path.join(os.tmpdir(), "acp-fork-unsupported-")),
+      );
+      const requestLogPath = path.join(logDir, "requests.jsonl");
+      const argvLogPath = path.join(logDir, "argv.log");
+      const noForkWrapper = yield* Effect.promise(() =>
+        makeProbeWrapper(requestLogPath, argvLogPath),
+      );
+      const adapter = yield* makeAcpAdapter(
+        CURSOR_ACP_DESCRIPTOR,
+        decodeCursorSettings({ enabled: true, binaryPath: noForkWrapper }),
+      );
+
+      const firstErr = yield* adapter
+        .startSession({
+          provider: ProviderDriverKind.make("cursor"),
+          threadId: ThreadId.make("acp-no-fork-1"),
+          cwd: process.cwd(),
+          runtimeMode: "full-access",
+          forkFrom: { providerThreadId: "mock-session-1" },
+        })
+        .pipe(Effect.flip);
+      assert.isDefined(firstErr);
+      assert.equal(adapter.capabilities.nativeThreadFork, "unsupported");
+
+      // Never fell back to `session/new` when fork was unsupported.
+      const requestsAfterFirst = yield* Effect.promise(() => readJsonLines(requestLogPath));
+      assert.equal(requestsAfterFirst.filter((entry) => entry.method === "session/new").length, 0);
+
+      // Second fork attempt fails immediately without spawning a subprocess.
+      const spawnsBeforeSecond = (yield* Effect.promise(() => readArgvLog(argvLogPath))).length;
+      const secondErr = yield* adapter
+        .startSession({
+          provider: ProviderDriverKind.make("cursor"),
+          threadId: ThreadId.make("acp-no-fork-2"),
+          cwd: process.cwd(),
+          runtimeMode: "full-access",
+          forkFrom: { providerThreadId: "mock-session-1" },
+        })
+        .pipe(Effect.flip);
+      assert.include(secondErr.message, "does not support native session forking");
+      assert.equal(
+        (yield* Effect.promise(() => readArgvLog(argvLogPath))).length,
+        spawnsBeforeSecond,
+      );
+
+      // Agent that advertises fork but rejects `session/fork` (e.g. -32002) also fails
+      // without creating a blank `session/new`.
+      const failLogPath = path.join(logDir, "fail-requests.jsonl");
+      const failArgvPath = path.join(logDir, "fail-argv.log");
+      const failForkWrapper = yield* Effect.promise(() =>
+        makeProbeWrapper(failLogPath, failArgvPath, {
+          T3_ACP_ADVERTISE_FORK: "1",
+          T3_ACP_FAIL_FORK: "1",
+        }),
+      );
+      const failingAdapter = yield* makeAcpAdapter(
+        CURSOR_ACP_DESCRIPTOR,
+        decodeCursorSettings({ enabled: true, binaryPath: failForkWrapper }),
+      );
+      const forkRejected = yield* failingAdapter
+        .startSession({
+          provider: ProviderDriverKind.make("cursor"),
+          threadId: ThreadId.make("acp-fail-fork"),
+          cwd: process.cwd(),
+          runtimeMode: "full-access",
+          forkFrom: { providerThreadId: "missing-session" },
+        })
+        .pipe(Effect.flip);
+      assert.isDefined(forkRejected);
+      const failRequests = yield* Effect.promise(() => readJsonLines(failLogPath));
+      assert.equal(failRequests.filter((entry) => entry.method === "session/fork").length, 1);
+      assert.equal(failRequests.filter((entry) => entry.method === "session/new").length, 0);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), {
+          prefix: "threadlines-acp-fork-unsupported-test-",
+        }).pipe(Layer.provideMerge(NodeServices.layer)),
+      ),
+    ),
+);

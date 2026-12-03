@@ -1018,6 +1018,8 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
     const sessions = new Map<ThreadId, AcpSessionContext>();
     /** Monotonic counter bumped when MCP servers, plugins, or skills change from Settings. */
     let extensionsGeneration = 0;
+    /** Whether this agent's `initialize` response advertised standard ACP `sessionCapabilities.fork`. */
+    let supportsStandardFork: boolean | undefined = undefined;
     /** Each agent process it started, until proven gone (confirmThreadStopped). */
     const processes = yield* makeAgentProcessLedger();
     /**
@@ -2003,33 +2005,120 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           let forkSession:
             | ((request: AcpRawRequest) => Effect.Effect<string, EffectAcpErrors.AcpError>)
             | undefined;
+          let standardForkSession: { readonly sessionId: string } | undefined;
+          let standardForkBoundaryCheck:
+            | {
+                readonly sourceSessionId: string;
+                readonly forkFrom: NonNullable<(typeof input)["forkFrom"]>;
+                readonly fallbackSource:
+                  | { readonly history: ReadonlyArray<AcpHistoryEntry> }
+                  | undefined;
+              }
+            | undefined;
+          const validateStandardForkSource = (
+            check: NonNullable<typeof standardForkBoundaryCheck>,
+            failureIssue: string,
+          ) =>
+            Effect.gen(function* () {
+              if (lostSessions.has(check.sourceSessionId)) {
+                return yield* new ProviderAdapterValidationError({
+                  provider: PROVIDER,
+                  operation: "startSession",
+                  issue: "This conversation can no longer be forked.",
+                });
+              }
+              const latestSource =
+                historyBySession.get(check.sourceSessionId) ?? check.fallbackSource;
+              const rewindTo = forkRewindPosition(latestSource?.history, check.forkFrom);
+              if (rewindTo !== undefined) {
+                return yield* new ProviderAdapterValidationError({
+                  provider: PROVIDER,
+                  operation: "startSession",
+                  issue: failureIssue,
+                });
+              }
+              const sourceRunning = Array.from(sessions.values()).some(
+                (candidate) =>
+                  !candidate.stopped &&
+                  candidate.acpSessionId === check.sourceSessionId &&
+                  (candidate.activeTurnId !== undefined ||
+                    (candidate.machine !== undefined && workPending(candidate.machine.state))),
+              );
+              if (sourceRunning) {
+                return yield* new ProviderAdapterValidationError({
+                  provider: PROVIDER,
+                  operation: "startSession",
+                  issue: "Cannot fork while the source conversation is still running.",
+                });
+              }
+            });
           let forkNewest: number | undefined;
           if (input.forkFrom !== undefined) {
-            const source = historyBySession.get(input.forkFrom.providerThreadId);
-            const rewindTo =
-              conversationHistory === undefined
-                ? "unknown"
-                : forkRewindPosition(source?.history, input.forkFrom);
-            if (conversationHistory === undefined || rewindTo === "unknown" || rewindTo === 0) {
+            const sourceSessionId = input.forkFrom.providerThreadId;
+            if (lostSessions.has(sourceSessionId)) {
               return yield* new ProviderAdapterValidationError({
                 provider: PROVIDER,
                 operation: "startSession",
-                issue: "This conversation can't be forked at that turn.",
+                issue: "This conversation can no longer be forked.",
               });
             }
-            const throughPosition = rewindTo === undefined ? undefined : rewindTo - 1;
-            const sourceSessionId = input.forkFrom.providerThreadId;
-            forkSession = (request) =>
-              conversationHistory.fork({
-                request,
-                sessionId: sourceSessionId,
-                sourceCwd: source?.cwd || cwd,
-                cwd,
-                throughPosition,
-              });
-            // The copy lists the source's prompts, up to the boundary.
-            forkNewest = throughPosition ?? source?.newest;
+            const persistedSource =
+              input.forkFrom.sourceResumeCursor !== undefined
+                ? parseAcpResumeCursor(input.forkFrom.sourceResumeCursor)
+                : undefined;
+            const source =
+              historyBySession.get(sourceSessionId) ??
+              (persistedSource !== undefined && persistedSource.sessionId === sourceSessionId
+                ? {
+                    history: persistedSource.history,
+                    newest: persistedSource.newestPosition,
+                    cwd: "",
+                  }
+                : undefined);
+            if (conversationHistory !== undefined) {
+              const rewindTo = forkRewindPosition(source?.history, input.forkFrom);
+              if (rewindTo === "unknown" || rewindTo === 0) {
+                return yield* new ProviderAdapterValidationError({
+                  provider: PROVIDER,
+                  operation: "startSession",
+                  issue: "This conversation can't be forked at that turn.",
+                });
+              }
+              const throughPosition = rewindTo === undefined ? undefined : rewindTo - 1;
+              forkSession = (request) =>
+                conversationHistory.fork({
+                  request,
+                  sessionId: sourceSessionId,
+                  sourceCwd: source?.cwd || cwd,
+                  cwd,
+                  throughPosition,
+                });
+              // The copy lists the source's prompts, up to the boundary.
+              forkNewest = throughPosition ?? source?.newest;
+            } else {
+              if (supportsStandardFork === false) {
+                return yield* new ProviderAdapterValidationError({
+                  provider: PROVIDER,
+                  operation: "startSession",
+                  issue: `${descriptor.presentation.displayName} does not support native session forking.`,
+                });
+              }
+              // Standard ACP `session/fork` (without a per-turn cursor) copies the
+              // whole source session. Only allow it when the boundary matches the
+              // end of the source session and no turn is running on it.
+              standardForkBoundaryCheck = {
+                sourceSessionId,
+                forkFrom: input.forkFrom,
+                fallbackSource: source,
+              };
+              yield* validateStandardForkSource(
+                standardForkBoundaryCheck,
+                "This conversation can't be forked at that turn.",
+              );
+              standardForkSession = { sessionId: sourceSessionId };
+            }
           }
+          const isFork = forkSession !== undefined || standardForkSession !== undefined;
           const acpNativeLoggers = makeAcpNativeLoggers({
             nativeEventLogger,
             provider: PROVIDER,
@@ -2232,11 +2321,22 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             ...(options?.environment ? { environment: options.environment } : {}),
             childProcessSpawner,
             cwd,
-            ...(forkSession !== undefined
-              ? { forkSession }
-              : resumeSessionId
-                ? { resumeSessionId }
-                : {}),
+            ...(standardForkSession !== undefined
+              ? { standardForkSession }
+              : forkSession !== undefined
+                ? { forkSession }
+                : resumeSessionId
+                  ? { resumeSessionId }
+                  : {}),
+            ...(lockdown === undefined
+              ? {
+                  onInitialized: (initializeResult) => {
+                    supportsStandardFork =
+                      initializeResult.agentCapabilities?.sessionCapabilities?.fork !== undefined &&
+                      initializeResult.agentCapabilities?.sessionCapabilities?.fork !== null;
+                  },
+                }
+              : {}),
             clientInfo: THREADLINES_ACP_CLIENT_INFO,
             mcpServers: sessionMcpServers,
             ...(preloadedMcpServerNames.size > 0 ? { preloadedMcpServerNames } : {}),
@@ -2288,9 +2388,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                     ? input.projectInstructions
                     : withoutProjectNoteWriteInstruction(input.projectInstructions);
               const legacyProjectBriefHash =
-                resumeSessionId !== undefined && forkSession === undefined
-                  ? resumed?.projectBriefHash
-                  : undefined;
+                resumeSessionId !== undefined && !isFork ? resumed?.projectBriefHash : undefined;
               const appendText = buildAcpSystemPromptAppend({
                 lockdown: lockdown !== undefined,
                 ...(systemPromptAppend.previewPanelProvider !== undefined
@@ -3124,6 +3222,16 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             ),
           );
 
+          // Re-verify the source session after `session/fork` completes: if a new
+          // turn started or landed on the source while the child was initializing,
+          // the whole-session copy may include turns past the requested boundary.
+          if (standardForkBoundaryCheck !== undefined) {
+            yield* validateStandardForkSource(
+              standardForkBoundaryCheck,
+              "The source conversation changed while forking.",
+            );
+          }
+
           yield* applyRequestedSessionConfiguration({
             runtime: acp,
             threadId: input.threadId,
@@ -3284,8 +3392,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                   }),
             // A session reopened from elsewhere has spent an unknown amount.
             costBaselineUsd:
-              (resumeSessionId !== undefined || forkSession !== undefined) &&
-              resumeFailure === undefined
+              (resumeSessionId !== undefined || isFork) && resumeFailure === undefined
                 ? undefined
                 : 0,
             latestCostUsd: undefined,
@@ -3297,7 +3404,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             // A switch from another agent starts without the history: the
             // thread hands it over. (A failed resume is seeded by the reactor.)
             pendingContextPreamble:
-              input.contextSeed !== undefined && resumeSessionId === undefined
+              input.contextSeed !== undefined && resumeSessionId === undefined && !isFork
                 ? renderThreadContextSeed(input.contextSeed)
                 : undefined,
             projectBrief,
@@ -5406,6 +5513,11 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             while (working()) yield* Effect.sleep("50 millis");
           }).pipe(Effect.timeoutOption(ACP_REVERT_WIND_DOWN));
         }
+        const rolledBackSessionId = parseAcpResumeCursor(ctx.session.resumeCursor)?.sessionId;
+        if (rolledBackSessionId !== undefined) {
+          historyBySession.delete(rolledBackSessionId);
+          lostSessions.add(rolledBackSessionId);
+        }
         yield* stopSessionInternal(ctx);
       });
 
@@ -5838,7 +5950,11 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
         ...(descriptor.steer || descriptor.turnMachine?.steer === true
           ? { activeTurnSteering: "supported" as const }
           : {}),
-        ...(descriptor.conversationHistory ? { nativeThreadFork: "supported" as const } : {}),
+        get nativeThreadFork(): "supported" | "unsupported" {
+          return descriptor.conversationHistory !== undefined || supportsStandardFork !== false
+            ? "supported"
+            : "unsupported";
+        },
         ...(threadGoalsConfig
           ? {
               threadGoals: "supported" as const,
