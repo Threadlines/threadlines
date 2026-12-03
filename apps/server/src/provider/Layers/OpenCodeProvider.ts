@@ -386,6 +386,8 @@ export function openCodeVariantCapabilities(variants: ReadonlyArray<string>): Mo
 
 interface OpenCodeCatalog {
   readonly models: ReadonlyArray<ServerProviderModel>;
+  /** Slugs OpenCode explicitly marked as non-chat (e.g. realtime, transcription, embedding). */
+  readonly excludedNonChatSlugs: ReadonlySet<string>;
   /**
    * Providers the user connected, by name: any listed model that costs money
    * or comes from a provider other than OpenCode's free Zen tier. Empty when
@@ -472,6 +474,14 @@ export const loadOpenCodeCatalog = (
     const activeModels = models.filter(
       (model) => model.enabled !== false && model.status !== "deprecated",
     );
+    const chatModels = activeModels.filter(
+      (model) => model.type === undefined || model.type === "chat",
+    );
+    const excludedNonChatSlugs = new Set(
+      activeModels
+        .filter((model) => model.type !== undefined && model.type !== "chat")
+        .map((model) => `${model.providerID}/${model.id}`),
+    );
     const defaultSlug =
       defaultModel && defaultModel.providerID && defaultModel.id
         ? `${defaultModel.providerID}/${defaultModel.id}`
@@ -479,7 +489,7 @@ export const loadOpenCodeCatalog = (
     const usageTimestamp = checkedAt ?? DateTime.formatIso(yield* DateTime.now);
     const accountUsage = openCodeAccountUsage(usageLimits.data, usageTimestamp);
     return {
-      models: activeModels
+      models: chatModels
         .flatMap((model): ReadonlyArray<ServerProviderModel> => {
           const slug = `${model.providerID}/${model.id}`;
           const name = nonEmptyTrimmed(model.name) ?? model.id;
@@ -500,6 +510,7 @@ export const loadOpenCodeCatalog = (
           ];
         })
         .toSorted((left, right) => left.name.localeCompare(right.name)),
+      excludedNonChatSlugs,
       connectedProviders: [
         ...new Set(
           activeModels
@@ -552,7 +563,11 @@ const snapshot = (input: {
     models: providerModelsFromSettings(
       input.catalog?.models ?? [],
       PROVIDER,
-      input.settings.customModels,
+      input.catalog
+        ? input.settings.customModels.filter(
+            (slug) => !input.catalog!.excludedNonChatSlugs.has(slug.trim()),
+          )
+        : input.settings.customModels,
       CUSTOM_MODEL_CAPABILITIES,
     ),
     ...(input.catalog ? { modelCatalogSource: "live" as const } : {}),

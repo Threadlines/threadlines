@@ -908,10 +908,12 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             client.model.list({ location: { directory } }, { signal }),
           ).pipe(
             Effect.map((result) =>
-              (result.data ?? []).map((model): ModelInfo => ({
-                ref: { providerID: model.providerID, id: model.id },
-                contextLimit: model.limit?.input ?? model.limit?.context,
-              })),
+              (result.data ?? [])
+                .filter((model) => model.type === undefined || model.type === "chat")
+                .map((model): ModelInfo => ({
+                  ref: { providerID: model.providerID, id: model.id },
+                  contextLimit: model.limit?.input ?? model.limit?.context,
+                })),
             ),
           ),
         );
@@ -3092,6 +3094,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
                 invalidateDirectoryOrAll(agentCache, event.location?.directory);
                 return;
               case "model.updated":
+              case "models-dev.refreshed":
                 invalidateDirectoryOrAll(modelCache, event.location?.directory);
                 yield* notifyCatalogChanged();
                 return;
@@ -3117,6 +3120,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
               case "skill.updated":
                 yield* notifyCatalogChanged();
                 return;
+              case "plugin.updated":
               case "config.updated": {
                 const directory = event.location?.directory;
                 mcpCacheVersion += 1;
