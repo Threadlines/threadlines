@@ -659,10 +659,72 @@ export function makeCommandPathResolver(
   return makeCommandPathResolverInternal(options, false);
 }
 
+const COMMAND_PATH_CACHE_TTL_MS = 10_000;
+const COMMAND_PATH_CACHE_MAX_ENTRIES = 64;
+const commandPathCache = new Map<
+  string,
+  {
+    readonly resolved: string;
+    readonly cachedAtMs: number;
+    readonly earlierDirs: ReadonlyArray<{ readonly dir: string; readonly mtimeMs: number | null }>;
+  }
+>();
+
+function readDirMtimeMs(dirPath: string): number | null {
+  try {
+    return statSync(dirPath).mtimeMs;
+  } catch {
+    return null;
+  }
+}
+
 export function resolveCommandPath(
   command: string,
   options: CommandAvailabilityOptions = {},
 ): string | null {
+  if (options.fileSystem === undefined && !command.includes("/") && !command.includes("\\")) {
+    const platform = options.platform ?? process.platform;
+    const env = options.env ?? process.env;
+    const pathEnv = resolvePathEnvironmentVariable(env) ?? "";
+    const pathExt = platform === "win32" ? resolveWindowsPathExtensions(env).join(";") : "";
+    const cacheKey = `${platform}\u0000${pathEnv}\u0000${pathExt}\u0000${command}`;
+    const nowMs = Date.now();
+    const cached = commandPathCache.get(cacheKey);
+    if (cached !== undefined && nowMs - cached.cachedAtMs < COMMAND_PATH_CACHE_TTL_MS) {
+      const windowsPathExtensions = platform === "win32" ? resolveWindowsPathExtensions(env) : [];
+      const earlierUnchanged = cached.earlierDirs.every(
+        (entry) => readDirMtimeMs(entry.dir) === entry.mtimeMs,
+      );
+      if (
+        earlierUnchanged &&
+        isExecutableFile(cached.resolved, platform, windowsPathExtensions, defaultCommandFileSystem)
+      ) {
+        return cached.resolved;
+      }
+      commandPathCache.delete(cacheKey);
+    }
+    const resolved = makeCommandPathResolverInternal(options, true)(command);
+    if (resolved !== null) {
+      const resolvedDir = pathForPlatform(platform).dirname(resolved);
+      const normalizedResolvedDir = platform === "win32" ? resolvedDir.toLowerCase() : resolvedDir;
+      const pathEntries = dedupePathEntries(pathEnv, platform);
+      const matchIndex = pathEntries.findIndex(
+        (entry) => (platform === "win32" ? entry.toLowerCase() : entry) === normalizedResolvedDir,
+      );
+      const earlierDirs = (matchIndex > 0 ? pathEntries.slice(0, matchIndex) : []).map((dir) => ({
+        dir,
+        mtimeMs: readDirMtimeMs(dir),
+      }));
+      if (commandPathCache.size >= COMMAND_PATH_CACHE_MAX_ENTRIES) {
+        const oldestKey = commandPathCache.keys().next().value;
+        if (oldestKey !== undefined) {
+          commandPathCache.delete(oldestKey);
+        }
+      }
+      commandPathCache.set(cacheKey, { resolved, cachedAtMs: nowMs, earlierDirs });
+    }
+    return resolved;
+  }
   return makeCommandPathResolverInternal(options, true)(command);
 }
 

@@ -489,3 +489,31 @@ export function wrapAntigravityMcpConfigEntryWithElicitationProxy(input: {
 export function isStdioMcpServer(server: EffectAcpSchema.McpServer): server is StdioMcpServer {
   return !("type" in server);
 }
+
+/**
+ * Attaches (or replaces) the session's elicitation bridge credentials on a
+ * stdio MCP server already wrapped by `wrapStdioMcpServerWithElicitationProxy`.
+ * Keeps initial preloaded server resolution deterministic for standby
+ * fingerprinting while still wiring the session bearer token before spawn.
+ */
+export function attachElicitationBridgeToStdioServer(
+  server: EffectAcpSchema.McpServer,
+  bridge: McpElicitationBridgeConfig | undefined,
+): EffectAcpSchema.McpServer {
+  if (!bridge || !isStdioMcpServer(server)) return server;
+  if (!server.env.some((entry) => entry.name === ACP_MCP_ELICITATION_UPSTREAM_COMMAND_ENV)) {
+    return server;
+  }
+  const filtered = server.env.filter(
+    (entry) =>
+      entry.name !== ACP_MCP_ELICITATION_URL_ENV && entry.name !== ACP_MCP_ELICITATION_AUTH_ENV,
+  );
+  return {
+    ...server,
+    env: [
+      ...filtered,
+      { name: ACP_MCP_ELICITATION_URL_ENV, value: bridge.url },
+      { name: ACP_MCP_ELICITATION_AUTH_ENV, value: bridge.authorization },
+    ],
+  };
+}

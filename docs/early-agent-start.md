@@ -11,26 +11,36 @@ by default.
 
 ## What starts early
 
-- **Only an agent that has stopped**, in a thread that exists on the server.
-  A brand-new thread's first message still starts its agent at send.
+- **Only an agent that has stopped**, or a brand-new draft's standby pre-warm.
+  Brand-new drafts do not create a provider session on disk; instead they
+  prefetch worktree base refs and pre-warm a thread-scoped standby process or
+  server before `session/new` / `thread/start`.
 - **Only where the message would plainly start or resume the same agent.**
   Never a hand-over to another provider or account, never a fork, never over
   a running agent, and never while a turn is running or about to start.
 - **Never with a goal running.** Resuming such a session can go on with the
   goal by itself.
 - **Only on providers that allow it** (`earlySessionStart` in the adapter's
-  capabilities): Claude and Codex. Their start sends nothing to a model and
-  saves nothing in the provider's own lists. OpenCode and Muse Code save a
-  session in their own lists at start, Pi's extensions can ask a question at
-  start, and the ACP agents (fx, Cursor, Antigravity, Grok, community agents)
-  sign in or hold their launch at start, so none of them start early.
+  capabilities):
+  - **Full early start (`"supported"`):** Claude and Codex (both resumed and
+    fresh early sessions).
+  - **Resume-only early start (`"resume-only"`):** Antigravity, Grok, OpenCode
+    (same directory only), and Pi (same directory only, with fail-fast on
+    startup dialogs). These only start early when reopening an existing
+    conversation with a usable resume cursor, never creating a blank session.
+  - **Standby pre-warm (no session created on disk):** OpenCode (server and
+    catalogs), Muse Code (`muse serve` + `initialize` + `account/read`), and
+    built-in ACP drivers (Antigravity, Grok, Cursor, fx: process spawn +
+    `initialize` + `authenticate`, before `session/new`). Community ACP agents
+    are never started speculatively.
 - **Only the conversation it would reopen.** An early start resumes the
   thread's conversation exactly or fails (`resumePolicy: "required"`). If the
   provider lost it, starting fresh is left to the message's own start, which
   says so in the thread.
-- **Only the agent the message would go to**, picked the way sending picks
-  it, Rooms switch included.
-- **At most 2 at a time** on one server.
+- **Only the agent and mode the message would go to**, picked the way sending
+  picks it, Rooms switch and Plan mode included. Switching mode or model while
+  typing replaces a waiting early session or mismatched standby.
+- **At most 2 at a time** on one server (both early sessions and standbys).
 
 ## While it waits
 

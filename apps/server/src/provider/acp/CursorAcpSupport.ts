@@ -880,6 +880,7 @@ export const CURSOR_ACP_DESCRIPTOR: AcpProviderDescriptor<CursorSettings> = {
   // Run throwaway text generation in an empty directory so workspace rules,
   // hooks, and MCP configs stay out of title/branch/commit prompts.
   isolateTextGeneration: true,
+  standbyWarmUp: true,
   extensions: {
     source: "acp.cursor.extension",
     register: (context) =>

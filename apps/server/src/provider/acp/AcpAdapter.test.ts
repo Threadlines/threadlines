@@ -3069,6 +3069,82 @@ it.effect("routes POST /mcp/elicitation through AcpAdapter user-input events", (
   ),
 );
 
+it.live(
+  "warmUpStandby pre-initializes before session/new and resumePolicy=required refuses fresh fallback",
+  () =>
+    Effect.gen(function* () {
+      const tempDir = yield* Effect.promise(() => mkdtemp(path.join(os.tmpdir(), "acp-standby-")));
+      const requestLogPath = path.join(tempDir, "requests.ndjson");
+      const argvLogPath = path.join(tempDir, "argv.txt");
+      yield* Effect.promise(() => writeFile(requestLogPath, "", "utf8"));
+      const wrapperPath = yield* Effect.promise(() =>
+        makeProbeWrapper(requestLogPath, argvLogPath, { T3_ACP_FAIL_LOAD_ONCE: "1" }),
+      );
+      const adapter = yield* makeAcpAdapter(
+        CURSOR_ACP_DESCRIPTOR,
+        decodeCursorSettings({ enabled: true, binaryPath: wrapperPath }),
+      );
+      const threadId = ThreadId.make("acp-standby-thread");
+
+      // Standby warm-up initializes the ACP process without calling session/new.
+      yield* adapter.warmUpStandby!({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId,
+        cwd: process.cwd(),
+        runtimeMode: "full-access",
+      });
+      let beforeStart: ReadonlyArray<Record<string, unknown>> = [];
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        beforeStart = yield* Effect.promise(() => readJsonLines(requestLogPath));
+        if (beforeStart.some((entry) => entry.method === "initialize")) break;
+        yield* Effect.sleep(Duration.millis(50));
+      }
+      assert.equal(beforeStart.filter((entry) => entry.method === "initialize").length, 1);
+      assert.equal(beforeStart.filter((entry) => entry.method === "session/new").length, 0);
+
+      // Matching startSession adopts the standby runtime (still 1 initialize, now 1 session/new).
+      yield* adapter.startSession({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId,
+        cwd: process.cwd(),
+        runtimeMode: "full-access",
+      });
+      const afterStart = yield* Effect.promise(() => readJsonLines(requestLogPath));
+      assert.equal(afterStart.filter((entry) => entry.method === "initialize").length, 1);
+      assert.equal(afterStart.filter((entry) => entry.method === "session/new").length, 1);
+      yield* adapter.stopSession(threadId);
+
+      // resumePolicy="required" fails when session/load fails instead of opening a fresh session.
+      const beforeRequired = yield* Effect.promise(() => readJsonLines(requestLogPath));
+      const newCountBefore = beforeRequired.filter(
+        (entry) => entry.method === "session/new",
+      ).length;
+      const failedResume = yield* adapter
+        .startSession({
+          provider: ProviderDriverKind.make("cursor"),
+          threadId,
+          cwd: process.cwd(),
+          runtimeMode: "full-access",
+          resumePolicy: "required",
+          resumeCursor: { sessionId: "nonexistent-session-id" },
+        })
+        .pipe(Effect.result);
+      assert.equal(failedResume._tag, "Failure");
+      const afterRequired = yield* Effect.promise(() => readJsonLines(requestLogPath));
+      assert.equal(
+        afterRequired.filter((entry) => entry.method === "session/new").length,
+        newCountBefore,
+      );
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), {
+          prefix: "threadlines-acp-standby-test-",
+        }).pipe(Layer.provideMerge(NodeServices.layer)),
+      ),
+    ),
+);
+
 it.effect(
   "forks natively via standard ACP session/fork at the latest turn, rejects mid-thread cuts before spawning, and supports persisted source cursors",
   () =>

@@ -1422,6 +1422,45 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
       }),
     );
 
+    it.effect(
+      "prefetchWorktreeBase warms the remote ref while still detecting local commits made after prefetch",
+      () =>
+        Effect.gen(function* () {
+          const cwd = yield* makeTmpDir();
+          const remote = yield* makeTmpDir("git-vcs-driver-prefetch-remote-");
+          const { initialBranch } = yield* initRepoWithCommit(cwd);
+          yield* git(remote, ["init", "--bare"]);
+          yield* git(cwd, ["remote", "add", "origin", remote]);
+          yield* git(cwd, ["push", "-u", "origin", initialBranch]);
+          const driver = yield* GitVcsDriver.GitVcsDriver;
+
+          const peer = yield* makeTmpDir("git-vcs-driver-prefetch-peer-");
+          yield* git(peer, ["clone", "--branch", initialBranch, remote, "."]);
+          yield* git(peer, ["config", "user.email", "test@test.com"]);
+          yield* git(peer, ["config", "user.name", "Test"]);
+          yield* writeTextFile(peer, "prefetched.txt", "from remote\n");
+          yield* git(peer, ["add", "."]);
+          yield* git(peer, ["commit", "-m", "remote commit"]);
+          yield* git(peer, ["push", "origin", initialBranch]);
+
+          // Prefetch fetches origin/main while the user is typing.
+          yield* driver.prefetchWorktreeBase!({ cwd, branch: initialBranch });
+          const resolved = yield* driver.resolveFreshWorktreeBase({ cwd, branch: initialBranch });
+          assert.deepStrictEqual(resolved, { refName: `origin/${initialBranch}`, isRemote: true });
+
+          // Prefetch again, then commit locally before resolving: live ancestry check must pick local.
+          yield* driver.prefetchWorktreeBase!({ cwd, branch: initialBranch });
+          yield* writeTextFile(cwd, "local-after-prefetch.txt", "local\n");
+          yield* git(cwd, ["add", "."]);
+          yield* git(cwd, ["commit", "-m", "local commit after prefetch"]);
+          const afterLocalCommit = yield* driver.resolveFreshWorktreeBase({
+            cwd,
+            branch: initialBranch,
+          });
+          assert.deepStrictEqual(afterLocalCommit, { refName: initialBranch, isRemote: false });
+        }),
+    );
+
     // A worktree whose folder was deleted out-of-band leaves its registration
     // behind, and `git worktree add` refuses to reuse the path. Recreating at
     // the same path is the recovery flow for a thread whose checkout was

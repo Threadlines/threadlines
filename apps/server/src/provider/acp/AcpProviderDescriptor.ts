@@ -970,6 +970,14 @@ export interface AcpProviderDescriptor<Settings extends AcpProviderSettings> {
   readonly reachesHostLoopback?: (platform: NodeJS.Platform) => boolean;
   /** Auth method to call after `initialize`; omit for agents that log in outside ACP. */
   readonly authMethodId?: string;
+  /** See `ProviderAdapterCapabilities.earlySessionStart`. */
+  readonly earlySessionStart?: "supported" | "resume-only" | "unsupported";
+  /**
+   * Allow spawning and initializing a thread-scoped standby ACP process before
+   * `session/new` while the user types in a brand-new draft. Leave unset for
+   * untested community agents.
+   */
+  readonly standbyWarmUp?: boolean;
   /**
    * The same, read at each launch: for agents whose method is only known
    * once a sign-in has completed. Wins over `authMethodId`.

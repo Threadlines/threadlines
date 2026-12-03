@@ -153,6 +153,11 @@ export interface GitWorkflowServiceShape {
     readonly cwd: string;
     readonly branch: string;
   }) => Effect.Effect<GitWorktreeBaseRef, GitCommandError>;
+  /** See GitVcsDriverShape.prefetchWorktreeBase. */
+  readonly prefetchWorktreeBase?: (input: {
+    readonly cwd: string;
+    readonly branch: string;
+  }) => Effect.Effect<void>;
   readonly removeWorktree: (input: VcsRemoveWorktreeInput) => Effect.Effect<void, GitCommandError>;
   readonly createRef: (
     input: VcsCreateRefInput,
@@ -533,6 +538,13 @@ export const make = Effect.fn("makeGitWorkflowService")(function* () {
       ensureGitCommand("GitWorkflowService.resolveFreshWorktreeBase", input.cwd).pipe(
         Effect.andThen(git.resolveFreshWorktreeBase(input)),
       ),
+    prefetchWorktreeBase: (input) =>
+      git.prefetchWorktreeBase !== undefined
+        ? ensureGitCommand("GitWorkflowService.prefetchWorktreeBase", input.cwd).pipe(
+            Effect.andThen(git.prefetchWorktreeBase(input)),
+            Effect.ignore,
+          )
+        : Effect.void,
     removeWorktree: (input) =>
       ensureGitCommand("GitWorkflowService.removeWorktree", input.cwd).pipe(
         Effect.andThen(git.removeWorktree(input)),

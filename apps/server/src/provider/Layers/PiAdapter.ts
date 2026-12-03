@@ -308,6 +308,7 @@ interface SessionContext {
   readonly directory: string;
   readonly scope: Scope.Closeable;
   readonly runtimeMode: RuntimeMode;
+  planMode: boolean;
   /** The room endpoint is attached: every room tool, or the app guide alone (roomEndpointGrant). */
   readonly roomEndpoint: boolean;
   readonly agentPageAssetsDir: string | undefined;
@@ -1440,7 +1441,7 @@ export function makePiAdapter(options: PiAdapterOptions) {
               ...(options.baseEnvironment ? { baseEnv: options.baseEnvironment } : {}),
               extension: {
                 access,
-                plan: false,
+                plan: ctx.planMode,
                 toolServers: toolServers(ctx),
                 secretsFile,
               },
@@ -1473,7 +1474,10 @@ export function makePiAdapter(options: PiAdapterOptions) {
           const names = new Set(
             Option.isSome(commands) ? commands.value.commands.map((command) => command.name) : [],
           );
-          yield* Effect.promise(() => removePiSecretsFile(secretsFile));
+          yield* Effect.promise(() => removePiSecretsFile(secretsFile)).pipe(
+            Effect.ignore,
+            Effect.forkIn(scope),
+          );
           if (!names.has(PI_TURN_COMMAND) || !names.has(PI_MODE_COMMAND)) {
             return yield* new ProviderAdapterProcessError({
               provider: PROVIDER,
@@ -1490,7 +1494,7 @@ export function makePiAdapter(options: PiAdapterOptions) {
             scope,
             nonce,
             access,
-            plan: false,
+            plan: ctx.planMode,
             baselineModel: model ? { provider: model.provider, modelId: model.id } : undefined,
             closing: false,
             pendingPrompts: 0,
@@ -1798,13 +1802,21 @@ export function makePiAdapter(options: PiAdapterOptions) {
           const roomGrant = roomEndpointGrant(input, undefined);
           const commandRequests = input.commandRequests === true;
           const deviceTools = input.deviceTools === true;
-          const agentPageAssetsDir =
-            input.agentPages === true
-              ? yield* ensurePageAssetsDir(parseSessionKey(input.threadId).threadId).pipe(
-                  Effect.map((dir): string | undefined => dir),
-                  Effect.orElseSucceed(() => undefined),
-                )
-              : undefined;
+          const [agentPageAssetsDir, managedWorktree] = yield* Effect.all(
+            [
+              input.agentPages === true
+                ? ensurePageAssetsDir(parseSessionKey(input.threadId).threadId).pipe(
+                    Effect.map((dir): string | undefined => dir),
+                    Effect.orElseSucceed(() => undefined),
+                  )
+                : Effect.succeed<string | undefined>(undefined),
+              isLinkedWorktreeCheckout(directory).pipe(
+                Effect.provideService(FileSystem.FileSystem, fileSystem),
+              ),
+              ensureExtension(input.threadId),
+            ],
+            { concurrency: "unbounded" },
+          );
           const credential = yield* mcpSessionRegistry.credentialFor({
             sessionKey: input.threadId,
             browser: true,
@@ -1818,9 +1830,6 @@ export function makePiAdapter(options: PiAdapterOptions) {
           yield* Scope.addFinalizer(
             scope,
             mcpSessionRegistry.revoke(input.threadId, credential.generation),
-          );
-          const managedWorktree = yield* isLinkedWorktreeCheckout(directory).pipe(
-            Effect.provideService(FileSystem.FileSystem, fileSystem),
           );
           // The project's brief goes last. The file is named by the hash of
           // the whole text, so another project's brief is never reused.
@@ -1875,6 +1884,7 @@ export function makePiAdapter(options: PiAdapterOptions) {
             directory,
             scope,
             runtimeMode: input.runtimeMode,
+            planMode: input.interactionMode === "plan",
             roomEndpoint: roomGrant.attach,
             agentPageAssetsDir,
             commandRequests,
@@ -1907,6 +1917,20 @@ export function makePiAdapter(options: PiAdapterOptions) {
           yield* Scope.addFinalizer(scope, closeProcess(ctx));
 
           const cursor = parsePiResumeCursor(input.resumeCursor);
+          if (input.resumePolicy === "required" && !cursor) {
+            return yield* new ProviderAdapterRequestError({
+              provider: PROVIDER,
+              method: "session/start",
+              detail: "Pi cannot resume that saved session.",
+            });
+          }
+          if (input.resumePolicy === "required" && cursor && cursor.cwd !== directory) {
+            return yield* new ProviderAdapterRequestError({
+              provider: PROVIDER,
+              method: "session/start",
+              detail: "Pi early resume requires the same working directory.",
+            });
+          }
           ctx.defaultModel = cursor?.defaultModel
             ? parsePiModelSlug(cursor.defaultModel)
             : undefined;
@@ -2098,44 +2122,80 @@ export function makePiAdapter(options: PiAdapterOptions) {
       Effect.gen(function* () {
         const images: Array<{ type: "image"; data: string; mimeType: string }> = [];
         const notes: Array<string> = [];
-        for (const attachment of input.attachments ?? []) {
-          const path = resolveAttachmentPath({
-            attachmentsDir: serverConfig.attachmentsDir,
-            attachment,
-          });
-          if (!path) {
-            return yield* new ProviderAdapterRequestError({
-              provider: PROVIDER,
-              method,
-              detail: `Invalid attachment id '${attachment.id}'.`,
-            });
-          }
-          if (attachment.type === "file") {
-            notes.push(buildFileAttachmentNote(attachment, path));
-            continue;
-          }
-          const bytes = yield* fileSystem.readFile(path).pipe(
-            Effect.mapError(
-              (cause) =>
-                new ProviderAdapterRequestError({
-                  provider: PROVIDER,
-                  method,
-                  detail: `Failed to read attachment file: ${cause.message}.`,
-                  cause,
-                }),
+        type ResolvedPiAttachment =
+          | { readonly kind: "note"; readonly note: string }
+          | {
+              readonly kind: "image";
+              readonly image: {
+                readonly type: "image";
+                readonly data: string;
+                readonly mimeType: string;
+              };
+            };
+        const [resolvedAttachments, resolvedSkills] = yield* Effect.all(
+          [
+            Effect.forEach(
+              input.attachments ?? [],
+              (attachment): Effect.Effect<ResolvedPiAttachment, ProviderAdapterRequestError> => {
+                const path = resolveAttachmentPath({
+                  attachmentsDir: serverConfig.attachmentsDir,
+                  attachment,
+                });
+                if (!path) {
+                  return Effect.fail(
+                    new ProviderAdapterRequestError({
+                      provider: PROVIDER,
+                      method,
+                      detail: `Invalid attachment id '${attachment.id}'.`,
+                    }),
+                  );
+                }
+                if (attachment.type === "file") {
+                  return Effect.succeed({
+                    kind: "note" as const,
+                    note: buildFileAttachmentNote(attachment, path),
+                  });
+                }
+                return fileSystem.readFile(path).pipe(
+                  Effect.mapError(
+                    (cause) =>
+                      new ProviderAdapterRequestError({
+                        provider: PROVIDER,
+                        method,
+                        detail: `Failed to read attachment file: ${cause.message}.`,
+                        cause,
+                      }),
+                  ),
+                  Effect.map((bytes) => ({
+                    kind: "image" as const,
+                    image: {
+                      type: "image" as const,
+                      data: Buffer.from(bytes).toString("base64"),
+                      mimeType: attachment.mimeType,
+                    },
+                  })),
+                );
+              },
+              { concurrency: 4 },
             ),
-          );
-          images.push({
-            type: "image",
-            data: Buffer.from(bytes).toString("base64"),
-            mimeType: attachment.mimeType,
-          });
+            Effect.forEach(
+              input.skills ?? [],
+              (skill) =>
+                fileSystem.readFileString(skill.path).pipe(
+                  Effect.map((body) => skillBlock(skill, stripFrontmatter(body))),
+                  Effect.orElseSucceed(() => undefined),
+                ),
+              { concurrency: 4 },
+            ),
+          ],
+          { concurrency: 2 },
+        );
+        for (const item of resolvedAttachments) {
+          if (item.kind === "note") notes.push(item.note);
+          else images.push(item.image);
         }
-        for (const skill of input.skills ?? []) {
-          const body = yield* fileSystem
-            .readFileString(skill.path)
-            .pipe(Effect.orElseSucceed(() => undefined));
-          if (body !== undefined) notes.push(skillBlock(skill, stripFrontmatter(body)));
+        for (const block of resolvedSkills) {
+          if (block !== undefined) notes.push(block);
         }
         const text = [input.input?.trim() ?? "", ...notes].filter(Boolean).join("\n\n");
         return { text, images };
@@ -2201,6 +2261,7 @@ export function makePiAdapter(options: PiAdapterOptions) {
             if (!ctx.proc || ctx.proc.closing) yield* relaunch(ctx);
             const proc = yield* requireProcess(ctx, "prompt");
             const plan = input.interactionMode === "plan";
+            ctx.planMode = plan;
             const access = piAccessLevel(ctx.runtimeMode);
             if (proc.plan !== plan || proc.access !== access) {
               yield* piRequest(ctx, {
@@ -2518,6 +2579,25 @@ export function makePiAdapter(options: PiAdapterOptions) {
       stopAll().pipe(Effect.ignore, Effect.andThen(PubSub.shutdown(runtimeEvents))),
     );
 
+    /**
+     * Zero-session-artifact standby warm-up: ensures Pi's Threadlines extension
+     * and worktree detection are ready without creating a Pi session file or
+     * orphan page-assets folder on disk.
+     */
+    const warmUpStandby: NonNullable<PiAdapterShape["warmUpStandby"]> = (input) =>
+      Effect.all(
+        [
+          ensureExtension(input.threadId).pipe(Effect.ignore),
+          input.cwd?.trim()
+            ? isLinkedWorktreeCheckout(input.cwd.trim()).pipe(
+                Effect.provideService(FileSystem.FileSystem, fileSystem),
+                Effect.ignore,
+              )
+            : Effect.void,
+        ],
+        { concurrency: "unbounded", discard: true },
+      ).pipe(Effect.ignoreCause({ log: false }));
+
     return {
       provider: PROVIDER,
       capabilities: {
@@ -2527,8 +2607,10 @@ export function makePiAdapter(options: PiAdapterOptions) {
         nativeThreadFork: "supported",
         conversationRollback: "native",
         threadGoalBudget: "supported",
+        earlySessionStart: "resume-only",
       },
       startSession,
+      warmUpStandby,
       sendTurn,
       steerTurn,
       interruptTurn,

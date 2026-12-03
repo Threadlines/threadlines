@@ -1075,4 +1075,62 @@ describe("MuseAdapter", () => {
         });
       }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
+
+  it.effect(
+    "boots fresh Plan sessions directly as a plan host and adopts a matching standby host",
+    () =>
+      Effect.gen(function* () {
+        const { hosts, adapter, threadId } = yield* setup();
+        const cwd = workspace();
+
+        // Standby warm-up pre-starts one plan host without creating a session.
+        yield* adapter.warmUpStandby!({
+          threadId,
+          cwd,
+          runtimeMode: "full-access",
+          interactionMode: "plan",
+        });
+        yield* TestClock.adjust(Duration.millis(10));
+        expect(hosts).toHaveLength(1);
+        expect(hosts[0]!.calls.some((call) => call.method === "session/start")).toBe(false);
+
+        // Matching startSession adopts that standby host directly (no second spawn).
+        yield* adapter.startSession({
+          threadId,
+          cwd,
+          runtimeMode: "full-access",
+          interactionMode: "plan",
+        });
+        expect(hosts).toHaveLength(1);
+        expect(hosts[0]!.calls.some((call) => call.method === "session/start")).toBe(true);
+
+        // Sending a Plan turn does not trigger a host restart either.
+        yield* adapter.sendTurn({
+          threadId,
+          messageId: MessageId.make("msg-plan-1"),
+          input: "make a plan",
+          interactionMode: "plan",
+        });
+        expect(hosts).toHaveLength(1);
+
+        // stopSession discards an unadopted standby host too.
+        yield* adapter.stopSession(threadId);
+        yield* adapter.warmUpStandby!({
+          threadId,
+          cwd,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        });
+        yield* TestClock.adjust(Duration.millis(10));
+        expect(hosts).toHaveLength(2);
+        yield* adapter.stopSession(threadId);
+        yield* adapter.startSession({
+          threadId,
+          cwd,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        });
+        expect(hosts).toHaveLength(3);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
 });

@@ -5,6 +5,7 @@ import * as Clock from "effect/Clock";
 import * as Cause from "effect/Cause";
 import * as Data from "effect/Data";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -5400,21 +5401,27 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     };
   });
 
-  const resolveFreshWorktreeBase: GitVcsDriver.GitVcsDriverShape["resolveFreshWorktreeBase"] =
-    Effect.fn("resolveFreshWorktreeBase")(function* (input) {
-      const local = { refName: input.branch, isRemote: false } as const;
+  const WORKTREE_BASE_PREFETCH_TTL_MS = 10_000;
+  const prefetchedBaseFetches = new Map<
+    string,
+    | { readonly kind: "in_flight"; readonly done: Deferred.Deferred<void> }
+    | { readonly kind: "ready"; readonly completedAtMs: number }
+  >();
+
+  const resolveWorktreeBaseUpstream = (cwd: string, branch: string) =>
+    Effect.gen(function* () {
       const upstreamRef = (yield* runGitStdout(
         "GitVcsDriver.resolveFreshWorktreeBase.upstream",
-        input.cwd,
-        ["rev-parse", "--abbrev-ref", "--symbolic-full-name", `${input.branch}@{upstream}`],
+        cwd,
+        ["rev-parse", "--abbrev-ref", "--symbolic-full-name", `${branch}@{upstream}`],
         true,
       )).trim();
       if (upstreamRef.length === 0 || upstreamRef.includes("@{upstream}")) {
-        return local;
+        return null;
       }
       const remoteNames = yield* runGitStdout(
         "GitVcsDriver.resolveFreshWorktreeBase.remotes",
-        input.cwd,
+        cwd,
         ["remote"],
       ).pipe(
         Effect.map(parseRemoteNames),
@@ -5422,31 +5429,131 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       );
       const remoteName = remoteNames.find((name) => upstreamRef.startsWith(`${name}/`));
       if (!remoteName) {
-        return local;
+        return null;
       }
       const remoteBranch = upstreamRef.slice(remoteName.length + 1);
+      return {
+        upstreamRef,
+        remoteName,
+        remoteBranch,
+        fetchKey: `${cwd}\u0000${remoteName}\u0000${remoteBranch}`,
+      };
+    });
+
+  const fetchWorktreeBaseTrackingRef = (input: {
+    readonly cwd: string;
+    readonly remoteName: string;
+    readonly remoteBranch: string;
+  }) =>
+    withGitMutationPermitForCwd(
+      input.cwd,
+      executeGit(
+        "GitVcsDriver.resolveFreshWorktreeBase.fetch",
+        input.cwd,
+        [
+          "fetch",
+          GIT_FETCH_NO_WRITE_FETCH_HEAD,
+          "--quiet",
+          "--no-tags",
+          input.remoteName,
+          remoteBranchFetchRefspec(input.remoteName, input.remoteBranch),
+        ],
+        {
+          env: BACKGROUND_GIT_FETCH_ENV,
+          timeoutMs: Duration.toMillis(WORKTREE_BASE_FETCH_TIMEOUT),
+        },
+      ),
+    );
+
+  const prefetchWorktreeBase: NonNullable<GitVcsDriver.GitVcsDriverShape["prefetchWorktreeBase"]> =
+    Effect.fn("prefetchWorktreeBase")(function* (input) {
+      const upstream = yield* resolveWorktreeBaseUpstream(input.cwd, input.branch).pipe(
+        Effect.orElseSucceed(() => null),
+      );
+      if (upstream === null) {
+        return;
+      }
+      const nowMs = yield* Clock.currentTimeMillis;
+      const existing = prefetchedBaseFetches.get(upstream.fetchKey);
+      if (
+        existing !== undefined &&
+        (existing.kind === "in_flight" ||
+          nowMs - existing.completedAtMs < WORKTREE_BASE_PREFETCH_TTL_MS)
+      ) {
+        return;
+      }
+      const done = yield* Deferred.make<void>();
+      prefetchedBaseFetches.set(upstream.fetchKey, { kind: "in_flight", done });
+      yield* fetchWorktreeBaseTrackingRef({
+        cwd: input.cwd,
+        remoteName: upstream.remoteName,
+        remoteBranch: upstream.remoteBranch,
+      }).pipe(
+        Effect.andThen(
+          Clock.currentTimeMillis.pipe(
+            Effect.tap((completedAtMs) =>
+              Effect.sync(() => {
+                const current = prefetchedBaseFetches.get(upstream.fetchKey);
+                if (current?.kind === "in_flight" && current.done === done) {
+                  prefetchedBaseFetches.set(upstream.fetchKey, { kind: "ready", completedAtMs });
+                }
+              }),
+            ),
+          ),
+        ),
+        Effect.catch(() =>
+          Effect.sync(() => {
+            const current = prefetchedBaseFetches.get(upstream.fetchKey);
+            if (current?.kind === "in_flight" && current.done === done) {
+              prefetchedBaseFetches.delete(upstream.fetchKey);
+            }
+          }),
+        ),
+        Effect.ensuring(Deferred.succeed(done, undefined).pipe(Effect.ignore)),
+      );
+    });
+
+  const resolveFreshWorktreeBase: GitVcsDriver.GitVcsDriverShape["resolveFreshWorktreeBase"] =
+    Effect.fn("resolveFreshWorktreeBase")(function* (input) {
+      const local = { refName: input.branch, isRemote: false } as const;
+      const upstream = yield* resolveWorktreeBaseUpstream(input.cwd, input.branch);
+      if (upstream === null) {
+        return local;
+      }
+      const { upstreamRef, remoteName, remoteBranch, fetchKey } = upstream;
 
       // Best effort: an offline machine or a slow remote must not hold up the
       // thread, and a failed fetch simply leaves the tracking ref as it was.
-      yield* withGitMutationPermitForCwd(
-        input.cwd,
-        executeGit(
-          "GitVcsDriver.resolveFreshWorktreeBase.fetch",
-          input.cwd,
-          [
-            "fetch",
-            GIT_FETCH_NO_WRITE_FETCH_HEAD,
-            "--quiet",
-            "--no-tags",
-            remoteName,
-            remoteBranchFetchRefspec(remoteName, remoteBranch),
-          ],
-          {
-            env: BACKGROUND_GIT_FETCH_ENV,
-            timeoutMs: Duration.toMillis(WORKTREE_BASE_FETCH_TIMEOUT),
-          },
-        ),
-      ).pipe(Effect.ignore);
+      // If a draft prefetch already fetched (or is fetching) this upstream,
+      // consume it to avoid repeating the network round-trip; ancestry is
+      // always checked live below so local commits are never missed.
+      const nowMs = yield* Clock.currentTimeMillis;
+      const prefetched = prefetchedBaseFetches.get(fetchKey);
+      let usedPrefetch = false;
+      if (prefetched?.kind === "in_flight") {
+        yield* Deferred.await(prefetched.done);
+        const settled = prefetchedBaseFetches.get(fetchKey);
+        if (settled?.kind === "ready") {
+          prefetchedBaseFetches.delete(fetchKey);
+          usedPrefetch = true;
+        }
+      } else if (
+        prefetched?.kind === "ready" &&
+        nowMs - prefetched.completedAtMs <= WORKTREE_BASE_PREFETCH_TTL_MS
+      ) {
+        prefetchedBaseFetches.delete(fetchKey);
+        usedPrefetch = true;
+      } else if (prefetched?.kind === "ready") {
+        prefetchedBaseFetches.delete(fetchKey);
+      }
+
+      if (!usedPrefetch) {
+        yield* fetchWorktreeBaseTrackingRef({
+          cwd: input.cwd,
+          remoteName,
+          remoteBranch,
+        }).pipe(Effect.ignore);
+      }
 
       const [localSha, upstreamSha] = yield* Effect.all([
         runGitStdout(
@@ -6098,6 +6205,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     unstageChanges,
     createWorktree: (input) => withListRefsInvalidation(input.cwd, createWorktree(input)),
     resolveFreshWorktreeBase,
+    prefetchWorktreeBase,
     fetchPullRequestBranch: (input) =>
       withListRefsInvalidation(input.cwd, fetchPullRequestBranch(input)),
     ensureRemote: (input) => withListRefsInvalidation(input.cwd, ensureRemote(input)),

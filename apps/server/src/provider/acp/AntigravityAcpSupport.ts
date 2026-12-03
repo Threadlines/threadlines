@@ -1445,12 +1445,15 @@ export function makeAntigravityDescriptor(
           executable = leased.executable;
         }
         const userHome = userHomeFor(environment);
-        yield* prepareAntigravityProfile(paths.profileDir, {
-          userHome,
-          platform,
-        });
-        const tempDir = yield* acquireAntigravityTempDir(paths.tempRoot).pipe(
-          Effect.mapError(spawnFailure),
+        const [, tempDir] = yield* Effect.all(
+          [
+            prepareAntigravityProfile(paths.profileDir, {
+              userHome,
+              platform,
+            }),
+            acquireAntigravityTempDir(paths.tempRoot).pipe(Effect.mapError(spawnFailure)),
+          ],
+          { concurrency: 2 },
         );
         const sessionEnv = antigravityEnvironment({
           base: environment ?? process.env,
@@ -1621,6 +1624,8 @@ export function makeAntigravityDescriptor(
     agentCommands: ANTIGRAVITY_AGENT_COMMANDS,
     // The CLI can't rewind its conversation: a revert starts a new one.
     rollbackByNewSession: true,
+    earlySessionStart: "resume-only",
+    standbyWarmUp: true,
     diffEvidence: true,
     isolateTextGeneration: true,
     onSessionConfigOptions: (settings, configOptions) =>

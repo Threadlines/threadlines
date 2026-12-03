@@ -1,6 +1,7 @@
 import type {
   ModelSelection,
   OrchestrationWarmUpTurnInput,
+  ProviderInteractionMode,
   RuntimeMode,
   ThreadId,
   ThreadParticipantId,
@@ -8,12 +9,13 @@ import type {
 
 /**
  * When the composer asks the server to start a thread's stopped agent while
- * the user types (docs/early-agent-start.md). The composer waits for a pause
- * in typing, then sends what `nextAgentWarmUp` returns, if anything.
+ * the user types (docs/early-agent-start.md). The composer fires on the
+ * leading edge of typing after a short settling delay that continued typing
+ * does not reset, then sends what `nextAgentWarmUp` returns.
  */
 
-/** Typing pauses this long before a warm-up goes out. */
-export const AGENT_WARM_UP_DEBOUNCE_MS = 400;
+/** Leading-edge delay after the first non-empty character before a warm-up goes out. */
+export const AGENT_WARM_UP_DEBOUNCE_MS = 150;
 
 /**
  * The same warm-up again only after this long, while the user keeps typing.
@@ -22,11 +24,13 @@ export const AGENT_WARM_UP_DEBOUNCE_MS = 400;
 export const AGENT_WARM_UP_RENEW_MS = 60_000;
 
 export interface AgentWarmUpInput {
-  /** Settings → Threads → Start agents while you type. */
+  /** Settings -> Threads -> Start agents while you type. */
   readonly enabled: boolean;
   readonly threadId: ThreadId | null;
   /** The thread exists on the server (a new thread's draft doesn't yet). */
   readonly serverThreadExists: boolean;
+  /** Draft metadata for brand-new local drafts (enables worktree fetch prefetch and standby pre-warm). */
+  readonly draft?: OrchestrationWarmUpTurnInput["draft"];
   readonly hasText: boolean;
   /** A turn is running or starting: the message will steer or wait instead. */
   readonly turnActive: boolean;
@@ -34,6 +38,7 @@ export interface AgentWarmUpInput {
   readonly participantId: ThreadParticipantId | null;
   readonly modelSelection: ModelSelection;
   readonly runtimeMode: RuntimeMode;
+  readonly interactionMode?: ProviderInteractionMode | undefined;
 }
 
 export interface AgentWarmUpSent {
@@ -48,12 +53,16 @@ const warmUpKey = (target: OrchestrationWarmUpTurnInput) =>
     target.modelSelection.instanceId,
     target.modelSelection.model,
     target.runtimeMode,
+    target.interactionMode ?? "",
+    target.draft?.projectId ?? "",
+    target.draft?.worktreeBaseBranch ?? "",
   ].join("\u0000");
 
 /**
  * The warm-up to send now, or null: none applies, or the same one went out
  * less than `AGENT_WARM_UP_RENEW_MS` ago. A different target (agent, model,
- * access level, room recipient) goes out at once.
+ * access level, interaction mode, room recipient, or draft worktree base) goes
+ * out at once.
  */
 export function nextAgentWarmUp(
   input: AgentWarmUpInput,
@@ -63,7 +72,7 @@ export function nextAgentWarmUp(
   if (
     !input.enabled ||
     input.threadId === null ||
-    !input.serverThreadExists ||
+    (!input.serverThreadExists && input.draft === undefined) ||
     !input.hasText ||
     input.turnActive
   ) {
@@ -74,6 +83,8 @@ export function nextAgentWarmUp(
     participantId: input.participantId,
     modelSelection: input.modelSelection,
     runtimeMode: input.runtimeMode,
+    ...(input.interactionMode !== undefined ? { interactionMode: input.interactionMode } : {}),
+    ...(!input.serverThreadExists && input.draft !== undefined ? { draft: input.draft } : {}),
   };
   const key = warmUpKey(request);
   if (lastSent !== null && lastSent.key === key && nowMs - lastSent.atMs < AGENT_WARM_UP_RENEW_MS) {

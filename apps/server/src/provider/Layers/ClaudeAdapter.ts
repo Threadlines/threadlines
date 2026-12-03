@@ -684,6 +684,9 @@ interface ClaudeSessionContext {
   // Interaction mode of the most recent turn. canUseTool consults it so plan
   // turns never inherit the auto-allow of permissive runtime modes.
   currentInteractionMode: ProviderInteractionMode | undefined;
+  // True only when the query booted directly in plan mode and has not run a
+  // turn yet (so the CLI could not have exited plan mode on plan acceptance).
+  planModeFresh: boolean;
   currentApiModelId: string | undefined;
   currentFlagSettings: ClaudeFlagSettingsSnapshot;
   /** Plugins or skills changed from Settings since this session last loaded them. The CLI only
@@ -3420,62 +3423,70 @@ const buildUserMessageEffect = Effect.fn("buildUserMessageEffect")(function* (
     sdkContent.push({ type: "text", text });
   }
 
-  for (const attachment of input.attachments ?? []) {
-    const attachmentPath = resolveAttachmentPath({
-      attachmentsDir: dependencies.attachmentsDir,
-      attachment,
-    });
-    if (!attachmentPath) {
-      return yield* new ProviderAdapterRequestError({
-        provider: PROVIDER,
-        method,
-        detail: `Invalid attachment id '${attachment.id}'.`,
+  const attachmentBlocks = yield* Effect.forEach(
+    input.attachments ?? [],
+    (attachment) => {
+      const attachmentPath = resolveAttachmentPath({
+        attachmentsDir: dependencies.attachmentsDir,
+        attachment,
       });
-    }
-
-    // Claude takes four picture formats, PDFs and text natively. Anything
-    // else (an SVG or HEIC picture, a Word document, a text file too big to
-    // go inline) it opens from disk.
-    const documentKind =
-      attachment.type === "file" &&
-      attachment.kind !== "other" &&
-      !isLargeTextAttachment(attachment)
-        ? attachment.kind
-        : null;
-    const takenNatively =
-      attachment.type === "image"
-        ? SUPPORTED_CLAUDE_IMAGE_MIME_TYPES.has(attachment.mimeType)
-        : documentKind !== null;
-    if (!takenNatively) {
-      sdkContent.push({ type: "text", text: buildFileAttachmentNote(attachment, attachmentPath) });
-      continue;
-    }
-
-    const bytes = yield* dependencies.fileSystem.readFile(attachmentPath).pipe(
-      Effect.mapError(
-        (cause) =>
+      if (!attachmentPath) {
+        return Effect.fail(
           new ProviderAdapterRequestError({
             provider: PROVIDER,
             method,
-            detail: toMessage(cause, "Failed to read attachment file."),
-            cause,
+            detail: `Invalid attachment id '${attachment.id}'.`,
           }),
-      ),
-    );
+        );
+      }
 
-    sdkContent.push(
-      documentKind === null
-        ? buildClaudeImageContentBlock({
-            mimeType: attachment.mimeType,
-            bytes,
-          })
-        : buildClaudeDocumentContentBlock({
-            kind: documentKind,
-            name: attachment.name,
-            bytes,
-          }),
-    );
-  }
+      // Claude takes four picture formats, PDFs and text natively. Anything
+      // else (an SVG or HEIC picture, a Word document, a text file too big to
+      // go inline) it opens from disk.
+      const documentKind =
+        attachment.type === "file" &&
+        attachment.kind !== "other" &&
+        !isLargeTextAttachment(attachment)
+          ? attachment.kind
+          : null;
+      const takenNatively =
+        attachment.type === "image"
+          ? SUPPORTED_CLAUDE_IMAGE_MIME_TYPES.has(attachment.mimeType)
+          : documentKind !== null;
+      if (!takenNatively) {
+        return Effect.succeed<Record<string, unknown>>({
+          type: "text",
+          text: buildFileAttachmentNote(attachment, attachmentPath),
+        });
+      }
+
+      return dependencies.fileSystem.readFile(attachmentPath).pipe(
+        Effect.mapError(
+          (cause) =>
+            new ProviderAdapterRequestError({
+              provider: PROVIDER,
+              method,
+              detail: toMessage(cause, "Failed to read attachment file."),
+              cause,
+            }),
+        ),
+        Effect.map((bytes) =>
+          documentKind === null
+            ? buildClaudeImageContentBlock({
+                mimeType: attachment.mimeType,
+                bytes,
+              })
+            : buildClaudeDocumentContentBlock({
+                kind: documentKind,
+                name: attachment.name,
+                bytes,
+              }),
+        ),
+      );
+    },
+    { concurrency: 4 },
+  );
+  sdkContent.push(...attachmentBlocks);
 
   return buildUserMessage({
     sdkContent,
@@ -8998,6 +9009,59 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           : undefined
         : readClaudeResumeState(input.resumeCursor);
       const threadId = input.threadId;
+      const modelSelection =
+        input.modelSelection?.instanceId === boundInstanceId ? input.modelSelection : undefined;
+      const roomGrant = roomEndpointGrant(input, sideKind);
+      const agentPages = input.agentPages === true && !lockdown;
+      const artifacts = input.artifacts === true && agentPages;
+      const sdkEnvironment = {
+        ...withUsualCommandLookup(claudeEnvironment),
+        ...(artifacts ? CLAUDE_ARTIFACT_ENVIRONMENT : CLAUDE_ARTIFACT_OFF_ENVIRONMENT),
+        ...CLAUDE_STARTUP_FAILURE_RESULTS_ENVIRONMENT,
+      };
+      const claudeBinaryPath = yield* Effect.try({
+        try: () => claudeSdkExecutable(claudeSettings.binaryPath, claudeEnvironment),
+        catch: (cause) =>
+          new ProviderAdapterProcessError({
+            provider: PROVIDER,
+            threadId,
+            detail: toMessage(cause, "Claude was not found on PATH."),
+            cause,
+          }),
+      });
+      // Kick off independent pre-spawn lookups before transcript verification so
+      // transcript relocation/reading overlaps with model metadata, worktree
+      // detection, page assets setup, and launch-version probing.
+      const preSpawnFiber = yield* Effect.forkChild(
+        Effect.all(
+          {
+            modelMetadata: modelSelection
+              ? resolveModelMetadata(modelSelection.model)
+              : Effect.succeed(undefined),
+            settingsChoices: currentSettingsChoices,
+            runsInManagedWorktree: input.cwd
+              ? isLinkedWorktreeCheckout(input.cwd).pipe(
+                  Effect.provideService(FileSystem.FileSystem, fileSystem),
+                )
+              : Effect.succeed(false),
+            pageAssets: agentPages
+              ? ensurePageAssetsDir(parseSessionKey(threadId).threadId).pipe(
+                  Effect.map((dir): string | undefined => dir),
+                  Effect.orElseSucceed(() => undefined),
+                )
+              : Effect.succeed<string | undefined>(undefined),
+            launchVersion:
+              options?.readLaunchVersion !== undefined
+                ? options.readLaunchVersion({
+                    executable: claudeBinaryPath,
+                    cwd: input.cwd,
+                    environment: sdkEnvironment,
+                  })
+                : Effect.succeed(undefined),
+          },
+          { concurrency: "unbounded" },
+        ),
+      );
 
       // Claude Code scopes transcript lookup to the cwd-derived project
       // directory, so resuming after the session's original cwd disappeared
@@ -9816,16 +9880,6 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           ),
         );
 
-      const claudeBinaryPath = yield* Effect.try({
-        try: () => claudeSdkExecutable(claudeSettings.binaryPath, claudeEnvironment),
-        catch: (cause) =>
-          new ProviderAdapterProcessError({
-            provider: PROVIDER,
-            threadId,
-            detail: toMessage(cause, "Claude was not found on PATH."),
-            cause,
-          }),
-      });
       const extraArgs = {
         // Claude hides its thinking unless asked, which leaves the working row
         // with nothing to say for minutes. Display only: whether Claude thinks
@@ -9834,61 +9888,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         "thinking-display": "summarized",
         ...parseCliArgs(claudeSettings.launchArgs).flags,
       };
-      const modelSelection =
-        input.modelSelection?.instanceId === boundInstanceId ? input.modelSelection : undefined;
-      // The room endpoint, with every room tool its kind allows or the app
-      // guide alone (roomEndpointGrant).
-      const roomGrant = roomEndpointGrant(input, sideKind);
-      // Agent pages: `show_page` and `preview_page`, with a folder of its own
-      // for the page's images that Claude may write to like its workspace.
-      const agentPages = input.agentPages === true && !lockdown;
-      // Claude's own Artifact tool, which uploads a page to claude.ai. Only
-      // beside agent pages: the chat shows the local copy of each publish.
-      const artifacts = input.artifacts === true && agentPages;
-      // The setting decides, whatever the environment Threadlines was
-      // started in says: on asks for the tool, off refuses it.
-      // The SDK starts Claude directly; it looks up commands as it would outside Threadlines.
-      const sdkEnvironment = {
-        ...withUsualCommandLookup(claudeEnvironment),
-        ...(artifacts ? CLAUDE_ARTIFACT_ENVIRONMENT : CLAUDE_ARTIFACT_OFF_ENVIRONMENT),
-        ...CLAUDE_STARTUP_FAILURE_RESULTS_ENVIRONMENT,
-      };
-      // Overlap independent pre-spawn reads (model metadata, settings, git
-      // worktree check, page assets folder, and CLI version check) before
-      // minting MCP credentials or spawning Claude.
       const { modelMetadata, settingsChoices, runsInManagedWorktree, pageAssets, launchVersion } =
-        yield* Effect.all(
-          {
-            modelMetadata: modelSelection
-              ? resolveModelMetadata(modelSelection.model)
-              : Effect.succeed(undefined),
-            settingsChoices: currentSettingsChoices,
-            // Agents treat `git worktree remove` as ordinary post-merge tidying. Here
-            // it deletes the session's own working directory, so a session running in
-            // a Threadlines-managed worktree is told once, up front, not to.
-            runsInManagedWorktree: input.cwd
-              ? isLinkedWorktreeCheckout(input.cwd).pipe(
-                  Effect.provideService(FileSystem.FileSystem, fileSystem),
-                )
-              : Effect.succeed(false),
-            pageAssets: agentPages
-              ? ensurePageAssetsDir(parseSessionKey(threadId).threadId).pipe(
-                  Effect.map((dir): string | undefined => dir),
-                  Effect.orElseSucceed(() => undefined),
-                )
-              : Effect.succeed<string | undefined>(undefined),
-            // Asked of the very binary, folder and environment the SDK gets below.
-            launchVersion:
-              options?.readLaunchVersion !== undefined
-                ? options.readLaunchVersion({
-                    executable: claudeBinaryPath,
-                    cwd: input.cwd,
-                    environment: sdkEnvironment,
-                  })
-                : Effect.succeed(undefined),
-          },
-          { concurrency: "unbounded" },
-        );
+        yield* Fiber.join(preSpawnFiber);
       const modelCapabilities =
         modelMetadata?.capabilities ?? getClaudeModelCapabilities(modelSelection?.model);
       const apiModelId = modelSelection
@@ -9912,6 +9913,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         modelMetadata,
         modelSelection?.model,
       );
+      const initialPermissionMode: PermissionMode =
+        input.interactionMode === "plan" ? "plan" : permissionMode;
       const autoModeClamped = input.runtimeMode === "auto" && permissionMode !== "auto";
       const settings = {
         ...(flagSettings.alwaysThinkingEnabled !== null
@@ -10101,7 +10104,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               effort: effectiveEffort,
             }
           : {}),
-        permissionMode,
+        permissionMode: initialPermissionMode,
         ...(permissionMode === "bypassPermissions"
           ? { allowDangerouslySkipPermissions: true }
           : {}),
@@ -10293,7 +10296,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         streamFiber: undefined,
         startedAt,
         basePermissionMode: permissionMode,
-        currentInteractionMode: undefined,
+        currentInteractionMode: input.interactionMode === "plan" ? "plan" : undefined,
+        planModeFresh: input.interactionMode === "plan",
         currentApiModelId: apiModelId,
         currentFlagSettings: flagSettings,
         currentFallbackModelIds: fallbackModelIds,
@@ -10706,12 +10710,16 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     // own when a plan is accepted, so our tracked mode may be stale. The
     // default branch only needs a round-trip when we previously entered plan.
     if (input.interactionMode === "plan") {
-      yield* Effect.tryPromise({
-        try: () => context.query.setPermissionMode("plan"),
-        catch: (cause) => toRequestError(input.threadId, "turn/setPermissionMode", cause),
-      });
+      if (!context.planModeFresh) {
+        yield* Effect.tryPromise({
+          try: () => context.query.setPermissionMode("plan"),
+          catch: (cause) => toRequestError(input.threadId, "turn/setPermissionMode", cause),
+        });
+      }
+      context.planModeFresh = false;
       context.currentInteractionMode = "plan";
     } else if (input.interactionMode === "default") {
+      context.planModeFresh = false;
       if (context.currentInteractionMode === "plan") {
         yield* Effect.tryPromise({
           try: () => context.query.setPermissionMode(context.basePermissionMode ?? "default"),
@@ -10719,6 +10727,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         });
       }
       context.currentInteractionMode = "default";
+    } else {
+      context.planModeFresh = false;
     }
 
     const turnId = TurnId.make(yield* randomUUIDv4);
@@ -11460,6 +11470,52 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     ).pipe(Effect.tap(() => Queue.shutdown(runtimeEventQueue))),
   );
 
+  /**
+   * Zero-session-artifact standby warm-up for brand-new drafts: pre-warms binary
+   * lookup, model metadata, worktree detection, page-assets folder, and CLI
+   * launch-version checks without creating a Claude transcript on disk.
+   */
+  const warmUpStandby: NonNullable<ClaudeAdapterShape["warmUpStandby"]> = (input) =>
+    Effect.gen(function* () {
+      if (input.lockdown !== undefined) return;
+      const claudeBinaryPath = yield* Effect.try(() =>
+        claudeSdkExecutable(claudeSettings.binaryPath, claudeEnvironment),
+      ).pipe(Effect.orElseSucceed(() => undefined));
+      const modelSelection =
+        input.modelSelection?.instanceId === boundInstanceId ? input.modelSelection : undefined;
+      const agentPages = input.agentPages === true;
+      const artifacts = input.artifacts === true && agentPages;
+      const sdkEnvironment = {
+        ...withUsualCommandLookup(claudeEnvironment),
+        ...(artifacts ? CLAUDE_ARTIFACT_ENVIRONMENT : CLAUDE_ARTIFACT_OFF_ENVIRONMENT),
+        ...CLAUDE_STARTUP_FAILURE_RESULTS_ENVIRONMENT,
+      };
+      yield* Effect.all(
+        [
+          modelSelection
+            ? resolveModelMetadata(modelSelection.model).pipe(Effect.ignore)
+            : Effect.void,
+          currentSettingsChoices.pipe(Effect.ignore),
+          input.cwd
+            ? isLinkedWorktreeCheckout(input.cwd).pipe(
+                Effect.provideService(FileSystem.FileSystem, fileSystem),
+                Effect.ignore,
+              )
+            : Effect.void,
+          claudeBinaryPath !== undefined && options?.readLaunchVersion !== undefined
+            ? options
+                .readLaunchVersion({
+                  executable: claudeBinaryPath,
+                  cwd: input.cwd,
+                  environment: sdkEnvironment,
+                })
+                .pipe(Effect.ignore)
+            : Effect.void,
+        ],
+        { concurrency: "unbounded", discard: true },
+      );
+    }).pipe(Effect.ignoreCause({ log: false }));
+
   return {
     provider: PROVIDER,
     // With the server's other context, apart from the user's words (composeUserMessagesEffect).
@@ -11476,6 +11532,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       earlySessionStart: "supported",
     },
     startSession,
+    warmUpStandby,
     sendTurn,
     steerTurn,
     setThreadGoal,

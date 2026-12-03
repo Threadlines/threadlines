@@ -106,6 +106,7 @@ import { holdLaunchGate, type LaunchGate } from "../managedRuntime/LaunchGate.ts
 import { makeAgentProcessLedger } from "../agentProcessLedger.ts";
 import { mcpRoomEndpointUrl } from "../../mcp/McpHttpServer.ts";
 import { roomSideKindOf, roomToolsFor } from "../../mcp/roomToolAccess.ts";
+import { isLinkedWorktreeCheckout } from "../../vcs/CheckoutPresence.ts";
 
 const isProviderAdapterValidationError = Schema.is(ProviderAdapterValidationError);
 const isCodexAppServerProcessExitedError = Schema.is(CodexErrors.CodexAppServerProcessExitedError);
@@ -3801,7 +3802,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     const codexAttachments = yield* Effect.forEach(
       input.attachments ?? [],
       (attachment) => resolveAttachment("turn/start", attachment),
-      { concurrency: 1 },
+      { concurrency: 4 },
     );
 
     const session = yield* requireSession(input.threadId);
@@ -4706,6 +4707,20 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     ),
   );
 
+  /**
+   * Zero-session-artifact standby warm-up for brand-new drafts: pre-warms
+   * worktree detection without creating an empty Codex rollout or temp
+   * page-assets folder on disk.
+   */
+  const warmUpStandby: NonNullable<CodexAdapterShape["warmUpStandby"]> = (input) =>
+    (input.cwd
+      ? isLinkedWorktreeCheckout(input.cwd).pipe(
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.asVoid,
+        )
+      : Effect.void
+    ).pipe(Effect.ignoreCause({ log: false }));
+
   return {
     provider: PROVIDER,
     capabilities: {
@@ -4719,6 +4734,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
       earlySessionStart: "supported",
     },
     startSession,
+    warmUpStandby,
     listExternalThreads,
     readExternalThread,
     sendTurn,
