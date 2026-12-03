@@ -74,6 +74,7 @@ import {
   type CommandRunMarker,
   parseCommandRunMarker,
   posixCommandRunWrapper,
+  POWERSHELL_COMMAND_INSERT_WRAPPER,
   POWERSHELL_COMMAND_RUN_WRAPPER,
   renderTerminalText,
 } from "../commandRunShell.ts";
@@ -305,6 +306,8 @@ interface ActiveCommandRun {
   outputClipped: boolean;
   /** The wrapper's start marker arrived: what follows is the command's output. */
   outputStarted: boolean;
+  /** VT key sequence that triggers an armed PowerShell PSReadLine `insert` hook. */
+  powershellInsertTrigger: string | null;
 }
 
 /**
@@ -786,6 +789,52 @@ function planCommandRunCandidates(
       };
     }),
   };
+}
+
+/**
+ * Shells to spawn an `insert` with. Multi-line or tab-containing commands on
+ * Windows PowerShell get a one-shot PSReadLine hook so they land in the prompt
+ * buffer without executing (Windows ConPTY does not emit bracketed paste).
+ * Plain single-line commands skip the hook and type directly at the prompt.
+ */
+function planCommandInsertCandidates(
+  candidates: ReadonlyArray<ShellCandidate>,
+  input: {
+    readonly dialect: "posix" | "powershell";
+    readonly command: string;
+    readonly runId: string;
+  },
+  platform: NodeJS.Platform,
+): ShellCandidate[] | undefined {
+  if (
+    platform !== "win32" ||
+    input.dialect !== "powershell" ||
+    (!input.command.includes("\n") && !input.command.includes("\t"))
+  ) {
+    return undefined;
+  }
+  const nameOf = (candidate: ShellCandidate) =>
+    basenameForPlatform(candidate.shell, platform)
+      .toLowerCase()
+      .replace(/\.exe$/, "");
+  return candidates.map((candidate) =>
+    ["pwsh", "powershell"].includes(nameOf(candidate))
+      ? {
+          shell: candidate.shell,
+          args: [
+            "-NoLogo",
+            "-NoExit",
+            "-Command",
+            `${POWERSHELL_PROMPT_HOOK}; ${POWERSHELL_COMMAND_INSERT_WRAPPER}`,
+          ],
+          commandCompletionMarkersEnabled: true,
+          extraEnv: {
+            [COMMAND_RUN_ENV.command]: input.command,
+            [COMMAND_RUN_ENV.runId]: input.runId,
+          },
+        }
+      : candidate,
+  );
 }
 
 function isRetryableShellSpawnError(error: PtySpawnError): boolean {
@@ -2790,18 +2839,24 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
         ) {
           return "skipped";
         }
-        let data: string;
-        if (session.lineEditorActive === true) {
-          data = `\u001b[200~${run.command}\u001b[201~`;
+        let writeData: string;
+        let trackedData: string;
+        if (run.powershellInsertTrigger !== null) {
+          writeData = run.powershellInsertTrigger;
+          trackedData = `\u001b[200~${run.command}\u001b[201~`;
+        } else if (session.lineEditorActive === true) {
+          writeData = `\u001b[200~${run.command}\u001b[201~`;
+          trackedData = writeData;
         } else if (!run.command.includes("\n") && !run.command.includes("\t")) {
-          data = run.command;
+          writeData = run.command;
+          trackedData = writeData;
         } else {
           session.commandRun = null;
           return "refused";
         }
         session.terminalCommandInputState = applyTerminalInputData(
           session.terminalCommandInputState,
-          data,
+          trackedData,
         ).state;
         run.phase = "waiting";
         session.insertMarks.set(runId, session.historyAppendedTotal);
@@ -2809,7 +2864,7 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
           const oldest = session.insertMarks.keys().next().value;
           if (oldest !== undefined) session.insertMarks.delete(oldest);
         }
-        process.write(data);
+        process.write(writeData);
         return "written";
       });
       if (outcome === "skipped") return;
@@ -3011,13 +3066,19 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
                   session.commandRun = null;
                   clearRunActivity(session);
                 }
-              } else if (
-                run.mode === "insert" &&
-                run.phase === "starting" &&
-                (sanitized.lineEditorSignals.includes(true) ||
-                  (session.commandCompletionMarkersEnabled && promptMarker))
-              ) {
-                insertReady = run.runId;
+              } else if (run.mode === "insert" && run.phase === "starting") {
+                const armed = sanitized.runMarkers.find(
+                  (entry) => entry.kind === "insertReady" && entry.runId === run.runId,
+                );
+                if (armed?.kind === "insertReady") {
+                  run.powershellInsertTrigger = armed.trigger;
+                }
+                if (
+                  sanitized.lineEditorSignals.includes(true) ||
+                  (session.commandCompletionMarkersEnabled && promptMarker)
+                ) {
+                  insertReady = run.runId;
+                }
               }
             }
 
@@ -4665,6 +4726,12 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
               return yield* new TerminalCommandRunError({ message: plan.error });
             }
             runCandidates = plan.candidates;
+          } else {
+            runCandidates = planCommandInsertCandidates(
+              resolveShellCandidates(shellResolver, platform, baseEnv),
+              input,
+              platform,
+            );
           }
 
           const cols = input.cols ?? DEFAULT_OPEN_COLS;
@@ -4725,6 +4792,7 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
             output: "",
             outputClipped: false,
             outputStarted: false,
+            powershellInsertTrigger: null,
           };
 
           yield* startSession(

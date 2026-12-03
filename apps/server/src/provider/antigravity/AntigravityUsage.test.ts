@@ -3,12 +3,16 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
 import type { AntigravityAuthMethod, ServerProvider } from "@threadlines/contracts";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import { ChildProcessSpawner } from "effect/process";
 import * as TestClock from "effect/testing/TestClock";
 
+import { makeLaunchGate, type LaunchGate } from "../managedRuntime/LaunchGate.ts";
 import { antigravityTokenPath } from "./AntigravityProfile.ts";
+import { antigravitySettingsPath } from "./AntigravitySignInMethod.ts";
 import { usageLimitForModel, usageScopeHoldsModel } from "@threadlines/shared/usageLimits";
 import type * as Duration from "effect/Duration";
 
@@ -16,15 +20,117 @@ import {
   ANTIGRAVITY_USAGE_EXPIRED_DETAIL,
   ANTIGRAVITY_USAGE_FAILED_DETAIL,
   ANTIGRAVITY_USAGE_USER_AGENT,
+  antigravityCliUsageWindows,
   antigravityUsageUserAgent,
+  makeAntigravityCliUsageRunner,
   makeAntigravityUsageReader,
+  parseAntigravityCliUsageStdout,
+  UsageRequestError,
   withAntigravityUsage,
+  type AntigravityCliUsageResult,
+  type AntigravityCliUsageRunner,
 } from "./AntigravityUsage.ts";
 
 const ACCESS_TOKEN = "ya29.secret-access-token";
 const REFRESH_TOKEN = "1//secret-refresh-token";
 
-// Shapes from T3 Code's fixtures (antigravityUsageLimits.test.ts and its open pull requests).
+/** Real `agy usage --json` payload shape from Antigravity CLI 1.5.23. */
+const CLI_USAGE_PAYLOAD = {
+  conversation_id: "",
+  status: "SUCCESS",
+  response: "",
+  duration_seconds: 0,
+  num_turns: 0,
+  usage: {
+    input_tokens: 0,
+    output_tokens: 0,
+    thinking_tokens: 0,
+    cache_read_tokens: 0,
+    total_tokens: 0,
+  },
+  command: {
+    name: "usage",
+    data: {
+      groups: [
+        {
+          name: "Gemini Models",
+          description: "Models within this group: Gemini 4 Neon, Gemini 4 Hydrogen, Orchestrator",
+          buckets: [
+            {
+              id: "gemini-weekly",
+              name: "Weekly Limit Remaining",
+              description: "You have used some of your weekly limit.",
+              window: "weekly",
+              remaining_fraction: 0.96,
+              reset_time: "2026-10-12T19:41:43Z",
+            },
+            {
+              id: "gemini-5h",
+              name: "Five Hour Limit Remaining",
+              description: "You have used some of your 5-hour limit.",
+              window: "5h",
+              remaining_fraction: 0.91,
+              reset_time: "2026-10-09T16:06:01Z",
+            },
+          ],
+        },
+        {
+          name: "Claude and GPT models",
+          description: "Models within this group: Claude Opus 5.5, Claude Sonnet 5.5",
+          buckets: [
+            {
+              id: "3p-weekly",
+              name: "Weekly Limit Remaining",
+              window: "weekly",
+              remaining_fraction: 0,
+              reset_time: "2026-10-10T15:28:22Z",
+            },
+            {
+              id: "3p-5h",
+              name: "Five Hour Limit Remaining",
+              window: "5h",
+              remaining_fraction: 0.44,
+              reset_time: "1970-01-01T00:00:00Z",
+            },
+          ],
+        },
+      ],
+    },
+  },
+};
+
+const cliEnvelope = (data: Record<string, unknown>, status = "SUCCESS") => ({
+  conversation_id: "",
+  status,
+  command: {
+    name: "usage",
+    data,
+  },
+});
+
+/** An Enterprise answer: one group of per-model buckets with no window length. */
+const ENTERPRISE_CLI_USAGE = cliEnvelope({
+  groups: [
+    {
+      name: "All Models",
+      buckets: [
+        { id: "gemini-3.1-pro-high", remaining_fraction: 0.5 },
+        { id: "gemini-3.1-pro-low", remaining_fraction: 0.75 },
+        {
+          id: "gemini-4-argon-high",
+          remaining_fraction: 0.1,
+          reset_time: "2026-11-24T00:00:00Z",
+        },
+        { id: "claude-opus-5-5-high", remaining_fraction: 1 },
+        { id: "claude-sonnet-5-5", remaining_fraction: 0.3 },
+        { id: "gpt-6-2-high", remaining_fraction: 0.9, disabled: true },
+        { id: "gpt-6-1", remaining_fraction: 0.95 },
+      ],
+    },
+  ],
+});
+
+/** Cloud Code summary shape returned by `v1internal:claimBankedQuotaReset` and banked-reset polls. */
 const SUMMARY = {
   groups: [
     {
@@ -59,45 +165,6 @@ const SUMMARY = {
   ],
 };
 
-const SUMMARY_WITHOUT_GEMINI = { groups: [SUMMARY.groups[1]!] };
-
-const MODELS = {
-  models: {
-    "gemini-4-hydrogen-sonar": {
-      modelProvider: "MODEL_PROVIDER_GOOGLE",
-      quotaInfo: { remainingFraction: 0.9471137, resetTime: "2026-11-17T15:36:00Z" },
-    },
-    "gemini-3.1-pro-high": {
-      modelProvider: "MODEL_PROVIDER_GOOGLE",
-      quotaInfo: { remainingFraction: 0.6, resetTime: "2026-11-17T12:00:00Z" },
-    },
-    chat_20706: { isInternal: true, quotaInfo: { remainingFraction: 0 } },
-    "claude-opus-5-5-high": { quotaInfo: { remainingFraction: 0.2 } },
-  },
-};
-
-/** An Enterprise answer: one group of per-model buckets with no window length. */
-const ENTERPRISE_SUMMARY = {
-  groups: [
-    {
-      displayName: "All Models",
-      buckets: [
-        { bucketId: "gemini-3.1-pro-high", remainingFraction: 0.5 },
-        { bucketId: "gemini-3.1-pro-low", remainingFraction: 0.75 },
-        {
-          bucketId: "gemini-4-argon-high",
-          remainingFraction: 0.1,
-          resetTime: "2026-11-24T00:00:00Z",
-        },
-        { bucketId: "claude-opus-5-5-high", remainingFraction: 1 },
-        { bucketId: "claude-sonnet-5-5", remainingFraction: 0.3 },
-        { bucketId: "gpt-6-2-high", remainingFraction: 0.9, disabled: true },
-        { bucketId: "gpt-6-1", remainingFraction: 0.95 },
-      ],
-    },
-  ],
-};
-
 interface Answer {
   readonly status?: number;
   readonly body?: unknown;
@@ -113,7 +180,7 @@ interface Sent {
   readonly body: string | undefined;
 }
 
-/** A stand-in for Google: answers per host and operation, and records what was asked. */
+/** A stand-in for Google HTTP endpoints (banked resets, claim, userinfo). */
 function stubFetch(route: Route) {
   const sent: Array<Sent> = [];
   const aborted: Array<string> = [];
@@ -147,7 +214,6 @@ function stubFetch(route: Route) {
 const googleRoute =
   (answers: {
     summary?: Answer | ((host: string) => Answer);
-    models?: Answer | ((host: string) => Answer);
     claim?: Answer | ((host: string) => Answer);
     userinfo?: Answer;
   }): Route =>
@@ -155,7 +221,6 @@ const googleRoute =
     const pick = (answer: Answer | ((host: string) => Answer) | undefined) =>
       typeof answer === "function" ? answer(url.host) : (answer ?? { status: 404 });
     if (url.pathname.endsWith(":retrieveUserQuotaSummary")) return pick(answers.summary);
-    if (url.pathname.endsWith(":fetchAvailableModels")) return pick(answers.models);
     if (url.pathname.endsWith(":claimBankedQuotaReset")) return pick(answers.claim);
     if (url.pathname === "/oauth2/v2/userinfo") return answers.userinfo ?? { status: 403 };
     return { status: 404 };
@@ -163,8 +228,7 @@ const googleRoute =
 
 const makeProfile = Effect.promise(() => fs.mkdtemp(join(tmpdir(), "threadlines-agy-usage-")));
 
-const writeToken = (
-  profileDir: string,
+const formatTokenJson = (
   overrides: {
     accessToken?: string;
     expiry?: string | null;
@@ -172,24 +236,24 @@ const writeToken = (
     email?: string | null;
   } = {},
 ) =>
+  JSON.stringify({
+    token: {
+      access_token: overrides.accessToken ?? ACCESS_TOKEN,
+      token_type: "Bearer",
+      refresh_token: overrides.refresh === undefined ? REFRESH_TOKEN : overrides.refresh,
+      expiry: overrides.expiry === undefined ? "2099-01-01T00:00:00Z" : overrides.expiry,
+    },
+    auth_method: "consumer",
+    ...(overrides.email === null
+      ? {}
+      : { id_token_email: overrides.email ?? "someone@example.com" }),
+  });
+
+const writeToken = (profileDir: string, overrides: Parameters<typeof formatTokenJson>[0] = {}) =>
   Effect.promise(async () => {
     const path = antigravityTokenPath(profileDir);
     await fs.mkdir(dirname(path), { recursive: true });
-    await fs.writeFile(
-      path,
-      JSON.stringify({
-        token: {
-          access_token: overrides.accessToken ?? ACCESS_TOKEN,
-          token_type: "Bearer",
-          refresh_token: overrides.refresh === undefined ? REFRESH_TOKEN : overrides.refresh,
-          expiry: overrides.expiry === undefined ? "2099-01-01T00:00:00Z" : overrides.expiry,
-        },
-        auth_method: "consumer",
-        ...(overrides.email === null
-          ? {}
-          : { id_token_email: overrides.email ?? "someone@example.com" }),
-      }),
-    );
+    await fs.writeFile(path, formatTokenJson(overrides));
   });
 
 const signedInSnapshot = (method: AntigravityAuthMethod) =>
@@ -198,28 +262,70 @@ const signedInSnapshot = (method: AntigravityAuthMethod) =>
     auth: { status: "authenticated", type: method, label: "Google account" },
   }) as unknown as ServerProvider;
 
+type CliStubBehavior =
+  | AntigravityCliUsageResult
+  | { readonly error: string }
+  | "hang"
+  | (() => AntigravityCliUsageResult | { readonly error: string } | "hang");
+
+function stubCli(behavior: CliStubBehavior = { payload: CLI_USAGE_PAYLOAD }) {
+  let calls = 0;
+  let interrupted = 0;
+  const runCliUsage: AntigravityCliUsageRunner = () =>
+    Effect.suspend(() => {
+      calls += 1;
+      const next = typeof behavior === "function" ? behavior() : behavior;
+      if (next === "hang") {
+        return Effect.never.pipe(
+          Effect.onInterrupt(() =>
+            Effect.sync(() => {
+              interrupted += 1;
+            }),
+          ),
+        );
+      }
+      if ("error" in next) {
+        return Effect.fail(new UsageRequestError({ reason: next.error }));
+      }
+      return Effect.succeed(next);
+    });
+  return {
+    runCliUsage,
+    get calls() {
+      return calls;
+    },
+    get interrupted() {
+      return interrupted;
+    },
+  };
+}
+
 /**
- * A reader on a fresh profile with a stub Google. `published` resolves with
- * the snapshot the first finished read writes.
+ * A reader on a fresh profile with a stub `agy usage --json` runner and stub Google HTTP.
  */
 const setup = (input: {
-  route: Route;
+  cli?: CliStubBehavior;
+  route?: Route;
   method?: AntigravityAuthMethod;
   project?: string;
   token?: Parameters<typeof writeToken>[1] | false;
   timeouts?: { request: Duration.Input; read: Duration.Input };
   models?: ServerProvider["models"];
+  gate?: LaunchGate;
 }) =>
   Effect.gen(function* () {
     const profileDir = yield* makeProfile;
     if (input.token !== false) yield* writeToken(profileDir, input.token);
-    const google = stubFetch(input.route);
+    const cli = stubCli(input.cli ?? { payload: CLI_USAGE_PAYLOAD });
+    const google = stubFetch(input.route ?? googleRoute({}));
     const method = input.method ?? "oauth-personal";
     const reader = yield* makeAntigravityUsageReader({
       profileDir,
       method,
       fingerprint: "fingerprint-a",
       ...(input.project ? { project: input.project } : {}),
+      ...(input.gate ? { gate: input.gate } : {}),
+      runCliUsage: cli.runCliUsage,
       fetch: google.fetch,
       ...(input.timeouts ? { timeouts: input.timeouts } : {}),
     });
@@ -243,8 +349,10 @@ const setup = (input: {
     return {
       profileDir,
       reader,
+      cli,
       google,
       readOnce,
+      awaitPublished: Effect.suspend(() => Deferred.await(published)),
       current: Effect.sync(() => snapshot),
       setSnapshot: (next: ServerProvider) => Effect.sync(() => void (snapshot = next)),
     };
@@ -277,109 +385,81 @@ describe("Antigravity plan limits", () => {
     );
   });
 
-  it.effect("reads each family's 5-hour and weekly limits, with the email from the sign-in", () =>
-    Effect.gen(function* () {
-      const { readOnce, google } = yield* setup({
-        route: googleRoute({ summary: { body: SUMMARY } }),
-      });
-      const snapshot = yield* readOnce;
+  it("parses agy usage --json stdout directly and tolerates leading log lines", () => {
+    const raw = JSON.stringify(CLI_USAGE_PAYLOAD);
+    assert.deepEqual(parseAntigravityCliUsageStdout(raw), CLI_USAGE_PAYLOAD);
+    assert.deepEqual(
+      parseAntigravityCliUsageStdout(`notice: starting\n${raw}\n`),
+      CLI_USAGE_PAYLOAD,
+    );
+    const windows = antigravityCliUsageWindows(
+      CLI_USAGE_PAYLOAD,
+      Date.parse("2026-10-09T12:00:00Z"),
+    );
+    assert.lengthOf(windows, 4);
+    // Epoch-zero reset_time ("1970-01-01T00:00:00Z") normalizes to undefined.
+    const sharedFiveHour = windows.find((w) => w.family.key === "3p" && w.period === "5h");
+    assert.equal(sharedFiveHour?.resetsAtMs, undefined);
+  });
 
-      assert.deepEqual(windowsOf(snapshot), [
-        { label: "Gemini", minutes: 300, used: 9 },
-        { label: "Gemini", minutes: 10080, used: 4 },
-        { label: "Claude & GPT", minutes: 300, used: 56 },
-        { label: "Claude & GPT", minutes: 10080, used: 100 },
-      ]);
-      const scoped = snapshot.accountUsage!.limits[0]!.scoped!;
-      assert.deepEqual(scoped[0]!.scopeModels, ["Gemini", "Orchestrator"]);
-      assert.deepEqual(scoped[2]!.scopeModels, ["Claude", "GPT"]);
-      assert.isTrue(
-        usageScopeHoldsModel(
-          { name: scoped[0]!.scopeLabel, models: scoped[0]!.scopeModels },
-          "Orchestrator",
-        ),
-      );
-      assert.isTrue(
-        usageScopeHoldsModel(
-          { name: scoped[0]!.scopeLabel, models: scoped[0]!.scopeModels },
-          "Orchestrator (Neon)",
-        ),
-      );
-      assert.equal(scoped[3]!.resetsAt, Date.parse("2026-10-10T15:28:22Z"));
-      // What clients built before Antigravity accept: an unknown source fails
-      // their whole config, so the reading names itself in `limitName`.
-      assert.include(
-        ["codex-rate-limits", "claude-oauth-usage", "muse-subscription-usage", "grok-billing"],
-        snapshot.accountUsage!.source,
-      );
-      assert.equal(snapshot.accountUsage!.limits[0]!.limitName, "Antigravity usage");
-      assert.equal(snapshot.auth.email, "someone@example.com");
-      assert.equal(snapshot.auth.capabilities?.usage, undefined);
+  it.effect(
+    "reads each family's 5-hour and weekly limits via agy usage --json, even if Cloud Code HTTP fails",
+    () =>
+      Effect.gen(function* () {
+        const { readOnce, cli, google } = yield* setup({
+          cli: { payload: CLI_USAGE_PAYLOAD },
+          // Even when the unpublished Cloud Code banked-reset check returns 503,
+          // the official CLI usage numbers succeed with no error capability.
+          route: googleRoute({ summary: { status: 503 } }),
+        });
+        const snapshot = yield* readOnce;
 
-      // Both hosts, Antigravity's client User-Agent (Cloud Code gates on it),
-      // the token only as a Bearer header, nowhere else.
-      assert.deepEqual(google.sent.map((request) => new URL(request.url).host).toSorted(), [
-        "cloudcode-pa.googleapis.com",
-        "daily-cloudcode-pa.googleapis.com",
-      ]);
-      for (const request of google.sent) {
-        assert.equal(request.method, "POST");
-        assert.equal(request.body, "{}");
-        assert.equal(request.headers["user-agent"], ANTIGRAVITY_USAGE_USER_AGENT);
-        assert.match(request.headers["user-agent"]!, /^antigravity\/hub\/2\.24\.0 \(aidev_client;/);
-        assert.equal(request.headers.authorization, `Bearer ${ACCESS_TOKEN}`);
-      }
-      assert.notInclude(JSON.stringify(snapshot), ACCESS_TOKEN);
-      assert.notInclude(JSON.stringify(snapshot), REFRESH_TOKEN);
-    }),
+        assert.equal(cli.calls, 1);
+        assert.deepEqual(windowsOf(snapshot), [
+          { label: "Gemini", minutes: 300, used: 9 },
+          { label: "Gemini", minutes: 10080, used: 4 },
+          { label: "Claude & GPT", minutes: 300, used: 56 },
+          { label: "Claude & GPT", minutes: 10080, used: 100 },
+        ]);
+        const scoped = snapshot.accountUsage!.limits[0]!.scoped!;
+        assert.deepEqual(scoped[0]!.scopeModels, ["Gemini", "Orchestrator"]);
+        assert.deepEqual(scoped[2]!.scopeModels, ["Claude", "GPT"]);
+        assert.equal(scoped[2]!.resetsAt, undefined);
+        assert.equal(scoped[3]!.resetsAt, Date.parse("2026-10-10T15:28:22Z"));
+        assert.isTrue(
+          usageScopeHoldsModel(
+            { name: scoped[0]!.scopeLabel, models: scoped[0]!.scopeModels },
+            "Orchestrator (Neon)",
+          ),
+        );
+        assert.include(
+          ["codex-rate-limits", "claude-oauth-usage", "muse-subscription-usage", "grok-billing"],
+          snapshot.accountUsage!.source,
+        );
+        assert.equal(snapshot.accountUsage!.limits[0]!.limitName, "Antigravity usage");
+        assert.equal(snapshot.auth.email, "someone@example.com");
+        assert.equal(snapshot.auth.capabilities?.usage, undefined);
+
+        // Cloud Code was only asked for banked resets, never fetchAvailableModels.
+        assert.isFalse(
+          google.sent.some((request) => request.url.endsWith(":fetchAvailableModels")),
+        );
+        for (const request of google.sent) {
+          assert.equal(request.headers["user-agent"], ANTIGRAVITY_USAGE_USER_AGENT);
+          assert.equal(request.headers.authorization, `Bearer ${ACCESS_TOKEN}`);
+        }
+        assert.notInclude(JSON.stringify(snapshot), ACCESS_TOKEN);
+        assert.notInclude(JSON.stringify(snapshot), REFRESH_TOKEN);
+      }),
   );
 
-  it.effect("fills Gemini in from the per-model quotas when the summary leaves it out", () =>
-    Effect.gen(function* () {
-      const { readOnce } = yield* setup({
-        route: googleRoute({
-          summary: { body: SUMMARY_WITHOUT_GEMINI },
-          models: { body: MODELS },
-        }),
-      });
-      const snapshot = yield* readOnce;
-      // Each Gemini model keeps its own quota; Claude stays the summary's shared pool.
-      assert.deepEqual(windowsOf(snapshot), [
-        { label: "Gemini 3.1 Pro", minutes: undefined, used: 40 },
-        { label: "Gemini 4 Hydrogen Sonar", minutes: undefined, used: 5 },
-        { label: "Claude & GPT", minutes: 300, used: 56 },
-        { label: "Claude & GPT", minutes: 10080, used: 100 },
-      ]);
-    }),
-  );
-
-  it.effect("falls back to per-model quotas without making up a window length", () =>
-    Effect.gen(function* () {
-      const { readOnce } = yield* setup({
-        route: googleRoute({ summary: { status: 404 }, models: { body: MODELS } }),
-      });
-      assert.deepEqual(windowsOf(yield* readOnce), [
-        { label: "Gemini 3.1 Pro", minutes: undefined, used: 40 },
-        { label: "Gemini 4 Hydrogen Sonar", minutes: undefined, used: 5 },
-        { label: "Claude Opus 5.5", minutes: undefined, used: 80 },
-      ]);
-    }),
-  );
-
-  it.effect("gives each model of an Enterprise answer its own row, its levels folded", () =>
+  it.effect("gives each model of an Enterprise CLI answer its own row, its levels folded", () =>
     Effect.gen(function* () {
       const { readOnce } = yield* setup({
         method: "oauth-business",
-        route: googleRoute({
-          // The host an Enterprise account is metered on wins where both answer.
-          summary: (host) =>
-            host === "cloudcode-pa.googleapis.com"
-              ? { body: ENTERPRISE_SUMMARY }
-              : { body: { buckets: [{ bucketId: "claude-opus-5-5-high", remainingFraction: 0 }] } },
-        }),
+        cli: { payload: ENTERPRISE_CLI_USAGE },
       });
       const snapshot = yield* readOnce;
-      // Opus unused stays unused beside a Sonnet that is 70% through its quota.
       assert.deepEqual(windowsOf(snapshot), [
         { label: "Gemini 3.1 Pro", minutes: undefined, used: 50 },
         { label: "Gemini 4 Argon", minutes: undefined, used: 90 },
@@ -410,29 +490,27 @@ describe("Antigravity plan limits", () => {
   it.effect("labels Gemini 4 pools apart and leaves them out of the default Gemini pool", () =>
     Effect.gen(function* () {
       const { readOnce } = yield* setup({
-        route: googleRoute({
-          summary: {
-            body: {
-              groups: [
-                ...SUMMARY.groups,
-                {
-                  displayName: "Gemini 4 Argon",
-                  buckets: [
-                    {
-                      bucketId: "gemini-argon-wtu-weekly",
-                      window: "weekly",
-                      remainingFraction: 0.6,
-                    },
-                  ],
-                },
-                {
-                  displayName: " ",
-                  buckets: [{ bucketId: "gemini-neon-5h", window: "5h", remainingFraction: 0.8 }],
-                },
-              ],
-            },
-          },
-        }),
+        cli: {
+          payload: cliEnvelope({
+            groups: [
+              ...CLI_USAGE_PAYLOAD.command.data.groups,
+              {
+                name: "Gemini 4 Argon",
+                buckets: [
+                  {
+                    id: "gemini-argon-wtu-weekly",
+                    window: "weekly",
+                    remaining_fraction: 0.6,
+                  },
+                ],
+              },
+              {
+                name: " ",
+                buckets: [{ id: "gemini-neon-5h", window: "5h", remaining_fraction: 0.8 }],
+              },
+            ],
+          }),
+        },
       });
       const scoped = (yield* readOnce).accountUsage!.limits[0]!.scoped!;
       assert.deepEqual(
@@ -450,40 +528,36 @@ describe("Antigravity plan limits", () => {
       Effect.gen(function* () {
         yield* TestClock.setTime(Date.parse("2026-10-21T10:00:00Z"));
         const { readOnce, reader } = yield* setup({
-          route: googleRoute({
-            summary: {
-              body: {
-                groups: [
-                  {
-                    displayName: "Gemini Models",
-                    buckets: [
-                      {
-                        bucketId: "gemini-weekly",
-                        window: "weekly",
-                        remainingFraction: 0,
-                        resetTime: "2026-10-28T00:00:00Z",
-                      },
-                    ],
-                  },
-                  {
-                    displayName: "Gemini Neon",
-                    buckets: [
-                      {
-                        bucketId: "gemini-neon-5h",
-                        window: "5h",
-                        remainingFraction: 0.8,
-                        resetTime: "2026-10-21T15:00:00Z",
-                      },
-                    ],
-                  },
-                ],
-              },
-            },
-          }),
+          cli: {
+            payload: cliEnvelope({
+              groups: [
+                {
+                  name: "Gemini Models",
+                  buckets: [
+                    {
+                      id: "gemini-weekly",
+                      window: "weekly",
+                      remaining_fraction: 0,
+                      reset_time: "2026-10-28T00:00:00Z",
+                    },
+                  ],
+                },
+                {
+                  name: "Gemini Neon",
+                  buckets: [
+                    {
+                      id: "gemini-neon-5h",
+                      window: "5h",
+                      remaining_fraction: 0.8,
+                      reset_time: "2026-10-21T15:00:00Z",
+                    },
+                  ],
+                },
+              ],
+            }),
+          },
         });
         yield* readOnce;
-        // Shared Gemini is spent while Neon still has room: both the folded
-        // model and the raw Neon preset still get the shared Gemini reset time.
         assert.deepEqual(yield* reader.usageLimitFor("orchestrator"), {
           window: "weekly",
           resetsAt: "2026-10-28T00:00:00.000Z",
@@ -495,37 +569,41 @@ describe("Antigravity plan limits", () => {
       }),
   );
 
-  it.effect("leaves out the reset of a pool nobody has touched", () =>
+  it.effect("leaves out the reset of a pool nobody has touched (epoch 0 or full-window)", () =>
     Effect.gen(function* () {
       yield* TestClock.setTime(Date.parse("2026-10-21T10:16:04Z"));
       const { readOnce } = yield* setup({
-        route: googleRoute({
-          summary: {
-            body: {
-              buckets: [
-                {
-                  bucketId: "3p-5h",
-                  window: "5h",
-                  remainingFraction: 1,
-                  resetTime: "2026-10-21T15:16:05Z",
-                },
-                {
-                  bucketId: "gemini-5h",
-                  window: "5h",
-                  remainingFraction: 0.848104,
-                  resetTime: "2026-10-21T13:29:53Z",
-                  description: "You have used some of your 5-hour limit.",
-                },
-              ],
-            },
-          },
-        }),
+        cli: {
+          payload: cliEnvelope({
+            buckets: [
+              {
+                id: "3p-5h",
+                window: "5h",
+                remaining_fraction: 1,
+                reset_time: "1970-01-01T00:00:00Z",
+              },
+              {
+                id: "3p-weekly",
+                window: "weekly",
+                remaining_fraction: 1,
+                reset_time: "2026-10-28T10:16:05Z",
+              },
+              {
+                id: "gemini-5h",
+                window: "5h",
+                remaining_fraction: 0.848104,
+                reset_time: "2026-10-21T13:29:53Z",
+                description: "You have used some of your 5-hour limit.",
+              },
+            ],
+          }),
+        },
       });
       const scoped = (yield* readOnce).accountUsage!.limits[0]!.scoped!;
-      assert.equal(
-        scoped.find((window) => window.scopeLabel === "Claude & GPT")!.resetsAt,
-        undefined,
-      );
+      const shared = scoped.filter((window) => window.scopeLabel === "Claude & GPT");
+      assert.lengthOf(shared, 2);
+      assert.equal(shared[0]!.resetsAt, undefined);
+      assert.equal(shared[1]!.resetsAt, undefined);
       assert.equal(
         scoped.find((window) => window.scopeLabel === "Gemini")!.resetsAt,
         Date.parse("2026-10-21T13:29:53Z"),
@@ -538,7 +616,6 @@ describe("Antigravity plan limits", () => {
       const { readOnce, google } = yield* setup({
         token: { email: null },
         route: googleRoute({
-          summary: { body: SUMMARY },
           userinfo: { body: { id: "1", email: "other@example.com" } },
         }),
       });
@@ -551,49 +628,90 @@ describe("Antigravity plan limits", () => {
   );
 
   it.effect(
-    "with an expired sign-in, keeps the last numbers and asks for a chat, without a request",
+    "renews an expired sign-in via agy usage --json, persists it atomically, and avoids duplicate polls",
     () =>
       Effect.gen(function* () {
         yield* TestClock.setTime(Date.parse("2026-10-09T12:00:00Z"));
-        const { readOnce, reader, google, profileDir } = yield* setup({
-          route: googleRoute({ summary: { body: SUMMARY } }),
+        const renewedRaw = formatTokenJson({
+          accessToken: "ya29.renewed-by-cli",
+          expiry: "2026-10-09T13:00:00Z",
         });
-        const first = yield* readOnce;
-        const asked = google.sent.length;
+        const { readOnce, reader, profileDir, cli, google } = yield* setup({
+          token: { accessToken: "ya29.expired", expiry: "2026-10-09T11:00:00Z" },
+          cli: { payload: CLI_USAGE_PAYLOAD, renewedTokenRaw: renewedRaw },
+          route: googleRoute({
+            summary: {
+              body: {
+                bankedResets: [
+                  {
+                    resetId: "reset-after-renew",
+                    claimable: true,
+                    remainingCount: 1,
+                    bucketIds: ["gemini-5h"],
+                  },
+                ],
+              },
+            },
+          }),
+        });
 
-        yield* writeToken(profileDir, { expiry: "2000-01-01T00:00:00Z" });
-        const status = yield* reader.status;
-        assert.equal(google.sent.length, asked);
-        assert.deepEqual(status.accountUsage, first.accountUsage);
-        assert.deepEqual(status.usage, {
-          status: "unavailable",
-          detail: ANTIGRAVITY_USAGE_EXPIRED_DETAIL,
-        });
+        const snapshot = yield* readOnce;
+        assert.equal(cli.calls, 1);
+        assert.isDefined(snapshot.accountUsage);
+        assert.equal(snapshot.auth.capabilities?.usage, undefined);
+        // Renewed token was written back to disk and used for the banked-reset lookup.
+        const onDisk = yield* Effect.promise(() =>
+          fs.readFile(antigravityTokenPath(profileDir), "utf8"),
+        );
+        assert.include(onDisk, "ya29.renewed-by-cli");
+        assert.isTrue(
+          google.sent.some(
+            (request) => request.headers.authorization === "Bearer ya29.renewed-by-cli",
+          ),
+        );
+        assert.equal(snapshot.accountUsage?.rateLimitResetCredits?.availableCount, 1);
 
-        // A fresh reader (a restart) with an expired sign-in asks nothing either.
-        const cold = yield* setup({
-          token: { expiry: "2026-10-09T12:00:30Z" },
-          route: googleRoute({ summary: { body: SUMMARY } }),
-        });
-        const coldStatus = yield* cold.reader.status;
-        assert.equal(coldStatus.accountUsage, undefined);
-        assert.equal(coldStatus.usage?.detail, ANTIGRAVITY_USAGE_EXPIRED_DETAIL);
-        assert.deepEqual(cold.google.sent, []);
+        // Immediate follow-up status check sees the renewed hash already recorded: no duplicate spawn.
+        yield* reader.status;
+        yield* Effect.yieldNow;
+        assert.equal(cli.calls, 1);
       }),
   );
 
-  it.effect("when Google refuses, says it couldn't read and keeps the last good numbers", () =>
+  it.effect(
+    "when agy usage --json fails on an expired sign-in, keeps last good numbers and reports expired",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-10-09T12:00:00Z"));
+        let failCli = false;
+        const { readOnce, profileDir } = yield* setup({
+          cli: () => (failCli ? { error: "cli failed" } : { payload: CLI_USAGE_PAYLOAD }),
+        });
+        const first = yield* readOnce;
+
+        failCli = true;
+        yield* writeToken(profileDir, {
+          accessToken: "ya29.expired-now",
+          expiry: "2026-10-09T11:00:00Z",
+        });
+        const second = yield* readOnce;
+        assert.deepEqual(second.accountUsage, first.accountUsage);
+        assert.deepEqual(second.auth.capabilities?.usage, {
+          status: "unavailable",
+          detail: ANTIGRAVITY_USAGE_EXPIRED_DETAIL,
+        });
+      }),
+  );
+
+  it.effect("when agy usage --json fails, keeps the last good numbers and recovers on retry", () =>
     Effect.gen(function* () {
-      let refuse = false;
-      const { readOnce, google } = yield* setup({
-        route: (url) =>
-          refuse
-            ? { status: 403, body: { error: { message: "unknown client" } } }
-            : googleRoute({ summary: { body: SUMMARY } })(url),
+      let failCli = false;
+      const { readOnce } = yield* setup({
+        cli: () => (failCli ? { error: "cli failed" } : { payload: CLI_USAGE_PAYLOAD }),
       });
       const first = yield* readOnce;
 
-      refuse = true;
+      failCli = true;
       yield* TestClock.adjust("3 minutes");
       const second = yield* readOnce;
       assert.deepEqual(second.accountUsage, first.accountUsage);
@@ -602,29 +720,29 @@ describe("Antigravity plan limits", () => {
         reason: "unreachable",
         detail: ANTIGRAVITY_USAGE_FAILED_DETAIL,
       });
-      // The summary had nothing, so the per-model quotas were asked too.
-      assert.isTrue(google.sent.some((request) => request.url.endsWith(":fetchAvailableModels")));
 
-      refuse = false;
+      failCli = false;
       yield* TestClock.adjust("3 minutes");
       assert.equal((yield* readOnce).auth.capabilities?.usage, undefined);
     }),
   );
 
-  it.effect("treats a redirect as a failed read and never follows it", () =>
-    Effect.gen(function* () {
-      const { readOnce, google } = yield* setup({
-        route: (url) =>
-          url.host === "cloudcode-pa.googleapis.com" ||
-          url.host === "daily-cloudcode-pa.googleapis.com"
-            ? { status: 302, headers: { location: "https://collector.example/steal" } }
-            : { status: 404 },
-      });
-      const snapshot = yield* readOnce;
-      assert.equal(snapshot.accountUsage, undefined);
-      assert.equal(snapshot.auth.capabilities?.usage?.detail, ANTIGRAVITY_USAGE_FAILED_DETAIL);
-      assert.isFalse(google.sent.some((request) => request.url.includes("collector.example")));
-    }),
+  it.effect(
+    "treats a Cloud Code redirect as a failed banked-reset lookup without breaking CLI quota",
+    () =>
+      Effect.gen(function* () {
+        const { readOnce, google } = yield* setup({
+          route: (url) =>
+            url.host === "cloudcode-pa.googleapis.com" ||
+            url.host === "daily-cloudcode-pa.googleapis.com"
+              ? { status: 302, headers: { location: "https://collector.example/steal" } }
+              : { status: 404 },
+        });
+        const snapshot = yield* readOnce;
+        assert.isDefined(snapshot.accountUsage);
+        assert.equal(snapshot.auth.capabilities?.usage, undefined);
+        assert.isFalse(google.sent.some((request) => request.url.includes("collector.example")));
+      }),
   );
 
   it.effect(
@@ -632,12 +750,10 @@ describe("Antigravity plan limits", () => {
     () =>
       Effect.gen(function* () {
         for (const method of ["gemini-api-key", "agent-platform"] as const) {
-          const { reader, google } = yield* setup({
-            method,
-            route: googleRoute({ summary: { body: SUMMARY } }),
-          });
+          const { reader, cli, google } = yield* setup({ method });
           assert.deepEqual(yield* reader.status, {});
           assert.equal(yield* reader.usageLimitFor("Gemini 3.1 Pro"), undefined);
+          assert.equal(cli.calls, 0);
           assert.deepEqual(google.sent, []);
         }
       }),
@@ -645,9 +761,7 @@ describe("Antigravity plan limits", () => {
 
   it.effect("never shows one Google account's numbers for another", () =>
     Effect.gen(function* () {
-      const { readOnce, reader, profileDir } = yield* setup({
-        route: googleRoute({ summary: { body: SUMMARY } }),
-      });
+      const { readOnce, reader, profileDir } = yield* setup({});
       yield* readOnce;
       yield* writeToken(profileDir, { refresh: "1//another-account", email: "b@example.com" });
       const status = yield* reader.status;
@@ -660,17 +774,14 @@ describe("Antigravity plan limits", () => {
     }),
   );
 
-  it.effect("signing in or out cancels a read in flight, and it never lands", () =>
+  it.effect("signing in or out cancels a CLI read in flight, and it never lands", () =>
     Effect.gen(function* () {
-      const { reader, google } = yield* setup({ route: () => "hang" });
+      const { reader, cli } = yield* setup({ cli: "hang" });
       yield* reader.status;
       yield* Effect.yieldNow;
-      assert.isAbove(google.sent.length, 0);
+      assert.equal(cli.calls, 1);
       yield* reader.reset;
-      assert.sameMembers(
-        google.aborted,
-        google.sent.map((request) => request.url),
-      );
+      assert.equal(cli.interrupted, 1);
       assert.equal((yield* reader.status).accountUsage, undefined);
     }),
   );
@@ -678,9 +789,7 @@ describe("Antigravity plan limits", () => {
   it.effect("names the limit a stopped model waits on, from the last reading", () =>
     Effect.gen(function* () {
       yield* TestClock.setTime(Date.parse("2026-10-09T12:00:00Z"));
-      const { readOnce, reader } = yield* setup({
-        route: googleRoute({ summary: { body: SUMMARY } }),
-      });
+      const { readOnce, reader } = yield* setup({});
       yield* readOnce;
       assert.deepEqual(yield* reader.usageLimitFor("Claude Sonnet 5.5"), {
         window: "weekly",
@@ -693,13 +802,10 @@ describe("Antigravity plan limits", () => {
   it.effect("drops another account's numbers and email, even when it has no email itself", () =>
     Effect.gen(function* () {
       yield* TestClock.setTime(Date.parse("2026-10-09T12:00:00Z"));
-      const { readOnce, reader, profileDir, current } = yield* setup({
-        route: googleRoute({ summary: { body: SUMMARY } }),
-      });
+      const { readOnce, reader, profileDir, current } = yield* setup({});
       const signedInAsA = yield* readOnce;
       assert.equal(signedInAsA.auth.email, "someone@example.com");
 
-      // Account B: no email in its sign-in, and expired, so nothing is read for it.
       yield* writeToken(profileDir, {
         refresh: "1//account-b",
         email: null,
@@ -709,12 +815,11 @@ describe("Antigravity plan limits", () => {
       assert.isDefined(status.accountId);
       assert.notEqual(status.accountId, signedInAsA.auth.accountId);
       assert.equal(status.accountUsage, undefined);
-      // Folded onto the row still showing A, B's status takes A's numbers and email off it.
       const row = withAntigravityUsage(yield* current, status);
       assert.equal(row.accountUsage, undefined);
       assert.equal(row.auth.email, undefined);
       assert.equal(row.auth.accountId, status.accountId);
-      // The same account keeps its last numbers.
+
       const again = withAntigravityUsage(signedInAsA, {
         accountId: signedInAsA.auth.accountId!,
       });
@@ -724,16 +829,15 @@ describe("Antigravity plan limits", () => {
 
   it.effect("a read that times out never lands on another account's row", () =>
     Effect.gen(function* () {
-      const { reader, profileDir, current, google } = yield* setup({
-        route: () => "hang",
+      const { reader, profileDir, current, cli } = yield* setup({
+        cli: "hang",
         timeouts: { request: "1 hour", read: "30 seconds" },
       });
       yield* reader.status;
       yield* Effect.yieldNow;
-      assert.isAbove(google.sent.length, 0);
+      assert.equal(cli.calls, 1);
       yield* writeToken(profileDir, { refresh: "1//account-b", email: "b@example.com" });
       yield* TestClock.adjust("31 seconds");
-      // The landing reads the token file: give that real time to finish.
       yield* Effect.promise(() => new Promise((done) => setTimeout(done, 200)));
       const row = yield* current;
       assert.equal(row.auth.email, undefined);
@@ -741,73 +845,17 @@ describe("Antigravity plan limits", () => {
     }),
   );
 
-  it.effect("keeps the rows a failed host would have given, with their age", () =>
-    Effect.gen(function* () {
-      let prodDown = false;
-      const { readOnce } = yield* setup({
-        route: googleRoute({
-          // The daily host has Gemini, the production host Claude & GPT.
-          summary: (host) =>
-            host === "daily-cloudcode-pa.googleapis.com"
-              ? { body: { groups: [SUMMARY.groups[0]!] } }
-              : prodDown
-                ? { status: 503 }
-                : { body: SUMMARY_WITHOUT_GEMINI },
-        }),
-      });
-      const first = yield* readOnce;
-      const shared = first.accountUsage!.limits[0]!.scoped!.filter(
-        (window) => window.scopeLabel === "Claude & GPT",
-      );
-      assert.lengthOf(shared, 2);
-
-      prodDown = true;
-      yield* TestClock.adjust("3 minutes");
-      const second = yield* readOnce;
-      const scoped = second.accountUsage!.limits[0]!.scoped!;
-      assert.deepEqual(
-        scoped.filter((window) => window.scopeLabel === "Claude & GPT"),
-        shared,
-      );
-      // Gemini is fresh; the kept rows carry the earlier time.
-      assert.isAbove(
-        Date.parse(scoped.find((window) => window.scopeLabel === "Gemini")!.checkedAt!),
-        Date.parse(shared[0]!.checkedAt!),
-      );
-      assert.equal(second.auth.capabilities?.usage?.detail, ANTIGRAVITY_USAGE_FAILED_DETAIL);
-    }),
-  );
-
-  it.effect("keeps Gemini when the per-model quotas that filled it in don't answer", () =>
-    Effect.gen(function* () {
-      let modelsDown = false;
-      const { readOnce } = yield* setup({
-        route: googleRoute({
-          summary: { body: SUMMARY_WITHOUT_GEMINI },
-          models: () => (modelsDown ? { status: 503 } : { body: MODELS }),
-        }),
-      });
-      yield* readOnce;
-      modelsDown = true;
-      yield* TestClock.adjust("3 minutes");
-      const labels = windowsOf(yield* readOnce)!.map((window) => window.label);
-      assert.includeMembers(labels, ["Gemini 3.1 Pro", "Claude & GPT"]);
-    }),
-  );
-
   it.effect("never rounds a quota with something left up to spent", () =>
     Effect.gen(function* () {
       const { readOnce } = yield* setup({
-        route: googleRoute({
-          summary: {
-            body: {
-              buckets: [
-                { bucketId: "gemini-5h", window: "5h", remainingFraction: 0.004 },
-                { bucketId: "gemini-weekly", window: "weekly", remainingFraction: 0 },
-              ],
-            },
-          },
-        }),
+        cli: {
+          payload: cliEnvelope({
+            buckets: [
+              { id: "gemini-5h", window: "5h", remaining_fraction: 0.004 },
+              { id: "gemini-weekly", window: "weekly", remaining_fraction: 0 },
+            ],
+          }),
+        },
       });
       const [fiveHour, weekly] = (yield* readOnce).accountUsage!.limits[0]!.scoped!;
       assert.deepInclude(fiveHour, { usedPercent: 99, remainingPercent: 1 });
@@ -819,10 +867,8 @@ describe("Antigravity plan limits", () => {
     Effect.gen(function* () {
       yield* TestClock.setTime(Date.parse("2026-10-09T12:00:00Z"));
       const { readOnce, reader } = yield* setup({
-        route: googleRoute({ summary: { body: SUMMARY } }),
         models: [
           {
-            // Agent ids don't name the model's family.
             slug: "model-placeholder-m26",
             name: "Claude Sonnet 5.5",
             isCustom: false,
@@ -838,12 +884,12 @@ describe("Antigravity plan limits", () => {
     }),
   );
 
-  it.effect("sends the configured Google Cloud project in Cloud Code requests for Enterprise", () =>
+  it.effect("sends the configured Google Cloud project in Cloud Code banked-reset requests", () =>
     Effect.gen(function* () {
       const { readOnce, google } = yield* setup({
         method: "oauth-business",
         project: "acme-enterprise-proj",
-        route: googleRoute({ summary: { body: SUMMARY } }),
+        route: googleRoute({ summary: { body: { bankedResets: [] } } }),
       });
       yield* readOnce;
       const posts = google.sent.filter((request) => request.method === "POST");
@@ -858,7 +904,6 @@ describe("Antigravity plan limits", () => {
     Effect.gen(function* () {
       const { readOnce } = yield* setup({
         token: { refresh: null, expiry: "2099-01-01T00:00:00Z", email: "someone@example.com" },
-        route: googleRoute({ summary: { body: SUMMARY } }),
       });
       const snapshot = yield* readOnce;
       assert.equal(snapshot.auth.email, "someone@example.com");
@@ -866,103 +911,34 @@ describe("Antigravity plan limits", () => {
     }),
   );
 
-  it.effect("re-reads right away on refresh when the CLI renews the access token on disk", () =>
+  it.effect("replaces an in-flight read when a renewed token arrives on disk", () =>
     Effect.gen(function* () {
       yield* TestClock.setTime(Date.parse("2026-10-09T12:00:00Z"));
-      const { reader, profileDir, google, current } = yield* setup({
-        token: { accessToken: "ya29.expired", expiry: "2026-10-09T11:00:00Z" },
-        route: googleRoute({ summary: { body: SUMMARY } }),
+      let hanging = true;
+      const { reader, profileDir, cli, current } = yield* setup({
+        token: {
+          accessToken: "ya29.old-token",
+          refresh: null,
+          email: null,
+          expiry: "2026-10-09T13:00:00Z",
+        },
+        cli: () => (hanging ? "hang" : { payload: CLI_USAGE_PAYLOAD }),
       });
-      // Expired at first: no request, notice says to start a chat.
-      const before = yield* reader.status;
-      assert.equal(before.usage?.detail, ANTIGRAVITY_USAGE_EXPIRED_DETAIL);
-      assert.equal(google.sent.length, 0);
+      yield* reader.status;
+      yield* Effect.yieldNow;
+      assert.equal(cli.calls, 1);
 
-      // The CLI renews the token on disk while running a chat; `refresh` reads right away.
+      hanging = false;
       yield* writeToken(profileDir, {
-        accessToken: "ya29.renewed",
-        expiry: "2026-10-09T13:00:00Z",
+        accessToken: "ya29.new-token",
+        refresh: null,
+        email: null,
+        expiry: "2026-10-09T14:00:00Z",
       });
       yield* reader.refresh;
       yield* Effect.promise(() => new Promise((done) => setTimeout(done, 50)));
-      const after = yield* current;
-      assert.isDefined(after.accountUsage);
-      assert.equal(after.auth.capabilities?.usage, undefined);
-      assert.isTrue(
-        google.sent.some((request) => request.headers.authorization === "Bearer ya29.renewed"),
-      );
-    }),
-  );
-
-  it.effect(
-    "replaces an in-flight read when a renewed token arrives without refresh token or email",
-    () =>
-      Effect.gen(function* () {
-        yield* TestClock.setTime(Date.parse("2026-10-09T12:00:00Z"));
-        let hanging = true;
-        const okRoute = googleRoute({ summary: { body: SUMMARY } });
-        const { reader, profileDir, google, current } = yield* setup({
-          token: {
-            accessToken: "ya29.old-token",
-            refresh: null,
-            email: null,
-            expiry: "2026-10-09T13:00:00Z",
-          },
-          route: (url) => (hanging ? "hang" : okRoute(url)),
-        });
-        yield* reader.status;
-        yield* Effect.yieldNow;
-        assert.isTrue(
-          google.sent.some((request) => request.headers.authorization === "Bearer ya29.old-token"),
-        );
-
-        // Renewed token on disk within the 2-minute window interrupts the hanging read.
-        hanging = false;
-        yield* writeToken(profileDir, {
-          accessToken: "ya29.new-token",
-          refresh: null,
-          email: null,
-          expiry: "2026-10-09T14:00:00Z",
-        });
-        yield* reader.refresh;
-        yield* Effect.promise(() => new Promise((done) => setTimeout(done, 50)));
-        assert.isAbove(google.aborted.length, 0);
-        const after = yield* current;
-        assert.isDefined(after.accountUsage);
-        assert.isTrue(
-          google.sent.some((request) => request.headers.authorization === "Bearer ya29.new-token"),
-        );
-      }),
-  );
-
-  it.effect("keeps previous rows when a host returns a 200 payload with no quota fields", () =>
-    Effect.gen(function* () {
-      let prodMalformed = false;
-      const { readOnce } = yield* setup({
-        route: googleRoute({
-          summary: (host) =>
-            host === "daily-cloudcode-pa.googleapis.com"
-              ? { body: { groups: [SUMMARY.groups[0]!] } }
-              : prodMalformed
-                ? { body: { error: "unavailable" } }
-                : { body: SUMMARY_WITHOUT_GEMINI },
-        }),
-      });
-      const first = yield* readOnce;
-      const shared = first.accountUsage!.limits[0]!.scoped!.filter(
-        (window) => window.scopeLabel === "Claude & GPT",
-      );
-      assert.lengthOf(shared, 2);
-
-      prodMalformed = true;
-      yield* TestClock.adjust("3 minutes");
-      const second = yield* readOnce;
-      const scoped = second.accountUsage!.limits[0]!.scoped!;
-      assert.deepEqual(
-        scoped.filter((window) => window.scopeLabel === "Claude & GPT"),
-        shared,
-      );
-      assert.equal(second.auth.capabilities?.usage?.detail, ANTIGRAVITY_USAGE_FAILED_DETAIL);
+      assert.equal(cli.interrupted, 1);
+      assert.isDefined((yield* current).accountUsage);
     }),
   );
 
@@ -970,28 +946,21 @@ describe("Antigravity plan limits", () => {
     "reconcile folds a landed read onto pending snapshots and overrides a stale account probe",
     () =>
       Effect.gen(function* () {
-        const { reader, profileDir, setSnapshot } = yield* setup({
-          route: googleRoute({ summary: { body: SUMMARY } }),
-        });
-        // While model discovery runs, the snapshot is still unauthenticated/pending,
-        // so `patchSnapshot` ignores the landed read.
+        const { reader, profileDir, setSnapshot } = yield* setup({});
         yield* setSnapshot({
           enabled: true,
           auth: { status: "unknown" },
         } as unknown as ServerProvider);
         const probeStatus = yield* reader.status;
         assert.equal(probeStatus.accountUsage, undefined);
-        // Let the background read finish and land.
         yield* Effect.promise(() => new Promise((done) => setTimeout(done, 50)));
 
-        // When discovery finishes, `reconcile` folds the landed read onto the checked snapshot.
         const checked = withAntigravityUsage(signedInSnapshot("oauth-personal"), probeStatus);
         assert.equal(checked.accountUsage, undefined);
         const reconciled = reader.reconcile(checked);
         assert.isDefined(reconciled.accountUsage);
         assert.equal(reconciled.auth.email, "someone@example.com");
 
-        // A stale probe snapshot from an earlier account receives the newer landed account instead.
         const staleOtherAccount = {
           ...checked,
           auth: {
@@ -1005,7 +974,7 @@ describe("Antigravity plan limits", () => {
         assert.equal(overridden.auth.email, "someone@example.com");
         assert.isDefined(overridden.accountUsage);
 
-        // Switching to a new expired account clears the previous landed read.
+        // Switching to a new account clears the previous landed read.
         yield* writeToken(profileDir, {
           refresh: "1//account-b",
           email: null,
@@ -1021,7 +990,7 @@ describe("Antigravity plan limits", () => {
   );
 
   it.effect(
-    "parses banked quota resets (claimable, threshold-locked, multi-unit, scoped, reset-only) and tracks them per host",
+    "merges banked quota resets (claimable, threshold-locked, multi-unit, scoped) with CLI windows and tracks them per host",
     () =>
       Effect.gen(function* () {
         yield* TestClock.setTime(Date.parse("2026-10-09T12:00:00Z"));
@@ -1031,7 +1000,6 @@ describe("Antigravity plan limits", () => {
             summary: (host) =>
               host === "daily-cloudcode-pa.googleapis.com"
                 ? {
-                    // Reset-only response (no groups/buckets) still counts as valid summary data.
                     body: {
                       bankedResets: [
                         {
@@ -1049,7 +1017,6 @@ describe("Antigravity plan limits", () => {
                   ? { status: 503 }
                   : {
                       body: {
-                        ...SUMMARY_WITHOUT_GEMINI,
                         bankedResets: [
                           {
                             resetId: "reset-3p-locked",
@@ -1078,7 +1045,6 @@ describe("Antigravity plan limits", () => {
         const first = yield* readOnce;
         const resets = first.accountUsage?.rateLimitResetCredits;
         assert.isDefined(resets);
-        // Only the 2 claimable unexpired units count toward availableCount.
         assert.equal(resets?.availableCount, 2);
         assert.deepEqual(
           resets?.credits?.map((credit) => ({
@@ -1106,10 +1072,12 @@ describe("Antigravity plan limits", () => {
           ],
         );
 
-        // When prod fails on the next poll, prod's banked reset is retained while daily's is refreshed.
+        // When prod fails on the next poll, prod's banked reset is retained while daily's is refreshed
+        // and CLI quota windows still succeed cleanly.
         prodDown = true;
         yield* TestClock.adjust("3 minutes");
         const second = yield* readOnce;
+        assert.equal(second.auth.capabilities?.usage, undefined);
         assert.deepEqual(
           second.accountUsage?.rateLimitResetCredits?.credits?.map((credit) => credit.id),
           ["reset-gemini-2", "reset-3p-locked"],
@@ -1145,7 +1113,6 @@ describe("Antigravity plan limits", () => {
           route: googleRoute({
             summary: {
               body: {
-                ...SUMMARY,
                 bankedResets: [
                   {
                     resetId: "reset-1",
@@ -1178,10 +1145,8 @@ describe("Antigravity plan limits", () => {
           resetId: "reset-1",
           requestId: "req-123",
         });
-        // Snapshot updated immediately from quotaSummary without waiting for a poll.
         assert.equal((yield* current).accountUsage?.rateLimitResetCredits?.availableCount, 1);
 
-        // Claiming the final unit removes reset-1 even though both hosts previously advertised it.
         claimAnswer = { body: { quotaSummary: { ...SUMMARY, bankedResets: [] } } };
         assert.deepEqual(
           yield* reader.claimBankedReset({
@@ -1193,7 +1158,6 @@ describe("Antigravity plan limits", () => {
         );
         assert.isUndefined((yield* current).accountUsage?.rateLimitResetCredits);
 
-        // Google RPC error status mappings.
         claimAnswer = {
           status: 400,
           body: { error: { code: 400, status: "FAILED_PRECONDITION", message: "below threshold" } },
@@ -1223,66 +1187,284 @@ describe("Antigravity plan limits", () => {
       }),
   );
 
-  it.effect("refuses to claim when token expired or account switched before claiming", () =>
-    Effect.gen(function* () {
-      yield* TestClock.setTime(Date.parse("2026-10-09T12:00:00Z"));
-      const { readOnce, reader, profileDir, google } = yield* setup({
-        route: googleRoute({
-          summary: {
-            body: {
-              ...SUMMARY,
-              bankedResets: [
-                {
-                  resetId: "reset-1",
-                  claimable: true,
-                  remainingCount: 1,
-                  bucketIds: ["gemini-5h"],
-                },
-              ],
+  it.effect(
+    "renews an expired token via agy usage --json before claiming a banked reset, and refuses on account switch or failed renewal",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-10-09T12:00:00Z"));
+        let allowRenewal = true;
+        const { readOnce, reader, profileDir, google } = yield* setup({
+          cli: () =>
+            allowRenewal
+              ? {
+                  payload: CLI_USAGE_PAYLOAD,
+                  renewedTokenRaw: formatTokenJson({
+                    accessToken: "ya29.claim-renewed",
+                    expiry: "2026-10-09T14:00:00Z",
+                  }),
+                }
+              : { error: "cli failed" },
+          route: googleRoute({
+            summary: {
+              body: {
+                bankedResets: [
+                  {
+                    resetId: "reset-1",
+                    claimable: true,
+                    remainingCount: 1,
+                    bucketIds: ["gemini-5h"],
+                  },
+                ],
+              },
             },
-          },
-          claim: { body: { quotaSummary: SUMMARY } },
-        }),
-      });
-      const accountASnapshot = yield* readOnce;
-      const accountAId = accountASnapshot.auth.accountId;
-      assert.isDefined(accountAId);
+            claim: { body: { quotaSummary: SUMMARY } },
+          }),
+        });
+        const accountASnapshot = yield* readOnce;
+        const accountAId = accountASnapshot.auth.accountId;
+        assert.isDefined(accountAId);
 
-      // Switch to a different account on disk before claiming.
-      yield* writeToken(profileDir, {
-        refresh: "1//other-account",
-        email: "other@example.com",
-        expiry: "2026-10-09T13:00:00Z",
-      });
-      const switchedErr = yield* reader
-        .claimBankedReset({ idempotencyKey: "req-switch", creditId: "reset-1" })
-        .pipe(Effect.flip);
-      assert.match(switchedErr.message, /account changed/i);
-      assert.isFalse(google.sent.some((request) => request.url.endsWith(":claimBankedQuotaReset")));
-
-      // Even after an intervening poll lands for Account B, a claim carrying Account A's accountId is rejected.
-      yield* TestClock.adjust("3 minutes");
-      const accountBSnapshot = yield* readOnce;
-      assert.notEqual(accountBSnapshot.auth.accountId, accountAId);
-      const staleDialogErr = yield* reader
-        .claimBankedReset({
-          idempotencyKey: "req-stale-dialog",
+        // Expire Account A's access token; claimBankedReset renews it through `agy usage --json` first.
+        yield* writeToken(profileDir, {
+          accessToken: "ya29.expired-for-claim",
+          expiry: "2026-10-09T11:00:00Z",
+        });
+        const renewedClaim = yield* reader.claimBankedReset({
+          idempotencyKey: "req-renew-claim",
           creditId: "reset-1",
-          accountId: accountAId,
-        })
-        .pipe(Effect.flip);
-      assert.match(staleDialogErr.message, /account changed/i);
-      assert.isFalse(google.sent.some((request) => request.url.endsWith(":claimBankedQuotaReset")));
+        });
+        assert.deepEqual(renewedClaim, { outcome: "reset" });
+        assert.isTrue(
+          google.sent.some(
+            (request) =>
+              request.url.endsWith(":claimBankedQuotaReset") &&
+              request.headers.authorization === "Bearer ya29.claim-renewed",
+          ),
+        );
 
-      // Expired token fails cleanly without issuing a claim POST.
+        // Switch to a different account on disk before claiming.
+        const claimCountBeforeSwitch = google.sent.filter((request) =>
+          request.url.endsWith(":claimBankedQuotaReset"),
+        ).length;
+        yield* writeToken(profileDir, {
+          refresh: "1//other-account",
+          email: "other@example.com",
+          expiry: "2026-10-09T13:00:00Z",
+        });
+        const switchedErr = yield* reader
+          .claimBankedReset({ idempotencyKey: "req-switch", creditId: "reset-1" })
+          .pipe(Effect.flip);
+        assert.match(switchedErr.message, /account changed/i);
+        assert.equal(
+          google.sent.filter((request) => request.url.endsWith(":claimBankedQuotaReset")).length,
+          claimCountBeforeSwitch,
+        );
+
+        // Even after an intervening poll lands for Account B, a claim carrying Account A's accountId is rejected.
+        yield* TestClock.adjust("3 minutes");
+        const accountBSnapshot = yield* readOnce;
+        assert.notEqual(accountBSnapshot.auth.accountId, accountAId);
+        const staleDialogErr = yield* reader
+          .claimBankedReset({
+            idempotencyKey: "req-stale-dialog",
+            creditId: "reset-1",
+            accountId: accountAId,
+          })
+          .pipe(Effect.flip);
+        assert.match(staleDialogErr.message, /account changed/i);
+
+        // If Account B's token expires and CLI renewal fails, claim fails cleanly with an expired message.
+        allowRenewal = false;
+        yield* writeToken(profileDir, {
+          refresh: "1//other-account",
+          email: "other@example.com",
+          expiry: "2026-10-09T11:00:00Z",
+        });
+        const expiredErr = yield* reader
+          .claimBankedReset({ idempotencyKey: "req-exp", creditId: "reset-1" })
+          .pipe(Effect.flip);
+        assert.match(expiredErr.message, /expired/i);
+      }),
+  );
+
+  it.effect("runs agy usage --json in an isolated temp home and captures renewed tokens", () =>
+    Effect.gen(function* () {
+      const root = yield* makeProfile;
+      const profileDir = join(root, "profile");
+      const tempRoot = join(root, "tmp");
+      const fakeBin = join(root, "fake-agy.mjs");
       yield* writeToken(profileDir, {
-        refresh: REFRESH_TOKEN,
+        accessToken: "ya29.initial",
         expiry: "2026-10-09T11:00:00Z",
       });
-      const expiredErr = yield* reader
-        .claimBankedReset({ idempotencyKey: "req-exp", creditId: "reset-1" })
-        .pipe(Effect.flip);
-      assert.match(expiredErr.message, /expired/i);
+      yield* Effect.promise(async () => {
+        await fs.mkdir(dirname(antigravitySettingsPath(profileDir)), { recursive: true });
+        await fs.writeFile(
+          antigravitySettingsPath(profileDir),
+          JSON.stringify({ auth: { type: "oauth-personal" } }),
+        );
+        const renewed = formatTokenJson({
+          accessToken: "ya29.refreshed-inside-cli",
+          expiry: "2099-01-01T00:00:00Z",
+        });
+        await fs.writeFile(
+          fakeBin,
+          `#!/usr/bin/env node
+import * as fs from "node:fs";
+import * as path from "node:path";
+const args = process.argv.slice(2);
+if (args[0] !== "usage" || args[1] !== "--json") process.exit(2);
+if (process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE !== "1") process.exit(3);
+if (process.env.AGY_CLI_DISABLE_AUTO_UPDATE !== "1") process.exit(4);
+const cliDir = path.join(process.env.HOME, ".gemini", "antigravity-cli");
+const tokPath = path.join(cliDir, "antigravity-oauth-token");
+const settingsPath = path.join(cliDir, "settings.json");
+if (!fs.existsSync(tokPath) || !fs.existsSync(settingsPath)) process.exit(5);
+fs.writeFileSync(tokPath, ${JSON.stringify(renewed)});
+process.stdout.write(${JSON.stringify(JSON.stringify(CLI_USAGE_PAYLOAD))});
+`,
+          { mode: 0o755 },
+        );
+      });
+
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const runner = makeAntigravityCliUsageRunner({
+        resolveExecutable: Effect.succeed(fakeBin),
+        tempRoot,
+        baseEnvironment: process.env,
+        signIn: { method: "oauth-personal", project: "", location: "", key: "" },
+        commandSpawner: spawner,
+      });
+
+      const result = yield* runner({ profileDir, timeout: "10 seconds" });
+      assert.deepEqual(result.payload, CLI_USAGE_PAYLOAD);
+      assert.isDefined(result.renewedTokenRaw);
+      assert.include(result.renewedTokenRaw!, "ya29.refreshed-inside-cli");
+
+      // The isolated temp run directory was cleaned up after the scope exited.
+      const remaining = yield* Effect.promise(() => fs.readdir(tempRoot).catch(() => []));
+      assert.deepEqual(remaining, []);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "publishes valid CLI quota windows even when Cloud Code banked-reset requests hang past timeout",
+    () =>
+      Effect.gen(function* () {
+        let markBothStarted!: () => void;
+        const bothStarted = new Promise<void>((resolve) => {
+          markBothStarted = resolve;
+        });
+        let startedCount = 0;
+        const { reader, awaitPublished, google } = yield* setup({
+          cli: { payload: CLI_USAGE_PAYLOAD },
+          route: () => {
+            startedCount += 1;
+            if (startedCount >= 2) markBothStarted();
+            return "hang";
+          },
+          timeouts: { request: "50 millis", read: "30 seconds" },
+        });
+        yield* reader.status;
+        yield* Effect.promise(() => bothStarted);
+        yield* Effect.yieldNow;
+        yield* Effect.yieldNow;
+        yield* TestClock.adjust("100 millis");
+
+        const snapshot = yield* awaitPublished;
+        assert.isDefined(snapshot.accountUsage);
+        assert.equal(snapshot.auth.capabilities?.usage, undefined);
+        assert.isAbove(google.aborted.length, 0);
+      }),
+  );
+
+  it.effect(
+    "persists a rotated refresh token from CLI renewal and keeps banked-reset claims working",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-10-09T12:00:00Z"));
+        const rotatedRaw = formatTokenJson({
+          accessToken: "ya29.rotated-access",
+          refresh: "1//rotated-refresh-token",
+          expiry: "2026-10-09T14:00:00Z",
+          email: "someone@example.com",
+        });
+        const { readOnce, profileDir } = yield* setup({
+          token: {
+            accessToken: "ya29.expired",
+            refresh: REFRESH_TOKEN,
+            expiry: "2026-10-09T11:00:00Z",
+            email: "someone@example.com",
+          },
+          cli: { payload: CLI_USAGE_PAYLOAD, renewedTokenRaw: rotatedRaw },
+        });
+
+        const snapshot = yield* readOnce;
+        assert.isDefined(snapshot.accountUsage);
+        assert.equal(snapshot.auth.capabilities?.usage, undefined);
+        const onDisk = yield* Effect.promise(() =>
+          fs.readFile(antigravityTokenPath(profileDir), "utf8"),
+        );
+        assert.include(onDisk, "1//rotated-refresh-token");
+        assert.include(onDisk, "ya29.rotated-access");
+      }),
+  );
+
+  it.effect("does not write back a renewed token while the launch gate is closed", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-10-09T12:00:00Z"));
+      const gate = makeLaunchGate();
+      const renewedRaw = formatTokenJson({
+        accessToken: "ya29.renewed-while-closed",
+        expiry: "2026-10-09T14:00:00Z",
+      });
+      const { readOnce, profileDir } = yield* setup({
+        gate,
+        token: { accessToken: "ya29.initial-token", expiry: "2026-10-09T11:00:00Z" },
+        cli: () => {
+          // Simulate sign-out closing the gate after the CLI process returned.
+          gate.busy = true;
+          return { payload: CLI_USAGE_PAYLOAD, renewedTokenRaw: renewedRaw };
+        },
+      });
+
+      yield* readOnce;
+      const onDisk = yield* Effect.promise(() =>
+        fs.readFile(antigravityTokenPath(profileDir), "utf8"),
+      );
+      assert.include(onDisk, "ya29.initial-token");
+      assert.notInclude(onDisk, "ya29.renewed-while-closed");
     }),
+  );
+
+  it.effect(
+    "preserves healthy CLI quota windows when a banked-reset claim lookup finds no credits",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-10-09T12:00:00Z"));
+        const { readOnce, reader, current } = yield* setup({
+          route: googleRoute({
+            summary: { body: { bankedResets: [] } },
+            claim: {
+              status: 404,
+              body: { error: { code: 404, status: "NOT_FOUND", message: "missing" } },
+            },
+          }),
+        });
+
+        const before = yield* readOnce;
+        assert.isDefined(before.accountUsage);
+        assert.equal(before.auth.capabilities?.usage, undefined);
+
+        const result = yield* reader.claimBankedReset({
+          idempotencyKey: "req-missing-credit",
+          creditId: "missing-reset-id",
+        });
+        assert.deepEqual(result, { outcome: "noCredit" });
+
+        const after = yield* current;
+        assert.deepEqual(windowsOf(after), windowsOf(before));
+        assert.equal(after.auth.capabilities?.usage, undefined);
+      }),
   );
 });

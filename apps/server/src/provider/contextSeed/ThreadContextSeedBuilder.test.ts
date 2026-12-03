@@ -1,4 +1,10 @@
+import * as NodeFs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+
 import {
+  type ChatAttachment,
+  CHECKPOINT_FILES_ACTIVITY_ID_PREFIX,
   type OrchestrationThread,
   ProviderDriverKind,
   TextGenerationError,
@@ -116,6 +122,8 @@ function build(input: {
   readonly thread: OrchestrationThread | null;
   readonly cwd?: string;
   readonly summarize?: ThreadHandoffSummarize;
+  readonly attachmentsDir?: string;
+  readonly maxAttachments?: number;
   readonly budget?: { maxChars: number; recencyWindow: number };
   readonly excludeMessageId?: string;
   readonly snapshotQuery?: ProjectionSnapshotQueryShape;
@@ -123,6 +131,7 @@ function build(input: {
   const builder = makeThreadContextSeedBuilder({
     snapshotQuery: input.snapshotQuery ?? fakeSnapshotQuery(input.thread),
     ...(input.summarize ? { summarize: input.summarize } : {}),
+    ...(input.attachmentsDir !== undefined ? { attachmentsDir: input.attachmentsDir } : {}),
   });
   return Effect.runPromise(
     builder.build({
@@ -131,6 +140,7 @@ function build(input: {
       toProvider: CLAUDE,
       ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
       ...(input.budget ? { budget: input.budget } : {}),
+      ...(input.maxAttachments !== undefined ? { maxAttachments: input.maxAttachments } : {}),
       ...(input.excludeMessageId ? { excludeMessageId: input.excludeMessageId } : {}),
     }),
   );
@@ -306,5 +316,336 @@ describe("ThreadContextSeedBuilder", () => {
       summarize,
     });
     expect(Option.getOrThrow(seed).olderSummary).toMatch(/earlier messages? omitted/);
+  });
+
+  it("carries available attachments, deduplicates tool work with paths and outputs, and captures moved origin", async () => {
+    const dir = await NodeFs.mkdtemp(path.join(os.tmpdir(), "seed-attachments-"));
+    try {
+      const existingImg: ChatAttachment = {
+        type: "image",
+        id: "thread-1-00000000-0000-4000-8000-000000000001",
+        name: "image.png",
+        mimeType: "image/png",
+        sizeBytes: 128,
+      };
+      const missingImg: ChatAttachment = {
+        type: "image",
+        id: "thread-1-00000000-0000-4000-8000-000000000002",
+        name: "missing.png",
+        mimeType: "image/png",
+        sizeBytes: 128,
+      };
+      await NodeFs.writeFile(path.join(dir, `${existingImg.id}.png`), Buffer.from("png-bytes"));
+
+      const thread = {
+        movedFrom: {
+          environmentId: "env-win",
+          label: "DESKTOP-PSHNIVI",
+          threadId: "win-thread-1",
+          movedAt: "2026-12-02T22:00:12.000Z",
+        },
+        messages: [
+          {
+            id: "msg-1",
+            role: "user",
+            text: "put into terminal seems broken",
+            attachments: [existingImg, missingImg],
+            imported: true,
+            sentFrom: { kind: "computer", os: "Windows", place: "here" },
+            createdAt: "2026-12-02T21:46:46.000Z",
+          },
+        ],
+        activities: [
+          {
+            id: "a-1",
+            tone: "tool",
+            kind: "tool.updated",
+            summary: "Read file",
+            payload: {
+              itemType: "dynamic_tool_call",
+              toolCallId: "call-read-1",
+              status: "inProgress",
+              detail:
+                "/C:/Users/Will-Work/.threadlines/worktrees/threadlines/df812b1b83aeb00b/apps/server/src/terminal/Layers/Manager.ts",
+            },
+            createdAt: "2026-12-02T21:47:01.000Z",
+          },
+          {
+            id: "a-2",
+            tone: "tool",
+            kind: "tool.completed",
+            summary: "Read file",
+            payload: {
+              itemType: "dynamic_tool_call",
+              toolCallId: "call-read-1",
+              status: "completed",
+              detail:
+                "/C:/Users/Will-Work/.threadlines/worktrees/threadlines/df812b1b83aeb00b/apps/server/src/terminal/Layers/Manager.ts",
+            },
+            createdAt: "2026-12-02T21:47:02.000Z",
+          },
+          {
+            id: "a-3",
+            tone: "tool",
+            kind: "tool.completed",
+            summary: "Read file",
+            payload: {
+              itemType: "dynamic_tool_call",
+              toolCallId: "call-read-2",
+              status: "completed",
+              detail:
+                "/C:/Users/Will-Work/.threadlines/worktrees/threadlines/df812b1b83aeb00b/apps/server/src/terminal/Layers/Manager.ts",
+            },
+            createdAt: "2026-12-02T21:47:03.000Z",
+          },
+          {
+            id: "a-4",
+            tone: "tool",
+            kind: "tool.completed",
+            summary: "Changed files",
+            payload: {
+              itemType: "file_change",
+              toolCallId: "call-edit-1",
+              status: "completed",
+              detail:
+                "/C:/Users/Will-Work/.threadlines/userdata/providers/antigravity/abc/antigravity-acp/brain/38b216cf/scratch/test-ps-bisect.mjs",
+            },
+            createdAt: "2026-12-02T21:59:09.000Z",
+          },
+          {
+            id: "a-5",
+            tone: "tool",
+            kind: "tool.output.updated",
+            summary: "Command output",
+            payload: {
+              itemType: "command_execution",
+              toolCallId: "call-cmd-1",
+              status: "inProgress",
+              detail: "streaming chunk",
+            },
+            createdAt: "2026-12-02T21:59:11.000Z",
+          },
+          {
+            id: "a-6",
+            tone: "tool",
+            kind: "tool.completed",
+            summary: "Ran command",
+            payload: {
+              itemType: "command_execution",
+              toolCallId: "call-cmd-1",
+              status: "completed",
+              detail: "node test-ps-bisect.mjs",
+              data: {
+                command: "node test-ps-bisect.mjs",
+                rawOutput: { exit_code: 0 },
+                content: [
+                  {
+                    type: "content",
+                    content: {
+                      type: "text",
+                      text: "Created At: 2026-12-02T16:59:04-05:00\nCompleted At: 2026-12-02T16:59:17-05:00\nCommand exited with code 0.\n\nCommand output:\nA: -Chord + $global:__tl_ins => OK",
+                    },
+                  },
+                ],
+              },
+            },
+            createdAt: "2026-12-02T21:59:17.000Z",
+          },
+        ],
+      } as unknown as OrchestrationThread;
+
+      const seed = Option.getOrThrow(
+        await build({ thread, attachmentsDir: dir, cwd: "/Users/will/worktree" }),
+      );
+      expect(seed.movedFrom).toEqual({ label: "DESKTOP-PSHNIVI", sourceOs: "Windows" });
+      expect(seed.interruptedTurn).toBe(true);
+      expect(seed.attachments).toEqual([existingImg]);
+      expect(seed.omittedAttachmentCount).toBe(1);
+      expect(seed.entries[0]?.text).toContain("[Attached: image.png, missing.png (unavailable)]");
+      const toolTexts = seed.entries
+        .filter((entry) => entry.kind === "tool")
+        .map((entry) => entry.text);
+      expect(toolTexts).toEqual([
+        "Read file: apps/server/src/terminal/Layers/Manager.ts (x2)",
+        "Edited scratch/test-ps-bisect.mjs (outside repo; not in moved checkout)",
+        "Ran `node test-ps-bisect.mjs` -> A: -Chord + $global:__tl_ins => OK",
+      ]);
+    } finally {
+      await NodeFs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("includes waiting proposed plans and ignores post-reply checkpoint file changes for interruptedTurn", async () => {
+    const thread = {
+      messages: [
+        { id: "m1", role: "user", text: "plan the fix", createdAt: "2026-01-01T00:00:00Z" },
+        {
+          id: "m2",
+          role: "assistant",
+          text: "Here is the plan.",
+          createdAt: "2026-01-01T00:00:02Z",
+        },
+      ],
+      activities: [
+        {
+          id: `${CHECKPOINT_FILES_ACTIVITY_ID_PREFIX}turn-1`,
+          tone: "tool",
+          kind: "tool.completed",
+          summary: "Changed files",
+          payload: {
+            itemType: "file_change",
+            data: { files: [{ path: "apps/server/src/foo.ts" }] },
+          },
+          createdAt: "2026-01-01T00:00:03Z",
+        },
+      ],
+      proposedPlans: [
+        {
+          id: "plan-1",
+          turnId: null,
+          planMarkdown: "# Plan\n1. Update Manager.ts",
+          implementedAt: null,
+          implementationThreadId: null,
+          dismissedAt: null,
+          createdAt: "2026-01-01T00:00:02.500Z",
+          updatedAt: "2026-01-01T00:00:02.500Z",
+        },
+      ],
+      latestTurn: null,
+    } as unknown as OrchestrationThread;
+
+    const seed = Option.getOrThrow(await build({ thread }));
+    expect(seed.interruptedTurn).toBeUndefined();
+    expect(
+      seed.entries.some((entry) => entry.text.includes("Proposed plan (awaiting decision)")),
+    ).toBe(true);
+    expect(seed.entries.some((entry) => entry.text === "Edited apps/server/src/foo.ts")).toBe(true);
+  });
+
+  it("keeps the newest attachments when over maxAttachments and marks older ones omitted", async () => {
+    const makeImg = (index: number): ChatAttachment => ({
+      type: "image",
+      id: `thread-1-00000000-0000-4000-8000-00000000000${index}`,
+      name: `img-${index}.png`,
+      mimeType: "image/png",
+      sizeBytes: 64,
+    });
+    const thread = fakeThread(
+      [
+        {
+          id: "m1",
+          role: "user",
+          text: "first",
+          attachments: [makeImg(1), makeImg(2)],
+          createdAt: "2026-01-01T00:00:00Z",
+        } as FakeMessage,
+        {
+          id: "m2",
+          role: "user",
+          text: "second",
+          attachments: [makeImg(3)],
+          createdAt: "2026-01-01T00:00:01Z",
+        } as FakeMessage,
+      ],
+      [],
+    );
+    const seed = Option.getOrThrow(await build({ thread, maxAttachments: 2 }));
+    expect(seed.attachments?.map((attachment) => attachment.name)).toEqual([
+      "img-2.png",
+      "img-3.png",
+    ]);
+    expect(seed.omittedAttachmentCount).toBe(1);
+    expect(seed.entries[0]?.text).toContain("img-1.png (not re-attached), img-2.png");
+  });
+
+  it("reads Codex item exitCode and aggregatedOutput, keeps turn-1 screenshots past text budget, and never lets tools evict the user message", async () => {
+    const turnOneImage: ChatAttachment = {
+      type: "image",
+      id: "thread-1-00000000-0000-4000-8000-000000000099",
+      name: "turn1.png",
+      mimeType: "image/png",
+      sizeBytes: 64,
+    };
+    const longPrompt = `investigate ${"a".repeat(320)}`;
+    const tools = Array.from({ length: 15 }, (_, index) => ({
+      id: `t-${index}`,
+      tone: "tool",
+      kind: "tool.completed",
+      summary: "Ran command",
+      payload: {
+        itemType: "command_execution",
+        toolCallId: `cmd-${index}`,
+        status: "failed",
+        data: {
+          item: {
+            command: `pnpm test-${index}`,
+            exitCode: 2,
+            aggregatedOutput: `boom-${index}`,
+          },
+        },
+      },
+      createdAt: `2026-01-01T00:01:${String(index).padStart(2, "0")}Z`,
+    }));
+
+    // Case 1: Large user message followed by 15 failed Codex commands under a tight budget.
+    const tightSeed = Option.getOrThrow(
+      await build({
+        thread: fakeThread(
+          [
+            {
+              id: "u1",
+              role: "user",
+              text: longPrompt,
+              attachments: [turnOneImage],
+              createdAt: "2026-01-01T00:00:00Z",
+            } as FakeMessage,
+          ],
+          tools,
+        ),
+        budget: { maxChars: 480, recencyWindow: 2 },
+      }),
+    );
+    expect(
+      tightSeed.entries.some(
+        (entry) => entry.role === "user" && entry.text.includes("investigate"),
+      ),
+    ).toBe(true);
+    const lastTool = tightSeed.entries.findLast((entry) => entry.kind === "tool");
+    expect(lastTool?.text).toContain("pnpm test-14");
+    expect(lastTool?.text).toContain("(exit 2)");
+    expect(lastTool?.text).toContain("boom-14");
+
+    // Case 2: Turn-1 screenshot still carries even when later messages push turn 1 into `older`.
+    const longChatSeed = Option.getOrThrow(
+      await build({
+        thread: fakeThread(
+          [
+            {
+              id: "m1",
+              role: "user",
+              text: `first ${"x".repeat(120)}`,
+              attachments: [turnOneImage],
+              createdAt: "2026-01-01T00:00:00Z",
+            } as FakeMessage,
+            {
+              id: "m2",
+              role: "assistant",
+              text: `reply ${"y".repeat(120)}`,
+              createdAt: "2026-01-01T00:00:01Z",
+            },
+            {
+              id: "m3",
+              role: "user",
+              text: `latest ${"z".repeat(120)}`,
+              createdAt: "2026-01-01T00:00:02Z",
+            },
+          ],
+          [],
+        ),
+        budget: { maxChars: 180, recencyWindow: 1 },
+      }),
+    );
+    expect(longChatSeed.olderSummary).toBeDefined();
+    expect(longChatSeed.attachments).toEqual([turnOneImage]);
   });
 });

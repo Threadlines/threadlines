@@ -692,6 +692,10 @@ interface ClaudeSessionContext {
   /** Plugins or skills changed from Settings since this session last loaded them. The CLI only
    *  reads them at launch, so the next turn reloads them first. */
   extensionsStale?: boolean;
+  /** External MCP servers should be checked once for reconnect before the next turn after
+   *  Settings changed extensions (kept separate from `extensionsStale` so a failed plugin or
+   *  skill reload does not re-arm MCP reconnects on every subsequent turn). */
+  mcpReconnectStale?: boolean;
   readonly currentFallbackModelIds: ReadonlyArray<string>;
   resumeSessionId: string | undefined;
   readonly pendingApprovals: Map<ApprovalRequestId, PendingApproval>;
@@ -884,6 +888,9 @@ interface ClaudeQueryRuntime extends AsyncIterable<SDKMessage> {
   /** The session's MCP servers and their tools; each tool's `_meta` holds
    *  its MCP Apps keys on CLIs that pass them on. */
   readonly mcpServerStatus?: () => Promise<unknown>;
+  /** Reconnects one configured MCP server in-session (e.g. after OAuth login
+   *  completed in Settings). Optional: absent on older CLIs. */
+  readonly reconnectMcpServer?: (serverName: string) => Promise<void>;
   /** One `ui://` resource from a server (MCP Apps). Optional: absent on
    *  CLIs that predate the mcp_read_resource request. */
   readonly readMcpResource?: (
@@ -1228,6 +1235,9 @@ export function lockDownClaudeQueryOptions(
     includePartialMessages: true,
     systemPrompt: { type: "preset", preset: "claude_code", append: FILE_LINK_INSTRUCTIONS },
     mcpServers: room !== undefined ? { [ROOM_MCP_SERVER_NAME]: room.server } : {},
+    ...(base.mcpServersDelivery !== undefined
+      ? { mcpServersDelivery: base.mcpServersDelivery }
+      : {}),
     strictMcpConfig: true,
     settingSources: [],
     tools: [...SIDE_ANSWER_CLAUDE_TOOLS],
@@ -2987,6 +2997,84 @@ const CLAUDE_COMMAND_OUTPUT_READ_TIMEOUT = Duration.seconds(3);
 /** How long reading the session's MCP tools may hold up a finished MCP tool
  *  call's step; a slower read leaves that step without its app. */
 const CLAUDE_MCP_TOOLS_READ_TIMEOUT = Duration.millis(1500);
+const CLAUDE_EXTENSION_RELOAD_TIMEOUT = Duration.seconds(5);
+const CLAUDE_MCP_RECONNECT_TIMEOUT = Duration.seconds(3);
+
+const THREADLINES_INTERNAL_MCP_SERVER_NAMES: ReadonlySet<string> = new Set([
+  THREADLINES_CLAUDE_MCP_SERVER_NAME,
+  BROWSER_MCP_SERVER_NAME,
+  ROOM_MCP_SERVER_NAME,
+  PAGES_MCP_SERVER_NAME,
+  COMMANDS_MCP_SERVER_NAME,
+  DEVICE_MCP_SERVER_NAME,
+]);
+
+/** Names of external MCP servers currently needing auth or in a failed state. */
+function claudeReconnectableMcpServerNames(status: unknown): ReadonlyArray<string> {
+  if (!Array.isArray(status)) return [];
+  const names: Array<string> = [];
+  for (const entry of status) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const record = entry as { readonly name?: unknown; readonly status?: unknown };
+    if (
+      typeof record.name === "string" &&
+      record.name.length > 0 &&
+      !THREADLINES_INTERNAL_MCP_SERVER_NAMES.has(record.name) &&
+      (record.status === "needs-auth" || record.status === "failed")
+    ) {
+      names.push(record.name);
+    }
+  }
+  return names;
+}
+
+function describeClaudeSessionWritesLost(message: {
+  readonly error_code?: unknown;
+  readonly lost?: unknown;
+}): string {
+  const reason =
+    message.error_code === "ENOSPC"
+      ? "the disk is full"
+      : message.error_code === "EDQUOT"
+        ? "the disk quota is exceeded"
+        : typeof message.error_code === "string" && message.error_code.trim().length > 0
+          ? `a disk write failed (${message.error_code.trim()})`
+          : "a disk write failed";
+  const lostList = Array.isArray(message.lost)
+    ? message.lost.filter((entry): entry is string => typeof entry === "string")
+    : [];
+  const lostTranscript = lostList.includes("transcript");
+  const lostConfig = lostList.includes("global_config");
+  const what =
+    lostTranscript && lostConfig
+      ? "the session transcript or its configuration"
+      : lostConfig
+        ? "its configuration"
+        : "the session transcript";
+  const suffix =
+    lostTranscript || !lostConfig ? " Resuming this chat later may miss recent messages." : "";
+  return `Claude could not save ${what} because ${reason}.${suffix}`;
+}
+
+function describeClaudeModelRefusalNoFallback(message: {
+  readonly original_model?: unknown;
+  readonly api_refusal_category?: unknown;
+  readonly api_refusal_explanation?: unknown;
+  readonly content?: unknown;
+}): string {
+  const explanation = nonEmptyString(message.api_refusal_explanation);
+  if (explanation) return explanation;
+  const content = nonEmptyString(message.content);
+  if (content) return content;
+  const model = nonEmptyString(message.original_model);
+  const category = nonEmptyString(message.api_refusal_category);
+  const qualifier = [model, category]
+    .filter((part): part is string => part !== undefined)
+    .join(", ");
+  return qualifier
+    ? `Claude refused this request without a fallback model (${qualifier}).`
+    : "Claude refused this request without a fallback model.";
+}
 /** How long reading an app's view, or a tool call an app makes, may take. */
 const CLAUDE_MCP_APP_REQUEST_TIMEOUT = Duration.seconds(30);
 /** The tool the model sets a goal of its own with. */
@@ -3039,6 +3127,9 @@ function claudeUnansweredAnnotations(input: {
 /** The oldest Claude Code that honours `onFailure` on hook matchers. */
 const MINIMUM_CLAUDE_HOOK_ON_FAILURE_VERSION = "2.1.317";
 
+/** The oldest Claude Code that reads MCP servers from the initialize request over stdin. */
+const MINIMUM_CLAUDE_MCP_SERVERS_DELIVERY_INITIALIZE_VERSION = "2.1.326";
+
 /**
  * How a guard hook (a PreToolUse hook that denies a tool) ends when it fails.
  * A guard whose own lookup fails would otherwise let the tool run: a side
@@ -3053,6 +3144,30 @@ function claudeGuardFailure(cliVersion: string | undefined): { readonly onFailur
     compareSemverVersions(cliVersion, MINIMUM_CLAUDE_HOOK_ON_FAILURE_VERSION) >= 0
     ? { onFailure: "block" }
     : {};
+}
+
+/**
+ * How Threadlines' HTTP MCP servers (carrying per-thread bearer tokens) reach
+ * Claude Code. `"initialize"` sends them over stdin instead of `--mcp-config`
+ * on argv, keeping bearer tokens out of the process command line. SDK 0.3.335
+ * defaults to `"initialize"`, which fails at startup on Claude Code older than
+ * 2.1.326, so older and unknown versions stay on `"argv"`.
+ */
+function claudeMcpServersDelivery(
+  cliVersion: string | undefined,
+  extraArgs?: Readonly<Record<string, string | null>>,
+): "initialize" | "argv" {
+  // SDK 0.3.335 always falls back to --mcp-config when --sdk-url is present,
+  // because that transport cannot read initialize at launch.
+  const hasSdkUrl =
+    extraArgs !== undefined &&
+    (extraArgs["sdk-url"] !== undefined ||
+      Object.keys(extraArgs).some((key) => key.startsWith("sdk-url=")));
+  return !hasSdkUrl &&
+    cliVersion !== undefined &&
+    compareSemverVersions(cliVersion, MINIMUM_CLAUDE_MCP_SERVERS_DELIVERY_INITIALIZE_VERSION) >= 0
+    ? "initialize"
+    : "argv";
 }
 
 /** A finished workflow's output file holds every agent's final entry and the
@@ -8193,6 +8308,18 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         }
         return;
       }
+      case "model_refusal_no_fallback": {
+        yield* emitRuntimeWarning(context, describeClaudeModelRefusalNoFallback(message), message, {
+          warningKind: "model-refusal",
+        });
+        return;
+      }
+      case "session_writes_lost": {
+        yield* emitRuntimeWarning(context, describeClaudeSessionWritesLost(message), message, {
+          warningKind: CLAUDE_SESSION_PERSISTENCE_WARNING_KIND,
+        });
+        return;
+      }
       // SDK bookkeeping with no user-facing activity. Notifications and
       // elicitations surface through the approval/user-input flows instead.
       case "commands_changed":
@@ -9821,6 +9948,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       // and is minted only once nothing is left to wait on before the query
       // starts, so a start that is cancelled cannot strand it.
       const guardFailure = claudeGuardFailure(launchVersion);
+      const mcpServersDelivery = claudeMcpServersDelivery(launchVersion, extraArgs);
       // `ask_user_to_run`: a command card the user runs from the chat.
       const commandRequests = input.commandRequests === true && !lockdown;
       // The device tools: simulators and emulators on this computer.
@@ -9914,6 +10042,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               }
             : {}),
         },
+        mcpServersDelivery,
         ...(apiModelId ? { model: apiModelId } : {}),
         pathToClaudeCodeExecutable: claudeBinaryPath,
         systemPrompt: {
@@ -9993,6 +10122,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         // and streams them into the collab tool item instead. Travels via the
         // control-protocol initConfig, so older CLIs just ignore it.
         forwardSubagentText: true,
+        // Periodic one-line progress summaries for running subagents, reusing
+        // each subagent's prompt cache. Travels via initConfig so older CLIs
+        // ignore it; `task_progress.summary` is already projected to task rows.
+        agentProgressSummaries: true,
         // Stop ends the current turn only; background agents and workflows
         // keep running and are stopped one at a time from their rows (the
         // agents panel, the runs list), through `stopBackgroundTask`.
@@ -10078,6 +10211,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         "claude.query.include_partial_messages": true,
         "claude.query.enable_file_checkpointing": true,
         "claude.query.prompt_suggestions": queryOptions.promptSuggestions === true,
+        "claude.query.mcp_servers_delivery": queryOptions.mcpServersDelivery ?? "argv",
         "claude.query.additional_directories": input.cwd ? [input.cwd] : [],
         "claude.query.setting_sources": [...CLAUDE_SETTING_SOURCES],
         "claude.query.settings_json": encodeJsonStringForDiagnostics(settings) ?? "",
@@ -10481,6 +10615,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       // Cleared before reloading so a change noted mid-reload marks the session again; a failed
       // reload marks it again too, so the next turn retries.
       context.extensionsStale = false;
+      context.mcpApps.readAtMs = 0;
       const reloads = [
         context.query.reloadPlugins?.bind(context.query),
         context.query.reloadSkills?.bind(context.query),
@@ -10490,6 +10625,13 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           try: () => reload(),
           catch: (cause) => toRequestError(input.threadId, "turn/reloadExtensions", cause),
         }).pipe(
+          Effect.timeoutOrElse({
+            duration: CLAUDE_EXTENSION_RELOAD_TIMEOUT,
+            orElse: () =>
+              Effect.fail(
+                toRequestError(input.threadId, "turn/reloadExtensions", "timed out reloading"),
+              ),
+          }),
           Effect.catch((error: { readonly message: string }) =>
             Effect.sync(() => {
               context.extensionsStale = true;
@@ -10503,6 +10645,43 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             ),
           ),
         );
+      }
+    }
+    if (context.mcpReconnectStale) {
+      context.mcpReconnectStale = false;
+      context.mcpApps.readAtMs = 0;
+      // Reconnect any external MCP server currently waiting on auth or failed (for example,
+      // after `claude mcp login` completed in Settings). Best-effort and bounded so an
+      // unrelated offline MCP server never blocks or retries across turns, even if a plugin
+      // or skill reload failed above.
+      const mcpServerStatus = context.query.mcpServerStatus?.bind(context.query);
+      const reconnectMcpServer = context.query.reconnectMcpServer?.bind(context.query);
+      if (mcpServerStatus !== undefined && reconnectMcpServer !== undefined) {
+        const status = yield* Effect.tryPromise(() => mcpServerStatus()).pipe(
+          Effect.timeoutOption(CLAUDE_MCP_TOOLS_READ_TIMEOUT),
+          Effect.orElseSucceed(() => Option.none()),
+        );
+        const toReconnect = Option.isSome(status)
+          ? claudeReconnectableMcpServerNames(status.value)
+          : [];
+        if (toReconnect.length > 0) {
+          yield* Effect.forEach(
+            toReconnect,
+            (serverName) =>
+              Effect.tryPromise(() => reconnectMcpServer(serverName)).pipe(
+                Effect.timeoutOption(CLAUDE_MCP_RECONNECT_TIMEOUT),
+                Effect.catch((cause) =>
+                  Effect.logDebug("claude adapter failed to reconnect MCP server in-session", {
+                    threadId: input.threadId,
+                    serverName,
+                    error: toMessage(cause, "MCP server reconnect failed"),
+                  }),
+                ),
+              ),
+            { concurrency: 4, discard: true },
+          );
+          context.mcpApps.readAtMs = 0;
+        }
       }
     }
 
@@ -10761,7 +10940,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
   // Marks every live session; each reloads before its next turn (see sendTurn).
   const noteExtensionsChanged: NonNullable<ClaudeAdapterShape["noteExtensionsChanged"]> = () =>
     Effect.sync(() => {
-      for (const context of sessions.values()) context.extensionsStale = true;
+      for (const context of sessions.values()) {
+        context.extensionsStale = true;
+        context.mcpReconnectStale = true;
+      }
     });
 
   const compactContext: NonNullable<ClaudeAdapterShape["compactContext"]> = Effect.fn(

@@ -6,6 +6,7 @@ import { resolveThreadWorkingCwd } from "@threadlines/shared/threadCwd";
 import {
   type ApprovalRequestId,
   type ChatAttachment,
+  PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   type ChatSkillReference,
   type CheckpointRef,
   type MessageSentFrom,
@@ -812,6 +813,8 @@ const make = Effect.gen(function* () {
        * again. Lost with the process, so a restart seeds the send.
        */
       readonly carriedBy?: string;
+      /** Earlier conversation attachments carried with a session-start seed. */
+      readonly carriedAttachments?: ReadonlyArray<ChatAttachment>;
     }
   >();
 
@@ -2231,6 +2234,9 @@ const make = Effect.gen(function* () {
             ? { moved: true as const }
             : { handoff: true as const }),
           carriedBy: handoffSession.createdAt,
+          ...(contextSeed.attachments !== undefined && contextSeed.attachments.length > 0
+            ? { carriedAttachments: contextSeed.attachments }
+            : {}),
         });
       }
       // Another agent than the one a move carried a session for.
@@ -3093,6 +3099,14 @@ const make = Effect.gen(function* () {
     const forkContextText = !nativeForkApplied
       ? (input.providerContext ?? owedForkContextText)
       : undefined;
+    const normalizedAttachments = [
+      ...(nativeForkApplied ? [] : (input.providerAttachments ?? [])),
+      ...(input.attachments ?? []),
+    ];
+    const remainingAttachmentSlots = Math.max(
+      0,
+      PROVIDER_SEND_TURN_MAX_ATTACHMENTS - normalizedAttachments.length,
+    );
     const builtSeed =
       owedCandidate === undefined || roomPaysHistory || owedCandidate.carriedBy !== undefined
         ? undefined
@@ -3103,6 +3117,7 @@ const make = Effect.gen(function* () {
               toProvider: owedCandidate.driverKind,
               excludeMessageId: input.messageId,
               ...(owedCandidate.cwd ? { cwd: owedCandidate.cwd } : {}),
+              maxAttachments: remainingAttachmentSlots,
               forParticipantId: input.participantId,
             })
             .pipe(Effect.map(Option.getOrUndefined));
@@ -3171,8 +3186,28 @@ const make = Effect.gen(function* () {
           : undefined),
       text: input.messageText,
     });
+    const rawContextAttachments = resumeSeed?.attachments ?? owedSeed?.carriedAttachments ?? [];
+    const normalizedAttachmentIds = new Set(
+      normalizedAttachments.map((attachment) => attachment.id),
+    );
+    const uniqueContextAttachments = rawContextAttachments.filter(
+      (attachment) => !normalizedAttachmentIds.has(attachment.id),
+    );
+    const contextAttachments =
+      remainingAttachmentSlots === 0
+        ? []
+        : uniqueContextAttachments.slice(-remainingAttachmentSlots);
+    const trimmedCarriedAttachmentCount =
+      resumeSeed === undefined && owedSeed?.carriedAttachments !== undefined
+        ? Math.max(0, uniqueContextAttachments.length - contextAttachments.length)
+        : 0;
+    const trimmedCarriedAttachmentsNote =
+      trimmedCarriedAttachmentCount > 0
+        ? `(${trimmedCarriedAttachmentCount} earlier attachment${trimmedCarriedAttachmentCount === 1 ? "" : "s"} could not be attached because this message reached the ${PROVIDER_SEND_TURN_MAX_ATTACHMENTS}-attachment limit.)`
+        : undefined;
     const providerContext = [
       resumeContextText,
+      trimmedCarriedAttachmentsNote,
       forkContextText,
       roomCatchUp?.note,
       leadContext,
@@ -3195,10 +3230,6 @@ const make = Effect.gen(function* () {
     // text; never for an agent's, another thread's or automation's.
     const typedText =
       sentMessage?.composer === "typed" ? toNonEmptyProviderInput(input.messageText) : undefined;
-    const normalizedAttachments = [
-      ...(nativeForkApplied ? [] : (input.providerAttachments ?? [])),
-      ...(input.attachments ?? []),
-    ];
     const participant =
       input.participantId === null
         ? undefined
@@ -3279,12 +3310,14 @@ const make = Effect.gen(function* () {
       /** It goes with more than its words: one-time context a resend wouldn't carry. */
       carriesMore:
         providerContext.length > 0 ||
-        (!nativeForkApplied && input.providerAttachments !== undefined),
+        (!nativeForkApplied && input.providerAttachments !== undefined) ||
+        contextAttachments.length > 0,
       request: {
         threadId: sessionKey,
         messageId: input.providerMessageId ?? input.messageId,
         ...(normalizedInput ? { input: normalizedInput } : {}),
         ...(normalizedAttachments.length > 0 ? { attachments: normalizedAttachments } : {}),
+        ...(contextAttachments.length > 0 ? { contextAttachments } : {}),
         ...(input.skills !== undefined && input.skills.length > 0 ? { skills: input.skills } : {}),
         ...(typedText !== undefined
           ? {
@@ -5525,11 +5558,14 @@ const make = Effect.gen(function* () {
         }),
       ),
     );
+    const goalContextAttachments =
+      builtSeed?.attachments ?? owedCandidate?.carriedAttachments ?? [];
     const result = yield* dispatchManagedGoalTurn({
       threadId: goalHolderSessionKey,
       interactionMode: thread.interactionMode,
       modelSelection: goalModelSelection,
       ...(context !== undefined ? { context } : {}),
+      ...(goalContextAttachments.length > 0 ? { contextAttachments: goalContextAttachments } : {}),
     }).pipe(
       Effect.catchCause((cause) =>
         Cause.hasInterruptsOnly(cause)
@@ -5559,7 +5595,11 @@ const make = Effect.gen(function* () {
       yield* checkpointHandover.clearPreTurn(threadId);
       return;
     }
-    if (owedCandidate !== undefined && builtSeed !== undefined) {
+    if (
+      result.undelivered !== true &&
+      owedCandidate !== undefined &&
+      (builtSeed !== undefined || owedCandidate.carriedBy !== undefined)
+    ) {
       owedHistorySeeds.delete(goalHolderSessionKey);
       if (activeSession !== undefined) {
         yield* providerService

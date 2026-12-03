@@ -88,6 +88,7 @@ import {
 import { type EventNdjsonLogger } from "./EventNdjsonLogger.ts";
 import { ProviderEventLoggers } from "./ProviderEventLoggers.ts";
 import { withDeviceNoteInFront } from "../deviceNote.ts";
+import { withMergedContextAttachments } from "../contextAttachments.ts";
 import { makeTurnLatencyTracker, type TurnLatencySample } from "../turnLatency.ts";
 import { type EarlySessionEndReason, makeEarlySessionLedger } from "../earlySessions.ts";
 import {
@@ -2295,8 +2296,16 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         managedEntryBeforeSend.turnLastTokensSum = 0;
         managedEntryBeforeSend.turnPeakUsedTokens = 0;
       }
+      const normalizedTurnInput =
+        routed.adapter.defersContextAttachments === true
+          ? input
+          : withMergedContextAttachments(input);
       const turn = yield* routed.adapter
-        .sendTurn(routed.adapter.sendsDeviceNote === true ? input : withDeviceNoteInFront(input))
+        .sendTurn(
+          routed.adapter.sendsDeviceNote === true
+            ? normalizedTurnInput
+            : withDeviceNoteInFront(normalizedTurnInput),
+        )
         .pipe(
           Effect.onError(() =>
             Effect.sync(() => {
@@ -3520,16 +3529,22 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
       const runningEntry = { instanceId: routed.instanceId, turnId: null as TurnId | null };
       managedTurnRunning.set(routed.threadId, runningEntry);
 
+      const goalTurnInput: ProviderSendTurnInput = {
+        threadId: routed.threadId,
+        input: promptText,
+        attachments: [],
+        ...(input.contextAttachments !== undefined && input.contextAttachments.length > 0
+          ? { contextAttachments: input.contextAttachments }
+          : {}),
+        ...(input.interactionMode !== undefined ? { interactionMode: input.interactionMode } : {}),
+        ...(input.modelSelection !== undefined ? { modelSelection: input.modelSelection } : {}),
+      };
       const turn = yield* routed.adapter
-        .sendTurn({
-          threadId: routed.threadId,
-          input: promptText,
-          attachments: [],
-          ...(input.interactionMode !== undefined
-            ? { interactionMode: input.interactionMode }
-            : {}),
-          ...(input.modelSelection !== undefined ? { modelSelection: input.modelSelection } : {}),
-        })
+        .sendTurn(
+          routed.adapter.defersContextAttachments === true
+            ? goalTurnInput
+            : withMergedContextAttachments(goalTurnInput),
+        )
         .pipe(
           Effect.tapError((error) =>
             Effect.gen(function* () {
@@ -3604,7 +3619,11 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
             }),
           ),
         );
-      return { dispatched: true, turnId: turn.turnId };
+      return {
+        dispatched: true,
+        turnId: turn.turnId,
+        ...(turn.undelivered === true ? { undelivered: true as const } : {}),
+      };
     });
 
   const respondToRequest: ProviderServiceShape["respondToRequest"] = Effect.fn("respondToRequest")(

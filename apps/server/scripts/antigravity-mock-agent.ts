@@ -219,7 +219,7 @@ const program = Effect.gen(function* () {
   yield* agent.handleInitialize(() =>
     Effect.succeed({
       protocolVersion: 1,
-      agentInfo: { name: "agy", title: "Antigravity", version: "1.5.14" },
+      agentInfo: { name: "agy", title: "Antigravity", version: "1.5.23" },
       agentCapabilities: {
         loadSession: true,
         sessionCapabilities:

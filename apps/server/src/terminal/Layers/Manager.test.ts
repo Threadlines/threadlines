@@ -2499,6 +2499,88 @@ it.layer(NodeServices.layer, { excludeTestServices: true })("TerminalManager", (
     }),
   );
 
+  it.effect("inserts a multi-line PowerShell command via PSReadLine without running it", () =>
+    Effect.gen(function* () {
+      const { manager, ptyAdapter, getEvents } = yield* createManager(50, {
+        platform: "win32",
+        shellResolver: () => "pwsh.exe",
+        subprocessChecker: () => Effect.succeed(false),
+        subprocessPollIntervalMs: 20,
+      });
+      const updates = yield* collectRunUpdates(manager);
+      const types = Ref.get(updates).pipe(Effect.map((list) => list.map((update) => update.type)));
+      const command = "cd C:\\repo\ngit push -u origin feat";
+      yield* manager.startCommandRun(
+        commandRunInput({ mode: "insert", dialect: "powershell", command }),
+      );
+
+      const spawn = ptyAdapter.spawnInputs[0];
+      expect(spawn?.args?.slice(0, 3)).toEqual(["-NoLogo", "-NoExit", "-Command"]);
+      expect(spawn?.args?.[3]).toContain("Set-PSReadLineKeyHandler");
+      expect(spawn?.args?.[3]).not.toContain('"');
+      expect(spawn?.env).toMatchObject({
+        THREADLINES_RUN_COMMAND: command,
+        THREADLINES_RUN_ID: "run-1",
+      });
+
+      const pty = ptyAdapter.processes[0]!;
+      // When F12 is already bound in the user's profile, the wrapper picks an
+      // unbound key (e.g. F11) and reports it in the ready marker.
+      pty.emitData("\u001b]6973;run-1;ready:F11\u0007\u001b]633;D\u0007PS C:\\repo> ");
+      yield* waitFor(Effect.sync(() => pty.writes.length === 1));
+      expect(pty.writes).toEqual(["\u001b[23~"]);
+      yield* waitFor(types.pipe(Effect.map((list) => list.includes("waiting"))));
+
+      const openSnap = yield* manager.open(openInput({ terminalId: "terminal-run" }));
+      expect(openSnap.history).toBe("PS C:\\repo> ");
+
+      pty.emitData("cd C:\\repo\r\n>> git push -u origin feat");
+      yield* manager.write({ threadId: "thread-1", terminalId: "terminal-run", data: "\r" });
+      yield* waitFor(types.pipe(Effect.map((list) => list.includes("running"))));
+      const activity = (yield* getEvents).findLast(
+        (event) => event.type === "activity" && event.hasRunningSubprocess,
+      );
+      expect(activity).toMatchObject({ command: "cd C:\\repo git push -u origin feat" });
+
+      pty.emitData(
+        "\r\nbranch 'feat' set up to track 'origin/feat'.\r\n\u001b]633;D\u0007PS C:\\repo> ",
+      );
+      yield* waitFor(types.pipe(Effect.map((list) => list.includes("finished"))));
+      expect((yield* Ref.get(updates)).at(-1)).toMatchObject({
+        type: "finished",
+        exitCode: null,
+        output: expect.stringContaining("branch 'feat' set up to track 'origin/feat'."),
+      });
+    }),
+  );
+
+  it.effect("refuses a multi-line PowerShell insert if PSReadLine did not arm", () =>
+    Effect.gen(function* () {
+      const { manager, ptyAdapter } = yield* createManager(50, {
+        platform: "win32",
+        shellResolver: () => "pwsh.exe",
+      });
+      const updates = yield* collectRunUpdates(manager);
+      yield* manager.startCommandRun(
+        commandRunInput({
+          mode: "insert",
+          dialect: "powershell",
+          command: "cd C:\\repo\ngit push",
+        }),
+      );
+      const pty = ptyAdapter.processes[0]!;
+      pty.emitData("\u001b]633;D\u0007PS C:\\repo> ");
+      yield* waitFor(
+        Ref.get(updates).pipe(Effect.map((list) => list.some((u) => u.type === "failed"))),
+      );
+      expect(pty.writes).toEqual([]);
+      expect((yield* Ref.get(updates)).at(-1)).toMatchObject({
+        type: "failed",
+        error: "This terminal can't take a pasted command with more than one line.",
+      });
+    }),
+  );
+
   const runFinished = (updates: Ref.Ref<ReadonlyArray<TerminalCommandRunUpdate>>, runId: string) =>
     waitFor(
       Ref.get(updates).pipe(

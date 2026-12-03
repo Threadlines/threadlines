@@ -8,21 +8,31 @@
  *
  * @module provider/Drivers/AntigravityDriver
  */
-import { join } from "node:path";
+import { existsSync } from "node:fs";
+import * as fs from "node:fs/promises";
+import { join, resolve as resolvePath } from "node:path";
 
 import * as Clock from "effect/Clock";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
+import * as Result from "effect/Result";
 import { HttpClient } from "effect/http";
-import { ChildProcessSpawner } from "effect/process";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import { hideWindowsConsole } from "@threadlines/shared/childProcess";
+
+import { planCliSpawn } from "../../cliSpawn.ts";
+import { spawnAndCollect } from "../providerSnapshot.ts";
 
 import { ServerConfig } from "../../config.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import {
   ANTIGRAVITY_DRIVER_KIND,
   ANTIGRAVITY_PRESENTATION,
+  isLegacyAntigravityServerPath,
   makeAntigravityDescriptor,
+  meetsAntigravityMinimum,
   validateAntigravityRuntime,
 } from "../acp/AntigravityAcpSupport.ts";
 import { type AcpProviderDriverEnv, makeAcpProviderDriver } from "../acp/AcpProviderDriver.ts";
@@ -48,7 +58,7 @@ import {
   antigravitySignInConfig,
   writeAntigravityProfileSettings,
 } from "../antigravity/AntigravitySignInMethod.ts";
-import { makeLaunchGate } from "../managedRuntime/LaunchGate.ts";
+import { holdLaunchGate, makeLaunchGate } from "../managedRuntime/LaunchGate.ts";
 import {
   mergeProviderInstanceEnvironment,
   providerInstanceEnvironmentKey,
@@ -57,7 +67,11 @@ import {
   type AntigravityRuntime,
   makeAntigravityRuntime,
 } from "../antigravity/AntigravityRuntime.ts";
-import { makeAntigravityUsageReader } from "../antigravity/AntigravityUsage.ts";
+import {
+  makeAntigravityCliUsageRunner,
+  makeAntigravityUsageReader,
+  UsageRequestError,
+} from "../antigravity/AntigravityUsage.ts";
 import { ProviderDriverError } from "../Errors.ts";
 import type { ProviderDriver } from "../ProviderDriver.ts";
 import { AntigravitySettings } from "@threadlines/contracts";
@@ -151,12 +165,80 @@ export const AntigravityDriver: ProviderDriver<AntigravitySettings, AntigravityD
       // process starts from a descriptor that ignores the gate.
       const gate = makeLaunchGate();
       const fingerprint = antigravityCredentialFingerprint(signIn);
-      // Plan limits and email, for a Google sign-in (AntigravityUsage.ts).
+      const serverSettings = yield* ServerSettingsService;
+      const commandSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const mergedEnvironment = mergeProviderInstanceEnvironment(input.environment);
+      let currentBinaryPath = input.config.binaryPath.trim();
+      let checkedCustomBinary: { readonly tag: string; readonly supported: boolean } | undefined;
+      const checkCustomBinaryMinimum = (binaryPath: string) =>
+        Effect.gen(function* () {
+          const stat = yield* Effect.promise(() => fs.stat(binaryPath).catch(() => undefined));
+          if (stat === undefined) return false;
+          const tag = `${resolvePath(binaryPath)}:${stat.size}:${Math.trunc(stat.mtimeMs)}`;
+          if (checkedCustomBinary?.tag === tag) return checkedCustomBinary.supported;
+          const plan = planCliSpawn(binaryPath, ["--version"], mergedEnvironment);
+          const result = yield* spawnAndCollect(
+            binaryPath,
+            ChildProcess.make(
+              plan.command,
+              [...plan.args],
+              hideWindowsConsole({
+                ...plan.options,
+                env: mergedEnvironment,
+                stdin: "ignore",
+              }),
+            ),
+          ).pipe(
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, commandSpawner),
+            Effect.timeoutOption(Duration.seconds(5)),
+            Effect.result,
+          );
+          const supported =
+            Result.isSuccess(result) &&
+            Option.isSome(result.success) &&
+            result.success.value.code === 0 &&
+            meetsAntigravityMinimum(result.success.value.stdout.trim()) === true;
+          checkedCustomBinary = { tag, supported };
+          return supported;
+        });
+      const resolveUsageExecutable = Effect.gen(function* () {
+        yield* holdLaunchGate(gate, () => new UsageRequestError({ reason: "auth busy" }));
+        if (currentBinaryPath) {
+          if (
+            isLegacyAntigravityServerPath(currentBinaryPath) ||
+            !existsSync(currentBinaryPath) ||
+            !(yield* checkCustomBinaryMinimum(currentBinaryPath))
+          ) {
+            return yield* Effect.fail(new UsageRequestError({ reason: "not installed" }));
+          }
+          return currentBinaryPath;
+        }
+        if (!runtime) {
+          return yield* Effect.fail(new UsageRequestError({ reason: "not installed" }));
+        }
+        const leased = yield* runtime.acquire.pipe(
+          Effect.mapError(() => new UsageRequestError({ reason: "not installed" })),
+        );
+        if (leased.kind !== "cli" || meetsAntigravityMinimum(leased.version) !== true) {
+          return yield* Effect.fail(new UsageRequestError({ reason: "not installed" }));
+        }
+        return leased.executable;
+      });
+      // Plan limits via `agy usage --json`, banked resets, and email for a Google sign-in.
       const usage = yield* makeAntigravityUsageReader({
         profileDir: paths.profileDir,
         method: signIn.method,
         fingerprint,
         ...(signIn.project ? { project: signIn.project } : {}),
+        gate,
+        runCliUsage: makeAntigravityCliUsageRunner({
+          resolveExecutable: resolveUsageExecutable,
+          tempRoot: paths.tempRoot,
+          baseEnvironment: mergedEnvironment,
+          signIn,
+          commandSpawner,
+        }),
       });
       const descriptor = makeAntigravityDescriptor({
         paths,
@@ -166,10 +248,10 @@ export const AntigravityDriver: ProviderDriver<AntigravitySettings, AntigravityD
         signIn,
         skillsCwd: serverConfig.cwd,
         usage,
+        onBinaryPath: (nextPath) => {
+          currentBinaryPath = nextPath.trim();
+        },
       });
-      const serverSettings = yield* ServerSettingsService;
-      const commandSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const fileSystem = yield* FileSystem.FileSystem;
       const instance = yield* makeAcpProviderDriver(descriptor, {
         promptSuggestions: ({ settings: effectiveSettings, environment, getSnapshot }) => {
           const isAllowed = (targetModelName: string | undefined) =>
@@ -237,8 +319,8 @@ export const AntigravityDriver: ProviderDriver<AntigravitySettings, AntigravityD
           signIn,
         }),
         settings: { ...input.config, enabled: input.enabled },
-        environment: mergeProviderInstanceEnvironment(input.environment),
-        childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
+        environment: mergedEnvironment,
+        childProcessSpawner: commandSpawner,
         profileDir: paths.profileDir,
         gate,
         // Built per run: the drain stops sessions on every poll.

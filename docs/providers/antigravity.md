@@ -5,11 +5,12 @@ mode (`agy acp`), and downloads and checks the CLI for you (`Install` on the Ant
 `Settings -> Providers`), so there is nothing to install by hand. Each Antigravity account in
 Threadlines has its own profile, separate from your own `~/.gemini`.
 
-Threadlines needs Antigravity 1.5.14 or newer, for the managed copy and for one you point it at
-(`Binary path`). That version is the first that delivers what the agent does after a turn ends,
-honors attached file contents, and closes a Windows flaw where a network path in a file mention
-could send your Windows credentials to another computer. An older custom `agy` is refused with a
-message saying so; run `agy update`, or clear the path to use the copy Threadlines installs.
+Threadlines needs Antigravity 1.5.23 or newer, for the managed copy and for one you point it at
+(`Binary path`). That version includes background wake-up delivery (1.5.10), attached file
+handling (1.5.13), the Windows UNC-path security fix (1.5.14), `agy usage --json` for official
+quota checks without starting a conversation (1.5.22), and ACP `session/fork` plus `-32002`
+unknown-session errors (1.5.23). An older custom `agy` is refused with a message saying so; run
+`agy update`, or clear the path to use the copy Threadlines installs.
 
 ## Updates
 
@@ -379,33 +380,35 @@ When a limit stops a chat and Antigravity doesn't say when it resets, the reset 
 these numbers, so Continue at reset still works. The row also shows the signed-in
 Google account's email (blurred until you show it).
 
-The numbers come from Google, not from Antigravity: Threadlines asks Google's Cloud Code service
-(`retrieveUserQuotaSummary`, the call Google's own Antigravity apps make) with the sign-in
-Antigravity saved in this account's profile, using Antigravity's client User-Agent (Cloud Code
-gates quota responses on it). When Google includes `bankedResets` in that summary, Threadlines
-surfaces them on the Antigravity row in Settings, its Usage tab, the ring beside the send button,
-and on matching model-limit notices above the composer. Claiming one sends
-`claimBankedQuotaReset` to the same Cloud Code host with a stable `requestId` for retry safety and
-updates the usage snapshot from the response; banked resets locked below Google's usage threshold
-stay visible as banked and unavailable until enough quota is used. Google doesn't publish this API,
-so it can change or stop answering; the row then says it couldn't read the limits and keeps the last
-numbers.
+Quota windows come from Antigravity's own `agy usage --json` command (Antigravity 1.5.22+), run in a
+private temporary home holding copies of that account's `antigravity-oauth-token` and
+`settings.json` so it never touches your own `~/.gemini` or collides with a running `agy acp`
+session. When `agy usage --json` renews an expired Google access token, Threadlines saves the
+fresher token back to the account's profile atomically only if the sign-in on disk has not changed.
+
+Banked quota resets (`bankedResets`) and claiming them (`claimBankedQuotaReset`) still use Google's
+Cloud Code service (`daily-cloudcode-pa.googleapis.com` / `cloudcode-pa.googleapis.com`). When
+Google includes `bankedResets`, Threadlines surfaces them on the Antigravity row in Settings, its
+Usage tab, the ring beside the send button, and on matching model-limit notices above the composer.
+Claiming one sends `claimBankedQuotaReset` with a stable `requestId` for retry safety and updates
+the usage snapshot from the response; banked resets locked below Google's usage threshold stay
+visible as banked and unavailable until enough quota is used. Because the Cloud Code banked-reset
+lookup is best-effort and fails soft, an outage or change there never breaks the quota numbers from
+`agy usage --json`.
 
 When the numbers can be stale:
 
 - They are read when the provider status refreshes and after Antigravity starts a session or
-  finishes a prompt (at most every two minutes unless the CLI renewed the token). When one of
-  Google's two hosts doesn't answer, the rows only it gave stay from the last read, with their age.
-- Threadlines never renews the sign-in itself. Antigravity renews it while it runs, so after an
-  hour or so without a chat the saved sign-in lapses. The last numbers stay, with their age, and a
-  line says to start a chat to refresh them; starting a chat triggers a fresh read as soon as
-  Antigravity renews the token on disk.
+  finishes a prompt (at most every two minutes unless the sign-in token changed).
+- If `agy usage --json` cannot renew an expired sign-in or fails to run, the last numbers stay with
+  their age and a line says the limits could not be refreshed.
 - A Gemini API key or Vertex AI bills per request and has no plan to meter, even if an earlier
   Google sign-in is still in the profile.
 
-Requests go only to `daily-cloudcode-pa.googleapis.com`, `cloudcode-pa.googleapis.com` and, for the
-email when the sign-in doesn't carry it, `www.googleapis.com`. Redirects are refused, so the
-sign-in can't be carried anywhere else. The code is `apps/server/src/provider/antigravity/AntigravityUsage.ts`.
+HTTP requests (banked resets and, when the token file omits it, the email from `www.googleapis.com`)
+go only to `daily-cloudcode-pa.googleapis.com`, `cloudcode-pa.googleapis.com`, and
+`www.googleapis.com`. Redirects are refused, so the sign-in can't be carried anywhere else. The code
+is `apps/server/src/provider/antigravity/AntigravityUsage.ts`.
 
 ### Per-Use Billing
 

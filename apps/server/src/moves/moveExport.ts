@@ -339,7 +339,13 @@ export function exportThreadHistory(
       createdAt: message.createdAt,
     }));
   const activities = thread.activities
-    .filter((activity) => activity.tone === "tool" && activity.sideTurnId === undefined)
+    .filter(
+      (activity) =>
+        activity.tone === "tool" &&
+        activity.sideTurnId === undefined &&
+        activity.kind !== "tool.output.updated" &&
+        activity.kind !== "tool.progress",
+    )
     .slice(-MOVE_MAX_ACTIVITIES)
     .map((activity) => {
       const payloadSize = JSON.stringify(activity.payload ?? null)?.length ?? 0;
@@ -348,12 +354,123 @@ export function exportThreadHistory(
         tone: activity.tone,
         kind: activity.kind,
         summary: activity.summary,
-        payload: payloadSize > MOVE_MAX_ACTIVITY_PAYLOAD_CHARS ? {} : activity.payload,
+        payload:
+          payloadSize > MOVE_MAX_ACTIVITY_PAYLOAD_CHARS
+            ? trimMoveActivityPayload(activity.payload)
+            : activity.payload,
         turnId: null,
         createdAt: activity.createdAt,
       } satisfies OrchestrationThreadActivity;
     });
   return { messages, activities };
+}
+
+/**
+ * Keeps a tool activity's identifying metadata and a compact snippet when its
+ * raw payload exceeds MOVE_MAX_ACTIVITY_PAYLOAD_CHARS, instead of wiping the
+ * whole payload to `{}`.
+ */
+function trimMoveActivityPayload(payload: unknown): unknown {
+  if (payload === null || typeof payload !== "object" || Array.isArray(payload)) {
+    return {};
+  }
+  const record = payload as Record<string, unknown>;
+  const clip = (value: unknown, limit: number): string | undefined => {
+    if (typeof value !== "string") return undefined;
+    const trimmed = value.trim();
+    if (trimmed.length === 0) return undefined;
+    return trimmed.length <= limit ? trimmed : `${trimmed.slice(0, limit)}...`;
+  };
+  const base: Record<string, unknown> = {};
+  for (const key of ["itemType", "toolCallId", "status", "title"] as const) {
+    const value = clip(record[key], 256);
+    if (value !== undefined) base[key] = value;
+  }
+  const detail = clip(record.detail, 2_000);
+  if (detail !== undefined) base.detail = detail;
+  if (typeof record.exitCode === "number") base.exitCode = record.exitCode;
+
+  const rawData =
+    record.data !== null && typeof record.data === "object" && !Array.isArray(record.data)
+      ? (record.data as Record<string, unknown>)
+      : undefined;
+  if (rawData !== undefined) {
+    const compactData: Record<string, unknown> = {};
+    const rawItem =
+      rawData.item !== null && typeof rawData.item === "object" && !Array.isArray(rawData.item)
+        ? (rawData.item as Record<string, unknown>)
+        : undefined;
+    const command = clip(rawData.command, 2_000) ?? clip(rawItem?.command, 2_000);
+    if (command !== undefined) compactData.command = command;
+    const exitCode =
+      typeof rawData.exitCode === "number"
+        ? rawData.exitCode
+        : typeof rawData.exit_code === "number"
+          ? rawData.exit_code
+          : typeof rawItem?.exitCode === "number"
+            ? rawItem.exitCode
+            : typeof rawItem?.exit_code === "number"
+              ? rawItem.exit_code
+              : rawData.rawOutput !== null &&
+                  typeof rawData.rawOutput === "object" &&
+                  typeof (rawData.rawOutput as Record<string, unknown>).exit_code === "number"
+                ? ((rawData.rawOutput as Record<string, unknown>).exit_code as number)
+                : undefined;
+    if (exitCode !== undefined) compactData.exitCode = exitCode;
+    if (Array.isArray(rawData.files)) {
+      compactData.files = rawData.files.slice(0, 50);
+    }
+    const outputExcerpt = extractTrimmedToolOutput(rawData, 2_000);
+    if (outputExcerpt !== undefined) {
+      compactData.outputExcerpt = outputExcerpt;
+    }
+    if (Object.keys(compactData).length > 0) {
+      const candidate = { ...base, data: compactData };
+      if ((JSON.stringify(candidate)?.length ?? 0) <= MOVE_MAX_ACTIVITY_PAYLOAD_CHARS) {
+        return candidate;
+      }
+    }
+  }
+  return (JSON.stringify(base)?.length ?? 0) <= MOVE_MAX_ACTIVITY_PAYLOAD_CHARS ? base : {};
+}
+
+function extractTrimmedToolOutput(
+  data: Record<string, unknown>,
+  limit: number,
+): string | undefined {
+  const clipTail = (text: string) => {
+    const trimmed = text.trim();
+    if (trimmed.length === 0) return undefined;
+    return trimmed.length <= limit ? trimmed : `...${trimmed.slice(trimmed.length - limit)}`;
+  };
+  if (typeof data.output === "string") return clipTail(data.output);
+  if (typeof data.rawOutput === "string") return clipTail(data.rawOutput);
+  if (data.item !== null && typeof data.item === "object" && !Array.isArray(data.item)) {
+    const item = data.item as Record<string, unknown>;
+    if (typeof item.aggregatedOutput === "string") return clipTail(item.aggregatedOutput);
+    if (typeof item.output === "string") return clipTail(item.output);
+  }
+  if (data.rawOutput !== null && typeof data.rawOutput === "object") {
+    const rawOut = data.rawOutput as Record<string, unknown>;
+    if (typeof rawOut.output === "string") return clipTail(rawOut.output);
+    if (typeof rawOut.stdout === "string") return clipTail(rawOut.stdout);
+  }
+  if (Array.isArray(data.content)) {
+    const parts: string[] = [];
+    for (const item of data.content) {
+      if (item === null || typeof item !== "object") continue;
+      const entry = item as Record<string, unknown>;
+      const nested =
+        entry.content !== null && typeof entry.content === "object"
+          ? (entry.content as Record<string, unknown>)
+          : entry;
+      if (typeof nested.text === "string" && nested.text.trim().length > 0) {
+        parts.push(nested.text.trim());
+      }
+    }
+    if (parts.length > 0) return clipTail(parts.join("\n"));
+  }
+  return undefined;
 }
 
 /**

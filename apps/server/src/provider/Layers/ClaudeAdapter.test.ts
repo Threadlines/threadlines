@@ -250,8 +250,17 @@ class FakeClaudeQuery implements AsyncIterable<SDKMessage> {
   /** What `mcpServerStatus()` answers, as a test sets it. */
   public mcpStatus: unknown = [];
   public readonly mcpCalls: Array<unknown> = [];
+  public readonly reconnectMcpServerCalls: Array<string> = [];
+  public failingReconnectServers = new Set<string>();
 
   readonly mcpServerStatus = async (): Promise<unknown> => this.mcpStatus;
+
+  readonly reconnectMcpServer = async (serverName: string): Promise<void> => {
+    this.reconnectMcpServerCalls.push(serverName);
+    if (this.failingReconnectServers.has(serverName)) {
+      throw new Error(`reconnect failed for ${serverName}`);
+    }
+  };
 
   readonly request = async (request: unknown): Promise<unknown> => {
     this.mcpCalls.push(request);
@@ -9060,6 +9069,69 @@ describe("ClaudeAdapterLive", () => {
     );
   });
 
+  it.effect("surfaces session_writes_lost and model_refusal_no_fallback system warnings", () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+
+      const runtimeEventsFiber = yield* Stream.take(adapter.streamEvents, 7).pipe(
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+
+      yield* adapter.startSession({
+        threadId: THREAD_ID,
+        provider: ProviderDriverKind.make("claudeAgent"),
+        runtimeMode: "full-access",
+      });
+
+      harness.query.emit({
+        type: "system",
+        subtype: "session_writes_lost",
+        error_code: "ENOSPC",
+        lost: ["transcript"],
+        transcript_session_ids: ["sdk-session-disk-full"],
+        session_id: "sdk-session-disk-full",
+        uuid: "writes-lost-1",
+      } as unknown as SDKMessage);
+      harness.query.emit({
+        type: "system",
+        subtype: "session_writes_lost",
+        error_code: "EDQUOT",
+        lost: ["global_config"],
+        session_id: "sdk-session-disk-full",
+        uuid: "writes-lost-2",
+      } as unknown as SDKMessage);
+      harness.query.emit({
+        type: "system",
+        subtype: "model_refusal_no_fallback",
+        original_model: "claude-opus-5-5",
+        request_id: "req_123",
+        api_refusal_category: "policy",
+        api_refusal_explanation: "Request declined by model safety policy.",
+        content: "I cannot assist with that.",
+        session_id: "sdk-session-disk-full",
+        uuid: "refusal-1",
+      } as unknown as SDKMessage);
+      harness.query.finish();
+
+      const runtimeEvents = Array.from(yield* Fiber.join(runtimeEventsFiber));
+      const warnings = runtimeEvents.filter((event) => event.type === "runtime.warning");
+      assert.equal(warnings.length, 3);
+      assert.equal(warnings[0]?.payload.warningKind, "session-persistence");
+      assert.include(warnings[0]?.payload.message ?? "", "disk is full");
+      assert.include(warnings[0]?.payload.message ?? "", "session transcript");
+      assert.equal(warnings[1]?.payload.warningKind, "session-persistence");
+      assert.include(warnings[1]?.payload.message ?? "", "disk quota is exceeded");
+      assert.include(warnings[1]?.payload.message ?? "", "configuration");
+      assert.equal(warnings[2]?.payload.warningKind, "model-refusal");
+      assert.equal(warnings[2]?.payload.message, "Request declined by model safety policy.");
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
+
   it.effect("surfaces Claude transcript-write informational warnings", () => {
     const harness = makeHarness();
     return Effect.gen(function* () {
@@ -10794,6 +10866,69 @@ describe("ClaudeAdapterLive", () => {
     });
   });
 
+  it.effect(
+    "delivers MCP servers over initialize only on Claude Code 2.1.326+ and enables agentProgressSummaries on normal sessions",
+    () => {
+      const inspectLaunch = (
+        launchCliVersion: string | undefined,
+        options?: { readonly lockdown?: "side-review"; readonly launchArgs?: string },
+      ) => {
+        const harness = makeHarness({
+          ...(options?.launchArgs ? { claudeConfig: { launchArgs: options.launchArgs } } : {}),
+          readLaunchVersion: () => Effect.succeed(launchCliVersion),
+        });
+        return Effect.gen(function* () {
+          const adapter = yield* ClaudeAdapter;
+          yield* adapter.startSession({
+            threadId: RESUME_THREAD_ID,
+            provider: ProviderDriverKind.make("claudeAgent"),
+            cwd: "/tmp/project",
+            ...(options?.lockdown ? { lockdown: options.lockdown } : {}),
+            runtimeMode: "full-access",
+          });
+          const queryOptions = harness.getLastCreateQueryInput()!.options;
+          return {
+            mcpServersDelivery: queryOptions.mcpServersDelivery,
+            agentProgressSummaries: queryOptions.agentProgressSummaries,
+          };
+        }).pipe(
+          Effect.provideService(Random.Random, makeDeterministicRandomService()),
+          Effect.provide(harness.layer),
+          Effect.orDie,
+        );
+      };
+      return Effect.gen(function* () {
+        assert.deepEqual(yield* inspectLaunch(undefined), {
+          mcpServersDelivery: "argv",
+          agentProgressSummaries: true,
+        });
+        assert.deepEqual(yield* inspectLaunch("2.1.325"), {
+          mcpServersDelivery: "argv",
+          agentProgressSummaries: true,
+        });
+        assert.deepEqual(yield* inspectLaunch("2.1.326"), {
+          mcpServersDelivery: "initialize",
+          agentProgressSummaries: true,
+        });
+        assert.deepEqual(
+          yield* inspectLaunch("2.1.335", { launchArgs: "--sdk-url https://example.test" }),
+          {
+            mcpServersDelivery: "argv",
+            agentProgressSummaries: true,
+          },
+        );
+        assert.deepEqual(yield* inspectLaunch("2.1.325", { lockdown: "side-review" }), {
+          mcpServersDelivery: "argv",
+          agentProgressSummaries: undefined,
+        });
+        assert.deepEqual(yield* inspectLaunch("2.1.335", { lockdown: "side-review" }), {
+          mcpServersDelivery: "initialize",
+          agentProgressSummaries: undefined,
+        });
+      });
+    },
+  );
+
   it.effect("refuses its own check-backs and goals while outside work marks the agent", () => {
     const harness = makeHarness();
     return Effect.gen(function* () {
@@ -11361,6 +11496,48 @@ describe("ClaudeAdapterLive", () => {
           "plugins",
           "skills",
         ]);
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    },
+  );
+
+  it.effect(
+    "reconnects external failed or needs-auth MCP servers once on the next turn after noteExtensionsChanged",
+    () => {
+      const harness = makeHarness();
+      harness.query.mcpStatus = [
+        { name: "linear", status: "needs-auth" },
+        { name: "sentry", status: "failed" },
+        { name: "github", status: "connected" },
+        { name: "disabled-one", status: "disabled" },
+        { name: "threadlines_browser", status: "failed" },
+      ];
+      harness.query.failingReconnectServers.add("sentry");
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        const session = yield* adapter.startSession({
+          threadId: THREAD_ID,
+          provider: ProviderDriverKind.make("claudeAgent"),
+          runtimeMode: "full-access",
+        });
+        const send = (input: string) =>
+          adapter.sendTurn({ threadId: session.threadId, input, attachments: [] });
+
+        yield* send("first turn");
+        assert.deepEqual(harness.query.reconnectMcpServerCalls, []);
+
+        yield* adapter.noteExtensionsChanged!();
+        harness.query.failNextPluginReload = true;
+        yield* send("after oauth login");
+        assert.deepEqual(harness.query.reconnectMcpServerCalls.toSorted(), ["linear", "sentry"]);
+
+        // Neither a failing external MCP reconnect nor a failed plugin reload re-arms MCP
+        // reconnects on subsequent turns (while plugin/skill reload still retries).
+        yield* send("follow-up turn");
+        assert.deepEqual(harness.query.reconnectMcpServerCalls.toSorted(), ["linear", "sentry"]);
+        assert.deepEqual(harness.query.reloadCalls, ["plugins", "skills", "plugins", "skills"]);
       }).pipe(
         Effect.provideService(Random.Random, makeDeterministicRandomService()),
         Effect.provide(harness.layer),
