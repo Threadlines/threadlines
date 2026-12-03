@@ -75,6 +75,7 @@ import type * as EffectAcpErrors from "effect-acp/errors";
 import type * as EffectAcpSchema from "effect-acp/schema";
 
 import { resolveAttachmentPath } from "../../attachmentStore.ts";
+import { mergeTurnAttachments } from "../contextAttachments.ts";
 import { ServerConfig } from "../../config.ts";
 import type { UsageLedgerEntry } from "../../usage/usageLedger.ts";
 import {
@@ -4719,7 +4720,9 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           sendsAgentCommand && typed ? typed.text.trim() : (input.input?.trim() ?? "");
         const contextDeferred =
           sendsAgentCommand &&
-          (typed?.context !== undefined || ctx.pendingContextPreamble !== undefined);
+          (typed?.context !== undefined ||
+            ctx.pendingContextPreamble !== undefined ||
+            (input.contextAttachments !== undefined && input.contextAttachments.length > 0));
         // Prompt-command plan mode (Antigravity's `/plan`) is a text prefix.
         const lockedDown = ctx.lockdown !== undefined;
         const planMode =
@@ -4741,6 +4744,9 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               ? `${projectBrief.text}\n\n${contextText}`
               : projectBrief.text
             : contextText;
+        const turnAttachments = sendsAgentCommand
+          ? input.attachments
+          : mergeTurnAttachments(input.attachments, input.contextAttachments);
         const promptParts = yield* promptContent(
           ctx,
           seededText.length > 0 || planMode
@@ -4748,7 +4754,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               ? `${planMode.promptPrefix}${seededText}`
               : seededText
             : undefined,
-          input.attachments,
+          turnAttachments,
           "session/prompt",
         );
         if (promptParts.length === 0) {
@@ -5769,6 +5775,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           : {}),
       },
       startSession,
+      defersContextAttachments: true,
       sendTurn,
       ...(steerTurn ? { steerTurn } : {}),
       interruptTurn,

@@ -12,6 +12,7 @@
  * @module ProviderService
  */
 import type {
+  ChatAttachment,
   ProviderInterruptTurnInput,
   ProviderRealtimeAppendAudioInput,
   ProviderRealtimeListVoicesInput,
@@ -328,8 +329,9 @@ export interface ProviderServiceShape {
     readonly interactionMode?: ProviderInteractionMode;
     readonly modelSelection?: ModelSelection;
     readonly context?: string;
+    readonly contextAttachments?: ReadonlyArray<ChatAttachment>;
   }) => Effect.Effect<
-    { readonly dispatched: boolean; readonly turnId?: TurnId },
+    { readonly dispatched: boolean; readonly turnId?: TurnId; readonly undelivered?: true },
     ProviderServiceError
   >;
 

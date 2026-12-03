@@ -142,6 +142,31 @@ describe("renderThreadContextSeed", () => {
     expect(rendered).not.toContain("## Earlier");
     expect(rendered).not.toContain("## Recent conversation");
   });
+
+  it("frames moved threads with source computer, OS, interrupted turn, and earlier attachments", () => {
+    const rendered = renderThreadContextSeed({
+      version: 1,
+      fromProvider: ProviderDriverKind.make("antigravity"),
+      movedFrom: { label: "DESKTOP-PSHNIVI", sourceOs: "Windows" },
+      interruptedTurn: true,
+      attachments: [
+        {
+          type: "image",
+          id: "thread-1-00000000-0000-4000-8000-000000000001",
+          name: "image.png",
+          mimeType: "image/png",
+          sizeBytes: 1024,
+        },
+      ],
+      omittedAttachmentCount: 1,
+      entries: [message("user", "put into terminal is broken\n[Attached: image.png]")],
+    });
+    expect(rendered).toContain("moved here from DESKTOP-PSHNIVI (Windows)");
+    expect(rendered).toContain("files outside the repository");
+    expect(rendered).toContain("stopped before writing a reply");
+    expect(rendered).toContain("Earlier attachments from this conversation (image.png)");
+    expect(rendered).toContain("1 earlier attachment could not be included");
+  });
 });
 
 describe("withContextSeedPreamble", () => {

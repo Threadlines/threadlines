@@ -3269,6 +3269,49 @@ routing.layer("ProviderServiceLive routing", (it) => {
     }),
   );
 
+  it.effect(
+    "merges contextAttachments into attachments for drivers that do not defer context",
+    () =>
+      Effect.gen(function* () {
+        const provider = yield* ProviderService;
+        const session = yield* provider.startSession(asThreadId("thread-ctx-att-codex"), {
+          provider: ProviderDriverKind.make("codex"),
+          providerInstanceId: codexInstanceId,
+          threadId: asThreadId("thread-ctx-att-codex"),
+          cwd: "/tmp/project",
+          modelSelection: createModelSelection(codexInstanceId, "gpt-5.3-codex"),
+          runtimeMode: "full-access",
+        });
+        routing.codex.sendTurn.mockClear();
+
+        const currentImg = {
+          type: "image" as const,
+          id: "thread-ctx-att-codex-00000000-0000-4000-8000-000000000001",
+          name: "new.png",
+          mimeType: "image/png",
+          sizeBytes: 64,
+        };
+        const carriedImg = {
+          type: "image" as const,
+          id: "thread-ctx-att-codex-00000000-0000-4000-8000-000000000002",
+          name: "earlier.png",
+          mimeType: "image/png",
+          sizeBytes: 64,
+        };
+
+        yield* provider.sendTurn({
+          threadId: session.threadId,
+          input: "continue",
+          attachments: [currentImg],
+          contextAttachments: [carriedImg],
+        });
+
+        const sent = routing.codex.sendTurn.mock.calls[0]?.[0];
+        assert.deepEqual(sent?.attachments, [currentImg, carriedImg]);
+        assert.isUndefined(sent?.contextAttachments);
+      }),
+  );
+
   it.effect("recovers stale claudeAgent sessions for sendTurn using persisted cwd", () =>
     Effect.gen(function* () {
       const provider = yield* ProviderService;
