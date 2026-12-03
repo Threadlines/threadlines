@@ -127,7 +127,9 @@ import {
 } from "./otherProviderExtensions.ts";
 import {
   type AntigravityMcpRemoteCredentialBackup,
+  type McpRemoteBrowserLaunchOutcome,
   clearAntigravityMcpRemoteCredentials,
+  detectMcpRemoteBrowserLaunchOutcome,
   extractMcpRemoteAuthorizationUrl,
   hasAntigravityMcpRemoteTokens,
   installAntigravityPlugin,
@@ -145,7 +147,10 @@ import {
   terminateAntigravityChildProcessGroup,
   uninstallAntigravityPlugin,
 } from "./antigravity/AntigravityExtensions.ts";
-import { antigravityInstancePaths } from "./antigravity/AntigravityProfile.ts";
+import {
+  antigravityInstancePaths,
+  stripAntigravityAmbientEnv,
+} from "./antigravity/AntigravityProfile.ts";
 import { mergeProviderInstanceEnvironment } from "./ProviderInstanceEnvironment.ts";
 import { spawnAndCollect } from "./providerSnapshot.ts";
 import { planCliSpawn } from "../cliSpawn.ts";
@@ -4644,6 +4649,8 @@ const resolveAntigravityActionContext = Effect.fn(
   };
 });
 
+const MCP_REMOTE_BROWSER_OUTCOME_WAIT_MS = 5_000;
+
 export const startProviderExtensionMcpOAuth = Effect.fn(
   "providerExtensions.startProviderExtensionMcpOAuth",
 )(function* (input: {
@@ -4668,12 +4675,13 @@ export const startProviderExtensionMcpOAuth = Effect.fn(
       settings: input.settings,
       stateDir: input.stateDir,
     });
+    const sanitizedEnv = stripAntigravityAmbientEnv(context.env);
     const target = yield* Effect.tryPromise({
       try: () =>
         resolveAntigravityMcpOAuthTarget({
           profileDir: context.profileDir,
           serverName: input.request.serverName,
-          runtimeEnv: context.env,
+          runtimeEnv: sanitizedEnv,
         }),
       catch: toProviderExtensionsError,
     });
@@ -4701,8 +4709,12 @@ export const startProviderExtensionMcpOAuth = Effect.fn(
     }
 
     let combinedOutput = "";
-    let resolvedUrl: string | undefined;
+    let detectedUrl: string | undefined;
+    let browserLaunchOutcome: McpRemoteBrowserLaunchOutcome | undefined;
+    let clientAuthorizationUrl: string | undefined;
+    let urlWaitResolved = false;
     let urlWaitResolve: ((url: string | undefined) => void) | null = null;
+    let browserOutcomeTimer: ReturnType<typeof setTimeout> | null = null;
     let settled = false;
     let pollTimer: ReturnType<typeof setTimeout> | null = null;
     let childProcess: ReturnType<typeof spawnNodeProcess> | null = null;
@@ -4710,7 +4722,24 @@ export const startProviderExtensionMcpOAuth = Effect.fn(
       ? previousByHash.backup
       : { urlHash: target.urlHash, files: [] };
 
+    const clearBrowserOutcomeTimer = () => {
+      if (browserOutcomeTimer !== null) {
+        clearTimeout(browserOutcomeTimer);
+        browserOutcomeTimer = null;
+      }
+    };
+
+    const resolveUrlWait = (url: string | undefined) => {
+      if (urlWaitResolved) return;
+      urlWaitResolved = true;
+      clientAuthorizationUrl = url;
+      clearBrowserOutcomeTimer();
+      urlWaitResolve?.(url);
+      urlWaitResolve = null;
+    };
+
     const finishChild = (): Promise<void> => {
+      clearBrowserOutcomeTimer();
       if (pollTimer !== null) {
         clearTimeout(pollTimer);
         pollTimer = null;
@@ -4751,8 +4780,7 @@ export const startProviderExtensionMcpOAuth = Effect.fn(
     const cancelRun = (): Promise<void> => {
       if (settled) return Promise.resolve();
       settled = true;
-      urlWaitResolve?.(undefined);
-      urlWaitResolve = null;
+      resolveUrlWait(undefined);
       clearActiveRun();
       const stopPromise = finishChild();
       recordProviderExtensionOperation({
@@ -4839,7 +4867,7 @@ export const startProviderExtensionMcpOAuth = Effect.fn(
       message: `Starting ${input.request.serverName} OAuth sign-in via mcp-remote.`,
     });
 
-    const spawnEnv = { ...context.env, ...target.env };
+    const spawnEnv = { ...sanitizedEnv, ...target.env };
     const spawnPlan = planCliSpawn(target.command, [...target.args], spawnEnv);
     const child = yield* Effect.try({
       try: () =>
@@ -4860,22 +4888,63 @@ export const startProviderExtensionMcpOAuth = Effect.fn(
       if (combinedOutput.length > 32_000) {
         combinedOutput = combinedOutput.slice(-32_000);
       }
-      if (!resolvedUrl) {
+      if (!detectedUrl) {
         const extracted = extractMcpRemoteAuthorizationUrl(combinedOutput);
         if (extracted) {
-          resolvedUrl = extracted;
+          detectedUrl = extracted;
+        }
+      }
+      const outcome = detectMcpRemoteBrowserLaunchOutcome(combinedOutput);
+      if (outcome && outcome !== browserLaunchOutcome) {
+        if (outcome === "opened") {
+          browserLaunchOutcome = "opened";
           if (!settled) {
             recordProviderExtensionOperation({
               operationId,
               kind: "mcp-oauth",
               status: "running",
-              authorizationUrl: extracted,
+              message: `Browser opened for ${input.request.serverName} sign-in. Waiting for OAuth completion.`,
+            });
+          }
+          resolveUrlWait(undefined);
+          return;
+        }
+        if (outcome === "failed" && detectedUrl) {
+          browserLaunchOutcome = "failed";
+          if (!settled) {
+            recordProviderExtensionOperation({
+              operationId,
+              kind: "mcp-oauth",
+              status: "running",
+              authorizationUrl: detectedUrl,
               message: `Waiting for ${input.request.serverName} OAuth completion.`,
             });
           }
-          urlWaitResolve?.(extracted);
-          urlWaitResolve = null;
+          resolveUrlWait(detectedUrl);
+          return;
         }
+      }
+      if (
+        detectedUrl &&
+        !browserLaunchOutcome &&
+        browserOutcomeTimer === null &&
+        !urlWaitResolved
+      ) {
+        // `mcp-remote` prints the authorize URL immediately before launching the browser itself.
+        // Wait briefly for its launch result so we only open externally when it could not.
+        browserOutcomeTimer = setTimeout(() => {
+          browserOutcomeTimer = null;
+          if (settled || browserLaunchOutcome || !detectedUrl) return;
+          recordProviderExtensionOperation({
+            operationId,
+            kind: "mcp-oauth",
+            status: "running",
+            authorizationUrl: detectedUrl,
+            message: `Waiting for ${input.request.serverName} OAuth completion.`,
+          });
+          resolveUrlWait(detectedUrl);
+        }, MCP_REMOTE_BROWSER_OUTCOME_WAIT_MS);
+        browserOutcomeTimer.unref?.();
       }
     };
 
@@ -4885,8 +4954,7 @@ export const startProviderExtensionMcpOAuth = Effect.fn(
     child.on("error", (error) => {
       if (settled) return;
       settled = true;
-      urlWaitResolve?.(undefined);
-      urlWaitResolve = null;
+      resolveUrlWait(undefined);
       clearActiveRun();
       finishChild();
       void restoreBackupIfNeeded().finally(() => {
@@ -4902,8 +4970,7 @@ export const startProviderExtensionMcpOAuth = Effect.fn(
     });
 
     child.on("close", (code) => {
-      urlWaitResolve?.(undefined);
-      urlWaitResolve = null;
+      resolveUrlWait(undefined);
       if (settled) return;
       void hasAntigravityMcpRemoteTokens(context.profileDir, target.urlHash).then(
         async (hasTokens) => {
@@ -4937,18 +5004,20 @@ export const startProviderExtensionMcpOAuth = Effect.fn(
       );
     });
 
-    // Wait briefly so we can hand the authorization URL straight to the client when available.
+    // Wait briefly so we know whether `mcp-remote` already opened the browser itself or
+    // needs the client to open the authorization URL externally.
     const authorizationUrl = yield* Effect.promise(
       () =>
         new Promise<string | undefined>((resolvePromise) => {
-          if (resolvedUrl) {
-            resolvePromise(resolvedUrl);
+          if (urlWaitResolved) {
+            resolvePromise(clientAuthorizationUrl);
             return;
           }
           urlWaitResolve = resolvePromise;
           const timer = setTimeout(() => {
+            const resolve = urlWaitResolve;
             urlWaitResolve = null;
-            resolvePromise(resolvedUrl);
+            resolve?.(undefined);
           }, 8_000);
           timer.unref?.();
         }),

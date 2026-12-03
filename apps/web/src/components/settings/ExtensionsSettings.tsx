@@ -1724,6 +1724,8 @@ function ExtensionDetailDialog({
   const [pluginDetailAttempt, setPluginDetailAttempt] = useState(0);
   const [skillContents, setSkillContents] = useState<SkillContentsState>({ status: "idle" });
   const pollRef = useRef(0);
+  const busyActionRef = useRef<number | null>(null);
+  const nextActionTokenRef = useRef(0);
   const managedClaudePlugin = useMemo(() => findManagedClaudePluginForMcp(item), [item]);
   const mcpOwningPlugin = useMemo(() => {
     if (!item || item.kind !== "mcp" || item.server.origin?.kind !== "plugin") return null;
@@ -1748,6 +1750,7 @@ function ExtensionDetailDialog({
     setPluginDetail({ status: "idle" });
     setPluginDetailAttempt(0);
     setSkillContents({ status: "idle" });
+    busyActionRef.current = null;
     pollRef.current += 1;
   }, [item?.kind, item?.id, item?.provider.instanceId]);
 
@@ -1844,6 +1847,10 @@ function ExtensionDetailDialog({
 
   const runDialogAction = useCallback(
     async (label: string, action: () => Promise<string | null | undefined>) => {
+      if (busyActionRef.current !== null) return;
+      const actionToken = nextActionTokenRef.current + 1;
+      nextActionTokenRef.current = actionToken;
+      busyActionRef.current = actionToken;
       const itemKey = item ? extensionItemActionKey(item) : null;
       const startedAt = new Date().toISOString();
       const startedMs = performance.now();
@@ -1887,6 +1894,9 @@ function ExtensionDetailDialog({
           }),
         );
       } finally {
+        if (busyActionRef.current === actionToken) {
+          busyActionRef.current = null;
+        }
         setBusyAction((current) => (current === label ? null : current));
       }
     },

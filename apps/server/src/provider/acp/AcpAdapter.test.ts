@@ -11,9 +11,14 @@ import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import { mcpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
+import {
+  mcpElicitationEndpointUrl,
+  mcpElicitationRouteLayer,
+} from "../../mcp/McpElicitationBroker.ts";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
+import { HttpRouter } from "effect/http";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { createModelSelection } from "@threadlines/shared/model";
@@ -2894,6 +2899,171 @@ it.effect("noteExtensionsChanged marks live ACP sessions stale until restarted",
     Effect.provide(
       ServerConfig.layerTest(process.cwd(), {
         prefix: "threadlines-acp-extensions-stale-test-",
+      }).pipe(Layer.provideMerge(NodeServices.layer)),
+    ),
+  ),
+);
+
+it.effect("routes POST /mcp/elicitation through AcpAdapter user-input events", () =>
+  Effect.gen(function* () {
+    const tempDir = yield* Effect.promise(() => mkdtemp(path.join(os.tmpdir(), "acp-elicit-")));
+    const requestLogPath = path.join(tempDir, "requests.ndjson");
+    const argvLogPath = path.join(tempDir, "argv.txt");
+    yield* Effect.promise(() => writeFile(requestLogPath, "", "utf8"));
+    const wrapperPath = yield* Effect.promise(() =>
+      makeProbeWrapper(requestLogPath, argvLogPath, { T3_ACP_ADVERTISE_HTTP_MCP: "1" }),
+    );
+    const adapter = yield* makeAcpAdapter(
+      CURSOR_ACP_DESCRIPTOR,
+      decodeCursorSettings({ enabled: true, binaryPath: wrapperPath }),
+    );
+    const threadId = ThreadId.make("acp-mcp-elicitation-broker-thread");
+    const requested = yield* Queue.unbounded<ProviderRuntimeEvent>();
+    const resolvedEvents: Array<ProviderRuntimeEvent> = [];
+
+    const streamFiber = yield* Stream.runForEach(adapter.streamEvents, (event) => {
+      if (String(event.threadId) !== String(threadId)) return Effect.void;
+      if (event.type === "user-input.requested") {
+        return Queue.offer(requested, event).pipe(Effect.asVoid);
+      }
+      if (event.type === "user-input.resolved") {
+        resolvedEvents.push(event);
+      }
+      return Effect.void;
+    }).pipe(Effect.forkChild);
+
+    yield* adapter.startSession({
+      provider: ProviderDriverKind.make("cursor"),
+      threadId,
+      cwd: process.cwd(),
+      runtimeMode: "full-access",
+    });
+
+    const requests = yield* Effect.promise(() => readJsonLines(requestLogPath));
+    const sessionNew = requests.find((entry) => entry.method === "session/new");
+    const mcpServers = (
+      sessionNew?.params as {
+        readonly mcpServers?: ReadonlyArray<{
+          readonly headers?: ReadonlyArray<{ readonly value: string }>;
+        }>;
+      }
+    )?.mcpServers;
+    const authorization = mcpServers?.[0]?.headers?.[0]?.value ?? "";
+    assert.match(authorization, /^Bearer \S+/);
+
+    const { handler, dispose } = HttpRouter.toWebHandler(mcpElicitationRouteLayer);
+    const endpoint = mcpElicitationEndpointUrl(3773);
+    try {
+      // 1. Accept with validated schema content.
+      const acceptFiber = yield* Effect.promise(() =>
+        handler(
+          new Request(endpoint, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              authorization,
+            },
+            body: JSON.stringify({
+              serverName: "supabase-staging",
+              params: {
+                mode: "form",
+                message: "Confirm destructive migration?",
+                requestedSchema: {
+                  type: "object",
+                  properties: {
+                    confirmed: { type: "boolean", title: "Confirm destructive SQL" },
+                  },
+                  required: ["confirmed"],
+                },
+              },
+            }),
+          }),
+        ),
+      ).pipe(Effect.forkChild);
+
+      const firstPrompt = yield* Queue.take(requested);
+      assert.equal(firstPrompt.type, "user-input.requested");
+      if (firstPrompt.type !== "user-input.requested") {
+        throw new Error("Expected user-input.requested event");
+      }
+      assert.equal(firstPrompt.payload.elicitation?.serverName, "supabase-staging");
+      assert.equal(firstPrompt.payload.elicitation?.message, "Confirm destructive migration?");
+      yield* adapter.respondToUserInput(threadId, ApprovalRequestId.make(firstPrompt.requestId!), {
+        action: "accept",
+        content: { confirmed: true },
+      });
+
+      const acceptRes = yield* Fiber.join(acceptFiber);
+      assert.equal(acceptRes.status, 200);
+      assert.deepEqual(yield* Effect.promise(() => acceptRes.json()), {
+        action: "accept",
+        content: { confirmed: true },
+      });
+
+      // 2. Decline returns spec-compliant decline.
+      const declineFiber = yield* Effect.promise(() =>
+        handler(
+          new Request(endpoint, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              authorization,
+            },
+            body: JSON.stringify({
+              serverName: "supabase-staging",
+              params: {
+                mode: "form",
+                message: "Confirm DROP TABLE?",
+                requestedSchema: {
+                  type: "object",
+                  properties: {},
+                },
+              },
+            }),
+          }),
+        ),
+      ).pipe(Effect.forkChild);
+
+      const secondPrompt = yield* Queue.take(requested);
+      assert.equal(secondPrompt.type, "user-input.requested");
+      yield* adapter.respondToUserInput(threadId, ApprovalRequestId.make(secondPrompt.requestId!), {
+        action: "decline",
+      });
+
+      const declineRes = yield* Fiber.join(declineFiber);
+      assert.equal(declineRes.status, 200);
+      assert.deepEqual(yield* Effect.promise(() => declineRes.json()), {
+        action: "decline",
+      });
+      assert.lengthOf(resolvedEvents, 2);
+
+      // 3. Stopping the session unregisters the broker handler and revokes the credential.
+      yield* adapter.stopSession(threadId);
+      const afterStop = yield* Effect.promise(() =>
+        handler(
+          new Request(endpoint, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              authorization,
+            },
+            body: JSON.stringify({
+              serverName: "supabase-staging",
+              params: { message: "Should be unauthorized" },
+            }),
+          }),
+        ),
+      );
+      assert.equal(afterStop.status, 401);
+    } finally {
+      yield* Fiber.interrupt(streamFiber);
+      yield* Effect.promise(() => dispose());
+    }
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(
+      ServerConfig.layerTest(process.cwd(), {
+        prefix: "threadlines-acp-mcp-elicitation-test-",
       }).pipe(Layer.provideMerge(NodeServices.layer)),
     ),
   ),

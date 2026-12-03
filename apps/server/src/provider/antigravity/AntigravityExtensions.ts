@@ -285,6 +285,7 @@ export interface McpRemoteHashOptions {
   readonly authorizeParams?: Readonly<Record<string, string>> | undefined;
   readonly clientMetadataUrl?: string | undefined;
   readonly tokenEndpoint?: string | undefined;
+  readonly authorizationServer?: string | undefined;
 }
 
 /** Matches `mcp-remote`'s `getServerUrlHash` formula so token checks align with its cache. */
@@ -311,6 +312,9 @@ export function mcpRemoteServerUrlHash(
   if (options?.tokenEndpoint) {
     parts.push(options.tokenEndpoint);
   }
+  if (options?.authorizationServer) {
+    parts.push(`authorization-server=${options.authorizationServer}`);
+  }
   return createHash("md5").update(parts.join("|")).digest("hex");
 }
 
@@ -335,20 +339,41 @@ function isValidMcpRemoteClientMetadataUrl(value: string): boolean {
   }
 }
 
+function isValidMcpRemoteAuthorizationServer(value: string): boolean {
+  try {
+    const parsed = new URL(value);
+    const isLoopback =
+      parsed.protocol === "http:" &&
+      (parsed.hostname === "localhost" ||
+        parsed.hostname === "127.0.0.1" ||
+        parsed.hostname === "[::1]");
+    if (parsed.protocol !== "https:" && !isLoopback) return false;
+    if (parsed.username || parsed.password || parsed.search || parsed.hash) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function parseMcpRemoteFlags(args: ReadonlyArray<string>): {
   readonly headers: Record<string, string>;
   readonly authorizeResource?: string | undefined;
   readonly authorizeParams: Record<string, string>;
   readonly clientMetadataUrl?: string | undefined;
   readonly tokenEndpoint?: string | undefined;
+  readonly authorizationServer?: string | undefined;
+  readonly useClientCredentials: boolean;
+  readonly useDeviceCode: boolean;
 } {
   const headers: Record<string, string> = {};
   const authorizeParams: Record<string, string> = {};
   let authorizeResource: string | undefined;
   let clientMetadataUrl: string | undefined;
   let tokenEndpoint: string | undefined;
+  let authorizationServer: string | undefined;
   let skipResourceParameter = args.includes("--disable-resource-parameter");
   const useClientCredentials = args.includes("--client-credentials");
+  const useDeviceCode = args.includes("--device-code");
 
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i]!;
@@ -398,6 +423,14 @@ function parseMcpRemoteFlags(args: ReadonlyArray<string>): {
         // Leave undefined if invalid.
       }
       i += 1;
+      continue;
+    }
+    if (arg === "--authorization-server" && i + 1 < args.length) {
+      const value = args[i + 1]!.trim();
+      if (!value.startsWith("--") && isValidMcpRemoteAuthorizationServer(value)) {
+        authorizationServer = value;
+      }
+      i += 1;
     }
   }
 
@@ -411,6 +444,9 @@ function parseMcpRemoteFlags(args: ReadonlyArray<string>): {
     authorizeParams,
     clientMetadataUrl,
     tokenEndpoint,
+    authorizationServer,
+    useClientCredentials,
+    useDeviceCode,
   };
 }
 
@@ -419,6 +455,7 @@ interface ParsedMcpRemoteEntry {
   readonly headers: Record<string, string>;
   readonly authDir: string;
   readonly urlHash: string;
+  readonly requiresBrowserOAuth: boolean;
 }
 
 function detectMcpRemoteEntry(
@@ -469,8 +506,7 @@ function detectMcpRemoteEntry(
   const parsed = parseMcpRemoteFlags(args.slice(urlIndex + 1));
   const entryEnv = extractStringRecord(rawEntry.env);
   const mergedEnv: Record<string, string | undefined> = {
-    ...process.env,
-    ...(runtimeEnv ?? {}),
+    ...(runtimeEnv ?? process.env),
     ...entryEnv,
   };
   const resolvedEntryHeaders: Record<string, string> = {};
@@ -479,6 +515,9 @@ function detectMcpRemoteEntry(
     resolvedEntryHeaders[key] = substituteMcpRemoteEnvVars(value, entryEnv);
     expandedHeaders[key] = substituteMcpRemoteEnvVars(value, mergedEnv);
   }
+  const hasAuthorizationHeader = Object.keys(parsed.headers).some(
+    (key) => key.toLowerCase() === "authorization",
+  );
   // Always isolate OAuth credential storage inside the active Antigravity profile rather than
   // trusting an arbitrary `MCP_REMOTE_CONFIG_DIR` copied from another profile or machine.
   const authDir = antigravityProfileMcpRemoteAuthDir(profileDir);
@@ -491,7 +530,10 @@ function detectMcpRemoteEntry(
       authorizeParams: parsed.authorizeParams,
       clientMetadataUrl: parsed.clientMetadataUrl,
       tokenEndpoint: parsed.tokenEndpoint,
+      authorizationServer: parsed.authorizationServer,
     }),
+    requiresBrowserOAuth:
+      !parsed.useClientCredentials && !parsed.useDeviceCode && !hasAuthorizationHeader,
   };
 }
 
@@ -2988,12 +3030,11 @@ export async function saveAntigravityMcpServer(input: {
         loadBeforeFirstTurn: false,
       });
     }
-    if (previousRemote) {
-      const stillReferenced = collectReferencedMcpRemoteHashes(mcpServers, input.profileDir);
-      if (!stillReferenced.has(previousRemote.urlHash)) {
-        await clearAntigravityMcpRemoteCredentials(input.profileDir, previousRemote.urlHash);
-      }
-    }
+    // Keep cached credentials for `previousRemote.urlHash` on edit: live Antigravity ACP
+    // sessions started before this edit still have `mcp-remote` child processes running against
+    // the previous URL until they restart on their next idle turn, and deleting those tokens
+    // while they run causes background token refreshes to open unsolicited browser OAuth tabs.
+    // Explicit connection removal (`removeAntigravityMcpServer`) still clears credentials.
     return { name, configPath: writtenPath };
   });
 }
@@ -3335,6 +3376,101 @@ export async function resolveAntigravityPreloadMcpServers(input: {
   return { servers, serverNames };
 }
 
+/**
+ * Inspects enabled user-managed `mcp-remote` servers for an Antigravity ACP session launch:
+ * - Unauthenticated servers are disabled in the session's ephemeral overlay `mcp_config.json`
+ *   so background, pre-warmed, or restarting sessions never spawn `mcp-remote` for a newly
+ *   added/edited URL before the user finishes Authorize in Settings.
+ * - Authenticated servers whose `MCP_REMOTE_CONFIG_DIR` is missing or points elsewhere get an
+ *   overlay env override pointing at `<profileDir>/mcp-remote-auth` so ACP sessions always read
+ *   the exact same token cache that Settings Authorize writes to.
+ */
+export async function resolveAntigravitySessionMcpRemotePolicy(input: {
+  readonly profileDir: string;
+  readonly cwd: string;
+  readonly runtimeEnv?: NodeJS.ProcessEnv | undefined;
+}): Promise<{
+  readonly baseMcpConfigDoc: Record<string, unknown> | null;
+  readonly hasEnabledMcpRemoteServers: boolean;
+  readonly hasEnabledStdioMcpServers: boolean;
+  readonly unauthenticatedServerNames: ReadonlySet<string>;
+  readonly mcpServerEnvOverrides: Readonly<Record<string, Readonly<Record<string, string>>>>;
+}> {
+  const userConfigPath = antigravityProfileMcpConfigPath(input.profileDir);
+  const [userResult, projectOverrides] = await Promise.all([
+    readJsoncFile(userConfigPath),
+    readAntigravityProjectOverrides(input.profileDir, input.cwd),
+  ]);
+  if (userResult.kind !== "ok" || !isRecord(userResult.doc.mcpServers)) {
+    return {
+      baseMcpConfigDoc: null,
+      hasEnabledMcpRemoteServers: false,
+      hasEnabledStdioMcpServers: false,
+      unauthenticatedServerNames: new Set(),
+      mcpServerEnvOverrides: {},
+    };
+  }
+
+  const unauthenticatedServerNames = new Set<string>();
+  const mcpServerEnvOverrides: Record<string, Readonly<Record<string, string>>> = {};
+  let hasEnabledMcpRemoteServers = false;
+  let hasEnabledStdioMcpServers = false;
+  let safeAuthDir: string | null | undefined;
+
+  for (const [rawName, rawEntry] of Object.entries(userResult.doc.mcpServers)) {
+    const name = optionalText(rawName);
+    if (!name || !isRecord(rawEntry)) continue;
+
+    const hasProjectOverride = Object.prototype.hasOwnProperty.call(
+      projectOverrides.mcpServers,
+      name,
+    );
+    const effectiveEnabled = hasProjectOverride
+      ? projectOverrides.mcpServers[name]!
+      : rawEntry.disabled !== true;
+    if (!effectiveEnabled) continue;
+
+    if (optionalText(rawEntry.command) !== undefined) {
+      hasEnabledStdioMcpServers = true;
+    }
+
+    const mcpRemote = detectMcpRemoteEntry(rawEntry, input.profileDir, input.runtimeEnv);
+    if (!mcpRemote) continue;
+    hasEnabledMcpRemoteServers = true;
+
+    const hasTokens = await hasAntigravityMcpRemoteTokens(input.profileDir, mcpRemote.urlHash);
+    if (!hasTokens) {
+      // Static-header, non-interactive, or previously connected public `mcp-remote` servers
+      // do not write OAuth token files; leave them enabled so working non-OAuth bridges keep running.
+      // (Editing a server URL clears its cached tools, so edited OAuth URLs are still gated here.)
+      if (mcpRemote.requiresBrowserOAuth) {
+        const cached = await readCachedMcpTools(input.profileDir, name);
+        if (cached.tools.length === 0) {
+          unauthenticatedServerNames.add(name);
+          continue;
+        }
+      }
+    }
+
+    if (safeAuthDir === undefined) {
+      safeAuthDir = await resolveSafeProfileMcpRemoteAuthDir(input.profileDir);
+    }
+    if (!safeAuthDir) continue;
+    const entryEnv = extractStringRecord(rawEntry.env);
+    if (entryEnv.MCP_REMOTE_CONFIG_DIR !== safeAuthDir) {
+      mcpServerEnvOverrides[name] = { MCP_REMOTE_CONFIG_DIR: safeAuthDir };
+    }
+  }
+
+  return {
+    baseMcpConfigDoc: userResult.doc,
+    hasEnabledMcpRemoteServers,
+    hasEnabledStdioMcpServers,
+    unauthenticatedServerNames,
+    mcpServerEnvOverrides,
+  };
+}
+
 export async function removeAntigravityMcpServer(input: {
   readonly profileDir: string;
   readonly serverName: string;
@@ -3474,4 +3610,33 @@ export function extractMcpRemoteAuthorizationUrl(output: string): string | undef
     output.match(/authorize[^\n]*?(https?:\/\/\S+)/i);
   if (!match?.[1]) return undefined;
   return match[1].replace(/[),.;]+$/, "");
+}
+
+export type McpRemoteBrowserLaunchOutcome = "opened" | "failed";
+
+/**
+ * Detects whether `mcp-remote` already opened the system browser itself or failed to do so.
+ * `mcp-remote` logs the authorize URL first and then runs `openBrowser(...)`, printing one of
+ * these outcome lines afterward; waiting for this prevents Threadlines from opening a second tab.
+ * Evaluates the latest outcome in the output so sibling-wait + callback-port takeover flows
+ * report the final browser launch result.
+ */
+export function detectMcpRemoteBrowserLaunchOutcome(
+  output: string,
+): McpRemoteBrowserLaunchOutcome | undefined {
+  let latestIndex = -1;
+  let latestOutcome: McpRemoteBrowserLaunchOutcome | undefined;
+  const matcher =
+    /\bBrowser opened automatically\b|Another instance is running the sign-in for this server;\s*not opening another browser tab|\bCould not open (?:a )?browser automatically\b|\bNot opening another sign-in tab\b/gi;
+  for (const match of output.matchAll(matcher)) {
+    if (match.index === undefined || match.index < latestIndex) continue;
+    latestIndex = match.index;
+    latestOutcome =
+      /\bCould not open (?:a )?browser automatically\b|\bNot opening another sign-in tab\b/i.test(
+        match[0],
+      )
+        ? "failed"
+        : "opened";
+  }
+  return latestOutcome;
 }

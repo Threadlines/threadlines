@@ -3319,6 +3319,7 @@ export default function ChatView(props: ChatViewProps) {
   const [mcpAuthReconnectStatusByKey, setMcpAuthReconnectStatusByKey] = useState<
     Record<string, McpAuthReconnectStatus>
   >({});
+  const inFlightMcpAuthKeysRef = useRef<Set<string>>(new Set());
   const activeMcpAuthReconnectStatusByServerName = useMemo(() => {
     const statuses = new Map<string, McpAuthReconnectStatus>();
     if (!activeMcpAuthProviderInstanceId) {
@@ -4549,6 +4550,10 @@ export default function ChatView(props: ChatViewProps) {
           ? activeProviderInstanceId
           : defaultInstanceIdForDriver(action.provider));
       const statusKey = mcpAuthReconnectStateKey(providerInstanceId, action.serverName);
+      if (inFlightMcpAuthKeysRef.current.has(statusKey)) {
+        return;
+      }
+      inFlightMcpAuthKeysRef.current.add(statusKey);
       let fallbackCommand = action.terminalCommand;
 
       setMcpAuthReconnectStatusByKey((current) => ({
@@ -4642,6 +4647,8 @@ export default function ChatView(props: ChatViewProps) {
             reason: `${message}\n\nFallback: ${fallbackCommand}`,
           }),
         );
+      } finally {
+        inFlightMcpAuthKeysRef.current.delete(statusKey);
       }
     },
     [

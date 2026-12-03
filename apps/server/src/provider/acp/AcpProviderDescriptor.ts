@@ -43,6 +43,7 @@ import type * as Scope from "effect/Scope";
 import type { ChildProcessSpawner } from "effect/process";
 import type * as EffectAcpErrors from "effect-acp/errors";
 import type * as EffectAcpSchema from "effect-acp/schema";
+import type { McpElicitationBridgeConfig } from "./acpMcpElicitationProxy.ts";
 
 import type { ProviderSetThreadGoalInput } from "../Services/ProviderAdapter.ts";
 import type {
@@ -569,6 +570,12 @@ export interface AcpLaunch {
    * session so the provider can suppress duplicate config-file loading.
    */
   readonly preloadedMcpServerNames?: ReadonlySet<string>;
+  /**
+   * Threadlines' session-scoped loopback MCP elicitation endpoint and bearer
+   * credential so providers whose ACP bridge drops MCP elicitations can route
+   * them directly into the thread's composer UI.
+   */
+  readonly mcpElicitationBridge?: McpElicitationBridgeConfig;
 }
 
 /** What a descriptor's `sideRuntime` hook is handed. */
@@ -862,6 +869,7 @@ export interface AcpProviderDescriptor<Settings extends AcpProviderSettings> {
     readonly settings: Settings;
     readonly cwd: string;
     readonly environment: NodeJS.ProcessEnv | undefined;
+    readonly mcpElicitationBridge?: McpElicitationBridgeConfig | undefined;
   }) => Effect.Effect<ReadonlyArray<EffectAcpSchema.McpServer>, never>;
   /**
    * Called after an ephemeral probe, sign-in verification, or text-generation

@@ -21,6 +21,7 @@ import {
   antigravityProfileMcpRemoteAuthDir,
   antigravityProfilePluginsDir,
   clearAntigravityMcpRemoteCredentials,
+  detectMcpRemoteBrowserLaunchOutcome,
   extractMcpRemoteAuthorizationUrl,
   hasAntigravityMcpRemoteTokens,
   installAntigravityPlugin,
@@ -33,6 +34,7 @@ import {
   removeAntigravityMcpServer,
   resolveAntigravityMcpOAuthTarget,
   resolveAntigravityPreloadMcpServers,
+  resolveAntigravitySessionMcpRemotePolicy,
   restoreAntigravityMcpRemoteCredentials,
   saveAntigravityMcpServer,
   setAntigravityMcpServerEnabled,
@@ -731,7 +733,8 @@ with zipfile.ZipFile(dst, "w") as zf:
       );
       await removeAntigravityMcpServer({ profileDir, serverName: "ph-one" });
       assert.equal(await hasAntigravityMcpRemoteTokens(profileDir, hash), true);
-      // Editing ph-two's URL retires the old hash since no remaining server uses it.
+      // Editing ph-two's URL preserves the old URL's tokens so still-running ACP sessions
+      // using the previous URL do not lose their cache and pop unsolicited browser logins.
       await saveAntigravityMcpServer({
         profileDir,
         request: {
@@ -742,13 +745,26 @@ with zipfile.ZipFile(dst, "w") as zf:
           url: "https://mcp-eu.posthog.com/mcp",
         },
       });
-      assert.equal(await hasAntigravityMcpRemoteTokens(profileDir, hash), false);
+      assert.equal(await hasAntigravityMcpRemoteTokens(profileDir, hash), true);
+      // The edited URL hashes separately and still reports unauthenticated until authorized.
+      const editedHash = mcpRemoteServerUrlHash("https://mcp-eu.posthog.com/mcp");
+      assert.equal(await hasAntigravityMcpRemoteTokens(profileDir, editedHash), false);
+      // Removing the server referencing a hash clears that hash's cached credentials.
+      await fs.writeFile(
+        join(profileATokenDir, `${editedHash}_tokens.json`),
+        JSON.stringify({ access_token: "eu-token" }),
+      );
+      await removeAntigravityMcpServer({ profileDir, serverName: "ph-two" });
+      assert.equal(await hasAntigravityMcpRemoteTokens(profileDir, editedHash), false);
 
-      // 5. Upstream mcp-remote hash parity for --resource and ${ENV_VAR} expansion in --header.
+      // 5. Upstream mcp-remote hash parity for --resource, --authorization-server, and ${ENV_VAR} expansion in --header.
       const resourceHash = mcpRemoteServerUrlHash(
         "https://api.example.com/mcp",
         { Authorization: "Bearer expanded-42" },
-        { authorizeResource: "https://api.example.com" },
+        {
+          authorizeResource: "https://api.example.com",
+          authorizationServer: "https://login.example.com/tenant",
+        },
       );
       await fs.writeFile(
         antigravityProfileMcpConfigPath(profileDir),
@@ -762,6 +778,8 @@ with zipfile.ZipFile(dst, "w") as zf:
                 "https://api.example.com/mcp",
                 "--resource",
                 "https://api.example.com",
+                "--authorization-server",
+                "https://login.example.com/tenant",
                 "--header",
                 "Authorization: Bearer ${MY_API_TOK}",
               ],
@@ -2043,6 +2061,225 @@ with zipfile.ZipFile(dst, "w") as zf:
         await fs.readFile(antigravityProjectOverridesPath(profileDir), "utf8"),
       ) as { preloadMcpServers?: Record<string, boolean> };
       assert.isUndefined(storedOverrides.preloadMcpServers?.["supabase-staging"]);
+    });
+  });
+
+  it("detects mcp-remote browser launch outcomes to avoid opening duplicate tabs", () => {
+    assert.equal(
+      detectMcpRemoteBrowserLaunchOutcome(
+        "Please authorize this client by visiting:\nhttps://auth.example/oauth\nBrowser opened automatically.\n",
+      ),
+      "opened",
+    );
+    assert.equal(
+      detectMcpRemoteBrowserLaunchOutcome(
+        "Another instance is running the sign-in for this server; not opening another browser tab\n",
+      ),
+      "opened",
+    );
+    // Sibling-wait message before port takeover must not suppress a later browser-launch failure.
+    assert.isUndefined(
+      detectMcpRemoteBrowserLaunchOutcome(
+        "Another instance is running the sign-in for this server on port 44132\n",
+      ),
+    );
+    assert.equal(
+      detectMcpRemoteBrowserLaunchOutcome(
+        [
+          "Another instance is running the sign-in for this server on port 44132",
+          "The instance running the sign-in exited; taking it over on port 44132",
+          "Please authorize this client by visiting:",
+          "https://auth.example/takeover",
+          "Could not open a browser automatically. Please copy and paste the URL above into your browser.",
+        ].join("\n"),
+      ),
+      "failed",
+    );
+    assert.equal(
+      detectMcpRemoteBrowserLaunchOutcome(
+        "Could not open a browser automatically. Please copy and paste the URL above into your browser.\n",
+      ),
+      "failed",
+    );
+    assert.equal(
+      detectMcpRemoteBrowserLaunchOutcome(
+        "Not opening another sign-in tab: 2 automatic sign-ins have gone unanswered.\n",
+      ),
+      "failed",
+    );
+    assert.isUndefined(
+      detectMcpRemoteBrowserLaunchOutcome(
+        "Please authorize this client by visiting:\nhttps://auth.example/oauth\n",
+      ),
+    );
+  });
+
+  it("disables unauthenticated edited mcp-remote servers in session overlays, aligns MCP_REMOTE_CONFIG_DIR, and preserves old-URL tokens for live sessions", async () => {
+    await withTempProfile(async ({ root, profileDir }) => {
+      const instanceId = ProviderInstanceId.make("antigravity");
+      const projectDir = join(root, "repo");
+      await fs.mkdir(projectDir, { recursive: true });
+
+      const originalUrl = "https://mcp.supabase.com/mcp?project_ref=abc123";
+      const editedUrl =
+        "https://mcp.supabase.com/mcp?project_ref=abc123&skip_elicitations=apply_migration";
+
+      await saveAntigravityMcpServer({
+        profileDir,
+        request: {
+          providerInstanceId: instanceId,
+          name: "supabase-staging",
+          mode: "oauth",
+          url: originalUrl,
+        },
+      });
+      const initialTarget = await resolveAntigravityMcpOAuthTarget({
+        profileDir,
+        serverName: "supabase-staging",
+      });
+      const tokenDir = join(initialTarget.authDir, "mcp-remote-v1");
+      await fs.mkdir(tokenDir, { recursive: true });
+      await fs.writeFile(
+        join(tokenDir, `${initialTarget.urlHash}_tokens.json`),
+        JSON.stringify({ access_token: "old-url-token" }),
+      );
+
+      // Edit the URL (e.g. appending &skip_elicitations=apply_migration).
+      await saveAntigravityMcpServer({
+        profileDir,
+        request: {
+          providerInstanceId: instanceId,
+          name: "supabase-staging",
+          previousName: "supabase-staging",
+          mode: "oauth",
+          url: editedUrl,
+        },
+      });
+
+      // Old URL's tokens stay intact for still-running ACP sessions until they restart.
+      assert.equal(await hasAntigravityMcpRemoteTokens(profileDir, initialTarget.urlHash), true);
+
+      // Before Authorize completes for the edited URL, new/restarting ACP sessions must
+      // disable the unauthenticated mcp-remote entry in their ephemeral overlay so they
+      // never spawn mcp-remote and pop an unsolicited browser login tab.
+      const unauthPolicy = await resolveAntigravitySessionMcpRemotePolicy({
+        profileDir,
+        cwd: projectDir,
+      });
+      assert.isTrue(unauthPolicy.unauthenticatedServerNames.has("supabase-staging"));
+
+      const unauthOverlayTarget = join(root, "overlay-unauth");
+      const unauthOverlayDir = await materializeAntigravityProjectOverlay({
+        profileDir,
+        cwd: projectDir,
+        targetDir: unauthOverlayTarget,
+        platform: process.platform,
+        disableMcpServers: unauthPolicy.unauthenticatedServerNames,
+      });
+      assert.equal(unauthOverlayDir, unauthOverlayTarget);
+      const unauthOverlayDoc = JSON.parse(
+        await fs.readFile(join(unauthOverlayDir, "config", "mcp_config.json"), "utf8"),
+      ) as { mcpServers: Record<string, { disabled?: boolean }> };
+      assert.equal(unauthOverlayDoc.mcpServers["supabase-staging"]?.disabled, true);
+      // Base profile config remains enabled so Settings still shows "Needs auth".
+      const baseDoc = JSON.parse(
+        await fs.readFile(antigravityProfileMcpConfigPath(profileDir), "utf8"),
+      ) as {
+        mcpServers: Record<
+          string,
+          {
+            command?: string;
+            args?: Array<string>;
+            env?: Record<string, string>;
+            disabled?: boolean;
+          }
+        >;
+      };
+      assert.equal(baseDoc.mcpServers["supabase-staging"]?.disabled, false);
+
+      // Authorize target and ACP config share the exact same command, args, URL, and MCP_REMOTE_CONFIG_DIR.
+      const editedTarget = await resolveAntigravityMcpOAuthTarget({
+        profileDir,
+        serverName: "supabase-staging",
+      });
+      assert.equal(editedTarget.url, editedUrl);
+      assert.equal(editedTarget.command, baseDoc.mcpServers["supabase-staging"]?.command);
+      assert.deepEqual(editedTarget.args, baseDoc.mcpServers["supabase-staging"]?.args);
+      assert.equal(
+        editedTarget.env.MCP_REMOTE_CONFIG_DIR,
+        baseDoc.mcpServers["supabase-staging"]?.env?.MCP_REMOTE_CONFIG_DIR,
+      );
+
+      // Once Authorize writes the new token file, sessions no longer disable the server.
+      await fs.writeFile(
+        join(tokenDir, `${editedTarget.urlHash}_tokens.json`),
+        JSON.stringify({ access_token: "new-url-token" }),
+      );
+      const authPolicy = await resolveAntigravitySessionMcpRemotePolicy({
+        profileDir,
+        cwd: projectDir,
+      });
+      assert.equal(authPolicy.unauthenticatedServerNames.size, 0);
+      assert.deepEqual(authPolicy.mcpServerEnvOverrides, {});
+
+      // Hand-edited or imported mcp-remote entries missing MCP_REMOTE_CONFIG_DIR get normalized
+      // in the session overlay so ACP reads the same token directory as Settings Authorize.
+      // Static Authorization-header and --client-credentials mcp-remote bridges stay enabled
+      // without OAuth token files.
+      await fs.writeFile(
+        antigravityProfileMcpConfigPath(profileDir),
+        JSON.stringify({
+          mcpServers: {
+            "supabase-staging": {
+              command: "npx",
+              args: ["-y", "mcp-remote", editedUrl],
+              disabled: false,
+            },
+            "static-bearer-bridge": {
+              command: "npx",
+              args: [
+                "-y",
+                "mcp-remote",
+                "https://mcp.static-bearer.example/mcp",
+                "--header",
+                "Authorization: Bearer static-token",
+              ],
+              disabled: false,
+            },
+            "client-creds-bridge": {
+              command: "npx",
+              args: ["-y", "mcp-remote", "https://mcp.m2m.example/mcp", "--client-credentials"],
+              disabled: false,
+            },
+          },
+        }),
+      );
+      const normalizedPolicy = await resolveAntigravitySessionMcpRemotePolicy({
+        profileDir,
+        cwd: projectDir,
+      });
+      assert.equal(normalizedPolicy.unauthenticatedServerNames.size, 0);
+      assert.deepEqual(normalizedPolicy.mcpServerEnvOverrides, {
+        "supabase-staging": { MCP_REMOTE_CONFIG_DIR: editedTarget.authDir },
+        "static-bearer-bridge": { MCP_REMOTE_CONFIG_DIR: editedTarget.authDir },
+        "client-creds-bridge": { MCP_REMOTE_CONFIG_DIR: editedTarget.authDir },
+      });
+      const normalizedOverlayTarget = join(root, "overlay-normalized");
+      const normalizedOverlayDir = await materializeAntigravityProjectOverlay({
+        profileDir,
+        cwd: projectDir,
+        targetDir: normalizedOverlayTarget,
+        platform: process.platform,
+        mcpServerEnvOverrides: normalizedPolicy.mcpServerEnvOverrides,
+      });
+      const normalizedDoc = JSON.parse(
+        await fs.readFile(join(normalizedOverlayDir, "config", "mcp_config.json"), "utf8"),
+      ) as { mcpServers: Record<string, { env?: Record<string, string>; disabled?: boolean }> };
+      assert.equal(normalizedDoc.mcpServers["supabase-staging"]?.disabled, false);
+      assert.equal(
+        normalizedDoc.mcpServers["supabase-staging"]?.env?.MCP_REMOTE_CONFIG_DIR,
+        editedTarget.authDir,
+      );
     });
   });
 });

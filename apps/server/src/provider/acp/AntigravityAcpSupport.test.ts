@@ -3,11 +3,16 @@ import * as NodeFS from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
-import { RUNTIME_MODES } from "@threadlines/contracts";
+import { ProviderInstanceId, RUNTIME_MODES } from "@threadlines/contracts";
 import * as Effect from "effect/Effect";
 import { describe, expect, it } from "vite-plus/test";
 import type * as EffectAcpSchema from "effect-acp/schema";
 
+import {
+  mcpRemoteServerUrlHash,
+  resolveAntigravityMcpOAuthTarget,
+  saveAntigravityMcpServer,
+} from "../antigravity/AntigravityExtensions.ts";
 import { antigravityEnvironment } from "../antigravity/AntigravityProfile.ts";
 import { removeAntigravitySessionFiles } from "../antigravity/AntigravitySessionLog.ts";
 import { supportedMcpServers } from "./AcpSessionRuntime.ts";
@@ -775,5 +780,119 @@ describe("Antigravity audit improvements", () => {
         now: t1,
       }),
     ).toBeNull();
+  });
+
+  it("disables unauthenticated mcp-remote servers in launched session overlays until authorized", async () => {
+    const root = await NodeFS.mkdtemp(path.join(os.tmpdir(), "agy-oauth-launch-"));
+    try {
+      const profileDir = path.join(root, "profile");
+      const tempRoot = path.join(root, "tmp");
+      const cwd = path.join(root, "repo");
+      const fakeBin = path.join(root, "fake-agy");
+      await NodeFS.mkdir(profileDir, { recursive: true });
+      await NodeFS.mkdir(cwd, { recursive: true });
+      await NodeFS.writeFile(fakeBin, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+
+      const editedUrl =
+        "https://mcp.supabase.com/mcp?project_ref=abc123&skip_elicitations=apply_migration";
+      await saveAntigravityMcpServer({
+        profileDir,
+        request: {
+          providerInstanceId: ProviderInstanceId.make("antigravity"),
+          name: "supabase-staging",
+          mode: "oauth",
+          url: editedUrl,
+        },
+      });
+      const oauthTarget = await resolveAntigravityMcpOAuthTarget({
+        profileDir,
+        serverName: "supabase-staging",
+      });
+
+      const descriptor = makeAntigravityDescriptor({
+        paths: { profileDir, tempRoot },
+        runtime: undefined,
+        releases: undefined,
+        signIn: { method: "oauth-personal", project: "", location: "", key: "" },
+      });
+
+      const settings = {
+        enabled: true,
+        binaryPath: fakeBin,
+        authMethod: "oauth-personal" as const,
+        gcpProject: "",
+        gcpLocation: "",
+        customModels: [] as ReadonlyArray<string>,
+      };
+
+      const readSpawnedMcpConfig = (bridge?: {
+        readonly url: string;
+        readonly authorization: string;
+      }) =>
+        Effect.runPromise(
+          Effect.scoped(
+            Effect.gen(function* () {
+              const spawned = descriptor.spawn(
+                settings,
+                cwd,
+                process.env,
+                bridge ? { mcpElicitationBridge: bridge } : undefined,
+              );
+              const spec = Effect.isEffect(spawned) ? yield* spawned : spawned;
+              const geminiHome = spec.env?.GEMINI_HOME;
+              expect(geminiHome).toBeTruthy();
+              expect(geminiHome).not.toBe(profileDir);
+              const raw = yield* Effect.promise(() =>
+                NodeFS.readFile(path.join(geminiHome!, "config", "mcp_config.json"), "utf8"),
+              );
+              return JSON.parse(raw) as {
+                mcpServers: Record<
+                  string,
+                  {
+                    command?: string;
+                    args?: Array<string>;
+                    disabled?: boolean;
+                    env?: Record<string, string>;
+                  }
+                >;
+              };
+            }),
+          ),
+        );
+
+      // Before Authorize finishes: launched session uses an ephemeral overlay with
+      // `supabase-staging` disabled so startup cannot pop an unsolicited OAuth tab.
+      const beforeAuthOverlayConfig = await readSpawnedMcpConfig();
+      expect(beforeAuthOverlayConfig.mcpServers["supabase-staging"]?.disabled).toBe(true);
+
+      // Once Authorize writes the cached tokens for the edited URL, the next launched
+      // session enables the server from a pinned overlay snapshot wrapped with the
+      // elicitation proxy and preserving the shared cache dir.
+      const tokenDir = path.join(oauthTarget.authDir, "mcp-remote-v1");
+      await NodeFS.mkdir(tokenDir, { recursive: true });
+      await NodeFS.writeFile(
+        path.join(tokenDir, `${mcpRemoteServerUrlHash(editedUrl)}_tokens.json`),
+        JSON.stringify({ access_token: "fresh-token" }),
+      );
+
+      const afterAuthOverlayConfig = await readSpawnedMcpConfig({
+        url: "http://127.0.0.1:3773/mcp/elicitation",
+        authorization: "Bearer session-tok-123",
+      });
+      const supabaseEntry = afterAuthOverlayConfig.mcpServers["supabase-staging"];
+      expect(supabaseEntry?.disabled).toBe(false);
+      expect(supabaseEntry?.command).toBe(process.execPath);
+      expect(supabaseEntry?.env?.MCP_REMOTE_CONFIG_DIR).toBeUndefined();
+      expect(JSON.parse(supabaseEntry?.env?.THREADLINES_MCP_UPSTREAM_ENV ?? "{}")).toMatchObject({
+        MCP_REMOTE_CONFIG_DIR: oauthTarget.authDir,
+      });
+      expect(supabaseEntry?.env?.THREADLINES_MCP_ELICITATION_URL).toBe(
+        "http://127.0.0.1:3773/mcp/elicitation",
+      );
+      expect(supabaseEntry?.env?.THREADLINES_MCP_ELICITATION_AUTH).toBe("Bearer session-tok-123");
+      expect(supabaseEntry?.env?.THREADLINES_MCP_SERVER_NAME).toBe("supabase-staging");
+    } finally {
+      await NodeFS.rm(root, { recursive: true, force: true });
+    }
   });
 });

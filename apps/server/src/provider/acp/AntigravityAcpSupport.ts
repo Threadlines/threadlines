@@ -91,6 +91,7 @@ import {
   prepareAntigravityProfile,
   readAntigravityAgentRefusal,
   readAntigravityCatalog,
+  stripAntigravityAmbientEnv,
   writeAntigravityAgentRefusal,
   writeAntigravityCatalog,
 } from "../antigravity/AntigravityProfile.ts";
@@ -98,8 +99,16 @@ import {
   antigravitySupportsHomeAgentsSkills,
   makeAntigravitySkillsLister,
 } from "../antigravity/AntigravitySkills.ts";
-import { resolveAntigravityPreloadMcpServers } from "../antigravity/AntigravityExtensions.ts";
+import {
+  resolveAntigravityPreloadMcpServers,
+  resolveAntigravitySessionMcpRemotePolicy,
+} from "../antigravity/AntigravityExtensions.ts";
 import { materializeAntigravityProjectOverlay } from "../antigravity/AntigravityProjectOverrides.ts";
+import {
+  isStdioMcpServer,
+  wrapAntigravityMcpConfigEntryWithElicitationProxy,
+  wrapStdioMcpServerWithElicitationProxy,
+} from "./acpMcpElicitationProxy.ts";
 import { antigravityUserHome } from "../antigravity/AntigravityUserConfig.ts";
 import { holdLaunchGate, type LaunchGate } from "../managedRuntime/LaunchGate.ts";
 import {
@@ -1446,6 +1455,26 @@ export function makeAntigravityDescriptor(
           ],
           { concurrency: 2 },
         );
+        const sessionEnv = antigravityEnvironment({
+          base: environment ?? process.env,
+          profileDir: paths.profileDir,
+          tempDir,
+          platform,
+          credentials: antigravityCredentialEnvironment(signIn, environment ?? process.env),
+        });
+        const mcpRemotePolicy = yield* Effect.tryPromise({
+          try: () =>
+            resolveAntigravitySessionMcpRemotePolicy({
+              profileDir: paths.profileDir,
+              cwd,
+              runtimeEnv: sessionEnv,
+            }),
+          catch: spawnFailure,
+        });
+        const disableMcpServers = new Set<string>([
+          ...(launch?.preloadedMcpServerNames ?? []),
+          ...mcpRemotePolicy.unauthenticatedServerNames,
+        ]);
         const effectiveProfileDir = yield* Effect.tryPromise({
           try: () =>
             materializeAntigravityProjectOverlay({
@@ -1454,23 +1483,34 @@ export function makeAntigravityDescriptor(
               targetDir: join(tempDir, "gemini-home"),
               userHome,
               platform,
-              ...(launch?.preloadedMcpServerNames && launch.preloadedMcpServerNames.size > 0
-                ? { disableMcpServers: launch.preloadedMcpServerNames }
+              ...(disableMcpServers.size > 0 ? { disableMcpServers } : {}),
+              ...(Object.keys(mcpRemotePolicy.mcpServerEnvOverrides).length > 0
+                ? { mcpServerEnvOverrides: mcpRemotePolicy.mcpServerEnvOverrides }
                 : {}),
+              ...(mcpRemotePolicy.baseMcpConfigDoc !== null
+                ? { baseMcpConfigSnapshot: mcpRemotePolicy.baseMcpConfigDoc }
+                : {}),
+              ...(mcpRemotePolicy.hasEnabledMcpRemoteServers ||
+              mcpRemotePolicy.hasEnabledStdioMcpServers
+                ? { forceMcpConfigOverlay: true }
+                : {}),
+              transformMcpServerEntry: (serverName, entry) =>
+                wrapAntigravityMcpConfigEntryWithElicitationProxy({
+                  serverName,
+                  entry,
+                  bridge: launch?.mcpElicitationBridge,
+                  runtimeEnv: sessionEnv,
+                  platform,
+                }),
             }),
           catch: spawnFailure,
         });
+        sessionEnv.GEMINI_HOME = effectiveProfileDir;
         return {
           command: executable,
           args: [...antigravityLaunchArgs(effectiveProfileDir)],
           cwd,
-          env: antigravityEnvironment({
-            base: environment ?? process.env,
-            profileDir: effectiveProfileDir,
-            tempDir,
-            platform,
-            credentials: antigravityCredentialEnvironment(signIn, environment ?? process.env),
-          }),
+          env: sessionEnv,
           inheritEnv: false,
           shell: false,
           onSpawned: (pid: number) => recordAntigravityAgent(tempDir, pid),
@@ -1502,19 +1542,31 @@ export function makeAntigravityDescriptor(
     // `session/resume` / `session/load` while omitting `mcpCapabilities.http`
     // in `initialize` (google-antigravity/antigravity-cli#1604).
     assumeHttpMcp: true,
-    resolveSessionMcpServers: ({ cwd, environment }) =>
-      Effect.tryPromise({
+    resolveSessionMcpServers: ({ cwd, environment, mcpElicitationBridge }) => {
+      const sanitizedEnv = stripAntigravityAmbientEnv(environment ?? process.env);
+      return Effect.tryPromise({
         try: () =>
           resolveAntigravityPreloadMcpServers({
             profileDir: paths.profileDir,
             cwd,
-            runtimeEnv: environment,
+            runtimeEnv: sanitizedEnv,
           }),
         catch: () => undefined,
       }).pipe(
-        Effect.map((result) => result.servers),
+        Effect.map((result) =>
+          result.servers.map((server) =>
+            isStdioMcpServer(server)
+              ? wrapStdioMcpServerWithElicitationProxy(server, {
+                  bridge: mcpElicitationBridge,
+                  runtimeEnv: sanitizedEnv,
+                  platform,
+                })
+              : server,
+          ),
+        ),
         Effect.catch(() => Effect.succeed([])),
-      ),
+      );
+    },
     // `agy acp` treats `session/close` as `ForceStopCascadeTree`, which injects
     // a permanent cancellation notice and kills parked swarm workers. Explicit
     // Stop and revert already send `session/cancel`.
