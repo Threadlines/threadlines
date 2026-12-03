@@ -65,9 +65,12 @@ overrides:
   "micromark-extension-math>katex": 0.19.1
   minimatch@11: 11.0.10
   nanoid@3: 3.3.18
+  # Pin node-gyp 12 to the version patched below for tar v8 streaming extraction.
+  node-gyp@12: 12.4.0
   postcss: 8.5.34
   sharp: 0.35.5
-  tar@7: 7.5.24
+  # Move electron-builder and node-gyp off vulnerable tar 7; node-gyp@12.4.0 is patched below for tar 8.
+  tar@7: ^8.1.0
   tinypool@2.1.0: 2.1.2
   undici@7: 7.30.1
   undici@8: 8.12.3
@@ -88,6 +91,8 @@ patchedDependencies:
   # Strip the leading space from non-italic ctx.font strings rejected by Chromium 156+ / Electron 45.2.3 (xterm.js #6297).
   "@xterm/addon-webgl@0.19.0": patches/@xterm__addon-webgl@0.19.0.patch
   brace-expansion@5.0.12: patches/brace-expansion@5.0.12.patch
+  # Adapt node-gyp's streaming tar.extract() pipeline call to tar v8's promise + input API.
+  node-gyp@12.4.0: patches/node-gyp@12.4.0.patch
 
 peerDependencyRules:
   allowAny:

@@ -1,0 +1,53 @@
+diff --git a/lib/install.js b/lib/install.js
+index 3580cdd..8800f5b 100644
+--- a/lib/install.js
++++ b/lib/install.js
+@@ -231,12 +231,42 @@ async function install (gyp, argv) {
+                 contentShasums[filename] = checksum
+                 log.verbose('content checksum', filename, checksum)
+               }),
+-              tar.extract({
+-                strip: 1,
+-                cwd: tarExtractDir,
+-                filter: isValid,
+-                onwarn
+-              })
++              async (source) => {
++                // tar v8 removed Node.js stream support from tar.extract(); pass the stream via `input`
++                // and drain any trailing bytes after EOF blocks so ShaSum._flush hashes the full body.
++                const it = source[Symbol.asyncIterator]()
++                let done = false
++                let pending = null
++                const nonClosing = {
++                  [Symbol.asyncIterator] () {
++                    return {
++                      next () {
++                        const p = it.next().then((res) => {
++                          if (res.done) done = true
++                          return res
++                        })
++                        pending = p
++                        return p
++                      },
++                      async return () {
++                        return { value: undefined, done: true }
++                      }
++                    }
++                  }
++                }
++                await tar.extract({
++                  input: nonClosing,
++                  strip: 1,
++                  cwd: tarExtractDir,
++                  filter: isValid,
++                  onwarn
++                })
++                if (pending) await pending
++                while (!done) {
++                  const res = await it.next()
++                  if (res.done) done = true
++                }
++              }
+             )
+           } catch (err) {
+           // something went wrong downloading the tarball?
