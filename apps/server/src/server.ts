@@ -108,6 +108,7 @@ import * as McpRoomServer from "./mcp/McpRoomServer.ts";
 import * as McpPagesServer from "./mcp/McpPagesServer.ts";
 import * as McpCommandsServer from "./mcp/McpCommandsServer.ts";
 import * as McpDeviceServer from "./mcp/McpDeviceServer.ts";
+import { mcpElicitationRouteLayer } from "./mcp/McpElicitationBroker.ts";
 import * as DeviceChannels from "./device/DeviceChannels.ts";
 import * as DeviceService from "./device/DeviceService.ts";
 import * as DeviceThreadReactor from "./device/DeviceThreadReactor.ts";
@@ -844,6 +845,7 @@ export const makeRoutesLayer = Layer.mergeAll(
   McpPagesServer.layer,
   McpCommandsServer.layer,
   McpDeviceServer.layer,
+  mcpElicitationRouteLayer,
   // Outside agents' tools (docs/design/outside-agents.md).
   McpConnectServer.layer,
   // The same tools for assistants, over the relay (docs/design/assistants.md).

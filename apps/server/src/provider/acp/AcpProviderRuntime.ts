@@ -22,6 +22,7 @@ import type {
   AcpProviderDescriptor,
   AcpProviderSettings,
 } from "./AcpProviderDescriptor.ts";
+import type { McpElicitationBridgeConfig } from "./acpMcpElicitationProxy.ts";
 import {
   ACP_DEFAULT_MODEL_SLUG,
   acpModelOptionMappingFor,
@@ -63,6 +64,8 @@ export interface AcpProviderRuntimeInput<Settings extends AcpProviderSettings> e
   readonly runtimeMode?: RuntimeMode;
   /** User MCP server names attached synchronously over ACP so the provider can disable duplicates in config files. */
   readonly preloadedMcpServerNames?: ReadonlySet<string>;
+  /** Session-scoped loopback MCP elicitation bridge configuration. */
+  readonly mcpElicitationBridge?: McpElicitationBridgeConfig;
 }
 
 /** What a runtime that meets a sign-in prompt fails with. */
@@ -83,15 +86,19 @@ export const makeAcpProviderRuntime = <Settings extends AcpProviderSettings>(
       onStderrLine,
       runtimeMode,
       preloadedMcpServerNames,
+      mcpElicitationBridge,
       ...runtimeOptions
     } = input;
     const launch =
-      runtimeMode || (preloadedMcpServerNames && preloadedMcpServerNames.size > 0)
+      runtimeMode ||
+      (preloadedMcpServerNames && preloadedMcpServerNames.size > 0) ||
+      mcpElicitationBridge !== undefined
         ? {
             ...(runtimeMode ? { runtimeMode } : {}),
             ...(preloadedMcpServerNames && preloadedMcpServerNames.size > 0
               ? { preloadedMcpServerNames }
               : {}),
+            ...(mcpElicitationBridge !== undefined ? { mcpElicitationBridge } : {}),
           }
         : undefined;
     const planned = descriptor.spawn(settings, input.cwd, environment, launch);

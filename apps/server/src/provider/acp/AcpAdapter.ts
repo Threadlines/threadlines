@@ -97,6 +97,7 @@ import {
   DEFERRED_TOOL_HELP_NAME,
 } from "../../mcp/deferredToolDispatch.ts";
 import { buildGuideInstructions } from "../../mcp/guideTools.ts";
+import { mcpElicitationBroker, mcpElicitationEndpointUrl } from "../../mcp/McpElicitationBroker.ts";
 import { mcpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
 import {
   ROOM_MCP_SERVER_NAME,
@@ -2085,6 +2086,13 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           const authorization = [
             { name: "Authorization", value: `Bearer ${credential?.token ?? ""}` },
           ];
+          const mcpElicitationBridge =
+            credential !== undefined && lockdown === undefined
+              ? {
+                  url: mcpElicitationEndpointUrl(serverConfig.port),
+                  authorization: `Bearer ${credential.token}`,
+                }
+              : undefined;
           const mcpServers: Array<EffectAcpSchema.McpServer> =
             credential === undefined
               ? []
@@ -2154,6 +2162,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                   settings: effectiveSettings,
                   cwd,
                   environment: options?.environment,
+                  mcpElicitationBridge,
                 })).filter((server) => {
                   const lower = server.name.trim().toLowerCase();
                   if (!lower || reservedMcpNames.has(lower)) return false;
@@ -2231,6 +2240,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             clientInfo: THREADLINES_ACP_CLIENT_INFO,
             mcpServers: sessionMcpServers,
             ...(preloadedMcpServerNames.size > 0 ? { preloadedMcpServerNames } : {}),
+            ...(mcpElicitationBridge !== undefined ? { mcpElicitationBridge } : {}),
             resolveSessionSetup: ({
               initializeResult,
               attachedMcpServerNames,
@@ -2398,12 +2408,18 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               const requestId = ApprovalRequestId.make(crypto.randomUUID());
               const runtimeRequestId = RuntimeRequestId.make(requestId);
               const answers = yield* Deferred.make<ProviderUserInputAnswers>();
+              let shownEmitted = false;
+              let shownTurnId: TurnId | undefined;
+              let interrupted = false;
               pendingUserInputs.set(requestId, {
                 answers,
                 ...(request.elicitation ? { elicitation: request.elicitation } : {}),
               });
               const shown = yield* showRequest((turnId) =>
                 Effect.gen(function* () {
+                  if (interrupted) return;
+                  shownEmitted = true;
+                  shownTurnId = turnId;
                   yield* offerRuntimeEvent({
                     type: "user-input.requested",
                     ...(yield* makeEventStamp()),
@@ -2428,6 +2444,22 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                 }),
               );
               const resolved = yield* Deferred.await(answers).pipe(
+                Effect.onInterrupt(() => {
+                  interrupted = true;
+                  return shownEmitted
+                    ? Effect.gen(function* () {
+                        yield* offerRuntimeEvent({
+                          type: "user-input.resolved",
+                          ...(yield* makeEventStamp()),
+                          provider: PROVIDER,
+                          threadId: input.threadId,
+                          turnId: shownTurnId,
+                          requestId: runtimeRequestId,
+                          payload: { answers: {} },
+                        });
+                      })
+                    : Effect.void;
+                }),
                 Effect.ensuring(
                   Effect.suspend(() => {
                     pendingUserInputs.delete(requestId);
@@ -2447,6 +2479,51 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               });
               return resolved;
             });
+
+          if (credential !== undefined && lockdown === undefined) {
+            yield* mcpElicitationBroker.register(
+              input.threadId,
+              credential.generation,
+              (brokerRequest) =>
+                Effect.gen(function* () {
+                  yield* logNative(input.threadId, "mcp/elicitation/create", brokerRequest);
+                  const elicitation = mcpElicitationPrompt({
+                    serverName: brokerRequest.serverName,
+                    message: brokerRequest.message,
+                    ...(brokerRequest.mode !== undefined ? { mode: brokerRequest.mode } : {}),
+                    ...(brokerRequest.url !== undefined ? { url: brokerRequest.url } : {}),
+                    ...(brokerRequest.requestedSchema !== undefined
+                      ? { requestedSchema: brokerRequest.requestedSchema }
+                      : {}),
+                  });
+                  if (!elicitation) {
+                    return { action: "decline" as const };
+                  }
+                  const answers = yield* requestUserInput({
+                    method: "elicitation/create",
+                    payload: brokerRequest,
+                    questions: [],
+                    elicitation,
+                  });
+                  const response = yield* Effect.try(() =>
+                    mcpElicitationResponse(elicitation, answers),
+                  ).pipe(
+                    Effect.orElseSucceed(() => ({ action: "cancel" as const, content: null })),
+                  );
+                  if (response.action !== "accept") {
+                    return { action: response.action };
+                  }
+                  return {
+                    action: "accept" as const,
+                    ...(response.content !== null ? { content: response.content } : {}),
+                  };
+                }),
+            );
+            yield* Scope.addFinalizer(
+              sessionScope,
+              mcpElicitationBroker.unregister(input.threadId, credential.generation),
+            );
+          }
 
           const extensionContext: AcpExtensionContext = {
             threadId: input.threadId,

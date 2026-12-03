@@ -111,7 +111,11 @@ function writeNativeAcpLog(input: {
 import { ACP_MCP_BRIDGE_AUTH_ENV } from "./acpMcpStdioBridge.ts";
 
 const BEARER_TOKEN = /Bearer\s+[^\s"\\]+/gu;
-const SAFE_MCP_ENV_NAMES = new Set(["THREADLINES_MCP_URL", "MCP_REMOTE_CONFIG_DIR"]);
+const SAFE_MCP_ENV_NAMES = new Set([
+  "THREADLINES_MCP_URL",
+  "THREADLINES_MCP_ELICITATION_URL",
+  "MCP_REMOTE_CONFIG_DIR",
+]);
 const SENSITIVE_MCP_ARG_FLAGS = new Set([
   "--header",
   "--header-file",

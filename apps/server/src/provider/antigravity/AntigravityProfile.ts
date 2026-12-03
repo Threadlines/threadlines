@@ -122,6 +122,15 @@ function noopBrowser(platform: NodeJS.Platform, env: NodeJS.ProcessEnv): string 
   return resolved;
 }
 
+/** Strips ambient Google/Antigravity/Electron env keys so child processes run consistently. */
+export function stripAntigravityAmbientEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(base)) {
+    if (value !== undefined && !STRIPPED_ENV_KEY.test(key)) env[key] = value;
+  }
+  return env;
+}
+
 /**
  * The complete environment for an Antigravity process: the server's own,
  * minus ambient Google credentials, plus the sign-in method's own
@@ -138,10 +147,7 @@ export function antigravityEnvironment(input: {
   /** Test seam for Linux CA bundle discovery. */
   readonly pathExists?: (path: string) => boolean;
 }): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = {};
-  for (const [key, value] of Object.entries(input.base)) {
-    if (value !== undefined && !STRIPPED_ENV_KEY.test(key)) env[key] = value;
-  }
+  const env = stripAntigravityAmbientEnv(input.base);
   Object.assign(env, input.credentials);
   env.GEMINI_HOME = input.profileDir;
   Object.assign(env, FILE_SIGN_IN_STORAGE_ENV);
