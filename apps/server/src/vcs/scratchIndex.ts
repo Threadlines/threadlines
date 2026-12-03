@@ -73,6 +73,14 @@ export interface ScratchIndexInput<A, E, R, GitError> {
    * that changed since.
    */
   readonly stageCheckout?: boolean;
+  /** Pre-resolved checkout directories and tree OID to avoid a duplicate `git rev-parse`. */
+  readonly precomputedDirs?: {
+    readonly toplevel: string;
+    readonly gitDir: string;
+    readonly gitCommonDir: string;
+    readonly showPrefix: string;
+    readonly treeId: string | null;
+  };
   /** Works in the scratch index, through the environment that selects it. */
   readonly use: (env: NodeJS.ProcessEnv) => Effect.Effect<A, E, R>;
 }
@@ -265,6 +273,30 @@ export const makeScratchIndexes = Effect.gen(function* () {
   const gitGlobalAttrCache = new Map<string, string>();
   const gitSystemAttrCache = new Map<string, string>();
   const gitExecPathCache = new Map<string, ReadonlyArray<string>>();
+  // Git tree OIDs are immutable content hashes, so caching parsed `ls-tree -r`
+  // entries per tree OID avoids re-running `ls-tree` on every turn while HEAD
+  // has not moved.
+  const MAX_TREE_ENTRIES_CACHE = 16;
+  const treeEntriesCache = new Map<string, ReadonlyArray<IndexEntry>>();
+  const getCachedTreeEntries = (cacheKey: string): ReadonlyArray<IndexEntry> | undefined => {
+    const cached = treeEntriesCache.get(cacheKey);
+    if (cached !== undefined) {
+      treeEntriesCache.delete(cacheKey);
+      treeEntriesCache.set(cacheKey, cached);
+    }
+    return cached;
+  };
+  const setCachedTreeEntries = (cacheKey: string, entries: ReadonlyArray<IndexEntry>) => {
+    if (treeEntriesCache.has(cacheKey)) {
+      treeEntriesCache.delete(cacheKey);
+    } else if (treeEntriesCache.size >= MAX_TREE_ENTRIES_CACHE) {
+      const oldestKey = treeEntriesCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        treeEntriesCache.delete(oldestKey);
+      }
+    }
+    treeEntriesCache.set(cacheKey, entries);
+  };
   // Above this folder count, filter non-existent .gitattributes candidates via
   // one in-memory `git check-ignore` call instead of opening thousands of
   // missing files on NTFS.
@@ -326,6 +358,7 @@ export const makeScratchIndexes = Effect.gen(function* () {
     readonly toplevel: string;
     readonly gitCommonDir: string;
     readonly tree: string | null;
+    readonly treeId: string | null;
   }) =>
     Effect.gen(function* () {
       // Pathspecs here are patterns, even under an agent's literal profile.
@@ -341,7 +374,11 @@ export const makeScratchIndexes = Effect.gen(function* () {
         );
       const cachedVersion = gitVersionCache.get(binKey);
       const cachedSystemVar = gitSystemAttrCache.get(sysKey);
-      const [versionText, systemVar, configListing, treeListing, fileListing] = yield* Effect.all(
+      const treeCacheKey =
+        input.treeId !== null ? `${input.gitCommonDir}\0${input.treeId}` : undefined;
+      const cachedTreeEntries =
+        treeCacheKey !== undefined ? getCachedTreeEntries(treeCacheKey) : undefined;
+      const [versionText, systemVar, configListing, treeEntries, fileListing] = yield* Effect.all(
         [
           cachedVersion !== undefined
             ? Effect.succeed(cachedVersion)
@@ -365,10 +402,24 @@ export const makeScratchIndexes = Effect.gen(function* () {
               ),
           input.git(["config", "-z", "--list"], input.env),
           input.tree === null
-            ? Effect.succeed({ stdout: "" })
-            : input.git(["ls-tree", "-r", "-z", "--full-tree", input.tree], input.env, {
-                maxOutputBytes: LISTING_MAX_OUTPUT_BYTES,
-              }),
+            ? Effect.succeed<ReadonlyArray<IndexEntry>>([])
+            : cachedTreeEntries !== undefined
+              ? Effect.succeed(cachedTreeEntries)
+              : input
+                  .git(["ls-tree", "-r", "-z", "--full-tree", input.tree], input.env, {
+                    maxOutputBytes: LISTING_MAX_OUTPUT_BYTES,
+                  })
+                  .pipe(
+                    Effect.flatMap(completeOutput),
+                    Effect.map((stdout) => parseEntries(stdout, 2)),
+                    Effect.tap((entries) =>
+                      treeCacheKey !== undefined
+                        ? Effect.sync(() => {
+                            setCachedTreeEntries(treeCacheKey, entries);
+                          })
+                        : Effect.void,
+                    ),
+                  ),
           listUntracked(input, listingEnv),
         ],
         { concurrency: "unbounded" },
@@ -388,7 +439,6 @@ export const makeScratchIndexes = Effect.gen(function* () {
                 }),
               ),
             );
-      const treeEntries = parseEntries(yield* completeOutput(treeListing), 2);
       // `ls-files --others` names a nested repository by its folder, `sub/`.
       const untrackedFiles = splitNul(yield* completeOutput(fileListing)).map((file) =>
         file.replace(/\/$/, ""),
@@ -606,29 +656,46 @@ export const makeScratchIndexes = Effect.gen(function* () {
   ): Effect.Effect<A, E | GitError, R> =>
     Effect.gen(function* () {
       const baseEnv = input.env ?? {};
-      // The tree's own id last: a cache names the tree it was staged over.
-      const revParse = yield* input.git(
-        [
-          "rev-parse",
-          "--show-toplevel",
-          "--git-dir",
-          "--git-common-dir",
-          "--show-prefix",
-          ...(input.tree !== null ? [`${input.tree}^{tree}`] : []),
-        ],
-        baseEnv,
-      );
-      const lines = revParse.stdout.split("\n").map((line) => line.replace(/\r$/, ""));
-      const [toplevel, gitDir, gitCommonDir] = lines
-        .slice(0, 3)
-        .filter((line) => line.length > 0)
-        .map((dir) => path.resolve(input.cwd, dir));
-      if (toplevel === undefined || gitDir === undefined || gitCommonDir === undefined) {
-        return yield* Effect.die(new Error("git rev-parse did not print the checkout's dirs."));
+      let toplevel: string;
+      let gitDir: string;
+      let gitCommonDir: string;
+      let showPrefix: string;
+      let treeId: string | null;
+      if (input.precomputedDirs !== undefined) {
+        ({ toplevel, gitDir, gitCommonDir, showPrefix, treeId } = input.precomputedDirs);
+      } else {
+        // The tree's own id last: a cache names the tree it was staged over.
+        const revParse = yield* input.git(
+          [
+            "rev-parse",
+            "--show-toplevel",
+            "--git-dir",
+            "--git-common-dir",
+            "--show-prefix",
+            ...(input.tree !== null ? [`${input.tree}^{tree}`] : []),
+          ],
+          baseEnv,
+        );
+        const lines = revParse.stdout.split("\n").map((line) => line.replace(/\r$/, ""));
+        const [resolvedToplevel, resolvedGitDir, resolvedGitCommonDir] = lines
+          .slice(0, 3)
+          .filter((line) => line.length > 0)
+          .map((dir) => path.resolve(input.cwd, dir));
+        if (
+          resolvedToplevel === undefined ||
+          resolvedGitDir === undefined ||
+          resolvedGitCommonDir === undefined
+        ) {
+          return yield* Effect.die(new Error("git rev-parse did not print the checkout's dirs."));
+        }
+        toplevel = resolvedToplevel;
+        gitDir = resolvedGitDir;
+        gitCommonDir = resolvedGitCommonDir;
+        showPrefix = lines[3] ?? "";
+        treeId = input.tree === null ? null : lines[4] || null;
       }
       // Empty at the checkout's top: there `add -A -- .` stages all of it.
-      const stagesWholeCheckout = input.stageCheckout === true && (lines[3] ?? "") === "";
-      const treeId = input.tree === null ? null : lines[4] || null;
+      const stagesWholeCheckout = input.stageCheckout === true && showPrefix === "";
       const indexPath = path.join(gitCommonDir, scratchIndexFileName(input.purpose));
       const env: NodeJS.ProcessEnv = { ...baseEnv, GIT_INDEX_FILE: indexPath };
       const removeIndex = fileSystem.remove(indexPath, { force: true }).pipe(Effect.ignore);
@@ -639,6 +706,7 @@ export const makeScratchIndexes = Effect.gen(function* () {
         toplevel,
         gitCommonDir,
         tree: input.tree,
+        treeId,
       });
       const sources = ruleSourcesResult?.sources ?? null;
       const rules =
@@ -660,6 +728,7 @@ export const makeScratchIndexes = Effect.gen(function* () {
             ? `${cachePrefix}-${treeId}`
             : cachePrefix;
 
+      let hasOtherCaches = true;
       /** The checkout's cache under these rules, and the tree it was staged over when known. */
       const findCache = Effect.gen(function* () {
         if (cachePrefix === null) {
@@ -668,6 +737,9 @@ export const makeScratchIndexes = Effect.gen(function* () {
         const names = yield* fileSystem
           .readDirectory(gitDir)
           .pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
+        hasOtherCaches = names.some(
+          (entry) => entry.startsWith(SCRATCH_INDEX_CACHE_PREFIX) && entry !== cacheName,
+        );
         const name =
           names.find((entry) => entry === cacheName) ??
           names.find((entry) => entry === cachePrefix || entry.startsWith(`${cachePrefix}-`));
@@ -883,7 +955,9 @@ export const makeScratchIndexes = Effect.gen(function* () {
         yield* renameWithWindowsRetry(fileSystem, indexPath, path.join(gitDir, cacheName)).pipe(
           Effect.ignore,
         );
-        yield* removeOtherCaches(gitDir, cacheName);
+        if (hasOtherCaches) {
+          yield* removeOtherCaches(gitDir, cacheName);
+        }
         return result;
       }).pipe(Effect.ensuring(removeIndex));
     });

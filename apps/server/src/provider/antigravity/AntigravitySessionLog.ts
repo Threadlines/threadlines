@@ -178,27 +178,6 @@ export async function openAntigravityProfileFile(
   return { path: entry.path, handle: opened.handle, size: opened.size, stillHeld };
 }
 
-/**
- * Reads the session's log, holding the file open meanwhile and confirming
- * afterwards that SQLite read the file that was checked (it opens the path
- * itself). `missing` when there is no log yet, `refused` when the file
- * can't be trusted; `read` gets `undefined` for a log with no steps yet.
- */
-async function withSessionLog<A>(
-  profileDir: string,
-  sessionId: string,
-  read: (database: DatabaseSync) => A,
-): Promise<{ readonly value: A | undefined } | "missing" | "refused"> {
-  const file = await openAntigravityProfileFile(profileDir, ["conversations", `${sessionId}.db`]);
-  if (typeof file === "string") return file;
-  try {
-    const value = await readLogAsync(file.path, read);
-    return (await file.stillHeld()) ? { value } : "refused";
-  } finally {
-    await file.handle.close();
-  }
-}
-
 function readLogOnce<A>(file: string, read: (database: DatabaseSync) => A): A | undefined {
   const database = new DatabaseSync(file, { readOnly: true });
   try {
@@ -232,6 +211,42 @@ async function readLogAsync<A>(
   }
 }
 
+interface CachedLogPosition {
+  readonly signature: string;
+  readonly index: number;
+}
+
+const MAX_LOG_POSITION_CACHE = 32;
+const logPositionCache = new Map<string, CachedLogPosition>();
+
+const statToken = async (filePath: string): Promise<string> => {
+  try {
+    const stat = await NodeFSP.stat(filePath);
+    return `${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+  } catch {
+    return "missing";
+  }
+};
+
+const sessionLogSignature = async (dbPath: string): Promise<string> => {
+  const [db, wal, journal] = await Promise.all([
+    statToken(dbPath),
+    statToken(`${dbPath}-wal`),
+    statToken(`${dbPath}-journal`),
+  ]);
+  return `${db}|${wal}|${journal}`;
+};
+
+const setCachedLogPosition = (key: string, value: CachedLogPosition) => {
+  if (logPositionCache.has(key)) {
+    logPositionCache.delete(key);
+  } else if (logPositionCache.size >= MAX_LOG_POSITION_CACHE) {
+    const oldest = logPositionCache.keys().next().value;
+    if (oldest !== undefined) logPositionCache.delete(oldest);
+  }
+  logPositionCache.set(key, value);
+};
+
 /**
  * Where the session's log stands before a prompt goes out: the index of its
  * last step (-1 for a log not written yet), or `undefined` when it can't be
@@ -240,42 +255,79 @@ async function readLogAsync<A>(
 export const antigravityLogPosition = (profileDir: string, sessionId: string) =>
   Effect.tryPromise(async () => {
     if (!SESSION_ID.test(sessionId)) return undefined;
-    const index = await withSessionLog(profileDir, sessionId, (database) => {
-      const value = database.prepare("SELECT max(idx) AS idx FROM steps").get()?.idx;
-      return typeof value === "number" ? value : -1;
-    });
-    if (index === "missing") return -1;
-    return index === "refused" ? undefined : (index.value ?? -1);
+    const file = await openAntigravityProfileFile(profileDir, ["conversations", `${sessionId}.db`]);
+    if (file === "missing") return -1;
+    if (file === "refused") return undefined;
+    const cacheKey = `${profileDir}\u0000${sessionId}`;
+    try {
+      const signature = await sessionLogSignature(file.path);
+      const cached = logPositionCache.get(cacheKey);
+      if (cached !== undefined && cached.signature === signature && (await file.stillHeld())) {
+        return cached.index;
+      }
+      const value = await readLogAsync(file.path, (database) => {
+        const raw = database.prepare("SELECT max(idx) AS idx FROM steps").get()?.idx;
+        return typeof raw === "number" ? raw : -1;
+      });
+      if (!(await file.stillHeld())) return undefined;
+      const index = value ?? -1;
+      const postSignature = await sessionLogSignature(file.path);
+      if (postSignature === signature) {
+        setCachedLogPosition(cacheKey, { signature, index });
+      }
+      return index;
+    } finally {
+      await file.handle.close();
+    }
   }).pipe(Effect.orElseSucceed(() => undefined));
 
 /** How the steps after `afterIndex` ended; `undefined` when the log can't be read. */
 export const antigravityTurnSteps = (profileDir: string, sessionId: string, afterIndex: number) =>
   Effect.tryPromise(async (): Promise<AntigravityTurnSteps | undefined> => {
     if (!SESSION_ID.test(sessionId)) return undefined;
-    const steps = await withSessionLog(profileDir, sessionId, (database) => {
-      const last = database
-        .prepare(
-          `SELECT step_type AS type, substr(step_payload, 1, ?) AS payload
-           FROM steps WHERE idx > ? ORDER BY idx DESC LIMIT 1`,
-        )
-        .get(MAX_ERROR_PAYLOAD_BYTES, afterIndex);
-      if (typeof last?.type !== "number") return { errorText: undefined, reachedModel: false };
-      const reachedModel =
-        database
-          .prepare("SELECT 1 FROM steps WHERE idx > ? AND step_type = ? LIMIT 1")
-          .get(afterIndex, MODEL_REPLY_STEP_TYPE) !== undefined;
-      const payload = last.payload;
-      const errorText =
-        last.type === ERROR_STEP_TYPE
-          ? payload instanceof Uint8Array
-            ? utf8Decoder.decode(payload)
-            : typeof payload === "string"
-              ? payload
-              : ""
-          : undefined;
-      return { errorText, reachedModel };
-    });
-    return typeof steps === "string" ? undefined : steps.value;
+    const file = await openAntigravityProfileFile(profileDir, ["conversations", `${sessionId}.db`]);
+    if (typeof file === "string") return undefined;
+    const cacheKey = `${profileDir}\u0000${sessionId}`;
+    try {
+      const preSignature = await sessionLogSignature(file.path);
+      const result = await readLogAsync(file.path, (database) => {
+        const maxRow = database.prepare("SELECT max(idx) AS idx FROM steps").get()?.idx;
+        const maxIdx = typeof maxRow === "number" ? maxRow : -1;
+        const last = database
+          .prepare(
+            `SELECT step_type AS type, substr(step_payload, 1, ?) AS payload
+             FROM steps WHERE idx > ? ORDER BY idx DESC LIMIT 1`,
+          )
+          .get(MAX_ERROR_PAYLOAD_BYTES, afterIndex);
+        if (typeof last?.type !== "number") {
+          return { steps: { errorText: undefined, reachedModel: false }, maxIdx };
+        }
+        const reachedModel =
+          database
+            .prepare("SELECT 1 FROM steps WHERE idx > ? AND step_type = ? LIMIT 1")
+            .get(afterIndex, MODEL_REPLY_STEP_TYPE) !== undefined;
+        const payload = last.payload;
+        const errorText =
+          last.type === ERROR_STEP_TYPE
+            ? payload instanceof Uint8Array
+              ? utf8Decoder.decode(payload)
+              : typeof payload === "string"
+                ? payload
+                : ""
+            : undefined;
+        return { steps: { errorText, reachedModel }, maxIdx };
+      });
+      if (!(await file.stillHeld())) return undefined;
+      if (result !== undefined) {
+        const postSignature = await sessionLogSignature(file.path);
+        if (postSignature === preSignature) {
+          setCachedLogPosition(cacheKey, { signature: postSignature, index: result.maxIdx });
+        }
+      }
+      return result?.steps;
+    } finally {
+      await file.handle.close();
+    }
   }).pipe(Effect.orElseSucceed(() => undefined));
 
 /**

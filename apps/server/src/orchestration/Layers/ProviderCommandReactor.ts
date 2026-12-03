@@ -8,6 +8,7 @@ import {
   type ChatAttachment,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   type ChatSkillReference,
+  type CheckpointRef,
   type MessageSentFrom,
   CheckoutMissingError,
   CommandId,
@@ -16,6 +17,7 @@ import {
   type ModelSelection,
   type OrchestrationEvent,
   ProviderDriverKind,
+  type ProviderInteractionMode,
   type ProjectId,
   type OrchestrationQueuedFollowUp,
   type OrchestrationRoomContextCursor,
@@ -126,6 +128,7 @@ import {
   resolveThreadWorkspaceCwd,
 } from "../../checkpointing/Utils.ts";
 import { CheckpointStore } from "../../checkpointing/Services/CheckpointStore.ts";
+import type { CheckpointStoreError } from "../../checkpointing/Errors.ts";
 import { ensureGeneralChatThreadScratchCwd } from "../generalChats.ts";
 import { makeSessionLaunchGenerations, withoutLaunchMark } from "../sessionLaunches.ts";
 import { buildIndependentReviewPrompt } from "../roomReviewPrompt.ts";
@@ -280,13 +283,18 @@ interface EnsureSessionOptions {
   readonly forkFrom?: ProviderSessionForkFrom;
   /** The room agent to run. Null or absent: the thread's own agent. */
   readonly participantId?: ThreadParticipantId | null;
+  /** Interaction mode the turn will use, so cold starts can boot in Plan mode directly. */
+  readonly interactionMode?: ProviderInteractionMode | undefined;
   /**
    * Start early, while the user types the message that will need the
    * session (docs/early-agent-start.md): only where that message would
    * plainly start or resume the agent, and without making it the
    * thread's. `runtimeMode` is the access level the message will carry.
    */
-  readonly early?: { readonly runtimeMode: RuntimeMode };
+  readonly early?: {
+    readonly runtimeMode: RuntimeMode;
+    readonly interactionMode?: ProviderInteractionMode | undefined;
+  };
   /**
    * The turn is an outside agent's (docs/design/outside-agents.md): it runs
    * only while the thread's access is at most this agent's ceiling, checked
@@ -1626,26 +1634,28 @@ const make = Effect.gen(function* () {
     const projectedSession =
       sessionSlotParticipantId(thread.session) === participantId ? thread.session : null;
     const baseModelSelection = participant?.modelSelection ?? thread.modelSelection;
-    // A room agent's runtime carries the room tools, and so does any thread's
-    // own agent while agents may bring in others (it invites through them) or
-    // start threads of their own (child threads use the same server).
-    const toolSettings = yield* serverSettingsService.readStored.pipe(
-      Effect.orElseSucceed(() => undefined),
-    );
-    // A scheduled run's thread gets them on its own, for scheduled_run_finish
-    // (docs/design/fleet.md, Part 6). A thread another computer's agent
-    // started here gets none of them: it must not reach other threads here
-    // (docs/design/fleet.md, "Fence"). Nor does one an outside agent started:
-    // through its tools the agent could reach past what it was allowed
-    // (docs/design/outside-agents.md, "Fence"). Nor does one that moved here
-    // with work from the other computer, until the user here sends it a
-    // message (Part 3e).
     const desiredRuntimeMode = early?.runtimeMode ?? thread.runtimeMode;
+    const desiredInteractionMode =
+      early?.interactionMode ?? options?.interactionMode ?? thread.interactionMode;
     const requestedModelSelection = options?.modelSelection;
 
     const scheduledRunTools = (thread.scheduledRun ?? null) !== null && participantId === null;
     const fencedOff = isLinkFenced(thread) || (thread.outsideOrigin ?? null) !== null;
     const threadInRoom = hasAgentRecords(thread);
+    // Run the independent pre-checks in parallel rather than serially on every turn.
+    const [toolSettings, project, hasProjectNotes] = yield* Effect.all(
+      [
+        serverSettingsService.readStored.pipe(Effect.orElseSucceed(() => undefined)),
+        resolveProject(thread.projectId),
+        !fencedOff && Option.isSome(projectContext)
+          ? projectContext.value.agentNotes(thread.projectId, desiredRuntimeMode).pipe(
+              Effect.map((notes) => notes.length > 0),
+              Effect.orElseSucceed(() => true),
+            )
+          : Effect.succeed(true),
+      ],
+      { concurrency: "unbounded" },
+    );
     const invitesOn = agentInvitesMode(toolSettings) !== "off";
     const threadsOn = agentThreadsMode(toolSettings) !== "off";
     const noteWriteOn = toolSettings?.projectNotes !== "off";
@@ -1655,52 +1665,47 @@ const make = Effect.gen(function* () {
     // it can't start threads, its agent can say where that is turned on
     // (docs/design/app-guide.md, "The tool").
     const guideTools = !fencedOff && !roomToolsWanted;
-    const project = yield* resolveProject(thread.projectId);
-    const hasLinkedComputers =
-      !fencedOff && threadsOn && Option.isSome(computerLinkRepository)
-        ? yield* computerLinkRepository.value.list.pipe(
-            Effect.map((rows) => rows.some(isUsableLink)),
-            Effect.orElseSucceed(() => true),
-          )
-        : true;
-    const hasProjectNotes =
-      !fencedOff && Option.isSome(projectContext)
-        ? yield* projectContext.value.agentNotes(thread.projectId, desiredRuntimeMode).pipe(
-            Effect.map((notes) => notes.length > 0),
-            Effect.orElseSucceed(() => true),
-          )
-        : true;
-    const hasAssistantReceivers =
-      project?.kind === "general-chat"
-        ? false
-        : !fencedOff && Option.isSome(assistantAlertRepository)
-          ? yield* Effect.flatMap(Clock.currentTimeMillis, (now) =>
-              assistantAlertRepository.value.list.pipe(
-                Effect.flatMap((rows) =>
-                  countFinishedAlertReceivers({
-                    rows,
-                    projectId: thread.projectId,
-                    nowIso: new Date(now).toISOString(),
-                    resolveConnection: (row) =>
-                      row.connectionId === null
-                        ? Effect.succeed("removed" as const)
-                        : Option.isSome(outsideConnectionRepository)
-                          ? outsideConnectionRepository.value.get(row.connectionId).pipe(
-                              Effect.map((found) =>
-                                Option.isSome(found) && found.value.removedAt === null
-                                  ? found.value
-                                  : ("removed" as const),
-                              ),
-                              Effect.orElseSucceed(() => "unknown" as const),
-                            )
-                          : Effect.succeed("unknown" as const),
-                  }),
-                ),
-                Effect.map((count) => count > 0),
-                Effect.orElseSucceed(() => true),
-              ),
+    const [hasLinkedComputers, hasAssistantReceivers] = yield* Effect.all(
+      [
+        !fencedOff && threadsOn && Option.isSome(computerLinkRepository)
+          ? computerLinkRepository.value.list.pipe(
+              Effect.map((rows) => rows.some(isUsableLink)),
+              Effect.orElseSucceed(() => true),
             )
-          : true;
+          : Effect.succeed(true),
+        project?.kind === "general-chat"
+          ? Effect.succeed(false)
+          : !fencedOff && Option.isSome(assistantAlertRepository)
+            ? Effect.flatMap(Clock.currentTimeMillis, (now) =>
+                assistantAlertRepository.value.list.pipe(
+                  Effect.flatMap((rows) =>
+                    countFinishedAlertReceivers({
+                      rows,
+                      projectId: thread.projectId,
+                      nowIso: new Date(now).toISOString(),
+                      resolveConnection: (row) =>
+                        row.connectionId === null
+                          ? Effect.succeed("removed" as const)
+                          : Option.isSome(outsideConnectionRepository)
+                            ? outsideConnectionRepository.value.get(row.connectionId).pipe(
+                                Effect.map((found) =>
+                                  Option.isSome(found) && found.value.removedAt === null
+                                    ? found.value
+                                    : ("removed" as const),
+                                ),
+                                Effect.orElseSucceed(() => "unknown" as const),
+                              )
+                            : Effect.succeed("unknown" as const),
+                    }),
+                  ),
+                  Effect.map((count) => count > 0),
+                  Effect.orElseSucceed(() => true),
+                ),
+              )
+            : Effect.succeed(true),
+      ],
+      { concurrency: "unbounded" },
+    );
     // Automated/non-interactive threads have no human waiting in the composer,
     // so provider-native prompt suggestions (Claude) stay off there.
     const suppressPromptSuggestions =
@@ -1927,6 +1932,7 @@ const make = Effect.gen(function* () {
         : {}),
       ...(suppressPromptSuggestions ? { promptSuggestions: false } : {}),
       runtimeMode: desiredRuntimeMode,
+      interactionMode: desiredInteractionMode,
     });
 
     // Every launch of the agent's program goes through here, for every
@@ -2028,9 +2034,11 @@ const make = Effect.gen(function* () {
           });
         }
         // Starting a provider session and ingesting its `thread.started` event
-        // happen concurrently. Re-read after startup so this bind cannot replace
-        // provider-side identifiers that arrived while `startSession` was in flight.
-        const latestThread = yield* resolveThread(threadId);
+        // happen concurrently. Re-read the lightweight shell after startup so
+        // this bind cannot replace provider-side identifiers that arrived while
+        // `startSession` was in flight, without loading the full thread detail.
+        const latestThreadOption = yield* projectionSnapshotQuery.getThreadShellById(threadId);
+        const latestThread = Option.getOrUndefined(latestThreadOption);
         if (!latestThread) {
           return yield* Effect.die(
             new Error(`Thread '${threadId}' was not found in read model after session startup.`),
@@ -2107,14 +2115,21 @@ const make = Effect.gen(function* () {
         !isSeededHandoff &&
         (activeSession === undefined || (yield* providerService.isEarlySession(sessionKey)))
       ) {
-        const earlyOutcome = yield* providerService.startEarlySession(
-          sessionKey,
-          sessionStartInput(),
-        );
+        const startInput = sessionStartInput();
+        const earlyOutcome = yield* providerService.startEarlySession(sessionKey, startInput);
         // Only record the startup fence/room-scope when a new runtime actually
         // started; a renewal keeps the earlier runtime and its cached tools.
         if (earlyOutcome === "started") {
           yield* noteSessionFence;
+        } else if (
+          earlyOutcome === "unsupported" &&
+          activeSession === undefined &&
+          providerService.warmUpStandby !== undefined
+        ) {
+          // Drivers without full fresh `earlySessionStart` (or resume-only
+          // drivers on a thread with no saved cursor yet) still pre-warm a
+          // zero-session-artifact standby process/server while the user types.
+          yield* providerService.warmUpStandby(sessionKey, startInput);
         }
       }
       return { sessionThreadId: sessionKey, nativeForkApplied: false };
@@ -2788,8 +2803,10 @@ const make = Effect.gen(function* () {
      */
     readonly sentByPerson?: boolean;
     readonly createdAt: string;
+    /** Fresh thread read shared with parallel pre-turn checkpoint staging. */
+    readonly preloadedThread?: OrchestrationThread | undefined;
   }) {
-    const thread = yield* resolveThread(input.threadId);
+    const thread = input.preloadedThread ?? (yield* resolveThread(input.threadId));
     if (!thread) {
       return yield* Effect.die(
         new Error(`Thread '${input.threadId}' was not found in read model.`),
@@ -2871,6 +2888,7 @@ const make = Effect.gen(function* () {
       // awaited source-thread and capability lookups, so refresh launch settings.
       ...(forkContext === undefined ? { preloadedThread: thread } : {}),
       ...(input.modelSelection !== undefined ? { modelSelection: input.modelSelection } : {}),
+      interactionMode: input.interactionMode,
       excludeContextSeedMessageId: input.messageId,
       preservePendingTurnStartup: true,
       ...(forkFrom !== undefined ? { forkFrom } : {}),
@@ -3436,6 +3454,137 @@ const make = Effect.gen(function* () {
       ),
     );
 
+  const checkCheckpointRefsExist = (
+    cwd: string,
+    refs: ReadonlyArray<CheckpointRef>,
+  ): Effect.Effect<ReadonlyMap<CheckpointRef, boolean>, CheckpointStoreError> =>
+    checkpointStore.hasCheckpointRefs !== undefined
+      ? checkpointStore.hasCheckpointRefs({ cwd, checkpointRefs: refs })
+      : Effect.forEach(
+          refs,
+          (checkpointRef) =>
+            checkpointStore
+              .hasCheckpointRef({ cwd, checkpointRef })
+              .pipe(Effect.map((exists) => [checkpointRef, exists] as const)),
+          { concurrency: "unbounded" },
+        ).pipe(Effect.map((entries) => new Map(entries)));
+
+  type StagedPreTurnCheckpoint =
+    | { readonly kind: "skip" }
+    | {
+        readonly kind: "noop";
+        readonly cwd: string;
+        readonly nextTurnCount: number;
+      }
+    | {
+        readonly kind: "staged";
+        readonly cwd: string;
+        readonly commitOid: string;
+        readonly headCommit: string | null;
+        readonly nextTurnCount: number;
+        readonly requestKey: string;
+      };
+
+  /**
+   * Phase A of overlapped pre-turn checkpoint capture: builds the commit object
+   * in git's object store in parallel with session startup without writing any
+   * ref or mutating `checkpointHandover`, so a failed/cancelled start leaves no
+   * stray baseline or pre-turn ref behind.
+   */
+  const stagePreTurnCheckpointForTurnStart = Effect.fn("stagePreTurnCheckpointForTurnStart")(
+    function* (input: {
+      readonly thread: OrchestrationThread;
+      readonly commandId: CommandId | null;
+      readonly messageId: MessageId;
+      readonly createdAt: string;
+    }) {
+      const stageCheckpoint = checkpointStore.stageCheckpoint;
+      if (
+        stageCheckpoint === undefined ||
+        checkpointStore.publishCheckpointRefs === undefined ||
+        checkpointStore.resolveHeadCommit === undefined
+      ) {
+        return { kind: "skip" } as const;
+      }
+      const [checkpointContextOption, project] = yield* Effect.all(
+        [
+          projectionSnapshotQuery.getThreadCheckpointContext(input.thread.id),
+          resolveProject(input.thread.projectId),
+        ],
+        { concurrency: "unbounded" },
+      );
+      if (project?.kind === "general-chat") {
+        return { kind: "skip" } as const;
+      }
+      const cwd = resolveThreadWorkspaceCwd({
+        thread: input.thread,
+        projects: project ? [project] : [],
+      });
+      if (!cwd) {
+        return { kind: "skip" } as const;
+      }
+      const isRepository = yield* checkpointStore.isGitRepository(cwd).pipe(
+        Effect.catch((error) =>
+          Effect.logWarning("provider command reactor failed to inspect checkpoint workspace", {
+            threadId: input.thread.id,
+            cwd,
+            detail: error.message,
+          }).pipe(Effect.as(false)),
+        ),
+      );
+      if (!isRepository) {
+        return { kind: "skip" } as const;
+      }
+      const checkpointContext = Option.getOrUndefined(checkpointContextOption);
+      const currentTurnCount = (checkpointContext?.checkpoints ?? []).reduce(
+        (maxTurnCount, checkpoint) => Math.max(maxTurnCount, checkpoint.checkpointTurnCount),
+        0,
+      );
+      const nextTurnCount = currentTurnCount + 1;
+      const baselineCheckpointRef = checkpointRefForThreadTurn(input.thread.id, currentTurnCount);
+      const preTurnCountCheckpointRef = checkpointPreTurnRefForThreadTurnCount(
+        input.thread.id,
+        nextTurnCount,
+      );
+      const requestKey = `${input.commandId ?? ""}:${input.messageId}:${input.createdAt}`;
+      const turnInFlight = input.thread.latestTurn?.state === "running";
+      const existingRefs = yield* checkCheckpointRefsExist(cwd, [
+        baselineCheckpointRef,
+        preTurnCountCheckpointRef,
+      ]);
+      const baselineExists = existingRefs.get(baselineCheckpointRef) === true;
+      const preTurnCountCheckpointExists = existingRefs.get(preTurnCountCheckpointRef) === true;
+      const latest = yield* checkpointHandover.withPreTurnLock(input.thread.id, (preTurn) =>
+        Effect.succeed(preTurn.getLatest()),
+      );
+      const alreadyCapturedForRequest =
+        latest !== null &&
+        latest.consumedByTurnId === null &&
+        latest.cwd === cwd &&
+        latest.turnCount === nextTurnCount &&
+        latest.requestKey === requestKey &&
+        preTurnCountCheckpointExists;
+      const shouldCapturePreTurn =
+        !alreadyCapturedForRequest && (!preTurnCountCheckpointExists || !turnInFlight);
+      const [checkpointRef] = [
+        ...(baselineExists ? [] : [baselineCheckpointRef]),
+        ...(shouldCapturePreTurn ? [preTurnCountCheckpointRef] : []),
+      ];
+      if (checkpointRef === undefined) {
+        return { kind: "noop", cwd, nextTurnCount } as const;
+      }
+      const { commitOid, headCommit } = yield* stageCheckpoint({ cwd, checkpointRef });
+      return {
+        kind: "staged",
+        cwd,
+        commitOid,
+        headCommit,
+        nextTurnCount,
+        requestKey,
+      } as const;
+    },
+  );
+
   const capturePreTurnCheckpointForTurnStart = Effect.fn("capturePreTurnCheckpointForTurnStart")(
     function* (input: {
       readonly threadId: ThreadId;
@@ -3496,14 +3645,12 @@ const make = Effect.gen(function* () {
 
       yield* checkpointHandover.withPreTurnLock(input.threadId, (preTurn) =>
         Effect.gen(function* () {
-          const baselineExists = yield* checkpointStore.hasCheckpointRef({
-            cwd,
-            checkpointRef: baselineCheckpointRef,
-          });
-          const preTurnCountCheckpointExists = yield* checkpointStore.hasCheckpointRef({
-            cwd,
-            checkpointRef: preTurnCountCheckpointRef,
-          });
+          const existingRefs = yield* checkCheckpointRefsExist(cwd, [
+            baselineCheckpointRef,
+            preTurnCountCheckpointRef,
+          ]);
+          const baselineExists = existingRefs.get(baselineCheckpointRef) === true;
+          const preTurnCountCheckpointExists = existingRefs.get(preTurnCountCheckpointRef) === true;
           const latest = preTurn.getLatest();
           const alreadyCapturedForRequest =
             latest !== null &&
@@ -4280,7 +4427,15 @@ const make = Effect.gen(function* () {
         return;
       }
       const prepareStartedAtMs = yield* Clock.currentTimeMillis;
-      const sendTurnRequest = yield* buildSendTurnRequestForThread({
+      // Read the fresh thread once here (after handover/remote-hold waits) so
+      // both session prep and staged pre-turn checkpointing see the latest state.
+      const freshThread = yield* resolveThread(event.payload.threadId);
+      const canStagePreTurn =
+        freshThread !== undefined &&
+        checkpointStore.stageCheckpoint !== undefined &&
+        checkpointStore.publishCheckpointRefs !== undefined;
+
+      const buildRequestEffect = buildSendTurnRequestForThread({
         threadId: event.payload.threadId,
         messageId: event.payload.messageId,
         ...(event.payload.providerMessageId !== undefined
@@ -4309,6 +4464,7 @@ const make = Effect.gen(function* () {
           : {}),
         sentByPerson: message.sentFrom !== undefined,
         createdAt: event.payload.createdAt,
+        ...(freshThread !== undefined ? { preloadedThread: freshThread } : {}),
       }).pipe(
         // Preparing the session, a restart included, runs in this thread's
         // worker. A firm bound keeps a stuck start from holding up Stop and the
@@ -4328,26 +4484,200 @@ const make = Effect.gen(function* () {
         Effect.catchCause((cause) => reportFailedStart(cause, true).pipe(Effect.as(Option.none()))),
       );
 
+      const stageCheckpointEffect: Effect.Effect<
+        { readonly ok: true; readonly value: StagedPreTurnCheckpoint } | { readonly ok: false }
+      > = canStagePreTurn
+        ? stagePreTurnCheckpointForTurnStart({
+            thread: freshThread,
+            commandId: event.commandId,
+            messageId: event.payload.messageId,
+            createdAt: event.payload.createdAt,
+          }).pipe(
+            Effect.map((value) => ({ ok: true as const, value })),
+            Effect.catchCause((cause) =>
+              Effect.logWarning("provider command reactor failed to stage pre-turn checkpoint", {
+                threadId: event.payload.threadId,
+                cause: Cause.pretty(cause),
+              }).pipe(Effect.as({ ok: false as const })),
+            ),
+          )
+        : Effect.succeed({ ok: true as const, value: { kind: "skip" as const } });
+
+      const [sendTurnRequest, stagedCheckpoint] = yield* Effect.all(
+        [buildRequestEffect, stageCheckpointEffect],
+        { concurrency: 2 },
+      );
+
       if (Option.isNone(sendTurnRequest)) {
+        return;
+      }
+
+      // Stop pressed while this turn was being prepared waited behind it in
+      // this worker, but has already raised the chain epoch. A linked
+      // computer may have taken the request back meanwhile too, or the user
+      // may have written over a continue. Check before publishing staged refs.
+      if ((yield* stoppedSinceRequested) || (yield* remoteTurnHeld) || (yield* continueOvertaken)) {
+        yield* checkpointHandover.clearPreTurn(event.payload.threadId);
         return;
       }
 
       const preTurnRequestKey = `${event.commandId ?? ""}:${event.payload.messageId}:${event.payload.createdAt}`;
       const checkpointStartedAtMs = yield* Clock.currentTimeMillis;
-      const checkpointFailed = yield* capturePreTurnCheckpointForTurnStart({
-        threadId: event.payload.threadId,
-        commandId: event.commandId,
-        messageId: event.payload.messageId,
-        createdAt: event.payload.createdAt,
-      }).pipe(
-        Effect.as(false),
-        Effect.catchCause((cause) =>
-          Effect.logWarning("provider command reactor failed to capture pre-turn checkpoint", {
+      let checkpointFailed = false;
+      if (
+        stagedCheckpoint.ok &&
+        (stagedCheckpoint.value.kind === "staged" || stagedCheckpoint.value.kind === "noop") &&
+        checkpointStore.publishCheckpointRefs !== undefined &&
+        checkpointStore.resolveHeadCommit !== undefined
+      ) {
+        const staged = stagedCheckpoint.value;
+        const publishCheckpointRefs = checkpointStore.publishCheckpointRefs;
+        const resolveHeadCommit = checkpointStore.resolveHeadCommit;
+        // Re-verify checkout, HEAD commit, turn count, and live checkpoint refs
+        // under the pre-turn lock so branch switches or external ref changes
+        // during session startup never publish a stale tree or overwrite a baseline.
+        const publishOutcome = yield* checkpointHandover
+          .withPreTurnLock(event.payload.threadId, (preTurn) =>
+            Effect.gen(function* () {
+              const [latestShellOption, checkpointContextOption] = yield* Effect.all(
+                [
+                  projectionSnapshotQuery.getThreadShellById(event.payload.threadId),
+                  projectionSnapshotQuery.getThreadCheckpointContext(event.payload.threadId),
+                ],
+                { concurrency: "unbounded" },
+              );
+              const latestShell = Option.getOrUndefined(latestShellOption);
+              if (!latestShell) {
+                return { fallback: false as const };
+              }
+              const latestProject = yield* resolveProject(latestShell.projectId);
+              if (latestProject?.kind === "general-chat") {
+                return { fallback: false as const };
+              }
+              const latestCwd = resolveThreadWorkspaceCwd({
+                thread: latestShell,
+                projects: latestProject ? [latestProject] : [],
+              });
+              if (!latestCwd || latestCwd !== staged.cwd) {
+                return { fallback: true as const };
+              }
+              const checkpointContext = Option.getOrUndefined(checkpointContextOption);
+              const currentTurnCount = (checkpointContext?.checkpoints ?? []).reduce(
+                (maxTurnCount, checkpoint) =>
+                  Math.max(maxTurnCount, checkpoint.checkpointTurnCount),
+                0,
+              );
+              const nextTurnCount = currentTurnCount + 1;
+              if (nextTurnCount !== staged.nextTurnCount) {
+                return { fallback: true as const };
+              }
+              const baselineCheckpointRef = checkpointRefForThreadTurn(
+                event.payload.threadId,
+                currentTurnCount,
+              );
+              const preTurnCountCheckpointRef = checkpointPreTurnRefForThreadTurnCount(
+                event.payload.threadId,
+                nextTurnCount,
+              );
+              const [existingRefs, latestHeadCommit] = yield* Effect.all(
+                [
+                  checkCheckpointRefsExist(latestCwd, [
+                    baselineCheckpointRef,
+                    preTurnCountCheckpointRef,
+                  ]),
+                  staged.kind === "staged"
+                    ? resolveHeadCommit(latestCwd)
+                    : Effect.succeed<string | null>(null),
+                ],
+                { concurrency: "unbounded" },
+              );
+              const baselineExists = existingRefs.get(baselineCheckpointRef) === true;
+              const preTurnCountCheckpointExists =
+                existingRefs.get(preTurnCountCheckpointRef) === true;
+              const latestTurnInFlight = latestShell.latestTurn?.state === "running";
+              const latest = preTurn.getLatest();
+              const alreadyCapturedForRequest =
+                latest !== null &&
+                latest.consumedByTurnId === null &&
+                latest.cwd === latestCwd &&
+                latest.turnCount === nextTurnCount &&
+                latest.requestKey === preTurnRequestKey &&
+                preTurnCountCheckpointExists;
+              const shouldCapturePreTurn =
+                !alreadyCapturedForRequest &&
+                (!preTurnCountCheckpointExists || !latestTurnInFlight);
+              const [checkpointRef, ...alsoCheckpointRefs] = [
+                ...(baselineExists ? [] : [baselineCheckpointRef]),
+                ...(shouldCapturePreTurn ? [preTurnCountCheckpointRef] : []),
+              ];
+              if (checkpointRef === undefined) {
+                return { fallback: false as const };
+              }
+              if (staged.kind !== "staged" || latestHeadCommit !== staged.headCommit) {
+                return { fallback: true as const };
+              }
+              yield* publishCheckpointRefs({
+                cwd: latestCwd,
+                commitOid: staged.commitOid,
+                checkpointRef,
+                alsoCheckpointRefs,
+              });
+              if (shouldCapturePreTurn) {
+                preTurn.setLatest({
+                  cwd: latestCwd,
+                  turnCount: nextTurnCount,
+                  requestKey: preTurnRequestKey,
+                  checkpointRef: preTurnCountCheckpointRef,
+                  sentToProvider: false,
+                  consumedByTurnId: null,
+                });
+              }
+              return { fallback: false as const };
+            }),
+          )
+          .pipe(
+            Effect.map((result) => ({ failed: false as const, fallback: result.fallback })),
+            Effect.catchCause((cause) =>
+              Effect.logWarning("provider command reactor failed to publish pre-turn checkpoint", {
+                threadId: event.payload.threadId,
+                cause: Cause.pretty(cause),
+              }).pipe(Effect.as({ failed: true as const, fallback: false as const })),
+            ),
+          );
+        if (publishOutcome.fallback) {
+          checkpointFailed = yield* capturePreTurnCheckpointForTurnStart({
             threadId: event.payload.threadId,
-            cause: Cause.pretty(cause),
-          }).pipe(Effect.as(true)),
-        ),
-      );
+            commandId: event.commandId,
+            messageId: event.payload.messageId,
+            createdAt: event.payload.createdAt,
+          }).pipe(
+            Effect.as(false),
+            Effect.catchCause((cause) =>
+              Effect.logWarning("provider command reactor failed to capture pre-turn checkpoint", {
+                threadId: event.payload.threadId,
+                cause: Cause.pretty(cause),
+              }).pipe(Effect.as(true)),
+            ),
+          );
+        } else {
+          checkpointFailed = publishOutcome.failed;
+        }
+      } else {
+        checkpointFailed = yield* capturePreTurnCheckpointForTurnStart({
+          threadId: event.payload.threadId,
+          commandId: event.commandId,
+          messageId: event.payload.messageId,
+          createdAt: event.payload.createdAt,
+        }).pipe(
+          Effect.as(false),
+          Effect.catchCause((cause) =>
+            Effect.logWarning("provider command reactor failed to capture pre-turn checkpoint", {
+              threadId: event.payload.threadId,
+              cause: Cause.pretty(cause),
+            }).pipe(Effect.as(true)),
+          ),
+        );
+      }
 
       const checkpointEndedAtMs = yield* Clock.currentTimeMillis;
 
@@ -4364,10 +4694,7 @@ const make = Effect.gen(function* () {
         notesDelivered,
       } = sendTurnRequest.value;
 
-      // Stop pressed while this turn was being prepared waited behind it in
-      // this worker, but has already raised the chain epoch. A linked
-      // computer may have taken the request back meanwhile too, or the user
-      // may have written over a continue.
+      // Re-check guards after checkpoint capture/publish.
       if ((yield* stoppedSinceRequested) || (yield* remoteTurnHeld) || (yield* continueOvertaken)) {
         yield* checkpointHandover.clearPreTurn(event.payload.threadId);
         return;
@@ -8964,10 +9291,75 @@ const make = Effect.gen(function* () {
         return;
       }
       const thread = yield* resolveThread(input.threadId);
+      // Brand-new local draft (not yet persisted on the server): prefetch its
+      // worktree base `git fetch` and warm up a zero-session-artifact standby
+      // process/server while the user types.
+      if (!thread) {
+        const draft = input.draft;
+        if (draft !== undefined) {
+          const project = yield* resolveProject(draft.projectId);
+          if (project !== undefined) {
+            const isWorktreeDraft =
+              project.kind !== "general-chat" &&
+              typeof draft.worktreeBaseBranch === "string" &&
+              draft.worktreeBaseBranch.length > 0;
+            if (
+              isWorktreeDraft &&
+              gitWorkflow.prefetchWorktreeBase !== undefined &&
+              reactorScope !== undefined
+            ) {
+              yield* gitWorkflow
+                .prefetchWorktreeBase({
+                  cwd: project.workspaceRoot,
+                  branch: draft.worktreeBaseBranch!,
+                })
+                .pipe(Effect.forkIn(reactorScope), Effect.asVoid);
+            }
+            if (providerService.warmUpStandby !== undefined && reactorScope !== undefined) {
+              const sessionKey = participantSessionKey(input.threadId, input.participantId);
+              const invitesOn = agentInvitesMode(settings) !== "off";
+              const threadsOn = agentThreadsMode(settings) !== "off";
+              const roomToolsWanted = invitesOn || threadsOn;
+              const guideTools = !roomToolsWanted;
+              // For a new worktree draft the final worktree folder does not
+              // exist yet, so omit `cwd` (shared-server drivers like OpenCode
+              // still warm their server while per-cwd standbys stay idle).
+              const draftCwd =
+                project.kind === "general-chat" || isWorktreeDraft
+                  ? undefined
+                  : project.workspaceRoot;
+              yield* providerService
+                .warmUpStandby(sessionKey, {
+                  threadId: sessionKey,
+                  providerInstanceId: input.modelSelection.instanceId,
+                  ...(draftCwd !== undefined ? { cwd: draftCwd } : {}),
+                  modelSelection: input.modelSelection,
+                  runtimeMode: input.runtimeMode,
+                  ...(input.interactionMode !== undefined
+                    ? { interactionMode: input.interactionMode }
+                    : {}),
+                  ...(roomToolsWanted ? { roomTools: true } : {}),
+                  ...(guideTools ? { guideTools: true } : {}),
+                  ...(roomToolsWanted && threadsOn ? { scheduleTools: true } : {}),
+                  ...(settings?.enableAgentPages !== false ? { agentPages: true } : {}),
+                  ...(settings?.enableAgentPages !== false &&
+                  settings?.enableClaudeArtifacts === true
+                    ? { artifacts: true }
+                    : {}),
+                  ...(settings?.enableCommandRequests !== false ? { commandRequests: true } : {}),
+                  ...(settings?.enableDevices === true && settings.agentDeviceAccess === true
+                    ? { deviceTools: true }
+                    : {}),
+                })
+                .pipe(Effect.forkIn(reactorScope), Effect.asVoid);
+            }
+          }
+        }
+        return;
+      }
       // Moving or moved to another computer: frozen here, nothing to start.
       // A move waiting for the thread takes no new work either.
       if (
-        !thread ||
         thread.archivedAt !== null ||
         (thread.move ?? null) !== null ||
         (thread.pendingMove ?? null) !== null
@@ -8997,7 +9389,12 @@ const make = Effect.gen(function* () {
       yield* ensureSessionForThread(input.threadId, yield* nowIso, {
         participantId: input.participantId,
         modelSelection: input.modelSelection,
-        early: { runtimeMode: input.runtimeMode },
+        early: {
+          runtimeMode: input.runtimeMode,
+          ...(input.interactionMode !== undefined
+            ? { interactionMode: input.interactionMode }
+            : {}),
+        },
         preloadedThread: thread,
       });
     }).pipe(

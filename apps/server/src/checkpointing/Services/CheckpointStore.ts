@@ -18,6 +18,7 @@ import type {
   VcsCheckpointCheckout,
   VcsReadRevisionFileInput,
   VcsRevisionFile,
+  VcsStagedCheckpoint,
 } from "../../vcs/VcsDriver.ts";
 import { CheckpointRef } from "@threadlines/contracts";
 
@@ -167,11 +168,43 @@ export interface CheckpointStoreShape {
   ) => Effect.Effect<void, CheckpointStoreError>;
 
   /**
+   * Stage a checkpoint commit in the repository without publishing its ref yet.
+   * Optional so test stubs and non-Git drivers keep working unchanged.
+   */
+  readonly stageCheckpoint?: (input: {
+    readonly cwd: string;
+    readonly checkpointRef: CheckpointRef;
+  }) => Effect.Effect<VcsStagedCheckpoint, CheckpointStoreError>;
+
+  /**
+   * Resolve the current HEAD commit oid without writing any refs, or null for an unborn repo.
+   */
+  readonly resolveHeadCommit?: (cwd: string) => Effect.Effect<string | null, CheckpointStoreError>;
+
+  /**
+   * Publish a previously staged checkpoint commit oid to its checkpoint ref(s).
+   */
+  readonly publishCheckpointRefs?: (input: {
+    readonly cwd: string;
+    readonly commitOid: string;
+    readonly checkpointRef: CheckpointRef;
+    readonly alsoCheckpointRefs?: ReadonlyArray<CheckpointRef>;
+  }) => Effect.Effect<void, CheckpointStoreError>;
+
+  /**
    * Check whether a checkpoint ref exists.
    */
   readonly hasCheckpointRef: (
     input: Omit<RestoreCheckpointInput, "fallbackToHead">,
   ) => Effect.Effect<boolean, CheckpointStoreError>;
+
+  /**
+   * Check multiple checkpoint refs in one VCS call when the driver supports it.
+   */
+  readonly hasCheckpointRefs?: (input: {
+    readonly cwd: string;
+    readonly checkpointRefs: ReadonlyArray<CheckpointRef>;
+  }) => Effect.Effect<ReadonlyMap<CheckpointRef, boolean>, CheckpointStoreError>;
 
   /**
    * Restore workspace/staging state to a checkpoint.

@@ -163,11 +163,35 @@ export type VcsRevisionFile =
   /** The revision has no file at that path (or no such revision). */
   | { readonly kind: "missing" };
 
+export interface VcsStagedCheckpoint {
+  readonly commitOid: string;
+  readonly headCommit: string | null;
+}
+
 export interface VcsCheckpointOps {
   readonly captureCheckpoint: (input: VcsCaptureCheckpointInput) => Effect.Effect<void, VcsError>;
+  /** Builds a checkpoint commit object without updating refs yet, for two-phase publish. */
+  readonly stageCheckpoint?: (input: {
+    readonly cwd: string;
+    readonly checkpointRef: CheckpointRef;
+  }) => Effect.Effect<VcsStagedCheckpoint, VcsError>;
+  /** Resolves the current HEAD commit oid, or null for an unborn repository. */
+  readonly resolveHeadCommit?: (cwd: string) => Effect.Effect<string | null, VcsError>;
+  /** Publishes a staged checkpoint commit oid to one or more checkpoint refs. */
+  readonly publishCheckpointRefs?: (input: {
+    readonly cwd: string;
+    readonly commitOid: string;
+    readonly checkpointRef: CheckpointRef;
+    readonly alsoCheckpointRefs?: ReadonlyArray<CheckpointRef>;
+  }) => Effect.Effect<void, VcsError>;
   readonly hasCheckpointRef: (
     input: Omit<VcsRestoreCheckpointInput, "fallbackToHead">,
   ) => Effect.Effect<boolean, VcsError>;
+  /** Checks multiple checkpoint refs in one VCS probe. */
+  readonly hasCheckpointRefs?: (input: {
+    readonly cwd: string;
+    readonly checkpointRefs: ReadonlyArray<CheckpointRef>;
+  }) => Effect.Effect<ReadonlyMap<CheckpointRef, boolean>, VcsError>;
   readonly restoreCheckpoint: (
     input: VcsRestoreCheckpointInput,
   ) => Effect.Effect<boolean, VcsError>;

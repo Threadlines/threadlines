@@ -176,11 +176,14 @@ export interface ProviderAdapterCapabilities {
 
   /**
    * Whether a session may be started before its first message, while the user
-   * is still typing (`ProviderService.startEarlySession`). Only for drivers
-   * whose start sends nothing to a model, saves nothing in the provider's own
-   * lists, and can't stop on a question. Absent: never started early.
+   * is still typing (`ProviderService.startEarlySession`).
+   * - `"supported"`: may start both resumed and fresh early sessions.
+   * - `"resume-only"`: may start early only when reopening an existing native
+   *   conversation with a usable resume cursor (never creates a blank session
+   *   on disk if the user abandons the draft).
+   * - `"unsupported"` / absent: never started early.
    */
-  readonly earlySessionStart?: "supported" | "unsupported";
+  readonly earlySessionStart?: "supported" | "resume-only" | "unsupported";
 }
 
 export interface ProviderThreadTurnSnapshot {
@@ -233,6 +236,13 @@ export interface ProviderAdapterShape<TError> {
   readonly startSession: (
     input: ProviderSessionStartInput,
   ) => Effect.Effect<ProviderSession, TError>;
+
+  /**
+   * Optional zero-session-artifact pre-warming while the user types (process
+   * spawn + handshake, server/catalog warm-up, or pre-spawn metadata checks)
+   * without creating any provider conversation on disk.
+   */
+  readonly warmUpStandby?: (input: ProviderSessionStartInput) => Effect.Effect<void>;
 
   /** Discover root conversations stored by this provider outside Threadlines. */
   readonly listExternalThreads?: (

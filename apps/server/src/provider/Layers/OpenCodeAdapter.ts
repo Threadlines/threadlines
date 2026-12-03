@@ -860,8 +860,12 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
         ),
         Effect.retry({
           while: (error) => error === "empty",
-          schedule: Schedule.spaced(Duration.millis(250)),
-          times: 20,
+          schedule: Schedule.exponential(Duration.millis(25), 1.6).pipe(
+            Schedule.modifyDelay(({ duration }) =>
+              Effect.succeed(Duration.min(duration, Duration.millis(250))),
+            ),
+          ),
+          times: 25,
         }),
         Effect.timeoutOption(CATALOG_RETRY_DEADLINE),
         Effect.map((found) => (found._tag === "Some" ? found.value : [])),
@@ -3561,20 +3565,34 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
                   | undefined;
               }
             | undefined;
+          if (input.resumePolicy === "required" && !resumeId) {
+            return yield* new ProviderAdapterRequestError({
+              provider: PROVIDER,
+              method: "session.get",
+              detail: "OpenCode cannot resume that saved session.",
+            });
+          }
           if (hasResumeCursor && !resumeId) {
-            if (input.resumePolicy === "required") {
-              return yield* new ProviderAdapterRequestError({
-                provider: PROVIDER,
-                method: "session.get",
-                detail: "OpenCode cannot resume that saved session.",
-              });
-            }
             resumeFailed = true;
           } else if (resumeId) {
             const found = yield* runOpenCode("session.get", (signal) =>
               client.session.get({ sessionID: resumeId }, { signal }),
             ).pipe(Effect.result);
             if (found._tag === "Success") {
+              // Speculative/required resume (typing warm-up or external import)
+              // must never move an existing OpenCode conversation to another
+              // directory: abandoning the draft would leave the native session
+              // pointed at the wrong folder.
+              if (
+                input.resumePolicy === "required" &&
+                found.success.location?.directory !== directory
+              ) {
+                return yield* new ProviderAdapterRequestError({
+                  provider: PROVIDER,
+                  method: "session.get",
+                  detail: `OpenCode session ${resumeId} belongs to a different directory.`,
+                });
+              }
               rootSessionId = found.success.id;
               initialSessionInfo = found.success;
               resumed = true;
@@ -3635,12 +3653,13 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             rootSessionId = forked.id;
             initialSessionInfo = forked;
           }
+          const initialAgent = input.interactionMode === "plan" ? PLAN_AGENT : BUILD_AGENT;
           if (!rootSessionId) {
             const created = yield* runOpenCode("session.create", (signal) =>
               client.session.create(
                 {
                   location: { directory },
-                  agent: BUILD_AGENT,
+                  agent: initialAgent,
                   ...(model ? { model } : {}),
                 },
                 { signal },
@@ -3689,7 +3708,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             deviceTools: input.deviceTools === true,
             projectInstructions: input.projectInstructions,
             runtimeMode: input.runtimeMode,
-            agent: BUILD_AGENT,
+            agent: initialAgent,
             defaultAgent: BUILD_AGENT,
             model,
             contextLimit: undefined,
@@ -3819,13 +3838,21 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
               Effect.flatMap((rules) => applyRules(ctx, rootSessionId!, rules)),
               Effect.mapError(toRequestError("session.update")),
             );
-            if ((resumed || input.forkFrom) && model) {
+            const initialModelMatches =
+              model !== undefined &&
+              initialSessionInfo?.model !== undefined &&
+              initialSessionInfo.model.providerID === model.providerID &&
+              initialSessionInfo.model.id === model.id &&
+              (initialSessionInfo.model.variant ?? undefined) === (model.variant ?? undefined);
+            if ((resumed || input.forkFrom) && model && !initialModelMatches) {
               yield* runOpenCode("session.switchModel", (signal) =>
                 client.session.switchModel({ sessionID: rootSessionId!, model }, { signal }),
               ).pipe(Effect.mapError(toRequestError("session.switchModel")));
             }
           });
-          const [, , contextLimit, , loadedCommands] = yield* Effect.all(
+          // Fetch subagent children in parallel with post-create setup instead
+          // of sequentially after `Effect.all`.
+          const [, , contextLimit, , loadedCommands, resumedChildren] = yield* Effect.all(
             [
               !active.server.external && credential !== undefined
                 ? registerToolServers(ctx, credential).pipe(
@@ -3847,6 +3874,14 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
               options.onSessionCommands
                 ? loadCommands(client, directory, active.generation)
                 : Effect.succeed(undefined),
+              resumed
+                ? runOpenCode("session.list", (signal) =>
+                    client.session.list({ parentID: rootSessionId!, limit: 100 }, { signal }),
+                  ).pipe(
+                    Effect.map((result) => result.data ?? []),
+                    Effect.orElseSucceed(() => []),
+                  )
+                : Effect.succeed([]),
             ],
             { concurrency: "unbounded" },
           );
@@ -3857,27 +3892,19 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
 
           // Subagents from before a restart: known again, so their
           // transcripts open and their reports route to this thread.
-          if (resumed) {
-            const children = yield* runOpenCode("session.list", (signal) =>
-              client.session.list({ parentID: rootSessionId!, limit: 100 }, { signal }),
-            ).pipe(
-              Effect.map((result) => result.data ?? []),
-              Effect.orElseSucceed(() => []),
-            );
-            for (const child of children) {
-              ctx.children.set(child.id, {
-                sessionId: child.id,
-                parentSessionId: rootSessionId!,
-                turnId: undefined,
-                agent: child.agent,
-                title: child.title,
-                callId: undefined,
-                background: false,
-                status: "completed",
-                lastText: "",
-              });
-              owners.set(child.id, ctx);
-            }
+          for (const child of resumedChildren) {
+            ctx.children.set(child.id, {
+              sessionId: child.id,
+              parentSessionId: rootSessionId!,
+              turnId: undefined,
+              agent: child.agent,
+              title: child.title,
+              callId: undefined,
+              background: false,
+              status: "completed",
+              lastText: "",
+            });
+            owners.set(child.id, ctx);
           }
 
           sessions.set(input.threadId, ctx);
@@ -4082,8 +4109,24 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
                 ctx.client.session.switchModel({ sessionID: ctx.rootSessionId, model }, { signal }),
               ).pipe(Effect.mapError(toRequestError("session.switchModel")));
               ctx.model = model;
-              ctx.contextLimit = yield* contextLimitFor(ctx, model);
               ctx.session = { ...ctx.session, model: openCodeModelSlug(model) };
+              // Context limit is display metadata only; fetch it in the
+              // background instead of delaying the user's prompt.
+              yield* contextLimitFor(ctx, model).pipe(
+                Effect.tap((limit) =>
+                  Effect.sync(() => {
+                    if (
+                      ctx.model?.providerID === model.providerID &&
+                      ctx.model?.id === model.id &&
+                      ctx.model?.variant === model.variant
+                    ) {
+                      ctx.contextLimit = limit;
+                    }
+                  }),
+                ),
+                Effect.ignore,
+                Effect.forkIn(ctx.scope),
+              );
             }
 
             const skills = (input.skills ?? []).map((skill) => ({ id: skill.name }));
@@ -5377,6 +5420,34 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
       stopAll().pipe(Effect.ignore, Effect.andThen(PubSub.shutdown(runtimeEvents))),
     );
 
+    /**
+     * Zero-session-artifact standby warm-up: boots the shared OpenCode server
+     * (and SSE stream) and preloads agent/model/command catalogs for `cwd`
+     * without calling `session.create`.
+     */
+    const warmUpStandby: NonNullable<OpenCodeAdapterShape["warmUpStandby"]> = (input) =>
+      Effect.gen(function* () {
+        const rawCwd = input.cwd?.trim();
+        yield* manager.withServer((active) =>
+          Effect.gen(function* () {
+            if (!rawCwd) return;
+            const directory = yield* fileSystem
+              .realPath(rawCwd)
+              .pipe(Effect.orElseSucceed(() => rawCwd));
+            yield* Effect.all(
+              [
+                loadAgents(active.server.client, directory, active.generation).pipe(Effect.ignore),
+                loadModels(active.server.client, directory, active.generation).pipe(Effect.ignore),
+                loadCommands(active.server.client, directory, active.generation).pipe(
+                  Effect.ignore,
+                ),
+              ],
+              { concurrency: "unbounded", discard: true },
+            );
+          }),
+        );
+      }).pipe(Effect.ignoreCause({ log: false }));
+
     return {
       provider: PROVIDER,
       capabilities: {
@@ -5386,8 +5457,10 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
         nativeThreadFork: "supported",
         sessionOutlivesRuntime: true,
         threadGoalBudget: "supported",
+        earlySessionStart: "resume-only",
       },
       startSession,
+      warmUpStandby,
       defersContextAttachments: true,
       sendTurn,
       steerTurn,

@@ -35,6 +35,7 @@ import { hideWindowsConsole } from "@threadlines/shared/childProcess";
 
 import { planCliSpawn } from "../../cliSpawn.ts";
 import { isWindowsCommandNotFound } from "../../processRunner.ts";
+import { PI_DIALOG_METHODS } from "./PiProtocol.ts";
 
 const DEFAULT_STARTUP_TIMEOUT = Duration.seconds(20);
 const DEFAULT_REQUEST_TIMEOUT = Duration.seconds(15);
@@ -257,10 +258,12 @@ export const startPiRpc = (
     const pending = new Map<string, Deferred.Deferred<Record<string, unknown>, PiRpcError>>();
     let nextId = 0;
     // Set when an extension asks a question before startup's `get_state`
-    // answers: the reason startup then hangs.
+    // answers: the reason startup then hangs. Interactive dialog methods fail
+    // fast instead of waiting out the full 20-second startup timeout.
     let startupQuestion = false;
     let ready = false;
     let recordCount = 0;
+    const startupDialog = yield* Deferred.make<void>();
 
     const splitter = new PiLineSplitter();
     const handleLine = (line: string) => {
@@ -280,7 +283,12 @@ export const startPiRpc = (
         }
         return;
       }
-      if (!ready && value.type === "extension_ui_request") startupQuestion = true;
+      if (!ready && value.type === "extension_ui_request") {
+        startupQuestion = true;
+        if (typeof value.method === "string" && PI_DIALOG_METHODS.has(value.method)) {
+          Deferred.doneUnsafe(startupDialog, Effect.void);
+        }
+      }
       recordCount += 1;
       Queue.offerUnsafe(records, value as PiRecord);
     };
@@ -396,35 +404,55 @@ export const startPiRpc = (
             detail: describePiExit(exit, stderrTail),
           });
 
-    const initialState = yield* Effect.raceFirst(
+    type StartupRaceOutcome =
+      | { readonly kind: "state"; readonly data: unknown }
+      | { readonly kind: "exited"; readonly exit: PiExit }
+      | { readonly kind: "dialog" }
+      | { readonly kind: "error"; readonly error: PiRpcError };
+
+    const startupBranches: ReadonlyArray<Effect.Effect<StartupRaceOutcome>> = [
       request({ type: "get_state" }, { timeout: null }).pipe(
+        Effect.map((data): StartupRaceOutcome => ({ kind: "state", data })),
         Effect.catch((error) =>
           Deferred.await(exited).pipe(
             Effect.timeoutOption(Duration.seconds(2)),
-            Effect.flatMap(
+            Effect.map(
               Option.match({
-                onNone: () => Effect.fail(error),
-                onSome: (exit) => Effect.fail(exitFailure(exit)),
+                onNone: (): StartupRaceOutcome => ({ kind: "error", error }),
+                onSome: (exit): StartupRaceOutcome => ({ kind: "exited", exit }),
               }),
             ),
           ),
         ),
       ),
-      Deferred.await(exited).pipe(Effect.flatMap((exit) => Effect.fail(exitFailure(exit)))),
-    ).pipe(
-      Effect.timeoutOption(options.startupTimeout ?? DEFAULT_STARTUP_TIMEOUT),
-      Effect.flatMap(
-        Option.match({
-          onNone: () =>
-            Effect.fail(
-              startupFailure(
-                startupQuestion ? PI_STARTUP_QUESTION_MESSAGE : "Pi did not answer in time.",
-              ),
-            ),
-          onSome: Effect.succeed,
-        }),
+      Deferred.await(exited).pipe(
+        Effect.map((exit): StartupRaceOutcome => ({ kind: "exited", exit })),
       ),
+      Deferred.await(startupDialog).pipe(Effect.as<StartupRaceOutcome>({ kind: "dialog" })),
+    ];
+    const startupOutcome = yield* Effect.raceAll(startupBranches).pipe(
+      Effect.timeoutOption(options.startupTimeout ?? DEFAULT_STARTUP_TIMEOUT),
     );
+    const initialState = yield* Option.match(startupOutcome, {
+      onNone: () =>
+        Effect.fail(
+          startupFailure(
+            startupQuestion ? PI_STARTUP_QUESTION_MESSAGE : "Pi did not answer in time.",
+          ),
+        ),
+      onSome: (outcome) => {
+        switch (outcome.kind) {
+          case "state":
+            return Effect.succeed(outcome.data);
+          case "exited":
+            return Effect.fail(exitFailure(outcome.exit));
+          case "dialog":
+            return Effect.fail(startupFailure(PI_STARTUP_QUESTION_MESSAGE));
+          case "error":
+            return Effect.fail(outcome.error);
+        }
+      },
+    });
     ready = true;
 
     return {

@@ -107,21 +107,24 @@ describe("startPiRpc", () => {
   );
 
   it.live(
-    "says why startup hangs when an extension asks a question first",
+    "fails fast when an extension asks a question before startup finishes",
     () =>
       Effect.scoped(
         Effect.gen(function* () {
+          const startedAt = Date.now();
           const error = yield* Effect.flip(
             startPiRpc({
               command: process.execPath,
               args: [scriptFile(STARTUP_QUESTION_PI)],
               environment: process.env,
-              startupTimeout: "500 millis",
+              startupTimeout: "10 seconds",
               exitGrace: "100 millis",
             }),
           );
+          const elapsedMs = Date.now() - startedAt;
           expect(error.kind).toBe("startup");
           expect(error.message).toContain(PI_STARTUP_QUESTION_MESSAGE);
+          expect(elapsedMs).toBeLessThan(3_000);
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
     15_000,

@@ -503,4 +503,5 @@ export const FX_ACP_DESCRIPTOR: AcpProviderDescriptor<FxSettings> = {
   // Run throwaway text generation in an empty directory so workspace rules
   // and project configs stay out of title/branch/commit prompts.
   isolateTextGeneration: true,
+  standbyWarmUp: true,
 };

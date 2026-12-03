@@ -1764,4 +1764,55 @@ describe("OpenCodeAdapter", () => {
       }
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
+
+  it.live(
+    "boots fresh Plan sessions directly with the plan agent and enforces resumePolicy=required without moving directories",
+    () =>
+      Effect.gen(function* () {
+        const otherDir = realpathSync(mkdtempSync(join(tmpdir(), "opencode-other-")));
+        const { adapter, calls, threadId, cwd } = yield* harnessWith({
+          "session.get": (input: { sessionID: string }) => ({
+            id: input.sessionID,
+            directory: otherDir,
+          }),
+        });
+
+        // Fresh session in Plan mode creates with agent="plan" right away.
+        yield* adapter.startSession({
+          threadId,
+          cwd,
+          runtimeMode: "full-access",
+          interactionMode: "plan",
+        });
+        const createCall = calls.find((call) => call.method === "session.create");
+        expect(createCall?.input).toMatchObject({ agent: "plan" });
+        yield* adapter.stopSession(threadId);
+
+        // resumePolicy="required" rejects missing cursor without calling session.create.
+        const countBefore = calls.filter((call) => call.method === "session.create").length;
+        const missingCursor = yield* adapter
+          .startSession({
+            threadId,
+            cwd,
+            runtimeMode: "full-access",
+            resumePolicy: "required",
+          })
+          .pipe(Effect.result);
+        expect(missingCursor._tag).toBe("Failure");
+        expect(calls.filter((call) => call.method === "session.create").length).toBe(countBefore);
+
+        // resumePolicy="required" refuses cross-directory session.move.
+        const moved = yield* adapter
+          .startSession({
+            threadId,
+            cwd,
+            runtimeMode: "full-access",
+            resumePolicy: "required",
+            resumeCursor: { schemaVersion: 1, sessionId: "ses_other_dir" },
+          })
+          .pipe(Effect.result);
+        expect(moved._tag).toBe("Failure");
+        expect(calls.some((call) => call.method === "session.move")).toBe(false);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
 });

@@ -410,6 +410,7 @@ const makeThreadWriter = Effect.fnUntraced(function* (input: {
     input.batchWindowMs > 0 ? input.batchWindowMs : DEFAULT_BATCH_WINDOW_MS;
   let closed = false;
   let flushScheduled = false;
+  let immediateFlushScheduled = false;
   let recovering = false;
   let failureReported = false;
   let oversizedRecordWarningReported = false;
@@ -536,20 +537,30 @@ const makeThreadWriter = Effect.fnUntraced(function* (input: {
     Effect.withTracerEnabled(false),
   );
 
-  function scheduleFlush(): Effect.Effect<void> {
-    const delayMs = recovering ? nextRetryDelayMs : initialRetryDelayMs;
+  function scheduleFlush(immediate = false): Effect.Effect<void> {
+    const delayMs = immediate ? 0 : recovering ? nextRetryDelayMs : initialRetryDelayMs;
+    const wait = delayMs > 0 ? Effect.sleep(`${delayMs} millis`) : Effect.void;
     return Effect.forkIn(
-      Effect.sleep(`${delayMs} millis`).pipe(
+      wait.pipe(
         Effect.andThen(
           Effect.gen(function* () {
             const outcome = yield* runFlushAsync(true);
             yield* reportFlushResult(outcome);
 
             const retry = yield* Effect.sync(() => {
+              if (immediate) {
+                immediateFlushScheduled = false;
+              }
               if (closed || buffer.length === 0) {
-                flushScheduled = false;
+                if (!immediate) {
+                  flushScheduled = false;
+                }
                 return false;
               }
+              if (immediate && flushScheduled) {
+                return false;
+              }
+              flushScheduled = true;
               return true;
             });
             if (retry) {
@@ -566,76 +577,122 @@ const makeThreadWriter = Effect.fnUntraced(function* (input: {
   const writeMessage = (message: string) =>
     Effect.gen(function* () {
       const observedAt = DateTime.formatIso(yield* DateTime.now);
+      const line = formatLogLine(input.streamLabel, observedAt, message);
+      const bytes = Buffer.byteLength(line);
 
-      const action = yield* Effect.sync(() => {
-        if (closed) {
+      const enqueueAttempt = (allowFlushRetry: boolean) =>
+        Effect.sync(() => {
+          if (closed) {
+            return {
+              kind: "done" as const,
+              flushNow: false,
+              schedule: false,
+              scheduleImmediate: false,
+              droppedBytes: 0,
+              reportDrop: false,
+              reportOversized: false,
+            };
+          }
+          if (bytes > input.maxBytes) {
+            const reportOversized = !oversizedRecordWarningReported;
+            oversizedRecordWarningReported = true;
+            return {
+              kind: "done" as const,
+              flushNow: false,
+              schedule: false,
+              scheduleImmediate: false,
+              droppedBytes: bytes,
+              reportDrop: false,
+              reportOversized,
+            };
+          }
+          if (
+            allowFlushRetry &&
+            !recovering &&
+            bytes > input.bufferBudget.maxBytes - input.bufferBudget.usedBytes &&
+            input.bufferBudget.usedBytes > 0
+          ) {
+            // A healthy disk may still be draining an asynchronous batch flush.
+            // Wait for flush backpressure to free budget instead of dropping.
+            return { kind: "drain_and_retry" as const };
+          }
+          const reservation = input.bufferBudget.reserve(bytes, !recovering);
+          if (!reservation.reserved) {
+            return {
+              kind: "done" as const,
+              flushNow: false,
+              schedule: false,
+              scheduleImmediate: false,
+              droppedBytes: bytes,
+              reportDrop: reservation.reportDrop,
+              reportOversized: false,
+            };
+          }
+          buffer.push({ line, bytes });
+          bufferedBytes += bytes;
+
+          // Synchronous flush only when batching is disabled or the byte budget is full;
+          // reaching the record-count threshold kicks off an immediate background flush
+          // so hot send/streaming callers do not stall on disk I/O.
+          if (
+            !recovering &&
+            (input.batchWindowMs <= 0 || bufferedBytes >= input.bufferBudget.maxBytes)
+          ) {
+            return {
+              kind: "done" as const,
+              flushNow: true,
+              schedule: false,
+              scheduleImmediate: false,
+              droppedBytes: 0,
+              reportDrop: false,
+              reportOversized: false,
+            };
+          }
+
+          if (!recovering && buffer.length >= FLUSH_BUFFER_THRESHOLD && !immediateFlushScheduled) {
+            immediateFlushScheduled = true;
+            return {
+              kind: "done" as const,
+              flushNow: false,
+              schedule: true,
+              scheduleImmediate: true,
+              droppedBytes: 0,
+              reportDrop: false,
+              reportOversized: false,
+            };
+          }
+
+          if (!flushScheduled && (input.batchWindowMs > 0 || recovering)) {
+            flushScheduled = true;
+            return {
+              kind: "done" as const,
+              flushNow: false,
+              schedule: true,
+              scheduleImmediate: false,
+              droppedBytes: 0,
+              reportDrop: false,
+              reportOversized: false,
+            };
+          }
           return {
+            kind: "done" as const,
             flushNow: false,
             schedule: false,
+            scheduleImmediate: false,
             droppedBytes: 0,
             reportDrop: false,
             reportOversized: false,
           };
-        }
-        const line = formatLogLine(input.streamLabel, observedAt, message);
-        const bytes = Buffer.byteLength(line);
-        if (bytes > input.maxBytes) {
-          const reportOversized = !oversizedRecordWarningReported;
-          oversizedRecordWarningReported = true;
-          return {
-            flushNow: false,
-            schedule: false,
-            droppedBytes: bytes,
-            reportDrop: false,
-            reportOversized,
-          };
-        }
-        const reservation = input.bufferBudget.reserve(bytes, !recovering);
-        if (!reservation.reserved) {
-          return {
-            flushNow: false,
-            schedule: false,
-            droppedBytes: bytes,
-            reportDrop: reservation.reportDrop,
-            reportOversized: false,
-          };
-        }
-        buffer.push({ line, bytes });
-        bufferedBytes += bytes;
+        });
 
-        if (
-          !recovering &&
-          (input.batchWindowMs <= 0 ||
-            buffer.length >= FLUSH_BUFFER_THRESHOLD ||
-            bufferedBytes >= input.bufferBudget.maxBytes)
-        ) {
-          return {
-            flushNow: true,
-            schedule: false,
-            droppedBytes: 0,
-            reportDrop: false,
-            reportOversized: false,
-          };
-        }
-
-        if (!flushScheduled && (input.batchWindowMs > 0 || recovering)) {
-          flushScheduled = true;
-          return {
-            flushNow: false,
-            schedule: true,
-            droppedBytes: 0,
-            reportDrop: false,
-            reportOversized: false,
-          };
-        }
-        return {
-          flushNow: false,
-          schedule: false,
-          droppedBytes: 0,
-          reportDrop: false,
-          reportOversized: false,
-        };
-      });
+      const firstAttempt = yield* enqueueAttempt(true);
+      const action =
+        firstAttempt.kind === "drain_and_retry"
+          ? yield* flush.pipe(Effect.andThen(enqueueAttempt(false)))
+          : firstAttempt;
+      if (action.kind !== "done") {
+        return;
+      }
       if (action.reportOversized) {
         yield* logWarning("provider event log record exceeds file limit; dropping record", {
           filePath: input.filePath,
@@ -663,7 +720,7 @@ const makeThreadWriter = Effect.fnUntraced(function* (input: {
         }
       }
       if (scheduleAfterFlush) {
-        yield* scheduleFlush();
+        yield* scheduleFlush(action.scheduleImmediate);
       }
     }).pipe(Effect.uninterruptible, Effect.withTracerEnabled(false));
 

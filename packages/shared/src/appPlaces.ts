@@ -1730,7 +1730,7 @@ const ROWS = [
     parent: "threads.newThreads",
     title: "Start agents while you type",
     about:
-      "A stopped Claude or Codex agent starts in the background as you type, so your message gets a faster first reply.",
+      "Stopped agents warm up in the background as you type, so your message gets a faster first reply.",
     keywords: ["faster", "warm up"],
     value: onOff((settings) => settings.startAgentsWhileTyping !== false),
     widensAgents: true,

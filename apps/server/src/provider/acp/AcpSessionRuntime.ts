@@ -99,6 +99,8 @@ export interface AcpSessionRuntimeOptions {
   readonly spawn: AcpSpawnInput;
   readonly cwd: string;
   readonly resumeSessionId?: string;
+  /** When `"required"`, fail if `resumeSessionId` cannot be reopened instead of calling `session/new`. */
+  readonly resumePolicy?: "fallback" | "required";
   /**
    * Open the session on a copy of another stored session's conversation:
    * this makes the copy before any session is open and names it. A copy
@@ -304,6 +306,11 @@ export interface AcpSessionRuntimeShape {
    * with the rest.
    */
   readonly getToolCall: (toolCallId: string) => Effect.Effect<AcpToolCallState | undefined>;
+  /** Spawns + runs `initialize` (and `authenticate` if configured) without calling `session/new`. */
+  readonly initializeOnly: () => Effect.Effect<
+    EffectAcpSchema.InitializeResponse,
+    EffectAcpErrors.AcpError
+  >;
   readonly start: () => Effect.Effect<AcpSessionRuntimeStartResult, EffectAcpErrors.AcpError>;
   readonly getEvents: () => Stream.Stream<AcpSessionRuntimeEvent, never>;
   /**
@@ -390,6 +397,8 @@ export interface AcpSessionRuntimeShape {
     method: string,
     payload: unknown,
   ) => Effect.Effect<void, EffectAcpErrors.AcpError>;
+  /** Whether the underlying ACP child process has already exited. */
+  readonly hasExited?: Effect.Effect<boolean>;
 }
 
 /** Ordering marker: the reader acknowledges it once everything before it was handled. */
@@ -625,7 +634,22 @@ const makeAcpSessionRuntime = (
         ),
       );
 
-    if (options.spawn.onSpawned) yield* options.spawn.onSpawned(Number(child.pid));
+    let childExited = false;
+    yield* child.exitCode.pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          childExited = true;
+        }),
+      ),
+      Effect.ignore,
+      Effect.forkIn(runtimeScope),
+    );
+
+    if (options.spawn.onSpawned) {
+      yield* options.spawn
+        .onSpawned(Number(child.pid))
+        .pipe(Effect.ignoreCause({ log: true }), Effect.forkIn(runtimeScope));
+    }
 
     const acpContext = yield* Layer.build(
       EffectAcpClient.layerChildProcess(child, {
@@ -805,6 +829,28 @@ const makeAcpSessionRuntime = (
         | EffectAcpSchema.ResumeSessionResponse,
     ): Effect.Effect<void> => Ref.set(configOptionsRef, sessionConfigOptionsFromSetup(response));
 
+    // When a `session/set_config_option` reply omits `configOptions`, update
+    // only the changed option's `currentValue` in place instead of wiping the
+    // whole list to `[]` (which would defeat warm-turn skip-if-unchanged checks).
+    const updateConfigOptionsAfterSet = (
+      response: EffectAcpSchema.SetSessionConfigOptionResponse,
+      configId: string,
+      value: string | boolean,
+    ): Effect.Effect<void> =>
+      response.configOptions !== undefined
+        ? updateConfigOptions(response)
+        : Ref.update(configOptionsRef, (current) =>
+            current.map((option) =>
+              option.id !== configId
+                ? option
+                : option.type === "boolean" && typeof value === "boolean"
+                  ? { ...option, currentValue: value }
+                  : option.type !== "boolean" && typeof value === "string"
+                    ? { ...option, currentValue: value }
+                    : option,
+            ),
+          );
+
     const updateCurrentModeId = (modeId: string): Effect.Effect<void> =>
       Ref.update(modeStateRef, (current) =>
         current ? { ...current, currentModeId: modeId } : current,
@@ -871,7 +917,7 @@ const makeAcpSessionRuntime = (
                 requestPayload,
                 acp.agent.setSessionConfigOption(requestPayload),
               ).pipe(
-                Effect.tap((response) => updateConfigOptions(response)),
+                Effect.tap((response) => updateConfigOptionsAfterSet(response, configId, value)),
                 Effect.flatMap((response) =>
                   nativeControls
                     ? readConfigOptions.pipe(
@@ -909,7 +955,19 @@ const makeAcpSessionRuntime = (
         )
       : Effect.succeed<string | undefined>(undefined);
 
-    const startOnce = Effect.gen(function* () {
+    const initializeStateRef = yield* Ref.make<
+      | { readonly _tag: "NotInitialized" }
+      | {
+          readonly _tag: "Initializing";
+          readonly deferred: Deferred.Deferred<
+            EffectAcpSchema.InitializeResponse,
+            EffectAcpErrors.AcpError
+          >;
+        }
+      | { readonly _tag: "Initialized"; readonly result: EffectAcpSchema.InitializeResponse }
+    >({ _tag: "NotInitialized" });
+
+    const initializeOnlyOnce = Effect.gen(function* () {
       const initializePayload = {
         protocolVersion: 1,
         clientCapabilities: initializeClientCapabilities,
@@ -953,6 +1011,44 @@ const makeAcpSessionRuntime = (
               }),
             );
       }
+
+      return initializeResult;
+    });
+
+    const initializeOnly = Effect.gen(function* () {
+      const deferred = yield* Deferred.make<
+        EffectAcpSchema.InitializeResponse,
+        EffectAcpErrors.AcpError
+      >();
+      const effect = yield* Ref.modify(initializeStateRef, (state) => {
+        switch (state._tag) {
+          case "Initialized":
+            return [Effect.succeed(state.result), state] as const;
+          case "Initializing":
+            return [Deferred.await(state.deferred), state] as const;
+          case "NotInitialized":
+            return [
+              initializeOnlyOnce.pipe(
+                Effect.tap((result) =>
+                  Ref.set(initializeStateRef, { _tag: "Initialized", result }).pipe(
+                    Effect.andThen(Deferred.succeed(deferred, result)),
+                  ),
+                ),
+                Effect.onError((cause) =>
+                  Deferred.failCause(deferred, cause).pipe(
+                    Effect.andThen(Ref.set(initializeStateRef, { _tag: "NotInitialized" })),
+                  ),
+                ),
+              ),
+              { _tag: "Initializing", deferred } as const,
+            ] as const;
+        }
+      });
+      return yield* effect;
+    });
+
+    const startOnce = Effect.gen(function* () {
+      const initializeResult = yield* initializeOnly;
 
       const mcpServers = supportedMcpServers(
         options.mcpServers ?? [],
@@ -1047,7 +1143,7 @@ const makeAcpSessionRuntime = (
           if (Exit.isSuccess(resumed)) {
             sessionId = reopenSessionId;
             sessionSetupResult = resumed.value;
-          } else if (forkedSessionId !== undefined) {
+          } else if (forkedSessionId !== undefined || options.resumePolicy === "required") {
             return yield* Effect.failCause(resumed.cause);
           } else {
             const failure = Cause.squash(resumed.cause);
@@ -1189,6 +1285,7 @@ const makeAcpSessionRuntime = (
       handleForeignSessionUpdate: (handler) => Ref.set(foreignUpdateHandlerRef, handler),
       getToolCall: (toolCallId) =>
         Ref.get(toolCallsRef).pipe(Effect.map((calls) => calls.get(toolCallId))),
+      initializeOnly: () => initializeOnly,
       start: () => start,
       getEvents: () => Stream.fromQueue(eventQueue),
       flushEvents: (holdUntil) =>
@@ -1404,6 +1501,7 @@ const makeAcpSessionRuntime = (
         pid: Number(child.pid),
         exited: processExit(Number(child.pid), child.exitCode),
       },
+      hasExited: Effect.sync(() => childExited),
     } satisfies AcpSessionRuntimeShape;
   });
 

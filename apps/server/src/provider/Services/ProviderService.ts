@@ -118,6 +118,16 @@ export interface ProviderServiceShape {
   >;
 
   /**
+   * Best-effort zero-session-artifact standby pre-warming (process/server
+   * initialization or metadata prefetch before `session/new` / `thread/start`)
+   * for brand-new drafts or drivers without fresh `earlySessionStart`.
+   */
+  readonly warmUpStandby?: (
+    threadId: ThreadId,
+    input: ProviderSessionStartInput & { readonly providerInstanceId: ProviderInstanceId },
+  ) => Effect.Effect<void>;
+
+  /**
    * Makes the key's early session the thread's, waiting for one still
    * starting. Returns it as it started, when there was one.
    */
