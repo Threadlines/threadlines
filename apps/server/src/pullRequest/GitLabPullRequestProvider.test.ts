@@ -178,28 +178,24 @@ describe("GitLabPullRequestProvider.submitReview", () => {
     }).pipe(Effect.provide(layer)),
   );
 
-  it.effect("names the verdict in the note, GitLab having no refusal of its own", () =>
+  it.effect("does not advertise or fake a blocking request-changes verdict", () =>
     Effect.gen(function* () {
-      mockExecute.mockReturnValue(Effect.succeed(processOutput("")));
       const provider = yield* GitLabPullRequestProvider.make();
 
-      yield* provider.submitReview({
-        ...repository,
-        number: 7,
-        verdict: "request-changes",
-        body: "Please split this.",
-        comments: [],
-      });
+      assert.deepStrictEqual(provider.capabilities.review.verdicts, ["comment", "approve"]);
 
-      assert.deepStrictEqual(calls()[0]?.args.slice(0, 4), [
-        "api",
-        `${mergeRequestPath}/notes`,
-        "--method",
-        "POST",
-      ]);
-      assert.deepStrictEqual(JSON.parse(calls()[0]?.stdin ?? "{}"), {
-        body: "**Requested changes**\n\nPlease split this.",
-      });
+      const error = yield* provider
+        .submitReview({
+          ...repository,
+          number: 7,
+          verdict: "request-changes",
+          body: "Please split this.",
+          comments: [],
+        })
+        .pipe(Effect.flip);
+
+      assert.match(error.detail, /does not support requesting changes/i);
+      assert.deepStrictEqual(calls(), []);
     }).pipe(Effect.provide(layer)),
   );
 });

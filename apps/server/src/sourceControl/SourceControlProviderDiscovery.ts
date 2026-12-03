@@ -30,10 +30,29 @@ interface SourceControlDiscoverySpecBase {
   readonly installHint: string;
 }
 
+export type SourceControlCliPrerequisiteResult =
+  | { readonly status: "satisfied" }
+  | {
+      readonly status: "missing";
+      readonly detail: string;
+      readonly installHint: string;
+    }
+  | {
+      readonly status: "unknown";
+      readonly detail: string;
+    };
+
+export interface SourceControlCliPrerequisiteSpec {
+  readonly args: ReadonlyArray<string>;
+  readonly evaluate: (input: SourceControlAuthProbeInput) => SourceControlCliPrerequisiteResult;
+  readonly unknownDetail: (cause: unknown) => string;
+}
+
 export type SourceControlCliDiscoverySpec = SourceControlDiscoverySpecBase & {
   readonly type: "cli";
   readonly executable: string;
   readonly versionArgs: ReadonlyArray<string>;
+  readonly prerequisite?: SourceControlCliPrerequisiteSpec;
   readonly authArgs: ReadonlyArray<string>;
   readonly env?: NodeJS.ProcessEnv;
   readonly parseAuth: (input: SourceControlAuthProbeInput) => SourceControlProviderAuth;
@@ -65,6 +84,8 @@ interface DiscoveryProbeResult {
   readonly version: Option.Option<string>;
   readonly installHint: string;
   readonly detail: Option.Option<string>;
+  /** Set when the binary is present but a prerequisite check could not be confirmed (e.g. timed out). */
+  readonly authOverride?: SourceControlProviderAuth;
 }
 
 export function firstNonEmptyLine(text: string): Option.Option<string> {
@@ -187,20 +208,87 @@ function probeCli(input: {
         appendTruncationMarker: true,
       })
       .pipe(
-        Effect.map(
-          (result) =>
-            ({
+        Effect.flatMap((result) => {
+          const version = Option.orElse(firstNonEmptyLine(result.stdout), () =>
+            firstNonEmptyLine(result.stderr),
+          );
+          const prerequisite = input.spec.prerequisite;
+          if (!prerequisite) {
+            return Effect.succeed({
               kind: input.spec.kind,
               label: input.spec.label,
               executable: input.spec.executable,
               status: "available" as const,
-              version: Option.orElse(firstNonEmptyLine(result.stdout), () =>
-                firstNonEmptyLine(result.stderr),
-              ),
+              version,
               installHint: input.spec.installHint,
               detail: Option.none<string>(),
-            }) satisfies DiscoveryProbeResult,
-        ),
+            } satisfies DiscoveryProbeResult);
+          }
+
+          return input.process
+            .run({
+              operation: "source-control.discovery.prerequisite",
+              command: input.spec.executable,
+              args: prerequisite.args,
+              cwd: input.cwd,
+              ...(input.spec.env !== undefined ? { env: input.spec.env } : {}),
+              allowNonZeroExit: true,
+              timeoutMs: 5_000,
+              maxOutputBytes: 8_000,
+              appendTruncationMarker: true,
+            })
+            .pipe(
+              Effect.map((prerequisiteResult): DiscoveryProbeResult => {
+                const evaluation = prerequisite.evaluate(prerequisiteResult);
+                switch (evaluation.status) {
+                  case "satisfied":
+                    return {
+                      kind: input.spec.kind,
+                      label: input.spec.label,
+                      executable: input.spec.executable,
+                      status: "available",
+                      version,
+                      installHint: input.spec.installHint,
+                      detail: Option.none<string>(),
+                    };
+                  case "missing":
+                    return {
+                      kind: input.spec.kind,
+                      label: input.spec.label,
+                      executable: input.spec.executable,
+                      status: "missing",
+                      version,
+                      installHint: evaluation.installHint,
+                      detail: Option.some(evaluation.detail),
+                    };
+                  case "unknown":
+                    return {
+                      kind: input.spec.kind,
+                      label: input.spec.label,
+                      executable: input.spec.executable,
+                      status: "available",
+                      version,
+                      installHint: input.spec.installHint,
+                      detail: Option.some(evaluation.detail),
+                      authOverride: unknownAuth(evaluation.detail),
+                    };
+                }
+              }),
+              Effect.catch((cause): Effect.Effect<DiscoveryProbeResult> => {
+                const detail = prerequisite.unknownDetail(cause);
+                return Effect.succeed({
+                  kind: input.spec.kind,
+                  label: input.spec.label,
+                  executable: input.spec.executable,
+                  status: "available",
+                  version,
+                  installHint: input.spec.installHint,
+                  detail: Option.some(detail),
+                  authOverride: unknownAuth(detail),
+                });
+              }),
+            );
+        }),
         Effect.catch((cause) =>
           Effect.succeed({
             kind: input.spec.kind,
@@ -248,11 +336,23 @@ export function probeSourceControlProvider(input: {
     cwd: input.cwd,
     commandAvailable,
   }).pipe(
-    Effect.flatMap((item) => {
+    Effect.flatMap(({ authOverride, ...item }) => {
       if (item.status !== "available") {
         return Effect.succeed({
           ...item,
-          auth: unknownAuth("Hosting integration command was not found on the server PATH."),
+          auth: unknownAuth(
+            Option.getOrElse(
+              item.detail,
+              () => "Hosting integration command was not found on the server PATH.",
+            ),
+          ),
+        } satisfies SourceControlProviderDiscoveryItem);
+      }
+
+      if (authOverride !== undefined) {
+        return Effect.succeed({
+          ...item,
+          auth: authOverride,
         } satisfies SourceControlProviderDiscoveryItem);
       }
 

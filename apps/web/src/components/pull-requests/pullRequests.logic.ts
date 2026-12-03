@@ -21,6 +21,7 @@ import type {
   PullRequestReviewState,
   PullRequestState,
   PullRequestUpdateMethod,
+  PullRequestWriteAccess,
   SourceControlProviderKind,
   VcsStatusResult,
 } from "@threadlines/contracts";
@@ -1351,16 +1352,31 @@ function findThreadListEntry(
   );
 }
 
+function resolveEntryWriteAccess(
+  entry: Pick<PullRequestListEntry, "viewerCanWrite" | "viewerWriteAccess">,
+): PullRequestWriteAccess {
+  if (entry.viewerWriteAccess !== undefined) {
+    return entry.viewerWriteAccess;
+  }
+  if (entry.viewerCanWrite === true) {
+    return "allowed";
+  }
+  if (entry.viewerCanWrite === false) {
+    return "denied";
+  }
+  return "unknown";
+}
+
 /**
  * Why this row is waiting on the user, or null when it is only news. First
  * match wins so a row states one thing rather than a list of conditions.
  *
  * Reviewing needs nothing but an account, so a review request always counts.
- * The author-side reasons are all things the user answers by merging or
- * landing the work, so they count only where the user may push: a contribution
- * to someone else's repository is news however it is going, and belongs under
- * Yours rather than in front of them. A host that does not say whether they may
- * push is taken at its word and left as it was.
+ * When a host confirms the viewer cannot push, the author-side signals stay
+ * quiet because the row is a contribution elsewhere. When push access is
+ * unknown, author-side fixes (changes requested, failing checks) still count,
+ * while merge-ready grouping ("Approved") requires confirmed write access so
+ * rows the viewer may not be able to merge do not inflate Needs you.
  */
 export function resolveNeedsYouReason(entry: PullRequestEntry): PullRequestNeedsYouReason | null {
   if (entry.state !== "open") {
@@ -1369,7 +1385,8 @@ export function resolveNeedsYouReason(entry: PullRequestEntry): PullRequestNeeds
   if (entry.viewerReviewRequested) {
     return "Review required";
   }
-  if (!entry.viewerIsAuthor || entry.viewerCanWrite === false) {
+  const writeAccess = resolveEntryWriteAccess(entry);
+  if (!entry.viewerIsAuthor || writeAccess === "denied") {
     return null;
   }
   if (entry.reviewDecision === "changes-requested") {
@@ -1378,7 +1395,7 @@ export function resolveNeedsYouReason(entry: PullRequestEntry): PullRequestNeeds
   if (entry.checksState === "failure") {
     return "Checks failing";
   }
-  if (entry.reviewDecision === "approved" && !entry.isDraft) {
+  if (entry.reviewDecision === "approved" && !entry.isDraft && writeAccess === "allowed") {
     return "Approved";
   }
   return null;
@@ -1397,14 +1414,14 @@ export function countNeedsYou(entries: readonly PullRequestEntry[]): number {
 
 /**
  * Which of the open list's groups a row belongs to. A host that does not say
- * whether the viewer may push is taken as if they may, so a row is never
- * demoted on a silence: it stays under Yours or Incoming as it always did.
+ * whether the viewer may push is left under Yours or Incoming rather than
+ * demoted on silence.
  */
 export function pullRequestInvolvement(entry: PullRequestEntry): PullRequestInvolvement {
   if (resolveNeedsYouReason(entry) !== null) {
     return "needs-you";
   }
-  const canMerge = entry.viewerCanWrite !== false;
+  const canMerge = resolveEntryWriteAccess(entry) !== "denied";
   if (entry.viewerIsAuthor) {
     return canMerge ? "yours" : "contributions";
   }

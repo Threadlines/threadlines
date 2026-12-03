@@ -190,6 +190,55 @@ export function buildWorkBranchName(raw: string): string {
   return `chore/${[head, ...rest].join("-") || "update"}`;
 }
 
+function parseAzureDevOpsSshSegments(
+  host: string,
+  repositoryPath: string,
+): { readonly organization: string; readonly project: string; readonly repository: string } | null {
+  if (host !== "ssh.dev.azure.com" && host !== "vs-ssh.visualstudio.com") {
+    return null;
+  }
+  const segments = repositoryPath.split("/").filter((segment) => segment.length > 0);
+  if (segments.length !== 4 || segments[0]?.toLowerCase() !== "v3") {
+    return null;
+  }
+  const [, organization, project, repository] = segments;
+  return organization && project && repository ? { organization, project, repository } : null;
+}
+
+function parseAzureDevOpsHttpsSegments(
+  host: string,
+  repositoryPath: string,
+): { readonly organization: string; readonly project: string; readonly repository: string } | null {
+  if (host !== "dev.azure.com") {
+    return null;
+  }
+  const segments = repositoryPath.split("/").filter((segment) => segment.length > 0);
+  if (segments.length === 4 && segments[2]?.toLowerCase() === "_git") {
+    const [organization, project, , repository] = segments;
+    return organization && project && repository ? { organization, project, repository } : null;
+  }
+  if (segments.length === 3 && segments[1]?.toLowerCase() === "_git") {
+    const [organization, , repository] = segments;
+    return organization && repository ? { organization, project: repository, repository } : null;
+  }
+  return null;
+}
+
+function normalizeHostAndRepositoryPath(host: string, repositoryPath: string): string {
+  const azureSsh = parseAzureDevOpsSshSegments(host, repositoryPath);
+  if (azureSsh) {
+    return `dev.azure.com/${azureSsh.organization}/${azureSsh.project}/_git/${azureSsh.repository}`;
+  }
+  const azureHttps = parseAzureDevOpsHttpsSegments(host, repositoryPath);
+  if (azureHttps) {
+    return `dev.azure.com/${azureHttps.organization}/${azureHttps.project}/_git/${azureHttps.repository}`;
+  }
+  if (host === "altssh.bitbucket.org") {
+    return `bitbucket.org/${repositoryPath}`;
+  }
+  return `${host}/${repositoryPath}`;
+}
+
 /**
  * Normalize a git remote URL into a stable comparison key: `host/path`,
  * lowercased, without `.git`, credentials or a port, so the SSH and HTTPS
@@ -207,7 +256,7 @@ export function normalizeGitRemoteUrl(value: string): string {
         .filter((segment) => segment.length > 0)
         .join("/");
       if (url.hostname && repositoryPath.length > 0) {
-        return `${url.hostname}/${repositoryPath}`;
+        return normalizeHostAndRepositoryPath(url.hostname, repositoryPath);
       }
     } catch {
       // Not a URL after all: fall through, without its credentials.
@@ -218,7 +267,7 @@ export function normalizeGitRemoteUrl(value: string): string {
   // scp-style `user@host:path`, whatever the user's name, one path part or more.
   const scpStyleHostAndPath = /^[^@\s/:]+@([^:/\s]+):\/?([^/\s]+(?:\/[^/\s]+)*)$/i.exec(normalized);
   if (scpStyleHostAndPath?.[1] && scpStyleHostAndPath[2]) {
-    return `${scpStyleHostAndPath[1]}/${scpStyleHostAndPath[2]}`;
+    return normalizeHostAndRepositoryPath(scpStyleHostAndPath[1], scpStyleHostAndPath[2]);
   }
 
   return normalized;
@@ -297,10 +346,37 @@ export function convertGitRemoteUrl(url: string, to: "ssh" | "https"): string | 
   if (from === to) return trimmed;
   if (from === "ssh") {
     const scp = SCP_REMOTE.exec(trimmed);
-    if (scp?.[2] && scp[3]) return `https://${scp[2]}/${scp[3].replace(/^\//, "")}`;
+    if (scp?.[2] && scp[3]) {
+      const host = scp[2].toLowerCase();
+      const path = scp[3].replace(/^\//, "");
+      if (host === "ssh.dev.azure.com" || host === "vs-ssh.visualstudio.com") {
+        const azure = parseAzureDevOpsSshSegments(host, stripGitSuffix(path));
+        return azure
+          ? `https://dev.azure.com/${azure.organization}/${azure.project}/_git/${azure.repository}`
+          : null;
+      }
+      if (host === "altssh.bitbucket.org") {
+        return `https://bitbucket.org/${path}`;
+      }
+      return `https://${scp[2]}/${path}`;
+    }
     try {
       const parsed = new URL(trimmed);
-      if (parsed.port !== "" || !parsed.hostname) return null;
+      if (!parsed.hostname) return null;
+      const host = parsed.hostname.toLowerCase();
+      if (host === "altssh.bitbucket.org" && (parsed.port === "" || parsed.port === "443")) {
+        return `https://bitbucket.org${parsed.pathname}`;
+      }
+      if (parsed.port !== "") return null;
+      if (host === "ssh.dev.azure.com" || host === "vs-ssh.visualstudio.com") {
+        const azure = parseAzureDevOpsSshSegments(
+          host,
+          stripGitSuffix(parsed.pathname.replace(/^\//, "")),
+        );
+        return azure
+          ? `https://dev.azure.com/${azure.organization}/${azure.project}/_git/${azure.repository}`
+          : null;
+      }
       return `https://${parsed.hostname}${parsed.pathname}`;
     } catch {
       return null;
@@ -310,6 +386,13 @@ export function convertGitRemoteUrl(url: string, to: "ssh" | "https"): string | 
     const parsed = new URL(trimmed);
     const path = parsed.pathname.replace(/^\//, "");
     if (parsed.port !== "" || !parsed.hostname || path.length === 0) return null;
+    const host = parsed.hostname.toLowerCase();
+    if (host === "dev.azure.com") {
+      const azure = parseAzureDevOpsHttpsSegments(host, stripGitSuffix(path));
+      return azure
+        ? `git@ssh.dev.azure.com:v3/${azure.organization}/${azure.project}/${azure.repository}`
+        : null;
+    }
     return `git@${parsed.hostname}:${path}`;
   } catch {
     return null;
@@ -468,6 +551,13 @@ export function parseGitRemoteEndpoint(url: string): GitRemoteEndpoint | null {
 }
 
 export function buildSshRemoteUrl(endpoint: Pick<GitRemoteEndpoint, "host" | "path">): string {
+  const host = endpoint.host.toLowerCase();
+  if (host === "dev.azure.com") {
+    const azure = parseAzureDevOpsHttpsSegments(host, endpoint.path);
+    if (azure) {
+      return `git@ssh.dev.azure.com:v3/${azure.organization}/${azure.project}/${azure.repository}`;
+    }
+  }
   return `git@${endpoint.host}:${endpoint.path}.git`;
 }
 
@@ -597,7 +687,17 @@ export function parseGitHubRepositoryNameWithOwnerFromRemoteUrl(url: string | nu
  */
 export function parseRepositoryWebUrlFromRemoteUrl(url: string | null): string | null {
   const endpoint = url === null ? null : parseGitRemoteEndpoint(url);
-  return endpoint ? `https://${endpoint.host}/${endpoint.path}` : null;
+  if (!endpoint) return null;
+  if (endpoint.host === "ssh.dev.azure.com" || endpoint.host === "vs-ssh.visualstudio.com") {
+    const azure = parseAzureDevOpsSshSegments(endpoint.host, endpoint.path);
+    return azure
+      ? `https://dev.azure.com/${azure.organization}/${azure.project}/_git/${azure.repository}`
+      : null;
+  }
+  if (endpoint.host === "altssh.bitbucket.org") {
+    return `https://bitbucket.org/${endpoint.path}`;
+  }
+  return `https://${endpoint.host}/${endpoint.path}`;
 }
 
 function deriveLocalBranchNameCandidatesFromRemoteRef(

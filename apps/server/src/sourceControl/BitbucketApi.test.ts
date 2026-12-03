@@ -54,6 +54,7 @@ const repositoryJson = {
 function makeLayer(input: {
   readonly response: (request: HttpClientRequest.HttpClientRequest) => Response;
   readonly git?: Partial<GitVcsDriver.GitVcsDriverShape>;
+  readonly remotes?: ReadonlyArray<{ readonly name: string; readonly url: string }>;
   readonly env?: Record<string, string>;
 }) {
   const execute = vi.fn((request: HttpClientRequest.HttpClientRequest) =>
@@ -93,14 +94,13 @@ function makeLayer(input: {
   const driver = {
     listRemotes: () =>
       Effect.succeed({
-        remotes: [
-          {
-            name: "origin",
-            url: "git@bitbucket.org:pingdotgg/t3code.git",
-            pushUrl: Option.none(),
-            isPrimary: true,
-          },
-        ],
+        remotes: (
+          input.remotes ?? [{ name: "origin", url: "git@bitbucket.org:pingdotgg/t3code.git" }]
+        ).map((remote) => ({
+          ...remote,
+          pushUrl: Option.none(),
+          isPrimary: remote.name === "origin",
+        })),
         freshness: {
           source: "live-local" as const,
           observedAt: DateTime.makeUnsafe("1970-01-01T00:00:00.000Z"),
@@ -660,5 +660,65 @@ it.effect("checks out fork pull requests through an ensured fork remote", () => 
       cwd: "/repo",
       refName: "threadlines/pr-42/main",
     });
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect(
+  "refuses to send self-hosted Bitbucket remotes to Bitbucket Cloud even with a Cloud upstream",
+  () => {
+    const { execute, layer } = makeLayer({
+      env: {
+        THREADLINES_BITBUCKET_EMAIL: "user@example.com",
+        THREADLINES_BITBUCKET_API_TOKEN: "token",
+      },
+      remotes: [
+        { name: "origin", url: "git@bitbucket.corp.internal:pingdotgg/t3code.git" },
+        { name: "upstream", url: "git@bitbucket.org:pingdotgg/t3code.git" },
+      ],
+      response: () => Response.json(bitbucketPullRequest),
+    });
+
+    return Effect.gen(function* () {
+      const bitbucket = yield* BitbucketApi.BitbucketApi;
+      const error = yield* bitbucket
+        .getPullRequest({
+          cwd: "/repo",
+          context: {
+            provider: {
+              kind: "bitbucket",
+              name: "Bitbucket Self-Hosted",
+              baseUrl: "https://bitbucket.corp.internal",
+            },
+            remoteName: "origin",
+            remoteUrl: "git@bitbucket.corp.internal:pingdotgg/t3code.git",
+          },
+          reference: "42",
+        })
+        .pipe(Effect.flip);
+
+      assert.strictEqual(error.operation, "resolveRepository");
+      assert.strictEqual(execute.mock.calls.length, 0);
+    }).pipe(Effect.provide(layer));
+  },
+);
+
+it.effect("accepts Bitbucket Cloud SSH-over-443 remotes on altssh.bitbucket.org", () => {
+  const { execute, layer } = makeLayer({
+    remotes: [{ name: "origin", url: "ssh://git@altssh.bitbucket.org:443/pingdotgg/t3code.git" }],
+    response: () => Response.json(bitbucketPullRequest),
+  });
+
+  return Effect.gen(function* () {
+    const bitbucket = yield* BitbucketApi.BitbucketApi;
+    const result = yield* bitbucket.getPullRequest({
+      cwd: "/repo",
+      reference: "42",
+    });
+
+    assert.strictEqual(result.number, 42);
+    assert.strictEqual(
+      execute.mock.calls[0]?.[0].url,
+      "https://api.test.local/2.0/repositories/pingdotgg/t3code/pullrequests/42",
+    );
   }).pipe(Effect.provide(layer));
 });

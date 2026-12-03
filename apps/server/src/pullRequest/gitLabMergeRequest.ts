@@ -553,7 +553,7 @@ export function decodeGitLabProjectJson(
   }
 
   return Result.succeed({
-    canWrite: accessLevel >= GITLAB_DEVELOPER_ACCESS_LEVEL,
+    writeAccess: accessLevel >= GITLAB_DEVELOPER_ACCESS_LEVEL ? "allowed" : "denied",
     mergeMethods:
       mergeMethod === null && allowed.size === 0
         ? MERGE_METHOD_ORDER

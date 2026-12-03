@@ -126,6 +126,18 @@ function normalizeAzureDevOpsCliError(
   }
 
   if (
+    lower.includes("extension azure-devops") ||
+    (lower.includes("azure-devops") && lower.includes("extension"))
+  ) {
+    return new AzureDevOpsCliError({
+      operation,
+      detail:
+        "Azure CLI (`az`) requires the `azure-devops` extension. Run `az extension add --name azure-devops` and retry.",
+      cause: error,
+    });
+  }
+
+  if (
     lower.includes("az devops login") ||
     lower.includes("please run az login") ||
     lower.includes("not logged in") ||

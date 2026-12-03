@@ -185,3 +185,30 @@ describe("BitbucketPullRequestProvider.setReaction", () => {
     }).pipe(Effect.provide(layer)),
   );
 });
+
+describe("BitbucketPullRequestProvider.getRepositoryAccess", () => {
+  it.effect("reports unknown write access instead of allowed when Bitbucket returns HTTP 410", () =>
+    Effect.gen(function* () {
+      mockRequest.mockImplementation((input) =>
+        input.path.startsWith("/user/permissions/repositories")
+          ? Effect.fail(
+              new BitbucketApi.BitbucketApiError({
+                operation: "request",
+                status: 410,
+                detail: "Bitbucket returned HTTP 410: Gone",
+              }),
+            )
+          : answer(JSON.stringify({ mainbranch: { name: "main" } })),
+      );
+      const provider = yield* BitbucketPullRequestProvider.make();
+
+      const access = yield* provider.getRepositoryAccess(repository);
+
+      assert.deepStrictEqual(access, {
+        writeAccess: "unknown",
+        mergeMethods: BitbucketPullRequestProvider.BITBUCKET_PULL_REQUEST_CAPABILITIES.mergeMethods,
+        defaultBranch: "main",
+      });
+    }).pipe(Effect.provide(layer)),
+  );
+});

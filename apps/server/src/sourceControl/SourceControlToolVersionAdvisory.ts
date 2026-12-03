@@ -324,6 +324,33 @@ function createMissingToolAdvisory(input: {
   const target = sourceControlToolTargetForItem(input.item);
   if (target === null) return undefined;
 
+  const installedVersion = Option.getOrNull(input.item.version);
+  if ("auth" in input.item && input.item.kind === "azure-devops" && installedVersion !== null) {
+    return advisory({
+      status: "install_available",
+      severity: "info",
+      currentVersion: installedVersion,
+      latestVersion: null,
+      recommendedVersion: null,
+      checkedAt: input.checkedAt,
+      message:
+        "Azure CLI is installed, but the azure-devops extension is required to use Azure DevOps.",
+      notificationKey: null,
+      actions: [
+        {
+          label: "Copy extension command",
+          kind: "copyCommand",
+          value: "az extension add --name azure-devops",
+        },
+        {
+          label: "Open install guide",
+          kind: "openUrl",
+          value: TOOL_RELEASE_URLS[target],
+        },
+      ],
+    });
+  }
+
   const actions = installActions({
     target,
     packageManager: input.packageManager,

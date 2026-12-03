@@ -98,7 +98,7 @@ describe("decodeGitLabProjectJson", () => {
           }),
         ),
       ),
-      { canWrite: true, mergeMethods: ["squash", "rebase"], defaultBranch: "main" },
+      { writeAccess: "allowed", mergeMethods: ["squash", "rebase"], defaultBranch: "main" },
     );
   });
 
@@ -112,7 +112,11 @@ describe("decodeGitLabProjectJson", () => {
           }),
         ),
       ),
-      { canWrite: false, mergeMethods: ["merge", "squash", "rebase"], defaultBranch: "trunk" },
+      {
+        writeAccess: "denied",
+        mergeMethods: ["merge", "squash", "rebase"],
+        defaultBranch: "trunk",
+      },
     );
   });
 });

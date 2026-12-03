@@ -83,16 +83,15 @@ export const GITLAB_PULL_REQUEST_CAPABILITIES: PullRequestCapabilities = {
     inlineComment: true,
     reply: true,
     resolve: true,
-    // GitLab records an approval and nothing that says a merge request was
-    // reviewed and rejected, so a refusal goes as a note naming the verdict.
-    verdicts: ["comment", "approve", "request-changes"],
+    // GitLab's blocking "Request changes" reviewer state is tier-gated
+    // (Premium/Ultimate GraphQL) and this provider neither reads it back nor
+    // clears it. Declaring only the verdicts we truthfully record keeps a plain
+    // note from posing as a blocking refusal.
+    verdicts: ["comment", "approve"],
   },
   reviewers: { request: true, listCandidates: true },
   edit: { pullRequest: true, comment: true },
 };
-
-/** The heading a refusal carries, GitLab having no verdict of its own for it. */
-const REQUEST_CHANGES_HEADING = "**Requested changes**";
 
 /** Turns a `glab` failure into the reason the page renders an action for. */
 export function classifyGitLabFailure(detail: string): PullRequestProviderError["reason"] {
@@ -562,6 +561,17 @@ export const make = Effect.fn("makeGitLabPullRequestProvider")(function* () {
 
     submitReview: (input) =>
       Effect.gen(function* () {
+        if (input.verdict === "request-changes") {
+          return yield* Effect.fail(
+            new PullRequestProviderError({
+              provider: PROVIDER_KIND,
+              operation: "submitReview",
+              reason: "failed",
+              detail: "GitLab does not support requesting changes as a blocking review verdict.",
+            }),
+          );
+        }
+
         // GitLab has no pending review to attach comments to, so a review is
         // replayed as the requests it is made of: the line comments, then the
         // summary, then the verdict. A failure part-way leaves what already
@@ -584,19 +594,13 @@ export const make = Effect.fn("makeGitLabPullRequestProvider")(function* () {
         }
 
         const body = input.body.trim();
-        if (body.length > 0 || input.verdict === "request-changes") {
+        if (body.length > 0) {
           yield* api({
             operation: "submitReview",
             cwd: input.cwd,
             path: `${mergeRequestPath(input)}/notes`,
             method: "POST",
-            // GitLab records no "changes requested", so the refusal is a note
-            // that says so in its first line.
-            stdin: buildGitLabNoteBodyJson(
-              input.verdict === "request-changes"
-                ? `${REQUEST_CHANGES_HEADING}\n\n${body}`
-                : input.body,
-            ),
+            stdin: buildGitLabNoteBodyJson(input.body),
           });
         }
 

@@ -58,6 +58,24 @@ describe("normalizeGitRemoteUrl", () => {
     );
   });
 
+  it("canonicalizes Azure DevOps SSH and HTTPS remotes to the same key", () => {
+    expect(normalizeGitRemoteUrl("git@ssh.dev.azure.com:v3/Acme/Platform/Tools")).toBe(
+      "dev.azure.com/acme/platform/_git/tools",
+    );
+    expect(normalizeGitRemoteUrl("ssh://git@ssh.dev.azure.com/v3/Acme/Platform/Tools")).toBe(
+      "dev.azure.com/acme/platform/_git/tools",
+    );
+    expect(normalizeGitRemoteUrl("https://dev.azure.com/Acme/Platform/_git/Tools")).toBe(
+      "dev.azure.com/acme/platform/_git/tools",
+    );
+    expect(normalizeGitRemoteUrl("https://dev.azure.com/Acme/_git/Tools")).toBe(
+      "dev.azure.com/acme/tools/_git/tools",
+    );
+    expect(normalizeGitRemoteUrl("ssh://git@altssh.bitbucket.org:443/Team/App.git")).toBe(
+      "bitbucket.org/team/app",
+    );
+  });
+
   it("drops explicit ports from URL-shaped remotes", () => {
     expect(normalizeGitRemoteUrl("https://gitlab.company.com:8443/team/project.git")).toBe(
       "gitlab.company.com/team/project",
@@ -108,6 +126,23 @@ describe("remote URLs across computers", () => {
     );
     expect(convertGitRemoteUrl("https://user:tok3n@github.com/org/app.git", "ssh")).toBe(
       "git@github.com:org/app.git",
+    );
+    expect(convertGitRemoteUrl("git@ssh.dev.azure.com:v3/acme/project/repo", "https")).toBe(
+      "https://dev.azure.com/acme/project/_git/repo",
+    );
+    expect(convertGitRemoteUrl("https://dev.azure.com/acme/project/_git/repo", "ssh")).toBe(
+      "git@ssh.dev.azure.com:v3/acme/project/repo",
+    );
+    expect(
+      normalizeGitRemoteUrl(
+        convertGitRemoteUrl("https://dev.azure.com/acme/project/_git/repo", "ssh")!,
+      ),
+    ).toBe(normalizeGitRemoteUrl("https://dev.azure.com/acme/project/_git/repo"));
+    expect(
+      normalizeGitRemoteUrl(convertGitRemoteUrl("https://dev.azure.com/acme/_git/tools", "ssh")!),
+    ).toBe(normalizeGitRemoteUrl("https://dev.azure.com/acme/_git/tools"));
+    expect(convertGitRemoteUrl("ssh://git@altssh.bitbucket.org:443/team/app.git", "https")).toBe(
+      "https://bitbucket.org/team/app.git",
     );
     expect(convertGitRemoteUrl("ssh://git@host.example:2222/org/app.git", "https")).toBeNull();
     expect(convertGitRemoteUrl("/srv/git/app.git", "https")).toBeNull();
@@ -197,6 +232,16 @@ describe("parseRepositoryWebUrlFromRemoteUrl", () => {
     expect(
       parseRepositoryWebUrlFromRemoteUrl("ssh://git@gitlab.company.com:2222/team/project.git"),
     ).toBe("https://gitlab.company.com/team/project");
+    expect(parseRepositoryWebUrlFromRemoteUrl("git@ssh.dev.azure.com:v3/acme/project/repo")).toBe(
+      "https://dev.azure.com/acme/project/_git/repo",
+    );
+    expect(
+      parseRepositoryWebUrlFromRemoteUrl("acme@vs-ssh.visualstudio.com:v3/acme/project/repo"),
+    ).toBe("https://dev.azure.com/acme/project/_git/repo");
+    expect(
+      parseRepositoryWebUrlFromRemoteUrl("ssh://git@altssh.bitbucket.org:443/team/app.git"),
+    ).toBe("https://bitbucket.org/team/app");
+    expect(parseRepositoryWebUrlFromRemoteUrl("git@ssh.dev.azure.com:invalid/path")).toBeNull();
   });
 
   it("returns null for local paths and missing remotes", () => {
@@ -234,6 +279,10 @@ describe("parseGitRemoteEndpoint", () => {
     const endpoint = parseGitRemoteEndpoint("https://github.com/badcuban/fire-alarm-tycoon.git");
     expect(endpoint && buildSshRemoteUrl(endpoint)).toBe(
       "git@github.com:badcuban/fire-alarm-tycoon.git",
+    );
+    const azureEndpoint = parseGitRemoteEndpoint("https://dev.azure.com/acme/project/_git/repo");
+    expect(azureEndpoint && buildSshRemoteUrl(azureEndpoint)).toBe(
+      "git@ssh.dev.azure.com:v3/acme/project/repo",
     );
   });
 });

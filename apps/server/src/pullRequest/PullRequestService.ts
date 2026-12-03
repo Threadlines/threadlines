@@ -48,6 +48,7 @@ import {
   type PullRequestThreadReplyInput,
   type PullRequestThreadResolutionInput,
   type PullRequestUpdateInput,
+  type PullRequestWriteAccess,
   type SourceControlProviderKind,
 } from "@threadlines/contracts";
 
@@ -424,7 +425,12 @@ function toEntry(input: {
     ...(row.settledAt == null ? {} : { settledAt: row.settledAt }),
     viewerIsAuthor: row.author !== null && matchesViewer(row.author.login),
     viewerReviewRequested: row.reviewRequestedLogins.some(matchesViewer),
-    ...(input.viewerCanWrite === undefined ? {} : { viewerCanWrite: input.viewerCanWrite }),
+    ...(input.viewerCanWrite === undefined
+      ? {}
+      : {
+          viewerCanWrite: input.viewerCanWrite,
+          viewerWriteAccess: input.viewerCanWrite ? ("allowed" as const) : ("denied" as const),
+        }),
     ...(row.reviewDecision === undefined ? {} : { reviewDecision: row.reviewDecision }),
     ...(row.checksState === undefined ? {} : { checksState: row.checksState }),
     // A host that has not finished checking says "unknown", which the row
@@ -446,10 +452,15 @@ function toEntry(input: {
  */
 function withWriteAccess(
   entry: PullRequestListEntry,
-  writeAccess: ReadonlyMap<string, boolean>,
+  writeAccess: ReadonlyMap<string, PullRequestWriteAccess>,
 ): PullRequestListEntry {
-  const canWrite = writeAccess.get(repositoryScopeKey(entry.provider, entry.repository));
-  return canWrite === undefined ? entry : { ...entry, viewerCanWrite: canWrite };
+  const access = writeAccess.get(repositoryScopeKey(entry.provider, entry.repository));
+  if (access === undefined) {
+    return entry;
+  }
+  return access === "unknown"
+    ? { ...entry, viewerWriteAccess: "unknown" }
+    : { ...entry, viewerCanWrite: access === "allowed", viewerWriteAccess: access };
 }
 
 function toDetail(input: {
@@ -503,11 +514,12 @@ function toDetail(input: {
     ...(row.mergeGate === undefined ? {} : { mergeGate: row.mergeGate }),
     ...(row.mergeQueue === undefined ? {} : { mergeQueue: row.mergeQueue }),
     viewer: {
-      canWrite: input.repository.canWrite,
+      canWrite: input.repository.writeAccess === "allowed",
+      writeAccess: input.repository.writeAccess,
       canReview: viewerKnown && !viewerIsAuthor,
       // A host lets the author close, reopen and rewrite their own pull
       // request without any rights over the repository it is aimed at.
-      canManage: input.repository.canWrite || viewerIsAuthor,
+      canManage: input.repository.writeAccess === "allowed" || viewerIsAuthor,
     },
     mergeMethods: input.repository.mergeMethods,
     // What the host supports in general, narrowed to what this repository
@@ -952,10 +964,12 @@ export const make = Effect.fn("makePullRequestService")(function* () {
             repository: project.repository,
           }),
         ).pipe(
-          Effect.map((access): ReadonlyArray<readonly [string, boolean]> => [
-            [repositoryScopeKey(project.provider, project.repository), access.canWrite],
+          Effect.map((access): ReadonlyArray<readonly [string, PullRequestWriteAccess]> => [
+            [repositoryScopeKey(project.provider, project.repository), access.writeAccess],
           ]),
-          Effect.catch(() => Effect.succeed<ReadonlyArray<readonly [string, boolean]>>([])),
+          Effect.catch(() =>
+            Effect.succeed<ReadonlyArray<readonly [string, PullRequestWriteAccess]>>([]),
+          ),
         ),
       { concurrency: PROJECT_CONCURRENCY },
     ).pipe(Effect.map((reads) => new Map(reads.flat())));

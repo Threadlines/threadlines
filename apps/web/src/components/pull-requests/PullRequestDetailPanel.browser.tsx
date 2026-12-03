@@ -981,6 +981,29 @@ describe("PullRequestDetailPanel", () => {
     await rendered.cleanup();
   });
 
+  it("keeps interactive write controls usable when the host reports unknown write access", async () => {
+    const rendered = await renderPanel({
+      detail: {
+        provider: "bitbucket",
+        viewerIsAuthor: false,
+        viewer: {
+          canWrite: false,
+          writeAccess: "unknown",
+          canReview: true,
+          canManage: false,
+        },
+      },
+    });
+
+    await expect.element(page.getByTestId("pull-request-merge")).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Close" })).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Edit title" })).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Edit description" })).toBeVisible();
+    await expect.element(page.getByTestId("pull-request-request-reviewers")).toBeVisible();
+
+    await rendered.cleanup();
+  });
+
   it("switches the submit control to the chosen verdict and submits a review", async () => {
     const rendered = await renderPanel({
       detail: {

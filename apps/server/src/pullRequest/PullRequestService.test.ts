@@ -900,6 +900,7 @@ describe("PullRequestService pull request reads", () => {
 
       assert.deepStrictEqual(theirs.viewer, {
         canWrite: false,
+        writeAccess: "denied",
         canReview: true,
         canManage: false,
       });
@@ -914,8 +915,101 @@ describe("PullRequestService pull request reads", () => {
 
       // The author may close and rewrite their own pull request without any
       // rights over the repository it is aimed at.
-      assert.deepStrictEqual(mine.viewer, { canWrite: false, canReview: false, canManage: true });
+      assert.deepStrictEqual(mine.viewer, {
+        canWrite: false,
+        writeAccess: "denied",
+        canReview: false,
+        canManage: true,
+      });
     }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "carries explicit unknown write access without setting canWrite or viewerCanWrite to true",
+    () =>
+      Effect.gen(function* () {
+        onlyGitHubProject();
+        const provider: PullRequestProviderApi = {
+          ...stubProvider(GITHUB_PULL_REQUEST_CAPABILITIES),
+          listChangeRequests: () =>
+            Effect.succeed([
+              {
+                number: 1,
+                title: "Unknown write access PR",
+                url: "https://github.com/octocat/example-app/pull/1",
+                author: { login: "hubot", isBot: false, avatarUrl: null },
+                headBranch: "feature/unknown-access",
+                baseBranch: "main",
+                state: "open",
+                isDraft: false,
+                additions: 1,
+                deletions: 0,
+                createdAt: "2026-08-30T10:00:00.000Z",
+                updatedAt: "2026-08-31T10:00:00.000Z",
+                reviewRequestedLogins: [],
+                labels: [],
+              },
+            ]),
+          getChangeRequest: () =>
+            Effect.succeed({
+              number: 1,
+              title: "Unknown write access PR",
+              body: "Body",
+              url: "https://github.com/octocat/example-app/pull/1",
+              author: { login: "hubot", isBot: false, avatarUrl: null },
+              headBranch: "feature/unknown-access",
+              baseBranch: "main",
+              state: "open",
+              isDraft: false,
+              mergeability: "mergeable",
+              additions: 1,
+              deletions: 0,
+              changedFiles: 1,
+              createdAt: "2026-08-30T10:00:00.000Z",
+              updatedAt: "2026-08-31T10:00:00.000Z",
+              mergedAt: null,
+              closedAt: null,
+              reviewRequestedLogins: [],
+              reviewers: [],
+              labels: [],
+              checks: [],
+              baseComparison: "unknown",
+              behindBy: null,
+            }),
+          getRepositoryAccess: () =>
+            Effect.succeed({
+              writeAccess: "unknown",
+              mergeMethods: ["merge", "squash"],
+              defaultBranch: "main",
+            }),
+        };
+        const unknownAccessLayer = PullRequestService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(PullRequestProviderRegistry, fromProviders([provider])),
+              projectionsLayer,
+              PullRequestObservations.layer,
+            ),
+          ),
+        );
+
+        const [listed, detail] = yield* Effect.gen(function* () {
+          const service = yield* PullRequestService.PullRequestService;
+          return [
+            yield* service.list({ state: "open" }),
+            yield* service.detail(reference),
+          ] as const;
+        }).pipe(Effect.provide(unknownAccessLayer));
+
+        assert.equal(listed.entries[0]?.viewerCanWrite, undefined);
+        assert.equal(listed.entries[0]?.viewerWriteAccess, "unknown");
+        assert.deepStrictEqual(detail.viewer, {
+          canWrite: false,
+          writeAccess: "unknown",
+          canReview: true,
+          canManage: false,
+        });
+      }),
   );
 
   it.effect("reads again past a cached read of another commit than the one pushed", () =>

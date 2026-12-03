@@ -30,6 +30,7 @@ import {
   type PullRequestReviewVerdict,
   type PullRequestState,
   type PullRequestUpdateMethod,
+  type PullRequestWriteAccess,
 } from "@threadlines/contracts";
 
 /**
@@ -173,7 +174,7 @@ export interface ProviderChangeRequestDetail extends ProviderChangeRequest {
  * because it changes far more rarely than any pull request on it.
  */
 export interface ProviderRepositoryAccess {
-  readonly canWrite: boolean;
+  readonly writeAccess: PullRequestWriteAccess;
   readonly mergeMethods: ReadonlyArray<PullRequestMergeMethod>;
   /** What a pull request has to target not to be stacked on other work. */
   readonly defaultBranch: string | null;

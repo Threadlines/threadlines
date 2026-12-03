@@ -192,10 +192,34 @@ it.effect("routes Bitbucket remotes to the Bitbucket provider", () =>
   }),
 );
 
+it.effect("does not route self-hosted Bitbucket remotes to Bitbucket Cloud", () =>
+  Effect.gen(function* () {
+    const registry = yield* makeRegistry({
+      remotes: [{ name: "origin", url: "git@bitbucket.corp.internal:team/app.git" }],
+    });
+
+    const provider = yield* registry.resolve({ cwd: "/repo" });
+
+    assert.strictEqual(provider.kind, "unknown");
+  }),
+);
+
 it.effect("routes Azure DevOps remotes to the Azure DevOps provider", () =>
   Effect.gen(function* () {
     const registry = yield* makeRegistry({
       remotes: [{ name: "origin", url: "https://dev.azure.com/acme/project/_git/repo" }],
+    });
+
+    const provider = yield* registry.resolve({ cwd: "/repo" });
+
+    assert.strictEqual(provider.kind, "azure-devops");
+  }),
+);
+
+it.effect("routes Azure DevOps SSH remotes to the Azure DevOps provider", () =>
+  Effect.gen(function* () {
+    const registry = yield* makeRegistry({
+      remotes: [{ name: "origin", url: "git@ssh.dev.azure.com:v3/acme/project/repo" }],
     });
 
     const provider = yield* registry.resolve({ cwd: "/repo" });

@@ -63,6 +63,14 @@ export const PullRequestListEntryOrigin = Schema.Literals(["workspace", "authore
 export type PullRequestListEntryOrigin = typeof PullRequestListEntryOrigin.Type;
 
 /**
+ * Whether the host confirmed push access on this repository. `unknown` means
+ * the host does not report repository permissions through the calls we make
+ * (Azure DevOps, or Bitbucket Cloud after it withdrew its permissions endpoint).
+ */
+export const PullRequestWriteAccess = Schema.Literals(["allowed", "denied", "unknown"]);
+export type PullRequestWriteAccess = typeof PullRequestWriteAccess.Type;
+
+/**
  * One pull request as the pull requests page renders it: the host's fields plus
  * the project it belongs to and how it relates to the signed-in viewer.
  */
@@ -98,7 +106,17 @@ export const PullRequestListEntry = Schema.Struct({
    * update its branch at all. Absent where the host did not say, and a page
    * reading it then keeps whatever it does for a host that never says.
    */
+  /**
+   * Whether the signed-in viewer may push to the pull request's repository.
+   * Absent where the host did not say, or when access is unknown.
+   */
   viewerCanWrite: Schema.optionalKey(Schema.Boolean),
+  /**
+   * Explicit three-way push access on the pull request's repository. Distinct
+   * from `viewerCanWrite` so clients can tell confirmed push access apart from
+   * hosts that cannot answer. Absent on older servers or hosts not queried.
+   */
+  viewerWriteAccess: Schema.optionalKey(PullRequestWriteAccess),
   /** Absent when the host reports no decision. */
   reviewDecision: Schema.optionalKey(PullRequestReviewDecision),
   /** Absent when there are no checks, or when checks were not requested. */
@@ -516,16 +534,25 @@ export type PullRequestBaseComparison = typeof PullRequestBaseComparison.Type;
 
 /**
  * What the signed-in viewer may do to this pull request. The client hides what
- * it cannot do; the host still decides, and refuses anything that slips past.
+ * is known to be disallowed; when `writeAccess` is `unknown`, interactive write
+ * controls stay usable so the host decides, while unattended automation does
+ * not treat unknown as confirmed write access.
  */
 export const PullRequestViewerPermissions = Schema.Struct({
-  /** Push access on the repository: merge, update the branch, auto-merge. */
+  /** Confirmed push access on the repository; false when denied or unknown. */
   canWrite: Schema.Boolean,
+  /**
+   * Push access standing as reported by the host: `allowed`, `denied`, or
+   * `unknown` when the host does not say. Absent from older servers, where
+   * `canWrite` carries the known answer.
+   */
+  writeAccess: Schema.optionalKey(PullRequestWriteAccess),
   /** Signed in and not the author, since a host refuses a self-review. */
   canReview: Schema.Boolean,
   /**
-   * Push access or authorship, which is what a host lets the author do to their
-   * own pull request: close, reopen, ready, draft, and the title and description.
+   * Confirmed push access or authorship, which is what a host lets the author
+   * do to their own pull request: close, reopen, ready, draft, and the title
+   * and description.
    */
   canManage: Schema.Boolean,
 });

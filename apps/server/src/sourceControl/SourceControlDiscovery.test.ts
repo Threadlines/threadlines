@@ -4,7 +4,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { ChildProcessSpawner } from "effect/process";
-import { VcsProcessSpawnError } from "@threadlines/contracts";
+import { VcsProcessSpawnError, VcsProcessTimeoutError } from "@threadlines/contracts";
 
 import { ServerConfig } from "../config.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
@@ -360,6 +360,13 @@ Logged in to gitlab.com as gitlab-user
       }
       if (
         input.command === "az" &&
+        input.args.join(" ") ===
+          "extension show --name azure-devops --only-show-errors --query name -o tsv"
+      ) {
+        return Effect.succeed(processOutput("azure-devops\n"));
+      }
+      if (
+        input.command === "az" &&
         input.args.join(" ") === "account show --query user.name -o tsv"
       ) {
         return Effect.succeed(processOutput("azure-user@example.com\n"));
@@ -576,6 +583,186 @@ it.effect("offers allowlisted Homebrew installs for missing macOS tools", () => 
         ["gitlab-cli", "install"],
         ["azure-cli", "install"],
       ],
+    );
+  }).pipe(Effect.provide(testLayer));
+});
+
+it.effect(
+  "marks Azure DevOps missing when az is installed without the azure-devops extension",
+  () => {
+    const hasAzAndBrew = (command: string) => command === "az" || command === "brew";
+    const azArgs: Array<string> = [];
+    const processMock = {
+      run: (input: VcsProcess.VcsProcessInput) => {
+        if (input.command === "az") {
+          azArgs.push(input.args.join(" "));
+          if (input.args[0] === "--version") {
+            return Effect.succeed(processOutput("azure-cli 2.67.0\n"));
+          }
+          if (input.args[0] === "extension") {
+            return Effect.succeed(
+              processOutput("", {
+                stderr: "The extension azure-devops is not installed.\n",
+                exitCode: ChildProcessSpawner.ExitCode(3),
+              }),
+            );
+          }
+          if (input.args[0] === "account") {
+            return Effect.succeed(processOutput("azure-user@example.com\n"));
+          }
+        }
+        return Effect.fail(
+          new VcsProcessSpawnError({
+            operation: input.operation,
+            command: input.command,
+            cwd: input.cwd,
+            cause: new Error(`${input.command} not found`),
+          }),
+        );
+      },
+    } satisfies Partial<VcsProcess.VcsProcessShape>;
+    const testLayer = Layer.effect(
+      SourceControlDiscovery.SourceControlDiscovery,
+      SourceControlDiscovery.make({
+        commandAvailable: hasAzAndBrew,
+        platform: "darwin",
+        latestVersionResolver: noLatestToolVersion,
+      }),
+    ).pipe(
+      Layer.provide(
+        ServerConfig.layerTest(process.cwd(), { prefix: "t3-source-control-az-ext-discovery-" }),
+      ),
+      Layer.provide(Layer.mock(VcsProcess.VcsProcess)(processMock)),
+      Layer.provide(
+        sourceControlProviderRegistryTestLayer({
+          process: processMock,
+          commandAvailable: hasAzAndBrew,
+          bitbucket: {
+            probeAuth: Effect.succeed({
+              status: "unauthenticated",
+              account: Option.none(),
+              host: Option.some("bitbucket.org"),
+              detail: Option.none(),
+            }),
+          },
+        }),
+      ),
+      Layer.provideMerge(NodeServices.layer),
+    );
+
+    return Effect.gen(function* () {
+      const discovery = yield* SourceControlDiscovery.SourceControlDiscovery;
+      const result = yield* discovery.discover;
+      const azure = result.sourceControlProviders.find((item) => item.kind === "azure-devops");
+
+      assert.ok(azure);
+      assert.strictEqual(azure.status, "missing");
+      assert.deepStrictEqual(azure.version, Option.some("azure-cli 2.67.0"));
+      assert.strictEqual(azure.auth.status, "unknown");
+      assert.match(azure.installHint, /az extension add --name azure-devops/);
+      assert.strictEqual(azure.versionAdvisory?.status, "install_available");
+      assert.strictEqual(azure.versionAdvisory?.currentVersion, "azure-cli 2.67.0");
+      assert.deepStrictEqual(
+        azure.versionAdvisory?.actions.find((action) => action.kind === "copyCommand"),
+        {
+          label: "Copy extension command",
+          kind: "copyCommand",
+          value: "az extension add --name azure-devops",
+        },
+      );
+      assert.strictEqual(
+        azure.versionAdvisory?.actions.some((action) => action.kind === "runUpdate") ?? false,
+        false,
+      );
+      // Auth probe is skipped once the required extension is missing.
+      assert.strictEqual(
+        azArgs.some((entry) => entry.startsWith("account ")),
+        false,
+      );
+    }).pipe(Effect.provide(testLayer));
+  },
+);
+
+it.effect("preserves timeout diagnostics when the azure-devops extension check times out", () => {
+  const hasAz = (command: string) => command === "az";
+  const azArgs: Array<string> = [];
+  const processMock = {
+    run: (input: VcsProcess.VcsProcessInput) => {
+      if (input.command === "az") {
+        azArgs.push(input.args.join(" "));
+        if (input.args[0] === "--version") {
+          return Effect.succeed(processOutput("azure-cli 2.67.0\n"));
+        }
+        if (input.args[0] === "extension") {
+          return Effect.fail(
+            new VcsProcessTimeoutError({
+              operation: input.operation,
+              command: input.command,
+              cwd: input.cwd,
+              timeoutMs: 5_000,
+            }),
+          );
+        }
+      }
+      return Effect.fail(
+        new VcsProcessSpawnError({
+          operation: input.operation,
+          command: input.command,
+          cwd: input.cwd,
+          cause: new Error(`${input.command} not found`),
+        }),
+      );
+    },
+  } satisfies Partial<VcsProcess.VcsProcessShape>;
+  const testLayer = Layer.effect(
+    SourceControlDiscovery.SourceControlDiscovery,
+    SourceControlDiscovery.make({
+      commandAvailable: hasAz,
+      platform: "darwin",
+      latestVersionResolver: noLatestToolVersion,
+    }),
+  ).pipe(
+    Layer.provide(
+      ServerConfig.layerTest(process.cwd(), { prefix: "t3-source-control-az-timeout-" }),
+    ),
+    Layer.provide(Layer.mock(VcsProcess.VcsProcess)(processMock)),
+    Layer.provide(
+      sourceControlProviderRegistryTestLayer({
+        process: processMock,
+        commandAvailable: hasAz,
+        bitbucket: {
+          probeAuth: Effect.succeed({
+            status: "unauthenticated",
+            account: Option.none(),
+            host: Option.some("bitbucket.org"),
+            detail: Option.none(),
+          }),
+        },
+      }),
+    ),
+    Layer.provideMerge(NodeServices.layer),
+  );
+
+  return Effect.gen(function* () {
+    const discovery = yield* SourceControlDiscovery.SourceControlDiscovery;
+    const result = yield* discovery.discover;
+    const azure = result.sourceControlProviders.find((item) => item.kind === "azure-devops");
+
+    assert.ok(azure);
+    assert.strictEqual(azure.status, "available");
+    assert.strictEqual(azure.auth.status, "unknown");
+    assert.match(
+      Option.getOrElse(azure.detail, () => ""),
+      /timed out/i,
+    );
+    assert.match(
+      Option.getOrElse(azure.auth.detail, () => ""),
+      /timed out/i,
+    );
+    assert.strictEqual(azure.versionAdvisory, undefined);
+    assert.strictEqual(
+      azArgs.some((entry) => entry.startsWith("account ")),
+      false,
     );
   }).pipe(Effect.provide(testLayer));
 });

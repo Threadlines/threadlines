@@ -13,6 +13,10 @@ import type {
   SourceControlProviderKind,
 } from "@threadlines/contracts";
 import { pullRequestArmedToMerge } from "@threadlines/shared/pullRequestPolling";
+import {
+  canAttemptPullRequestManage,
+  canAttemptPullRequestWrite,
+} from "@threadlines/shared/sourceControl";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import * as Schema from "effect/Schema";
@@ -962,7 +966,8 @@ function PullRequestTitle({
   const update = useMutation(
     pullRequestUpdateMutationOptions({ environmentId, reference, queryClient }),
   );
-  const canEdit = detail.capabilities.edit.pullRequest && detail.viewer.canManage;
+  const canEdit =
+    detail.capabilities.edit.pullRequest && canAttemptPullRequestManage(detail.viewer);
 
   // The panel replaces the list on a press, so the cursor follows it here
   // rather than staying on a row that is no longer under it.
@@ -1158,9 +1163,11 @@ function usePullRequestActions({
   );
 
   // Landing a branch on someone else's repository needs push access; the state
-  // of your own pull request is yours to change wherever you opened it.
-  const canWrite = detail.viewer.canWrite;
-  const canManage = detail.viewer.canManage;
+  // of your own pull request is yours to change wherever you opened it. When
+  // the host cannot report permissions (`unknown`), interactive controls stay
+  // usable and the host enforces permissions on click.
+  const canWrite = canAttemptPullRequestWrite(detail.viewer);
+  const canManage = canAttemptPullRequestManage(detail.viewer);
   const isOpen = detail.state === "open";
   const isReopenable = detail.state === "closed" && detail.mergedAt === null;
 

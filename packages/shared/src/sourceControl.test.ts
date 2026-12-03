@@ -1,11 +1,15 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  canAttemptPullRequestManage,
+  canAttemptPullRequestWrite,
   detectSourceControlProviderFromRemoteUrl,
   findPullRequestUrls,
   getChangeRequestTerminologyForKind,
+  hasConfirmedPullRequestWriteAccess,
   parsePullRequestUrl,
   resolveChangeRequestPresentation,
+  resolvePullRequestWriteAccess,
 } from "./sourceControl.ts";
 
 describe("source control presentation", () => {
@@ -55,8 +59,59 @@ describe("detectSourceControlProviderFromRemoteUrl", () => {
       detectSourceControlProviderFromRemoteUrl("https://dev.azure.com/org/project/_git/repo")?.kind,
     ).toBe("azure-devops");
     expect(
-      detectSourceControlProviderFromRemoteUrl("git@bitbucket.org:workspace/repo.git")?.kind,
-    ).toBe("bitbucket");
+      detectSourceControlProviderFromRemoteUrl("git@ssh.dev.azure.com:v3/org/project/repo"),
+    ).toEqual({
+      kind: "azure-devops",
+      name: "Azure DevOps",
+      baseUrl: "https://dev.azure.com",
+    });
+    expect(
+      detectSourceControlProviderFromRemoteUrl("ssh://git@ssh.dev.azure.com/v3/org/project/repo"),
+    ).toEqual({
+      kind: "azure-devops",
+      name: "Azure DevOps",
+      baseUrl: "https://dev.azure.com",
+    });
+    expect(
+      detectSourceControlProviderFromRemoteUrl("acme@vs-ssh.visualstudio.com:v3/acme/project/repo"),
+    ).toEqual({
+      kind: "azure-devops",
+      name: "Azure DevOps",
+      baseUrl: "https://dev.azure.com",
+    });
+    expect(
+      detectSourceControlProviderFromRemoteUrl("git@bitbucket.org:workspace/repo.git"),
+    ).toEqual({
+      kind: "bitbucket",
+      name: "Bitbucket",
+      baseUrl: "https://bitbucket.org",
+    });
+    expect(
+      detectSourceControlProviderFromRemoteUrl("ssh://git@altssh.bitbucket.org:443/team/app.git"),
+    ).toEqual({
+      kind: "bitbucket",
+      name: "Bitbucket",
+      baseUrl: "https://bitbucket.org",
+    });
+  });
+
+  it("does not route self-hosted Bitbucket domains to Bitbucket Cloud", () => {
+    expect(
+      detectSourceControlProviderFromRemoteUrl("git@bitbucket.corp.internal:team/app.git"),
+    ).toEqual({
+      kind: "unknown",
+      name: "bitbucket.corp.internal",
+      baseUrl: "https://bitbucket.corp.internal",
+    });
+    expect(
+      detectSourceControlProviderFromRemoteUrl(
+        "https://my-bitbucket.example.test/scm/proj/repo.git",
+      ),
+    ).toEqual({
+      kind: "unknown",
+      name: "my-bitbucket.example.test",
+      baseUrl: "https://my-bitbucket.example.test",
+    });
   });
 
   it("preserves ports while classifying by hostname", () => {
@@ -102,6 +157,35 @@ describe("parsePullRequestUrl", () => {
 
   it("names nothing for a GitHub address that is not a pull request", () => {
     expect(parsePullRequestUrl("https://github.com/Threadlines/threadlines/issues/234")).toBeNull();
+  });
+});
+
+describe("pull request write access helpers", () => {
+  it("distinguishes confirmed, denied, and unknown write access while supporting legacy payloads", () => {
+    const allowed = { canWrite: true, writeAccess: "allowed" as const, canManage: true };
+    const denied = { canWrite: false, writeAccess: "denied" as const, canManage: false };
+    const deniedAuthor = { canWrite: false, writeAccess: "denied" as const, canManage: true };
+    const unknown = { canWrite: false, writeAccess: "unknown" as const, canManage: false };
+    const legacyAllowed = { canWrite: true, canManage: true };
+    const legacyDenied = { canWrite: false, canManage: false };
+
+    expect(resolvePullRequestWriteAccess(allowed)).toBe("allowed");
+    expect(resolvePullRequestWriteAccess(denied)).toBe("denied");
+    expect(resolvePullRequestWriteAccess(unknown)).toBe("unknown");
+    expect(resolvePullRequestWriteAccess(legacyAllowed)).toBe("allowed");
+    expect(resolvePullRequestWriteAccess(legacyDenied)).toBe("denied");
+
+    expect(hasConfirmedPullRequestWriteAccess(allowed)).toBe(true);
+    expect(hasConfirmedPullRequestWriteAccess(unknown)).toBe(false);
+    expect(hasConfirmedPullRequestWriteAccess(denied)).toBe(false);
+
+    expect(canAttemptPullRequestWrite(allowed)).toBe(true);
+    expect(canAttemptPullRequestWrite(unknown)).toBe(true);
+    expect(canAttemptPullRequestWrite(denied)).toBe(false);
+
+    expect(canAttemptPullRequestManage(denied)).toBe(false);
+    expect(canAttemptPullRequestManage(deniedAuthor)).toBe(true);
+    expect(canAttemptPullRequestManage(unknown)).toBe(true);
   });
 });
 

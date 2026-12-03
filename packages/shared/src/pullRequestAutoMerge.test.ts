@@ -107,6 +107,18 @@ describe("resolvePullRequestAutoMergeStep", () => {
         input({ viewer: { canWrite: false, canReview: false, canManage: false } }),
       ),
     ).toEqual({ kind: "stop", reason: "Write access is needed to merge" });
+    expect(
+      resolvePullRequestAutoMergeStep(
+        input({
+          viewer: {
+            canWrite: false,
+            writeAccess: "unknown",
+            canReview: false,
+            canManage: true,
+          },
+        }),
+      ),
+    ).toEqual({ kind: "stop", reason: "Write access could not be confirmed" });
     expect(resolvePullRequestAutoMergeStep(input({ state: "closed" }))).toEqual({
       kind: "stop",
       reason: "The pull request is closed",

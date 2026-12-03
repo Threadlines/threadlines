@@ -1,4 +1,6 @@
 import type {
+  PullRequestViewerPermissions,
+  PullRequestWriteAccess,
   RepositoryIdentity,
   SourceControlProviderInfo,
   SourceControlProviderKind,
@@ -200,13 +202,11 @@ function parseRemoteHost(remoteUrl: string): string | null {
     return null;
   }
 
-  if (trimmed.startsWith("git@")) {
-    const hostWithPath = trimmed.slice("git@".length);
-    const separatorIndex = hostWithPath.search(/[:/]/);
-    if (separatorIndex <= 0) {
-      return null;
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
+    const scpMatch = /^[^@\s/:]+@([^:/\s]+)[:/]/u.exec(trimmed);
+    if (scpMatch?.[1]) {
+      return scpMatch[1].toLowerCase();
     }
-    return hostWithPath.slice(0, separatorIndex).toLowerCase();
   }
 
   try {
@@ -237,11 +237,13 @@ function isGitLabHost(host: string): boolean {
 }
 
 function isAzureDevOpsHost(host: string): boolean {
-  return host === "dev.azure.com" || host.endsWith(".visualstudio.com");
+  return (
+    host === "dev.azure.com" || host === "ssh.dev.azure.com" || host.endsWith(".visualstudio.com")
+  );
 }
 
 function isBitbucketHost(host: string): boolean {
-  return host === "bitbucket.org" || host.includes("bitbucket");
+  return host === "bitbucket.org" || host === "altssh.bitbucket.org";
 }
 
 export function detectSourceControlProviderFromRemoteUrl(
@@ -273,15 +275,18 @@ export function detectSourceControlProviderFromRemoteUrl(
     return {
       kind: "azure-devops",
       name: "Azure DevOps",
-      baseUrl: toBaseUrl(host),
+      baseUrl:
+        hostname === "ssh.dev.azure.com" || hostname === "vs-ssh.visualstudio.com"
+          ? "https://dev.azure.com"
+          : toBaseUrl(host),
     };
   }
 
   if (isBitbucketHost(hostname)) {
     return {
       kind: "bitbucket",
-      name: hostname === "bitbucket.org" ? "Bitbucket" : "Bitbucket Self-Hosted",
-      baseUrl: toBaseUrl(host),
+      name: "Bitbucket",
+      baseUrl: hostname === "altssh.bitbucket.org" ? "https://bitbucket.org" : toBaseUrl(host),
     };
   }
 
@@ -352,6 +357,45 @@ export function pullRequestIdentityKey(pullRequest: {
   }
   if (host === "") return null;
   return `${host}/${pullRequest.repository.toLowerCase()}#${pullRequest.number}`;
+}
+
+/**
+ * Resolve the viewer's repository write-access standing, falling back to the
+ * legacy `canWrite` boolean when talking to an older server that omitted
+ * `writeAccess`.
+ */
+export function resolvePullRequestWriteAccess(
+  viewer: Pick<PullRequestViewerPermissions, "canWrite" | "writeAccess">,
+): PullRequestWriteAccess {
+  return viewer.writeAccess ?? (viewer.canWrite ? "allowed" : "denied");
+}
+
+/** True only when the host explicitly confirmed repository write access. */
+export function hasConfirmedPullRequestWriteAccess(
+  viewer: Pick<PullRequestViewerPermissions, "canWrite" | "writeAccess">,
+): boolean {
+  return resolvePullRequestWriteAccess(viewer) === "allowed";
+}
+
+/**
+ * Whether interactive write controls (merge, auto-merge, update branch,
+ * reviewer requests) should be offered. Keeps `unknown` usable so the host
+ * enforces permissions when clicked instead of hiding controls from every user.
+ */
+export function canAttemptPullRequestWrite(
+  viewer: Pick<PullRequestViewerPermissions, "canWrite" | "writeAccess">,
+): boolean {
+  return resolvePullRequestWriteAccess(viewer) !== "denied";
+}
+
+/**
+ * Whether interactive pull request management controls (close, reopen, draft,
+ * edit title/description) should be offered.
+ */
+export function canAttemptPullRequestManage(
+  viewer: Pick<PullRequestViewerPermissions, "canWrite" | "writeAccess" | "canManage">,
+): boolean {
+  return viewer.canManage || resolvePullRequestWriteAccess(viewer) === "unknown";
 }
 
 /**

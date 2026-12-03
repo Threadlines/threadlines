@@ -12,8 +12,7 @@ import {
   type SourceControlRepositoryVisibility,
 } from "@threadlines/contracts";
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
-import { sanitizeBranchFragment } from "@threadlines/shared/git";
-import { detectSourceControlProviderFromRemoteUrl } from "@threadlines/shared/sourceControl";
+import { parseGitRemoteEndpoint, sanitizeBranchFragment } from "@threadlines/shared/git";
 
 import * as BitbucketPullRequests from "./bitbucketPullRequests.ts";
 import * as SourceControlProvider from "./SourceControlProvider.ts";
@@ -272,18 +271,41 @@ function requireRepositoryLocator(
       );
 }
 
-function parseBitbucketRemoteUrl(remoteUrl: string): BitbucketRepositoryLocator | null {
-  const trimmed = remoteUrl.trim();
-  if (trimmed.startsWith("git@")) {
-    const pathStart = trimmed.indexOf(":");
-    return pathStart < 0 ? null : parseBitbucketRepositorySlug(trimmed.slice(pathStart + 1));
+function isBitbucketHostForApiBase(remoteHost: string, apiBaseUrl: string): boolean {
+  const normalizedRemoteHost = remoteHost.trim().toLowerCase();
+  if (normalizedRemoteHost === "bitbucket.org" || normalizedRemoteHost === "altssh.bitbucket.org") {
+    return true;
+  }
+
+  // Only route non-bitbucket.org remotes when a custom Bitbucket Cloud 2.0 API
+  // base URL is explicitly configured for that host, so self-hosted Bitbucket
+  // Server/Data Center remotes are never silently sent to api.bitbucket.org.
+  if (apiBaseUrl.replace(/\/+$/u, "") === DEFAULT_API_BASE_URL) {
+    return false;
   }
 
   try {
-    return parseBitbucketRepositorySlug(new URL(trimmed).pathname);
+    const configuredHost = new URL(apiBaseUrl).hostname.trim().toLowerCase();
+    if (configuredHost.length === 0) return false;
+    if (normalizedRemoteHost === configuredHost) return true;
+    return (
+      configuredHost.startsWith("api.") &&
+      normalizedRemoteHost === configuredHost.slice("api.".length)
+    );
   } catch {
+    return false;
+  }
+}
+
+function parseBitbucketRemoteUrl(
+  remoteUrl: string,
+  apiBaseUrl: string,
+): BitbucketRepositoryLocator | null {
+  const endpoint = parseGitRemoteEndpoint(remoteUrl);
+  if (!endpoint || !isBitbucketHostForApiBase(endpoint.host, apiBaseUrl)) {
     return null;
   }
+  return parseBitbucketRepositorySlug(endpoint.path);
 }
 
 function normalizeRepositoryCloneUrls(
@@ -489,11 +511,20 @@ export const make = Effect.fn("makeBitbucketApi")(function* () {
       input.repository !== undefined ? parseBitbucketRepositorySlug(input.repository) : null;
     if (fromRepository) return fromRepository;
 
-    const fromContext =
-      input.context?.provider.kind === "bitbucket"
-        ? parseBitbucketRemoteUrl(input.context.remoteUrl)
-        : null;
-    if (fromContext) return fromContext;
+    if (input.context !== undefined) {
+      const fromContext =
+        input.context.provider.kind === "bitbucket"
+          ? parseBitbucketRemoteUrl(input.context.remoteUrl, config.baseUrl)
+          : null;
+      if (fromContext) return fromContext;
+      // Never fall back to another remote when the caller selected a specific
+      // remote context: a rejected self-hosted origin must not silently route
+      // reads or PR creation to a bitbucket.org upstream.
+      return yield* new BitbucketApiError({
+        operation: "resolveRepository",
+        detail: `Remote "${input.context.remoteName}" (${input.context.remoteUrl}) does not match the configured Bitbucket host.`,
+      });
+    }
 
     const handle = yield* vcsRegistry.resolve({ cwd: input.cwd }).pipe(
       Effect.mapError(
@@ -517,8 +548,7 @@ export const make = Effect.fn("makeBitbucketApi")(function* () {
     );
 
     for (const remote of remotes.remotes) {
-      if (detectSourceControlProviderFromRemoteUrl(remote.url)?.kind !== "bitbucket") continue;
-      const parsed = parseBitbucketRemoteUrl(remote.url);
+      const parsed = parseBitbucketRemoteUrl(remote.url, config.baseUrl);
       if (parsed) return parsed;
     }
 
@@ -592,7 +622,7 @@ export const make = Effect.fn("makeBitbucketApi")(function* () {
     if (
       input.context?.provider.kind === "bitbucket" &&
       !input.isCrossRepository &&
-      parseBitbucketRemoteUrl(input.context.remoteUrl) !== null
+      parseBitbucketRemoteUrl(input.context.remoteUrl, config.baseUrl) !== null
     ) {
       return input.context.remoteName;
     }

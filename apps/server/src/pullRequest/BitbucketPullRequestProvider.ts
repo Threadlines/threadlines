@@ -8,6 +8,7 @@ import type {
   PullRequestCapabilities,
   PullRequestListState,
   PullRequestReviewer,
+  PullRequestWriteAccess,
 } from "@threadlines/contracts";
 import { formatSchemaError } from "@threadlines/shared/schemaJson";
 
@@ -229,11 +230,13 @@ export const make = Effect.fn("makeBitbucketPullRequestProvider")(function* () {
   /**
    * Whether the credentials may write. Bitbucket withdrew this endpoint
    * (CHANGE-2770) and now answers HTTP 410 to every account, whatever it may
-   * do — that is a deprecated endpoint rather than a permission being refused,
-   * so it reads as a standing that could not be learned, which grants and
-   * leaves the merge itself to say why if the account may not do it.
+   * do. That is a deprecated endpoint rather than a permission decision, so it
+   * reports `unknown` instead of claiming write access.
    */
-  const readCanWrite = (operation: string, repository: string) =>
+  const readWriteAccess = (
+    operation: string,
+    repository: string,
+  ): Effect.Effect<PullRequestWriteAccess, PullRequestProviderError> =>
     read({
       operation,
       subject: "permissions",
@@ -242,9 +245,10 @@ export const make = Effect.fn("makeBitbucketPullRequestProvider")(function* () {
       )}`,
       decode: decodeBitbucketRepositoryPermissionJson,
     }).pipe(
+      Effect.map((canWrite): PullRequestWriteAccess => (canWrite ? "allowed" : "denied")),
       Effect.catchIf(
         (error) => error.detail.includes(`HTTP ${PERMISSION_ENDPOINT_REMOVED_STATUS}`),
-        () => Effect.succeed(true),
+        () => Effect.succeed<PullRequestWriteAccess>("unknown"),
       ),
     );
 
@@ -588,7 +592,7 @@ export const make = Effect.fn("makeBitbucketPullRequestProvider")(function* () {
       withRepository("repository", input.repository, ({ path }) =>
         Effect.all(
           [
-            readCanWrite("repository", input.repository),
+            readWriteAccess("repository", input.repository),
             read({
               operation: "repository",
               subject: "repository",
@@ -598,8 +602,8 @@ export const make = Effect.fn("makeBitbucketPullRequestProvider")(function* () {
           ],
           { concurrency: 2 },
         ).pipe(
-          Effect.map(([canWrite, defaultBranch]) => ({
-            canWrite,
+          Effect.map(([writeAccess, defaultBranch]) => ({
+            writeAccess,
             mergeMethods: BITBUCKET_PULL_REQUEST_CAPABILITIES.mergeMethods,
             defaultBranch,
           })),

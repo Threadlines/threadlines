@@ -16,6 +16,10 @@ import type {
   PullRequestReviewerState,
 } from "@threadlines/contracts";
 import { PULL_REQUEST_COMMENT_MAX_LENGTH } from "@threadlines/contracts";
+import {
+  canAttemptPullRequestManage,
+  canAttemptPullRequestWrite,
+} from "@threadlines/shared/sourceControl";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   ChevronDownIcon,
@@ -106,7 +110,7 @@ export function PullRequestSummaryTab({
               ))
             )}
           </span>
-          {detail.capabilities.reviewers.request && detail.viewer.canWrite ? (
+          {detail.capabilities.reviewers.request && canAttemptPullRequestWrite(detail.viewer) ? (
             <PullRequestReviewerPicker environmentId={environmentId} reference={reference} />
           ) : null}
         </PullRequestMetaRow>
@@ -303,7 +307,8 @@ function PullRequestDescription({
   const update = useMutation(
     pullRequestUpdateMutationOptions({ environmentId, reference, queryClient }),
   );
-  const canEdit = detail.capabilities.edit.pullRequest && detail.viewer.canManage;
+  const canEdit =
+    detail.capabilities.edit.pullRequest && canAttemptPullRequestManage(detail.viewer);
 
   return (
     <section className="group/description group/reactions border-t border-border/60 px-4 py-3">

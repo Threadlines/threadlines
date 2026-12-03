@@ -278,5 +278,54 @@ it.layer(TestLayer)("GitAuthRemediationService", (it) => {
         assert.equal(yield* git(cwd, ["remote", "get-url", "origin"]), httpsUrl);
       }),
     );
+
+    it.effect("probes and rewrites Azure DevOps HTTPS remotes to ssh.dev.azure.com", () =>
+      Effect.gen(function* () {
+        const gitCalls: Array<ReadonlyArray<string>> = [];
+        const service = yield* GitAuthRemediationService.make().pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              Layer.mock(GitVcsDriver.GitVcsDriver)({
+                resolvePrimaryRemoteName: () => Effect.succeed("origin"),
+                execute: (input) => {
+                  gitCalls.push(input.args);
+                  const stdout =
+                    input.args[0] === "remote" && input.args[1] === "get-url"
+                      ? "https://dev.azure.com/acme/project/_git/repo\n"
+                      : "";
+                  return Effect.succeed({
+                    exitCode: ChildProcessSpawner.ExitCode(0),
+                    stdout,
+                    stderr: "",
+                    stdoutTruncated: false,
+                    stderrTruncated: false,
+                  });
+                },
+              }),
+              Layer.succeed(VcsProcess.VcsProcess, makeFakeVcsProcess("missing", [])),
+            ),
+          ),
+        );
+
+        const plan = yield* service.plan({ cwd: "/repo" });
+        const sshAction = plan.actions.find((action) => action.id === "switch_remote_to_ssh");
+        assert.equal(sshAction?.applicable, true);
+        assert.equal(
+          sshAction?.command,
+          "git remote set-url origin git@ssh.dev.azure.com:v3/acme/project/repo",
+        );
+
+        yield* service.apply({ cwd: "/repo", actionId: "switch_remote_to_ssh" });
+
+        assert.deepStrictEqual(
+          gitCalls.filter((args) => args[0] === "ls-remote" || args[1] === "set-url"),
+          [
+            ["ls-remote", "git@ssh.dev.azure.com:v3/acme/project/repo", "HEAD"],
+            ["ls-remote", "git@ssh.dev.azure.com:v3/acme/project/repo", "HEAD"],
+            ["remote", "set-url", "origin", "git@ssh.dev.azure.com:v3/acme/project/repo"],
+          ],
+        );
+      }),
+    );
   });
 });

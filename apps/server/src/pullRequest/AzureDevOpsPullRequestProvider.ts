@@ -77,7 +77,9 @@ export function classifyAzureDevOpsFailure(detail: string): PullRequestProviderE
   if (
     lower.includes("not available on path") ||
     lower.includes("command not found") ||
-    lower.includes("enoent")
+    lower.includes("enoent") ||
+    lower.includes("extension azure-devops") ||
+    (lower.includes("azure-devops") && lower.includes("extension"))
   ) {
     return "missing-tool";
   }
@@ -478,10 +480,10 @@ export const make = Effect.fn("makeAzureDevOpsPullRequestProvider")(function* ()
     /**
      * Azure states no permission anywhere `az repos pr` reaches: the answer
      * lives in the security namespaces, behind identity descriptors and token
-     * paths that would be several calls per pull request. So write access is
-     * granted and Azure refuses at the moment somebody tries, which is the safer
-     * half of an unknown: hiding a control from whoever is entitled to it leaves
-     * them no way through and no reason given.
+     * paths that would be several calls per pull request. Write access is
+     * therefore reported as `unknown` so interactive controls stay usable while
+     * Azure enforces permissions at write time, and automation does not treat
+     * unknown as confirmed push access.
      */
     getRepositoryAccess: (input) =>
       read({
@@ -492,7 +494,7 @@ export const make = Effect.fn("makeAzureDevOpsPullRequestProvider")(function* ()
         decode: decodeAzureDevOpsRepositoryJson,
       }).pipe(
         Effect.map((defaultBranch) => ({
-          canWrite: true,
+          writeAccess: "unknown" as const,
           mergeMethods: AZURE_DEVOPS_PULL_REQUEST_CAPABILITIES.mergeMethods,
           defaultBranch,
         })),

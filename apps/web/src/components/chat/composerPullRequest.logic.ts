@@ -25,6 +25,10 @@ import {
   pullRequestArmedToMerge,
   type PullRequestChecksWait,
 } from "@threadlines/shared/pullRequestPolling";
+import {
+  canAttemptPullRequestWrite,
+  hasConfirmedPullRequestWriteAccess,
+} from "@threadlines/shared/sourceControl";
 
 import { getThreadInFlightStatus } from "../../lib/threadSort";
 import type { SidebarThreadSummary } from "../../types";
@@ -351,7 +355,7 @@ export function composerAutoMergeControl(
       status: step.kind === "merge" ? "Merging shortly" : step.reason,
     };
   }
-  if (!detail.viewer.canWrite) {
+  if (!canAttemptPullRequestWrite(detail.viewer)) {
     return { kind: "unavailable", reason: "Write access is needed to merge" };
   }
   // Keep the switch in place in its target state while the host confirms the
@@ -373,6 +377,9 @@ export function composerAutoMergeControl(
     return { kind: "toggle", checked: false };
   }
   if (detail.provider === "github" && detail.capabilities.actions.includes("merge")) {
+    if (!hasConfirmedPullRequestWriteAccess(detail.viewer)) {
+      return { kind: "unavailable", reason: "Write access could not be confirmed" };
+    }
     return serverAutoMergeOffer(detail, input);
   }
   if (hostBlock !== null) {

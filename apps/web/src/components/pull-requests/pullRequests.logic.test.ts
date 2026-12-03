@@ -208,12 +208,57 @@ describe("resolveNeedsYouReason", () => {
   it("stays quiet for a draft the viewer already had approved", () => {
     expect(
       resolveNeedsYouReason(
-        entry({ viewerIsAuthor: true, reviewDecision: "approved", isDraft: true }),
+        entry({
+          viewerIsAuthor: true,
+          viewerCanWrite: true,
+          reviewDecision: "approved",
+          isDraft: true,
+        }),
       ),
     ).toBeNull();
-    expect(resolveNeedsYouReason(entry({ viewerIsAuthor: true, reviewDecision: "approved" }))).toBe(
-      "Approved",
-    );
+    expect(
+      resolveNeedsYouReason(
+        entry({ viewerIsAuthor: true, viewerCanWrite: true, reviewDecision: "approved" }),
+      ),
+    ).toBe("Approved");
+  });
+
+  it("requires confirmed write access for approved merge grouping while keeping review requests", () => {
+    const approvedAzure = entry({
+      provider: "azure-devops",
+      number: 11,
+      viewerIsAuthor: true,
+      reviewDecision: "approved",
+    });
+    const approvedExplicitUnknown = entry({
+      provider: "bitbucket",
+      number: 12,
+      viewerIsAuthor: true,
+      viewerWriteAccess: "unknown",
+      reviewDecision: "approved",
+    });
+    const reviewRequestedAzure = entry({
+      provider: "azure-devops",
+      number: 13,
+      viewerReviewRequested: true,
+      viewerWriteAccess: "unknown",
+    });
+
+    expect(resolveNeedsYouReason(approvedAzure)).toBeNull();
+    expect(resolveNeedsYouReason(approvedExplicitUnknown)).toBeNull();
+    expect(resolveNeedsYouReason(reviewRequestedAzure)).toBe("Review required");
+
+    const groups = groupPullRequests({
+      entries: [approvedAzure, approvedExplicitUnknown, reviewRequestedAzure],
+      viewer: "ada",
+      state: "open",
+    });
+    expect(groups.map((group) => [group.label, group.entries.map((row) => row.number)])).toEqual([
+      ["Needs you", [13]],
+      ["Yours", [11, 12]],
+    ]);
+    expect(countNeedsYou([approvedAzure, approvedExplicitUnknown])).toBe(0);
+    expect(countNeedsYou([approvedAzure, approvedExplicitUnknown, reviewRequestedAzure])).toBe(1);
   });
 
   it("leaves the author's own row alone where they cannot push", () => {

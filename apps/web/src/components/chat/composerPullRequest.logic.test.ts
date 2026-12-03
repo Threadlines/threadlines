@@ -533,6 +533,37 @@ describe("composerAutoMergeControl", () => {
     expect(control(detail(overrides))).toEqual({ kind: "unavailable", reason });
   });
 
+  it("keeps host-side auto-merge usable when write access is unknown, while blocking server auto-merge", () => {
+    const unknownViewer = {
+      canWrite: false,
+      writeAccess: "unknown" as const,
+      canManage: false,
+      canReview: false,
+    };
+    expect(
+      control(
+        detail({
+          provider: "azure-devops",
+          viewer: unknownViewer,
+          autoMergeEnabled: false,
+        }),
+      ),
+    ).toEqual({ kind: "toggle", checked: false });
+    expect(
+      control(
+        detail({
+          provider: "github",
+          viewer: unknownViewer,
+          autoMergeEnabled: false,
+          capabilities: {
+            ...detail().capabilities,
+            actions: ["merge"],
+          },
+        }),
+      ),
+    ).toEqual({ kind: "unavailable", reason: "Write access could not be confirmed" });
+  });
+
   it("still lets an armed draft or conflicting PR cancel auto-merge", () => {
     expect(control(detail({ autoMergeEnabled: true, isDraft: true }))).toEqual({
       kind: "toggle",
