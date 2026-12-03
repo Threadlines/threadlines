@@ -24,6 +24,8 @@ const reportUsage = process.env.T3_ACP_REPORT_USAGE === "1";
 const advertiseHttpMcp = process.env.T3_ACP_ADVERTISE_HTTP_MCP === "1";
 const advertiseAdditionalDirectories = process.env.T3_ACP_ADVERTISE_ADDITIONAL_DIRECTORIES === "1";
 const advertiseResume = process.env.T3_ACP_ADVERTISE_RESUME === "1";
+const advertiseFork = process.env.T3_ACP_ADVERTISE_FORK === "1";
+const failFork = process.env.T3_ACP_FAIL_FORK === "1";
 const advertiseSystemPromptAppend = process.env.T3_ACP_ADVERTISE_SYSTEM_PROMPT_APPEND === "1";
 const emitAskQuestion = process.env.T3_ACP_EMIT_ASK_QUESTION === "1";
 const failSetConfigOption = process.env.T3_ACP_FAIL_SET_CONFIG_OPTION === "1";
@@ -277,11 +279,12 @@ const program = Effect.gen(function* () {
         agentCapabilities: {
           loadSession: true,
           ...(advertiseHttpMcp ? { mcpCapabilities: { http: true } } : {}),
-          ...(advertiseResume || advertiseAdditionalDirectories
+          ...(advertiseResume || advertiseAdditionalDirectories || advertiseFork
             ? {
                 sessionCapabilities: {
                   ...(advertiseResume ? { resume: {} } : {}),
                   ...(advertiseAdditionalDirectories ? { additionalDirectories: {} } : {}),
+                  ...(advertiseFork ? { fork: {} } : {}),
                 },
               }
             : {}),
@@ -383,6 +386,16 @@ const program = Effect.gen(function* () {
     failLoadSession
       ? Effect.fail(AcpError.AcpRequestError.invalidParams("Session not found", {}))
       : Effect.succeed({
+          modes: modeState(),
+          configOptions: configOptions(),
+        }),
+  );
+
+  yield* agent.handleForkSession((request) =>
+    failFork
+      ? Effect.fail(AcpError.AcpRequestError.resourceNotFound(request.sessionId))
+      : Effect.succeed({
+          sessionId: `${request.sessionId}-fork`,
           modes: modeState(),
           configOptions: configOptions(),
         }),
