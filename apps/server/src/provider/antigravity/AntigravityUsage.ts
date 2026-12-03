@@ -2,42 +2,43 @@
  * AntigravityUsage — how much of the user's Google plan an Antigravity
  * instance has used, and the signed-in Google account's email.
  *
- * THIS READS AN UNPUBLISHED GOOGLE API. `v1internal:retrieveUserQuotaSummary`
- * and `v1internal:fetchAvailableModels` on Google's Cloud Code hosts are what
- * Google's own Antigravity apps call; Google documents neither and can change
- * or close them at any time. Everything that knows about them is in this
- * module, so it comes out in one piece: delete this file and the lines in
- * `Drivers/AntigravityDriver.ts` and `acp/AntigravityAcpSupport.ts` that name
- * it. The answer shapes follow T3 Code (MIT, `antigravityUsageLimits.ts` and
- * its open pull requests); the code is our own.
+ * Quota windows are read through Google's official `agy usage --json`
+ * subcommand (Antigravity CLI 1.5.22+; Threadlines requires 1.5.23+). Because
+ * `agy usage` ignores `GEMINI_HOME` and `--gemini-dir` and always reads
+ * `$HOME/.gemini/antigravity-cli`, Threadlines runs it in a private temp home
+ * holding only the instance's `antigravity-oauth-token` and `settings.json`, so
+ * it never touches `~/.gemini` or contends with a live `agy acp` profile. When
+ * the CLI renews an expired access token in that temp home, Threadlines writes
+ * the fresher token back atomically only while the live profile still holds the
+ * same account and original token hash.
+ *
+ * Banked quota resets (`bankedResets` / `claimBankedReset`) still use Google's
+ * Cloud Code endpoints (`v1internal:retrieveUserQuotaSummary` and
+ * `v1internal:claimBankedQuotaReset`). The summary check for banked resets is
+ * best-effort and fails soft, so an outage or change there never breaks the
+ * official `agy usage --json` quota numbers.
  *
  * Rules it keeps:
  * - It reads only for a Google sign-in (Google account or Gemini
  *   Enterprise). An instance switched to an API key or Vertex AI keeps its
  *   earlier Google token on disk on purpose, and that token says nothing
  *   about what the instance now bills.
- * - The token is the CLI's own file in the instance's profile
- *   (`antigravityTokenPath`), read and never written, renewed or removed.
- *   Google's token endpoint is never called and the OS keyring never read.
- *   An expired token keeps the last numbers, with a line saying a chat
- *   refreshes them: the agent renews its own sign-in when it runs.
  * - Readings are kept per sign-in fingerprint and Google account, so one
  *   account never shows another's numbers or email.
- * - Requests go only to the two Cloud Code hosts and Google's userinfo
+ * - HTTP requests go only to the two Cloud Code hosts and Google's userinfo
  *   endpoint, through a fetch that refuses every other host and every
- *   redirect. Cloud Code requests send Google's Antigravity client User-Agent
- *   (Cloud Code gates quota responses on it); userinfo sends Threadlines' own.
- *   The token is never logged: warnings carry only host, operation, and a
- *   fixed status/reason string.
- * - It fails soft. A status check never waits for Google: it gets the last
- *   reading and starts a read in the background. One read at a time, 10
- *   seconds per request and 30 in all; a failed read keeps the last good
- *   numbers. Signing in or out cancels a read in flight.
+ *   redirect. The token is never logged: warnings carry only host, operation,
+ *   and a fixed status/reason string.
+ * - It fails soft. A status check never waits on the CLI or Google: it gets the
+ *   last reading and starts a read in the background. One read at a time,
+ *   throttled to at most once every two minutes; a failed read keeps the last
+ *   good numbers. Signing in or out cancels a read in flight.
  *
  * @module provider/antigravity/AntigravityUsage
  */
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import * as fs from "node:fs/promises";
+import { dirname, join } from "node:path";
 
 import type {
   AntigravityAuthMethod,
@@ -51,22 +52,38 @@ import type {
   ServerProviderRateLimitResetCredits,
   ServerProviderScopedUsageWindow,
 } from "@threadlines/contracts";
+import { hideWindowsConsole } from "@threadlines/shared/childProcess";
 import { usageLimitForModel } from "@threadlines/shared/usageLimits";
 import * as Clock from "effect/Clock";
 import * as Data from "effect/Data";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FiberHandle from "effect/FiberHandle";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
+import * as Stream from "effect/Stream";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
+import { planCliSpawn } from "../../cliSpawn.ts";
 import type { ServerProviderShape } from "../Services/ServerProvider.ts";
 
 import { THREADLINES_ACP_CLIENT_INFO } from "../acp/acpClientInfo.ts";
 import { makeHttpsFetch } from "../managedRuntime/HttpsFetch.ts";
+import { holdLaunchGate, type LaunchGate } from "../managedRuntime/LaunchGate.ts";
 import type { DownloadFetch } from "../managedRuntime/VerifiedDownload.ts";
-import { antigravityTokenPath } from "./AntigravityProfile.ts";
+import {
+  acquireAntigravityTempDir,
+  antigravityEnvironment,
+  antigravityTokenPath,
+  recordAntigravityAgent,
+} from "./AntigravityProfile.ts";
+import {
+  antigravityCredentialEnvironment,
+  antigravitySettingsPath,
+  type AntigravitySignInConfig,
+} from "./AntigravitySignInMethod.ts";
 
 // ── Google's hosts ───────────────────────────────────────────────────
 
@@ -153,6 +170,24 @@ const cleanEmail = (value: string | null | undefined) => {
   return email && email.includes("@") && email.length <= 320 ? email : undefined;
 };
 
+const parseSavedToken = (raw: string): SavedToken | undefined => {
+  if (raw.trim().length === 0) return undefined;
+  const decoded = decodeTokenFile(raw);
+  if (decoded._tag === "None") return undefined;
+  const { token, id_token_email } = decoded.value;
+  const expiresAtMs = token.expiry ? Date.parse(token.expiry) : Number.NaN;
+  const email = cleanEmail(id_token_email);
+  const refreshToken = token.refresh_token ?? undefined;
+  return {
+    accessToken: token.access_token,
+    tokenHash: sha256(token.access_token),
+    expiresAtMs: Number.isFinite(expiresAtMs) ? expiresAtMs : undefined,
+    email,
+    // The refresh token outlives renewals; the access token is the last resort.
+    accountKey: sha256(`antigravity-account/1\0${refreshToken || email || token.access_token}`),
+  } satisfies SavedToken;
+};
+
 const readSavedToken = (
   profileDir: string,
   onUnreadable?: (key: string, detail: string) => Effect.Effect<void>,
@@ -177,24 +212,25 @@ const readSavedToken = (
     }
     const raw = readResult.raw;
     if (raw.trim().length === 0) return undefined;
-    const decoded = decodeTokenFile(raw);
-    if (decoded._tag === "None") {
+    const parsed = parseSavedToken(raw);
+    if (parsed === undefined) {
       if (onUnreadable) yield* onUnreadable(`decode:${sha256(raw)}`, "unexpected token file shape");
       return undefined;
     }
-    const { token, id_token_email } = decoded.value;
-    const expiresAtMs = token.expiry ? Date.parse(token.expiry) : Number.NaN;
-    const email = cleanEmail(id_token_email);
-    const refreshToken = token.refresh_token ?? undefined;
-    return {
-      accessToken: token.access_token,
-      tokenHash: sha256(token.access_token),
-      expiresAtMs: Number.isFinite(expiresAtMs) ? expiresAtMs : undefined,
-      email,
-      // The refresh token outlives renewals; the access token is the last resort.
-      accountKey: sha256(`antigravity-account/1\0${refreshToken || email || token.access_token}`),
-    } satisfies SavedToken;
+    return parsed;
   });
+
+async function writePrivateFileAtomically(target: string, contents: string): Promise<void> {
+  const temp = `${target}.${randomBytes(4).toString("hex")}.tmp`;
+  try {
+    await fs.mkdir(dirname(target), { recursive: true, mode: 0o700 });
+    await fs.writeFile(temp, contents, { mode: 0o600 });
+    await fs.rename(temp, target);
+  } catch (error) {
+    await fs.rm(temp, { force: true }).catch(() => undefined);
+    throw error;
+  }
+}
 
 // ── Google's answers ─────────────────────────────────────────────────
 
@@ -237,15 +273,52 @@ const ClaimResponse = Schema.Struct({
   buckets: Summary.fields.buckets,
   bankedResets: Summary.fields.bankedResets,
 });
-const Models = Schema.Struct({
-  models: Schema.Record(
-    Schema.String,
+const CliQuotaBucket = Schema.Struct({
+  id: Schema.optional(Schema.NonEmptyString),
+  bucketId: Schema.optional(Schema.NonEmptyString),
+  name: Schema.optional(Schema.String),
+  displayName: Schema.optional(Schema.String),
+  description: Schema.optional(Schema.String),
+  window: Schema.optional(Schema.String),
+  remaining_fraction: Schema.optional(Schema.Number),
+  remainingFraction: Schema.optional(Schema.Number),
+  reset_time: Schema.optional(Schema.String),
+  resetTime: Schema.optional(Schema.String),
+  disabled: Schema.optional(Schema.Boolean),
+});
+const CliQuotaGroup = Schema.Struct({
+  name: Schema.optional(Schema.String),
+  displayName: Schema.optional(Schema.String),
+  description: Schema.optional(Schema.String),
+  buckets: Schema.optional(Schema.Array(CliQuotaBucket)),
+});
+const CliBankedReset = Schema.Struct({
+  reset_id: Schema.optional(Schema.NonEmptyString),
+  resetId: Schema.optional(Schema.NonEmptyString),
+  display_label: Schema.optional(Schema.String),
+  displayLabel: Schema.optional(Schema.String),
+  expire_time: Schema.optional(Schema.String),
+  expireTime: Schema.optional(Schema.String),
+  claimable: Schema.optional(Schema.Boolean),
+  ineligible_reason: Schema.optional(Schema.Union([Schema.String, Schema.Number])),
+  ineligibleReason: Schema.optional(Schema.Union([Schema.String, Schema.Number])),
+  remaining_count: Schema.optional(Schema.Number),
+  remainingCount: Schema.optional(Schema.Number),
+  bucket_ids: Schema.optional(Schema.Array(Schema.String)),
+  bucketIds: Schema.optional(Schema.Array(Schema.String)),
+});
+const CliUsageData = Schema.Struct({
+  groups: Schema.optional(Schema.Array(CliQuotaGroup)),
+  buckets: Schema.optional(Schema.Array(CliQuotaBucket)),
+  banked_resets: Schema.optional(Schema.Array(CliBankedReset)),
+  bankedResets: Schema.optional(Schema.Array(CliBankedReset)),
+});
+const CliUsageEnvelope = Schema.Struct({
+  status: Schema.optional(Schema.String),
+  command: Schema.optional(
     Schema.Struct({
-      modelProvider: Schema.optional(Schema.String),
-      displayName: Schema.optional(Schema.String),
-      isInternal: Schema.optional(Schema.Boolean),
-      quotaInfo: Schema.optional(Quota),
-      weeklyQuotaInfo: Schema.optional(Quota),
+      name: Schema.optional(Schema.String),
+      data: Schema.optional(CliUsageData),
     }),
   ),
 });
@@ -253,7 +326,7 @@ const UserInfo = Schema.Struct({ email: Schema.optional(Schema.String) });
 
 const decodeSummary = Schema.decodeUnknownOption(Summary);
 const decodeClaimResponse = Schema.decodeUnknownOption(ClaimResponse);
-const decodeModels = Schema.decodeUnknownOption(Models);
+const decodeCliUsageEnvelope = Schema.decodeUnknownOption(CliUsageEnvelope);
 const decodeUserInfo = Schema.decodeUnknownOption(UserInfo);
 
 type Period = "5h" | "weekly" | "quota";
@@ -535,44 +608,123 @@ export function antigravitySummaryWindows(
   return parseSummaryAnswer(answer, requestedAtMs).windows;
 }
 
-function parseModelsAnswer(answer: unknown): ParsedQuotaWindows {
-  const decoded = decodeModels(answer);
-  if (decoded._tag === "None") return { ok: false, windows: [], bankedResets: [] };
-  const windows = new Map<string, QuotaWindow>();
-  for (const [modelId, model] of Object.entries(decoded.value.models)) {
-    if (model.isInternal) continue;
-    const family = perModelFamily(modelId, model.displayName);
-    if (!family) continue;
-    for (const [period, quota] of [
-      ["quota", model.quotaInfo],
-      ["weekly", model.weeklyQuotaInfo],
-    ] as const) {
-      const usedPercent = quota ? usedPercentOf(quota) : undefined;
-      if (usedPercent === undefined) continue;
-      fold(windows, { family, period, usedPercent, resetsAtMs: parseTime(quota?.resetTime) });
-    }
+const GENERIC_LIMIT_LABEL = /\b(?:limit|quota)\b/iu;
+
+function parseCliBankedResets(
+  entries: ReadonlyArray<typeof CliBankedReset.Type> | undefined,
+  host: string,
+): ReadonlyArray<ParsedBankedReset> {
+  if (!entries || entries.length === 0) return [];
+  const normalized: Array<typeof BankedReset.Type> = [];
+  for (const entry of entries) {
+    const resetId = (entry.resetId ?? entry.reset_id)?.trim();
+    if (!resetId) continue;
+    normalized.push({
+      resetId,
+      ...(entry.displayLabel !== undefined || entry.display_label !== undefined
+        ? { displayLabel: entry.displayLabel ?? entry.display_label }
+        : {}),
+      ...(entry.expireTime !== undefined || entry.expire_time !== undefined
+        ? { expireTime: entry.expireTime ?? entry.expire_time }
+        : {}),
+      ...(entry.claimable !== undefined ? { claimable: entry.claimable } : {}),
+      ...(entry.ineligibleReason !== undefined || entry.ineligible_reason !== undefined
+        ? { ineligibleReason: entry.ineligibleReason ?? entry.ineligible_reason }
+        : {}),
+      ...(entry.remainingCount !== undefined || entry.remaining_count !== undefined
+        ? { remainingCount: entry.remainingCount ?? entry.remaining_count }
+        : {}),
+      ...(entry.bucketIds !== undefined || entry.bucket_ids !== undefined
+        ? { bucketIds: entry.bucketIds ?? entry.bucket_ids }
+        : {}),
+    });
   }
-  return { ok: true, windows: [...windows.values()], bankedResets: [] };
+  return parseBankedResets(normalized, host);
 }
 
 /**
- * The windows in a `fetchAvailableModels` answer: each model's own quota.
- * Older accounts report quotas this way only, without a window length, so
- * none is made up.
+ * Parses one `agy usage --json` envelope (`{ status: "SUCCESS", command: { name: "usage", data } }`).
+ * Untouched buckets report `"1970-01-01T00:00:00Z"` (epoch 0) as `reset_time`,
+ * which normalizes to no reset time.
  */
-export function antigravityModelWindows(answer: unknown): ReadonlyArray<QuotaWindow> {
-  return parseModelsAnswer(answer).windows;
-}
-
-/** Merges answers in host order: the first host's reading of a window wins. */
-function mergeHosts(answers: ReadonlyArray<ReadonlyArray<QuotaWindow>>) {
-  const merged = new Map<string, QuotaWindow>();
-  for (const windows of answers) {
-    for (const window of windows) {
-      if (!merged.has(windowKey(window))) merged.set(windowKey(window), window);
+function parseCliUsageAnswer(
+  answer: unknown,
+  requestedAtMs: number,
+  host = DAILY_HOST,
+): ParsedQuotaWindows {
+  const decoded = decodeCliUsageEnvelope(answer);
+  if (decoded._tag === "None") return { ok: false, windows: [], bankedResets: [] };
+  const { status, command } = decoded.value;
+  if (status !== undefined && status.trim().toUpperCase() !== "SUCCESS") {
+    return { ok: false, windows: [], bankedResets: [] };
+  }
+  if (command?.name !== undefined && command.name.trim().toLowerCase() !== "usage") {
+    return { ok: false, windows: [], bankedResets: [] };
+  }
+  const data = command?.data;
+  if (
+    data === undefined ||
+    (data.groups === undefined &&
+      data.buckets === undefined &&
+      data.banked_resets === undefined &&
+      data.bankedResets === undefined)
+  ) {
+    return { ok: false, windows: [], bankedResets: [] };
+  }
+  const groups = data.groups?.some((group) => group.buckets?.length)
+    ? data.groups
+    : [{ name: undefined, displayName: undefined, buckets: data.buckets }];
+  const windows = new Map<string, QuotaWindow>();
+  for (const group of groups ?? []) {
+    const groupDisplayName = group.displayName ?? group.name;
+    for (const bucket of group.buckets ?? []) {
+      if (bucket.disabled) continue;
+      const bucketId = (bucket.id ?? bucket.bucketId)?.trim();
+      if (!bucketId) continue;
+      const remainingFraction = bucket.remaining_fraction ?? bucket.remainingFraction;
+      const usedPercent = usedPercentOf({ remainingFraction });
+      if (usedPercent === undefined) continue;
+      const pooled = bucket.window === "5h" || bucket.window === "weekly";
+      const period: Period = pooled ? (bucket.window as Period) : "quota";
+      const rawBucketLabel = bucket.displayName ?? bucket.name;
+      const bucketDisplayName =
+        rawBucketLabel !== undefined && !GENERIC_LIMIT_LABEL.test(rawBucketLabel)
+          ? rawBucketLabel
+          : undefined;
+      const family = familyForBucketId(bucketId, {
+        pooled,
+        groupDisplayName,
+        bucketDisplayName,
+      });
+      const minutes = PERIOD_MINUTES[period];
+      const rawResetMs = parseTime(bucket.reset_time ?? bucket.resetTime);
+      const resetsAtMs = rawResetMs !== undefined && rawResetMs > 0 ? rawResetMs : undefined;
+      const untouched =
+        remainingFraction === 1 &&
+        bucket.description === undefined &&
+        minutes !== undefined &&
+        resetsAtMs !== undefined &&
+        Math.abs(resetsAtMs - requestedAtMs - minutes * 60_000) <= 60_000;
+      fold(windows, {
+        family,
+        period,
+        usedPercent,
+        resetsAtMs: untouched ? undefined : resetsAtMs,
+      });
     }
   }
-  return [...merged.values()];
+  const bankedResets = parseCliBankedResets(data.bankedResets ?? data.banked_resets, host);
+  return { ok: true, windows: [...windows.values()], bankedResets };
+}
+
+/**
+ * The windows in one `agy usage --json` answer, requested at `requestedAtMs`.
+ */
+export function antigravityCliUsageWindows(
+  answer: unknown,
+  requestedAtMs: number,
+): ReadonlyArray<QuotaWindow> {
+  return parseCliUsageAnswer(answer, requestedAtMs).windows;
 }
 
 const FAMILY_ORDER = (family: Family) =>
@@ -771,8 +923,8 @@ export function antigravityAccountUsage(
 
 // ── Requests ─────────────────────────────────────────────────────────
 
-/** Why a request failed, in words that never carry the token. */
-class UsageRequestError extends Schema.TaggedError<UsageRequestError>()(
+/** Why a request or CLI usage check failed, in words that never carry the token. */
+export class UsageRequestError extends Schema.TaggedError<UsageRequestError>()(
   "AntigravityUsageRequestError",
   { reason: Schema.String },
 ) {}
@@ -905,7 +1057,7 @@ function mergeBankedResetsByHost(
   readonly byHost: Readonly<Record<string, ReadonlyArray<ParsedBankedReset>>>;
   readonly merged: ReadonlyArray<ParsedBankedReset>;
 } {
-  const byHost: Record<string, ReadonlyArray<ParsedBankedReset>> = { ...(previous ?? {}) };
+  const byHost: Record<string, ReadonlyArray<ParsedBankedReset>> = { ...previous };
   for (const update of updates) {
     if (update.answered) {
       byHost[update.host] = update.bankedResets;
@@ -923,13 +1075,202 @@ function mergeBankedResetsByHost(
   return { byHost, merged };
 }
 
-/** One operation on every host, in the method's host order; a host that fails adds nothing. */
-const askHosts = (
+/** Result of one `agy usage --json` invocation in an isolated temp home. */
+export interface AntigravityCliUsageResult {
+  readonly payload: unknown;
+  /**
+   * Raw contents of `antigravity-oauth-token` after `agy usage` finished,
+   * present only when the CLI renewed or rewrote the token inside the temp home.
+   */
+  readonly renewedTokenRaw?: string | undefined;
+}
+
+/** Runs `agy usage --json` for one profile with bounded wall-clock timeout. */
+export type AntigravityCliUsageRunner = (input: {
+  readonly profileDir: string;
+  readonly timeout: Duration.Input;
+}) => Effect.Effect<AntigravityCliUsageResult, UsageRequestError>;
+
+export interface AntigravityCliUsageRunnerInput {
+  /** Resolves and leases the `agy` executable (and holds any launch gate) for this run. */
+  readonly resolveExecutable: Effect.Effect<string, UsageRequestError, Scope.Scope>;
+  readonly tempRoot: string;
+  readonly baseEnvironment: NodeJS.ProcessEnv;
+  readonly signIn: AntigravitySignInConfig;
+  readonly commandSpawner: ChildProcessSpawner.ChildProcessSpawner["Service"];
+  readonly platform?: NodeJS.Platform;
+}
+
+/** Parses `agy usage --json` stdout, tolerating leading non-JSON lines if any precede the object. */
+export function parseAntigravityCliUsageStdout(stdout: string): unknown {
+  const trimmed = stdout.trim();
+  if (trimmed.length === 0 || trimmed.length > MAX_ANSWER_CHARS) {
+    throw new Error(trimmed.length > MAX_ANSWER_CHARS ? "answer too large" : "invalid JSON");
+  }
+  try {
+    return JSON.parse(trimmed) as unknown;
+  } catch {
+    const lines = trimmed
+      .split(/\r?\n/u)
+      .map((line) => line.trim())
+      .filter((line) => line.startsWith("{"));
+    for (let index = lines.length - 1; index >= 0; index -= 1) {
+      try {
+        return JSON.parse(lines[index]!) as unknown;
+      } catch {
+        // Keep scanning earlier candidate lines.
+      }
+    }
+    throw new Error("invalid JSON");
+  }
+}
+
+const isUsageRequestError = Schema.is(UsageRequestError);
+
+const collectBoundedText = <E>(
+  stream: Stream.Stream<Uint8Array, E>,
+  maxChars: number,
+): Effect.Effect<string, UsageRequestError> =>
+  Effect.suspend(() => {
+    const decoder = new TextDecoder();
+    let total = 0;
+    const chunks: Array<string> = [];
+    return stream.pipe(
+      Stream.runForEach((bytes) =>
+        Effect.suspend(() => {
+          const text = decoder.decode(bytes, { stream: true });
+          total += text.length;
+          if (total > maxChars) {
+            return Effect.fail(new UsageRequestError({ reason: "answer too large" }));
+          }
+          chunks.push(text);
+          return Effect.void;
+        }),
+      ),
+      Effect.mapError((cause) =>
+        isUsageRequestError(cause) ? cause : new UsageRequestError({ reason: "cli failed" }),
+      ),
+      Effect.map(() => {
+        const tail = decoder.decode();
+        if (tail.length > 0) chunks.push(tail);
+        return chunks.join("");
+      }),
+    );
+  });
+
+/**
+ * Runs `agy usage --json` inside a private temp `HOME` containing copies of
+ * the instance's `antigravity-oauth-token` and `settings.json`, so it works
+ * across multiple accounts without touching `~/.gemini` or colliding with a
+ * live `agy acp` process's SQLite files.
+ */
+export function makeAntigravityCliUsageRunner(
+  runnerInput: AntigravityCliUsageRunnerInput,
+): AntigravityCliUsageRunner {
+  const platform = runnerInput.platform ?? process.platform;
+  return ({ profileDir, timeout }) =>
+    Effect.gen(function* () {
+      const executable = yield* runnerInput.resolveExecutable;
+      const tempDir = yield* acquireAntigravityTempDir(runnerInput.tempRoot).pipe(
+        Effect.mapError(() => new UsageRequestError({ reason: "cli failed" })),
+      );
+      const fakeHome = join(tempDir, "home");
+      const cliAppDataDir = join(fakeHome, ".gemini", "antigravity-cli");
+      const tempTokenPath = join(cliAppDataDir, "antigravity-oauth-token");
+      const tempSettingsPath = join(cliAppDataDir, "settings.json");
+
+      const beforeTokenRaw = yield* Effect.tryPromise({
+        try: async () => {
+          await fs.mkdir(cliAppDataDir, { recursive: true, mode: 0o700 });
+          const rawToken = await fs.readFile(antigravityTokenPath(profileDir), "utf8");
+          await fs.writeFile(tempTokenPath, rawToken, { mode: 0o600 });
+          const rawSettings = await fs
+            .readFile(antigravitySettingsPath(profileDir), "utf8")
+            .catch(() => undefined);
+          if (rawSettings !== undefined) {
+            await fs.writeFile(tempSettingsPath, rawSettings, { mode: 0o600 });
+          }
+          return rawToken;
+        },
+        catch: () => new UsageRequestError({ reason: "cli failed" }),
+      });
+
+      const env = antigravityEnvironment({
+        base: runnerInput.baseEnvironment,
+        profileDir: join(fakeHome, ".gemini"),
+        tempDir,
+        platform,
+        credentials: antigravityCredentialEnvironment(
+          runnerInput.signIn,
+          runnerInput.baseEnvironment,
+        ),
+      });
+      env.HOME = fakeHome;
+      if (platform === "win32") {
+        env.USERPROFILE = fakeHome;
+        delete env.HOMEDRIVE;
+        delete env.HOMEPATH;
+      }
+
+      const plan = planCliSpawn(executable, ["usage", "--json"], env);
+      const command = ChildProcess.make(
+        plan.command,
+        [...plan.args],
+        hideWindowsConsole({
+          ...plan.options,
+          cwd: tempDir,
+          env,
+          extendEnv: false,
+          stdin: "ignore",
+        }),
+      );
+
+      const child = yield* runnerInput.commandSpawner
+        .spawn(command)
+        .pipe(Effect.mapError(() => new UsageRequestError({ reason: "cli failed" })));
+      yield* recordAntigravityAgent(tempDir, Number(child.pid));
+
+      const [stdout, exitResult] = yield* Effect.all(
+        [
+          collectBoundedText(child.stdout, MAX_ANSWER_CHARS),
+          Effect.result(child.exitCode),
+          Stream.runDrain(child.stderr).pipe(Effect.ignore),
+        ],
+        { concurrency: "unbounded" },
+      ).pipe(
+        Effect.map(([out, exit]) => [out, exit] as const),
+        Effect.timeoutOrElse({
+          duration: timeout,
+          orElse: () => Effect.fail(new UsageRequestError({ reason: "timed out" })),
+        }),
+      );
+
+      if (Result.isFailure(exitResult) || Number(exitResult.success) !== 0) {
+        return yield* Effect.fail(new UsageRequestError({ reason: "cli failed" }));
+      }
+
+      const payload = yield* Effect.try({
+        try: () => parseAntigravityCliUsageStdout(stdout),
+        catch: (cause) => new UsageRequestError({ reason: requestFailureReason(cause) }),
+      });
+
+      const afterTokenRaw = yield* Effect.promise(() =>
+        fs.readFile(tempTokenPath, "utf8").catch(() => undefined),
+      );
+      return {
+        payload,
+        ...(afterTokenRaw !== undefined && afterTokenRaw !== beforeTokenRaw
+          ? { renewedTokenRaw: afterTokenRaw }
+          : {}),
+      } satisfies AntigravityCliUsageResult;
+    }).pipe(Effect.scoped);
+}
+
+/** Queries Cloud Code hosts for banked resets; each host that fails adds nothing. */
+const askHostsForBankedResets = (
   fetch: DownloadFetch,
   method: GoogleMethod,
   accessToken: string,
-  operation: "retrieveUserQuotaSummary" | "fetchAvailableModels",
-  parse: (answer: unknown, requestedAtMs: number, host: string) => ParsedQuotaWindows,
   timeout: Duration.Input,
   project?: string,
 ) => {
@@ -941,94 +1282,35 @@ const askHosts = (
         const requestedAtMs = yield* Clock.currentTimeMillis;
         const answer = yield* requestJson(
           fetch,
-          `https://${host}/v1internal:${operation}`,
+          `https://${host}/v1internal:retrieveUserQuotaSummary`,
           { method: "POST", accessToken, userAgent: ANTIGRAVITY_USAGE_USER_AGENT, body },
           timeout,
         );
-        const parsed = parse(answer, requestedAtMs, host);
+        const parsed = parseSummaryAnswer(answer, requestedAtMs, host);
         if (!parsed.ok) {
           yield* Effect.logWarning("Antigravity usage response had an unexpected shape", {
             host,
-            operation,
+            operation: "retrieveUserQuotaSummary",
           });
-          return { host, answered: false, windows: [] as const, bankedResets: [] as const };
+          return { host, answered: false, bankedResets: [] as const };
         }
         return {
           host,
           answered: true,
-          windows: parsed.windows,
           bankedResets: parsed.bankedResets,
         };
       }).pipe(
         Effect.catch((error) =>
           Effect.logWarning("Antigravity usage request failed", {
             host,
-            operation,
+            operation: "retrieveUserQuotaSummary",
             reason: error.reason,
-          }).pipe(
-            Effect.as({ host, answered: false, windows: [] as const, bankedResets: [] as const }),
-          ),
+          }).pipe(Effect.as({ host, answered: false, bankedResets: [] as const })),
         ),
       ),
     { concurrency: "unbounded" },
-  ).pipe(
-    Effect.map((answers): QuotaRead => ({
-      complete: answers.every((answer) => answer.answered),
-      windows: mergeHosts(answers.map((answer) => answer.windows)),
-      bankedByHost: answers.map((answer) => ({
-        host: answer.host,
-        answered: answer.answered,
-        bankedResets: answer.bankedResets,
-      })),
-    })),
   );
 };
-
-/**
- * One full read. The summary comes first; when it has no Gemini row (Google
- * leaves it out for some clients) the per-model quotas fill in Gemini, and
- * when it has nothing they stand in for all of it.
- */
-const readQuotaWindows = (
-  fetch: DownloadFetch,
-  method: GoogleMethod,
-  accessToken: string,
-  timeout: Duration.Input,
-  project?: string,
-) =>
-  Effect.gen(function* () {
-    const summary = yield* askHosts(
-      fetch,
-      method,
-      accessToken,
-      "retrieveUserQuotaSummary",
-      parseSummaryAnswer,
-      timeout,
-      project,
-    );
-    if (summary.windows.some((window) => window.family.gemini)) return summary;
-    const models = yield* askHosts(
-      fetch,
-      method,
-      accessToken,
-      "fetchAvailableModels",
-      parseModelsAnswer,
-      timeout,
-      project,
-    );
-    if (summary.windows.length === 0) {
-      return {
-        windows: models.windows,
-        bankedByHost: summary.bankedByHost,
-        complete: summary.complete && models.complete,
-      };
-    }
-    return {
-      windows: [...summary.windows, ...models.windows.filter((window) => window.family.gemini)],
-      bankedByHost: summary.bankedByHost,
-      complete: summary.complete && models.complete,
-    } satisfies QuotaRead;
-  });
 
 const readEmail = (fetch: DownloadFetch, accessToken: string, timeout: Duration.Input) =>
   requestJson(
@@ -1136,6 +1418,10 @@ export interface AntigravityUsageReaderInput {
   readonly fingerprint: string;
   /** Google Cloud project for Gemini Enterprise (`oauth-business`), sent in Cloud Code requests. */
   readonly project?: string;
+  /** Runs `agy usage --json` in an isolated temp home. */
+  readonly runCliUsage: AntigravityCliUsageRunner;
+  /** Held while persisting a renewed token so sign-in/sign-out can never race the rename. */
+  readonly gate?: LaunchGate;
   /** Test seam; by default a fetch held to `ANTIGRAVITY_USAGE_HOSTS` with no redirects. */
   readonly fetch?: DownloadFetch;
   /** Test seam; by default 10 seconds per request and 30 per read. */
@@ -1265,20 +1551,80 @@ export const makeAntigravityUsageReader = (
 
     const keyOf = (token: SavedToken) => `${input.fingerprint}:${token.accountKey}`;
 
+    const isTokenExpired = (token: SavedToken, nowMs: number) =>
+      token.expiresAtMs === undefined || token.expiresAtMs <= nowMs + EXPIRY_MARGIN_MS;
+
+    /**
+     * Atomically persists a renewed token returned by `agy usage --json` back
+     * into the instance's profile. Holds `input.gate` across the check and
+     * rename so sign-in/sign-out (`withLaunchGateClosed`) can never race the
+     * write, and allows a rotated refresh token for the same Google account.
+     */
+    const persistRenewedToken = (
+      original: SavedToken,
+      renewedRaw: string,
+      started: number,
+    ): Effect.Effect<SavedToken> =>
+      Effect.gen(function* () {
+        const renewed = parseSavedToken(renewedRaw);
+        const differentEmail =
+          original.email !== undefined &&
+          renewed?.email !== undefined &&
+          renewed.email.toLowerCase() !== original.email.toLowerCase();
+        if (
+          generation !== started ||
+          renewed === undefined ||
+          differentEmail ||
+          renewed.tokenHash === original.tokenHash ||
+          renewed.expiresAtMs === undefined ||
+          (original.expiresAtMs !== undefined && renewed.expiresAtMs <= original.expiresAtMs)
+        ) {
+          return (yield* readToken) ?? original;
+        }
+        if (input.gate) {
+          const acquired = yield* holdLaunchGate(input.gate, () => "busy" as const).pipe(
+            Effect.result,
+          );
+          if (Result.isFailure(acquired)) {
+            return (yield* readToken) ?? original;
+          }
+        }
+        const live = yield* readToken;
+        if (
+          generation !== started ||
+          live === undefined ||
+          live.accountKey !== original.accountKey ||
+          live.tokenHash !== original.tokenHash
+        ) {
+          return live ?? original;
+        }
+        yield* Effect.tryPromise(() =>
+          writePrivateFileAtomically(antigravityTokenPath(input.profileDir), renewedRaw),
+        ).pipe(
+          Effect.catch(() =>
+            Effect.logWarning("Antigravity renewed token could not be written back", {
+              reason: "write failed",
+            }),
+          ),
+        );
+        return (yield* readToken) ?? renewed;
+      }).pipe(Effect.scoped);
+
     const statusFor = (token: SavedToken, key: string, nowMs: number): AntigravityUsageStatus => {
       const kept = reading?.key === key ? reading.accountUsage : undefined;
       const email = token.email ?? emails.get(key);
-      const expired =
-        token.expiresAtMs === undefined || token.expiresAtMs <= nowMs + EXPIRY_MARGIN_MS;
-      const usage: ServerProviderAuthCapability | undefined = expired
-        ? { status: "unavailable", detail: ANTIGRAVITY_USAGE_EXPIRED_DETAIL }
-        : lastAttempt?.key === key && lastAttempt.failed
-          ? {
-              status: "unavailable",
-              reason: "unreachable",
-              detail: ANTIGRAVITY_USAGE_FAILED_DETAIL,
-            }
-          : undefined;
+      const expired = isTokenExpired(token, nowMs);
+      const failed = lastAttempt?.key === key && lastAttempt.failed;
+      const usage: ServerProviderAuthCapability | undefined =
+        expired && failed
+          ? { status: "unavailable", detail: ANTIGRAVITY_USAGE_EXPIRED_DETAIL }
+          : failed
+            ? {
+                status: "unavailable",
+                reason: "unreachable",
+                detail: ANTIGRAVITY_USAGE_FAILED_DETAIL,
+              }
+            : undefined;
       return {
         accountId: accountIdOf(key),
         ...(kept ? { accountUsage: kept } : {}),
@@ -1313,6 +1659,7 @@ export const makeAntigravityUsageReader = (
       read: QuotaRead,
       email: string | undefined,
       hostOrder: ReadonlyArray<string>,
+      options?: { readonly preserveWindows?: boolean },
     ) =>
       Effect.gen(function* () {
         const current = yield* readToken;
@@ -1344,6 +1691,10 @@ export const makeAntigravityUsageReader = (
           };
         }
         if (email) emails.set(key, email);
+        const preservedHealthyWindows =
+          options?.preserveWindows === true &&
+          previousForKey !== undefined &&
+          previousForKey.windows.length > 0;
         lastAttempt = {
           key,
           tokenHash,
@@ -1351,7 +1702,11 @@ export const makeAntigravityUsageReader = (
             lastAttempt?.key === key && lastAttempt.tokenHash === tokenHash
               ? lastAttempt.atMs
               : nowMs,
-          failed: (read.windows.length === 0 && nextBanked.merged.length === 0) || !read.complete,
+          failed:
+            !read.complete ||
+            (read.windows.length === 0 &&
+              nextBanked.merged.length === 0 &&
+              !preservedHealthyWindows),
         };
         const nextStatus = statusFor(current, key, nowMs);
         latestLanded = { accountId: accountIdOf(key), status: nextStatus };
@@ -1362,36 +1717,91 @@ export const makeAntigravityUsageReader = (
       Effect.gen(function* () {
         const started = generation;
         const hostOrder = HOSTS_BY_METHOD[method];
-        return yield* Effect.gen(function* () {
-          const [windows, email] = yield* Effect.all(
-            [
-              readQuotaWindows(
-                fetch,
-                method,
-                token.accessToken,
-                timeouts.request,
-                input.project?.trim() || undefined,
-              ),
-              token.email !== undefined || emails.has(key)
-                ? Effect.succeed(token.email ?? emails.get(key))
-                : readEmail(fetch, token.accessToken, timeouts.request),
-            ],
-            { concurrency: "unbounded" },
+        const project = input.project?.trim() || undefined;
+        const requestedAtMs = yield* Clock.currentTimeMillis;
+        const cliResult = yield* input
+          .runCliUsage({ profileDir: input.profileDir, timeout: timeouts.read })
+          .pipe(
+            Effect.timeoutOrElse({
+              duration: timeouts.read,
+              orElse: () => Effect.fail(new UsageRequestError({ reason: "timed out" })),
+            }),
+            Effect.result,
           );
-          yield* land(key, token.tokenHash, started, windows, email, hostOrder);
-        }).pipe(
-          Effect.timeoutOrElse({
-            duration: timeouts.read,
-            orElse: () =>
-              land(
-                key,
-                token.tokenHash,
-                started,
-                { windows: [], bankedByHost: [], complete: false },
-                undefined,
-                hostOrder,
-              ),
-          }),
+        if (Result.isFailure(cliResult)) {
+          if (cliResult.failure.reason === "auth busy") return;
+          yield* Effect.logWarning("Antigravity CLI usage check failed", {
+            reason: cliResult.failure.reason,
+          });
+          yield* land(
+            key,
+            token.tokenHash,
+            started,
+            { windows: [], bankedByHost: [], complete: false },
+            undefined,
+            hostOrder,
+          );
+          return;
+        }
+
+        const cliParsed = parseCliUsageAnswer(
+          cliResult.success.payload,
+          requestedAtMs,
+          hostOrder[0],
+        );
+        if (!cliParsed.ok) {
+          yield* Effect.logWarning("Antigravity CLI usage response had an unexpected shape", {});
+        }
+
+        const activeToken =
+          cliResult.success.renewedTokenRaw !== undefined
+            ? yield* persistRenewedToken(token, cliResult.success.renewedTokenRaw, started)
+            : ((yield* readToken) ?? token);
+        const activeKey = keyOf(activeToken);
+
+        const nowMs = yield* Clock.currentTimeMillis;
+        const canQueryHttp = !isTokenExpired(activeToken, nowMs);
+        // Always query both Cloud Code hosts (fail-soft) so banked resets stay pinned to their
+        // real host and sibling-host credits are not missed; fall back to any CLI banked resets
+        // only when neither Cloud Code host answered.
+        const [httpBankedByHost, email] = yield* Effect.all(
+          [
+            canQueryHttp
+              ? askHostsForBankedResets(
+                  fetch,
+                  method,
+                  activeToken.accessToken,
+                  timeouts.request,
+                  project,
+                )
+              : Effect.succeed<ReadonlyArray<HostBankedResetsUpdate>>([]),
+            activeToken.email !== undefined || emails.has(activeKey)
+              ? Effect.succeed(activeToken.email ?? emails.get(activeKey))
+              : canQueryHttp
+                ? readEmail(fetch, activeToken.accessToken, timeouts.request)
+                : Effect.succeed(undefined),
+          ],
+          { concurrency: "unbounded" },
+        );
+        const anyHttpBankedAnswered = httpBankedByHost.some((entry) => entry.answered);
+        const bankedByHost: ReadonlyArray<HostBankedResetsUpdate> =
+          anyHttpBankedAnswered || cliParsed.bankedResets.length === 0
+            ? httpBankedByHost
+            : [
+                {
+                  host: hostOrder[0],
+                  answered: true,
+                  bankedResets: cliParsed.bankedResets,
+                },
+              ];
+
+        yield* land(
+          activeKey,
+          activeToken.tokenHash,
+          started,
+          { windows: cliParsed.windows, bankedByHost, complete: cliParsed.ok },
+          email,
+          hostOrder,
         );
       }).pipe(
         // Nothing a read does may fail the instance.
@@ -1412,9 +1822,7 @@ export const makeAntigravityUsageReader = (
       const accountId = accountIdOf(key);
       if (reading !== undefined && reading.key !== key) reading = undefined;
       const nowMs = yield* Clock.currentTimeMillis;
-      const expired =
-        token.expiresAtMs === undefined || token.expiresAtMs <= nowMs + EXPIRY_MARGIN_MS;
-      if (latestLanded !== undefined && (latestLanded.accountId !== accountId || expired)) {
+      if (latestLanded !== undefined && latestLanded.accountId !== accountId) {
         latestLanded = undefined;
       }
       const tokenChanged =
@@ -1424,7 +1832,7 @@ export const makeAntigravityUsageReader = (
         lastAttempt === undefined ||
         tokenChanged ||
         nowMs - lastAttempt.atMs >= MIN_READ_INTERVAL_MS;
-      if (!expired && due) {
+      if (due) {
         lastAttempt = {
           key,
           tokenHash: token.tokenHash,
@@ -1468,7 +1876,7 @@ export const makeAntigravityUsageReader = (
           const method = input.method;
           const hostOrder = HOSTS_BY_METHOD[method];
           const project = input.project?.trim() || undefined;
-          const token = yield* readToken;
+          let token = yield* readToken;
           if (token === undefined) {
             return yield* Effect.fail(
               new AntigravityBankedResetClaimError({
@@ -1476,8 +1884,34 @@ export const makeAntigravityUsageReader = (
               }),
             );
           }
-          const nowMs = yield* Clock.currentTimeMillis;
-          if (token.expiresAtMs === undefined || token.expiresAtMs <= nowMs + EXPIRY_MARGIN_MS) {
+          const initialKey = keyOf(token);
+          const initialTokenEmail = token.email;
+          if (
+            (claimInput.accountId !== undefined &&
+              accountIdOf(initialKey) !== claimInput.accountId) ||
+            (reading !== undefined && reading.key !== initialKey)
+          ) {
+            return yield* Effect.fail(
+              new AntigravityBankedResetClaimError({
+                message: "The signed-in Antigravity account changed. Refresh and try again.",
+              }),
+            );
+          }
+          let nowMs = yield* Clock.currentTimeMillis;
+          if (isTokenExpired(token, nowMs)) {
+            // Let `agy usage --json` renew an expired token before giving up.
+            const started = generation;
+            const renewed = yield* input
+              .runCliUsage({ profileDir: input.profileDir, timeout: timeouts.read })
+              .pipe(Effect.result);
+            if (Result.isSuccess(renewed) && renewed.success.renewedTokenRaw !== undefined) {
+              token = yield* persistRenewedToken(token, renewed.success.renewedTokenRaw, started);
+            } else {
+              token = (yield* readToken) ?? token;
+            }
+            nowMs = yield* Clock.currentTimeMillis;
+          }
+          if (isTokenExpired(token, nowMs)) {
             return yield* Effect.fail(
               new AntigravityBankedResetClaimError({
                 message:
@@ -1486,10 +1920,17 @@ export const makeAntigravityUsageReader = (
             );
           }
           const expectedKey = keyOf(token);
+          const sameAccountAfterRenew =
+            expectedKey === initialKey ||
+            (token.email !== undefined &&
+              initialTokenEmail !== undefined &&
+              token.email.toLowerCase() === initialTokenEmail.toLowerCase());
           if (
+            !sameAccountAfterRenew ||
             (claimInput.accountId !== undefined &&
-              accountIdOf(expectedKey) !== claimInput.accountId) ||
-            (reading !== undefined && reading.key !== expectedKey)
+              accountIdOf(expectedKey) !== claimInput.accountId &&
+              accountIdOf(initialKey) !== claimInput.accountId) ||
+            (reading !== undefined && reading.key !== expectedKey && reading.key !== initialKey)
           ) {
             return yield* Effect.fail(
               new AntigravityBankedResetClaimError({
@@ -1498,7 +1939,10 @@ export const makeAntigravityUsageReader = (
             );
           }
           const requestedId = claimInput.creditId?.trim() || undefined;
-          let currentResets = reading?.key === expectedKey ? reading.bankedResets : undefined;
+          let currentResets =
+            reading?.key === expectedKey || reading?.key === initialKey
+              ? reading.bankedResets
+              : undefined;
           if (
             currentResets === undefined ||
             (requestedId !== undefined &&
@@ -1506,22 +1950,36 @@ export const makeAntigravityUsageReader = (
           ) {
             // Capture generation before the network read so any intervening reset/claim invalidates it.
             const started = generation;
-            const fresh = yield* readQuotaWindows(
+            const bankedByHost = yield* askHostsForBankedResets(
               fetch,
               method,
               token.accessToken,
               timeouts.request,
               project,
             );
-            yield* land(
-              expectedKey,
-              token.tokenHash,
-              started,
-              fresh,
-              token.email ?? emails.get(expectedKey),
+            const merged = mergeBankedResetsByHost(
+              reading?.key === expectedKey ? reading.bankedByHost : undefined,
+              bankedByHost,
               hostOrder,
             );
-            currentResets = reading?.key === expectedKey ? reading.bankedResets : [];
+            if (reading?.key === expectedKey || merged.merged.length > 0) {
+              yield* land(
+                expectedKey,
+                token.tokenHash,
+                started,
+                {
+                  windows: [],
+                  bankedByHost,
+                  complete: bankedByHost.some((entry) => entry.answered),
+                },
+                token.email ?? emails.get(expectedKey),
+                hostOrder,
+                { preserveWindows: true },
+              );
+              currentResets = reading?.key === expectedKey ? reading.bankedResets : [];
+            } else {
+              currentResets = [];
+            }
           }
 
           const matched =
@@ -1556,7 +2014,8 @@ export const makeAntigravityUsageReader = (
             latestToken === undefined ||
             keyOf(latestToken) !== expectedKey ||
             (claimInput.accountId !== undefined &&
-              accountIdOf(keyOf(latestToken)) !== claimInput.accountId)
+              accountIdOf(keyOf(latestToken)) !== claimInput.accountId &&
+              accountIdOf(initialKey) !== claimInput.accountId)
           ) {
             return yield* Effect.fail(
               new AntigravityBankedResetClaimError({

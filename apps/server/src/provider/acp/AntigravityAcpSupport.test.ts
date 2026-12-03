@@ -115,14 +115,14 @@ describe("antigravityAgentProblem", () => {
     });
 
   it("refuses an agent older than the minimum, or one that won't say its version", () => {
-    expect(problem("1.5.14")).toBeUndefined();
+    expect(problem("1.5.23")).toBeUndefined();
     expect(problem("1.6.0")).toBeUndefined();
-    expect(problem("1.5.13")).toContain("needs 1.5.14 or newer");
+    expect(problem("1.5.22")).toContain("needs 1.5.23 or newer");
     expect(problem("1.5.2")).toContain("is 1.5.2");
     // Build tags and prereleases don't lift a version over the minimum.
-    expect(problem("1.5.9+local")).toContain("needs 1.5.14 or newer");
-    expect(problem("1.5.14-rc.1")).toContain("needs 1.5.14 or newer");
-    expect(problem("1.5.14+build.7")).toBeUndefined();
+    expect(problem("1.5.9+local")).toContain("needs 1.5.23 or newer");
+    expect(problem("1.5.23-rc.1")).toContain("needs 1.5.23 or newer");
+    expect(problem("1.5.23+build.7")).toBeUndefined();
     expect(problem(undefined)).toContain("doesn't say its version");
   });
 

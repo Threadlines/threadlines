@@ -1283,6 +1283,11 @@ const NOT_INSTALLED_MESSAGE = "Antigravity is not installed. Install it to use i
 const UPDATE_NEEDED_MESSAGE =
   "Antigravity now runs on Google's Antigravity CLI. Update it to keep using it.";
 
+const updateNeededMessage = (installed: AntigravityInstalledRuntime) =>
+  installed.kind === "legacy"
+    ? UPDATE_NEEDED_MESSAGE
+    : `Antigravity ${installed.version} is installed. Threadlines needs ${ANTIGRAVITY_MIN_VERSION} or newer: update it to keep using it.`;
+
 /** Whether an installed copy can run sessions: Google's CLI at the minimum version or newer. */
 const runsSessions = (installed: AntigravityInstalledRuntime) =>
   installed.kind === "cli" && meetsAntigravityMinimum(installed.version) === true;
@@ -1301,6 +1306,8 @@ export interface AntigravityDescriptorInput {
   readonly skillsCwd?: string;
   /** Plan limits and email for a Google sign-in; the status check shows its last reading. */
   readonly usage?: AntigravityUsageReader;
+  /** Keeps the usage CLI runner aligned when the custom `binaryPath` setting changes in place. */
+  readonly onBinaryPath?: (binaryPath: string) => void;
 }
 
 export function makeAntigravityDescriptor(
@@ -1424,7 +1431,7 @@ export function makeAntigravityDescriptor(
           }
           const leased = yield* runtime.acquire.pipe(Effect.mapError(spawnFailure));
           if (!runsSessions(leased)) {
-            return yield* spawnFailure(new Error(UPDATE_NEEDED_MESSAGE));
+            return yield* spawnFailure(new Error(updateNeededMessage(leased)));
           }
           executable = leased.executable;
         }
@@ -1591,6 +1598,7 @@ export function makeAntigravityDescriptor(
     probe: (settings, environment) =>
       Effect.gen(function* () {
         const custom = settings.binaryPath.trim();
+        input.onBinaryPath?.(custom);
         if (!custom && (!runtime || !releases)) {
           return {
             installed: false,
@@ -1641,7 +1649,7 @@ export function makeAntigravityDescriptor(
             version,
             status: "error",
             auth: { status: "unknown" },
-            message: UPDATE_NEEDED_MESSAGE,
+            message: updateNeededMessage(managed),
             skipModelDiscovery: true,
             ...latest,
           } satisfies AcpProviderProbeOutcome;
