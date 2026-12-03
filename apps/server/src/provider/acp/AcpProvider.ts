@@ -140,13 +140,20 @@ export function makeAcpCatalogCache(): AcpCatalogCache {
   };
 }
 
-/** What a catalog was read under: the agent's version and who it is signed in as. */
+/** What a catalog was read under: the agent's version, sign-in, and active workspace. */
 export function acpCatalogIdentity(input: {
   readonly version: string | null | undefined;
   readonly auth: ServerProviderAuth;
 }): string {
   const { auth } = input;
-  return [input.version ?? "", auth.status, auth.type ?? "", auth.email ?? ""].join("\u0000");
+  const activeWorkspaceId = auth.workspaces?.find((workspace) => workspace.current)?.id ?? "";
+  return [
+    input.version ?? "",
+    auth.status,
+    auth.type ?? "",
+    auth.email ?? "",
+    activeWorkspaceId,
+  ].join("\u0000");
 }
 
 type ProbeEnv =

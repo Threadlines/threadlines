@@ -33,10 +33,14 @@ import {
   buildCursorCapabilitiesFromConfigOptions,
   CURSOR_ACP_DESCRIPTOR,
   CURSOR_MODEL_OPTION_MAPPING,
+  type CursorTeamMemory,
   getCursorParameterizedModelPickerUnsupportedMessage,
+  invalidateCursorTeamMemory,
   parseCursorAboutLatestVersion,
   parseCursorAboutOutput,
+  parseCursorTeamListOutput,
   parseCursorVersionDate,
+  probeCursor,
   resolveCursorAcpBaseModelId,
   resolveCursorAcpConfigUpdates,
 } from "./CursorAcpSupport.ts";
@@ -1087,4 +1091,286 @@ describe("resolveCursorAcpConfigUpdates", () => {
       { configId: "thinking", value: "false" },
     ]);
   });
+});
+
+describe("parseCursorTeamListOutput", () => {
+  it("parses selectable teams and keeps an active non-selectable team so the user can switch away", () => {
+    expect(
+      parseCursorTeamListOutput({
+        code: 0,
+        stdout: JSON.stringify({
+          teams: [
+            {
+              id: 101,
+              name: "Expired Org",
+              role: "member",
+              isActive: true,
+              isSelectable: false,
+            },
+            {
+              id: 202,
+              name: "Acme Corp",
+              role: "owner",
+              isActive: false,
+              isSelectable: true,
+            },
+            {
+              id: 303,
+              name: "Inactive Unpaid",
+              role: "member",
+              isActive: false,
+              isSelectable: false,
+            },
+          ],
+        }),
+        stderr: "",
+      }),
+    ).toEqual({
+      kind: "ok",
+      workspaces: [
+        { id: "101", name: "Expired Org", kind: "team", current: true },
+        { id: "202", name: "Acme Corp", kind: "team", current: false },
+      ],
+    });
+  });
+
+  it("returns an empty list when the account has no teams", () => {
+    expect(
+      parseCursorTeamListOutput({
+        code: 0,
+        stdout: JSON.stringify({ teams: [] }),
+        stderr: "",
+      }),
+    ).toEqual({ kind: "ok", workspaces: [] });
+  });
+
+  it("classifies unknown subcommand errors from older Cursor CLIs as unsupported", () => {
+    expect(
+      parseCursorTeamListOutput({
+        code: 1,
+        stdout: "",
+        stderr: "error: unknown command 'team'\n",
+      }),
+    ).toEqual({ kind: "unsupported" });
+  });
+});
+
+describe("probeCursor teams and acpCatalogIdentity", () => {
+  it("changes acpCatalogIdentity when the active workspace changes", () => {
+    const authTeamA = {
+      status: "authenticated" as const,
+      email: "dev@example.com",
+      workspaces: [
+        { id: "101", name: "Alpha", kind: "team", current: true },
+        { id: "202", name: "Beta", kind: "team", current: false },
+      ],
+    };
+    const authTeamB = {
+      status: "authenticated" as const,
+      email: "dev@example.com",
+      workspaces: [
+        { id: "101", name: "Alpha", kind: "team", current: false },
+        { id: "202", name: "Beta", kind: "team", current: true },
+      ],
+    };
+    expect(acpCatalogIdentity({ version: "2026.12.02-8b70b6c", auth: authTeamA })).not.toBe(
+      acpCatalogIdentity({ version: "2026.12.02-8b70b6c", auth: authTeamB }),
+    );
+  });
+
+  it.skipIf(isWindows)(
+    "attaches teams, preserves memory on transient errors, clears on account change, and skips re-probing unsupported versions",
+    async () => {
+      const fixture = await runNode(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const dir = yield* fs.makeTempDirectory({
+            directory: NodeOS.tmpdir(),
+            prefix: "cursor-team-probe-",
+          });
+          const statePath = path.join(dir, "state.json");
+          const callsPath = path.join(dir, "calls.ndjson");
+          const scriptPath = path.join(dir, "fake-cursor.cjs");
+          const binPath = path.join(dir, "cursor-agent");
+          yield* fs.writeFileString(
+            scriptPath,
+            [
+              '"use strict";',
+              'const fs = require("node:fs");',
+              // @effect-diagnostics-next-line preferSchemaOverJson:off
+              `const statePath = ${JSON.stringify(statePath)};`,
+              // @effect-diagnostics-next-line preferSchemaOverJson:off
+              `const callsPath = ${JSON.stringify(callsPath)};`,
+              'const state = JSON.parse(fs.readFileSync(statePath, "utf8"));',
+              "const args = process.argv.slice(2);",
+              'fs.appendFileSync(callsPath, JSON.stringify(args) + "\\n");',
+              'const cmdIdx = args[0] === "-e" ? 2 : 0;',
+              'if (args[cmdIdx] === "about") {',
+              '  if (state.aboutMode === "error") {',
+              '    process.stderr.write("temporary failure\\n");',
+              "    process.exit(1);",
+              "  }",
+              '  process.stdout.write(JSON.stringify({ cliVersion: state.version, userEmail: state.email, subscriptionTier: "Team" }));',
+              "  process.exit(0);",
+              "}",
+              'if (args[cmdIdx] === "team" && args[cmdIdx + 1] === "list") {',
+              "  if (state.teamDelayMs) {",
+              "    setTimeout(() => {",
+              "      process.stdout.write(JSON.stringify({ teams: state.teams }));",
+              "      process.exit(0);",
+              "    }, state.teamDelayMs);",
+              "    return;",
+              "  }",
+              '  if (state.teamMode === "ok") {',
+              "    process.stdout.write(JSON.stringify({ teams: state.teams }));",
+              "    process.exit(0);",
+              "  }",
+              '  if (state.teamMode === "unsupported") {',
+              "    process.stderr.write(\"error: unknown command 'team'\\n\");",
+              "    process.exit(1);",
+              "  }",
+              '  process.stderr.write("network error\\n");',
+              "  process.exit(1);",
+              "}",
+              "process.exit(1);",
+            ].join("\n"),
+          );
+          yield* fs.writeFileString(
+            binPath,
+            `#!/bin/sh\nexec "${process.execPath}" "${scriptPath}" "$@"\n`,
+          );
+          yield* fs.chmod(binPath, 0o755);
+          return { binPath, statePath, callsPath };
+        }),
+      );
+
+      const writeState = (state: Record<string, unknown>) =>
+        runNode(
+          Effect.gen(function* () {
+            const fs = yield* FileSystem.FileSystem;
+            // @effect-diagnostics-next-line preferSchemaOverJson:off
+            yield* fs.writeFileString(fixture.statePath, JSON.stringify(state));
+          }),
+        );
+      const readCalls = () =>
+        runNode(
+          Effect.gen(function* () {
+            const fs = yield* FileSystem.FileSystem;
+            const raw = yield* fs.readFileString(fixture.callsPath);
+            return raw
+              .trim()
+              .split("\n")
+              .filter(Boolean)
+              .map((line) => JSON.parse(line) as ReadonlyArray<string>);
+          }),
+        );
+
+      const teamMemory: CursorTeamMemory = {};
+      const settings = {
+        enabled: true,
+        binaryPath: fixture.binPath,
+        apiEndpoint: "https://api.example.cursor.sh",
+        customModels: [],
+      };
+      const runProbe = () =>
+        Effect.runPromise(
+          probeCursor(settings, process.env, teamMemory).pipe(Effect.provide(NodeServices.layer)),
+        );
+
+      // 1. Authenticated with two teams (forwards -e endpoint).
+      await writeState({
+        version: "2026.12.02-8b70b6c",
+        email: "alice@example.com",
+        teamMode: "ok",
+        teams: [
+          { id: 10, name: "Alpha", isActive: true, isSelectable: true },
+          { id: 20, name: "Beta", isActive: false, isSelectable: true },
+        ],
+      });
+      const first = await runProbe();
+      expect(first.auth.workspaces).toEqual([
+        { id: "10", name: "Alpha", kind: "team", current: true },
+        { id: "20", name: "Beta", kind: "team", current: false },
+      ]);
+      const callsAfterFirst = await readCalls();
+      expect(callsAfterFirst).toContainEqual([
+        "-e",
+        "https://api.example.cursor.sh",
+        "about",
+        "--format",
+        "json",
+      ]);
+      expect(callsAfterFirst).toContainEqual([
+        "-e",
+        "https://api.example.cursor.sh",
+        "team",
+        "list",
+        "--format",
+        "json",
+      ]);
+
+      // 2. Transient `about` failure followed by confirmed `about` + failed `team list` still retains teams.
+      await writeState({
+        version: "2026.12.02-8b70b6c",
+        email: "alice@example.com",
+        aboutMode: "error",
+        teamMode: "error",
+      });
+      await runProbe();
+      await writeState({
+        version: "2026.12.02-8b70b6c",
+        email: "alice@example.com",
+        teamMode: "error",
+      });
+      const transient = await runProbe();
+      expect(transient.auth.workspaces).toEqual(first.auth.workspaces);
+
+      // 3. Invalidation while a slow team probe is in flight prevents writing stale teams back.
+      const teamCallsBeforeInFlight = (await readCalls()).filter((args) =>
+        args.includes("team"),
+      ).length;
+      await writeState({
+        version: "2026.12.02-8b70b6c",
+        email: "alice@example.com",
+        teamMode: "ok",
+        teamDelayMs: 300,
+        teams: [
+          { id: 10, name: "Alpha", isActive: true, isSelectable: true },
+          { id: 20, name: "Beta", isActive: false, isSelectable: true },
+        ],
+      });
+      const inFlight = runProbe();
+      for (let attempt = 0; attempt < 40; attempt += 1) {
+        const currentTeamCalls = (await readCalls()).filter((args) => args.includes("team")).length;
+        if (currentTeamCalls > teamCallsBeforeInFlight) break;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      invalidateCursorTeamMemory(teamMemory);
+      const staleResult = await inFlight;
+      expect(staleResult.auth.workspaces).toBeUndefined();
+      expect(teamMemory.last).toBeUndefined();
+
+      // 3. Different email does not inherit the previous account's teams.
+      await writeState({
+        version: "2026.12.02-8b70b6c",
+        email: "bob@example.com",
+        teamMode: "error",
+      });
+      const switchedEmail = await runProbe();
+      expect(switchedEmail.auth.workspaces).toBeUndefined();
+
+      // 4. Older CLI reports unknown command; subsequent probe on the same version skips team list.
+      await writeState({
+        version: "2026.08.01-old",
+        email: "bob@example.com",
+        teamMode: "unsupported",
+      });
+      await runProbe();
+      const teamCallsBefore = (await readCalls()).filter((args) => args.includes("team")).length;
+      await runProbe();
+      const teamCallsAfter = (await readCalls()).filter((args) => args.includes("team")).length;
+      expect(teamCallsAfter).toBe(teamCallsBefore);
+    },
+  );
 });

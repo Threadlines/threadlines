@@ -27,7 +27,9 @@ import {
   defaultProviderContinuationIdentity,
   type ProviderDriver,
   type ProviderInstance,
+  type ProviderInstanceAuthFlows,
 } from "../ProviderDriver.ts";
+import { type LaunchGate, makeLaunchGate } from "../managedRuntime/LaunchGate.ts";
 import { mergeProviderInstanceEnvironment } from "../ProviderInstanceEnvironment.ts";
 import { resolveCommandPath } from "@threadlines/shared/shell";
 
@@ -156,6 +158,14 @@ export interface AcpProviderDriverOptions<Settings extends AcpProviderSettings, 
     readonly environment: NodeJS.ProcessEnv;
     readonly getSnapshot: Effect.Effect<ServerProvider>;
   }) => Effect.Effect<NonNullable<AcpAdapterOptions<Settings>["promptSuggestions"]>, never, R>;
+  readonly launchGate?: LaunchGate;
+  readonly authFlows?: (context: {
+    readonly settings: Settings;
+    readonly environment: NodeJS.ProcessEnv;
+    readonly spawner: ChildProcessSpawner.ChildProcessSpawner["Service"];
+    readonly gate: LaunchGate;
+    readonly stopSessions: Effect.Effect<void>;
+  }) => ProviderInstanceAuthFlows;
 }
 
 export function makeAcpProviderDriver<Settings extends AcpProviderSettings, R = never>(
@@ -287,10 +297,13 @@ export function makeAcpProviderDriver<Settings extends AcpProviderSettings, R = 
               ),
             })
           : undefined;
+        const launchGate =
+          driverOptions?.launchGate ?? (driverOptions?.authFlows ? makeLaunchGate() : undefined);
         const adapter = yield* makeAcpAdapter(descriptor, effectiveConfig, {
           environment: processEnv,
           ...(eventLoggers.native ? { nativeEventLogger: eventLoggers.native } : {}),
           instanceId,
+          ...(launchGate ? { launchGate } : {}),
           ...(recordTurnUsage ? { recordTurnUsage } : {}),
           ...(promptSuggestions ? { promptSuggestions } : {}),
           ...agentCommandHooks,
@@ -372,6 +385,16 @@ export function makeAcpProviderDriver<Settings extends AcpProviderSettings, R = 
         );
 
         liveSnapshot = snapshot;
+        const authFlows =
+          driverOptions?.authFlows && launchGate
+            ? driverOptions.authFlows({
+                settings: effectiveConfig,
+                environment: processEnv,
+                spawner,
+                gate: launchGate,
+                stopSessions: Effect.suspend(() => adapter.stopAll()).pipe(Effect.ignore),
+              })
+            : undefined;
 
         return {
           instanceId,
@@ -383,6 +406,7 @@ export function makeAcpProviderDriver<Settings extends AcpProviderSettings, R = 
           snapshot,
           adapter,
           textGeneration,
+          ...(authFlows ? { authFlows } : {}),
         } satisfies ProviderInstance;
       }),
   };

@@ -32,6 +32,7 @@ import {
 import { mcpElicitationPrompt, mcpElicitationResponse } from "../mcpElicitation.ts";
 import { withFailureCategory } from "../providerFailureCategory.ts";
 import { makeAgentProcessLedger } from "../agentProcessLedger.ts";
+import { holdLaunchGate, type LaunchGate } from "../managedRuntime/LaunchGate.ts";
 import { makeStandbyRegistry } from "../standbyWarmUp.ts";
 import {
   PROJECT_BRIEF_CLEARED_NOTE,
@@ -406,6 +407,12 @@ export interface AcpAdapterOptions<Settings extends AcpProviderSettings> {
       readonly messages: ReadonlyArray<PromptSuggestionMessage>;
     }) => Effect.Effect<string | undefined>;
   };
+  /**
+   * Optional gate held by every running session and standby process of this
+   * adapter. Closing it stops new sessions and standby warm-ups while an
+   * instance-level auth or workspace switch runs.
+   */
+  readonly launchGate?: LaunchGate;
   /** Tests only: holds the turn machine's driver up at its seams (`AcpTurnMachineSeam`). */
   readonly turnMachineSeams?: (seam: AcpTurnMachineSeam) => Effect.Effect<void>;
 }
@@ -1791,66 +1798,79 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
       Effect.gen(function* () {
         if (ctx.stopped) return;
         ctx.stopped = true;
-        yield* dropSuggestion(ctx);
-        yield* settlePendingApprovalsAsCancelled(ctx.pendingApprovals);
-        yield* settlePendingUserInputsAsEmptyAnswers(ctx.pendingUserInputs);
-        // The agent's process takes its subagents with it.
-        if (ctx.subagentRoster !== undefined) yield* ctx.subagentRoster.end;
-        if (ctx.promptFiber) {
-          yield* Fiber.interrupt(ctx.promptFiber);
-        }
-        // On the turn machine the stop is an event: the reader gets to it
-        // after everything already queued (an answer and its usage, a turn's
-        // end), and only then is it stopped.
-        const machine = ctx.machine;
-        if (machine?.senderFiber !== undefined) {
-          yield* Fiber.interrupt(machine.senderFiber);
-        }
-        const drained =
-          machine === undefined || ctx.notificationFiber === undefined
-            ? false
-            : yield* Effect.gen(function* () {
-                const done = yield* Deferred.make<void>();
-                yield* ctx.acp.inOrder(
-                  applyTurnEvent(ctx, { type: "sessionStopping" }).pipe(
-                    Effect.andThen(Deferred.succeed(done, undefined)),
-                    Effect.asVoid,
-                  ),
-                );
-                return Option.isSome(
-                  yield* Deferred.await(done).pipe(Effect.timeoutOption(ACP_STOP_DRAIN_LIMIT)),
-                );
-              });
-        if (ctx.notificationFiber) {
-          yield* Fiber.interrupt(ctx.notificationFiber);
-        }
-        if (machine !== undefined) {
-          // A reader that never got there: the stop is stepped here instead.
-          if (!drained) yield* applyTurnEvent(ctx, { type: "sessionStopping" });
-          for (const [id, caller] of machine.callers) {
-            machine.callers.delete(id);
-            yield* Deferred.succeed(caller.reply, { rejected: "no-active-turn" });
-            if (caller.prompt.delivered !== undefined) {
-              yield* Deferred.succeed(caller.prompt.delivered, false);
+        yield* Effect.gen(function* () {
+          yield* dropSuggestion(ctx);
+          yield* settlePendingApprovalsAsCancelled(ctx.pendingApprovals);
+          yield* settlePendingUserInputsAsEmptyAnswers(ctx.pendingUserInputs);
+          // The agent's process takes its subagents with it.
+          if (ctx.subagentRoster !== undefined) yield* ctx.subagentRoster.end;
+          if (ctx.promptFiber) {
+            yield* Fiber.interrupt(ctx.promptFiber);
+          }
+          // On the turn machine the stop is an event: the reader gets to it
+          // after everything already queued (an answer and its usage, a turn's
+          // end), and only then is it stopped.
+          const machine = ctx.machine;
+          if (machine?.senderFiber !== undefined) {
+            yield* Fiber.interrupt(machine.senderFiber);
+          }
+          const drained =
+            machine === undefined || ctx.notificationFiber === undefined
+              ? false
+              : yield* Effect.gen(function* () {
+                  const done = yield* Deferred.make<void>();
+                  yield* ctx.acp.inOrder(
+                    applyTurnEvent(ctx, { type: "sessionStopping" }).pipe(
+                      Effect.andThen(Deferred.succeed(done, undefined)),
+                      Effect.asVoid,
+                    ),
+                  );
+                  return Option.isSome(
+                    yield* Deferred.await(done).pipe(Effect.timeoutOption(ACP_STOP_DRAIN_LIMIT)),
+                  );
+                });
+          if (ctx.notificationFiber) {
+            yield* Fiber.interrupt(ctx.notificationFiber);
+          }
+          if (machine !== undefined) {
+            // A reader that never got there: the stop is stepped here instead.
+            if (!drained) yield* applyTurnEvent(ctx, { type: "sessionStopping" });
+            for (const [id, caller] of machine.callers) {
+              machine.callers.delete(id);
+              yield* Deferred.succeed(caller.reply, { rejected: "no-active-turn" });
+              if (caller.prompt.delivered !== undefined) {
+                yield* Deferred.succeed(caller.prompt.delivered, false);
+              }
+            }
+            // Nothing more goes out: a prompt not yet written never will be.
+            for (const sent of machine.prompts.values()) {
+              if (sent.delivered !== undefined) yield* Deferred.succeed(sent.delivered, false);
             }
           }
-          // Nothing more goes out: a prompt not yet written never will be.
-          for (const sent of machine.prompts.values()) {
-            if (sent.delivered !== undefined) yield* Deferred.succeed(sent.delivered, false);
-          }
-        }
 
-        yield* seam({ point: "processTeardown" });
-        yield* Effect.ignore(Scope.close(ctx.scope, Exit.void));
-        sessions.delete(ctx.threadId);
-        yield* Deferred.succeed(ctx.closed, undefined);
-        yield* offerRuntimeEvent({
-          type: "session.exited",
-          ...(yield* makeEventStamp()),
-          provider: PROVIDER,
-          threadId: ctx.threadId,
-          payload: { exitKind, ...exit },
-        });
+          yield* seam({ point: "processTeardown" });
+          yield* Effect.ignore(Scope.close(ctx.scope, Exit.void));
+          sessions.delete(ctx.threadId);
+          yield* Deferred.succeed(ctx.closed, undefined);
+          yield* offerRuntimeEvent({
+            type: "session.exited",
+            ...(yield* makeEventStamp()),
+            provider: PROVIDER,
+            threadId: ctx.threadId,
+            payload: { exitKind, ...exit },
+          });
+        }).pipe(
+          // Once `ctx.stopped` is set, interrupting teardown (for example cancelling a
+          // workspace switch) must still close the scope so the child process and any
+          // LaunchGate hold are never stranded.
+          Effect.ensuring(
+            Effect.gen(function* () {
+              yield* Effect.ignore(Scope.close(ctx.scope, Exit.void));
+              sessions.delete(ctx.threadId);
+              yield* Deferred.succeed(ctx.closed, undefined);
+            }),
+          ),
+        );
       });
 
     /**
@@ -2258,6 +2278,25 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           yield* Effect.addFinalizer(() =>
             sessionScopeTransferred ? Effect.void : Scope.close(sessionScope, Exit.void),
           );
+          if (options?.launchGate !== undefined) {
+            const gateClosedError = () =>
+              new ProviderAdapterProcessError({
+                provider: PROVIDER,
+                threadId: input.threadId,
+                detail: `${descriptor.presentation.displayName} is busy updating its sign-in or workspace. Try again in a moment.`,
+              });
+            if (adoptedStandby !== undefined) {
+              // The adopted standby's scope already holds the gate; reject if the
+              // gate closed before adoption completed (the finalizer above releases it).
+              if (options.launchGate.busy) {
+                return yield* gateClosedError();
+              }
+            } else {
+              yield* holdLaunchGate(options.launchGate, gateClosedError).pipe(
+                Effect.provideService(Scope.Scope, sessionScope),
+              );
+            }
+          }
 
           const credential = adoptedStandby
             ? adoptedStandby.value.credential
@@ -6106,6 +6145,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
     const warmUpStandby: NonNullable<AcpAdapterShape["warmUpStandby"]> = (input) =>
       Effect.gen(function* () {
         if (descriptor.standbyWarmUp !== true) return;
+        if (options?.launchGate?.busy) return;
         if (
           input.lockdown !== undefined ||
           input.resumeCursor !== undefined ||
@@ -6184,6 +6224,17 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
         });
         yield* standbyRuntimes.warmUp(input.threadId, fingerprint, (standbyScope) =>
           Effect.gen(function* () {
+            if (options?.launchGate !== undefined) {
+              yield* holdLaunchGate(
+                options.launchGate,
+                () =>
+                  new ProviderAdapterProcessError({
+                    provider: PROVIDER,
+                    threadId: input.threadId,
+                    detail: `${descriptor.presentation.displayName} is busy updating its sign-in or workspace.`,
+                  }),
+              ).pipe(Effect.provideService(Scope.Scope, standbyScope));
+            }
             const credential = reachesHost
               ? yield* mcpSessionRegistry.credentialFor({
                   sessionKey: input.threadId,
