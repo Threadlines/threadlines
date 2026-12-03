@@ -8501,6 +8501,15 @@ export const OrchestrationWarmUpTurnInput = Schema.Struct({
   /** What the message would run on, as the composer would send it. */
   modelSelection: ModelSelection,
   runtimeMode: RuntimeMode,
+  /** Interaction mode currently selected in the composer (default or plan). */
+  interactionMode: Schema.optional(ProviderInteractionMode),
+  /** Present when typing in a local draft that does not exist on the server yet. */
+  draft: Schema.optional(
+    Schema.Struct({
+      projectId: ProjectId,
+      worktreeBaseBranch: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
+    }),
+  ),
 });
 export type OrchestrationWarmUpTurnInput = typeof OrchestrationWarmUpTurnInput.Type;
 

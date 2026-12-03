@@ -7,6 +7,7 @@ import type {
   OrchestrationThreadActivity,
   OrchestrationThreadGoal,
   ProjectEntry,
+  ProjectId,
   ProviderApprovalDecision,
   ProviderInteractionMode,
   ProviderOptionSelection,
@@ -517,6 +518,13 @@ export interface ChatComposerProps {
   isLocalDraftThread: boolean;
   /** The thread exists on the server, even while its route is still the draft's. */
   serverThreadExists: boolean;
+  /** Draft metadata for brand-new local drafts (worktree fetch prefetch and standby pre-warm). */
+  draftWarmUp?:
+    | {
+        readonly projectId: ProjectId;
+        readonly worktreeBaseBranch?: string | null;
+      }
+    | undefined;
 
   // Session phase
   phase: SessionPhase;
@@ -703,6 +711,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     activeThread,
     isLocalDraftThread,
     serverThreadExists,
+    draftWarmUp,
     phase,
     isConnecting,
     isSendBusy,
@@ -1117,6 +1126,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       enabled: settings.startAgentsWhileTyping !== false,
       threadId: activeThread?.id ?? null,
       serverThreadExists,
+      ...(draftWarmUp !== undefined ? { draft: draftWarmUp } : {}),
       // Background work counts: a message to another agent then goes on the
       // side, not to that agent's own session.
       turnActive:
@@ -1126,6 +1136,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       participantId: warmUpRoute?.recipient?.id ?? null,
       modelSelection: warmUpRoute?.modelSelection ?? selectedModelSelection,
       runtimeMode,
+      interactionMode,
     },
     prompt,
   );

@@ -118,7 +118,11 @@ const readServerInfo = (client: OpenCodeClient, operation: string) =>
   runOpenCode(operation, (signal) => client.server.info({ signal })).pipe(
     Effect.retry({
       while: (error) => openCodeErrorStatus(error) === 503,
-      schedule: Schedule.spaced(Duration.millis(250)),
+      schedule: Schedule.exponential(Duration.millis(25), 1.6).pipe(
+        Schedule.modifyDelay(({ duration }) =>
+          Effect.succeed(Duration.min(duration, Duration.millis(250))),
+        ),
+      ),
     }),
     Effect.flatMap((info) =>
       typeof info?.version === "string"

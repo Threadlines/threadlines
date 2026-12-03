@@ -186,13 +186,6 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
     // The RPC client's own control messages (an interrupted request, a stream
     // ack) would go out as `@effect/rpc/*` methods no ACP agent knows.
     if (message._tag === "Interrupt" || message._tag === "Ack") return;
-    if (logOutgoing) {
-      yield* logProtocol({
-        direction: "outgoing",
-        stage: "decoded",
-        payload: message,
-      });
-    }
 
     const encoded = yield* Effect.try({
       try: () => parser.encode(message),
@@ -204,17 +197,8 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
     });
 
     if (encoded) {
-      if (logOutgoing) {
-        yield* logProtocol({
-          direction: "outgoing",
-          stage: "raw",
-          payload: typeof encoded === "string" ? encoded : textDecoder.decode(encoded),
-        });
-      }
-
-      // Register the answer handler and enqueue the frame together after the
-      // pipe check, so termination cannot fire an answer for a frame that was
-      // never placed on the outgoing queue.
+      // Register the answer handler and enqueue the frame FIRST so bytes hit
+      // the child stdin immediately without waiting on outgoing protocol logging.
       yield* Effect.uninterruptible(
         Effect.gen(function* () {
           // Nothing queues behind a pipe that is gone: it would wait forever.
@@ -223,8 +207,29 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
           yield* Queue.offer(outgoing, { data: encoded, written, requestId }).pipe(Effect.asVoid);
         }),
       );
-    } else if (written !== undefined) {
-      yield* Deferred.succeed(written, undefined);
+      if (logOutgoing) {
+        yield* logProtocol({
+          direction: "outgoing",
+          stage: "decoded",
+          payload: message,
+        });
+        yield* logProtocol({
+          direction: "outgoing",
+          stage: "raw",
+          payload: typeof encoded === "string" ? encoded : textDecoder.decode(encoded),
+        });
+      }
+    } else {
+      if (logOutgoing) {
+        yield* logProtocol({
+          direction: "outgoing",
+          stage: "decoded",
+          payload: message,
+        });
+      }
+      if (written !== undefined) {
+        yield* Deferred.succeed(written, undefined);
+      }
     }
   });
 
@@ -493,41 +498,56 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
             cause,
           }),
       });
-      const decoded = logIncoming
-        ? logProtocol({
-            direction: "incoming",
-            stage: "raw",
-            payload: typeof data === "string" ? data : textDecoder.decode(data),
-          }).pipe(
-            Effect.flatMap(() => decode),
-            Effect.tap((messages) =>
-              messages.length === 0
-                ? Effect.void
-                : logProtocol({
-                    direction: "incoming",
-                    stage: "decoded",
-                    payload: messages,
-                  }),
-            ),
-            Effect.tapErrorTag("AcpProtocolParseError", (error) =>
-              logProtocol({
+      // Decode and route messages immediately so streamed tokens reach the UI
+      // before incoming protocol logging/scrubbing runs.
+      const routed = decode.pipe(
+        Effect.tapErrorTag("AcpProtocolParseError", (error) =>
+          logIncoming
+            ? logProtocol({
                 direction: "incoming",
-                stage: "decode_failed",
-                payload: {
-                  detail: error.detail,
-                  cause: error.cause,
-                },
-              }),
-            ),
-          )
-        : decode;
-      return decoded.pipe(
+                stage: "raw",
+                payload: typeof data === "string" ? data : textDecoder.decode(data),
+              }).pipe(
+                Effect.andThen(
+                  logProtocol({
+                    direction: "incoming",
+                    stage: "decode_failed",
+                    payload: {
+                      detail: error.detail,
+                      cause: error.cause,
+                    },
+                  }),
+                ),
+              )
+            : Effect.void,
+        ),
         Effect.flatMap((messages) =>
           Effect.forEach(messages, routeDecodedMessage, {
             discard: true,
-          }),
+          }).pipe(
+            Effect.andThen(
+              logIncoming
+                ? logProtocol({
+                    direction: "incoming",
+                    stage: "raw",
+                    payload: typeof data === "string" ? data : textDecoder.decode(data),
+                  }).pipe(
+                    Effect.andThen(
+                      messages.length === 0
+                        ? Effect.void
+                        : logProtocol({
+                            direction: "incoming",
+                            stage: "decoded",
+                            payload: messages,
+                          }),
+                    ),
+                  )
+                : Effect.void,
+            ),
+          ),
         ),
       );
+      return routed;
     }),
     Effect.matchEffect({
       onFailure: (error) => {

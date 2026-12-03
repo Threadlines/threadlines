@@ -1539,6 +1539,19 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         "provider.cwd.effective": effectiveCwd ?? "",
       });
       const adapter = yield* registry.getByInstance(resolvedInstanceId);
+      // Enforce resumePolicy: "required" when a caller explicitly asked for an
+      // exact resume (or a resume-only early start) and no usable cursor
+      // survived (for example, historyOwed cleared it or none was saved).
+      const requiresUsableCursor =
+        input.resumePolicy === "required" ||
+        (early && adapter.capabilities.earlySessionStart === "resume-only");
+      if (requiresUsableCursor && effectiveResumeCursor === undefined) {
+        return yield* new ProviderAdapterRequestError({
+          provider: resolvedProvider,
+          method: "session/start",
+          detail: `Cannot resume thread '${threadId}' without a usable resume cursor.`,
+        });
+      }
       const startBeganAtMs = yield* Clock.currentTimeMillis;
       const startBeganNanos = yield* Clock.monotonicTimeNanos;
       // The cursor the adapter gets is the one decided above, never the
@@ -1561,7 +1574,11 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
             ...(effectiveResumeCursor !== undefined ? { resumeCursor: effectiveResumeCursor } : {}),
             // An early start reopens the conversation or fails: starting it fresh
             // instead is left to the ordinary start, which tells the thread.
-            ...(early ? { resumePolicy: "required" as const } : {}),
+            ...(early &&
+            (effectiveResumeCursor !== undefined ||
+              adapter.capabilities.earlySessionStart === "resume-only")
+              ? { resumePolicy: "required" as const }
+              : {}),
           }),
         );
 
@@ -1694,15 +1711,75 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
   const startSession: ProviderServiceShape["startSession"] = (threadId, rawInput) =>
     startSessionWith(threadId, rawInput, false);
 
+  const earlyTargetKey = (input: Parameters<ProviderServiceShape["startEarlySession"]>[1]) =>
+    [
+      input.providerInstanceId,
+      input.cwd ?? "",
+      input.runtimeMode,
+      input.interactionMode ?? "",
+      input.modelSelection?.model ?? "",
+    ].join("\u0000");
+
   const startEarlySession: ProviderServiceShape["startEarlySession"] = Effect.fn(
     "startEarlySession",
   )(function* (threadId, input) {
-    const capabilities = yield* registry.getByInstance(input.providerInstanceId).pipe(
-      Effect.map((adapter) => adapter.capabilities),
-      Effect.option,
-    );
-    if (Option.isNone(capabilities) || capabilities.value.earlySessionStart !== "supported") {
+    const adapterOption = yield* registry
+      .getByInstance(input.providerInstanceId)
+      .pipe(Effect.option);
+    const earlyMode = Option.isSome(adapterOption)
+      ? adapterOption.value.capabilities.earlySessionStart
+      : undefined;
+    if (earlyMode !== "supported" && earlyMode !== "resume-only") {
       return "unsupported" as const;
+    }
+    // Resume-only early starts only run when the thread has a usable resume
+    // cursor (never for brand-new threads or threads whose history is owed).
+    if (earlyMode === "resume-only") {
+      const persistedBinding = Option.getOrUndefined(
+        yield* directory.getBinding(threadId).pipe(Effect.orElseSucceed(() => Option.none())),
+      );
+      const instanceInfo = Option.getOrUndefined(
+        yield* registry.getInstanceInfo(input.providerInstanceId).pipe(Effect.option),
+      );
+      const persistedInstanceId = persistedBinding?.providerInstanceId;
+      const persistedSharesHistory =
+        instanceInfo !== undefined &&
+        persistedInstanceId !== undefined &&
+        (persistedInstanceId === input.providerInstanceId ||
+          (yield* registry.getInstanceInfo(persistedInstanceId).pipe(
+            Effect.map(
+              (persistedInfo) =>
+                persistedInfo.driverKind === instanceInfo.driverKind &&
+                persistedInfo.continuationIdentity.continuationKey ===
+                  instanceInfo.continuationIdentity.continuationKey,
+            ),
+            Effect.orElseSucceed(() => false),
+          )));
+      const historyOwed =
+        persistedSharesHistory && readPersistedHistoryOwed(persistedBinding?.runtimePayload);
+      const persistedCursorUsable =
+        persistedSharesHistory && !readPersistedEarlyUnused(persistedBinding?.runtimePayload);
+      const hasUsableCursor =
+        !historyOwed &&
+        (input.resumeCursor !== undefined ||
+          (persistedCursorUsable && persistedBinding?.resumeCursor !== undefined));
+      if (!hasUsableCursor) {
+        return "unsupported" as const;
+      }
+    }
+    const targetKey = earlyTargetKey(input);
+    // If a waiting early session was started for a different mode/model/target
+    // (for example, the user toggled Plan mode after typing), retire and stop
+    // it cleanly without blocking early starts, then start the replacement.
+    const existingWaiting = earlySessions.waiting(threadId);
+    if (existingWaiting !== undefined && existingWaiting.targetKey !== targetKey) {
+      const stopGate = yield* Deferred.make<void>();
+      const plan = yield* Effect.sync(() =>
+        giveUpEarlySession(threadId, stopGate, { block: false }),
+      );
+      if (plan !== undefined) {
+        yield* stopGivenUpEarlySession(threadId, plan, "target_changed");
+      }
     }
     // One being stopped unused can start again once it's gone.
     if (earlySessions.isEarly(threadId) && earlySessions.waiting(threadId) === undefined) {
@@ -1758,8 +1835,12 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         const reservation = earlySessions.reserve(threadId, {
           instanceId: input.providerInstanceId,
           cwd: input.cwd,
+          targetKey,
           nowMs,
         });
+        if (reservation === "mismatch") {
+          return "busy" as const;
+        }
         if (reservation !== "reserved") {
           return reservation;
         }
@@ -1807,7 +1888,29 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
     );
   });
 
-  // Something is about to use the session: an early one becomes the thread's.
+  const warmUpStandby: NonNullable<ProviderServiceShape["warmUpStandby"]> = (threadId, input) =>
+    Effect.gen(function* () {
+      const instanceInfo = Option.getOrUndefined(
+        yield* registry.getInstanceInfo(input.providerInstanceId).pipe(Effect.option),
+      );
+      if (!instanceInfo?.enabled) {
+        return;
+      }
+      const adapterOption = yield* registry
+        .getByInstance(input.providerInstanceId)
+        .pipe(Effect.option);
+      if (Option.isNone(adapterOption) || adapterOption.value.warmUpStandby === undefined) {
+        return;
+      }
+      yield* adapterOption.value.warmUpStandby(
+        yield* withProjectInstructions({
+          ...input,
+          threadId,
+          providerInstanceId: input.providerInstanceId,
+        }),
+      );
+    }).pipe(Effect.ignoreCause({ log: false }));
+
   const adoptEarlySession: ProviderServiceShape["adoptEarlySession"] = (threadId) =>
     Effect.gen(function* () {
       yield* awaitEarlyGate(threadId);
@@ -4855,6 +4958,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
   return {
     startSession,
     startEarlySession,
+    warmUpStandby,
     adoptEarlySession,
     isEarlySession,
     earlyStartInFlight,

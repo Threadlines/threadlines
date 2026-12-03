@@ -358,6 +358,28 @@ describe("resolveCommandPath", () => {
     ).toBeNull();
   });
 
+  it("invalidates its positive cache immediately when an earlier PATH directory gets a new binary", () => {
+    if (process.platform === "win32") return;
+    const firstDir = mkdtempSync(join(tmpdir(), "tl-path-first-"));
+    const secondDir = mkdtempSync(join(tmpdir(), "tl-path-second-"));
+    try {
+      const cmd = `tl-cache-probe-${Date.now()}`;
+      const secondBin = join(secondDir, cmd);
+      writeFileSync(secondBin, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      const env = { PATH: `${firstDir}:${secondDir}` };
+
+      expect(resolveCommandPath(cmd, { env })).toBe(secondBin);
+
+      // Install a higher-priority binary in the earlier PATH directory.
+      const firstBin = join(firstDir, cmd);
+      writeFileSync(firstBin, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      expect(resolveCommandPath(cmd, { env })).toBe(firstBin);
+    } finally {
+      rmSync(firstDir, { recursive: true, force: true });
+      rmSync(secondDir, { recursive: true, force: true });
+    }
+  });
+
   it("recognizes a launchable Windows App Execution Alias when stat is denied", () => {
     expect(
       resolveCommandPath("winget", {

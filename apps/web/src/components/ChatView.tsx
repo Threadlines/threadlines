@@ -4850,6 +4850,7 @@ export default function ChatView(props: ChatViewProps) {
         return;
       }
 
+      const pending: Array<Promise<unknown>> = [];
       if (
         input.modelSelection !== undefined &&
         (input.modelSelection.model !== serverThread.modelSelection.model ||
@@ -4857,35 +4858,44 @@ export default function ChatView(props: ChatViewProps) {
           JSON.stringify(input.modelSelection.options ?? null) !==
             JSON.stringify(serverThread.modelSelection.options ?? null))
       ) {
-        await api.orchestration.dispatchCommand({
-          type: "thread.meta.update",
-          commandId: newCommandId(),
-          threadId: input.threadId,
-          modelSelection: input.modelSelection,
-        });
+        pending.push(
+          api.orchestration.dispatchCommand({
+            type: "thread.meta.update",
+            commandId: newCommandId(),
+            threadId: input.threadId,
+            modelSelection: input.modelSelection,
+          }),
+        );
       }
 
       if (input.runtimeMode !== undefined && input.runtimeMode !== serverThread.runtimeMode) {
-        await api.orchestration.dispatchCommand({
-          type: "thread.runtime-mode.set",
-          commandId: newCommandId(),
-          threadId: input.threadId,
-          runtimeMode: input.runtimeMode,
-          createdAt: input.createdAt,
-        });
+        pending.push(
+          api.orchestration.dispatchCommand({
+            type: "thread.runtime-mode.set",
+            commandId: newCommandId(),
+            threadId: input.threadId,
+            runtimeMode: input.runtimeMode,
+            createdAt: input.createdAt,
+          }),
+        );
       }
 
       if (
         input.interactionMode !== undefined &&
         input.interactionMode !== serverThread.interactionMode
       ) {
-        await api.orchestration.dispatchCommand({
-          type: "thread.interaction-mode.set",
-          commandId: newCommandId(),
-          threadId: input.threadId,
-          interactionMode: input.interactionMode,
-          createdAt: input.createdAt,
-        });
+        pending.push(
+          api.orchestration.dispatchCommand({
+            type: "thread.interaction-mode.set",
+            commandId: newCommandId(),
+            threadId: input.threadId,
+            interactionMode: input.interactionMode,
+            createdAt: input.createdAt,
+          }),
+        );
+      }
+      if (pending.length > 0) {
+        await Promise.all(pending);
       }
     },
     [environmentId, serverThread],
@@ -6391,16 +6401,16 @@ export default function ChatView(props: ChatViewProps) {
         return;
       }
 
-      if (isServerThread) {
-        await persistThreadSettingsForNextTurn({
-          threadId: threadIdForSend,
-          createdAt: messageCreatedAt,
-          runtimeMode,
-          interactionMode,
-        });
-      }
+      const persistSettingsPromise = isServerThread
+        ? persistThreadSettingsForNextTurn({
+            threadId: threadIdForSend,
+            createdAt: messageCreatedAt,
+            runtimeMode,
+            interactionMode,
+          })
+        : Promise.resolve();
 
-      const turnAttachments = await turnAttachmentsPromise;
+      const [turnAttachments] = await Promise.all([turnAttachmentsPromise, persistSettingsPromise]);
       if (worktreeBaseLookup !== null) {
         baseBranchForWorktree = await worktreeBaseLookup;
         if (baseBranchForWorktree === null) {
@@ -9568,6 +9578,18 @@ export default function ChatView(props: ChatViewProps) {
                     activeThread={activeThread}
                     isLocalDraftThread={isLocalDraftThread}
                     serverThreadExists={serverThread !== undefined}
+                    draftWarmUp={
+                      !serverThread && isLocalDraftThread && activeProject !== undefined
+                        ? {
+                            projectId: activeProject.id,
+                            ...(sendEnvMode === "worktree" &&
+                            !activeThread?.worktreePath &&
+                            activeThread?.branch
+                              ? { worktreeBaseBranch: activeThread.branch }
+                              : {}),
+                          }
+                        : undefined
+                    }
                     phase={phase}
                     isConnecting={isConnecting}
                     isSendBusy={isSendBusy}

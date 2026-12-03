@@ -337,6 +337,20 @@ describe("EventNdjsonLogger", () => {
         yield* logger.write({ id: "evt-byte-threshold", payload: "\u{1F642}".repeat(100) }, null);
         assert.equal(fs.existsSync(globalPath), true);
         assert.equal(fs.readFileSync(globalPath, "utf8").includes("evt-byte-threshold"), true);
+
+        // A burst that exceeds maxBufferedBytes drains cleanly on a healthy disk without dropping.
+        for (let i = 0; i < 40; i += 1) {
+          yield* logger.write({ id: `evt-burst-${i}`, payload: "a".repeat(80) }, null);
+        }
+        yield* logger.close();
+        logger = undefined;
+        const lines = fs
+          .readFileSync(globalPath, "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(parseLogLine(line).payload).id as string);
+        assert.equal(lines.length, 41);
+        assert.equal(lines[40], "evt-burst-39");
       } finally {
         if (logger) {
           yield* logger.close();

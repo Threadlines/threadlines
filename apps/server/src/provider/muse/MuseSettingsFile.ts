@@ -23,6 +23,7 @@ import * as NodePath from "node:path";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Semaphore from "effect/Semaphore";
 
 export const CONTRIBUTOR_MODE_KEY = "contributor_mode_enabled";
@@ -117,25 +118,67 @@ const readSettings = (fileSystem: FileSystem.FileSystem, path: string) =>
 /** Tries before a save gives up on a file that keeps changing under it. */
 const WRITE_ATTEMPTS = 3;
 
+interface CachedMuseDataSharing {
+  readonly signature: string;
+  readonly state: MuseDataSharingState;
+}
+
+const MAX_DATA_SHARING_CACHE = 16;
+const dataSharingCache = new Map<string, CachedMuseDataSharing>();
+
+const setCachedDataSharing = (key: string, value: CachedMuseDataSharing) => {
+  if (dataSharingCache.has(key)) {
+    dataSharingCache.delete(key);
+  } else if (dataSharingCache.size >= MAX_DATA_SHARING_CACHE) {
+    const oldest = dataSharingCache.keys().next().value;
+    if (oldest !== undefined) dataSharingCache.delete(oldest);
+  }
+  dataSharingCache.set(key, value);
+};
+
+const statSignature = (fileSystem: FileSystem.FileSystem, filePath: string) =>
+  fileSystem.stat(filePath).pipe(
+    Effect.map((info) => {
+      const mtime = Option.isSome(info.mtime) ? info.mtime.value.getTime() : 0;
+      const birthtime = Option.isSome(info.birthtime) ? info.birthtime.value.getTime() : 0;
+      const ino = Option.isSome(info.ino) ? String(info.ino.value) : "none";
+      return `${ino}:${String(info.size)}:${mtime}:${birthtime}:${info.mode}`;
+    }),
+    Effect.catch((error) =>
+      error.reason._tag === "NotFound" ? Effect.succeed("missing") : Effect.succeed(undefined),
+    ),
+  );
+
 /** The current choice. A missing file reads as Muse's default (on, not yet seen). */
 export const readMuseDataSharing = (environment: NodeJS.ProcessEnv) =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
     const settingsPath = museSettingsPath(environment);
-    const parsed = yield* readSettings(fileSystem, settingsPath);
-    switch (parsed.kind) {
-      case "missing":
-        return { enabled: true, acknowledged: false, settingsPath } satisfies MuseDataSharingState;
-      case "ok":
-        return { ...readDataSharing(parsed.document), settingsPath } satisfies MuseDataSharingState;
-      case "unreadable":
-        return {
-          enabled: true,
-          acknowledged: false,
-          settingsPath,
-          error: parsed.reason,
-        } satisfies MuseDataSharingState;
+    const signature = yield* statSignature(fileSystem, settingsPath);
+    if (signature !== undefined) {
+      const cached = dataSharingCache.get(settingsPath);
+      if (cached !== undefined && cached.signature === signature) {
+        return cached.state;
+      }
     }
+    const parsed = yield* readSettings(fileSystem, settingsPath);
+    if (parsed.kind === "unreadable") {
+      dataSharingCache.delete(settingsPath);
+      return {
+        enabled: true,
+        acknowledged: false,
+        settingsPath,
+        error: parsed.reason,
+      } satisfies MuseDataSharingState;
+    }
+    const state: MuseDataSharingState =
+      parsed.kind === "missing"
+        ? { enabled: true, acknowledged: false, settingsPath }
+        : { ...readDataSharing(parsed.document), settingsPath };
+    if (signature !== undefined) {
+      setCachedDataSharing(settingsPath, { signature, state });
+    }
+    return state;
   });
 
 const writers = new Map<string, Semaphore.Semaphore>();
@@ -209,6 +252,7 @@ export const writeMuseDataSharing = (environment: NodeJS.ProcessEnv, enabled: bo
         // Muse saved something meanwhile: start over from its version.
         if ((yield* readText) !== before) return false;
         yield* fileSystem.rename(temporary, settingsPath).pipe(Effect.mapError(failure));
+        dataSharingCache.delete(settingsPath);
         return true;
       }).pipe(Effect.onError(() => fileSystem.remove(temporary).pipe(Effect.ignore)));
       if (!replaced) yield* fileSystem.remove(temporary).pipe(Effect.ignore);

@@ -252,6 +252,8 @@ export const ProviderSessionStartInput = Schema.Struct({
   approvalPolicy: Schema.optional(ProviderApprovalPolicy),
   sandboxMode: Schema.optional(ProviderSandboxMode),
   runtimeMode: RuntimeMode,
+  /** Interaction mode the upcoming turn expects, so adapters can boot directly in Plan mode. */
+  interactionMode: Schema.optional(ProviderInteractionMode),
   /**
    * The project's brief, as standing instructions for this session
    * (docs/design/project-brief-notes.md). Filled by `ProviderService` at every

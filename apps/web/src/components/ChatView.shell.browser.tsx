@@ -1560,11 +1560,11 @@ describe("ChatView (full app): app shell", () => {
 
       // Still typing the same message to the same agent: nothing new.
       await pressComposerKey("!");
-      await new Promise((resolve) => setTimeout(resolve, 800));
+      await new Promise((resolve) => setTimeout(resolve, 400));
       expect(warmUps()).toHaveLength(1);
 
       // The message went out; the agent may stop before the next one, which
-      // gets its own warm-up.
+      // gets its own warm-up even while typing continuously without pausing.
       useComposerDraftStore.getState().setPrompt(THREAD_REF, "");
       const composerEditor = await waitForComposerEditor();
       await vi.waitFor(() => expect(composerEditor.textContent ?? "").toBe(""), {
@@ -1572,11 +1572,12 @@ describe("ChatView (full app): app shell", () => {
         interval: 16,
       });
       await waitForLayout();
-      useComposerDraftStore.getState().setPrompt(THREAD_REF, "next");
-      await vi.waitFor(() => expect(warmUps()).toHaveLength(2), {
-        timeout: 4_000,
-        interval: 50,
-      });
+      for (const key of ["a", "b", "c", "d", "e", "f"]) {
+        await pressComposerKey(key);
+        await new Promise((resolve) => setTimeout(resolve, 60));
+      }
+      // Leading-edge warm-up fired during the 360ms continuous typing stream.
+      expect(warmUps()).toHaveLength(2);
     } finally {
       await mounted.cleanup();
     }

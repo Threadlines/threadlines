@@ -45,12 +45,74 @@ const makeCheckpointStore = Effect.gen(function* () {
     return yield* checkpoints.captureCheckpoint(input);
   });
 
+  const stageCheckpoint: NonNullable<CheckpointStoreShape["stageCheckpoint"]> = Effect.fn(
+    "stageCheckpoint",
+  )(function* (input) {
+    const checkpoints = yield* resolveCheckpoints("CheckpointStore.stageCheckpoint", input.cwd);
+    if (!checkpoints.stageCheckpoint) {
+      return yield* new VcsUnsupportedOperationError({
+        operation: "CheckpointStore.stageCheckpoint",
+        kind: "unknown",
+        detail: "Driver does not support staged checkpoint capture.",
+      });
+    }
+    return yield* checkpoints.stageCheckpoint(input);
+  });
+
+  const resolveHeadCommit: NonNullable<CheckpointStoreShape["resolveHeadCommit"]> = Effect.fn(
+    "resolveHeadCommit",
+  )(function* (cwd) {
+    const checkpoints = yield* resolveCheckpoints("CheckpointStore.resolveHeadCommit", cwd);
+    if (!checkpoints.resolveHeadCommit) {
+      return yield* new VcsUnsupportedOperationError({
+        operation: "CheckpointStore.resolveHeadCommit",
+        kind: "unknown",
+        detail: "Driver does not support resolving HEAD commit.",
+      });
+    }
+    return yield* checkpoints.resolveHeadCommit(cwd);
+  });
+
+  const publishCheckpointRefs: NonNullable<CheckpointStoreShape["publishCheckpointRefs"]> =
+    Effect.fn("publishCheckpointRefs")(function* (input) {
+      const checkpoints = yield* resolveCheckpoints(
+        "CheckpointStore.publishCheckpointRefs",
+        input.cwd,
+      );
+      if (!checkpoints.publishCheckpointRefs) {
+        return yield* new VcsUnsupportedOperationError({
+          operation: "CheckpointStore.publishCheckpointRefs",
+          kind: "unknown",
+          detail: "Driver does not support publishing staged checkpoint refs.",
+        });
+      }
+      return yield* checkpoints.publishCheckpointRefs(input);
+    });
+
   const hasCheckpointRef: CheckpointStoreShape["hasCheckpointRef"] = Effect.fn("hasCheckpointRef")(
     function* (input) {
       const checkpoints = yield* resolveCheckpoints("CheckpointStore.hasCheckpointRef", input.cwd);
       return yield* checkpoints.hasCheckpointRef(input);
     },
   );
+
+  const hasCheckpointRefs: NonNullable<CheckpointStoreShape["hasCheckpointRefs"]> = Effect.fn(
+    "hasCheckpointRefs",
+  )(function* (input) {
+    const checkpoints = yield* resolveCheckpoints("CheckpointStore.hasCheckpointRefs", input.cwd);
+    if (checkpoints.hasCheckpointRefs) {
+      return yield* checkpoints.hasCheckpointRefs(input);
+    }
+    const entries = yield* Effect.forEach(
+      input.checkpointRefs,
+      (checkpointRef) =>
+        checkpoints
+          .hasCheckpointRef({ cwd: input.cwd, checkpointRef })
+          .pipe(Effect.map((exists) => [checkpointRef, exists] as const)),
+      { concurrency: "unbounded" },
+    );
+    return new Map(entries);
+  });
 
   const restoreCheckpoint: CheckpointStoreShape["restoreCheckpoint"] = Effect.fn(
     "restoreCheckpoint",
@@ -160,7 +222,11 @@ const makeCheckpointStore = Effect.gen(function* () {
   return {
     isGitRepository,
     captureCheckpoint,
+    stageCheckpoint,
+    resolveHeadCommit,
+    publishCheckpointRefs,
     hasCheckpointRef,
+    hasCheckpointRefs,
     restoreCheckpoint,
     resolveCheckpointCommit,
     checkpointCheckouts,

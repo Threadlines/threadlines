@@ -16,9 +16,14 @@ export const EARLY_SESSION_LIMIT = 2;
 export const EARLY_SESSION_IDLE_MS = 3 * 60_000;
 
 /** Why an early session went unused. */
-export type EarlySessionEndReason = "idle" | "turn_started" | "asked_user" | "extensions_changed";
+export type EarlySessionEndReason =
+  | "idle"
+  | "turn_started"
+  | "asked_user"
+  | "extensions_changed"
+  | "target_changed";
 
-export type EarlyReservation = "reserved" | "renewed" | "limit" | "blocked";
+export type EarlyReservation = "reserved" | "renewed" | "mismatch" | "limit" | "blocked";
 
 interface EarlyEntry<Held> {
   /** Which early start this is: a later start of the same key gets a new one. */
@@ -30,6 +35,7 @@ interface EarlyEntry<Held> {
   readonly phase: "starting" | "ready" | "retired";
   readonly instanceId: string;
   readonly cwd: string | undefined;
+  readonly targetKey: string | undefined;
   readonly startedAtMs: number;
   readonly lastSignalAtMs: number;
   /** The started runtime's `createdAt`, so expiry never stops a newer one. */
@@ -69,11 +75,15 @@ export const makeEarlySessionLedger = <Held>() => {
       input: {
         readonly instanceId: string;
         readonly cwd: string | undefined;
+        readonly targetKey?: string | undefined;
         readonly nowMs: number;
       },
     ): EarlyReservation => {
       const existing = entries.get(sessionKey);
       if (waiting(existing)) {
+        if (existing.targetKey !== input.targetKey) {
+          return "mismatch";
+        }
         entries.set(sessionKey, { ...existing, lastSignalAtMs: input.nowMs });
         return "renewed";
       }
@@ -93,6 +103,7 @@ export const makeEarlySessionLedger = <Held>() => {
         phase: "starting",
         instanceId: input.instanceId,
         cwd: input.cwd,
+        targetKey: input.targetKey,
         startedAtMs: input.nowMs,
         lastSignalAtMs: input.nowMs,
         generation: undefined,

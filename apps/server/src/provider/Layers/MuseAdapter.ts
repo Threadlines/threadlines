@@ -102,6 +102,7 @@ import { ROOM_MCP_SERVER_NAME, roomEndpointGrant } from "../../mcp/roomToolAcces
 import { buildScheduleInstructions } from "../../mcp/scheduleTools.ts";
 import { ensurePageAssetsDir } from "../../pages/PageStore.ts";
 import { isLinkedWorktreeCheckout } from "../../vcs/CheckoutPresence.ts";
+import { makeStandbyRegistry } from "../standbyWarmUp.ts";
 import {
   ProviderAdapterProcessError,
   ProviderAdapterRequestError,
@@ -461,6 +462,8 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
     const sessions = new Map<ThreadId, SessionContext>();
     /** Each host it started, until proven gone (confirmThreadStopped). */
     const processes = yield* makeAgentProcessLedger();
+    /** Thread-scoped, fingerprint-keyed standby Muse hosts (before `session/start`). */
+    const standbyHosts = yield* makeStandbyRegistry<{ readonly host: MuseHost }>();
 
     const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
     const stamp = Effect.all({
@@ -482,17 +485,20 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
         ...(providerThreadId ? { providerRefs: { providerThreadId } } : {}),
       }));
 
-    const logNative = (ctx: SessionContext, method: string, payload: unknown) =>
-      options.nativeEventLogger
-        ? Effect.flatMap(nowIso, (observedAt) =>
-            options.nativeEventLogger!.write(
-              { observedAt, event: { provider: PROVIDER, method, payload } },
-              ctx.threadId,
-              // A piece of an item; its `item/completed` carries it whole.
-              { streamFragment: method === "item/delta" },
-            ),
-          ).pipe(Effect.ignore)
-        : Effect.void;
+    const logNative = (ctx: SessionContext, method: string, payload: unknown) => {
+      const logger = options.nativeEventLogger;
+      if (!logger) return Effect.void;
+      const streamFragment = method === "item/delta";
+      if (streamFragment && logger.keepsStreamFragments === false) return Effect.void;
+      return Effect.flatMap(nowIso, (observedAt) =>
+        logger.write(
+          { observedAt, event: { provider: PROVIDER, method, payload } },
+          ctx.threadId,
+          // A piece of an item; its `item/completed` carries it whole.
+          { streamFragment },
+        ),
+      ).pipe(Effect.ignore);
+    };
 
     const requireSession = (
       threadId: ThreadId,
@@ -2022,6 +2028,25 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
      * Starts a host for `ctx` and loads its conversation on it: resume, fork,
      * or a new one. The previous host must be gone (its lease released).
      */
+    const museStandbyFingerprint = (input: {
+      readonly directory: string;
+      readonly runtimeMode: RuntimeMode;
+      readonly plan: boolean;
+      readonly contributorMode: boolean | undefined;
+      readonly sandboxAvailable: boolean | undefined;
+      readonly binaryPath: string;
+      readonly hostArgs: ReadonlyArray<string>;
+    }) =>
+      [
+        input.directory,
+        input.runtimeMode,
+        input.plan ? "plan" : "chat",
+        String(input.contributorMode ?? ""),
+        input.sandboxAvailable ? "1" : "0",
+        input.binaryPath,
+        JSON.stringify(input.hostArgs),
+      ].join("\u0000");
+
     const launchHost = (
       ctx: SessionContext,
       input: {
@@ -2038,42 +2063,68 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
     ) =>
       Effect.gen(function* () {
         const contributorMode = yield* options.readContributorMode;
+        const sandboxAvailable = options.sandboxAvailable();
+        const binaryPath = options.binaryPath();
+        const hostArgs = options.hostArgs ?? [];
         const profile = museHostProfile({
           purpose: input.plan ? "plan" : "chat",
           runtimeMode: ctx.runtimeMode,
           contributorMode,
-          sandboxAvailable: options.sandboxAvailable(),
+          sandboxAvailable,
         });
-        const scope = yield* Scope.make("sequential");
+        const fingerprint = museStandbyFingerprint({
+          directory: ctx.directory,
+          runtimeMode: ctx.runtimeMode,
+          plan: input.plan,
+          contributorMode,
+          sandboxAvailable,
+          binaryPath,
+          hostArgs,
+        });
+        const rawAdopted = yield* standbyHosts.take(ctx.threadId, fingerprint);
+        const adopted =
+          rawAdopted !== undefined && !(yield* rawAdopted.value.host.hasExited)
+            ? rawAdopted
+            : rawAdopted !== undefined
+              ? yield* Scope.close(rawAdopted.scope, Exit.void).pipe(
+                  Effect.ignore,
+                  Effect.as(undefined),
+                )
+              : undefined;
+        const scope = adopted ? adopted.scope : yield* Scope.make("sequential");
         const generation = ctx.nextGeneration++;
         return yield* Effect.gen(function* () {
-          const host = yield* (options.startHost ?? startMuseHost)({
-            binaryPath: options.binaryPath(),
-            args: [...profile.args, ...(options.hostArgs ?? [])],
-            environment: options.environment,
-            cwd: ctx.directory,
-            experimentalApi: true,
-            requestedCapabilities: ["sessionMcp"],
-          }).pipe(
-            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-            Effect.provideService(Scope.Scope, scope),
-            Effect.mapError(
-              (error) =>
-                new ProviderAdapterProcessError({
-                  provider: PROVIDER,
-                  threadId: ctx.threadId,
-                  detail: error.detail,
-                  cause: error,
-                }),
-            ),
-          );
-          if (host.pid !== undefined) {
+          const host = adopted
+            ? adopted.value.host
+            : yield* (options.startHost ?? startMuseHost)({
+                binaryPath,
+                args: [...profile.args, ...hostArgs],
+                environment: options.environment,
+                cwd: ctx.directory,
+                experimentalApi: true,
+                requestedCapabilities: ["sessionMcp"],
+              }).pipe(
+                Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+                Effect.provideService(Scope.Scope, scope),
+                Effect.mapError(
+                  (error) =>
+                    new ProviderAdapterProcessError({
+                      provider: PROVIDER,
+                      threadId: ctx.threadId,
+                      detail: error.detail,
+                      cause: error,
+                    }),
+                ),
+              );
+          if (!adopted && host.pid !== undefined) {
             yield* processes.track(ctx.threadId, {
               pid: host.pid,
               exited: Effect.asVoid(host.exited),
             });
           }
-          yield* checkBilling(host);
+          if (!adopted) {
+            yield* checkBilling(host);
+          }
           const config = mcpConfig(ctx, host.initialize.grantedCapabilities);
           const permission = profile.permissionProfile
             ? { permissionProfile: profile.permissionProfile }
@@ -2093,8 +2144,12 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
                   .pipe(
                     Effect.retry({
                       while: (error) => error.kind === "sessionInUse",
-                      schedule: Schedule.spaced(Duration.millis(500)),
-                      times: 24,
+                      schedule: Schedule.exponential(Duration.millis(50), 1.6).pipe(
+                        Schedule.modifyDelay(({ duration }) =>
+                          Effect.succeed(Duration.min(duration, Duration.millis(500))),
+                        ),
+                      ),
+                      times: 28,
                     }),
                     Effect.timeoutOption(LEASE_RETRY_WINDOW),
                     Effect.flatMap(
@@ -2389,13 +2444,20 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
           const roomGrant = roomEndpointGrant(input, undefined);
           const commandRequests = input.commandRequests === true;
           const deviceTools = input.deviceTools === true;
-          const agentPageAssetsDir =
-            input.agentPages === true
-              ? yield* ensurePageAssetsDir(parseSessionKey(input.threadId).threadId).pipe(
-                  Effect.map((dir): string | undefined => dir),
-                  Effect.orElseSucceed(() => undefined),
-                )
-              : undefined;
+          const [agentPageAssetsDir, managedWorktree] = yield* Effect.all(
+            [
+              input.agentPages === true
+                ? ensurePageAssetsDir(parseSessionKey(input.threadId).threadId).pipe(
+                    Effect.map((dir): string | undefined => dir),
+                    Effect.orElseSucceed(() => undefined),
+                  )
+                : Effect.succeed<string | undefined>(undefined),
+              isLinkedWorktreeCheckout(directory).pipe(
+                Effect.provideService(FileSystem.FileSystem, fileSystem),
+              ),
+            ],
+            { concurrency: 2 },
+          );
           const credential = yield* mcpSessionRegistry.credentialFor({
             sessionKey: input.threadId,
             browser: true,
@@ -2409,9 +2471,6 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
           yield* Scope.addFinalizer(
             scope,
             mcpSessionRegistry.revoke(input.threadId, credential.generation),
-          );
-          const managedWorktree = yield* isLinkedWorktreeCheckout(directory).pipe(
-            Effect.provideService(FileSystem.FileSystem, fileSystem),
           );
           const boundSelection =
             input.modelSelection?.instanceId === boundInstanceId ? input.modelSelection : undefined;
@@ -2468,8 +2527,9 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
           // Hosts live inside the context's scope: closing it ends them all.
           yield* Scope.addFinalizer(scope, closeHost(ctx));
 
-          // Plan mode is chosen per turn; a plan turn moves the conversation to a plan host.
-          const plan = false;
+          // Boot directly in the requested interaction mode so Plan turns do not
+          // start a chat host only to tear it down and launch a plan host.
+          const plan = input.interactionMode === "plan";
           const resumeId = parseMuseResumeCursor(input.resumeCursor)?.sessionId;
           let resumed = false;
           if (resumeId) {
@@ -2595,38 +2655,56 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
       Effect.gen(function* () {
         const parts: Array<Record<string, unknown>> = [];
         const notes: Array<string> = [];
-        for (const attachment of input.attachments ?? []) {
-          const path = resolveAttachmentPath({
-            attachmentsDir: serverConfig.attachmentsDir,
-            attachment,
-          });
-          if (!path) {
-            return yield* new ProviderAdapterRequestError({
-              provider: PROVIDER,
-              method,
-              detail: `Invalid attachment id '${attachment.id}'.`,
+        type ResolvedMuseAttachment =
+          | { readonly kind: "note"; readonly note: string }
+          | { readonly kind: "part"; readonly part: Record<string, unknown> };
+        const resolved = yield* Effect.forEach(
+          input.attachments ?? [],
+          (attachment): Effect.Effect<ResolvedMuseAttachment, ProviderAdapterRequestError> => {
+            const path = resolveAttachmentPath({
+              attachmentsDir: serverConfig.attachmentsDir,
+              attachment,
             });
-          }
-          if (attachment.type === "file") {
-            notes.push(buildFileAttachmentNote(attachment, path));
-            continue;
-          }
-          const bytes = yield* fileSystem.readFile(path).pipe(
-            Effect.mapError(
-              (cause) =>
+            if (!path) {
+              return Effect.fail(
                 new ProviderAdapterRequestError({
                   provider: PROVIDER,
                   method,
-                  detail: `Failed to read attachment file: ${cause.message}.`,
-                  cause,
+                  detail: `Invalid attachment id '${attachment.id}'.`,
                 }),
-            ),
-          );
-          parts.push({
-            type: "image",
-            base64Data: Buffer.from(bytes).toString("base64"),
-            mediaType: attachment.mimeType,
-          });
+              );
+            }
+            if (attachment.type === "file") {
+              return Effect.succeed({
+                kind: "note" as const,
+                note: buildFileAttachmentNote(attachment, path),
+              });
+            }
+            return fileSystem.readFile(path).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new ProviderAdapterRequestError({
+                    provider: PROVIDER,
+                    method,
+                    detail: `Failed to read attachment file: ${cause.message}.`,
+                    cause,
+                  }),
+              ),
+              Effect.map((bytes) => ({
+                kind: "part" as const,
+                part: {
+                  type: "image",
+                  base64Data: Buffer.from(bytes).toString("base64"),
+                  mediaType: attachment.mimeType,
+                } as Record<string, unknown>,
+              })),
+            );
+          },
+          { concurrency: 4 },
+        );
+        for (const item of resolved) {
+          if (item.kind === "note") notes.push(item.note);
+          else parts.push(item.part);
         }
         const text = [input.input?.trim() ?? "", ...notes].filter(Boolean).join("\n\n");
         return { text, parts };
@@ -3069,6 +3147,7 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
 
     const stopSession: MuseAdapterShape["stopSession"] = (threadId) =>
       Effect.gen(function* () {
+        yield* standbyHosts.discard(threadId);
         const ctx = sessions.get(threadId);
         if (!ctx) return;
         yield* stopSessionContext(ctx);
@@ -3076,6 +3155,7 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
 
     const stopAll: MuseAdapterShape["stopAll"] = () =>
       Effect.gen(function* () {
+        yield* standbyHosts.closeAll;
         const exits = yield* Effect.forEach(
           Array.from(sessions.values()),
           (ctx) => Effect.exit(stopSessionContext(ctx)),
@@ -3091,6 +3171,62 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
       stopAll().pipe(Effect.ignore, Effect.andThen(PubSub.shutdown(runtimeEvents))),
     );
 
+    /**
+     * Thread-scoped zero-session-artifact standby warm-up: starts `muse serve`
+     * + `initialize` + `account/read` before `session/start` so Send skips
+     * process spawn and handshake while leaving no Muse session on disk if the
+     * draft is abandoned.
+     */
+    const warmUpStandby: NonNullable<MuseAdapterShape["warmUpStandby"]> = (input) =>
+      Effect.gen(function* () {
+        if (input.lockdown !== undefined || !input.cwd?.trim()) return;
+        if (sessions.has(input.threadId)) return;
+        const directory = NodePath.resolve(input.cwd.trim());
+        const plan = input.interactionMode === "plan";
+        const contributorMode = yield* options.readContributorMode;
+        const sandboxAvailable = options.sandboxAvailable();
+        const binaryPath = options.binaryPath();
+        const hostArgs = options.hostArgs ?? [];
+        const profile = museHostProfile({
+          purpose: plan ? "plan" : "chat",
+          runtimeMode: input.runtimeMode,
+          contributorMode,
+          sandboxAvailable,
+        });
+        const fingerprint = museStandbyFingerprint({
+          directory,
+          runtimeMode: input.runtimeMode,
+          plan,
+          contributorMode,
+          sandboxAvailable,
+          binaryPath,
+          hostArgs,
+        });
+        yield* standbyHosts.warmUp(input.threadId, fingerprint, (standbyScope) =>
+          Effect.gen(function* () {
+            const host = yield* (options.startHost ?? startMuseHost)({
+              binaryPath,
+              args: [...profile.args, ...hostArgs],
+              environment: options.environment,
+              cwd: directory,
+              experimentalApi: true,
+              requestedCapabilities: ["sessionMcp"],
+            }).pipe(
+              Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+              Effect.provideService(Scope.Scope, standbyScope),
+            );
+            if (host.pid !== undefined) {
+              yield* processes.track(input.threadId, {
+                pid: host.pid,
+                exited: Effect.asVoid(host.exited),
+              });
+            }
+            yield* checkBilling(host);
+            return { host };
+          }),
+        );
+      }).pipe(Effect.ignoreCause({ log: false }));
+
     return {
       provider: PROVIDER,
       capabilities: {
@@ -3104,6 +3240,7 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
       // A preface part of its own (sendTurn).
       sendsDeviceNote: true,
       startSession,
+      warmUpStandby,
       sendTurn,
       steerTurn,
       interruptTurn,

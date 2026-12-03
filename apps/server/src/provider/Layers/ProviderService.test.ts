@@ -1595,6 +1595,93 @@ it.effect(
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.effect(
+  "ProviderServiceLive replaces a waiting early session on mode mismatch and enforces resume-only early starts",
+  () =>
+    Effect.gen(function* () {
+      const { codex, layer, earlyInput } = makeEarlyStartHarness();
+      yield* Effect.gen(function* () {
+        const provider = yield* ProviderService;
+        const threadId = asThreadId("thread-early-mode-switch");
+        assert.equal(
+          yield* provider.startEarlySession(threadId, {
+            ...earlyInput(threadId),
+            interactionMode: "default",
+          }),
+          "started",
+        );
+        yield* advanceTestClock(10);
+        assert.equal(codex.startSession.mock.calls.length, 1);
+
+        // Switching to plan mode replaces the waiting early session without blocking the checkout.
+        assert.equal(
+          yield* provider.startEarlySession(threadId, {
+            ...earlyInput(threadId),
+            interactionMode: "plan",
+          }),
+          "started",
+        );
+        yield* advanceTestClock(10);
+        assert.equal(codex.stopSession.mock.calls.length, 1);
+        assert.equal(codex.startSession.mock.calls.length, 2);
+        assert.equal(codex.startSession.mock.calls[1]?.[0]?.interactionMode, "plan");
+      }).pipe(Effect.provide(layer));
+
+      // Resume-only adapters refuse early starts without a cursor and allow them with a cursor.
+      const resumeOnlyCodex = makeFakeCodexAdapter();
+      const resumeOnlyAdapter = {
+        ...resumeOnlyCodex.adapter,
+        capabilities: {
+          ...resumeOnlyCodex.adapter.capabilities,
+          earlySessionStart: "resume-only" as const,
+        },
+      };
+      const resumeOnlyRegistry = makeAdapterRegistryMock({
+        [ProviderDriverKind.make("codex")]: resumeOnlyAdapter,
+      });
+      const resumeOnlyRuntimeRepo = ProviderSessionRuntimeRepositoryLive.pipe(
+        Layer.provide(SqlitePersistenceMemory),
+      );
+      const resumeOnlyDirectory = ProviderSessionDirectoryLive.pipe(
+        Layer.provide(resumeOnlyRuntimeRepo),
+      );
+      const resumeOnlyLayer = makeProviderServiceWithScrubber().pipe(
+        Layer.provide(ThreadSessionAdmissionPermissive),
+        Layer.provide(Layer.succeed(ProviderAdapterRegistry, resumeOnlyRegistry)),
+        Layer.provide(resumeOnlyDirectory),
+        Layer.provide(defaultServerSettingsLayer),
+        Layer.provide(
+          Layer.succeed(AnalyticsService, {
+            record: () => Effect.void,
+            flush: Effect.void,
+          }),
+        ),
+        Layer.provide(Layer.succeed(ProviderEventLoggers, NoOpProviderEventLoggers)),
+      );
+      yield* Effect.gen(function* () {
+        const provider = yield* ProviderService;
+        const freshThread = asThreadId("thread-resume-only-fresh");
+        assert.equal(
+          yield* provider.startEarlySession(freshThread, earlyInput(freshThread)),
+          "unsupported",
+        );
+        assert.equal(resumeOnlyCodex.startSession.mock.calls.length, 0);
+
+        const existingThread = asThreadId("thread-resume-only-existing");
+        assert.equal(
+          yield* provider.startEarlySession(existingThread, {
+            ...earlyInput(existingThread),
+            resumeCursor: { threadId: "existing-provider-thread" },
+          }),
+          "started",
+        );
+        yield* advanceTestClock(10);
+        assert.equal(resumeOnlyCodex.startSession.mock.calls.length, 1);
+        assert.equal(resumeOnlyCodex.startSession.mock.calls[0]?.[0]?.resumePolicy, "required");
+      }).pipe(Effect.provide(resumeOnlyLayer));
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect("ProviderServiceLive keeps persisted resumable sessions on startup", () =>
   Effect.gen(function* () {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "t3-provider-service-"));
