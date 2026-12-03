@@ -352,6 +352,7 @@ const setup = (input: {
       cli,
       google,
       readOnce,
+      awaitPublished: Effect.suspend(() => Deferred.await(published)),
       current: Effect.sync(() => snapshot),
       setSnapshot: (next: ServerProvider) => Effect.sync(() => void (snapshot = next)),
     };
@@ -1350,17 +1351,27 @@ process.stdout.write(${JSON.stringify(JSON.stringify(CLI_USAGE_PAYLOAD))});
     "publishes valid CLI quota windows even when Cloud Code banked-reset requests hang past timeout",
     () =>
       Effect.gen(function* () {
-        const { reader, current, google } = yield* setup({
+        let markBothStarted!: () => void;
+        const bothStarted = new Promise<void>((resolve) => {
+          markBothStarted = resolve;
+        });
+        let startedCount = 0;
+        const { reader, awaitPublished, google } = yield* setup({
           cli: { payload: CLI_USAGE_PAYLOAD },
-          route: () => "hang",
+          route: () => {
+            startedCount += 1;
+            if (startedCount >= 2) markBothStarted();
+            return "hang";
+          },
           timeouts: { request: "50 millis", read: "30 seconds" },
         });
         yield* reader.status;
+        yield* Effect.promise(() => bothStarted);
+        yield* Effect.yieldNow;
         yield* Effect.yieldNow;
         yield* TestClock.adjust("100 millis");
-        yield* Effect.promise(() => new Promise((done) => setTimeout(done, 50)));
 
-        const snapshot = yield* current;
+        const snapshot = yield* awaitPublished;
         assert.isDefined(snapshot.accountUsage);
         assert.equal(snapshot.auth.capabilities?.usage, undefined);
         assert.isAbove(google.aborted.length, 0);
