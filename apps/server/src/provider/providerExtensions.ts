@@ -1322,19 +1322,41 @@ type CodexAppsCacheEntry = {
 };
 
 const codexAppsCache = new Map<string, CodexAppsCacheEntry>();
+let codexAppsCacheGlobalGeneration = 0;
+const codexAppsCacheInstanceGenerations = new Map<ProviderInstanceId, number>();
+
+function codexAppsCacheGeneration(instanceId: ProviderInstanceId): string {
+  return `${codexAppsCacheGlobalGeneration}:${codexAppsCacheInstanceGenerations.get(instanceId) ?? 0}`;
+}
 
 export function invalidateCodexAppsCache(): void {
+  codexAppsCacheGlobalGeneration += 1;
   codexAppsCache.clear();
 }
 
+export function invalidateCodexAppsCacheForInstance(instanceId: ProviderInstanceId): void {
+  codexAppsCacheInstanceGenerations.set(
+    instanceId,
+    (codexAppsCacheInstanceGenerations.get(instanceId) ?? 0) + 1,
+  );
+  const prefix = `${instanceId}|`;
+  for (const key of codexAppsCache.keys()) {
+    if (key.startsWith(prefix)) {
+      codexAppsCache.delete(key);
+    }
+  }
+}
+
 function codexAppsCacheKey(input: {
+  readonly instanceId: ProviderInstanceId;
   readonly binaryPath: string | undefined;
   readonly effectiveHomePath: string | undefined;
   readonly providerThreadId: string | undefined;
 }): string {
   return [
-    input.binaryPath ?? "codex",
-    input.effectiveHomePath ?? "default-home",
+    input.instanceId,
+    input.binaryPath?.trim() || "codex",
+    input.effectiveHomePath?.trim() || "default-home",
     input.providerThreadId ?? "no-thread",
   ].join("|");
 }
@@ -1736,6 +1758,7 @@ function runCodexAppServerAction<A>(
 
 const readCodexAppServerInventory = Effect.fn("providerExtensions.readCodexAppServerInventory")(
   function* (input: {
+    readonly instanceId: ProviderInstanceId;
     readonly config: CodexSettings;
     readonly cwd: string;
     readonly environment: NodeJS.ProcessEnv;
@@ -1790,10 +1813,12 @@ const readCodexAppServerInventory = Effect.fn("providerExtensions.readCodexAppSe
     const includeApps = input.includeApps ?? true;
     const includePluginCatalog = input.includePluginCatalog ?? true;
     const appsCacheKey = codexAppsCacheKey({
+      instanceId: input.instanceId,
       binaryPath: input.config.binaryPath,
-      effectiveHomePath: layout.effectiveHomePath,
+      effectiveHomePath: layout.effectiveHomePath ?? env.CODEX_HOME,
       providerThreadId: input.providerThreadId,
     });
+    const appsCacheGeneration = codexAppsCacheGeneration(input.instanceId);
     const cachedApps = codexAppsCache.get(appsCacheKey);
     const nowMillis = DateTime.toEpochMillis(yield* DateTime.now);
     const freshCachedApps =
@@ -1894,10 +1919,12 @@ const readCodexAppServerInventory = Effect.fn("providerExtensions.readCodexAppSe
               Effect.map(mapCodexApps),
               Effect.tap((apps) =>
                 Effect.map(DateTime.now, (now) => {
-                  codexAppsCache.set(appsCacheKey, {
-                    apps,
-                    fetchedAtMillis: DateTime.toEpochMillis(now),
-                  });
+                  if (codexAppsCacheGeneration(input.instanceId) === appsCacheGeneration) {
+                    codexAppsCache.set(appsCacheKey, {
+                      apps,
+                      fetchedAtMillis: DateTime.toEpochMillis(now),
+                    });
+                  }
                 }),
               ),
               collectCodexRequest("apps", CODEX_APP_SERVER_APPS_REQUEST_TIMEOUT),
@@ -4463,6 +4490,7 @@ const readProviderInventory = Effect.fn("providerExtensions.readProviderInventor
       }
 
       const inventory = yield* readCodexAppServerInventory({
+        instanceId: input.instanceId,
         config: { ...decoded, enabled },
         cwd: input.cwd,
         environment: processEnv,

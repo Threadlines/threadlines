@@ -44,6 +44,7 @@ import {
   type ProviderSteerTurnInput,
 } from "@threadlines/contracts";
 import * as Clock from "effect/Clock";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as DateTime from "effect/DateTime";
 import * as Exit from "effect/Exit";
@@ -674,6 +675,27 @@ export interface CodexAdapterLiveOptions {
   readonly onAccountRateLimitsUpdated?: (
     rateLimits: EffectCodexSchema.V2AccountRateLimitsUpdatedNotification["rateLimits"],
   ) => Effect.Effect<void>;
+  /**
+   * Invoked after a live non-lockdown session reports `skills/changed` (or
+   * `noteExtensionsChanged` fires with an open session) and `skills/list`
+   * returns updated metadata.
+   */
+  readonly onSkillsUpdated?: (
+    response: EffectCodexSchema.V2SkillsListResponse,
+    cwd: string,
+  ) => Effect.Effect<void>;
+  /**
+   * Invoked when a live non-lockdown session reports `app/list/updated`, so
+   * cached Codex app inventory entries for this instance can be invalidated.
+   */
+  readonly onAppListUpdated?: () => Effect.Effect<void>;
+  /**
+   * Invoked when `noteExtensionsChanged` runs, so instance-level extension
+   * caches (such as Codex's app directory cache) are invalidated right away.
+   */
+  readonly onExtensionsChanged?: () => Effect.Effect<void>;
+  /** Debounce window for coalescing bursts of `skills/changed` notifications. */
+  readonly skillsChangedDebounce?: Duration.Input;
   /**
    * The usage limit this instance's account is stopped on, from the driver's
    * merged usage reading: Codex's usage-limit error doesn't carry its reset.
@@ -3305,10 +3327,88 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
       : undefined);
   const managedNativeEventLogger =
     options?.nativeEventLogger === undefined ? nativeEventLogger : undefined;
+  const adapterScope = yield* Effect.scope;
   const runtimeEventQueue = yield* Queue.unbounded<ProviderRuntimeEvent>();
   const sessions = new Map<ThreadId, CodexAdapterSessionContext>();
   /** Monotonic counter bumped when MCP servers or plugins change from Settings. */
   let extensionsGeneration = 0;
+  let adapterClosed = false;
+  let startingNonLockdownSessions = 0;
+  let skillsRefreshPending = false;
+  let skillsRefreshDeadlineMs = 0;
+  let skillsRefreshPreferredThreadId: ThreadId | undefined;
+  let skillsRefreshFiber: Fiber.Fiber<void, never> | undefined;
+  const skillsRefreshDebounceMs = Duration.toMillis(
+    Duration.fromInputUnsafe(options?.skillsChangedDebounce ?? Duration.millis(250)),
+  );
+  const pickActiveNonLockdownSession = (preferredThreadId: ThreadId | undefined) => {
+    if (preferredThreadId !== undefined) {
+      const preferred = sessions.get(preferredThreadId);
+      if (preferred && !preferred.stopped && !preferred.lockdown) {
+        return preferred;
+      }
+    }
+    for (const candidate of sessions.values()) {
+      if (!candidate.stopped && !candidate.lockdown) {
+        return candidate;
+      }
+    }
+    return undefined;
+  };
+  const scheduleSkillsRefresh = (
+    preferredThreadId: ThreadId | undefined,
+    requireActiveSession = false,
+  ) =>
+    Effect.gen(function* () {
+      const onSkillsUpdated = options?.onSkillsUpdated;
+      if (!onSkillsUpdated || adapterClosed) return;
+      if (preferredThreadId !== undefined) {
+        skillsRefreshPreferredThreadId = preferredThreadId;
+      }
+      if (
+        requireActiveSession &&
+        pickActiveNonLockdownSession(skillsRefreshPreferredThreadId) === undefined
+      ) {
+        return;
+      }
+      skillsRefreshPending = true;
+      skillsRefreshDeadlineMs = (yield* Clock.currentTimeMillis) + skillsRefreshDebounceMs;
+      if (skillsRefreshFiber !== undefined) return;
+      skillsRefreshFiber = yield* Effect.gen(function* () {
+        while (skillsRefreshPending && !adapterClosed) {
+          const remainingMs = skillsRefreshDeadlineMs - (yield* Clock.currentTimeMillis);
+          if (remainingMs > 0) {
+            yield* Effect.sleep(Duration.millis(remainingMs));
+            continue;
+          }
+          if (adapterClosed) return;
+          const target = pickActiveNonLockdownSession(skillsRefreshPreferredThreadId);
+          if (!target) {
+            // If a non-lockdown session is still finishing `runtime.start()`,
+            // leave `skillsRefreshPending` set so session registration retries it.
+            if (startingNonLockdownSessions === 0) {
+              skillsRefreshPending = false;
+            }
+            return;
+          }
+          skillsRefreshPending = false;
+          const cwd = process.cwd();
+          const response = yield* target.runtime
+            .listSkills({ cwds: [cwd], forceReload: true })
+            .pipe(Effect.option);
+          if (Option.isSome(response) && !adapterClosed) {
+            yield* onSkillsUpdated(response.value, cwd).pipe(Effect.ignoreCause({ log: true }));
+          }
+        }
+      }).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            skillsRefreshFiber = undefined;
+          }),
+        ),
+        Effect.forkIn(adapterScope),
+      );
+    });
   /** Each app-server it started, until proven gone (confirmThreadStopped). */
   const processes = yield* makeAgentProcessLedger();
   /**
@@ -3583,6 +3683,18 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               yield* options.releaseRealtimeAudio(event.threadId);
             }
             yield* writeNativeEvent(event);
+            if (event.method === "skills/changed") {
+              if (sideAnswer === undefined) {
+                yield* scheduleSkillsRefresh(input.threadId);
+              }
+              return;
+            }
+            if (event.method === "app/list/updated") {
+              if (sideAnswer === undefined && options?.onAppListUpdated) {
+                yield* options.onAppListUpdated().pipe(Effect.ignoreCause({ log: true }));
+              }
+              return;
+            }
             const warningText = plainWarningText(event);
             if (warningText !== undefined) {
               if (shownWarnings.has(warningText)) {
@@ -3681,43 +3793,67 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           }),
         ).pipe(Effect.forkDetach);
 
-        const started = yield* runtime.start().pipe(
-          Effect.mapError(
-            (cause) =>
-              new ProviderAdapterProcessError({
-                provider: PROVIDER,
-                threadId: input.threadId,
-                detail: cause.message,
-                cause,
-              }),
-          ),
-          Effect.onError(() =>
-            runtime.close.pipe(
-              Effect.andThen(Effect.ignore(Scope.close(sessionScope, Exit.void))),
-              Effect.andThen(Fiber.interrupt(eventFiber)),
-              Effect.ignore,
+        const isNonLockdownStart = sideAnswer === undefined;
+        if (isNonLockdownStart) {
+          startingNonLockdownSessions += 1;
+        }
+        const started = yield* Effect.gen(function* () {
+          const startedResult = yield* runtime.start().pipe(
+            Effect.mapError(
+              (cause) =>
+                new ProviderAdapterProcessError({
+                  provider: PROVIDER,
+                  threadId: input.threadId,
+                  detail: cause.message,
+                  cause,
+                }),
             ),
+            Effect.onError(() =>
+              runtime.close.pipe(
+                Effect.andThen(Effect.ignore(Scope.close(sessionScope, Exit.void))),
+                Effect.andThen(Fiber.interrupt(eventFiber)),
+                Effect.ignore,
+              ),
+            ),
+          );
+
+          sessions.set(input.threadId, {
+            threadId: input.threadId,
+            scope: sessionScope,
+            runtime,
+            eventFiber,
+            // Render the cross-driver handoff seed once at start; consumed on the
+            // first turn. Only honored when there is no native resume cursor.
+            pendingContextSeedText:
+              input.contextSeed !== undefined && !isCodexResumeCursorSchema(input.resumeCursor)
+                ? renderThreadContextSeed(input.contextSeed)
+                : undefined,
+            stopped: false,
+            lockdown: input.lockdown !== undefined,
+            extensionsGeneration: startedExtensionsGeneration,
+            turnProgress,
+            suggestions,
+          });
+          sessionScopeTransferred = true;
+          return startedResult;
+        }).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              if (isNonLockdownStart) {
+                startingNonLockdownSessions = Math.max(0, startingNonLockdownSessions - 1);
+                if (
+                  startingNonLockdownSessions === 0 &&
+                  pickActiveNonLockdownSession(undefined) === undefined
+                ) {
+                  skillsRefreshPending = false;
+                }
+              }
+            }),
           ),
         );
-
-        sessions.set(input.threadId, {
-          threadId: input.threadId,
-          scope: sessionScope,
-          runtime,
-          eventFiber,
-          // Render the cross-driver handoff seed once at start; consumed on the
-          // first turn. Only honored when there is no native resume cursor.
-          pendingContextSeedText:
-            input.contextSeed !== undefined && !isCodexResumeCursorSchema(input.resumeCursor)
-              ? renderThreadContextSeed(input.contextSeed)
-              : undefined,
-          stopped: false,
-          lockdown: input.lockdown !== undefined,
-          extensionsGeneration: startedExtensionsGeneration,
-          turnProgress,
-          suggestions,
-        });
-        sessionScopeTransferred = true;
+        if (isNonLockdownStart && skillsRefreshPending) {
+          yield* scheduleSkillsRefresh(input.threadId);
+        }
 
         return started;
       }),
@@ -4546,6 +4682,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         expectedTurnId: input.turnId,
         prompt: CODEX_SUGGESTION_PROMPT,
         ...(effort !== undefined ? { effort } : {}),
+        disableMcp: true,
       });
       const suggestion = codexSuggestionFromSample(sample.text);
       // Samples write no transcript, so their usage is only here.
@@ -4694,12 +4831,25 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     });
 
   const noteExtensionsChanged: NonNullable<CodexAdapterShape["noteExtensionsChanged"]> = () =>
-    Effect.sync(() => {
+    Effect.gen(function* () {
       extensionsGeneration += 1;
+      if (options?.onExtensionsChanged) {
+        yield* options.onExtensionsChanged().pipe(Effect.ignoreCause({ log: true }));
+      }
+      yield* scheduleSkillsRefresh(undefined, true);
     });
 
   yield* Effect.acquireRelease(Effect.void, () =>
-    stopAll().pipe(
+    Effect.gen(function* () {
+      adapterClosed = true;
+      skillsRefreshPending = false;
+      const pendingSkillsRefresh = skillsRefreshFiber;
+      skillsRefreshFiber = undefined;
+      if (pendingSkillsRefresh !== undefined) {
+        yield* Fiber.interrupt(pendingSkillsRefresh).pipe(Effect.ignore);
+      }
+    }).pipe(
+      Effect.andThen(stopAll()),
       Effect.andThen(Queue.shutdown(runtimeEventQueue)),
       Effect.andThen(managedNativeEventLogger?.close() ?? Effect.void),
       Effect.ignore,
