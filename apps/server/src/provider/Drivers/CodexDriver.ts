@@ -57,7 +57,9 @@ import {
   consumeCodexRateLimitResetCredit,
   makePendingCodexProvider,
   mergeCodexAccountUsageRateLimits,
+  parseCodexSkillsListResponse,
 } from "../Layers/CodexProvider.ts";
+import { invalidateCodexAppsCacheForInstance } from "../providerExtensions.ts";
 import { ProviderEventLoggers } from "../Layers/ProviderEventLoggers.ts";
 import { makeLaunchGate } from "../managedRuntime/LaunchGate.ts";
 import { makeCodexWorkspaceSwitchFlows } from "./CodexWorkspaceSwitch.ts";
@@ -279,10 +281,17 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv> = {
         initialSnapshot: (settings) =>
           makePendingCodexProvider(settings, processEnv).pipe(Effect.map(stampIdentity)),
         checkProvider,
-        enrichSnapshot: ({ snapshot, publishSnapshot }) =>
+        // Only the advisory is this enrichment's to write. Account usage and
+        // live skills may have been patched since it started from `snapshot`.
+        enrichSnapshot: ({ snapshot, updateSnapshot }) =>
           enrichProviderSnapshotWithVersionAdvisory(snapshot, maintenanceCapabilities).pipe(
             Effect.provideService(HttpClient.HttpClient, httpClient),
-            Effect.flatMap((enrichedSnapshot) => publishSnapshot(enrichedSnapshot)),
+            Effect.flatMap(({ versionAdvisory }) =>
+              updateSnapshot((current) => {
+                const { versionAdvisory: _previousAdvisory, ...rest } = current;
+                return versionAdvisory !== undefined ? { ...rest, versionAdvisory } : rest;
+              }),
+            ),
           ),
         refreshInterval: SNAPSHOT_REFRESH_INTERVAL,
         shouldScheduleRefresh: (settings) => settings.enabled,
@@ -306,6 +315,9 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv> = {
       // periodic `account/rateLimits/read` probe.
       // Held by every Codex chat of this instance; a workspace switch closes it.
       const launchGate = makeLaunchGate();
+      const invalidateAppsCache = Effect.sync(() =>
+        invalidateCodexAppsCacheForInstance(instanceId),
+      );
       const adapter = yield* makeCodexAdapter(effectiveConfig, {
         instanceId,
         environment: processEnv,
@@ -361,6 +373,14 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv> = {
               return accountUsage ? { ...current, accountUsage } : null;
             });
           }),
+        onSkillsUpdated: (skillsResponse, cwd) =>
+          snapshot.patchSnapshot((current) => {
+            if (current.status !== "ready") return null;
+            const skills = parseCodexSkillsListResponse(skillsResponse, cwd);
+            return { ...current, skills: [...skills] };
+          }),
+        onAppListUpdated: () => invalidateAppsCache,
+        onExtensionsChanged: () => invalidateAppsCache,
       });
 
       return {

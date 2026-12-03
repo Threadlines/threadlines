@@ -396,7 +396,13 @@ export interface CodexSessionRuntimeShape {
     readonly expectedTurnId: string;
     readonly prompt: string;
     readonly effort?: string | undefined;
+    readonly disableMcp?: boolean | undefined;
   }) => Effect.Effect<EffectCodexSchema.V2ThreadSampleResponse, CodexSessionRuntimeError>;
+  /** Lists Codex skills from this live app-server process without spawning a probe. */
+  readonly listSkills: (input: {
+    readonly cwds: ReadonlyArray<string>;
+    readonly forceReload?: boolean | undefined;
+  }) => Effect.Effect<EffectCodexSchema.V2SkillsListResponse, CodexSessionRuntimeError>;
   /**
    * MCP Apps (docs/mcp-apps.md), through this thread's MCP servers with no
    * model turn: a server's `ui://` resource, a tool call (no approval prompt;
@@ -1524,6 +1530,7 @@ function readNotificationThreadId(notification: CodexServerNotification): string
     case "thread/deleted":
     case "thread/unarchived":
     case "thread/closed":
+    case "thread/reverted":
     case "thread/name/updated":
     case "thread/settings/updated":
     case "thread/tokenUsage/updated":
@@ -1531,6 +1538,8 @@ function readNotificationThreadId(notification: CodexServerNotification): string
     case "thread/goal/cleared":
     case "turn/started":
     case "model/safetyBuffering/updated":
+    case "modelProvider/authRecoveryStarted":
+    case "modelProvider/authRecoveryCompleted":
     case "hook/started":
     case "turn/completed":
     case "hook/completed":
@@ -1539,6 +1548,7 @@ function readNotificationThreadId(notification: CodexServerNotification): string
     case "item/started":
     case "item/autoApprovalReview/started":
     case "item/autoApprovalReview/completed":
+    case "autoApprovalReview/strictReviewRequired":
     case "item/completed":
     case "rawResponseItem/completed":
     case "item/agentMessage/delta":
@@ -1605,6 +1615,9 @@ function readRouteFields(notification: CodexServerNotification): {
     case "turn/diff/updated":
     case "turn/plan/updated":
     case "model/safetyBuffering/updated":
+    case "modelProvider/authRecoveryStarted":
+    case "modelProvider/authRecoveryCompleted":
+    case "autoApprovalReview/strictReviewRequired":
       return {
         turnId: TurnId.make(notification.params.turnId),
         itemId: undefined,
@@ -3408,6 +3421,7 @@ const makeCodexSessionRuntimeIn = (
                 expectedTurnId: input.expectedTurnId,
                 prompt: input.prompt,
                 ...(input.effort ? { effort: input.effort } : {}),
+                ...(input.disableMcp !== undefined ? { disableMcp: input.disableMcp } : {}),
                 interruptOnCancel: true,
               },
               {
@@ -3426,6 +3440,14 @@ const makeCodexSessionRuntimeIn = (
             ),
           );
         }),
+      listSkills: (input) =>
+        withCodexRequestTimeout(
+          "list Codex skills",
+          client.request("skills/list", {
+            cwds: input.cwds,
+            ...(input.forceReload !== undefined ? { forceReload: input.forceReload } : {}),
+          }),
+        ),
       readMcpResource: (input) =>
         Effect.gen(function* () {
           const providerThreadId = yield* readProviderThreadId;

@@ -45,6 +45,7 @@ import {
   parseClaudePluginList,
   getProviderExtensionOperationStatus,
   invalidateCodexAppsCache,
+  invalidateCodexAppsCacheForInstance,
   readProviderInstructionFiles,
   readProviderExtensionsInventory,
   readProviderExtensionSkill,
@@ -1899,6 +1900,79 @@ Per-component (rounded)
       );
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, spawnerLayer)));
   });
+
+  it.effect(
+    "invalidateCodexAppsCacheForInstance isolates env-configured instances and prevents stale in-flight writes",
+    () => {
+      let peerCalls = 0;
+      let invalidateOnCall = false;
+      const peer = makeCodexAppServerPeer({
+        ...codexInventoryPeerHandlers,
+        "app/list": () => {
+          peerCalls += 1;
+          if (invalidateOnCall) {
+            invalidateOnCall = false;
+            invalidateCodexAppsCacheForInstance(ProviderInstanceId.make("codex"));
+          }
+          return {
+            data: [{ id: `connector-${peerCalls}`, name: `App ${peerCalls}`, isAccessible: true }],
+          };
+        },
+      });
+      const spawnerLayer = Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, peer.spawner);
+      const settingsWithTwoCodexInstances = makeSettings({
+        providerInstances: {
+          codex: {
+            driver: ProviderDriverKind.make("codex"),
+            enabled: true,
+            environment: [{ name: "CODEX_HOME", value: "/tmp/codex-env-a", sensitive: false }],
+            config: {
+              binaryPath: "codex",
+            },
+          },
+          "codex-work": {
+            driver: ProviderDriverKind.make("codex"),
+            enabled: true,
+            environment: [{ name: "CODEX_HOME", value: "/tmp/codex-env-b", sensitive: false }],
+            config: {
+              binaryPath: "codex",
+            },
+          },
+        },
+      });
+
+      return Effect.gen(function* () {
+        invalidateCodexAppsCache();
+        const request = { cwd: process.cwd(), includeMcpServers: false, includeApps: true };
+        yield* readProviderExtensionsInventory({
+          request,
+          settings: settingsWithTwoCodexInstances,
+          providers: [],
+        });
+        assert.equal(peerCalls, 2);
+
+        // Invalidate only `codex`; `codex-work` remains cached even though neither sets config.homePath.
+        invalidateCodexAppsCacheForInstance(ProviderInstanceId.make("codex"));
+        // Simulate another invalidation arriving while the refreshed `app/list` is still in flight.
+        invalidateOnCall = true;
+
+        yield* readProviderExtensionsInventory({
+          request,
+          settings: settingsWithTwoCodexInstances,
+          providers: [],
+        });
+        assert.equal(peerCalls, 3);
+
+        // Because the in-flight read was invalidated before finishing, it did not repopulate the cache.
+        yield* readProviderExtensionsInventory({
+          request,
+          settings: settingsWithTwoCodexInstances,
+          providers: [],
+        });
+        assert.equal(peerCalls, 4);
+      }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, spawnerLayer)));
+    },
+  );
 
   it.effect("falls back to the last loaded apps when a refresh times out", () => {
     const appListHandlers = {
