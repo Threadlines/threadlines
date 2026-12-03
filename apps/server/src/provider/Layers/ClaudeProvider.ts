@@ -1531,6 +1531,7 @@ const withQuietClaudeSession = <A>(
           abortController: abort,
           settingSources: [...options.settingSources],
           mcpServers: {},
+          mcpServersDelivery: "argv",
           strictMcpConfig: true,
           allowedTools: [],
           // Named so the session never picks up a settings `defaultMode` (the
