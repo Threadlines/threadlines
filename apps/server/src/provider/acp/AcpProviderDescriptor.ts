@@ -738,7 +738,8 @@ export interface AcpProviderDescriptor<Settings extends AcpProviderSettings> {
       setup:
         | EffectAcpSchema.NewSessionResponse
         | EffectAcpSchema.LoadSessionResponse
-        | EffectAcpSchema.ResumeSessionResponse,
+        | EffectAcpSchema.ResumeSessionResponse
+        | EffectAcpSchema.ForkSessionResponse,
     ) => number | undefined;
   };
   /**

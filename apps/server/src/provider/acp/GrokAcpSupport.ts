@@ -727,7 +727,7 @@ export const GROK_ACP_DESCRIPTOR: AcpProviderDescriptor<GrokSettings> = {
         : undefined;
     },
     windowTokens: (setup) => {
-      const models = setup.models;
+      const models = "models" in setup ? setup.models : undefined;
       const current = models?.availableModels.find(
         (model) => model.modelId === models.currentModelId,
       );

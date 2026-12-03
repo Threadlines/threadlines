@@ -851,7 +851,39 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           ? forgetConversation(canonicalEvent.threadId, {
               onlySession: canonicalEvent.payload.conversationLost.sessionCreatedAt,
             })
-          : Effect.void,
+          : canonicalEvent.type === "turn.started" &&
+              parseSessionKey(canonicalEvent.threadId).kind !== "side" &&
+              canonicalEvent.providerRefs?.providerThreadId === undefined
+            ? Effect.gen(function* () {
+                // Agent-initiated turns (e.g. Antigravity background wakeups) append to the
+                // session's turn history outside `sendTurn`; persist the updated cursor right
+                // away so an unclean restart cannot leave a stale fork boundary on disk.
+                const adapter = yield* registry.getByInstance(source.instanceId);
+                const live = (yield* adapter.listSessions()).find(
+                  (session) => session.threadId === canonicalEvent.threadId,
+                );
+                if (live?.resumeCursor === undefined) return;
+                const existing = Option.getOrUndefined(
+                  yield* directory.getBinding(canonicalEvent.threadId),
+                );
+                if (
+                  existing === undefined ||
+                  existing.providerInstanceId !== source.instanceId ||
+                  readPersistedHistoryOwed(existing.runtimePayload)
+                ) {
+                  return;
+                }
+                if (JSON.stringify(existing.resumeCursor) === JSON.stringify(live.resumeCursor)) {
+                  return;
+                }
+                yield* directory.upsert({
+                  threadId: canonicalEvent.threadId,
+                  provider: source.provider,
+                  providerInstanceId: source.instanceId,
+                  resumeCursor: live.resumeCursor,
+                });
+              }).pipe(Effect.ignore)
+            : Effect.void,
       ),
       Effect.flatMap((canonicalEvent) =>
         increment(providerRuntimeEventsTotal, {
@@ -1557,7 +1589,39 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
       const startBeganNanos = yield* Clock.monotonicTimeNanos;
       // The cursor the adapter gets is the one decided above, never the
       // caller's as given: a forgotten conversation's must not get through.
-      const { resumeCursor: _requestedCursor, ...startInput } = input;
+      const { resumeCursor: _requestedCursor, ...rawStartInput } = input;
+      // Attach the source binding's persisted ACP resume cursor on native forks so
+      // ACP adapters can verify turn boundaries even after a server restart. Always
+      // strip any caller-supplied cursor and derive it from the persisted binding
+      // so stale cursors or `historyOwed` bindings cannot slip through.
+      let forkFromWithCursor = rawStartInput.forkFrom;
+      if (forkFromWithCursor !== undefined) {
+        const { sourceResumeCursor: _ignoredSourceCursor, ...cleanForkFrom } = forkFromWithCursor;
+        const sourceSessionId = cleanForkFrom.providerThreadId;
+        const bindings = yield* directory.listBindings().pipe(Effect.orElseSucceed(() => []));
+        const matchedSource = bindings.find((binding) => {
+          if (binding.providerInstanceId !== resolvedInstanceId) return false;
+          if (readPersistedHistoryOwed(binding.runtimePayload)) return false;
+          const cursor = binding.resumeCursor as { readonly sessionId?: unknown } | null;
+          return (
+            cursor !== null &&
+            typeof cursor === "object" &&
+            !Array.isArray(cursor) &&
+            cursor.sessionId === sourceSessionId
+          );
+        });
+        forkFromWithCursor =
+          matchedSource !== undefined && matchedSource.resumeCursor !== null
+            ? {
+                ...cleanForkFrom,
+                sourceResumeCursor: matchedSource.resumeCursor,
+              }
+            : cleanForkFrom;
+      }
+      const startInput =
+        forkFromWithCursor !== undefined
+          ? { ...rawStartInput, forkFrom: forkFromWithCursor }
+          : rawStartInput;
       const inFlightHandoff = {
         fromInstanceId: persistedBinding?.providerInstanceId,
         toInstanceId: resolvedInstanceId,
