@@ -302,6 +302,7 @@ While this computer is asleep or Threadlines is closed, assistants are told it's
       "rate limit",
       "continue at reset",
       "workspace",
+      "team",
       "chatgpt",
       "gateway",
       "model provider",
@@ -324,6 +325,8 @@ An agent's row that says Can't start means its program is on this computer but f
 A Claude sign-in made with Claude's own sign-in (not an API key or a long-lived token) ends on a date that renewing doesn't move: up to 3 days before the date Claude saved. From 10 days before, the Claude row in Settings and the notice above the message box say when, with Sign in again; signing in again sets a new date. The notice's X hides it until the next sign-in.
 
 When a Codex ChatGPT sign-in belongs to more than one workspace (a personal one and a company's, say), the Codex row shows the one in use, and its Account & Sign-in has Workspace: pick another and Switch. Switching first stops that Codex's running chats and holds new ones until it's done. A workspace behind company sign-on opens a sign-in page; Cancel keeps the current workspace. A chat whose data the old workspace keeps in another region may not continue after a switch; start a new thread for it. It needs Codex 0.167 or later.
+
+When a Cursor sign-in belongs to more than one team, the Cursor row shows the active team, and Account & Sign-in has Workspace to switch teams. Switching stops running Cursor chats, holds new ones until the switch finishes, and refreshes the team's available models. It needs a Cursor Agent CLI with \`cursor-agent team\` support (2026.12.02 or later).
 
 When Codex's own config points it at a gateway or another model provider instead of OpenAI, the Codex row says Runs on and the provider's name, and Account & Sign-in has a Model provider line. Threadlines only shows it; change it in Codex's config. A ChatGPT sign-in beside it keeps its email, workspace and Sign out. The model Codex's config names is in the model picker and is the default for new threads, and titles and commit messages written by Codex go through the gateway too. A Codex agent answering on the side in a room still runs on OpenAI. It needs Codex 0.168 or later.
 

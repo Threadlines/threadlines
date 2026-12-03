@@ -18,6 +18,7 @@ import {
   ProviderDriverKind,
   type ServerProviderAuth,
   type ServerProviderState,
+  type ServerProviderWorkspace,
 } from "@threadlines/contracts";
 import { hideWindowsConsole } from "@threadlines/shared/childProcess";
 import {
@@ -73,6 +74,8 @@ export const CURSOR_DRIVER_KIND = ProviderDriverKind.make("cursor");
 const CURSOR_PARAMETERIZED_MODEL_PICKER_MIN_VERSION_DATE = 2026_04_08;
 /** Timeout for `cursor-agent about` — it's slower than a simple `--version` probe. */
 const ABOUT_TIMEOUT_MS = 8_000;
+/** Timeout for `cursor-agent team list --format json` (fails soft when unavailable or slow). */
+const TEAM_LIST_TIMEOUT_MS = 5_000;
 const CURSOR_SHELL_INSTALL = {
   executable: "bash",
   args: ["-c", "curl https://cursor.com/install -fsS | bash"],
@@ -88,6 +91,13 @@ export const CURSOR_PARAMETERIZED_MODEL_PICKER_CAPABILITIES = {
 
 type CursorSpawnSettings = Pick<CursorSettings, "apiEndpoint" | "binaryPath">;
 
+export function buildCursorCliEndpointArgs(
+  cursorSettings: Pick<CursorSettings, "apiEndpoint"> | null | undefined,
+): ReadonlyArray<string> {
+  const endpoint = cursorSettings?.apiEndpoint?.trim();
+  return endpoint && endpoint.length > 0 ? ["-e", endpoint] : [];
+}
+
 export function buildCursorAcpSpawnInput(
   cursorSettings: CursorSpawnSettings | null | undefined,
   cwd: string,
@@ -95,10 +105,7 @@ export function buildCursorAcpSpawnInput(
 ): AcpSpawnInput {
   return {
     command: cursorSettings?.binaryPath || "cursor-agent",
-    args: [
-      ...(cursorSettings?.apiEndpoint ? (["-e", cursorSettings.apiEndpoint] as const) : []),
-      "acp",
-    ],
+    args: [...buildCursorCliEndpointArgs(cursorSettings), "acp"],
     cwd,
     ...(environment ? { env: environment } : {}),
   };
@@ -461,10 +468,10 @@ export const CURSOR_MODEL_OPTION_MAPPING: AcpModelOptionMapping = {
 
 // ── `cursor-agent about` probe ───────────────────────────────────────────────
 
-/** Strip ANSI escape sequences so we can parse plain key-value lines. */
-function stripAnsi(text: string): string {
+/** Strip ANSI CSI (including private modes like cursor hide) and OSC escape sequences. */
+export function stripCursorAnsi(text: string): string {
   // eslint-disable-next-line no-control-regex
-  return text.replace(/\x1b\[[0-9;]*[A-Za-z]|\x1b\].*?\x07/g, "");
+  return text.replace(/\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "");
 }
 
 /**
@@ -676,7 +683,7 @@ export function parseCursorAboutOutput(result: CommandResult): CursorAboutResult
     };
   }
 
-  const plain = stripAnsi(combined);
+  const plain = stripCursorAnsi(combined);
   const version = extractAboutField(plain, "CLI Version") ?? null;
   const userEmail = extractAboutField(plain, "User Email");
 
@@ -722,6 +729,118 @@ export function getCursorParameterizedModelPickerUnsupportedMessage(input: {
   return `Cursor Agent CLI ${input.version} is too old for Threadlines. Run \`cursor-agent update\` to get 2026.04.08 or newer.`;
 }
 
+/**
+ * Per-instance memory of Cursor teams so transient `team list` failures keep
+ * showing the last known teams for the same account, and older CLIs without
+ * `team` are not re-probed until the binary version changes.
+ */
+export interface CursorTeamMemory {
+  last?:
+    | {
+        readonly email: string;
+        readonly endpoint: string;
+        readonly workspaces: ReadonlyArray<ServerProviderWorkspace>;
+      }
+    | undefined;
+  unsupportedForVersion?: string | undefined;
+  /** Incremented on team switches so an older in-flight probe cannot write stale teams back. */
+  generation?: number | undefined;
+}
+
+export function invalidateCursorTeamMemory(memory: CursorTeamMemory): void {
+  memory.last = undefined;
+  memory.generation = (memory.generation ?? 0) + 1;
+}
+
+export type CursorTeamListResult =
+  | { readonly kind: "ok"; readonly workspaces: ReadonlyArray<ServerProviderWorkspace> }
+  | { readonly kind: "unsupported" }
+  | { readonly kind: "error" };
+
+function isCursorTeamCommandUnsupported(result: CommandResult): boolean {
+  const lowerOutput = stripCursorAnsi(`${result.stdout}\n${result.stderr}`).toLowerCase();
+  return (
+    lowerOutput.includes("unknown command") ||
+    lowerOutput.includes("unrecognized command") ||
+    lowerOutput.includes("unexpected argument") ||
+    lowerOutput.includes("unknown option '--format'") ||
+    lowerOutput.includes("unrecognized option '--format'") ||
+    lowerOutput.includes("unknown argument '--format'")
+  );
+}
+
+/**
+ * Parse `cursor-agent team list --format json`. Excludes non-selectable teams
+ * unless one is currently active (so a user on an expired team can still switch
+ * to a selectable one).
+ */
+export function parseCursorTeamListOutput(result: CommandResult): CursorTeamListResult {
+  if (result.code !== 0) {
+    return isCursorTeamCommandUnsupported(result) ? { kind: "unsupported" } : { kind: "error" };
+  }
+
+  const trimmed = stripCursorAnsi(result.stdout).trim();
+  if (!trimmed.startsWith("{")) {
+    return isCursorTeamCommandUnsupported(result) ? { kind: "unsupported" } : { kind: "error" };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return { kind: "error" };
+  }
+
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { kind: "error" };
+  }
+  const rawTeams = (parsed as { readonly teams?: unknown }).teams;
+  if (!Array.isArray(rawTeams)) {
+    return { kind: "error" };
+  }
+
+  const seenIds = new Set<string>();
+  const workspaces: Array<ServerProviderWorkspace> = [];
+  for (const entry of rawTeams) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      continue;
+    }
+    const record = entry as {
+      readonly id?: unknown;
+      readonly name?: unknown;
+      readonly isActive?: unknown;
+      readonly isSelectable?: unknown;
+    };
+    const id =
+      typeof record.id === "number" && Number.isFinite(record.id)
+        ? String(record.id)
+        : typeof record.id === "string" && record.id.trim().length > 0
+          ? record.id.trim()
+          : undefined;
+    if (!id || seenIds.has(id)) {
+      continue;
+    }
+    const isActive = record.isActive === true;
+    const isSelectable = record.isSelectable !== false;
+    if (!isSelectable && !isActive) {
+      continue;
+    }
+    seenIds.add(id);
+    const name =
+      typeof record.name === "string" && record.name.trim().length > 0
+        ? record.name.trim()
+        : undefined;
+    workspaces.push({
+      id,
+      ...(name ? { name } : {}),
+      kind: "team",
+      current: isActive,
+    });
+  }
+
+  return { kind: "ok", workspaces };
+}
+
 const runCursorCommand = (
   cursorSettings: CursorSettings,
   args: ReadonlyArray<string>,
@@ -733,28 +852,100 @@ const runCursorCommand = (
     ChildProcess.make(
       plan.command,
       [...plan.args],
-      hideWindowsConsole({ ...plan.options, env: environment }),
+      hideWindowsConsole({ ...plan.options, env: environment, stdin: "ignore" }),
     ),
   );
 };
 
 const runCursorAboutCommand = (cursorSettings: CursorSettings, environment: NodeJS.ProcessEnv) =>
   Effect.gen(function* () {
+    const endpointArgs = buildCursorCliEndpointArgs(cursorSettings);
     const jsonResult = yield* runCursorCommand(
       cursorSettings,
-      ["about", "--format", "json"],
+      [...endpointArgs, "about", "--format", "json"],
       environment,
     );
     if (!isCursorAboutJsonFormatUnsupported(jsonResult)) {
       return jsonResult;
     }
-    return yield* runCursorCommand(cursorSettings, ["about"], environment);
+    return yield* runCursorCommand(cursorSettings, [...endpointArgs, "about"], environment);
   });
 
-/** Single `cursor-agent about` probe: version + auth, then the minimum-version gate. */
+const probeCursorTeams = Effect.fn("probeCursorTeams")(function* (
+  cursorSettings: CursorSettings,
+  environment: NodeJS.ProcessEnv,
+  input: {
+    readonly version: string | null;
+    readonly email: string;
+    readonly teamMemory?: CursorTeamMemory | undefined;
+  },
+): Effect.fn.Return<
+  ReadonlyArray<ServerProviderWorkspace> | undefined,
+  never,
+  ChildProcessSpawner.ChildProcessSpawner
+> {
+  const { teamMemory } = input;
+  const endpoint = cursorSettings.apiEndpoint?.trim() ?? "";
+  const startGeneration = teamMemory?.generation ?? 0;
+  const isCurrentGeneration = () => (teamMemory?.generation ?? 0) === startGeneration;
+
+  if (input.version && teamMemory?.unsupportedForVersion === input.version) {
+    teamMemory.last = undefined;
+    return undefined;
+  }
+
+  const teamProbe = yield* runCursorCommand(
+    cursorSettings,
+    [...buildCursorCliEndpointArgs(cursorSettings), "team", "list", "--format", "json"],
+    environment,
+  ).pipe(Effect.timeoutOption(TEAM_LIST_TIMEOUT_MS), Effect.result);
+
+  if (teamMemory && !isCurrentGeneration()) {
+    // A team switch invalidated memory while this probe was in flight; discard stale output.
+    return undefined;
+  }
+
+  if (Result.isSuccess(teamProbe) && Option.isSome(teamProbe.success)) {
+    const parsedTeams = parseCursorTeamListOutput(teamProbe.success.value);
+    if (parsedTeams.kind === "ok") {
+      if (teamMemory) {
+        teamMemory.unsupportedForVersion = undefined;
+        teamMemory.last =
+          parsedTeams.workspaces.length > 0
+            ? { email: input.email, endpoint, workspaces: parsedTeams.workspaces }
+            : undefined;
+      }
+      return parsedTeams.workspaces.length > 0 ? parsedTeams.workspaces : undefined;
+    }
+    if (parsedTeams.kind === "unsupported") {
+      if (teamMemory) {
+        teamMemory.last = undefined;
+        if (input.version) {
+          teamMemory.unsupportedForVersion = input.version;
+        }
+      }
+      return undefined;
+    }
+  }
+
+  if (
+    teamMemory?.last &&
+    teamMemory.last.email === input.email &&
+    teamMemory.last.endpoint === endpoint
+  ) {
+    return teamMemory.last.workspaces;
+  }
+  if (teamMemory) {
+    teamMemory.last = undefined;
+  }
+  return undefined;
+});
+
+/** Single `cursor-agent about` probe: version + auth, minimum-version gate, and teams. */
 export const probeCursor = Effect.fn("probeCursor")(function* (
   cursorSettings: CursorSettings,
   environment: NodeJS.ProcessEnv,
+  teamMemory?: CursorTeamMemory,
 ): Effect.fn.Return<AcpProviderProbeOutcome, never, ChildProcessSpawner.ChildProcessSpawner> {
   const aboutProbe = yield* runCursorAboutCommand(cursorSettings, environment).pipe(
     Effect.timeoutOption(ABOUT_TIMEOUT_MS),
@@ -809,6 +1000,9 @@ export const probeCursor = Effect.fn("probeCursor")(function* (
     version: parsed.version,
   });
   if (unsupportedMessage) {
+    if (teamMemory && parsed.auth.status === "unauthenticated") {
+      teamMemory.last = undefined;
+    }
     return {
       installed: true,
       version: parsed.version,
@@ -823,11 +1017,25 @@ export const probeCursor = Effect.fn("probeCursor")(function* (
     };
   }
 
+  let auth = parsed.auth;
+  if (parsed.auth.status === "authenticated") {
+    const workspaces = yield* probeCursorTeams(cursorSettings, environment, {
+      version: parsed.version,
+      email: parsed.auth.email ?? "",
+      teamMemory,
+    });
+    if (workspaces && workspaces.length > 0) {
+      auth = { ...parsed.auth, workspaces };
+    }
+  } else if (teamMemory && parsed.auth.status === "unauthenticated") {
+    teamMemory.last = undefined;
+  }
+
   return {
     installed: true,
     version: parsed.version,
     status: parsed.status,
-    auth: parsed.auth,
+    auth,
     ...(parsed.message ? { message: parsed.message } : {}),
     ...(latestVersion ? { latestVersion } : {}),
   };
@@ -835,97 +1043,104 @@ export const probeCursor = Effect.fn("probeCursor")(function* (
 
 // ── Descriptor ────────────────────────────────────────────────────────
 
-export const CURSOR_ACP_DESCRIPTOR: AcpProviderDescriptor<CursorSettings> = {
-  driverKind: CURSOR_DRIVER_KIND,
-  presentation: {
-    displayName: "Cursor",
-    planUpgradeUrl: "https://cursor.com/settings",
-    showInteractionModeToggle: true,
-  },
-  settingsSchema: CursorSettings,
-  defaultSettings: () => decodeCursorSettings({}),
-  maintenance: makeProviderMaintenanceCapabilities({
-    provider: CURSOR_DRIVER_KIND,
-    packageName: null,
-    updateExecutable: "cursor-agent",
-    updateArgs: ["update"],
-    updateLockKey: "cursor-agent",
-  }),
-  // https://docs.grok.com/build/overview#install (cursor.com/docs/cli/installation redirects here; cursor.com/install still installs cursor-agent)
-  install: {
-    darwin: CURSOR_SHELL_INSTALL,
-    linux: CURSOR_SHELL_INSTALL,
-    win32: {
-      executable: "powershell.exe",
-      args: ["-NoProfile", "-Command", "irm 'https://cursor.com/install?win32=true' | iex"],
-      lockKey: "cursor-agent",
-      displayCommand: "irm 'https://cursor.com/install?win32=true' | iex",
+export function makeCursorAcpDescriptor(options?: {
+  readonly teamMemory?: CursorTeamMemory;
+}): AcpProviderDescriptor<CursorSettings> {
+  return {
+    driverKind: CURSOR_DRIVER_KIND,
+    presentation: {
+      displayName: "Cursor",
+      planUpgradeUrl: "https://cursor.com/settings",
+      showInteractionModeToggle: true,
     },
-  },
-  // Cursor's installer links both names into ~/.local/bin (seen on macOS;
-  // the Windows location is not known here).
-  installerBinaries: (env, platform) =>
-    platform === "win32" || !env.HOME
-      ? []
-      : ["cursor-agent", "agent"].map((name) => `${env.HOME}/.local/bin/${name}`),
-  spawn: buildCursorAcpSpawnInput,
-  authMethodId: "cursor_login",
-  clientCapabilities: CURSOR_PARAMETERIZED_MODEL_PICKER_CAPABILITIES,
-  notInstalledMessage: "Cursor Agent CLI (`cursor-agent`) is not installed or not on PATH.",
-  probe: probeCursor,
-  modelOptions: CURSOR_MODEL_OPTION_MAPPING,
-  modelCapabilitiesVaryByModel: true,
-  listModelOptions: listCursorModelOptions,
-  resolveModelId: resolveCursorAcpBaseModelId,
-  // Run throwaway text generation in an empty directory so workspace rules,
-  // hooks, and MCP configs stay out of title/branch/commit prompts.
-  isolateTextGeneration: true,
-  standbyWarmUp: true,
-  extensions: {
-    source: "acp.cursor.extension",
-    register: (context) =>
-      Effect.gen(function* () {
-        yield* context.acp.handleExtRequest(
-          "cursor/ask_question",
-          CursorAskQuestionRequest,
-          (params) =>
-            Effect.gen(function* () {
-              yield* context.logNative("cursor/ask_question", params);
-              const answers = yield* context.requestUserInput({
-                method: "cursor/ask_question",
-                payload: params,
-                questions: extractAskQuestions(params),
-              });
-              return { answers };
-            }),
-        );
-        yield* context.acp.handleExtRequest(
-          "cursor/create_plan",
-          CursorCreatePlanRequest,
-          (params) =>
-            Effect.gen(function* () {
-              yield* context.logNative("cursor/create_plan", params);
-              yield* context.emitProposedPlan({
-                method: "cursor/create_plan",
-                payload: params,
-                planMarkdown: extractPlanMarkdown(params),
-              });
-              return { accepted: true } as const;
-            }),
-        );
-        yield* context.acp.handleExtNotification(
-          "cursor/update_todos",
-          CursorUpdateTodosRequest,
-          (params) =>
-            Effect.gen(function* () {
-              yield* context.logNative("cursor/update_todos", params);
-              yield* context.emitPlanUpdate({
-                method: "cursor/update_todos",
-                payload: params,
-                plan: extractTodosAsPlan(params),
-              });
-            }),
-        );
-      }),
-  },
-};
+    settingsSchema: CursorSettings,
+    defaultSettings: () => decodeCursorSettings({}),
+    maintenance: makeProviderMaintenanceCapabilities({
+      provider: CURSOR_DRIVER_KIND,
+      packageName: null,
+      updateExecutable: "cursor-agent",
+      updateArgs: ["update"],
+      updateLockKey: "cursor-agent",
+    }),
+    // https://docs.grok.com/build/overview#install (cursor.com/docs/cli/installation redirects here; cursor.com/install still installs cursor-agent)
+    install: {
+      darwin: CURSOR_SHELL_INSTALL,
+      linux: CURSOR_SHELL_INSTALL,
+      win32: {
+        executable: "powershell.exe",
+        args: ["-NoProfile", "-Command", "irm 'https://cursor.com/install?win32=true' | iex"],
+        lockKey: "cursor-agent",
+        displayCommand: "irm 'https://cursor.com/install?win32=true' | iex",
+      },
+    },
+    // Cursor's installer links both names into ~/.local/bin (seen on macOS;
+    // the Windows location is not known here).
+    installerBinaries: (env, platform) =>
+      platform === "win32" || !env.HOME
+        ? []
+        : ["cursor-agent", "agent"].map((name) => `${env.HOME}/.local/bin/${name}`),
+    spawn: buildCursorAcpSpawnInput,
+    authMethodId: "cursor_login",
+    clientCapabilities: CURSOR_PARAMETERIZED_MODEL_PICKER_CAPABILITIES,
+    notInstalledMessage: "Cursor Agent CLI (`cursor-agent`) is not installed or not on PATH.",
+    probe: (settings, environment) => probeCursor(settings, environment, options?.teamMemory),
+    modelOptions: CURSOR_MODEL_OPTION_MAPPING,
+    modelCapabilitiesVaryByModel: true,
+    listModelOptions: listCursorModelOptions,
+    resolveModelId: resolveCursorAcpBaseModelId,
+    // Run throwaway text generation in an empty directory so workspace rules,
+    // hooks, and MCP configs stay out of title/branch/commit prompts.
+    isolateTextGeneration: true,
+    standbyWarmUp: true,
+    extensions: {
+      source: "acp.cursor.extension",
+      register: (context) =>
+        Effect.gen(function* () {
+          yield* context.acp.handleExtRequest(
+            "cursor/ask_question",
+            CursorAskQuestionRequest,
+            (params) =>
+              Effect.gen(function* () {
+                yield* context.logNative("cursor/ask_question", params);
+                const answers = yield* context.requestUserInput({
+                  method: "cursor/ask_question",
+                  payload: params,
+                  questions: extractAskQuestions(params),
+                });
+                return { answers };
+              }),
+          );
+          yield* context.acp.handleExtRequest(
+            "cursor/create_plan",
+            CursorCreatePlanRequest,
+            (params) =>
+              Effect.gen(function* () {
+                yield* context.logNative("cursor/create_plan", params);
+                yield* context.emitProposedPlan({
+                  method: "cursor/create_plan",
+                  payload: params,
+                  planMarkdown: extractPlanMarkdown(params),
+                });
+                return { accepted: true } as const;
+              }),
+          );
+          yield* context.acp.handleExtNotification(
+            "cursor/update_todos",
+            CursorUpdateTodosRequest,
+            (params) =>
+              Effect.gen(function* () {
+                yield* context.logNative("cursor/update_todos", params);
+                yield* context.emitPlanUpdate({
+                  method: "cursor/update_todos",
+                  payload: params,
+                  plan: extractTodosAsPlan(params),
+                });
+              }),
+          );
+        }),
+    },
+  };
+}
+
+export const CURSOR_ACP_DESCRIPTOR: AcpProviderDescriptor<CursorSettings> =
+  makeCursorAcpDescriptor();
