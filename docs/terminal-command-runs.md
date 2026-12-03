@@ -149,7 +149,11 @@ on code blocks stay, since they only act when you click them.
   runs it in a subshell, prints an end-of-run marker carrying the run id and
   exit status (OSC 6973, stripped from the terminal history), then execs a
   normal interactive shell. An insert
-  waits for the shell's line editor to switch on bracketed paste, then pastes.
+  waits for the shell's line editor to switch on bracketed paste, then pastes;
+  on Windows PowerShell (where ConPTY does not emit bracketed paste), it arms a
+  one-shot PSReadLine key handler from the environment and triggers it once the
+  first prompt marker arrives, so multi-line commands land in the prompt buffer
+  without running.
   After the user's Enter it is followed until the command it started ends.
   PowerShell's prompt marker says when. A POSIX shell that switches bracketed
   paste on and off says when its line editor reads again; the process table
