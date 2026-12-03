@@ -190,6 +190,9 @@ const NON_REPOSITORY_STATUS_DETAILS = Object.freeze<GitVcsDriver.GitStatusDetail
   branch: null,
   headSha: null,
   upstreamRef: null,
+  pushRef: null,
+  pushRemoteName: null,
+  pushHeadSha: null,
   hasWorkingTreeChanges: false,
   workingTree: { files: [], insertions: 0, deletions: 0 },
   hasUpstream: false,
@@ -204,6 +207,9 @@ const NON_REPOSITORY_REMOTE_STATUS_DETAILS = Object.freeze<GitVcsDriver.GitRemot
   upstreamRef: null,
   hasUpstream: false,
   upstreamHeadSha: null,
+  pushRef: null,
+  pushRemoteName: null,
+  pushHeadSha: null,
   aheadCount: 0,
   behindCount: 0,
   aheadOfDefaultCount: 0,
@@ -2056,6 +2062,133 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     );
   });
 
+  const resolveExplicitPushRemoteName = (
+    config: GitConfigSnapshot | undefined,
+    refName: string | null,
+  ): string | null => {
+    if (!config || !refName) {
+      return null;
+    }
+    const branchPushRemote = config.get(`branch.${refName}.pushRemote`)?.trim() ?? "";
+    if (branchPushRemote.length > 0) {
+      return branchPushRemote;
+    }
+    const pushDefaultRemote = config.get("remote.pushDefault")?.trim() ?? "";
+    return pushDefaultRemote.length > 0 ? pushDefaultRemote : null;
+  };
+
+  /**
+   * Resolves where pushes for `branch` land without mutating upstream config.
+   * In a triangular workflow (`branch.<name>.pushRemote` or `remote.pushDefault`
+   * targeting a different remote than `@{upstream}`), reads the tracking ref on
+   * that push remote rather than conflating it with the pull upstream.
+   */
+  const resolveBranchPushDestination = Effect.fn("resolveBranchPushDestination")(function* (input: {
+    readonly cwd: string;
+    readonly branch: string | null;
+    readonly reads: StatusReads;
+    readonly upstream: {
+      readonly upstreamRef: string;
+      readonly remoteName: string;
+      readonly branchName: string;
+    } | null;
+    readonly upstreamHeadSha?: string | null;
+  }) {
+    if (!input.branch) {
+      return {
+        remoteName: null as string | null,
+        branchName: null as string | null,
+        pushRef: null as string | null,
+        pushHeadSha: null as string | null,
+        isTriangular: false,
+        hasDistinctPushRemote: false,
+      };
+    }
+
+    const config = yield* input.reads.config.pipe(Effect.orElseSucceed(() => undefined));
+    const explicitPushRemote = resolveExplicitPushRemoteName(config, input.branch);
+    const upstreamRemoteName =
+      input.upstream?.remoteName ?? config?.get(`branch.${input.branch}.remote`)?.trim() ?? null;
+    const baselineRemoteName =
+      upstreamRemoteName ??
+      (yield* input.reads.primaryRemoteName.pipe(Effect.catch(() => Effect.succeed(null))));
+
+    if (explicitPushRemote === null || explicitPushRemote === baselineRemoteName) {
+      return {
+        remoteName: input.upstream?.remoteName ?? explicitPushRemote,
+        branchName: input.upstream?.branchName ?? null,
+        pushRef: input.upstream?.upstreamRef ?? null,
+        pushHeadSha: input.upstreamHeadSha ?? null,
+        isTriangular: false,
+        hasDistinctPushRemote: false,
+      };
+    }
+
+    const remoteNames = yield* input.reads.remoteNames;
+    const longestFirst = remoteNames.toSorted((left, right) => right.length - left.length);
+    const atPush = yield* executeGit(
+      "GitVcsDriver.resolveBranchPushDestination.atPush",
+      input.cwd,
+      ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{push}"],
+      { allowNonZeroExit: true },
+    ).pipe(
+      Effect.map((result) => (result.exitCode === 0 ? result.stdout.trim() : "")),
+      Effect.catch(() => Effect.succeed("")),
+    );
+    const parsedAtPush =
+      atPush.length > 0 && atPush !== "@{push}"
+        ? (parseUpstreamRefWithRemoteNames(atPush, longestFirst) ??
+          parseUpstreamRefByFirstSeparator(atPush))
+        : null;
+    const fallbackPushBranch = input.branch;
+    const pushBranch =
+      parsedAtPush && parsedAtPush.remoteName === explicitPushRemote
+        ? parsedAtPush.branchName
+        : fallbackPushBranch;
+    const candidatePushRef = `${explicitPushRemote}/${pushBranch}`;
+    const pushHead = yield* executeGit(
+      "GitVcsDriver.resolveBranchPushDestination.head",
+      input.cwd,
+      ["rev-parse", "--verify", "--quiet", `refs/remotes/${candidatePushRef}^{commit}`],
+      { allowNonZeroExit: true },
+    ).pipe(Effect.catch(() => Effect.succeed(null)));
+    const pushHeadValue = pushHead?.exitCode === 0 ? pushHead.stdout.trim() : "";
+    const pushHeadSha = pushHeadValue.length > 0 ? pushHeadValue : null;
+
+    return {
+      remoteName: explicitPushRemote,
+      branchName: pushBranch,
+      pushRef: pushHeadSha !== null ? candidatePushRef : null,
+      pushHeadSha,
+      isTriangular: input.upstream !== null,
+      hasDistinctPushRemote: true,
+    };
+  });
+
+  const readRefDivergence = (cwd: string, ref: string) =>
+    executeGit(
+      "GitVcsDriver.readRefDivergence",
+      cwd,
+      ["rev-list", "--left-right", "--count", `HEAD...${ref}`],
+      {
+        allowNonZeroExit: true,
+      },
+    ).pipe(
+      Effect.map((result) => {
+        if (result.exitCode !== 0) {
+          return { ahead: 0, behind: 0 };
+        }
+        const [aheadRaw, behindRaw] = result.stdout.trim().split(/\s+/);
+        const parsedAhead = Number.parseInt(aheadRaw ?? "0", 10);
+        const parsedBehind = Number.parseInt(behindRaw ?? "0", 10);
+        return {
+          ahead: Number.isFinite(parsedAhead) ? Math.max(0, parsedAhead) : 0,
+          behind: Number.isFinite(parsedBehind) ? Math.max(0, parsedBehind) : 0,
+        };
+      }),
+      Effect.catch(() => Effect.succeed({ ahead: 0, behind: 0 })),
+    );
+
   const resolvePushRemoteName = Effect.fn("resolvePushRemoteName")(function* (
     cwd: string,
     refName: string,
@@ -2269,6 +2402,29 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       );
     }
 
+    const pushDestination = yield* resolveBranchPushDestination({
+      cwd,
+      branch,
+      reads,
+      upstream,
+      upstreamHeadSha,
+    });
+    let pushAheadCount: number | undefined;
+    let pushBehindCount: number | undefined;
+    if (pushDestination.hasDistinctPushRemote) {
+      if (pushDestination.pushRef !== null) {
+        const pushDivergence = yield* readRefDivergence(
+          cwd,
+          `refs/remotes/${pushDestination.pushRef}`,
+        );
+        pushAheadCount = pushDivergence.ahead;
+        pushBehindCount = pushDivergence.behind;
+      } else {
+        pushAheadCount = aheadCount;
+        pushBehindCount = 0;
+      }
+    }
+
     const defaultBranch = yield* reads
       .defaultBranch("origin")
       .pipe(Effect.catch(() => Effect.succeed(null)));
@@ -2294,6 +2450,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       upstreamRef,
       hasUpstream: upstreamRef !== null,
       upstreamHeadSha,
+      pushRef: pushDestination.pushRef,
+      pushRemoteName: pushDestination.remoteName,
+      pushHeadSha: pushDestination.pushHeadSha,
+      ...(pushAheadCount !== undefined ? { pushAheadCount } : {}),
+      ...(pushBehindCount !== undefined ? { pushBehindCount } : {}),
       aheadCount,
       behindCount,
       aheadOfDefaultCount,
@@ -2442,10 +2603,28 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       refName !== null &&
       (refName === defaultBranch ||
         (defaultBranch === null && (refName === "main" || refName === "master")));
+    let pushRef: string | null = upstreamRef;
+    let pushRemoteName: string | null = null;
+    let pushHeadSha: string | null = null;
+    let pushAheadCount: number | undefined;
+    let pushBehindCount: number | undefined;
     // A branch with no upstream is measured against its base instead, and so
     // is any branch's distance from the default branch. Each costs several
     // git reads, so callers that only show the working tree skip both.
     if (options.divergence && refName) {
+      const parsedUpstream = upstreamRef
+        ? yield* reads.upstream.pipe(Effect.catch(() => Effect.succeed(null)))
+        : null;
+      const pushDestination = yield* resolveBranchPushDestination({
+        cwd,
+        branch: refName,
+        reads,
+        upstream: parsedUpstream,
+      });
+      pushRef = pushDestination.pushRef;
+      pushRemoteName = pushDestination.remoteName;
+      pushHeadSha = pushDestination.pushHeadSha;
+
       const fallbackAheadCount = !upstreamRef
         ? yield* computeAheadCountAgainstBase(cwd, refName, reads).pipe(
             Effect.catch(() => Effect.succeed(0)),
@@ -2454,6 +2633,19 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       if (fallbackAheadCount !== null) {
         aheadCount = fallbackAheadCount;
         behindCount = 0;
+      }
+      if (pushDestination.hasDistinctPushRemote) {
+        if (pushDestination.pushRef !== null) {
+          const pushDivergence = yield* readRefDivergence(
+            cwd,
+            `refs/remotes/${pushDestination.pushRef}`,
+          );
+          pushAheadCount = pushDivergence.ahead;
+          pushBehindCount = pushDivergence.behind;
+        } else {
+          pushAheadCount = aheadCount;
+          pushBehindCount = 0;
+        }
       }
       if (!isDefaultBranch) {
         aheadOfDefaultCount =
@@ -2630,6 +2822,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       branch: refName,
       headSha,
       upstreamRef,
+      pushRef,
+      pushRemoteName,
+      pushHeadSha,
+      ...(pushAheadCount !== undefined ? { pushAheadCount } : {}),
+      ...(pushBehindCount !== undefined ? { pushBehindCount } : {}),
       hasWorkingTreeChanges,
       workingTree: {
         files,
@@ -2713,6 +2910,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         hasWorkingTreeChanges: details.hasWorkingTreeChanges,
         workingTree: details.workingTree,
         hasUpstream: details.hasUpstream,
+        ...(details.pushRef !== undefined ? { pushRef: details.pushRef } : {}),
+        ...(details.pushAheadCount !== undefined ? { pushAheadCount: details.pushAheadCount } : {}),
+        ...(details.pushBehindCount !== undefined
+          ? { pushBehindCount: details.pushBehindCount }
+          : {}),
         aheadCount: details.aheadCount,
         behindCount: details.behindCount,
         aheadOfDefaultCount: details.aheadOfDefaultCount,
@@ -2756,23 +2958,30 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     operation: string,
     cwd: string,
     filePaths: readonly string[] | undefined,
-    env?: NodeJS.ProcessEnv,
+    options?: {
+      readonly env?: NodeJS.ProcessEnv;
+      readonly skipReset?: boolean;
+    },
   ) {
+    const execOptions = options?.env ? { env: options.env } : undefined;
     if (filePaths && filePaths.length > 0) {
-      yield* executeGit(`${operation}.reset`, cwd, ["reset"], env ? { env } : undefined).pipe(
-        Effect.asVoid,
-        Effect.catch(() => Effect.void),
-      );
+      // A scratch index is already initialized from HEAD (or empty). Calling a
+      // pathless `git reset` against it would still remove repository state like
+      // MERGE_HEAD / CHERRY_PICK_HEAD because GIT_INDEX_FILE only redirects the index.
+      if (!options?.skipReset) {
+        yield* executeGit(`${operation}.reset`, cwd, ["reset"], execOptions).pipe(
+          Effect.asVoid,
+          Effect.catch(() => Effect.void),
+        );
+      }
       yield* executeGit(
         `${operation}.addSelected`,
         cwd,
-        ["add", "-A", "--", ...filePaths],
-        env ? { env } : undefined,
+        ["--literal-pathspecs", "add", "-A", "--", ...filePaths],
+        execOptions,
       ).pipe(Effect.asVoid);
     } else {
-      yield* executeGit(`${operation}.addAll`, cwd, ["add", "-A"], env ? { env } : undefined).pipe(
-        Effect.asVoid,
-      );
+      yield* executeGit(`${operation}.addAll`, cwd, ["add", "-A"], execOptions).pipe(Effect.asVoid);
     }
   });
 
@@ -2811,7 +3020,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       git: (args, env, options) => executeGit(operation, cwd, args, { env, ...options }),
       use: (env) =>
         Effect.gen(function* () {
-          yield* stageCommitContext(operation, cwd, filePaths, env);
+          yield* stageCommitContext(operation, cwd, filePaths, { env, skipReset: true });
           return yield* readStagedCommitContext(operation, cwd, env);
         }),
     });
@@ -2844,7 +3053,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         executeGit(operation, input.cwd, args, { env: gitEnv, ...options }),
       use: (scratchEnv) =>
         Effect.gen(function* () {
-          yield* stageCommitContext(operation, input.cwd, input.filePaths, scratchEnv);
+          yield* stageCommitContext(operation, input.cwd, input.filePaths, {
+            env: scratchEnv,
+            skipReset: true,
+          });
           const diffArgs = [
             "diff",
             "--no-color",
@@ -3130,31 +3342,107 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     body,
     options?: GitVcsDriver.GitCommitOptions,
   ) {
-    const args = ["commit", "-m", subject];
-    const trimmedBody = body.trim();
-    if (trimmedBody.length > 0) {
-      args.push("-m", trimmedBody);
-    }
-    const progress =
-      options?.progress?.onOutputLine === undefined
-        ? options?.progress
-        : {
-            ...options.progress,
-            onStdoutLine: (line: string) =>
-              options.progress?.onOutputLine?.({ stream: "stdout", text: line }) ?? Effect.void,
-            onStderrLine: (line: string) =>
-              options.progress?.onOutputLine?.({ stream: "stderr", text: line }) ?? Effect.void,
-          };
-    yield* executeGit("GitVcsDriver.commit.commit", cwd, args, {
-      ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
-      ...(progress ? { progress } : {}),
-    }).pipe(Effect.asVoid);
-    const commitSha = yield* runGitStdout("GitVcsDriver.commit.revParseHead", cwd, [
-      "rev-parse",
-      "HEAD",
-    ]).pipe(Effect.map((stdout) => stdout.trim()));
+    return yield* withGitMutationPermitForCwd(
+      cwd,
+      Effect.gen(function* () {
+        const args = ["commit", "-m", subject];
+        const trimmedBody = body.trim();
+        if (trimmedBody.length > 0) {
+          args.push("-m", trimmedBody);
+        }
+        const progress =
+          options?.progress?.onOutputLine === undefined
+            ? options?.progress
+            : {
+                ...options.progress,
+                onStdoutLine: (line: string) =>
+                  options.progress?.onOutputLine?.({ stream: "stdout", text: line }) ?? Effect.void,
+                onStderrLine: (line: string) =>
+                  options.progress?.onOutputLine?.({ stream: "stderr", text: line }) ?? Effect.void,
+              };
+        const selectedPaths = options?.filePaths?.filter((filePath) => filePath.length > 0);
+        if (selectedPaths && selectedPaths.length > 0) {
+          const operation = "GitVcsDriver.commit.selected";
+          const hasHead = yield* executeGit(operation, cwd, ["rev-parse", "--verify", "HEAD"], {
+            allowNonZeroExit: true,
+          }).pipe(Effect.map((result) => result.exitCode === 0));
 
-    return { commitSha };
+          const { commitSha, committedPaths } = yield* scratchIndexes.withScratchIndex({
+            cwd,
+            purpose: "commit",
+            tree: hasHead ? "HEAD" : null,
+            git: (gitArgs, env, gitOptions) =>
+              executeGit(operation, cwd, gitArgs, { env, ...gitOptions }),
+            use: (scratchEnv) =>
+              Effect.gen(function* () {
+                yield* executeGit(
+                  `${operation}.addSelected`,
+                  cwd,
+                  ["--literal-pathspecs", "add", "-A", "--", ...selectedPaths],
+                  { env: scratchEnv },
+                ).pipe(Effect.asVoid);
+                yield* executeGit("GitVcsDriver.commit.commit", cwd, args, {
+                  env: scratchEnv,
+                  ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+                  ...(progress ? { progress } : {}),
+                }).pipe(Effect.asVoid);
+                const sha = yield* runGitStdout("GitVcsDriver.commit.revParseHead", cwd, [
+                  "rev-parse",
+                  "HEAD",
+                ]).pipe(Effect.map((stdout) => stdout.trim()));
+                const diffTreeStdout = yield* runGitStdout(
+                  `${operation}.committedPaths`,
+                  cwd,
+                  [
+                    "diff-tree",
+                    "--no-commit-id",
+                    "--name-only",
+                    "-r",
+                    "-z",
+                    "--root",
+                    "--first-parent",
+                    "-m",
+                    sha,
+                  ],
+                  true,
+                );
+                const paths = diffTreeStdout.split("\0").filter((entry) => entry.length > 0);
+                return { commitSha: sha, committedPaths: paths };
+              }),
+          });
+
+          // Bring only the paths included in the new commit up to HEAD in the real
+          // index, leaving unrelated staged files and partial hunks untouched.
+          if (committedPaths.length > 0) {
+            const repoTopLevel = yield* runGitStdout(
+              `${operation}.topLevel`,
+              cwd,
+              ["rev-parse", "--show-toplevel"],
+              true,
+            ).pipe(Effect.map((stdout) => stdout.trim()));
+            yield* executeGit(
+              `${operation}.syncIndex`,
+              repoTopLevel.length > 0 ? repoTopLevel : cwd,
+              ["--literal-pathspecs", "reset", "--quiet", "HEAD", "--", ...committedPaths],
+              { allowNonZeroExit: false },
+            ).pipe(Effect.asVoid);
+          }
+
+          return { commitSha };
+        }
+
+        yield* executeGit("GitVcsDriver.commit.commit", cwd, args, {
+          ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+          ...(progress ? { progress } : {}),
+        }).pipe(Effect.asVoid);
+        const commitSha = yield* runGitStdout("GitVcsDriver.commit.revParseHead", cwd, [
+          "rev-parse",
+          "HEAD",
+        ]).pipe(Effect.map((stdout) => stdout.trim()));
+
+        return { commitSha };
+      }),
+    );
   });
 
   const pushCurrentBranch: GitVcsDriver.GitVcsDriverShape["pushCurrentBranch"] = Effect.fn(
@@ -3171,12 +3459,18 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       );
     }
 
+    const reads = yield* makeStatusReads(cwd);
+    const currentUpstream = yield* reads.upstream.pipe(Effect.catch(() => Effect.succeed(null)));
+
     const requestedRemoteName = options?.remoteName?.trim() || null;
     if (requestedRemoteName) {
       const publishBranch = yield* resolvePublishBranchName(cwd, branch);
+      // Do not overwrite an existing pull upstream on a different remote.
+      const shouldSetUpstream =
+        currentUpstream === null || currentUpstream.remoteName === requestedRemoteName;
       yield* runGit("GitVcsDriver.pushCurrentBranch.pushWithRequestedRemote", cwd, [
         "push",
-        "-u",
+        ...(shouldSetUpstream ? ["-u"] : []),
         requestedRemoteName,
         `HEAD:refs/heads/${publishBranch}`,
       ]);
@@ -3184,7 +3478,43 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         status: "pushed" as const,
         branch,
         upstreamBranch: `${requestedRemoteName}/${publishBranch}`,
-        setUpstream: true,
+        setUpstream: shouldSetUpstream,
+      };
+    }
+
+    const pushDestination = yield* resolveBranchPushDestination({
+      cwd,
+      branch,
+      reads,
+      upstream: currentUpstream,
+    });
+    if (pushDestination.hasDistinctPushRemote && pushDestination.remoteName) {
+      if (
+        pushDestination.pushRef !== null &&
+        pushDestination.pushHeadSha !== null &&
+        details.headSha !== null &&
+        pushDestination.pushHeadSha === details.headSha
+      ) {
+        return {
+          status: "skipped_up_to_date" as const,
+          branch,
+          upstreamBranch: pushDestination.pushRef,
+        };
+      }
+      const targetRemote = pushDestination.remoteName;
+      const targetBranch = pushDestination.branchName ?? branch;
+      // Triangular push (branch.<name>.pushRemote or remote.pushDefault): push
+      // to the configured push remote without `-u` so the pull upstream stays intact.
+      yield* runGit("GitVcsDriver.pushCurrentBranch.pushTriangular", cwd, [
+        "push",
+        targetRemote,
+        `HEAD:refs/heads/${targetBranch}`,
+      ]);
+      return {
+        status: "pushed" as const,
+        branch,
+        upstreamBranch: `${targetRemote}/${targetBranch}`,
+        setUpstream: false,
       };
     }
 
@@ -3249,9 +3579,6 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       };
     }
 
-    const currentUpstream = yield* resolveCurrentUpstream(cwd).pipe(
-      Effect.catch(() => Effect.succeed(null)),
-    );
     if (currentUpstream) {
       yield* runGit("GitVcsDriver.pushCurrentBranch.pushUpstream", cwd, [
         "push",

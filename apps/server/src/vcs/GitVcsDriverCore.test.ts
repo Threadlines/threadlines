@@ -2907,3 +2907,174 @@ it.live.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
     }).pipe(Effect.scoped, Effect.provide(TestLayer)),
   45_000,
 );
+
+it.effect("pushes triangular branches to pushRemote without clobbering pull upstream", () =>
+  Effect.gen(function* () {
+    const cwd = yield* makeTmpDir();
+    const upstreamDir = yield* makeTmpDir("git-upstream-");
+    const forkDir = yield* makeTmpDir("git-fork-");
+    const driver = yield* GitVcsDriver.GitVcsDriver;
+
+    yield* git(upstreamDir, ["init", "--bare"]);
+    yield* git(forkDir, ["init", "--bare"]);
+
+    const { initialBranch } = yield* initRepoWithCommit(cwd);
+    yield* git(cwd, ["remote", "add", "upstream", upstreamDir]);
+    yield* git(cwd, ["remote", "add", "fork", forkDir]);
+    yield* git(cwd, ["push", "-u", "upstream", initialBranch]);
+    yield* git(cwd, ["config", "remote.pushDefault", "fork"]);
+    yield* git(cwd, [
+      "checkout",
+      "-b",
+      "feature/triangular",
+      "--track",
+      `upstream/${initialBranch}`,
+    ]);
+    yield* writeTextFile(cwd, "triangular.txt", "from triangular branch\n");
+    yield* git(cwd, ["add", "triangular.txt"]);
+    yield* git(cwd, ["commit", "-m", "Add triangular feature"]);
+
+    const beforePush = yield* driver.statusDetails(cwd);
+    assert.equal(beforePush.upstreamRef, `upstream/${initialBranch}`);
+    assert.equal(beforePush.pushRef, null);
+    assert.equal(beforePush.pushRemoteName, "fork");
+    assert.equal(beforePush.aheadCount, 1);
+    assert.equal(beforePush.pushAheadCount, 1);
+    assert.equal(beforePush.pushBehindCount, 0);
+
+    const pushed = yield* driver.pushCurrentBranch(cwd, "feature/triangular");
+    assert.equal(pushed.status, "pushed");
+    assert.equal(pushed.setUpstream, false);
+    assert.equal(pushed.upstreamBranch, "fork/feature/triangular");
+
+    // Pull upstream stays pinned to upstream/<initialBranch>, not overwritten to fork.
+    assert.equal(
+      yield* git(cwd, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"]),
+      `upstream/${initialBranch}`,
+    );
+
+    const afterPush = yield* driver.statusDetails(cwd);
+    assert.equal(afterPush.upstreamRef, `upstream/${initialBranch}`);
+    assert.equal(afterPush.pushRef, "fork/feature/triangular");
+    // Pull-upstream divergence stays accurate while push-remote divergence is zero.
+    assert.equal(afterPush.aheadCount, 1);
+    assert.equal(afterPush.pushAheadCount, 0);
+    assert.equal(afterPush.pushBehindCount, 0);
+
+    const secondPush = yield* driver.pushCurrentBranch(cwd, "feature/triangular");
+    assert.equal(secondPush.status, "skipped_up_to_date");
+    assert.equal(secondPush.upstreamBranch, "fork/feature/triangular");
+
+    // A local branch whose name begins with another remote's name keeps its full name on push.
+    yield* git(cwd, [
+      "checkout",
+      "-b",
+      `upstream/${initialBranch}`,
+      "--track",
+      `upstream/${initialBranch}`,
+    ]);
+    yield* writeTextFile(cwd, "prefixed.txt", "prefixed branch\n");
+    yield* git(cwd, ["add", "prefixed.txt"]);
+    yield* git(cwd, ["commit", "-m", "Add commit on prefixed local branch"]);
+    const prefixedPush = yield* driver.pushCurrentBranch(cwd, `upstream/${initialBranch}`);
+    assert.equal(prefixedPush.status, "pushed");
+    assert.equal(prefixedPush.upstreamBranch, `fork/upstream/${initialBranch}`);
+    assert.equal(
+      yield* git(forkDir, [
+        "show-ref",
+        "--verify",
+        "--quiet",
+        `refs/heads/upstream/${initialBranch}`,
+      ]).pipe(
+        Effect.as(true),
+        Effect.catch(() => Effect.succeed(false)),
+      ),
+      true,
+    );
+  }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+);
+
+it.effect(
+  "commits selected files through a scratch index without disturbing unrelated staged work, merge metadata, or concurrent commits",
+  () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      const pathService = yield* Path.Path;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+
+      yield* initRepoWithCommit(cwd);
+      yield* writeTextFile(cwd, "partial.txt", "line1\nline2\n");
+      yield* writeTextFile(cwd, "delete-me.txt", "bye\n");
+      yield* writeTextFile(cwd, "sub/selected.txt", "before\n");
+      yield* git(cwd, ["add", "."]);
+      yield* git(cwd, ["commit", "-m", "Seed fixtures"]);
+
+      // Stage an unrelated new file and a partial hunk on partial.txt.
+      yield* writeTextFile(cwd, "staged-unrelated.txt", "keep staged\n");
+      yield* git(cwd, ["add", "staged-unrelated.txt"]);
+      yield* writeTextFile(cwd, "partial.txt", "line1-staged\nline2\n");
+      yield* git(cwd, ["add", "partial.txt"]);
+      yield* writeTextFile(cwd, "partial.txt", "line1-staged\nline2-unstaged\n");
+
+      // Modify, create (with bracketed pathspec characters), and delete selected files.
+      yield* writeTextFile(cwd, "sub/selected.txt", "after\n");
+      yield* writeTextFile(cwd, "routes/[id].tsx", "export const route = 1;\n");
+      yield* fileSystem.remove(pathService.join(cwd, "delete-me.txt"));
+
+      const result = yield* driver.commit(cwd, "Commit selected paths only", "", {
+        filePaths: ["sub/selected.txt", "routes/[id].tsx", "delete-me.txt"],
+      });
+      assert.ok(result.commitSha.length > 0);
+
+      const committedFiles = (yield* git(cwd, [
+        "diff-tree",
+        "--no-commit-id",
+        "--name-only",
+        "-r",
+        result.commitSha,
+      ]))
+        .split("\n")
+        .filter(Boolean)
+        .toSorted();
+      assert.deepStrictEqual(committedFiles, [
+        "delete-me.txt",
+        "routes/[id].tsx",
+        "sub/selected.txt",
+      ]);
+
+      const statusLines = (yield* git(cwd, ["status", "--porcelain"])).split("\n").filter(Boolean);
+      assert.deepStrictEqual(statusLines, ["MM partial.txt", "A  staged-unrelated.txt"]);
+      assert.equal(yield* git(cwd, ["show", ":partial.txt"]), "line1-staged\nline2");
+
+      // Overlapping selected-file commits serialize and preserve both files.
+      yield* writeTextFile(cwd, "concurrent-a.txt", "a\n");
+      yield* writeTextFile(cwd, "concurrent-b.txt", "b\n");
+      yield* Effect.all(
+        [
+          driver.commit(cwd, "Commit A", "", { filePaths: ["concurrent-a.txt"] }),
+          driver.commit(cwd, "Commit B", "", { filePaths: ["concurrent-b.txt"] }),
+        ],
+        { concurrency: "unbounded" },
+      );
+      const tracked = (yield* git(cwd, ["ls-tree", "-r", "--name-only", "HEAD"]))
+        .split("\n")
+        .filter(Boolean);
+      assert.include(tracked, "concurrent-a.txt");
+      assert.include(tracked, "concurrent-b.txt");
+
+      // Previewing selected files during a merge must preserve MERGE_HEAD.
+      const mergeCwd = yield* makeTmpDir("git-vcs-merge-preview-");
+      const { initialBranch } = yield* initRepoWithCommit(mergeCwd);
+      yield* git(mergeCwd, ["checkout", "-b", "merge-side"]);
+      yield* writeTextFile(mergeCwd, "merge-side.txt", "side\n");
+      yield* git(mergeCwd, ["add", "merge-side.txt"]);
+      yield* git(mergeCwd, ["commit", "-m", "Side commit"]);
+      yield* git(mergeCwd, ["checkout", initialBranch]);
+      yield* git(mergeCwd, ["merge", "--no-ff", "--no-commit", "merge-side"]);
+      const mergeHeadPath = pathService.join(mergeCwd, ".git", "MERGE_HEAD");
+      assert.equal(yield* fileSystem.exists(mergeHeadPath), true);
+      yield* driver.previewCommitContext(mergeCwd, ["merge-side.txt"]);
+      assert.equal(yield* fileSystem.exists(mergeHeadPath), true);
+    }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+);

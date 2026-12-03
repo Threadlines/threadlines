@@ -871,6 +871,9 @@ function toRemoteStatusPart(status: VcsStatusResult): VcsStatusRemoteResult {
       ? {}
       : { aheadOfDefaultCount: status.aheadOfDefaultCount }),
     ...(status.upstreamHeadSha === undefined ? {} : { upstreamHeadSha: status.upstreamHeadSha }),
+    ...(status.pushRef === undefined ? {} : { pushRef: status.pushRef }),
+    ...(status.pushAheadCount === undefined ? {} : { pushAheadCount: status.pushAheadCount }),
+    ...(status.pushBehindCount === undefined ? {} : { pushBehindCount: status.pushBehindCount }),
     pr: status.pr,
   };
 }

@@ -53,7 +53,7 @@ import { SourceControlPanel, type SourceControlProjectTarget } from "./SourceCon
 
 const gitStatusMock = vi.hoisted(() => ({
   data: null as VcsStatusResult | null,
-  refreshGitStatus: vi.fn(async () => null),
+  refreshGitStatus: vi.fn(async (): Promise<VcsStatusResult | null> => null),
   refreshLocalGitStatus: vi.fn(async () => null),
 }));
 
@@ -744,7 +744,9 @@ describe("SourceControlPanel changes", () => {
     const mounted = await renderPanel({ status });
 
     try {
-      const primaryButton = page.getByRole("button", { name: "Generate, commit & push" }).element();
+      const primaryButton = page
+        .getByRole("button", { name: "Generate, commit all & push" })
+        .element();
       const optionsButton = page.getByRole("button", { name: "Source control actions" }).element();
       const pullButton = page.getByRole("button", { name: "Pull" }).element();
       const newPrButton = page.getByRole("button", { name: "New PR" }).element();
@@ -1323,12 +1325,12 @@ describe("SourceControlPanel changes", () => {
       expect(textarea.value).toBe("");
       expect(textarea.disabled).toBe(false);
       await expect
-        .element(page.getByRole("button", { name: "Generate, commit & push" }))
+        .element(page.getByRole("button", { name: "Generate, commit all & push" }))
         .toBeVisible();
       expect(gitActionMock.generateCommitMessage).not.toHaveBeenCalled();
 
       await page.getByPlaceholder("Commit message").fill("Describe the manual change");
-      await expect.element(page.getByRole("button", { name: "Commit & push" })).toBeVisible();
+      await expect.element(page.getByRole("button", { name: "Commit all & push" })).toBeVisible();
     } finally {
       await mounted.cleanup();
     }
@@ -1617,7 +1619,7 @@ describe("SourceControlPanel changes", () => {
     const mounted = await renderPanel({ status });
 
     try {
-      await page.getByRole("button", { name: "Generate, commit & push" }).click();
+      await page.getByRole("button", { name: "Generate, commit all & push" }).click();
 
       await expect.element(page.getByText("Committing...")).toBeVisible();
       expect(gitActionMock.toastAdd).not.toHaveBeenCalled();
@@ -1728,7 +1730,7 @@ describe("SourceControlPanel changes", () => {
 
     let mounted = await mountPanel();
     try {
-      await page.getByRole("button", { name: "Generate, commit & push" }).click();
+      await page.getByRole("button", { name: "Generate, commit all & push" }).click();
       await expect.element(page.getByText("Committing...")).toBeVisible();
 
       await mounted.unmount();
@@ -3348,6 +3350,206 @@ describe("SourceControlPanel commit graph", () => {
           environmentId: ENVIRONMENT_ID,
           cwd: CWD,
         });
+      });
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("shows staged commit labels when staged changes are present", async () => {
+    const status = makeStatus({
+      hasWorkingTreeChanges: true,
+      workingTree: {
+        files: [
+          {
+            path: "src/staged.ts",
+            indexStatus: "modified",
+            worktreeStatus: null,
+            insertions: 3,
+            deletions: 1,
+          },
+          {
+            path: "src/unstaged.ts",
+            indexStatus: null,
+            worktreeStatus: "modified",
+            insertions: 2,
+            deletions: 0,
+          },
+        ],
+        insertions: 5,
+        deletions: 1,
+      },
+    });
+    const mounted = await renderPanel({ status });
+
+    try {
+      await expect
+        .element(page.getByRole("button", { name: "Generate, commit staged & push" }))
+        .toBeVisible();
+
+      await page.getByRole("button", { name: "Source control actions" }).click();
+      await expect.element(page.getByText("Commit staged changes", { exact: true })).toBeVisible();
+      await expect.element(page.getByText("Commit staged & push", { exact: true })).toBeVisible();
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("merges branches locally even when behind upstream", async () => {
+    const mergeRef: EnvironmentApi["vcs"]["mergeRef"] = vi.fn(async () => ({
+      refName: "main",
+    }));
+    const status = makeStatus({
+      refName: "main",
+      isDefaultRef: true,
+      behindCount: 2,
+    });
+    const mounted = await renderPanel({
+      status,
+      environmentApi: makeEnvironmentApi({
+        vcs: {
+          listRefs: vi.fn(async () => ({
+            refs: [
+              { name: "main", current: true, isDefault: true, worktreePath: null },
+              { name: "feature/local-merge", current: false, isDefault: false, worktreePath: null },
+            ],
+            isRepo: true,
+            hasPrimaryRemote: true,
+            nextCursor: null,
+            totalCount: 2,
+          })),
+          mergeRef,
+        },
+      }),
+    });
+
+    try {
+      await expect.element(page.getByRole("button", { name: "Branch: main" })).toBeVisible();
+      await page.getByRole("button", { name: "Branch: main" }).click();
+      await expect.element(page.getByText("Merge into current")).toBeVisible();
+      await page.getByText("Merge into current").hover();
+      const mergeBranchItem = page.getByRole("menuitem", { name: "feature/local-merge" });
+      await expect.element(mergeBranchItem).toBeVisible();
+      await mergeBranchItem.click();
+
+      await expect.element(page.getByRole("heading", { name: "Merge branch?" })).toBeVisible();
+      await expect
+        .element(page.getByText(/Merge feature\/local-merge into main locally\./u))
+        .toBeVisible();
+
+      await page.getByRole("button", { name: "Merge", exact: true }).click();
+
+      await vi.waitFor(() => {
+        expect(mergeRef).toHaveBeenCalledWith({
+          cwd: CWD,
+          refName: "feature/local-merge",
+        });
+      });
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("offers creating a feature branch from the default-branch dialog and syncs the active branch", async () => {
+    const onActiveBranchChange = vi.fn();
+    gitActionMock.runStackedAction.mockResolvedValue({
+      action: "commit_push",
+      branch: {
+        status: "created",
+        name: "feature/move-off-main",
+      },
+      commit: {
+        status: "created",
+        commitSha: "abc1234def5678",
+        subject: "feat: move off main",
+      },
+      push: {
+        status: "pushed",
+        branch: "feature/move-off-main",
+        upstreamBranch: "origin/feature/move-off-main",
+      },
+      pr: { status: "skipped_not_requested" },
+      toast: {
+        title: "Pushed abc1234 to origin/feature/move-off-main",
+        description: "feat: move off main",
+        cta: { kind: "none" },
+      },
+    } satisfies GitRunStackedActionResult);
+
+    const status = makeStatus({
+      refName: "main",
+      isDefaultRef: true,
+      hasWorkingTreeChanges: true,
+      workingTree: {
+        files: [
+          {
+            path: "src/app.ts",
+            indexStatus: null,
+            worktreeStatus: "modified",
+            insertions: 2,
+            deletions: 1,
+          },
+        ],
+        insertions: 2,
+        deletions: 1,
+      },
+    });
+    const mounted = await renderPanel({ status, onActiveBranchChange });
+
+    try {
+      await page.getByRole("button", { name: "Generate, commit all & push" }).click();
+
+      await expect
+        .element(page.getByRole("heading", { name: "Commit & push to default branch?" }))
+        .toBeVisible();
+      await expect.element(page.getByRole("button", { name: "Cancel" })).toBeVisible();
+
+      await page.getByRole("button", { name: "Create feature branch & continue" }).click();
+
+      await vi.waitFor(() => {
+        expect(gitActionMock.runStackedAction).toHaveBeenCalledWith(
+          expect.objectContaining({
+            action: "commit_push",
+            featureBranch: true,
+          }),
+          expect.anything(),
+        );
+      });
+      await vi.waitFor(() => {
+        expect(onActiveBranchChange).toHaveBeenCalledWith("feature/move-off-main", null);
+      });
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("syncs the newly checked-out feature branch even when the subsequent push fails", async () => {
+    const onActiveBranchChange = vi.fn();
+    gitActionMock.runStackedAction.mockRejectedValue(new Error("remote rejected push"));
+    gitStatusMock.refreshGitStatus.mockResolvedValueOnce(
+      makeStatus({
+        refName: "feature/created-before-failure",
+        isDefaultRef: false,
+      }),
+    );
+
+    const status = makeStatus({
+      refName: "main",
+      isDefaultRef: true,
+      aheadCount: 1,
+      aheadOfDefaultCount: 0,
+    });
+    const mounted = await renderPanel({ status, onActiveBranchChange });
+
+    try {
+      await page.getByRole("button", { name: "New PR" }).click();
+      await expect
+        .element(page.getByRole("heading", { name: "Push & create PR from default branch?" }))
+        .toBeVisible();
+      await page.getByRole("button", { name: "Create feature branch & continue" }).click();
+
+      await vi.waitFor(() => {
+        expect(onActiveBranchChange).toHaveBeenCalledWith("feature/created-before-failure", null);
       });
     } finally {
       await mounted.cleanup();

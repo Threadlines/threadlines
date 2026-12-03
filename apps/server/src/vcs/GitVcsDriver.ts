@@ -109,6 +109,19 @@ export interface GitLocalStatusDetails {
 
 export interface GitStatusDetails extends GitLocalStatusDetails {
   hasUpstream: boolean;
+  /**
+   * Remote-tracking ref where pushes land once published (e.g. `fork/feat` in
+   * a triangular workflow, or `upstreamRef` otherwise). Null when unpublished.
+   */
+  pushRef?: string | null;
+  /** Remote name where pushes go (e.g. `branch.<name>.pushRemote` or `remote.pushDefault`). */
+  pushRemoteName?: string | null;
+  /** Commit SHA of `refs/remotes/${pushRef}` when that tracking ref exists locally. */
+  pushHeadSha?: string | null;
+  /** Commits ahead of `pushRef` when pushing to a distinct triangular remote. */
+  pushAheadCount?: number;
+  /** Commits behind `pushRef` when pushing to a distinct triangular remote. */
+  pushBehindCount?: number;
   aheadCount: number;
   behindCount: number;
   aheadOfDefaultCount: number;
@@ -122,6 +135,19 @@ export interface GitRemoteStatusDetails {
   hasUpstream: boolean;
   /** The commit the upstream branch is at; null without one. */
   upstreamHeadSha: string | null;
+  /**
+   * Remote-tracking ref where pushes land once published (e.g. `fork/feat` in
+   * a triangular workflow, or `upstreamRef` otherwise). Null when unpublished.
+   */
+  pushRef?: string | null;
+  /** Remote name where pushes go (e.g. `branch.<name>.pushRemote` or `remote.pushDefault`). */
+  pushRemoteName?: string | null;
+  /** Commit SHA of `refs/remotes/${pushRef}` when that tracking ref exists locally. */
+  pushHeadSha?: string | null;
+  /** Commits ahead of `pushRef` when pushing to a distinct triangular remote. */
+  pushAheadCount?: number;
+  /** Commits behind `pushRef` when pushing to a distinct triangular remote. */
+  pushBehindCount?: number;
   aheadCount: number;
   behindCount: number;
   aheadOfDefaultCount: number;
@@ -177,6 +203,12 @@ export interface GitCommitProgress {
 export interface GitCommitOptions {
   readonly timeoutMs?: number;
   readonly progress?: GitCommitProgress;
+  /**
+   * When non-empty, commits only these working-tree paths via a scratch index
+   * and synchronizes only the committed paths back into the real index so
+   * unrelated staged files and partial hunks stay untouched.
+   */
+  readonly filePaths?: readonly string[];
 }
 
 export interface GitPushResult {

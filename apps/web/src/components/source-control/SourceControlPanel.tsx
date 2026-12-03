@@ -138,6 +138,7 @@ import {
   buildGitActionProgressStages,
   requiresDefaultBranchConfirmation,
   resolveDefaultBranchActionDialogCopy,
+  resolveThreadBranchUpdate,
   type DefaultBranchConfirmableAction,
 } from "../GitActionsControl.logic";
 import {
@@ -513,8 +514,11 @@ function getCommitGraphStatusRefreshKey(status: VcsStatusResult | null | undefin
     status.hasPrimaryRemote ? "1" : "0",
     status.isDefaultRef ? "1" : "0",
     status.hasUpstream ? "1" : "0",
+    status.pushRef ?? "",
     String(status.aheadCount),
     String(status.behindCount),
+    String(status.pushAheadCount ?? ""),
+    String(status.pushBehindCount ?? ""),
     String(status.aheadOfDefaultCount ?? 0),
   ].join("\0");
 }
@@ -1405,12 +1409,6 @@ function getBranchActionDisabledReason(input: {
     if (input.status.hasWorkingTreeChanges) {
       return "Commit or stash changes before merging.";
     }
-    if (input.status.behindCount > 0) {
-      return "Branch is behind upstream.";
-    }
-    if (!input.status.hasUpstream && !input.status.hasPrimaryRemote) {
-      return "No remote configured to push.";
-    }
   }
   return null;
 }
@@ -1727,24 +1725,30 @@ function SourceControlBranchMenu({
     const promise = mergeMutation.mutateAsync(refName);
     setPendingMergeRef(null);
     void toastManager.promise(promise, {
-      loading: { title: `Merging ${refName} & pushing...` },
+      loading: { title: `Merging ${refName}...` },
       success: (result) => {
         const pushTarget = result.push?.upstreamBranch ?? result.push?.branch ?? currentBranch;
+        if (result.push) {
+          return {
+            title:
+              result.push.status === "skipped_up_to_date"
+                ? "Branch already synchronized"
+                : "Branch merged & pushed",
+            description: currentBranch
+              ? `${refName} merged into ${currentBranch}${
+                  pushTarget ? ` and pushed to ${pushTarget}` : ""
+                }.`
+              : refName,
+          };
+        }
         return {
-          title:
-            result.push?.status === "skipped_up_to_date"
-              ? "Branch already synchronized"
-              : "Branch merged & pushed",
-          description: currentBranch
-            ? `${refName} merged into ${currentBranch}${
-                pushTarget ? ` and pushed to ${pushTarget}` : ""
-              }.`
-            : refName,
+          title: "Branch merged",
+          description: currentBranch ? `${refName} merged into ${currentBranch}.` : refName,
         };
       },
       error: (error) =>
         failureNotice({
-          title: "Couldn't merge or push",
+          title: "Couldn't merge branch",
           reason: toGitActionErrorMessage(error),
         }),
     });
@@ -1918,12 +1922,11 @@ function SourceControlBranchMenu({
       >
         <DialogPopup className="max-w-md">
           <DialogHeader>
-            <DialogTitle>Merge & push branch?</DialogTitle>
+            <DialogTitle>Merge branch?</DialogTitle>
             <DialogDescription>
               Merge {pendingMergeRef?.name ?? "this branch"} into{" "}
-              {currentBranch ?? "the current branch"}, then push{" "}
-              {currentBranch ?? "the current branch"} to its remote. Your working tree must stay
-              clean before the merge starts.
+              {currentBranch ?? "the current branch"} locally. Your working tree must stay clean
+              before the merge starts.
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
@@ -1935,7 +1938,7 @@ function SourceControlBranchMenu({
               disabled={mergeMutation.isPending || repositorySafetyReason !== null}
               onClick={runMergeRef}
             >
-              Merge & push
+              Merge
             </Button>
           </DialogFooter>
         </DialogPopup>
@@ -2070,6 +2073,13 @@ export function SourceControlPanel({
     setStashDialogMode(null);
     setPendingDropStash(null);
   }, [cwd, environmentId]);
+  const activePanelThread = useStore(
+    useMemo(() => createThreadCheckoutSelectorByRef(activeThreadRef), [activeThreadRef]),
+  );
+  const selectPanelThreadCheckout = useThreadCheckoutSelection({
+    threadRef: activePanelThread ? activeThreadRef : null,
+    thread: activePanelThread ?? null,
+  });
   const reviewThread = useStore(
     useMemo(() => createThreadProviderReviewSelectorByRef(activeThreadRef), [activeThreadRef]),
   );
@@ -2488,8 +2498,8 @@ export function SourceControlPanel({
   const shouldPublishBranch = Boolean(
     status?.isRepo &&
     status.refName !== null &&
-    !status.hasUpstream &&
-    status.hasPrimaryRemote &&
+    (!status.hasUpstream || status.pushRef === null) &&
+    (status.hasUpstream || status.hasPrimaryRemote) &&
     !status.isDefaultRef,
   );
   const sourceControlPresentation = getSourceControlPresentation(status?.sourceControlProvider);
@@ -2551,7 +2561,7 @@ export function SourceControlPanel({
   const pendingDefaultBranchActionCopy = pendingDefaultBranchAction
     ? resolveDefaultBranchActionDialogCopy({
         action: pendingDefaultBranchAction,
-        branchName: status?.refName ?? "current ref",
+        branchName: status?.refName ?? "current branch",
         includesCommit:
           pendingDefaultBranchAction === "commit_push" ||
           pendingDefaultBranchAction === "commit_push_pr",
@@ -2658,12 +2668,17 @@ export function SourceControlPanel({
   }, [cwd, environmentId]);
 
   const runAction = useCallback(
-    async (action: GitStackedAction, options?: { readonly skipDefaultBranchPrompt?: boolean }) => {
+    async (
+      action: GitStackedAction,
+      options?: { readonly skipDefaultBranchPrompt?: boolean; readonly featureBranch?: boolean },
+    ) => {
       if (!environmentId || !cwd || isParentRepositoryConfirmationRequired) {
         return;
       }
+      const createFeatureBranch = options?.featureBranch === true;
       if (
         !options?.skipDefaultBranchPrompt &&
+        !createFeatureBranch &&
         status?.isDefaultRef &&
         requiresDefaultBranchConfirmation(action, true)
       ) {
@@ -2679,13 +2694,18 @@ export function SourceControlPanel({
       }
       const actionId = randomUUID();
       const trimmedMessage = commitMessage.trim();
+      const isUnpublishedToPushRemote = !status?.hasUpstream || status?.pushRef === null;
       const progressStages = buildGitActionProgressStages({
         action,
         hasCustomCommitMessage: trimmedMessage.length > 0,
         hasWorkingTreeChanges: !!status?.hasWorkingTreeChanges,
+        ...(createFeatureBranch ? { featureBranch: true } : {}),
         terminology: sourceControlPresentation.terminology,
         shouldPushBeforePr:
-          action === "create_pr" && (!status?.hasUpstream || (status?.aheadCount ?? 0) > 0),
+          action === "create_pr" &&
+          (createFeatureBranch ||
+            isUnpublishedToPushRemote ||
+            (status?.pushAheadCount ?? status?.aheadCount ?? 0) > 0),
       });
       const initialTitle = progressStages[0] ?? "Running Git action...";
       const scopedToastData = threadToastData ? { ...threadToastData } : undefined;
@@ -2698,10 +2718,20 @@ export function SourceControlPanel({
         dispatchGitActionProgressEvent(progressTarget, event);
       };
 
+      const previousBranch = status?.refName ?? null;
+      const syncActiveBranch = (nextBranch: string) => {
+        if (onActiveBranchChange) {
+          onActiveBranchChange(nextBranch, target?.worktreePath ?? null);
+        } else if (activeThreadRef) {
+          selectPanelThreadCheckout(nextBranch, target?.worktreePath ?? null);
+        }
+      };
+
       try {
         const result = await actionMutation.mutateAsync({
           actionId,
           action,
+          ...(createFeatureBranch ? { featureBranch: true } : {}),
           ...((action === "commit" || action === "commit_push" || action === "commit_push_pr") &&
           trimmedMessage.length > 0
             ? { commitMessage: trimmedMessage }
@@ -2709,6 +2739,10 @@ export function SourceControlPanel({
           onProgress: applyProgressEvent,
         });
         finishGitActionProgress(progressTarget, actionId);
+        const branchUpdate = resolveThreadBranchUpdate(result);
+        if (branchUpdate) {
+          syncActiveBranch(branchUpdate.branch);
+        }
         if (action === "commit" || action === "commit_push" || action === "commit_push_pr") {
           setCommitMessage("");
           setCommitMessageEditorOpen(false);
@@ -2731,9 +2765,13 @@ export function SourceControlPanel({
         });
       } catch (error) {
         finishGitActionProgress(progressTarget, actionId);
-        void refreshGitStatus({ environmentId, cwd }, undefined, { force: true }).catch(
-          () => undefined,
-        );
+        void refreshGitStatus({ environmentId, cwd }, undefined, { force: true })
+          .then((refreshed) => {
+            if (createFeatureBranch && refreshed?.refName && refreshed.refName !== previousBranch) {
+              syncActiveBranch(refreshed.refName);
+            }
+          })
+          .catch(() => undefined);
         toastManager.add(
           failureNotice({
             title: "Couldn't finish the Git action",
@@ -2745,16 +2783,23 @@ export function SourceControlPanel({
     },
     [
       actionMutation,
+      activeThreadRef,
       commitMessage,
       cwd,
       environmentId,
       isParentRepositoryConfirmationRequired,
+      onActiveBranchChange,
       queryClient,
+      selectPanelThreadCheckout,
       sourceControlPresentation.terminology,
       status?.aheadCount,
       status?.hasUpstream,
       status?.hasWorkingTreeChanges,
       status?.isDefaultRef,
+      status?.pushAheadCount,
+      status?.pushRef,
+      status?.refName,
+      target?.worktreePath,
       threadToastData,
     ],
   );
@@ -3582,9 +3627,11 @@ export function SourceControlPanel({
     };
   }, [showCommitMessageEditor]);
 
+  const hasStagedChanges = stagedChangeFiles.length > 0;
   const primaryAction = resolveSourceControlPrimaryAction({
     status,
     hasCommitMessage,
+    hasStagedChanges,
     commitAndPushDisabledReason: primaryCommitPushDisabledReason,
     pushDisabledReason,
   });
@@ -4501,14 +4548,16 @@ export function SourceControlPanel({
                       onClick={() => void runAction("commit")}
                     >
                       <GitCommitIcon className="size-3.5" />
-                      <span>Commit only</span>
+                      <span>
+                        {hasStagedChanges ? "Commit staged changes" : "Commit all changes"}
+                      </span>
                     </MenuItem>
                     <MenuItem
                       disabled={commitAndPushDisabledReason !== null}
                       onClick={() => void runAction("commit_push")}
                     >
                       <UploadIcon className="size-3.5" />
-                      <span>Commit & push</span>
+                      <span>{hasStagedChanges ? "Commit staged & push" : "Commit all & push"}</span>
                     </MenuItem>
                     <MenuItem
                       disabled={pushDisabledReason !== null}
@@ -4917,15 +4966,22 @@ export function SourceControlPanel({
         <DialogPopup className="max-w-xl">
           <DialogHeader>
             <DialogTitle>
-              {pendingDefaultBranchActionCopy?.title ?? "Run action on default ref?"}
+              {pendingDefaultBranchActionCopy?.title ?? "Run action on default branch?"}
             </DialogTitle>
             <DialogDescription>{pendingDefaultBranchActionCopy?.description}</DialogDescription>
           </DialogHeader>
-          <DialogFooter>
-            <Button variant="outline" size="sm" onClick={() => setPendingDefaultBranchAction(null)}>
-              Abort
+          <DialogFooter className="sm:flex-wrap sm:items-center">
+            <Button
+              className="w-full sm:mr-auto sm:w-auto"
+              variant="outline"
+              size="sm"
+              onClick={() => setPendingDefaultBranchAction(null)}
+            >
+              Cancel
             </Button>
             <Button
+              className="w-full sm:w-auto"
+              variant="outline"
               size="sm"
               onClick={() => {
                 const action = pendingDefaultBranchAction;
@@ -4936,6 +4992,19 @@ export function SourceControlPanel({
               }}
             >
               {pendingDefaultBranchActionCopy?.continueLabel ?? "Continue"}
+            </Button>
+            <Button
+              className="w-full sm:w-auto"
+              size="sm"
+              onClick={() => {
+                const action = pendingDefaultBranchAction;
+                setPendingDefaultBranchAction(null);
+                if (action) {
+                  void runAction(action, { skipDefaultBranchPrompt: true, featureBranch: true });
+                }
+              }}
+            >
+              Create feature branch & continue
             </Button>
           </DialogFooter>
         </DialogPopup>

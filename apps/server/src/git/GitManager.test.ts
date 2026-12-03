@@ -407,6 +407,8 @@ function createTextGeneration(overrides: Partial<FakeGitTextGeneration> = {}): T
 function createGitHubCliWithFakeGh(scenario: FakeGhScenario = {}): {
   service: GitHubCliShape;
   ghCalls: string[];
+  createdPrRepositories: Array<string | undefined>;
+  listedOpenPrRepositories: Array<string | undefined>;
 } {
   const prListQueue = [...(scenario.prListSequence ?? [])];
   const prListQueueByHeadSelector = new Map(
@@ -416,6 +418,8 @@ function createGitHubCliWithFakeGh(scenario: FakeGhScenario = {}): {
     ]),
   );
   const ghCalls: string[] = [];
+  const createdPrRepositories: Array<string | undefined> = [];
+  const listedOpenPrRepositories: Array<string | undefined> = [];
 
   const execute: GitHubCliShape["execute"] = (input) => {
     const args = [...input.args];
@@ -560,8 +564,9 @@ function createGitHubCliWithFakeGh(scenario: FakeGhScenario = {}): {
   return {
     service: {
       execute,
-      listOpenPullRequests: (input) =>
-        execute({
+      listOpenPullRequests: (input) => {
+        listedOpenPrRepositories.push(input.repository);
+        return execute({
           cwd: input.cwd,
           args: [
             "pr",
@@ -582,9 +587,11 @@ function createGitHubCliWithFakeGh(scenario: FakeGhScenario = {}): {
               .map((entry) => normalizeFakePullRequestSummary(entry))
               .filter((entry): entry is GitHubPullRequestSummary => entry !== null),
           ),
-        ),
-      createPullRequest: (input) =>
-        execute({
+        );
+      },
+      createPullRequest: (input) => {
+        createdPrRepositories.push(input.repository);
+        return execute({
           cwd: input.cwd,
           args: [
             "pr",
@@ -598,7 +605,8 @@ function createGitHubCliWithFakeGh(scenario: FakeGhScenario = {}): {
             "--body-file",
             input.bodyFile,
           ],
-        }).pipe(Effect.asVoid),
+        }).pipe(Effect.asVoid);
+      },
       getDefaultBranch: (input) =>
         execute({
           cwd: input.cwd,
@@ -640,6 +648,8 @@ function createGitHubCliWithFakeGh(scenario: FakeGhScenario = {}): {
         }).pipe(Effect.asVoid),
     },
     ghCalls,
+    createdPrRepositories,
+    listedOpenPrRepositories,
   };
 }
 
@@ -701,7 +711,12 @@ function makeManager(input?: {
   /** Records every process the git driver starts. */
   startedProcesses?: Array<ReadonlyArray<string>>;
 }) {
-  const { service: gitHubCli, ghCalls } = createGitHubCliWithFakeGh(input?.ghScenario);
+  const {
+    service: gitHubCli,
+    ghCalls,
+    createdPrRepositories,
+    listedOpenPrRepositories,
+  } = createGitHubCliWithFakeGh(input?.ghScenario);
   const textGeneration = createTextGeneration(input?.textGeneration);
   const ServerConfigLayer = ServerConfig.layerTest(process.cwd(), {
     prefix: "t3-git-manager-test-",
@@ -758,7 +773,12 @@ function makeManager(input?: {
 
   return makeGitManager().pipe(
     Effect.provide(managerLayer),
-    Effect.map((manager) => ({ manager, ghCalls })),
+    Effect.map((manager) => ({
+      manager,
+      ghCalls,
+      createdPrRepositories,
+      listedOpenPrRepositories,
+    })),
   );
 }
 
@@ -3946,5 +3966,175 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
         }),
       ]);
     }),
+  );
+
+  it.effect(
+    "preserves unrelated staged files when committing selected filePaths via runStackedAction",
+    () =>
+      Effect.gen(function* () {
+        const repoDir = yield* makeTempDir("threadlines-git-manager-");
+        yield* initRepo(repoDir);
+        fs.writeFileSync(path.join(repoDir, "staged.txt"), "already staged\n");
+        yield* runGit(repoDir, ["add", "staged.txt"]);
+        fs.writeFileSync(path.join(repoDir, "selected.txt"), "selected\n");
+
+        const { manager } = yield* makeManager();
+        const result = yield* runStackedAction(manager, {
+          cwd: repoDir,
+          action: "commit",
+          filePaths: ["selected.txt"],
+        });
+
+        expect(result.commit.status).toBe("created");
+        const committed = yield* runGit(repoDir, [
+          "diff-tree",
+          "--no-commit-id",
+          "--name-only",
+          "-r",
+          "HEAD",
+        ]).pipe(Effect.map((r) => r.stdout.trim()));
+        expect(committed).toBe("selected.txt");
+        const statusStdout = yield* runGit(repoDir, ["status", "--porcelain"]).pipe(
+          Effect.map((r) => r.stdout.trim()),
+        );
+        expect(statusStdout).toBe("A  staged.txt");
+      }),
+  );
+
+  it.effect(
+    "creates a feature branch, inherits branch pushRemote, and pushes clean commits from the default branch",
+    () =>
+      Effect.gen(function* () {
+        const repoDir = yield* makeTempDir("threadlines-git-manager-");
+        yield* initRepo(repoDir);
+        const remoteDir = yield* createBareRemote();
+        const forkDir = yield* createBareRemote();
+        yield* runGit(repoDir, ["remote", "add", "origin", remoteDir]);
+        yield* runGit(repoDir, ["remote", "add", "fork", forkDir]);
+        yield* runGit(repoDir, ["push", "-u", "origin", "main"]);
+        yield* runGit(repoDir, ["config", "branch.main.pushRemote", "fork"]);
+        fs.writeFileSync(path.join(repoDir, "committed.txt"), "local commit on main\n");
+        yield* runGit(repoDir, ["add", "committed.txt"]);
+        yield* runGit(repoDir, ["commit", "-m", "Add default branch recovery"]);
+
+        const { manager } = yield* makeManager();
+        const result = yield* runStackedAction(manager, {
+          cwd: repoDir,
+          action: "push",
+          featureBranch: true,
+        });
+
+        expect(result.branch.status).toBe("created");
+        expect(result.branch.name).toBe("feature/add-default-branch-recovery");
+        expect(result.commit.status).toBe("skipped_not_requested");
+        expect(result.push.status).toBe("pushed");
+        expect(result.push.branch).toBe("feature/add-default-branch-recovery");
+        expect(result.push.upstreamBranch).toBe("fork/feature/add-default-branch-recovery");
+        const currentBranch = yield* runGit(repoDir, ["branch", "--show-current"]).pipe(
+          Effect.map((r) => r.stdout.trim()),
+        );
+        expect(currentBranch).toBe("feature/add-default-branch-recovery");
+      }),
+  );
+
+  it.effect(
+    "pushes to pushRemote and opens a cross-repo PR against the pull upstream repository and remote-only base ref",
+    () =>
+      Effect.gen(function* () {
+        const repoDir = yield* makeTempDir("threadlines-git-manager-");
+        yield* initRepo(repoDir);
+        const upstreamDir = yield* createBareRemote();
+        const forkDir = yield* createBareRemote();
+        // `origin` is the contributor's fork; `upstream` is the central repository.
+        yield* runGit(repoDir, ["remote", "add", "origin", forkDir]);
+        yield* runGit(repoDir, ["remote", "add", "upstream", upstreamDir]);
+        yield* runGit(repoDir, ["checkout", "-b", "release-2"]);
+        yield* runGit(repoDir, ["push", "-u", "upstream", "release-2"]);
+        yield* runGit(repoDir, ["config", "remote.pushDefault", "origin"]);
+        yield* runGit(repoDir, [
+          "checkout",
+          "-b",
+          "feature/triangular-pr",
+          "--track",
+          "upstream/release-2",
+        ]);
+        // Delete the local `release-2` branch so only `refs/remotes/upstream/release-2` exists.
+        yield* runGit(repoDir, ["branch", "-D", "release-2"]);
+        yield* configureVisibleRemoteUrlWithLocalRewrite(
+          repoDir,
+          "upstream",
+          "git@github.com:pingdotgg/codething-mvp.git",
+          upstreamDir,
+        );
+        yield* configureVisibleRemoteUrlWithLocalRewrite(
+          repoDir,
+          "origin",
+          "git@github.com:contributor/codething-mvp.git",
+          forkDir,
+        );
+        fs.writeFileSync(path.join(repoDir, "tri.txt"), "triangular pr\n");
+
+        const { manager, ghCalls, createdPrRepositories, listedOpenPrRepositories } =
+          yield* makeManager({
+            ghScenario: {
+              prListSequenceByHeadSelector: {
+                "contributor:feature/triangular-pr": [
+                  // @effect-diagnostics-next-line preferSchemaOverJson:off
+                  JSON.stringify([]),
+                  // @effect-diagnostics-next-line preferSchemaOverJson:off
+                  JSON.stringify([
+                    {
+                      number: 512,
+                      title: "Triangular PR",
+                      url: "https://github.com/pingdotgg/codething-mvp/pull/512",
+                      baseRefName: "release-2",
+                      headRefName: "feature/triangular-pr",
+                      state: "OPEN",
+                      isCrossRepository: true,
+                      headRepository: {
+                        nameWithOwner: "contributor/codething-mvp",
+                      },
+                      headRepositoryOwner: {
+                        login: "contributor",
+                      },
+                    },
+                  ]),
+                ],
+              },
+            },
+          });
+
+        const result = yield* runStackedAction(manager, {
+          cwd: repoDir,
+          action: "commit_push_pr",
+        });
+
+        expect(result.commit.status).toBe("created");
+        expect(result.push.status).toBe("pushed");
+        expect(result.push.upstreamBranch).toBe("origin/feature/triangular-pr");
+        expect(result.pr.status).toBe("created");
+        expect(result.pr.baseBranch).toBe("release-2");
+        expect(createdPrRepositories).toEqual(["pingdotgg/codething-mvp"]);
+        expect(listedOpenPrRepositories.length).toBeGreaterThan(0);
+        expect(listedOpenPrRepositories.every((repo) => repo === "pingdotgg/codething-mvp")).toBe(
+          true,
+        );
+        expect(
+          ghCalls.some(
+            (call) =>
+              call.startsWith("pr create ") &&
+              call.includes("--base release-2") &&
+              call.includes("--head contributor:feature/triangular-pr"),
+          ),
+        ).toBe(true);
+        const pullUpstream = yield* runGit(repoDir, [
+          "rev-parse",
+          "--abbrev-ref",
+          "--symbolic-full-name",
+          "@{upstream}",
+        ]).pipe(Effect.map((r) => r.stdout.trim()));
+        expect(pullUpstream).toBe("upstream/release-2");
+      }),
+    20_000,
   );
 });

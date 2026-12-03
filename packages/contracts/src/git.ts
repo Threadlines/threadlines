@@ -598,6 +598,17 @@ const VcsStatusRemoteShape = {
    * Null without an upstream; absent on statuses from servers that predate it.
    */
   upstreamHeadSha: Schema.optional(Schema.NullOr(TrimmedNonEmptyStringSchema)),
+  /**
+   * Remote-tracking ref where pushes for the checked-out branch land (for
+   * example `fork/feature` in a triangular workflow, or the upstream ref
+   * otherwise). Null when the branch has not been pushed to its push remote
+   * yet; absent on statuses from servers that predate it.
+   */
+  pushRef: Schema.optional(Schema.NullOr(TrimmedNonEmptyStringSchema)),
+  /** Commits ahead of `pushRef` when pushing to a distinct triangular remote. */
+  pushAheadCount: Schema.optional(NonNegativeInt),
+  /** Commits behind `pushRef` when pushing to a distinct triangular remote. */
+  pushBehindCount: Schema.optional(NonNegativeInt),
   pr: Schema.NullOr(VcsStatusChangeRequest),
 };
 
