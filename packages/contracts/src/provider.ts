@@ -172,6 +172,10 @@ export const ProviderSessionForkFrom = Schema.Struct({
   // Stable fallback boundary: copy history through this turn, inclusive.
   // Absent boundaries mean fork the full history.
   lastTurnId: Schema.optional(TrimmedNonEmptyString),
+  // Persisted resume cursor of the source binding, attached by ProviderService
+  // so adapters that store turn history in their cursor (ACP) can verify fork
+  // boundaries even after a server restart.
+  sourceResumeCursor: Schema.optional(Schema.Unknown),
 });
 export type ProviderSessionForkFrom = typeof ProviderSessionForkFrom.Type;
 

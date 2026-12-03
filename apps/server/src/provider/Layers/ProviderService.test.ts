@@ -4829,4 +4829,83 @@ startingOver.layer("ProviderServiceLive forgetting a conversation", (it) => {
         assert.equal(startingOver.deleteStoredSession.mock.calls.length, 0);
       }),
   );
+
+  it.effect(
+    "attaches the source binding's persisted ACP resumeCursor on native forks and skips forgotten ones",
+    () =>
+      Effect.gen(function* () {
+        const provider = yield* ProviderService;
+        const directory = yield* ProviderSessionDirectory;
+        const source = asThreadId("thread-fork-source-binding");
+        const branch = asThreadId("thread-fork-child-binding");
+        const storedCursor = {
+          schemaVersion: 1,
+          sessionId: "acp-persisted-source-1",
+          history: [{ turnId: "turn-1" }, { turnId: "turn-2" }],
+        };
+        yield* directory.upsert({
+          threadId: source,
+          provider: startingOver.ANTIGRAVITY,
+          providerInstanceId: instanceId,
+          status: "stopped",
+          resumeCursor: storedCursor,
+        });
+        startingOver.agent.startSession.mockClear();
+
+        yield* provider.startSession(branch, {
+          provider: startingOver.ANTIGRAVITY,
+          providerInstanceId: instanceId,
+          threadId: branch,
+          cwd: "/tmp/project",
+          runtimeMode: "full-access",
+          forkFrom: {
+            providerThreadId: "acp-persisted-source-1",
+            lastTurnId: "turn-2",
+            // Even a caller-supplied stale cursor is replaced by the persisted binding.
+            sourceResumeCursor: {
+              schemaVersion: 1,
+              sessionId: "acp-persisted-source-1",
+              history: [{ turnId: "turn-1" }],
+            },
+          },
+        });
+        const forwardedFork = (
+          startingOver.agent.startSession.mock.calls.at(-1)?.[0] as
+            | { readonly forkFrom?: { readonly sourceResumeCursor?: unknown } }
+            | undefined
+        )?.forkFrom;
+        assert.deepEqual(forwardedFork?.sourceResumeCursor, storedCursor);
+
+        // Once the source binding is marked historyOwed (rolled back), even a caller-supplied
+        // cursor is stripped rather than forwarded.
+        yield* directory.upsert({
+          threadId: source,
+          provider: startingOver.ANTIGRAVITY,
+          providerInstanceId: instanceId,
+          status: "stopped",
+          resumeCursor: storedCursor,
+          runtimePayload: { historyOwed: true },
+        });
+        startingOver.agent.startSession.mockClear();
+        const branch2 = asThreadId("thread-fork-child-binding-2");
+        yield* provider.startSession(branch2, {
+          provider: startingOver.ANTIGRAVITY,
+          providerInstanceId: instanceId,
+          threadId: branch2,
+          cwd: "/tmp/project",
+          runtimeMode: "full-access",
+          forkFrom: {
+            providerThreadId: "acp-persisted-source-1",
+            lastTurnId: "turn-2",
+            sourceResumeCursor: storedCursor,
+          },
+        });
+        const secondFork = (
+          startingOver.agent.startSession.mock.calls.at(-1)?.[0] as
+            | { readonly forkFrom?: { readonly sourceResumeCursor?: unknown } }
+            | undefined
+        )?.forkFrom;
+        assert.isUndefined(secondFork?.sourceResumeCursor);
+      }),
+  );
 });

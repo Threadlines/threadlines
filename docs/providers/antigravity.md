@@ -66,11 +66,13 @@ session setup so it is ready on Turn 1 while counting all of its tools eagerly a
 budget). When `agy acp` advertises
 `_meta.antigravity.systemPrompt.append`, Threadlines passes its standing instructions (browser
 panel, pages, command requests, devices, schedules, guide, file links, managed worktree, and the
-project brief) in session setup `_meta` on `session/new`, `session/resume`, and `session/load`
+project brief) in session setup `_meta` on `session/new`, `session/fork`, `session/resume`, and `session/load`
 instead of prepending the project brief to the first turn; older binaries keep the first-turn
 preface. When `agy acp` advertises `sessionCapabilities.additionalDirectories` and Agent Pages are
 enabled, Threadlines passes the thread's page assets folder in `additionalDirectories` so
-Antigravity can save page images there directly.
+Antigravity can save page images there directly. Branching from the end of a conversation uses
+standard ACP `session/fork` natively without replaying history; mid-thread branches seed from the
+trimmed transcript instead.
 
 | Access level      | What Antigravity runs                                                          |
 | ----------------- | ------------------------------------------------------------------------------ |
