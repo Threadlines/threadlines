@@ -3467,6 +3467,28 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
                       cost: [{ input: 2, output: 8, cache: { read: 0, write: 0 } }],
                       variants: [],
                     },
+                    {
+                      id: "whisper-1",
+                      providerID: "openai",
+                      name: "Whisper Transcription",
+                      type: "transcription",
+                      enabled: true,
+                      status: "active",
+                      limit: { context: 0, output: 0 },
+                      cost: [{ input: 0, output: 0 }],
+                      variants: [],
+                    },
+                    {
+                      id: "gpt-realtime",
+                      providerID: "openai",
+                      name: "GPT Realtime",
+                      type: "realtime",
+                      enabled: true,
+                      status: "active",
+                      limit: { context: 128_000, output: 4_096 },
+                      cost: [{ input: 5, output: 20 }],
+                      variants: [],
+                    },
                   ],
                 }),
                 default: async () => ({
@@ -3500,7 +3522,11 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
               catalog.models.map((model) => model.slug),
               ["anthropic/claude-sonnet-4", "opencode/zen-free"],
             );
-            assert.deepStrictEqual(catalog.connectedProviders, ["Anthropic"]);
+            assert.deepStrictEqual([...catalog.excludedNonChatSlugs].toSorted(), [
+              "openai/gpt-realtime",
+              "openai/whisper-1",
+            ]);
+            assert.deepStrictEqual(catalog.connectedProviders, ["Anthropic", "OpenAI"]);
             const sonnet = catalog.models.find(
               (model) => model.slug === "anthropic/claude-sonnet-4",
             );

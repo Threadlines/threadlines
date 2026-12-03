@@ -1419,6 +1419,23 @@ describe("OpenCodeAdapter", () => {
         });
         expect(catalogChangeCount).toBeGreaterThanOrEqual(1);
 
+        // `plugin.updated` invalidates caches, refreshes commands, and notifies catalog change.
+        const catalogBeforePlugin = catalogChangeCount;
+        commandList = [{ name: "plugin-cmd", description: "From plugin" }];
+        yield* send("plugin.updated", {});
+        yield* Effect.sleep(Duration.millis(40));
+        expect(publishedCommands.at(-1)).toEqual({
+          sessionKey: threadId,
+          commands: [{ name: "plugin-cmd", description: "From plugin" }],
+        });
+        expect(catalogChangeCount).toBeGreaterThan(catalogBeforePlugin);
+
+        // `models-dev.refreshed` notifies catalog change.
+        const catalogBeforeModelsDev = catalogChangeCount;
+        yield* send("models-dev.refreshed", {});
+        yield* Effect.sleep(Duration.millis(20));
+        expect(catalogChangeCount).toBeGreaterThan(catalogBeforeModelsDev);
+
         // `noteExtensionsChanged` reloads the running OpenCode server and refreshes commands.
         commandList = [{ name: "fresh", description: "Fresh command" }];
         yield* adapter.noteExtensionsChanged!();

@@ -135,6 +135,8 @@ const OpenCodeEventSchema = Schema.Union([
   locationEvent("credential.switched"),
   locationEvent("mcp.status.changed"),
   locationEvent("model.updated"),
+  locationEvent("models-dev.refreshed"),
+  locationEvent("plugin.updated"),
   locationEvent("provider.updated"),
   locationEvent("skill.updated"),
   sessionEvent("session.created", {
@@ -308,6 +310,8 @@ export function openCodeEventSessionId(event: OpenCodeEvent): string | undefined
     case "credential.switched":
     case "mcp.status.changed":
     case "model.updated":
+    case "models-dev.refreshed":
+    case "plugin.updated":
     case "provider.updated":
     case "skill.updated":
     case "shell.exited":

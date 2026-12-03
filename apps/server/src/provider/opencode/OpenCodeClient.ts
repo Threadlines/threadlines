@@ -62,6 +62,14 @@ export function openCodeErrorStatus(cause: unknown): number | undefined {
   return typeof inner.cause.status === "number" ? inner.cause.status : undefined;
 }
 
+/** Reason of a `@opencode/client` `ClientError` (e.g. `UnsupportedContentType`, `Transport`). */
+export function openCodeErrorClientReason(cause: unknown): string | undefined {
+  const inner = OpenCodeError.is(cause) ? cause.cause : cause;
+  if (!(inner instanceof Error) || inner.name !== "ClientError") return undefined;
+  const reason = (inner as { readonly reason?: unknown }).reason;
+  return typeof reason === "string" ? reason : undefined;
+}
+
 /**
  * Default wall-clock limit for OpenCode HTTP requests so a wedged server call
  * cannot hang a fiber indefinitely. Long-running operations (such as explicit
