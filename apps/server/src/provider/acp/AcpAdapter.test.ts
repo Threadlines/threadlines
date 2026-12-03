@@ -2923,8 +2923,12 @@ it.live(
         cwd: process.cwd(),
         runtimeMode: "full-access",
       });
-      yield* Effect.sleep(Duration.millis(400));
-      const beforeStart = yield* Effect.promise(() => readJsonLines(requestLogPath));
+      let beforeStart: ReadonlyArray<Record<string, unknown>> = [];
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        beforeStart = yield* Effect.promise(() => readJsonLines(requestLogPath));
+        if (beforeStart.some((entry) => entry.method === "initialize")) break;
+        yield* Effect.sleep(Duration.millis(50));
+      }
       assert.equal(beforeStart.filter((entry) => entry.method === "initialize").length, 1);
       assert.equal(beforeStart.filter((entry) => entry.method === "session/new").length, 0);
 
