@@ -145,7 +145,7 @@ function createBaseServerConfig(): ServerConfig {
           maxSubagentsPerSession: "",
           maxSubagentSpawnDepth: "",
         },
-        cursor: { enabled: true, binaryPath: "", apiEndpoint: "", customModels: [] },
+        cursor: { enabled: true, binaryPath: "", apiEndpoint: "", teamId: "", customModels: [] },
         fx: { enabled: true, binaryPath: "", customModels: [] },
         opencode: {
           enabled: true,

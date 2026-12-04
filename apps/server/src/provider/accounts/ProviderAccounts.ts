@@ -57,6 +57,11 @@ import {
   removeLinkIfPresent,
 } from "../accountOverlay.ts";
 import { antigravityInstancePaths } from "../antigravity/AntigravityProfile.ts";
+import {
+  cursorSdkAuthRoot,
+  cursorSdkInstancePaths,
+  cursorSdkSessionsRoot,
+} from "../cursorSdk/CursorSdkPaths.ts";
 import { grokProcessEnvironment } from "../acp/GrokAcpSupport.ts";
 import { grokApiKeyHome, grokApiKeyRoot } from "../grok/GrokAccountFolder.ts";
 import { resolveGrokBinary } from "../grok/GrokBinary.ts";
@@ -171,6 +176,8 @@ export const makeProviderAccounts = Effect.fn("makeProviderAccounts")(function* 
 
   const accountsRoot = path.join(serverConfig.stateDir, ACCOUNTS_DIRECTORY);
   const grokApiKeysRoot = grokApiKeyRoot(serverConfig.stateDir);
+  const cursorAuthRoot = cursorSdkAuthRoot(serverConfig.stateDir);
+  const cursorSessionsRoot = cursorSdkSessionsRoot(serverConfig.stateDir);
   const cleanupRoot = path.join(accountsRoot, CLEANUP_DIRECTORY);
   const managedFolderFor = (instanceId: string) => path.join(accountsRoot, instanceId);
 
@@ -242,6 +249,8 @@ export const makeProviderAccounts = Effect.fn("makeProviderAccounts")(function* 
         }
         case "antigravity":
           return [antigravityInstancePaths(serverConfig.stateDir, instanceId).profileDir];
+        case "cursor":
+          return [cursorSdkInstancePaths(serverConfig.stateDir, instanceId).authDir];
         case "grok": {
           const accountFolder = readConfigString(instance.config, "accountFolder");
           const apiKeyFolder = path.resolve(grokApiKeyHome(serverConfig.stateDir, instanceId));
@@ -272,7 +281,9 @@ export const makeProviderAccounts = Effect.fn("makeProviderAccounts")(function* 
       const chosen = yield* canonicalize(expandHomePath(input.folder));
       if (
         isWithin(path, yield* canonicalize(accountsRoot), chosen) ||
-        isWithin(path, yield* canonicalize(grokApiKeysRoot), chosen)
+        isWithin(path, yield* canonicalize(grokApiKeysRoot), chosen) ||
+        isWithin(path, yield* canonicalize(cursorAuthRoot), chosen) ||
+        isWithin(path, yield* canonicalize(cursorSessionsRoot), chosen)
       ) {
         return yield* fail(
           "invalidFolder",
@@ -370,6 +381,20 @@ export const makeProviderAccounts = Effect.fn("makeProviderAccounts")(function* 
       );
     });
 
+  /** Cursor SDK's auth and session directories, exactly where Threadlines puts them. */
+  const isOwnedCursorSdkFolder = (instanceId: string, folder: string) =>
+    Effect.gen(function* () {
+      const paths = cursorSdkInstancePaths(serverConfig.stateDir, instanceId);
+      const samePath = (left: string, right: string) =>
+        normalizeOverlayPath(left, process.platform) ===
+        normalizeOverlayPath(right, process.platform);
+      if (!samePath(folder, paths.authDir) && !samePath(folder, paths.sessionsDir)) return false;
+      return samePath(
+        yield* canonicalize(folder),
+        (yield* canonicalize(path.dirname(folder))) + path.sep + path.basename(folder),
+      );
+    });
+
   /** Grok's sign-in-free API-key overlay folder, exactly where Threadlines puts it. */
   const isOwnedGrokApiKeyFolder = (instanceId: string, folder: string) =>
     Effect.gen(function* () {
@@ -387,12 +412,14 @@ export const makeProviderAccounts = Effect.fn("makeProviderAccounts")(function* 
   const isOwnedFolder = (record: CleanupRecord, folder: string) =>
     record.driver === "antigravity"
       ? isOwnedAntigravityFolder(record.instanceId, folder)
-      : record.driver === "grok"
-        ? Effect.gen(function* () {
-            if (yield* isOwnedGrokApiKeyFolder(record.instanceId, folder)) return true;
-            return yield* isManagedFolder(record.instanceId, folder);
-          })
-        : isManagedFolder(record.instanceId, folder);
+      : record.driver === "cursor"
+        ? isOwnedCursorSdkFolder(record.instanceId, folder)
+        : record.driver === "grok"
+          ? Effect.gen(function* () {
+              if (yield* isOwnedGrokApiKeyFolder(record.instanceId, folder)) return true;
+              return yield* isManagedFolder(record.instanceId, folder);
+            })
+          : isManagedFolder(record.instanceId, folder);
 
   /** Fails unless the agent's own CLI confirmed the sign-out. */
   const signOut = (record: CleanupRecord) =>
@@ -617,8 +644,16 @@ export const makeProviderAccounts = Effect.fn("makeProviderAccounts")(function* 
           const defaults = instances[defaultInstanceIdForDriver(driverKind)]?.config;
           // Same CLI, and for Claude and Codex the same main folder, as the
           // agent's own row, so the account shares its settings and history.
+          // Cursor SDK instances inherit only the optional API endpoint.
+          const inheritedKeys =
+            driver === "cursor"
+              ? ["apiEndpoint"]
+              : [
+                  "binaryPath",
+                  ...(driver === "claudeAgent" || driver === "codex" ? ["homePath"] : []),
+                ];
           const inherited = Object.fromEntries(
-            ["binaryPath", ...(driver === "claudeAgent" || driver === "codex" ? ["homePath"] : [])]
+            inheritedKeys
               .map((key) => [key, readConfigString(defaults, key)] as const)
               .filter(([, value]) => value.length > 0),
           );
@@ -689,6 +724,8 @@ export const makeProviderAccounts = Effect.fn("makeProviderAccounts")(function* 
         driver === "antigravity"
           ? antigravityInstancePaths(serverConfig.stateDir, instanceId)
           : undefined;
+      const cursorSdk =
+        driver === "cursor" ? cursorSdkInstancePaths(serverConfig.stateDir, instanceId) : undefined;
       const grokApiKeyDir =
         driver === "grok"
           ? path.resolve(grokApiKeyHome(serverConfig.stateDir, instanceId))
@@ -705,19 +742,27 @@ export const makeProviderAccounts = Effect.fn("makeProviderAccounts")(function* 
             binaryPath: "",
             homePath: "",
           }
-        : managedFolders.length > 0
+        : cursorSdk
           ? {
               instanceId,
               driver,
-              folders: managedFolders,
-              // OpenCode's login lives in the folder's database: deleting it is the sign-out.
-              ...(managed && driver !== "opencode"
-                ? { signOutFolder: path.resolve(expandHomePath(folder)) }
-                : {}),
-              binaryPath: readConfigString(instance.config, "binaryPath"),
-              homePath: readConfigString(instance.config, "homePath"),
+              folders: [cursorSdk.authDir, cursorSdk.sessionsDir],
+              binaryPath: "",
+              homePath: "",
             }
-          : undefined;
+          : managedFolders.length > 0
+            ? {
+                instanceId,
+                driver,
+                folders: managedFolders,
+                // OpenCode's login lives in the folder's database: deleting it is the sign-out.
+                ...(managed && driver !== "opencode"
+                  ? { signOutFolder: path.resolve(expandHomePath(folder)) }
+                  : {}),
+                binaryPath: readConfigString(instance.config, "binaryPath"),
+                homePath: readConfigString(instance.config, "homePath"),
+              }
+            : undefined;
       const recordPath = path.join(cleanupRoot, `${instanceId}.json`);
       if (record) {
         yield* fileSystem.makeDirectory(cleanupRoot, { recursive: true, mode: 0o700 }).pipe(

@@ -21,7 +21,7 @@ import {
   makeAcpProviderMaintenanceResolver,
   resolveAcpBinaryPath,
 } from "./AcpProviderDriver.ts";
-import { CURSOR_ACP_DESCRIPTOR } from "./CursorAcpSupport.ts";
+import { TEST_ACP_DESCRIPTOR as CURSOR_ACP_DESCRIPTOR } from "./TestAcpDescriptor.test-helper.ts";
 import { FX_ACP_DESCRIPTOR } from "./FxAcpSupport.ts";
 
 describe("groupSessionCommands", () => {
@@ -265,7 +265,7 @@ describe("checkAcpProviderStatus while turned off", () => {
     const cursor = await run(
       checkAcpProviderStatus(
         CURSOR_ACP_DESCRIPTOR,
-        { enabled: false, binaryPath: "agent", apiEndpoint: "", customModels: [] },
+        { enabled: false, binaryPath: "agent", apiEndpoint: "", teamId: "", customModels: [] },
         env,
       ),
     );
@@ -319,25 +319,7 @@ describe.skipIf(process.platform === "win32")(
         ),
       );
 
-    it("says so for Cursor and fx, and does not open a session to list models", async () => {
-      const cursorAgent = brokenAgent("cursor-agent");
-      const cursor = await run(
-        checkAcpProviderStatus(
-          CURSOR_ACP_DESCRIPTOR,
-          { enabled: true, binaryPath: cursorAgent.file, apiEndpoint: "", customModels: [] },
-          { PATH: process.env.PATH },
-        ),
-      );
-      expect(cursor).toMatchObject({
-        installed: true,
-        runnable: false,
-        status: "error",
-        message: "Cursor Agent CLI is installed but cannot start. Cannot find module './core.js'",
-      });
-      // `about`, then `--version` to tell a CLI that cannot start from a failed check; no `acp`.
-      expect(cursorAgent.calls().some((call) => call.includes("acp"))).toBe(false);
-      expect(cursorAgent.calls().at(-1)).toBe("--version");
-
+    it("reports broken binaries and does not open a session to list models", async () => {
       const fxAgent = brokenAgent("fx");
       const fx = await run(
         checkAcpProviderStatus(
@@ -349,6 +331,7 @@ describe.skipIf(process.platform === "win32")(
       expect(fx).toMatchObject({
         installed: true,
         runnable: false,
+        status: "error",
         message: "fx is installed but cannot start. Cannot find module './core.js'",
       });
       expect(fxAgent.calls()).toEqual(["--version"]);
@@ -395,7 +378,13 @@ describe("enrichAcpSnapshot", () => {
     await Effect.runPromise(
       enrichAcpSnapshot({
         descriptor: { ...CURSOR_ACP_DESCRIPTOR, modelCapabilitiesVaryByModel: false },
-        settings: { enabled: true, binaryPath: "agent", apiEndpoint: "", customModels: [] },
+        settings: {
+          enabled: true,
+          binaryPath: "agent",
+          apiEndpoint: "",
+          teamId: "",
+          customModels: [],
+        },
         snapshot: initial,
         maintenanceCapabilities: {
           ...CURSOR_ACP_DESCRIPTOR.maintenance,

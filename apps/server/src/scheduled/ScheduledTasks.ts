@@ -162,6 +162,7 @@ const DEFAULT_RUN_PAGE = 50;
 const NATIVE_TOOL_DRIVERS: ReadonlySet<string> = new Set([
   "claudeAgent",
   "codex",
+  "cursor",
   "opencode",
   "muse",
   "pi",

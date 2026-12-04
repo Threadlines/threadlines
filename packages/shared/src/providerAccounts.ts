@@ -1,11 +1,10 @@
 /**
  * Which agents can hold extra accounts, and where each keeps one.
  *
- * An agent qualifies only when a per-process setting moves its login to a
- * folder of its own without touching `HOME`, and its sign-in honors the same
- * setting. Cursor (`cursor-access-token` / `cursor-user`) and fx
- * (`FX_OAUTH_SESSION_V1`, paths derived from `HOME`) keep one login per user
- * in the OS keychain, so they don't.
+ * An agent qualifies only when a per-process setting or per-instance
+ * credential store keeps its login isolated without touching `HOME`, and its
+ * sign-in honors the same boundary. fx (`FX_OAUTH_SESSION_V1`, paths derived
+ * from `HOME`) keeps one login per user in the OS keychain, so it doesn't.
  *
  * @module providerAccounts
  */
@@ -14,6 +13,7 @@
 export const PROVIDER_ACCOUNT_DRIVER_KINDS = [
   "codex",
   "claudeAgent",
+  "cursor",
   "opencode",
   "antigravity",
   "grok",

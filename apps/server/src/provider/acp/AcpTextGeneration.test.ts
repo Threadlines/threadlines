@@ -21,7 +21,7 @@ import { CursorSettings, ProviderInstanceId } from "@threadlines/contracts";
 import { ServerConfig } from "../../config.ts";
 import { type TextGenerationShape } from "../../textGeneration/TextGeneration.ts";
 import { makeAcpTextGeneration, sampleAcpPromptSuggestion } from "./AcpTextGeneration.ts";
-import { CURSOR_ACP_DESCRIPTOR } from "./CursorAcpSupport.ts";
+import { TEST_ACP_DESCRIPTOR as CURSOR_ACP_DESCRIPTOR } from "./TestAcpDescriptor.test-helper.ts";
 const decodeCursorSettings = Schema.decodeSync(CursorSettings);
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
