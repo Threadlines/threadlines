@@ -249,8 +249,45 @@ function expandTildePath(inputPath: string): string {
   return inputPath;
 }
 
+/**
+ * The path with links resolved. For a path that isn't on disk (a thread's
+ * subfolder that was deleted or not made yet), the nearest folder above it
+ * that is gets resolved and the rest is applied one name at a time, so it
+ * still compares equal to, or inside, a checkout reached through a link such
+ * as macOS's /var -> /private/var.
+ */
 async function realPathOrResolve(targetPath: string): Promise<string> {
-  return NodeFs.realpath(targetPath).catch(() => NodePath.resolve(targetPath));
+  const realOrNull = (candidate: string) => NodeFs.realpath(candidate).catch(() => null);
+  const direct = await realOrNull(targetPath);
+  if (direct !== null) return direct;
+  // Keep an absolute path as written: `..` must apply after links are
+  // followed, as the OS does, not to the spelling. A relative one (including
+  // Windows' drive-relative `D:repo`) needs its base from resolve.
+  const absolute = NodePath.isAbsolute(targetPath) ? targetPath : NodePath.resolve(targetPath);
+  const missing: Array<string> = [];
+  let current = absolute;
+  let resolved: string | null = null;
+  for (;;) {
+    resolved = await realOrNull(current);
+    if (resolved !== null) break;
+    const parent = NodePath.dirname(current);
+    if (parent === current) return NodePath.resolve(targetPath);
+    missing.push(NodePath.basename(current));
+    current = parent;
+  }
+  // Each name after the part on disk: `..` steps up from a folder whose
+  // links are already resolved, and a name that exists after all (reached
+  // through a `..`) is resolved in turn, in case it is a link.
+  for (const name of missing.toReversed()) {
+    if (name === "" || name === ".") continue;
+    if (name === "..") {
+      resolved = NodePath.dirname(resolved);
+      continue;
+    }
+    const next = NodePath.join(resolved, name);
+    resolved = (await realOrNull(next)) ?? next;
+  }
+  return resolved;
 }
 
 async function normalizePathKey(targetPath: string): Promise<string> {
