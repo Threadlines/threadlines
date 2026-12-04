@@ -384,8 +384,19 @@ export class ClaudeWorkflowRunTracker {
     readonly totalTokens?: number;
     readonly totalToolCalls?: number;
     readonly nowMs: number;
+    /**
+     * Claude Code closed a run an earlier process started (it found no end
+     * for it when the session resumed). A run this session never saw gets no
+     * start time, so the update only ends the run the thread already has and
+     * never makes a new one dated now.
+     */
+    readonly closesEarlierRun?: boolean;
   }): WorkflowRunUpdate {
+    const unseen = !this.runs.has(input.taskId);
     const state = this.run(input.taskId);
+    if (input.closesEarlierRun === true && unseen) {
+      state.ended = true;
+    }
     this.absorb(state, undefined, input.totalTokens, input.totalToolCalls);
     const held = this.flush(state, input.nowMs, true);
     const summary = clip(input.summary, MAX_SUMMARY_CHARS);
