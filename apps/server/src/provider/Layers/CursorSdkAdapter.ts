@@ -1057,6 +1057,25 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
     earlySessionStart: "supported",
   };
 
+  const releaseCwdCache: NonNullable<
+    ProviderAdapterShape<ProviderAdapterError>["releaseCwdCache"]
+  > = (cwd) =>
+    Effect.gen(function* () {
+      const trimmed = cwd.trim();
+      if (!trimmed) return;
+      if (!(yield* options.worker.isRunning)) return;
+      const real = yield* fileSystem.realPath(trimmed).pipe(Effect.orElseSucceed(() => trimmed));
+      const targets = real === trimmed ? [real] : [real, trimmed];
+      yield* Effect.forEach(
+        targets,
+        (target) =>
+          options.worker
+            .request("workspace.release", { cwd: target }, { timeout: PREWARM_TIMEOUT })
+            .pipe(Effect.ignore),
+        { concurrency: "unbounded", discard: true },
+      );
+    }).pipe(Effect.ignoreCause({ log: false }));
+
   const warmUpStandby: NonNullable<ProviderAdapterShape<ProviderAdapterError>["warmUpStandby"]> = (
     input,
   ) =>
@@ -1755,6 +1774,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
     capabilities,
     startSession,
     warmUpStandby,
+    releaseCwdCache,
     standbyPoolScope: "cwd",
     sendTurn,
     steerTurn,

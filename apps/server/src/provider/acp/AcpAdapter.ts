@@ -1092,7 +1092,9 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
       if (effectiveScope === "cwd" && params.cwd === undefined) {
         return undefined;
       }
-      const spawnCwd = effectiveScope === "cwd" ? params.cwd! : probeCwd;
+      // Process-pooled standbys stay transferable across worktrees and must not
+      // hold an OS directory handle on an ephemeral standby checkout.
+      const spawnCwd = effectiveScope === "cwd" ? params.cwd! : serverConfig.cwd;
       const keyCwd = effectiveScope === "cwd" ? (params.realCwd ?? spawnCwd) : undefined;
       const poolKey = JSON.stringify({
         scope: effectiveScope,
@@ -6646,12 +6648,47 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
         );
       }).pipe(Effect.ignoreCause({ log: false }));
 
-    const discardStandby: NonNullable<AcpAdapterShape["discardStandby"]> = (key) =>
+    const discardStandby: NonNullable<AcpAdapterShape["discardStandby"]> = (key, options) =>
       key === "pool"
         ? Effect.sync(() => {
             poolWarmedByThreadId = undefined;
-          }).pipe(Effect.andThen(standbyRuntimes.discardAllPools))
-        : standbyRuntimes.discard(key);
+          }).pipe(
+            Effect.andThen(
+              options?.awaitInterrupt === true
+                ? standbyRuntimes.discardAllPoolsAwaiting
+                : standbyRuntimes.discardAllPools,
+            ),
+          )
+        : standbyRuntimes.discard(key, options);
+
+    const releaseCwdCache: NonNullable<AcpAdapterShape["releaseCwdCache"]> = (cwd) =>
+      Effect.gen(function* () {
+        const trimmed = cwd.trim();
+        if (!trimmed) return;
+        const resolved = path.resolve(trimmed);
+        const real = yield* fileSystem
+          .realPath(resolved)
+          .pipe(Effect.orElseSucceed(() => resolved));
+        const targets = new Set(
+          [trimmed, resolved, real].map((value) =>
+            process.platform === "win32" ? value.toLowerCase() : value,
+          ),
+        );
+        yield* standbyRuntimes.discardPoolsMatching(
+          (poolKey) => {
+            try {
+              const parsed = JSON.parse(poolKey) as { readonly cwd?: unknown };
+              if (typeof parsed.cwd !== "string" || parsed.cwd.length === 0) return false;
+              const candidate =
+                process.platform === "win32" ? parsed.cwd.toLowerCase() : parsed.cwd;
+              return targets.has(candidate);
+            } catch {
+              return false;
+            }
+          },
+          { awaitInterrupt: true },
+        );
+      }).pipe(Effect.ignoreCause({ log: false }));
 
     return {
       provider: PROVIDER,
@@ -6686,6 +6723,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
         ? {
             warmUpStandby,
             discardStandby,
+            releaseCwdCache,
             ...(configuredStandbyPoolScope !== undefined
               ? { standbyPoolScope: configuredStandbyPoolScope }
               : {}),

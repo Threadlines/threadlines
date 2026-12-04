@@ -5498,6 +5498,18 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
         );
       }).pipe(Effect.ignoreCause({ log: false }));
 
+    const releaseCwdCache: NonNullable<OpenCodeAdapterShape["releaseCwdCache"]> = (cwd) =>
+      Effect.gen(function* () {
+        const trimmed = cwd.trim();
+        if (!trimmed) return;
+        const real = yield* fileSystem.realPath(trimmed).pipe(Effect.orElseSucceed(() => trimmed));
+        for (const dir of real === trimmed ? [real] : [real, trimmed]) {
+          agentCache.delete(dir);
+          modelCache.delete(dir);
+          commandCache.delete(dir);
+        }
+      }).pipe(Effect.ignoreCause({ log: false }));
+
     return {
       provider: PROVIDER,
       capabilities: {
@@ -5511,6 +5523,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
       },
       startSession,
       warmUpStandby,
+      releaseCwdCache,
       defersContextAttachments: true,
       sendTurn,
       steerTurn,

@@ -188,6 +188,7 @@ import { ensureWorktreeRemovable } from "./vcs/WorktreeRemovalGuard.ts";
 import { VcsProvisioningService } from "./vcs/VcsProvisioningService.ts";
 import { GitAuthRemediationService } from "./git/GitAuthRemediationService.ts";
 import { GitWorkflowService } from "./git/GitWorkflowService.ts";
+import { StandbyWorktreePool } from "./vcs/StandbyWorktreePool.ts";
 import { RepositoryIdentityResolver } from "./project/Services/RepositoryIdentityResolver.ts";
 import { PushAlerts } from "./pushAlerts/PushAlerts.ts";
 import { AssistantAlerts } from "./assistants/AssistantAlerts.ts";
@@ -1440,6 +1441,7 @@ const makeCoreRpcLayer = (
       const keybindings = yield* Keybindings;
       const externalLauncher = yield* ExternalLauncher.ExternalLauncher;
       const gitWorkflow = yield* GitWorkflowService;
+      const standbyWorktreePool = yield* Effect.serviceOption(StandbyWorktreePool);
       const gitAuthRemediation = yield* GitAuthRemediationService;
       const pullRequests = yield* PullRequestService;
       const pullRequestObservations = yield* PullRequestObservations;
@@ -3362,9 +3364,22 @@ const makeCoreRpcLayer = (
             { "rpc.aggregate": "vcs" },
           ),
         [WS_METHODS.vcsListWorktrees]: (input) =>
-          observeRpcEffect(WS_METHODS.vcsListWorktrees, gitWorkflow.listWorktreeStatuses(input), {
-            "rpc.aggregate": "vcs",
-          }),
+          observeRpcEffect(
+            WS_METHODS.vcsListWorktrees,
+            Effect.gen(function* () {
+              const excludeRealPaths = Option.isSome(standbyWorktreePool)
+                ? yield* standbyWorktreePool.value.activeStandbyPaths()
+                : undefined;
+              return yield* gitWorkflow.listWorktreeStatuses(
+                excludeRealPaths !== undefined && excludeRealPaths.size > 0
+                  ? { ...input, excludeRealPaths }
+                  : input,
+              );
+            }),
+            {
+              "rpc.aggregate": "vcs",
+            },
+          ),
         [WS_METHODS.vcsRemoveWorktree]: (input) =>
           observeRpcEffect(
             WS_METHODS.vcsRemoveWorktree,

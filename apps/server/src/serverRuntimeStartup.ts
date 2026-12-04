@@ -50,6 +50,7 @@ import { ContinueAtResetSweeper } from "./orchestration/Services/ContinueAtReset
 import { PullRequestAutomationWatcher } from "./orchestration/Services/PullRequestAutomationWatcher.ts";
 import { ThreadPullRequestLinker } from "./orchestration/Services/ThreadPullRequestLinker.ts";
 import { AutomaticGitFetchSupervisor } from "./vcs/AutomaticGitFetchSupervisor.ts";
+import { StandbyWorktreePool } from "./vcs/StandbyWorktreePool.ts";
 import { pauseActiveThreadGoalForStop } from "./orchestration/threadGoalLifecycle.ts";
 import { ServerLifecycleEvents } from "./serverLifecycleEvents.ts";
 import { ServerSettingsService } from "./serverSettings.ts";
@@ -443,6 +444,7 @@ export const makeServerRuntimeStartup = Effect.gen(function* () {
   const continueAtResetSweeper = yield* ContinueAtResetSweeper;
   const pullRequestAutomationWatcher = yield* PullRequestAutomationWatcher;
   const threadPullRequestLinker = yield* ThreadPullRequestLinker;
+  const standbyWorktreePool = yield* Effect.serviceOption(StandbyWorktreePool);
   const automaticGitFetchSupervisor = yield* AutomaticGitFetchSupervisor;
   const sleepInhibitor = yield* SleepInhibitor;
   const projectMedia = yield* ProjectMedia;
@@ -531,6 +533,9 @@ export const makeServerRuntimeStartup = Effect.gen(function* () {
         yield* pullRequestAutomationWatcher.start().pipe(Scope.provide(reactorScope));
         yield* threadPullRequestLinker.start().pipe(Scope.provide(reactorScope));
         yield* automaticGitFetchSupervisor.start().pipe(Scope.provide(reactorScope));
+        if (Option.isSome(standbyWorktreePool)) {
+          yield* standbyWorktreePool.value.start().pipe(Scope.provide(reactorScope));
+        }
         yield* sleepInhibitor.start().pipe(Scope.provide(reactorScope));
         // Older chats' pictures for the Media tab, a little at a time.
         yield* projectMedia.startChatBackfill().pipe(Scope.provide(reactorScope));

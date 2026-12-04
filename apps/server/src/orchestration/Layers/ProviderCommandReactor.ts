@@ -185,6 +185,7 @@ import {
 import { VcsStatusBroadcaster } from "../../vcs/VcsStatusBroadcaster.ts";
 import { checkoutPresence } from "../../vcs/CheckoutPresence.ts";
 import { GitWorkflowService } from "../../git/GitWorkflowService.ts";
+import { StandbyWorktreePool } from "../../vcs/StandbyWorktreePool.ts";
 import { checkpointHandover, HandoverCaptureWait } from "../checkpointHandover.ts";
 import { inviteAnswerRefusal } from "../agentInvites.ts";
 import { handOffReplyText } from "../agentRequestDecisions.ts";
@@ -661,6 +662,7 @@ const make = Effect.gen(function* () {
   const seedBuilder = yield* ThreadContextSeedBuilder;
   const checkpointStore = yield* CheckpointStore;
   const gitWorkflow = yield* GitWorkflowService;
+  const standbyWorktreePool = yield* Effect.serviceOption(StandbyWorktreePool);
   const vcsStatusBroadcaster = yield* VcsStatusBroadcaster;
   const textGeneration = yield* TextGeneration;
   const serverSettingsService = yield* ServerSettingsService;
@@ -9542,6 +9544,132 @@ const make = Effect.gen(function* () {
         project.kind !== "general-chat" &&
         typeof draft.worktreeBaseBranch === "string" &&
         draft.worktreeBaseBranch.length > 0;
+
+      const sessionKey = participantSessionKey(input.threadId, input.participantId);
+      const invitesOn = agentInvitesMode(settings) !== "off";
+      const threadsOn = agentThreadsMode(settings) !== "off";
+      const roomToolsWanted = invitesOn || threadsOn;
+      const guideTools = !roomToolsWanted;
+      const buildWarmUpStandbyPayload = (
+        cwd: string | undefined,
+        extra?: { readonly poolOnly?: boolean; readonly projectCwd?: string },
+      ) => ({
+        threadId: sessionKey,
+        providerInstanceId: input.modelSelection.instanceId,
+        ...(cwd !== undefined ? { cwd } : {}),
+        ...(extra?.poolOnly === true ? { poolOnly: true as const } : {}),
+        ...(extra?.projectCwd !== undefined ? { projectCwd: extra.projectCwd } : {}),
+        modelSelection: input.modelSelection,
+        runtimeMode: input.runtimeMode,
+        ...(input.interactionMode !== undefined ? { interactionMode: input.interactionMode } : {}),
+        ...(roomToolsWanted ? { roomTools: true } : {}),
+        ...(guideTools ? { guideTools: true } : {}),
+        ...(roomToolsWanted && threadsOn ? { scheduleTools: true } : {}),
+        ...(settings?.enableAgentPages !== false ? { agentPages: true } : {}),
+        ...(settings?.enableAgentPages !== false && settings?.enableClaudeArtifacts === true
+          ? { artifacts: true }
+          : {}),
+        ...(settings?.enableCommandRequests !== false ? { commandRequests: true } : {}),
+        ...(project.kind !== "general-chat" &&
+        settings?.enableDevices === true &&
+        settings.agentDeviceAccess === true
+          ? { deviceTools: true }
+          : {}),
+      });
+
+      if (isWorktreeDraft && Option.isSome(standbyWorktreePool) && reactorScope !== undefined) {
+        const pool = standbyWorktreePool.value;
+        const baseBranch = draft.worktreeBaseBranch!;
+        const warmStandbyLease = (lease: { readonly entryId: string; readonly path: string }) =>
+          Effect.gen(function* () {
+            // If the draft became a persisted thread while we were preparing, do not
+            // attach stale draft warm-ups to the standby.
+            if ((yield* resolveThread(input.threadId)) !== undefined) {
+              return;
+            }
+            if (checkpointStore.warmScratchIndex !== undefined) {
+              yield* pool.runWarmUpForStandby({
+                entryId: lease.entryId,
+                draftThreadId: input.threadId,
+                kind: "scratch-index",
+                run: checkpointStore.warmScratchIndex({ cwd: lease.path }).pipe(Effect.ignore),
+              });
+            }
+            if (providerService.warmUpStandby !== undefined) {
+              yield* pool.runWarmUpForStandby({
+                entryId: lease.entryId,
+                draftThreadId: input.threadId,
+                kind: "provider",
+                run: providerService.warmUpStandby(
+                  sessionKey,
+                  buildWarmUpStandbyPayload(lease.path, { projectCwd: project.workspaceRoot }),
+                ),
+              });
+            }
+          });
+
+        if (options.prefetchWorktreeBase) {
+          // Boot process-pooled / shared-server drivers immediately while we
+          // prefetch upstream and ensure the standby checkout.
+          const existingReady = yield* pool.peekReadyStandby({
+            repoRoot: project.workspaceRoot,
+            baseBranch,
+          });
+          if (existingReady === null && providerService.warmUpStandby !== undefined) {
+            yield* providerService
+              .warmUpStandby(
+                sessionKey,
+                buildWarmUpStandbyPayload(undefined, {
+                  poolOnly: true,
+                  projectCwd: project.workspaceRoot,
+                }),
+              )
+              .pipe(Effect.forkIn(reactorScope), Effect.asVoid);
+          }
+          yield* Effect.gen(function* () {
+            if (gitWorkflow.prefetchWorktreeBase !== undefined) {
+              yield* gitWorkflow.prefetchWorktreeBase({
+                cwd: project.workspaceRoot,
+                branch: baseBranch,
+              });
+            }
+            const base =
+              gitWorkflow.resolveFreshWorktreeBaseCommit !== undefined
+                ? yield* gitWorkflow
+                    .resolveFreshWorktreeBaseCommit({
+                      cwd: project.workspaceRoot,
+                      branch: baseBranch,
+                      consumePrefetch: false,
+                    })
+                    .pipe(Effect.orElseSucceed(() => null))
+                : null;
+            if (base === null || base.commitSha === null) {
+              return;
+            }
+            const standby = yield* pool.ensureStandby({
+              projectId: project.id,
+              repoRoot: project.workspaceRoot,
+              baseBranch,
+              baseCommitSha: base.commitSha,
+            });
+            if (standby !== null) {
+              yield* warmStandbyLease(standby);
+            }
+          }).pipe(Effect.ignoreCause({ log: false }), Effect.forkIn(reactorScope), Effect.asVoid);
+          return;
+        }
+
+        // Empty composer focus: never create a worktree, but reuse one if ready.
+        const readyStandby = yield* pool.peekReadyStandby({
+          repoRoot: project.workspaceRoot,
+          baseBranch,
+        });
+        if (readyStandby !== null) {
+          yield* warmStandbyLease(readyStandby);
+          return;
+        }
+      }
+
       if (
         options.prefetchWorktreeBase &&
         isWorktreeDraft &&
@@ -9555,42 +9683,15 @@ const make = Effect.gen(function* () {
           })
           .pipe(Effect.forkIn(reactorScope), Effect.asVoid);
       }
-      // For a new worktree draft the final worktree folder does not exist yet,
-      // so omit `cwd` (process-pooled and shared-server drivers still warm
-      // while per-cwd standbys wait for a real checkout).
+      // For a new worktree draft without a standby checkout yet, omit `cwd`
+      // (process-pooled and shared-server drivers still warm while per-cwd
+      // standbys wait for a real checkout).
       const draftCwd =
         project.kind === "general-chat" || isWorktreeDraft ? undefined : project.workspaceRoot;
       yield* forkWarmScratchIndex(draftCwd);
       if (providerService.warmUpStandby !== undefined && reactorScope !== undefined) {
-        const sessionKey = participantSessionKey(input.threadId, input.participantId);
-        const invitesOn = agentInvitesMode(settings) !== "off";
-        const threadsOn = agentThreadsMode(settings) !== "off";
-        const roomToolsWanted = invitesOn || threadsOn;
-        const guideTools = !roomToolsWanted;
         yield* providerService
-          .warmUpStandby(sessionKey, {
-            threadId: sessionKey,
-            providerInstanceId: input.modelSelection.instanceId,
-            ...(draftCwd !== undefined ? { cwd: draftCwd } : {}),
-            modelSelection: input.modelSelection,
-            runtimeMode: input.runtimeMode,
-            ...(input.interactionMode !== undefined
-              ? { interactionMode: input.interactionMode }
-              : {}),
-            ...(roomToolsWanted ? { roomTools: true } : {}),
-            ...(guideTools ? { guideTools: true } : {}),
-            ...(roomToolsWanted && threadsOn ? { scheduleTools: true } : {}),
-            ...(settings?.enableAgentPages !== false ? { agentPages: true } : {}),
-            ...(settings?.enableAgentPages !== false && settings?.enableClaudeArtifacts === true
-              ? { artifacts: true }
-              : {}),
-            ...(settings?.enableCommandRequests !== false ? { commandRequests: true } : {}),
-            ...(project.kind !== "general-chat" &&
-            settings?.enableDevices === true &&
-            settings.agentDeviceAccess === true
-              ? { deviceTools: true }
-              : {}),
-          })
+          .warmUpStandby(sessionKey, buildWarmUpStandbyPayload(draftCwd))
           .pipe(Effect.forkIn(reactorScope), Effect.asVoid);
       }
     });

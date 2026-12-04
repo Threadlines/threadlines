@@ -157,6 +157,8 @@ describe("CursorSdkAdapter, Auth, and TextGeneration", () => {
               switch (method) {
                 case "workspace.prewarm":
                   return Effect.succeed({ warmed: true, cacheHit: false } as never);
+                case "workspace.release":
+                  return Effect.succeed({ released: 1 } as never);
                 case "agent.create":
                   return Effect.succeed({ agentId: `sdk-agent-${++agentSeq}` } as never);
                 case "agent.resume":
@@ -311,13 +313,15 @@ describe("CursorSdkAdapter, Auth, and TextGeneration", () => {
           // 1. listProcesses exposes the shared worker pid
           expect(yield* adapter.listProcesses!()).toEqual([{ kind: "shared", pid: 43210 }]);
 
-          // 2. warmUpStandby triggers workspace.prewarm
+          // 2. warmUpStandby triggers workspace.prewarm and releaseCwdCache triggers workspace.release
           yield* adapter.warmUpStandby!({
             threadId: ThreadId.make("pool:proj-1"),
             cwd: repoDir,
             runtimeMode: "auto",
           });
           expect(worker.calls.some((c) => c.method === "workspace.prewarm")).toBe(true);
+          yield* adapter.releaseCwdCache!(repoDir);
+          expect(worker.calls.some((c) => c.method === "workspace.release")).toBe(true);
 
           // 3. Legacy ACP cursor rejection:
           //    - resumePolicy: "required" fails and never calls agent.resume or agent.create
