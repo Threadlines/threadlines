@@ -3,8 +3,9 @@
  *
  * An agent qualifies only when a per-process setting moves its login to a
  * folder of its own without touching `HOME`, and its sign-in honors the same
- * setting (see `docs/providers/extra-accounts-plan.md`). Cursor and fx keep
- * one login per user in the OS keychain, so they don't.
+ * setting. Cursor (`cursor-access-token` / `cursor-user`) and fx
+ * (`FX_OAUTH_SESSION_V1`, paths derived from `HOME`) keep one login per user
+ * in the OS keychain, so they don't.
  *
  * @module providerAccounts
  */

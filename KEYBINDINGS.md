@@ -36,6 +36,7 @@ See the full schema for more details: [`packages/contracts/src/keybindings.ts`](
   { "key": "mod+b", "command": "sidebar.toggle", "when": "!terminalFocus" },
   { "key": "mod+shift+f", "command": "navigate.fleet", "when": "!terminalFocus" },
   { "key": "mod+shift+s", "command": "navigate.scheduled", "when": "!terminalFocus" },
+  { "key": "mod+shift+j", "command": "navigate.terminals", "when": "!terminalFocus" },
   { "key": "mod+[", "command": "navigate.back", "when": "!terminalFocus" },
   { "key": "mod+]", "command": "navigate.forward", "when": "!terminalFocus" },
   { "key": "mod+shift+[", "command": "thread.previous" },
@@ -80,6 +81,7 @@ Invalid rules are ignored. Invalid config files are ignored. Warnings are logged
 - `sidebar.toggle`: show or hide the sidebar list next to the left bar
 - `navigate.fleet`: open Fleet
 - `navigate.scheduled`: open Scheduled
+- `navigate.terminals`: open Terminals
 - `navigate.back` / `navigate.forward`: go back or forward through the places you've opened
 - `thread.previous` / `thread.next`: open the thread above or below the current one in the sidebar
 - `thread.jump.1` … `thread.jump.9`: open the thread at that position in the sidebar

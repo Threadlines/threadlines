@@ -26,8 +26,6 @@ Its tools:
 (Settings → Connections → Assistants): that's when this computer keeps the
 record, for 7 days. What needs you is always there.
 
-The design is in `design/outside-agents.md`.
-
 ## Connect an agent
 
 Open Settings → Connections → Agents. It shows this computer's address for

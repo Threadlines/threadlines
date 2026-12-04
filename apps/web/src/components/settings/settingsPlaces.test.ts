@@ -93,4 +93,33 @@ describe("settings places", () => {
     }
     expect(written).toEqual([]);
   });
+
+  it("mounts every exported settings row component in a panel, not only in settings search", () => {
+    // Search-only wrappers whose live surface is rendered by a shared provider section.
+    const SEARCH_ONLY_ROWS = new Set([
+      "ClaudeSuggestionsRow",
+      "CodexSuggestionsRow",
+      "AntigravitySuggestionsRow",
+    ]);
+    const panelSources = sources.filter(
+      ({ file }) =>
+        file.startsWith("components/settings/") &&
+        file.endsWith(".tsx") &&
+        file !== "components/settings/settingsSearchRows.tsx",
+    );
+    const unmounted: string[] = [];
+    for (const { file, source } of panelSources) {
+      if (file === "components/settings/settingsLayout.tsx") continue;
+      for (const match of source.matchAll(/export function ([A-Z]\w+Row)\b/g)) {
+        const name = match[1]!;
+        if (SEARCH_ONLY_ROWS.has(name)) continue;
+        const jsxTag = new RegExp(`<${name}\\b`);
+        const mountedInPanel = panelSources.some((candidate) => jsxTag.test(candidate.source));
+        if (!mountedInPanel) {
+          unmounted.push(`${file}: ${name}`);
+        }
+      }
+    }
+    expect(unmounted).toEqual([]);
+  });
 });

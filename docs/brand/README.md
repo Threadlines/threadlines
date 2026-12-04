@@ -47,7 +47,7 @@ its rendered copy).
    plate is `#2c2c2c`, matching the app's dark `--card` token and the macOS adaptive dark tile).
 
 2. `powershell -File pipeline/resize-icons.ps1` — builds the 16–256 set + apple-touch 180.
-3. `bun pipeline/pack-icons.ts` — packs `icons/*.ico` and `icons/*.icns`.
+3. `node pipeline/pack-icons.ts` — packs `icons/*.ico` and `icons/*.icns`.
 
 Run steps 1–2 on the Windows machine: the masters render with Edge and the downscaler is
 System.Drawing. Substituting other tools (e.g. `sips` on macOS) yields visually equivalent but
