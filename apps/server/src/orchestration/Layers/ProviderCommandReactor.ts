@@ -1923,9 +1923,10 @@ const make = Effect.gen(function* () {
         : {}),
       ...(toolSettings?.enableCommandRequests !== false ? { commandRequests: true } : {}),
       // "Use devices" and "Agents can use devices", both off by default
-      // (docs/design/devices.md). Drivers leave them off a side runtime, and a
-      // fenced thread gets none: they act on this machine's simulators.
+      // (docs/design/devices.md). Drivers leave them off a side runtime, and
+      // fenced threads and General Chats get none (the Device tab is project-only).
       ...(!fencedOff &&
+      project?.kind !== "general-chat" &&
       toolSettings?.enableDevices === true &&
       toolSettings.agentDeviceAccess === true
         ? { deviceTools: true }
@@ -9347,7 +9348,9 @@ const make = Effect.gen(function* () {
                     ? { artifacts: true }
                     : {}),
                   ...(settings?.enableCommandRequests !== false ? { commandRequests: true } : {}),
-                  ...(settings?.enableDevices === true && settings.agentDeviceAccess === true
+                  ...(project.kind !== "general-chat" &&
+                  settings?.enableDevices === true &&
+                  settings.agentDeviceAccess === true
                     ? { deviceTools: true }
                     : {}),
                 })

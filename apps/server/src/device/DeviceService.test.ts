@@ -37,7 +37,13 @@ const fakeHost = (
       readonly gate: Deferred.Deferred<void>;
     };
     readonly attachError?: boolean;
+    readonly attachGate?: {
+      readonly started: Deferred.Deferred<void>;
+      readonly gate: Deferred.Deferred<void>;
+    };
+    readonly bootCalls?: Array<string>;
     readonly liveInstanceOverride?: () => DeviceHost.BootInstanceInspection | undefined;
+    readonly screenshotPng?: Uint8Array;
   },
 ) => {
   let bootCounter = options?.initialBooted ? 1 : 0;
@@ -64,6 +70,7 @@ const fakeHost = (
       })),
       boot: (target) =>
         Effect.gen(function* () {
+          options?.bootCalls?.push(target.id);
           if (bootGate) {
             yield* Deferred.succeed(bootGate.started, undefined);
             yield* Deferred.await(bootGate.gate);
@@ -82,7 +89,11 @@ const fakeHost = (
                 readonly reason = "request_failed" as const;
               })("attach failed") as never,
             )
-          : Effect.void,
+          : options?.attachGate
+            ? Deferred.succeed(options.attachGate.started, undefined).pipe(
+                Effect.andThen(Deferred.await(options.attachGate.gate)),
+              )
+            : Effect.void,
       shutdown: (target) =>
         Effect.gen(function* () {
           if (options?.shutdownGate) {
@@ -93,7 +104,7 @@ const fakeHost = (
           liveInstance = null;
           device.current = { ...device.current, booted: false };
         }),
-      screenshot: () => unused,
+      screenshot: () => (options?.screenshotPng ? Effect.succeed(options.screenshotPng) : unused),
     },
     run: () => Effect.succeed({ stdout: "", stderr: "", code: 0 }),
     helpers: { serveSimAxSettings: null, serveSimCli: null },
@@ -155,6 +166,15 @@ const fakeHost = (
       }),
     stop: () => Effect.void,
     stopAgent: () => Effect.succeed(true),
+    ensureAgentReady: () =>
+      Effect.succeed({
+        ...ready,
+        agentDevice: {
+          baseUrl: "http://127.0.0.1:1",
+          token: "daemon-token",
+          entryPath: "/tmp/agent-device.mjs",
+        },
+      }),
   });
 };
 
@@ -889,6 +909,233 @@ describe("DeviceService first listing", () => {
         }),
       ).pipe(Effect.provide(layer));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+});
+
+describe("DeviceService boot and agent activity", () => {
+  const samplePng = () => {
+    const ihdr = Buffer.alloc(25);
+    ihdr.writeUInt32BE(13, 0);
+    ihdr.write("IHDR", 4, "latin1");
+    ihdr.writeUInt32BE(390, 8);
+    ihdr.writeUInt32BE(844, 12);
+    return new Uint8Array(
+      Buffer.concat([
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        ihdr,
+        Buffer.from([0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]),
+      ]),
+    );
+  };
+
+  it.live(
+    "coalesces concurrent cold boots onto one boot call, isolates per-thread bootingEntries, and clears boot atomically with session",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const base = yield* fs.makeTempDirectoryScoped({ prefix: "tl-device-boot-concurrent-" });
+        const threadA = ThreadId.make("thread-boot-a");
+        const threadB = ThreadId.make("thread-boot-b");
+        const threadC = ThreadId.make("thread-boot-c");
+        const bootCalls: Array<string> = [];
+        const bootGate = {
+          started: yield* Deferred.make<void>(),
+          gate: yield* Deferred.make<void>(),
+        };
+        const attachGate = {
+          started: yield* Deferred.make<void>(),
+          gate: yield* Deferred.make<void>(),
+        };
+        const layer = Layer.mergeAll(
+          fakeHost([], bootGate, undefined, { attachGate, bootCalls }),
+          agentSettingsLayer,
+          ServerConfig.layerTest(process.cwd(), base),
+        );
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const service = yield* DeviceService.make;
+            const openA = yield* service
+              .open({ threadId: threadA, deviceId: "SIM-1", platform: "ios" }, "agent")
+              .pipe(Effect.forkScoped);
+            yield* Deferred.await(bootGate.started);
+            const openB = yield* service
+              .open({ threadId: threadB, deviceId: "SIM-1", platform: "ios" }, "user")
+              .pipe(Effect.forkScoped);
+            const openC = yield* service
+              .open({ threadId: threadC, deviceId: "SIM-1", platform: "ios" }, "agent")
+              .pipe(Effect.forkScoped);
+            yield* Effect.promise(() =>
+              expect
+                .poll(() =>
+                  Effect.runPromise(service.state.pipe(Effect.map((s) => s.bootingDevices.length))),
+                )
+                .toBe(3),
+            );
+            const duringBoot = (yield* service.state).bootingDevices;
+            expect(duringBoot.map((d) => [d.threadId, d.openedBy])).toEqual([
+              [threadA, "agent"],
+              [threadB, "user"],
+              [threadC, "agent"],
+            ]);
+            // All three concurrent opens share one underlying boot call.
+            expect(bootCalls).toEqual(["SIM-1"]);
+
+            // Cancelling thread C drops only thread C's boot entry.
+            yield* Fiber.interrupt(openC);
+            expect((yield* service.state).bootingDevices.map((d) => d.threadId)).toEqual([
+              threadA,
+              threadB,
+            ]);
+
+            // Releasing boot still keeps both entries while attach is running (no picker flash).
+            yield* Deferred.succeed(bootGate.gate, undefined);
+            yield* Deferred.await(attachGate.started);
+            expect((yield* service.state).bootingDevices.map((d) => d.threadId)).toEqual([
+              threadA,
+              threadB,
+            ]);
+            expect((yield* service.state).sessions).toEqual([]);
+
+            // Releasing attach completes both threads from the single boot atomically.
+            yield* Deferred.succeed(attachGate.gate, undefined);
+            const [sessionA, sessionB] = yield* Effect.all([Fiber.join(openA), Fiber.join(openB)]);
+            expect(sessionA.deviceId).toBe("SIM-1");
+            expect(sessionB.deviceId).toBe("SIM-1");
+            expect(bootCalls).toEqual(["SIM-1"]);
+            const finalState = yield* service.state;
+            expect(finalState.bootingDevices).toEqual([]);
+            expect(
+              finalState.sessions
+                .map((s) => [s.threadId, s.openedBy])
+                .toSorted((a, b) => String(a[0]).localeCompare(String(b[0]))),
+            ).toEqual([
+              [threadA, "agent"],
+              [threadB, "user"],
+            ]);
+          }),
+        ).pipe(Effect.provide(layer));
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live(
+    "tracks launcher activity, renews leases on heartbeat, marks screenshots, and refreshes tokens across restart",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const base = yield* fs.makeTempDirectoryScoped({ prefix: "tl-device-activity-svc-" });
+        const layer = Layer.mergeAll(
+          fakeHost([], undefined, undefined, { initialBooted: true, screenshotPng: samplePng() }),
+          agentSettingsLayer,
+          ServerConfig.layerTest(process.cwd(), base),
+        );
+        let launcherActivityPath = "";
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const service = yield* DeviceService.makeWithOptions({
+              agentActivityLeaseMs: 80,
+              agentActivityRecentMs: 50,
+            });
+            yield* service.bindActivityPort(41234);
+            const opened = yield* service.agentOpen({
+              threadId,
+              deviceId: "SIM-1",
+              platform: "ios",
+            });
+            launcherActivityPath = path.join(path.dirname(opened.command), "activity.json");
+            const cfg = JSON.parse(yield* fs.readFileString(launcherActivityPath)) as {
+              url: string;
+              token: string;
+            };
+            expect(cfg.url).toBe("http://127.0.0.1:41234/mcp/device/activity");
+
+            // Invalid token is rejected.
+            expect(
+              yield* service.reportAgentActivity("wrong-token", {
+                phase: "start",
+                command: "press",
+                runId: "r1",
+              }),
+            ).toBe(false);
+
+            // Valid start -> heartbeat keeps lease alive past initial TTL -> end -> recent -> clears.
+            expect(
+              yield* service.reportAgentActivity(cfg.token, {
+                phase: "start",
+                command: "open",
+                runId: "r1",
+              }),
+            ).toBe(true);
+            const seq1 = (yield* service.state).agentActivity?.[0]?.sequence;
+            expect((yield* service.state).agentActivity?.[0]).toMatchObject({
+              threadId,
+              deviceId: "SIM-1",
+              label: "opening app",
+              phase: "running",
+            });
+            yield* Effect.sleep("50 millis");
+            expect(
+              yield* service.reportAgentActivity(cfg.token, {
+                phase: "heartbeat",
+                command: "open",
+                runId: "r1",
+              }),
+            ).toBe(true);
+            yield* Effect.sleep("50 millis");
+            // Still running after 100ms (> 80ms lease) because heartbeat renewed it, without bumping sequence.
+            expect((yield* service.state).agentActivity?.[0]).toMatchObject({
+              phase: "running",
+              sequence: seq1,
+            });
+
+            expect(
+              yield* service.reportAgentActivity(cfg.token, {
+                phase: "end",
+                command: "open",
+                runId: "r1",
+              }),
+            ).toBe(true);
+            expect((yield* service.state).agentActivity?.[0]).toMatchObject({
+              label: "opening app",
+              phase: "recent",
+            });
+            yield* Effect.sleep("80 millis");
+            expect((yield* service.state).agentActivity).toEqual([]);
+
+            // agentScreenshot reports "taking screenshot" and settles to recent.
+            const shot = yield* service.agentScreenshot(threadId, "SIM-1");
+            expect(shot.width).toBe(390);
+            expect((yield* service.state).agentActivity?.[0]).toMatchObject({
+              label: "taking screenshot",
+              phase: "recent",
+            });
+          }),
+        ).pipe(Effect.provide(layer));
+
+        // Restarting the server refreshes surviving launcher activity.json with a fresh port & token.
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const restarted = yield* DeviceService.make;
+            yield* restarted.bindActivityPort(45678);
+            const refreshed = JSON.parse(yield* fs.readFileString(launcherActivityPath)) as {
+              url: string;
+              token: string;
+            };
+            expect(refreshed.url).toBe("http://127.0.0.1:45678/mcp/device/activity");
+            expect(
+              yield* restarted.reportAgentActivity(refreshed.token, {
+                phase: "start",
+                command: "press",
+                runId: "after-restart",
+              }),
+            ).toBe(true);
+            expect((yield* restarted.state).agentActivity?.[0]).toMatchObject({
+              label: "tapping",
+              phase: "running",
+            });
+          }),
+        ).pipe(Effect.provide(layer));
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });
 

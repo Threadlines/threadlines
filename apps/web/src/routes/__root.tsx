@@ -143,6 +143,7 @@ import { startComputerLinksSync } from "../environments/links/computerLinks";
 import { startProjectSetupsSync } from "../environments/projectSetups/projectSetups";
 import { startComputerStallsSync } from "../environments/stalls/computerStalls";
 import { ComputerStallNotices } from "../components/ComputerStallNotices";
+import { DeviceSync } from "../components/device/deviceState";
 import { configureClientTracing } from "../observability/clientTracing";
 import {
   ensurePrimaryEnvironmentReady,
@@ -282,6 +283,7 @@ function RootRouteView() {
         <PushAlertsRuntime />
         <InboxThreadsProvider>
           <AlertSoundRuntime />
+          <DeviceSync />
           {isElectron ? <DesktopTaskbarStatusSync /> : null}
           {primaryEnvironmentAuthenticated ? <ScheduledTasksSync /> : null}
           {primaryEnvironmentAuthenticated ? (

@@ -22,7 +22,14 @@ import { writePrimaryEnvironmentDescriptor } from "../../environments/primary/co
 import { resetTestPage } from "../../lib/testPage.browser-harness";
 import { DeviceFloatingWindow } from "./DeviceFloatingWindow";
 import { DevicePanel } from "./DevicePanel";
-import { onAgentOpenedDevice, resetDeviceStateForTests, selectThreadDevice } from "./deviceState";
+import {
+  type AgentDeviceReveal,
+  consumePendingAgentDeviceReveal,
+  onAgentDeviceReveal,
+  onAgentOpenedDevice,
+  resetDeviceStateForTests,
+  selectThreadDevice,
+} from "./deviceState";
 import { readThreadDeviceViews } from "./deviceViewStore";
 
 const ENVIRONMENT_ID = EnvironmentId.make("environment-devices");
@@ -670,5 +677,249 @@ describe("DevicePanel", () => {
     );
     await expect.element(page.getByTestId("device-picker")).toBeVisible();
     await expect.element(page.getByText("Running, started by Threadlines")).toBeVisible();
+  });
+
+  it("reveals agent boot immediately, allows backing out to picker, transitions Android AVD to serial, and shows agent activity", async () => {
+    const AVD = {
+      id: "Pixel_9_API_35",
+      platform: "android",
+      name: "Pixel 9",
+      version: "Android 16",
+      booted: false,
+      physical: false,
+    } as const;
+    const computer = fakeComputer(deviceState({ devices: [AVD, IPHONE] }));
+    const reveals: AgentDeviceReveal[] = [];
+    const stop = onAgentDeviceReveal((next) => reveals.push(next));
+    try {
+      await render(<Host visible />);
+      await expect.element(page.getByTestId("device-picker")).toBeVisible();
+
+      // Agent starts booting a cold Android AVD.
+      computer.push(
+        deviceState({
+          devices: [AVD, IPHONE],
+          bootingDevices: [{ ...AVD, threadId: THREAD_ID, openedBy: "agent" }],
+          revision: 2,
+        }),
+      );
+      await vi.waitFor(() => expect(reveals).toHaveLength(1));
+      expect(reveals[0]).toMatchObject({ deviceId: AVD.id, kind: "booting", platform: "android" });
+      expect(consumePendingAgentDeviceReveal(THREAD_KEY)?.deviceId).toBe(AVD.id);
+
+      // Selecting the booting AVD shows loading view + activity strip + back button (without polluting chip order).
+      selectThreadDevice(THREAD_KEY, AVD.id, { recordOrder: false });
+      expect(readThreadDeviceViews(THREAD_KEY).order).toEqual([]);
+      await expect.element(page.getByText("Starting… This can take a minute.")).toBeVisible();
+      await expect
+        .element(page.getByTestId("device-agent-activity-line"))
+        .toHaveTextContent("Agent starting Pixel 9");
+
+      // Backing out returns to the picker showing "Starting…" and clicking the activity line jumps back to loading.
+      await page.getByRole("button", { name: "All devices" }).click();
+      await expect.element(page.getByTestId("device-picker")).toBeVisible();
+      await expect
+        .element(page.getByTestId(`device-row-${AVD.id}`))
+        .toMatchTextContent("Starting…");
+      await expect
+        .element(page.getByTestId("device-agent-activity-line"))
+        .toMatchTextContent("show");
+      await page.getByTestId("device-agent-activity-line").click();
+      await expect.element(page.getByText("Starting… This can take a minute.")).toBeVisible();
+
+      // When boot completes and Android swaps AVD id to emulator serial, selection hands off seamlessly
+      // without firing a second reveal.
+      computer.push(
+        deviceState({
+          devices: [PIXEL, IPHONE],
+          bootingDevices: [],
+          sessions: [session(PIXEL.id, "android", "agent")],
+          revision: 3,
+        }),
+      );
+      await vi.waitFor(() => expect(readThreadDeviceViews(THREAD_KEY).selected).toBe(PIXEL.id));
+      expect(reveals).toHaveLength(1);
+
+      // Running agent activity appears in the activity line and emits an activity reveal.
+      computer.push(
+        deviceState({
+          devices: [PIXEL, IPHONE],
+          sessions: [session(PIXEL.id, "android", "agent")],
+          agentActivity: [
+            {
+              threadId: THREAD_ID,
+              deviceId: PIXEL.id,
+              label: "tapping",
+              phase: "running",
+              updatedAt: "2026-11-20T00:00:05.000Z",
+              sequence: 1,
+            },
+          ],
+          revision: 4,
+        }),
+      );
+      await expect
+        .element(page.getByTestId("device-agent-activity-line"))
+        .toHaveTextContent("Agent tapping");
+      expect(reveals.at(-1)).toMatchObject({ deviceId: PIXEL.id, kind: "activity" });
+
+      // Activity-only pending reveals expire when the activity window clears, even while session stays open.
+      computer.push(
+        deviceState({
+          devices: [PIXEL, IPHONE],
+          sessions: [session(PIXEL.id, "android", "agent")],
+          agentActivity: [],
+          revision: 5,
+        }),
+      );
+      await expect.element(page.getByTestId("device-agent-activity-line")).not.toBeInTheDocument();
+      expect(consumePendingAgentDeviceReveal(THREAD_KEY)).toBeNull();
+    } finally {
+      stop();
+    }
+  });
+
+  it("seeds pending reveals on initial snapshot for active agent boots and running activity, not idle sessions", async () => {
+    const otherThread = ThreadId.make("thread-away");
+    const otherKey = `${ENVIRONMENT_ID}:${otherThread}`;
+    fakeComputer(
+      deviceState({
+        devices: [{ ...IPHONE, booted: true }, PIXEL],
+        sessions: [
+          session(IPHONE.id, "ios", "agent"),
+          { ...session(PIXEL.id, "android", "user"), threadId: otherThread },
+        ],
+        agentActivity: [
+          {
+            threadId: otherThread,
+            deviceId: PIXEL.id,
+            label: "taking screenshot",
+            phase: "running",
+            updatedAt: "2026-11-20T00:00:01.000Z",
+            sequence: 1,
+          },
+        ],
+      }),
+    );
+    await render(<Host visible />);
+    await expect.element(page.getByText("Open in this thread")).toBeVisible();
+
+    // Idle pre-existing agent session does not seed a reveal, while running activity on another thread does.
+    expect(consumePendingAgentDeviceReveal(THREAD_KEY)).toBeNull();
+    expect(consumePendingAgentDeviceReveal(otherKey)).toMatchObject({
+      deviceId: PIXEL.id,
+      kind: "activity",
+    });
+  });
+
+  it("isolates concurrent Android boot handoffs and keeps pending session reveals across short activity on another device", async () => {
+    const avdA = {
+      id: "Pixel_9_AVD",
+      platform: "android" as const,
+      name: "Pixel 9",
+      version: "Android 16",
+      booted: false,
+      physical: false,
+    };
+    const emuA = { ...avdA, id: "emulator-5556", booted: true };
+    const emuB = { ...PIXEL, id: "emulator-5554", booted: true };
+    const awayThread = ThreadId.make("thread-away-multi");
+    const awayKey = `${ENVIRONMENT_ID}:${awayThread}`;
+    const computer = fakeComputer(
+      deviceState({
+        devices: [avdA, emuB, { ...IPHONE, booted: true }],
+        sessions: [{ ...session(emuB.id, "android", "user"), threadId: awayThread }],
+        revision: 1,
+      }),
+    );
+    await render(<Host visible />);
+    await expect.element(page.getByTestId("device-row-Pixel_9_AVD")).toBeVisible();
+
+    // Thread starts booting AVD A, then while A is still booting, already-running emulator B opens.
+    computer.push(
+      deviceState({
+        devices: [avdA, emuB, { ...IPHONE, booted: true }],
+        bootingDevices: [{ ...avdA, threadId: THREAD_ID, openedBy: "agent" }],
+        sessions: [{ ...session(emuB.id, "android", "user"), threadId: awayThread }],
+        revision: 2,
+      }),
+    );
+    selectThreadDevice(THREAD_KEY, avdA.id, { recordOrder: false });
+    computer.push(
+      deviceState({
+        devices: [avdA, emuB, { ...IPHONE, booted: true }],
+        bootingDevices: [{ ...avdA, threadId: THREAD_ID, openedBy: "agent" }],
+        sessions: [
+          { ...session(emuB.id, "android", "user"), threadId: awayThread },
+          session(emuB.id, "android", "agent"),
+        ],
+        revision: 3,
+      }),
+    );
+    // B did NOT hijack A's loading selection because A is still booting.
+    expect(readThreadDeviceViews(THREAD_KEY).selected).toBe(avdA.id);
+
+    // When A actually finishes booting (removed atomically alongside emuA), selection hands off to emuA.
+    computer.push(
+      deviceState({
+        devices: [emuA, emuB, { ...IPHONE, booted: true }],
+        bootingDevices: [],
+        sessions: [
+          { ...session(emuB.id, "android", "user"), threadId: awayThread },
+          session(emuB.id, "android", "agent"),
+          session(emuA.id, "android", "agent"),
+        ],
+        revision: 4,
+      }),
+    );
+    expect(readThreadDeviceViews(THREAD_KEY).selected).toBe(emuA.id);
+
+    // On an away thread: agent opens IPHONE, then takes a short screenshot on emuB which later expires.
+    computer.push(
+      deviceState({
+        devices: [emuA, emuB, { ...IPHONE, booted: true }],
+        sessions: [
+          { ...session(emuB.id, "android", "user"), threadId: awayThread },
+          { ...session(IPHONE.id, "ios", "agent"), threadId: awayThread },
+        ],
+        revision: 5,
+      }),
+    );
+    computer.push(
+      deviceState({
+        devices: [emuA, emuB, { ...IPHONE, booted: true }],
+        sessions: [
+          { ...session(emuB.id, "android", "user"), threadId: awayThread },
+          { ...session(IPHONE.id, "ios", "agent"), threadId: awayThread },
+        ],
+        agentActivity: [
+          {
+            threadId: awayThread,
+            deviceId: emuB.id,
+            label: "taking screenshot",
+            phase: "running",
+            updatedAt: "2026-11-20T00:00:05.000Z",
+            sequence: 1,
+          },
+        ],
+        revision: 6,
+      }),
+    );
+    // Short activity on emuB expires; IPHONE's pending session reveal must remain intact.
+    computer.push(
+      deviceState({
+        devices: [emuA, emuB, { ...IPHONE, booted: true }],
+        sessions: [
+          { ...session(emuB.id, "android", "user"), threadId: awayThread },
+          { ...session(IPHONE.id, "ios", "agent"), threadId: awayThread },
+        ],
+        agentActivity: [],
+        revision: 7,
+      }),
+    );
+    expect(consumePendingAgentDeviceReveal(awayKey)).toMatchObject({
+      deviceId: IPHONE.id,
+      kind: "session",
+    });
   });
 });

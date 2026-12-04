@@ -238,6 +238,8 @@ export interface RightPanelLauncherDeviceInput {
   readonly openCount: number;
   /** Booted devices known on this computer, or null while the hub has not listed yet. */
   readonly runningCount: number | null;
+  /** Active agent work on a device in this thread (e.g. "starting iPhone 16", "tapping"). */
+  readonly activeLabel?: string | null;
 }
 
 /**
@@ -263,6 +265,9 @@ function mediaState(
 function deviceLauncherState(device: RightPanelLauncherDeviceInput | null): RightPanelSurfaceState {
   if (device === null) {
     return staticState("device");
+  }
+  if (device.activeLabel) {
+    return { description: `Agent ${device.activeLabel}.`, empty: false };
   }
   if (device.openCount > 0) {
     if (device.runningCount !== null && device.runningCount > device.openCount) {

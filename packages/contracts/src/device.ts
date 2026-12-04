@@ -92,6 +92,29 @@ export const DeviceSession = Schema.Struct({
 });
 export type DeviceSession = typeof DeviceSession.Type;
 
+/** A device booting right now for a thread. */
+export const DeviceBooting = Schema.Struct({
+  ...DeviceSummary.fields,
+  threadId: ThreadId,
+  /** Absent from older servers. An agent's boot brings up the Device tab right away. */
+  openedBy: Schema.optional(Schema.Literals(["user", "agent"])),
+});
+export type DeviceBooting = typeof DeviceBooting.Type;
+
+/** Live agent work on one device in a thread (an agent-device command or MCP screenshot). */
+export const DeviceAgentActivity = Schema.Struct({
+  threadId: ThreadId,
+  deviceId: DeviceId,
+  /** Short phrase describing what the agent is doing (e.g. "tapping", "taking screenshot"). */
+  label: Schema.String,
+  /** "running" while a command or tool call is in flight; "recent" briefly after it finishes. */
+  phase: Schema.Literals(["running", "recent"]),
+  updatedAt: Schema.String,
+  /** Monotonically rises on every activity update on this server. */
+  sequence: Schema.Int,
+});
+export type DeviceAgentActivity = typeof DeviceAgentActivity.Type;
+
 export const DeviceServiceState = Schema.Struct({
   /** Settings → Devices → Use devices. */
   enabled: Schema.Boolean,
@@ -114,7 +137,9 @@ export const DeviceServiceState = Schema.Struct({
    */
   bootedByThreadlinesIds: Schema.optional(Schema.Array(DeviceId)),
   /** Devices booting right now, and the thread that asked. */
-  bootingDevices: Schema.Array(Schema.Struct({ ...DeviceSummary.fields, threadId: ThreadId })),
+  bootingDevices: Schema.Array(DeviceBooting),
+  /** Devices an agent is driving right now, or just finished driving. Absent from older servers. */
+  agentActivity: Schema.optional(Schema.Array(DeviceAgentActivity)),
   /** Rises with every change; clients drop states older than one they have. */
   revision: Schema.Int,
 });
