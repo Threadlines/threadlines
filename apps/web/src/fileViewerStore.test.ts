@@ -47,6 +47,18 @@ describe("fileViewerStore", () => {
     expect(relativePathWithinCwd(GIT_BASH_AGENTS_PATH, WINDOWS_CWD)).toBe("AGENTS.md");
   });
 
+  it("relativizes a Windows path given as a file URL's pathname against a Windows cwd", () => {
+    expect(relativePathWithinCwd(`/${WINDOWS_CWD}/AGENTS.md`, WINDOWS_CWD)).toBe("AGENTS.md");
+    expect(relativePathWithinCwd("/c:/My%20Project/src/a%23b.ts", "C:\\My Project")).toBe(
+      "src/a#b.ts",
+    );
+    expect(isPathWithinCwd("/C:/Users/wilfr/.claude/CLAUDE.md", WINDOWS_CWD)).toBe(false);
+    // Not percent-encoded: a bare `%` in a name is taken as written.
+    expect(relativePathWithinCwd("/C:/100%/a.ts", "C:/100%")).toBe("a.ts");
+    // Decoding never adds a folder step.
+    expect(relativePathWithinCwd("/C:/repo/a%2Fb.ts", "C:/repo")).toBe("a%2Fb.ts");
+  });
+
   it("distinguishes Windows paths outside the active workspace", () => {
     expect(isPathWithinCwd("C:/Users/wilfr/.claude/CLAUDE.md", WINDOWS_CWD)).toBe(false);
     expect(isPathWithinCwd(`${WINDOWS_CWD}/AGENTS.md`, WINDOWS_CWD)).toBe(true);

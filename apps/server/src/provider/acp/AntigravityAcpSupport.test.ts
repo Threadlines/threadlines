@@ -428,34 +428,68 @@ describe("isAntigravityPlanFileEdit", () => {
     expect(isAntigravityPlanFileEdit(edit(`${brain}/s2/plan.md`), brain, "s1")).toBe(false);
   });
 
-  it.skipIf(process.platform !== "win32")(
-    "uses a drive URL pathname only to display a completed plan edit",
-    () => {
-      const brain = "C:\\Profile With Spaces\\brain";
-      const target = path.join(brain, "s1", "plan.md");
-      const encoded = pathToFileURL(target).pathname;
-      for (const pathname of [encoded, decodeURI(encoded)]) {
-        const update = {
-          ...edit(pathname),
-          status: "completed" as const,
-          data: { ...edit(pathname).data, rawInput: { Path: target } },
-        };
-        expect(isAntigravityPlanFileEdit(update, brain, "s1", "display")).toBe(true);
-        expect(isAntigravityPlanFileEdit(update, brain, "s1", "approval")).toBe(false);
-        expect(
-          isAntigravityPlanFileEdit({ ...update, status: "failed" }, brain, "s1", "display"),
-        ).toBe(false);
-        expect(isAntigravityPlanFileEdit(update, brain, "s2", "display")).toBe(false);
-        const otherTarget = {
-          ...update.data,
-          rawInput: { Path: path.join(brain, "s2", "plan.md") },
-        };
-        expect(
-          isAntigravityPlanFileEdit({ ...update, data: otherTarget }, brain, "s1", "display"),
-        ).toBe(false);
-      }
-    },
-  );
+  // Windows path rules on any computer, so CI (Linux) checks them too.
+  it("uses a drive URL pathname only to display a completed plan edit", () => {
+    const brain = "C:\\Profile With Spaces\\brain";
+    const target = path.win32.join(brain, "s1", "plan.md");
+    const encoded = pathToFileURL(target, { windows: true }).pathname;
+    const completed = (pathname: string, inputPath: string = target) => ({
+      ...edit(pathname),
+      status: "completed" as const,
+      data: { ...edit(pathname).data, rawInput: { Path: inputPath } },
+    });
+    const check = (
+      update: Parameters<typeof isAntigravityPlanFileEdit>[0],
+      purpose: "approval" | "display",
+      sessionId = "s1",
+    ) => isAntigravityPlanFileEdit(update, brain, sessionId, purpose, "win32");
+    // As the agent sends it, with spaces encoded or not, and the drive letter in either case.
+    for (const pathname of [encoded, decodeURI(encoded), encoded.replace("/C:/", "/c:/")]) {
+      const update = completed(pathname);
+      expect(check(update, "display")).toBe(true);
+      // Never for approval: a permission request names the native path.
+      expect(check(update, "approval")).toBe(false);
+      expect(check({ ...update, status: "failed" }, "display")).toBe(false);
+      expect(check(update, "display", "s2")).toBe(false);
+      expect(check(completed(pathname, path.win32.join(brain, "s2", "plan.md")), "display")).toBe(
+        false,
+      );
+    }
+    // The native path still passes for approval, exactly as written.
+    expect(check(completed(target), "approval")).toBe(true);
+    // An encoded `..` is still a dot step.
+    expect(
+      check(completed(encoded.replace("/s1/plan.md", "/s1/link/%2e%2e/plan.md")), "display"),
+    ).toBe(false);
+    // An encoded slash never joins two names into a folder step.
+    const slashBrain = "C:\\profile\\brain";
+    const slashCheck = (pathname: string) =>
+      isAntigravityPlanFileEdit(
+        { ...edit(pathname), status: "completed" as const },
+        slashBrain,
+        "s1",
+        "display",
+        "win32",
+      );
+    expect(slashCheck("/C:/profile/brain%2Fs1/plan.md")).toBe(false);
+    expect(slashCheck("/C:/profile/brain/s1/plan.md")).toBe(true);
+    // A real folder named with `%20` matches as written.
+    const percentBrain = "C:\\Profile%20Name\\brain";
+    expect(
+      isAntigravityPlanFileEdit(
+        { ...edit("/C:/Profile%20Name/brain/s1/plan.md"), status: "completed" as const },
+        percentBrain,
+        "s1",
+        "display",
+        "win32",
+      ),
+    ).toBe(true);
+    // Another session's plan, spelled as a URL pathname, is not this one.
+    const otherPlan = pathToFileURL(path.win32.join(brain, "s2", "plan.md"), {
+      windows: true,
+    }).pathname;
+    expect(check(completed(otherPlan), "display")).toBe(false);
+  });
 });
 
 describe("Antigravity audit improvements", () => {

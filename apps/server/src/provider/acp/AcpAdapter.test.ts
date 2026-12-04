@@ -2323,6 +2323,44 @@ it("names an edit's files relative to the session, whichever way the agent wrote
   ]);
 });
 
+it("reads an edit's Windows URL pathnames as the files they name", () => {
+  // Windows path rules with this process on drive C, as on a real Windows
+  // computer: elsewhere a drive-less cwd hides how `/C:/...` resolves there.
+  const cwd = "C:\\app";
+  const windowsPath = {
+    sep: path.win32.sep,
+    isAbsolute: path.win32.isAbsolute,
+    resolve: (...segments: Array<string>) => path.win32.resolve(cwd, ...segments),
+    relative: (from: string, to: string) =>
+      path.win32.relative(path.win32.resolve(cwd, from), path.win32.resolve(cwd, to)),
+  };
+  const changes = acpDiffFileChanges(
+    {
+      toolCallId: "edit-windows",
+      kind: "edit",
+      status: "completed",
+      data: {
+        content: [
+          { type: "diff", path: "/C:/My%20Project/src/a.ts", oldText: "a\n", newText: "b\n" },
+          { type: "diff", path: "/c:/My Project/b.ts", newText: "x\n" },
+          { type: "diff", path: "C:\\My Project\\c.ts", newText: "x\n" },
+          { type: "diff", path: "/C:/Elsewhere/d.ts", newText: "x\n" },
+          { type: "diff", path: "/C:/My%20Project/e%2Ff.ts", newText: "x\n" },
+        ],
+      },
+    },
+    ["C:\\My Project"],
+    windowsPath,
+  );
+  assert.deepEqual(changes, [
+    { path: "src/a.ts", kind: "update", additions: 1, deletions: 1 },
+    { path: "b.ts", kind: "add", additions: 1, deletions: 0 },
+    { path: "c.ts", kind: "add", additions: 1, deletions: 0 },
+    // An encoded slash stays in the name: decoding never adds a folder step.
+    { path: "e%2Ff.ts", kind: "add", additions: 1, deletions: 0 },
+  ]);
+});
+
 it.effect(
   "emits prompt suggestions after completed user turns, skips non-user turns, and drops stale suggestions when a new turn starts",
   () =>

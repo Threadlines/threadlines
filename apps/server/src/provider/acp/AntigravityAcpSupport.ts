@@ -34,8 +34,7 @@ import { spawn as spawnChild } from "node:child_process";
 import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { isAbsolute, join, normalize, resolve as resolvePath } from "node:path";
-import { pathToFileURL } from "node:url";
+import { join, posix, resolve as resolvePath, win32 } from "node:path";
 import { createInterface } from "node:readline";
 
 import {
@@ -110,6 +109,7 @@ import {
   wrapAntigravityMcpConfigEntryWithElicitationProxy,
   wrapStdioMcpServerWithElicitationProxy,
 } from "./acpMcpElicitationProxy.ts";
+import { windowsPathReadingsFromUrlPathname } from "./acpWindowsPaths.ts";
 import { antigravityUserHome } from "../antigravity/AntigravityUserConfig.ts";
 import { holdLaunchGate, type LaunchGate } from "../managedRuntime/LaunchGate.ts";
 import {
@@ -1112,15 +1112,18 @@ const PLAN_SESSION_ID = /^[\w-]{1,128}$/u;
  * Whether a tool call is this session writing its own plan, and nothing
  * else: an edit whose every change is a diff of exactly
  * `brain/<sessionId>/plan.md` (where `/plan` writes it), naming no other
- * path and no command. Permission requests require the native path. Completed
- * results can also identify the file by its Windows URL pathname for display.
- * Paths are compared as given, never trimmed.
+ * path and no command. Permission requests (`"approval"`) require the native
+ * path, exactly. A completed result shown as the plan card (`"display"`) may
+ * also name it on Windows by its URL pathname (`/C:/...`), and in any letter
+ * case, as Windows paths are. Paths are never trimmed. `platform` picks the
+ * path rules, so tests can check Windows anywhere.
  */
 export function isAntigravityPlanFileEdit(
   toolCall: AcpToolCallState,
   brain: string,
   sessionId: string | undefined,
   purpose: "approval" | "display" = "approval",
+  platform: NodeJS.Platform = process.platform,
 ): boolean {
   if (sessionId === undefined || !PLAN_SESSION_ID.test(sessionId)) return false;
   if (toolCall.kind !== "edit" || toolCall.command !== undefined) return false;
@@ -1132,20 +1135,28 @@ export function isAntigravityPlanFileEdit(
   ) {
     return false;
   }
-  const planPath = join(brain, sessionId, "plan.md");
-  // The Windows provider reports a finished edit's diff and locations as URL
-  // pathnames (/C:/...). Accept that exact spelling only for displaying the result.
-  const reportedPaths =
-    purpose === "display" && toolCall.status === "completed" && /^[A-Za-z]:\\/.test(planPath)
-      ? ["/" + planPath.replaceAll("\\", "/"), pathToFileURL(planPath).pathname]
-      : [];
+  const pathApi = platform === "win32" ? win32 : posix;
+  const planPath = pathApi.join(brain, sessionId, "plan.md");
+  // On Windows the agent reports a finished edit's diff and locations as URL
+  // pathnames (/C:/...). That spelling only ever identifies the plan card.
+  const forDisplayOnWindows =
+    purpose === "display" && toolCall.status === "completed" && platform === "win32";
   // A path with `.` or `..` steps is never the plan: through a link inside
   // the session's folder, `link/../plan.md` reads as this plan and opens
-  // another file.
-  const isPlanPath = (path: string) =>
-    isAbsolute(path) &&
-    !path.split(/[\\/]/u).some((step) => step === "." || step === "..") &&
-    (normalize(path) === planPath || reportedPaths.includes(path));
+  // another file. Checked before and after decoding (`%2e%2e` is `..`).
+  const hasDotStep = (path: string) =>
+    path.split(/[\\/]/u).some((step) => step === "." || step === "..");
+  const isPlanPath = (path: string) => {
+    if (hasDotStep(path)) return false;
+    const readings = forDisplayOnWindows ? windowsPathReadingsFromUrlPathname(path) : [path];
+    return readings.some((native) => {
+      if (!pathApi.isAbsolute(native) || hasDotStep(native)) return false;
+      const normalized = pathApi.normalize(native);
+      return forDisplayOnWindows
+        ? normalized.toLowerCase() === planPath.toLowerCase()
+        : normalized === planPath;
+    });
+  };
   // Every change is a diff, and every path the call names (diffs,
   // locations, its target) is the plan file.
   const diffsOnly =
