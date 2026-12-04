@@ -349,8 +349,34 @@ function toPosixPath(input: string): string {
   return input.replaceAll("\\", "/");
 }
 
+/**
+ * A Windows path as some agents report a finished edit (a file URL's
+ * pathname, `/C:/My%20Project/a.ts`), as the drive path it names. Each name
+ * decodes on its own; one that doesn't decode, or would decode into a
+ * separator (`%2F`), is taken as written.
+ */
+function driveUrlPathname(posixPath: string): string | null {
+  if (!/^\/[A-Za-z]:(?=\/|$)/u.test(posixPath)) return null;
+  return posixPath
+    .slice(1)
+    .split("/")
+    .map((name) => {
+      try {
+        const decoded = decodeURIComponent(name);
+        return /[\\/]/u.test(decoded) ? name : decoded;
+      } catch {
+        return name;
+      }
+    })
+    .join("/");
+}
+
 function normalizeFileViewerPath(input: string): string {
   const posixPath = toPosixPath(input);
+  const drivePath = driveUrlPathname(posixPath);
+  if (drivePath !== null) {
+    return `${drivePath.charAt(0).toUpperCase()}${drivePath.slice(1)}`;
+  }
   const gitBashDriveMatch = /^\/([A-Za-z])(?=\/|$)/.exec(posixPath);
   if (!gitBashDriveMatch) {
     return posixPath;

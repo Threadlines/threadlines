@@ -194,6 +194,7 @@ import {
   workPending,
 } from "./AcpTurnMachine.ts";
 import { type AcpSessionRuntimeOptions, type AcpSessionRuntimeShape } from "./AcpSessionRuntime.ts";
+import { windowsPathFromUrlPathname } from "./acpWindowsPaths.ts";
 
 const encodeUnknownJsonStringExit = Schema.encodeUnknownExit(Schema.fromJsonString(Schema.Unknown));
 
@@ -934,6 +935,8 @@ export function resolveRequestedAcpModeId(input: {
  * per-file +/- for paths inside the session's workspace. Only an edit that
  * completed counts; a denied or failed one changed nothing. A relative path
  * is the agent's, so it resolves against the session cwd (`cwdRoots[0]`).
+ * On Windows a path given as a file URL's pathname (`/C:/...`) is read as
+ * the native path it names.
  */
 export function acpDiffFileChanges(
   toolCall: AcpToolCallState,
@@ -951,8 +954,9 @@ export function acpDiffFileChanges(
   if (!Array.isArray(content)) return [];
   return content.flatMap((entry: unknown) => {
     if (!isRecord(entry) || entry.type !== "diff") return [];
-    const { path: filePath, oldText, newText } = entry;
-    if (typeof filePath !== "string" || typeof newText !== "string") return [];
+    const { path: reportedPath, oldText, newText } = entry;
+    if (typeof reportedPath !== "string" || typeof newText !== "string") return [];
+    const filePath = pathApi.sep === "\\" ? windowsPathFromUrlPathname(reportedPath) : reportedPath;
     const sessionCwd = cwdRoots[0];
     const absolute =
       pathApi.isAbsolute(filePath) || sessionCwd === undefined
