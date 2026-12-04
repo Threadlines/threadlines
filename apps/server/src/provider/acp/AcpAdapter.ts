@@ -3219,6 +3219,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                     // Only this session's own plan: a request from another
                     // session (a subagent's) never writes it unasked.
                     ownSession ? ctx.acpSessionId : undefined,
+                    "approval",
                   ) === true;
                 if (planFileWrite && permissionRequest.toolCall) {
                   const planMarkdown = descriptor.planMode?.planMarkdown(
@@ -3923,14 +3924,25 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                     yield* closeReasoning(ctx);
                     yield* logNative(ctx.threadId, "session/update", event.rawPayload);
                     // The plan card stands for the agent's plan-file writes.
-                    if (descriptor.planMode?.isPlanFile(event.toolCall, ctx.acpSessionId)) {
-                      const planMarkdown = descriptor.planMode.planMarkdown(event.toolCall);
+                    const isPlanWrite =
+                      descriptor.planMode?.isPlanFile(
+                        event.toolCall,
+                        ctx.acpSessionId,
+                        "display",
+                      ) === true;
+                    if (isPlanWrite) {
+                      const planMarkdown = descriptor.planMode?.planMarkdown(event.toolCall);
                       if (planMarkdown !== undefined) ctx.planMarkdown = planMarkdown;
-                      return;
+                      // An initial update without a diff may already have opened a tool item.
+                      // Let its completion close the same item in the timeline.
+                      if (!ctx.toolCallTurns.has(event.toolCall.toolCallId)) return;
                     }
-                    const changes = descriptor.diffEvidence
-                      ? acpDiffFileChanges(event.toolCall, ctx.cwdRoots, path)
-                      : [];
+                    // The plan is never one of the thread's changed files, even
+                    // when the agent's profile sits inside the workspace.
+                    const changes =
+                      descriptor.diffEvidence && !isPlanWrite
+                        ? acpDiffFileChanges(event.toolCall, ctx.cwdRoots, path)
+                        : [];
                     const toolCallId = event.toolCall.toolCallId;
                     const turnId = yield* turnForOutput(ctx, toolCallId);
                     if (ctx.machine !== undefined) yield* trackMachineWork(ctx, event.toolCall);

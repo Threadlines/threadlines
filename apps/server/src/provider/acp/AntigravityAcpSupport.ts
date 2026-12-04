@@ -35,6 +35,7 @@ import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, normalize, resolve as resolvePath } from "node:path";
+import { pathToFileURL } from "node:url";
 import { createInterface } from "node:readline";
 
 import {
@@ -1111,15 +1112,15 @@ const PLAN_SESSION_ID = /^[\w-]{1,128}$/u;
  * Whether a tool call is this session writing its own plan, and nothing
  * else: an edit whose every change is a diff of exactly
  * `brain/<sessionId>/plan.md` (where `/plan` writes it), naming no other
- * path and no command. Such a write is approved without asking and shows as
- * the plan card, so a call that runs anything, touches any other file, or
- * writes another session's plan never passes. Paths are compared as given,
- * never trimmed.
+ * path and no command. Permission requests require the native path. Completed
+ * results can also identify the file by its Windows URL pathname for display.
+ * Paths are compared as given, never trimmed.
  */
 export function isAntigravityPlanFileEdit(
   toolCall: AcpToolCallState,
   brain: string,
   sessionId: string | undefined,
+  purpose: "approval" | "display" = "approval",
 ): boolean {
   if (sessionId === undefined || !PLAN_SESSION_ID.test(sessionId)) return false;
   if (toolCall.kind !== "edit" || toolCall.command !== undefined) return false;
@@ -1132,13 +1133,19 @@ export function isAntigravityPlanFileEdit(
     return false;
   }
   const planPath = join(brain, sessionId, "plan.md");
+  // The Windows provider reports a finished edit's diff and locations as URL
+  // pathnames (/C:/...). Accept that exact spelling only for displaying the result.
+  const reportedPaths =
+    purpose === "display" && toolCall.status === "completed" && /^[A-Za-z]:\\/.test(planPath)
+      ? ["/" + planPath.replaceAll("\\", "/"), pathToFileURL(planPath).pathname]
+      : [];
   // A path with `.` or `..` steps is never the plan: through a link inside
   // the session's folder, `link/../plan.md` reads as this plan and opens
   // another file.
   const isPlanPath = (path: string) =>
     isAbsolute(path) &&
     !path.split(/[\\/]/u).some((step) => step === "." || step === "..") &&
-    normalize(path) === planPath;
+    (normalize(path) === planPath || reportedPaths.includes(path));
   // Every change is a diff, and every path the call names (diffs,
   // locations, its target) is the plan file.
   const diffsOnly =
@@ -1151,7 +1158,13 @@ export function isAntigravityPlanFileEdit(
         (entry as { type?: unknown }).type === "diff",
     );
   const paths = toolCallPaths(toolCall.data);
-  return diffsOnly && paths.length > 0 && paths.every(isPlanPath);
+  const inputPath = (rawInput as { Path?: unknown } | null)?.Path;
+  return (
+    diffsOnly &&
+    paths.length > 0 &&
+    paths.every(isPlanPath) &&
+    (inputPath === undefined || (typeof inputPath === "string" && isPlanPath(inputPath)))
+  );
 }
 
 // ── Install check ────────────────────────────────────────────────────
@@ -1596,8 +1609,8 @@ export function makeAntigravityDescriptor(
     ),
     planMode: {
       promptPrefix: "/plan ",
-      isPlanFile: (toolCall, sessionId) =>
-        isAntigravityPlanFileEdit(toolCall, brainDir(paths.profileDir), sessionId),
+      isPlanFile: (toolCall, sessionId, purpose) =>
+        isAntigravityPlanFileEdit(toolCall, brainDir(paths.profileDir), sessionId, purpose),
       planMarkdown: (toolCall) => {
         const content = toolCall.data.content;
         if (!Array.isArray(content)) return undefined;
