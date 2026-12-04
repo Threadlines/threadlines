@@ -25,87 +25,66 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # On pushes to main, check whether a green merge_group run of this workflow
-  # targeting main already verified every required job on this exact commit.
-  # Skipped immediately on pull_request, merge_group, and workflow_dispatch with
-  # no runner startup cost. Fails open: if precheck errors or skips, full CI
-  # still runs. Keep the required job list in step with DEFAULT_REQUIRED_CHECKS
-  # in scripts/verify-release-ci.ts.
+  # On pushes to main, skip duplicate CI if merge_group already verified this exact
+  # commit. On merge_group targeting main, short-circuit the heavy steps inside
+  # each job if a fresh pull_request CI run already verified the exact same git
+  # tree descended from the current queue base (while keeping every required check
+  # run green for branch protection and scripts/verify-release-ci.ts).
+  # Skipped immediately on pull_request and workflow_dispatch with no runner cost.
+  # Fails open: if precheck errors or skips, full CI still runs.
   precheck:
     name: Check if commit already passed CI
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' || github.event_name == 'merge_group'
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+      issues: read
+      pull-requests: read
     outputs:
-      skip_ci: ${{ steps.check.outputs.skip_ci }}
+      skip_push_ci: ${{ steps.check.outputs.skip_push_ci }}
+      reuse_pr_verdict: ${{ steps.check.outputs.reuse_pr_verdict }}
       warm_cache: ${{ steps.check.outputs.warm_cache }}
+      reused_run_url: ${{ steps.check.outputs.reused_run_url }}
     steps:
+      # On merge_group, always check out the verifier from the immutable queue
+      # base so a queued PR cannot modify scripts/ci-precheck.mjs to bypass its
+      # own CI. If the base commit does not yet contain the script, fail open.
+      - name: Checkout precheck script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.sha }}
+          fetch-depth: 1
+          sparse-checkout: scripts/ci-precheck.mjs
+          sparse-checkout-cone-mode: false
+
       - id: check
-        name: Check prior merge_group verdict on this commit
+        name: Check prior CI verdict
         env:
           GH_TOKEN: ${{ github.token }}
           BEFORE: ${{ github.event.before }}
+          MERGE_GROUP_HEAD_REF: ${{ github.event.merge_group.head_ref }}
+          MERGE_GROUP_BASE_REF: ${{ github.event.merge_group.base_ref }}
+          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
         run: |
-          set -euo pipefail
-          required_json='[
-            "Checks and Build",
-            "Unit Test",
-            "Server Test (1/4)",
-            "Server Test (2/4)",
-            "Server Test (3/4)",
-            "Server Test (4/4)",
-            "Browser Test (1/2)",
-            "Browser Test (2/2)",
-            "Release Smoke"
-          ]'
-
-          # Find the newest successful merge_group run of ci.yml for main on this exact SHA.
-          merge_run_id="$(
-            gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?event=merge_group&head_sha=${GITHUB_SHA}&status=success&per_page=20" \
-              --jq '[.workflow_runs[] | select(.conclusion == "success" and (.head_branch | startswith("gh-readonly-queue/main/")))] | sort_by(.run_started_at // .created_at) | last | .id // empty'
-          )"
-
-          already_passed="false"
-          if [[ -n "$merge_run_id" ]]; then
-            already_passed="$(
-              gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${merge_run_id}/jobs?per_page=100" --jq '.jobs[]' \
-                | jq -s --argjson required "$required_json" '
-                    . as $jobs |
-                    $required | all(. as $name |
-                      any($jobs[]; .name == $name and .status == "completed" and .conclusion == "success")
-                    )
-                  '
-            )"
-          fi
-
-          if [[ "$already_passed" != "true" ]]; then
-            echo "Commit ${GITHUB_SHA} has no passing main merge_group CI run covering all required checks; running full CI."
-            echo "skip_ci=false" >> "$GITHUB_OUTPUT"
-            echo "warm_cache=false" >> "$GITHUB_OUTPUT"
+          if [ ! -f scripts/ci-precheck.mjs ]; then
+            echo "Trusted scripts/ci-precheck.mjs not found at checked-out ref; failing open and running full CI."
+            {
+              echo "skip_push_ci=false"
+              echo "reuse_pr_verdict=false"
+              echo "warm_cache=false"
+              echo "reused_run_url="
+            } >> "$GITHUB_OUTPUT"
             exit 0
           fi
-
-          echo "merge_group run ${merge_run_id} already passed every required check on ${GITHUB_SHA}; skipping duplicate push CI."
-          echo "skip_ci=true" >> "$GITHUB_OUTPUT"
-
-          # Keep the main-scoped pnpm store cache warm when pnpm-lock.yaml changed
-          # (caches saved on merge_group branches are not visible to future PRs).
-          # Compare the lockfile blob SHA directly so large diffs (>300 files) never
-          # miss a lockfile change, and warm conservatively if the lookup fails.
-          warm_cache="true"
-          if [[ -n "$BEFORE" && "$BEFORE" != "0000000000000000000000000000000000000000" ]]; then
-            before_blob="$(gh api "repos/${GITHUB_REPOSITORY}/contents/pnpm-lock.yaml?ref=${BEFORE}" --jq '.sha' 2>/dev/null || true)"
-            after_blob="$(gh api "repos/${GITHUB_REPOSITORY}/contents/pnpm-lock.yaml?ref=${GITHUB_SHA}" --jq '.sha' 2>/dev/null || true)"
-            if [[ -n "$before_blob" && -n "$after_blob" && "$before_blob" == "$after_blob" ]]; then
-              warm_cache="false"
-            fi
-          fi
-          echo "warm_cache=${warm_cache}" >> "$GITHUB_OUTPUT"
+          node scripts/ci-precheck.mjs
 
   warm_cache:
     name: Warm main dependency cache
     needs: [precheck]
-    if: ${{ github.event_name == 'push' && needs.precheck.result == 'success' && needs.precheck.outputs.skip_ci == 'true' && needs.precheck.outputs.warm_cache == 'true' }}
+    if: ${{ github.event_name == 'push' && needs.precheck.result == 'success' && needs.precheck.outputs.skip_push_ci == 'true' && needs.precheck.outputs.warm_cache == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -128,16 +107,24 @@ jobs:
   quality:
     name: Checks and Build
     needs: [precheck]
-    if: ${{ !cancelled() && !(github.event_name == 'push' && needs.precheck.result == 'success' && needs.precheck.outputs.skip_ci == 'true') }}
+    if: ${{ !cancelled() && !(github.event_name == 'push' && needs.precheck.result == 'success' && needs.precheck.outputs.skip_push_ci == 'true') }}
     runs-on: ubuntu-latest
     # 20 minutes starves dependency-bump branches: a lockfile change cold-starts
     # every cache and slow runners then hit the cap mid-pipeline.
     timeout-minutes: 30
     steps:
+      - name: Reuse passing pull_request CI verdict
+        if: ${{ github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true' }}
+        env:
+          REUSED_RUN_URL: ${{ needs.precheck.outputs.reused_run_url }}
+        run: printf 'Reused passing pull_request CI run %s\n' "$REUSED_RUN_URL"
+
       - name: Checkout
+        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Vite+
+        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
         with:
           node-version: "24"
@@ -145,37 +132,47 @@ jobs:
           run-install: false
 
       - name: Install dependencies
+        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         run: vp install --frozen-lockfile
 
       - name: Ensure Electron binary is installed
+        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         run: node scripts/ensure-electron-binary.ts
 
       - name: Format
+        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         run: vp fmt --check
 
       - name: Lint
+        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         run: vp exec vp lint --report-unused-disable-directives
 
       - name: Vendored Playwright injected script is current
+        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         run: node scripts/extract-playwright-injected.ts --check
 
       - name: Vendored Effect source matches the installed version
+        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         run: node scripts/sync-effect-source.ts --check
 
       - name: Typecheck
+        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         # Typecheck runs before build against .ts sources directly, so packages
         # don't need topological ordering (`apps/server` lists `@threadlines/web`
         # only to bundle its dist output).
         run: vp exec vp run --parallel --concurrency-limit 4 --filter '!@threadlines/monorepo' typecheck
 
       - name: Build desktop pipeline
+        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         run: vp exec vp run build:desktop
 
       - name: Check web startup bundle size
+        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         # The desktop build above also builds apps/web/dist.
         run: node scripts/check-web-bundle-size.ts
 
       - name: Verify preload bundle output
+        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         run: |
           test -f apps/desktop/dist-electron/preload.cjs
           grep -nE "desktopBridge|getLocalEnvironmentBootstrap|PICK_FOLDER_CHANNEL|wsUrl" apps/desktop/dist-electron/preload.cjs
@@ -187,14 +184,22 @@ jobs:
   unit_test:
     name: Unit Test
     needs: [precheck]
-    if: ${{ !cancelled() && !(github.event_name == 'push' && needs.precheck.result == 'success' && needs.precheck.outputs.skip_ci == 'true') }}
+    if: ${{ !cancelled() && !(github.event_name == 'push' && needs.precheck.result == 'success' && needs.precheck.outputs.skip_push_ci == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
+      - name: Reuse passing pull_request CI verdict
+        if: ${{ github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true' }}
+        env:
+          REUSED_RUN_URL: ${{ needs.precheck.outputs.reused_run_url }}
+        run: printf 'Reused passing pull_request CI run %s\n' "$REUSED_RUN_URL"
+
       - name: Checkout
+        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Vite+
+        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
         with:
           node-version: "24"
@@ -202,12 +207,15 @@ jobs:
           run-install: false
 
       - name: Install dependencies
+        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         run: vp install --frozen-lockfile
 
       - name: Ensure Electron binary is installed
+        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         run: node scripts/ensure-electron-binary.ts
 
       - name: Test
+        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         # --parallel drops package ordering, so no suite waits for a package it
         # depends on.
         run: vp exec vp run --parallel --concurrency-limit 4 --filter '!@threadlines/server' --filter '!@threadlines/monorepo' test
@@ -221,7 +229,7 @@ jobs:
   server_test:
     name: Server Test (${{ matrix.shard }}/${{ strategy.job-total }})
     needs: [precheck]
-    if: ${{ !cancelled() && !(github.event_name == 'push' && needs.precheck.result == 'success' && needs.precheck.outputs.skip_ci == 'true') }}
+    if: ${{ !cancelled() && !(github.event_name == 'push' && needs.precheck.result == 'success' && needs.precheck.outputs.skip_push_ci == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -230,10 +238,18 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4]
     steps:
+      - name: Reuse passing pull_request CI verdict
+        if: ${{ github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true' }}
+        env:
+          REUSED_RUN_URL: ${{ needs.precheck.outputs.reused_run_url }}
+        run: printf 'Reused passing pull_request CI run %s\n' "$REUSED_RUN_URL"
+
       - name: Checkout
+        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Vite+
+        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
         with:
           node-version: "24"
@@ -241,9 +257,11 @@ jobs:
           run-install: false
 
       - name: Install dependencies
+        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         run: vp install --frozen-lockfile
 
       - name: Server test
+        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         env:
           THREADLINES_SHARD_TIMINGS_FILE: ${{ runner.temp }}/test-timings.json
         run: vp exec vp run --filter @threadlines/server test --shard=${{ matrix.shard }}/${{ strategy.job-total }}
@@ -251,6 +269,7 @@ jobs:
       # `node --run test:shard-weights -- server` reads these from the newest
       # green run on main to rebalance the shards.
       - name: Upload server test timings
+        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: server-test-timings-${{ matrix.shard }}
@@ -267,7 +286,7 @@ jobs:
   # verification (scripts/verify-release-ci.ts) checks the jobs themselves.
   quality_gate:
     name: Format, Lint, Typecheck, Test, Build
-    if: ${{ always() && !(github.event_name == 'push' && needs.precheck.result == 'success' && needs.precheck.outputs.skip_ci == 'true') }}
+    if: ${{ always() && !(github.event_name == 'push' && needs.precheck.result == 'success' && needs.precheck.outputs.skip_push_ci == 'true') }}
     needs: [precheck, quality, unit_test, server_test]
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -287,7 +306,7 @@ jobs:
   browser:
     name: Browser Test (${{ matrix.shard }}/${{ strategy.job-total }})
     needs: [precheck]
-    if: ${{ !cancelled() && !(github.event_name == 'push' && needs.precheck.result == 'success' && needs.precheck.outputs.skip_ci == 'true') }}
+    if: ${{ !cancelled() && !(github.event_name == 'push' && needs.precheck.result == 'success' && needs.precheck.outputs.skip_push_ci == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -295,10 +314,18 @@ jobs:
       matrix:
         shard: [1, 2]
     steps:
+      - name: Reuse passing pull_request CI verdict
+        if: ${{ github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true' }}
+        env:
+          REUSED_RUN_URL: ${{ needs.precheck.outputs.reused_run_url }}
+        run: printf 'Reused passing pull_request CI run %s\n' "$REUSED_RUN_URL"
+
       - name: Checkout
+        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Vite+
+        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
         with:
           node-version: "24"
@@ -306,6 +333,7 @@ jobs:
           run-install: false
 
       - name: Install dependencies
+        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         run: vp install --frozen-lockfile
 
       # Hosted ubuntu-latest images already ship Chromium's shared libraries.
@@ -317,6 +345,7 @@ jobs:
       # (azure., *.ec2., etc.) to archive.ubuntu.com over HTTPS with a 10 s
       # timeout and 1 retry so a stuck mirror cannot starve the job.
       - name: Install browser test runtime
+        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         timeout-minutes: 10
         shell: bash
         run: |
@@ -344,6 +373,7 @@ jobs:
           fi
 
       - name: Browser test
+        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         env:
           THREADLINES_SHARD_TIMINGS_FILE: ${{ runner.temp }}/test-timings.json
         run: vp exec vp run --filter @threadlines/web test:browser --shard=${{ matrix.shard }}/${{ strategy.job-total }}
@@ -351,6 +381,7 @@ jobs:
       # `node --run test:shard-weights -- browser` reads these from the newest
       # green run on main to rebalance the shards.
       - name: Upload browser test timings
+        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: browser-test-timings-${{ matrix.shard }}
@@ -361,7 +392,7 @@ jobs:
       # Browser test failures are timing-sensitive and CI-only more often than
       # not; the on-failure screenshot is the only evidence of what rendered.
       - name: Upload browser test failure screenshots
-        if: failure()
+        if: ${{ failure() && !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: browser-test-screenshots-${{ matrix.shard }}
@@ -373,7 +404,7 @@ jobs:
   # name: it passes only when every browser shard passed.
   browser_gate:
     name: Browser Test
-    if: ${{ always() && !(github.event_name == 'push' && needs.precheck.result == 'success' && needs.precheck.outputs.skip_ci == 'true') }}
+    if: ${{ always() && !(github.event_name == 'push' && needs.precheck.result == 'success' && needs.precheck.outputs.skip_push_ci == 'true') }}
     needs: [precheck, browser]
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -388,16 +419,24 @@ jobs:
   release_smoke:
     name: Release Smoke
     needs: [precheck]
-    if: ${{ !cancelled() && !(github.event_name == 'push' && needs.precheck.result == 'success' && needs.precheck.outputs.skip_ci == 'true') }}
+    if: ${{ !cancelled() && !(github.event_name == 'push' && needs.precheck.result == 'success' && needs.precheck.outputs.skip_push_ci == 'true') }}
     runs-on: ubuntu-latest
     # A lockfile change cold-starts the Vite+ cache: setup alone took ~8 minutes
     # on #950 and the old 10-minute cap cut the job off while saving the cache.
     timeout-minutes: 20
     steps:
+      - name: Reuse passing pull_request CI verdict
+        if: ${{ github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true' }}
+        env:
+          REUSED_RUN_URL: ${{ needs.precheck.outputs.reused_run_url }}
+        run: printf 'Reused passing pull_request CI run %s\n' "$REUSED_RUN_URL"
+
       - name: Checkout
+        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Vite+
+        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
         with:
           node-version: "24"
@@ -405,11 +444,18 @@ jobs:
           run-install: false
 
       - name: Install dependencies
+        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         run: vp install --frozen-lockfile
 
       - name: Exercise release-only workflow steps
+        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         run: node scripts/release-smoke.ts
 
+  # Note: referencing this local reusable workflow also causes GitHub Actions to
+  # record the exact `refs/pull/<N>/merge` ref and commit SHA in each
+  # pull_request run's `referenced_workflows` metadata, which
+  # scripts/ci-precheck.mjs uses to verify the tested merge tree (failing open
+  # to full CI if absent).
   deploy_web_app:
     name: Deploy app.threadlines.dev
     needs:
