@@ -19,6 +19,7 @@ import {
   normalizeGitRemoteUrl,
   parseGitTransferProgress,
   stripGitRemoteCredentials,
+  parseCommitWebUrlFromRemoteUrl,
   parseGitHubRepositoryNameWithOwnerFromRemoteUrl,
   parseRepositoryWebUrlFromRemoteUrl,
   resolveNewWorktreeBaseBranch,
@@ -247,6 +248,50 @@ describe("parseRepositoryWebUrlFromRemoteUrl", () => {
   it("returns null for local paths and missing remotes", () => {
     expect(parseRepositoryWebUrlFromRemoteUrl("/Users/demo/some/local/remote")).toBeNull();
     expect(parseRepositoryWebUrlFromRemoteUrl(null)).toBeNull();
+  });
+});
+
+describe("parseCommitWebUrlFromRemoteUrl", () => {
+  const sha = "abc1234def5678";
+
+  it("builds commit URLs for GitHub, GitLab, Bitbucket Cloud, and Azure DevOps", () => {
+    expect(parseCommitWebUrlFromRemoteUrl("git@github.com:Threadlines/threadlines.git", sha)).toBe(
+      `https://github.com/Threadlines/threadlines/commit/${sha}`,
+    );
+    expect(
+      parseCommitWebUrlFromRemoteUrl("https://github.acme.internal:8443/org/repo.git", sha),
+    ).toBe(`https://github.acme.internal:8443/org/repo/commit/${sha}`);
+    expect(
+      parseCommitWebUrlFromRemoteUrl("git://github.com/Threadlines/threadlines.git", sha),
+    ).toBe(`https://github.com/Threadlines/threadlines/commit/${sha}`);
+    expect(
+      parseCommitWebUrlFromRemoteUrl("https://gitlab.example.com:8443/acme/platform/app.git", sha),
+    ).toBe(`https://gitlab.example.com:8443/acme/platform/app/-/commit/${sha}`);
+    expect(parseCommitWebUrlFromRemoteUrl("git@gitlab.com:acme/platform/core/app.git", sha)).toBe(
+      `https://gitlab.com/acme/platform/core/app/-/commit/${sha}`,
+    );
+    expect(
+      parseCommitWebUrlFromRemoteUrl("ssh://git@altssh.bitbucket.org:443/team/app.git", sha),
+    ).toBe(`https://bitbucket.org/team/app/commits/${sha}`);
+    expect(parseCommitWebUrlFromRemoteUrl("git@ssh.dev.azure.com:v3/acme/project/repo", sha)).toBe(
+      `https://dev.azure.com/acme/project/_git/repo/commit/${sha}`,
+    );
+    expect(
+      parseCommitWebUrlFromRemoteUrl("acme@vs-ssh.visualstudio.com:v3/acme/project/repo", sha),
+    ).toBe(`https://dev.azure.com/acme/project/_git/repo/commit/${sha}`);
+    expect(parseCommitWebUrlFromRemoteUrl("https://acme.visualstudio.com/_git/repo", sha)).toBe(
+      `https://acme.visualstudio.com/_git/repo/commit/${sha}`,
+    );
+  });
+
+  it("returns null for unsupported hosts, local paths, or invalid SHAs", () => {
+    expect(parseCommitWebUrlFromRemoteUrl("https://git.example.com/org/repo.git", sha)).toBeNull();
+    expect(
+      parseCommitWebUrlFromRemoteUrl("https://bitbucket.acme.internal/team/app.git", sha),
+    ).toBeNull();
+    expect(parseCommitWebUrlFromRemoteUrl("/Users/demo/repo", sha)).toBeNull();
+    expect(parseCommitWebUrlFromRemoteUrl("git@github.com:org/repo.git", "not-a-sha")).toBeNull();
+    expect(parseCommitWebUrlFromRemoteUrl("git@github.com:org/repo.git", "abc12")).toBeNull();
   });
 });
 

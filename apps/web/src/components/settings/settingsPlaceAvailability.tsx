@@ -105,6 +105,8 @@ const SHOWN_WHEN: Partial<Record<SettingsPlaceSearchId, (signals: PlaceSignals) 
   "general.alertsQuietAtComputer": (s) => s.alertKindsShown,
   // On a phone the panel covers the conversation, so it never opens itself.
   "general.agentsPanel": (s) => !s.phone,
+  "sourceControl.panel": (s) => !s.phone,
+  "sourceControl.openPanelByDefault": (s) => !s.phone,
   "general.speechModel": (s) => s.dictationSupported,
   "general.holdToRecord": (s) => s.dictationSupported,
   "general.downloadedModels": (s) => s.dictationSupported && s.dictationModelsDownloaded,

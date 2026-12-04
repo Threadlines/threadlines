@@ -116,7 +116,8 @@ import { DiagnosticsSettingsPanel } from "./DiagnosticsSettings";
 import { ExtensionsSettingsPanel } from "./ExtensionsSettings";
 import { ThreadCpuUsageSection } from "./ThreadCpuUsageSection";
 import { AppearanceSettingsPanel } from "./AppearanceSettings";
-import { GeneralSettingsPanel, ProviderSettingsPanel } from "./SettingsPanels";
+import { GeneralSettingsPanel, ProviderSettingsPanel, useSettingsRestore } from "./SettingsPanels";
+import { useSettings, useUpdateSettings } from "../../hooks/useSettings";
 import { usePlaceArrival } from "../../hooks/usePlaceArrival";
 import { SidebarProvider } from "../ui/sidebar";
 import { ToastProvider, toastManager } from "../ui/toast";
@@ -5526,6 +5527,9 @@ describe("SourceControlSettingsPanel discovery states", () => {
       )
       .toBeInTheDocument();
     await expect.element(page.getByRole("button", { name: "Scan" })).toBeInTheDocument();
+    await expect
+      .element(page.getByLabelText("Automatic Git fetch interval in seconds"))
+      .toBeVisible();
   });
 
   it("keeps discovered rows instead of showing the empty state", async () => {
@@ -5551,7 +5555,8 @@ describe("SourceControlSettingsPanel discovery states", () => {
       </TestAppProviders>,
     );
 
-    await expect.element(page.getByRole("switch", { name: "Git availability" })).toBeDisabled();
+    await expect.element(page.getByText("Installed", { exact: true })).toBeVisible();
+    expect(page.getByRole("switch", { name: "Git availability" }).elements()).toHaveLength(0);
     await expect.element(page.getByText("Nothing detected yet")).not.toBeInTheDocument();
   });
 
@@ -5825,7 +5830,7 @@ describe("SourceControlSettingsPanel discovery states", () => {
       .toBeVisible();
   });
 
-  it("shows unauthenticated source control providers as unavailable", async () => {
+  it("shows unauthenticated source control providers under Other providers until expanded", async () => {
     setSourceControlDiscoveryStub(async () => ({
       versionControlSystems: [],
       sourceControlProviders: [
@@ -5867,13 +5872,17 @@ describe("SourceControlSettingsPanel discovery states", () => {
       </TestAppProviders>,
     );
 
-    await expect
-      .element(page.getByRole("switch", { name: "GitHub availability" }))
-      .toHaveAttribute("aria-checked", "true");
-    await expect
-      .element(page.getByRole("switch", { name: "Bitbucket availability" }))
-      .toHaveAttribute("aria-checked", "false");
-    await expect.element(page.getByText("Not authenticated")).toBeInTheDocument();
+    await expect.element(page.getByText("Ready", { exact: true })).toBeVisible();
+    expect(page.getByRole("switch", { name: "GitHub availability" }).elements()).toHaveLength(0);
+    expect(page.getByRole("switch", { name: "Bitbucket availability" }).elements()).toHaveLength(0);
+
+    const otherProviders = page.getByRole("button", { name: /Other providers/ });
+    await expect.element(otherProviders).toHaveAttribute("aria-expanded", "false");
+    await expect.element(page.getByText("Not signed in", { exact: true })).not.toBeInTheDocument();
+
+    await otherProviders.click();
+    await expect.element(otherProviders).toHaveAttribute("aria-expanded", "true");
+    await expect.element(page.getByText("Not signed in", { exact: true })).toBeVisible();
   });
 
   it("shows the Git fetch interval as a row of its own under Git", async () => {
@@ -5936,7 +5945,7 @@ describe("SourceControlSettingsPanel discovery states", () => {
       </TestAppProviders>,
     );
 
-    await expect.element(page.getByRole("switch", { name: "Git availability" })).toBeDisabled();
+    await expect.element(page.getByText("Installed", { exact: true })).toBeVisible();
     expect(calls).toBe(1);
 
     const teardown = mounted.cleanup ?? mounted.unmount;
@@ -5950,8 +5959,274 @@ describe("SourceControlSettingsPanel discovery states", () => {
       </TestAppProviders>,
     );
 
-    await expect.element(page.getByRole("switch", { name: "Git availability" })).toBeDisabled();
+    await expect.element(page.getByText("Installed", { exact: true })).toBeVisible();
     expect(calls).toBe(1);
+  });
+
+  it("hides unimplemented VCS rows and keeps installed non-GitHub CLIs visible", async () => {
+    setSourceControlDiscoveryStub(async () => ({
+      versionControlSystems: [
+        {
+          kind: "git",
+          label: "Git",
+          executable: "git",
+          implemented: true,
+          status: "available",
+          version: Option.some("git version 2.50.0"),
+          installHint: "Install Git.",
+          detail: Option.none(),
+        },
+        {
+          kind: "jj",
+          label: "Jujutsu",
+          executable: "jj",
+          implemented: false,
+          status: "missing",
+          version: Option.none(),
+          installHint: "Install Jujutsu.",
+          detail: Option.none(),
+        },
+      ],
+      sourceControlProviders: [
+        {
+          kind: "github",
+          label: "GitHub",
+          executable: "gh",
+          status: "available",
+          version: Option.some("gh version 2.92.0"),
+          installHint: "Install GitHub CLI.",
+          detail: Option.none(),
+          auth: {
+            status: "authenticated",
+            account: Option.some("octocat"),
+            host: Option.some("github.com"),
+            detail: Option.none(),
+          },
+        },
+        {
+          kind: "gitlab",
+          label: "GitLab",
+          executable: "glab",
+          status: "available",
+          version: Option.some("glab version 1.50.0"),
+          installHint: "Install GitLab CLI.",
+          detail: Option.none(),
+          auth: {
+            status: "unauthenticated",
+            account: Option.none(),
+            host: Option.some("gitlab.com"),
+            detail: Option.none(),
+          },
+        },
+        {
+          kind: "azure-devops",
+          label: "Azure DevOps",
+          executable: "az",
+          status: "missing",
+          version: Option.some("azure-cli 2.67.0"),
+          installHint: "Run `az extension add --name azure-devops`.",
+          detail: Option.none(),
+          auth: {
+            status: "unknown",
+            account: Option.none(),
+            host: Option.none(),
+            detail: Option.none(),
+          },
+        },
+        {
+          kind: "bitbucket",
+          label: "Bitbucket",
+          status: "available",
+          version: Option.none(),
+          installHint: "Set THREADLINES_BITBUCKET_EMAIL and THREADLINES_BITBUCKET_API_TOKEN.",
+          detail: Option.none(),
+          auth: {
+            status: "unauthenticated",
+            account: Option.none(),
+            host: Option.some("bitbucket.org"),
+            detail: Option.none(),
+          },
+        },
+      ],
+    }));
+
+    mounted = await renderWithTestRouter(
+      <TestAppProviders>
+        <SourceControlSettingsPanel />
+      </TestAppProviders>,
+    );
+
+    await expect.element(page.getByText("GitLab", { exact: true })).toBeVisible();
+    await expect.element(page.getByText("Azure DevOps", { exact: true })).toBeVisible();
+    await expect.element(page.getByText("Setup required", { exact: true })).toBeVisible();
+    await expect.element(page.getByText("Jujutsu")).not.toBeInTheDocument();
+    const otherProviders = page.getByRole("button", { name: /Other providers/ });
+    await expect.element(otherProviders).toBeVisible();
+
+    await otherProviders.click();
+    await expect
+      .element(
+        page.getByText("Set THREADLINES_BITBUCKET_EMAIL and THREADLINES_BITBUCKET_API_TOKEN."),
+      )
+      .toBeVisible();
+  });
+
+  it("queries the primary computer even when another environment is selected in the sidebar", async () => {
+    const primaryEnvId = EnvironmentId.make("env-sc-primary");
+    const remoteEnvId = EnvironmentId.make("env-sc-remote");
+    const primaryDiscover = vi.fn(async (): Promise<SourceControlDiscoveryResult> => ({
+      versionControlSystems: [
+        {
+          kind: "git",
+          label: "Git",
+          executable: "git",
+          implemented: true,
+          status: "available",
+          version: Option.some("git version 2.50.0"),
+          installHint: "Install Git.",
+          detail: Option.none(),
+        },
+      ],
+      sourceControlProviders: [],
+    }));
+    const remoteDiscover = vi.fn(async (): Promise<SourceControlDiscoveryResult> => ({
+      versionControlSystems: [],
+      sourceControlProviders: [],
+    }));
+
+    onTestFinished(() => {
+      projectContextHarness.reset();
+      useStore.setState({ environmentStateById: {}, activeEnvironmentId: null });
+      resetPrimaryEnvironmentDescriptorForTests();
+    });
+
+    resetSourceControlDiscoveryStateForTests();
+    projectContextHarness.connections.set(primaryEnvId, {
+      client: {
+        server: {
+          discoverSourceControl: primaryDiscover,
+          getSourceControlSetup: vi.fn(async () => ({
+            tools: [],
+            githubAuth: { status: "idle", verificationUrl: null, userCode: null, message: null },
+          })),
+        },
+      },
+    });
+    projectContextHarness.connections.set(remoteEnvId, {
+      client: {
+        server: {
+          discoverSourceControl: remoteDiscover,
+          getSourceControlSetup: vi.fn(async () => ({
+            tools: [],
+            githubAuth: { status: "idle", verificationUrl: null, userCode: null, message: null },
+          })),
+        },
+      },
+    });
+    writePrimaryEnvironmentDescriptor({
+      environmentId: primaryEnvId,
+      label: "Primary Mac",
+      platform: { os: "darwin", arch: "arm64" },
+      serverVersion: "0.1.0",
+      capabilities: { repositoryIdentity: false },
+    });
+    useStore.setState({ activeEnvironmentId: remoteEnvId });
+
+    mounted = await renderWithTestRouter(
+      <TestAppProviders>
+        <SourceControlSettingsPanel />
+      </TestAppProviders>,
+    );
+
+    await expect.element(page.getByText("Installed", { exact: true })).toBeVisible();
+    expect(primaryDiscover).toHaveBeenCalledTimes(1);
+    expect(remoteDiscover).not.toHaveBeenCalled();
+  });
+
+  it("hides the Panel section and marks computer-scoped sections on the phone surface", async () => {
+    setSourceControlDiscoveryStub(async () => ({
+      versionControlSystems: [
+        {
+          kind: "git",
+          label: "Git",
+          executable: "git",
+          implemented: true,
+          status: "available",
+          version: Option.some("git version 2.50.0"),
+          installHint: "Install Git.",
+          detail: Option.none(),
+        },
+      ],
+      sourceControlProviders: [],
+    }));
+
+    mounted = await renderWithTestRouter(
+      <TestAppProviders>
+        <SourceControlSettingsPanel surface="phone" />
+      </TestAppProviders>,
+    );
+
+    await expect.element(page.getByText("Installed", { exact: true })).toBeVisible();
+    await expect.element(page.getByText("Open panel by default")).not.toBeInTheDocument();
+    await expect
+      .element(page.getByText("Applies to your paired computer.").first())
+      .toBeInTheDocument();
+  });
+
+  it("includes Diff layout in Restore defaults and resets diffRenderMode", async () => {
+    const updateClientSettings = vi.fn(async (patch: object) => patch);
+    window.nativeApi = {
+      dialogs: {
+        confirm: vi.fn(async () => true),
+      },
+      persistence: {
+        getClientSettings: vi.fn().mockResolvedValue(null),
+        updateClientSettings,
+        subscribeClientSettings: () => () => undefined,
+      },
+      server: {
+        updateSettings: vi.fn(async (patch: object) => ({
+          ...DEFAULT_SERVER_SETTINGS,
+          ...patch,
+        })),
+      },
+    } as unknown as LocalApi;
+
+    function RestoreHarness() {
+      const settings = useSettings();
+      const { updateSettings } = useUpdateSettings();
+      const { changedSettingLabels, restoreDefaults } = useSettingsRestore();
+      return (
+        <div>
+          <span data-testid="diff-mode">{settings.diffRenderMode}</span>
+          <span data-testid="changed-labels">{changedSettingLabels.join(",")}</span>
+          <button type="button" onClick={() => updateSettings({ diffRenderMode: "split" })}>
+            Set split
+          </button>
+          <button type="button" onClick={restoreDefaults}>
+            Reset all
+          </button>
+        </div>
+      );
+    }
+
+    mounted = await renderWithTestRouter(
+      <TestAppProviders>
+        <RestoreHarness />
+      </TestAppProviders>,
+    );
+
+    await page.getByRole("button", { name: "Set split" }).click();
+    await expect.element(page.getByTestId("diff-mode")).toHaveTextContent("split");
+    await expect.element(page.getByTestId("changed-labels")).toHaveTextContent("Diff layout");
+
+    await page.getByRole("button", { name: "Reset all" }).click();
+    await expect
+      .element(page.getByTestId("diff-mode"))
+      .toHaveTextContent(DEFAULT_CLIENT_SETTINGS.diffRenderMode);
+    expect(updateClientSettings).toHaveBeenCalledWith(
+      expect.objectContaining({ diffRenderMode: DEFAULT_CLIENT_SETTINGS.diffRenderMode }),
+    );
   });
 });
 

@@ -74,6 +74,7 @@ export const make = Effect.fn("makeVcsDriverRegistry")(function* () {
   const drivers: Partial<Record<VcsDriverKind, VcsDriver.VcsDriverShape>> = {
     git,
   };
+  const hasMultipleDrivers = Object.keys(drivers).length > 1;
 
   const get: VcsDriverRegistryShape["get"] = (kind) => {
     const driver = drivers[kind];
@@ -125,7 +126,14 @@ export const make = Effect.fn("makeVcsDriverRegistry")(function* () {
 
   const detect: VcsDriverRegistryShape["detect"] = Effect.fn("VcsDriverRegistry.detect")(
     function* (input) {
-      const requestedKind = yield* projectConfig.resolveKind(input);
+      // Skip walking parent directories for vcs.json while Git is the only
+      // registered VCS driver; explicit requestedKind values still route normally.
+      const requestedKind =
+        input.requestedKind !== undefined && input.requestedKind !== "auto"
+          ? input.requestedKind
+          : hasMultipleDrivers
+            ? yield* projectConfig.resolveKind(input)
+            : "git";
       return yield* Cache.get(detectionCache, detectionCacheKey({ cwd: input.cwd, requestedKind }));
     },
   );

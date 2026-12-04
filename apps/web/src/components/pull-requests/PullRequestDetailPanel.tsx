@@ -914,6 +914,7 @@ function PullRequestChecksRollup({
 function checkoutCommand(provider: SourceControlProviderKind, number: number): string | null {
   if (provider === "github") return `gh pr checkout ${number}`;
   if (provider === "gitlab") return `glab mr checkout ${number}`;
+  if (provider === "azure-devops") return `az repos pr checkout --id ${number}`;
   return null;
 }
 

@@ -449,6 +449,7 @@ async function renderPanel(
     readonly activeThreadRef?: ScopedThreadRef;
     readonly onActiveBranchChange?: (branch: string | null, worktreePath: string | null) => void;
     readonly onOpenDiff?: (filePath?: string) => void;
+    readonly onOpenPullRequest?: () => void;
     /** Shows the panel the way a phone does: in the sheet over the chat. */
     readonly inPhoneSheet?: boolean;
   } = {},
@@ -477,6 +478,7 @@ async function renderPanel(
       activeThreadRef={input.activeThreadRef ?? null}
       {...(input.onActiveBranchChange ? { onActiveBranchChange: input.onActiveBranchChange } : {})}
       {...(input.onOpenDiff ? { onOpenDiff: input.onOpenDiff } : {})}
+      {...(input.onOpenPullRequest ? { onOpenPullRequest: input.onOpenPullRequest } : {})}
     />
   );
   const router = createTestRouter(
@@ -3210,6 +3212,75 @@ describe("SourceControlPanel commit graph", () => {
       });
       await vi.waitFor(() => {
         expect(openExternal).toHaveBeenCalledWith(COMMIT_DETAILS.commitUrl);
+      });
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("uses the detected host name for commit and pull request links on non-GitHub remotes", async () => {
+    const showContextMenu = vi.fn(async () => "open-commit" as const);
+    const openExternal = vi.fn(async () => undefined);
+    const gitlabCommitUrl =
+      "https://gitlab.com/threadlines/threadlines/-/commit/abc1234abc1234abc1234abc1234abc1234abc1234";
+    window.nativeApi = {
+      shell: { openInEditor: vi.fn(async () => undefined), openExternal },
+      server: { getConfig: vi.fn(async () => ({ availableEditors: ["cursor"] })) },
+      contextMenu: { show: showContextMenu },
+    } as unknown as LocalApi;
+    const mounted = await renderPanel({
+      onOpenPullRequest: vi.fn(),
+      status: makeStatus({
+        sourceControlProvider: {
+          kind: "gitlab",
+          name: "GitLab",
+          baseUrl: "https://gitlab.com",
+        },
+        remoteWebUrl: "https://gitlab.com/threadlines/threadlines",
+        pr: {
+          number: 7,
+          title: "Fix GitLab links",
+          url: "https://gitlab.com/threadlines/threadlines/-/merge_requests/7",
+          baseRef: "main",
+          headRef: "feature/gitlab-links",
+          state: "open",
+        },
+      }),
+      environmentApi: makeEnvironmentApi({
+        vcs: {
+          commitDetails: vi.fn(async () => ({
+            ...COMMIT_DETAILS,
+            commitUrl: gitlabCommitUrl,
+          })),
+        },
+      }),
+    });
+
+    try {
+      await expect.element(page.getByRole("button", { name: "Open on GitLab" })).toBeVisible();
+
+      const row = document.querySelector(
+        '[aria-label="Commit abc1234: Polish source control graph"]',
+      );
+      expect(row).toBeInstanceOf(HTMLElement);
+
+      row?.dispatchEvent(
+        new MouseEvent("contextmenu", {
+          bubbles: true,
+          cancelable: true,
+          clientX: 160,
+          clientY: 180,
+        }),
+      );
+
+      await vi.waitFor(() => {
+        expect(showContextMenu).toHaveBeenCalledWith(
+          expect.arrayContaining([{ id: "open-commit", label: "Open on GitLab" }]),
+          { x: 160, y: 180 },
+        );
+      });
+      await vi.waitFor(() => {
+        expect(openExternal).toHaveBeenCalledWith(gitlabCommitUrl);
       });
     } finally {
       await mounted.cleanup();

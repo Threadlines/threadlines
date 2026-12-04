@@ -686,7 +686,37 @@ export function parseGitHubRepositoryNameWithOwnerFromRemoteUrl(url: string | nu
  * other shapes without a host and repository path.
  */
 export function parseRepositoryWebUrlFromRemoteUrl(url: string | null): string | null {
-  const endpoint = url === null ? null : parseGitRemoteEndpoint(url);
+  if (url === null) return null;
+  const trimmed = url.trim();
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      const path = parsed.pathname
+        .split("/")
+        .filter((segment) => segment.length > 0)
+        .join("/")
+        .replace(/\.git$/i, "");
+      const host = parsed.host.trim().toLowerCase();
+      return host.length > 0 && path.length > 0 ? `https://${host}/${path}` : null;
+    } catch {
+      return null;
+    }
+  }
+  if (/^git:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      const path = parsed.pathname
+        .split("/")
+        .filter((segment) => segment.length > 0)
+        .join("/")
+        .replace(/\.git$/i, "");
+      const host = parsed.hostname.trim().toLowerCase();
+      return host.length > 0 && path.length > 0 ? `https://${host}/${path}` : null;
+    } catch {
+      return null;
+    }
+  }
+  const endpoint = parseGitRemoteEndpoint(trimmed);
   if (!endpoint) return null;
   if (endpoint.host === "ssh.dev.azure.com" || endpoint.host === "vs-ssh.visualstudio.com") {
     const azure = parseAzureDevOpsSshSegments(endpoint.host, endpoint.path);
@@ -698,6 +728,51 @@ export function parseRepositoryWebUrlFromRemoteUrl(url: string | null): string |
     return `https://bitbucket.org/${endpoint.path}`;
   }
   return `https://${endpoint.host}/${endpoint.path}`;
+}
+
+const COMMIT_SHA_PATTERN = /^[0-9a-f]{7,64}$/i;
+
+/**
+ * Convert a git remote URL and commit SHA into the hosting site's commit web URL
+ * across GitHub, GitLab, Bitbucket Cloud, and Azure DevOps.
+ */
+export function parseCommitWebUrlFromRemoteUrl(url: string | null, sha: string): string | null {
+  const trimmedSha = sha.trim();
+  if (!COMMIT_SHA_PATTERN.test(trimmedSha) || url === null) {
+    return null;
+  }
+
+  const provider = detectSourceControlProviderFromRemoteUrl(url);
+  const repositoryWebUrl = parseRepositoryWebUrlFromRemoteUrl(url);
+  if (!provider || !repositoryWebUrl || provider.kind === "unknown") {
+    return null;
+  }
+
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(repositoryWebUrl);
+  } catch {
+    return null;
+  }
+  const pathSegments = parsedUrl.pathname.split("/").filter((segment) => segment.length > 0);
+
+  switch (provider.kind) {
+    case "github":
+      return pathSegments.length === 2 ? `${repositoryWebUrl}/commit/${trimmedSha}` : null;
+    case "gitlab":
+      return pathSegments.length >= 2 ? `${repositoryWebUrl}/-/commit/${trimmedSha}` : null;
+    case "bitbucket":
+      return pathSegments.length === 2 ? `${repositoryWebUrl}/commits/${trimmedSha}` : null;
+    case "azure-devops": {
+      const gitSegmentIndex = pathSegments.findIndex((segment) => segment.toLowerCase() === "_git");
+      const minGitSegmentIndex = parsedUrl.hostname.toLowerCase().endsWith(".visualstudio.com")
+        ? 0
+        : 1;
+      return gitSegmentIndex >= minGitSegmentIndex && gitSegmentIndex === pathSegments.length - 2
+        ? `${repositoryWebUrl}/commit/${trimmedSha}`
+        : null;
+    }
+  }
 }
 
 function deriveLocalBranchNameCandidatesFromRemoteRef(

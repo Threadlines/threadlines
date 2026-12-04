@@ -2067,6 +2067,45 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
       }),
     );
 
+    it.effect("resolves commit URLs for GitLab and Azure DevOps remotes", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        yield* initRepoWithCommit(cwd);
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        const sha = yield* git(cwd, ["rev-parse", "HEAD"]);
+
+        yield* git(cwd, ["remote", "add", "origin", "git@gitlab.com:acme/platform/core/app.git"]);
+        const gitlabDetails = yield* driver.commitDetails({ cwd, sha });
+        assert.strictEqual(
+          gitlabDetails.commitUrl,
+          `https://gitlab.com/acme/platform/core/app/-/commit/${sha}`,
+        );
+
+        yield* git(cwd, [
+          "remote",
+          "set-url",
+          "origin",
+          "git@ssh.dev.azure.com:v3/acme/project/repo",
+        ]);
+        const azureDetails = yield* driver.commitDetails({ cwd, sha });
+        assert.strictEqual(
+          azureDetails.commitUrl,
+          `https://dev.azure.com/acme/project/_git/repo/commit/${sha}`,
+        );
+
+        // When the current branch tracks a non-origin remote, prefer that remote over origin.
+        const currentBranch = (yield* git(cwd, ["symbolic-ref", "--short", "HEAD"])).trim();
+        yield* git(cwd, ["remote", "set-url", "origin", "https://github.com/acme/repo.git"]);
+        yield* git(cwd, ["remote", "add", "upstream", "git@gitlab.com:acme/upstream/repo.git"]);
+        yield* git(cwd, ["config", `branch.${currentBranch}.remote`, "upstream"]);
+        const trackedDetails = yield* driver.commitDetails({ cwd, sha });
+        assert.strictEqual(
+          trackedDetails.commitUrl,
+          `https://gitlab.com/acme/upstream/repo/-/commit/${sha}`,
+        );
+      }),
+    );
+
     it.effect("omits symbolic remote HEAD decorations from graph refs", () =>
       Effect.gen(function* () {
         const cwd = yield* makeTmpDir();

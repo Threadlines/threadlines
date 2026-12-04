@@ -1369,6 +1369,27 @@ describe("PullRequestDetailPanel", () => {
     }
   });
 
+  it("copies the Azure DevOps checkout command for Azure DevOps pull requests", async () => {
+    const writeText = vi.fn(async () => undefined);
+    const previous = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    const rendered = await renderPanel({
+      detail: { provider: "azure-devops", number: 42 },
+    });
+
+    try {
+      await userEvent.click(page.getByTestId("pull-request-checkout-command"));
+      await vi.waitFor(() => {
+        expect(writeText).toHaveBeenCalledWith("az repos pr checkout --id 42");
+      });
+    } finally {
+      if (previous) {
+        Object.defineProperty(navigator, "clipboard", previous);
+      }
+      await rendered.cleanup();
+    }
+  });
+
   it("says why the comment count is missing rather than offering a button with none", async () => {
     const rendered = await renderPanel({ activityFails: true });
 

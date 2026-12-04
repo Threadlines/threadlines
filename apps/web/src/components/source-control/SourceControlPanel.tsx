@@ -16,6 +16,7 @@ import {
 } from "@threadlines/contracts";
 import { scopeProjectRef, scopeThreadRef } from "@threadlines/client-runtime";
 import { formatGitErrorMessage } from "@threadlines/shared/git";
+import { detectSourceControlProviderFromRemoteUrl } from "@threadlines/shared/sourceControl";
 import {
   useInfiniteQuery,
   useIsMutating,
@@ -885,6 +886,7 @@ function CommitGraphHoverCard({
   details,
   detailsError,
   detailsLoading,
+  openOnHostLabel,
   pinned,
   onClose,
   onCopyCommitValue,
@@ -896,6 +898,7 @@ function CommitGraphHoverCard({
   readonly details: VcsCommitDetailsResult | null | undefined;
   readonly detailsError: Error | null;
   readonly detailsLoading: boolean;
+  readonly openOnHostLabel: string;
   readonly pinned: boolean;
   readonly onClose: () => void;
   readonly onCopyCommitValue: (value: string, title: string) => void;
@@ -913,6 +916,13 @@ function CommitGraphHoverCard({
   const displayRefs = buildCommitGraphDetailRefs(commit.refs, currentBranch);
   const messageBody = details?.body.trim() || details?.message.trim() || "";
   const canOpenCommit = Boolean(details?.commitUrl);
+  const commitUrlProvider = details?.commitUrl
+    ? detectSourceControlProviderFromRemoteUrl(details.commitUrl)
+    : null;
+  const openCommitLabel =
+    commitUrlProvider && commitUrlProvider.kind !== "unknown"
+      ? `Open on ${commitUrlProvider.name}`
+      : openOnHostLabel;
   const fullMessageCopied = copyFullMessageState === "copied";
 
   useEffect(() => {
@@ -1064,7 +1074,7 @@ function CommitGraphHoverCard({
                 }}
               >
                 <ExternalLinkIcon className="size-3" />
-                <span>Open on GitHub</span>
+                <span>{openCommitLabel}</span>
               </Button>
             ) : null}
           </div>
@@ -1087,6 +1097,7 @@ function CommitGraphRow({
   isAnyCommitPinned,
   isPinned,
   layout,
+  openOnHostLabel,
   visibleRefs,
   onClosePinnedCommit,
   onCopyCommitValue,
@@ -1103,6 +1114,7 @@ function CommitGraphRow({
   readonly isAnyCommitPinned: boolean;
   readonly isPinned: boolean;
   readonly layout: CommitGraphLaneLayout;
+  readonly openOnHostLabel: string;
   readonly visibleRefs: readonly string[];
   readonly onClosePinnedCommit: () => void;
   readonly onCopyCommitValue: (value: string, title: string) => void;
@@ -1220,6 +1232,7 @@ function CommitGraphRow({
           details={isPinned ? details : null}
           detailsError={isPinned ? detailsError : null}
           detailsLoading={isPinned && detailsLoading}
+          openOnHostLabel={openOnHostLabel}
           pinned={isPinned}
           onClose={onClosePinnedCommit}
           onCopyCommitValue={onCopyCommitValue}
@@ -2503,6 +2516,11 @@ export function SourceControlPanel({
     !status.isDefaultRef,
   );
   const sourceControlPresentation = getSourceControlPresentation(status?.sourceControlProvider);
+  const hasKnownHostingProvider =
+    status?.sourceControlProvider !== undefined && status.sourceControlProvider.kind !== "unknown";
+  const openOnHostLabel = hasKnownHostingProvider
+    ? `Open on ${sourceControlPresentation.providerName}`
+    : "Open in browser";
   const changeRequestLabel = sourceControlPresentation.terminology.shortLabel;
   const openPullRequest = status?.pr?.state === "open" ? status.pr : null;
   const commitDisabledReason = sourceControlActionDisabledReason({
@@ -3262,7 +3280,7 @@ export function SourceControlPanel({
               stackedThreadToast({
                 type: "error",
                 title: "This commit has no link",
-                description: "No GitHub remote was found for it.",
+                description: "No supported hosting remote was found for it.",
               }),
             );
             return;
@@ -3476,7 +3494,7 @@ export function SourceControlPanel({
         return;
       }
       const deletableBranches = getDeletableCommitGraphBranchRefs(commit.refs, status?.refName);
-      const canOpenCommitUrl = status?.sourceControlProvider?.kind === "github";
+      const canOpenCommitUrl = hasKnownHostingProvider;
 
       const clicked = await api.contextMenu.show<CommitGraphContextAction>(
         [
@@ -3487,7 +3505,7 @@ export function SourceControlPanel({
             ? ([
                 {
                   id: "open-commit",
-                  label: `Open on ${sourceControlPresentation.providerName}`,
+                  label: openOnHostLabel,
                 },
               ] satisfies readonly ContextMenuItem<CommitGraphContextAction>[])
             : []),
@@ -3559,12 +3577,12 @@ export function SourceControlPanel({
       cwd,
       deleteBranchMutation.isPending,
       environmentId,
+      hasKnownHostingProvider,
       isParentRepositoryConfirmationRequired,
       openCreateTagDialog,
       openCommitUrl,
+      openOnHostLabel,
       reviewCommitDisabledReason,
-      sourceControlPresentation.providerName,
-      status?.sourceControlProvider?.kind,
       status?.refName,
       startProviderReview,
     ],
@@ -4622,8 +4640,8 @@ export function SourceControlPanel({
                     type="button"
                     variant="outline"
                     size="icon-xs"
-                    tooltip="Open on GitHub"
-                    aria-label="Open on GitHub"
+                    tooltip={openOnHostLabel}
+                    aria-label={openOnHostLabel}
                     onClick={openPrOnHost}
                   >
                     <ExternalLinkIcon className="size-3" />
@@ -4739,6 +4757,7 @@ export function SourceControlPanel({
                         isAnyCommitPinned={pinnedCommitSha !== null}
                         isPinned={pinnedCommitSha === row.commit.sha}
                         layout={row.layout}
+                        openOnHostLabel={openOnHostLabel}
                         visibleRefs={row.visibleRefs}
                         onClosePinnedCommit={closePinnedCommit}
                         onCopyCommitValue={copyCommitValue}

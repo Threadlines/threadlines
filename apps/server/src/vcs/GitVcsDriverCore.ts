@@ -35,6 +35,7 @@ import {
   classifyGitRemoteAuthFailure,
   dedupeRemoteBranchesWithLocalMatches,
   isRefNamed,
+  parseCommitWebUrlFromRemoteUrl,
   worktreeFolderNameForBranch,
 } from "@threadlines/shared/git";
 import { compactTraceAttributes } from "@threadlines/shared/observability";
@@ -690,43 +691,21 @@ function parseRemoteFetchUrls(stdout: string): Map<string, string> {
   return remotes;
 }
 
-function parseGitHubCommitUrlFromRemoteUrl(remoteUrl: string, sha: string): string | null {
-  const trimmed = remoteUrl.trim();
-  if (trimmed.length === 0) {
-    return null;
-  }
-
-  const sshMatch = /^git@([^:/\s]+):(.+)$/i.exec(trimmed);
-  const urlMatch = /^(?:ssh:\/\/git@|https?:\/\/|git:\/\/)([^/\s]+)\/(.+)$/i.exec(trimmed);
-  const host = (sshMatch?.[1] ?? urlMatch?.[1] ?? "").trim();
-  const rawPath = (sshMatch?.[2] ?? urlMatch?.[2] ?? "").trim();
-  const normalizedHost = host.toLowerCase();
-  if (
-    normalizedHost.length === 0 ||
-    (!normalizedHost.includes("github") && normalizedHost !== "github.com")
-  ) {
-    return null;
-  }
-
-  const repositoryPath = rawPath
-    .replace(/[?#].*$/u, "")
-    .replace(/\/+$/u, "")
-    .replace(/\.git$/iu, "");
-  const [owner = "", repo = ""] = repositoryPath.split("/");
-  if (owner.length === 0 || repo.length === 0) {
-    return null;
-  }
-
-  return `https://${host}/${owner}/${repo}/commit/${sha}`;
-}
-
-function parseGitHubCommitUrlFromRemoteList(stdout: string, sha: string): string | null {
+function parseCommitWebUrlFromRemoteList(
+  stdout: string,
+  sha: string,
+  preferredRemoteName?: string | null,
+): string | null {
   const remotes = parseRemoteFetchUrls(stdout);
-  const remoteUrls = [remotes.get("origin"), ...remotes.values()].filter(
+  const remoteUrls = [
+    preferredRemoteName ? remotes.get(preferredRemoteName) : undefined,
+    remotes.get("origin"),
+    ...remotes.values(),
+  ].filter(
     (remoteUrl): remoteUrl is string => typeof remoteUrl === "string" && remoteUrl.length > 0,
   );
   for (const remoteUrl of remoteUrls) {
-    const commitUrl = parseGitHubCommitUrlFromRemoteUrl(remoteUrl, sha);
+    const commitUrl = parseCommitWebUrlFromRemoteUrl(remoteUrl, sha);
     if (commitUrl) {
       return commitUrl;
     }
@@ -1468,10 +1447,28 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     cwd: string,
     sha: string,
   ): Effect.Effect<string | null, GitCommandError> =>
-    runGitStdout("GitVcsDriver.commitDetails.remoteUrls", cwd, ["remote", "-v"], true).pipe(
-      Effect.map((stdout) => parseGitHubCommitUrlFromRemoteList(stdout, sha)),
-      Effect.catch(() => Effect.succeed(null)),
-    );
+    Effect.gen(function* () {
+      const [remoteStdout, branchHead] = yield* Effect.all([
+        runGitStdout("GitVcsDriver.commitDetails.remoteUrls", cwd, ["remote", "-v"], true),
+        runGitStdout(
+          "GitVcsDriver.commitDetails.currentBranch",
+          cwd,
+          ["symbolic-ref", "--quiet", "--short", "HEAD"],
+          true,
+        ),
+      ]);
+      const currentBranch = branchHead.trim();
+      const preferredRemote =
+        currentBranch.length > 0
+          ? (yield* runGitStdout(
+              "GitVcsDriver.commitDetails.branchRemote",
+              cwd,
+              ["config", "--get", `branch.${currentBranch}.remote`],
+              true,
+            )).trim() || null
+          : null;
+      return parseCommitWebUrlFromRemoteList(remoteStdout, sha, preferredRemote);
+    }).pipe(Effect.catch(() => Effect.succeed(null)));
 
   const branchExists = (cwd: string, refName: string): Effect.Effect<boolean, GitCommandError> =>
     executeGit(

@@ -1,7 +1,7 @@
-import { GitPullRequestIcon, RefreshCwIcon } from "lucide-react";
+import { ChevronRightIcon, GitPullRequestIcon, RefreshCwIcon } from "lucide-react";
 import * as Duration from "effect/Duration";
 import * as Option from "effect/Option";
-import { Fragment, type ReactNode } from "react";
+import { Fragment, type ReactNode, useState } from "react";
 import {
   SOURCE_CONTROL_WRITING_STYLE_LABELS,
   type SettingsPlaceId,
@@ -20,6 +20,7 @@ import {
   type SourceControlWritingStyleMode,
 } from "@threadlines/contracts/settings";
 
+import { usePrimaryEnvironmentId } from "../../environments/primary/context";
 import { useSettings, useUpdateSettings } from "../../hooks/useSettings";
 import {
   resolveAppModelSelectionState,
@@ -32,8 +33,6 @@ import {
   useSourceControlDiscovery,
   useSourceControlSetup,
 } from "../../lib/sourceControlDiscoveryState";
-import { useStore } from "../../store";
-import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import {
   Empty,
@@ -67,7 +66,6 @@ import {
   GitLabIcon,
   type Icon,
 } from "../Icons";
-import { JujutsuIcon } from "../ToolIcons";
 import { RedactedSensitiveText } from "./RedactedSensitiveText";
 import {
   SETTINGS_GROUP_ROW_CLASS,
@@ -77,6 +75,12 @@ import {
   SettingsRow,
   SettingsSection,
 } from "./settingsLayout";
+import {
+  SettingsSurfaceContext,
+  ShownPlace,
+  useSettingsSurface,
+  type SettingsSurface,
+} from "./settingsPlaceAvailability";
 import { CompactVersionAdvisory, SourceControlToolProgress } from "./CompactVersionAdvisory";
 import { GitHubSignInAction, GitHubSignInStatus } from "./GitHubSignInAction";
 
@@ -84,6 +88,9 @@ const EMPTY_DISCOVERY_RESULT: SourceControlDiscoveryResult = {
   versionControlSystems: [],
   sourceControlProviders: [],
 };
+
+/** Section note on a phone, where these settings belong to the paired computer. */
+const PAIRED_COMPUTER_NOTE = "Applies to your paired computer.";
 
 const SOURCE_CONTROL_PROVIDER_ICONS: Partial<Record<SourceControlProviderKind, Icon>> = {
   github: GitHubIcon,
@@ -94,7 +101,6 @@ const SOURCE_CONTROL_PROVIDER_ICONS: Partial<Record<SourceControlProviderKind, I
 
 const VCS_ICONS: Partial<Record<VcsDriverKind, Icon>> = {
   git: GitIcon,
-  jj: JujutsuIcon,
 };
 
 const SOURCE_CONTROL_SKELETON_ROWS = ["primary", "secondary"] as const;
@@ -121,21 +127,12 @@ function isProviderDiscoveryItem(
   return "auth" in item;
 }
 
-function isVcsNotReady(item: VcsDiscoveryItem | SourceControlProviderDiscoveryItem): boolean {
-  return !isProviderDiscoveryItem(item) && !item.implemented;
-}
-
-function authPresentation(auth: SourceControlProviderAuth): {
-  readonly label: string;
-  readonly badge: "warning" | null;
-} {
-  if (auth.status === "authenticated") {
-    return { label: "Authenticated", badge: null };
-  }
-  if (auth.status === "unauthenticated") {
-    return { label: "Not authenticated", badge: "warning" };
-  }
-  return { label: "Status unknown", badge: null };
+function isPrimarySourceControlProvider(item: SourceControlProviderDiscoveryItem): boolean {
+  if (item.kind === "github") return true;
+  if (item.auth.status === "authenticated") return true;
+  return (
+    item.executable !== undefined && (item.status === "available" || Option.isSome(item.version))
+  );
 }
 
 function RedactedAccount(props: { readonly account: string | null }) {
@@ -150,16 +147,35 @@ function RedactedAccount(props: { readonly account: string | null }) {
 }
 
 function itemStatusDot(item: VcsDiscoveryItem | SourceControlProviderDiscoveryItem): string {
-  if (isVcsNotReady(item)) return "bg-muted-foreground/35";
   if (item.status !== "available") return "bg-warning";
   if (isProviderDiscoveryItem(item) && item.auth.status !== "authenticated") return "bg-warning";
   return "bg-success";
 }
 
-function itemReady(item: VcsDiscoveryItem | SourceControlProviderDiscoveryItem): boolean {
-  if (item.status !== "available") return false;
-  if (isProviderDiscoveryItem(item)) return item.auth.status === "authenticated";
-  return item.implemented;
+function itemStatusLabel(
+  item: VcsDiscoveryItem | SourceControlProviderDiscoveryItem,
+): { readonly label: string; readonly tone: "muted" | "warning" } | null {
+  if (isProviderDiscoveryItem(item)) {
+    if (item.status !== "available") {
+      return Option.isSome(item.version)
+        ? { label: "Setup required", tone: "warning" }
+        : { label: "Not installed", tone: "muted" };
+    }
+    if (item.auth.status === "authenticated") {
+      return { label: "Ready", tone: "muted" };
+    }
+    if (item.kind === "github") {
+      // GitHub renders its own inline Sign in action button when unauthenticated.
+      return null;
+    }
+    if (item.auth.status === "unauthenticated") {
+      return { label: "Not signed in", tone: "warning" };
+    }
+    return { label: "Status unknown", tone: "muted" };
+  }
+  return item.status === "available"
+    ? { label: "Installed", tone: "muted" }
+    : { label: "Not installed", tone: "warning" };
 }
 
 function SourceControlItemMark({
@@ -199,10 +215,6 @@ function itemSummary({
   readonly auth: SourceControlProviderAuth | null;
   readonly authAccount: string | null;
 }) {
-  if (isVcsNotReady(item)) {
-    return <span>Support for {item.label} is coming soon.</span>;
-  }
-
   if (item.status !== "available") {
     return <span>Not available on this server: {item.installHint}</span>;
   }
@@ -244,7 +256,7 @@ function itemSummary({
     );
   }
 
-  return <span>Available</span>;
+  return <span>Ready for local repositories and worktrees.</span>;
 }
 
 function DiscoveryItemRow({
@@ -255,14 +267,25 @@ function DiscoveryItemRow({
   readonly environmentId?: EnvironmentId | null;
 }) {
   const version = optionLabel(item.version);
-  const isReady = itemReady(item);
   const auth = isProviderDiscoveryItem(item) ? item.auth : null;
-  const authStatus = auth ? authPresentation(auth) : null;
   const authAccount = auth ? optionLabel(auth.account) : null;
+  const statusLabel = itemStatusLabel(item);
+  const showGitHubSignInAction =
+    isProviderDiscoveryItem(item) &&
+    item.kind === "github" &&
+    item.status === "available" &&
+    item.auth.status !== "authenticated";
   return (
-    <div className={cn(SETTINGS_GROUP_ROW_CLASS, isVcsNotReady(item) && "opacity-80")}>
+    <div className={SETTINGS_GROUP_ROW_CLASS}>
       <div className="px-3.5 py-2.5">
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div
+          className={cn(
+            "flex gap-3",
+            showGitHubSignInAction
+              ? "flex-col sm:flex-row sm:items-center sm:justify-between"
+              : "items-start justify-between sm:items-center",
+          )}
+        >
           <div className="min-w-0 flex-1 space-y-1">
             <div className="flex min-w-0 flex-wrap items-center gap-2">
               <SourceControlItemMark item={item} />
@@ -282,35 +305,38 @@ function DiscoveryItemRow({
                   environmentId={environmentId}
                 />
               ) : null}
-              {isVcsNotReady(item) ? (
-                <Badge variant="warning" size="sm">
-                  Coming soon
-                </Badge>
-              ) : null}
-              {authStatus?.badge ? (
-                <Badge variant={authStatus.badge} size="sm">
-                  {authStatus.label}
-                </Badge>
-              ) : null}
             </div>
             <p className="flex min-w-0 flex-wrap items-center gap-x-1 text-[12.5px] text-muted-foreground">
               {itemSummary({ item, auth, authAccount })}
             </p>
           </div>
-          <div className="flex w-full shrink-0 items-center gap-2 sm:w-auto sm:justify-end">
+          <div
+            className={cn(
+              "flex shrink-0 items-center gap-2",
+              showGitHubSignInAction
+                ? "w-full sm:w-auto sm:justify-end"
+                : "justify-end pt-0.5 sm:pt-0",
+            )}
+          >
             {isProviderDiscoveryItem(item) &&
             item.kind === "github" &&
             item.auth.status === "authenticated" ? (
               <GitHubSignInStatus environmentId={environmentId} />
             ) : null}
-            {isProviderDiscoveryItem(item) &&
-            item.kind === "github" &&
-            item.status === "available" &&
-            item.auth.status !== "authenticated" ? (
+            {showGitHubSignInAction ? (
               <GitHubSignInAction key={environmentId ?? "primary"} environmentId={environmentId} />
             ) : null}
-            {!isVcsNotReady(item) ? (
-              <Switch checked={isReady} disabled aria-label={`${item.label} availability`} />
+            {statusLabel ? (
+              <span
+                className={cn(
+                  "whitespace-nowrap text-xs",
+                  statusLabel.tone === "warning"
+                    ? "text-warning-foreground"
+                    : "text-muted-foreground",
+                )}
+              >
+                {statusLabel.label}
+              </span>
             ) : null}
           </div>
         </div>
@@ -447,9 +473,9 @@ function isWritingStyleMode(value: string): value is SourceControlWritingStyleMo
   return WRITING_STYLE_OPTIONS.some((option) => option.value === value);
 }
 
-function TextGenerationSection() {
+function TextGenerationSection({ description }: { readonly description?: ReactNode }) {
   return (
-    <SettingsSection place="sourceControl.textGeneration">
+    <SettingsSection place="sourceControl.textGeneration" description={description}>
       <WritingStyleRow />
       <FollowPrTemplatesRow />
       <WriterModelRow />
@@ -617,48 +643,57 @@ export function WriterModelRow() {
   );
 }
 
+function DiscoverySkeletonRow() {
+  return (
+    <div className={cn(SETTINGS_GROUP_ROW_CLASS, "px-3.5 py-3")}>
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div className="min-w-0 flex-1 space-y-2">
+          <div className="flex items-center gap-2">
+            <span className="relative inline-flex size-5 shrink-0 items-center justify-center">
+              <Skeleton className="size-4.5 rounded-md" />
+              <Skeleton
+                className="pointer-events-none absolute -left-0.5 -top-0.5 size-2 rounded-full ring-2 ring-background"
+                aria-hidden
+              />
+            </span>
+            <Skeleton className="h-4 w-28 rounded-full" />
+            <Skeleton className="h-5 w-14 rounded-full" />
+          </div>
+          <Skeleton className="h-3 w-full max-w-xs rounded-full" />
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          <Skeleton className="h-3.5 w-14 rounded-full" />
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function SourceControlSectionSkeleton({
   place,
+  description,
   headerAction,
 }: {
   readonly place: SettingsPlaceId;
+  readonly description?: ReactNode;
   readonly headerAction?: ReactNode;
 }) {
   return (
-    <SettingsSection place={place} headerAction={headerAction}>
+    <SettingsSection place={place} description={description} headerAction={headerAction}>
       {SOURCE_CONTROL_SKELETON_ROWS.map((row) => (
-        <div key={row} className={cn(SETTINGS_GROUP_ROW_CLASS, "px-3.5 py-3")}>
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <div className="min-w-0 flex-1 space-y-2">
-              <div className="flex items-center gap-2">
-                <span className="relative inline-flex size-5 shrink-0 items-center justify-center">
-                  <Skeleton className="size-4.5 rounded-md" />
-                  <Skeleton
-                    className="pointer-events-none absolute -left-0.5 -top-0.5 size-2 rounded-full ring-2 ring-background"
-                    aria-hidden
-                  />
-                </span>
-                <Skeleton className="h-4 w-28 rounded-full" />
-                <Skeleton className="h-5 w-14 rounded-full" />
-              </div>
-              <Skeleton className="h-3 w-full max-w-xs rounded-full" />
-            </div>
-            <div className="flex shrink-0 items-center gap-2">
-              <Skeleton className="size-7 rounded-md" />
-              <Skeleton className="h-5 w-9 rounded-full" />
-            </div>
-          </div>
-        </div>
+        <DiscoverySkeletonRow key={row} />
       ))}
     </SettingsSection>
   );
 }
 
 function EmptySourceControlDiscovery({
+  description,
   error,
   isPending,
   onScan,
 }: {
+  readonly description?: ReactNode;
   readonly error: string | null;
   readonly isPending: boolean;
   readonly onScan: () => void;
@@ -666,7 +701,7 @@ function EmptySourceControlDiscovery({
   const hasError = error !== null;
 
   return (
-    <SettingsSection title="Server environment">
+    <SettingsSection title="Server environment" description={description}>
       <Empty className="min-h-88">
         <EmptyMedia variant="icon">
           <GitPullRequestIcon />
@@ -698,16 +733,29 @@ function EmptySourceControlDiscovery({
   );
 }
 
-export function SourceControlSettingsPanel() {
-  const activeEnvironmentId = useStore((state) => state.activeEnvironmentId);
-  useSourceControlSetup({ environmentId: activeEnvironmentId });
-  const discovery = useSourceControlDiscovery({ environmentId: activeEnvironmentId });
+export function SourceControlSettingsPanel({ surface }: { readonly surface?: SettingsSurface }) {
+  const inheritedSurface = useSettingsSurface();
+  const effectiveSurface = surface ?? inheritedSurface;
+  const computerNote = effectiveSurface === "phone" ? PAIRED_COMPUTER_NOTE : undefined;
+  const primaryEnvironmentId = usePrimaryEnvironmentId();
+  useSourceControlSetup({ environmentId: primaryEnvironmentId });
+  const discovery = useSourceControlDiscovery({ environmentId: primaryEnvironmentId });
+  const [showOtherProviders, setShowOtherProviders] = useState(false);
   const result = discovery.data ?? EMPTY_DISCOVERY_RESULT;
-  const hasDiscoveryItems =
-    result.versionControlSystems.length > 0 || result.sourceControlProviders.length > 0;
+  const implementedVcs = result.versionControlSystems.filter((item) => item.implemented);
+  const hasDiscoveryItems = implementedVcs.length > 0 || result.sourceControlProviders.length > 0;
   const isInitialScanPending = discovery.isPending && discovery.data === null;
+
+  const primaryProviders = result.sourceControlProviders.filter(isPrimarySourceControlProvider);
+  const visibleProviders =
+    primaryProviders.length > 0 ? primaryProviders : result.sourceControlProviders;
+  const collapsedProviders =
+    primaryProviders.length > 0
+      ? result.sourceControlProviders.filter((item) => !isPrimarySourceControlProvider(item))
+      : [];
+
   const handleScan = () => {
-    void refreshSourceControlDiscovery({ environmentId: activeEnvironmentId });
+    void refreshSourceControlDiscovery({ environmentId: primaryEnvironmentId });
   };
   const scanButton = (
     <Tooltip>
@@ -730,54 +778,108 @@ export function SourceControlSettingsPanel() {
   );
 
   return (
-    <SettingsPageContainer>
-      <SettingsPageHeader section="/settings/source-control" />
-      <SourceControlPanelSection />
-      {isInitialScanPending ? (
-        <>
-          <SourceControlSectionSkeleton
-            place="sourceControl.versionControl"
-            headerAction={scanButton}
-          />
-          <SourceControlSectionSkeleton place="sourceControl.providers" />
-        </>
-      ) : hasDiscoveryItems ? (
-        <>
-          {result.versionControlSystems.length > 0 ? (
-            <SettingsSection place="sourceControl.versionControl" headerAction={scanButton}>
-              {result.versionControlSystems.map((item) => (
+    <SettingsSurfaceContext.Provider value={effectiveSurface}>
+      <SettingsPageContainer>
+        <SettingsPageHeader section="/settings/source-control" />
+        <ShownPlace place="sourceControl.panel">
+          <SourceControlPanelSection />
+        </ShownPlace>
+        {isInitialScanPending ? (
+          <>
+            <SettingsSection
+              place="sourceControl.versionControl"
+              description={computerNote}
+              headerAction={scanButton}
+            >
+              <DiscoverySkeletonRow />
+              <FetchIntervalRow />
+            </SettingsSection>
+            <SourceControlSectionSkeleton
+              place="sourceControl.providers"
+              description={computerNote}
+            />
+          </>
+        ) : hasDiscoveryItems ? (
+          <>
+            <SettingsSection
+              place="sourceControl.versionControl"
+              description={computerNote}
+              headerAction={scanButton}
+            >
+              {implementedVcs.map((item) => (
                 <Fragment key={`vcs:${item.kind}`}>
-                  <DiscoveryItemRow item={item} environmentId={activeEnvironmentId} />
-                  {/* Right under the Git it applies to. */}
-                  {item.kind === "git" ? <FetchIntervalRow /> : null}
+                  <DiscoveryItemRow item={item} environmentId={primaryEnvironmentId} />
                 </Fragment>
               ))}
+              <FetchIntervalRow />
             </SettingsSection>
-          ) : null}
 
-          {result.sourceControlProviders.length > 0 ? (
-            <SettingsSection
-              place="sourceControl.providers"
-              headerAction={result.versionControlSystems.length === 0 ? scanButton : null}
-            >
-              {result.sourceControlProviders.map((item) => (
-                <DiscoveryItemRow
-                  key={`provider:${item.kind}`}
-                  item={item}
-                  environmentId={activeEnvironmentId}
-                />
-              ))}
+            {result.sourceControlProviders.length > 0 ? (
+              <SettingsSection place="sourceControl.providers" description={computerNote}>
+                {visibleProviders.map((item) => (
+                  <DiscoveryItemRow
+                    key={`provider:${item.kind}`}
+                    item={item}
+                    environmentId={primaryEnvironmentId}
+                  />
+                ))}
+                {collapsedProviders.length > 0 ? (
+                  <>
+                    <button
+                      type="button"
+                      aria-expanded={showOtherProviders}
+                      onClick={() => setShowOtherProviders((open) => !open)}
+                      className={cn(
+                        SETTINGS_GROUP_ROW_CLASS,
+                        "flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left transition-colors hover:bg-muted/40 focus-ring",
+                      )}
+                    >
+                      <span className="flex min-w-0 items-center gap-2 text-[13px] font-medium text-foreground">
+                        <ChevronRightIcon
+                          className={cn(
+                            "size-3.5 shrink-0 text-muted-foreground transition-transform",
+                            showOtherProviders && "rotate-90",
+                          )}
+                          aria-hidden
+                        />
+                        <span className="shrink-0">Other providers</span>
+                        <span className="truncate font-normal text-muted-foreground">
+                          {collapsedProviders.map((provider) => provider.label).join(", ")}
+                        </span>
+                      </span>
+                      <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
+                        {collapsedProviders.length}
+                      </span>
+                    </button>
+                    {showOtherProviders
+                      ? collapsedProviders.map((item) => (
+                          <DiscoveryItemRow
+                            key={`provider:${item.kind}`}
+                            item={item}
+                            environmentId={primaryEnvironmentId}
+                          />
+                        ))
+                      : null}
+                  </>
+                ) : null}
+              </SettingsSection>
+            ) : null}
+          </>
+        ) : (
+          <>
+            <SettingsSection place="sourceControl.versionControl" description={computerNote}>
+              <FetchIntervalRow />
             </SettingsSection>
-          ) : null}
-        </>
-      ) : (
-        <EmptySourceControlDiscovery
-          error={discovery.error}
-          isPending={discovery.isPending}
-          onScan={handleScan}
-        />
-      )}
-      <TextGenerationSection />
-    </SettingsPageContainer>
+            <EmptySourceControlDiscovery
+              description={computerNote}
+              error={discovery.error}
+              isPending={discovery.isPending}
+              onScan={handleScan}
+            />
+          </>
+        )}
+        <TextGenerationSection description={computerNote} />
+      </SettingsPageContainer>
+    </SettingsSurfaceContext.Provider>
   );
 }

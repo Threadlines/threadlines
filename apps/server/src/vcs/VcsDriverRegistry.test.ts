@@ -82,4 +82,52 @@ describe("VcsDriverRegistry", () => {
       );
     }).pipe(Effect.provide(layer));
   });
+
+  it.effect(
+    "skips project config lookup for auto detection when only Git is registered and still rejects explicit unsupported kinds",
+    () => {
+      let resolveKindCalls = 0;
+      const layer = Layer.effect(
+        VcsDriverRegistry.VcsDriverRegistry,
+        VcsDriverRegistry.make(),
+      ).pipe(
+        Layer.provide(NodeServices.layer),
+        Layer.provide(
+          Layer.mock(VcsProjectConfig.VcsProjectConfig)({
+            resolveKind: (input) => {
+              resolveKindCalls += 1;
+              return Effect.succeed(input.requestedKind ?? "auto");
+            },
+          }),
+        ),
+        Layer.provide(
+          Layer.mock(VcsProcess.VcsProcess)({
+            run: (input) =>
+              Effect.sync(() => {
+                const command = normalizeGitArgs(input.args).join(" ");
+                if (
+                  command === "rev-parse --is-inside-work-tree --show-toplevel --git-common-dir"
+                ) {
+                  return processOutput("true\n/repo\n/repo/.git\n");
+                }
+                return processOutput("");
+              }),
+          }),
+        ),
+      );
+
+      return Effect.gen(function* () {
+        const registry = yield* VcsDriverRegistry.VcsDriverRegistry;
+        const detected = yield* registry.detect({ cwd: "/repo" });
+        assert.strictEqual(detected?.kind, "git");
+        assert.strictEqual(resolveKindCalls, 0);
+
+        const explicitExit = yield* Effect.exit(
+          registry.detect({ cwd: "/repo", requestedKind: "jj" }),
+        );
+        assert.strictEqual(explicitExit._tag, "Failure");
+        assert.strictEqual(resolveKindCalls, 0);
+      }).pipe(Effect.provide(layer));
+    },
+  );
 });
