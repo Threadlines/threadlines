@@ -458,13 +458,14 @@ const THREAD_SEARCH_TARGET_VIEWPORT_MARGIN_PX = 24;
 const THREAD_SEARCH_TARGET_VIEWPORT_POSITION = 0.28;
 const USER_SCROLL_STICK_LOCK_MS = 450;
 const TIMELINE_MAINTAIN_END_THRESHOLD_RATIO = 0.01;
+const TIMELINE_DRAW_DISTANCE_PX = 600;
 const SCROLLBAR_POINTER_GUTTER_PX = 18;
 const TOUCH_SCROLL_INTENT_THRESHOLD_PX = 4;
 // After a finger lifts, the browser can keep the list moving: momentum, or the
 // bounce at either end. The gesture owns the scroll until that motion has been
 // quiet this long, and never longer than the cap after the finger lifted.
 const TOUCH_SCROLL_SETTLE_MS = 150;
-const TOUCH_SCROLL_SETTLE_MAX_MS = 3_000;
+const TOUCH_SCROLL_SETTLE_MAX_MS = 10_000;
 const MAINTAIN_SCROLL_AT_END = { animated: false } as const;
 // While the reader is above the tail, the working row never anchors: holding it
 // still would push the text they are reading up as the response grows. After a
@@ -553,6 +554,33 @@ function isTimelineListAtEnd(list: LegendListRef | null): boolean {
     ...metrics,
     tolerancePx: DEFAULT_SCROLL_END_TOLERANCE_PX,
   });
+}
+
+function readTimelineScrollAdjust(list: LegendListRef | null): number {
+  const value = (list?.getState?.() as { readonly scrollAdjust?: number } | undefined)
+    ?.scrollAdjust;
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+function findFirstVisibleTimelineRow(
+  node: HTMLElement,
+): { readonly rowKey: string; readonly viewTopBelowRowTop: number } | null {
+  const viewTop = node.getBoundingClientRect().top;
+  let best: { rowKey: string; top: number } | null = null;
+  for (const element of node.querySelectorAll<HTMLElement>("[data-timeline-row-id]")) {
+    const rowKey = element.dataset.timelineRowId;
+    if (!rowKey) {
+      continue;
+    }
+    const rect = element.getBoundingClientRect();
+    if (rect.height <= 0 || rect.bottom <= viewTop + 0.5) {
+      continue;
+    }
+    if (best === null || rect.top < best.top) {
+      best = { rowKey, top: rect.top };
+    }
+  }
+  return best === null ? null : { rowKey: best.rowKey, viewTopBelowRowTop: viewTop - best.top };
 }
 
 /**
@@ -908,6 +936,8 @@ interface MessagesTimelineProps {
   mcpAuthReconnectStatusByServerName?: ReadonlyMap<string, McpAuthReconnectStatus>;
   onRunMcpAuthReconnect?: (action: McpAuthReconnectAction) => void;
   onIsAtEndChange: (isAtEnd: boolean) => void;
+  /** Called when the reader takes over scrolling (touch, wheel, scrollbar, key, or upward scroll). */
+  onReaderScrollInput?: (() => void) | undefined;
   /**
    * Remember where this chat was left and open it there next time
    * (threadScrollMemory). `hasNews`: the thread has something new to show
@@ -1020,6 +1050,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   mcpAuthReconnectStatusByServerName = EMPTY_MCP_AUTH_RECONNECT_STATUS,
   onRunMcpAuthReconnect: onRunMcpAuthReconnectProp,
   onIsAtEndChange,
+  onReaderScrollInput: onReaderScrollInputProp,
   scrollMemory = null,
   onVisibleTurnIdsChange,
   searchTarget = null,
@@ -1050,6 +1081,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     onRunMcpAuthReconnect,
     onOpenAgentsPanel,
     onOpenThread,
+    onReaderScrollInput: notifyReaderScrollInput,
   } = useStableHandlers({
     onCancelCheckBack: onCancelCheckBackProp,
     onResolveNoteSuggestion: onResolveNoteSuggestionProp,
@@ -1065,6 +1097,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     onRunMcpAuthReconnect: onRunMcpAuthReconnectProp,
     onOpenAgentsPanel: onOpenAgentsPanelProp,
     onOpenThread: onOpenThreadProp,
+    onReaderScrollInput: onReaderScrollInputProp,
   });
   const proposedPlanState = useStableHandlers(proposedPlanStateProp);
   const workflowRunActions = useStableHandlers(workflowRunActionsProp);
@@ -1298,8 +1331,11 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   const opensAtAnchor = openingAnchor !== null;
   const lastHandledStickToBottomRequestKeyRef = useRef(stickToBottomRequestKey);
   const previousActiveTurnInProgressRef = useRef(activeTurnInProgress);
+  const pendingSettledEpochResetRef = useRef(false);
+  const readerInputEpochRef = useRef(0);
   const userScrollLockTimerRef = useRef<number | null>(null);
   const touchStartYRef = useRef<number | null>(null);
+  const touchMinYRef = useRef<number | null>(null);
   // Set while the reader holds the list: from touchstart until the list stops
   // moving after the finger lifts, or while a mouse button is down on it.
   // Following never scrolls then: a programmatic scroll mid-glide fights the
@@ -1315,8 +1351,14 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   // content grows the list without moving it, so this still reads true for a
   // glide that stopped at the bottom while new lines kept arriving below it.
   const holdEndedAtBottomRef = useRef(false);
-  // Where the hold last moved the list, and how long the list was then.
-  const holdLastMoveRef = useRef<{ scrollOffset: number; contentLength: number } | null>(null);
+  // Where the hold last moved the list, how long the list was then, and the
+  // cumulative MVCP adjustment so row growth above the viewport never looks
+  // like a swipe down to the bottom.
+  const holdLastMoveRef = useRef<{
+    scrollOffset: number;
+    contentLength: number;
+    scrollAdjust: number;
+  } | null>(null);
   const touchLiftListenersRef = useRef<AbortController | null>(null);
   const pointerReleaseListenersRef = useRef<AbortController | null>(null);
   const timelineContainerRef = useRef<HTMLDivElement | null>(null);
@@ -1332,12 +1374,33 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     setAutoStickToBottom(next);
   }, []);
 
-  const getEstimatedItemSize = useCallback((row: MessagesTimelineRow) => {
-    if (timelineWidthRef.current === 0) {
-      timelineWidthRef.current = timelineContainerRef.current?.clientWidth || window.innerWidth;
-    }
-    return estimateTimelineRowHeight(row, timelineWidthRef.current);
-  }, []);
+  const getEstimatedItemSize = useCallback(
+    (row: MessagesTimelineRow) => {
+      if (timelineWidthRef.current === 0) {
+        timelineWidthRef.current = timelineContainerRef.current?.clientWidth || window.innerWidth;
+      }
+      let hasAuthorLine = false;
+      if (row.kind === "message" && row.message.role === "assistant") {
+        if (authorLineMessageIds.has(row.message.id)) {
+          const agent = row.message.participantId ?? null;
+          const turnId = row.agentLine?.turnId ?? row.message.turnId ?? null;
+          const asWritten =
+            row.agentLine?.asWritten ??
+            row.message.agentModels?.[roomAgentKey(row.message.participantId)] ??
+            null;
+          hasAuthorLine =
+            agent !== null || resolveAgentLabel(agent, turnId, asWritten) !== undefined;
+        }
+      } else if (row.kind === "work" && row.agentLine?.heads) {
+        hasAuthorLine =
+          row.agentLine.agent !== null ||
+          resolveAgentLabel(row.agentLine.agent, row.agentLine.turnId, row.agentLine.asWritten) !==
+            undefined;
+      }
+      return estimateTimelineRowHeight(row, timelineWidthRef.current, { hasAuthorLine });
+    },
+    [authorLineMessageIds, resolveAgentLabel],
+  );
 
   // The remembered row was gone: the chat opens at the end, following it.
   useLayoutEffect(() => {
@@ -1373,20 +1436,29 @@ export const MessagesTimeline = memo(function MessagesTimeline({
         forgetThreadScroll(scrollMemoryKey);
         return;
       }
-      const firstRowKey = (state.data[state.start] as MessagesTimelineRow | undefined)?.id;
-      const rowElement =
-        firstRowKey === undefined
+      // Read the physical scroll position and first visible DOM row directly so
+      // leaving mid-glide (before coalesced scroll state flushes) never loses
+      // or mis-anchors the remembered spot.
+      const visibleRow = findFirstVisibleTimelineRow(node);
+      const fallbackRowKey = (state.data[state.start] as MessagesTimelineRow | undefined)?.id;
+      const fallbackRowElement =
+        visibleRow !== null || fallbackRowKey === undefined
           ? null
-          : node.querySelector<HTMLElement>(`[data-timeline-row-id="${CSS.escape(firstRowKey)}"]`);
+          : node.querySelector<HTMLElement>(
+              `[data-timeline-row-id="${CSS.escape(fallbackRowKey)}"]`,
+            );
+      const firstRowKey = visibleRow?.rowKey ?? fallbackRowKey;
+      const viewTopBelowRowTop =
+        visibleRow?.viewTopBelowRowTop ??
+        (fallbackRowElement === null
+          ? undefined
+          : node.getBoundingClientRect().top - fallbackRowElement.getBoundingClientRect().top);
       rememberThreadScroll(
         scrollMemoryKey,
         anchorFromListPlace({
-          isAtEnd: state.isAtEnd,
+          isAtEnd: isTimelineListAtEnd(list),
           firstRowKey,
-          viewTopBelowRowTop:
-            rowElement === null
-              ? undefined
-              : node.getBoundingClientRect().top - rowElement.getBoundingClientRect().top,
+          viewTopBelowRowTop,
         }),
       );
     };
@@ -1625,11 +1697,14 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     cancelMessageRevealRef.current = null;
   }, []);
 
-  // The reader scrolling themselves also ends a jump's hold on their position.
+  // The reader scrolling themselves also ends a jump's hold on their position
+  // and invalidates any queued stick-to-bottom settling frames.
   const onReaderScrollInput = useCallback(() => {
+    readerInputEpochRef.current += 1;
     findHoldsPositionRef.current = false;
     cancelMessageReveal();
-  }, [cancelMessageReveal]);
+    notifyReaderScrollInput?.();
+  }, [cancelMessageReveal, notifyReaderScrollInput]);
 
   const followEndAgain = useCallback(() => {
     findHoldsPositionRef.current = false;
@@ -1654,7 +1729,15 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   const beginListHold = useCallback(
     (holder: ListHolder) => {
       holdEndedAtBottomRef.current = isTimelineListAtEnd(listRef.current);
-      holdLastMoveRef.current = readTimelineListMetrics(listRef.current);
+      const metrics = readTimelineListMetrics(listRef.current);
+      holdLastMoveRef.current =
+        metrics === null
+          ? null
+          : {
+              scrollOffset: metrics.scrollOffset,
+              contentLength: metrics.contentLength,
+              scrollAdjust: readTimelineScrollAdjust(listRef.current),
+            };
       listHoldersRef.current.add(holder);
       if (!listHeldRef.current) {
         listHeldRef.current = true;
@@ -1665,7 +1748,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   );
 
   const settleListHold = useCallback(
-    (holder: ListHolder) => {
+    (holder: ListHolder, options?: { readonly allowEpochReset?: boolean }) => {
       if (holder === "touch") {
         clearTouchSettleTimer();
         touchReleasedAtRef.current = null;
@@ -1676,6 +1759,9 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       }
       listHeldRef.current = false;
       setListHeld(false);
+      const shouldResetSettledEpoch =
+        pendingSettledEpochResetRef.current && options?.allowEpochReset !== false;
+      pendingSettledEpochResetRef.current = false;
       // A hold that ends at the bottom follows again, and catches up with
       // whatever streamed in meanwhile. A click is not a scroll, so a find
       // jump keeps holding the reader where it put them.
@@ -1684,9 +1770,12 @@ export const MessagesTimeline = memo(function MessagesTimeline({
         (autoStickToBottomRef.current || holdEndedAtBottomRef.current)
       ) {
         followEndAgain();
+        if (shouldResetSettledEpoch && searchTargetRowIndex < 0) {
+          setLegendListEpoch((epoch) => epoch + 1);
+        }
       }
     },
-    [clearTouchSettleTimer, followEndAgain],
+    [clearTouchSettleTimer, followEndAgain, searchTargetRowIndex],
   );
 
   // Following comes back on (a hold that ended at the bottom, a scroll back
@@ -1712,8 +1801,8 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     }
   }, [stickToBottomNow]);
 
-  // Called when the finger lifts and on every scroll after it, so the gesture
-  // settles once the glide has been quiet for a moment.
+  // Called when the finger lifts and on every user scroll move after it, so
+  // the gesture settles once the glide has been quiet for a moment.
   const scheduleTouchScrollSettle = useCallback(() => {
     const releasedAt = touchReleasedAtRef.current;
     if (releasedAt === null) {
@@ -1721,8 +1810,9 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     }
     clearTouchSettleTimer();
     const untilCap = releasedAt + TOUCH_SCROLL_SETTLE_MAX_MS - performance.now();
+    const hitCap = untilCap <= TOUCH_SCROLL_SETTLE_MS;
     touchSettleTimerRef.current = window.setTimeout(
-      () => settleListHold("touch"),
+      () => settleListHold("touch", { allowEpochReset: !hitCap }),
       Math.max(0, Math.min(TOUCH_SCROLL_SETTLE_MS, untilCap)),
     );
   }, [clearTouchSettleTimer, settleListHold]);
@@ -1732,27 +1822,49 @@ export const MessagesTimeline = memo(function MessagesTimeline({
 
   const handleScroll = useCallback(
     (event: TimelineScrollEvent) => {
-      scheduleTouchScrollSettle();
       const eventAtEnd = isTimelineScrollEventAtEnd(event);
       const nextIsAtEnd =
         eventAtEnd !== null ? eventAtEnd : Boolean(listRef.current?.getState?.().isAtEnd);
-      // Only a report that moved the list speaks for the gesture. The list
-      // repeats reports, and sends them up to a frame late, measured after any
-      // lines that streamed in meanwhile, so reaching the end of the list as
-      // long as it was at the gesture's previous move counts as the bottom.
+      // Only a report where the reader moved the list speaks for the gesture.
+      // The list repeats reports, and sends them up to a frame late, measured
+      // after any lines that streamed in meanwhile. Subtract MVCP's scrollAdjust
+      // delta so a row expanding above the viewport never looks like a swipe
+      // down to the bottom.
       const metrics = getTimelineScrollMetrics(event);
       const lastMove = holdLastMoveRef.current;
-      if (
-        listHeldRef.current &&
-        metrics !== null &&
-        (lastMove === null || Math.abs(metrics.scrollOffset - lastMove.scrollOffset) >= 1)
-      ) {
-        holdEndedAtBottomRef.current = isScrollMetricsAtEnd({
-          ...metrics,
-          contentLength: Math.min(metrics.contentLength, lastMove?.contentLength ?? Infinity),
-          tolerancePx: DEFAULT_SCROLL_END_TOLERANCE_PX,
-        });
-        holdLastMoveRef.current = metrics;
+      let userMovedDuringHold = metrics === null;
+      if (listHeldRef.current && metrics !== null) {
+        const scrollAdjust = readTimelineScrollAdjust(listRef.current);
+        const adjustDelta = lastMove === null ? 0 : scrollAdjust - lastMove.scrollAdjust;
+        const userScrollOffset = metrics.scrollOffset - adjustDelta;
+        const userMoved =
+          lastMove === null || Math.abs(userScrollOffset - lastMove.scrollOffset) >= 1;
+        userMovedDuringHold = userMoved;
+        if (userMoved) {
+          holdEndedAtBottomRef.current = isScrollMetricsAtEnd({
+            ...metrics,
+            scrollOffset: userScrollOffset,
+            contentLength: Math.min(
+              metrics.contentLength - adjustDelta,
+              lastMove?.contentLength ?? Infinity,
+            ),
+            tolerancePx: DEFAULT_SCROLL_END_TOLERANCE_PX,
+          });
+          holdLastMoveRef.current = {
+            scrollOffset: metrics.scrollOffset,
+            contentLength: metrics.contentLength,
+            scrollAdjust,
+          };
+        } else if (Math.abs(adjustDelta) >= 1) {
+          holdLastMoveRef.current = {
+            scrollOffset: metrics.scrollOffset,
+            contentLength: lastMove.contentLength + adjustDelta,
+            scrollAdjust,
+          };
+        }
+      }
+      if (userMovedDuringHold) {
+        scheduleTouchScrollSettle();
       }
       // A wheel or touch over an agent page scrolls the list with none of its
       // own listeners hearing it; the scroll itself says the reader left.
@@ -1762,6 +1874,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
         autoStickToBottomRef.current &&
         !stickToBottomRequestPending
       ) {
+        onReaderScrollInput();
         markUserScrollIntent({ notifyAwayFromEnd: true });
         return;
       }
@@ -1791,6 +1904,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       listRef,
       markUserScrollIntent,
       onIsAtEndChange,
+      onReaderScrollInput,
       scheduleTouchScrollSettle,
       setAutoStickToBottomState,
       stickToBottomRequestPending,
@@ -1821,6 +1935,8 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       if (event.pointerType === "touch" || event.button !== 0) {
         return;
       }
+      readerInputEpochRef.current += 1;
+      notifyReaderScrollInput?.();
       cancelMessageReveal();
       beginListHold("pointer");
       pointerReleaseListenersRef.current?.abort();
@@ -1845,7 +1961,14 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       window.addEventListener("contextmenu", release, options);
       window.addEventListener("blur", release, { signal: listeners.signal });
     },
-    [beginListHold, cancelMessageReveal, markUserScrollIntent, onReaderScrollInput, settleListHold],
+    [
+      beginListHold,
+      cancelMessageReveal,
+      markUserScrollIntent,
+      notifyReaderScrollInput,
+      onReaderScrollInput,
+      settleListHold,
+    ],
   );
 
   const releaseTouch = useCallback(
@@ -1854,6 +1977,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
         return;
       }
       touchStartYRef.current = null;
+      touchMinYRef.current = null;
       touchReleasedAtRef.current = performance.now();
       scheduleTouchScrollSettle();
       if (!autoStickToBottomRef.current) {
@@ -1866,7 +1990,9 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   const handleTouchStartCapture = useCallback(
     (event: ReactTouchEvent) => {
       onReaderScrollInput();
-      touchStartYRef.current = event.touches[0]?.clientY ?? null;
+      const startY = event.touches[0]?.clientY ?? null;
+      touchStartYRef.current = startY;
+      touchMinYRef.current = startY;
       touchReleasedAtRef.current = null;
       clearTouchSettleTimer();
       beginListHold("touch");
@@ -1897,7 +2023,13 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       if (touchStartY === null || currentY === undefined) {
         return;
       }
-      if (currentY - touchStartY > TOUCH_SCROLL_INTENT_THRESHOLD_PX) {
+      // Track the highest point reached during this touch so a finger that
+      // nudges down/bounces at the bottom and then reverses upward still
+      // disarms bottom-following immediately.
+      const minY =
+        touchMinYRef.current === null ? currentY : Math.min(touchMinYRef.current, currentY);
+      touchMinYRef.current = minY;
+      if (currentY - minY > TOUCH_SCROLL_INTENT_THRESHOLD_PX) {
         markUserScrollIntent({ notifyAwayFromEnd: true });
       }
     },
@@ -1937,13 +2069,22 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   useEffect(() => {
     const wasActiveTurnInProgress = previousActiveTurnInProgressRef.current;
     previousActiveTurnInProgressRef.current = activeTurnInProgress;
+    if (activeTurnInProgress) {
+      pendingSettledEpochResetRef.current = false;
+      return;
+    }
     if (
       !wasActiveTurnInProgress ||
-      activeTurnInProgress ||
       !hasRows ||
       searchTargetRowIndex >= 0 ||
       findHoldsPositionRef.current
     ) {
+      return;
+    }
+    if (touchStartYRef.current !== null || listHeldRef.current) {
+      // Never remount the virtual list under a finger or active momentum glide;
+      // settleListHold runs the reset if the hold ends at the bottom.
+      pendingSettledEpochResetRef.current = true;
       return;
     }
     if (!autoStickToBottomRef.current && !isTimelineListAtEnd(listRef.current)) {
@@ -1969,10 +2110,13 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       return;
     }
 
-    return scheduleStickToBottomFrames(
-      INITIAL_STICK_TO_BOTTOM_FRAME_COUNT,
-      stickToBottomUnlessHeld,
-    );
+    const startEpoch = readerInputEpochRef.current;
+    return scheduleStickToBottomFrames(INITIAL_STICK_TO_BOTTOM_FRAME_COUNT, () => {
+      if (readerInputEpochRef.current !== startEpoch) {
+        return;
+      }
+      stickToBottomUnlessHeld();
+    });
   }, [
     hasRows,
     legendListEpoch,
@@ -1989,8 +2133,14 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     }
 
     lastHandledStickToBottomRequestKeyRef.current = stickToBottomRequestKey;
+    const requestEpoch = readerInputEpochRef.current;
 
-    return scheduleStickToBottomFrames(INITIAL_STICK_TO_BOTTOM_FRAME_COUNT, stickToBottomNow);
+    return scheduleStickToBottomFrames(INITIAL_STICK_TO_BOTTOM_FRAME_COUNT, () => {
+      if (readerInputEpochRef.current !== requestEpoch) {
+        return;
+      }
+      stickToBottomNow();
+    });
   }, [hasRows, stickToBottomNow, stickToBottomRequestKey]);
 
   // A mobile send blurs the composer, and the on-screen keyboard closing
@@ -2013,10 +2163,18 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       if (!autoStickToBottomRef.current || touchStartYRef.current !== null || listHeldRef.current) {
         return;
       }
+      const inputEpoch = readerInputEpochRef.current;
       cancelStickFrames?.();
       cancelStickFrames = scheduleStickToBottomFrames(
         VIEWPORT_RESIZE_STICK_TO_BOTTOM_FRAME_COUNT,
-        stickToBottomUnlessHeld,
+        () => {
+          if (readerInputEpochRef.current !== inputEpoch || !autoStickToBottomRef.current) {
+            cancelStickFrames?.();
+            cancelStickFrames = null;
+            return;
+          }
+          stickToBottomUnlessHeld();
+        },
       );
     };
 
@@ -2292,6 +2450,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
                     renderItem={renderItem}
                     estimatedItemSize={90}
                     getEstimatedItemSize={getEstimatedItemSize}
+                    drawDistance={TIMELINE_DRAW_DISTANCE_PX}
                     initialScrollAtEnd={searchTargetRowIndex < 0 && !opensAtAnchor}
                     {...(searchTargetRowIndex >= 0
                       ? { initialScrollIndex: { index: searchTargetRowIndex, viewPosition: 0.35 } }

@@ -80,7 +80,7 @@ packageExtensionsChecksum: sha256-q5WdBF7BCWKzly/tgcivWtVAQ00t1e/WaEGl0+mhjaI=
 
 patchedDependencies:
   '@legendapp/list@3.7.1':
-    hash: d5065639242da42fa2815e2c646f53ef0b1dc9a7ba296cb22776ed9ba1fcb820
+    hash: dbdbd77efe1a9b37693a45b522e046c6b14e1be22f33b924130bc8375afdb9f9
     path: patches/@legendapp__list@3.7.1.patch
   '@xterm/addon-webgl@0.19.0':
     hash: b53ad286bcf02c2778bce5d8e4d7077319bee8d47a1d876b4e61f89e2cf37183
@@ -345,7 +345,7 @@ importers:
         version: 5.3.0
       '@legendapp/list':
         specifier: 3.7.1
-        version: 3.7.1(patch_hash=d5065639242da42fa2815e2c646f53ef0b1dc9a7ba296cb22776ed9ba1fcb820)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+        version: 3.7.1(patch_hash=dbdbd77efe1a9b37693a45b522e046c6b14e1be22f33b924130bc8375afdb9f9)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       '@lexical/react':
         specifier: ^0.53.0
         version: 0.53.0(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)(yjs@13.6.31)
@@ -8551,7 +8551,7 @@ snapshots:
   '@koromix/koffi-win32-x64@3.3.6':
     optional: true
 
-  '@legendapp/list@3.7.1(patch_hash=d5065639242da42fa2815e2c646f53ef0b1dc9a7ba296cb22776ed9ba1fcb820)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
+  '@legendapp/list@3.7.1(patch_hash=dbdbd77efe1a9b37693a45b522e046c6b14e1be22f33b924130bc8375afdb9f9)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
     dependencies:
       react: 19.3.1
       use-sync-external-store: 1.7.0(react@19.3.1)

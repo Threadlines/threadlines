@@ -39,6 +39,7 @@ import {
 } from "../../session-logic";
 import type { ChatMessage, ProposedPlan } from "../../types";
 import { useChatFindStore } from "../../chatFindStore";
+import { forgetThreadScroll, readThreadScroll } from "../../threadScrollMemory";
 import { CHAT_FIND_CURRENT_HIGHLIGHT, CHAT_FIND_MATCH_HIGHLIGHT } from "./chatFind/chatFindDom";
 import { TIMELINE_ENTRANCE_ANIMATION_ID } from "./timelineEntrance";
 import { resetTestPage } from "../../lib/testPage.browser-harness";
@@ -1447,6 +1448,566 @@ describe("MessagesTimeline with the real virtual list", () => {
       const listRect = currentList!.getBoundingClientRect();
       const finalRowRect = finalRow!.getBoundingClientRect();
       expect(listRect.bottom - finalRowRect.bottom).toBeLessThan(64);
+    } finally {
+      await screen.unmount();
+    }
+  });
+});
+
+describe("mobile upward scroll stability", () => {
+  it("defers DOM scrollTop adjustments during touch upward scroll and commits without a visual jump", async () => {
+    const props = buildProps();
+    const entries: TimelineEntry[] = Array.from({ length: 36 }, (_, index) => {
+      const isAssistant = index % 2 === 1;
+      const codeLines = Array.from(
+        { length: 8 + (index % 5) * 4 },
+        (_, line) =>
+          `const value_${index}_${line} = computeScrollOffset(viewportTop, pendingDelta_${line});`,
+      ).join("\n");
+      const text = isAssistant
+        ? [
+            `Turn ${index}: updated [MessagesTimeline.tsx](file:///Users/will/projects/threadlines/apps/web/src/components/chat/MessagesTimeline.tsx#L100-L220) and [ChatView.tsx](file:///Users/will/projects/threadlines/apps/web/src/components/ChatView.tsx#L50-L90).`,
+            "",
+            "```ts",
+            codeLines,
+            "```",
+            "",
+            `- First bullet for reply ${index} with details that wrap on a narrow phone viewport.`,
+            `- Second bullet for reply ${index} checking scroll stability while climbing up.`,
+          ].join("\n")
+        : `User message ${index}: please inspect the scroll behavior on mobile Safari.`;
+      const message: ChatMessage = {
+        id: `mobile-msg-${index}` as ChatMessage["id"],
+        role: isAssistant ? "assistant" : "user",
+        text,
+        streaming: false,
+        createdAt: `2026-04-13T12:${String(Math.floor(index / 60)).padStart(2, "0")}:${String(index % 60).padStart(2, "0")}.000Z`,
+      };
+      return { id: message.id, kind: "message", createdAt: message.createdAt, message };
+    });
+
+    const screen = await renderTimeline(
+      <div style={{ height: 700, width: 390 }}>
+        <MessagesTimeline
+          {...props}
+          isWorking={false}
+          activeTurnInProgress={false}
+          timelineEntries={entries}
+        />
+      </div>,
+    );
+
+    const firstVisibleMessage = (list: HTMLElement) => {
+      const box = list.getBoundingClientRect();
+      const rows = [...list.querySelectorAll<HTMLElement>("[data-message-id]")]
+        .map((element) => ({
+          id: element.dataset.messageId!,
+          top: element.getBoundingClientRect().top,
+          bottom: element.getBoundingClientRect().bottom,
+        }))
+        .filter((row) => row.bottom > box.top + 4 && row.top < box.bottom - 4)
+        .toSorted((a, b) => a.top - b.top);
+      return rows[0] ?? null;
+    };
+
+    try {
+      const list = document.querySelector<HTMLElement>('[data-chat-messages-list="true"]')!;
+      await waitForListToSettle(list);
+      expect(list.scrollTop).toBeGreaterThan(800);
+
+      dispatchTouch(list, "touchstart", 520);
+      dispatchTouch(list, "touchmove", 560);
+
+      const unexpectedReversals: string[] = [];
+      for (let step = 0; step < 12 && list.scrollTop > 220; step += 1) {
+        const target = Math.max(180, list.scrollTop - 110);
+        list.scrollTop = target;
+        await nextFrames(2);
+        if (list.scrollTop > target + 2) {
+          unexpectedReversals.push(`step ${step}: target ${target}, got ${list.scrollTop}`);
+        }
+      }
+      expect(
+        unexpectedReversals,
+        `touch drag should not mutate scrollTop backward (${unexpectedReversals.join("; ")})`,
+      ).toEqual([]);
+
+      // Capture the anchor row on screen right before touch momentum settles.
+      const beforeSettle = firstVisibleMessage(list);
+      expect(beforeSettle).not.toBeNull();
+      dispatchTouch(list, "touchend", 560);
+
+      // Post-touch momentum step before settle.
+      const glideTarget = Math.max(120, list.scrollTop - 60);
+      list.scrollTop = glideTarget;
+      await nextFrames(2);
+      const beforeCommit = firstVisibleMessage(list);
+      expect(beforeCommit).not.toBeNull();
+
+      // Let LegendList and MessagesTimeline settle (150ms quiet timer).
+      await new Promise((resolve) => setTimeout(resolve, 260));
+      await nextFrames(2);
+
+      const settledAnchor = list.querySelector<HTMLElement>(
+        `[data-message-id="${beforeCommit!.id}"]`,
+      );
+      expect(settledAnchor).not.toBeNull();
+      expect(
+        Math.abs(settledAnchor!.getBoundingClientRect().top - beforeCommit!.top),
+      ).toBeLessThanOrEqual(3);
+
+      // Continuing to scroll to the very top must cleanly reach message 0 with no blank gap.
+      for (let step = 0; step < 150 && list.scrollTop > 0; step += 1) {
+        list.scrollTop = Math.max(0, list.scrollTop - 350);
+        await nextFrames(2);
+      }
+      expect(list.scrollTop).toBe(0);
+      await new Promise((resolve) => setTimeout(resolve, 220));
+      await nextFrames(2);
+      const firstRow = list.querySelector<HTMLElement>('[data-message-id="mobile-msg-0"]');
+      expect(firstRow).not.toBeNull();
+      expect(firstRow!.getBoundingClientRect().top - list.getBoundingClientRect().top).toBeLessThan(
+        64,
+      );
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("does not revert an upward scroll when a row above grows before the scroll frame flushes", async () => {
+    const resizeRow = new Map<string, (height: number) => void>();
+    const listRef = createRef<LegendListRef>();
+    const items = Array.from({ length: 24 }, (_, index) => ({
+      id: `row-${index}`,
+      height: 120,
+    }));
+
+    function Row({ item }: { item: { id: string; height: number } }) {
+      const [height, setHeight] = useState(item.height);
+      useLayoutEffect(() => {
+        resizeRow.set(item.id, setHeight);
+      }, [item.id]);
+      return (
+        <div data-row-id={item.id} style={{ height }}>
+          {item.id}
+        </div>
+      );
+    }
+
+    const screen = await renderTimeline(
+      <div style={{ height: 600, width: 390 }}>
+        <LegendList
+          ref={listRef}
+          data={items}
+          keyExtractor={(item) => item.id}
+          renderItem={({ item }) => <Row item={item} />}
+          estimatedItemSize={120}
+          drawDistance={600}
+          initialScrollIndex={12}
+          maintainVisibleContentPosition
+          style={{ height: "100%" }}
+        />
+      </div>,
+    );
+
+    try {
+      const scroller = listRef.current!.getScrollableNode() as HTMLElement;
+      await waitForListToSettle(scroller);
+      const beforeScroll = scroller.scrollTop;
+      expect(beforeScroll).toBeGreaterThan(800);
+
+      // Scroll up by 200px and resize a mounted row above the viewport in the
+      // same JS turn, before rAF-coalesced emitScroll updates ctx.state.scroll.
+      const movedScroll = beforeScroll - 200;
+      scroller.scrollTop = movedScroll;
+      const growAbove = resizeRow.get("row-9");
+      expect(growAbove).toBeDefined();
+      flushSync(() => {
+        growAbove!(240);
+      });
+      await nextFrames(4);
+
+      // ScrollAdjust must apply +120 relative to live scrollTop (movedScroll),
+      // NOT snap back to beforeScroll + 120.
+      expect(Math.abs(scroller.scrollTop - (movedScroll + 120))).toBeLessThanOrEqual(4);
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("does not double-apply a negative adjustment when already clamped at max scroll", async () => {
+    const resizeRow = new Map<string, (height: number) => void>();
+    const listRef = createRef<LegendListRef>();
+    const items = Array.from({ length: 18 }, (_, index) => ({
+      id: `shrink-row-${index}`,
+      height: index === 11 ? 300 : 120,
+    }));
+
+    function Row({ item }: { item: { id: string; height: number } }) {
+      const [height, setHeight] = useState(item.height);
+      useLayoutEffect(() => {
+        resizeRow.set(item.id, setHeight);
+      }, [item.id]);
+      return (
+        <div data-shrink-row={item.id} style={{ height }}>
+          {item.id}
+        </div>
+      );
+    }
+
+    const screen = await renderTimeline(
+      <div style={{ height: 600, width: 390 }}>
+        <LegendList
+          ref={listRef}
+          data={items}
+          keyExtractor={(item) => item.id}
+          renderItem={({ item }) => <Row item={item} />}
+          estimatedItemSize={120}
+          drawDistance={600}
+          initialScrollAtEnd
+          maintainVisibleContentPosition
+          style={{ height: "100%" }}
+        />
+      </div>,
+    );
+
+    try {
+      const scroller = listRef.current!.getScrollableNode() as HTMLElement;
+      await waitForListToSettle(scroller);
+      const initialMax = scroller.scrollHeight - scroller.clientHeight;
+      expect(Math.abs(scroller.scrollTop - initialMax)).toBeLessThanOrEqual(2);
+
+      // Shrink an already-mounted row above the viewport by 150px while at maxScroll.
+      const shrinkAbove = resizeRow.get("shrink-row-11");
+      expect(shrinkAbove).toBeDefined();
+      flushSync(() => {
+        shrinkAbove!(150);
+      });
+      await nextFrames(4);
+
+      // The browser clamped scrollTop down by ~150px; ScrollAdjust must not subtract another 150px.
+      const expectedMax = scroller.scrollHeight - scroller.clientHeight;
+      expect(Math.abs(scroller.scrollTop - expectedMax)).toBeLessThanOrEqual(4);
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("stays put when rows expand above and the active turn settles during a touch hold", async () => {
+    const props = buildProps();
+    const sentence = "Streaming sentence that wraps cleanly across lines on a mobile viewport. ";
+    const history: TimelineEntry[] = Array.from({ length: 16 }, (_, index) => {
+      const message: ChatMessage = {
+        id: `hist-${index}` as ChatMessage["id"],
+        role: index % 2 === 0 ? "user" : "assistant",
+        text: `History message ${index}: ${sentence.repeat(3)}`,
+        streaming: false,
+        createdAt: `2026-04-13T11:${String(index).padStart(2, "0")}:00.000Z`,
+      };
+      return { id: message.id, kind: "message", createdAt: message.createdAt, message };
+    });
+    const streamingMessage: ChatMessage = {
+      id: "active-stream" as ChatMessage["id"],
+      role: "assistant",
+      turnId: ACTIVE_TURN_ID,
+      text: sentence.repeat(12),
+      streaming: true,
+      createdAt: props.activeTurnStartedAt,
+    };
+
+    const renderList = (streamText: string, active: boolean, expandedHistoryText?: string) => {
+      const entries: TimelineEntry[] = [
+        ...history.map((entry, idx) =>
+          idx === 6 && expandedHistoryText && entry.kind === "message"
+            ? { ...entry, message: { ...entry.message, text: expandedHistoryText } }
+            : entry,
+        ),
+        {
+          id: streamingMessage.id,
+          kind: "message",
+          createdAt: streamingMessage.createdAt,
+          message: { ...streamingMessage, text: streamText, streaming: active },
+        },
+      ];
+      return (
+        <div style={{ height: 700, width: 390 }}>
+          <MessagesTimeline
+            {...props}
+            isWorking={active}
+            activeTurnInProgress={active}
+            timelineEntries={entries}
+          />
+        </div>
+      );
+    };
+
+    let streamText = streamingMessage.text;
+    const screen = await renderTimeline(renderList(streamText, true));
+    try {
+      const list = document.querySelector<HTMLElement>('[data-chat-messages-list="true"]')!;
+      await waitForListToSettle(list);
+
+      // Start touch hold and scroll up well away from the bottom.
+      dispatchTouch(list, "touchstart", 400);
+      dispatchTouch(list, "touchmove", 460);
+      list.scrollTop = Math.max(0, list.scrollTop - 420);
+      await nextFrames(3);
+
+      const listBeforeTurnEnd = list;
+      const listTop = list.getBoundingClientRect().top;
+      const midVisible = [...list.querySelectorAll<HTMLElement>("[data-message-id]")]
+        .map((el) => ({ id: el.dataset.messageId!, rect: el.getBoundingClientRect() }))
+        .filter((row) => row.rect.top >= listTop + 4 && row.rect.bottom <= listTop + 700)
+        .toSorted((a, b) => a.rect.top - b.rect.top)[0];
+      expect(midVisible).toBeDefined();
+      const anchorId = midVisible!.id;
+      const anchorTopBefore = midVisible!.rect.top;
+
+      // Expand a row above the viewport, stream more at the bottom, AND settle
+      // the active turn while the finger is still holding the list.
+      streamText += sentence.repeat(8);
+      await screen.rerender(renderList(streamText, false, sentence.repeat(18)));
+      await nextFrames(3);
+
+      // LegendList must not have remounted under the finger.
+      expect(document.querySelector('[data-chat-messages-list="true"]')).toBe(listBeforeTurnEnd);
+
+      // Lift finger and let settle timers run.
+      dispatchTouch(list, "touchend", 460);
+      await new Promise((resolve) => setTimeout(resolve, 260));
+      await nextFrames(3);
+
+      // Must NOT have snapped to the bottom, and the anchor row stayed in place.
+      const distanceFromBottom = list.scrollHeight - list.clientHeight - list.scrollTop;
+      expect(distanceFromBottom).toBeGreaterThan(250);
+      const anchorAfter = list.querySelector<HTMLElement>(`[data-message-id="${anchorId}"]`);
+      expect(anchorAfter).not.toBeNull();
+      const anchorTopAfter = anchorAfter!.getBoundingClientRect().top;
+      expect(
+        Math.abs(anchorTopAfter - anchorTopBefore),
+        `anchor=${anchorId} before=${anchorTopBefore} after=${anchorTopAfter} scrollTop=${list.scrollTop} scrollHeight=${list.scrollHeight}`,
+      ).toBeLessThanOrEqual(4);
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("recognizes a reversed touch drag at the bottom and stays scrolled up", async () => {
+    const props = buildProps();
+    const sentence = "Reversed drag sentence long enough to wrap onto multiple phone lines. ";
+    const message: ChatMessage = {
+      id: "reversed-stream" as ChatMessage["id"],
+      role: "assistant",
+      turnId: ACTIVE_TURN_ID,
+      text: sentence.repeat(24),
+      streaming: true,
+      createdAt: props.activeTurnStartedAt,
+    };
+    const renderList = (text: string) => (
+      <div style={{ height: 600, width: 390 }}>
+        <MessagesTimeline
+          {...props}
+          timelineEntries={[
+            {
+              id: message.id,
+              kind: "message",
+              createdAt: message.createdAt,
+              message: { ...message, text },
+            },
+          ]}
+        />
+      </div>
+    );
+    let text = message.text;
+    const screen = await renderTimeline(renderList(text));
+    try {
+      const list = document.querySelector<HTMLElement>('[data-chat-messages-list="true"]')!;
+      await waitForListToSettle(list);
+
+      // Start touch at 300, nudge finger up on screen first (rubber-band pull
+      // down at the bottom to 285), then drag finger down to 310 (only +10px
+      // from startY, but +25px from minY).
+      dispatchTouch(list, "touchstart", 300);
+      dispatchTouch(list, "touchmove", 285);
+      dispatchTouch(list, "touchmove", 310);
+      list.scrollTop = Math.max(0, list.scrollTop - 120);
+      await nextFrames(2);
+      dispatchTouch(list, "touchend", 310);
+
+      // Wait for settle and stream more lines.
+      await new Promise((resolve) => setTimeout(resolve, 260));
+      text += sentence.repeat(6);
+      await screen.rerender(renderList(text));
+      await nextFrames(3);
+
+      const distanceFromBottom = list.scrollHeight - list.clientHeight - list.scrollTop;
+      expect(distanceFromBottom).toBeGreaterThan(100);
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("saves the live visible row to scroll memory if unmounted mid-touch-glide", async () => {
+    const props = buildProps();
+    const threadKey = "mobile-scroll-memory-test";
+    forgetThreadScroll(threadKey);
+    const entries: TimelineEntry[] = Array.from({ length: 24 }, (_, index) => {
+      const message: ChatMessage = {
+        id: `mem-msg-${index}` as ChatMessage["id"],
+        role: index % 2 === 0 ? "user" : "assistant",
+        text: `Memory test message ${index} with enough text to occupy multiple lines on mobile.`,
+        streaming: false,
+        createdAt: `2026-04-13T12:00:${String(index).padStart(2, "0")}.000Z`,
+      };
+      return { id: message.id, kind: "message", createdAt: message.createdAt, message };
+    });
+
+    const screen = await renderTimeline(
+      <div style={{ height: 600, width: 390 }}>
+        <MessagesTimeline
+          {...props}
+          isWorking={false}
+          activeTurnInProgress={false}
+          timelineEntries={entries}
+          scrollMemory={{ threadKey, hasNews: false }}
+        />
+      </div>,
+    );
+
+    try {
+      const list = document.querySelector<HTMLElement>('[data-chat-messages-list="true"]')!;
+      await waitForListToSettle(list);
+
+      dispatchTouch(list, "touchstart", 400);
+      dispatchTouch(list, "touchmove", 460);
+      list.scrollTop = Math.max(0, list.scrollTop - 400);
+      await nextFrames(2);
+      // Unmount immediately while touch is still active (before settle).
+      await screen.unmount();
+
+      const saved = readThreadScroll(threadKey);
+      expect(saved).not.toBeNull();
+      expect(saved!.rowKey).toMatch(/^mem-msg-/);
+    } finally {
+      forgetThreadScroll(threadKey);
+    }
+  });
+
+  it("does not interrupt a touch scroll near 70px from the top and still reaches row 0", async () => {
+    const resizeRow = new Map<string, (height: number) => void>();
+    const listRef = createRef<LegendListRef>();
+    const items = Array.from({ length: 16 }, (_, index) => ({
+      id: `top-row-${index}`,
+      height: 120,
+    }));
+
+    function Row({ item }: { item: { id: string; height: number } }) {
+      const [height, setHeight] = useState(item.height);
+      useLayoutEffect(() => {
+        resizeRow.set(item.id, setHeight);
+      }, [item.id]);
+      return (
+        <div data-top-row={item.id} style={{ height }}>
+          {item.id}
+        </div>
+      );
+    }
+
+    const screen = await renderTimeline(
+      <div style={{ height: 600, width: 390 }}>
+        <LegendList
+          ref={listRef}
+          data={items}
+          keyExtractor={(item) => item.id}
+          renderItem={({ item }) => <Row item={item} />}
+          estimatedItemSize={120}
+          drawDistance={800}
+          initialScrollIndex={4}
+          maintainVisibleContentPosition
+          style={{ height: "100%" }}
+        />
+      </div>,
+    );
+
+    try {
+      const scroller = listRef.current!.getScrollableNode() as HTMLElement;
+      await waitForListToSettle(scroller);
+
+      dispatchTouch(scroller, "touchstart", 300);
+      // Grow row 0 above the viewport by +120px while touch is active (pending = +120).
+      const growRow0 = resizeRow.get("top-row-0");
+      expect(growRow0).toBeDefined();
+      flushSync(() => {
+        growRow0!(240);
+      });
+      await nextFrames(2);
+
+      // Scrolling near 70px from the top must NOT synchronously rewrite scrollTop mid-gesture.
+      scroller.scrollTop = 70;
+      await nextFrames(2);
+      expect(Math.abs(scroller.scrollTop - 70)).toBeLessThanOrEqual(2);
+
+      // Reaching the top edge (scrollTop = 0) commits pending so row 0 is reachable without clipping.
+      scroller.scrollTop = 0;
+      await nextFrames(2);
+      expect(scroller.scrollTop).toBeGreaterThanOrEqual(115);
+
+      scroller.scrollTop = 0;
+      dispatchTouch(scroller, "touchend", 420);
+      await new Promise((resolve) => setTimeout(resolve, 220));
+      await nextFrames(2);
+      const row0 = scroller.querySelector<HTMLElement>('[data-top-row="top-row-0"]');
+      expect(row0).not.toBeNull();
+      expect(
+        Math.abs(row0!.getBoundingClientRect().top - scroller.getBoundingClientRect().top),
+      ).toBeLessThanOrEqual(2);
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("cancels queued viewport-resize stick-to-bottom frames on reader wheel scroll up", async () => {
+    const props = buildProps();
+    const entries: TimelineEntry[] = Array.from({ length: 18 }, (_, index) => {
+      const message: ChatMessage = {
+        id: `resize-msg-${index}` as ChatMessage["id"],
+        role: index % 2 === 0 ? "user" : "assistant",
+        text: `Resize test message ${index} with multiple lines of text to create scroll range.`,
+        streaming: false,
+        createdAt: `2026-04-13T12:00:${String(index).padStart(2, "0")}.000Z`,
+      };
+      return { id: message.id, kind: "message", createdAt: message.createdAt, message };
+    });
+
+    const renderWithHeight = (height: number) => (
+      <div style={{ height, width: 390 }}>
+        <MessagesTimeline
+          {...props}
+          isWorking={false}
+          activeTurnInProgress={false}
+          timelineEntries={entries}
+        />
+      </div>
+    );
+
+    const screen = await renderTimeline(renderWithHeight(700));
+    try {
+      const list = document.querySelector<HTMLElement>('[data-chat-messages-list="true"]')!;
+      await waitForListToSettle(list);
+
+      // Trigger viewport resize to queue the 6 stick-to-bottom settling frames.
+      await screen.rerender(renderWithHeight(620));
+      await nextFrames(1);
+
+      // Before those frames finish, reader wheels up and scrolls away from the bottom.
+      list.dispatchEvent(
+        new WheelEvent("wheel", { bubbles: true, cancelable: true, deltaY: -120 }),
+      );
+      list.scrollTop = Math.max(0, list.scrollTop - 320);
+      await nextFrames(10);
+
+      const distanceFromBottom = list.scrollHeight - list.clientHeight - list.scrollTop;
+      expect(distanceFromBottom).toBeGreaterThan(200);
     } finally {
       await screen.unmount();
     }
