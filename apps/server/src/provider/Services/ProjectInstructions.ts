@@ -22,6 +22,11 @@ export interface ProjectInstructionsShape {
     /** False when the session is starting without the room/app MCP server. */
     readonly canUseNoteTools?: boolean | undefined;
   }) => Effect.Effect<string | undefined>;
+  /**
+   * True when `sessionKey` belongs to a General Chat thread (so project-only
+   * tool grants like `deviceTools` are never restored on recovery). Never fails.
+   */
+  readonly isGeneralChat?: (sessionKey: ThreadId) => Effect.Effect<boolean>;
 }
 
 export class ProjectInstructions extends Context.Service<

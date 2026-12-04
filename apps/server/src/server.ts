@@ -926,6 +926,9 @@ export const makeServerLayer = Layer.unwrap(
             path: config.serverRuntimeStatePath,
             state,
           });
+          // Surviving `agent-device` launchers learn the actual bound loopback port
+          // (including ephemeral ports) so they keep reporting live activity after restart.
+          yield* (yield* DeviceService.DeviceService).bindActivityPort(address.port);
         }),
         () => clearPersistedServerRuntimeState(config.serverRuntimeStatePath),
       ),

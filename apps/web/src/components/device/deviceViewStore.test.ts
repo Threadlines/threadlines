@@ -1,7 +1,12 @@
 import { ThreadId } from "@threadlines/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { orderDeviceChips } from "./deviceViewStore";
+import {
+  orderDeviceChips,
+  readThreadDeviceViews,
+  resetDeviceViewsForTests,
+  selectDeviceChip,
+} from "./deviceViewStore";
 
 const session = (deviceId: string, openedAt: string) => ({
   threadId: ThreadId.make("thread"),
@@ -29,5 +34,21 @@ describe("orderDeviceChips", () => {
 
   it("keeps the remembered order among the remembered chips", () => {
     expect(ids(["C", "A"])).toEqual(["C", "B", "A"]);
+  });
+
+  it("can select a booting device without polluting persisted chip order", () => {
+    resetDeviceViewsForTests();
+    selectDeviceChip("env:thread", "Pixel_9_API_35", { recordOrder: false });
+    expect(readThreadDeviceViews("env:thread")).toEqual({
+      order: [],
+      names: {},
+      selected: "Pixel_9_API_35",
+    });
+    selectDeviceChip("env:thread", "emulator-5554");
+    expect(readThreadDeviceViews("env:thread")).toEqual({
+      order: ["emulator-5554"],
+      names: {},
+      selected: "emulator-5554",
+    });
   });
 });

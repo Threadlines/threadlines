@@ -1,4 +1,5 @@
 import {
+  type DeviceServiceState,
   EventId,
   GENERAL_CHATS_PROJECT_ID,
   ORCHESTRATION_WS_METHODS,
@@ -8,6 +9,7 @@ import {
   type ScheduledTaskId,
   TERMINALS_PAGE_THREAD_ID,
   type ThreadId,
+  TurnId,
   WS_METHODS,
 } from "@threadlines/contracts";
 import { scopeThreadRef } from "@threadlines/client-runtime";
@@ -37,8 +39,10 @@ import {
   PROJECT_LOGICAL_KEY,
   NOW_ISO,
   BASE_TIME_MS,
+  fixture,
   rpcHarness,
   wsRequests,
+  sendShellThreadUpsert,
   DEFAULT_VIEWPORT,
   WIDE_FOOTER_VIEWPORT,
   COMPACT_FOOTER_VIEWPORT,
@@ -68,8 +72,11 @@ import {
   waitForServerConfigToApply,
   mountChatView,
   registerChatViewSuiteHooks,
+  setPrimaryDeviceState,
   setSuppressInitialShellSnapshot,
+  withPrimaryCapabilities,
 } from "./ChatView.browser-harness";
+import { dockDeviceFloat, floatDevice } from "./device/deviceViewStore";
 
 vi.mock("../lib/gitStatusState", () => ({
   // Read synchronously by the draft seeder to skip a checkout already known
@@ -2502,6 +2509,288 @@ describe("ChatView (full app): app shell", () => {
         },
         { timeout: 8_000, interval: 16 },
       );
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("opens the Device tab on agent boot, respects same-turn tab switches, remembers away opens, and skips hijacking a floating device", async () => {
+    const secondThreadId = "thread-2" as ThreadId;
+    const baseSnapshot = createSnapshotForTargetUser({
+      targetMessageId: "msg-user-device-reveal" as MessageId,
+      targetText: "test on simulator",
+    });
+    const turn1Id = TurnId.make("turn-device-1");
+    const turn2Id = TurnId.make("turn-device-2");
+    const turn3Id = TurnId.make("turn-device-3");
+    const snapshot: OrchestrationReadModel = addThreadToSnapshot(
+      {
+        ...baseSnapshot,
+        threads: baseSnapshot.threads.map((thread) =>
+          thread.id === THREAD_ID
+            ? {
+                ...thread,
+                session: {
+                  threadId: THREAD_ID,
+                  status: "running",
+                  providerName: "codex",
+                  runtimeMode: "full-access",
+                  activeTurnId: turn1Id,
+                  lastError: null,
+                  updatedAt: NOW_ISO,
+                },
+              }
+            : thread,
+        ),
+      },
+      secondThreadId,
+    );
+    const setThreadTurn = (activeTurnId: TurnId) => {
+      const nextSession = {
+        threadId: THREAD_ID,
+        status: "running" as const,
+        providerName: "codex",
+        runtimeMode: "full-access" as const,
+        activeTurnId,
+        lastError: null,
+        updatedAt: NOW_ISO,
+      };
+      fixture.snapshot = {
+        ...fixture.snapshot,
+        snapshotSequence: fixture.snapshot.snapshotSequence + 1,
+        threads: fixture.snapshot.threads.map((thread) =>
+          thread.id === THREAD_ID ? { ...thread, session: nextSession } : thread,
+        ),
+      };
+      sendShellThreadUpsert(THREAD_ID, { session: nextSession });
+    };
+    const iphone = {
+      id: "SIM-ROUTE-1",
+      platform: "ios" as const,
+      name: "iPhone 17 Pro",
+      version: "iOS 27.2",
+      booted: false,
+      physical: false,
+    };
+    const makeDeviceState = (patch: Partial<DeviceServiceState> = {}): DeviceServiceState => ({
+      enabled: true,
+      agentAccessEnabled: true,
+      hostStatus: "ready",
+      platforms: [{ platform: "ios", available: true }],
+      incompletePlatforms: [],
+      hubInstalled: true,
+      agentDeviceInstalled: true,
+      devices: [iphone],
+      sessions: [],
+      bootingDevices: [],
+      agentActivity: [],
+      revision: 1,
+      ...patch,
+    });
+    setPrimaryDeviceState(makeDeviceState({ revision: 1 }));
+    const mounted = await mountChatView({
+      viewport: WIDE_FOOTER_VIEWPORT,
+      snapshot,
+      configureFixture: (nextFixture) => withPrimaryCapabilities(nextFixture, { devices: true }),
+    });
+
+    try {
+      // Wait for DeviceSync / route subscription to connect.
+      await vi.waitFor(() =>
+        expect(wsRequests.some((r) => r._tag === WS_METHODS.subscribeDeviceState)).toBe(true),
+      );
+
+      // 1. Agent starts booting a cold simulator -> Device tab opens right away on loading view with LiveNode.
+      rpcHarness.emitStreamValue(
+        WS_METHODS.subscribeDeviceState,
+        makeDeviceState({
+          bootingDevices: [{ ...iphone, threadId: THREAD_ID, openedBy: "agent" }],
+          revision: 2,
+        }),
+      );
+      await expect.element(page.getByTestId("device-panel")).toBeVisible();
+      await expect.element(page.getByText("Starting… This can take a minute.")).toBeVisible();
+      const deviceTab = page.getByRole("tab", { name: "Device", exact: true });
+      await expect.element(deviceTab).toHaveAttribute("aria-selected", "true");
+      expect(deviceTab.element().querySelector(".thread-halo")).not.toBeNull();
+
+      // 2. User switches to Source during the same turn -> agent finishes boot and runs commands;
+      // focus stays on Source while the Device tab keeps its live dot.
+      await page.getByRole("button", { name: "Open panel" }).click();
+      await page.getByRole("menuitem", { name: "Source" }).click();
+      await expect
+        .element(page.getByRole("tab", { name: "Source", exact: true }))
+        .toHaveAttribute("aria-selected", "true");
+      rpcHarness.emitStreamValue(
+        WS_METHODS.subscribeDeviceState,
+        makeDeviceState({
+          devices: [{ ...iphone, booted: true }],
+          sessions: [
+            {
+              threadId: THREAD_ID,
+              deviceId: iphone.id,
+              platform: "ios",
+              openedAt: NOW_ISO,
+              bootedByThreadlines: true,
+              openedBy: "agent",
+            },
+          ],
+          agentActivity: [
+            {
+              threadId: THREAD_ID,
+              deviceId: iphone.id,
+              label: "tapping",
+              phase: "running",
+              updatedAt: NOW_ISO,
+              sequence: 1,
+            },
+          ],
+          revision: 3,
+        }),
+      );
+      await waitForLayout();
+      await expect
+        .element(page.getByRole("tab", { name: "Source", exact: true }))
+        .toHaveAttribute("aria-selected", "true");
+      expect(
+        page
+          .getByRole("tab", { name: "Device", exact: true })
+          .element()
+          .querySelector(".thread-halo"),
+      ).not.toBeNull();
+
+      // 3. User switches away to thread-2, a new turn starts on thread-1 and drives the device ->
+      // DeviceSync remembers the reveal and opens the Device tab when the user returns to thread-1.
+      await mounted.router.navigate({ href: serverThreadPath(secondThreadId) });
+      await waitForURL(
+        mounted.router,
+        (path) => path.includes(secondThreadId),
+        "Expected router to navigate to second thread.",
+      );
+      setThreadTurn(turn2Id);
+      rpcHarness.emitStreamValue(
+        WS_METHODS.subscribeDeviceState,
+        makeDeviceState({
+          devices: [{ ...iphone, booted: true }],
+          sessions: [
+            {
+              threadId: THREAD_ID,
+              deviceId: iphone.id,
+              platform: "ios",
+              openedAt: NOW_ISO,
+              bootedByThreadlines: true,
+              openedBy: "agent",
+            },
+          ],
+          agentActivity: [
+            {
+              threadId: THREAD_ID,
+              deviceId: iphone.id,
+              label: "taking screenshot",
+              phase: "running",
+              updatedAt: NOW_ISO,
+              sequence: 2,
+            },
+          ],
+          revision: 4,
+        }),
+      );
+      await mounted.router.navigate({ href: serverThreadPath(THREAD_ID) });
+      await waitForURL(
+        mounted.router,
+        (path) => path.includes(THREAD_ID),
+        "Expected router to navigate back to first thread.",
+      );
+      await expect
+        .element(page.getByRole("tab", { name: "Device", exact: true }))
+        .toHaveAttribute("aria-selected", "true");
+      await expect
+        .element(page.getByTestId("device-agent-activity-line"))
+        .toHaveTextContent("Agent taking screenshot");
+
+      // 4. Floating the device and switching to Source keeps Source focused when a new turn drives the float.
+      const threadKey = `${LOCAL_ENVIRONMENT_ID}:${THREAD_ID}`;
+      floatDevice(threadKey, iphone.id);
+      await page.getByRole("tab", { name: "Source", exact: true }).click();
+      await expect
+        .element(page.getByRole("tab", { name: "Source", exact: true }))
+        .toHaveAttribute("aria-selected", "true");
+      setThreadTurn(turn3Id);
+      rpcHarness.emitStreamValue(
+        WS_METHODS.subscribeDeviceState,
+        makeDeviceState({
+          devices: [{ ...iphone, booted: true }],
+          sessions: [
+            {
+              threadId: THREAD_ID,
+              deviceId: iphone.id,
+              platform: "ios",
+              openedAt: NOW_ISO,
+              bootedByThreadlines: true,
+              openedBy: "agent",
+            },
+          ],
+          agentActivity: [
+            {
+              threadId: THREAD_ID,
+              deviceId: iphone.id,
+              label: "tapping",
+              phase: "running",
+              updatedAt: NOW_ISO,
+              sequence: 3,
+            },
+          ],
+          revision: 5,
+        }),
+      );
+      await waitForLayout();
+      await expect
+        .element(page.getByRole("tab", { name: "Source", exact: true }))
+        .toHaveAttribute("aria-selected", "true");
+      await expect.element(page.getByTestId("device-float-agent-indicator")).toBeVisible();
+
+      // 5. On a narrow viewport (sheet mode), an agent reveal does not open a sheet over the chat
+      // and does not spend the turn's reveal, so widening the window opens the inline Device tab.
+      await mounted.setViewport(DEFAULT_VIEWPORT);
+      await waitForLayout();
+      dockDeviceFloat(threadKey);
+      setThreadTurn(TurnId.make("turn-device-4"));
+      rpcHarness.emitStreamValue(
+        WS_METHODS.subscribeDeviceState,
+        makeDeviceState({
+          devices: [{ ...iphone, booted: true }],
+          sessions: [
+            {
+              threadId: THREAD_ID,
+              deviceId: iphone.id,
+              platform: "ios",
+              openedAt: NOW_ISO,
+              bootedByThreadlines: true,
+              openedBy: "agent",
+            },
+          ],
+          agentActivity: [
+            {
+              threadId: THREAD_ID,
+              deviceId: iphone.id,
+              label: "typing",
+              phase: "running",
+              updatedAt: NOW_ISO,
+              sequence: 4,
+            },
+          ],
+          revision: 6,
+        }),
+      );
+      await waitForLayout();
+      await expect.element(page.getByTestId("device-panel")).not.toBeInTheDocument();
+      await mounted.setViewport(WIDE_FOOTER_VIEWPORT);
+      await expect
+        .element(page.getByRole("tab", { name: "Device", exact: true }))
+        .toHaveAttribute("aria-selected", "true");
+      await expect
+        .element(page.getByTestId("device-agent-activity-line"))
+        .toHaveTextContent("Agent typing");
     } finally {
       await mounted.cleanup();
     }

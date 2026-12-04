@@ -88,6 +88,14 @@ export function mcpDeviceEndpointUrl(port: number): string {
   return `http://127.0.0.1:${port}${MCP_DEVICE_ROUTE_PATH}`;
 }
 
+/** Loopback activity callback for bound `agent-device` launchers (McpDeviceServer). */
+export const MCP_DEVICE_ACTIVITY_ROUTE_PATH = "/mcp/device/activity";
+
+/** The launcher activity callback address, always on loopback. */
+export function mcpDeviceActivityEndpointUrl(port: number): string {
+  return `http://127.0.0.1:${port}${MCP_DEVICE_ACTIVITY_ROUTE_PATH}`;
+}
+
 /**
  * The same endpoint, in the shape Codex takes it.
  *

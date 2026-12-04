@@ -40,6 +40,8 @@ const STREAM_METHODS = new Set<string>([
   WS_METHODS.linksSubscribe,
   WS_METHODS.projectSetupsSubscribe,
   WS_METHODS.outsideAgentsSubscribe,
+  WS_METHODS.subscribeDeviceState,
+  WS_METHODS.deviceChannelOpen,
 ]);
 
 const ALL_RPC_METHODS = Array.from(WsRpcGroup.requests.keys());

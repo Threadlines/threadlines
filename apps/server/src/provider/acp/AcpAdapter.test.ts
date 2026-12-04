@@ -50,6 +50,7 @@ import {
 import { antigravitySupportsSystemPromptAppend } from "./AntigravityAcpSupport.ts";
 import { discoverAcpModels } from "./AcpProvider.ts";
 import { CURSOR_ACP_DESCRIPTOR } from "./CursorAcpSupport.ts";
+import { makeLaunchGate, withLaunchGateClosed } from "../managedRuntime/LaunchGate.ts";
 const decodeCursorSettings = Schema.decodeSync(CursorSettings);
 
 // The mock agent emulates Cursor (`cursor/*` extension methods, parameterized
@@ -3713,4 +3714,84 @@ rl.on("line", (line) => {
         }).pipe(Layer.provideMerge(NodeServices.layer)),
       ),
     ),
+);
+
+it.effect("blocks new sessions and standby warm-ups while launchGate is closed", () =>
+  Effect.gen(function* () {
+    const logDir = yield* Effect.promise(() =>
+      mkdtemp(path.join(os.tmpdir(), "acp-launch-gate-test-")),
+    );
+    const requestLogPath = path.join(logDir, "requests.jsonl");
+    const argvLogPath = path.join(logDir, "argv.log");
+    const wrapperPath = yield* Effect.promise(() => makeProbeWrapper(requestLogPath, argvLogPath));
+    const gate = makeLaunchGate();
+    const adapter = yield* makeAcpAdapter(
+      CURSOR_ACP_DESCRIPTOR,
+      decodeCursorSettings({ enabled: true, binaryPath: wrapperPath }),
+      { launchGate: gate },
+    );
+
+    const closedError = yield* withLaunchGateClosed(
+      gate,
+      {
+        whenAlreadyClosed: () => ({ message: "already closed" }),
+        whenStillHeld: () => ({ message: "still held" }),
+        stop: adapter.stopAll().pipe(Effect.ignore),
+      },
+      Effect.gen(function* () {
+        yield* (
+          adapter.warmUpStandby?.({
+            provider: ProviderDriverKind.make("cursor"),
+            threadId: ThreadId.make("acp-launch-gate-standby"),
+            cwd: process.cwd(),
+            runtimeMode: "full-access",
+          }) ?? Effect.void
+        );
+        return yield* adapter
+          .startSession({
+            provider: ProviderDriverKind.make("cursor"),
+            threadId: ThreadId.make("acp-launch-gate-blocked"),
+            cwd: process.cwd(),
+            runtimeMode: "full-access",
+          })
+          .pipe(Effect.flip);
+      }),
+    );
+
+    assert.include(closedError.message, "updating its sign-in or workspace");
+    const spawnsWhileClosed = yield* Effect.promise(() =>
+      readArgvLog(argvLogPath).catch(() => [] as ReadonlyArray<string>),
+    );
+    assert.equal(spawnsWhileClosed.length, 0);
+
+    // Once the gate reopens, sessions launch and hold the gate until stopAll drains them.
+    const started = yield* adapter.startSession({
+      provider: ProviderDriverKind.make("cursor"),
+      threadId: ThreadId.make("acp-launch-gate-open"),
+      cwd: process.cwd(),
+      runtimeMode: "full-access",
+    });
+    assert.isDefined(started.providerThreadId);
+    assert.equal(gate.holds, 1);
+
+    // Closing the gate stops active sessions and drains the hold cleanly.
+    yield* withLaunchGateClosed(
+      gate,
+      {
+        whenAlreadyClosed: () => ({ message: "already closed" }),
+        whenStillHeld: () => ({ message: "still held" }),
+        stop: adapter.stopAll().pipe(Effect.ignore),
+      },
+      Effect.sync(() => {
+        assert.equal(gate.holds, 0);
+      }),
+    );
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(
+      ServerConfig.layerTest(process.cwd(), {
+        prefix: "threadlines-acp-launch-gate-test-",
+      }).pipe(Layer.provideMerge(NodeServices.layer)),
+    ),
+  ),
 );

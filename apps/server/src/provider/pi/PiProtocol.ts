@@ -352,6 +352,8 @@ const PROVIDER_NAMES: Readonly<Record<string, string>> = {
   "qwen-token-plan": "Qwen Token Plan",
   "qwen-token-plan-cn": "Qwen Token Plan CN",
   "qwen-token-plan-individual": "Qwen Token Plan Individual",
+  "qwen-token-plan-individual-cn": "Qwen Token Plan Individual CN",
+  radius: "Radius",
   together: "Together",
   typesafe: "TypeSafe",
   "vercel-ai-gateway": "Vercel AI Gateway",

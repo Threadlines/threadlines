@@ -40,6 +40,7 @@ import {
   ComputerLinkId,
   type ComputerLinkPendingRequest,
   type ComputerLinksSnapshot,
+  type DeviceServiceState,
   type OutboundComputerLink,
   type OutsideAgentsSnapshot,
   type AuthSessionRole,
@@ -107,6 +108,7 @@ import { getServerConfig } from "../rpc/serverState";
 import { getRouter } from "../router";
 import { deriveLogicalProjectKeyFromSettings } from "../logicalProject";
 import { resetRightPanelTabsForTests } from "../rightPanelTabs";
+import { resetDeviceStateForTests } from "./device/deviceState";
 import { __resetComposerPullRequestDismissalsForTests } from "../lib/composerPullRequestDismissals";
 import {
   selectBootstrapCompleteForActiveEnvironment,
@@ -232,6 +234,8 @@ let suppressInitialShellSnapshot = false;
 let primaryLinksSnapshot: ComputerLinksSnapshot | null = null;
 /** What this computer's server streams for `outsideAgents.subscribe`; null sends nothing. */
 let primaryOutsideAgentsSnapshot: OutsideAgentsSnapshot | null = null;
+/** What this computer's server streams for `subscribeDeviceState`; null sends nothing. */
+let primaryDeviceState: DeviceServiceState | null = null;
 /** Who this window's session is to this computer's server; null names no role. */
 let primarySessionRole: AuthSessionRole | null = null;
 const wsLink = ws.link(/ws(s)?:\/\/.*/);
@@ -3380,6 +3384,11 @@ export function setPrimaryOutsideAgentsSnapshot(snapshot: OutsideAgentsSnapshot 
   primaryOutsideAgentsSnapshot = snapshot;
 }
 
+/** Sets what this computer's server first streams for `subscribeDeviceState`; null sends nothing. */
+export function setPrimaryDeviceState(state: DeviceServiceState | null): void {
+  primaryDeviceState = state;
+}
+
 /** Makes this window's session this computer's owner (or another role) to its server. */
 export function setPrimarySessionRole(role: AuthSessionRole | null): void {
   primarySessionRole = role;
@@ -3441,6 +3450,9 @@ export function registerChatViewSuiteHooks(): void {
         if (request._tag === WS_METHODS.outsideAgentsSubscribe) {
           return primaryOutsideAgentsSnapshot === null ? [] : [primaryOutsideAgentsSnapshot];
         }
+        if (request._tag === WS_METHODS.subscribeDeviceState) {
+          return primaryDeviceState === null ? [] : [primaryDeviceState];
+        }
         if (request._tag === ORCHESTRATION_WS_METHODS.subscribeShell) {
           if (suppressInitialShellSnapshot) {
             return [];
@@ -3484,7 +3496,9 @@ export function registerChatViewSuiteHooks(): void {
     suppressInitialShellSnapshot = false;
     primaryLinksSnapshot = null;
     primaryOutsideAgentsSnapshot = null;
+    primaryDeviceState = null;
     primarySessionRole = null;
+    resetDeviceStateForTests();
     __resetComputerLinksForTests();
     closeConnectComputerDialog();
     closeThreadMoveDialog();

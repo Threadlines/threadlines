@@ -1370,6 +1370,67 @@ describe("MCP endpoints", () => {
       instructions: "Threadlines workspace tools for this session: checkout git diff.",
     });
   });
+
+  it("authenticates POST /mcp/device/activity and validates its payload", async () => {
+    const reported: Array<{
+      readonly token: string;
+      readonly command: string;
+      readonly phase: string;
+    }> = [];
+    const statuses = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const base = yield* serve(
+            McpDeviceServer.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  RoomServerStubs,
+                  Layer.mock(DeviceService)({
+                    reportAgentActivity: (token, report) =>
+                      Effect.sync(() => {
+                        if (token !== "valid-device-token") return false;
+                        reported.push({ token, command: report.command, phase: report.phase });
+                        return true;
+                      }),
+                  }),
+                ),
+              ),
+            ),
+          );
+          return yield* Effect.promise(async () => {
+            const ok = await fetch(`${base}/mcp/device/activity`, {
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                authorization: "Bearer valid-device-token",
+              },
+              body: JSON.stringify({ phase: "start", command: "press", runId: "run-1" }),
+            });
+            const wrongToken = await fetch(`${base}/mcp/device/activity`, {
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                authorization: "Bearer wrong-token",
+              },
+              body: JSON.stringify({ phase: "start", command: "press", runId: "run-1" }),
+            });
+            const badBody = await fetch(`${base}/mcp/device/activity`, {
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                authorization: "Bearer valid-device-token",
+              },
+              body: JSON.stringify({ phase: "invalid" }),
+            });
+            return { ok: ok.status, wrongToken: wrongToken.status, badBody: badBody.status };
+          });
+        }),
+      ).pipe(onLoopback),
+    );
+
+    expect(statuses).toEqual({ ok: 202, wrongToken: 401, badBody: 400 });
+    expect(reported).toEqual([{ token: "valid-device-token", command: "press", phase: "start" }]);
+  });
 });
 
 describe("tool input schemas", () => {

@@ -11,6 +11,7 @@
  * Hand-registered rather than a toolkit so `device_screenshot` can answer
  * with an MCP image block instead of base64 the model cannot see.
  */
+import * as ByteSize from "effect/ByteSize";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -19,8 +20,14 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type * as Types from "effect/Types";
 import { McpProtocol, McpSchema, McpServer, Tool } from "effect/ai";
-import { HttpRouter, HttpServerRequest, type HttpServerResponse } from "effect/http";
+import {
+  HttpIncomingMessage,
+  HttpRouter,
+  HttpServerRequest,
+  HttpServerResponse,
+} from "effect/http";
 
+import { isLoopbackAddress, requestRemoteAddress } from "../auth/utils.ts";
 import { DeviceService } from "../device/DeviceService.ts";
 import { makeDailyAnalyticsCounter } from "../telemetry/DailyCounter.ts";
 import { deviceClose, deviceList, deviceOpen, deviceScreenshot } from "./deviceToolHandlers.ts";
@@ -39,6 +46,7 @@ import {
   DeviceToolTargetInput,
 } from "@threadlines/contracts";
 import {
+  MCP_DEVICE_ACTIVITY_ROUTE_PATH,
   MCP_DEVICE_ROUTE_PATH,
   normalizeMcpHttpResponse,
   readBearerToken,
@@ -247,16 +255,72 @@ const registerDeviceTools = Effect.fn("McpDeviceServer.registerDeviceTools")(fun
 export const DEVICE_MCP_SERVER_INSTRUCTIONS =
   "Manage iOS Simulators and Android Emulators in Threadlines' Device tab (list, open, screenshot, close).";
 
-export const layer = Layer.fresh(
-  Layer.effectDiscard(registerDeviceTools()).pipe(
-    Layer.provideMerge(
-      McpServer.layerHttp({
-        name: "threadlines-device",
-        version: "1",
-        path: MCP_DEVICE_ROUTE_PATH,
-        instructions: DEVICE_MCP_SERVER_INSTRUCTIONS,
-        protocols: [McpProtocol.v2025_06_18],
-      }).pipe(Layer.provide(AuthenticationLive)),
+const MAX_ACTIVITY_BODY_BYTES = 4096;
+
+const DeviceActivityBody = Schema.Struct({
+  phase: Schema.Literals(["start", "heartbeat", "end"]),
+  command: Schema.String,
+  runId: Schema.String,
+});
+const decodeDeviceActivityBody = Schema.decodeUnknownOption(DeviceActivityBody);
+
+/** Loopback activity callback for bound `agent-device` launchers (`POST /mcp/device/activity`). */
+export const deviceActivityRouteLayer = HttpRouter.use((router) =>
+  Effect.gen(function* () {
+    const devices = yield* DeviceService;
+    yield* router.add(
+      "POST",
+      MCP_DEVICE_ACTIVITY_ROUTE_PATH,
+      Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest;
+        const remote = requestRemoteAddress(request);
+        if (remote !== undefined && !isLoopbackAddress(remote)) {
+          return unauthorizedMcpResponse;
+        }
+        const token = readBearerToken(request);
+        if (token.length === 0) {
+          return unauthorizedMcpResponse;
+        }
+        const rawBody = yield* request.json.pipe(
+          Effect.provideService(
+            HttpIncomingMessage.MaxBodySize,
+            ByteSize.bytes(MAX_ACTIVITY_BODY_BYTES),
+          ),
+          Effect.orElseSucceed(() => undefined),
+        );
+        const decoded = decodeDeviceActivityBody(rawBody);
+        if (decoded._tag === "None") {
+          return HttpServerResponse.empty({
+            status: 400,
+            headers: { "cache-control": "no-store" },
+          });
+        }
+        const accepted = yield* devices.reportAgentActivity(token, decoded.value);
+        if (!accepted) {
+          return unauthorizedMcpResponse;
+        }
+        return HttpServerResponse.empty({
+          status: 202,
+          headers: { "cache-control": "no-store" },
+        });
+      }),
+    );
+  }),
+);
+
+export const layer = Layer.merge(
+  Layer.fresh(
+    Layer.effectDiscard(registerDeviceTools()).pipe(
+      Layer.provideMerge(
+        McpServer.layerHttp({
+          name: "threadlines-device",
+          version: "1",
+          path: MCP_DEVICE_ROUTE_PATH,
+          instructions: DEVICE_MCP_SERVER_INSTRUCTIONS,
+          protocols: [McpProtocol.v2025_06_18],
+        }).pipe(Layer.provide(AuthenticationLive)),
+      ),
     ),
   ),
+  deviceActivityRouteLayer,
 );

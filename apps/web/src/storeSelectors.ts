@@ -1,4 +1,9 @@
-import { type ScopedProjectRef, type ScopedThreadRef, type ThreadId } from "@threadlines/contracts";
+import {
+  type ScopedProjectRef,
+  type ScopedThreadRef,
+  type ThreadId,
+  type TurnId,
+} from "@threadlines/contracts";
 import { selectEnvironmentState, type AppState, type EnvironmentState } from "./store";
 import { type Project, type Thread } from "./types";
 import {
@@ -55,6 +60,8 @@ export interface ThreadRouteSlice {
   readonly turnDiffSummaries: Thread["turnDiffSummaries"];
   readonly messageCount: number;
   readonly hasPromotableActivity: boolean;
+  readonly activeTurnId: TurnId | null;
+  readonly latestTurnId: TurnId | null;
 }
 
 export function createProjectSelectorByRef(
@@ -258,6 +265,9 @@ export function createThreadRouteSelectorByRef(
       session?.orchestrationStatus === "error" ||
       session?.orchestrationStatus === "interrupted";
 
+    const activeTurnId = session?.activeTurnId ?? null;
+    const latestTurnId = turnState?.latestTurn?.turnId ?? null;
+
     if (
       previousValue !== undefined &&
       previousValue.id === shell.id &&
@@ -273,7 +283,9 @@ export function createThreadRouteSelectorByRef(
       previousValue.pullRequestAutoMerge === shell.pullRequestAutoMerge &&
       previousValue.turnDiffSummaries === turnDiffSummaries &&
       previousValue.messageCount === messageCount &&
-      previousValue.hasPromotableActivity === hasPromotableActivity
+      previousValue.hasPromotableActivity === hasPromotableActivity &&
+      previousValue.activeTurnId === activeTurnId &&
+      previousValue.latestTurnId === latestTurnId
     ) {
       return previousValue;
     }
@@ -300,6 +312,8 @@ export function createThreadRouteSelectorByRef(
       turnDiffSummaries,
       messageCount,
       hasPromotableActivity,
+      activeTurnId,
+      latestTurnId,
     };
     return previousValue;
   };

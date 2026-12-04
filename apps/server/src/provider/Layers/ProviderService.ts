@@ -526,12 +526,20 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
     Effect.gen(function* () {
       const { projectInstructions: _ignored, ...rest } = input;
       if (Option.isNone(projectInstructions)) return rest;
+      // General Chats have no Device tab; strip persisted or passed `deviceTools`
+      // on start, standby, and recovery alike.
+      const generalChat =
+        rest.deviceTools === true && projectInstructions.value.isGeneralChat !== undefined
+          ? yield* projectInstructions.value.isGeneralChat(input.threadId)
+          : false;
+      const { deviceTools: _strippedDeviceTools, ...withoutDeviceTools } = rest;
+      const gated = generalChat ? withoutDeviceTools : rest;
       const text = yield* projectInstructions.value.forSession({
         sessionKey: input.threadId,
         runtimeMode: input.runtimeMode,
         canUseNoteTools: input.roomTools === true || input.guideTools === true,
       });
-      return text === undefined ? rest : { ...rest, projectInstructions: text };
+      return text === undefined ? gated : { ...gated, projectInstructions: text };
     });
   const runtimeEventPubSub = yield* PubSub.unbounded<ProviderRuntimeEvent>();
   const nowIso = Effect.map(DateTime.now, DateTime.formatIso);

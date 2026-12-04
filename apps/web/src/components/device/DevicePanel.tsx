@@ -1,10 +1,22 @@
 import type { DeviceSummary, EnvironmentId, ThreadId } from "@threadlines/contracts";
 import { scopeThreadRef } from "@threadlines/client-runtime";
-import { threadDeviceSessions } from "@threadlines/client-runtime/deviceState";
-import { CircleAlertIcon, DownloadIcon, PictureInPicture2Icon, XIcon } from "lucide-react";
+import {
+  activeAgentDeviceStatus,
+  threadBootingDevices,
+  threadDeviceSessions,
+  type ThreadAgentDeviceStatus,
+} from "@threadlines/client-runtime/deviceState";
+import {
+  ChevronLeftIcon,
+  CircleAlertIcon,
+  DownloadIcon,
+  PictureInPicture2Icon,
+  XIcon,
+} from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { useIsMobile } from "~/hooks/useMediaQuery";
+import { cn } from "~/lib/utils";
 import { Button } from "../ui/button";
 import { DeviceChips } from "./DeviceChips";
 import { useFloatingDevice } from "./DeviceFloatingWindow";
@@ -100,6 +112,9 @@ export function DevicePanel(props: {
   }
 
   const sessions = threadDeviceSessions(state, threadId);
+  const threadBooting = threadBootingDevices(state, threadId);
+  const threadBootingIds = new Set(threadBooting.map((entry) => entry.id));
+  const agentStatus = activeAgentDeviceStatus(state, threadId);
   const chips = orderDeviceChips(views, sessions).flatMap((session) => {
     const device = state.devices.find((entry) => entry.id === session.deviceId);
     return device
@@ -117,6 +132,10 @@ export function DevicePanel(props: {
   const activeDevice = activeSession
     ? state.devices.find((device) => device.id === activeSession.deviceId)
     : undefined;
+  const bootingDevice =
+    activeDevice || selectedId === null
+      ? undefined
+      : threadBooting.find((entry) => entry.id === selectedId);
 
   const run = async (work: () => Promise<void>) => {
     setError(null);
@@ -130,6 +149,10 @@ export function DevicePanel(props: {
   const open = (device: DeviceSummary) => {
     if (sessions.some((session) => session.deviceId === device.id)) {
       selectThreadDevice(threadKey, device.id);
+      return;
+    }
+    if (threadBootingIds.has(device.id)) {
+      selectThreadDevice(threadKey, device.id, { recordOrder: false });
       return;
     }
     setPending(device.id);
@@ -228,12 +251,26 @@ export function DevicePanel(props: {
     );
   });
 
+  const shownDeviceId = activeDevice?.id ?? bootingDevice?.id ?? null;
+  const activityLine = agentStatus ? (
+    <DeviceAgentActivityLine
+      status={agentStatus}
+      isOnActiveDevice={shownDeviceId === agentStatus.deviceId}
+      onShowDevice={() =>
+        selectThreadDevice(threadKey, agentStatus.deviceId, {
+          recordOrder: !agentStatus.booting,
+        })
+      }
+    />
+  ) : null;
+
   if (activeDevice && activeSession) {
     return (
       <div className="flex min-h-0 flex-1 flex-col" data-testid="device-panel">
         {errorLine}
         {keptLine}
         {chipRow}
+        {activityLine}
         {float?.deviceId === activeDevice.id ? (
           <FloatingPlaceholder
             name={views.names[activeDevice.id] ?? activeDevice.name}
@@ -259,21 +296,43 @@ export function DevicePanel(props: {
 
   const pendingDevice =
     pending === null ? undefined : state.devices.find((device) => device.id === pending);
+  const loadingDevice = pendingDevice ?? bootingDevice;
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="device-panel">
       {errorLine}
       {keptLine}
       {chipRow}
-      {pendingDevice ? (
-        <DeviceLoadingView
-          name={pendingDevice.name}
-          description={pendingDevice.version}
-          message={pendingDevice.booted ? "Opening…" : "Starting… This can take a minute."}
-        />
+      {activityLine}
+      {loadingDevice ? (
+        <div className="flex min-h-0 flex-1 flex-col">
+          {pendingDevice === undefined ? (
+            <div
+              role="toolbar"
+              aria-label="Device controls"
+              className="flex h-9 shrink-0 items-center px-1.5"
+            >
+              <Button
+                size="icon-xs"
+                variant="ghost"
+                aria-label="All devices"
+                tooltip="All devices"
+                onClick={() => selectThreadDevice(threadKey, null)}
+              >
+                <ChevronLeftIcon />
+              </Button>
+            </div>
+          ) : null}
+          <DeviceLoadingView
+            name={loadingDevice.name}
+            description={loadingDevice.version}
+            message={loadingDevice.booted ? "Opening…" : "Starting… This can take a minute."}
+          />
+        </div>
       ) : (
         <DevicePicker
           state={state}
           sessions={sessions}
+          threadBootingIds={threadBootingIds}
           pendingDeviceId={pending}
           refreshing={refreshing}
           onOpen={open}
@@ -290,6 +349,54 @@ export function DevicePanel(props: {
         />
       )}
     </div>
+  );
+}
+
+/**
+ * Quiet status line while an agent is actively booting or driving a device in
+ * this thread (matches BrowserPanel's AgentActivityLine). Clicking jumps straight
+ * to that device when another chip or the picker is showing.
+ */
+function DeviceAgentActivityLine(props: {
+  readonly status: ThreadAgentDeviceStatus;
+  readonly isOnActiveDevice: boolean;
+  readonly onShowDevice: () => void;
+}) {
+  const { status } = props;
+  const body = (
+    <>
+      <span
+        aria-hidden="true"
+        className={cn(
+          "size-1.5 shrink-0 rounded-full",
+          status.phase === "running" ? "bg-primary-readable" : "bg-muted-foreground",
+        )}
+      />
+      <span className="shrink-0 text-foreground">Agent</span>{" "}
+      <span className="min-w-0 truncate">{status.label}</span>
+    </>
+  );
+  const className =
+    "flex h-[22px] w-full shrink-0 items-center gap-1.5 border-b border-border px-2 font-mono text-[11px] text-muted-foreground select-none";
+
+  if (props.isOnActiveDevice) {
+    return (
+      <div role="status" className={className} data-testid="device-agent-activity-line">
+        {body}
+      </div>
+    );
+  }
+  return (
+    <button
+      type="button"
+      onClick={props.onShowDevice}
+      aria-label={`Show ${status.deviceName ?? "device"}: Agent ${status.label}`}
+      data-testid="device-agent-activity-line"
+      className={cn(className, "cursor-pointer text-left hover:bg-accent hover:text-foreground")}
+    >
+      {body}
+      <span className="ms-auto shrink-0 text-muted-foreground">show</span>
+    </button>
   );
 }
 

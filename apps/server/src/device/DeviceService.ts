@@ -17,8 +17,11 @@
  * when "Use devices" turns off. Simulators the user booted outside Threadlines
  * are never shut down automatically.
  */
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import {
   type DeviceActionInput,
+  type DeviceAgentActivity,
+  type DeviceBootError,
   DeviceChannelError,
   type DeviceCloseInput,
   type DeviceDetail,
@@ -57,12 +60,15 @@ import * as SynchronizedRef from "effect/SynchronizedRef";
 
 import { writeFileStringAtomically } from "../atomicWrite.ts";
 import { ServerConfig } from "../config.ts";
+import { mcpDeviceActivityEndpointUrl } from "../mcp/McpHttpServer.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { AnalyticsService } from "../telemetry/Services/AnalyticsService.ts";
 import {
+  type AgentDeviceActivityConfig,
   agentDeviceLauncherKey,
   bindAgentDeviceLauncher,
   pruneAgentDeviceLaunchers,
+  refreshAgentDeviceLauncherActivity,
 } from "./AgentDeviceShim.ts";
 import {
   agentDeviceConfigPath,
@@ -92,6 +98,50 @@ export interface DeviceAgentOpened {
 
 /** How long a Threadlines-booted virtual device stays up after viewers and turns stop. */
 export const DEVICE_IDLE_SHUTDOWN_MS = 15 * 60 * 1000;
+/** How long a running launcher command holds its live status without a heartbeat (recovers from SIGKILL). */
+export const DEVICE_AGENT_ACTIVITY_LEASE_MS = 60_000;
+/** How long the last finished agent device action remains as "recent" before clearing. */
+export const DEVICE_AGENT_ACTIVITY_RECENT_MS = 5_000;
+
+const AGENT_DEVICE_COMMAND_LABELS: Readonly<Record<string, string>> = {
+  open: "opening app",
+  close: "closing app",
+  snapshot: "reading screen",
+  press: "tapping",
+  tap: "tapping",
+  click: "tapping",
+  longpress: "pressing",
+  fill: "typing",
+  type: "typing",
+  swipe: "scrolling",
+  scroll: "scrolling",
+  back: "pressing Back",
+  home: "pressing Home",
+  "app-switcher": "opening app switcher",
+  recents: "opening Recents",
+  alert: "handling alert",
+  settings: "changing settings",
+  screenshot: "taking screenshot",
+  record: "recording screen",
+  install: "installing app",
+  apps: "listing apps",
+  wait: "waiting",
+};
+
+/** Short human-readable phrase for an `agent-device` CLI subcommand (never reads arguments). */
+export const describeAgentDeviceCommand = (command: string): string => {
+  const normalized = command.trim().toLowerCase();
+  const known = AGENT_DEVICE_COMMAND_LABELS[normalized];
+  if (known !== undefined) return known;
+  const safe = normalized.replace(/[^a-z0-9_-]/g, "").slice(0, 32);
+  return safe.length > 0 ? `running ${safe}` : "using device";
+};
+
+export interface DeviceAgentActivityReport {
+  readonly phase: "start" | "heartbeat" | "end";
+  readonly command: string;
+  readonly runId: string;
+}
 
 /** A session as claims.json keeps it: with the agent-device session it may hold. */
 const DeviceClaim = Schema.Struct({
@@ -143,6 +193,21 @@ export interface DeviceServiceShape {
   readonly detail: (input: DeviceDetailInput) => Effect.Effect<DeviceDetail, DeviceError>;
   readonly action: (input: DeviceActionInput) => Effect.Effect<DeviceDetail, DeviceError>;
   readonly screenshot: (deviceId: DeviceId) => Effect.Effect<DeviceScreenshot, DeviceError>;
+  /** Takes a screenshot on behalf of an agent, publishing live agent activity for the thread. */
+  readonly agentScreenshot: (
+    threadId: ThreadId,
+    deviceId: DeviceId,
+  ) => Effect.Effect<DeviceScreenshot, DeviceError>;
+  /**
+   * Accepts a loopback activity heartbeat from a bound `agent-device` launcher.
+   * Returns false when the token is unknown or agent device access is off.
+   */
+  readonly reportAgentActivity: (
+    token: string,
+    report: DeviceAgentActivityReport,
+  ) => Effect.Effect<boolean>;
+  /** Records the server's bound loopback port and refreshes surviving launchers' activity files. */
+  readonly bindActivityPort: (port: number) => Effect.Effect<void>;
   /**
    * An agent opens a device: agent tools readied, the device opened for the
    * thread (`openedBy: "agent"`), and a launcher bound to them.
@@ -217,11 +282,21 @@ const deviceKey = (deviceId: string) => deviceId.toUpperCase();
 
 export interface DeviceServiceOptions {
   readonly idleShutdownMs?: number;
+  readonly agentActivityLeaseMs?: number;
+  readonly agentActivityRecentMs?: number;
 }
 
 export const makeWithOptions = (options?: DeviceServiceOptions) =>
   Effect.gen(function* () {
     const idleShutdownMs = Math.max(1, options?.idleShutdownMs ?? DEVICE_IDLE_SHUTDOWN_MS);
+    const agentActivityLeaseMs = Math.max(
+      1,
+      options?.agentActivityLeaseMs ?? DEVICE_AGENT_ACTIVITY_LEASE_MS,
+    );
+    const agentActivityRecentMs = Math.max(
+      1,
+      options?.agentActivityRecentMs ?? DEVICE_AGENT_ACTIVITY_RECENT_MS,
+    );
     const host = yield* DeviceHost.DeviceHost;
     const settings = yield* ServerSettingsService;
     const config = yield* ServerConfig;
@@ -284,6 +359,14 @@ export const makeWithOptions = (options?: DeviceServiceOptions) =>
     }
     /** Devices currently reserved for shutdown; opens wait on the deferred and channels/RPCs refuse. */
     const shuttingDown = new Map<string, Deferred.Deferred<void>>();
+    /** In-flight cold boots keyed by normalized device id so concurrent opens share one boot. */
+    const inFlightBoots = new Map<
+      string,
+      Deferred.Deferred<
+        { readonly bootedId: string; readonly recorded: boolean },
+        DeviceOperationError | DeviceBootError | DeviceHostUnavailableError
+      >
+    >();
 
     const bootedIds = () => [...bootedDevices.values()].map((record) => record.deviceId);
 
@@ -429,10 +512,12 @@ export const makeWithOptions = (options?: DeviceServiceOptions) =>
       sessions: [...claims.values()].map(toSession),
       bootedByThreadlinesIds: bootedIds(),
       bootingDevices: [],
+      agentActivity: [],
       revision: 0,
     });
     const lifecycleLock = yield* Semaphore.make(1);
     const launcherLock = yield* Semaphore.make(1);
+    const activityLock = yield* Semaphore.make(1);
 
     const publish = (update: (state: DeviceServiceState) => DeviceServiceState) =>
       SynchronizedRef.modifyEffect(stateRef, (state) => {
@@ -441,6 +526,303 @@ export const makeWithOptions = (options?: DeviceServiceOptions) =>
       }).pipe(Effect.uninterruptible);
 
     const currentState = SynchronizedRef.get(stateRef);
+
+    // ── Agent device activity & per-session launcher credentials ──────────
+    let activityPort: number | null = config.port > 0 ? config.port : null;
+    let activitySequence = 0;
+    let activityLeaseNonce = 0;
+    const sessionActivityKey = (threadId: ThreadId, deviceId: DeviceId) =>
+      `${threadId}\u0000${deviceKey(deviceId)}`;
+    const activityTokens = new Map<
+      string,
+      { readonly threadId: ThreadId; readonly deviceId: DeviceId; readonly key: string }
+    >();
+    const tokenBySessionKey = new Map<string, string>();
+    const activityRuns = new Map<
+      string,
+      {
+        readonly threadId: ThreadId;
+        deviceId: DeviceId;
+        readonly inFlight: Map<
+          string,
+          {
+            readonly label: string;
+            readonly leaseId: number;
+            readonly timeoutFiber: Fiber.Fiber<void, never>;
+          }
+        >;
+        recentFiber: Fiber.Fiber<void, never> | null;
+        current: DeviceAgentActivity | null;
+      }
+    >();
+
+    const currentActivityList = (): ReadonlyArray<DeviceAgentActivity> =>
+      [...activityRuns.values()]
+        .map((entry) => entry.current)
+        .filter((entry): entry is DeviceAgentActivity => entry !== null);
+
+    const publishActivitySnapshot = publish((state) => ({
+      ...state,
+      agentActivity: currentActivityList(),
+    }));
+
+    const mintActivityConfig = (
+      threadId: ThreadId,
+      deviceId: DeviceId,
+    ): AgentDeviceActivityConfig | undefined => {
+      if (activityPort === null) return undefined;
+      const key = sessionActivityKey(threadId, deviceId);
+      const previous = tokenBySessionKey.get(key);
+      if (previous !== undefined) activityTokens.delete(previous);
+      const token = randomBytes(32).toString("base64url");
+      tokenBySessionKey.set(key, token);
+      activityTokens.set(token, { threadId, deviceId, key });
+      return { url: mcpDeviceActivityEndpointUrl(activityPort), token };
+    };
+
+    const resolveActivityToken = (
+      token: string,
+    ): {
+      readonly threadId: ThreadId;
+      readonly deviceId: DeviceId;
+      readonly key: string;
+    } | null => {
+      if (token.length === 0) return null;
+      const candidate = Buffer.from(token);
+      for (const [known, entry] of activityTokens) {
+        const knownBuffer = Buffer.from(known);
+        if (knownBuffer.length !== candidate.length) continue;
+        if (timingSafeEqual(knownBuffer, candidate)) return entry;
+      }
+      return null;
+    };
+
+    const interruptFiber = (fiber: Fiber.Fiber<void, never> | null | undefined) =>
+      fiber ? Fiber.interrupt(fiber).pipe(Effect.ignore) : Effect.void;
+
+    const clearActivityForSessions = (
+      sessions: ReadonlyArray<{ readonly threadId: ThreadId; readonly deviceId: DeviceId }>,
+    ) =>
+      activityLock.withPermit(
+        Effect.gen(function* () {
+          let changed = false;
+          for (const session of sessions) {
+            const key = sessionActivityKey(session.threadId, session.deviceId);
+            const token = tokenBySessionKey.get(key);
+            if (token !== undefined) {
+              tokenBySessionKey.delete(key);
+              activityTokens.delete(token);
+            }
+            const run = activityRuns.get(key);
+            if (!run) continue;
+            for (const flight of run.inFlight.values()) {
+              yield* interruptFiber(flight.timeoutFiber);
+            }
+            yield* interruptFiber(run.recentFiber);
+            activityRuns.delete(key);
+            if (run.current !== null) changed = true;
+          }
+          if (changed) yield* publishActivitySnapshot;
+        }),
+      );
+
+    const clearAllActivity = activityLock.withPermit(
+      Effect.gen(function* () {
+        tokenBySessionKey.clear();
+        activityTokens.clear();
+        let changed = false;
+        for (const run of activityRuns.values()) {
+          for (const flight of run.inFlight.values()) {
+            yield* interruptFiber(flight.timeoutFiber);
+          }
+          yield* interruptFiber(run.recentFiber);
+          if (run.current !== null) changed = true;
+        }
+        activityRuns.clear();
+        if (changed) yield* publishActivitySnapshot;
+      }),
+    );
+
+    const endActivityRun = (
+      key: string,
+      runId: string,
+      options?: {
+        readonly markRecent: boolean;
+        readonly fromTimeout?: boolean;
+        readonly expectedLeaseId?: number;
+      },
+    ) =>
+      activityLock.withPermit(
+        Effect.gen(function* () {
+          const run = activityRuns.get(key);
+          if (!run) return;
+          const flight = run.inFlight.get(runId);
+          if (!flight) return;
+          if (
+            options?.expectedLeaseId !== undefined &&
+            flight.leaseId !== options.expectedLeaseId
+          ) {
+            return;
+          }
+          run.inFlight.delete(runId);
+          if (options?.fromTimeout !== true) {
+            yield* interruptFiber(flight.timeoutFiber);
+          }
+          const remaining = [...run.inFlight.values()].at(-1);
+          if (remaining !== undefined) {
+            activitySequence += 1;
+            run.current = {
+              threadId: run.threadId,
+              deviceId: run.deviceId,
+              label: remaining.label,
+              phase: "running",
+              updatedAt: DateTime.formatIso(yield* DateTime.now),
+              sequence: activitySequence,
+            };
+            yield* publishActivitySnapshot;
+            return;
+          }
+          if (options?.markRecent) {
+            yield* interruptFiber(run.recentFiber);
+            activitySequence += 1;
+            const recentSeq = activitySequence;
+            run.current = {
+              threadId: run.threadId,
+              deviceId: run.deviceId,
+              label: flight.label,
+              phase: "recent",
+              updatedAt: DateTime.formatIso(yield* DateTime.now),
+              sequence: recentSeq,
+            };
+            const recentFiber = yield* Effect.sleep(Duration.millis(agentActivityRecentMs)).pipe(
+              Effect.andThen(
+                activityLock.withPermit(
+                  Effect.gen(function* () {
+                    const latest = activityRuns.get(key);
+                    if (
+                      !latest ||
+                      latest.inFlight.size > 0 ||
+                      latest.current?.sequence !== recentSeq
+                    ) {
+                      return;
+                    }
+                    latest.recentFiber = null;
+                    latest.current = null;
+                    activityRuns.delete(key);
+                    yield* publishActivitySnapshot;
+                  }),
+                ),
+              ),
+              Effect.forkIn(scope),
+            );
+            run.recentFiber = recentFiber;
+            yield* publishActivitySnapshot;
+            return;
+          }
+          yield* interruptFiber(run.recentFiber);
+          activityRuns.delete(key);
+          yield* publishActivitySnapshot;
+        }),
+      );
+
+    const startOrRenewActivityRun = (input: {
+      readonly threadId: ThreadId;
+      readonly deviceId: DeviceId;
+      readonly runId: string;
+      readonly label: string;
+      readonly heartbeatOnly?: boolean;
+    }) =>
+      activityLock.withPermit(
+        Effect.gen(function* () {
+          const key = sessionActivityKey(input.threadId, input.deviceId);
+          let run = activityRuns.get(key);
+          if (!run) {
+            run = {
+              threadId: input.threadId,
+              deviceId: input.deviceId,
+              inFlight: new Map(),
+              recentFiber: null,
+              current: null,
+            };
+            activityRuns.set(key, run);
+          }
+          run.deviceId = input.deviceId;
+          const existing = run.inFlight.get(input.runId);
+          if (existing) yield* interruptFiber(existing.timeoutFiber);
+          yield* interruptFiber(run.recentFiber);
+          run.recentFiber = null;
+          const leaseId = ++activityLeaseNonce;
+          const timeoutFiber = yield* Effect.sleep(Duration.millis(agentActivityLeaseMs)).pipe(
+            Effect.andThen(
+              endActivityRun(key, input.runId, {
+                markRecent: false,
+                fromTimeout: true,
+                expectedLeaseId: leaseId,
+              }),
+            ),
+            Effect.forkIn(scope),
+          );
+          const label = existing?.label ?? input.label;
+          run.inFlight.set(input.runId, { label, leaseId, timeoutFiber });
+          // Renewing an already-current run keeps its sequence unchanged so heartbeats never look like new actions.
+          if (
+            input.heartbeatOnly &&
+            existing !== undefined &&
+            run.current?.phase === "running" &&
+            run.current.label === label
+          ) {
+            return;
+          }
+          activitySequence += 1;
+          run.current = {
+            threadId: input.threadId,
+            deviceId: input.deviceId,
+            label,
+            phase: "running",
+            updatedAt: DateTime.formatIso(yield* DateTime.now),
+            sequence: activitySequence,
+          };
+          yield* publishActivitySnapshot;
+        }),
+      );
+
+    const withAgentActivity = <A, E, R>(
+      threadId: ThreadId,
+      deviceId: DeviceId,
+      label: string,
+      work: Effect.Effect<A, E, R>,
+    ): Effect.Effect<A, E, R> =>
+      Effect.gen(function* () {
+        const runId = `mcp-${randomBytes(8).toString("hex")}`;
+        const key = sessionActivityKey(threadId, deviceId);
+        yield* startOrRenewActivityRun({ threadId, deviceId, runId, label });
+        return yield* work.pipe(
+          Effect.ensuring(endActivityRun(key, runId, { markRecent: true }).pipe(Effect.ignore)),
+        );
+      });
+
+    const refreshSurvivingLaunchers = launcherLock.withPermit(
+      Effect.gen(function* () {
+        if (activityPort === null) return;
+        const deviceSettings = yield* readDeviceSettings.pipe(
+          Effect.orElseSucceed(() => ({ enabled: false, agentAccessEnabled: false })),
+        );
+        if (!deviceSettings.enabled || !deviceSettings.agentAccessEnabled) return;
+        const { sessions } = yield* currentState;
+        for (const session of sessions) {
+          const activity = yield* activityLock.withPermit(
+            Effect.sync(() => mintActivityConfig(session.threadId, session.deviceId)),
+          );
+          if (activity === undefined) continue;
+          yield* refreshAgentDeviceLauncherActivity({
+            stateDir,
+            threadId: session.threadId,
+            deviceId: session.deviceId,
+            activity,
+          }).pipe(services, Effect.ignore);
+        }
+      }),
+    );
 
     const touchDeviceActivity = (deviceId: DeviceId, persist = false) =>
       Effect.gen(function* () {
@@ -764,7 +1146,11 @@ process.exitCode = result.error ? 1 : (result.status ?? 1);`,
      */
     const releaseCounts = new Map<ThreadId, number>();
 
-    const recordSession = (session: DeviceSession, releasesAtStart: number) =>
+    const recordSession = (
+      session: DeviceSession,
+      releasesAtStart: number,
+      clearBootingId?: DeviceId,
+    ) =>
       Effect.gen(function* () {
         const deviceSettings = yield* readDeviceSettings;
         if (!deviceSettings.enabled) {
@@ -806,6 +1192,16 @@ process.exitCode = result.error ? 1 : (result.status ?? 1);`,
             ...state.sessions.filter((existing) => !sameSession(existing, session)),
             session,
           ],
+          bootingDevices:
+            clearBootingId === undefined
+              ? state.bootingDevices
+              : state.bootingDevices.filter(
+                  (entry) =>
+                    !(
+                      entry.threadId === session.threadId &&
+                      deviceKey(entry.id) === deviceKey(clearBootingId)
+                    ),
+                ),
           bootedByThreadlinesIds: bootedIds(),
         }));
       }).pipe(lifecycleLock.withPermit);
@@ -822,6 +1218,29 @@ process.exitCode = result.error ? 1 : (result.status ?? 1);`,
         );
         const recordAnalytics = (event: string, properties: Readonly<Record<string, unknown>>) =>
           Option.isSome(analytics) ? analytics.value.record(event, properties) : Effect.void;
+        let activeBootingId: DeviceId | undefined;
+        const clearActiveBoot = Effect.suspend(() => {
+          const targetId = activeBootingId;
+          if (targetId === undefined) return Effect.void;
+          activeBootingId = undefined;
+          return Effect.gen(function* () {
+            const state = yield* currentState;
+            const stillListed = state.bootingDevices.some(
+              (entry) =>
+                entry.threadId === input.threadId && deviceKey(entry.id) === deviceKey(targetId),
+            );
+            if (!stillListed) return;
+            yield* publish((current) => ({
+              ...current,
+              bootingDevices: current.bootingDevices.filter(
+                (entry) =>
+                  !(
+                    entry.threadId === input.threadId && deviceKey(entry.id) === deviceKey(targetId)
+                  ),
+              ),
+            }));
+          });
+        });
 
         return yield* Effect.gen(function* () {
           const releasesAtStart = releaseCounts.get(input.threadId) ?? 0;
@@ -840,68 +1259,97 @@ process.exitCode = result.error ? 1 : (result.status ?? 1);`,
           let bootedNow = false;
           if (!device.booted && input.boot !== false) {
             const targetDevice = device;
-            const booting = { ...targetDevice, threadId: input.threadId };
+            const booting = { ...targetDevice, threadId: input.threadId, openedBy };
+            activeBootingId = targetDevice.id;
             yield* publish((current) => ({
               ...current,
               bootingDevices: [
-                ...current.bootingDevices.filter((entry) => entry.id !== booting.id),
+                ...current.bootingDevices.filter(
+                  (entry) =>
+                    !(
+                      entry.threadId === booting.threadId &&
+                      deviceKey(entry.id) === deviceKey(booting.id)
+                    ),
+                ),
                 booting,
               ],
             }));
             // Run boot + ownership ledger update in the service scope so caller
-            // cancellation or a later attach/claim failure never strands an untracked boot.
+            // cancellation or a later attach/claim failure never strands an untracked boot,
+            // and coalesce concurrent opens on the same cold device onto one boot call.
             // Only boots where `boot()` reports `initiatedByThreadlines: true` are owned.
-            const bootFiber = yield* Effect.gen(function* () {
-              const bootResult = yield* ready.devices.boot(targetDevice);
-              const bootedId = bootResult.id;
-              let recorded = false;
-              if (!targetDevice.physical && bootResult.initiatedByThreadlines) {
-                const afterBoot = yield* host.inspectBootInstance({
-                  id: bootedId,
-                  platform: targetDevice.platform,
-                });
-                if (afterBoot.status === "booted") {
-                  yield* recordBootedDevice({
-                    deviceId: bootedId,
-                    platform: targetDevice.platform,
-                    bootInstance: afterBoot.instance,
-                  }).pipe(Effect.ignore);
-                  recorded = true;
-                  // Devices turned off while this boot ran: shut it right back down.
-                  const enabledNow = (yield* readDeviceSettings.pipe(
-                    Effect.orElseSucceed(() => ({ enabled: false, agentAccessEnabled: false })),
-                  )).enabled;
-                  if (!enabledNow) {
-                    yield* withShutdownReservation(
-                      bootedId,
-                      host
-                        .shutdownOwnedDevice({
-                          id: bootedId,
-                          platform: targetDevice.platform,
-                          bootInstance: afterBoot.instance,
-                        })
-                        .pipe(
-                          Effect.flatMap((outcome) =>
-                            outcome === "failed"
-                              ? Effect.void
-                              : forgetBootedDevices([deviceKey(bootedId)]),
-                          ),
-                        ),
-                    ).pipe(Effect.ignore);
+            const bootMapKey = deviceKey(targetDevice.id);
+            let bootDeferred = inFlightBoots.get(bootMapKey);
+            if (bootDeferred === undefined) {
+              const candidate = yield* Deferred.make<
+                { readonly bootedId: string; readonly recorded: boolean },
+                DeviceOperationError | DeviceBootError | DeviceHostUnavailableError
+              >();
+              const raced = inFlightBoots.get(bootMapKey);
+              if (raced !== undefined) {
+                bootDeferred = raced;
+              } else {
+                inFlightBoots.set(bootMapKey, candidate);
+                bootDeferred = candidate;
+                yield* Effect.gen(function* () {
+                  const bootResult = yield* ready.devices.boot(targetDevice);
+                  const bootedId = bootResult.id;
+                  let recorded = false;
+                  if (!targetDevice.physical && bootResult.initiatedByThreadlines) {
+                    const afterBoot = yield* host.inspectBootInstance({
+                      id: bootedId,
+                      platform: targetDevice.platform,
+                    });
+                    if (afterBoot.status === "booted") {
+                      yield* recordBootedDevice({
+                        deviceId: bootedId,
+                        platform: targetDevice.platform,
+                        bootInstance: afterBoot.instance,
+                      }).pipe(Effect.ignore);
+                      recorded = true;
+                      // Devices turned off while this boot ran: shut it right back down.
+                      const enabledNow = (yield* readDeviceSettings.pipe(
+                        Effect.orElseSucceed(() => ({
+                          enabled: false,
+                          agentAccessEnabled: false,
+                        })),
+                      )).enabled;
+                      if (!enabledNow) {
+                        yield* withShutdownReservation(
+                          bootedId,
+                          host
+                            .shutdownOwnedDevice({
+                              id: bootedId,
+                              platform: targetDevice.platform,
+                              bootInstance: afterBoot.instance,
+                            })
+                            .pipe(
+                              Effect.flatMap((outcome) =>
+                                outcome === "failed"
+                                  ? Effect.void
+                                  : forgetBootedDevices([deviceKey(bootedId)]),
+                              ),
+                            ),
+                        ).pipe(Effect.ignore);
+                      }
+                    }
                   }
-                }
+                  return { bootedId, recorded };
+                }).pipe(
+                  Effect.exit,
+                  Effect.flatMap((exit) => Deferred.done(candidate, exit)),
+                  Effect.ensuring(
+                    Effect.sync(() => {
+                      if (inFlightBoots.get(bootMapKey) === candidate) {
+                        inFlightBoots.delete(bootMapKey);
+                      }
+                    }),
+                  ),
+                  Effect.forkIn(scope),
+                );
               }
-              return { bootedId, recorded };
-            }).pipe(
-              Effect.ensuring(
-                publish((current) => ({
-                  ...current,
-                  bootingDevices: current.bootingDevices.filter((entry) => entry.id !== booting.id),
-                })),
-              ),
-              Effect.forkIn(scope),
-            );
-            const { bootedId, recorded } = yield* Fiber.join(bootFiber);
+            }
+            const { bootedId, recorded } = yield* Deferred.await(bootDeferred);
             bootedNow = recorded;
             // Attach stream separately after boot ownership is already persisted.
             yield* ready.devices.attach({ ...targetDevice, id: bootedId });
@@ -927,7 +1375,8 @@ process.exitCode = result.error ? 1 : (result.status ?? 1);`,
               bootedNow || earlier !== undefined || bootedDevices.has(deviceKey(opened.id)),
             openedBy,
           };
-          yield* recordSession(session, releasesAtStart);
+          yield* recordSession(session, releasesAtStart, activeBootingId);
+          activeBootingId = undefined;
           yield* recordAnalytics("device.session.opened", {
             devicePlatform: opened.platform,
             openedBy,
@@ -937,6 +1386,7 @@ process.exitCode = result.error ? 1 : (result.status ?? 1);`,
           });
           return session;
         }).pipe(
+          Effect.ensuring(clearActiveBoot),
           Effect.tapError((error) =>
             Effect.flatMap(elapsedMs, (durationMs) =>
               recordAnalytics("device.session.open_failed", {
@@ -993,6 +1443,7 @@ process.exitCode = result.error ? 1 : (result.status ?? 1);`,
             (session) => !ending.some((ended) => sameSession(ended, session)),
           ),
         }));
+        yield* clearActivityForSessions(ending);
         yield* pruneLaunchers;
         yield* retryPendingReleasesWith(options);
       });
@@ -1119,6 +1570,50 @@ process.exitCode = result.error ? 1 : (result.status ?? 1);`,
         return { device, ...extracted };
       }).pipe(Effect.withSpan("DeviceService.screenshot"));
 
+    const agentScreenshot: DeviceServiceShape["agentScreenshot"] = (threadId, deviceId) =>
+      withAgentActivity(threadId, deviceId, "taking screenshot", screenshot(deviceId));
+
+    const reportAgentActivity: DeviceServiceShape["reportAgentActivity"] = (token, report) =>
+      Effect.gen(function* () {
+        const resolved = yield* activityLock.withPermit(
+          Effect.sync(() => resolveActivityToken(token)),
+        );
+        if (resolved === null) return false;
+        const state = yield* currentState;
+        if (!state.enabled || !state.agentAccessEnabled) return false;
+        if (
+          !state.sessions.some(
+            (session) =>
+              session.threadId === resolved.threadId &&
+              deviceKey(session.deviceId) === deviceKey(resolved.deviceId),
+          )
+        ) {
+          return false;
+        }
+        const runId = report.runId.trim().slice(0, 128);
+        if (runId.length === 0) return false;
+        yield* touchDeviceActivity(resolved.deviceId);
+        if (report.phase === "end") {
+          yield* endActivityRun(resolved.key, runId, { markRecent: true });
+        } else {
+          yield* startOrRenewActivityRun({
+            threadId: resolved.threadId,
+            deviceId: resolved.deviceId,
+            runId,
+            label: describeAgentDeviceCommand(report.command),
+            heartbeatOnly: report.phase === "heartbeat",
+          });
+        }
+        return true;
+      });
+
+    const bindActivityPort: DeviceServiceShape["bindActivityPort"] = (port) =>
+      Effect.gen(function* () {
+        if (!Number.isInteger(port) || port <= 0) return;
+        activityPort = port;
+        yield* refreshSurvivingLaunchers;
+      });
+
     const agentOpen: DeviceServiceShape["agentOpen"] = (input) =>
       Effect.gen(function* () {
         // Consent and agent tools first, before anything boots or a session is recorded.
@@ -1154,6 +1649,9 @@ process.exitCode = result.error ? 1 : (result.status ?? 1);`,
                   }),
               ),
             );
+            const activity = yield* activityLock.withPermit(
+              Effect.sync(() => mintActivityConfig(session.threadId, session.deviceId)),
+            );
             return Option.some(
               yield* bindAgentDeviceLauncher({
                 stateDir,
@@ -1162,6 +1660,7 @@ process.exitCode = result.error ? 1 : (result.status ?? 1);`,
                 node: agentReady.nodePath,
                 entryPath: agentReady.agentDevice.entryPath,
                 targetArgs,
+                ...(activity !== undefined ? { activity } : {}),
               }).pipe(
                 services,
                 Effect.mapError(
@@ -1493,6 +1992,7 @@ process.exitCode = result.error ? 1 : (result.status ?? 1);`,
      * that would not stop is reported, never assumed gone.
      */
     const withdrawAgentAccess = Effect.gen(function* () {
+      yield* clearAllActivity;
       yield* changeClaims((current) => ({
         pendingReleases: new Set([...current.pendingReleases, ...current.claims.keys()]),
         pendingReleaseDevices: new Map([
@@ -1550,6 +2050,8 @@ process.exitCode = result.error ? 1 : (result.status ?? 1);`,
             devices: next.enabled ? state.devices : [],
             sessions: next.enabled ? state.sessions : [],
             bootingDevices: next.enabled ? state.bootingDevices : [],
+            agentActivity:
+              next.enabled && next.agentAccessEnabled ? (state.agentActivity ?? []) : [],
           };
         });
         // Published first, then stopped: the agent tools check this state on every
@@ -1557,6 +2059,7 @@ process.exitCode = result.error ? 1 : (result.status ?? 1);`,
         // daemon or hub has finished stopping. Run outside `lifecycleLock` so a
         // concurrent Power off holding a device reservation cannot deadlock.
         if (!next.enabled) {
+          yield* clearAllActivity;
           yield* shutdownOwnedOnExit({ dropAllClaims: true, budgetMs: 10_000 });
         } else if (!next.agentAccessEnabled && previous.agentAccessEnabled) {
           yield* lifecycleLock.withPermit(withdrawAgentAccess);
@@ -1564,6 +2067,7 @@ process.exitCode = result.error ? 1 : (result.status ?? 1);`,
         // Agent access turned on: fetch agent-device now, in the background, so the
         // first device_open is quick. Nothing starts until an agent asks.
         if (next.enabled && next.agentAccessEnabled && !previous.agentAccessEnabled) {
+          yield* refreshSurvivingLaunchers.pipe(Effect.ignore);
           yield* host.updateTool("agent").pipe(
             Effect.andThen(publishSummary),
             Effect.catch((error) =>
@@ -1592,13 +2096,17 @@ process.exitCode = result.error ? 1 : (result.status ?? 1);`,
     );
 
     // Launchers for sessions that no longer exist (the claims file is the record),
-    // and agent-device sessions an earlier run could not end.
+    // surviving launchers refreshed for this server's port, and agent-device sessions
+    // an earlier run could not end.
     yield* pruneLaunchers.pipe(Effect.ignore);
+    yield* refreshSurvivingLaunchers.pipe(Effect.ignore);
     yield* retryPendingReleases.pipe(Effect.forkIn(scope));
 
     // Stop the daemon, Threadlines-booted virtual devices, and hub within Desktop's 8 s grace window.
     yield* Effect.addFinalizer(() =>
-      shutdownOwnedOnExit({ dropAllClaims: false, budgetMs: 5_500 }),
+      clearAllActivity.pipe(
+        Effect.andThen(shutdownOwnedOnExit({ dropAllClaims: false, budgetMs: 5_500 })),
+      ),
     );
 
     return DeviceService.of({
@@ -1624,6 +2132,9 @@ process.exitCode = result.error ? 1 : (result.status ?? 1);`,
       detail,
       action,
       screenshot,
+      agentScreenshot,
+      reportAgentActivity,
+      bindActivityPort,
       agentOpen,
       sessionsForThread,
       currentHub: host.current.pipe(Effect.map((ready) => ready?.hub ?? null)),
