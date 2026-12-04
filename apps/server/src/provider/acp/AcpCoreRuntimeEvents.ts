@@ -13,6 +13,12 @@ import {
   type TurnId,
 } from "@threadlines/contracts";
 
+import {
+  COMPACT_DISPATCH_MCP_SERVERS,
+  COMPACT_DISPATCH_TOOL_CALL,
+  COMPACT_DISPATCH_TOOL_HELP,
+} from "@threadlines/shared/threadlinesMcpTools";
+
 import type { AcpPermissionRequest, AcpPlanUpdate, AcpToolCallState } from "./AcpRuntimeModel.ts";
 
 type AcpAdapterRawSource = Extract<
@@ -52,12 +58,44 @@ function canonicalRequestTypeFromAcpKind(kind: string | "unknown"): AcpCanonical
 }
 
 /**
- * Names a tool-call approval in the panel heading. Agents title calls
- * `<label>: <detail>` (Cursor: `threadlines_browser-browser_open_tab:
- * browser_open_tab`), so the label before the colon is the tool.
+ * Names a tool-call approval in the panel heading. Normalized MCP calls carry
+ * their server and tool in `data`, so they become `mcp__<server>__<tool>`
+ * (unwrapping compact `tool_call` dispatchers to the real target tool). Other
+ * agents title calls `<label>: <detail>` (Cursor:
+ * `threadlines_browser-browser_open_tab: browser_open_tab`), so the label
+ * before the colon is the tool.
  */
 function acpApprovalToolName(permissionRequest: AcpPermissionRequest): string | undefined {
-  const title = permissionRequest.toolCall?.title?.trim();
+  const toolCall = permissionRequest.toolCall;
+  if (
+    toolCall?.itemType === "mcp_tool_call" &&
+    typeof toolCall.data.server === "string" &&
+    typeof toolCall.data.tool === "string" &&
+    toolCall.data.server.trim().length > 0 &&
+    toolCall.data.tool.trim().length > 0
+  ) {
+    const server = toolCall.data.server.trim();
+    let tool = toolCall.data.tool.trim();
+    if (
+      COMPACT_DISPATCH_MCP_SERVERS.has(server) &&
+      tool.toLowerCase() === COMPACT_DISPATCH_TOOL_CALL &&
+      toolCall.data.arguments !== null &&
+      typeof toolCall.data.arguments === "object" &&
+      !Array.isArray(toolCall.data.arguments)
+    ) {
+      const inner = (toolCall.data.arguments as Record<string, unknown>).tool;
+      if (
+        typeof inner === "string" &&
+        inner.trim().length > 0 &&
+        inner.trim().toLowerCase() !== COMPACT_DISPATCH_TOOL_CALL &&
+        inner.trim().toLowerCase() !== COMPACT_DISPATCH_TOOL_HELP
+      ) {
+        tool = inner.trim();
+      }
+    }
+    return `mcp__${server}__${tool}`;
+  }
+  const title = toolCall?.title?.trim();
   if (!title) {
     return undefined;
   }

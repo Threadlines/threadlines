@@ -1,4 +1,5 @@
 import { EventId, TurnId } from "@threadlines/contracts";
+import { THREADLINES_MCP_TOOL_INVENTORY } from "@threadlines/shared/threadlinesMcpTools";
 import { describe, expect, it } from "vite-plus/test";
 
 import { deriveWorkLogEntries, type WorkLogEntry } from "../../session-logic";
@@ -8,11 +9,13 @@ import {
   currentWorkLine,
   liveActivityLabel,
   liveStretchLines,
+  mcpCallLiveLabel,
   newestThoughtSentence,
   partitionActivitySteps,
   plainAgentStep,
   summarizeRoutineSteps,
   summarizeStretch,
+  threadlinesRoomToolOf,
 } from "./activitySteps";
 import { describeAgentLabel } from "./activityWording";
 import { analyzeShellCommand } from "./shellCommands";
@@ -548,9 +551,324 @@ describe("other steps", () => {
     expect(
       activityStepFromTranscriptTool({ id: "t1", name: "Monitor", summary: "" }),
     ).toMatchObject({ label: "Started watching a command's output" });
-    // A tool nobody worded yet still says which it was.
+    // A tool nobody worded yet still says which it was, without raw casing.
     expect(step("dynamic_tool_call", "Tool call", "SomethingNew: a=1")).toMatchObject({
-      label: "Used SomethingNew",
+      label: "Used something new",
+    });
+    expect(step("dynamic_tool_call", "Tool call", "Playwright: a=1")).toMatchObject({
+      label: "Used Playwright",
+    });
+  });
+
+  it("unwraps Antigravity MCP calls and compact tool_call dispatchers", () => {
+    const [reviewEntry] = deriveWorkLogEntries([
+      {
+        id: "ag-review" as never,
+        createdAt: "2026-10-04T00:00:00.000Z",
+        kind: "tool.started",
+        summary: "tool_call",
+        tone: "tool",
+        turnId: null,
+        payload: {
+          itemType: "mcp_tool_call",
+          toolCallId: "call-1",
+          status: "inProgress",
+          title: "tool_call",
+          detail:
+            'MCP tool threadlines_room · tool_call {"tool":"room_review","arguments":{"agent":"GPT-6.2-Astra"}}',
+          data: {
+            server: "threadlines_room",
+            tool: "tool_call",
+            arguments: { tool: "room_review", arguments: { agent: "GPT-6.2-Astra" } },
+          },
+        },
+      },
+    ]);
+
+    expect(threadlinesRoomToolOf(reviewEntry!)).toBe("room_review");
+    expect(activityStepFromWorkLogEntry(reviewEntry!)).toMatchObject({
+      routine: false,
+      label: "Asked GPT-6.2-Astra for a review",
+      liveLabel: "Asking GPT-6.2-Astra for a review",
+    });
+
+    // Older persisted entries without structured mcpCall still parse and unwrap.
+    const legacyEntry = entry({
+      itemType: "mcp_tool_call",
+      executionState: "running",
+      toolTitle: "tool_call",
+      detail:
+        'MCP tool threadlines_room · tool_call {"tool":"schedule_create","arguments":{"name":"Check CI"}}',
+    });
+    expect(threadlinesRoomToolOf(legacyEntry)).toBe("schedule_create");
+    expect(activityStepFromWorkLogEntry(legacyEntry)).toMatchObject({
+      routine: false,
+      liveLabel: "Scheduling a task",
+    });
+
+    // Pages compact dispatchers unwrap cleanly and never falsely say "Previewing a page".
+    const themeEntry = entry({
+      itemType: "mcp_tool_call",
+      executionState: "running",
+      toolTitle: "tool_call",
+      detail: 'MCP tool threadlines_pages · tool_call {"tool":"show_theme","arguments":{}}',
+    });
+    expect(activityStepFromWorkLogEntry(themeEntry)).toMatchObject({
+      routine: false,
+      liveLabel: "Offering a theme",
+    });
+
+    const pagesHelp = entry({
+      itemType: "mcp_tool_call",
+      executionState: "running",
+      detail: 'MCP tool threadlines_pages · tool_help {"tool":"preview_theme"}',
+    });
+    expect(activityStepFromWorkLogEntry(pagesHelp)).toMatchObject({
+      routine: true,
+      tallies: [],
+      label: "Looked up tools",
+      liveLabel: "Looking up tools",
+    });
+
+    // Antigravity MCP calls without arguments strip the "MCP tool " prefix.
+    expect(
+      activityStepFromWorkLogEntry(
+        entry({
+          itemType: "mcp_tool_call",
+          executionState: "running",
+          detail: "MCP tool threadlines_room · room_agents",
+        }),
+      ),
+    ).toMatchObject({
+      routine: true,
+      liveLabel: "Checking who's in the room",
+    });
+
+    // Approval headings unwrap compact dispatchers and bare Antigravity tool names.
+    expect(
+      mcpCallLiveLabel(
+        "tool_call",
+        'MCP tool threadlines_room · tool_call {"tool":"room_review","arguments":{"agent":"GPT-6.2-Astra"}}',
+      ),
+    ).toBe("Asking GPT-6.2-Astra for a review");
+    expect(
+      mcpCallLiveLabel(
+        "mcp__threadlines_room__room_review",
+        'MCP tool threadlines_room · tool_call {"tool":"room_review","arguments":{"agent":"GPT-6.2-Astra"}}',
+      ),
+    ).toBe("Asking GPT-6.2-Astra for a review");
+    expect(mcpCallLiveLabel("device_open", "MCP tool threadlines_device · device_open {}")).toBe(
+      "Opening a simulator",
+    );
+    // Arbitrary non-MCP tool details containing a middle dot never hijack an approval heading.
+    expect(mcpCallLiveLabel("Bash", "echo 'foo · bar'")).toBeNull();
+    expect(mcpCallLiveLabel("custom_tool", "foo · bar")).toBeNull();
+    // Non-MCP command entries never route as room tools even if their text mentions one.
+    expect(
+      threadlinesRoomToolOf(
+        entry({
+          itemType: "command_execution",
+          detail: "echo 'threadlines_room · room_review'",
+        }),
+      ),
+    ).toBeNull();
+    // Compact tool_call with no arguments omits the wrapper JSON from expanded detail.
+    expect(
+      activityStepFromWorkLogEntry(
+        entry({
+          itemType: "mcp_tool_call",
+          executionState: "completed",
+          mcpCall: {
+            server: "threadlines_room",
+            tool: "tool_call",
+            arguments: { tool: "room_agents" },
+          },
+        }),
+      ),
+    ).toMatchObject({
+      label: "Checked who's in the room",
+      detail: { call: "threadlines_room · room_agents" },
+    });
+  });
+
+  it("words every Threadlines MCP tool in plain English", () => {
+    for (const [server, tools] of Object.entries(THREADLINES_MCP_TOOL_INVENTORY)) {
+      for (const tool of tools) {
+        const step = activityStepFromWorkLogEntry(
+          entry({
+            itemType: "mcp_tool_call",
+            executionState: "running",
+            mcpCall: { server, tool },
+            detail: `${server} · ${tool}`,
+          }),
+        );
+        expect(step, `${server}.${tool}`).not.toBeNull();
+        expect(step!.liveLabel, `${server}.${tool}`).not.toMatch(/^Us(?:ed|ing) Threadlines/iu);
+        expect(step!.liveLabel, `${server}.${tool}`).not.toContain("_");
+        expect(step!.label, `${server}.${tool}`).not.toMatch(/^Us(?:ed|ing) Threadlines/iu);
+        expect(step!.label, `${server}.${tool}`).not.toContain("_");
+      }
+    }
+
+    // Specific newer tools get tailored phrases.
+    expect(
+      activityStepFromWorkLogEntry(
+        entry({
+          itemType: "mcp_tool_call",
+          executionState: "running",
+          mcpCall: { server: "threadlines_device", tool: "device_open" },
+        }),
+      ),
+    ).toMatchObject({
+      routine: false,
+      label: "Opened a simulator",
+      liveLabel: "Opening a simulator",
+    });
+    expect(
+      activityStepFromWorkLogEntry(
+        entry({
+          itemType: "mcp_tool_call",
+          executionState: "running",
+          mcpCall: { server: "threadlines_room", tool: "secret_request" },
+        }),
+      ),
+    ).toMatchObject({ routine: false, label: "Asked for a key", liveLabel: "Asking for a key" });
+    expect(
+      activityStepFromWorkLogEntry(
+        entry({
+          itemType: "mcp_tool_call",
+          executionState: "running",
+          mcpCall: { server: "threadlines_room", tool: "project_note_write" },
+        }),
+      ),
+    ).toMatchObject({
+      routine: false,
+      icon: "tool",
+      label: "Saved a project note",
+      liveLabel: "Saving a project note",
+    });
+    expect(
+      activityStepFromWorkLogEntry(
+        entry({
+          itemType: "mcp_tool_call",
+          executionState: "running",
+          mcpCall: { server: "threadlines_room", tool: "thread_move" },
+        }),
+      ),
+    ).toMatchObject({ routine: false, label: "Moved the thread", liveLabel: "Moving the thread" });
+    expect(
+      activityStepFromWorkLogEntry(
+        entry({
+          itemType: "mcp_tool_call",
+          executionState: "running",
+          mcpCall: { server: "threadlines_room", tool: "alert_assistants" },
+        }),
+      ),
+    ).toMatchObject({
+      routine: true,
+      label: "Alerted your assistants",
+      liveLabel: "Alerting your assistants",
+    });
+  });
+
+  it("extracts browser_navigate URLs from JSON arguments as well as key=value previews", () => {
+    expect(
+      activityStepFromWorkLogEntry(
+        entry({
+          itemType: "mcp_tool_call",
+          executionState: "running",
+          detail: 'threadlines_browser · browser_navigate: {"url":"https://example.com/docs"}',
+        }),
+      ),
+    ).toMatchObject({
+      label: "Opened example.com/docs",
+      liveLabel: "Opening example.com/docs",
+    });
+  });
+
+  it("conjugates provider tool titles, swarm actions, and raw identifiers cleanly", () => {
+    const dyn = (toolTitle: string, detail?: string) =>
+      activityStepFromWorkLogEntry(
+        entry({
+          itemType: "dynamic_tool_call",
+          executionState: "running",
+          toolTitle,
+          ...(detail !== undefined ? { detail } : {}),
+        }),
+      );
+
+    expect(dyn("Update todos")).toMatchObject({
+      label: "Updated the plan",
+      liveLabel: "Updating the plan",
+    });
+    expect(dyn("List files", "apps/web")).toMatchObject({
+      label: "Listed web",
+      liveLabel: "Listing web",
+    });
+    expect(dyn("Find files", "*.tsx")).toMatchObject({
+      label: "Found files matching *.tsx",
+      liveLabel: "Finding files matching *.tsx",
+    });
+    expect(dyn("Read lints", "src/a.ts")).toMatchObject({
+      label: "Checked lint errors",
+      liveLabel: "Checking lint errors",
+    });
+    expect(dyn("Workflow")).toMatchObject({
+      routine: false,
+      label: "Ran a workflow",
+      liveLabel: "Running a workflow",
+    });
+    expect(dyn("Script")).toMatchObject({
+      routine: false,
+      label: "Ran a script",
+      liveLabel: "Running a script",
+    });
+    expect(dyn("Add swarm worker @reviewer")).toMatchObject({
+      label: "Added swarm worker @reviewer",
+      liveLabel: "Adding swarm worker @reviewer",
+    });
+    expect(dyn("Check swarm status")).toMatchObject({
+      label: "Checked swarm status",
+      liveLabel: "Checking swarm status",
+    });
+    expect(dyn("Post to swarm board")).toMatchObject({
+      label: "Posted to swarm board",
+      liveLabel: "Posting to swarm board",
+    });
+    expect(dyn("Wait for swarm board")).toMatchObject({
+      label: "Waited for swarm board",
+      liveLabel: "Waiting for swarm board",
+    });
+    expect(dyn("tool_call")).toMatchObject({
+      label: "Used a tool",
+      liveLabel: "Using a tool",
+    });
+    expect(dyn("manage_task")).toMatchObject({
+      label: "Managed task",
+      liveLabel: "Managing task",
+    });
+  });
+
+  it("formats third-party MCP tools with brand casing, prefix stripping, and verb conjugation", () => {
+    const mcp = (detail: string) =>
+      activityStepFromWorkLogEntry(
+        entry({ itemType: "mcp_tool_call", executionState: "running", detail }),
+      );
+
+    expect(mcp("github · github_list_issues: state=open")).toMatchObject({
+      routine: true,
+      label: "Listed issues in GitHub",
+      liveLabel: "Listing issues in GitHub",
+    });
+    expect(mcp("supabase-staging · execute_sql: query=select 1")).toMatchObject({
+      routine: false,
+      label: "Executed SQL in Supabase staging",
+      liveLabel: "Executing SQL in Supabase staging",
+    });
+    expect(mcp("postgres · query")).toMatchObject({
+      routine: true,
+      label: "Used Postgres: query",
+      liveLabel: "Using Postgres: query",
     });
   });
 
@@ -695,7 +1013,7 @@ describe("other steps", () => {
     expect(step).toMatchObject({
       routine: false,
       tone: "fail",
-      label: "Couldn't use Github: create issue",
+      label: "Couldn't create issue in GitHub",
     });
   });
 
@@ -955,7 +1273,7 @@ describe("agent transcripts", () => {
     expect(missing).toMatchObject({ routine: true, label: "Couldn't read gone.ts" });
     expect(issue).toMatchObject({
       tone: "fail",
-      label: "Couldn't use Github: create issue",
+      label: "Couldn't create issue in GitHub",
       note: "Bad credentials",
     });
   });
