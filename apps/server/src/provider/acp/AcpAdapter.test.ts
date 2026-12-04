@@ -49,7 +49,7 @@ import {
 } from "./AcpAdapter.ts";
 import { antigravitySupportsSystemPromptAppend } from "./AntigravityAcpSupport.ts";
 import { discoverAcpModels } from "./AcpProvider.ts";
-import { CURSOR_ACP_DESCRIPTOR } from "./CursorAcpSupport.ts";
+import { TEST_ACP_DESCRIPTOR as CURSOR_ACP_DESCRIPTOR } from "./TestAcpDescriptor.test-helper.ts";
 import { makeLaunchGate, withLaunchGateClosed } from "../managedRuntime/LaunchGate.ts";
 const decodeCursorSettings = Schema.decodeSync(CursorSettings);
 

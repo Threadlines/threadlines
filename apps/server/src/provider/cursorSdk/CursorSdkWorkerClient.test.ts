@@ -1,0 +1,486 @@
+import * as NodeFS from "node:fs/promises";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Scope from "effect/Scope";
+import * as Stream from "effect/Stream";
+import { afterEach, describe, expect, it } from "vitest";
+
+import { managedNodeReleaseFor } from "../managedRuntime/ManagedNode.ts";
+import type { CursorSdkWorkerEvent } from "./CursorSdkProtocol.ts";
+import type { CursorSdkInstalled, CursorSdkManagedRuntime } from "./CursorSdkRuntime.ts";
+import { makeCursorSdkWorkerClient } from "./CursorSdkWorkerClient.ts";
+
+const tempDirs: Array<string> = [];
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await NodeFS.mkdtemp(NodePath.join(NodeOS.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  await Promise.all(
+    tempDirs.splice(0).map((dir) => NodeFS.rm(dir, { recursive: true, force: true })),
+  );
+});
+
+const FAKE_SDK_MODULE = `
+import * as NodeFS from "node:fs/promises";
+import * as NodePath from "node:path";
+
+// Simulate @cursor/sdk noisy startup logging directly to stdout & console.log!
+process.stdout.write("NOISY_SDK_STDOUT_LINE\\n");
+console.log("NOISY_CONSOLE_LOG_LINE", { a: 1 });
+
+export class AuthenticationError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "AuthenticationError";
+    this.status = 401;
+  }
+}
+
+export class AgentNotFoundError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "AgentNotFoundError";
+    this.code = "agent_not_found";
+  }
+}
+
+export class FileCredentialStore {
+  constructor(filePath) {
+    this.filePath = filePath;
+  }
+  async load() {
+    try {
+      return JSON.parse(await NodeFS.readFile(this.filePath, "utf8"));
+    } catch {
+      return null;
+    }
+  }
+  async save(data) {
+    await NodeFS.mkdir(NodePath.dirname(this.filePath), { recursive: true, mode: 0o700 });
+    await NodeFS.writeFile(this.filePath, JSON.stringify(data), { encoding: "utf8", mode: 0o600 });
+  }
+  async clear() {
+    await NodeFS.rm(this.filePath, { force: true });
+  }
+}
+
+export const tempFs = () => ({ kind: "tempFs" });
+export const createInMemoryRunEventNotifier = () => ({ kind: "inMemory" });
+
+let prewarmCount = 0;
+let agentCounter = 0;
+let runCounter = 0;
+
+export const Cursor = {
+  configure: () => {},
+  me: async ({ apiKey }) => ({ userEmail: "dev@example.com", userId: 42, apiKeyName: apiKey }),
+  models: {
+    list: async () => [{ id: "default", displayName: "Auto", isDefault: true }],
+  },
+  auth: {
+    login: async ({ onLoginUrl, store, signal }) => {
+      onLoginUrl("https://cursor.com/loginDeepControl?code=test-123");
+      await new Promise((resolve, reject) => {
+        const t = setTimeout(resolve, 40);
+        signal?.addEventListener("abort", () => {
+          clearTimeout(t);
+          reject(new Error("Login aborted"));
+        });
+      });
+      await store.save({ apiKey: "stored-oauth-key", email: "oauth@example.com" });
+      return { email: "oauth@example.com", apiKeyExpiresAtMs: Date.now() + 60_000 };
+    },
+    logout: async ({ store }) => {
+      await store.clear();
+    },
+  },
+};
+
+export const Agent = {
+  disposeLocalStores: async () => {},
+};
+
+export async function createAgentPlatform({ localStore }) {
+  return {
+    prewarmLocalWorkspace: async (opts) => {
+      // Ignore internal empty-source preload from counting against repo prewarms.
+      if (opts?.local?.settingSources?.length > 0) {
+        prewarmCount += 1;
+      }
+      return async () => {};
+    },
+    resolveLocalModelSelection: async (sel) => sel,
+    createAgent: async (opts) => {
+      const agentId = "agent-" + (++agentCounter);
+      await localStore.agents.create({
+        agent: {
+          agentId,
+          cwd: opts.local?.cwd ?? "/tmp",
+          status: "idle",
+          latestCheckpoint: null,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        },
+      });
+      return makeAgentHandle(agentId, localStore, opts);
+    },
+    resumeAgent: async (agentId, opts) => {
+      const existing = await localStore.agents.get({ agentId });
+      if (!existing) throw new AgentNotFoundError("Missing " + agentId);
+      return makeAgentHandle(agentId, localStore, opts);
+    },
+  };
+}
+
+function makeAgentHandle(agentId, localStore, opts) {
+  let turnNumber = 0;
+  return {
+    agentId,
+    close: () => {},
+    [Symbol.asyncDispose]: async () => {},
+    summarize: async () => {
+      const runId = "run-summary-" + (++runCounter);
+      return {
+        id: runId,
+        async *stream() {
+          yield { type: "summary", summary: "Compacted summary" };
+        },
+        wait: async () => ({ id: runId, status: "finished", result: "Compacted summary" }),
+        cancel: async () => {},
+      };
+    },
+    send: async (message, sendOpts) => {
+      const text = typeof message === "string" ? message : message.text;
+      if (text === "TRIGGER_BENIGN_REJECTION") {
+        const err = new Error("write after end");
+        err.name = "WriteIterableClosedError";
+        Promise.reject(err);
+      }
+      if (text === "CRASH_WORKER") {
+        setTimeout(() => process.exit(42), 10);
+        return {
+          id: "run-crash",
+          async *stream() {
+            await new Promise(() => {});
+          },
+          wait: () => new Promise(() => {}),
+          cancel: async () => {},
+        };
+      }
+      const runId = "run-" + (++runCounter);
+      turnNumber += 1;
+      const agentDoc = await localStore.agents.get({ agentId });
+      const startCheckpointRef = agentDoc?.latestCheckpoint ?? null;
+      const nextCheckpoint = { schemaVersion: 1, rootBlobId: "blob-" + runId };
+      await localStore.checkpoints.create({
+        agentId,
+        blobId: nextCheckpoint.rootBlobId,
+        data: new Uint8Array([1, 2, 3, turnNumber]),
+      });
+      await localStore.runs.create({
+        run: {
+          runId,
+          agentId,
+          turnNumber,
+          status: "finished",
+          startCheckpointRef,
+          latestCheckpointRef: nextCheckpoint,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        },
+      });
+      await localStore.agents.update({
+        agent: {
+          ...agentDoc,
+          latestCheckpoint: nextCheckpoint,
+          updatedAt: Date.now(),
+        },
+      });
+
+      const reply =
+        "echo:" +
+        text +
+        "|prewarms=" +
+        prewarmCount +
+        "|mcp=" +
+        Object.keys(sendOpts?.mcpServers ?? {}).join(",") +
+        "|envKeys=" +
+        [process.env.CURSOR_API_KEY ?? "", process.env.GROK_BUILD_API_KEY ?? ""].join(":");
+      sendOpts?.onDelta?.({ update: { type: "text-delta", text: reply } });
+      return {
+        id: runId,
+        requestId: "req-" + runId,
+        steer: async (steerText) => (steerText === "too-late" ? "revert_to_followup" : "complete_delivered"),
+        async *stream() {
+          yield { type: "usage", usage: { inputTokens: 10, outputTokens: 5 } };
+        },
+        wait: async () => ({
+          id: runId,
+          status: "finished",
+          result: reply,
+          usage: { inputTokens: 10, outputTokens: 5 },
+        }),
+        cancel: async () => {},
+      };
+    },
+  };
+}
+`;
+
+function makeStubRuntime(sdkEntryPath: string): CursorSdkManagedRuntime {
+  const release =
+    managedNodeReleaseFor(process.platform, process.arch) ??
+    managedNodeReleaseFor("darwin", "arm64")!;
+  const installed: CursorSdkInstalled = {
+    version: "1.5.4",
+    releaseId: "0123456789abcdef",
+    payloadDir: NodePath.dirname(sdkEntryPath),
+    sdkEntryPath,
+    node: {
+      version: process.versions.node,
+      releaseId: "fedcba9876543210",
+      node: process.execPath,
+      npmCli: "/unused/npm-cli.js",
+      binDir: NodePath.dirname(process.execPath),
+    },
+    nodeRelease: release,
+  };
+  return {
+    installed: Effect.succeed("1.5.4"),
+    install: () => Effect.succeed("1.5.4"),
+    acquire: Effect.succeed(installed),
+    prune: Effect.void,
+    remove: Effect.void,
+  };
+}
+
+describe("CursorSdkWorkerClient (real Node worker + per-agent store)", () => {
+  it("survives SDK stdout noise and benign rejections, streams deltas, rewinds checkpoints, and cleans up disk state", async () => {
+    const tmp = await makeTempDir("cursor-worker-test-");
+    const sdkEntry = NodePath.join(tmp, "fake-sdk.mjs");
+    await NodeFS.writeFile(sdkEntry, FAKE_SDK_MODULE, "utf8");
+
+    const scope = await Effect.runPromise(Scope.make());
+    try {
+      const client = await Effect.runPromise(
+        makeCursorSdkWorkerClient({
+          stateDir: tmp,
+          instanceId: "cursor",
+          isDefaultInstance: true,
+          apiEndpoint: "",
+          environment: {
+            ...process.env,
+            CURSOR_API_KEY: "leaked-cursor-key",
+            GROK_BUILD_API_KEY: "leaked-grok-key",
+          },
+          instanceEnvApiKey: "test-key",
+          runtime: makeStubRuntime(sdkEntry),
+        }).pipe(Effect.provideService(Scope.Scope, scope)),
+      );
+
+      expect(await Effect.runPromise(client.isRunning)).toBe(false);
+      expect(await Effect.runPromise(client.pid)).toBeUndefined();
+
+      const pong = await Effect.runPromise(client.request("ping", {}));
+      expect(pong).toEqual({ ok: true, sdkVersion: "1.5.4" });
+      expect(await Effect.runPromise(client.isRunning)).toBe(true);
+      expect(typeof (await Effect.runPromise(client.pid))).toBe("number");
+
+      // Prewarm cache hit test
+      const pw1 = await Effect.runPromise(
+        client.request("workspace.prewarm", {
+          cwd: tmp,
+          autoReview: true,
+          sandboxEnabled: true,
+          hostMcpBridgeUrls: ["http://127.0.0.1:9999/mcp"],
+        }),
+      );
+      expect(pw1).toEqual({ warmed: true, cacheHit: false });
+      const pw2 = await Effect.runPromise(
+        client.request("workspace.prewarm", {
+          cwd: tmp,
+          autoReview: true,
+          sandboxEnabled: true,
+          hostMcpBridgeUrls: ["http://127.0.0.1:9999/mcp"],
+        }),
+      );
+      expect(pw2).toEqual({ warmed: true, cacheHit: true });
+
+      // Collect worker events while running 2 turns + benign rejection
+      const received: Array<CursorSdkWorkerEvent> = [];
+      const sub = await Effect.runPromise(
+        client.subscribeEvents.pipe(Effect.provideService(Scope.Scope, scope)),
+      );
+      await Effect.runPromise(
+        Stream.fromSubscription(sub).pipe(
+          Stream.runForEach((ev) => Effect.sync(() => void received.push(ev))),
+          Effect.forkIn(scope),
+        ),
+      );
+
+      const { agentId } = await Effect.runPromise(
+        client.request("agent.create", {
+          sessionKey: "thread-1",
+          cwd: tmp,
+          model: { id: "default" },
+          mode: "agent",
+          autoReview: true,
+          sandboxEnabled: true,
+        }),
+      );
+
+      const r1 = await Effect.runPromise(
+        client.request("agent.send", {
+          sessionKey: "thread-1",
+          text: "first turn",
+          mcpServers: { threadlines_browser: { type: "http", url: "http://127.0.0.1:9999/mcp" } },
+        }),
+      );
+      const r2 = await Effect.runPromise(
+        client.request("agent.send", {
+          sessionKey: "thread-1",
+          text: "TRIGGER_BENIGN_REJECTION",
+        }),
+      );
+
+      // Wait briefly for both run.completed events
+      await Effect.runPromise(Effect.sleep(Duration.millis(80)));
+      const completed = received.filter((e) => e.type === "run.completed");
+      expect(completed.length).toBeGreaterThanOrEqual(2);
+      expect(
+        received.some(
+          (e) =>
+            e.type === "run.delta" &&
+            e.update.type === "text-delta" &&
+            String(e.update.text).includes("mcp=threadlines_browser") &&
+            String(e.update.text).includes("envKeys=:"),
+        ),
+      ).toBe(true);
+
+      // Verify per-agent store created agent.json + runs.json + blobs on disk
+      const agentDir = NodePath.join(
+        tmp,
+        "provider-sessions",
+        "cursor",
+        "cursor",
+        encodeURIComponent(agentId),
+      );
+      const beforeAgent = JSON.parse(
+        await NodeFS.readFile(NodePath.join(agentDir, "agent.json"), "utf8"),
+      );
+      expect(beforeAgent.latestCheckpoint?.rootBlobId).toBe(`blob-${r2.runId}`);
+
+      // Rewind to r2 -> restores latestCheckpoint to r1's checkpoint and removes r2 from runs.json!
+      const rewind = await Effect.runPromise(
+        client.request("agent.rewind", {
+          sessionKey: "thread-1",
+          agentId,
+          targetRunId: r2.runId,
+        }),
+      );
+      expect(rewind).toEqual({ rolledBack: true, clearedAll: false });
+      const afterAgent = JSON.parse(
+        await NodeFS.readFile(NodePath.join(agentDir, "agent.json"), "utf8"),
+      );
+      expect(afterAgent.latestCheckpoint?.rootBlobId).toBe(`blob-${r1.runId}`);
+      const afterRuns = JSON.parse(
+        await NodeFS.readFile(NodePath.join(agentDir, "runs.json"), "utf8"),
+      );
+      expect(afterRuns.map((r: { runId: string }) => r.runId)).toEqual([r1.runId]);
+
+      // Throwaway textgen runs on ephemeral store without creating a folder in sessionsDir
+      const textGen = await Effect.runPromise(
+        client.request("textgen.run", { prompt: "Write a title", model: { id: "default" } }),
+      );
+      expect(textGen.text).toContain("echo:Write a title");
+
+      // Re-resume and close with deleteFromStore: true -> deletes agentDir from disk
+      const resumed = await Effect.runPromise(
+        client.request("agent.resume", {
+          sessionKey: "thread-1",
+          agentId,
+          cwd: tmp,
+          model: { id: "default" },
+          mode: "agent",
+          autoReview: true,
+          sandboxEnabled: true,
+        }),
+      );
+      expect(resumed).toEqual({ resumed: true, agentId });
+      await Effect.runPromise(
+        client.request("agent.close", { sessionKey: "thread-1", deleteFromStore: true }),
+      );
+      await expect(NodeFS.stat(agentDir)).rejects.toThrow();
+
+      // Unexpected worker crash emits worker.exited and transparently respawns on next request
+      await Effect.runPromise(
+        client.request("agent.create", {
+          sessionKey: "thread-crash",
+          cwd: tmp,
+          model: { id: "default" },
+          mode: "agent",
+          autoReview: true,
+          sandboxEnabled: true,
+        }),
+      );
+      await Effect.runPromise(
+        client.request("agent.send", { sessionKey: "thread-crash", text: "CRASH_WORKER" }),
+      );
+      await Effect.runPromise(Effect.sleep(Duration.millis(120)));
+      expect(received.some((e) => e.type === "worker.exited")).toBe(true);
+      expect(await Effect.runPromise(client.isRunning)).toBe(false);
+
+      // Next request respawns seamlessly
+      const respawned = await Effect.runPromise(client.request("ping", {}));
+      expect(respawned).toEqual({ ok: true, sdkVersion: "1.5.4" });
+    } finally {
+      await Effect.runPromise(Scope.close(scope, Exit.void));
+    }
+  });
+
+  it("refuses to send a stored credential to a different API endpoint after endpoint change", async () => {
+    const tmp = await makeTempDir("cursor-worker-endpoint-");
+    const sdkEntry = NodePath.join(tmp, "fake-sdk.mjs");
+    await NodeFS.writeFile(sdkEntry, FAKE_SDK_MODULE, "utf8");
+    const authDir = NodePath.join(tmp, "provider-auth", "cursor", "cursor");
+    await NodeFS.mkdir(authDir, { recursive: true });
+    await NodeFS.writeFile(
+      NodePath.join(authDir, "auth.json"),
+      JSON.stringify({
+        version: 1,
+        apiKey: "endpoint-a-secret",
+        backendUrl: "https://endpoint-a.example.com",
+        email: "a@example.com",
+        createdAtMs: Date.now(),
+      }),
+    );
+
+    const scope = await Effect.runPromise(Scope.make());
+    try {
+      const clientB = await Effect.runPromise(
+        makeCursorSdkWorkerClient({
+          stateDir: tmp,
+          instanceId: "cursor",
+          isDefaultInstance: false,
+          apiEndpoint: "https://endpoint-b.example.com",
+          environment: {},
+          runtime: makeStubRuntime(sdkEntry),
+        }).pipe(Effect.provideService(Scope.Scope, scope)),
+      );
+      const statusB = await Effect.runPromise(
+        clientB.request("auth.status", { fetchIdentity: true }),
+      );
+      expect(statusB.authenticated).toBe(false);
+    } finally {
+      await Effect.runPromise(Scope.close(scope, Exit.void));
+    }
+  });
+});

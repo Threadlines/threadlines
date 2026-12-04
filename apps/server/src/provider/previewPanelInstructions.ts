@@ -30,7 +30,14 @@ interface PreviewPanelRivals {
   readonly doNotUse: string;
 }
 
-export type PreviewPanelProvider = "claude" | "codex" | "opencode" | "muse" | "pi" | "antigravity";
+export type PreviewPanelProvider =
+  | "claude"
+  | "codex"
+  | "cursor"
+  | "opencode"
+  | "muse"
+  | "pi"
+  | "antigravity";
 
 const RIVALS: Record<PreviewPanelProvider, PreviewPanelRivals> = {
   claude: {
@@ -42,6 +49,11 @@ const RIVALS: Record<PreviewPanelProvider, PreviewPanelRivals> = {
     notThePanel: "Codex's own in-app browser",
     doNotUse:
       "Do not use the Browser plugin, the Chrome plugin, or any other browser automation for the user's panel.",
+  },
+  cursor: {
+    notThePanel: "Cursor's built-in browser",
+    doNotUse:
+      "Do not use Chrome, Playwright, or any other browser automation for the user's panel.",
   },
   opencode: {
     notThePanel: "OpenCode's own browser tool",

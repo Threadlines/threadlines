@@ -36,7 +36,6 @@ import {
   browserSignInLabel,
   buildClaudeAuthLoginCommand,
   buildCodexLoginCommand,
-  buildCursorLoginCommand,
   buildFxLoginCommand,
   buildMuseLoginCommand,
   buildOpenCodeLoginCommand,
@@ -712,6 +711,11 @@ function browserSignOutCopy(
             description: "Ends this Google sign-in for Antigravity on this computer.",
           }
         : null;
+    case CURSOR_DRIVER_KIND:
+      return {
+        command: "Sign out of Cursor",
+        description: "Ends this Cursor sign-in on this computer.",
+      };
     case GROK_DRIVER_KIND: {
       const setup = readGrokSignInSetup(instance);
       return setup.ownFolder && setup.method === "subscription"
@@ -1518,11 +1522,6 @@ export function ProviderInstanceCard({
         binaryPath: readProviderConfigString(instance.config, "binaryPath"),
         homePath: readProviderConfigString(instance.config, "homePath"),
         accountFolder: readProviderConfigString(instance.config, "accountFolder"),
-      });
-    }
-    if (driverKind === CURSOR_DRIVER_KIND) {
-      return buildCursorLoginCommand({
-        binaryPath: readProviderConfigString(instance.config, "binaryPath"),
       });
     }
     if (driverKind === FX_DRIVER_KIND) {

@@ -81,6 +81,7 @@ const makeCursorConfig = (overrides: Partial<CursorSettings>): CursorSettings =>
   enabled: false,
   binaryPath: "agent",
   apiEndpoint: "",
+  teamId: "",
   customModels: [],
   ...overrides,
 });
