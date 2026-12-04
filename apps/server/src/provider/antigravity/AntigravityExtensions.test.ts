@@ -164,7 +164,12 @@ describe("AntigravityExtensions", () => {
         serverName: "posthog",
       });
       assert.equal(oauthTarget.url, "https://mcp.posthog.com/mcp");
-      assert.equal(oauthTarget.authDir, antigravityProfileMcpRemoteAuthDir(profileDir));
+      // The profile can be reached through a link (macOS's /var is
+      // /private/var); the auth folder comes back with links resolved.
+      assert.equal(
+        oauthTarget.authDir,
+        antigravityProfileMcpRemoteAuthDir(await fs.realpath(profileDir)),
+      );
       assert.equal(oauthTarget.urlHash, mcpRemoteServerUrlHash("https://mcp.posthog.com/mcp"));
       const tokenDir = join(oauthTarget.authDir, "mcp-remote-v1");
       await fs.mkdir(tokenDir, { recursive: true });

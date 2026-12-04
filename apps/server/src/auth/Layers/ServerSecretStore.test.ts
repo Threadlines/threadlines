@@ -7,6 +7,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 import * as PlatformError from "effect/PlatformError";
+import * as TestClock from "effect/testing/TestClock";
 
 import { ServerConfig } from "../../config.ts";
 import { SecretStoreError, ServerSecretStore } from "../Services/ServerSecretStore.ts";
@@ -99,21 +100,60 @@ const makeRemoveFailureSecretStoreLayer = () =>
     Layer.provideMerge(RemoveFailureFileSystemLayer),
   );
 
-const ConcurrentReadMissFileSystemLayer = Layer.effect(
+/**
+ * Both creators miss the secret on their first read, so both write it. Bytes
+ * written straight into the secret's own name are held back until the other
+ * creator has read the secret again (or for 300 ms, when no such read comes):
+ * a store that lets the name exist before its bytes, and hands out what it
+ * reads there, gives that reader an empty secret every time.
+ */
+const concurrentReadMissFileSystem = Layer.effect(
   FileSystem.FileSystem,
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
     const readCountRef = yield* Ref.make(0);
     const readBarrier = yield* Deferred.make<void>();
+    const writeGate = yield* Deferred.make<void>();
+    const firstWriterRef = yield* Ref.make(true);
+    const isSecretFile = (path: string) => path.split(/[\\/]/).at(-1) === "session-signing-key.bin";
 
     return {
       ...fileSystem,
+      open: (path, options) =>
+        fileSystem.open(path, options).pipe(
+          Effect.flatMap((file) =>
+            isSecretFile(String(path))
+              ? Ref.getAndSet(firstWriterRef, false).pipe(
+                  Effect.map((first) =>
+                    first
+                      ? new Proxy(file, {
+                          get: (target, key) =>
+                            key === "writeAll"
+                              ? (buffer: Uint8Array) =>
+                                  // A real timer: these tests run on the test clock.
+                                  Effect.race(
+                                    Deferred.await(writeGate),
+                                    Effect.promise(
+                                      () =>
+                                        new Promise<void>((resolve) => setTimeout(resolve, 300)),
+                                    ),
+                                  ).pipe(Effect.andThen(target.writeAll(buffer)))
+                              : Reflect.get(target, key),
+                        })
+                      : file,
+                  ),
+                )
+              : Effect.succeed(file),
+          ),
+        ),
       readFile: (path) =>
-        String(path).endsWith("/session-signing-key.bin")
+        isSecretFile(String(path))
           ? Ref.updateAndGet(readCountRef, (count) => count + 1).pipe(
               Effect.flatMap((count) => {
                 if (count > 2) {
-                  return fileSystem.readFile(path);
+                  return fileSystem
+                    .readFile(path)
+                    .pipe(Effect.ensuring(Deferred.succeed(writeGate, void 0)));
                 }
                 return Effect.gen(function* () {
                   if (count === 2) {
@@ -137,13 +177,40 @@ const ConcurrentReadMissFileSystemLayer = Layer.effect(
           : fileSystem.readFile(path),
     } satisfies FileSystem.FileSystem;
   }),
-).pipe(Layer.provide(NodeServices.layer));
+);
+
+const ConcurrentReadMissFileSystemLayer = concurrentReadMissFileSystem.pipe(
+  Layer.provide(NodeServices.layer),
+);
 
 const makeConcurrentCreateSecretStoreLayer = () =>
   ServerSecretStoreLive.pipe(
-    Layer.provide(makeServerConfigLayer()),
+    Layer.provideMerge(makeServerConfigLayer()),
     Layer.provideMerge(ConcurrentReadMissFileSystemLayer),
   );
+
+/** A volume without hard links, such as exFAT: every `link` is refused. */
+const noHardLinksFileSystem = Layer.effect(
+  FileSystem.FileSystem,
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    return {
+      ...fileSystem,
+      link: (fromPath) =>
+        Effect.fail(
+          PlatformError.systemError({
+            _tag: "PermissionDenied",
+            module: "FileSystem",
+            method: "link",
+            pathOrDescriptor: fromPath,
+            description: "Hard links are not supported on this volume.",
+          }),
+        ),
+    } satisfies FileSystem.FileSystem;
+  }),
+);
+
+const NoHardLinksFileSystemLayer = noHardLinksFileSystem.pipe(Layer.provide(NodeServices.layer));
 
 it.layer(NodeServices.layer)("ServerSecretStoreLive", (it) => {
   it.effect("returns null when a secret file does not exist", () =>
@@ -183,7 +250,70 @@ it.layer(NodeServices.layer)("ServerSecretStoreLive", (it) => {
       expect(persisted).not.toBeNull();
       expect(Array.from(first)).toEqual(Array.from(persisted ?? new Uint8Array()));
       expect(Array.from(second)).toEqual(Array.from(persisted ?? new Uint8Array()));
+      expect(persisted?.length).toBe(32);
+      // The losing creator's temp copy is gone too.
+      const fileSystem = yield* FileSystem.FileSystem;
+      const config = yield* ServerConfig;
+      const entries = yield* fileSystem.readDirectory(config.secretsDir);
+      expect(entries.filter((entry) => entry.endsWith(".tmp"))).toEqual([]);
     }).pipe(Effect.provide(makeConcurrentCreateSecretStoreLayer())),
+  );
+
+  it.effect("creates the secret on a volume without hard links", () =>
+    Effect.gen(function* () {
+      const secretStore = yield* ServerSecretStore;
+      const created = yield* secretStore.getOrCreateRandom("session-signing-key", 32);
+      const persisted = yield* secretStore.get("session-signing-key");
+
+      expect(created.length).toBe(32);
+      expect(Array.from(persisted ?? new Uint8Array())).toEqual(Array.from(created));
+      const fileSystem = yield* FileSystem.FileSystem;
+      const config = yield* ServerConfig;
+      const entries = yield* fileSystem.readDirectory(config.secretsDir);
+      expect(entries.filter((entry) => entry.endsWith(".tmp"))).toEqual([]);
+    }).pipe(
+      Effect.provide(
+        ServerSecretStoreLive.pipe(
+          Layer.provideMerge(makeServerConfigLayer()),
+          Layer.provideMerge(NoHardLinksFileSystemLayer),
+        ),
+      ),
+    ),
+  );
+
+  it.effect("never hands out a partial secret when creators race without hard links", () =>
+    Effect.gen(function* () {
+      const secretStore = yield* ServerSecretStore;
+
+      // The live clock: a creator that finds the secret still filling waits
+      // between reads.
+      const [first, second] = yield* TestClock.withLive(
+        Effect.all(
+          [
+            secretStore.getOrCreateRandom("session-signing-key", 32),
+            secretStore.getOrCreateRandom("session-signing-key", 32),
+          ],
+          { concurrency: "unbounded" },
+        ),
+      );
+      const persisted = yield* secretStore.get("session-signing-key");
+
+      expect(persisted?.length).toBe(32);
+      expect(Array.from(first)).toEqual(Array.from(persisted ?? new Uint8Array()));
+      expect(Array.from(second)).toEqual(Array.from(persisted ?? new Uint8Array()));
+    }).pipe(
+      Effect.provide(
+        ServerSecretStoreLive.pipe(
+          Layer.provideMerge(makeServerConfigLayer()),
+          Layer.provideMerge(
+            concurrentReadMissFileSystem.pipe(
+              Layer.provide(noHardLinksFileSystem),
+              Layer.provide(NodeServices.layer),
+            ),
+          ),
+        ),
+      ),
+    ),
   );
 
   it.effect("removes a crashed write's leftover temp copy when it starts", () =>
@@ -193,12 +323,20 @@ it.layer(NodeServices.layer)("ServerSecretStoreLive", (it) => {
       yield* fileSystem.makeDirectory(config.secretsDir, { recursive: true });
       const leftover = `${config.secretsDir}/session-signing-key.bin.0c1d.tmp`;
       yield* fileSystem.writeFileString(leftover, "a plain copy");
+      const anHourAgo = new Date(Date.now() - 60 * 60 * 1000);
+      yield* fileSystem.utimes(leftover, anHourAgo, anHourAgo);
+      // A fresh one may be another server's write in progress: it stays.
+      const inProgress = `${config.secretsDir}/other-key.bin.5e6f.tmp`;
+      yield* fileSystem.writeFileString(inProgress, "being written");
 
+      // The store ages temp copies by the clock, which starts at 0 here.
+      yield* TestClock.setTime(Date.now());
       const secretStore = yield* Effect.service(ServerSecretStore).pipe(
         Effect.provide(ServerSecretStoreLive),
       );
 
       expect(yield* fileSystem.exists(leftover)).toBe(false);
+      expect(yield* fileSystem.exists(inProgress)).toBe(true);
       expect(yield* secretStore.list("")).toEqual([]);
     }).pipe(Effect.provide(Layer.merge(makeServerConfigLayer(), NodeServices.layer))),
   );

@@ -1,3 +1,4 @@
+import { realpathSync } from "node:fs";
 import * as NodeFs from "node:fs/promises";
 import * as NodePath from "node:path";
 
@@ -29,10 +30,28 @@ import {
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 import { makeStandbyWorktreePool, type StandbyWorktreePoolOptions } from "./StandbyWorktreePool.ts";
 
+/**
+ * Whether a path git listed is this checkout. The test server's home sits in
+ * the temp folder, which macOS reaches through /var -> /private/var, so a
+ * lease path and git's path can name one folder two ways.
+ */
+const isSameFolder = (listedPath: string, leasePath: string): boolean => {
+  const real = (target: string) => {
+    try {
+      return realpathSync(target);
+    } catch {
+      return target;
+    }
+  };
+  return real(listedPath) === real(leasePath);
+};
+
 const makeTmpDir = (prefix = "standby-pool-test-") =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
-    const directory = yield* fileSystem.makeTempDirectory({ prefix });
+    // The real path: macOS's temp folder sits behind the /var -> /private/var
+    // link, and git reports worktree paths with links resolved.
+    const directory = yield* fileSystem.realPath(yield* fileSystem.makeTempDirectory({ prefix }));
     yield* Effect.addFinalizer(() =>
       fileSystem.remove(directory, { recursive: true, force: true }).pipe(Effect.ignore),
     );
@@ -145,7 +164,7 @@ describe("StandbyWorktreePool", () => {
           excludeRealPaths: activePaths,
         });
         assert.equal(
-          cleanupListed.worktrees.some((wt) => wt.path === lease!.path),
+          cleanupListed.worktrees.some((wt) => isSameFolder(wt.path, lease!.path)),
           false,
         );
 
@@ -164,7 +183,7 @@ describe("StandbyWorktreePool", () => {
           Effect.provide(otherServerDriverLayer),
         );
         assert.equal(
-          otherServerPickup.worktrees.some((wt) => wt.path === lease!.path),
+          otherServerPickup.worktrees.some((wt) => isSameFolder(wt.path, lease!.path)),
           false,
         );
 
@@ -343,7 +362,7 @@ describe("StandbyWorktreePool", () => {
           // Folder and user edits MUST survive retirement, unlocked for Cleanup!
           yield* testCase.assertPreserved(lease!.path);
           const listed = yield* harness.driver.listWorktreeStatuses({ cwd: repoDir });
-          const entry = listed.worktrees.find((wt) => wt.path === lease!.path);
+          const entry = listed.worktrees.find((wt) => isSameFolder(wt.path, lease!.path));
           assert.isDefined(
             entry,
             `expected disowned entry visible in Cleanup for ${testCase.name}`,
@@ -391,7 +410,7 @@ describe("StandbyWorktreePool", () => {
         );
         assert.isTrue(exists);
         const listed = yield* harness.driver.listWorktreeStatuses({ cwd: repoDir });
-        const entry = listed.worktrees.find((wt) => wt.path === lease!.path);
+        const entry = listed.worktrees.find((wt) => isSameFolder(wt.path, lease!.path));
         assert.isDefined(entry?.lockReason);
 
         // Clean up after verifying.

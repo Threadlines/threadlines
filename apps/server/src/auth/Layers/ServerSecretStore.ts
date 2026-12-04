@@ -1,8 +1,10 @@
 import * as Crypto from "node:crypto";
 
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Predicate from "effect/Predicate";
 import * as PlatformError from "effect/PlatformError";
@@ -13,6 +15,12 @@ import {
   ServerSecretStore,
   type ServerSecretStoreShape,
 } from "../Services/ServerSecretStore.ts";
+
+/** Temp copies younger than this may belong to a write still in progress. */
+const LEFTOVER_TEMP_MIN_AGE_MS = 60_000;
+/** How often, and how far apart, a racing creator re-reads a secret still filling. */
+const CONCURRENT_READ_ATTEMPTS = 40;
+const CONCURRENT_READ_RETRY_MS = 50;
 
 export const makeServerSecretStore = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
@@ -30,19 +38,46 @@ export const makeServerSecretStore = Effect.gen(function* () {
     ),
   );
 
-  // A crash between `set`'s write and its rename leaves a plain copy behind
-  // under a temp name that `list` never shows: remove those before any write.
-  yield* fileSystem.readDirectory(serverConfig.secretsDir).pipe(
-    Effect.flatMap((entries) =>
-      Effect.forEach(
-        entries.filter((entry) => entry.endsWith(".tmp")),
-        (entry) => fileSystem.remove(path.join(serverConfig.secretsDir, entry)),
-        { discard: true },
-      ),
-    ),
+  // A crash between a write and its rename or link leaves a plain copy behind
+  // under a temp name that `list` never shows: remove those. Only ones older
+  // than a minute go, so a second server starting beside one still writing
+  // doesn't delete the copy it is about to put in place; a second pass a
+  // minute after start takes the ones that were too young the first time.
+  const sweepLeftoverTemps = Effect.gen(function* () {
+    const now = yield* Clock.currentTimeMillis;
+    const entries = yield* fileSystem.readDirectory(serverConfig.secretsDir);
+    yield* Effect.forEach(
+      entries.filter((entry) => entry.endsWith(".tmp")),
+      (entry) => {
+        const entryPath = path.join(serverConfig.secretsDir, entry);
+        return fileSystem.stat(entryPath).pipe(
+          Effect.flatMap((info) => {
+            const modified = Option.getOrUndefined(info.mtime)?.getTime();
+            return modified !== undefined && now - modified < LEFTOVER_TEMP_MIN_AGE_MS
+              ? Effect.void
+              : fileSystem.remove(entryPath);
+          }),
+          // One copy gone meanwhile (its writer finished) doesn't stop the rest.
+          Effect.catch((cause) =>
+            cause.reason._tag === "NotFound"
+              ? Effect.void
+              : Effect.logWarning("couldn't remove a leftover secret temp file", {
+                  entry,
+                  cause,
+                }),
+          ),
+        );
+      },
+      { discard: true },
+    );
+  }).pipe(
     Effect.catch((cause) =>
       Effect.logWarning("couldn't remove leftover secret temp files", { cause }),
     ),
+  );
+  yield* sweepLeftoverTemps;
+  yield* Effect.forkScoped(
+    Effect.sleep(LEFTOVER_TEMP_MIN_AGE_MS + 1_000).pipe(Effect.andThen(sweepLeftoverTemps)),
   );
 
   const resolveSecretPath = (name: string) => path.join(serverConfig.secretsDir, `${name}.bin`);
@@ -97,19 +132,52 @@ export const makeServerSecretStore = Effect.gen(function* () {
     );
   };
 
+  /**
+   * Writes a secret only if none exists yet. The bytes go to a temp copy
+   * first, which is then hard-linked under the real name: the link fails with
+   * AlreadyExists when another writer got there first, and a reader never sees
+   * the real name before its bytes are in it. Opening the real name with `wx`
+   * and writing after would let a racing creator read an empty secret.
+   */
   const create: ServerSecretStoreShape["set"] = (name, value) => {
     const secretPath = resolveSecretPath(name);
-    return Effect.scoped(
+    const tempPath = `${secretPath}.${Crypto.randomUUID()}.tmp`;
+    const writePrivate = (target: string) =>
       Effect.gen(function* () {
-        const file = yield* fileSystem.open(secretPath, {
-          flag: "wx",
-          mode: 0o600,
-        });
-        yield* file.writeAll(value);
-        yield* file.sync;
-        yield* fileSystem.chmod(secretPath, 0o600);
-      }),
-    ).pipe(
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const file = yield* fileSystem.open(target, { flag: "wx", mode: 0o600 });
+            yield* file.writeAll(value);
+            yield* file.sync;
+          }),
+        );
+        yield* fileSystem.chmod(target, 0o600);
+      });
+    return Effect.gen(function* () {
+      yield* writePrivate(tempPath);
+      yield* fileSystem.link(tempPath, secretPath).pipe(
+        // A volume without hard links (exFAT, some network shares) can't
+        // publish this way: write the real name directly, as before.
+        Effect.catch((cause) =>
+          cause.reason._tag === "AlreadyExists"
+            ? Effect.fail(cause)
+            : fileSystem
+                .remove(tempPath)
+                .pipe(Effect.ignore, Effect.andThen(writePrivate(secretPath))),
+        ),
+      );
+    }).pipe(
+      Effect.ensuring(
+        fileSystem
+          .remove(tempPath)
+          .pipe(
+            Effect.catch((cause) =>
+              cause.reason._tag === "NotFound"
+                ? Effect.void
+                : Effect.logWarning("couldn't remove a secret's temp copy", { name, cause }),
+            ),
+          ),
+      ),
       Effect.mapError(
         (cause) =>
           new SecretStoreError({
@@ -119,6 +187,24 @@ export const makeServerSecretStore = Effect.gen(function* () {
       ),
     );
   };
+
+  /**
+   * The secret another creator just wrote. A linked secret is whole as soon
+   * as its name exists; one written directly (a volume without hard links)
+   * can still be filling, so a short one is read again until it holds all its
+   * bytes, and never handed out partial.
+   */
+  const readConcurrentlyCreated = (name: string, bytes: number) =>
+    Effect.gen(function* () {
+      for (let attempt = 0; attempt < CONCURRENT_READ_ATTEMPTS; attempt += 1) {
+        const created = yield* get(name);
+        if (created !== null && created.length === bytes) return created;
+        yield* Effect.sleep(CONCURRENT_READ_RETRY_MS);
+      }
+      return yield* new SecretStoreError({
+        message: `Failed to read secret ${name} after concurrent creation.`,
+      });
+    });
 
   const getOrCreateRandom: ServerSecretStoreShape["getOrCreateRandom"] = (name, bytes) =>
     get(name).pipe(
@@ -132,17 +218,7 @@ export const makeServerSecretStore = Effect.gen(function* () {
           Effect.as(Uint8Array.from(generated)),
           Effect.catchTag("SecretStoreError", (error) =>
             isPlatformError(error.cause) && error.cause.reason._tag === "AlreadyExists"
-              ? get(name).pipe(
-                  Effect.flatMap((created) =>
-                    created !== null
-                      ? Effect.succeed(created)
-                      : Effect.fail(
-                          new SecretStoreError({
-                            message: `Failed to read secret ${name} after concurrent creation.`,
-                          }),
-                        ),
-                  ),
-                )
+              ? readConcurrentlyCreated(name, bytes)
               : Effect.fail(error),
           ),
         );

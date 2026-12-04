@@ -1502,6 +1502,36 @@ export function isCurrentProviderExtensionSkillPath(
   return findReportedExtensionSkillEntry(filePath, providerInstanceId) !== null;
 }
 
+/**
+ * The reported skill a read or delete names, matched by its exact path or,
+ * failing that, by the file it resolves to. Create returns the path it wrote,
+ * and the inventory can list the same file through a different spelling of a
+ * linked folder (macOS's /var is /private/var); both still name one reported
+ * skill, so the request is no wider than the inventory.
+ */
+const findReportedSkillEntryForRequest = (
+  filePath: string,
+  providerInstanceId?: ProviderInstanceId | string,
+) =>
+  Effect.gen(function* () {
+    const exact = findReportedExtensionSkillEntry(filePath, providerInstanceId);
+    if (exact !== null) return exact;
+    const fileSystem = yield* FileSystem.FileSystem;
+    const realPathOf = (target: string) =>
+      fileSystem.realPath(target).pipe(Effect.option, Effect.map(Option.getOrUndefined));
+    const requested = yield* realPathOf(filePath);
+    if (requested === undefined) return null;
+    const expectedInstance =
+      providerInstanceId !== undefined ? String(providerInstanceId) : undefined;
+    for (const entry of reportedExtensionPaths.values()) {
+      if (expectedInstance !== undefined && entry.instanceId !== expectedInstance) continue;
+      for (const [reportedPath, found] of entry.skillPaths) {
+        if ((yield* realPathOf(reportedPath)) === requested) return found;
+      }
+    }
+    return null;
+  });
+
 function recordProviderExtensionOperation(
   status: ProviderExtensionOperationStatusResult,
 ): ProviderExtensionOperationStatusResult {
@@ -5730,7 +5760,9 @@ export const deleteProviderExtensionSkill = Effect.fn(
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const skillPath = input.request.path;
-  if (!isCurrentProviderExtensionSkillPath(skillPath, input.request.providerInstanceId)) {
+  if (
+    (yield* findReportedSkillEntryForRequest(skillPath, input.request.providerInstanceId)) === null
+  ) {
     return yield* new ProviderExtensionsError({
       message: "Skill is not in the current provider extensions inventory.",
     });
@@ -5996,7 +6028,7 @@ export const readProviderExtensionSkill = Effect.fn(
       message: "Remote OpenCode skills cannot be read from this machine.",
     });
   }
-  const reportedEntry = findReportedExtensionSkillEntry(
+  const reportedEntry = yield* findReportedSkillEntryForRequest(
     input.request.path,
     input.request.providerInstanceId,
   );

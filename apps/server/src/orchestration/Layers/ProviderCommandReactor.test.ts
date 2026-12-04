@@ -3900,11 +3900,22 @@ describe("ProviderCommandReactor", () => {
       releaseStart = resolve;
     });
     const defaultStart = harness.startSession.getMockImplementation()!;
-    harness.startSession.mockImplementation((key: unknown, input: unknown) =>
-      key === participantSessionKey(threadId, astraId)
-        ? Effect.promise(() => startGate).pipe(Effect.andThen(defaultStart(key, input)))
-        : defaultStart(key, input),
-    );
+    // Set once the start for the stopped turn (astra's first) has finished.
+    let stoppedTurnStartDone = false;
+    let astraStarts = 0;
+    harness.startSession.mockImplementation((key: unknown, input: unknown) => {
+      if (key !== participantSessionKey(threadId, astraId)) return defaultStart(key, input);
+      astraStarts += 1;
+      const isStoppedTurnStart = astraStarts === 1;
+      return Effect.promise(() => startGate).pipe(
+        Effect.andThen(defaultStart(key, input)),
+        Effect.ensuring(
+          Effect.sync(() => {
+            if (isStoppedTurnStart) stoppedTurnStartDone = true;
+          }),
+        ),
+      );
+    });
 
     // The queued message for astra starts preparing astra's session...
     await settle(0, 0, "cmd-primary-done");
@@ -3936,16 +3947,27 @@ describe("ProviderCommandReactor", () => {
       createdAt: now,
     });
     releaseStart?.();
-    // The turn was prepared in its own fiber: wait until it is either sent or
-    // dropped, then check which.
-    const stoppedTurnSent = () =>
+    // The turn was prepared in its own fiber: wait until it is sent or
+    // dropped, then check which. A drop only records its error while it is
+    // still the thread's latest start; once "never mind" has started instead,
+    // that message going out after the stopped turn's own start finished is
+    // the sign the stopped one was passed over.
+    const sentMessage = (messageId: string) =>
       harness.sendTurn.mock.calls.some(
-        ([request]) => (request as { messageId?: string }).messageId === "queue-for-astra",
+        ([request]) => (request as { messageId?: string }).messageId === messageId,
       );
+    const stoppedTurnSent = () => sentMessage("queue-for-astra");
     await waitFor(async () => {
       const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
-      return stoppedTurnSent() || thread?.session?.lastError === "Stopped before the turn started.";
+      return (
+        stoppedTurnSent() ||
+        (stoppedTurnStartDone && sentMessage("after-stop")) ||
+        thread?.session?.lastError === "Stopped before the turn started."
+      );
     });
+    // The stopped turn's fiber may still be finishing: give it time to send
+    // before checking that it never does.
+    await Effect.runPromise(Effect.sleep("200 millis"));
     // The turn that was stopped is never sent, whatever came after.
     expect(stoppedTurnSent()).toBe(false);
   });
