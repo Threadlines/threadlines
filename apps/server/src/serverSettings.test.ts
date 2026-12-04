@@ -872,4 +872,320 @@ it.layer(NodeServices.layer)("server settings", (it) => {
       );
     }).pipe(Effect.provide(makeServerSettingsLayer())),
   );
+
+  it.effect(
+    "migrates legacy plaintext always-sensitive Grok and Muse keys into the secret store on unrelated Settings edits without data loss",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const tempDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "threadlines-sensitive-upgrade-",
+        });
+        const configLayer = ServerConfig.layerTest(process.cwd(), tempDir);
+        const makeServiceLayer = () => ServerSettingsLive.pipe(Layer.provideMerge(configLayer));
+
+        const grokId = ProviderInstanceId.make("grok");
+        const museId = ProviderInstanceId.make("muse");
+        const settingsPath = yield* Effect.map(ServerConfig, (config) => config.settingsPath).pipe(
+          Effect.provide(configLayer),
+        );
+        yield* fileSystem.makeDirectory(settingsPath.slice(0, settingsPath.lastIndexOf("/")), {
+          recursive: true,
+        });
+        yield* fileSystem.writeFileString(
+          settingsPath,
+          JSON.stringify({
+            providerInstances: {
+              grok: {
+                driver: "grok",
+                enabled: true,
+                environment: [
+                  { name: "xai_api_key", value: "xai-legacy-1", sensitive: false },
+                  { name: "GROK_CODE_XAI_API_KEY", value: "xai-legacy-2", sensitive: false },
+                ],
+                config: {},
+              },
+              muse: {
+                driver: "muse",
+                enabled: true,
+                environment: [{ name: "meta_api_key", value: "meta-legacy-1", sensitive: false }],
+                config: {},
+              },
+            },
+          }),
+        );
+
+        // Session 1: client reads redacted settings and saves an unrelated provider edit.
+        yield* Effect.gen(function* () {
+          const service = yield* ServerSettingsService;
+          yield* service.start;
+          const raw = yield* service.getSettings;
+          const clientView = redactServerSettingsForClient(raw);
+
+          assert.deepEqual(clientView.providerInstances[grokId]?.environment, [
+            { name: "xai_api_key", value: "", sensitive: true, valueRedacted: true },
+            { name: "GROK_CODE_XAI_API_KEY", value: "", sensitive: true, valueRedacted: true },
+          ]);
+          assert.deepEqual(clientView.providerInstances[museId]?.environment, [
+            { name: "meta_api_key", value: "", sensitive: true, valueRedacted: true },
+          ]);
+
+          yield* service.updateSettings({
+            providerInstances: {
+              ...clientView.providerInstances,
+              [grokId]: {
+                ...clientView.providerInstances[grokId]!,
+                displayName: "Work Grok",
+              },
+            },
+          });
+        }).pipe(Effect.provide(makeServiceLayer()));
+
+        // Plaintext keys must be gone from settings.json on disk.
+        const persistedJson = yield* fileSystem.readFileString(settingsPath);
+        assert.notInclude(persistedJson, "xai-legacy-1");
+        assert.notInclude(persistedJson, "xai-legacy-2");
+        assert.notInclude(persistedJson, "meta-legacy-1");
+
+        // Session 2 (fresh restart): provider runtimes still receive every original key.
+        yield* Effect.gen(function* () {
+          const service = yield* ServerSettingsService;
+          yield* service.start;
+          const reloaded = yield* service.getSettings;
+
+          assert.equal(
+            reloaded.providerInstances[grokId]?.environment?.find((v) => v.name === "xai_api_key")
+              ?.value,
+            "xai-legacy-1",
+          );
+          assert.equal(
+            reloaded.providerInstances[grokId]?.environment?.find(
+              (v) => v.name === "GROK_CODE_XAI_API_KEY",
+            )?.value,
+            "xai-legacy-2",
+          );
+          assert.equal(
+            reloaded.providerInstances[museId]?.environment?.find((v) => v.name === "meta_api_key")
+              ?.value,
+            "meta-legacy-1",
+          );
+        }).pipe(Effect.provide(makeServiceLayer()));
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "preserves always-sensitive secrets when unchecking Sensitive, renaming capitalization, or migrating duplicate legacy rows",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const tempDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "threadlines-sensitive-edges-",
+        });
+        const configLayer = ServerConfig.layerTest(process.cwd(), tempDir);
+        const makeServiceLayer = () => ServerSettingsLive.pipe(Layer.provideMerge(configLayer));
+
+        const museId = ProviderInstanceId.make("muse");
+        const grokId = ProviderInstanceId.make("grok");
+        const settingsPath = yield* Effect.map(ServerConfig, (config) => config.settingsPath).pipe(
+          Effect.provide(configLayer),
+        );
+        yield* fileSystem.makeDirectory(settingsPath.slice(0, settingsPath.lastIndexOf("/")), {
+          recursive: true,
+        });
+        yield* fileSystem.writeFileString(
+          settingsPath,
+          JSON.stringify({
+            providerInstances: {
+              muse: {
+                driver: "muse",
+                enabled: true,
+                environment: [
+                  { name: "meta_api_key", value: "meta-old", sensitive: false },
+                  { name: "meta_api_key", value: "meta-effective", sensitive: false },
+                ],
+                config: {},
+              },
+              grok: {
+                driver: "grok",
+                enabled: true,
+                environment: [{ name: "xai_api_key", value: "xai-stored", sensitive: false }],
+                config: {},
+              },
+            },
+          }),
+        );
+
+        // Session 1:
+        // - Muse duplicate legacy rows: rename casing `meta_api_key` -> `META_API_KEY` on save.
+        //   Must migrate the LAST (effective) row `meta-effective`, not `meta-old`.
+        // - Grok: migrate first, then uncheck Sensitive (`{ sensitive: false, value: "", valueRedacted: false }`),
+        //   then rename casing `xai_api_key` -> `XAI_API_KEY` after migration.
+        yield* Effect.gen(function* () {
+          const service = yield* ServerSettingsService;
+          yield* service.start;
+          const clientView = redactServerSettingsForClient(yield* service.getSettings);
+
+          // Step 1a: rename Muse casing directly from legacy plaintext (with duplicate rows),
+          // and round-trip Grok placeholder to migrate it into secretStore first.
+          yield* service.updateSettings({
+            providerInstances: {
+              ...clientView.providerInstances,
+              [museId]: {
+                ...clientView.providerInstances[museId]!,
+                environment: [
+                  { name: "META_API_KEY", value: "", sensitive: true, valueRedacted: true },
+                ],
+              },
+            },
+          });
+
+          // Step 1b: unchecking Sensitive on both saved keys must NOT erase them.
+          yield* service.updateSettings({
+            providerInstances: {
+              [museId]: {
+                ...clientView.providerInstances[museId]!,
+                environment: [
+                  { name: "META_API_KEY", value: "", sensitive: false, valueRedacted: false },
+                ],
+              },
+              [grokId]: {
+                ...clientView.providerInstances[grokId]!,
+                environment: [
+                  { name: "xai_api_key", value: "", sensitive: false, valueRedacted: false },
+                ],
+              },
+            },
+          });
+
+          // Step 1c: rename already-migrated Grok key `xai_api_key` -> `XAI_API_KEY`.
+          yield* service.updateSettings({
+            providerInstances: {
+              [museId]: {
+                ...clientView.providerInstances[museId]!,
+                environment: [
+                  { name: "META_API_KEY", value: "", sensitive: true, valueRedacted: true },
+                ],
+              },
+              [grokId]: {
+                ...clientView.providerInstances[grokId]!,
+                environment: [
+                  { name: "XAI_API_KEY", value: "", sensitive: true, valueRedacted: true },
+                ],
+              },
+            },
+          });
+        }).pipe(Effect.provide(makeServiceLayer()));
+
+        // Session 2 (fresh restart): both keys survive with their exact effective values.
+        yield* Effect.gen(function* () {
+          const service = yield* ServerSettingsService;
+          yield* service.start;
+          const reloaded = yield* service.getSettings;
+
+          assert.deepEqual(reloaded.providerInstances[museId]?.environment, [
+            { name: "META_API_KEY", value: "meta-effective", sensitive: true, valueRedacted: true },
+          ]);
+          assert.deepEqual(reloaded.providerInstances[grokId]?.environment, [
+            { name: "XAI_API_KEY", value: "xai-stored", sensitive: true, valueRedacted: true },
+          ]);
+        }).pipe(Effect.provide(makeServiceLayer()));
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "does not reactivate an earlier key superseded by an empty row and preserves pre-save bytes on same-save rename",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const tempDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "threadlines-sensitive-empty-override-",
+        });
+        const configLayer = ServerConfig.layerTest(process.cwd(), tempDir);
+        const makeServiceLayer = () => ServerSettingsLive.pipe(Layer.provideMerge(configLayer));
+
+        const museId = ProviderInstanceId.make("muse");
+        const grokId = ProviderInstanceId.make("grok");
+        const settingsPath = yield* Effect.map(ServerConfig, (config) => config.settingsPath).pipe(
+          Effect.provide(configLayer),
+        );
+        yield* fileSystem.makeDirectory(settingsPath.slice(0, settingsPath.lastIndexOf("/")), {
+          recursive: true,
+        });
+        yield* fileSystem.writeFileString(
+          settingsPath,
+          JSON.stringify({
+            providerInstances: {
+              muse: {
+                driver: "muse",
+                enabled: true,
+                environment: [
+                  { name: "META_API_KEY", value: "meta-cleared", sensitive: false },
+                  { name: "META_API_KEY", value: "", sensitive: false },
+                ],
+                config: {},
+              },
+              grok: {
+                driver: "grok",
+                enabled: true,
+                environment: [{ name: "xai_api_key", value: "xai-original", sensitive: false }],
+                config: {},
+              },
+            },
+          }),
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* ServerSettingsService;
+          yield* service.start;
+          const clientView = redactServerSettingsForClient(yield* service.getSettings);
+
+          // Unrelated save must NOT reactivate `meta-cleared` because the last row is empty.
+          // Also migrate Grok `xai_api_key` into secretStore first.
+          yield* service.updateSettings({
+            providerInstances: {
+              ...clientView.providerInstances,
+              [museId]: {
+                ...clientView.providerInstances[museId]!,
+                displayName: "Muse",
+              },
+            },
+          });
+
+          // Same-save overwrite of old spelling + renamed placeholder must keep `xai-original`
+          // on `XAI_API_KEY` rather than copying the replacement `xai-new` written earlier in the loop.
+          yield* service.updateSettings({
+            providerInstances: {
+              [grokId]: {
+                ...clientView.providerInstances[grokId]!,
+                environment: [
+                  { name: "xai_api_key", value: "xai-new", sensitive: true },
+                  { name: "XAI_API_KEY", value: "", sensitive: true, valueRedacted: true },
+                ],
+              },
+            },
+          });
+        }).pipe(Effect.provide(makeServiceLayer()));
+
+        yield* Effect.gen(function* () {
+          const service = yield* ServerSettingsService;
+          yield* service.start;
+          const reloaded = yield* service.getSettings;
+
+          const museValues = (reloaded.providerInstances[museId]?.environment ?? []).map(
+            (v) => v.value,
+          );
+          assert.notInclude(museValues, "meta-cleared");
+          assert.equal(
+            reloaded.providerInstances[grokId]?.environment?.find((v) => v.name === "xai_api_key")
+              ?.value,
+            "xai-new",
+          );
+          assert.equal(
+            reloaded.providerInstances[grokId]?.environment?.find((v) => v.name === "XAI_API_KEY")
+              ?.value,
+            "xai-original",
+          );
+        }).pipe(Effect.provide(makeServiceLayer()));
+      }).pipe(Effect.scoped),
+  );
 });

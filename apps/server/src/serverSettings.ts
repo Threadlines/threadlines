@@ -253,15 +253,20 @@ function redactProviderEnvironmentVariable(
   };
 }
 
+const ALWAYS_SENSITIVE_GROK_ENV_NAMES = new Set(["XAI_API_KEY", "GROK_CODE_XAI_API_KEY"]);
+const ALWAYS_SENSITIVE_MUSE_ENV_NAMES = new Set(["META_API_KEY"]);
+
 /**
  * Variables that always hold credentials for their driver: stored in the
  * secret store and redacted for clients whatever a client sent, so a write
  * that forgets `sensitive` can't put a key in settings or send it back.
  */
 function isAlwaysSensitive(driver: string, name: string): boolean {
+  const normalized = name.trim().toUpperCase();
   return (
     (driver === "antigravity" && isAntigravityKeyEnvName(name)) ||
-    (driver === "grok" && name === "XAI_API_KEY") ||
+    (driver === "grok" && ALWAYS_SENSITIVE_GROK_ENV_NAMES.has(normalized)) ||
+    (driver === "muse" && ALWAYS_SENSITIVE_MUSE_ENV_NAMES.has(normalized)) ||
     (driver === "pi" && isPiKeyEnvName(name))
   );
 }
@@ -760,12 +765,41 @@ const makeServerSettings = Effect.gen(function* () {
       };
       const removals: Array<{ readonly secretName: string; readonly label: string }> = [];
 
+      // Snapshot pre-save stored secret bytes for any current sensitive variables
+      // before the write loop modifies secretStore, so same-save renames never
+      // read back a value overwritten earlier in the same update.
+      const priorSecretBytes = new Map<string, Uint8Array>();
+      for (const [instanceId, rawInstance] of Object.entries(current.providerInstances)) {
+        for (const variable of rawInstance.environment ?? []) {
+          if (!variable.valueRedacted) continue;
+          const secretName = providerEnvironmentSecretName({ instanceId, name: variable.name });
+          if (priorSecretBytes.has(secretName)) continue;
+          const bytes = yield* secretStore
+            .get(secretName)
+            .pipe(
+              Effect.mapError((cause) =>
+                toSettingsError(
+                  `failed to read existing environment secret ${variable.name}`,
+                  cause,
+                ),
+              ),
+            );
+          if (bytes !== null) {
+            priorSecretBytes.set(secretName, bytes);
+          }
+        }
+      }
+
       const nextSecretKeys = new Set<string>();
       for (const [instanceId, rawInstance] of Object.entries(next.providerInstances)) {
         const instance = withEnforcedSensitivity(rawInstance);
-        if (!instance.environment) continue;
+        if (!instance.environment || !rawInstance.environment) continue;
+        const driver = String(rawInstance.driver);
+        const currentEnv =
+          current.providerInstances[ProviderInstanceId.make(instanceId)]?.environment ?? [];
         const environment: ProviderInstanceEnvironmentVariable[] = [];
-        for (const variable of instance.environment) {
+        for (const [index, variable] of instance.environment.entries()) {
+          const rawVariable = rawInstance.environment[index] ?? variable;
           const secretName = providerEnvironmentSecretName({ instanceId, name: variable.name });
           if (!variable.sensitive) {
             removals.push({ secretName, label: variable.name });
@@ -773,8 +807,33 @@ const makeServerSettings = Effect.gen(function* () {
             continue;
           }
 
+          const alwaysSensitive = isAlwaysSensitive(driver, variable.name);
+          const normalizedName = variable.name.trim().toUpperCase();
+          // Find the true last (effective) row matching this variable without
+          // skipping over an explicit empty override row.
+          const lastMatching = currentEnv.findLast((candidate) =>
+            alwaysSensitive
+              ? candidate.name.trim().toUpperCase() === normalizedName
+              : candidate.name === variable.name,
+          );
+          const existingSource =
+            lastMatching !== undefined &&
+            (lastMatching.valueRedacted === true || lastMatching.value.length > 0)
+              ? lastMatching
+              : undefined;
+
+          // Unchecking "Sensitive" in Settings on an always-sensitive key sends
+          // `{ sensitive: false, value: "", valueRedacted: false }`; preserve the
+          // existing secret rather than treating that checkbox toggle as a clear.
+          const attemptedUncheckSensitive =
+            alwaysSensitive &&
+            !rawVariable.sensitive &&
+            rawVariable.value.length === 0 &&
+            existingSource !== undefined;
+          const preserveExisting = variable.valueRedacted === true || attemptedUncheckSensitive;
+
           nextSecretKeys.add(secretName);
-          if (!variable.valueRedacted) {
+          if (!preserveExisting) {
             if (variable.value.length > 0) {
               yield* secretStore
                 .set(secretName, textEncoder.encode(variable.value))
@@ -793,7 +852,47 @@ const makeServerSettings = Effect.gen(function* () {
             continue;
           }
 
-          environment.push(redactProviderEnvironmentVariable(variable));
+          if (
+            existingSource !== undefined &&
+            !existingSource.valueRedacted &&
+            existingSource.value.length > 0
+          ) {
+            // Upgrade path: migrate the effective (last) legacy plaintext value
+            // into the secret store when the client round-trips a placeholder.
+            yield* secretStore
+              .set(secretName, textEncoder.encode(existingSource.value))
+              .pipe(
+                Effect.mapError((cause) =>
+                  toSettingsError(`failed to migrate environment secret ${variable.name}`, cause),
+                ),
+              );
+          } else if (
+            existingSource !== undefined &&
+            existingSource.valueRedacted === true &&
+            existingSource.name !== variable.name
+          ) {
+            // Casing rename (e.g. `meta_api_key` -> `META_API_KEY`): copy the
+            // pre-save stored bytes to the new secret key before stale cleanup.
+            const previousBytes = priorSecretBytes.get(
+              providerEnvironmentSecretName({ instanceId, name: existingSource.name }),
+            );
+            if (previousBytes !== undefined) {
+              yield* secretStore
+                .set(secretName, previousBytes)
+                .pipe(
+                  Effect.mapError((cause) =>
+                    toSettingsError(
+                      `failed to copy renamed environment secret ${variable.name}`,
+                      cause,
+                    ),
+                  ),
+                );
+            }
+          }
+
+          environment.push(
+            redactProviderEnvironmentVariable({ ...variable, value: "", valueRedacted: true }),
+          );
         }
         providerInstances[instanceId] = {
           ...instance,

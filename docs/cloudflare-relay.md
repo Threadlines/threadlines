@@ -119,7 +119,7 @@ Object or count against the allowance.
 
 ## Event task hooks
 
-Event tasks (docs/design/event-tasks.md) start when another service sends a
+Event tasks start when another service sends a
 webhook. The relay gives each one a public address and holds what arrives
 until the computer takes it.
 

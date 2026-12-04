@@ -75,7 +75,7 @@ const spawnAndCollectOutput = Effect.fnUntraced(function* (command: ChildProcess
 
 export const createOxlintRuleHarness = (
   ruleName: string,
-  options?: { readonly extension?: "ts" | "tsx" },
+  options?: { readonly extension?: "ts" | "tsx"; readonly filename?: string },
 ): RuleHarness => {
   const extension = options?.extension ?? "ts";
   const [pluginName, shortRuleName] = ruleName.split("/");
@@ -88,7 +88,10 @@ export const createOxlintRuleHarness = (
     const path = yield* Path.Path;
     const fixtureDir = yield* fs.makeTempDirectoryScoped({ prefix: "threadlines-oxlint-" });
     const configPath = path.join(fixtureDir, ".oxlintrc.json");
-    const sourcePath = path.join(fixtureDir, `fixture.${extension}`);
+    const sourcePath = options?.filename
+      ? path.join(fixtureDir, options.filename)
+      : path.join(fixtureDir, `fixture.${extension}`);
+    yield* fs.makeDirectory(path.dirname(sourcePath), { recursive: true });
     const repoRoot = path.join(import.meta.dirname, "..", "..");
     const pluginRoot = path.join(repoRoot, "oxlint-plugin-threadlines");
     const oxlintBin = path.join(pluginRoot, "node_modules", "oxlint", "bin", "oxlint");

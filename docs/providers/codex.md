@@ -128,7 +128,7 @@ chat's cached context, so most of it is cheap cached input, but it does count to
 usage. Threadlines only asks:
 
 - after a turn you started from the app, not one a task, another thread or another agent started
-- while no usage limit is 90% used
+- while no usage limit is 100% used
 - while `Codex suggestions` in `Settings -> Threads` is on (it is by default)
 
 Sending another message cancels a suggestion still being made. Suggestions don't show in Threadlines'
