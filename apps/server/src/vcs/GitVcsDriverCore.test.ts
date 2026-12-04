@@ -1461,6 +1461,62 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
         }),
     );
 
+    it.effect(
+      "branchExists excludes symbolic refs and findWorktreeByBranch reports matching and locked checkouts",
+      () =>
+        Effect.gen(function* () {
+          const cwd = yield* makeTmpDir();
+          const { initialBranch } = yield* initRepoWithCommit(cwd);
+          const pathService = yield* Path.Path;
+          const worktreePath = pathService.join(yield* makeTmpDir("git-worktrees-"), "lookup");
+          const driver = yield* GitVcsDriver.GitVcsDriver;
+
+          assert.equal(
+            yield* driver.branchExists({ cwd, branchName: "threadlines/nonexistent" }),
+            false,
+          );
+          assert.equal(yield* driver.branchExists({ cwd, branchName: initialBranch }), true);
+
+          // Symbolic local branch alias must not be treated as a concrete local branch.
+          yield* git(cwd, [
+            "symbolic-ref",
+            "refs/heads/threadlines/alias",
+            `refs/heads/${initialBranch}`,
+          ]);
+          assert.equal(yield* driver.branchExists({ cwd, branchName: "threadlines/alias" }), false);
+
+          // Packed local branches still resolve as present.
+          yield* git(cwd, ["branch", "threadlines/packed", "HEAD"]);
+          yield* git(cwd, ["pack-refs", "--all"]);
+          assert.equal(yield* driver.branchExists({ cwd, branchName: "threadlines/packed" }), true);
+          assert.equal(
+            yield* driver.branchExists({ cwd, branchName: "threadlines/still-missing" }),
+            false,
+          );
+
+          // findWorktreeByBranch returns null when absent, and preserves lockReason when present.
+          assert.equal(
+            yield* driver.findWorktreeByBranch({ cwd, branchName: "feature/lookup" }),
+            null,
+          );
+          const created = yield* driver.createWorktree({
+            cwd,
+            path: worktreePath,
+            refName: initialBranch,
+            newRefName: "feature/lookup",
+          });
+          const found = yield* driver.findWorktreeByBranch({ cwd, branchName: "feature/lookup" });
+          assert.isNotNull(found);
+          assert.equal(found?.branch, "feature/lookup");
+          assert.equal(found?.lockReason, undefined);
+
+          yield* git(cwd, ["worktree", "lock", "--reason", "pinned", created.worktree.path]);
+          const locked = yield* driver.findWorktreeByBranch({ cwd, branchName: "feature/lookup" });
+          assert.equal(locked?.branch, "feature/lookup");
+          assert.equal(locked?.lockReason, "pinned");
+        }),
+    );
+
     // A worktree whose folder was deleted out-of-band leaves its registration
     // behind, and `git worktree add` refuses to reuse the path. Recreating at
     // the same path is the recovery flow for a thread whose checkout was

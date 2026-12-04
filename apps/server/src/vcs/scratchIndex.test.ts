@@ -825,4 +825,114 @@ describe("makeScratchIndexes", () => {
         expect(commands.some((args) => args[0] === "ls-files")).toBe(true);
       }).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  it.effect(
+    "skips speculative git status on cold checkouts when root or nested .gitattributes makes .git/index seeding ineligible",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const repo = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "threadlines-scratch-skip-status-",
+        });
+        const isolatedGitEnv: NodeJS.ProcessEnv = {
+          GIT_CONFIG_NOSYSTEM: "1",
+          GIT_CONFIG_GLOBAL: path.join(repo, ".empty-global-gitconfig"),
+          GIT_ATTR_NOSYSTEM: "1",
+        };
+        const run = (args: ReadonlyArray<string>, extraEnv?: NodeJS.ProcessEnv) =>
+          execFileSync("git", args, {
+            cwd: repo,
+            encoding: "utf8",
+            env: { ...process.env, ...isolatedGitEnv, ...extraEnv },
+          });
+        run(["init", "-q"]);
+        run(["config", "user.name", "Test"]);
+        run(["config", "user.email", "test@example.test"]);
+        yield* fileSystem.writeFileString(
+          path.join(repo, ".gitattributes"),
+          "* text=auto eol=lf\n",
+        );
+        yield* fileSystem.writeFileString(path.join(repo, "a.txt"), "hello\n");
+        run(["add", "-A"]);
+        run(["commit", "-qm", "root gitattributes"]);
+
+        const commands: Array<ReadonlyArray<string>> = [];
+        const git: ScratchIndexGit<TestFailure> = (args, env, options) =>
+          Effect.try({
+            try: () => {
+              commands.push(args);
+              const result = spawnSync("git", args, {
+                cwd: repo,
+                env: { ...process.env, ...isolatedGitEnv, ...env },
+                encoding: "utf8",
+                ...(options?.stdin !== undefined ? { input: options.stdin } : {}),
+              });
+              if (result.status !== 0 && options?.allowNonZeroExit !== true) {
+                throw new Error(`git ${args.join(" ")} exited ${result.status}: ${result.stderr}`);
+              }
+              return {
+                stdout: result.stdout,
+                ...(result.status !== null ? { exitCode: result.status } : {}),
+              };
+            },
+            catch: (error) => new TestFailure({ message: String(error) }),
+          });
+        const coldTree = () => {
+          const env = { GIT_INDEX_FILE: path.join(repo, ".git", "cold-skip-status-index") };
+          run(["read-tree", "HEAD"], env);
+          run(["add", "-A", "--", "."], env);
+          return run(["write-tree"], env).trim();
+        };
+        const clearCaches = Effect.gen(function* () {
+          const names = yield* fileSystem.readDirectory(path.join(repo, ".git"));
+          for (const name of names) {
+            if (name.startsWith("t3-scratch-index-cache-")) {
+              yield* fileSystem.remove(path.join(repo, ".git", name), { force: true });
+            }
+          }
+        });
+
+        const { withScratchIndex } = yield* makeScratchIndexes;
+
+        // Root .gitattributes skips speculative `git status` on cold build while matching coldTree().
+        commands.length = 0;
+        const rootAttrTree = yield* withScratchIndex({
+          cwd: repo,
+          purpose: "checkpoint",
+          tree: "HEAD",
+          treeIsHead: true,
+          git,
+          stageCheckout: true,
+          onCleanTree: (treeOid) => Effect.succeed(treeOid),
+          use: (env) => git(["write-tree"], env).pipe(Effect.map((r) => r.stdout.trim())),
+        });
+        expect(rootAttrTree).toBe(coldTree());
+        expect(commands.some((args) => args.includes("status"))).toBe(false);
+
+        // Nested .gitattributes (no root .gitattributes) also skips speculative `git status`.
+        yield* fileSystem.remove(path.join(repo, ".gitattributes"));
+        yield* fileSystem.makeDirectory(path.join(repo, "sub"), { recursive: true });
+        yield* fileSystem.writeFileString(
+          path.join(repo, "sub", ".gitattributes"),
+          "*.txt text eol=lf\n",
+        );
+        run(["add", "-A"]);
+        run(["commit", "-qm", "nested gitattributes"]);
+        yield* clearCaches;
+
+        commands.length = 0;
+        const nestedAttrTree = yield* withScratchIndex({
+          cwd: repo,
+          purpose: "checkpoint",
+          tree: "HEAD",
+          treeIsHead: true,
+          git,
+          stageCheckout: true,
+          onCleanTree: (treeOid) => Effect.succeed(treeOid),
+          use: (env) => git(["write-tree"], env).pipe(Effect.map((r) => r.stdout.trim())),
+        });
+        expect(nestedAttrTree).toBe(coldTree());
+        expect(commands.some((args) => args.includes("status"))).toBe(false);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
 });

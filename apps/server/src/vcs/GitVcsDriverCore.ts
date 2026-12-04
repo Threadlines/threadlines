@@ -41,6 +41,7 @@ import { compactTraceAttributes } from "@threadlines/shared/observability";
 import { decodeJsonResult } from "@threadlines/shared/schemaJson";
 import { gitCommandDuration, gitCommandsTotal, withMetrics } from "../observability/Metrics.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
+import { makeGitFastRefs } from "./gitFastRefs.ts";
 import { makeScratchIndexes } from "./scratchIndex.ts";
 import { resolveGitLaunch, spawnGitWithFallback } from "./gitLaunch.ts";
 import { parseGitConfigList, type GitConfigSnapshot } from "./gitConfigSnapshot.ts";
@@ -1193,6 +1194,7 @@ const collectOutput = Effect.fnUntraced(function* <E>(
 export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const fastRefs = yield* makeGitFastRefs;
   const scratchIndexes = yield* makeScratchIndexes;
   const commandSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const { worktreesDir } = yield* ServerConfig;
@@ -4265,6 +4267,42 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     },
   );
 
+  const findWorktreeByBranch: GitVcsDriver.GitVcsDriverShape["findWorktreeByBranch"] = Effect.fn(
+    "findWorktreeByBranch",
+  )(function* (input) {
+    if (yield* fastRefs.noWorktreeOnBranchFast(input.cwd, input.branchName)) {
+      return null;
+    }
+    const entries = yield* listWorktrees({ cwd: input.cwd });
+    return entries.find((entry) => entry.branch === input.branchName) ?? null;
+  });
+
+  const hasLocalBranch: GitVcsDriver.GitVcsDriverShape["branchExists"] = Effect.fn("branchExists")(
+    function* (input) {
+      if (yield* fastRefs.branchNotPresentFast(input.cwd, input.branchName)) {
+        return false;
+      }
+      const expectedRef = `refs/heads/${input.branchName}`;
+      const result = yield* executeGit(
+        "GitVcsDriver.branchExists",
+        input.cwd,
+        ["for-each-ref", "--format=%(refname)%09%(symref)", expectedRef],
+        {
+          allowNonZeroExit: true,
+          timeoutMs: 5_000,
+        },
+      );
+      if (result.exitCode !== 0) {
+        return false;
+      }
+      return result.stdout.split("\n").some((line) => {
+        if (line.length === 0) return false;
+        const [fullRefName, symbolicTarget] = line.split("\t");
+        return fullRefName === expectedRef && !symbolicTarget;
+      });
+    },
+  );
+
   /**
    * Absolute path of the repository's main checkout, derived from the shared
    * git directory. Null when it cannot be determined (bare repositories), in
@@ -5307,15 +5345,30 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     };
     // What's here already, so a failed add takes back only what it made. Anything
     // that can't be read counts as already here.
-    const folderExisted = yield* fileSystem
-      .exists(worktreePath)
-      .pipe(Effect.catch(() => Effect.succeed(true)));
-    const branchWasFree =
-      input.newRefName !== undefined &&
-      !(yield* branchExists(input.cwd, input.newRefName).pipe(
-        Effect.catch(() => Effect.succeed(true)),
-      ));
-    const madeBranchFrom = branchWasFree ? yield* resolveCommit(input.cwd, input.refName) : null;
+    const branchFreeCheck =
+      input.newRefName === undefined
+        ? Effect.succeed(false)
+        : fastRefs.branchNotPresentFast(input.cwd, input.newRefName).pipe(
+            Effect.flatMap((notPresent) =>
+              notPresent
+                ? Effect.succeed(true)
+                : branchExists(input.cwd, input.newRefName!).pipe(
+                    Effect.map((exists) => !exists),
+                    Effect.catch(() => Effect.succeed(false)),
+                  ),
+            ),
+          );
+    const [folderExisted, branchWasFree, resolvedStartCommit] = yield* Effect.all(
+      [
+        fileSystem.exists(worktreePath).pipe(Effect.catch(() => Effect.succeed(true))),
+        branchFreeCheck,
+        input.newRefName !== undefined
+          ? resolveCommit(input.cwd, input.refName)
+          : Effect.succeed<string | null>(null),
+      ],
+      { concurrency: "unbounded" },
+    );
+    const madeBranchFrom = branchWasFree ? resolvedStartCommit : null;
     yield* executeGit("GitVcsDriver.createWorktree", input.cwd, args, addOptions).pipe(
       Effect.catchIf(
         // A worktree whose folder was deleted out-of-band leaves its
@@ -5359,6 +5412,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
 
     const verifyCreatedWorktreeBranch = Effect.fn("GitVcsDriver.createWorktree.verifyBranch")(
       function* () {
+        if (yield* fastRefs.verifyWorktreeHeadBranchFast(worktreePath, targetBranch)) {
+          return;
+        }
         let actualRef = yield* readCreatedWorktreeHead();
         if (actualRef === expectedRef) {
           return;
@@ -5401,32 +5457,37 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     };
   });
 
-  const WORKTREE_BASE_PREFETCH_TTL_MS = 10_000;
+  // Measured from fetch start and kept strictly below `AGENT_WARM_UP_RENEW_MS`
+  // (60 s) so a slow fetch never suppresses the 60 s typing renewal while still
+  // covering normal 15-55 s prompt entry.
+  const WORKTREE_BASE_PREFETCH_TTL_MS = 55_000;
   const prefetchedBaseFetches = new Map<
     string,
     | { readonly kind: "in_flight"; readonly done: Deferred.Deferred<void> }
-    | { readonly kind: "ready"; readonly completedAtMs: number }
+    | { readonly kind: "ready"; readonly startedAtMs: number }
   >();
 
   const resolveWorktreeBaseUpstream = (cwd: string, branch: string) =>
     Effect.gen(function* () {
-      const upstreamRef = (yield* runGitStdout(
-        "GitVcsDriver.resolveFreshWorktreeBase.upstream",
-        cwd,
-        ["rev-parse", "--abbrev-ref", "--symbolic-full-name", `${branch}@{upstream}`],
-        true,
-      )).trim();
+      const [upstreamRaw, remoteNames] = yield* Effect.all(
+        [
+          runGitStdout(
+            "GitVcsDriver.resolveFreshWorktreeBase.upstream",
+            cwd,
+            ["rev-parse", "--abbrev-ref", "--symbolic-full-name", `${branch}@{upstream}`],
+            true,
+          ),
+          runGitStdout("GitVcsDriver.resolveFreshWorktreeBase.remotes", cwd, ["remote"]).pipe(
+            Effect.map(parseRemoteNames),
+            Effect.catch(() => Effect.succeed<ReadonlyArray<string>>([])),
+          ),
+        ],
+        { concurrency: 2 },
+      );
+      const upstreamRef = upstreamRaw.trim();
       if (upstreamRef.length === 0 || upstreamRef.includes("@{upstream}")) {
         return null;
       }
-      const remoteNames = yield* runGitStdout(
-        "GitVcsDriver.resolveFreshWorktreeBase.remotes",
-        cwd,
-        ["remote"],
-      ).pipe(
-        Effect.map(parseRemoteNames),
-        Effect.catch(() => Effect.succeed<ReadonlyArray<string>>([])),
-      );
       const remoteName = remoteNames.find((name) => upstreamRef.startsWith(`${name}/`));
       if (!remoteName) {
         return null;
@@ -5473,12 +5534,12 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       if (upstream === null) {
         return;
       }
-      const nowMs = yield* Clock.currentTimeMillis;
+      const startedAtMs = yield* Clock.currentTimeMillis;
       const existing = prefetchedBaseFetches.get(upstream.fetchKey);
       if (
         existing !== undefined &&
         (existing.kind === "in_flight" ||
-          nowMs - existing.completedAtMs < WORKTREE_BASE_PREFETCH_TTL_MS)
+          startedAtMs - existing.startedAtMs < WORKTREE_BASE_PREFETCH_TTL_MS)
       ) {
         return;
       }
@@ -5490,16 +5551,12 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         remoteBranch: upstream.remoteBranch,
       }).pipe(
         Effect.andThen(
-          Clock.currentTimeMillis.pipe(
-            Effect.tap((completedAtMs) =>
-              Effect.sync(() => {
-                const current = prefetchedBaseFetches.get(upstream.fetchKey);
-                if (current?.kind === "in_flight" && current.done === done) {
-                  prefetchedBaseFetches.set(upstream.fetchKey, { kind: "ready", completedAtMs });
-                }
-              }),
-            ),
-          ),
+          Effect.sync(() => {
+            const current = prefetchedBaseFetches.get(upstream.fetchKey);
+            if (current?.kind === "in_flight" && current.done === done) {
+              prefetchedBaseFetches.set(upstream.fetchKey, { kind: "ready", startedAtMs });
+            }
+          }),
         ),
         Effect.catch(() =>
           Effect.sync(() => {
@@ -5539,7 +5596,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         }
       } else if (
         prefetched?.kind === "ready" &&
-        nowMs - prefetched.completedAtMs <= WORKTREE_BASE_PREFETCH_TTL_MS
+        nowMs - prefetched.startedAtMs <= WORKTREE_BASE_PREFETCH_TTL_MS
       ) {
         prefetchedBaseFetches.delete(fetchKey);
         usedPrefetch = true;
@@ -6195,7 +6252,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     readConfigValue,
     readConfigSnapshot,
     listRefs,
+    branchExists: hasLocalBranch,
     listWorktrees,
+    findWorktreeByBranch,
     listWorktreeStatuses,
     commitGraph,
     commitDetails,
