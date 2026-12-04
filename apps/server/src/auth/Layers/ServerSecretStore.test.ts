@@ -11,7 +11,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import { ServerConfig } from "../../config.ts";
 import { SecretStoreError, ServerSecretStore } from "../Services/ServerSecretStore.ts";
-import { ServerSecretStoreLive } from "./ServerSecretStore.ts";
+import { makeServerSecretStoreWith, ServerSecretStoreLive } from "./ServerSecretStore.ts";
 
 const makeServerConfigLayer = () =>
   ServerConfig.layerTest(process.cwd(), { prefix: "t3-secret-store-test-" });
@@ -314,6 +314,37 @@ it.layer(NodeServices.layer)("ServerSecretStoreLive", (it) => {
         ),
       ),
     ),
+  );
+
+  it.effect("limits the secrets folder to this user on Windows, and still runs when it can't", () =>
+    Effect.gen(function* () {
+      const config = yield* ServerConfig;
+      for (const restrictedOk of [true, false]) {
+        const restrictCalls: Array<string> = [];
+        const secretStore = yield* makeServerSecretStoreWith({
+          platform: "win32",
+          restrictFolder: async (folder) => {
+            restrictCalls.push(folder);
+            return restrictedOk;
+          },
+        }).pipe(Effect.scoped);
+
+        expect(restrictCalls).toEqual([config.secretsDir]);
+        const created = yield* secretStore.getOrCreateRandom(`windows-key-${restrictedOk}`, 16);
+        expect(created.length).toBe(16);
+      }
+
+      // Elsewhere chmod does the job and no ACL is set.
+      const otherCalls: Array<string> = [];
+      yield* makeServerSecretStoreWith({
+        platform: "linux",
+        restrictFolder: async (folder) => {
+          otherCalls.push(folder);
+          return true;
+        },
+      }).pipe(Effect.scoped);
+      expect(otherCalls).toEqual([]);
+    }).pipe(Effect.provide(Layer.merge(makeServerConfigLayer(), NodeServices.layer))),
   );
 
   it.effect("removes a crashed write's leftover temp copy when it starts", () =>
