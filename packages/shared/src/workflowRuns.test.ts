@@ -36,6 +36,14 @@ describe("composerForTypedMessage", () => {
     expect(send("fix this", "fix this\n<terminal>ULTRACODE=1</terminal>")).toBe("plain");
     expect(send("fix this", "fix this")).toBe("typed");
   });
+
+  it("sends a message with no words the user wrote as plain", () => {
+    const send = (typedText: string, sentText: string) =>
+      composerForTypedMessage({ typedText, sentText, plain: false });
+    // An attachment sent with an empty box goes out with a stand-in prompt.
+    expect(send("", "Please look at the attached files.")).toBe("plain");
+    expect(send("  \n", "<terminal_context>\nyes\n</terminal_context>")).toBe("plain");
+  });
 });
 
 describe("formatWorkflowProgress", () => {
