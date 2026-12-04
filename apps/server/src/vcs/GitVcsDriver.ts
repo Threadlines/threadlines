@@ -73,6 +73,9 @@ import * as VcsProcess from "./VcsProcess.ts";
  */
 export const GIT_ADDING_LOCK_REASON = "initializing";
 
+/** Prefix of Git worktree lock reasons placed on standby pool checkouts. */
+export const STANDBY_WORKTREE_LOCK_PREFIX = "threadlines-standby:";
+
 export interface ExecuteGitInput {
   readonly operation: string;
   readonly cwd: string;
@@ -133,6 +136,16 @@ export interface GitRemoteStatusDetails {
 export interface GitWorktreeBaseRef {
   readonly refName: string;
   readonly isRemote: boolean;
+}
+
+/** `GitWorktreeBaseRef` paired with its resolved commit SHA when available. */
+export interface GitWorktreeBaseCommitRef extends GitWorktreeBaseRef {
+  readonly commitSha: string | null;
+}
+
+export interface GitListWorktreeStatusesInput extends VcsListWorktreesInput {
+  /** Canonical real paths to omit (e.g. active standby checkouts owned by this server). */
+  readonly excludeRealPaths?: ReadonlySet<string>;
 }
 
 export interface GitRemoteStatusOptions {
@@ -335,7 +348,7 @@ export interface GitVcsDriverShape {
    * checkouts, not thousands.
    */
   readonly listWorktreeStatuses: (
-    input: VcsListWorktreesInput,
+    input: GitListWorktreeStatusesInput,
   ) => Effect.Effect<VcsListWorktreesResult, GitCommandError>;
   readonly commitGraph: (
     input: VcsCommitGraphInput,
@@ -383,7 +396,24 @@ export interface GitVcsDriverShape {
   readonly resolveFreshWorktreeBase: (input: {
     readonly cwd: string;
     readonly branch: string;
+    readonly consumePrefetch?: boolean;
   }) => Effect.Effect<GitWorktreeBaseRef, GitCommandError>;
+  /**
+   * Same as `resolveFreshWorktreeBase`, also returning the resolved commit SHA
+   * without an extra git call when the base ref was already read.
+   */
+  readonly resolveFreshWorktreeBaseCommit?: (input: {
+    readonly cwd: string;
+    readonly branch: string;
+    readonly consumePrefetch?: boolean;
+  }) => Effect.Effect<GitWorktreeBaseCommitRef, GitCommandError>;
+  /** Resolve an arbitrary git ref to its full commit SHA, or `null` if invalid/missing. */
+  readonly resolveCommitSha?: (input: {
+    readonly cwd: string;
+    readonly ref: string;
+  }) => Effect.Effect<string | null, GitCommandError>;
+  /** Drop cached `listRefs` entries for `cwd` after out-of-band branch creation. */
+  readonly invalidateListRefsCache?: (cwd: string) => Effect.Effect<void>;
   /**
    * Best-effort background `git fetch` for the upstream of `branch` so an
    * upcoming `resolveFreshWorktreeBase` skips the network round-trip while

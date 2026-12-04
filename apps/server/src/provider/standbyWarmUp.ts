@@ -42,6 +42,10 @@ interface InFlightStandby {
   cancelled: boolean;
 }
 
+export interface StandbyDiscardOptions {
+  readonly awaitInterrupt?: boolean;
+}
+
 export interface StandbyRegistry<A> {
   /**
    * Pre-warms or renews a thread-scoped standby for `sessionKey` +
@@ -78,13 +82,22 @@ export interface StandbyRegistry<A> {
   ) => Effect.Effect<StandbyHandle<A> | undefined>;
 
   /** Closes and removes any ready or in-flight thread-scoped standby for `sessionKey`. */
-  readonly discard: (sessionKey: string) => Effect.Effect<void>;
+  readonly discard: (sessionKey: string, options?: StandbyDiscardOptions) => Effect.Effect<void>;
 
   /** Closes and removes any ready or in-flight pool standby for `poolKey`. */
-  readonly discardPool: (poolKey: string) => Effect.Effect<void>;
+  readonly discardPool: (poolKey: string, options?: StandbyDiscardOptions) => Effect.Effect<void>;
 
   /** Closes and removes all ready and in-flight pool standbys. */
   readonly discardAllPools: Effect.Effect<void>;
+
+  /** Closes and removes all ready and in-flight pool standbys, awaiting in-flight interruption. */
+  readonly discardAllPoolsAwaiting: Effect.Effect<void>;
+
+  /** Closes and removes ready and in-flight pool standbys whose `poolKey` matches `predicate`. */
+  readonly discardPoolsMatching: (
+    predicate: (poolKey: string) => boolean,
+    options?: StandbyDiscardOptions,
+  ) => Effect.Effect<void>;
 
   /** Closes all ready and in-flight standbys (thread-scoped and pooled). */
   readonly closeAll: Effect.Effect<void>;
@@ -149,12 +162,12 @@ export const makeStandbyRegistry = <A>(options?: {
       );
     };
 
-    const discardSlot = (slotKey: string) =>
+    const discardSlot = (slotKey: string, options?: StandbyDiscardOptions) =>
       Effect.gen(function* () {
         const pending = inFlight.get(slotKey);
         if (pending !== undefined) {
           inFlight.delete(slotKey);
-          yield* cancelPending(pending, false);
+          yield* cancelPending(pending, options?.awaitInterrupt === true);
         }
         const existing = ready.get(slotKey);
         if (existing !== undefined) {
@@ -163,25 +176,50 @@ export const makeStandbyRegistry = <A>(options?: {
         }
       });
 
-    const discard: StandbyRegistry<A>["discard"] = (sessionKey) =>
-      discardSlot(threadSlotKey(sessionKey));
+    const discard: StandbyRegistry<A>["discard"] = (sessionKey, options) =>
+      discardSlot(threadSlotKey(sessionKey), options);
 
-    const discardPool: StandbyRegistry<A>["discardPool"] = (poolKey) =>
-      discardSlot(poolSlotKey(poolKey));
+    const discardPool: StandbyRegistry<A>["discardPool"] = (poolKey, options) =>
+      discardSlot(poolSlotKey(poolKey), options);
 
-    const discardAllPools: Effect.Effect<void> = Effect.gen(function* () {
-      const poolKeys = new Set<string>();
-      for (const key of inFlight.keys()) {
-        if (key.startsWith("p:")) poolKeys.add(key);
-      }
-      for (const key of ready.keys()) {
-        if (key.startsWith("p:")) poolKeys.add(key);
-      }
-      yield* Effect.forEach(Array.from(poolKeys), discardSlot, {
-        concurrency: "unbounded",
-        discard: true,
+    const discardAllPoolsWithOptions = (options?: StandbyDiscardOptions): Effect.Effect<void> =>
+      Effect.gen(function* () {
+        const poolKeys = new Set<string>();
+        for (const key of inFlight.keys()) {
+          if (key.startsWith("p:")) poolKeys.add(key);
+        }
+        for (const key of ready.keys()) {
+          if (key.startsWith("p:")) poolKeys.add(key);
+        }
+        yield* Effect.forEach(Array.from(poolKeys), (slotKey) => discardSlot(slotKey, options), {
+          concurrency: "unbounded",
+          discard: true,
+        });
       });
+
+    const discardAllPools: Effect.Effect<void> = discardAllPoolsWithOptions();
+    const discardAllPoolsAwaiting: Effect.Effect<void> = discardAllPoolsWithOptions({
+      awaitInterrupt: true,
     });
+
+    const discardPoolsMatching: StandbyRegistry<A>["discardPoolsMatching"] = (predicate, options) =>
+      Effect.gen(function* () {
+        const matchingSlots = new Set<string>();
+        for (const key of inFlight.keys()) {
+          if (key.startsWith("p:") && predicate(key.slice(2))) matchingSlots.add(key);
+        }
+        for (const key of ready.keys()) {
+          if (key.startsWith("p:") && predicate(key.slice(2))) matchingSlots.add(key);
+        }
+        yield* Effect.forEach(
+          Array.from(matchingSlots),
+          (slotKey) => discardSlot(slotKey, options),
+          {
+            concurrency: "unbounded",
+            discard: true,
+          },
+        );
+      });
 
     const closeAll: Effect.Effect<void> = Effect.gen(function* () {
       const pendingList = Array.from(inFlight.values());
@@ -372,6 +410,8 @@ export const makeStandbyRegistry = <A>(options?: {
       discard,
       discardPool,
       discardAllPools,
+      discardAllPoolsAwaiting,
+      discardPoolsMatching,
       closeAll,
     } satisfies StandbyRegistry<A>;
   });

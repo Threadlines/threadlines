@@ -313,6 +313,17 @@ describe("CursorSdkWorkerClient (real Node worker + per-agent store)", () => {
         }),
       );
       expect(pw2).toEqual({ warmed: true, cacheHit: true });
+      const released = await Effect.runPromise(client.request("workspace.release", { cwd: tmp }));
+      expect(released).toEqual({ released: 1 });
+      const pw3 = await Effect.runPromise(
+        client.request("workspace.prewarm", {
+          cwd: tmp,
+          autoReview: true,
+          sandboxEnabled: true,
+          hostMcpBridgeUrls: ["http://127.0.0.1:9999/mcp"],
+        }),
+      );
+      expect(pw3).toEqual({ warmed: true, cacheHit: false });
 
       // Collect worker events while running 2 turns + benign rejection
       const received: Array<CursorSdkWorkerEvent> = [];

@@ -176,6 +176,10 @@ export interface CursorSdkRequestMap {
     readonly params: CursorSdkWorkspacePrewarmParams;
     readonly result: { readonly warmed: boolean; readonly cacheHit?: boolean };
   };
+  readonly "workspace.release": {
+    readonly params: { readonly cwd: string };
+    readonly result: { readonly released: number };
+  };
   readonly "agent.create": {
     readonly params: CursorSdkAgentCreateParams;
     readonly result: { readonly agentId: string };

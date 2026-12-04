@@ -9,6 +9,9 @@
  *
  * @module ProviderServiceLive
  */
+import * as NodeFs from "node:fs/promises";
+import * as NodePath from "node:path";
+
 import { SecretScrubber } from "../../secrets/SecretScrubber.ts";
 import {
   EventId,
@@ -558,15 +561,25 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
     lastSignalAtMs: number;
   };
   const activeStandbys = new Map<string, ActiveStandbyEntry>();
+  const canonicalCwd = (cwd: string | undefined): Effect.Effect<string | undefined> => {
+    const trimmed = cwd?.trim();
+    if (!trimmed) return Effect.succeed(undefined);
+    return Effect.promise(() =>
+      NodeFs.realpath(trimmed).catch(() => NodePath.resolve(trimmed)),
+    ).pipe(
+      Effect.map((resolved) => (process.platform === "win32" ? resolved.toLowerCase() : resolved)),
+    );
+  };
   const evictStandbyEntry = (
     slotKey: string,
     entry: { readonly instanceId: ProviderInstanceId; readonly discardKey: ThreadId | "pool" },
+    options?: { readonly awaitInterrupt?: boolean },
   ) =>
     Effect.gen(function* () {
       activeStandbys.delete(slotKey);
       const adapterOption = yield* registry.getByInstance(entry.instanceId).pipe(Effect.option);
       if (Option.isSome(adapterOption) && adapterOption.value.discardStandby !== undefined) {
-        yield* adapterOption.value.discardStandby(entry.discardKey).pipe(Effect.ignore);
+        yield* adapterOption.value.discardStandby(entry.discardKey, options).pipe(Effect.ignore);
       }
     });
   const pruneExpiredStandbys = (nowMs: number) =>
@@ -2073,7 +2086,11 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
       if (!instanceInfo?.enabled) {
         return;
       }
-      if (earlySessions.isBlocked(input.providerInstanceId, input.cwd)) {
+      if (
+        earlySessions.isBlocked(input.providerInstanceId, input.cwd) ||
+        (input.projectCwd !== undefined &&
+          earlySessions.isBlocked(input.providerInstanceId, input.projectCwd))
+      ) {
         return;
       }
       if (input.poolOnly !== true && earlySessions.waiting(threadId) !== undefined) {
@@ -2114,7 +2131,11 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
               threadId,
               providerInstanceId: input.providerInstanceId,
             });
-      if (earlySessions.isBlocked(input.providerInstanceId, input.cwd)) {
+      if (
+        earlySessions.isBlocked(input.providerInstanceId, input.cwd) ||
+        (input.projectCwd !== undefined &&
+          earlySessions.isBlocked(input.providerInstanceId, input.projectCwd))
+      ) {
         return;
       }
       if (input.poolOnly !== true && earlySessions.waiting(threadId) !== undefined) {
@@ -2157,6 +2178,68 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         }
       }
       yield* warmUpAdapterStandby(warmInput);
+    }).pipe(Effect.ignoreCause({ log: false }));
+
+  const discardStandbysForCwd: NonNullable<ProviderServiceShape["discardStandbysForCwd"]> = (
+    cwd,
+    options,
+  ) =>
+    Effect.gen(function* () {
+      const targetCanonical = yield* canonicalCwd(cwd);
+      if (targetCanonical === undefined) {
+        return;
+      }
+      const keepThreadId = options?.keepThreadId;
+      const toEvict: Array<readonly [string, ActiveStandbyEntry]> = [];
+      const snapshot = Array.from(activeStandbys.entries());
+      for (const [slotKey, entry] of snapshot) {
+        if (entry.poolScope === "process") {
+          continue;
+        }
+        const entryCanonical = yield* canonicalCwd(entry.cwd);
+        if (entryCanonical !== targetCanonical) {
+          continue;
+        }
+        if (keepThreadId !== undefined) {
+          if (entry.poolScope === "cwd") {
+            continue;
+          }
+          const matchesClaimant =
+            sessionKeyThreadId(slotKey as ThreadId) === keepThreadId ||
+            (entry.warmedByThreadId !== undefined &&
+              sessionKeyThreadId(entry.warmedByThreadId) === keepThreadId);
+          if (matchesClaimant) {
+            continue;
+          }
+        }
+        toEvict.push([slotKey, entry] as const);
+      }
+      yield* Effect.forEach(
+        toEvict,
+        ([slotKey, entry]) => evictStandbyEntry(slotKey, entry, { awaitInterrupt: true }),
+        { concurrency: "unbounded", discard: true },
+      );
+      // When retiring/deleting a folder (not claiming it), release any
+      // per-directory caches and watchers (Cursor SDK prewarm leases, OpenCode
+      // directory catalogs) across all registered adapters.
+      if (keepThreadId === undefined) {
+        const instanceIds = yield* registry
+          .listInstances()
+          .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<ProviderInstanceId>));
+        yield* Effect.forEach(
+          instanceIds,
+          (instanceId) =>
+            registry.getByInstance(instanceId).pipe(
+              Effect.flatMap((adapter) =>
+                adapter.releaseCwdCache !== undefined
+                  ? adapter.releaseCwdCache(cwd).pipe(Effect.ignore)
+                  : Effect.void,
+              ),
+              Effect.ignore,
+            ),
+          { concurrency: "unbounded", discard: true },
+        );
+      }
     }).pipe(Effect.ignoreCause({ log: false }));
 
   const adoptEarlySession: ProviderServiceShape["adoptEarlySession"] = (threadId) =>
@@ -5236,6 +5319,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
     startSession,
     startEarlySession,
     warmUpStandby,
+    discardStandbysForCwd,
     adoptEarlySession,
     isEarlySession,
     earlyStartInFlight,

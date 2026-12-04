@@ -266,7 +266,17 @@ export interface ProviderAdapterShape<TError> {
    * Optional eviction hook for `ProviderService`'s server-wide standby budget:
    * discards one thread-scoped standby or all pooled standbys on this adapter.
    */
-  readonly discardStandby?: (key: ThreadId | "pool") => Effect.Effect<void>;
+  readonly discardStandby?: (
+    key: ThreadId | "pool",
+    options?: { readonly awaitInterrupt?: boolean },
+  ) => Effect.Effect<void>;
+
+  /**
+   * Optional teardown hook to release any per-directory cached state or file
+   * watchers (e.g. Cursor SDK prewarm leases or OpenCode directory catalogs)
+   * before an ephemeral standby worktree directory is retired and deleted.
+   */
+  readonly releaseCwdCache?: (cwd: string) => Effect.Effect<void>;
 
   /**
    * Standby pool sharing scope for process-holding adapters that implement

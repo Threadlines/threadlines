@@ -1222,6 +1222,11 @@ describe("MuseAdapter", () => {
           interactionMode: "default",
         });
         expect(relative.hosts).toHaveLength(2);
+
+        // releaseCwdCache closes the relative-binary pooled host still sitting ready for repoA.
+        expect(yield* relative.hosts[0]!.closed).toBe(false);
+        yield* relative.adapter.releaseCwdCache!(repoA);
+        expect(yield* relative.hosts[0]!.closed).toBe(true);
       }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 });

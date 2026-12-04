@@ -5077,8 +5077,12 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     },
     startSession,
     warmUpStandby,
-    discardStandby: (key) =>
-      key === "pool" ? standbyRuntimes.discardAllPools : standbyRuntimes.discard(key),
+    discardStandby: (key, options) =>
+      key === "pool"
+        ? options?.awaitInterrupt === true
+          ? standbyRuntimes.discardAllPoolsAwaiting
+          : standbyRuntimes.discardAllPools
+        : standbyRuntimes.discard(key, options),
     listExternalThreads,
     readExternalThread,
     sendTurn,

@@ -75,6 +75,8 @@ import { ContinueAtResetSweeperLive } from "./orchestration/Layers/ContinueAtRes
 import { PullRequestAutomationWatcherLive } from "./orchestration/Layers/PullRequestAutomationWatcher.ts";
 import { ThreadPullRequestLinkerLive } from "./orchestration/Layers/ThreadPullRequestLinker.ts";
 import { ThreadBootstrapLive } from "./orchestration/Layers/ThreadBootstrap.ts";
+import { StandbyWorktreeRepositoryLive } from "./persistence/Layers/StandbyWorktrees.ts";
+import { StandbyWorktreePoolLive } from "./vcs/StandbyWorktreePool.ts";
 import { CheckpointDiffQueryLive } from "./checkpointing/Layers/CheckpointDiffQuery.ts";
 import { ProjectMediaLive } from "./media/ProjectMedia.ts";
 import { CheckpointRevertLive } from "./checkpointing/Layers/CheckpointRevert.ts";
@@ -660,14 +662,22 @@ const ProviderRuntimeLayerLive = Layer.mergeAll(
   ContinueAtResetSweeperLive.pipe(Layer.provide(SystemWakeLayerLive)),
 ).pipe(Layer.provideMerge(ProviderLayerLive), Layer.provideMerge(OrchestrationLayerLive));
 
+const StandbyWorktreeLayerLive = StandbyWorktreePoolLive.pipe(
+  Layer.provide(StandbyWorktreeRepositoryLive),
+);
+
+const CoreBootstrapAndCheckpointLayerLive = Layer.mergeAll(
+  CheckpointingLayerLive,
+  ThreadBootstrapLive,
+  ThreadCpuUsage.layer,
+).pipe(Layer.provideMerge(StandbyWorktreeLayerLive));
+
 const RuntimeCoreDependenciesLive = ReactorLayerLive.pipe(
   // Core Services. ThreadBootstrap sets threads up: the reactor starts child
   // threads with it, and the WebSocket routes run first-send bootstraps
   // through the same instance. CPU by thread (Settings > Diagnostics) needs
   // the providers' and the terminals' processes, so it sits above both.
-  Layer.provideMerge(
-    Layer.mergeAll(CheckpointingLayerLive, ThreadBootstrapLive, ThreadCpuUsage.layer),
-  ),
+  Layer.provideMerge(CoreBootstrapAndCheckpointLayerLive),
   Layer.provideMerge(
     Layer.mergeAll(SourceControlProviderRegistryLayerLive, PullRequestServiceLayerLive),
   ),

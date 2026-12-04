@@ -27,6 +27,14 @@ import * as Stream from "effect/Stream";
 import { ServerConfig } from "../../config.ts";
 import { GitWorkflowService } from "../../git/GitWorkflowService.ts";
 import { ProjectSetupScriptRunner } from "../../project/Services/ProjectSetupScriptRunner.ts";
+import {
+  ProviderService,
+  type ProviderServiceShape,
+} from "../../provider/Services/ProviderService.ts";
+import {
+  StandbyWorktreePool,
+  type StandbyWorktreePoolShape,
+} from "../../vcs/StandbyWorktreePool.ts";
 import { VcsStatusBroadcaster } from "../../vcs/VcsStatusBroadcaster.ts";
 import { childWorktreeBranch, firstSendWorktreeBranch } from "../childRequestIds.ts";
 import { OrchestrationCommandInvariantError } from "../Errors.ts";
@@ -83,7 +91,10 @@ const worktreePathFor = (branch: string) => `/worktrees/repo/${branch.split("/")
  * `failOn` makes the next matching command fail before it lands: refused by
  * the decider, or cut off the way the server stopping would cut it.
  */
-const makeWorld = () => {
+const makeWorld = (options?: {
+  readonly standbyPool?: StandbyWorktreePoolShape;
+  readonly providerService?: ProviderServiceShape;
+}) => {
   const receipts = new Map<string, number>();
   const threads = new Map<string, OrchestrationThread>();
   const accepted: OrchestrationCommand[] = [];
@@ -192,6 +203,12 @@ const makeWorld = () => {
     Layer.provide(
       Layer.mergeAll(
         Layer.succeed(OrchestrationEngineService, engine as never),
+        ...(options?.standbyPool !== undefined
+          ? [Layer.succeed(StandbyWorktreePool, options.standbyPool)]
+          : []),
+        ...(options?.providerService !== undefined
+          ? [Layer.succeed(ProviderService, options.providerService)]
+          : []),
         Layer.succeed(ServerConfig, { worktreesDir: "/worktrees" } as never),
         Layer.mock(ProjectionSnapshotQuery)({
           getThreadDetailById: (threadId) =>
@@ -245,7 +262,14 @@ const makeWorld = () => {
               totalCount: branches.size,
             }),
           resolveFreshWorktreeBase: (request) =>
-            Effect.succeed({ refName: `origin/${request.branch}` } as never),
+            Effect.succeed({ refName: `origin/${request.branch}`, isRemote: true }),
+          resolveFreshWorktreeBaseCommit: (request) =>
+            Effect.succeed({
+              refName: `origin/${request.branch}`,
+              isRemote: true,
+              commitSha: BASE,
+            }),
+          resolveCommitSha: () => Effect.succeed(BASE),
           createWorktree: (request) =>
             Effect.sync(() => {
               threadsWhileCutting.push(threads.size > 0);
@@ -721,6 +745,76 @@ describe("ThreadBootstrap.runTurnStart", () => {
       const error = yield* Effect.flip(runTurnStart(outsideStart));
       expect(error.refusal).toBe("above_ceiling");
       expect(world.threads.size).toBe(0);
+    }).pipe(Effect.provide(world.layer));
+  });
+
+  it.effect("claims a ready standby worktree on first send without calling createWorktree", () => {
+    const claimedPath = "/worktrees/repo/standby01";
+    const claimCalls: Array<{
+      readonly repoRoot: string;
+      readonly baseBranch?: string;
+      readonly expectedBaseCommitSha: string;
+      readonly newBranch: string;
+    }> = [];
+    const standbyPool = {
+      claim: (input: {
+        readonly repoRoot: string;
+        readonly baseBranch?: string;
+        readonly expectedBaseCommitSha: string;
+        readonly newBranch: string;
+      }) =>
+        Effect.sync(() => {
+          claimCalls.push(input);
+          return { path: claimedPath, branch: input.newBranch };
+        }),
+    } as unknown as StandbyWorktreePoolShape;
+
+    const world = makeWorld({ standbyPool });
+    return Effect.gen(function* () {
+      yield* runTurnStart(firstSend());
+      expect(claimCalls).toHaveLength(1);
+      expect(claimCalls[0]!.expectedBaseCommitSha).toBe(BASE);
+      expect(world.createWorktreeCalls).toHaveLength(0);
+      expect(world.threads.get(NEW_THREAD)?.worktreePath).toBe(claimedPath);
+      expect(world.setupRuns).toHaveLength(1);
+    }).pipe(Effect.provide(world.layer));
+  });
+
+  it.effect("removes a claimed standby worktree and its new branch on decider refusal", () => {
+    const claimedPath = "/worktrees/repo/standby02";
+    const refusedCommandId = CommandId.make("cmd-standby-refused");
+    const refusedBranch = firstSendWorktreeBranch(refusedCommandId);
+    const events: Array<string> = [];
+    const standbyPool = {
+      claim: (input: { readonly newBranch: string }) =>
+        Effect.succeed({ path: claimedPath, branch: input.newBranch }),
+    } as unknown as StandbyWorktreePoolShape;
+    const providerService = {
+      discardStandbysForCwd: (cwd: string) =>
+        Effect.sync(() => {
+          events.push(`discard:${cwd}`);
+        }),
+    } as unknown as ProviderServiceShape;
+
+    const world = makeWorld({ standbyPool, providerService });
+    world.failOn(isStart);
+    return Effect.gen(function* () {
+      yield* Effect.flip(runTurnStart(firstSend({ commandId: refusedCommandId })));
+      expect(world.createWorktreeCalls).toHaveLength(0);
+      expect(events).toEqual([`discard:${claimedPath}`]);
+      expect(world.removedWorktrees).toEqual([claimedPath]);
+      expect(world.deletedBranches).toEqual([refusedBranch]);
+    }).pipe(Effect.provide(world.layer));
+  });
+
+  it.effect("falls back to createWorktree when standby pool claim returns null", () => {
+    const standbyPool = {
+      claim: () => Effect.succeed(null),
+    } as unknown as StandbyWorktreePoolShape;
+    const world = makeWorld({ standbyPool });
+    return Effect.gen(function* () {
+      yield* runTurnStart(firstSend());
+      expect(world.createWorktreeCalls).toHaveLength(1);
     }).pipe(Effect.provide(world.layer));
   });
 });

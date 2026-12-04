@@ -128,7 +128,19 @@ export interface ProviderServiceShape {
     input: ProviderSessionStartInput & {
       readonly providerInstanceId: ProviderInstanceId;
       readonly poolOnly?: boolean;
+      /** Project root to check against checkout-level speculative warm-up blocks. */
+      readonly projectCwd?: string;
     },
+  ) => Effect.Effect<void>;
+
+  /**
+   * Evicts standby runtimes (and optionally releases per-directory caches and
+   * watchers) bound to `cwd`. Used when retiring a standby worktree or handing
+   * it off to a different draft thread.
+   */
+  readonly discardStandbysForCwd?: (
+    cwd: string,
+    options?: { readonly keepThreadId?: ThreadId },
   ) => Effect.Effect<void>;
 
   /**

@@ -1861,6 +1861,124 @@ it.effect(
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.effect(
+  "ProviderServiceLive discardStandbysForCwd keeps claimant thread standby, evicts others awaiting interrupt, and releases cwd caches on full retire",
+  () =>
+    Effect.gen(function* () {
+      const codex = makeFakeCodexAdapter();
+      const codexDiscards: Array<{
+        readonly key: ThreadId | "pool";
+        readonly awaitInterrupt?: boolean;
+      }> = [];
+      const releasedCwds: Array<string> = [];
+      const fx = makeFakeCodexAdapter();
+      const fxDiscards: Array<ThreadId | "pool"> = [];
+      const fxDriver = ProviderDriverKind.make("fx");
+      const fxInstanceId = ProviderInstanceId.make("fx");
+
+      const registry = makeAdapterRegistryMock({
+        [ProviderDriverKind.make("codex")]: {
+          ...codex.adapter,
+          standbyPoolScope: "thread" as const,
+          warmUpStandby: () => Effect.void,
+          discardStandby: (key, options) =>
+            Effect.sync(() => {
+              codexDiscards.push({
+                key,
+                ...(options?.awaitInterrupt !== undefined
+                  ? { awaitInterrupt: options.awaitInterrupt }
+                  : {}),
+              });
+            }),
+          releaseCwdCache: (cwd) =>
+            Effect.sync(() => {
+              releasedCwds.push(cwd);
+            }),
+        },
+        [fxDriver]: {
+          ...fx.adapter,
+          provider: fxDriver,
+          standbyPoolScope: "process" as const,
+          warmUpStandby: () => Effect.void,
+          discardStandby: (key) =>
+            Effect.sync(() => {
+              fxDiscards.push(key);
+            }),
+        },
+      });
+      const runtimeRepositoryLayer = ProviderSessionRuntimeRepositoryLive.pipe(
+        Layer.provide(SqlitePersistenceMemory),
+      );
+      const directoryLayer = ProviderSessionDirectoryLive.pipe(
+        Layer.provide(runtimeRepositoryLayer),
+      );
+      const layer = makeProviderServiceWithScrubber().pipe(
+        Layer.provide(ThreadSessionAdmissionPermissive),
+        Layer.provide(Layer.succeed(ProviderAdapterRegistry, registry)),
+        Layer.provide(directoryLayer),
+        Layer.provide(defaultServerSettingsLayer),
+        Layer.provide(
+          Layer.succeed(AnalyticsService, {
+            record: () => Effect.void,
+            flush: Effect.void,
+          }),
+        ),
+        Layer.provide(Layer.succeed(ProviderEventLoggers, NoOpProviderEventLoggers)),
+      );
+
+      yield* Effect.gen(function* () {
+        const provider = yield* ProviderService;
+        const draftA = asThreadId("draft-standby-a");
+        const draftB = asThreadId("draft-standby-b");
+        const standbyDir = fs.mkdtempSync(path.join(os.tmpdir(), "t3-standby-cwd-"));
+        try {
+          yield* provider.warmUpStandby!(draftA, {
+            threadId: draftA,
+            providerInstanceId: codexInstanceId,
+            cwd: standbyDir,
+            runtimeMode: "full-access",
+          });
+          yield* provider.warmUpStandby!(draftA, {
+            threadId: draftA,
+            providerInstanceId: fxInstanceId,
+            cwd: standbyDir,
+            runtimeMode: "full-access",
+          });
+
+          // Claiming as draftA keeps draftA's thread-scoped Codex standby and does not release cwd cache.
+          yield* provider.discardStandbysForCwd!(standbyDir, { keepThreadId: draftA });
+          assert.deepEqual(codexDiscards, []);
+          assert.deepEqual(fxDiscards, []);
+          assert.deepEqual(releasedCwds, []);
+
+          // Claiming as draftB evicts draftA's thread-scoped standby with awaitInterrupt: true,
+          // leaves process-pooled fx alone, and keeps cwd caches alive for the claimed folder.
+          yield* provider.discardStandbysForCwd!(standbyDir, { keepThreadId: draftB });
+          assert.deepEqual(codexDiscards, [{ key: draftA, awaitInterrupt: true }]);
+          assert.deepEqual(fxDiscards, []);
+          assert.deepEqual(releasedCwds, []);
+
+          // Full retire (no keepThreadId) releases per-cwd caches across adapters while keeping process-pooled fx.
+          yield* provider.warmUpStandby!(draftB, {
+            threadId: draftB,
+            providerInstanceId: codexInstanceId,
+            cwd: standbyDir,
+            runtimeMode: "full-access",
+          });
+          yield* provider.discardStandbysForCwd!(standbyDir);
+          assert.deepEqual(codexDiscards, [
+            { key: draftA, awaitInterrupt: true },
+            { key: draftB, awaitInterrupt: true },
+          ]);
+          assert.deepEqual(fxDiscards, []);
+          assert.deepEqual(releasedCwds, [standbyDir]);
+        } finally {
+          fs.rmSync(standbyDir, { recursive: true, force: true });
+        }
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect("ProviderServiceLive keeps persisted resumable sessions on startup", () =>
   Effect.gen(function* () {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "t3-provider-service-"));

@@ -3273,7 +3273,11 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
               binaryPath,
               args: [...profile.args, ...hostArgs],
               environment: options.environment,
-              cwd: directory ?? serverConfig.cwd,
+              // Process-pooled hosts stay transferable across worktrees and must not
+              // hold an OS directory handle on an ephemeral standby checkout.
+              cwd: isRelativeMuseBinaryPath(binaryPath)
+                ? (directory ?? serverConfig.cwd)
+                : serverConfig.cwd,
               experimentalApi: true,
               requestedCapabilities: ["sessionMcp"],
             }).pipe(
@@ -3286,12 +3290,40 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
         );
       }).pipe(Effect.ignoreCause({ log: false }));
 
-    const discardStandby: NonNullable<MuseAdapterShape["discardStandby"]> = (key) =>
+    const discardStandby: NonNullable<MuseAdapterShape["discardStandby"]> = (key, options) =>
       key === "pool"
         ? Effect.sync(() => {
             poolWarmedByThreadId = undefined;
-          }).pipe(Effect.andThen(standbyHosts.discardAllPools))
-        : standbyHosts.discard(key);
+          }).pipe(
+            Effect.andThen(
+              options?.awaitInterrupt === true
+                ? standbyHosts.discardAllPoolsAwaiting
+                : standbyHosts.discardAllPools,
+            ),
+          )
+        : standbyHosts.discard(key, options);
+
+    const releaseCwdCache: NonNullable<MuseAdapterShape["releaseCwdCache"]> = (cwd) =>
+      Effect.gen(function* () {
+        const trimmed = cwd.trim();
+        if (!trimmed) return;
+        const resolved = NodePath.resolve(trimmed);
+        const real = yield* fileSystem.realPath(trimmed).pipe(Effect.orElseSucceed(() => resolved));
+        const prefixes = new Set(
+          [trimmed, resolved, real].map((value) =>
+            process.platform === "win32" ? value.toLowerCase() : value,
+          ),
+        );
+        yield* standbyHosts.discardPoolsMatching(
+          (poolKey) => {
+            const sep = poolKey.indexOf("\u0000");
+            if (sep <= 0) return false;
+            const keyDir = poolKey.slice(0, sep);
+            return prefixes.has(process.platform === "win32" ? keyDir.toLowerCase() : keyDir);
+          },
+          { awaitInterrupt: true },
+        );
+      }).pipe(Effect.ignoreCause({ log: false }));
 
     return {
       provider: PROVIDER,
@@ -3308,6 +3340,7 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
       startSession,
       warmUpStandby,
       discardStandby,
+      releaseCwdCache,
       standbyPoolScope: "process" as const,
       sendTurn,
       steerTurn,

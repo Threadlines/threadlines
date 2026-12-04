@@ -1445,6 +1445,21 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
 
           // Prefetch fetches origin/main while the user is typing.
           yield* driver.prefetchWorktreeBase!({ cwd, branch: initialBranch });
+          // Standby pre-warm reads the base commit without consuming the prefetch cache.
+          const peeked = yield* driver.resolveFreshWorktreeBaseCommit!({
+            cwd,
+            branch: initialBranch,
+            consumePrefetch: false,
+          });
+          const expectedRemoteSha = yield* git(cwd, [
+            "rev-parse",
+            `refs/remotes/origin/${initialBranch}`,
+          ]);
+          assert.deepStrictEqual(peeked, {
+            refName: `origin/${initialBranch}`,
+            isRemote: true,
+            commitSha: expectedRemoteSha,
+          });
           const resolved = yield* driver.resolveFreshWorktreeBase({ cwd, branch: initialBranch });
           assert.deepStrictEqual(resolved, { refName: `origin/${initialBranch}`, isRemote: true });
 

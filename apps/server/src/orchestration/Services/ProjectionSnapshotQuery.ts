@@ -374,6 +374,16 @@ export interface ProjectionSnapshotQueryShape {
   ) => Effect.Effect<boolean, ProjectionRepositoryError>;
 
   /**
+   * Distinct non-null worktree and effective working directory paths referenced
+   * by non-deleted threads (including archived ones), for symlink-aware
+   * ownership checks.
+   */
+  readonly listActiveThreadWorkspacePaths?: () => Effect.Effect<
+    ReadonlyArray<string>,
+    ProjectionRepositoryError
+  >;
+
+  /**
    * Read a single active thread detail snapshot by id; with
    * `includeArchived`, an archived one too (a move packs a thread archived
    * while it moves).

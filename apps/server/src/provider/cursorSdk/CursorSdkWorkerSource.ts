@@ -835,6 +835,7 @@ const handleRequest = async (id, method, params, onAfterResponse) => {
         hostMcpBridgeUrls: bridgeUrls,
       });
       const entry = {
+        cwd: params.cwd,
         lastUsedAt: Date.now(),
         timer: null,
         promise: platform.prewarmLocalWorkspace(opts),
@@ -849,6 +850,19 @@ const handleRequest = async (id, method, params, onAfterResponse) => {
         if (entry.timer) clearTimeout(entry.timer);
         return { warmed: false };
       }
+    }
+
+    case "workspace.release": {
+      const targetCwd = typeof params?.cwd === "string" ? params.cwd : "";
+      if (!targetCwd) return { released: 0 };
+      const matchingKeys = [];
+      for (const [key, entry] of prewarmEntries.entries()) {
+        if (entry.cwd === targetCwd) {
+          matchingKeys.push(key);
+        }
+      }
+      await Promise.allSettled(matchingKeys.map((key) => releasePrewarmEntry(key)));
+      return { released: matchingKeys.length };
     }
 
     case "agent.create": {

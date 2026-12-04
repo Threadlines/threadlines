@@ -35,7 +35,6 @@ import {
   type VcsCreateWorktreeResult,
   type VcsListRefsInput,
   type VcsListRefsResult,
-  type VcsListWorktreesInput,
   type VcsListWorktreesResult,
   type GitGenerateCommitMessageInput,
   type GitGenerateCommitMessageResult,
@@ -70,6 +69,8 @@ import {
 } from "./GitManager.ts";
 import {
   GitVcsDriver,
+  type GitListWorktreeStatusesInput,
+  type GitWorktreeBaseCommitRef,
   type GitWorktreeBaseRef,
   type GitWorktreeEntry,
 } from "../vcs/GitVcsDriver.ts";
@@ -135,7 +136,7 @@ export interface GitWorkflowServiceShape {
   }) => Effect.Effect<GitWorktreeEntry | null, GitCommandError>;
   /** See GitVcsDriverShape.listWorktreeStatuses. Empty for a non-repository cwd. */
   readonly listWorktreeStatuses: (
-    input: VcsListWorktreesInput,
+    input: GitListWorktreeStatusesInput,
   ) => Effect.Effect<VcsListWorktreesResult, GitCommandError>;
   readonly commitGraph: (
     input: VcsCommitGraphInput,
@@ -162,7 +163,19 @@ export interface GitWorkflowServiceShape {
   readonly resolveFreshWorktreeBase: (input: {
     readonly cwd: string;
     readonly branch: string;
+    readonly consumePrefetch?: boolean;
   }) => Effect.Effect<GitWorktreeBaseRef, GitCommandError>;
+  /** See GitVcsDriverShape.resolveFreshWorktreeBaseCommit. */
+  readonly resolveFreshWorktreeBaseCommit?: (input: {
+    readonly cwd: string;
+    readonly branch: string;
+    readonly consumePrefetch?: boolean;
+  }) => Effect.Effect<GitWorktreeBaseCommitRef, GitCommandError>;
+  /** See GitVcsDriverShape.resolveCommitSha. */
+  readonly resolveCommitSha?: (input: {
+    readonly cwd: string;
+    readonly ref: string;
+  }) => Effect.Effect<string | null, GitCommandError>;
   /** See GitVcsDriverShape.prefetchWorktreeBase. */
   readonly prefetchWorktreeBase?: (input: {
     readonly cwd: string;
@@ -559,6 +572,24 @@ export const make = Effect.fn("makeGitWorkflowService")(function* () {
     resolveFreshWorktreeBase: (input) =>
       ensureGitCommand("GitWorkflowService.resolveFreshWorktreeBase", input.cwd).pipe(
         Effect.andThen(git.resolveFreshWorktreeBase(input)),
+      ),
+    resolveFreshWorktreeBaseCommit: (input) =>
+      ensureGitCommand("GitWorkflowService.resolveFreshWorktreeBaseCommit", input.cwd).pipe(
+        Effect.andThen(
+          git.resolveFreshWorktreeBaseCommit !== undefined
+            ? git.resolveFreshWorktreeBaseCommit(input)
+            : git
+                .resolveFreshWorktreeBase(input)
+                .pipe(Effect.map((base) => ({ ...base, commitSha: null }))),
+        ),
+      ),
+    resolveCommitSha: (input) =>
+      ensureGitCommand("GitWorkflowService.resolveCommitSha", input.cwd).pipe(
+        Effect.andThen(
+          git.resolveCommitSha !== undefined
+            ? git.resolveCommitSha(input)
+            : Effect.succeed<string | null>(null),
+        ),
       ),
     prefetchWorktreeBase: (input) =>
       git.prefetchWorktreeBase !== undefined
