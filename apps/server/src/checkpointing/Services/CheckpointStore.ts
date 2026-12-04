@@ -192,6 +192,13 @@ export interface CheckpointStoreShape {
   }) => Effect.Effect<void, CheckpointStoreError>;
 
   /**
+   * Best-effort pre-warming of the checkout's scratch-index cache without writing refs.
+   */
+  readonly warmScratchIndex?: (input: {
+    readonly cwd: string;
+  }) => Effect.Effect<void, CheckpointStoreError>;
+
+  /**
    * Check whether a checkpoint ref exists.
    */
   readonly hasCheckpointRef: (

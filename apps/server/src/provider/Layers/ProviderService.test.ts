@@ -1686,6 +1686,181 @@ it.effect(
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.effect(
+  "ProviderServiceLive shares the 2-slot early/standby cap, respects blocked checkouts, and filters poolOnly standbys",
+  () =>
+    Effect.gen(function* () {
+      const codex = makeFakeCodexAdapter();
+      const codexWarmUps: Array<{ readonly threadId: ThreadId; readonly poolOnly?: boolean }> = [];
+      const codexDiscards: Array<ThreadId | "pool"> = [];
+      const pooledFx = makeFakeCodexAdapter();
+      const fxWarmUps: Array<{
+        readonly threadId: ThreadId;
+        readonly poolOnly?: boolean;
+        readonly projectInstructions?: string;
+      }> = [];
+      const fxDiscards: Array<ThreadId | "pool"> = [];
+      const fxDriver = ProviderDriverKind.make("fx");
+      const fxInstanceId = ProviderInstanceId.make("fx");
+      const registry = makeAdapterRegistryMock({
+        [ProviderDriverKind.make("codex")]: {
+          ...codex.adapter,
+          standbyPoolScope: "thread" as const,
+          warmUpStandby: (input) =>
+            Effect.sync(() => {
+              codexWarmUps.push({
+                threadId: input.threadId,
+                ...(input.poolOnly ? { poolOnly: true } : {}),
+              });
+            }),
+          discardStandby: (key) =>
+            Effect.sync(() => {
+              codexDiscards.push(key);
+            }),
+        },
+        [fxDriver]: {
+          ...pooledFx.adapter,
+          provider: fxDriver,
+          capabilities: { ...pooledFx.adapter.capabilities, earlySessionStart: "unsupported" },
+          standbyPoolScope: "process" as const,
+          warmUpStandby: (input) =>
+            Effect.sync(() => {
+              fxWarmUps.push({
+                threadId: input.threadId,
+                ...(input.poolOnly ? { poolOnly: true } : {}),
+                ...(input.projectInstructions !== undefined
+                  ? { projectInstructions: input.projectInstructions }
+                  : {}),
+              });
+            }),
+          discardStandby: (key) =>
+            Effect.sync(() => {
+              fxDiscards.push(key);
+            }),
+        },
+      });
+      const runtimeRepositoryLayer = ProviderSessionRuntimeRepositoryLive.pipe(
+        Layer.provide(SqlitePersistenceMemory),
+      );
+      const directoryLayer = ProviderSessionDirectoryLive.pipe(
+        Layer.provide(runtimeRepositoryLayer),
+      );
+      const layer = makeProviderServiceWithScrubber().pipe(
+        Layer.provide(ThreadSessionAdmissionPermissive),
+        Layer.provide(Layer.succeed(ProviderAdapterRegistry, registry)),
+        Layer.provide(directoryLayer),
+        Layer.provide(defaultServerSettingsLayer),
+        Layer.provide(
+          Layer.succeed(AnalyticsService, {
+            record: () => Effect.void,
+            flush: Effect.void,
+          }),
+        ),
+        Layer.provide(Layer.succeed(ProviderEventLoggers, NoOpProviderEventLoggers)),
+      );
+
+      yield* Effect.gen(function* () {
+        const provider = yield* ProviderService;
+        const t1 = asThreadId("thread-budget-1");
+        const t2 = asThreadId("thread-budget-2");
+        const t3 = asThreadId("thread-budget-3");
+
+        // poolOnly skips thread-scoped Codex without burning a budget slot, and runs on pooled fx.
+        yield* provider.warmUpStandby!(t1, {
+          threadId: t1,
+          providerInstanceId: codexInstanceId,
+          cwd: "/tmp/budget-a",
+          runtimeMode: "full-access",
+          poolOnly: true,
+        });
+        assert.equal(codexWarmUps.length, 0);
+
+        yield* provider.warmUpStandby!(t1, {
+          threadId: t1,
+          providerInstanceId: fxInstanceId,
+          cwd: "/tmp/budget-a",
+          runtimeMode: "full-access",
+          poolOnly: true,
+        });
+        assert.equal(fxWarmUps.length, 1);
+        assert.equal(fxWarmUps[0]?.poolOnly, true);
+        assert.isUndefined(fxWarmUps[0]?.projectInstructions);
+
+        // Starting 1 early session + renewing it keeps the sibling fx standby alive.
+        assert.equal(
+          yield* provider.startEarlySession(t1, {
+            threadId: t1,
+            provider: ProviderDriverKind.make("codex"),
+            providerInstanceId: codexInstanceId,
+            cwd: "/tmp/budget-a",
+            runtimeMode: "full-access",
+          }),
+          "started",
+        );
+        yield* advanceTestClock(10);
+        assert.equal(
+          yield* provider.startEarlySession(t1, {
+            threadId: t1,
+            provider: ProviderDriverKind.make("codex"),
+            providerInstanceId: codexInstanceId,
+            cwd: "/tmp/budget-a",
+            runtimeMode: "full-access",
+          }),
+          "renewed",
+        );
+        assert.deepEqual(fxDiscards, []);
+
+        // Starting a 2nd waiting early session evicts the oldest idle standby (fx pool) to stay <= 2.
+        assert.equal(
+          yield* provider.startEarlySession(t2, {
+            threadId: t2,
+            provider: ProviderDriverKind.make("codex"),
+            providerInstanceId: codexInstanceId,
+            cwd: "/tmp/budget-b",
+            runtimeMode: "full-access",
+          }),
+          "started",
+        );
+        assert.deepEqual(fxDiscards, ["pool"]);
+        yield* advanceTestClock(10);
+        assert.equal(
+          (codex.startSession.mock.calls[0]?.[0] as { readonly speculativeEarlyStart?: boolean })
+            ?.speculativeEarlyStart,
+          true,
+        );
+
+        // With 2 waiting early sessions already occupying the shared cap, new standby is skipped.
+        yield* provider.warmUpStandby!(t3, {
+          threadId: t3,
+          providerInstanceId: codexInstanceId,
+          cwd: "/tmp/budget-c",
+          runtimeMode: "full-access",
+        });
+        assert.equal(codexWarmUps.length, 0);
+
+        // An early session that emits unsolicited work blocks that checkout for future standbys too.
+        yield* advanceTestClock(10);
+        codex.emit({
+          type: "turn.started",
+          eventId: EventId.make("evt-unsolicited-early"),
+          provider: ProviderDriverKind.make("codex"),
+          createdAt: new Date().toISOString(),
+          threadId: t1,
+          payload: {},
+        });
+        yield* advanceTestClock(10);
+        yield* provider.warmUpStandby!(t3, {
+          threadId: t3,
+          providerInstanceId: codexInstanceId,
+          cwd: "/tmp/budget-a",
+          runtimeMode: "full-access",
+        });
+        assert.equal(codexWarmUps.length, 0);
+        assert.equal(codexDiscards.length, 0);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect("ProviderServiceLive keeps persisted resumable sessions on startup", () =>
   Effect.gen(function* () {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "t3-provider-service-"));

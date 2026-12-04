@@ -188,4 +188,67 @@ describe("makeStandbyRegistry", () => {
       assert.deepEqual(closed, ["defect", "race"]);
     }).pipe(Effect.scoped),
   );
+
+  it.effect(
+    "pools transferable standbys across threads, joins in-flight pool builds, shares maxEntries, and discards all pools",
+    () =>
+      Effect.gen(function* () {
+        const closed: Array<string> = [];
+        const registry = yield* makeStandbyRegistry<string>({ maxEntries: 2, idleMs: 60_000 });
+        const buildNamed = (label: string) => (scope: Scope.Closeable) =>
+          Scope.addFinalizer(
+            scope,
+            Effect.sync(() => {
+              closed.push(label);
+            }),
+          ).pipe(Effect.as(label));
+
+        // Warm pool A and adopt it from any thread via poolKey fallback.
+        yield* registry.warmUpPool("pool-a", buildNamed("pool-a"));
+        yield* TestClock.adjust(Duration.millis(1));
+        const adopted = yield* registry.take("thread-any", "", "pool-a");
+        assert.equal(adopted?.value, "pool-a");
+        assert.deepEqual(closed, []);
+        yield* Scope.close(adopted!.scope, Exit.void);
+        assert.deepEqual(closed, ["pool-a"]);
+
+        // Join an in-flight pool build.
+        const gate = yield* Deferred.make<void>();
+        yield* registry.warmUpPool("pool-inflight", (scope) =>
+          Effect.gen(function* () {
+            yield* Scope.addFinalizer(
+              scope,
+              Effect.sync(() => {
+                closed.push("pool-inflight");
+              }),
+            );
+            yield* Deferred.await(gate);
+            return "joined-pool";
+          }),
+        );
+        const joinFiber = yield* registry
+          .take("thread-join", "", "pool-inflight")
+          .pipe(Effect.forkChild);
+        yield* TestClock.adjust(Duration.millis(1));
+        yield* Deferred.succeed(gate, undefined);
+        const joinExit = yield* Fiber.await(joinFiber);
+        assert.equal(joinExit._tag, "Success");
+        if (joinExit._tag === "Success") {
+          assert.equal(joinExit.value?.value, "joined-pool");
+          yield* Scope.close(joinExit.value!.scope, Exit.void);
+        }
+
+        // Pool entries share maxEntries with thread-scoped entries and close on discardAllPools.
+        yield* registry.warmUp("thread-1", "fp-1", buildNamed("thread-1"));
+        yield* registry.warmUpPool("pool-1", buildNamed("pool-1"));
+        yield* TestClock.adjust(Duration.millis(1));
+        yield* registry.warmUpPool("pool-2", buildNamed("pool-2"));
+        yield* TestClock.adjust(Duration.millis(1));
+        assert.include(closed, "thread-1");
+
+        yield* registry.discardAllPools;
+        assert.include(closed, "pool-1");
+        assert.include(closed, "pool-2");
+      }).pipe(Effect.scoped),
+  );
 });

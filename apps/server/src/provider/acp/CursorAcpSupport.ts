@@ -1081,6 +1081,7 @@ export function makeCursorAcpDescriptor(options?: {
         : ["cursor-agent", "agent"].map((name) => `${env.HOME}/.local/bin/${name}`),
     spawn: buildCursorAcpSpawnInput,
     authMethodId: "cursor_login",
+    lazyAuthenticate: true,
     clientCapabilities: CURSOR_PARAMETERIZED_MODEL_PICKER_CAPABILITIES,
     notInstalledMessage: "Cursor Agent CLI (`cursor-agent`) is not installed or not on PATH.",
     probe: (settings, environment) => probeCursor(settings, environment, options?.teamMemory),
@@ -1091,7 +1092,10 @@ export function makeCursorAcpDescriptor(options?: {
     // Run throwaway text generation in an empty directory so workspace rules,
     // hooks, and MCP configs stay out of title/branch/commit prompts.
     isolateTextGeneration: true,
+    earlySessionStart: "supported",
+    deferEarlyStartConfig: true,
     standbyWarmUp: true,
+    standbyPoolScope: "cwd",
     extensions: {
       source: "acp.cursor.extension",
       register: (context) =>

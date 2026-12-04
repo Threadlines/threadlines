@@ -2315,6 +2315,8 @@ export interface EnvironmentApi {
     dispatchCommand: (command: ClientOrchestrationCommand) => Promise<{ sequence: number }>;
     /** Fire and forget: see `OrchestrationWarmUpTurnInput`. */
     warmUpTurn: (input: OrchestrationWarmUpTurnInput) => Promise<void>;
+    /** Fire-and-forget zero-session standby warm-up on empty composer focus. */
+    warmUpStandby?: (input: OrchestrationWarmUpTurnInput) => Promise<void>;
     getTurnDiff: (input: OrchestrationGetTurnDiffInput) => Promise<OrchestrationGetTurnDiffResult>;
     getFullThreadDiff: (
       input: OrchestrationGetFullThreadDiffInput,

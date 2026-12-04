@@ -1983,6 +1983,11 @@ export const WsOrchestrationWarmUpTurnRpc = Rpc.make(ORCHESTRATION_WS_METHODS.wa
   success: Schema.Void,
 });
 
+export const WsOrchestrationWarmUpStandbyRpc = Rpc.make(ORCHESTRATION_WS_METHODS.warmUpStandby, {
+  payload: OrchestrationWarmUpTurnInput,
+  success: Schema.Void,
+});
+
 export const WsOrchestrationGetTurnDiffRpc = Rpc.make(ORCHESTRATION_WS_METHODS.getTurnDiff, {
   payload: OrchestrationGetTurnDiffInput,
   success: OrchestrationRpcSchemas.getTurnDiff.output,
@@ -3215,6 +3220,7 @@ export const WsCoreRpcGroup = RpcGroup.make(
   WsProjectSetupsSubscribeRpc,
   WsOrchestrationDispatchCommandRpc,
   WsOrchestrationWarmUpTurnRpc,
+  WsOrchestrationWarmUpStandbyRpc,
   WsOrchestrationGetTurnDiffRpc,
   WsOrchestrationGetFullThreadDiffRpc,
   WsOrchestrationGetTurnFileRpc,

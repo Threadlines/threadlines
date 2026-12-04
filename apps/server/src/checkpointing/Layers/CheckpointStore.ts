@@ -89,6 +89,16 @@ const makeCheckpointStore = Effect.gen(function* () {
       return yield* checkpoints.publishCheckpointRefs(input);
     });
 
+  const warmScratchIndex: NonNullable<CheckpointStoreShape["warmScratchIndex"]> = Effect.fn(
+    "warmScratchIndex",
+  )(function* (input) {
+    const checkpoints = yield* resolveCheckpoints("CheckpointStore.warmScratchIndex", input.cwd);
+    if (!checkpoints.warmScratchIndex) {
+      return;
+    }
+    return yield* checkpoints.warmScratchIndex(input);
+  });
+
   const hasCheckpointRef: CheckpointStoreShape["hasCheckpointRef"] = Effect.fn("hasCheckpointRef")(
     function* (input) {
       const checkpoints = yield* resolveCheckpoints("CheckpointStore.hasCheckpointRef", input.cwd);
@@ -225,6 +235,7 @@ const makeCheckpointStore = Effect.gen(function* () {
     stageCheckpoint,
     resolveHeadCommit,
     publishCheckpointRefs,
+    warmScratchIndex,
     hasCheckpointRef,
     hasCheckpointRefs,
     restoreCheckpoint,

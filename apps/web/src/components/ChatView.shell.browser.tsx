@@ -1590,6 +1590,41 @@ describe("ChatView (full app): app shell", () => {
     }
   });
 
+  it("sends standby warm-up on empty composer focus without suppressing first typed full warm-up", async () => {
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-user-standby-warm-up" as MessageId,
+        targetText: "standby warm up",
+      }),
+    });
+    const standbyWarmUps = () =>
+      wsRequests.filter((request) => request._tag === ORCHESTRATION_WS_METHODS.warmUpStandby);
+    const fullWarmUps = () =>
+      wsRequests.filter((request) => request._tag === ORCHESTRATION_WS_METHODS.warmUpTurn);
+
+    try {
+      const composerEditor = await waitForComposerEditor();
+      composerEditor.focus();
+      await vi.waitFor(() => expect(standbyWarmUps()).toHaveLength(1), {
+        timeout: 4_000,
+        interval: 50,
+      });
+      expect(standbyWarmUps()[0]).toMatchObject({ threadId: THREAD_ID, participantId: null });
+      expect(fullWarmUps()).toHaveLength(0);
+
+      // First keystroke immediately schedules and sends the full typing warm-up.
+      await pressComposerKey("h");
+      await vi.waitFor(() => expect(fullWarmUps()).toHaveLength(1), {
+        timeout: 4_000,
+        interval: 50,
+      });
+      expect(fullWarmUps()[0]).toMatchObject({ threadId: THREAD_ID, participantId: null });
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   it("shows mobile thread timestamps beside the touch actions", async () => {
     const mounted = await mountChatView({
       viewport: PHONE_VIEWPORT,

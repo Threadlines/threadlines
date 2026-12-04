@@ -383,12 +383,14 @@ const program = Effect.gen(function* () {
   );
 
   yield* agent.handleResumeSession(() =>
-    failLoadSession
-      ? Effect.fail(AcpError.AcpRequestError.invalidParams("Session not found", {}))
-      : Effect.succeed({
-          modes: modeState(),
-          configOptions: configOptions(),
-        }),
+    authRequired || (authUntilSignedIn && !signedIn)
+      ? Effect.fail(AcpError.AcpRequestError.authRequired())
+      : failLoadSession
+        ? Effect.fail(AcpError.AcpRequestError.invalidParams("Session not found", {}))
+        : Effect.succeed({
+            modes: modeState(),
+            configOptions: configOptions(),
+          }),
   );
 
   yield* agent.handleForkSession((request) =>

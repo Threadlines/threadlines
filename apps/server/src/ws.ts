@@ -1918,6 +1918,13 @@ const makeCoreRpcLayer = (
             providerCommandReactor.warmUp(input),
             { "rpc.aggregate": "orchestration" },
           ),
+        // Zero-session standby hint on empty composer focus.
+        [ORCHESTRATION_WS_METHODS.warmUpStandby]: (input) =>
+          observeRpcEffect(
+            ORCHESTRATION_WS_METHODS.warmUpStandby,
+            providerCommandReactor.warmUpStandby(input),
+            { "rpc.aggregate": "orchestration" },
+          ),
         [ORCHESTRATION_WS_METHODS.dispatchCommand]: (command) =>
           observeRpcEffect(
             ORCHESTRATION_WS_METHODS.dispatchCommand,

@@ -629,6 +629,7 @@ export interface WsRpcClient {
   readonly orchestration: {
     readonly dispatchCommand: RpcUnaryMethod<typeof ORCHESTRATION_WS_METHODS.dispatchCommand>;
     readonly warmUpTurn: RpcUnaryMethod<typeof ORCHESTRATION_WS_METHODS.warmUpTurn>;
+    readonly warmUpStandby: RpcUnaryMethod<typeof ORCHESTRATION_WS_METHODS.warmUpStandby>;
     readonly getTurnDiff: RpcUnaryMethod<typeof ORCHESTRATION_WS_METHODS.getTurnDiff>;
     readonly getFullThreadDiff: RpcUnaryMethod<typeof ORCHESTRATION_WS_METHODS.getFullThreadDiff>;
     readonly getTurnFile: RpcUnaryMethod<typeof ORCHESTRATION_WS_METHODS.getTurnFile>;
@@ -1658,6 +1659,8 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
       // one would only start an agent nobody is typing to anymore.
       warmUpTurn: (input) =>
         transport.request((client) => client[ORCHESTRATION_WS_METHODS.warmUpTurn](input)),
+      warmUpStandby: (input) =>
+        transport.request((client) => client[ORCHESTRATION_WS_METHODS.warmUpStandby](input)),
       getTurnDiff: (input) =>
         transport.request((client) => client[ORCHESTRATION_WS_METHODS.getTurnDiff](input)),
       getFullThreadDiff: (input) =>

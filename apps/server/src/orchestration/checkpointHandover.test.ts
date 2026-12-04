@@ -133,4 +133,101 @@ describe("checkpointHandover", () => {
     );
     expect(afterClear).toBeNull();
   });
+
+  it("coordinates single-flight pre-turn claims across concurrent callers, interruption, and clearPreTurn invalidation", async () => {
+    const thread = "thread-preturn-single-flight";
+    const key = "cmd-sf:msg-sf:t1";
+    const order: string[] = [];
+
+    // Interruption of an active claimant releases the claim so waiters never hang.
+    await run(
+      Effect.gen(function* () {
+        const entered = yield* Deferred.make<void>();
+        const owner = yield* checkpointHandover
+          .withPreTurnClaim(thread, key, (claim) =>
+            Effect.gen(function* () {
+              expect(claim.claimed).toBe(true);
+              yield* Deferred.succeed(entered, undefined);
+              return yield* Effect.never;
+            }),
+          )
+          .pipe(Effect.forkChild);
+
+        yield* Deferred.await(entered);
+
+        const waiter = yield* checkpointHandover
+          .withPreTurnClaim(thread, key, (claim) =>
+            Effect.gen(function* () {
+              expect(claim.claimed).toBe(false);
+              if (claim.claimed) return;
+              yield* claim.waitForInFlight;
+              order.push("waiter-resumed");
+            }),
+          )
+          .pipe(Effect.forkChild);
+
+        yield* Effect.sleep(Duration.millis(15));
+        expect(order).toEqual([]);
+
+        order.push("owner-interrupted");
+        yield* Fiber.interrupt(owner);
+        yield* Fiber.join(waiter);
+      }),
+    );
+    expect(order).toEqual(["owner-interrupted", "waiter-resumed"]);
+
+    // clearPreTurn invalidates an active claim so a late owner will not repopulate latest.
+    await run(
+      Effect.gen(function* () {
+        const entered = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        let invalidatedAfterClear = false;
+        const owner = yield* checkpointHandover
+          .withPreTurnClaim(thread, key, (claim) =>
+            Effect.gen(function* () {
+              expect(claim.claimed).toBe(true);
+              if (!claim.claimed) return;
+              yield* Deferred.succeed(entered, undefined);
+              yield* Deferred.await(release);
+              invalidatedAfterClear = claim.isInvalidated();
+            }),
+          )
+          .pipe(Effect.forkChild);
+
+        yield* Deferred.await(entered);
+        yield* checkpointHandover.clearPreTurn(thread);
+        yield* Deferred.succeed(release, undefined);
+        yield* Fiber.join(owner);
+        expect(invalidatedAfterClear).toBe(true);
+      }),
+    );
+
+    // Once latest matches this unconsumed requestKey, duplicate events skip immediately.
+    await run(
+      checkpointHandover.withPreTurnClaim(thread, key, (claim) =>
+        Effect.gen(function* () {
+          expect(claim.claimed).toBe(true);
+          yield* checkpointHandover.withPreTurnLock(thread, (gate) =>
+            Effect.sync(() => {
+              gate.setLatest({
+                cwd: "/repo",
+                turnCount: 1,
+                requestKey: key,
+                checkpointRef:
+                  "refs/threadlines/checkpoints/thread-preturn-single-flight/pre/turn/1",
+                headCommit: "abc123",
+                sentToProvider: false,
+                consumedByTurnId: null,
+              });
+            }),
+          );
+        }),
+      ),
+    );
+    const duplicateClaimed = await run(
+      checkpointHandover.withPreTurnClaim(thread, key, (claim) => Effect.succeed(claim.claimed)),
+    );
+    expect(duplicateClaimed).toBe(false);
+    await run(checkpointHandover.clearPreTurn(thread));
+  });
 });

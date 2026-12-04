@@ -4,7 +4,7 @@
  * from Muse Code 1.4.9 and the published MSP schema) and checks the runtime
  * events that come out.
  */
-import { mkdtempSync, realpathSync } from "node:fs";
+import { mkdtempSync, realpathSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -168,21 +168,23 @@ const setup = (
   input: {
     readonly responder?: Responder;
     readonly allowApiKeyBilling?: boolean;
+    readonly binaryPath?: string;
     /** A real process behind each host, for proof it is gone after a stop. */
     readonly agent?: TestAgentProcess;
   } = {},
 ) =>
   Effect.gen(function* () {
     const scripted = scriptedHosts(input.responder, input.agent);
+    const binaryPath = input.binaryPath ?? "muse";
     const adapter = yield* makeMuseAdapter({
       instanceId: INSTANCE_ID,
       settings: {
         enabled: true,
-        binaryPath: "muse",
+        binaryPath,
         allowApiKeyBilling: input.allowApiKeyBilling ?? false,
         customModels: [],
       },
-      binaryPath: () => "muse",
+      binaryPath: () => binaryPath,
       environment: {},
       instanceEnvironment: undefined,
       readContributorMode: Effect.succeed(false),
@@ -1131,6 +1133,95 @@ describe("MuseAdapter", () => {
           interactionMode: "default",
         });
         expect(hosts).toHaveLength(3);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("adopts a standby host when cwd is accessed through a symlink", () =>
+    Effect.gen(function* () {
+      if (process.platform === "win32") return;
+      const { hosts, adapter, threadId } = yield* setup();
+      const targetCwd = workspace();
+      const linkParent = mkdtempSync(join(tmpdir(), "muse-link-"));
+      const symlinkCwd = join(linkParent, "workspace-link");
+      symlinkSync(targetCwd, symlinkCwd, "dir");
+
+      yield* adapter.warmUpStandby!({
+        threadId,
+        cwd: symlinkCwd,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+      });
+      yield* TestClock.adjust(Duration.millis(10));
+      expect(hosts).toHaveLength(1);
+
+      yield* adapter.startSession({
+        threadId,
+        cwd: symlinkCwd,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+      });
+      expect(hosts).toHaveLength(1);
+      expect(hosts[0]!.calls.some((call) => call.method === "session/start")).toBe(true);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect(
+    "pools standby hosts across threads and worktrees, tracks only the adopting thread in process ledger, and keeps relative binary paths per-cwd",
+    () =>
+      Effect.gen(function* () {
+        const agent = yield* startTestAgentProcess;
+        const { hosts, adapter } = yield* setup({ agent });
+        const repoA = workspace();
+        const repoB = workspace();
+        const warmingThread = ThreadId.make("muse-pool-warmer");
+        const adoptingThread = ThreadId.make("muse-pool-adopter");
+
+        // Warm without cwd (worktree draft / project pool) and adopt in repoB on another thread.
+        yield* adapter.warmUpStandby!({
+          threadId: warmingThread,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        });
+        yield* TestClock.adjust(Duration.millis(10));
+        expect(hosts).toHaveLength(1);
+        // Unadopted pooled standby is not yet bound to any thread in the process ledger.
+        expect(yield* adapter.listProcesses!()).toEqual([]);
+
+        yield* adapter.startSession({
+          threadId: adoptingThread,
+          cwd: repoB,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        });
+        expect(hosts).toHaveLength(1);
+        expect(hosts[0]!.calls.some((call) => call.method === "session/start")).toBe(true);
+        const startCall = hosts[0]!.calls.find((call) => call.method === "session/start");
+        expect(startCall?.params.workspaceRoot).toBe(repoB);
+        // Only the adopting thread owns the process ledger entry.
+        expect(
+          (yield* adapter.listProcesses!()).map((owner) =>
+            owner.kind === "thread" ? owner.threadId : undefined,
+          ),
+        ).toEqual([adoptingThread]);
+
+        // Relative binary path downgrades to per-cwd pooling: warming repoA does not adopt in repoB.
+        const relative = yield* setup({ binaryPath: "./bin/muse" });
+        yield* relative.adapter.warmUpStandby!({
+          threadId: warmingThread,
+          cwd: repoA,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        });
+        yield* TestClock.adjust(Duration.millis(10));
+        expect(relative.hosts).toHaveLength(1);
+
+        yield* relative.adapter.startSession({
+          threadId: adoptingThread,
+          cwd: repoB,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        });
+        expect(relative.hosts).toHaveLength(2);
       }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 });
