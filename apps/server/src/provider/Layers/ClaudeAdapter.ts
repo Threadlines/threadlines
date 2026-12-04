@@ -7613,8 +7613,13 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     }
     const autoModeUncheckedNotice = claudeAutoModeUncheckedNotice(message);
     if (autoModeUncheckedNotice !== undefined) {
+      // Without each call's input: a skipped Write carries a whole file.
       yield* emitRuntimeWarning(context, autoModeUncheckedNotice, {
-        permission_denials: claudeAutoModeUncheckedDenials(message),
+        permission_denials: claudeAutoModeUncheckedDenials(message).map((denial) => ({
+          tool_name: denial.tool_name,
+          tool_use_id: denial.tool_use_id,
+          auto_mode_unchecked: denial.auto_mode_unchecked,
+        })),
       });
     }
 

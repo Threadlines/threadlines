@@ -13621,10 +13621,13 @@ describe("Claude Code 2.1.336 and 2.1.337 changes", () => {
       assert.include(updates[0], {
         taskId: "task-wf-earlier",
         status: "stopped",
-        statusReason: "unfinished_at_resume",
       });
       // No start time: it ends the run the thread has and never adds one.
+      // No end time or reason either: the run may have stopped long before
+      // (a restart, a stop), and the thread keeps what it recorded then.
       assert.equal(updates[0]?.startedAt, undefined);
+      assert.equal(updates[0]?.endedAt, undefined);
+      assert.equal(updates[0]?.statusReason, undefined);
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),

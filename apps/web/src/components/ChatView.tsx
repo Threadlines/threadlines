@@ -3331,6 +3331,7 @@ export default function ChatView(props: ChatViewProps) {
   const threadErrorNoticeVisible = shouldShowThreadErrorNotice({
     threadError: activeThread?.error,
     hasInlineProviderAuthError,
+    signInPromptMessage: providerAuthReconnectPrompt?.message,
   });
   const activeProjectCwd = activeProject?.cwd ?? null;
   const activeThreadWorktreePath = activeThread?.worktreePath ?? null;

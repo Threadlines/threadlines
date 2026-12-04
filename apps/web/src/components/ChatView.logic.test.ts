@@ -641,6 +641,25 @@ describe("shouldShowThreadErrorNotice", () => {
     ).toBe(false);
   });
 
+  it("hides an error the agent marked as a sign-in failure once the timeline offers sign-in", () => {
+    // Claude Code's words for an ended organization sign-in match no auth phrase.
+    const threadError = "Claude Code didn't start because your organization sign-in has ended.";
+    expect(
+      shouldShowThreadErrorNotice({
+        threadError,
+        hasInlineProviderAuthError: true,
+        signInPromptMessage: threadError,
+      }),
+    ).toBe(false);
+    expect(
+      shouldShowThreadErrorNotice({
+        threadError,
+        hasInlineProviderAuthError: false,
+        signInPromptMessage: threadError,
+      }),
+    ).toBe(true);
+  });
+
   it("keeps provider authentication errors as a fallback when no inline recovery is visible", () => {
     expect(
       shouldShowThreadErrorNotice({

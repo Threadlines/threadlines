@@ -185,7 +185,14 @@ export function mergeWorkflowRunPatch(
       : (patch.statusReason ?? run.statusReason),
     hiddenScript: patch.hiddenScript ?? run.hiddenScript,
     startedAt: run.startedAt,
-    endedAt: patch.endedAt ?? (statusChanged && status === "running" ? null : run.endedAt),
+    endedAt:
+      patch.endedAt ??
+      (statusChanged && status === "running"
+        ? null
+        : // An end that names no time (a run closed after a restart, which
+          // may have stopped long before) keeps the time already known, and
+          // only a run that never had one takes this update's.
+          (run.endedAt ?? (status === "running" ? null : updatedAt))),
     totalTokens: patch.totalTokens ?? run.totalTokens,
     totalToolCalls: patch.totalToolCalls ?? run.totalToolCalls,
     transcriptDir: patch.transcriptDir ?? run.transcriptDir,
