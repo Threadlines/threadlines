@@ -109,9 +109,22 @@ function DigitColumn({
 
   // Each row's line is the row's height, so a digit sits centered in it at
   // any size (the nightly tag's smaller digits would ride high otherwise).
+  //
+  // The column is as wide as the digit it rests on (the hidden copy), not the
+  // widest digit on the strip: in a theme font without equal-width figures a
+  // "1" would otherwise sit in a slot sized for "0", with a gap after it. The
+  // padding, taken back by the negative margin, lets a wider digit show whole
+  // while it rolls past; the strip's rows are centered so the resting digit
+  // lands right over its copy.
   return (
-    <span className="inline-block h-4 overflow-hidden [mask-image:linear-gradient(transparent,#000_22%,#000_78%,transparent)]">
-      <span ref={stripRef} className="flex flex-col will-change-transform">
+    <span className="relative -mx-1 inline-block h-4 overflow-hidden px-1 [mask-image:linear-gradient(transparent,#000_22%,#000_78%,transparent)]">
+      <span aria-hidden className="invisible block h-4 leading-4 tabular-nums">
+        {digit}
+      </span>
+      <span
+        ref={stripRef}
+        className="absolute inset-x-0 top-0 flex flex-col text-center will-change-transform"
+      >
         {STRIP.map((row) => (
           <span key={row.key} className="h-4 leading-4 tabular-nums">
             {row.digit}
