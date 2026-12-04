@@ -47,6 +47,28 @@ type ListedRun = {
   readonly headBranch: string;
 };
 
+type CommitPullRequest = {
+  readonly number: number;
+  readonly merged_at: string | null;
+  readonly base?: { readonly ref?: string };
+  readonly head?: { readonly sha?: string };
+};
+
+type WorkflowRunApiItem = {
+  readonly id: number;
+  readonly created_at: string;
+  readonly referenced_workflows?: ReadonlyArray<{
+    readonly ref?: string;
+    readonly sha?: string;
+  }>;
+};
+
+type CommitCandidate = {
+  readonly sampleKey: string;
+  timestampMs: number;
+  readonly mainRuns: Array<ListedRun>;
+};
+
 const isOnOriginMain = (sha: string): boolean => {
   const result = NodeChildProcess.spawnSync(
     "git",
@@ -59,88 +81,177 @@ const isOnOriginMain = (sha: string): boolean => {
   return result.status === 0;
 };
 
+const getLocalTreeSha = (sha: string): string | null => {
+  const result = NodeChildProcess.spawnSync("git", ["rev-parse", `${sha}^{tree}`], {
+    cwd: repoRoot,
+    encoding: "utf8",
+  });
+  return result.status === 0 ? result.stdout.trim() : null;
+};
+
+const getRemoteTreeSha = (sha: string): string | null => {
+  try {
+    const commit = JSON.parse(gh(["api", `repos/:owner/:repo/git/commits/${sha}`])) as {
+      readonly tree?: { readonly sha?: string };
+    };
+    return commit.tree?.sha ?? null;
+  } catch {
+    return null;
+  }
+};
+
+const listRuns = (extraArgs: ReadonlyArray<string>, limit = CANDIDATE_RUNS_PER_EVENT) =>
+  JSON.parse(
+    gh([
+      "run",
+      "list",
+      "--workflow=ci.yml",
+      "--status=success",
+      `--limit=${limit}`,
+      "--json=databaseId,createdAt,headSha,headBranch",
+      ...extraArgs,
+    ]),
+  ) as ReadonlyArray<ListedRun>;
+
+const tryReadTimingsFromRun = (
+  downloadDir: string,
+  runId: string,
+  strict: boolean,
+): Map<string, number> | null => {
+  const runDir = NodePath.join(downloadDir, runId);
+  try {
+    gh(["run", "download", runId, `--pattern=${suite.artifacts}`, `--dir=${runDir}`]);
+  } catch (error) {
+    // Skipped push/merge_group runs upload no timings artifacts; keep scanning
+    // unless the caller explicitly asked for this run id.
+    if (strict) {
+      throw error;
+    }
+    return null;
+  }
+  const reports = NodeFS.readdirSync(runDir, { recursive: true, encoding: "utf8" }).filter(
+    (entry) => NodePath.basename(entry) === TIMINGS_FILE,
+  );
+  if (reports.length === 0) {
+    if (strict) {
+      throw new Error(`CI run ${runId} has no ${suiteName} test timings.`);
+    }
+    return null;
+  }
+  const timings = new Map<string, number>();
+  for (const entry of reports) {
+    const report: Record<string, number> = JSON.parse(
+      NodeFS.readFileSync(NodePath.join(runDir, entry), "utf8"),
+    );
+    for (const [file, seconds] of Object.entries(report)) timings.set(file, seconds);
+  }
+  console.log(`Read ${reports.length} shard reports from CI run ${runId}.`);
+  return timings;
+};
+
 const givenRunIds = process.argv.slice(3);
-let candidates: ReadonlyArray<{ readonly runId: string; readonly headSha?: string }>;
-if (givenRunIds.length > 0) {
-  candidates = givenRunIds.map((runId) => ({ runId }));
-} else {
-  // Fetch origin/main so we only sample merge_group runs whose commit actually
-  // landed on main (ignoring green queue runs that were later dequeued).
-  NodeChildProcess.execFileSync("git", ["fetch", "--quiet", "origin", "main"], { cwd: repoRoot });
-
-  const listRuns = (extraArgs: ReadonlyArray<string>): ReadonlyArray<ListedRun> =>
-    JSON.parse(
-      gh([
-        "run",
-        "list",
-        "--workflow=ci.yml",
-        "--status=success",
-        `--limit=${CANDIDATE_RUNS_PER_EVENT}`,
-        "--json=databaseId,createdAt,headSha,headBranch",
-        ...extraArgs,
-      ]),
-    ) as ReadonlyArray<ListedRun>;
-
-  // Query merge_group and main push separately so PR runs never crowd them out.
-  candidates = [
-    ...listRuns(["--event=merge_group"]).filter(
-      (run) => run.headBranch.startsWith("gh-readonly-queue/main/") && isOnOriginMain(run.headSha),
-    ),
-    ...listRuns(["--branch=main", "--event=push"]),
-  ]
-    .toSorted((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
-    .map((run) => ({ runId: String(run.databaseId), headSha: run.headSha }));
-}
-if (candidates.length === 0) {
-  throw new Error("Found no green CI run on main or landed merge_group to read test timings from.");
-}
-
 const downloadDir = NodeFS.mkdtempSync(
   NodePath.join(NodeOS.tmpdir(), "threadlines-shard-weights-"),
 );
 // One map of file -> seconds per run, newest run first.
 const runs: Array<Map<string, number>> = [];
-const sampledShas = new Set<string>();
 try {
-  for (const { runId, headSha } of candidates) {
-    if (givenRunIds.length === 0 && runs.length >= RUNS_TO_READ) {
-      break;
+  if (givenRunIds.length > 0) {
+    for (const runId of givenRunIds) {
+      const timings = tryReadTimingsFromRun(downloadDir, runId, true);
+      if (timings) runs.push(timings);
     }
-    if (headSha && sampledShas.has(headSha)) {
-      continue;
-    }
-    const runDir = NodePath.join(downloadDir, runId);
-    try {
-      gh(["run", "download", runId, `--pattern=${suite.artifacts}`, `--dir=${runDir}`]);
-    } catch (error) {
-      // Skipped push runs on main upload no timings artifacts; keep scanning
-      // unless the caller explicitly asked for this run id.
-      if (givenRunIds.length > 0) {
-        throw error;
+  } else {
+    // Fetch origin/main so we only sample commits that actually landed on main
+    // (ignoring green queue runs that were later dequeued).
+    NodeChildProcess.execFileSync("git", ["fetch", "--quiet", "origin", "main"], { cwd: repoRoot });
+
+    const byMainCommit = new Map<string, CommitCandidate>();
+    const upsertCommit = (sampleKey: string, timestampMs: number): CommitCandidate => {
+      const existing = byMainCommit.get(sampleKey);
+      if (existing) {
+        existing.timestampMs = Math.max(existing.timestampMs, timestampMs);
+        return existing;
       }
-      continue;
+      const created: CommitCandidate = { sampleKey, timestampMs, mainRuns: [] };
+      byMainCommit.set(sampleKey, created);
+      return created;
+    };
+
+    // Query merge_group and main push separately so PR runs never crowd them out.
+    for (const run of listRuns(["--event=merge_group"])) {
+      if (!run.headBranch.startsWith("gh-readonly-queue/main/") || !isOnOriginMain(run.headSha)) {
+        continue;
+      }
+      upsertCommit(run.headSha, Date.parse(run.createdAt)).mainRuns.push(run);
     }
-    const reports = NodeFS.readdirSync(runDir, { recursive: true, encoding: "utf8" }).filter(
-      (entry) => NodePath.basename(entry) === TIMINGS_FILE,
+    for (const run of listRuns(["--branch=main", "--event=push"])) {
+      upsertCommit(run.headSha, Date.parse(run.createdAt)).mainRuns.push(run);
+    }
+
+    const orderedCommits = [...byMainCommit.values()].toSorted(
+      (a, b) => b.timestampMs - a.timestampMs,
     );
-    if (reports.length === 0) {
-      if (givenRunIds.length > 0) {
-        throw new Error(`CI run ${runId} has no ${suiteName} test timings.`);
-      }
-      continue;
-    }
-    const timings = new Map<string, number>();
-    for (const entry of reports) {
-      const report: Record<string, number> = JSON.parse(
-        NodeFS.readFileSync(NodePath.join(runDir, entry), "utf8"),
+    if (orderedCommits.length === 0) {
+      throw new Error(
+        "Found no green CI run on main or landed merge_group to read test timings from.",
       );
-      for (const [file, seconds] of Object.entries(report)) timings.set(file, seconds);
     }
-    runs.push(timings);
-    if (headSha) {
-      sampledShas.add(headSha);
+
+    for (const commit of orderedCommits) {
+      if (runs.length >= RUNS_TO_READ) {
+        break;
+      }
+      let timings: Map<string, number> | null = null;
+      const orderedMainRuns = commit.mainRuns.toSorted(
+        (a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt),
+      );
+      for (const run of orderedMainRuns) {
+        timings = tryReadTimingsFromRun(downloadDir, String(run.databaseId), false);
+        if (timings) break;
+      }
+      if (!timings) {
+        // When merge_group reused a pull_request verdict (and push skipped),
+        // look up the merged PR for this landed main commit and verify the PR
+        // run's refs/pull/<N>/merge tree matches the landed main commit tree so
+        // unrelated open PRs or release-branch PRs sharing head SHA are ignored.
+        const landedTreeSha = getLocalTreeSha(commit.sampleKey);
+        const commitPulls = JSON.parse(
+          gh(["api", `repos/:owner/:repo/commits/${commit.sampleKey}/pulls`]),
+        ) as ReadonlyArray<CommitPullRequest>;
+        const mergedMainPrs = commitPulls.filter(
+          (pr) =>
+            pr.merged_at !== null &&
+            pr.base?.ref === "main" &&
+            typeof pr.head?.sha === "string" &&
+            pr.head.sha.length > 0,
+        );
+        for (const pr of mergedMainPrs) {
+          const payload = JSON.parse(
+            gh([
+              "api",
+              `repos/:owner/:repo/actions/workflows/ci.yml/runs?event=pull_request&head_sha=${encodeURIComponent(pr.head!.sha!)}&status=success&per_page=10`,
+            ]),
+          ) as { readonly workflow_runs?: ReadonlyArray<WorkflowRunApiItem> };
+          const expectedRef = `refs/pull/${pr.number}/merge`;
+          const matchingRuns = (payload.workflow_runs ?? [])
+            .filter((run) => {
+              const mergeSha = run.referenced_workflows?.find((w) => w.ref === expectedRef)?.sha;
+              if (!mergeSha || !landedTreeSha) return false;
+              return getRemoteTreeSha(mergeSha) === landedTreeSha;
+            })
+            .toSorted((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
+          for (const run of matchingRuns) {
+            timings = tryReadTimingsFromRun(downloadDir, String(run.id), false);
+            if (timings) break;
+          }
+          if (timings) break;
+        }
+      }
+      if (timings) {
+        runs.push(timings);
+      }
     }
-    console.log(`Read ${reports.length} shard reports from CI run ${runId}.`);
   }
 } finally {
   NodeFS.rmSync(downloadDir, { recursive: true, force: true });

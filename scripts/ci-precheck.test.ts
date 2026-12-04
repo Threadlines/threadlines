@@ -1,0 +1,557 @@
+import { assert, describe, it } from "vite-plus/test";
+
+import {
+  CI_WORKFLOW_PATH,
+  evaluatePrecheck,
+  MAX_PR_VERDICT_AGE_MS,
+  REFERENCED_DEPLOY_WORKFLOW_PATH,
+  REQUIRED_CI_CHECKS,
+  // @ts-expect-error plain ESM script executed directly by system node on ubuntu-latest
+} from "./ci-precheck.mjs";
+import { DEFAULT_REQUIRED_CHECKS } from "./verify-release-ci.ts";
+
+const REPO = "Threadlines/threadlines";
+const BASE_SHA = "044eea76562aacf22c319ef351077d9d73ed33a8";
+const PR_HEAD_SHA = "a4129678cb41cd6f299b798e5c8a79a337b694cc";
+const QUEUED_SHA = "cca7ef3ac2c11992ce07266aa21a34763227afe4";
+const PR_MERGE_SHA = "07ce5ffd1f3a2e27ab75321f184af8ef402319e2";
+const TREE_SHA = "f28b14bd34121b043a50969206c7b38350b0fb67";
+const CI_YML_BLOB_SHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const PRECHECK_BLOB_SHA = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const NOW_MS = Date.parse("2026-12-04T08:00:00Z");
+
+const passingJobs = () =>
+  REQUIRED_CI_CHECKS.map((name: string) => ({
+    name,
+    status: "completed",
+    conclusion: "success",
+  }));
+
+const healthyReferencedWorkflows = (
+  prNumber = 1202,
+  mergeSha = PR_MERGE_SHA,
+  path = `${REPO}/${REFERENCED_DEPLOY_WORKFLOW_PATH}@${mergeSha}`,
+) => [{ ref: `refs/pull/${prNumber}/merge`, sha: mergeSha, path }];
+
+function makeStubApi(routes: Record<string, unknown>) {
+  return {
+    async get(path: string) {
+      if (!(path in routes)) {
+        throw new Error(`Unexpected GET ${path}`);
+      }
+      const value = routes[path];
+      if (value instanceof Error) throw value;
+      return value;
+    },
+    async paginate(path: string, extract: (page: unknown) => unknown[]) {
+      const value = await this.get(path);
+      return extract(value);
+    },
+  };
+}
+
+function makeHealthyMergeGroupRoutes(overrides: Record<string, unknown> = {}) {
+  return {
+    [`repos/${REPO}/pulls/1202`]: {
+      created_at: "2026-12-04T07:39:10Z",
+      base: { ref: "main" },
+      head: { ref: "chore/agent-guidance-audit", sha: PR_HEAD_SHA, repo: { full_name: REPO } },
+    },
+    [`repos/${REPO}/contents/.github/workflows/ci.yml?ref=${BASE_SHA}`]: {
+      type: "file",
+      sha: CI_YML_BLOB_SHA,
+    },
+    [`repos/${REPO}/contents/.github/workflows/ci.yml?ref=${QUEUED_SHA}`]: {
+      type: "file",
+      sha: CI_YML_BLOB_SHA,
+    },
+    [`repos/${REPO}/contents/scripts/ci-precheck.mjs?ref=${BASE_SHA}`]: {
+      type: "file",
+      sha: PRECHECK_BLOB_SHA,
+    },
+    [`repos/${REPO}/contents/scripts/ci-precheck.mjs?ref=${QUEUED_SHA}`]: {
+      type: "file",
+      sha: PRECHECK_BLOB_SHA,
+    },
+    [`repos/${REPO}/git/commits/${QUEUED_SHA}`]: { tree: { sha: TREE_SHA } },
+    [`repos/${REPO}/git/commits/${PR_HEAD_SHA}`]: { tree: { sha: TREE_SHA } },
+    [`repos/${REPO}/compare/${BASE_SHA}...${PR_HEAD_SHA}`]: {
+      status: "ahead",
+      behind_by: 0,
+    },
+    [`repos/${REPO}/commits/${PR_HEAD_SHA}/pulls?per_page=100`]: [
+      { number: 1202, base: { ref: "main" } },
+    ],
+    [`repos/${REPO}/actions/workflows/ci.yml/runs?event=pull_request&head_sha=${PR_HEAD_SHA}&per_page=20`]:
+      {
+        workflow_runs: [
+          {
+            id: 47290946433,
+            path: CI_WORKFLOW_PATH,
+            status: "completed",
+            conclusion: "success",
+            head_branch: "chore/agent-guidance-audit",
+            head_repository: { full_name: REPO },
+            created_at: "2026-12-04T07:40:00Z",
+            run_started_at: "2026-12-04T07:40:00Z",
+            html_url: "https://github.com/Threadlines/threadlines/actions/runs/47290946433",
+            referenced_workflows: healthyReferencedWorkflows(),
+          },
+        ],
+      },
+    [`repos/${REPO}/issues/1202/events?per_page=100`]: [],
+    [`repos/${REPO}/git/commits/${PR_MERGE_SHA}`]: {
+      sha: PR_MERGE_SHA,
+      tree: { sha: TREE_SHA },
+      parents: [{ sha: BASE_SHA }, { sha: PR_HEAD_SHA }],
+    },
+    [`repos/${REPO}/actions/runs/47290946433/jobs?filter=latest&per_page=100`]: {
+      jobs: passingJobs(),
+    },
+    ...overrides,
+  };
+}
+
+const baseMergeGroupInput = () => ({
+  eventName: "merge_group",
+  repository: REPO,
+  githubSha: QUEUED_SHA,
+  mergeGroupHeadRef: `refs/heads/gh-readonly-queue/main/pr-1202-${BASE_SHA}`,
+  mergeGroupBaseRef: "refs/heads/main",
+  mergeGroupBaseSha: BASE_SHA,
+  nowMs: NOW_MS,
+});
+
+describe("ci-precheck", () => {
+  it("keeps REQUIRED_CI_CHECKS synced with DEFAULT_REQUIRED_CHECKS in verify-release-ci.ts", () => {
+    assert.deepEqual(REQUIRED_CI_CHECKS, DEFAULT_REQUIRED_CHECKS);
+  });
+
+  it("reuses a fresh passing pull_request run on merge_group when workflow, tree, parents, and PR provenance match", async () => {
+    const result = await evaluatePrecheck({
+      ...baseMergeGroupInput(),
+      api: makeStubApi(makeHealthyMergeGroupRoutes()),
+    });
+
+    assert.equal(result.reusePrVerdict, true);
+    assert.equal(result.skipPushCi, false);
+    assert.equal(
+      result.reusedRunUrl,
+      "https://github.com/Threadlines/threadlines/actions/runs/47290946433",
+    );
+  });
+
+  it("runs full CI on merge_group when .github/workflows/ci.yml changed", async () => {
+    const result = await evaluatePrecheck({
+      ...baseMergeGroupInput(),
+      api: makeStubApi(
+        makeHealthyMergeGroupRoutes({
+          [`repos/${REPO}/contents/.github/workflows/ci.yml?ref=${QUEUED_SHA}`]: {
+            type: "file",
+            sha: "cccccccccccccccccccccccccccccccccccccccc",
+          },
+        }),
+      ),
+    });
+
+    assert.equal(result.reusePrVerdict, false);
+  });
+
+  it("runs full CI on merge_group when scripts/ci-precheck.mjs changed", async () => {
+    const result = await evaluatePrecheck({
+      ...baseMergeGroupInput(),
+      api: makeStubApi(
+        makeHealthyMergeGroupRoutes({
+          [`repos/${REPO}/contents/scripts/ci-precheck.mjs?ref=${QUEUED_SHA}`]: {
+            type: "file",
+            sha: "dddddddddddddddddddddddddddddddddddddddd",
+          },
+        }),
+      ),
+    });
+
+    assert.equal(result.reusePrVerdict, false);
+  });
+
+  it("runs full CI on merge_group when queued tree differs from PR head tree (batched PRs or moved main)", async () => {
+    const result = await evaluatePrecheck({
+      ...baseMergeGroupInput(),
+      api: makeStubApi(
+        makeHealthyMergeGroupRoutes({
+          [`repos/${REPO}/git/commits/${QUEUED_SHA}`]: {
+            tree: { sha: "9999999999999999999999999999999999999999" },
+          },
+        }),
+      ),
+    });
+
+    assert.equal(result.reusePrVerdict, false);
+  });
+
+  it("runs full CI on merge_group when PR head is behind the merge queue base", async () => {
+    const result = await evaluatePrecheck({
+      ...baseMergeGroupInput(),
+      api: makeStubApi(
+        makeHealthyMergeGroupRoutes({
+          [`repos/${REPO}/compare/${BASE_SHA}...${PR_HEAD_SHA}`]: {
+            status: "diverged",
+            behind_by: 1,
+          },
+        }),
+      ),
+    });
+
+    assert.equal(result.reusePrVerdict, false);
+  });
+
+  it("runs full CI on merge_group when another PR shares the same head SHA", async () => {
+    const result = await evaluatePrecheck({
+      ...baseMergeGroupInput(),
+      api: makeStubApi(
+        makeHealthyMergeGroupRoutes({
+          [`repos/${REPO}/commits/${PR_HEAD_SHA}/pulls?per_page=100`]: [
+            { number: 1202, base: { ref: "main" } },
+            { number: 1203, base: { ref: "release/1.0" } },
+          ],
+        }),
+      ),
+    });
+
+    assert.equal(result.reusePrVerdict, false);
+  });
+
+  it("runs full CI on merge_group for fork PRs", async () => {
+    const result = await evaluatePrecheck({
+      ...baseMergeGroupInput(),
+      api: makeStubApi(
+        makeHealthyMergeGroupRoutes({
+          [`repos/${REPO}/pulls/1202`]: {
+            created_at: "2026-12-04T07:39:10Z",
+            base: { ref: "main" },
+            head: {
+              ref: "chore/agent-guidance-audit",
+              sha: PR_HEAD_SHA,
+              repo: { full_name: "contributor/threadlines" },
+            },
+          },
+        }),
+      ),
+    });
+
+    assert.equal(result.reusePrVerdict, false);
+  });
+
+  it("runs full CI on merge_group when a newer pull_request run failed even if an older passing run was rerun", async () => {
+    const result = await evaluatePrecheck({
+      ...baseMergeGroupInput(),
+      api: makeStubApi(
+        makeHealthyMergeGroupRoutes({
+          [`repos/${REPO}/actions/workflows/ci.yml/runs?event=pull_request&head_sha=${PR_HEAD_SHA}&per_page=20`]:
+            {
+              workflow_runs: [
+                {
+                  id: 100,
+                  path: CI_WORKFLOW_PATH,
+                  status: "completed",
+                  conclusion: "success",
+                  head_branch: "chore/agent-guidance-audit",
+                  head_repository: { full_name: REPO },
+                  created_at: "2026-12-04T07:40:00Z",
+                  run_started_at: "2026-12-04T07:55:00Z",
+                  referenced_workflows: healthyReferencedWorkflows(),
+                },
+                {
+                  id: 200,
+                  path: CI_WORKFLOW_PATH,
+                  status: "completed",
+                  conclusion: "failure",
+                  head_branch: "chore/agent-guidance-audit",
+                  head_repository: { full_name: REPO },
+                  created_at: "2026-12-04T07:45:00Z",
+                  run_started_at: "2026-12-04T07:45:00Z",
+                  referenced_workflows: healthyReferencedWorkflows(),
+                },
+              ],
+            },
+        }),
+      ),
+    });
+
+    assert.equal(result.reusePrVerdict, false);
+  });
+
+  it("ignores a newer cancelled pull_request run and reuses the passing run behind it", async () => {
+    const result = await evaluatePrecheck({
+      ...baseMergeGroupInput(),
+      api: makeStubApi(
+        makeHealthyMergeGroupRoutes({
+          [`repos/${REPO}/actions/workflows/ci.yml/runs?event=pull_request&head_sha=${PR_HEAD_SHA}&per_page=20`]:
+            {
+              workflow_runs: [
+                {
+                  id: 47290946433,
+                  path: CI_WORKFLOW_PATH,
+                  status: "completed",
+                  conclusion: "success",
+                  head_branch: "chore/agent-guidance-audit",
+                  head_repository: { full_name: REPO },
+                  created_at: "2026-12-04T07:40:00Z",
+                  run_started_at: "2026-12-04T07:40:00Z",
+                  html_url: "https://github.com/Threadlines/threadlines/actions/runs/47290946433",
+                  referenced_workflows: healthyReferencedWorkflows(),
+                },
+                {
+                  id: 47290999999,
+                  path: CI_WORKFLOW_PATH,
+                  status: "completed",
+                  conclusion: "cancelled",
+                  head_branch: "chore/agent-guidance-audit",
+                  head_repository: { full_name: REPO },
+                  created_at: "2026-12-04T07:45:00Z",
+                  run_started_at: "2026-12-04T07:45:00Z",
+                  referenced_workflows: healthyReferencedWorkflows(),
+                },
+              ],
+            },
+        }),
+      ),
+    });
+
+    assert.equal(result.reusePrVerdict, true);
+  });
+
+  it("runs full CI on merge_group when original run created_at is older than 24h even after a rerun", async () => {
+    const staleCreatedAt = new Date(NOW_MS - MAX_PR_VERDICT_AGE_MS - 60_000).toISOString();
+    const result = await evaluatePrecheck({
+      ...baseMergeGroupInput(),
+      api: makeStubApi(
+        makeHealthyMergeGroupRoutes({
+          [`repos/${REPO}/pulls/1202`]: {
+            created_at: new Date(NOW_MS - MAX_PR_VERDICT_AGE_MS - 120_000).toISOString(),
+            base: { ref: "main" },
+            head: {
+              ref: "chore/agent-guidance-audit",
+              sha: PR_HEAD_SHA,
+              repo: { full_name: REPO },
+            },
+          },
+          [`repos/${REPO}/actions/workflows/ci.yml/runs?event=pull_request&head_sha=${PR_HEAD_SHA}&per_page=20`]:
+            {
+              workflow_runs: [
+                {
+                  id: 47290946433,
+                  path: CI_WORKFLOW_PATH,
+                  status: "completed",
+                  conclusion: "success",
+                  head_branch: "chore/agent-guidance-audit",
+                  head_repository: { full_name: REPO },
+                  created_at: staleCreatedAt,
+                  run_started_at: "2026-12-04T07:55:00Z",
+                  referenced_workflows: healthyReferencedWorkflows(),
+                },
+              ],
+            },
+        }),
+      ),
+    });
+
+    assert.equal(result.reusePrVerdict, false);
+  });
+
+  it("runs full CI on merge_group when PR base branch changed after created_at even if rerun started later", async () => {
+    const result = await evaluatePrecheck({
+      ...baseMergeGroupInput(),
+      api: makeStubApi(
+        makeHealthyMergeGroupRoutes({
+          [`repos/${REPO}/actions/workflows/ci.yml/runs?event=pull_request&head_sha=${PR_HEAD_SHA}&per_page=20`]:
+            {
+              workflow_runs: [
+                {
+                  id: 47290946433,
+                  path: CI_WORKFLOW_PATH,
+                  status: "completed",
+                  conclusion: "success",
+                  head_branch: "chore/agent-guidance-audit",
+                  head_repository: { full_name: REPO },
+                  created_at: "2026-12-04T07:40:00Z",
+                  run_started_at: "2026-12-04T07:55:00Z",
+                  html_url: "https://github.com/Threadlines/threadlines/actions/runs/47290946433",
+                  referenced_workflows: healthyReferencedWorkflows(),
+                },
+              ],
+            },
+          [`repos/${REPO}/issues/1202/events?per_page=100`]: [
+            { event: "base_ref_changed", created_at: "2026-12-04T07:45:00Z" },
+          ],
+        }),
+      ),
+    });
+
+    assert.equal(result.reusePrVerdict, false);
+  });
+
+  it("rejects runs whose referenced_workflows provenance points to another PR, missing ref, or non-matching path", async () => {
+    const cases = [
+      [],
+      healthyReferencedWorkflows(9999),
+      healthyReferencedWorkflows(
+        1202,
+        PR_MERGE_SHA,
+        `${REPO}/${REFERENCED_DEPLOY_WORKFLOW_PATH}@refs/pull/1202/merge`,
+      ),
+    ];
+
+    for (const referencedWorkflows of cases) {
+      const result = await evaluatePrecheck({
+        ...baseMergeGroupInput(),
+        api: makeStubApi(
+          makeHealthyMergeGroupRoutes({
+            [`repos/${REPO}/actions/workflows/ci.yml/runs?event=pull_request&head_sha=${PR_HEAD_SHA}&per_page=20`]:
+              {
+                workflow_runs: [
+                  {
+                    id: 47290946433,
+                    path: CI_WORKFLOW_PATH,
+                    status: "completed",
+                    conclusion: "success",
+                    head_branch: "chore/agent-guidance-audit",
+                    head_repository: { full_name: REPO },
+                    created_at: "2026-12-04T07:40:00Z",
+                    referenced_workflows: referencedWorkflows,
+                  },
+                ],
+              },
+          }),
+        ),
+      });
+      assert.equal(result.reusePrVerdict, false);
+    }
+  });
+
+  it("rejects runs whose verified merge commit had a different base parent or tree", async () => {
+    const wrongBaseParent = await evaluatePrecheck({
+      ...baseMergeGroupInput(),
+      api: makeStubApi(
+        makeHealthyMergeGroupRoutes({
+          [`repos/${REPO}/git/commits/${PR_MERGE_SHA}`]: {
+            sha: PR_MERGE_SHA,
+            tree: { sha: TREE_SHA },
+            parents: [{ sha: "1111111111111111111111111111111111111111" }, { sha: PR_HEAD_SHA }],
+          },
+        }),
+      ),
+    });
+    assert.equal(wrongBaseParent.reusePrVerdict, false);
+
+    const wrongTree = await evaluatePrecheck({
+      ...baseMergeGroupInput(),
+      api: makeStubApi(
+        makeHealthyMergeGroupRoutes({
+          [`repos/${REPO}/git/commits/${PR_MERGE_SHA}`]: {
+            sha: PR_MERGE_SHA,
+            tree: { sha: "8888888888888888888888888888888888888888" },
+            parents: [{ sha: BASE_SHA }, { sha: PR_HEAD_SHA }],
+          },
+        }),
+      ),
+    });
+    assert.equal(wrongTree.reusePrVerdict, false);
+  });
+
+  it("runs full CI on merge_group when any required job was skipped or missing", async () => {
+    const missingSmoke = passingJobs().filter(
+      (job: { name: string }) => job.name !== "Release Smoke",
+    );
+    const result = await evaluatePrecheck({
+      ...baseMergeGroupInput(),
+      api: makeStubApi(
+        makeHealthyMergeGroupRoutes({
+          [`repos/${REPO}/actions/runs/47290946433/jobs?filter=latest&per_page=100`]: {
+            jobs: missingSmoke,
+          },
+        }),
+      ),
+    });
+
+    assert.equal(result.reusePrVerdict, false);
+  });
+
+  it("skips duplicate push CI on main when merge_group already passed every required check and tracks lockfile changes", async () => {
+    const api = makeStubApi({
+      [`repos/${REPO}/actions/workflows/ci.yml/runs?event=merge_group&head_sha=${QUEUED_SHA}&per_page=20`]:
+        {
+          workflow_runs: [
+            {
+              id: 47291728346,
+              status: "completed",
+              conclusion: "success",
+              head_branch: `gh-readonly-queue/main/pr-1202-${BASE_SHA}`,
+              created_at: "2026-12-04T07:45:00Z",
+              html_url: "https://github.com/Threadlines/threadlines/actions/runs/47291728346",
+            },
+          ],
+        },
+      [`repos/${REPO}/actions/runs/47291728346/jobs?filter=latest&per_page=100`]: {
+        jobs: passingJobs(),
+      },
+      [`repos/${REPO}/contents/pnpm-lock.yaml?ref=${BASE_SHA}`]: { sha: "lock-v1" },
+      [`repos/${REPO}/contents/pnpm-lock.yaml?ref=${QUEUED_SHA}`]: { sha: "lock-v1" },
+    });
+
+    const unchanged = await evaluatePrecheck({
+      api,
+      eventName: "push",
+      repository: REPO,
+      githubRef: "refs/heads/main",
+      githubSha: QUEUED_SHA,
+      pushBefore: BASE_SHA,
+      nowMs: NOW_MS,
+    });
+    assert.equal(unchanged.skipPushCi, true);
+    assert.equal(unchanged.reusePrVerdict, false);
+    assert.equal(unchanged.warmCache, false);
+
+    const apiLockChanged = makeStubApi({
+      [`repos/${REPO}/actions/workflows/ci.yml/runs?event=merge_group&head_sha=${QUEUED_SHA}&per_page=20`]:
+        {
+          workflow_runs: [
+            {
+              id: 47291728346,
+              status: "completed",
+              conclusion: "success",
+              head_branch: `gh-readonly-queue/main/pr-1202-${BASE_SHA}`,
+              created_at: "2026-12-04T07:45:00Z",
+            },
+          ],
+        },
+      [`repos/${REPO}/actions/runs/47291728346/jobs?filter=latest&per_page=100`]: {
+        jobs: passingJobs(),
+      },
+      [`repos/${REPO}/contents/pnpm-lock.yaml?ref=${BASE_SHA}`]: { sha: "lock-v1" },
+      [`repos/${REPO}/contents/pnpm-lock.yaml?ref=${QUEUED_SHA}`]: { sha: "lock-v2" },
+    });
+    const changed = await evaluatePrecheck({
+      api: apiLockChanged,
+      eventName: "push",
+      repository: REPO,
+      githubRef: "refs/heads/main",
+      githubSha: QUEUED_SHA,
+      pushBefore: BASE_SHA,
+      nowMs: NOW_MS,
+    });
+    assert.equal(changed.skipPushCi, true);
+    assert.equal(changed.warmCache, true);
+  });
+
+  it("fails open and runs full CI when the GitHub API throws", async () => {
+    const result = await evaluatePrecheck({
+      ...baseMergeGroupInput(),
+      api: makeStubApi({
+        [`repos/${REPO}/pulls/1202`]: new Error("502 Bad Gateway"),
+      }),
+    });
+
+    assert.equal(result.reusePrVerdict, false);
+    assert.equal(result.skipPushCi, false);
+  });
+});

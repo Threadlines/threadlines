@@ -33,7 +33,7 @@ type CheckRunEvaluation = {
 // yields to the merge queue's verdict on the same commit. "Browser Test" is a
 // gate the same way. Keep the shards in step with the `server_test` and
 // `browser` matrices in .github/workflows/ci.yml.
-const DEFAULT_REQUIRED_CHECKS = [
+export const DEFAULT_REQUIRED_CHECKS = [
   "Checks and Build",
   "Unit Test",
   "Server Test (1/4)",
