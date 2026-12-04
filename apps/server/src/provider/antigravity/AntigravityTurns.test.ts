@@ -85,7 +85,11 @@ const startAgy = (
   runtimeMode: "full-access" | "approval-required" | "auto-accept-edits" | "auto" = "full-access",
   turnMachineSeams?: (seam: AcpTurnMachineSeam) => Effect.Effect<void>,
   contextSeed?: ThreadContextSeed,
-  startOverrides?: { readonly roomTools?: boolean },
+  startOverrides?: {
+    readonly roomTools?: boolean;
+    /** The thread's workspace, in place of the server's folder: `"mock"` is the mock's own folder, which holds the profile. */
+    readonly cwd?: "mock";
+  },
 ) =>
   Effect.gen(function* () {
     const mock = yield* Effect.promise(() => makeAgyMock(scenario));
@@ -148,7 +152,7 @@ const startAgy = (
     const session = yield* adapter.startSession({
       threadId,
       provider: ProviderDriverKind.make("antigravity"),
-      cwd: process.cwd(),
+      cwd: startOverrides?.cwd === "mock" ? mock.dir : process.cwd(),
       runtimeMode,
       ...(contextSeed !== undefined ? { contextSeed } : {}),
       ...(startOverrides?.roomTools ? { roomTools: true } : {}),
@@ -2293,6 +2297,37 @@ describe("Antigravity tool rows and attachments", () => {
         agy.events.some((event) => event.type === "item.completed" && event.itemId === "call_plan"),
       ).toBe(true);
     }).pipe(Effect.scoped, Effect.provide(testServices)),
+  );
+
+  it.live(
+    "never counts the plan as a changed file, even with the profile inside the workspace",
+    () =>
+      Effect.gen(function* () {
+        const agy = yield* startAgy(
+          "plan-file-result",
+          undefined,
+          "full-access",
+          undefined,
+          undefined,
+          { cwd: "mock" },
+        );
+        yield* agy.adapter.sendTurn({
+          threadId: agy.threadId,
+          input: "Plan Amber Finch",
+          attachments: [],
+          interactionMode: "plan",
+        });
+        yield* agy.waitFor((events) => completedTurns(events).length === 1);
+        const planItems = agy.events.filter(
+          (event) =>
+            (event.type === "item.updated" || event.type === "item.completed") &&
+            event.itemId === "call_plan",
+        );
+        expect(planItems.length).toBeGreaterThan(0);
+        for (const event of planItems) {
+          expect(JSON.stringify(event.payload)).not.toContain('"changes"');
+        }
+      }).pipe(Effect.scoped, Effect.provide(testServices)),
   );
 
   it.live("asks before writing another session's plan or a look-alike name", () =>
