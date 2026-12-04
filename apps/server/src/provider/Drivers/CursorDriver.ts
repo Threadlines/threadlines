@@ -30,6 +30,7 @@ import { ServerConfig } from "../../config.ts";
 import { makeCursorSdkTextGeneration } from "../../textGeneration/CursorSdkTextGeneration.ts";
 import { makeCursorSdkAuthFlows } from "../cursorSdk/CursorSdkAuth.ts";
 import { mapCursorSdkModelsToServerModels } from "../cursorSdk/CursorSdkModels.ts";
+import { cursorSdkToolsDir } from "../cursorSdk/CursorSdkPaths.ts";
 import type { CursorSdkModelListItem } from "../cursorSdk/CursorSdkProtocol.ts";
 import {
   CURSOR_SDK_PACKAGE_NAME,
@@ -211,10 +212,18 @@ export const CursorDriver: ProviderDriver<CursorSettings, CursorDriverEnv> = {
 
       const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
 
+      const detectDisabledSdk = Effect.gen(function* () {
+        const installedVersion = runtime ? yield* runtime.installed : undefined;
+        return installedVersion !== undefined
+          ? ({ status: "found", path: cursorSdkToolsDir(serverConfig.stateDir) } as const)
+          : ({ status: "notFound" } as const);
+      });
+
       const initialSnapshot = (current: CursorSettings): Effect.Effect<ServerProvider> =>
         Effect.gen(function* () {
           const checkedAt = yield* nowIso;
           if (!current.enabled) {
+            const detection = yield* detectDisabledSdk;
             return stampIdentity(
               buildServerProvider({
                 presentation: PRESENTATION,
@@ -222,8 +231,9 @@ export const CursorDriver: ProviderDriver<CursorSettings, CursorDriverEnv> = {
                 checkedAt,
                 models: [],
                 skills: [],
+                detection,
                 probe: {
-                  installed: false,
+                  installed: detection.status === "found",
                   version: null,
                   status: "warning",
                   auth: { status: "unknown" },
@@ -255,6 +265,7 @@ export const CursorDriver: ProviderDriver<CursorSettings, CursorDriverEnv> = {
       const checkProvider = Effect.gen(function* () {
         const checkedAt = yield* nowIso;
         if (!settings.enabled) {
+          const detection = yield* detectDisabledSdk;
           return stampIdentity(
             buildServerProvider({
               presentation: PRESENTATION,
@@ -262,8 +273,9 @@ export const CursorDriver: ProviderDriver<CursorSettings, CursorDriverEnv> = {
               checkedAt,
               models: [],
               skills: [],
+              detection,
               probe: {
-                installed: false,
+                installed: detection.status === "found",
                 version: null,
                 status: "warning",
                 auth: { status: "unknown" },
