@@ -13,6 +13,7 @@ import {
   query,
   type Options as ClaudeQueryOptions,
   type PermissionMode,
+  type PermissionDecisionClassification,
   type PermissionResult,
   type PermissionUpdate,
   type SDKAssistantMessageError,
@@ -20,6 +21,7 @@ import {
   type SDKMessage,
   type SDKRateLimitInfo,
   type RewindFilesResult,
+  type SDKPermissionDenial,
   type SDKResultMessage,
   type SDKTaskNotificationMessage,
   type SettingSource,
@@ -33,7 +35,7 @@ import { CLAUDE_SYNTHETIC_MODEL } from "@threadlines/shared/claudeSubagentActivi
 import { parseCliArgs } from "@threadlines/shared/cliArgs";
 import { effectiveRuntimeMode } from "@threadlines/shared/runtimeMode";
 import { usageResetTimeMs } from "@threadlines/shared/usageLimits";
-import { compareSemverVersions } from "@threadlines/shared/semver";
+import { compareSemverVersions, parseSemver } from "@threadlines/shared/semver";
 import { humanizeWorkflowName, parseWorkflowScriptMeta } from "@threadlines/shared/workflowScript";
 import {
   ApprovalRequestId,
@@ -1571,13 +1573,71 @@ function boundedApiErrorText(text: string | undefined): string | undefined {
 }
 
 /**
+ * The actions auto mode refused because its safety check could not run (an
+ * outage, or a session where the check never runs). None was judged unsafe.
+ */
+export function claudeAutoModeUncheckedDenials(
+  result: SDKResultMessage,
+): ReadonlyArray<SDKPermissionDenial> {
+  return Array.isArray(result.permission_denials)
+    ? result.permission_denials.filter((denial) => denial.auto_mode_unchecked !== undefined)
+    : [];
+}
+
+/**
  * Whether Claude's service ended the turn with an API error (a refused
  * request, a usage limit, an overloaded service). The CLI reports that as a
  * `success` result with `is_error` set and the error text as its `result`,
- * right after an assistant message that carries the same text.
+ * right after an assistant message that carries the same text. Since 2.1.337
+ * it also sets `is_error` when auto mode skipped actions it could not check;
+ * that result holds Claude's reply, and the turn itself finished.
  */
-function isApiErrorResult(result: SDKResultMessage): boolean {
-  return result.subtype === "success" && result.is_error === true;
+function isApiErrorResult(result: SDKResultMessage, apiErrorSeen = false): boolean {
+  if (result.subtype !== "success" || result.is_error !== true) {
+    return false;
+  }
+  // Skipped actions alone leave Claude's reply in the result; a service error
+  // in the same turn (a status, or the note in place of a reply) still fails it.
+  return (
+    apiErrorSeen ||
+    typeof result.api_error_status === "number" ||
+    claudeAutoModeUncheckedDenials(result).length === 0
+  );
+}
+
+/**
+ * The note shown when auto mode skipped actions it could not check, or
+ * undefined when it skipped none.
+ */
+export function claudeAutoModeUncheckedNotice(result: SDKResultMessage): string | undefined {
+  const denials = claudeAutoModeUncheckedDenials(result);
+  if (denials.length === 0) {
+    return undefined;
+  }
+  const skipped = (matches: (reason: string | undefined) => boolean) => {
+    const tools = [
+      ...new Set(
+        denials
+          .filter((denial) => matches(denial.auto_mode_unchecked))
+          .map((denial) => denial.tool_name.trim() || "a tool"),
+      ),
+    ];
+    return tools.length <= 1 ? tools[0] : `${tools.slice(0, -1).join(", ")} and ${tools.at(-1)}`;
+  };
+  const noVerdict = skipped((reason) => reason === "no_verdict");
+  const noCheck = skipped((reason) => reason === "no_check_in_session");
+  // Claude Code may add reasons; those still get a plain note.
+  const other = skipped((reason) => reason !== "no_verdict" && reason !== "no_check_in_session");
+  return [
+    noVerdict !== undefined &&
+      `Auto mode's safety check didn't answer, so Claude skipped ${noVerdict}. Send the message again to retry.`,
+    noCheck !== undefined &&
+      `Auto mode's safety check doesn't run in this session, so Claude skipped ${noCheck}.`,
+    other !== undefined && `Auto mode couldn't check ${other}, so Claude skipped it.`,
+    "Nothing was judged unsafe.",
+  ]
+    .filter((sentence): sentence is string => typeof sentence === "string")
+    .join(" ");
 }
 
 /**
@@ -1607,7 +1667,7 @@ function resultDisplayError(
   apiErrorText: string | undefined,
 ): string | undefined {
   if (result.subtype === "success") {
-    if (!isApiErrorResult(result)) {
+    if (!isApiErrorResult(result, apiErrorText !== undefined)) {
       return undefined;
     }
     return (
@@ -1664,9 +1724,25 @@ export function claudeStartFailure(result: SDKResultMessage): ClaudeStartFailure
   };
 }
 
-/** The refused starts whose fix is signing in again. */
-function claudeStartFailureCategory(reason: string): ProviderFailureCategory | undefined {
-  return reason === "gateway_signin_required" || reason === "org_config_refused"
+/** A task notice closing what an earlier process left unfinished. */
+function closedAtResume(message: SDKTaskNotificationMessage): {
+  readonly closedAtResume?: { readonly taskType: string | undefined };
+} {
+  return message.reason === "unfinished_at_resume"
+    ? { closedAtResume: { taskType: nonEmptyString(message.task_type) } }
+    : {};
+}
+
+/**
+ * The refused starts whose fix is signing in again. For `org_signin_ended`
+ * Claude Code has already removed the ended sign-in; the fix is a new
+ * `claude auth login`, never a logout (that would delete the person's own
+ * login and saved MCP sign-ins).
+ */
+export function claudeStartFailureCategory(reason: string): ProviderFailureCategory | undefined {
+  return reason === "gateway_signin_required" ||
+    reason === "org_config_refused" ||
+    reason === "org_signin_ended"
     ? "auth"
     : undefined;
 }
@@ -3130,6 +3206,28 @@ const MINIMUM_CLAUDE_HOOK_ON_FAILURE_VERSION = "2.1.317";
 /** The oldest Claude Code that reads MCP servers from the initialize request over stdin. */
 const MINIMUM_CLAUDE_MCP_SERVERS_DELIVERY_INITIALIZE_VERSION = "2.1.326";
 
+/** The oldest Claude Code that takes `config` as a permission answer's classification. */
+const MINIMUM_CLAUDE_CONFIG_CLASSIFICATION_VERSION = "2.1.336";
+
+/**
+ * Says who gave a permission answer: a person (`user_*`) or Threadlines on
+ * its own (`config`: full access, a staged attachment, plan capture, the
+ * artifacts switch). Claude Code then stops reading an automatic allow as a
+ * sign that someone is watching. Sent only to a Claude Code known to take
+ * it; older and unknown versions get the answer as before and infer it.
+ */
+export function withClaudeDecisionClassification(
+  result: PermissionResult,
+  classification: PermissionDecisionClassification,
+  cliVersion: string | undefined,
+): PermissionResult {
+  return cliVersion !== undefined &&
+    parseSemver(cliVersion) !== null &&
+    compareSemverVersions(cliVersion, MINIMUM_CLAUDE_CONFIG_CLASSIFICATION_VERSION) >= 0
+    ? { ...result, decisionClassification: classification }
+    : result;
+}
+
 /**
  * How a guard hook (a PreToolUse hook that denies a tool) ends when it fails.
  * A guard whose own lookup fails would otherwise let the tool run: a side
@@ -3501,8 +3599,11 @@ function buildSlashCommandUserMessage(command: string): SDKUserMessage {
   });
 }
 
-function turnStatusFromResult(result: SDKResultMessage): ProviderRuntimeTurnStatus {
-  if (result.subtype === "success" && !isApiErrorResult(result)) {
+function turnStatusFromResult(
+  result: SDKResultMessage,
+  apiErrorSeen = false,
+): ProviderRuntimeTurnStatus {
+  if (result.subtype === "success" && !isApiErrorResult(result, apiErrorSeen)) {
     return "completed";
   }
 
@@ -5125,12 +5226,16 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     message: string,
     cause?: unknown,
     failureCategory?: ProviderFailureCategory,
+    signInNeeded = false,
   ) {
     if (cause !== undefined) {
       void cause;
     }
     const providerMessage = addProviderAuthHint(PROVIDER, message);
-    const isAuthenticationError = isProviderAuthErrorMessage(providerMessage);
+    // A refused start whose reason says "sign in again" is one, even when
+    // Claude Code's words match none of the usual auth phrases. A turn's
+    // "auth" category alone is not (a 403 is no lost sign-in).
+    const isAuthenticationError = signInNeeded || isProviderAuthErrorMessage(providerMessage);
     if (isAuthenticationError && options?.onChatAuthStateChanged) {
       yield* options
         .onChatAuthStateChanged("unauthenticated")
@@ -6037,6 +6142,13 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       readonly summary?: string;
       readonly toolUseId?: string;
       readonly usage?: unknown;
+      /**
+       * Set when Claude Code closes a task an earlier process started (it
+       * found no end for it at resume): its type comes from the notice, and
+       * the thread's count of running tasks, reset when that process went
+       * away, never counted it.
+       */
+      readonly closedAtResume?: { readonly taskType: string | undefined };
     },
     message: SDKMessage,
   ) {
@@ -6063,11 +6175,17 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         taskId: RuntimeTaskId.make(task.taskId),
         status: task.status,
         ...(task.summary ? { summary: task.summary } : {}),
-        ...(previous?.taskType ? { taskType: previous.taskType } : {}),
+        ...(previous?.taskType
+          ? { taskType: previous.taskType }
+          : task.closedAtResume?.taskType
+            ? { taskType: task.closedAtResume.taskType }
+            : {}),
         ...(task.usage !== undefined ? { usage: task.usage } : {}),
         ...(task.toolUseId ? { toolUseId: task.toolUseId } : {}),
         ...(ownerAgentToolUseId ? { ownerAgentToolUseId } : {}),
-        ...(context.backgroundTaskSnapshotObserved || previous?.ambient === true
+        ...(context.backgroundTaskSnapshotObserved ||
+        previous?.ambient === true ||
+        (task.closedAtResume !== undefined && previous === undefined)
           ? { pendingCountManagedBySnapshot: true }
           : {}),
       },
@@ -7405,7 +7523,13 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     const alreadyTold = startFailuresTold.get(threadId) === failure.message;
     startFailuresTold.delete(threadId);
     if (!alreadyTold) {
-      yield* emitRuntimeError(context, failure.message, undefined, failureCategory);
+      yield* emitRuntimeError(
+        context,
+        failure.message,
+        undefined,
+        failureCategory,
+        failureCategory === "auth",
+      );
     }
     yield* completeTurn(context, "failed", failure.message, result, failureCategory);
   });
@@ -7438,6 +7562,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       failure.message,
       undefined,
       claudeStartFailureCategory(failure.reason),
+      claudeStartFailureCategory(failure.reason) === "auth",
     );
     startFailuresTold.set(context.session.threadId, failure.message);
   });
@@ -7471,7 +7596,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       return;
     }
 
-    const status = turnStatusFromResult(message);
+    const status = turnStatusFromResult(message, context.turnState?.apiErrorText !== undefined);
     const errorMessage = resultDisplayError(message, context.turnState?.apiErrorText);
 
     const failureCategory =
@@ -7485,6 +7610,17 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         undefined,
         failureCategory,
       );
+    }
+    const autoModeUncheckedNotice = claudeAutoModeUncheckedNotice(message);
+    if (autoModeUncheckedNotice !== undefined) {
+      // Without each call's input: a skipped Write carries a whole file.
+      yield* emitRuntimeWarning(context, autoModeUncheckedNotice, {
+        permission_denials: claudeAutoModeUncheckedDenials(message).map((denial) => ({
+          tool_name: denial.tool_name,
+          tool_use_id: denial.tool_use_id,
+          auto_mode_unchecked: denial.auto_mode_unchecked,
+        })),
+      });
     }
 
     yield* completeTurn(context, status, errorMessage, message, failureCategory);
@@ -7604,6 +7740,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         ...(message.summary ? { summary: message.summary } : {}),
         ...(message.usage ? { usage: message.usage } : {}),
         ...(toolUseId ? { toolUseId } : {}),
+        ...closedAtResume(message),
       },
       message,
     );
@@ -7628,6 +7765,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         context.workflowRuns.ended({
           taskId,
           status: message.status,
+          ...(message.reason === "unfinished_at_resume" ? { closesEarlierRun: true } : {}),
           endedAt: yield* nowIso,
           nowMs,
           ...(summary ? { summary } : {}),
@@ -8171,7 +8309,15 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       }
       case "task_notification": {
         const previous = context.tasks.get(message.task_id);
-        if (previous?.taskType === "local_workflow" || context.workflowRuns.has(message.task_id)) {
+        // A workflow an earlier process started and never closed: this
+        // process sent no task_started for it, so the notice names its type.
+        const closesEarlierWorkflow =
+          message.reason === "unfinished_at_resume" && message.task_type === "local_workflow";
+        if (
+          previous?.taskType === "local_workflow" ||
+          context.workflowRuns.has(message.task_id) ||
+          closesEarlierWorkflow
+        ) {
           yield* settleWorkflowFromNotification(context, message);
           return;
         }
@@ -8189,6 +8335,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             ...(message.summary ? { summary: message.summary } : {}),
             ...(message.usage ? { usage: message.usage } : {}),
             ...(toolUseId ? { toolUseId } : {}),
+            ...closedAtResume(message),
           },
           message,
         );
@@ -9695,21 +9842,26 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             });
           }
 
-          return {
-            behavior: "deny",
-            message:
-              "The client captured your proposed plan. Stop here and wait for the user's feedback or implementation request in a later turn.",
-          } satisfies PermissionResult;
+          return withClaudeDecisionClassification(
+            {
+              behavior: "deny",
+              message:
+                "The client captured your proposed plan. Stop here and wait for the user's feedback or implementation request in a later turn.",
+            },
+            "config",
+            context.cliVersion,
+          );
         }
 
         // Attachments are staged outside the project for Claude to read (a
         // large text file, a Word document): reading one this session's
         // messages pointed it to is what they asked, so it needs no approval.
         if (readsStagedAttachment(toolName, toolInput, context.stagedAttachmentPaths)) {
-          return {
-            behavior: "allow",
-            updatedInput: toolInput,
-          } satisfies PermissionResult;
+          return withClaudeDecisionClassification(
+            { behavior: "allow", updatedInput: toolInput },
+            "config",
+            context.cliVersion,
+          );
         }
 
         // Plan turns route write tools here regardless of allow rules; never
@@ -9719,10 +9871,11 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         // so those fall through to the in-app approval flow below.
         const runtimeMode = input.runtimeMode ?? "full-access";
         if (runtimeMode === "full-access" && context.currentInteractionMode !== "plan") {
-          return {
-            behavior: "allow",
-            updatedInput: toolInput,
-          } satisfies PermissionResult;
+          return withClaudeDecisionClassification(
+            { behavior: "allow", updatedInput: toolInput },
+            "config",
+            context.cliVersion,
+          );
         }
 
         const requestId = ApprovalRequestId.make(yield* randomUUIDv4);
@@ -9841,24 +9994,33 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         });
 
         if (decision === "accept" || decision === "acceptForSession") {
-          return {
-            behavior: "allow",
-            updatedInput: toolInput,
-            ...(decision === "acceptForSession" && pendingApproval.suggestions
-              ? {
-                  updatedPermissions: [...pendingApproval.suggestions],
-                }
-              : {}),
-          } satisfies PermissionResult;
+          return withClaudeDecisionClassification(
+            {
+              behavior: "allow",
+              updatedInput: toolInput,
+              ...(decision === "acceptForSession" && pendingApproval.suggestions
+                ? {
+                    updatedPermissions: [...pendingApproval.suggestions],
+                  }
+                : {}),
+            },
+            decision === "acceptForSession" ? "user_permanent" : "user_temporary",
+            context.cliVersion,
+          );
         }
 
-        return {
-          behavior: "deny",
-          message:
-            decision === "cancel"
-              ? "User cancelled tool execution."
-              : "User declined tool execution.",
-        } satisfies PermissionResult;
+        // A cancel can be the turn stopping rather than a person's answer, so
+        // Claude Code is left to infer it.
+        return decision === "cancel"
+          ? ({
+              behavior: "deny",
+              message: "User cancelled tool execution.",
+            } satisfies PermissionResult)
+          : withClaudeDecisionClassification(
+              { behavior: "deny", message: "User declined tool execution." },
+              "user_reject",
+              context.cliVersion,
+            );
       });
 
       const canUseTool: CanUseTool = (toolName, toolInput, callbackOptions) =>
@@ -9870,9 +10032,15 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             Effect.flatMap((result) =>
               result.behavior === "allow" &&
               (CLAUDE_ARTIFACT_TOOL_NAMES as ReadonlyArray<string>).includes(toolName)
-                ? artifactsAllowedNow.pipe(
-                    Effect.map((allowed): PermissionResult =>
-                      allowed ? result : { behavior: "deny", message: CLAUDE_ARTIFACTS_OFF_REASON },
+                ? Effect.all([artifactsAllowedNow, Ref.get(contextRef)]).pipe(
+                    Effect.map(([allowed, context]): PermissionResult =>
+                      allowed
+                        ? result
+                        : withClaudeDecisionClassification(
+                            { behavior: "deny", message: CLAUDE_ARTIFACTS_OFF_REASON },
+                            "config",
+                            context?.cliVersion,
+                          ),
                     ),
                   )
                 : Effect.succeed<PermissionResult>(result),

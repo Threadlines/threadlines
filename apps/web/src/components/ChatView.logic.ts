@@ -1900,13 +1900,18 @@ export function deriveProviderSendPreflight(input: {
 export function shouldShowThreadErrorNotice(input: {
   readonly threadError: string | null | undefined;
   readonly hasInlineProviderAuthError: boolean;
+  /** The sign-in prompt is for this very error (the agent marked it a sign-in failure). */
+  readonly signInPromptMessage?: string | null | undefined;
 }): boolean {
   const threadError = input.threadError?.trim();
   if (!threadError) {
     return false;
   }
 
-  return !(input.hasInlineProviderAuthError && isProviderAuthErrorMessage(threadError));
+  return !(
+    input.hasInlineProviderAuthError &&
+    (isProviderAuthErrorMessage(threadError) || input.signInPromptMessage?.trim() === threadError)
+  );
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {

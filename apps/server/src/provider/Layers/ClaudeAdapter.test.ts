@@ -19,6 +19,7 @@ import type {
   PermissionResult,
   SDKControlGetContextUsageResponse,
   SDKMessage,
+  SDKResultMessage,
   SDKUserMessage,
   RewindFilesResult,
 } from "@anthropic-ai/claude-agent-sdk";
@@ -76,8 +77,11 @@ import {
   THREADLINES_CLAUDE_MCP_SERVER_NAME,
 } from "../claudeLongRunningTool.ts";
 import {
+  claudeAutoModeUncheckedNotice,
+  claudeStartFailureCategory,
   lockDownClaudeQueryOptions,
   makeClaudeAdapter,
+  withClaudeDecisionClassification,
   mapClaudeSubagentTranscript,
   pageClaudeSubagentTranscriptEntries,
   parseEnterWorktreeCwd,
@@ -13386,4 +13390,343 @@ describe("ClaudeAdapterLive MCP elicitation", () => {
       );
     },
   );
+});
+
+describe("Claude Code 2.1.336 and 2.1.337 changes", () => {
+  const uncheckedResult = (
+    denials: ReadonlyArray<{ readonly tool_name: string; readonly auto_mode_unchecked?: string }>,
+  ) =>
+    ({
+      type: "result",
+      subtype: "success",
+      is_error: true,
+      num_turns: 2,
+      result: "I updated the file but could not run the tests.",
+      permission_denials: denials.map((denial, index) => ({
+        tool_use_id: `tool-${index}`,
+        tool_input: {},
+        ...denial,
+      })),
+      session_id: "sdk-session-unchecked",
+      uuid: "result-unchecked",
+    }) as unknown as SDKResultMessage;
+
+  it("says which actions auto mode skipped and why", () => {
+    assert.equal(
+      claudeAutoModeUncheckedNotice(
+        uncheckedResult([
+          { tool_name: "Bash", auto_mode_unchecked: "no_verdict" },
+          { tool_name: "Bash", auto_mode_unchecked: "no_verdict" },
+          { tool_name: "Edit", auto_mode_unchecked: "no_verdict" },
+        ]),
+      ),
+      "Auto mode's safety check didn't answer, so Claude skipped Bash and Edit. Send the message again to retry. Nothing was judged unsafe.",
+    );
+    assert.equal(
+      claudeAutoModeUncheckedNotice(
+        uncheckedResult([{ tool_name: "Bash", auto_mode_unchecked: "no_check_in_session" }]),
+      ),
+      "Auto mode's safety check doesn't run in this session, so Claude skipped Bash. Nothing was judged unsafe.",
+    );
+    // Each tool keeps its own reason; a reason added later still gets a note.
+    assert.equal(
+      claudeAutoModeUncheckedNotice(
+        uncheckedResult([
+          { tool_name: "Bash", auto_mode_unchecked: "no_verdict" },
+          { tool_name: "Edit", auto_mode_unchecked: "no_check_in_session" },
+          { tool_name: "Write", auto_mode_unchecked: "some_new_reason" },
+        ]),
+      ),
+      "Auto mode's safety check didn't answer, so Claude skipped Bash. Send the message again to retry. Auto mode's safety check doesn't run in this session, so Claude skipped Edit. Auto mode couldn't check Write, so Claude skipped it. Nothing was judged unsafe.",
+    );
+    // A denial for another reason (a deny rule) is not auto mode's.
+    assert.equal(
+      claudeAutoModeUncheckedNotice(uncheckedResult([{ tool_name: "Bash" }])),
+      undefined,
+    );
+  });
+
+  it("treats an ended organization sign-in as a sign-in problem", () => {
+    assert.equal(claudeStartFailureCategory("org_signin_ended"), "auth");
+    assert.equal(claudeStartFailureCategory("proxy_invalid"), undefined);
+  });
+
+  it("classifies a permission answer only for a Claude Code that takes config", () => {
+    const allow = { behavior: "allow", updatedInput: {} } as const;
+    assert.deepEqual(withClaudeDecisionClassification(allow, "config", "2.1.337"), {
+      ...allow,
+      decisionClassification: "config",
+    });
+    assert.deepEqual(withClaudeDecisionClassification(allow, "config", "2.1.336"), {
+      ...allow,
+      decisionClassification: "config",
+    });
+    assert.deepEqual(withClaudeDecisionClassification(allow, "config", "2.1.335"), allow);
+    assert.deepEqual(withClaudeDecisionClassification(allow, "config", undefined), allow);
+    // A version that doesn't parse is unknown, not newer.
+    assert.deepEqual(withClaudeDecisionClassification(allow, "config", "unknown"), allow);
+  });
+
+  it.effect("finishes a turn whose result lists actions auto mode could not check", () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const context = yield* Effect.context<never>();
+      const runFork = Effect.runForkWith(context);
+      const adapter = yield* ClaudeAdapter;
+      const runtimeEvents: Array<ProviderRuntimeEvent> = [];
+      const runtimeEventsFiber = runFork(
+        Stream.runForEach(adapter.streamEvents, (event) =>
+          Effect.sync(() => {
+            runtimeEvents.push(event);
+          }),
+        ),
+      );
+
+      yield* adapter.startSession({
+        threadId: THREAD_ID,
+        provider: ProviderDriverKind.make("claudeAgent"),
+        runtimeMode: "auto",
+      });
+      yield* adapter.sendTurn({ threadId: THREAD_ID, input: "fix it", attachments: [] });
+      harness.query.emit(
+        uncheckedResult([
+          { tool_name: "Bash", auto_mode_unchecked: "no_verdict" },
+        ]) as unknown as SDKMessage,
+      );
+
+      yield* Effect.yieldNow;
+      yield* Effect.yieldNow;
+      yield* Effect.yieldNow;
+      runtimeEventsFiber.interruptUnsafe();
+
+      assert.equal(runtimeEvents.filter((event) => event.type === "runtime.error").length, 0);
+      const warnings = runtimeEvents.flatMap((event) =>
+        event.type === "runtime.warning" ? [event.payload.message] : [],
+      );
+      assert.include(
+        warnings,
+        "Auto mode's safety check didn't answer, so Claude skipped Bash. Send the message again to retry. Nothing was judged unsafe.",
+      );
+      const completed = runtimeEvents.find((event) => event.type === "turn.completed");
+      assert.equal(completed?.type, "turn.completed");
+      if (completed?.type === "turn.completed") {
+        assert.equal(completed.payload.state, "completed");
+        assert.equal(completed.payload.errorMessage, undefined);
+      }
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
+
+  const fullAccessAllow = (version: string) => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const configuredFiber = yield* Stream.filter(
+        adapter.streamEvents,
+        (event) => event.type === "session.configured",
+      ).pipe(Stream.take(1), Stream.runCollect, Effect.forkChild);
+      yield* adapter.startSession({
+        threadId: THREAD_ID,
+        provider: ProviderDriverKind.make("claudeAgent"),
+        runtimeMode: "full-access",
+      });
+      harness.query.emit(claudeInitMessage(version));
+      yield* Fiber.join(configuredFiber);
+      const canUseTool = harness.getLastCreateQueryInput()?.options.canUseTool;
+      assert.equal(typeof canUseTool, "function");
+      if (!canUseTool) {
+        return undefined;
+      }
+      return yield* Effect.promise(() =>
+        canUseTool(
+          "Bash",
+          { command: "pwd" },
+          {
+            signal: new AbortController().signal,
+            toolUseID: "tool-full-access",
+            requestId: "request-full-access",
+          },
+        ),
+      );
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  };
+
+  it.effect("tells Claude Code 2.1.336+ that full access allowed a tool with nobody asked", () =>
+    Effect.gen(function* () {
+      const current = yield* fullAccessAllow("2.1.337");
+      assert.equal(current?.behavior, "allow");
+      assert.equal(current?.decisionClassification, "config");
+      const older = yield* fullAccessAllow("2.1.335");
+      assert.equal(older?.behavior, "allow");
+      assert.equal(older?.decisionClassification, undefined);
+    }),
+  );
+
+  it.effect("ends a workflow an earlier process left unfinished without starting a new one", () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const context = yield* Effect.context<never>();
+      const runFork = Effect.runForkWith(context);
+      const adapter = yield* ClaudeAdapter;
+      const runtimeEvents: Array<ProviderRuntimeEvent> = [];
+      const runtimeEventsFiber = runFork(
+        Stream.runForEach(adapter.streamEvents, (event) =>
+          Effect.sync(() => {
+            runtimeEvents.push(event);
+          }),
+        ),
+      );
+      yield* adapter.startSession({
+        threadId: THREAD_ID,
+        provider: ProviderDriverKind.make("claudeAgent"),
+        runtimeMode: "full-access",
+      });
+      harness.query.emit({
+        type: "system",
+        subtype: "task_notification",
+        task_id: "task-wf-earlier",
+        status: "stopped",
+        reason: "unfinished_at_resume",
+        task_type: "local_workflow",
+        output_file: "",
+        summary: "",
+        session_id: "sdk-session-resumed",
+        uuid: "notification-unfinished",
+      } as unknown as SDKMessage);
+
+      yield* Effect.yieldNow;
+      yield* Effect.yieldNow;
+      yield* Effect.yieldNow;
+      runtimeEventsFiber.interruptUnsafe();
+
+      const updates = runtimeEvents.flatMap((event) =>
+        event.type === "task.workflow.updated" ? [event.payload] : [],
+      );
+      // The task row knows it's a workflow (so no plain task row shows), and
+      // the running-task count, which never counted it, is left alone.
+      const completions = runtimeEvents.flatMap((event) =>
+        event.type === "task.completed" ? [event.payload] : [],
+      );
+      assert.equal(completions.length, 1);
+      assert.include(completions[0], {
+        taskType: "local_workflow",
+        pendingCountManagedBySnapshot: true,
+      });
+      assert.equal(updates.length, 1);
+      assert.include(updates[0], {
+        taskId: "task-wf-earlier",
+        status: "stopped",
+      });
+      // No start time: it ends the run the thread has and never adds one.
+      // No end time or reason either: the run may have stopped long before
+      // (a restart, a stop), and the thread keeps what it recorded then.
+      assert.equal(updates[0]?.startedAt, undefined);
+      assert.equal(updates[0]?.endedAt, undefined);
+      assert.equal(updates[0]?.statusReason, undefined);
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
+  it.effect(
+    "still fails a turn the service ended with an error after auto mode skipped an action",
+    () => {
+      const harness = makeHarness();
+      return Effect.gen(function* () {
+        const context = yield* Effect.context<never>();
+        const runFork = Effect.runForkWith(context);
+        const adapter = yield* ClaudeAdapter;
+        const runtimeEvents: Array<ProviderRuntimeEvent> = [];
+        const runtimeEventsFiber = runFork(
+          Stream.runForEach(adapter.streamEvents, (event) =>
+            Effect.sync(() => {
+              runtimeEvents.push(event);
+            }),
+          ),
+        );
+        yield* adapter.startSession({
+          threadId: THREAD_ID,
+          provider: ProviderDriverKind.make("claudeAgent"),
+          runtimeMode: "auto",
+        });
+        yield* adapter.sendTurn({ threadId: THREAD_ID, input: "fix it", attachments: [] });
+        harness.query.emit({
+          ...(uncheckedResult([
+            { tool_name: "Bash", auto_mode_unchecked: "no_verdict" },
+          ]) as object),
+          result: "API Error: 429 rate limited",
+          api_error_status: 429,
+        } as unknown as SDKMessage);
+
+        yield* Effect.yieldNow;
+        yield* Effect.yieldNow;
+        yield* Effect.yieldNow;
+        runtimeEventsFiber.interruptUnsafe();
+
+        const completed = runtimeEvents.find((event) => event.type === "turn.completed");
+        assert.equal(completed?.type, "turn.completed");
+        if (completed?.type === "turn.completed") {
+          assert.equal(completed.payload.state, "failed");
+          assert.equal(completed.payload.errorMessage, "API Error: 429 rate limited");
+        }
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    },
+  );
+
+  it.effect("marks an ended organization sign-in as an authentication error", () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const context = yield* Effect.context<never>();
+      const runFork = Effect.runForkWith(context);
+      const adapter = yield* ClaudeAdapter;
+      const runtimeEvents: Array<ProviderRuntimeEvent> = [];
+      const runtimeEventsFiber = runFork(
+        Stream.runForEach(adapter.streamEvents, (event) =>
+          Effect.sync(() => {
+            runtimeEvents.push(event);
+          }),
+        ),
+      );
+      yield* adapter.startSession({
+        threadId: THREAD_ID,
+        provider: ProviderDriverKind.make("claudeAgent"),
+        runtimeMode: "full-access",
+      });
+      yield* adapter.sendTurn({ threadId: THREAD_ID, input: "hello", attachments: [] });
+      const reason = "Claude Code didn't start because your organization sign-in has ended.";
+      harness.query.emit({
+        type: "result",
+        subtype: "error_during_execution",
+        is_error: true,
+        num_turns: 0,
+        startup_failure_reason: "org_signin_ended",
+        errors: [reason],
+        session_id: "sdk-session-signin-ended",
+        uuid: "result-signin-ended",
+      } as unknown as SDKMessage);
+      harness.query.fail(new Error("Claude Code process exited with code 1"));
+
+      yield* Effect.yieldNow;
+      yield* Effect.yieldNow;
+      yield* Effect.yieldNow;
+      runtimeEventsFiber.interruptUnsafe();
+
+      const error = runtimeEvents.find((event) => event.type === "runtime.error");
+      assert.equal(error?.type, "runtime.error");
+      if (error?.type === "runtime.error") {
+        assert.equal(error.payload.class, "authentication_error");
+      }
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
 });

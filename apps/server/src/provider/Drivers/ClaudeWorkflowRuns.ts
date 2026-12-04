@@ -384,19 +384,34 @@ export class ClaudeWorkflowRunTracker {
     readonly totalTokens?: number;
     readonly totalToolCalls?: number;
     readonly nowMs: number;
+    /**
+     * Claude Code closed a run an earlier process started (it found no end
+     * for it when the session resumed). A run this session never saw gets no
+     * start time, so the update only ends the run the thread already has and
+     * never makes a new one dated now.
+     */
+    readonly closesEarlierRun?: boolean;
   }): WorkflowRunUpdate {
+    const unseen = !this.runs.has(input.taskId);
     const state = this.run(input.taskId);
+    if (input.closesEarlierRun === true && unseen) {
+      state.ended = true;
+    }
     this.absorb(state, undefined, input.totalTokens, input.totalToolCalls);
     const held = this.flush(state, input.nowMs, true);
     const summary = clip(input.summary, MAX_SUMMARY_CHARS);
     const statusReason = clip(input.statusReason, 80);
+    // A run closed at resume may have ended long before (a restart or a stop
+    // already recorded when): only the thread knows, so no end time or
+    // reason of this process's replaces what it has.
+    const closedEarlier = input.closesEarlierRun === true && unseen;
     const update = this.withStart(state, input.nowMs, {
       ...held,
       taskId: input.taskId,
       status: input.status,
-      endedAt: input.endedAt,
+      ...(closedEarlier ? {} : { endedAt: input.endedAt }),
       ...(summary !== undefined ? { summary } : {}),
-      ...(statusReason !== undefined ? { statusReason } : {}),
+      ...(statusReason !== undefined && !closedEarlier ? { statusReason } : {}),
     });
     state.ended = true;
     return update;
