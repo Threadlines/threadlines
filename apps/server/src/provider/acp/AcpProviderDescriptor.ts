@@ -136,11 +136,15 @@ export interface AcpPromptPlanMode {
   /**
    * Whether this tool call writes the plan file of the session `sessionId`
    * (the session asking; `undefined` when that isn't this one, and then
-   * nothing is). Such writes are approved without asking (they never touch
-   * the workspace) and are not shown as tool calls: the plan card stands for
-   * them.
+   * nothing is). Use "approval" for permission requests. A provider can
+   * report a different representation of the path after an edit completes;
+   * "display" identifies those results for the proposal card.
    */
-  readonly isPlanFile: (toolCall: AcpToolCallState, sessionId: string | undefined) => boolean;
+  readonly isPlanFile: (
+    toolCall: AcpToolCallState,
+    sessionId: string | undefined,
+    purpose: "approval" | "display",
+  ) => boolean;
   /** The plan's markdown, when this plan-file write carries it. */
   readonly planMarkdown: (toolCall: AcpToolCallState) => string | undefined;
 }

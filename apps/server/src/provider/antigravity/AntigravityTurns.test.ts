@@ -2274,6 +2274,27 @@ describe("Antigravity tool rows and attachments", () => {
     }).pipe(Effect.scoped, Effect.provide(testServices)),
   );
 
+  it.live("publishes one native proposal from a completed Antigravity plan edit", () =>
+    Effect.gen(function* () {
+      const agy = yield* startAgy("plan-file-result");
+      yield* agy.adapter.sendTurn({
+        threadId: agy.threadId,
+        input: "Plan Amber Finch",
+        attachments: [],
+        interactionMode: "plan",
+      });
+      yield* agy.waitFor((events) => completedTurns(events).length === 1);
+      const proposals = agy.events.filter((event) => event.type === "turn.proposed.completed");
+      expect(proposals).toHaveLength(1);
+      expect(proposals[0]?.payload.planMarkdown).toBe(
+        "# Amber Finch\n\nSort pear, apple and mango.",
+      );
+      expect(
+        agy.events.some((event) => event.type === "item.completed" && event.itemId === "call_plan"),
+      ).toBe(true);
+    }).pipe(Effect.scoped, Effect.provide(testServices)),
+  );
+
   it.live("asks before writing another session's plan or a look-alike name", () =>
     Effect.gen(function* () {
       const agy = yield* startAgy("plan-file-foreign", undefined, "approval-required");

@@ -2,6 +2,7 @@
 import * as NodeFS from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 
 import { ProviderInstanceId, RUNTIME_MODES } from "@threadlines/contracts";
 import * as Effect from "effect/Effect";
@@ -426,6 +427,35 @@ describe("isAntigravityPlanFileEdit", () => {
     expect(isAntigravityPlanFileEdit(edit(`${brain}/s1/./plan.md`), brain, "s1")).toBe(false);
     expect(isAntigravityPlanFileEdit(edit(`${brain}/s2/plan.md`), brain, "s1")).toBe(false);
   });
+
+  it.skipIf(process.platform !== "win32")(
+    "uses a drive URL pathname only to display a completed plan edit",
+    () => {
+      const brain = "C:\\Profile With Spaces\\brain";
+      const target = path.join(brain, "s1", "plan.md");
+      const encoded = pathToFileURL(target).pathname;
+      for (const pathname of [encoded, decodeURI(encoded)]) {
+        const update = {
+          ...edit(pathname),
+          status: "completed" as const,
+          data: { ...edit(pathname).data, rawInput: { Path: target } },
+        };
+        expect(isAntigravityPlanFileEdit(update, brain, "s1", "display")).toBe(true);
+        expect(isAntigravityPlanFileEdit(update, brain, "s1", "approval")).toBe(false);
+        expect(
+          isAntigravityPlanFileEdit({ ...update, status: "failed" }, brain, "s1", "display"),
+        ).toBe(false);
+        expect(isAntigravityPlanFileEdit(update, brain, "s2", "display")).toBe(false);
+        const otherTarget = {
+          ...update.data,
+          rawInput: { Path: path.join(brain, "s2", "plan.md") },
+        };
+        expect(
+          isAntigravityPlanFileEdit({ ...update, data: otherTarget }, brain, "s1", "display"),
+        ).toBe(false);
+      }
+    },
+  );
 });
 
 describe("Antigravity audit improvements", () => {
