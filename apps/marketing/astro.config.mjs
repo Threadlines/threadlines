@@ -64,6 +64,9 @@ export default defineConfig({
   redirects: {
     // The redesigned homepage lived at /preview while it was being built.
     "/preview": "/",
+    // Cursor rebranded to Grok Build; keep old links working.
+    "/agents/cursor": "/agents/grok",
+    "/agents/grok-build": "/agents/grok",
   },
   server: {
     port: Number(process.env.PORT ?? 4173),

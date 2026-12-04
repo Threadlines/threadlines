@@ -1,18 +1,18 @@
 ---
 /**
- * The nine agents at the top of the homepage, each a link to its page and the
+ * The agents at the top of the homepage, each a link to its page and the
  * logo a colored thread falls from (scripts/threads/hero.ts). From 1060px they
  * stand in two groups either side of the headline; below that, in one row
  * above it. Hover or keyboard focus brings an agent's thread forward and shows
  * its name.
  *
- * The thread colors are `--t0`..`--t8`, in this order (layouts/Layout.astro).
+ * The thread colors are `--t0`..`--t7`, in this order (styles/tokens.css).
  */
 import AgentMark from "./AgentMark.astro";
 import { agentPath, AGENTS } from "../lib/agents";
 
 /** Agents in the left group; the rest stand on the right. */
-const LEFT = 5;
+const LEFT = Math.ceil(AGENTS.length / 2);
 const groups = [AGENTS.slice(0, LEFT), AGENTS.slice(LEFT)] as const;
 ---
 

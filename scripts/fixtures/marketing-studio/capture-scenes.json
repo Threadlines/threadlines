@@ -213,21 +213,6 @@
       "story": "The Claude agent page: the model picker open on the Claude tab over a finished thread."
     },
     {
-      "id": "still-picker-cursor",
-      "kind": "still",
-      "audience": "evergreen",
-      "windowMode": "neutral",
-      "theme": "tokyo-rain",
-      "glass": 80,
-      "stagedStory": "rooms",
-      "cursorMode": "hidden",
-      "project": "Orbit",
-      "threadTitle": "Double charges at checkout",
-      "sourceControlOpen": false,
-      "expectedLabels": ["Double charges at checkout"],
-      "story": "The Cursor agent page: the model picker open on the Cursor tab over a finished thread."
-    },
-    {
       "id": "still-picker-muse",
       "kind": "still",
       "audience": "evergreen",
@@ -285,7 +270,7 @@
       "threadTitle": "Double charges at checkout",
       "sourceControlOpen": false,
       "expectedLabels": ["Double charges at checkout"],
-      "story": "The Grok agent page: the model picker open on the Grok tab over a finished thread."
+      "story": "The Grok Build agent page: the model picker open on the Grok Build tab over a finished thread."
     },
     {
       "id": "still-picker-pi",

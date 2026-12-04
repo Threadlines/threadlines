@@ -16,8 +16,8 @@ import { BotIcon } from "lucide-react";
 import {
   AntigravityIcon,
   ClaudeAI,
+  CursorIcon,
   FxIcon,
-  GrokIcon,
   type Icon,
   MuseIcon,
   OpenAI,
@@ -74,7 +74,7 @@ export const PROVIDER_CLIENT_DEFINITIONS: readonly ProviderClientDefinition[] = 
   {
     value: ProviderDriverKind.make("cursor"),
     label: "Grok Build",
-    icon: GrokIcon,
+    icon: CursorIcon,
     settingsSchema: CursorSettings,
     needs: "Grok Build account, free plan works",
   },

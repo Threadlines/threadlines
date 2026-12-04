@@ -24,7 +24,7 @@ const box = (l: number, t: number, w: number, h: number): Box => ({
 
 describe("the twist", () => {
   for (const phone of [false, true]) {
-    it(`keeps nine separate lines all the way into the ring${phone ? " on a phone" : ""}`, () => {
+    it(`keeps eight separate lines all the way into the ring${phone ? " on a phone" : ""}`, () => {
       const spec = twistSpec({ x: 600, ringY: 700, phone });
       const stroke = phone ? 1.5 : 1.9;
       for (let s = 0; s <= spec.height; s += 0.5) {
@@ -52,7 +52,7 @@ describe("the twist", () => {
 
   it("draws the hero with every thread starting at its logo and ending in the ring", () => {
     const chips = [
-      ...Array.from({ length: 5 }, (_, i) => box(140 + i * 52, 90, 42, 42)),
+      ...Array.from({ length: 4 }, (_, i) => box(140 + i * 52, 90, 42, 42)),
       ...Array.from({ length: 4 }, (_, i) => box(1090 + i * 52, 90, 42, 42)),
     ];
     const drawing = heroDrawing(
@@ -66,7 +66,7 @@ describe("the twist", () => {
       },
       { phone: false, split: true },
     );
-    expect(drawing.threads).toHaveLength(9);
+    expect(drawing.threads).toHaveLength(8);
     for (const thread of drawing.threads) {
       const chip = chips[thread.j]!;
       expect(thread.start[0]).toBeCloseTo(chip.cx);
@@ -83,13 +83,13 @@ describe("the twist", () => {
 });
 
 describe("the fan", () => {
-  // Nine logos in a row, as on the share images and the not found page.
-  const chips = Array.from({ length: 9 }, (_, i) => box(560 + i * 64, 60, 46, 46));
+  // Eight logos in a row, as on the share images and the not found page.
+  const chips = Array.from({ length: 8 }, (_, i) => box(560 + i * 64, 60, 46, 46));
 
   for (const scale of [1, 1.35]) {
     it(`runs every thread from its logo into the ring, in order, without crossing (scale ${scale})`, () => {
       const drawing = fanDrawing({ chips, ringX: 990, ringY: 520, phone: false, scale });
-      expect(drawing.threads).toHaveLength(9);
+      expect(drawing.threads).toHaveLength(8);
       for (const thread of drawing.threads) {
         expect(thread.start[0]).toBeCloseTo(chips[thread.j]!.cx);
         const end = thread.tail[thread.tail.length - 1]!;

@@ -24,8 +24,7 @@ import {
 import { createHeartbeat } from "./pulses";
 import { createStrings, type StringThread } from "./strings";
 
-/** The hero's timing: one arrival a second, the round every nine. */
-const ARRIVAL_PERIOD_MS = 9000;
+/** The hero's timing: one arrival a second, one round per full set of agents. */
 const ARRIVAL_GAP_MS = 1000;
 const FIRST_ARRIVAL_MS = 1800;
 /** How long a pulse takes round the ring before it leaves down the trunk. */
@@ -36,6 +35,7 @@ const narrowQuery = matchMedia("(max-width: 760px)");
 
 function start(page: HTMLElement, svg: SVGSVGElement) {
   const agents = [...page.querySelectorAll<HTMLAnchorElement>(".nt-agent")];
+  const arrivalPeriodMs = Math.max(1, agents.length) * ARRIVAL_GAP_MS;
   const chipEls = agents.map((agent) => agent.querySelector<HTMLElement>(".nt-chip")!);
   const zero = page.querySelector<HTMLElement>(".nf-zero")!;
   const zeroFlash = zero.querySelector<HTMLElement>("i")!;
@@ -140,7 +140,7 @@ function start(page: HTMLElement, svg: SVGSVGElement) {
     node.style.stroke = "var(--nt-ink)";
     const trunkPulses = mk("g", {}, content);
 
-    // ---- the nine threads, drawn as the hero draws them
+    // ---- the agent threads, drawn as the hero draws them
     const drawn = drawThreads(content, drawing, { W, H, id: "nf" });
     heartbeat.remove(() => true);
     const trunkLength = lengthOf(trunk);
@@ -157,7 +157,7 @@ function start(page: HTMLElement, svg: SVGSVGElement) {
           color,
           space: "hero",
           start: arrival - (L / speed) * 1000,
-          period: ARRIVAL_PERIOD_MS,
+          period: arrivalPeriodMs,
           speed,
           className: "nt-s",
           dataS: thread.j,
@@ -171,7 +171,7 @@ function start(page: HTMLElement, svg: SVGSVGElement) {
           color,
           space: "hero",
           start: arrival + THROUGH_RING_MS,
-          period: ARRIVAL_PERIOD_MS,
+          period: arrivalPeriodMs,
           speed: 330,
           width: sw + 0.8,
           hooks: [{ at: trunkLength - 6, fn: () => ringButton(thread.j) }],

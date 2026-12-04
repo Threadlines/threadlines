@@ -2,7 +2,7 @@
 /**
  * A share image's artboard (lib/shareImages.ts): 1200x630, dark, on the site's
  * tokens and cloth. Left, the mark and name, the headline and one small line;
- * right, the nine logos in a row, their threads fanning down through the
+ * right, the agent logos in a row, their threads fanning down through the
  * twist into the ring on the top edge of the live window (Sommarstuga), whose
  * top-left corner shows at the bottom right. An agent's card brings that
  * agent's logo and thread forward and dims the rest. Served by `astro dev`
@@ -181,7 +181,7 @@ const chips = AGENTS.map((agent, j) => ({
       0 2px 6px -2px #000a;
   }
 
-  /* An agent's card: its logo larger, lit in full; the other eight at a third. */
+  /* An agent's card: its logo larger, lit in full; the rest at a third. */
   .card-chip.focused {
     top: 50px;
     --k-chip: 58px;

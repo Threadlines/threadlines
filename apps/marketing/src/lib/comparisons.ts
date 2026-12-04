@@ -72,7 +72,7 @@ export function comparisonPath(comparison: Pick<Comparison, "slug">): string {
 }
 
 const THREADLINES_AGENTS: ComparisonCell = {
-  text: "Codex, Claude Code and seven more, plus community agents",
+  text: "Codex, Claude Code and six more, plus community agents",
 };
 
 const THREADLINES_DESKTOP: ComparisonCell = { mark: "yes", text: "macOS, Windows, Linux" };
@@ -544,7 +544,7 @@ export const COMPARISONS: readonly Comparison[] = [
         label: "Agents",
         threadlines: THREADLINES_AGENTS,
         other: {
-          text: "The same nine, plus ACP registry agents",
+          text: "Nine built-in, plus ACP registry agents",
         },
       },
       {
@@ -747,7 +747,7 @@ export const COMPARISONS: readonly Comparison[] = [
     pickThreadlines: [
       "You want Codex and Claude Code in the same thread.",
       "You want an open-source app.",
-      "You also use OpenCode, Cursor, Grok, Pi or another agent.",
+      "You also use OpenCode, Grok Build, Pi or another agent.",
       "You want tasks that start from a GitHub issue or a webhook on your own computer.",
     ],
     pickOther: [
@@ -873,7 +873,7 @@ export const COMPARISONS: readonly Comparison[] = [
       "You want Codex to check Claude's work in the same thread.",
       "You want an open-source app.",
       "You run Linux beyond Ubuntu and Debian, like Fedora or Arch.",
-      "You also use OpenCode, Cursor, Grok, Pi or another agent.",
+      "You also use OpenCode, Grok Build, Pi or another agent.",
     ],
     pickOther: [
       "You want sessions to keep going in the cloud with your computer off.",

@@ -1,5 +1,9 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "buildCommand": "pnpm run build",
-  "outputDirectory": "dist"
+  "outputDirectory": "dist",
+  "redirects": [
+    { "source": "/agents/cursor", "destination": "/agents/grok", "permanent": true },
+    { "source": "/agents/grok-build", "destination": "/agents/grok", "permanent": true }
+  ]
 }
