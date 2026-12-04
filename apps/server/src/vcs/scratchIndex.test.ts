@@ -354,7 +354,7 @@ describe("makeScratchIndexes", () => {
         const movedSubTree = yield* captureTree();
         expect(cleanHits).toBe(2);
         expect(movedSubTree).toBe(coldTree());
-        run(["add", "sub"]);
+        run(["add", "--force", "sub"]);
         run(["commit", "-qm", "update submodule"]);
         yield* warmScratchIndex({ cwd: repo, tree: "HEAD", git });
 
