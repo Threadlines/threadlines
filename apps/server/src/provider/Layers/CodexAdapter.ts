@@ -105,9 +105,9 @@ import { type EventNdjsonLogger, makeEventNdjsonLogger } from "./EventNdjsonLogg
 import { initializeCodexAppServerClient, makeCodexAppServerClient } from "./CodexProvider.ts";
 import { holdLaunchGate, type LaunchGate } from "../managedRuntime/LaunchGate.ts";
 import { makeAgentProcessLedger } from "../agentProcessLedger.ts";
+import { makeStandbyRegistry } from "../standbyWarmUp.ts";
 import { mcpRoomEndpointUrl } from "../../mcp/McpHttpServer.ts";
 import { roomSideKindOf, roomToolsFor } from "../../mcp/roomToolAccess.ts";
-import { isLinkedWorktreeCheckout } from "../../vcs/CheckoutPresence.ts";
 
 const isProviderAdapterValidationError = Schema.is(ProviderAdapterValidationError);
 const isCodexAppServerProcessExitedError = Schema.is(CodexErrors.CodexAppServerProcessExitedError);
@@ -3331,8 +3331,45 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
   const adapterScope = yield* Effect.scope;
   const runtimeEventQueue = yield* Queue.unbounded<ProviderRuntimeEvent>();
   const sessions = new Map<ThreadId, CodexAdapterSessionContext>();
+  const standbyRuntimes = yield* makeStandbyRegistry<{
+    readonly runtime: CodexSessionRuntimeShape;
+  }>();
   /** Monotonic counter bumped when MCP servers or plugins change from Settings. */
   let extensionsGeneration = 0;
+
+  const codexStandbyFingerprint = (input: {
+    readonly cwd: string;
+    readonly runtimeMode: CodexSessionRuntimeOptions["runtimeMode"];
+    readonly extensionsGeneration: number;
+    readonly roomTools: boolean;
+    readonly guideTools: boolean;
+    readonly scheduledRunTools: boolean;
+    readonly scheduleTools: boolean;
+    readonly agentPages: boolean;
+    readonly commandRequests: boolean;
+    readonly deviceTools: boolean;
+  }) =>
+    fileSystem.realPath(input.cwd).pipe(
+      Effect.orElseSucceed(() => input.cwd),
+      Effect.map((realCwd) =>
+        JSON.stringify({
+          realCwd,
+          runtimeMode: input.runtimeMode,
+          extensionsGeneration: input.extensionsGeneration,
+          binaryPath: codexConfig.binaryPath,
+          homePath: codexConfig.homePath ?? "",
+          serverPort: serverConfig.port,
+          roomTools: input.roomTools,
+          guideTools: input.guideTools,
+          scheduledRunTools: input.scheduledRunTools,
+          scheduleTools: input.scheduleTools,
+          agentPages: input.agentPages,
+          commandRequests: input.commandRequests,
+          deviceTools: input.deviceTools,
+          hasRealtimeAudio: options?.publishRealtimeAudio !== undefined,
+        }),
+      ),
+    );
   let adapterClosed = false;
   let startingNonLockdownSessions = 0;
   let skillsRefreshPending = false;
@@ -3589,12 +3626,15 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               }
             : {}),
         };
-        const sessionScope = yield* Scope.make("sequential");
+        // Register the cleanup finalizer before adopting a standby so
+        // interruption between `take` and session registration never strands a
+        // standby process or holds `launchGate` open.
+        let ownedScope: Scope.Closeable | undefined;
         let sessionScopeTransferred = false;
         yield* Effect.addFinalizer(() =>
           sessionScopeTransferred
             ? Effect.void
-            : Scope.close(sessionScope, Exit.void).pipe(
+            : (ownedScope !== undefined ? Scope.close(ownedScope, Exit.void) : Effect.void).pipe(
                 // A side answer that never started leaves no home behind.
                 Effect.andThen(
                   sideAnswer !== undefined
@@ -3603,9 +3643,63 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 ),
               ),
         );
+        const standbyFingerprint =
+          sideAnswer === undefined
+            ? yield* codexStandbyFingerprint({
+                cwd: runtimeInput.cwd,
+                runtimeMode: runtimeInput.runtimeMode,
+                extensionsGeneration: startedExtensionsGeneration,
+                roomTools: runtimeInput.roomTools === true,
+                guideTools: runtimeInput.guideTools === true,
+                scheduledRunTools: runtimeInput.scheduledRunTools === true,
+                scheduleTools: runtimeInput.scheduleTools === true,
+                agentPages: runtimeInput.agentPages === true,
+                commandRequests: runtimeInput.commandRequests === true,
+                deviceTools: runtimeInput.deviceTools === true,
+              })
+            : undefined;
+        const rawAdoptedStandby =
+          standbyFingerprint !== undefined
+            ? yield* standbyRuntimes.take(
+                input.threadId,
+                standbyFingerprint,
+                undefined,
+                (scope) => {
+                  ownedScope = scope;
+                },
+              )
+            : yield* standbyRuntimes.discard(input.threadId).pipe(Effect.as(undefined));
+        const adoptedStandby =
+          rawAdoptedStandby !== undefined &&
+          !(rawAdoptedStandby.value.runtime.hasExited
+            ? yield* rawAdoptedStandby.value.runtime.hasExited
+            : false)
+            ? rawAdoptedStandby
+            : rawAdoptedStandby !== undefined
+              ? yield* rawAdoptedStandby.value.runtime.close.pipe(
+                  Effect.andThen(Scope.close(rawAdoptedStandby.scope, Exit.void)),
+                  Effect.ignore,
+                  Effect.tap(() =>
+                    Effect.sync(() => {
+                      ownedScope = undefined;
+                    }),
+                  ),
+                  Effect.as(undefined),
+                )
+              : undefined;
+
+        const sessionScope = adoptedStandby
+          ? adoptedStandby.scope
+          : yield* Scope.make("sequential").pipe(
+              Effect.tap((scope) =>
+                Effect.sync(() => {
+                  ownedScope = scope;
+                }),
+              ),
+            );
         // Held for the session's life (its scope), checked and taken in one
         // step, so a workspace switch can stop every session and wait them out.
-        if (options?.launchGate) {
+        if (!adoptedStandby && options?.launchGate) {
           yield* holdLaunchGate(
             options.launchGate,
             () =>
@@ -3617,22 +3711,24 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           ).pipe(Effect.provideService(Scope.Scope, sessionScope));
         }
         const createRuntime = options?.makeRuntime ?? makeCodexSessionRuntime;
-        const runtime = yield* createRuntime(runtimeInput).pipe(
-          Effect.provideService(Scope.Scope, sessionScope),
-          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, childProcessSpawner),
-          Effect.provideService(FileSystem.FileSystem, fileSystem),
-          Effect.mapError(
-            (cause) =>
-              new ProviderAdapterProcessError({
-                provider: PROVIDER,
-                threadId: input.threadId,
-                detail: cause.message,
-                cause,
-              }),
-          ),
-        );
+        const runtime = adoptedStandby
+          ? adoptedStandby.value.runtime
+          : yield* createRuntime(runtimeInput).pipe(
+              Effect.provideService(Scope.Scope, sessionScope),
+              Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, childProcessSpawner),
+              Effect.provideService(FileSystem.FileSystem, fileSystem),
+              Effect.mapError(
+                (cause) =>
+                  new ProviderAdapterProcessError({
+                    provider: PROVIDER,
+                    threadId: input.threadId,
+                    detail: cause.message,
+                    cause,
+                  }),
+              ),
+            );
 
-        if (runtime.process !== undefined) {
+        if (!adoptedStandby && runtime.process !== undefined) {
           yield* processes.track(input.threadId, runtime.process);
         }
 
@@ -3799,7 +3895,19 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           startingNonLockdownSessions += 1;
         }
         const started = yield* Effect.gen(function* () {
-          const startedResult = yield* runtime.start().pipe(
+          const startedResult = yield* (
+            adoptedStandby
+              ? runtime.start({
+                  cwd: runtimeInput.cwd,
+                  model: runtimeInput.model,
+                  serviceTier: runtimeInput.serviceTier,
+                  projectInstructions: runtimeInput.projectInstructions,
+                  resumeCursor: runtimeInput.resumeCursor,
+                  resumeRequired: runtimeInput.resumeRequired,
+                  forkFrom: runtimeInput.forkFrom,
+                })
+              : runtime.start()
+          ).pipe(
             Effect.mapError(
               (cause) =>
                 new ProviderAdapterProcessError({
@@ -4801,6 +4909,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
 
   const stopSession: CodexAdapterShape["stopSession"] = (threadId) =>
     Effect.gen(function* () {
+      yield* standbyRuntimes.discard(threadId);
       const session = sessions.get(threadId);
       if (!session) {
         return;
@@ -4820,6 +4929,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
 
   const stopAll: CodexAdapterShape["stopAll"] = () =>
     Effect.gen(function* () {
+      yield* standbyRuntimes.closeAll;
       const exits = yield* Effect.forEach(
         Array.from(sessions.values()),
         (session) => Effect.exit(stopSessionInternal(session)),
@@ -4834,6 +4944,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
   const noteExtensionsChanged: NonNullable<CodexAdapterShape["noteExtensionsChanged"]> = () =>
     Effect.gen(function* () {
       extensionsGeneration += 1;
+      yield* standbyRuntimes.closeAll;
       if (options?.onExtensionsChanged) {
         yield* options.onExtensionsChanged().pipe(Effect.ignoreCause({ log: true }));
       }
@@ -4858,18 +4969,99 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
   );
 
   /**
-   * Zero-session-artifact standby warm-up for brand-new drafts: pre-warms
-   * worktree detection without creating an empty Codex rollout or temp
-   * page-assets folder on disk.
+   * Zero-session-artifact standby warm-up for brand-new drafts: spawns and
+   * initializes `codex app-server` (`initialize` + `initialized`) before
+   * `thread/start`, leaving no Codex rollout or temp page-assets folder on disk
+   * if the draft is abandoned.
    */
   const warmUpStandby: NonNullable<CodexAdapterShape["warmUpStandby"]> = (input) =>
-    (input.cwd
-      ? isLinkedWorktreeCheckout(input.cwd).pipe(
-          Effect.provideService(FileSystem.FileSystem, fileSystem),
-          Effect.asVoid,
-        )
-      : Effect.void
-    ).pipe(Effect.ignoreCause({ log: false }));
+    Effect.gen(function* () {
+      if (
+        adapterClosed ||
+        input.poolOnly === true ||
+        input.lockdown !== undefined ||
+        input.resumeCursor !== undefined ||
+        input.forkFrom !== undefined ||
+        !input.cwd?.trim() ||
+        sessions.has(input.threadId)
+      ) {
+        return;
+      }
+      const cwd = input.cwd.trim();
+      const startedExtensionsGeneration = extensionsGeneration;
+      const roomTools = input.roomTools === true;
+      const guideTools = input.guideTools === true;
+      const scheduledRunTools = roomTools && input.scheduledRunTools === true;
+      const scheduleTools = roomTools && input.scheduleTools === true;
+      const agentPages = input.agentPages === true;
+      const commandRequests = input.commandRequests === true;
+      const deviceTools = input.deviceTools === true;
+      const fingerprint = yield* codexStandbyFingerprint({
+        cwd,
+        runtimeMode: input.runtimeMode,
+        extensionsGeneration: startedExtensionsGeneration,
+        roomTools,
+        guideTools,
+        scheduledRunTools,
+        scheduleTools,
+        agentPages,
+        commandRequests,
+        deviceTools,
+      });
+      const standbyRuntimeInput: CodexSessionRuntimeOptions = {
+        threadId: input.threadId,
+        providerInstanceId: boundInstanceId,
+        serverPort: serverConfig.port,
+        cwd,
+        binaryPath: codexConfig.binaryPath,
+        ...(options?.environment ? { environment: options.environment } : {}),
+        ...(codexConfig.homePath ? { homePath: codexConfig.homePath } : {}),
+        ...(roomTools ? { roomTools: true } : {}),
+        ...(guideTools ? { guideTools: true } : {}),
+        ...(scheduledRunTools ? { scheduledRunTools: true } : {}),
+        ...(scheduleTools ? { scheduleTools: true } : {}),
+        ...(agentPages ? { agentPages: true } : {}),
+        ...(commandRequests ? { commandRequests: true } : {}),
+        ...(deviceTools ? { deviceTools: true } : {}),
+        runtimeMode: input.runtimeMode,
+        ...(options?.publishRealtimeAudio
+          ? {
+              onRealtimeAudio: (audio: ProviderRealtimeAudioChunk) =>
+                options.publishRealtimeAudio!(input.threadId, audio),
+            }
+          : {}),
+      };
+      const createRuntime = options?.makeRuntime ?? makeCodexSessionRuntime;
+      yield* standbyRuntimes.warmUp(input.threadId, fingerprint, (standbyScope) =>
+        Effect.gen(function* () {
+          if (options?.launchGate) {
+            yield* holdLaunchGate(
+              options.launchGate,
+              () =>
+                new ProviderAdapterProcessError({
+                  provider: PROVIDER,
+                  threadId: input.threadId,
+                  detail: "Codex is switching workspace. Try again when that's done.",
+                }),
+            ).pipe(Effect.provideService(Scope.Scope, standbyScope));
+          }
+          const runtime = yield* createRuntime(standbyRuntimeInput).pipe(
+            Effect.provideService(Scope.Scope, standbyScope),
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, childProcessSpawner),
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+          );
+          if (runtime.initializeOnly === undefined) {
+            yield* runtime.close.pipe(Effect.ignore);
+            return yield* Effect.fail("standby-initialize-unsupported" as const);
+          }
+          if (runtime.process !== undefined) {
+            yield* processes.track(input.threadId, runtime.process);
+          }
+          yield* runtime.initializeOnly();
+          return { runtime };
+        }),
+      );
+    }).pipe(Effect.ignoreCause({ log: false }));
 
   return {
     provider: PROVIDER,
@@ -4885,6 +5077,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     },
     startSession,
     warmUpStandby,
+    discardStandby: (key) =>
+      key === "pool" ? standbyRuntimes.discardAllPools : standbyRuntimes.discard(key),
     listExternalThreads,
     readExternalThread,
     sendTurn,

@@ -45,6 +45,7 @@ export interface AcpProviderRuntimeInput<Settings extends AcpProviderSettings> e
   | "clientCapabilities"
   | "contextUsage"
   | "initializeMeta"
+  | "lazyAuthenticate"
   | "sessionControls"
   | "spawn"
   | "stderrFailure"
@@ -60,6 +61,8 @@ export interface AcpProviderRuntimeInput<Settings extends AcpProviderSettings> e
   readonly onSignInUrl?: (url: string) => Effect.Effect<void>;
   /** Overrides the descriptor's `authMethodId` (a sign-in flow names its method). */
   readonly authMethodId?: string;
+  /** Overrides `descriptor.lazyAuthenticate` (e.g. standby warm-up authenticates eagerly in the background). */
+  readonly lazyAuthenticate?: boolean;
   /** The thread's runtime mode, for a chat session's process. */
   readonly runtimeMode?: RuntimeMode;
   /** User MCP server names attached synchronously over ACP so the provider can disable duplicates in config files. */
@@ -83,6 +86,7 @@ export const makeAcpProviderRuntime = <Settings extends AcpProviderSettings>(
       environment,
       onSignInUrl,
       authMethodId,
+      lazyAuthenticate,
       onStderrLine,
       runtimeMode,
       preloadedMcpServerNames,
@@ -115,6 +119,11 @@ export const makeAcpProviderRuntime = <Settings extends AcpProviderSettings>(
         // A sign-in flow names its method and waits for the user as long as it takes.
         ...(authMethodId === undefined && descriptor.authenticateTimeoutMs !== undefined
           ? { authenticateTimeoutMs: descriptor.authenticateTimeoutMs }
+          : {}),
+        ...(authMethodId === undefined &&
+        (lazyAuthenticate ??
+          (descriptor.lazyAuthenticate === true && descriptor.turnMachine === undefined))
+          ? { lazyAuthenticate: true }
           : {}),
         ...(descriptor.sessionControls ? { sessionControls: descriptor.sessionControls } : {}),
         ...(onStderrLine || (onSignInUrl && signInUrlFromStderr)

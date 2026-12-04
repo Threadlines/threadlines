@@ -192,6 +192,8 @@ export interface VcsCheckpointOps {
     readonly cwd: string;
     readonly checkpointRefs: ReadonlyArray<CheckpointRef>;
   }) => Effect.Effect<ReadonlyMap<CheckpointRef, boolean>, VcsError>;
+  /** Best-effort pre-warming of the checkout's scratch-index cache without writing refs. */
+  readonly warmScratchIndex?: (input: { readonly cwd: string }) => Effect.Effect<void, VcsError>;
   readonly restoreCheckpoint: (
     input: VcsRestoreCheckpointInput,
   ) => Effect.Effect<boolean, VcsError>;

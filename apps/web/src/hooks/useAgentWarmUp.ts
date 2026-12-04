@@ -1,5 +1,7 @@
 import {
+  AGENT_STANDBY_WARM_UP_DEBOUNCE_MS,
   AGENT_WARM_UP_DEBOUNCE_MS,
+  nextAgentStandbyWarmUp,
   nextAgentWarmUp,
   type AgentWarmUpInput,
   type AgentWarmUpSent,
@@ -10,25 +12,31 @@ import { useCallback, useEffect, useRef } from "react";
 import { readEnvironmentApi } from "../environmentApi";
 
 /**
- * Starts the thread's stopped agent while the user types
- * (docs/early-agent-start.md). Fires on the leading edge after a short delay
- * that continued typing does not reset, so uninterrupted typing up to Enter
- * still warms the agent. Renews only while the user continues typing past the
- * renewal window. Once the composer empties (the message went out, or was
- * cleared), the next message gets its own warm-up.
+ * Two-tier composer warm-up (docs/early-agent-start.md):
+ * - Empty composer focus sends a zero-session standby hint (`warmUpStandby`)
+ *   after a short settling delay, renewed at most once per renewal window.
+ * - Typing sends the full warm-up (`warmUpTurn`) on the leading edge after a
+ *   short delay that continued typing does not reset. A prior standby hint
+ *   never suppresses the first typed full warm-up.
  */
 export function useAgentWarmUp(
   environmentId: EnvironmentId,
   input: Omit<AgentWarmUpInput, "hasText">,
   text: string,
+  focusState: { readonly focused: boolean; readonly epoch: number } = { focused: false, epoch: 0 },
 ) {
-  const lastSentRef = useRef<{
+  const lastSentFullRef = useRef<{
+    readonly environmentId: EnvironmentId;
+    readonly sent: AgentWarmUpSent;
+  } | null>(null);
+  const lastSentStandbyRef = useRef<{
     readonly environmentId: EnvironmentId;
     readonly sent: AgentWarmUpSent;
   } | null>(null);
   const inputRef = useRef(input);
   const environmentIdRef = useRef(environmentId);
   const hasTextRef = useRef(text.trim().length > 0);
+  const focusedRef = useRef(focusState.focused);
   const timerRef = useRef<number | null>(null);
   const pendingKeyRef = useRef<string | null>(null);
 
@@ -44,6 +52,7 @@ export function useAgentWarmUp(
     inputRef.current = input;
     environmentIdRef.current = environmentId;
     hasTextRef.current = text.trim().length > 0;
+    focusedRef.current = focusState.focused;
   });
 
   useEffect(() => clearPendingTimer, [clearPendingTimer]);
@@ -65,9 +74,7 @@ export function useAgentWarmUp(
     const hasText = text.trim().length > 0;
     hasTextRef.current = hasText;
     if (!hasText) {
-      lastSentRef.current = null;
-      clearPendingTimer();
-      return;
+      lastSentFullRef.current = null;
     }
     if (
       !enabled ||
@@ -78,38 +85,85 @@ export function useAgentWarmUp(
       clearPendingTimer();
       return;
     }
-    const lastSentForEnv =
-      lastSentRef.current?.environmentId === environmentId ? lastSentRef.current.sent : null;
-    const candidate = nextAgentWarmUp(
-      {
-        ...inputRef.current,
-        enabled,
-        threadId,
-        serverThreadExists,
-        ...(draftProjectId !== undefined
-          ? {
-              draft: {
-                projectId: draftProjectId,
-                ...(draftWorktreeBaseBranch !== undefined
-                  ? { worktreeBaseBranch: draftWorktreeBaseBranch }
-                  : {}),
-              },
-            }
-          : {}),
-        turnActive,
-        participantId,
-        modelSelection: {
-          ...inputRef.current.modelSelection,
-          instanceId,
-          model,
-        },
-        runtimeMode,
-        ...(interactionMode !== undefined ? { interactionMode } : {}),
-        hasText,
+    const baseInput = {
+      ...inputRef.current,
+      enabled,
+      threadId,
+      serverThreadExists,
+      ...(draftProjectId !== undefined
+        ? {
+            draft: {
+              projectId: draftProjectId,
+              ...(draftWorktreeBaseBranch !== undefined
+                ? { worktreeBaseBranch: draftWorktreeBaseBranch }
+                : {}),
+            },
+          }
+        : {}),
+      turnActive,
+      participantId,
+      modelSelection: {
+        ...inputRef.current.modelSelection,
+        instanceId,
+        model,
       },
-      lastSentForEnv,
-      Date.now(),
-    );
+      runtimeMode,
+      ...(interactionMode !== undefined ? { interactionMode } : {}),
+    };
+    if (!hasText) {
+      const lastSentStandbyForEnv =
+        lastSentStandbyRef.current?.environmentId === environmentId
+          ? lastSentStandbyRef.current.sent
+          : null;
+      const candidate = nextAgentStandbyWarmUp(
+        { ...baseInput, focused: focusState.focused },
+        lastSentStandbyForEnv,
+        Date.now(),
+      );
+      if (candidate === null) {
+        if (pendingKeyRef.current !== null) {
+          clearPendingTimer();
+        }
+        return;
+      }
+      const pendingKey = `${environmentId}\u0000${candidate.sent.key}`;
+      if (timerRef.current !== null && pendingKeyRef.current === pendingKey) {
+        return;
+      }
+      clearPendingTimer();
+      pendingKeyRef.current = pendingKey;
+      timerRef.current = window.setTimeout(() => {
+        timerRef.current = null;
+        pendingKeyRef.current = null;
+        if (hasTextRef.current || !focusedRef.current) {
+          return;
+        }
+        const targetEnv = environmentIdRef.current;
+        const lastSent =
+          lastSentStandbyRef.current?.environmentId === targetEnv
+            ? lastSentStandbyRef.current.sent
+            : null;
+        const next = nextAgentStandbyWarmUp(
+          { ...inputRef.current, hasText: hasTextRef.current, focused: focusedRef.current },
+          lastSent,
+          Date.now(),
+        );
+        if (next === null) {
+          return;
+        }
+        lastSentStandbyRef.current = { environmentId: targetEnv, sent: next.sent };
+        void readEnvironmentApi(targetEnv)
+          ?.orchestration.warmUpStandby?.(next.request)
+          .catch(() => undefined);
+      }, AGENT_STANDBY_WARM_UP_DEBOUNCE_MS);
+      return;
+    }
+
+    const lastSentFullForEnv =
+      lastSentFullRef.current?.environmentId === environmentId
+        ? lastSentFullRef.current.sent
+        : null;
+    const candidate = nextAgentWarmUp({ ...baseInput, hasText }, lastSentFullForEnv, Date.now());
     if (candidate === null) {
       if (pendingKeyRef.current !== null) {
         clearPendingTimer();
@@ -131,7 +185,7 @@ export function useAgentWarmUp(
       }
       const targetEnv = environmentIdRef.current;
       const lastSent =
-        lastSentRef.current?.environmentId === targetEnv ? lastSentRef.current.sent : null;
+        lastSentFullRef.current?.environmentId === targetEnv ? lastSentFullRef.current.sent : null;
       const next = nextAgentWarmUp(
         { ...inputRef.current, hasText: hasTextRef.current },
         lastSent,
@@ -140,7 +194,7 @@ export function useAgentWarmUp(
       if (next === null) {
         return;
       }
-      lastSentRef.current = { environmentId: targetEnv, sent: next.sent };
+      lastSentFullRef.current = { environmentId: targetEnv, sent: next.sent };
       void readEnvironmentApi(targetEnv)
         ?.orchestration.warmUpTurn(next.request)
         .catch(() => undefined);
@@ -160,5 +214,7 @@ export function useAgentWarmUp(
     runtimeMode,
     interactionMode,
     text,
+    focusState.focused,
+    focusState.epoch,
   ]);
 }

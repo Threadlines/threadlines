@@ -133,19 +133,23 @@ const makeRepositoryRootChecks = Effect.fn("makeRepositoryRootChecks")(function*
     cwd: string,
     check: RepositoryRootCheck,
   ) {
-    const realCwd = yield* fileSystem.realPath(cwd).pipe(Effect.orElseSucceed(() => null));
-    if (realCwd !== check.realCwd) {
-      return false;
-    }
+    const checks: Array<Effect.Effect<boolean>> = [
+      fileSystem.realPath(cwd).pipe(
+        Effect.orElseSucceed(() => null),
+        Effect.map((realCwd) => realCwd === check.realCwd),
+      ),
+    ];
     for (const directory of check.withoutGit) {
-      if (
-        (yield* hasEntry(directory, ".git")) !== false ||
-        (yield* hasEntry(directory, "HEAD")) !== false
-      ) {
-        return false;
-      }
+      checks.push(
+        hasEntry(directory, ".git").pipe(Effect.map((exists) => exists === false)),
+        hasEntry(directory, "HEAD").pipe(Effect.map((exists) => exists === false)),
+      );
     }
-    return check.withGit === null || (yield* hasEntry(check.withGit, ".git")) === true;
+    if (check.withGit !== null) {
+      checks.push(hasEntry(check.withGit, ".git").pipe(Effect.map((exists) => exists === true)));
+    }
+    const results = yield* Effect.all(checks, { concurrency: "unbounded" });
+    return results.every(Boolean);
   });
 
   /**

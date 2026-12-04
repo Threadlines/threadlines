@@ -1120,6 +1120,20 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     activeThread !== undefined
       ? resolveRoomSend({ enabled: roomsEnabled, thread: activeThread, threadRef: routeThreadRef })
       : null;
+  const [composerFocusState, setComposerFocusState] = useState<{
+    readonly focused: boolean;
+    readonly epoch: number;
+  }>({ focused: false, epoch: 0 });
+  const handleComposerEditorFocusCapture = useCallback(() => {
+    setComposerFocusState((prev) => ({ focused: true, epoch: prev.epoch + 1 }));
+  }, []);
+  const handleComposerEditorBlurCapture = useCallback((event: React.FocusEvent<HTMLDivElement>) => {
+    if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+      setComposerFocusState((prev) =>
+        prev.focused ? { focused: false, epoch: prev.epoch } : prev,
+      );
+    }
+  }, []);
   useAgentWarmUp(
     environmentId,
     {
@@ -1139,6 +1153,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       interactionMode,
     },
     prompt,
+    composerFocusState,
   );
   // "Send when done" picked for the message being written; asking now is the
   // default for each new one.
@@ -4221,7 +4236,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     />
                   )}
 
-                <div className="relative">
+                <div
+                  className="relative"
+                  onFocusCapture={handleComposerEditorFocusCapture}
+                  onBlurCapture={handleComposerEditorBlurCapture}
+                >
                   <ComposerPromptEditor
                     editorRef={composerEditorRef}
                     value={prompt}

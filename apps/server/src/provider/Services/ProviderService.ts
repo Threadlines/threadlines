@@ -120,11 +120,15 @@ export interface ProviderServiceShape {
   /**
    * Best-effort zero-session-artifact standby pre-warming (process/server
    * initialization or metadata prefetch before `session/new` / `thread/start`)
-   * for brand-new drafts or drivers without fresh `earlySessionStart`.
+   * for brand-new drafts, composer focus, project defaults, or drivers without
+   * fresh `earlySessionStart`.
    */
   readonly warmUpStandby?: (
     threadId: ThreadId,
-    input: ProviderSessionStartInput & { readonly providerInstanceId: ProviderInstanceId },
+    input: ProviderSessionStartInput & {
+      readonly providerInstanceId: ProviderInstanceId;
+      readonly poolOnly?: boolean;
+    },
   ) => Effect.Effect<void>;
 
   /**

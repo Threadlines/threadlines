@@ -1,7 +1,12 @@
 import { ProjectId, ProviderInstanceId, ThreadId } from "@threadlines/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { AGENT_WARM_UP_RENEW_MS, nextAgentWarmUp, type AgentWarmUpInput } from "./agentWarmUp.ts";
+import {
+  AGENT_WARM_UP_RENEW_MS,
+  nextAgentStandbyWarmUp,
+  nextAgentWarmUp,
+  type AgentWarmUpInput,
+} from "./agentWarmUp.ts";
 
 const typing: AgentWarmUpInput = {
   enabled: true,
@@ -69,6 +74,41 @@ describe("nextAgentWarmUp", () => {
       { ...typing, threadId: null },
     ]) {
       expect(nextAgentWarmUp(input, null, 1_000)).toBeNull();
+    }
+  });
+
+  it("sends standby on empty focus, deduplicates within renewal window, and never suppresses first typed full warm-up", () => {
+    const emptyFocus = { ...typing, hasText: false, focused: true };
+    const standby = nextAgentStandbyWarmUp(emptyFocus, null, 1_000);
+    expect(standby?.request).toEqual({
+      threadId: typing.threadId,
+      participantId: null,
+      modelSelection: typing.modelSelection,
+      runtimeMode: "auto",
+      interactionMode: "default",
+    });
+    // Repeated empty focus within renewal window is deduplicated.
+    expect(
+      nextAgentStandbyWarmUp(emptyFocus, standby!.sent, 1_000 + AGENT_WARM_UP_RENEW_MS - 1),
+    ).toBeNull();
+    expect(
+      nextAgentStandbyWarmUp(emptyFocus, standby!.sent, 1_000 + AGENT_WARM_UP_RENEW_MS),
+    ).not.toBeNull();
+
+    // Standby tier never suppresses the first typed full warm-up for the same target.
+    expect(nextAgentWarmUp(typing, standby!.sent, 1_050)).not.toBeNull();
+
+    // Standby skips unfocused composers, non-empty, active turns, disabled setting, and drafts without metadata.
+    for (const input of [
+      { ...emptyFocus, focused: false },
+      { ...typing, hasText: false },
+      { ...typing, focused: true },
+      { ...emptyFocus, turnActive: true },
+      { ...emptyFocus, enabled: false },
+      { ...emptyFocus, threadId: null },
+      { ...emptyFocus, serverThreadExists: false },
+    ]) {
+      expect(nextAgentStandbyWarmUp(input, null, 1_000)).toBeNull();
     }
   });
 });

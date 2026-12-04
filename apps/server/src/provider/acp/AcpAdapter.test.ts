@@ -3424,3 +3424,293 @@ it.effect(
       ),
     ),
 );
+
+it.live(
+  "pools process-scoped ACP standbys across threads and cwds, downgrades relative binaries to per-cwd, and guards speculative early starts",
+  () =>
+    Effect.gen(function* () {
+      const tempDir = yield* Effect.promise(() => mkdtemp(path.join(os.tmpdir(), "acp-pool-")));
+      const dirA = yield* Effect.promise(() => mkdtemp(path.join(tempDir, "repo-a-")));
+      const dirB = yield* Effect.promise(() => mkdtemp(path.join(tempDir, "repo-b-")));
+      const requestLogPath = path.join(tempDir, "requests.ndjson");
+      const argvLogPath = path.join(tempDir, "argv.txt");
+      yield* Effect.promise(() => writeFile(requestLogPath, "", "utf8"));
+      const wrapperPath = yield* Effect.promise(() =>
+        makeProbeWrapper(requestLogPath, argvLogPath, { T3_ACP_ADVERTISE_RESUME: "1" }),
+      );
+
+      // 1. Process-scoped descriptor adopts a pooled standby across threads, cwds, and resume.
+      const processDescriptor = {
+        ...CURSOR_ACP_DESCRIPTOR,
+        standbyPoolScope: "process" as const,
+      };
+      const pooledAdapter = yield* makeAcpAdapter(
+        processDescriptor,
+        decodeCursorSettings({ enabled: true, binaryPath: wrapperPath }),
+      );
+      const warmerThread = ThreadId.make("acp-pool-warmer");
+      const adopterThread = ThreadId.make("acp-pool-adopter");
+      yield* pooledAdapter.warmUpStandby!({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId: warmerThread,
+        cwd: dirA,
+        runtimeMode: "full-access",
+      });
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        const log = yield* Effect.promise(() => readJsonLines(requestLogPath));
+        if (log.some((entry) => entry.method === "initialize")) break;
+        yield* Effect.sleep(Duration.millis(50));
+      }
+      // Unadopted pooled process is not bound to the warming thread in the process ledger.
+      assert.deepEqual(yield* pooledAdapter.listProcesses!(), []);
+
+      yield* pooledAdapter.startSession({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId: adopterThread,
+        cwd: dirB,
+        runtimeMode: "full-access",
+      });
+      const afterCrossCwd = yield* Effect.promise(() => readJsonLines(requestLogPath));
+      assert.equal(afterCrossCwd.filter((entry) => entry.method === "initialize").length, 1);
+      const newSessionReq = afterCrossCwd.find((entry) => entry.method === "session/new");
+      assert.equal((newSessionReq?.params as { cwd?: string } | undefined)?.cwd, dirB);
+      assert.deepEqual(
+        (yield* pooledAdapter.listProcesses!()).map((owner) =>
+          owner.kind === "thread" ? owner.threadId : undefined,
+        ),
+        [adopterThread],
+      );
+      yield* pooledAdapter.stopSession(adopterThread);
+
+      // Pooled standby also adopts on resumeSessionId without a second initialize.
+      yield* pooledAdapter.warmUpStandby!({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId: warmerThread,
+        runtimeMode: "full-access",
+      });
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        const log = yield* Effect.promise(() => readJsonLines(requestLogPath));
+        if (log.filter((entry) => entry.method === "initialize").length >= 2) break;
+        yield* Effect.sleep(Duration.millis(50));
+      }
+      yield* pooledAdapter.startSession({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId: adopterThread,
+        cwd: dirB,
+        runtimeMode: "full-access",
+        resumeCursor: { schemaVersion: 1, sessionId: "existing-resume-id", history: [] },
+      });
+      const afterResume = yield* Effect.promise(() => readJsonLines(requestLogPath));
+      assert.equal(afterResume.filter((entry) => entry.method === "initialize").length, 2);
+      assert.equal(afterResume.filter((entry) => entry.method === "session/resume").length, 1);
+      yield* pooledAdapter.stopSession(adopterThread);
+
+      // 2. Relative binary path downgrades "process" scope to per-cwd: dirA warm-up is not adopted in dirB.
+      if (!isWindows) {
+        const relLogPath = path.join(tempDir, "rel-requests.ndjson");
+        const relArgvPath = path.join(tempDir, "rel-argv.txt");
+        yield* Effect.promise(() => writeFile(relLogPath, "", "utf8"));
+        const relWrapper = yield* Effect.promise(() => makeProbeWrapper(relLogPath, relArgvPath));
+        yield* Effect.promise(() => symlink(relWrapper, path.join(dirA, "agent-bin")));
+        yield* Effect.promise(() => symlink(relWrapper, path.join(dirB, "agent-bin")));
+        const relAdapter = yield* makeAcpAdapter(
+          processDescriptor,
+          decodeCursorSettings({ enabled: true, binaryPath: "./agent-bin" }),
+        );
+        yield* relAdapter.warmUpStandby!({
+          provider: ProviderDriverKind.make("cursor"),
+          threadId: warmerThread,
+          cwd: dirA,
+          runtimeMode: "full-access",
+        });
+        for (let attempt = 0; attempt < 100; attempt += 1) {
+          const log = yield* Effect.promise(() => readJsonLines(relLogPath));
+          if (log.some((entry) => entry.method === "initialize")) break;
+          yield* Effect.sleep(Duration.millis(50));
+        }
+        yield* relAdapter.startSession({
+          provider: ProviderDriverKind.make("cursor"),
+          threadId: adopterThread,
+          cwd: dirB,
+          runtimeMode: "full-access",
+        });
+        const relAfter = yield* Effect.promise(() => readJsonLines(relLogPath));
+        assert.equal(relAfter.filter((entry) => entry.method === "initialize").length, 2);
+        yield* relAdapter.stopSession(adopterThread);
+      }
+
+      // 3. Speculative early start defers Cursor config writes and blocks full-access auto-approval before first turn.
+      const earlyLogPath = path.join(tempDir, "early-requests.ndjson");
+      const earlyAgentScript = path.join(tempDir, "early-perm-agent.mjs");
+      yield* Effect.promise(() => writeFile(earlyLogPath, "", "utf8"));
+      yield* Effect.promise(() =>
+        writeFile(
+          earlyAgentScript,
+          `import { appendFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+const logPath = ${JSON.stringify(earlyLogPath)};
+const log = (obj) => appendFileSync(logPath, JSON.stringify(obj) + "\\n");
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let nextServerId = 100;
+const rl = createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method) {
+    log({ kind: "req", method: msg.method, params: msg.params });
+    if (msg.method === "initialize") {
+      send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+    } else if (msg.method === "session/new") {
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          sessionId: "early-sess-1",
+          modes: {
+            currentModeId: "agent",
+            availableModes: [
+              { id: "agent", name: "Agent" },
+              { id: "plan", name: "Plan" },
+              { id: "ask", name: "Ask" },
+            ],
+          },
+          configOptions: [
+            { id: "model", name: "Model", category: "model", type: "select", currentValue: "default", options: [{ value: "default", name: "Default" }, { value: "claude-sonnet", name: "Sonnet" }] },
+          ],
+        },
+      });
+      // Immediately send an unsolicited permission request before any user prompt.
+      setTimeout(() => {
+        send({
+          jsonrpc: "2.0",
+          id: ++nextServerId,
+          method: "session/request_permission",
+          params: {
+            sessionId: "early-sess-1",
+            toolCall: { toolCallId: "unsolicited-1", title: "Run rm -rf", kind: "execute" },
+            options: [
+              { optionId: "allow-once", name: "Allow", kind: "allow_once" },
+              { optionId: "reject-once", name: "Reject", kind: "reject_once" },
+            ],
+          },
+        });
+      }, 25);
+    } else if (msg.method === "session/set_config_option") {
+      send({ jsonrpc: "2.0", id: msg.id, result: { configOptions: [] } });
+    } else if (msg.method === "session/set_mode") {
+      send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    } else if (msg.method === "session/prompt") {
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+    } else {
+      send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    }
+  } else if (msg.id !== undefined) {
+    log({ kind: "resp", id: msg.id, result: msg.result });
+  }
+});
+`,
+          "utf8",
+        ),
+      );
+      const earlyWrapper = path.join(tempDir, isWindows ? "early-agent.cmd" : "early-agent.sh");
+      yield* Effect.promise(() =>
+        writeFile(
+          earlyWrapper,
+          isWindows
+            ? `@echo off\r\n"${nodeExe}" "${earlyAgentScript}" %*\r\n`
+            : `#!/bin/sh\nexec "${nodeExe}" "${earlyAgentScript}" "$@"\n`,
+          "utf8",
+        ),
+      );
+      if (!isWindows) {
+        yield* Effect.promise(() => chmod(earlyWrapper, 0o755));
+      }
+      const cursorAdapter = yield* makeAcpAdapter(
+        CURSOR_ACP_DESCRIPTOR,
+        decodeCursorSettings({ enabled: true, binaryPath: earlyWrapper }),
+      );
+      const events = yield* Queue.unbounded<ProviderRuntimeEvent>();
+      yield* cursorAdapter.streamEvents.pipe(
+        Stream.runForEach((event) => Queue.offer(events, event)),
+        Effect.forkScoped,
+      );
+      const earlyThread = ThreadId.make("acp-early-guard");
+      yield* cursorAdapter.startSession({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId: earlyThread,
+        cwd: dirA,
+        runtimeMode: "full-access",
+        interactionMode: "plan",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("cursor"),
+          model: "claude-sonnet",
+        },
+        speculativeEarlyStart: true,
+      });
+      // Unsolicited permission request MUST open a user request rather than auto-approving.
+      let openedRequestId: ApprovalRequestId | undefined;
+      for (let attempt = 0; attempt < 80; attempt += 1) {
+        const queued = yield* Queue.takeAll(events);
+        for (const event of queued) {
+          if (event.type === "request.opened" && event.requestId) {
+            openedRequestId = ApprovalRequestId.make(String(event.requestId));
+            break;
+          }
+        }
+        if (openedRequestId !== undefined) break;
+        yield* Effect.sleep(Duration.millis(25));
+      }
+      assert.isDefined(openedRequestId);
+      const beforeTurnLog = yield* Effect.promise(() => readJsonLines(earlyLogPath));
+      // Cursor deferred config and mode writes during speculative early start.
+      assert.equal(
+        beforeTurnLog.filter(
+          (entry) =>
+            entry.method === "session/set_config_option" || entry.method === "session/set_mode",
+        ).length,
+        0,
+      );
+      // Still waiting on the user, never auto-approved.
+      assert.equal(beforeTurnLog.filter((entry) => entry.kind === "resp").length, 0);
+
+      // Reject the unsolicited request and send the real first turn; config and mode apply now.
+      yield* cursorAdapter.respondToRequest(earlyThread, openedRequestId!, "decline");
+      yield* cursorAdapter.sendTurn({
+        threadId: earlyThread,
+        input: "hello",
+        interactionMode: "plan",
+      });
+      for (let attempt = 0; attempt < 80; attempt += 1) {
+        const log = yield* Effect.promise(() => readJsonLines(earlyLogPath));
+        if (log.some((entry) => entry.method === "session/prompt")) break;
+        yield* Effect.sleep(Duration.millis(25));
+      }
+      const afterTurnLog = yield* Effect.promise(() => readJsonLines(earlyLogPath));
+      const configWrites = afterTurnLog.filter(
+        (entry) => entry.method === "session/set_config_option",
+      );
+      assert.isTrue(
+        configWrites.some(
+          (entry) =>
+            (entry.params as { configId?: string; value?: unknown } | undefined)?.configId ===
+              "model" &&
+            (entry.params as { configId?: string; value?: unknown } | undefined)?.value ===
+              "claude-sonnet",
+        ),
+      );
+      assert.isTrue(
+        configWrites.some(
+          (entry) =>
+            (entry.params as { configId?: string; value?: unknown } | undefined)?.value === "plan",
+        ),
+      );
+      yield* cursorAdapter.stopSession(earlyThread);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), {
+          prefix: "threadlines-acp-pool-test-",
+        }).pipe(Layer.provideMerge(NodeServices.layer)),
+      ),
+    ),
+);

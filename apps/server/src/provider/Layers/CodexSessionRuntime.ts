@@ -363,8 +363,22 @@ export interface CodexThreadSnapshot {
   readonly turns: ReadonlyArray<CodexThreadTurnSnapshot>;
 }
 
+export interface CodexSessionRuntimeStartOverrides {
+  readonly cwd?: string | undefined;
+  readonly model?: string | undefined;
+  readonly serviceTier?: CodexServiceTierOverride | undefined;
+  readonly projectInstructions?: string | undefined;
+  readonly resumeCursor?: CodexResumeCursor | undefined;
+  readonly resumeRequired?: boolean | undefined;
+  readonly forkFrom?: ProviderSessionForkFrom | undefined;
+}
+
 export interface CodexSessionRuntimeShape {
-  readonly start: () => Effect.Effect<ProviderSession, CodexSessionRuntimeError>;
+  readonly initializeOnly?: () => Effect.Effect<void, CodexSessionRuntimeError>;
+  readonly hasExited?: Effect.Effect<boolean>;
+  readonly start: (
+    overrides?: CodexSessionRuntimeStartOverrides,
+  ) => Effect.Effect<ProviderSession, CodexSessionRuntimeError>;
   readonly getSession: Effect.Effect<ProviderSession>;
   readonly sendTurn: (
     input: CodexSessionRuntimeSendTurnInput,
@@ -2103,19 +2117,31 @@ const makeCodexSessionRuntimeIn = (
       Effect.forkIn(runtimeScope),
     );
     const runsInManagedWorktree = Fiber.join(runsInManagedWorktreeFiber);
-    // The page tools' image folder, made once; workspace-write sandboxes can
-    // write there because it sits in the system temp folder.
-    const agentPageAssetsDirFiber =
-      options.agentPages === true && options.lockdown === undefined
-        ? yield* ensurePageAssetsDir(parseSessionKey(options.threadId).threadId).pipe(
+    // The page tools' image folder is forked only once `start()` begins so a
+    // standby `initializeOnly()` process leaves no temp folder on disk if its
+    // draft is abandoned.
+    let agentPageAssetsDirFiber: Fiber.Fiber<string | undefined, never> | undefined;
+    const ensureAgentPageAssetsDirStarted = () =>
+      options.agentPages === true &&
+      options.lockdown === undefined &&
+      agentPageAssetsDirFiber === undefined
+        ? ensurePageAssetsDir(parseSessionKey(options.threadId).threadId).pipe(
             Effect.map((dir): string | undefined => dir),
             Effect.orElseSucceed(() => undefined),
             Effect.forkIn(runtimeScope),
+            Effect.tap((fiber) =>
+              Effect.sync(() => {
+                agentPageAssetsDirFiber = fiber;
+              }),
+            ),
+            Effect.asVoid,
           )
-        : undefined;
-    const resolveAgentPageAssetsDir = agentPageAssetsDirFiber
-      ? Fiber.join(agentPageAssetsDirFiber)
-      : Effect.succeed<string | undefined>(undefined);
+        : Effect.void;
+    const resolveAgentPageAssetsDir = Effect.suspend(() =>
+      agentPageAssetsDirFiber !== undefined
+        ? Fiber.join(agentPageAssetsDirFiber)
+        : Effect.succeed<string | undefined>(undefined),
+    );
     const events = yield* Queue.unbounded<ProviderEvent>();
     const pendingApprovalsRef = yield* Ref.make(new Map<ApprovalRequestId, PendingApproval>());
     const approvalCorrelationsRef = yield* Ref.make(new Map<string, ApprovalCorrelation>());
@@ -2922,10 +2948,14 @@ const makeCodexSessionRuntimeIn = (
       Effect.forkIn(runtimeScope),
     );
 
+    let childExited = false;
     yield* child.exitCode.pipe(
       Effect.result,
       Effect.flatMap((result) =>
-        Ref.get(closedRef).pipe(
+        Effect.suspend(() => {
+          childExited = true;
+          return Ref.get(closedRef);
+        }).pipe(
           Effect.flatMap((closed) => {
             if (closed) {
               return Effect.void;
@@ -2974,21 +3004,27 @@ const makeCodexSessionRuntimeIn = (
         ? { ...cursor, projectBriefHash: projectBriefHashHeld }
         : cursor;
     /** The user's own `developer_instructions` for this folder; none when Codex can't say. */
-    const readConfiguredDeveloperInstructions = withCodexRequestTimeout(
-      "read Codex's config",
-      client.request("config/read", { cwd: options.cwd }),
-    ).pipe(
-      Effect.map((response) => Option.some(response.config.developer_instructions)),
-      Effect.catchCause((cause) =>
-        Effect.logWarning("codex config could not be read; the project brief is left out", {
-          threadId: options.threadId,
-          cause: Cause.pretty(cause),
-        }).pipe(Effect.as(Option.none<string | null | undefined>())),
-      ),
-    );
+    const readConfiguredDeveloperInstructions = (cwd: string) =>
+      withCodexRequestTimeout("read Codex's config", client.request("config/read", { cwd })).pipe(
+        Effect.map((response) => Option.some(response.config.developer_instructions)),
+        Effect.catchCause((cause) =>
+          Effect.logWarning("codex config could not be read; the project brief is left out", {
+            threadId: options.threadId,
+            cause: Cause.pretty(cause),
+          }).pipe(Effect.as(Option.none<string | null | undefined>())),
+        ),
+      );
 
-    const start = Effect.fn("CodexSessionRuntime.start")(function* () {
-      yield* emitSessionEvent("session/connecting", "Starting Codex App Server session.");
+    type InitializeState =
+      | { readonly _tag: "NotInitialized" }
+      | {
+          readonly _tag: "Initializing";
+          readonly deferred: Deferred.Deferred<void, CodexSessionRuntimeError>;
+        }
+      | { readonly _tag: "Initialized" };
+    const initializeStateRef = yield* Ref.make<InitializeState>({ _tag: "NotInitialized" });
+
+    const initializeOnlyOnce = Effect.gen(function* () {
       yield* withCodexRequestTimeout(
         "initialize a Codex session",
         client.request("initialize", buildCodexInitializeParams()),
@@ -3010,35 +3046,98 @@ const makeCodexSessionRuntimeIn = (
           }),
         );
       }
+    });
 
-      const requestedModel = normalizeCodexModelSlug(options.model);
+    const initializeOnly = Effect.fn("CodexSessionRuntime.initializeOnly")(function* () {
+      const deferred = yield* Deferred.make<void, CodexSessionRuntimeError>();
+      const action = yield* Ref.modify(initializeStateRef, (state) => {
+        switch (state._tag) {
+          case "Initialized":
+            return [Effect.void, state] as const;
+          case "Initializing":
+            return [Deferred.await(state.deferred), state] as const;
+          case "NotInitialized":
+            return [
+              initializeOnlyOnce.pipe(
+                Effect.tap(() =>
+                  Ref.set(initializeStateRef, { _tag: "Initialized" }).pipe(
+                    Effect.andThen(Deferred.succeed(deferred, undefined)),
+                  ),
+                ),
+                Effect.onError((cause) =>
+                  Ref.set(initializeStateRef, { _tag: "NotInitialized" }).pipe(
+                    Effect.andThen(Deferred.failCause(deferred, cause)),
+                  ),
+                ),
+              ),
+              { _tag: "Initializing", deferred } as const,
+            ] as const;
+        }
+      });
+      return yield* action;
+    });
+
+    const start = Effect.fn("CodexSessionRuntime.start")(function* (
+      overrides?: CodexSessionRuntimeStartOverrides,
+    ) {
+      const effectiveCwd =
+        overrides !== undefined && "cwd" in overrides && overrides.cwd !== undefined
+          ? overrides.cwd
+          : options.cwd;
+      const effectiveModel =
+        overrides !== undefined && "model" in overrides ? overrides.model : options.model;
+      const effectiveServiceTier =
+        overrides !== undefined && "serviceTier" in overrides
+          ? overrides.serviceTier
+          : options.serviceTier;
+      const effectiveProjectInstructions =
+        overrides !== undefined && "projectInstructions" in overrides
+          ? overrides.projectInstructions
+          : options.projectInstructions;
+      const effectiveResumeCursor =
+        overrides !== undefined && "resumeCursor" in overrides
+          ? overrides.resumeCursor
+          : options.resumeCursor;
+      const effectiveResumeRequired =
+        overrides !== undefined && "resumeRequired" in overrides
+          ? overrides.resumeRequired
+          : options.resumeRequired;
+      const effectiveForkFrom =
+        overrides !== undefined && "forkFrom" in overrides ? overrides.forkFrom : options.forkFrom;
+      currentServiceTier = effectiveServiceTier;
+
+      yield* ensureAgentPageAssetsDirStarted();
+      yield* emitSessionEvent("session/connecting", "Starting Codex App Server session.");
+      yield* initializeOnly();
+
+      const requestedModel = normalizeCodexModelSlug(effectiveModel);
 
       const resumeThreadId =
-        lockdown === undefined ? readResumeCursorThreadId(options.resumeCursor) : undefined;
+        lockdown === undefined ? readResumeCursorThreadId(effectiveResumeCursor) : undefined;
       const resumePath =
-        lockdown === undefined ? readResumeCursorRolloutPath(options.resumeCursor) : undefined;
+        lockdown === undefined ? readResumeCursorRolloutPath(effectiveResumeCursor) : undefined;
       // The reactor owes a session that came up without its conversation the
       // thread's history (ProviderSession.resumeFailed).
       let resumeFailed = false;
       threadDeveloperInstructions =
-        lockdown === undefined && options.projectInstructions !== undefined
+        lockdown === undefined && effectiveProjectInstructions !== undefined
           ? codexThreadDeveloperInstructions({
-              projectInstructions: options.projectInstructions,
-              config: yield* readConfiguredDeveloperInstructions,
+              projectInstructions: effectiveProjectInstructions,
+              config: yield* readConfiguredDeveloperInstructions(effectiveCwd),
             })
           : undefined;
       const opened = yield* openCodexThread({
         client,
         threadId: options.threadId,
         runtimeMode: options.runtimeMode,
-        cwd: options.cwd,
+        cwd: effectiveCwd,
         requestedModel,
-        serviceTier: options.serviceTier,
+        serviceTier: effectiveServiceTier,
         developerInstructions: threadDeveloperInstructions,
         resumeThreadId,
         resumePath,
-        resumeRequired: options.resumeRequired,
-        forkFrom: lockdown === undefined ? options.forkFrom : undefined,
+        resumeRequired: effectiveResumeRequired,
+        forkFrom: lockdown === undefined ? effectiveForkFrom : undefined,
         lockdown,
         onResumeFallback: (cause) =>
           Effect.sync(() => {
@@ -3056,15 +3155,15 @@ const makeCodexSessionRuntimeIn = (
       });
 
       const providerThreadId = opened.thread.id;
-      if (threadDeveloperInstructions !== undefined || options.projectInstructions === undefined) {
+      if (threadDeveloperInstructions !== undefined || effectiveProjectInstructions === undefined) {
         // Left alone when Codex's config could not be read: the brief was
         // left out, so what the conversation holds is unknown.
         const resumed = resumeThreadId !== undefined && providerThreadId === resumeThreadId;
         const heldBefore = resumed
-          ? readResumeCursorProjectBriefHash(options.resumeCursor)
+          ? readResumeCursorProjectBriefHash(effectiveResumeCursor)
           : undefined;
         const preface = projectBriefPreface({
-          projectInstructions: options.projectInstructions,
+          projectInstructions: effectiveProjectInstructions,
           sentHash: heldBefore,
         });
         projectBriefHashHeld = preface.hash;
@@ -3093,7 +3192,7 @@ const makeCodexSessionRuntimeIn = (
           if (!added) projectBriefHashHeld = heldBefore;
         }
       } else if (resumeThreadId !== undefined && providerThreadId === resumeThreadId) {
-        projectBriefHashHeld = readResumeCursorProjectBriefHash(options.resumeCursor);
+        projectBriefHashHeld = readResumeCursorProjectBriefHash(effectiveResumeCursor);
       }
       const session = {
         ...(yield* Ref.get(sessionRef)),
@@ -3148,6 +3247,8 @@ const makeCodexSessionRuntimeIn = (
     });
 
     return {
+      initializeOnly,
+      hasExited: Effect.sync(() => childExited),
       start,
       getSession: Ref.get(sessionRef),
       sendTurn: (input) =>

@@ -661,6 +661,7 @@ export const GROK_ACP_DESCRIPTOR: AcpProviderDescriptor<GrokSettings> = {
   agentTurns: true,
   earlySessionStart: "resume-only",
   standbyWarmUp: true,
+  standbyPoolScope: "process",
   continuationKey: (settings, environment) =>
     grokContinuationKey(settings.accountFolder, environment),
   sessionModeForTurn: (interactionMode) => (interactionMode === "plan" ? "plan" : "default"),

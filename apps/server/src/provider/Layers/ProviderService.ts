@@ -90,7 +90,12 @@ import { ProviderEventLoggers } from "./ProviderEventLoggers.ts";
 import { withDeviceNoteInFront } from "../deviceNote.ts";
 import { withMergedContextAttachments } from "../contextAttachments.ts";
 import { makeTurnLatencyTracker, type TurnLatencySample } from "../turnLatency.ts";
-import { type EarlySessionEndReason, makeEarlySessionLedger } from "../earlySessions.ts";
+import {
+  EARLY_SESSION_LIMIT,
+  type EarlySessionEndReason,
+  makeEarlySessionLedger,
+} from "../earlySessions.ts";
+import { DEFAULT_STANDBY_IDLE_MS } from "../standbyWarmUp.ts";
 import {
   MANAGED_GOAL_MAX_ROUNDS,
   type ManagedGoalState,
@@ -532,6 +537,66 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
   const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
   const turnLatency = makeTurnLatencyTracker();
   const earlySessions = makeEarlySessionLedger<ProviderRuntimeEvent>();
+  /**
+   * Server-wide admission tracker for process-holding standbys so waiting
+   * early sessions plus warm standby processes share `EARLY_SESSION_LIMIT`.
+   */
+  type ActiveStandbyEntry = {
+    readonly instanceId: ProviderInstanceId;
+    readonly discardKey: ThreadId | "pool";
+    readonly poolScope: "thread" | "cwd" | "process";
+    cwd: string | undefined;
+    warmedByThreadId: ThreadId | undefined;
+    lastSignalAtMs: number;
+  };
+  const activeStandbys = new Map<string, ActiveStandbyEntry>();
+  const evictStandbyEntry = (
+    slotKey: string,
+    entry: { readonly instanceId: ProviderInstanceId; readonly discardKey: ThreadId | "pool" },
+  ) =>
+    Effect.gen(function* () {
+      activeStandbys.delete(slotKey);
+      const adapterOption = yield* registry.getByInstance(entry.instanceId).pipe(Effect.option);
+      if (Option.isSome(adapterOption) && adapterOption.value.discardStandby !== undefined) {
+        yield* adapterOption.value.discardStandby(entry.discardKey).pipe(Effect.ignore);
+      }
+    });
+  const pruneExpiredStandbys = (nowMs: number) =>
+    Effect.gen(function* () {
+      const expired: Array<readonly [string, ActiveStandbyEntry]> = [];
+      for (const [slotKey, entry] of activeStandbys) {
+        if (nowMs - entry.lastSignalAtMs >= DEFAULT_STANDBY_IDLE_MS) {
+          expired.push([slotKey, entry] as const);
+        }
+      }
+      for (const [slotKey, entry] of expired) {
+        if (activeStandbys.get(slotKey) === entry) {
+          yield* evictStandbyEntry(slotKey, entry);
+        }
+      }
+    });
+  const poolStandbyMatchesStart = (entry: ActiveStandbyEntry, cwd: string | undefined): boolean =>
+    entry.poolScope === "process" ||
+    (entry.poolScope === "cwd" &&
+      entry.cwd !== undefined &&
+      cwd !== undefined &&
+      entry.cwd === cwd);
+  const evictOldestStandbyForBudget = (keepSlotKey?: string) =>
+    Effect.gen(function* () {
+      while (earlySessions.waitingCount() + activeStandbys.size >= EARLY_SESSION_LIMIT) {
+        let evicted = false;
+        for (const [slotKey, entry] of activeStandbys) {
+          if (slotKey === keepSlotKey) continue;
+          yield* evictStandbyEntry(slotKey, entry);
+          evicted = true;
+          break;
+        }
+        if (!evicted) {
+          return false;
+        }
+      }
+      return true;
+    });
   /**
    * An early session that is starting, or being stopped unused, holds its
    * key's gate. An ordinary start or a use of that key waits for it, so none
@@ -1644,8 +1709,16 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
               adapter.capabilities.earlySessionStart === "resume-only")
               ? { resumePolicy: "required" as const }
               : {}),
+            ...(early ? { speculativeEarlyStart: true as const } : {}),
           }),
         );
+        // Release any standby that this start adopted or discarded (never drop
+        // a cwd-scoped pool entry that belonged to a different checkout).
+        activeStandbys.delete(threadId);
+        const poolEntry = activeStandbys.get(`pool:${resolvedInstanceId}`);
+        if (poolEntry !== undefined && poolStandbyMatchesStart(poolEntry, input.cwd)) {
+          activeStandbys.delete(`pool:${resolvedInstanceId}`);
+        }
 
         if (session.provider !== adapter.provider) {
           return yield* toValidationError(
@@ -1846,11 +1919,42 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         yield* stopGivenUpEarlySession(threadId, plan, "target_changed");
       }
     }
+    // Renew an existing matching waiting early session immediately without
+    // evicting another thread's standby.
+    if (existingWaiting !== undefined && existingWaiting.targetKey === targetKey) {
+      const nowMs = yield* Clock.currentTimeMillis;
+      const renewal = earlySessions.reserve(threadId, {
+        instanceId: input.providerInstanceId,
+        cwd: input.cwd,
+        targetKey,
+        nowMs,
+      });
+      if (renewal === "renewed") {
+        return renewal;
+      }
+    }
     // One being stopped unused can start again once it's gone.
     if (earlySessions.isEarly(threadId) && earlySessions.waiting(threadId) === undefined) {
       yield* awaitEarlyGate(threadId);
     }
+    if (
+      earlySessions.waiting(threadId) === undefined &&
+      earlySessions.waitingCount() >= EARLY_SESSION_LIMIT
+    ) {
+      return "limit" as const;
+    }
     const nowMs = yield* Clock.currentTimeMillis;
+    yield* pruneExpiredStandbys(nowMs);
+    // Transfer any standby slot this early start will actually adopt (thread
+    // slot, process pool, or matching-cwd pool); a mismatched cwd pool stays
+    // counted so budget eviction discards it cleanly instead of leaking a 3rd.
+    activeStandbys.delete(threadId);
+    const poolSlotKey = `pool:${input.providerInstanceId}`;
+    const poolEntry = activeStandbys.get(poolSlotKey);
+    if (poolEntry !== undefined && poolStandbyMatchesStart(poolEntry, input.cwd)) {
+      activeStandbys.delete(poolSlotKey);
+    }
+    yield* evictOldestStandbyForBudget();
     // Set when the start returns.
     let started: ProviderSession | undefined;
     let settled = false;
@@ -1961,19 +2065,90 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
       if (!instanceInfo?.enabled) {
         return;
       }
+      if (earlySessions.isBlocked(input.providerInstanceId, input.cwd)) {
+        return;
+      }
+      if (input.poolOnly !== true && earlySessions.waiting(threadId) !== undefined) {
+        return;
+      }
       const adapterOption = yield* registry
         .getByInstance(input.providerInstanceId)
         .pipe(Effect.option);
       if (Option.isNone(adapterOption) || adapterOption.value.warmUpStandby === undefined) {
         return;
       }
-      yield* adapterOption.value.warmUpStandby(
-        yield* withProjectInstructions({
-          ...input,
-          threadId,
-          providerInstanceId: input.providerInstanceId,
-        }),
-      );
+      const adapter = adapterOption.value;
+      const warmUpAdapterStandby = adapter.warmUpStandby;
+      if (warmUpAdapterStandby === undefined) {
+        return;
+      }
+      const poolScope = adapter.standbyPoolScope ?? "thread";
+      if (adapter.discardStandby !== undefined) {
+        if (input.poolOnly === true && poolScope === "thread") {
+          return;
+        }
+        if (poolScope !== "process" && !input.cwd?.trim()) {
+          return;
+        }
+      }
+      // Prepare project instructions BEFORE reserving a budget slot so another
+      // thread cannot evict our reservation before the adapter starts the child.
+      const warmInput =
+        input.poolOnly === true
+          ? {
+              ...input,
+              threadId,
+              providerInstanceId: input.providerInstanceId,
+              poolOnly: true as const,
+            }
+          : yield* withProjectInstructions({
+              ...input,
+              threadId,
+              providerInstanceId: input.providerInstanceId,
+            });
+      if (earlySessions.isBlocked(input.providerInstanceId, input.cwd)) {
+        return;
+      }
+      if (input.poolOnly !== true && earlySessions.waiting(threadId) !== undefined) {
+        return;
+      }
+      // Process-holding adapters declare `discardStandby` and count against
+      // the server-wide `EARLY_SESSION_LIMIT` budget; lightweight metadata /
+      // shared-server warmers (Claude, Pi, OpenCode) do not hold per-thread
+      // child processes and still respect blocked-checkout checks above.
+      if (adapter.discardStandby !== undefined) {
+        const isPooled = poolScope === "process" || poolScope === "cwd";
+        const nowMs = yield* Clock.currentTimeMillis;
+        yield* pruneExpiredStandbys(nowMs);
+        const slotKey = isPooled ? `pool:${input.providerInstanceId}` : threadId;
+        const existingSlot = activeStandbys.get(slotKey);
+        if (existingSlot !== undefined) {
+          if (existingSlot.instanceId !== input.providerInstanceId) {
+            yield* evictStandbyEntry(slotKey, existingSlot);
+          } else {
+            existingSlot.lastSignalAtMs = nowMs;
+            existingSlot.cwd = input.cwd;
+            existingSlot.warmedByThreadId = input.poolOnly === true ? undefined : threadId;
+            activeStandbys.delete(slotKey);
+            activeStandbys.set(slotKey, existingSlot);
+          }
+        }
+        if (!activeStandbys.has(slotKey)) {
+          const hasBudget = yield* evictOldestStandbyForBudget(slotKey);
+          if (!hasBudget) {
+            return;
+          }
+          activeStandbys.set(slotKey, {
+            instanceId: input.providerInstanceId,
+            discardKey: isPooled ? "pool" : threadId,
+            poolScope,
+            cwd: input.cwd,
+            warmedByThreadId: input.poolOnly === true ? undefined : threadId,
+            lastSignalAtMs: nowMs,
+          });
+        }
+      }
+      yield* warmUpAdapterStandby(warmInput);
     }).pipe(Effect.ignoreCause({ log: false }));
 
   const adoptEarlySession: ProviderServiceShape["adoptEarlySession"] = (threadId) =>
@@ -3792,6 +3967,17 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
       yield* awaitEarlyGate(input.threadId);
       earlySessions.forget(input.threadId, { keepRetired: true });
       earlyStartedSessions.delete(input.threadId);
+      // Discard any unadopted standby owned by this thread directly through the
+      // adapter too: a standby-only thread has no live session in `stopSessionCore`.
+      const standbysToDiscard: Array<readonly [string, ActiveStandbyEntry]> = [];
+      for (const [slotKey, entry] of activeStandbys) {
+        if (slotKey === input.threadId || entry.warmedByThreadId === input.threadId) {
+          standbysToDiscard.push([slotKey, entry] as const);
+        }
+      }
+      for (const [slotKey, entry] of standbysToDiscard) {
+        yield* evictStandbyEntry(slotKey, entry);
+      }
       return yield* stopSessionCore(input);
     },
   );

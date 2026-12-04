@@ -394,6 +394,7 @@ export function createMockEnvironmentApi(input: {
   dispatchCommand: EnvironmentApi["orchestration"]["dispatchCommand"];
   getRevertPlan?: EnvironmentApi["orchestration"]["getRevertPlan"];
   warmUpTurn?: EnvironmentApi["orchestration"]["warmUpTurn"];
+  warmUpStandby?: EnvironmentApi["orchestration"]["warmUpStandby"];
   previewAutomation?: EnvironmentApi["previewAutomation"];
   getTurnFile?: EnvironmentApi["orchestration"]["getTurnFile"];
   listProjectMedia?: EnvironmentApi["orchestration"]["listProjectMedia"];
@@ -428,6 +429,7 @@ export function createMockEnvironmentApi(input: {
     orchestration: {
       dispatchCommand: input.dispatchCommand,
       warmUpTurn: input.warmUpTurn ?? (async () => undefined),
+      warmUpStandby: input.warmUpStandby ?? (async () => undefined),
       getTurnDiff: (() => {
         throw new Error("Not implemented in browser test.");
       }) as EnvironmentApi["orchestration"]["getTurnDiff"],

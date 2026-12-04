@@ -970,14 +970,39 @@ export interface AcpProviderDescriptor<Settings extends AcpProviderSettings> {
   readonly reachesHostLoopback?: (platform: NodeJS.Platform) => boolean;
   /** Auth method to call after `initialize`; omit for agents that log in outside ACP. */
   readonly authMethodId?: string;
+  /**
+   * Skip upfront `authenticate` after `initialize` and invoke it only if a
+   * session request fails with `auth_required` (`-32000`). Ignored when a
+   * sign-in flow passes an explicit `authMethodId`.
+   */
+  readonly lazyAuthenticate?: boolean;
   /** See `ProviderAdapterCapabilities.earlySessionStart`. */
   readonly earlySessionStart?: "supported" | "resume-only" | "unsupported";
   /**
-   * Allow spawning and initializing a thread-scoped standby ACP process before
-   * `session/new` while the user types in a brand-new draft. Leave unset for
-   * untested community agents.
+   * Allow spawning and initializing a standby ACP process before `session/new`
+   * while the user focuses the composer or types. Leave unset for untested
+   * community agents.
    */
   readonly standbyWarmUp?: boolean;
+  /**
+   * Scope at which a standby process pre-warmed before `session/new` may be
+   * shared and adopted:
+   * - `"thread"` (default): strictly bound to one thread and its exact launch
+   *   and credential inputs (e.g. Antigravity, whose spawn embeds MCP config).
+   * - `"cwd"`: transferable across threads in the same working directory
+   *   (e.g. Cursor, which reads workspace rules from its spawn directory).
+   * - `"process"`: transferable across threads and working directories when
+   *   the binary path is cwd-independent (e.g. fx and Grok, which read
+   *   workspace rules and shell cwd from `session/new.cwd`).
+   */
+  readonly standbyPoolScope?: "thread" | "cwd" | "process";
+  /**
+   * Defer startup `applyRequestedSessionConfiguration` (model and mode writes)
+   * during a speculative early start until `sendTurn`, for agents whose config
+   * writes persist to user-wide CLI settings on disk (Cursor's
+   * `~/.cursor/cli-config.json`).
+   */
+  readonly deferEarlyStartConfig?: boolean;
   /**
    * The same, read at each launch: for agents whose method is only known
    * once a sign-in has completed. Wins over `authMethodId`.

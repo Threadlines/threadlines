@@ -45,6 +45,7 @@ import {
   TurnId,
 } from "@threadlines/contracts";
 import * as Deferred from "effect/Deferred";
+import * as Fiber from "effect/Fiber";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -116,7 +117,10 @@ import { RESTART_CONTINUE_MESSAGE } from "../continueTurns.ts";
 import { APPROVAL_ACTIVITY_KINDS } from "@threadlines/shared/pendingRequests";
 import { VcsStatusBroadcaster } from "../../vcs/VcsStatusBroadcaster.ts";
 import { GitWorkflowService, type GitWorkflowServiceShape } from "../../git/GitWorkflowService.ts";
-import { CheckpointStore } from "../../checkpointing/Services/CheckpointStore.ts";
+import {
+  CheckpointStore,
+  type CheckpointStoreShape,
+} from "../../checkpointing/Services/CheckpointStore.ts";
 import {
   checkpointPreTurnRefForThreadTurnCount,
   checkpointRefForThreadTurn,
@@ -205,6 +209,7 @@ describe("ProviderCommandReactor", () => {
     readonly baseDir?: string;
     /** The project is a git checkout: each snapshot capture is recorded here. */
     readonly checkpointCaptures?: Array<ReadonlyArray<string>>;
+    readonly checkpointStoreOverrides?: Partial<CheckpointStoreShape>;
     readonly threadModelSelection?: ModelSelection;
     readonly sessionModelSwitch?: "unsupported" | "in-session";
     readonly nativeThreadFork?: "supported" | "unsupported";
@@ -379,6 +384,9 @@ describe("ProviderCommandReactor", () => {
             Effect.as("started" as const),
           ),
     );
+    const warmUpStandby = vi.fn<NonNullable<ProviderServiceShape["warmUpStandby"]>>(
+      () => Effect.void,
+    );
     const sendTurn = vi.fn((_: unknown) =>
       Effect.succeed({
         threadId: ThreadId.make("thread-1"),
@@ -533,16 +541,21 @@ describe("ProviderCommandReactor", () => {
 
     const unsupported = () => Effect.die(new Error("Unsupported provider call in test")) as never;
     const checkpointStore = makeCheckpointStoreStub({
-      isGitRepository: () => Effect.succeed(input?.checkpointCaptures !== undefined),
+      isGitRepository: () =>
+        Effect.succeed(
+          input?.checkpointCaptures !== undefined || input?.checkpointStoreOverrides !== undefined,
+        ),
       restoreCheckpoint: () => Effect.succeed(false),
       captureCheckpoint: ({ checkpointRef, alsoCheckpointRefs }) =>
         Effect.sync(() => {
           input?.checkpointCaptures?.push([checkpointRef, ...(alsoCheckpointRefs ?? [])]);
         }),
+      ...input?.checkpointStoreOverrides,
     });
     const service: ProviderServiceShape = {
       startSession: startSession as ProviderServiceShape["startSession"],
       startEarlySession,
+      warmUpStandby,
       adoptEarlySession: (threadId) =>
         Effect.suspend(() => {
           const inFlight = earlyStartsInFlight.get(threadId);
@@ -843,8 +856,11 @@ describe("ProviderCommandReactor", () => {
       readModel: () => Effect.runPromise(snapshotQuery.getSnapshot()),
       warmUp: (warmUpInput: OrchestrationWarmUpTurnInput) =>
         Effect.runPromise(reactor.warmUp(warmUpInput)),
+      warmUpStandby: (warmUpInput: OrchestrationWarmUpTurnInput) =>
+        Effect.runPromise(reactor.warmUpStandby(warmUpInput)),
       startSession,
       startEarlySession,
+      warmUpStandbySpy: warmUpStandby,
       earlyKeys,
       earlyStartsInFlight,
       earlyAdoptsWaiting,
@@ -1804,6 +1820,80 @@ describe("ProviderCommandReactor", () => {
     expect(harness.startEarlySession).not.toHaveBeenCalled();
   });
 
+  it("warms standby without starting early sessions on focus/project.created and skips same-continuation-key account switches", async () => {
+    const harness = await createHarness();
+    const now = "2026-01-01T00:00:00.000Z";
+    const threadId = ThreadId.make("thread-1");
+    await harness.drain();
+    harness.warmUpStandbySpy.mockClear();
+
+    // Focus warmUpStandby warms standby only and never calls startEarlySession.
+    await harness.warmUpStandby({
+      threadId,
+      participantId: null,
+      modelSelection: {
+        instanceId: ProviderInstanceId.make("codex"),
+        model: "gpt-5-codex",
+      },
+      runtimeMode: "full-access",
+    });
+    await waitFor(() => harness.warmUpStandbySpy.mock.calls.length === 1);
+    expect(harness.startEarlySession).not.toHaveBeenCalled();
+
+    // project.created with defaultModelSelection triggers poolOnly standby warm-up.
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "project.create",
+        commandId: CommandId.make("cmd-proj-standby"),
+        projectId: asProjectId("project-standby"),
+        title: "Standby Project",
+        workspaceRoot: PROJECT_ROOT,
+        defaultModelSelection: {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "gpt-5-codex",
+        },
+        createdAt: now,
+      }),
+    );
+    await waitFor(() =>
+      harness.warmUpStandbySpy.mock.calls.some(([, arg]) => arg.poolOnly === true),
+    );
+
+    // Switching to another account sharing the same continuation key ("codex" -> "codex-work")
+    // does not start an early session.
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("cmd-bind-codex-main"),
+        threadId,
+        session: {
+          threadId,
+          status: "ready",
+          providerName: ProviderDriverKind.make("codex"),
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          providerSessionId: null,
+          providerThreadId: "codex-session-1",
+          runtimeMode: "full-access",
+          activeTurnId: null,
+          lastError: null,
+          updatedAt: now,
+        },
+        createdAt: now,
+      }),
+    );
+    await harness.warmUp({
+      threadId,
+      participantId: null,
+      modelSelection: {
+        instanceId: ProviderInstanceId.make("codex-work"),
+        model: "gpt-5-codex",
+      },
+      runtimeMode: "full-access",
+    });
+    await harness.drain();
+    expect(harness.startEarlySession).not.toHaveBeenCalled();
+  });
+
   it("tells the agent the user's answer to its scheduled task with its next turn, once", async () => {
     let pending = [
       {
@@ -2757,6 +2847,165 @@ describe("ProviderCommandReactor", () => {
         checkpointPreTurnRefForThreadTurnCount(threadId, 1),
       ],
     ]);
+  });
+
+  it("joins an in-flight pre-turn claim without duplicating capture, and retakes if HEAD moves", async () => {
+    const threadId = ThreadId.make("thread-1");
+    const baselineRef = checkpointRefForThreadTurn(threadId, 0);
+    const preTurnRef = checkpointPreTurnRefForThreadTurnCount(threadId, 1);
+    const createdRefs = new Set<string>();
+    let currentHead = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let stageCalls = 0;
+    const publishedCalls: Array<ReadonlyArray<string>> = [];
+    const captureCalls: Array<ReadonlyArray<string>> = [];
+
+    const makeOverrides = (): Partial<CheckpointStoreShape> => ({
+      hasCheckpointRef: ({ checkpointRef }) => Effect.succeed(createdRefs.has(checkpointRef)),
+      hasCheckpointRefs: ({ checkpointRefs }) =>
+        Effect.succeed(new Map(checkpointRefs.map((ref) => [ref, createdRefs.has(ref)]))),
+      resolveHeadCommit: () => Effect.succeed(currentHead),
+      stageCheckpoint: () =>
+        Effect.sync(() => {
+          stageCalls += 1;
+          return {
+            commitOid: "1111111111111111111111111111111111111111",
+            headCommit: currentHead,
+          };
+        }),
+      publishCheckpointRefs: ({ checkpointRef, alsoCheckpointRefs }) =>
+        Effect.sync(() => {
+          const refs = [checkpointRef, ...(alsoCheckpointRefs ?? [])];
+          publishedCalls.push(refs);
+          for (const ref of refs) {
+            createdRefs.add(ref);
+          }
+        }),
+      captureCheckpoint: ({ checkpointRef, alsoCheckpointRefs }) =>
+        Effect.sync(() => {
+          const refs = [checkpointRef, ...(alsoCheckpointRefs ?? [])];
+          captureCalls.push(refs);
+          for (const ref of refs) {
+            createdRefs.add(ref);
+          }
+        }),
+    });
+
+    const harness = await createHarness({
+      checkpointStoreOverrides: makeOverrides(),
+    });
+
+    // Case 1: Simulate CheckpointReactor claiming this request first and
+    // finishing capture while ProviderCommandReactor is running.
+    const cmd1 = CommandId.make("cmd-single-flight-1");
+    const msg1 = asMessageId("msg-single-flight-1");
+    const createdAt1 = "2026-01-01T00:00:00.000Z";
+    const key1 = `${cmd1}:${msg1}:${createdAt1}`;
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const claimEntered = yield* Deferred.make<void>();
+        const releaseClaim = yield* Deferred.make<void>();
+        const claimFiber = yield* checkpointHandover
+          .withPreTurnClaim(threadId, key1, (claim) =>
+            Effect.gen(function* () {
+              expect(claim.claimed).toBe(true);
+              yield* Deferred.succeed(claimEntered, undefined);
+              yield* Deferred.await(releaseClaim);
+              yield* checkpointHandover.withPreTurnLock(threadId, (gate) =>
+                Effect.sync(() => {
+                  createdRefs.add(baselineRef);
+                  createdRefs.add(preTurnRef);
+                  gate.setLatest({
+                    cwd: PROJECT_ROOT,
+                    turnCount: 1,
+                    requestKey: key1,
+                    checkpointRef: preTurnRef,
+                    headCommit: currentHead,
+                    sentToProvider: false,
+                    consumedByTurnId: null,
+                  });
+                }),
+              );
+            }),
+          )
+          .pipe(Effect.forkChild);
+
+        yield* Deferred.await(claimEntered);
+        yield* harness.engine.dispatch({
+          type: "thread.turn.start",
+          commandId: cmd1,
+          threadId,
+          message: {
+            messageId: msg1,
+            role: "user",
+            text: "first",
+            attachments: [],
+          },
+          interactionMode: "default",
+          runtimeMode: "full-access",
+          createdAt: createdAt1,
+        });
+        yield* Deferred.succeed(releaseClaim, undefined);
+        yield* Fiber.join(claimFiber);
+      }),
+    );
+
+    await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+    expect(stageCalls).toBe(0);
+    expect(publishedCalls).toEqual([]);
+    expect(captureCalls).toEqual([]);
+
+    // Case 2: On a fresh idle thread, if HEAD moved after CheckpointReactor's
+    // capture, ProviderCommandReactor must retake pre/turn/1 instead of reusing
+    // the stale branch snapshot.
+    await Effect.runPromise(checkpointHandover.clearPreTurn(threadId));
+    createdRefs.clear();
+    createdRefs.add(baselineRef);
+    createdRefs.add(preTurnRef);
+    const harness2 = await createHarness({
+      checkpointStoreOverrides: makeOverrides(),
+    });
+    const cmd2 = CommandId.make("cmd-single-flight-2");
+    const msg2 = asMessageId("msg-single-flight-2");
+    const createdAt2 = "2026-01-01T00:00:01.000Z";
+    const key2 = `${cmd2}:${msg2}:${createdAt2}`;
+    await Effect.runPromise(
+      checkpointHandover.withPreTurnLock(threadId, (gate) =>
+        Effect.sync(() => {
+          gate.setLatest({
+            cwd: PROJECT_ROOT,
+            turnCount: 1,
+            requestKey: key2,
+            checkpointRef: preTurnRef,
+            headCommit: currentHead,
+            sentToProvider: false,
+            consumedByTurnId: null,
+          });
+        }),
+      ),
+    );
+    currentHead = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    await Effect.runPromise(
+      harness2.engine.dispatch({
+        type: "thread.turn.start",
+        commandId: cmd2,
+        threadId,
+        message: {
+          messageId: msg2,
+          role: "user",
+          text: "second on new branch",
+          attachments: [],
+        },
+        interactionMode: "default",
+        runtimeMode: "full-access",
+        createdAt: createdAt2,
+      }),
+    );
+
+    await waitFor(() => harness2.sendTurn.mock.calls.length === 1);
+    expect(stageCalls).toBe(1);
+    expect(publishedCalls).toEqual([[preTurnRef]]);
+    expect(captureCalls).toEqual([]);
   });
 
   it("gives no leave to resend a message nobody sent from an app", async () => {

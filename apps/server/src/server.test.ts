@@ -864,6 +864,7 @@ const buildAppUnderTest = (options?: {
           }),
           Layer.mock(ProviderCommandReactor)({
             warmUp: () => Effect.void,
+            warmUpStandby: () => Effect.void,
           }),
           Layer.mock(RelayHost)({
             snapshots: Stream.empty,

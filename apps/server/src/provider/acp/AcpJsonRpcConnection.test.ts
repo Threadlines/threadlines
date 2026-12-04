@@ -529,4 +529,101 @@ describe("AcpSessionRuntime", () => {
       Effect.provide(NodeServices.layer),
     );
   });
+
+  it.effect(
+    "lazyAuthenticate skips authenticate when session/new succeeds and authenticates once on auth_required",
+    () =>
+      Effect.gen(function* () {
+        // 1. Already authenticated agent: skips upfront `authenticate` completely.
+        const fastMethods: Array<string> = [];
+        yield* Effect.gen(function* () {
+          const runtime = yield* AcpSessionRuntime;
+          const started = yield* runtime.start();
+          expect(started.sessionId).toBe("mock-session-1");
+        }).pipe(
+          Effect.provide(
+            AcpSessionRuntime.layer({
+              spawn: { command: nodeExe, args: [mockAgentPath] },
+              cwd: process.cwd(),
+              clientInfo: { name: "t3-test", version: "0.0.0" },
+              authMethodId: "mock-login",
+              lazyAuthenticate: true,
+              requestLogger: (event) =>
+                Effect.sync(() => {
+                  if (event.status === "started") {
+                    fastMethods.push(event.method);
+                  }
+                }),
+            }),
+          ),
+          Effect.scoped,
+        );
+        expect(fastMethods).toEqual(["initialize", "session/new"]);
+
+        // 2. Agent requiring auth: `session/new` returns -32000, triggers one
+        // `authenticate`, and succeeds on retry.
+        const retryMethods: Array<string> = [];
+        yield* Effect.gen(function* () {
+          const runtime = yield* AcpSessionRuntime;
+          const started = yield* runtime.start();
+          expect(started.sessionId).toBe("mock-session-1");
+        }).pipe(
+          Effect.provide(
+            AcpSessionRuntime.layer({
+              spawn: {
+                command: nodeExe,
+                args: [mockAgentPath],
+                env: { T3_ACP_AUTH_REQUIRED: "until-authenticated" },
+              },
+              cwd: process.cwd(),
+              clientInfo: { name: "t3-test", version: "0.0.0" },
+              authMethodId: "mock-login",
+              lazyAuthenticate: true,
+              requestLogger: (event) =>
+                Effect.sync(() => {
+                  if (event.status === "started") {
+                    retryMethods.push(event.method);
+                  }
+                }),
+            }),
+          ),
+          Effect.scoped,
+        );
+        expect(retryMethods).toEqual(["initialize", "session/new", "authenticate", "session/new"]);
+
+        // 3. Signed-out agent where auth never succeeds: fails with -32000
+        // without looping and without falling back from resume to session/new.
+        const failMethods: Array<string> = [];
+        const failed = yield* Effect.gen(function* () {
+          const runtime = yield* AcpSessionRuntime;
+          return yield* runtime.start();
+        }).pipe(
+          Effect.provide(
+            AcpSessionRuntime.layer({
+              spawn: {
+                command: nodeExe,
+                args: [mockAgentPath],
+                env: { T3_ACP_AUTH_REQUIRED: "1", T3_ACP_ADVERTISE_RESUME: "1" },
+              },
+              cwd: process.cwd(),
+              clientInfo: { name: "t3-test", version: "0.0.0" },
+              authMethodId: "mock-login",
+              lazyAuthenticate: true,
+              resumeSessionId: "saved-session-1",
+              requestLogger: (event) =>
+                Effect.sync(() => {
+                  if (event.status === "started") {
+                    failMethods.push(event.method);
+                  }
+                }),
+            }),
+          ),
+          Effect.scoped,
+          Effect.result,
+        );
+        expect(failed._tag).toBe("Failure");
+        expect(failMethods.filter((method) => method === "authenticate")).toHaveLength(1);
+        expect(failMethods).not.toContain("session/new");
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
 });

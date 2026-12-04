@@ -66,6 +66,7 @@ export const ORCHESTRATION_WS_METHODS = {
   subscribeShell: "orchestration.subscribeShell",
   subscribeThread: "orchestration.subscribeThread",
   warmUpTurn: "orchestration.warmUpTurn",
+  warmUpStandby: "orchestration.warmUpStandby",
 } as const;
 
 export const ProviderApprovalPolicy = Schema.Literals([

@@ -210,6 +210,23 @@ export interface ProviderRollbackThreadOptions {
   readonly targetUserMessageId?: MessageId;
 }
 
+export type ProviderAdapterSessionStartInput = ProviderSessionStartInput & {
+  /**
+   * True only when `ProviderService.startEarlySession` starts a session
+   * speculatively before Send. Adapters must never auto-approve permissions or
+   * persist user-facing CLI defaults while awaiting the first turn.
+   */
+  readonly speculativeEarlyStart?: boolean;
+};
+
+export type ProviderAdapterWarmUpStandbyInput = ProviderSessionStartInput & {
+  /**
+   * True for provider-level hints (such as `project.created`) with no real
+   * thread id: only transferable pool or shared-server adapters should warm.
+   */
+  readonly poolOnly?: boolean;
+};
+
 export interface ProviderAdapterShape<TError> {
   /**
    * Provider kind implemented by this adapter.
@@ -234,15 +251,30 @@ export interface ProviderAdapterShape<TError> {
    * Start a provider-backed session.
    */
   readonly startSession: (
-    input: ProviderSessionStartInput,
+    input: ProviderAdapterSessionStartInput,
   ) => Effect.Effect<ProviderSession, TError>;
 
   /**
-   * Optional zero-session-artifact pre-warming while the user types (process
-   * spawn + handshake, server/catalog warm-up, or pre-spawn metadata checks)
-   * without creating any provider conversation on disk.
+   * Optional zero-session-artifact pre-warming while the user types or focuses
+   * the composer (process spawn + handshake, server/catalog warm-up, or
+   * pre-spawn metadata checks) without creating any provider conversation on
+   * disk.
    */
-  readonly warmUpStandby?: (input: ProviderSessionStartInput) => Effect.Effect<void>;
+  readonly warmUpStandby?: (input: ProviderAdapterWarmUpStandbyInput) => Effect.Effect<void>;
+
+  /**
+   * Optional eviction hook for `ProviderService`'s server-wide standby budget:
+   * discards one thread-scoped standby or all pooled standbys on this adapter.
+   */
+  readonly discardStandby?: (key: ThreadId | "pool") => Effect.Effect<void>;
+
+  /**
+   * Standby pool sharing scope for process-holding adapters that implement
+   * `discardStandby`: `"thread"` (default) binds a standby to one thread and
+   * cwd; `"cwd"` shares one pooled process per cwd; `"process"` shares one
+   * pooled process across cwds and can warm without a cwd.
+   */
+  readonly standbyPoolScope?: "thread" | "cwd" | "process";
 
   /** Discover root conversations stored by this provider outside Threadlines. */
   readonly listExternalThreads?: (

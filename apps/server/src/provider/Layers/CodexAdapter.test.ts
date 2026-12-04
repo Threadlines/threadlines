@@ -255,17 +255,25 @@ class FakeCodexRuntime implements CodexSessionRuntimeShape {
   private readonly eventQueue = Effect.runSync(Queue.unbounded<ProviderEvent>());
   private readonly now = "2026-01-01T00:00:00.000Z";
 
-  public readonly startImpl = vi.fn((): Promise<ProviderSession> =>
-    Promise.resolve({
-      provider: ProviderDriverKind.make("codex"),
-      status: "ready" as const,
-      runtimeMode: this.options.runtimeMode,
-      threadId: this.options.threadId,
-      cwd: this.options.cwd,
-      ...(this.options.model ? { model: this.options.model } : {}),
-      createdAt: this.now,
-      updatedAt: this.now,
-    }),
+  public readonly initializeOnlyImpl = vi.fn((): Promise<void> => Promise.resolve(undefined));
+
+  public readonly startImpl = vi.fn(
+    (overrides?: {
+      readonly model?: string | undefined;
+      readonly cwd?: string | undefined;
+    }): Promise<ProviderSession> =>
+      Promise.resolve({
+        provider: ProviderDriverKind.make("codex"),
+        status: "ready" as const,
+        runtimeMode: this.options.runtimeMode,
+        threadId: this.options.threadId,
+        cwd: overrides?.cwd ?? this.options.cwd,
+        ...((overrides?.model ?? this.options.model)
+          ? { model: overrides?.model ?? this.options.model }
+          : {}),
+        createdAt: this.now,
+        updatedAt: this.now,
+      }),
   );
 
   public readonly sendTurnImpl = vi.fn(
@@ -426,8 +434,12 @@ class FakeCodexRuntime implements CodexSessionRuntimeShape {
     this.options = options;
   }
 
-  start() {
-    return Effect.promise(() => this.startImpl());
+  initializeOnly() {
+    return Effect.promise(() => this.initializeOnlyImpl());
+  }
+
+  start(overrides?: { readonly model?: string | undefined; readonly cwd?: string | undefined }) {
+    return Effect.promise(() => this.startImpl(overrides));
   }
 
   getSession = Effect.promise(() => this.startImpl());
@@ -3839,6 +3851,94 @@ it.effect(
         }
         assert.equal(runtime.listSkillsCalls.length, 2);
         assert.equal(skillsUpdates.length, 2);
+      }).pipe(Effect.provide(layer));
+    }),
+);
+
+it.effect(
+  "warmUpStandby pre-initializes without starting a thread and startSession adopts or discards it",
+  () =>
+    Effect.gen(function* () {
+      const runtimeFactory = makeRuntimeFactory();
+      const layer = Layer.effect(
+        CodexAdapter,
+        makeCodexAdapter(decodeCodexSettings({}), {
+          makeRuntime: runtimeFactory.factory,
+        }),
+      ).pipe(
+        Layer.provideMerge(ServerConfig.layerTest(process.cwd(), process.cwd())),
+        Layer.provideMerge(ServerSettingsService.layerTest()),
+        Layer.provideMerge(providerSessionDirectoryTestLayer),
+        Layer.provideMerge(NodeServices.layer),
+      );
+
+      yield* Effect.gen(function* () {
+        const adapter = yield* CodexAdapter;
+        const threadA = asThreadId("thread-standby-adopt");
+        const threadB = asThreadId("thread-standby-discard");
+
+        // Warm up draft thread A: initializes without calling start() (`thread/start`).
+        yield* adapter.warmUpStandby!({
+          provider: ProviderDriverKind.make("codex"),
+          threadId: threadA,
+          cwd: process.cwd(),
+          runtimeMode: "full-access",
+          agentPages: true,
+        });
+        for (
+          let attempt = 0;
+          attempt < 20 &&
+          (runtimeFactory.lastRuntime?.initializeOnlyImpl.mock.calls.length ?? 0) === 0;
+          attempt += 1
+        ) {
+          yield* Effect.yieldNow;
+        }
+        assert.equal(runtimeFactory.factory.mock.calls.length, 1);
+        const standbyRuntime = runtimeFactory.lastRuntime;
+        assert.ok(standbyRuntime);
+        assert.equal(standbyRuntime.initializeOnlyImpl.mock.calls.length, 1);
+        assert.equal(standbyRuntime.startImpl.mock.calls.length, 0);
+
+        // Sending on thread A with matching launch options adopts the standby runtime.
+        const session = yield* adapter.startSession({
+          provider: ProviderDriverKind.make("codex"),
+          threadId: threadA,
+          cwd: process.cwd(),
+          runtimeMode: "full-access",
+          agentPages: true,
+          modelSelection: {
+            instanceId: ProviderInstanceId.make("codex"),
+            model: "gpt-6.1-sol",
+          },
+        });
+        assert.equal(runtimeFactory.factory.mock.calls.length, 1);
+        assert.equal(standbyRuntime.startImpl.mock.calls.length, 1);
+        assert.equal(standbyRuntime.startImpl.mock.calls[0]?.[0]?.model, "gpt-6.1-sol");
+        assert.equal(session.model, "gpt-6.1-sol");
+
+        // Standby on thread B is discarded when extensions change before startSession.
+        yield* adapter.warmUpStandby!({
+          provider: ProviderDriverKind.make("codex"),
+          threadId: threadB,
+          cwd: process.cwd(),
+          runtimeMode: "full-access",
+        });
+        for (
+          let attempt = 0;
+          attempt < 20 && runtimeFactory.factory.mock.calls.length < 2;
+          attempt += 1
+        ) {
+          yield* Effect.yieldNow;
+        }
+        assert.equal(runtimeFactory.factory.mock.calls.length, 2);
+        yield* adapter.noteExtensionsChanged!();
+        yield* adapter.startSession({
+          provider: ProviderDriverKind.make("codex"),
+          threadId: threadB,
+          cwd: process.cwd(),
+          runtimeMode: "full-access",
+        });
+        assert.equal(runtimeFactory.factory.mock.calls.length, 3);
       }).pipe(Effect.provide(layer));
     }),
 );
