@@ -525,6 +525,46 @@ layer("ProjectContext", (it) => {
       assert.notInclude(withoutTools, "project_note_read");
     }),
   );
+
+  it.effect("identifies General Chat threads by built-in id or project kind", () =>
+    Effect.gen(function* () {
+      const workspaceProject = ProjectId.make("project-workspace-check");
+      const customGeneralProject = ProjectId.make("project-custom-general");
+      const workspaceThread = ThreadId.make("11111111-1111-4111-8111-111111111111");
+      const builtInGeneralThread = ThreadId.make("22222222-2222-4222-8222-222222222222");
+      const customGeneralThread = ThreadId.make("33333333-3333-4333-8333-333333333333");
+      yield* addProject(workspaceProject, "Workspace");
+      const projects = yield* ProjectionProjectRepository;
+      yield* projects.upsert({
+        projectId: customGeneralProject,
+        kind: "general-chat",
+        title: "General",
+        workspaceRoot: "/tmp/custom-general",
+        defaultModelSelection: null,
+        scripts: [],
+        createdAt: at,
+        updatedAt: at,
+        deletedAt: null,
+      });
+      yield* addThread(workspaceThread, workspaceProject);
+      yield* addThread(builtInGeneralThread, GENERAL_CHATS_PROJECT_ID);
+      yield* addThread(customGeneralThread, customGeneralProject);
+
+      const lookup = yield* ProjectInstructions;
+      assert.strictEqual(yield* lookup.isGeneralChat!(workspaceThread), false);
+      assert.strictEqual(yield* lookup.isGeneralChat!(builtInGeneralThread), true);
+      assert.strictEqual(yield* lookup.isGeneralChat!(customGeneralThread), true);
+      assert.strictEqual(
+        yield* lookup.isGeneralChat!(
+          participantSessionKey(
+            builtInGeneralThread,
+            ThreadParticipantId.make("44444444-4444-4444-8444-444444444444"),
+          ),
+        ),
+        true,
+      );
+    }),
+  );
 });
 
 // Its own database: the startup check reads every project's suggestions.

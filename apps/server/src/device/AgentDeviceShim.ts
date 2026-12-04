@@ -163,13 +163,23 @@ const VALUE_FLAGS: ReadonlyArray<string> = [
   "--wait",
 ];
 
+const ACTIVITY_CONFIG_FILE = "activity.json";
+
+export interface AgentDeviceActivityConfig {
+  readonly url: string;
+  readonly token: string;
+}
+
 // Help gets no bound flags (agent-device reads --config even for help); only args before `--` are flags.
 // agent-device 0.21.31 refuses some bound flags per command; connect/disconnect/auth/daemon would
 // replace Threadlines' connection; device status reads this machine's claims. It reports a sandboxed shell and a
 // dropped tunnel alike, so check first, at --daemon-base-url if given, as agent-device prefers it.
+// Activity callbacks read a sibling `activity.json` (refreshed across restarts) and are always best-effort.
 const launcherSource = (node: string, entryPath: string, boundArgs: ReadonlyArray<string>) =>
   `import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
+import { request as httpRequest } from "node:http";
 import { connect } from "node:net";
 const entry = ${JSON.stringify(entryPath)};
 const bound = ${JSON.stringify(boundArgs)};
@@ -249,17 +259,118 @@ if (local) {
     process.exit(1);
   }
 }
+const readActivity = () => {
+  try {
+    const parsed = JSON.parse(readFileSync(new URL("./${ACTIVITY_CONFIG_FILE}", import.meta.url), "utf8"));
+    if (!parsed || typeof parsed.url !== "string" || typeof parsed.token !== "string") return undefined;
+    const url = new URL(parsed.url);
+    return url.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname) && url.port
+      ? { url, token: parsed.token }
+      : undefined;
+  } catch {
+    return undefined;
+  }
+};
+const runId = informational ? "" : randomUUID();
+const postActivity = (phase, timeoutMs, waitForReply) => {
+  if (informational) return Promise.resolve();
+  // Re-read on each report so a server restart (new port) or token refresh mid-command keeps reporting.
+  const activity = readActivity();
+  if (!activity) return Promise.resolve();
+  return new Promise(resolve => {
+    let settled = false;
+    let req;
+    const timer = setTimeout(() => {
+      try { req?.destroy(); } catch {}
+      done();
+    }, timeoutMs);
+    if (!waitForReply) timer.unref();
+    const done = () => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      }
+    };
+    try {
+      const payload = JSON.stringify({ phase, command: name, runId });
+      req = httpRequest(
+        activity.url,
+        {
+          method: "POST",
+          agent: false,
+          headers: {
+            "content-type": "application/json",
+            "content-length": Buffer.byteLength(payload),
+            connection: "close",
+            authorization: "Bearer " + activity.token,
+          },
+        },
+        res => {
+          res.resume();
+          res.once("end", done);
+          res.once("close", done);
+        },
+      );
+      if (!waitForReply) req.on("socket", socket => socket.unref());
+      req.on("error", done);
+      req.end(payload);
+    } catch {
+      done();
+    }
+  });
+};
+let heartbeat;
+if (!informational) {
+  void postActivity("start", 300, false);
+  heartbeat = setInterval(() => { void postActivity("heartbeat", 300, false); }, 20_000);
+  heartbeat.unref();
+}
+let finished = false;
+const finishActivity = () => {
+  if (finished) return Promise.resolve();
+  finished = true;
+  if (heartbeat) clearInterval(heartbeat);
+  return postActivity("end", 150, true);
+};
 const env = { ...process.env, ELECTRON_RUN_AS_NODE: "1" };
 delete env.AGENT_DEVICE_DAEMON_BASE_URL;
 delete env.AGENT_DEVICE_DAEMON_AUTH_TOKEN;
 delete env.AGENT_DEVICE_CONFIG;
 const child = spawn(${JSON.stringify(node)}, [entry, ...command], { stdio: "inherit", env });
 for (const signal of ["SIGTERM", "SIGINT"]) process.on(signal, () => { if (!child.killed) child.kill(signal); });
-child.on("error", error => { console.error(error.message); process.exitCode = 1; });
-child.on("exit", code => { process.exitCode = code ?? 1; });
+child.on("error", error => {
+  console.error(error.message);
+  process.exitCode = 1;
+  void finishActivity();
+});
+child.on("exit", code => {
+  process.exitCode = code ?? 1;
+  void finishActivity();
+});
 `;
 
 const escapeCmd = (value: string) => value.replaceAll("%", "%%");
+
+const writeActivityConfig = Effect.fn("AgentDeviceShim.writeActivityConfig")(function* (
+  dir: string,
+  activity: AgentDeviceActivityConfig | undefined,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const activityPath = path.join(dir, ACTIVITY_CONFIG_FILE);
+  if (activity === undefined) {
+    yield* fs.remove(activityPath, { force: true }).pipe(Effect.ignore);
+    return;
+  }
+  yield* writeFileStringAtomically({
+    filePath: activityPath,
+    contents: JSON.stringify({ url: activity.url, token: activity.token }),
+  });
+  if (process.platform !== "win32") {
+    yield* fs.chmod(activityPath, 0o600);
+  }
+});
 
 /** Writes a launcher into `dir` and returns the executable agents run. */
 const writeLauncher = Effect.fn("AgentDeviceShim.writeLauncher")(function* (input: {
@@ -267,6 +378,7 @@ const writeLauncher = Effect.fn("AgentDeviceShim.writeLauncher")(function* (inpu
   readonly node: string;
   readonly entryPath: string;
   readonly boundArgs: ReadonlyArray<string>;
+  readonly activity?: AgentDeviceActivityConfig | undefined;
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -277,6 +389,7 @@ const writeLauncher = Effect.fn("AgentDeviceShim.writeLauncher")(function* (inpu
     filePath: launcherPath,
     contents: launcherSource(node, input.entryPath, input.boundArgs),
   });
+  yield* writeActivityConfig(input.dir, input.activity);
   if (process.platform === "win32") {
     const safeNode = escapeCmd(node);
     const safeLauncher = escapeCmd(launcherPath);
@@ -291,6 +404,36 @@ const writeLauncher = Effect.fn("AgentDeviceShim.writeLauncher")(function* (inpu
   yield* fs.chmod(scriptPath, 0o755);
   return scriptPath;
 });
+
+/** Extracts `(node, entryPath, boundArgs)` from a pre-activity launcher so it can be upgraded in place. */
+const parseLegacyLauncher = (
+  source: string,
+): {
+  readonly node: string;
+  readonly entryPath: string;
+  readonly boundArgs: ReadonlyArray<string>;
+} | null => {
+  const entryMatch = /^const entry = (".*");$/m.exec(source);
+  const boundMatch = /^const bound = (\[.*\]);$/m.exec(source);
+  const spawnMatch = /^const child = spawn\((".*"), \[entry, \.\.\.command\]/m.exec(source);
+  if (!entryMatch || !boundMatch || !spawnMatch) return null;
+  try {
+    const entryPath = JSON.parse(entryMatch[1]!) as unknown;
+    const boundArgs = JSON.parse(boundMatch[1]!) as unknown;
+    const node = JSON.parse(spawnMatch[1]!) as unknown;
+    if (
+      typeof entryPath !== "string" ||
+      typeof node !== "string" ||
+      !Array.isArray(boundArgs) ||
+      !boundArgs.every((value): value is string => typeof value === "string")
+    ) {
+      return null;
+    }
+    return { node, entryPath, boundArgs };
+  } catch {
+    return null;
+  }
+};
 
 const SAFE_SEGMENT = /^[A-Za-z0-9._-]{1,128}$/;
 
@@ -319,6 +462,7 @@ export const bindAgentDeviceLauncher = Effect.fn("AgentDeviceShim.bind")(functio
   readonly node: string;
   readonly entryPath: string;
   readonly targetArgs: ReadonlyArray<string>;
+  readonly activity?: AgentDeviceActivityConfig | undefined;
 }) {
   const path = yield* Path.Path;
   return yield* writeLauncher({
@@ -329,8 +473,44 @@ export const bindAgentDeviceLauncher = Effect.fn("AgentDeviceShim.bind")(functio
     node: input.node,
     entryPath: input.entryPath,
     boundArgs: input.targetArgs,
+    ...(input.activity !== undefined ? { activity: input.activity } : {}),
   });
 });
+
+/**
+ * Refreshes the activity credentials for an already-bound launcher on disk
+ * (after a server restart or port change), upgrading pre-activity launchers
+ * in place so surviving sessions keep reporting activity.
+ */
+export const refreshAgentDeviceLauncherActivity = Effect.fn("AgentDeviceShim.refreshActivity")(
+  function* (input: {
+    readonly stateDir: string;
+    readonly threadId: string;
+    readonly deviceId: string;
+    readonly activity: AgentDeviceActivityConfig;
+  }) {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const dir = path.join(
+      agentDeviceLaunchersDir(path, input.stateDir),
+      ...agentDeviceLauncherKey(input.threadId, input.deviceId).split("/"),
+    );
+    const launcherPath = path.join(dir, "agent-device-launcher.mjs");
+    const existing = yield* fs.readFileString(launcherPath).pipe(Effect.option);
+    if (existing._tag === "None") return false;
+    if (!existing.value.includes(ACTIVITY_CONFIG_FILE)) {
+      const legacy = parseLegacyLauncher(existing.value);
+      if (legacy !== null) {
+        yield* writeFileStringAtomically({
+          filePath: launcherPath,
+          contents: launcherSource(legacy.node, legacy.entryPath, legacy.boundArgs),
+        });
+      }
+    }
+    yield* writeActivityConfig(dir, input.activity);
+    return true;
+  },
+);
 
 /**
  * Removes every launcher whose `<thread>/<device>` key is not in `live`. Best

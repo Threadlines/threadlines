@@ -13,6 +13,7 @@ import type {
   DeviceCloseInput,
   DeviceDetail,
   DeviceOpenInput,
+  DevicePlatform,
   DeviceServiceState,
   DeviceSession,
   DeviceShutdownInput,
@@ -20,10 +21,16 @@ import type {
   EnvironmentApi,
   EnvironmentId,
   ServerSettingsPatch,
+  ThreadId,
 } from "@threadlines/contracts";
+import { scopedThreadKey } from "@threadlines/client-runtime";
 import type { DeviceChannelApi } from "@threadlines/client-runtime/device";
-import { newAgentDeviceSessions } from "@threadlines/client-runtime/deviceState";
-import { useCallback, useEffect, useSyncExternalStore } from "react";
+import {
+  newAgentBootingDevices,
+  newAgentDeviceActivity,
+  newAgentDeviceSessions,
+} from "@threadlines/client-runtime/deviceState";
+import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
 
 import { isEnvironmentApiAvailable, readEnvironmentApi } from "../../environmentApi";
 import { usePrimaryEnvironmentDescriptor } from "../../environments/primary";
@@ -34,6 +41,7 @@ import {
   useSavedEnvironmentRuntimeStore,
 } from "../../environments/runtime";
 import {
+  readThreadDeviceViews,
   resetDeviceViewsForTests,
   selectDeviceChip,
   useThreadDeviceViews,
@@ -58,6 +66,15 @@ export function useDevicesSupported(environmentId: EnvironmentId | null): boolea
     : linked === true;
 }
 
+/** What caused the client to reveal a thread's Device tab. */
+export interface AgentDeviceReveal {
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly deviceId: string;
+  readonly kind: "booting" | "session" | "activity";
+  readonly platform?: DevicePlatform;
+}
+
 interface Followed {
   refs: number;
   /** What the subscription runs on: the connection, or a stand-in API in tests. */
@@ -74,9 +91,95 @@ const listeners = new Set<() => void>();
 const agentOpenListeners = new Set<
   (environmentId: EnvironmentId, session: DeviceSession) => void
 >();
+const agentRevealListeners = new Set<(reveal: AgentDeviceReveal) => void>();
+/** Reveals queued while the user was away (or on a narrow sheet), per device, oldest to newest. */
+const pendingAgentReveals = new Map<string, Array<AgentDeviceReveal>>();
+/** In-flight agent boots already revealed, keyed by threadKey -> (bootingId -> platform). */
+const activeBootRevealsByThreadKey = new Map<string, Map<string, DevicePlatform>>();
+/** Last turn key for which each thread already ran an agent device reveal (persists across route unmounts). */
+const revealedTurnByThreadKey = new Map<string, string>();
 
 function emit() {
   for (const listener of listeners) listener();
+}
+
+function recordPendingReveal(threadKey: string, reveal: AgentDeviceReveal) {
+  const current = pendingAgentReveals.get(threadKey) ?? [];
+  const existing = current.find((entry) => entry.deviceId === reveal.deviceId);
+  // Keep a stronger pending boot/session reveal for the same device instead of downgrading it
+  // to an activity reveal that would expire after 5s while the user is still away, while
+  // keeping other devices' pending reveals intact.
+  const merged =
+    existing !== undefined && reveal.kind === "activity" && existing.kind !== "activity"
+      ? existing
+      : reveal;
+  const next = [...current.filter((entry) => entry.deviceId !== reveal.deviceId), merged];
+  pendingAgentReveals.set(threadKey, next);
+}
+
+function upgradePendingBootReveal(
+  threadKey: string,
+  bootingId: string,
+  sessionReveal: AgentDeviceReveal,
+): boolean {
+  const current = pendingAgentReveals.get(threadKey);
+  if (!current) return false;
+  const hadBoot = current.some((entry) => entry.kind === "booting" && entry.deviceId === bootingId);
+  if (!hadBoot) return false;
+  const next = [
+    ...current.filter(
+      (entry) =>
+        !(entry.kind === "booting" && entry.deviceId === bootingId) &&
+        entry.deviceId !== sessionReveal.deviceId,
+    ),
+    sessionReveal,
+  ];
+  pendingAgentReveals.set(threadKey, next);
+  return true;
+}
+
+function trackActiveBootReveal(threadKey: string, bootingId: string, platform: DevicePlatform) {
+  let threadBoots = activeBootRevealsByThreadKey.get(threadKey);
+  if (!threadBoots) {
+    threadBoots = new Map();
+    activeBootRevealsByThreadKey.set(threadKey, threadBoots);
+  }
+  threadBoots.set(bootingId, platform);
+}
+
+function queueAndEmitReveal(threadKey: string, reveal: AgentDeviceReveal) {
+  recordPendingReveal(threadKey, reveal);
+  for (const listener of agentRevealListeners) listener(reveal);
+}
+
+export function isAgentDeviceRevealStillActive(
+  state: DeviceServiceState,
+  reveal: AgentDeviceReveal,
+): boolean {
+  if (reveal.kind === "booting") {
+    return state.bootingDevices.some(
+      (entry) => entry.threadId === reveal.threadId && entry.id === reveal.deviceId,
+    );
+  }
+  if (reveal.kind === "session") {
+    return state.sessions.some(
+      (session) => session.threadId === reveal.threadId && session.deviceId === reveal.deviceId,
+    );
+  }
+  // Activity-only reveals expire as soon as the agent's activity window clears,
+  // even if a user-opened session stays open indefinitely.
+  const hasActivity = (state.agentActivity ?? []).some(
+    (entry) => entry.threadId === reveal.threadId && entry.deviceId === reveal.deviceId,
+  );
+  if (!hasActivity) return false;
+  return (
+    state.sessions.some(
+      (session) => session.threadId === reveal.threadId && session.deviceId === reveal.deviceId,
+    ) ||
+    state.bootingDevices.some(
+      (entry) => entry.threadId === reveal.threadId && entry.id === reveal.deviceId,
+    )
+  );
 }
 
 /**
@@ -89,10 +192,138 @@ function receive(environmentId: EnvironmentId, next: DeviceServiceState, fromStr
   if (!fromStream && previous !== undefined && next.revision < previous.revision) return;
   states = { ...states, [environmentId]: next };
   emit();
-  if (previous === undefined) return;
-  for (const threadId of new Set(next.sessions.map((session) => session.threadId))) {
+
+  if (previous === undefined) {
+    // First snapshot (app load or reconnect): never open for already-open idle sessions,
+    // but seed reveals for agent boots or running agent actions happening right now.
+    const seededThreads = new Set<string>();
+    for (const booting of next.bootingDevices) {
+      if (booting.openedBy !== "agent") continue;
+      const threadKey = scopedThreadKey({ environmentId, threadId: booting.threadId });
+      seededThreads.add(threadKey);
+      trackActiveBootReveal(threadKey, booting.id, booting.platform);
+      queueAndEmitReveal(threadKey, {
+        environmentId,
+        threadId: booting.threadId,
+        deviceId: booting.id,
+        kind: "booting",
+        platform: booting.platform,
+      });
+    }
+    for (const activity of next.agentActivity ?? []) {
+      if (activity.phase !== "running") continue;
+      const threadKey = scopedThreadKey({ environmentId, threadId: activity.threadId });
+      if (seededThreads.has(threadKey)) continue;
+      queueAndEmitReveal(threadKey, {
+        environmentId,
+        threadId: activity.threadId,
+        deviceId: activity.deviceId,
+        kind: "activity",
+      });
+    }
+    return;
+  }
+
+  const threadIds = new Set<ThreadId>([
+    ...next.sessions.map((session) => session.threadId),
+    ...next.bootingDevices.map((entry) => entry.threadId),
+    ...(next.agentActivity ?? []).map((entry) => entry.threadId),
+    ...previous.bootingDevices.map((entry) => entry.threadId),
+  ]);
+
+  for (const threadId of threadIds) {
+    const threadKey = scopedThreadKey({ environmentId, threadId });
+    for (const booting of newAgentBootingDevices(previous, next, threadId)) {
+      trackActiveBootReveal(threadKey, booting.id, booting.platform);
+      queueAndEmitReveal(threadKey, {
+        environmentId,
+        threadId,
+        deviceId: booting.id,
+        kind: "booting",
+        platform: booting.platform,
+      });
+    }
     for (const session of newAgentDeviceSessions(previous, next, threadId)) {
       for (const listener of agentOpenListeners) listener(environmentId, session);
+      const threadBoots = activeBootRevealsByThreadKey.get(threadKey);
+      let matchedBootingId: string | undefined;
+      if (threadBoots) {
+        if (threadBoots.has(session.deviceId)) {
+          matchedBootingId = session.deviceId;
+        } else {
+          // Android AVD id swap (AVD name -> emulator serial): match only a boot on the same
+          // platform whose bootingDevices entry was removed atomically in this same state update,
+          // so opening another already-running Android emulator never hijacks an active boot.
+          for (const [bootingId, platform] of threadBoots) {
+            if (platform !== session.platform) continue;
+            const wasBooting = previous.bootingDevices.some(
+              (entry) => entry.threadId === threadId && entry.id === bootingId,
+            );
+            const stillBooting = next.bootingDevices.some(
+              (entry) => entry.threadId === threadId && entry.id === bootingId,
+            );
+            if (wasBooting && !stillBooting) {
+              matchedBootingId = bootingId;
+              break;
+            }
+          }
+        }
+      }
+      if (matchedBootingId !== undefined && threadBoots) {
+        threadBoots.delete(matchedBootingId);
+        if (threadBoots.size === 0) activeBootRevealsByThreadKey.delete(threadKey);
+        upgradePendingBootReveal(threadKey, matchedBootingId, {
+          environmentId,
+          threadId,
+          deviceId: session.deviceId,
+          kind: "session",
+        });
+        if (readThreadDeviceViews(threadKey).selected === matchedBootingId) {
+          // Hand off seamlessly from the booting loading view (including Android AVD id swap)
+          // without forcing focus back if the user already closed or left the Device tab.
+          selectDeviceChip(threadKey, session.deviceId);
+        }
+      } else {
+        queueAndEmitReveal(threadKey, {
+          environmentId,
+          threadId,
+          deviceId: session.deviceId,
+          kind: "session",
+        });
+      }
+    }
+    for (const activity of newAgentDeviceActivity(previous, next, threadId)) {
+      queueAndEmitReveal(threadKey, {
+        environmentId,
+        threadId,
+        deviceId: activity.deviceId,
+        kind: "activity",
+      });
+    }
+    const threadBoots = activeBootRevealsByThreadKey.get(threadKey);
+    if (threadBoots) {
+      for (const bootingId of threadBoots.keys()) {
+        if (
+          !next.bootingDevices.some(
+            (entry) => entry.threadId === threadId && entry.id === bootingId,
+          )
+        ) {
+          threadBoots.delete(bootingId);
+        }
+      }
+      if (threadBoots.size === 0) activeBootRevealsByThreadKey.delete(threadKey);
+    }
+  }
+
+  for (const [threadKey, list] of pendingAgentReveals) {
+    const remaining = list.filter(
+      (reveal) =>
+        reveal.environmentId !== environmentId || isAgentDeviceRevealStillActive(next, reveal),
+    );
+    if (remaining.length === 0) {
+      pendingAgentReveals.delete(threadKey);
+    } else if (remaining.length !== list.length) {
+      pendingAgentReveals.set(threadKey, remaining);
     }
   }
 }
@@ -162,6 +393,11 @@ function subscribeStates(listener: () => void) {
   };
 }
 
+/** Synchronous read of a computer's latest known device state (for event listeners). */
+export function readDeviceState(environmentId: EnvironmentId): DeviceServiceState | null {
+  return states[environmentId] ?? null;
+}
+
 /**
  * A computer's device state, followed while mounted. Null until its first
  * state arrives, and always for a computer whose server lacks `devices`
@@ -194,11 +430,86 @@ export function onAgentOpenedDevice(
   };
 }
 
+/** Calls `listener` whenever an agent boots, opens, or drives a device on a followed computer. */
+export function onAgentDeviceReveal(listener: (reveal: AgentDeviceReveal) => void): () => void {
+  agentRevealListeners.add(listener);
+  return () => {
+    agentRevealListeners.delete(listener);
+  };
+}
+
+/** Reads the newest still-active queued agent device reveal for `threadKey` without removing it. */
+export function peekPendingAgentDeviceReveal(threadKey: string): AgentDeviceReveal | null {
+  const list = pendingAgentReveals.get(threadKey);
+  if (!list || list.length === 0) return null;
+  for (let index = list.length - 1; index >= 0; index -= 1) {
+    const candidate = list[index]!;
+    const current = states[candidate.environmentId];
+    if (current === undefined || isAgentDeviceRevealStillActive(current, candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+/** Reads and removes any queued agent device reveals for `threadKey`, returning the newest eligible one. */
+export function consumePendingAgentDeviceReveal(threadKey: string): AgentDeviceReveal | null {
+  const reveal = peekPendingAgentDeviceReveal(threadKey);
+  pendingAgentReveals.delete(threadKey);
+  return reveal;
+}
+
+/** Whether `threadKey` already auto-revealed the Device tab during `turnKey`. */
+export function hasHandledDeviceRevealForTurn(threadKey: string, turnKey: string): boolean {
+  return revealedTurnByThreadKey.get(threadKey) === turnKey;
+}
+
+/** Marks `turnKey` as having handled its Device tab auto-reveal (shared across boot, session, and activity). */
+export function markDeviceRevealHandledForTurn(threadKey: string, turnKey: string): void {
+  revealedTurnByThreadKey.set(threadKey, turnKey);
+}
+
+/**
+ * Keeps passive `subscribeDeviceState` streams open for every connected computer
+ * whose server advertises `devices`, so agent device opens and activity on other
+ * threads are remembered until the user switches to them. Mount once at the root.
+ */
+export function DeviceSync() {
+  const primaryDescriptor = usePrimaryEnvironmentDescriptor();
+  const runtimeById = useSavedEnvironmentRuntimeStore((state) => state.byId);
+  const environmentKey = useMemo(() => {
+    const ids = new Set<EnvironmentId>();
+    if (primaryDescriptor?.capabilities.devices === true) {
+      ids.add(primaryDescriptor.environmentId);
+    }
+    for (const [id, entry] of Object.entries(runtimeById)) {
+      if (entry.descriptor?.capabilities.devices === true) {
+        ids.add(id as EnvironmentId);
+      }
+    }
+    return [...ids].toSorted().join("\0");
+  }, [primaryDescriptor, runtimeById]);
+
+  useEffect(() => {
+    const ids = (environmentKey === "" ? [] : environmentKey.split("\0")) as EnvironmentId[];
+    const unfollows = ids.map((id) => follow(id));
+    return () => {
+      for (const unfollow of unfollows) unfollow();
+    };
+  }, [environmentKey]);
+
+  return null;
+}
+
 // ── The device each thread's tab shows ─────────────────────────────────
 
 /** Points a thread's Device tab at a device, or back at the picker (null). */
-export function selectThreadDevice(threadKey: string, deviceId: string | null) {
-  selectDeviceChip(threadKey, deviceId);
+export function selectThreadDevice(
+  threadKey: string,
+  deviceId: string | null,
+  options?: { readonly recordOrder?: boolean },
+) {
+  selectDeviceChip(threadKey, deviceId, options);
 }
 
 export function useSelectedThreadDevice(threadKey: string | null): string | null {
@@ -300,6 +611,11 @@ export function resetDeviceStateForTests() {
   stopWatchingConnections?.();
   stopWatchingConnections = null;
   states = {};
+  agentOpenListeners.clear();
+  agentRevealListeners.clear();
+  pendingAgentReveals.clear();
+  activeBootRevealsByThreadKey.clear();
+  revealedTurnByThreadKey.clear();
   resetDeviceViewsForTests();
   emit();
 }

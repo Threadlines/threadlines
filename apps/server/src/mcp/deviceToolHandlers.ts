@@ -197,7 +197,7 @@ export const deviceScreenshot = (
   Effect.gen(function* () {
     yield* requireAccess(caller);
     const session = yield* sessionFor(caller.threadId, input.deviceId);
-    return yield* (yield* DeviceService).screenshot(session.deviceId);
+    return yield* (yield* DeviceService).agentScreenshot(caller.threadId, session.deviceId);
   }).pipe(Effect.mapError(toolError));
 
 export const deviceClose = (caller: McpInvocationScope, input: DeviceToolCloseInput) =>

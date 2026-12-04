@@ -21,6 +21,8 @@ export function DevicePicker(props: {
   readonly state: DeviceServiceState;
   /** This thread's open devices. */
   readonly sessions: ReadonlyArray<DeviceSession>;
+  /** Devices currently booting for this specific thread. */
+  readonly threadBootingIds?: ReadonlySet<string>;
   readonly pendingDeviceId: string | null;
   readonly refreshing: boolean;
   readonly onOpen: (device: DeviceSummary) => void;
@@ -36,7 +38,14 @@ export function DevicePicker(props: {
     (platform) => !platform.available || platform.reason !== undefined,
   );
   const busy = isDeviceHostBusy(state);
-  const booting = state.bootingDevices;
+  const bootingNames: string[] = [];
+  const seenBootingIds = new Set<string>();
+  for (const device of state.bootingDevices) {
+    const key = device.id.toUpperCase();
+    if (seenBootingIds.has(key)) continue;
+    seenBootingIds.add(key);
+    bootingNames.push(device.name);
+  }
   const heldIds = new Set(props.sessions.map((session) => session.deviceId));
   // Prefer the server's persisted boot-ownership list (survives after the last
   // session closes); fall back to active sessions on older servers.
@@ -90,9 +99,9 @@ export function DevicePicker(props: {
             <HubStatus state={state} />
           </SettingsGroup>
         ) : null}
-        {booting.length > 0 ? (
+        {bootingNames.length > 0 ? (
           <p role="status" className="px-1 text-xs text-muted-foreground">
-            Starting {booting.map((device) => device.name).join(", ")}. This can take a minute.
+            Starting {bootingNames.join(", ")}. This can take a minute.
           </p>
         ) : null}
         {groups.map((group) => (
@@ -103,6 +112,7 @@ export function DevicePicker(props: {
             <SettingsGroup>
               {group.devices.map((device) => {
                 const held = heldIds.has(device.id);
+                const bootingHere = props.threadBootingIds?.has(device.id) === true;
                 const pending = props.pendingDeviceId === device.id;
                 return (
                   <div
@@ -113,7 +123,7 @@ export function DevicePicker(props: {
                       type="button"
                       data-testid={`device-row-${device.id}`}
                       disabled={props.pendingDeviceId !== null}
-                      aria-label={`${held || device.booted ? "Open" : "Start"} ${device.name}`}
+                      aria-label={`${held || device.booted || bootingHere ? "Open" : "Start"} ${device.name}`}
                       className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-lg px-3.5 py-2 text-left outline-none focus-ring hover:bg-accent disabled:cursor-default disabled:hover:bg-transparent"
                       onClick={() => props.onOpen(device)}
                     >
@@ -130,15 +140,17 @@ export function DevicePicker(props: {
                           {" · "}
                           {held
                             ? "Open in this thread"
-                            : device.booted
-                              ? startedByUs.has(device.id.toUpperCase())
-                                ? "Running, started by Threadlines"
-                                : "Running"
-                              : "Off"}
+                            : bootingHere
+                              ? "Starting…"
+                              : device.booted
+                                ? startedByUs.has(device.id.toUpperCase())
+                                  ? "Running, started by Threadlines"
+                                  : "Running"
+                                : "Off"}
                         </span>
                       </span>
                       <span className="shrink-0 text-xs text-muted-foreground">
-                        {pending ? (
+                        {pending || bootingHere ? (
                           <Spinner className="size-3.5" />
                         ) : held || device.booted ? (
                           "Open"

@@ -465,10 +465,14 @@ function makeProviderServiceLayer() {
     Layer.provide(SqlitePersistenceMemory),
   );
   const directoryLayer = ProviderSessionDirectoryLive.pipe(Layer.provide(runtimeRepositoryLayer));
-  // The project's brief every session starts with; tests change it.
-  const project = { brief: undefined as string | undefined };
+  // The project's brief and General Chat membership; tests change them.
+  const project = {
+    brief: undefined as string | undefined,
+    generalChatThreads: new Set<string>(),
+  };
   const projectInstructionsLayer = Layer.succeed(ProjectInstructions, {
     forSession: () => Effect.sync(() => project.brief),
+    isGeneralChat: (sessionKey) => Effect.sync(() => project.generalChatThreads.has(sessionKey)),
   });
 
   const layer = it.layer(
@@ -3289,6 +3293,35 @@ routing.layer("ProviderServiceLive routing", (it) => {
         assert.equal(narrowed?.commandRequests, undefined);
         assert.equal(narrowed?.deviceTools, undefined);
       }),
+  );
+
+  it.effect("strips persisted deviceTools when recovering a General Chat binding", () =>
+    Effect.gen(function* () {
+      const provider = yield* ProviderService;
+      const threadId = asThreadId("thread-general-chat-device-recovery");
+      yield* provider.startSession(threadId, {
+        provider: ProviderDriverKind.make("codex"),
+        providerInstanceId: codexInstanceId,
+        threadId,
+        cwd: "/tmp/general-chat",
+        runtimeMode: "full-access",
+        deviceTools: true,
+      });
+      yield* routing.codex.stopAll();
+      routing.codex.startSession.mockClear();
+
+      // Simulate a pre-fix General Chat binding that persisted `deviceTools: true`.
+      routing.project.generalChatThreads.add(threadId);
+      try {
+        yield* provider.sendTurn({ threadId, input: "resume-general-chat", attachments: [] });
+        const recovered = routing.codex.startSession.mock.calls[0]?.[0] as
+          | { readonly deviceTools?: boolean }
+          | undefined;
+        assert.equal(recovered?.deviceTools, undefined);
+      } finally {
+        routing.project.generalChatThreads.delete(threadId);
+      }
+    }),
   );
 
   it.effect(

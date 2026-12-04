@@ -419,10 +419,18 @@ Owner and paired clients may both use devices (same rule as terminals).
   use the device tools and `agent-device` for simulator UI work, `simctl`/`adb`
   stay fine for builds, installs and logs. Codex, Claude, OpenCode, Pi, Muse.
   ACP providers get it through tool descriptions only (their existing rule).
-- An agent's `device_open` records its session with `openedBy: "agent"`. The
-  web watches `subscribeDeviceState` and opens the Device tab on that device
-  for anyone viewing the thread when such a session appears; no orchestration
-  activity is written.
+- An agent's `device_open` tags its boot entry (`bootingDevices`) and its
+  session (`sessions`) with `openedBy: "agent"`; bound `agent-device`
+  launchers also post best-effort start, 20 s heartbeat, and exit updates to
+  loopback `POST /mcp/device/activity` (with a per-session bearer token in a
+  sibling `activity.json`, refreshed on server restart) and `device_screenshot`
+  reports live activity through `DeviceServiceState.agentActivity`. Root
+  `DeviceSync` follows `subscribeDeviceState` on every connected computer with
+  the `devices` capability so agent boots, opens, and activity queue a reveal
+  even while the user is on another thread or page, and the thread route opens
+  the Device tab once per turn (skipping narrow sheets and devices already
+  floating visibly over the chat) and lights the tab strip's `LiveNode` while
+  work runs. General Chats get no `deviceTools` on start, warm-up, or recovery.
 
 ### Web
 

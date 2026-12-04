@@ -4,6 +4,8 @@
  * version of a tool is on disk. Pure, so every client words it the same.
  */
 import type {
+  DeviceAgentActivity,
+  DeviceBooting,
   DevicePlatform,
   DeviceServiceState,
   DeviceSession,
@@ -115,6 +117,18 @@ export const threadDeviceSessions = (
 ): ReadonlyArray<DeviceSession> =>
   state.sessions.filter((session) => session.threadId === threadId);
 
+export const threadBootingDevices = (
+  state: DeviceServiceState,
+  threadId: ThreadId,
+): ReadonlyArray<DeviceBooting> =>
+  state.bootingDevices.filter((device) => device.threadId === threadId);
+
+export const threadAgentDeviceActivity = (
+  state: DeviceServiceState,
+  threadId: ThreadId,
+): ReadonlyArray<DeviceAgentActivity> =>
+  (state.agentActivity ?? []).filter((entry) => entry.threadId === threadId);
+
 /**
  * Sessions an agent opened for a thread that a previous state did not have:
  * the ones that should bring the Device tab up for whoever is watching. The
@@ -137,4 +151,109 @@ export function newAgentDeviceSessions(
       session.openedBy === "agent" &&
       !known.has(`${session.deviceId}\u0000${session.openedAt}`),
   );
+}
+
+/** Agent-initiated boots for a thread that were not already booting in `previous`. */
+export function newAgentBootingDevices(
+  previous: DeviceServiceState,
+  next: DeviceServiceState,
+  threadId: ThreadId,
+): ReadonlyArray<DeviceBooting> {
+  const known = new Set(
+    previous.bootingDevices
+      .filter((entry) => entry.threadId === threadId && entry.openedBy === "agent")
+      .map((entry) => entry.id),
+  );
+  return next.bootingDevices.filter(
+    (entry) => entry.threadId === threadId && entry.openedBy === "agent" && !known.has(entry.id),
+  );
+}
+
+/** Running agent device actions for a thread whose sequence advanced past `previous`. */
+export function newAgentDeviceActivity(
+  previous: DeviceServiceState,
+  next: DeviceServiceState,
+  threadId: ThreadId,
+): ReadonlyArray<DeviceAgentActivity> {
+  const previousSequenceByDevice = new Map<string, number>();
+  for (const entry of previous.agentActivity ?? []) {
+    if (entry.threadId !== threadId) continue;
+    const current = previousSequenceByDevice.get(entry.deviceId) ?? -1;
+    if (entry.sequence > current) previousSequenceByDevice.set(entry.deviceId, entry.sequence);
+  }
+  return (next.agentActivity ?? []).filter(
+    (entry) =>
+      entry.threadId === threadId &&
+      entry.phase === "running" &&
+      entry.sequence > (previousSequenceByDevice.get(entry.deviceId) ?? -1),
+  );
+}
+
+/** Summarized active agent device status for a thread (tab strip, launcher, panel banner). */
+export interface ThreadAgentDeviceStatus {
+  readonly deviceId: string;
+  readonly deviceName: string | null;
+  readonly label: string;
+  readonly phase: "running" | "recent";
+  readonly booting: boolean;
+}
+
+/** Whether an agent is actively booting or running an action on a device for `threadId`. */
+export function hasLiveAgentDeviceWork(state: DeviceServiceState, threadId: ThreadId): boolean {
+  return (
+    state.bootingDevices.some(
+      (entry) => entry.threadId === threadId && entry.openedBy === "agent",
+    ) ||
+    (state.agentActivity ?? []).some(
+      (entry) => entry.threadId === threadId && entry.phase === "running",
+    )
+  );
+}
+
+/**
+ * The lead agent device status for `threadId`: newest running command first,
+ * then an agent-initiated boot, then newest recent command. Null when idle.
+ */
+export function activeAgentDeviceStatus(
+  state: DeviceServiceState,
+  threadId: ThreadId,
+): ThreadAgentDeviceStatus | null {
+  const deviceNameOf = (deviceId: string) =>
+    state.devices.find((device) => device.id === deviceId)?.name ?? null;
+  const activity = threadAgentDeviceActivity(state, threadId);
+  const running = activity
+    .filter((entry) => entry.phase === "running")
+    .toSorted((a, b) => b.sequence - a.sequence)[0];
+  if (running) {
+    return {
+      deviceId: running.deviceId,
+      deviceName: deviceNameOf(running.deviceId),
+      label: running.label,
+      phase: "running",
+      booting: false,
+    };
+  }
+  const booting = state.bootingDevices.find(
+    (entry) => entry.threadId === threadId && entry.openedBy === "agent",
+  );
+  if (booting) {
+    return {
+      deviceId: booting.id,
+      deviceName: booting.name,
+      label: `starting ${booting.name}`,
+      phase: "running",
+      booting: true,
+    };
+  }
+  const recent = activity.toSorted((a, b) => b.sequence - a.sequence)[0];
+  if (recent) {
+    return {
+      deviceId: recent.deviceId,
+      deviceName: deviceNameOf(recent.deviceId),
+      label: recent.label,
+      phase: "recent",
+      booting: false,
+    };
+  }
+  return null;
 }

@@ -78,11 +78,20 @@ export function useThreadDeviceViews(threadKey: string | null): ThreadDeviceView
   );
 }
 
-/** Shows a chip in the tab (adding it to the end of the row if new), or the picker (null). */
-export function selectDeviceChip(threadKey: string, deviceId: string | null) {
+/**
+ * Shows a chip in the tab (adding it to the end of the row if new unless
+ * `recordOrder: false`, e.g. for a booting Android AVD whose id will change),
+ * or the picker (null).
+ */
+export function selectDeviceChip(
+  threadKey: string,
+  deviceId: string | null,
+  options?: { readonly recordOrder?: boolean },
+) {
+  const recordOrder = options?.recordOrder !== false;
   updateViews(threadKey, (views) => {
     const order =
-      deviceId === null || views.order.includes(deviceId)
+      deviceId === null || !recordOrder || views.order.includes(deviceId)
         ? views.order
         : [...views.order, deviceId];
     if (views.selected === deviceId && order === views.order) return views;
