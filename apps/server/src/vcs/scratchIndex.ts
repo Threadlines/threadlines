@@ -241,9 +241,10 @@ const statusTouchesGitattributes = (stdout: string): boolean => {
 
 /**
  * Verifies that a read-only copy of `.git/index` is safe to use as a cold
- * HEAD-parity seed: no clean filters, no `core.autocrlf` conversion, no
- * split-index / fsmonitor / untracked-cache extensions, and every entry in
- * `git ls-files -v -z` is a plain `H` (no `assume-unchanged` or
+ * HEAD-parity seed: no active attributes files (which also prevents any
+ * `filter.*.clean`/`process` driver from matching a path), no `core.autocrlf`
+ * conversion, no split-index / fsmonitor / untracked-cache extensions, and
+ * every entry in `git ls-files -v -z` is a plain `H` (no `assume-unchanged` or
  * `skip-worktree` flags).
  */
 const gitIndexSeedEligible = (
@@ -254,13 +255,6 @@ const gitIndexSeedEligible = (
   hasAnyAttributes: boolean,
 ): boolean => {
   if (verboseStdout === null || hasAnyAttributes || statusTouchesGitattributes(statusStdout)) {
-    return false;
-  }
-  const hasCleanFilter = settings.some(
-    ([key, value]) =>
-      /^filter\..+\.(clean|process)$/i.test(key) && value !== undefined && value.trim().length > 0,
-  );
-  if (hasCleanFilter) {
     return false;
   }
   const autoCrlf = lastValue(settings, "core.autocrlf")?.[1]?.trim().toLowerCase();

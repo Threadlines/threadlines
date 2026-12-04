@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import { execFileSync, spawnSync } from "node:child_process";
+import os from "node:os";
 import path from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -353,7 +354,8 @@ describe("makeScratchIndexes", () => {
         const movedSubTree = yield* captureTree();
         expect(cleanHits).toBe(2);
         expect(movedSubTree).toBe(coldTree());
-        run(["commit", "-am", "update submodule"]);
+        run(["add", "sub"]);
+        run(["commit", "-qm", "update submodule"]);
         yield* warmScratchIndex({ cwd: repo, tree: "HEAD", git });
 
         // Creating .gitattributes mid-flight during onCleanTree triggers cold rebuild.
@@ -468,16 +470,24 @@ describe("makeScratchIndexes", () => {
         const repo = yield* fileSystem.makeTempDirectoryScoped({
           prefix: "scratch-index-cold-seed-test-",
         });
+        const isolatedGitEnv: NodeJS.ProcessEnv = {
+          GIT_CONFIG_NOSYSTEM: "1",
+          GIT_CONFIG_GLOBAL: os.devNull,
+        };
         const run = (args: ReadonlyArray<string>, env: NodeJS.ProcessEnv = {}) =>
           execFileSync("git", args, {
             cwd: repo,
-            env: { ...process.env, ...env },
+            env: { ...process.env, ...isolatedGitEnv, ...env },
             encoding: "utf8",
           });
 
         run(["init", "-q"]);
         run(["config", "user.email", "test@test.com"]);
         run(["config", "user.name", "Test"]);
+        // Unused global/local clean filters (such as git-lfs on CI runners)
+        // cannot bind without an attributes file, so cold seeding stays enabled.
+        run(["config", "filter.lfs.clean", "git-lfs clean -- %f"]);
+        run(["config", "filter.lfs.process", "git-lfs filter-process"]);
         yield* fileSystem.writeFileString(path.join(repo, "a.txt"), "hello\n");
         yield* fileSystem.writeFileString(path.join(repo, "b.txt"), "world\n");
         run(["add", "."]);
@@ -490,7 +500,7 @@ describe("makeScratchIndexes", () => {
               commands.push(args);
               const result = spawnSync("git", args, {
                 cwd: repo,
-                env: { ...process.env, ...env },
+                env: { ...process.env, ...isolatedGitEnv, ...env },
                 encoding: "utf8",
                 ...(options?.stdin !== undefined ? { input: options.stdin } : {}),
               });

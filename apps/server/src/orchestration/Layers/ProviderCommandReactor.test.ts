@@ -5007,7 +5007,13 @@ describe("ProviderCommandReactor", () => {
         runtimeMode: "full-access",
         createdAt: "2026-01-01T00:00:02.000Z",
       });
-      await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+      await waitFor(async () => {
+        if (harness.sendTurn.mock.calls.length !== 1) return false;
+        const readModel = await harness.readModel();
+        return (
+          readModel.threads.find((entry) => entry.id === threadId)?.session?.status === "running"
+        );
+      });
       expect(harness.startSession.mock.calls[0]?.[1]).toMatchObject({ runtimeMode: "full-access" });
       await settle("interrupted", "2026-01-01T00:00:03.000Z");
       await settle("ready", "2026-01-01T00:00:04.000Z");
