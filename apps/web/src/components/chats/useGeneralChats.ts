@@ -58,9 +58,11 @@ export function useStartGeneralChat(options?: {
 }): ((initialPrompt?: string) => void) | null {
   const { handleNewThread } = useHandleNewThread();
   const projects = useStore(useShallow(selectProjectsAcrossEnvironments));
-  const generalChatsProject = useStore(selectGeneralChatsProjectAcrossEnvironments);
   const activeEnvironmentId = useStore((state) => state.activeEnvironmentId);
   const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const generalChatsProject = useStore((state) =>
+    selectGeneralChatsProjectAcrossEnvironments(state, primaryEnvironmentId),
+  );
 
   const onlyEnvironmentId = options?.environmentId ?? null;
   const generalChatsProjectRef = useMemo(() => {

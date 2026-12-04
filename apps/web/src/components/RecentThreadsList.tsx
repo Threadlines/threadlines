@@ -1,19 +1,21 @@
 import { scopedProjectKey, scopeProjectRef, scopeThreadRef } from "@threadlines/client-runtime";
+import type { EnvironmentId, ProjectId } from "@threadlines/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import { ChevronDownIcon, MessagesSquareIcon } from "lucide-react";
-import { type ReactNode, useId, useMemo, useState } from "react";
+import { type ReactNode, useCallback, useId, useMemo, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 
 import { useHandleNewThread } from "../hooks/useHandleNewThread";
 import { getThreadInFlightStatus, selectActiveAndRecentThreads } from "../lib/threadSort";
 import { cn } from "../lib/utils";
 import {
-  selectGeneralChatsProjectAcrossEnvironments,
+  selectProjectsAcrossEnvironments,
   selectSidebarThreadsAcrossEnvironments,
   useStore,
 } from "../store";
 import { buildThreadRouteParams } from "../threadRoutes";
 import { ProjectFavicon } from "./ProjectFavicon";
+import { ThreadEnvironmentBadge } from "./sidebar/InboxRows";
 import { ThreadRowLeadingStatus } from "./ThreadStatusIndicators";
 import { RelativeTimeLabel } from "./RelativeTimeLabel";
 
@@ -72,12 +74,26 @@ export function RecentThreadsList({
   const navigate = useNavigate();
   const { orderedProjects } = useHandleNewThread();
   const threads = useStore(useShallow(selectSidebarThreadsAcrossEnvironments));
-  const generalChatsProject = useStore(selectGeneralChatsProjectAcrossEnvironments);
+  const projects = useStore(useShallow(selectProjectsAcrossEnvironments));
+  // Every linked computer has its own General Chats project; a chat on any of
+  // them is a general chat.
+  const generalChatProjectKeys = useMemo(
+    () =>
+      new Set(
+        projects
+          .filter((project) => project.kind === "general-chat")
+          .map((project) => scopedProjectKey(scopeProjectRef(project.environmentId, project.id))),
+      ),
+    [projects],
+  );
+  const isGeneralChat = useCallback(
+    (thread: { readonly environmentId: EnvironmentId; readonly projectId: ProjectId }) =>
+      generalChatProjectKeys.has(
+        scopedProjectKey(scopeProjectRef(thread.environmentId, thread.projectId)),
+      ),
+    [generalChatProjectKeys],
+  );
   const recentThreads = useMemo(() => {
-    const isGeneralChat = (thread: (typeof threads)[number]) =>
-      generalChatsProject !== null &&
-      thread.environmentId === generalChatsProject.environmentId &&
-      thread.projectId === generalChatsProject.id;
     // Scoped here, ordered there: which threads belong in this list is this
     // component's business, and putting the ones still working at the top is a
     // decision the shared selector owns. It drops archived and applies the
@@ -90,7 +106,7 @@ export function RecentThreadsList({
       }),
       limit,
     );
-  }, [generalChatsProject, limit, scope, threads]);
+  }, [isGeneralChat, limit, scope, threads]);
   const projectByScopedKey = useMemo(
     () =>
       new Map(
@@ -183,10 +199,7 @@ export function RecentThreadsList({
           const project = projectByScopedKey.get(
             scopedProjectKey(scopeProjectRef(thread.environmentId, thread.projectId)),
           );
-          const isGeneralChat =
-            generalChatsProject !== null &&
-            thread.environmentId === generalChatsProject.environmentId &&
-            thread.projectId === generalChatsProject.id;
+          const isChat = isGeneralChat(thread);
           return (
             <button
               className="group flex w-full min-w-0 cursor-pointer items-center gap-2.5 px-3 py-2.5 text-left transition-colors hover:bg-muted focus-ring"
@@ -204,7 +217,7 @@ export function RecentThreadsList({
               <span className="min-w-0 flex-1 truncate text-sm text-foreground/90">
                 {thread.title}
               </span>
-              {isGeneralChat && scope !== "chats" ? (
+              {isChat && scope !== "chats" ? (
                 <span className="flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
                   <MessagesSquareIcon className="size-3 shrink-0" />
                   General
@@ -219,6 +232,7 @@ export function RecentThreadsList({
                   <span className="truncate">{project.name}</span>
                 </span>
               ) : null}
+              <ThreadEnvironmentBadge thread={thread} />
               <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
                 <RelativeTimeLabel
                   at={thread.latestUserMessageAt ?? thread.updatedAt ?? thread.createdAt}

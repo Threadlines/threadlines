@@ -9,6 +9,8 @@ import { scopedProjectKey, scopeProjectRef } from "@threadlines/client-runtime";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  selectGeneralChatsProjectAcrossEnvironments,
+  selectGeneralChatsProjectForEnvironment,
   selectProjectsAcrossEnvironments,
   selectSidebarThreadsAcrossEnvironments,
   selectSidebarThreadsForProjectRef,
@@ -482,6 +484,112 @@ describe("environment grouping", () => {
       expect(projects).toHaveLength(4);
       const names = projects.map((p) => p.name).toSorted();
       expect(names).toEqual(["local-only", "remote-only", "shared-repo", "shared-repo"]);
+    });
+  });
+
+  describe("selectGeneralChatsProjectAcrossEnvironments", () => {
+    // The linked computer is listed first, as when it was linked before this
+    // app's own server finished loading.
+    function makeTwoComputerGeneralChatsState(
+      activeEnvironmentId: EnvironmentId | null,
+      options?: { readonly activeHasGeneralChats?: boolean },
+    ): AppState {
+      const environmentState = (environmentId: EnvironmentId): EnvironmentState => {
+        const project = makeProject({
+          id: GENERAL_CHATS_PROJECT_ID,
+          environmentId,
+          name: "General Chats",
+          kind: "general-chat",
+        });
+        return {
+          ...makeEmptyEnvironmentState(),
+          projectIds: [GENERAL_CHATS_PROJECT_ID],
+          projectById: { [GENERAL_CHATS_PROJECT_ID]: project },
+        };
+      };
+      return {
+        activeEnvironmentId,
+        environmentStateById: {
+          [remoteEnvId]: environmentState(remoteEnvId),
+          [primaryEnvId]:
+            options?.activeHasGeneralChats === false
+              ? makeEmptyEnvironmentState()
+              : environmentState(primaryEnvId),
+        },
+      };
+    }
+
+    it("prefers this computer's General Chats over a linked computer's", () => {
+      const state = makeTwoComputerGeneralChatsState(primaryEnvId);
+      expect(selectGeneralChatsProjectAcrossEnvironments(state, primaryEnvId)?.environmentId).toBe(
+        primaryEnvId,
+      );
+    });
+
+    it("prefers this computer before its welcome sets the active computer", () => {
+      const state = makeTwoComputerGeneralChatsState(null);
+      expect(selectGeneralChatsProjectAcrossEnvironments(state, primaryEnvId)?.environmentId).toBe(
+        primaryEnvId,
+      );
+    });
+
+    it("falls back to a linked computer when this one has no General Chats yet", () => {
+      const state = makeTwoComputerGeneralChatsState(primaryEnvId, {
+        activeHasGeneralChats: false,
+      });
+      expect(selectGeneralChatsProjectAcrossEnvironments(state, primaryEnvId)?.environmentId).toBe(
+        remoteEnvId,
+      );
+    });
+
+    it("waits for this computer to load instead of picking a linked computer", () => {
+      const loaded = makeTwoComputerGeneralChatsState(null);
+      const state: AppState = {
+        ...loaded,
+        environmentStateById: {
+          ...loaded.environmentStateById,
+          [primaryEnvId]: { ...makeEmptyEnvironmentState(), bootstrapComplete: false },
+        },
+      };
+      expect(selectGeneralChatsProjectAcrossEnvironments(state, primaryEnvId)).toBeNull();
+    });
+
+    it("waits when this computer has no state yet", () => {
+      const loaded = makeTwoComputerGeneralChatsState(null);
+      const state: AppState = {
+        ...loaded,
+        environmentStateById: { [remoteEnvId]: loaded.environmentStateById[remoteEnvId]! },
+      };
+      expect(selectGeneralChatsProjectAcrossEnvironments(state, primaryEnvId)).toBeNull();
+    });
+
+    it("on a phone, prefers the active computer", () => {
+      const state = makeTwoComputerGeneralChatsState(primaryEnvId);
+      expect(selectGeneralChatsProjectAcrossEnvironments(state, null)?.environmentId).toBe(
+        primaryEnvId,
+      );
+    });
+
+    it("on a phone, uses a connected computer when the active one is asleep", () => {
+      const loaded = makeTwoComputerGeneralChatsState(primaryEnvId);
+      const state: AppState = {
+        ...loaded,
+        environmentStateById: {
+          ...loaded.environmentStateById,
+          [primaryEnvId]: { ...makeEmptyEnvironmentState(), bootstrapComplete: false },
+        },
+      };
+      expect(selectGeneralChatsProjectAcrossEnvironments(state, null)?.environmentId).toBe(
+        remoteEnvId,
+      );
+    });
+
+    it("looks up one computer's General Chats by environment", () => {
+      const state = makeTwoComputerGeneralChatsState(primaryEnvId);
+      expect(selectGeneralChatsProjectForEnvironment(state, remoteEnvId)?.environmentId).toBe(
+        remoteEnvId,
+      );
+      expect(selectGeneralChatsProjectForEnvironment(state, null)).toBeNull();
     });
   });
 

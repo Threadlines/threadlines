@@ -553,10 +553,13 @@ export function placeDraftFromSettings(
  * A draft moved to another computer before its first message takes that
  * computer's room and "Start in" (the move leaves the old computer's checkout
  * behind), and its model, mode and access too unless the user picked them.
+ * A general chat (`generalChat`) has no checkout: it stays local whatever
+ * "Start in" says.
  */
 export function applyMovedDraftDefaults(
   draftId: DraftId,
   toEnvironmentId: EnvironmentId,
+  options?: { readonly generalChat?: boolean },
 ): Promise<void> {
   const store = useComposerDraftStore.getState();
   const draft = store.getComposerDraft(draftId);
@@ -583,11 +586,16 @@ export function applyMovedDraftDefaults(
       });
     }
   }
-  placeDraftFromSettings(draftId, toEnvironmentId, (startIn) => ({
-    branch: null,
-    worktreePath: null,
-    envMode: startIn,
-  }));
+  if (options?.generalChat === true) {
+    store.setDraftThreadContext(draftId, { branch: null, worktreePath: null, envMode: "local" });
+    placeDraftFromSettings(draftId, toEnvironmentId, null);
+  } else {
+    placeDraftFromSettings(draftId, toEnvironmentId, (startIn) => ({
+      branch: null,
+      worktreePath: null,
+      envMode: startIn,
+    }));
+  }
   return applyNewThreadDefaultsToDraft(draftId, toEnvironmentId, {
     keepModel: pickedModel,
     keepRuntimeMode: pickedRuntimeMode,

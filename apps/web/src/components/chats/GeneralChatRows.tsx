@@ -15,7 +15,7 @@ import {
   resolveSeenThreadStatus,
   type ThreadStatusPill,
 } from "../Sidebar.logic";
-import { ThreadStatusText } from "../sidebar/InboxRows";
+import { ThreadEnvironmentBadge, ThreadStatusText } from "../sidebar/InboxRows";
 import { SwipeableRow, threadRowSwipeAction } from "../sidebar/SwipeableRow";
 import { ThreadHoverCard } from "../sidebar/ThreadHoverCard";
 import { isThreadTurnRunning } from "../threadMenu.logic";
@@ -98,6 +98,7 @@ function GeneralChatRow({
             >
               {thread.title}
             </span>
+            <ThreadEnvironmentBadge thread={thread} />
             <ThreadStatusText
               thread={thread}
               status={status}
