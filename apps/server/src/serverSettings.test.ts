@@ -235,6 +235,30 @@ it.layer(NodeServices.layer)("server settings", (it) => {
     }).pipe(Effect.provide(makeServerSettingsLayer())),
   );
 
+  it.effect(
+    "promotes the configured backup writing model before arbitrary fallback when the primary instance is retired or missing",
+    () =>
+      Effect.gen(function* () {
+        const serverSettings = yield* ServerSettingsService;
+
+        const next = yield* serverSettings.updateSettings({
+          textGenerationModelSelection: {
+            instanceId: ProviderInstanceId.make("grok"),
+            model: "grok-4",
+          },
+          textGenerationBackupModelSelection: {
+            instanceId: ProviderInstanceId.make("claudeAgent"),
+            model: "claude-haiku-4-5",
+          },
+        });
+
+        assert.deepEqual(next.textGenerationModelSelection, {
+          instanceId: ProviderInstanceId.make("claudeAgent"),
+          model: "claude-haiku-4-5",
+        });
+      }).pipe(Effect.provide(makeServerSettingsLayer())),
+  );
+
   it.effect("falls back past a provider turned off through its instance settings", () =>
     Effect.gen(function* () {
       const serverSettings = yield* ServerSettingsService;

@@ -212,6 +212,7 @@ import {
   useRoomAgentOptions,
   useRoomRecipientStore,
 } from "../../rooms";
+import { isUnavailableOrRetiredInstanceId } from "../../retiredProviders";
 import { getPickerModelName } from "./providerIconUtils";
 import {
   composerProviderSlashList,
@@ -1111,14 +1112,30 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const chosenRoomRecipientId = useRoomRecipientStore(
     (state) => state.chosen[scopedThreadKey(routeThreadRef)],
   );
+  const isUnavailableRoomInstanceId = useCallback(
+    (instanceId: ProviderInstanceId) =>
+      isUnavailableOrRetiredInstanceId(instanceId, providerInstanceEntries),
+    [providerInstanceEntries],
+  );
   const roomRecipientId =
-    activeThread !== undefined ? resolveRoomRecipient(activeThread, chosenRoomRecipientId) : null;
+    activeThread !== undefined
+      ? resolveRoomRecipient(activeThread, chosenRoomRecipientId, {
+          isUnavailableInstanceId: isUnavailableRoomInstanceId,
+          ownModelSelection: selectedModelSelection,
+        })
+      : null;
   // Start the agent this message is for while it's being written, so it's
   // ready when sent (docs/early-agent-start.md). Picked the way sending
   // picks it, Rooms switch included.
   const warmUpRoute =
     activeThread !== undefined
-      ? resolveRoomSend({ enabled: roomsEnabled, thread: activeThread, threadRef: routeThreadRef })
+      ? resolveRoomSend({
+          enabled: roomsEnabled,
+          thread: activeThread,
+          threadRef: routeThreadRef,
+          isUnavailableInstanceId: isUnavailableRoomInstanceId,
+          ownModelSelection: selectedModelSelection,
+        })
       : null;
   const [composerFocusState, setComposerFocusState] = useState<{
     readonly focused: boolean;
@@ -1134,10 +1151,14 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       );
     }
   }, []);
+  const warmUpModelSelection = warmUpRoute?.modelSelection ?? selectedModelSelection;
   useAgentWarmUp(
     environmentId,
     {
-      enabled: settings.startAgentsWhileTyping !== false,
+      enabled:
+        settings.startAgentsWhileTyping !== false &&
+        threadLocked === null &&
+        !isUnavailableRoomInstanceId(warmUpModelSelection.instanceId),
       threadId: activeThread?.id ?? null,
       serverThreadExists,
       ...(draftWarmUp !== undefined ? { draft: draftWarmUp } : {}),
@@ -1148,7 +1169,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         (activeThread !== undefined && getThreadInFlightStatus(activeThread) !== null) ||
         isWaitingOnBackgroundTasks(activeThread?.latestTurn ?? null, activeThread?.session ?? null),
       participantId: warmUpRoute?.recipient?.id ?? null,
-      modelSelection: warmUpRoute?.modelSelection ?? selectedModelSelection,
+      modelSelection: warmUpModelSelection,
       runtimeMode,
       interactionMode,
     },
@@ -1297,13 +1318,15 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     if (roomAgentLabels === null || activeThread === undefined || !isRoom(activeThread)) {
       return [];
     }
-    return roomAgents.rows.map((row) => ({
-      participantId: row.id,
-      name: row.name,
-      entry: row.entry,
-      status: row.status ?? (row.isMain ? "main" : ""),
-    }));
-  }, [activeThread, roomAgentLabels, roomAgents.rows]);
+    return roomAgents.rows
+      .filter((row) => !isUnavailableRoomInstanceId(row.modelSelection.instanceId))
+      .map((row) => ({
+        participantId: row.id,
+        name: row.name,
+        entry: row.entry,
+        status: row.status ?? (row.isMain ? "main" : ""),
+      }));
+  }, [activeThread, isUnavailableRoomInstanceId, roomAgentLabels, roomAgents.rows]);
   const activeFallbackModelDisplayName = useMemo(() => {
     if (!activeModelFallback) {
       return null;

@@ -48,7 +48,7 @@ export const PROVIDER_OPTIONS: Array<{
     available: true,
     pickerSidebarBadge: "new",
   },
-  { value: ProviderDriverKind.make("cursor"), label: "Cursor", available: true },
+  { value: ProviderDriverKind.make("cursor"), label: "Grok Build", available: true },
   { value: ProviderDriverKind.make("opencode"), label: "OpenCode", available: true },
   { value: ProviderDriverKind.make("antigravity"), label: "Antigravity", available: true },
   {
@@ -57,7 +57,6 @@ export const PROVIDER_OPTIONS: Array<{
     available: true,
     pickerSidebarBadge: "new",
   },
-  { value: ProviderDriverKind.make("grok"), label: "Grok", available: true },
   {
     value: ProviderDriverKind.make("pi"),
     label: "Pi",

@@ -20,13 +20,11 @@ export const PI_DRIVER_KIND = "pi";
 
 /**
  * Drivers whose sign-in runs in the browser, inside the agent itself, with no
- * terminal command (Antigravity's Google sign-in, Cursor's SDK browser OAuth,
- * Grok's xAI sign-in).
+ * terminal command (Antigravity's Google sign-in, Grok Build's SDK browser OAuth).
  */
 export const BROWSER_SIGN_IN_DRIVERS: ReadonlySet<string> = new Set([
   ANTIGRAVITY_DRIVER_KIND,
   CURSOR_DRIVER_KIND,
-  GROK_DRIVER_KIND,
 ]);
 
 /**
@@ -52,8 +50,7 @@ export const SELF_OPENING_SIGN_IN_DRIVERS: ReadonlySet<string> = new Set([
 
 /** What a driver's browser sign-in is called where a command would be shown. */
 export function browserSignInLabel(driver: string): string {
-  if (driver === CURSOR_DRIVER_KIND) return "Sign in with Cursor";
-  if (driver === GROK_DRIVER_KIND) return "Sign in with Grok";
+  if (driver === CURSOR_DRIVER_KIND) return "Sign in with Grok Build";
   return "Sign in with Google";
 }
 
@@ -347,13 +344,6 @@ export function buildProviderSignOutCommand(input: {
       args: ["auth", "logout"],
       env: claudeAuthEnvironment(input),
     };
-  }
-  // An extra Grok account's folder is its GROK_HOME (`shadowHomePath` here).
-  if (input.driver === GROK_DRIVER_KIND) {
-    const grokHome = input.shadowHomePath?.trim();
-    return grokHome
-      ? { file: binaryPath || "grok", args: ["logout"], env: { GROK_HOME: grokHome } }
-      : null;
   }
   return null;
 }

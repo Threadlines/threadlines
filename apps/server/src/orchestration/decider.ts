@@ -4139,12 +4139,13 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
                     threadId: command.threadId,
                     status: "starting",
                     providerName: priorSession?.providerName ?? null,
-                    // After a handover, the incoming agent's own last provider:
-                    // the reactor compares the requested one against it to
-                    // detect a provider switch.
+                    // Preserve the outgoing instance when priorSession is absent on a thread with
+                    // prior history (or a slot handover) so ProviderCommandReactor detects a
+                    // cross-provider switch (such as handing off a historical retired Grok thread
+                    // with session === null) and carries the transcript recap forward.
                     providerInstanceId:
                       priorSession?.providerInstanceId ??
-                      (handsOverSlot
+                      (handsOverSlot || targetThread.messages.length > 0
                         ? (participant?.modelSelection.instanceId ??
                           targetThread.modelSelection.instanceId)
                         : requestedModelSelection.instanceId),

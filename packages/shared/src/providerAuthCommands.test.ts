@@ -60,7 +60,8 @@ describe("buildProviderAuthCommand", () => {
       }),
     ).toBeNull();
     expect(BROWSER_SIGN_IN_DRIVERS.has("cursor")).toBe(true);
-    expect(browserSignInLabel("cursor")).toBe("Sign in with Cursor");
+    expect(BROWSER_SIGN_IN_DRIVERS.has("grok")).toBe(false);
+    expect(browserSignInLabel("cursor")).toBe("Sign in with Grok Build");
     expect(
       buildProviderAuthCommand({
         driver: "fx",

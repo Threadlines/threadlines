@@ -17,6 +17,7 @@ import type {
   OrchestrationSideTurn,
   OrchestrationThreadActivity,
   OrchestrationThreadParticipant,
+  ProviderInstanceId,
   ProviderOptionSelection,
   RoomAgentInviteBilling,
   RoomAgentRequestId,
@@ -48,6 +49,7 @@ import { getProviderModelCapabilities } from "./providerModels";
 import type { ChatMessage } from "./types";
 
 export interface RoomThreadLike {
+  readonly modelSelection?: ModelSelection | undefined;
   readonly participants?: ReadonlyArray<OrchestrationThreadParticipant> | undefined;
   readonly mainParticipantId?: ThreadParticipantId | undefined;
   readonly session?: { readonly participantId?: ThreadParticipantId | null | undefined } | null;
@@ -74,28 +76,67 @@ export function hasRoomHistory(thread: RoomThreadLike | null | undefined): boole
   return thread != null && isRoomThread(participantsOf(thread));
 }
 
+export interface ResolveRoomRecipientOptions {
+  /**
+   * Returns true for retired or unavailable provider instances so room
+   * addressing skips them in favor of a live participant.
+   */
+  readonly isUnavailableInstanceId?: ((instanceId: ProviderInstanceId) => boolean) | undefined;
+  /**
+   * The composer's current selection for the thread's own agent, when it has
+   * already been moved off a retired/unavailable provider before sending.
+   */
+  readonly ownModelSelection?: Pick<ModelSelection, "instanceId"> | null | undefined;
+}
+
 /**
  * The agent the composer sends to: the user's explicit choice while that
  * agent is still in the thread, otherwise the agent that worked last.
+ * Skips retired/unavailable participants when a live agent is available.
  */
 export function resolveRoomRecipient(
   thread: RoomThreadLike,
   chosen: ThreadParticipantId | null | undefined,
+  options?: ResolveRoomRecipientOptions,
 ): ThreadParticipantId | null {
   const participants = thread.participants ?? [];
-  const present = new Set(activeParticipants({ participants }).map((entry) => entry.id));
+  const isUnavailable = options?.isUnavailableInstanceId;
+  const active = activeParticipants({ participants });
+  const callableActive = isUnavailable
+    ? active.filter((entry) => !isUnavailable(entry.modelSelection.instanceId))
+    : active;
+  const present = new Set(callableActive.map((entry) => entry.id));
+  const effectiveOwnSelection = options?.ownModelSelection ?? thread.modelSelection;
+  const ownCallable =
+    !isUnavailable ||
+    effectiveOwnSelection === undefined ||
+    !isUnavailable(effectiveOwnSelection.instanceId);
   const mainId = resolveMainParticipantId({
     participants,
     mainParticipantId: thread.mainParticipantId,
   });
+  const firstCallableParticipantId = callableActive[0]?.id ?? null;
+  const fallbackId =
+    mainId === null
+      ? ownCallable
+        ? null
+        : firstCallableParticipantId
+      : present.has(mainId)
+        ? mainId
+        : ownCallable
+          ? null
+          : (firstCallableParticipantId ?? mainId);
+  const canAddress = (id: ThreadParticipantId | null): boolean =>
+    id === null ? ownCallable : present.has(id);
+
   if (chosen !== undefined) {
-    return chosen === null || present.has(chosen) ? chosen : mainId;
+    return canAddress(chosen) ? chosen : fallbackId;
   }
   if (thread.session != null) {
     const holder = thread.session.participantId ?? null;
-    return holder === null || present.has(holder) ? holder : mainId;
+    return canAddress(holder) ? holder : fallbackId;
   }
-  return mainId;
+  return fallbackId;
 }
 
 interface RoomRecipientState {
@@ -670,6 +711,8 @@ export function resolveRoomSend(input: {
   readonly enabled: boolean;
   readonly thread: RoomThreadLike;
   readonly threadRef: ScopedThreadRef;
+  readonly isUnavailableInstanceId?: ((instanceId: ProviderInstanceId) => boolean) | undefined;
+  readonly ownModelSelection?: Pick<ModelSelection, "instanceId"> | null | undefined;
 }): {
   readonly active: boolean;
   readonly recipient: OrchestrationThreadParticipant | null;
@@ -678,7 +721,10 @@ export function resolveRoomSend(input: {
   if (!input.enabled || !isRoom(input.thread)) {
     return { active: false, recipient: null, modelSelection: null };
   }
-  const chosenId = resolveRoomRecipient(input.thread, chosenRoomRecipient(input.threadRef));
+  const chosenId = resolveRoomRecipient(input.thread, chosenRoomRecipient(input.threadRef), {
+    isUnavailableInstanceId: input.isUnavailableInstanceId,
+    ownModelSelection: input.ownModelSelection,
+  });
   const recipient =
     (input.thread.participants ?? []).find((entry) => entry.id === chosenId) ?? null;
   return {
@@ -690,17 +736,13 @@ export function resolveRoomSend(input: {
 
 /**
  * Whether an agent can answer on the side: in a locked-down, read-only
- * runtime (docs/design/rooms-slice-2.md). Codex and Claude always can; Grok
- * can where the thread's computer says so (`grokAnswersOnTheSide`, macOS
- * only). The server refuses the rest; this keeps the composer from offering it.
+ * runtime (docs/design/rooms-slice-2.md). Codex and Claude can; the server
+ * refuses the rest, so this keeps the composer from offering it.
  */
 export const canAnswerOnTheSide = (
   driverKind: string | undefined,
-  grokAnswersOnTheSide: boolean,
-): boolean =>
-  driverKind === "codex" ||
-  driverKind === "claudeAgent" ||
-  (driverKind === "grok" && grokAnswersOnTheSide);
+  _grokAnswersOnTheSide?: boolean,
+): boolean => driverKind === "codex" || driverKind === "claudeAgent";
 
 /**
  * How a message goes out in a room. "direct": to the agent at work (a steer)

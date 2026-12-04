@@ -290,7 +290,7 @@ async function sdkPayloadIntact(versionDir: string, marker: SdkReceiptMarker): P
 }
 
 export function makeCursorSdkRuntime(options: CursorSdkRuntimeOptions): CursorSdkManagedRuntime {
-  const label = options.label ?? "Cursor SDK";
+  const label = options.label ?? "Grok Build SDK";
   const platform = options.platform ?? process.platform;
   const arch = options.arch ?? process.arch;
   const root = options.toolsDir;
@@ -622,7 +622,7 @@ export function cursorSdkManagedRuntime(stateDir: string): CursorSdkManagedRunti
   const base = makeCursorSdkRuntime({
     toolsDir,
     nodeToolsDir: nodeDir,
-    label: "Cursor SDK",
+    label: "Grok Build SDK",
     makeNode: nodes.nodeFor,
   });
 
@@ -630,7 +630,7 @@ export function cursorSdkManagedRuntime(stateDir: string): CursorSdkManagedRunti
   // community-agent pruning never deletes the Node.js `@cursor/sdk` runs on.
   const storeForKeep = makeManagedRuntimeStore<SdkReceiptMarker>({
     root: toolsDir,
-    label: "Cursor SDK",
+    label: "Grok Build SDK",
     marker: {
       decode: (raw) => Option.getOrUndefined(decodeSdkReceiptMarker(raw)),
       encode: encodeSdkReceiptMarker,

@@ -113,6 +113,69 @@ describe("rooms", () => {
     expect(roomSlotRole(removedHolder)).toBe("Reviewer");
   });
 
+  it("skips retired or unavailable room participants when a live agent is present", () => {
+    const grokParticipantId = ThreadParticipantId.make("agent-grok");
+    const grokParticipant = {
+      id: grokParticipantId,
+      handle: "grok",
+      modelSelection: { instanceId: ProviderInstanceId.make("grok"), model: "grok-4" },
+      joinedAt: "2026-01-01T00:00:00.000Z",
+      leftAt: null,
+    };
+    const isUnavailableInstanceId = (instanceId: ProviderInstanceId) =>
+      String(instanceId) === "grok";
+
+    // Retired participant held the last session -> falls back to live own agent.
+    const retiredParticipantRoom = {
+      modelSelection: { instanceId: ProviderInstanceId.make("claudeAgent"), model: "opus-9" },
+      participants: [grokParticipant],
+      session: { participantId: grokParticipantId },
+    };
+    expect(
+      resolveRoomRecipient(retiredParticipantRoom, undefined, { isUnavailableInstanceId }),
+    ).toBeNull();
+    expect(
+      resolveRoomRecipient(retiredParticipantRoom, grokParticipantId, { isUnavailableInstanceId }),
+    ).toBeNull();
+
+    // Retired own agent with live added participant -> addresses the live participant.
+    const retiredOwnAgentRoom = {
+      modelSelection: { instanceId: ProviderInstanceId.make("grok"), model: "grok-4" },
+      participants: [astra],
+      session: { participantId: null },
+    };
+    expect(resolveRoomRecipient(retiredOwnAgentRoom, undefined, { isUnavailableInstanceId })).toBe(
+      astraId,
+    );
+    expect(resolveRoomRecipient(retiredOwnAgentRoom, null, { isUnavailableInstanceId })).toBe(
+      astraId,
+    );
+
+    // Once the composer moves the thread's own agent onto Grok Build ("cursor"),
+    // the own agent becomes addressable again even before the saved thread updates.
+    expect(
+      resolveRoomRecipient(retiredOwnAgentRoom, null, {
+        isUnavailableInstanceId,
+        ownModelSelection: { instanceId: ProviderInstanceId.make("cursor") },
+      }),
+    ).toBeNull();
+
+    // Even when mainParticipantId was a dead retired Grok guest, moving the own
+    // agent onto Grok Build falls back to the own agent (null) instead of the dead guest.
+    const allRetiredRoom = {
+      modelSelection: { instanceId: ProviderInstanceId.make("grok"), model: "grok-4" },
+      participants: [grokParticipant],
+      mainParticipantId: grokParticipantId,
+      session: null,
+    };
+    expect(
+      resolveRoomRecipient(allRetiredRoom, undefined, {
+        isUnavailableInstanceId,
+        ownModelSelection: { instanceId: ProviderInstanceId.make("cursor") },
+      }),
+    ).toBeNull();
+  });
+
   it("keeps a thread plain when an agent was only brought in for one review", () => {
     const guestOnly = {
       modelSelection: { instanceId: ProviderInstanceId.make("claudeAgent"), model: "opus-9" },
@@ -356,9 +419,9 @@ describe("rooms", () => {
     expect(delivery({ waitChosen: true })).toBe("queue");
     // A provider that cannot answer read-only on the side always waits.
     expect(delivery({ recipientDriverKind: "cursor" })).toBe("queue");
-    // Grok asks only where the thread's computer can lock it down.
+    // Retired Grok CLI never answers on the side.
     expect(delivery({ recipientDriverKind: "grok" })).toBe("queue");
-    expect(delivery({ recipientDriverKind: "grok", grokAnswersOnTheSide: true })).toBe("ask");
+    expect(delivery({ recipientDriverKind: "grok", grokAnswersOnTheSide: true })).toBe("queue");
     // The agent at work gets a steer, and an idle room just sends.
     expect(delivery({ holderId: astraId })).toBe("direct");
     expect(delivery({ holderBusy: false })).toBe("direct");

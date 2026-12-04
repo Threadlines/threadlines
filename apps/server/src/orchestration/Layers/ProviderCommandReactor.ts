@@ -1775,41 +1775,85 @@ const make = Effect.gen(function* () {
           baseModelSelection.instanceId);
     const desiredModelSelection = requestedModelSelection ?? baseModelSelection;
     const desiredInstanceId = desiredModelSelection.instanceId;
-    const unknownCurrentInstanceError = () =>
-      new ProviderAdapterRequestError({
-        provider: providerErrorLabelFromInstanceHint({
-          instanceId: String(currentInstanceId),
-          modelSelectionInstanceId: String(baseModelSelection.instanceId),
-          sessionProvider: projectedSession?.providerName ?? undefined,
-        }),
+    const lookupSnapshotDriver = (instanceId: ProviderInstanceId) =>
+      Option.isSome(providerRegistry)
+        ? providerRegistry.value.getProviders.pipe(
+            Effect.map((list) => {
+              const found = list.find((candidate) => candidate.instanceId === instanceId);
+              return found ? String(found.driver) : undefined;
+            }),
+            Effect.orElseSucceed(() => undefined),
+          )
+        : Effect.succeed(undefined);
+    const isRetiredGrokHint = (
+      instanceId: string,
+      providerName?: string | null,
+      snapshotDriver?: string,
+    ) =>
+      snapshotDriver === "grok" ||
+      providerName === "grok" ||
+      instanceId === "grok" ||
+      instanceId.startsWith("grok_");
+    const unknownCurrentInstanceError = (snapshotDriver?: string) => {
+      const retiredGrok = isRetiredGrokHint(
+        String(currentInstanceId),
+        projectedSession?.providerName,
+        snapshotDriver,
+      );
+      return new ProviderAdapterRequestError({
+        provider: retiredGrok
+          ? ProviderDriverKind.make("grok")
+          : providerErrorLabelFromInstanceHint({
+              instanceId: String(currentInstanceId),
+              modelSelectionInstanceId: String(baseModelSelection.instanceId),
+              sessionProvider: projectedSession?.providerName ?? undefined,
+            }),
         method: "thread.turn.start",
-        detail: `Thread '${threadId}' references unknown provider instance '${currentInstanceId}'. The instance is not configured in this build.`,
+        detail: retiredGrok
+          ? "Grok CLI has been retired. Switch this thread to Grok Build or another agent to continue."
+          : `Thread '${threadId}' references unknown provider instance '${currentInstanceId}'. The instance is not configured in this build.`,
       });
+    };
     // The instance the thread is on can be gone (an account was removed).
     // That only strands the thread when nothing else was asked for: the
     // thread's own agent can still move to another instance, below.
     const currentInfo = Option.getOrUndefined(
       yield* providerService.getInstanceInfo(currentInstanceId).pipe(Effect.option),
     );
+    const currentSnapshotDriver =
+      currentInfo === undefined ? yield* lookupSnapshotDriver(currentInstanceId) : undefined;
     const replacementRequested =
       requestedModelSelection !== undefined &&
       requestedModelSelection.instanceId !== currentInstanceId;
     if (currentInfo === undefined && (participantId !== null || !replacementRequested)) {
-      return yield* unknownCurrentInstanceError();
+      return yield* unknownCurrentInstanceError(currentSnapshotDriver);
     }
-    const desiredInfo = yield* providerService.getInstanceInfo(desiredInstanceId).pipe(
-      Effect.mapError(() =>
-        currentInfo === undefined
-          ? unknownCurrentInstanceError()
-          : new ProviderAdapterRequestError({
-              provider: providerErrorLabelFromInstanceHint({
-                instanceId: String(desiredModelSelection.instanceId),
-              }),
-              method: "thread.turn.start",
-              detail: `Requested provider instance '${desiredInstanceId}' is not configured in this build.`,
+    const desiredInfoOption = yield* providerService
+      .getInstanceInfo(desiredInstanceId)
+      .pipe(Effect.option);
+    if (Option.isNone(desiredInfoOption)) {
+      if (currentInfo === undefined) {
+        return yield* unknownCurrentInstanceError(currentSnapshotDriver);
+      }
+      const desiredSnapshotDriver = yield* lookupSnapshotDriver(desiredInstanceId);
+      const retiredDesired = isRetiredGrokHint(
+        String(desiredInstanceId),
+        undefined,
+        desiredSnapshotDriver,
+      );
+      return yield* new ProviderAdapterRequestError({
+        provider: retiredDesired
+          ? ProviderDriverKind.make("grok")
+          : providerErrorLabelFromInstanceHint({
+              instanceId: String(desiredModelSelection.instanceId),
             }),
-      ),
-    );
+        method: "thread.turn.start",
+        detail: retiredDesired
+          ? "Grok CLI has been retired. Switch this thread to Grok Build or another agent to continue."
+          : `Requested provider instance '${desiredInstanceId}' is not configured in this build.`,
+      });
+    }
+    const desiredInfo = desiredInfoOption.value;
     const desiredDriverKind = desiredInfo.driverKind;
     if (!isProviderDriverKind(desiredDriverKind)) {
       return yield* new ProviderAdapterRequestError({
@@ -2181,7 +2225,15 @@ const make = Effect.gen(function* () {
       const fromDriverKind =
         currentInfo?.driverKind ??
         activeSession?.provider ??
-        (isProviderDriverKind(projectedProviderName) ? projectedProviderName : desiredDriverKind);
+        (isProviderDriverKind(projectedProviderName)
+          ? projectedProviderName
+          : isRetiredGrokHint(
+                String(currentInstanceId),
+                projectedProviderName,
+                currentSnapshotDriver,
+              )
+            ? ProviderDriverKind.make("grok")
+            : desiredDriverKind);
       const contextSeed = yield* seedBuilder
         .build({
           threadId,

@@ -76,7 +76,7 @@ export type CursorDriverEnv =
   | ServerConfig;
 
 const PRESENTATION: ServerProviderPresentation = {
-  displayName: "Cursor",
+  displayName: "Grok Build",
   showInteractionModeToggle: true,
   supportedRuntimeModes: ["auto", "full-access"],
 };
@@ -169,7 +169,7 @@ export const CursorDriver: ProviderDriver<CursorSettings, CursorDriverEnv> = {
       ): ProviderMaintenanceCommandAction | null =>
         runtime
           ? {
-              command: `${verb} Cursor SDK (Threadlines installs @cursor/sdk from npm)`,
+              command: `${verb} Grok Build SDK (Threadlines installs @cursor/sdk from npm)`,
               executable: "threadlines",
               args: [],
               lockKey: CURSOR_SDK_UPDATE_LOCK,
@@ -184,7 +184,7 @@ export const CursorDriver: ProviderDriver<CursorSettings, CursorDriverEnv> = {
                   .pipe(Effect.mapError((error) => ({ message: error.message })));
                 // Restart any live worker so it acquires the newly activated version.
                 yield* worker.restart;
-                return { output: `Cursor SDK ${installedVersion} is installed.` };
+                return { output: `Grok Build SDK ${installedVersion} is installed.` };
               }).pipe(Effect.provideService(HttpClient.HttpClient, httpClient)),
             }
           : null;
@@ -237,7 +237,7 @@ export const CursorDriver: ProviderDriver<CursorSettings, CursorDriverEnv> = {
                   version: null,
                   status: "warning",
                   auth: { status: "unknown" },
-                  message: "Cursor is disabled in Settings.",
+                  message: "Grok Build is disabled in Settings.",
                 },
               }),
             );
@@ -256,7 +256,7 @@ export const CursorDriver: ProviderDriver<CursorSettings, CursorDriverEnv> = {
                 status: "warning",
                 statusReason: "provider_probe_pending",
                 auth: { status: "unknown" },
-                message: "Checking Cursor status…",
+                message: "Checking Grok Build status…",
               },
             }),
           );
@@ -279,7 +279,7 @@ export const CursorDriver: ProviderDriver<CursorSettings, CursorDriverEnv> = {
                 version: null,
                 status: "warning",
                 auth: { status: "unknown" },
-                message: "Cursor is disabled in Settings.",
+                message: "Grok Build is disabled in Settings.",
               },
             }),
           );
@@ -299,7 +299,7 @@ export const CursorDriver: ProviderDriver<CursorSettings, CursorDriverEnv> = {
                 version: null,
                 status: "error",
                 auth: { status: "unknown" },
-                message: `Cursor SDK is not available on this platform (${process.platform}/${process.arch}).`,
+                message: `Grok Build SDK is not available on this platform (${process.platform}/${process.arch}).`,
               },
             }),
           );
@@ -323,7 +323,7 @@ export const CursorDriver: ProviderDriver<CursorSettings, CursorDriverEnv> = {
                 version: null,
                 status: "error",
                 auth: { status: "unknown" },
-                message: "Cursor SDK is not installed. Click Install to set it up.",
+                message: "Grok Build SDK is not installed. Click Install to set it up.",
               },
             }),
           );

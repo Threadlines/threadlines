@@ -37,6 +37,7 @@ import {
   roomModelName,
   useRoomRecipientStore,
 } from "../../rooms";
+import { isUnavailableOrRetiredInstanceId } from "../../retiredProviders";
 import {
   changeRoomAgentModel,
   makeRoomAgentMain,
@@ -204,7 +205,11 @@ export function useRoomAgents(input: {
     thread.participants,
   ]);
 
-  const recipientId = resolveRoomRecipient(thread, chosen);
+  const recipientId = resolveRoomRecipient(thread, chosen, {
+    isUnavailableInstanceId: (instanceId) =>
+      isUnavailableOrRetiredInstanceId(instanceId, instanceEntries),
+    ownModelSelection: primaryModelSelection,
+  });
   const recipient = rows.find((row) => row.id === recipientId) ?? rows[0]!;
   const choose = (id: ThreadParticipantId | null) =>
     useRoomRecipientStore.getState().choose(threadRef, id);

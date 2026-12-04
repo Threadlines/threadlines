@@ -593,7 +593,7 @@ export const CursorSettings = makeProviderSettingsSchema(
     binaryPath: makeBinaryPathSetting("cursor-agent", CURSOR_RETIRED_BINARY_NAMES).pipe(
       Schema.annotateKey({
         title: "Binary path",
-        description: "Legacy CLI binary path (unused by the native Cursor SDK driver).",
+        description: "Legacy CLI binary path (unused by the native Grok Build SDK driver).",
         providerSettingsForm: {
           hidden: true,
           placeholder: "cursor-agent",
@@ -606,7 +606,7 @@ export const CursorSettings = makeProviderSettingsSchema(
       Schema.withDecodingDefault(Effect.succeed("")),
       Schema.annotateKey({
         title: "API endpoint",
-        description: "Override the Cursor API endpoint for this instance.",
+        description: "Override the Grok Build API endpoint for this instance.",
         providerSettingsForm: {
           placeholder: "https://...",
           clearWhenEmpty: "omit",
@@ -617,7 +617,7 @@ export const CursorSettings = makeProviderSettingsSchema(
       Schema.withDecodingDefault(Effect.succeed("")),
       Schema.annotateKey({
         title: "Team ID",
-        description: "Optional numeric team ID for multi-team Cursor accounts.",
+        description: "Optional numeric team ID for multi-team Grok Build accounts.",
         providerSettingsForm: {
           placeholder: "12345",
           clearWhenEmpty: "omit",
