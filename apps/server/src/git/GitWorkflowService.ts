@@ -119,10 +119,20 @@ export interface GitWorkflowServiceShape {
     input: GitPreparePullRequestThreadInput,
   ) => Effect.Effect<GitPreparePullRequestThreadResult, GitManagerServiceError>;
   readonly listRefs: (input: VcsListRefsInput) => Effect.Effect<VcsListRefsResult, GitCommandError>;
+  /** See GitVcsDriverShape.branchExists. False for a non-repository cwd. */
+  readonly branchExists: (input: {
+    readonly cwd: string;
+    readonly branchName: string;
+  }) => Effect.Effect<boolean, GitCommandError>;
   /** See GitVcsDriverShape.listWorktrees. Empty for a non-repository cwd. */
   readonly listWorktrees: (input: {
     readonly cwd: string;
   }) => Effect.Effect<ReadonlyArray<GitWorktreeEntry>, GitCommandError>;
+  /** See GitVcsDriverShape.findWorktreeByBranch. Null for a non-repository cwd. */
+  readonly findWorktreeByBranch: (input: {
+    readonly cwd: string;
+    readonly branchName: string;
+  }) => Effect.Effect<GitWorktreeEntry | null, GitCommandError>;
   /** See GitVcsDriverShape.listWorktreeStatuses. Empty for a non-repository cwd. */
   readonly listWorktreeStatuses: (
     input: VcsListWorktreesInput,
@@ -494,6 +504,18 @@ export const make = Effect.fn("makeGitWorkflowService")(function* () {
           isGitRepository
             ? git.listWorktrees(input)
             : Effect.succeed<ReadonlyArray<GitWorktreeEntry>>([]),
+        ),
+      ),
+    findWorktreeByBranch: (input) =>
+      detectGitRepositoryForCommand("GitWorkflowService.findWorktreeByBranch", input.cwd).pipe(
+        Effect.flatMap((isGitRepository) =>
+          isGitRepository ? git.findWorktreeByBranch(input) : Effect.succeed(null),
+        ),
+      ),
+    branchExists: (input) =>
+      detectGitRepositoryForCommand("GitWorkflowService.branchExists", input.cwd).pipe(
+        Effect.flatMap((isGitRepository) =>
+          isGitRepository ? git.branchExists(input) : Effect.succeed(false),
         ),
       ),
     listWorktreeStatuses: (input) =>

@@ -263,10 +263,11 @@ const make = Effect.gen(function* () {
   const ensureWorktree = (worktree: NonNullable<SetupPlan["worktree"]>) =>
     Effect.gen(function* () {
       const cwd = worktree.projectCwd;
-      const existing = (yield* gitWorkflow.listWorktrees({ cwd })).find(
-        (entry) => entry.branch === worktree.branch,
-      );
-      if (existing !== undefined) {
+      const existing = yield* gitWorkflow.findWorktreeByBranch({
+        cwd,
+        branchName: worktree.branch,
+      });
+      if (existing !== null) {
         if (existing.lockReason === undefined) {
           return {
             path: existing.path,
@@ -283,10 +284,10 @@ const make = Effect.gen(function* () {
         }
         yield* gitWorkflow.removeWorktree({ cwd, path: existing.path, force: true, unlock: true });
       }
-      const refs = yield* gitWorkflow.listRefs({ cwd, query: worktree.branch, refresh: true });
-      const branchExists = refs.refs.some(
-        (ref) => ref.name === worktree.branch && ref.isRemote !== true,
-      );
+      const branchExists = yield* gitWorkflow.branchExists({
+        cwd,
+        branchName: worktree.branch,
+      });
       const created = branchExists
         ? yield* gitWorkflow.createWorktree({
             cwd,

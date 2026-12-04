@@ -148,4 +148,97 @@ describe("makeGitFastRefs", () => {
         }
       }).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  it.effect(
+    "checks branch absence, worktree HEAD absence, and worktree HEAD verification conservatively",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const root = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "git-fast-refs-branch-wt-",
+        });
+        const repo = path.join(root, "repo");
+        const worktree = path.join(root, "wt");
+        yield* fileSystem.makeDirectory(repo, { recursive: true });
+
+        const run = (cwd: string, args: ReadonlyArray<string>) =>
+          execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+
+        run(repo, ["init", "-q"]);
+        run(repo, ["config", "user.email", "test@test.com"]);
+        run(repo, ["config", "user.name", "Test"]);
+        yield* fileSystem.writeFileString(path.join(repo, "file.txt"), "v1\n");
+        run(repo, ["add", "."]);
+        run(repo, ["commit", "-qm", "initial"]);
+        const mainBranch = run(repo, ["symbolic-ref", "--short", "HEAD"]);
+        run(repo, ["worktree", "add", "-q", "-b", "threadlines/wt-1", worktree, "HEAD"]);
+
+        const fastRefs = yield* makeGitFastRefs;
+
+        // Branch absence: missing returns true; existing loose, packed, or symbolic returns false.
+        expect(yield* fastRefs.branchNotPresentFast(repo, "threadlines/missing")).toBe(true);
+        expect(yield* fastRefs.branchNotPresentFast(repo, "threadlines/wt-1")).toBe(false);
+        run(repo, ["branch", "threadlines/packed-branch", "HEAD"]);
+        run(repo, ["pack-refs", "--all"]);
+        expect(yield* fastRefs.branchNotPresentFast(repo, "threadlines/packed-branch")).toBe(false);
+        expect(yield* fastRefs.branchNotPresentFast(repo, "threadlines/still-missing")).toBe(true);
+
+        // Symbolic ref alias must NOT be treated as absent or verified as a direct branch.
+        run(repo, ["symbolic-ref", "refs/heads/threadlines/alias", `refs/heads/${mainBranch}`]);
+        expect(yield* fastRefs.branchNotPresentFast(repo, "threadlines/alias")).toBe(false);
+
+        // Worktree branch scan: absent returns true; active branch returns false.
+        expect(yield* fastRefs.noWorktreeOnBranchFast(repo, "threadlines/missing")).toBe(true);
+        expect(yield* fastRefs.noWorktreeOnBranchFast(repo, "threadlines/wt-1")).toBe(false);
+        expect(yield* fastRefs.noWorktreeOnBranchFast(repo, mainBranch)).toBe(false);
+
+        // Worktree HEAD verification: direct loose non-symbolic branch returns true; wrong branch false.
+        // Recreate a fresh loose branch ref after pack-refs so the loose ref exists.
+        const worktree2 = path.join(root, "wt2");
+        run(repo, ["worktree", "add", "-q", "-b", "threadlines/wt-2", worktree2, "HEAD"]);
+        expect(yield* fastRefs.verifyWorktreeHeadBranchFast(worktree2, "threadlines/wt-2")).toBe(
+          true,
+        );
+        expect(yield* fastRefs.verifyWorktreeHeadBranchFast(worktree2, "threadlines/other")).toBe(
+          false,
+        );
+
+        // Pointing HEAD at a symbolic branch alias must fail fast verification and force
+        // `noWorktreeOnBranchFast` to fall back conservatively to Git.
+        const wt2Dirs = yield* fastRefs.resolveGitDirsFast(worktree2);
+        expect(wt2Dirs).not.toBeNull();
+        yield* fileSystem.writeFileString(
+          path.join(wt2Dirs!.gitDir, "HEAD"),
+          "ref: refs/heads/threadlines/alias\n",
+        );
+        expect(yield* fastRefs.verifyWorktreeHeadBranchFast(worktree2, "threadlines/alias")).toBe(
+          false,
+        );
+        expect(yield* fastRefs.noWorktreeOnBranchFast(repo, "threadlines/missing")).toBe(false);
+
+        // Trailing Unicode whitespace (U+00A0) in HEAD must not be stripped into a different ref.
+        yield* fileSystem.writeFileString(
+          path.join(wt2Dirs!.gitDir, "HEAD"),
+          "ref: refs/heads/threadlines/wt-2\u00A0\n",
+        );
+        expect(yield* fastRefs.noWorktreeOnBranchFast(repo, "threadlines/missing")).toBe(false);
+        expect(yield* fastRefs.verifyWorktreeHeadBranchFast(worktree2, "threadlines/wt-2")).toBe(
+          false,
+        );
+
+        // Restore wt2 HEAD and verify legacy symlink HEAD also forces conservative fallback.
+        if (process.platform !== "win32") {
+          const wt2HeadPath = path.join(wt2Dirs!.gitDir, "HEAD");
+          yield* fileSystem.remove(wt2HeadPath);
+          yield* fileSystem.symlink(
+            path.join(wt2Dirs!.gitCommonDir, "refs", "heads", "threadlines", "wt-2"),
+            wt2HeadPath,
+          );
+          expect(yield* fastRefs.noWorktreeOnBranchFast(repo, "threadlines/missing")).toBe(false);
+          expect(yield* fastRefs.verifyWorktreeHeadBranchFast(worktree2, "threadlines/wt-2")).toBe(
+            false,
+          );
+        }
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
 });

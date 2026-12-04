@@ -304,6 +304,15 @@ export interface GitVcsDriverShape {
   readonly readConfigSnapshot: (cwd: string) => Effect.Effect<GitConfigSnapshot, GitCommandError>;
   readonly listRefs: (input: VcsListRefsInput) => Effect.Effect<VcsListRefsResult, GitCommandError>;
   /**
+   * True when `refs/heads/<branchName>` exists as an exact, non-symbolic local
+   * branch (matching `listRefs`'s local-branch predicate without enumerating
+   * every ref or triggering a background remote fetch).
+   */
+  readonly branchExists: (input: {
+    readonly cwd: string;
+    readonly branchName: string;
+  }) => Effect.Effect<boolean, GitCommandError>;
+  /**
    * Enumerate the repository's checkouts. Returns an empty list when `cwd` is
    * not a git repository rather than failing, so best-effort callers do not
    * need their own guard.
@@ -311,6 +320,14 @@ export interface GitVcsDriverShape {
   readonly listWorktrees: (input: {
     readonly cwd: string;
   }) => Effect.Effect<ReadonlyArray<GitWorktreeEntry>, GitCommandError>;
+  /**
+   * Look up a single worktree checked out on `branchName`, or `null` when none
+   * matches (including non-repository cwds).
+   */
+  readonly findWorktreeByBranch: (input: {
+    readonly cwd: string;
+    readonly branchName: string;
+  }) => Effect.Effect<GitWorktreeEntry | null, GitCommandError>;
   /**
    * The same enumeration plus the state a cleanup decision needs: uncommitted
    * changes and commits the default branch cannot reach. One extra pair of git

@@ -21,6 +21,23 @@ const HEX_OID_PATTERN = /^[0-9a-f]{40,64}$/i;
 const SAFE_CHECKPOINT_REF_PATTERN = new RegExp(
   `^${CHECKPOINT_REFS_PREFIX.replaceAll("/", "\\/")}\\/[A-Za-z0-9._/-]+$`,
 );
+const SAFE_BRANCH_SEGMENT_PATTERN = /^[A-Za-z0-9._-]+$/;
+const stripLineEnding = (value: string): string => value.replace(/\r?\n$/u, "");
+
+const isSafeBranchName = (branchName: string): boolean => {
+  if (branchName.length === 0 || branchName.startsWith("/") || branchName.endsWith("/")) {
+    return false;
+  }
+  const segments = branchName.split("/");
+  return segments.every(
+    (segment) =>
+      segment.length > 0 &&
+      segment !== "." &&
+      segment !== ".." &&
+      !segment.includes("..") &&
+      SAFE_BRANCH_SEGMENT_PATTERN.test(segment),
+  );
+};
 const MAX_KNOWN_COMMITS = 1_024;
 const MAX_COMMIT_TREES = 512;
 const MAX_PACKED_REFS_CACHE = 32;
@@ -462,6 +479,186 @@ export const makeGitFastRefs = Effect.gen(function* () {
       return tree;
     });
 
+  /**
+   * Returns `true` only when `refs/heads/<branchName>` is proven absent from
+   * both loose refs and `packed-refs` on a standard files-backend repository.
+   * Returns `false` on any positive match (including symbolic refs or
+   * differently-cased loose files on case-insensitive filesystems) or any
+   * non-standard setup so the caller falls back to Git.
+   */
+  const branchNotPresentFast = (cwd: string, branchName: string): Effect.Effect<boolean> =>
+    Effect.gen(function* () {
+      if (!isSafeBranchName(branchName)) {
+        return false;
+      }
+      const dirs = yield* resolveGitDirsFast(cwd);
+      if (dirs === null) {
+        return false;
+      }
+      const loosePath = path.join(dirs.gitCommonDir, "refs", "heads", ...branchName.split("/"));
+      // Check loose ref BEFORE reading `packed-refs`: `git pack-refs` writes the
+      // new `packed-refs` file before unlinking loose refs, so checking loose
+      // first prevents missing a branch that moved from loose to packed mid-call.
+      const looseResult = yield* fileSystem.lstat(loosePath).pipe(
+        Effect.as("present" as const),
+        Effect.catch((error) =>
+          Effect.succeed(
+            error.reason._tag === "NotFound" ? ("missing" as const) : ("error" as const),
+          ),
+        ),
+      );
+      if (looseResult !== "missing") {
+        return false;
+      }
+      const packed = yield* readPackedRefs(dirs.gitCommonDir);
+      if (packed === null) {
+        return false;
+      }
+      return !packed.entries.has(`refs/heads/${branchName}`);
+    });
+
+  /**
+   * Returns `true` only when every worktree `HEAD` in a standard files-backend
+   * repository is a regular file that is either detached or points directly to
+   * a different non-symbolic local branch. Returns `false` on any match,
+   * symlink `HEAD`, symbolic branch alias, or unreadable entry so the caller
+   * falls back to `git worktree list --porcelain`.
+   */
+  const noWorktreeOnBranchFast = (cwd: string, branchName: string): Effect.Effect<boolean> =>
+    Effect.gen(function* () {
+      if (!isSafeBranchName(branchName)) {
+        return false;
+      }
+      const dirs = yield* resolveGitDirsFast(cwd);
+      if (dirs === null) {
+        return false;
+      }
+      const worktreesDir = path.join(dirs.gitCommonDir, "worktrees");
+      const worktreeDirResult = yield* fileSystem.readDirectory(worktreesDir).pipe(
+        Effect.map((entries) => ({ kind: "ok" as const, entries })),
+        Effect.catch((error) =>
+          Effect.succeed(
+            error.reason._tag === "NotFound"
+              ? ({ kind: "ok" as const, entries: [] as ReadonlyArray<string> } as const)
+              : ({ kind: "error" as const } as const),
+          ),
+        ),
+      );
+      if (worktreeDirResult.kind !== "ok") {
+        return false;
+      }
+      const headPaths = [
+        path.join(dirs.gitCommonDir, "HEAD"),
+        ...worktreeDirResult.entries.map((entry) => path.join(worktreesDir, entry, "HEAD")),
+      ];
+      const checks = yield* Effect.forEach(
+        headPaths,
+        (headPath) =>
+          Effect.gen(function* () {
+            const headStat = yield* fileSystem
+              .lstat(headPath)
+              .pipe(Effect.orElseSucceed(() => null));
+            if (headStat === null || headStat.type !== "File") {
+              return false;
+            }
+            const headText = yield* fileSystem
+              .readFileString(headPath)
+              .pipe(Effect.orElseSucceed(() => null));
+            if (headText === null) {
+              return false;
+            }
+            const line = stripLineEnding(headText);
+            if (HEX_OID_PATTERN.test(line)) {
+              return true;
+            }
+            if (!line.startsWith("ref: refs/heads/")) {
+              return false;
+            }
+            const otherBranch = line.slice("ref: refs/heads/".length);
+            if (!isSafeBranchName(otherBranch) || otherBranch === branchName) {
+              return false;
+            }
+            // Confirm `refs/heads/<otherBranch>` is not a symbolic alias (which
+            // could resolve to `refs/heads/<branchName>`). Packed refs never
+            // store symbolic refs, so a missing loose file is safe.
+            const otherRefPath = path.join(
+              dirs.gitCommonDir,
+              "refs",
+              "heads",
+              ...otherBranch.split("/"),
+            );
+            const refStat = yield* fileSystem.lstat(otherRefPath).pipe(
+              Effect.map((stat) => ({ kind: "present" as const, stat })),
+              Effect.catch((error) =>
+                Effect.succeed(
+                  error.reason._tag === "NotFound"
+                    ? ({ kind: "missing" } as const)
+                    : ({ kind: "error" } as const),
+                ),
+              ),
+            );
+            if (refStat.kind === "missing") {
+              return true;
+            }
+            if (refStat.kind !== "present" || refStat.stat.type !== "File") {
+              return false;
+            }
+            const refText = yield* fileSystem
+              .readFileString(otherRefPath)
+              .pipe(Effect.orElseSucceed(() => null));
+            return refText !== null && HEX_OID_PATTERN.test(stripLineEnding(refText));
+          }),
+        { concurrency: 32 },
+      );
+      return checks.every(Boolean);
+    });
+
+  /**
+   * Returns `true` only when `worktreePath`'s `HEAD` is a regular file pointing
+   * directly to `refs/heads/<targetBranch>` and that loose branch ref is a
+   * regular, exact-cased, non-symbolic commit OID file. Returns `false`
+   * otherwise so the caller falls back to `git symbolic-ref --quiet HEAD`.
+   */
+  const verifyWorktreeHeadBranchFast = (
+    worktreePath: string,
+    targetBranch: string,
+  ): Effect.Effect<boolean> =>
+    Effect.gen(function* () {
+      if (!isSafeBranchName(targetBranch)) {
+        return false;
+      }
+      const dirs = yield* resolveGitDirsFast(worktreePath);
+      if (dirs === null) {
+        return false;
+      }
+      const headPath = path.join(dirs.gitDir, "HEAD");
+      const refPath = path.join(dirs.gitCommonDir, "refs", "heads", ...targetBranch.split("/"));
+      const [headStat, headText, refStat, refText, refRealPath] = yield* Effect.all(
+        [
+          fileSystem.lstat(headPath).pipe(Effect.orElseSucceed(() => null)),
+          fileSystem.readFileString(headPath).pipe(Effect.orElseSucceed(() => null)),
+          fileSystem.lstat(refPath).pipe(Effect.orElseSucceed(() => null)),
+          fileSystem.readFileString(refPath).pipe(Effect.orElseSucceed(() => null)),
+          fileSystem.realPath(refPath).pipe(Effect.orElseSucceed(() => null)),
+        ],
+        { concurrency: "unbounded" },
+      );
+      if (
+        headStat?.type !== "File" ||
+        headText === null ||
+        stripLineEnding(headText) !== `ref: refs/heads/${targetBranch}` ||
+        refStat?.type !== "File" ||
+        refText === null ||
+        !HEX_OID_PATTERN.test(stripLineEnding(refText)) ||
+        refRealPath === null
+      ) {
+        return false;
+      }
+      const normalizedRefReal = refRealPath.replaceAll("\\", "/");
+      const normalizedCommon = dirs.gitCommonDir.replaceAll("\\", "/").replace(/\/+$/u, "");
+      return normalizedRefReal === `${normalizedCommon}/refs/heads/${targetBranch}`;
+    });
+
   return {
     resolveGitDirsFast,
     resolveHeadCommitFast,
@@ -471,5 +668,8 @@ export const makeGitFastRefs = Effect.gen(function* () {
     rememberCommitTree,
     getKnownCommitTree,
     resolveKnownCommitTreeFast,
+    branchNotPresentFast,
+    noWorktreeOnBranchFast,
+    verifyWorktreeHeadBranchFast,
   } as const;
 });

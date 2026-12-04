@@ -219,6 +219,18 @@ const makeWorld = () => {
                 ...(locks.has(entry.path) ? { lockReason: locks.get(entry.path)! } : {}),
               })),
             ),
+          findWorktreeByBranch: ({ branchName }) => {
+            const match = worktrees.find((entry) => entry.branch === branchName);
+            return Effect.succeed(
+              match === undefined
+                ? null
+                : {
+                    ...match,
+                    ...(locks.has(match.path) ? { lockReason: locks.get(match.path)! } : {}),
+                  },
+            );
+          },
+          branchExists: ({ branchName }) => Effect.succeed(branches.has(branchName)),
           listRefs: () =>
             Effect.succeed({
               refs: [...branches].map((name) => ({

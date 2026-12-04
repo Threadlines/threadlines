@@ -247,14 +247,12 @@ const statusTouchesGitattributes = (stdout: string): boolean => {
  * every entry in `git ls-files -v -z` is a plain `H` (no `assume-unchanged` or
  * `skip-worktree` flags).
  */
-const gitIndexSeedEligible = (
+const gitIndexSeedConfigAndFlagsEligible = (
   settings: ReadonlyArray<ConfigEntry>,
   verboseStdout: string | null,
   expectedCount: number,
-  statusStdout: string,
-  hasAnyAttributes: boolean,
 ): boolean => {
-  if (verboseStdout === null || hasAnyAttributes || statusTouchesGitattributes(statusStdout)) {
+  if (verboseStdout === null) {
     return false;
   }
   const autoCrlf = lastValue(settings, "core.autocrlf")?.[1]?.trim().toLowerCase();
@@ -292,6 +290,19 @@ const gitIndexSeedEligible = (
     }
   }
   return true;
+};
+
+const gitIndexSeedEligible = (
+  settings: ReadonlyArray<ConfigEntry>,
+  verboseStdout: string | null,
+  expectedCount: number,
+  statusStdout: string,
+  hasAnyAttributes: boolean,
+): boolean => {
+  if (hasAnyAttributes || statusTouchesGitattributes(statusStdout)) {
+    return false;
+  }
+  return gitIndexSeedConfigAndFlagsEligible(settings, verboseStdout, expectedCount);
 };
 
 /** Parses `git ls-files -s -z`, returning null if any entry is unmerged (stage != 0). */
@@ -1041,13 +1052,32 @@ export const makeScratchIndexes = Effect.gen(function* () {
           const initialDirNames = yield* fileSystem
             .readDirectory(gitDir)
             .pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
+          const isReadableFile = (filePath: string) =>
+            fileSystem.stat(filePath).pipe(
+              Effect.map((stat) => stat.type === "File"),
+              Effect.orElseSucceed(() => false),
+            );
           const candidateName = initialDirNames.find(
             (entry) => entry.startsWith(SCRATCH_INDEX_CACHE_PREFIX) && entry.endsWith(`-${treeId}`),
           );
-          const seededFromGitIndex =
+          const canTryGitIndexSeed =
             candidateName === undefined &&
             initialDirNames.includes("index") &&
             !initialDirNames.some((entry) => entry.startsWith("sharedindex."));
+          // Cold `.git/index` seeding is ineligible whenever any attributes file
+          // exists (`hasAnyAttributes === true`). Check the common root and
+          // `info/attributes` files upfront so we skip copying `.git/index` and
+          // skip running a full `git status` that would be discarded.
+          const hasKnownAttributesFile = canTryGitIndexSeed
+            ? yield* Effect.all(
+                [
+                  isReadableFile(path.join(toplevel, ".gitattributes")),
+                  isReadableFile(path.join(gitCommonDir, "info", "attributes")),
+                ],
+                { concurrency: 2 },
+              ).pipe(Effect.map(([rootAttr, infoAttr]) => rootAttr || infoAttr))
+            : false;
+          const seededFromGitIndex = canTryGitIndexSeed && !hasKnownAttributesFile;
           if (candidateName !== undefined || seededFromGitIndex) {
             const preparedSeed =
               candidateName !== undefined
@@ -1102,54 +1132,109 @@ export const makeScratchIndexes = Effect.gen(function* () {
                       ...(cachedSystemVar ? [path.resolve(input.cwd, cachedSystemVar)] : []),
                     ]
                   : undefined;
-              const wave1 = yield* Effect.all(
-                {
-                  configListing: input.git(["config", "-z", "--list"], baseEnv),
-                  treeData:
-                    cachedTree !== undefined
-                      ? Effect.succeed(cachedTree)
-                      : input
-                          .git(["ls-tree", "-r", "-z", "--full-tree", input.tree], baseEnv, {
-                            maxOutputBytes: LISTING_MAX_OUTPUT_BYTES,
-                          })
-                          .pipe(
-                            Effect.flatMap(completeOutput),
-                            Effect.map((stdout) => parseEntries(stdout, 2)),
-                            Effect.map((entries) => setCachedTreeEntries(treeCacheKey, entries)),
+              const runStatus = () =>
+                input.git(
+                  [
+                    "--no-optional-locks",
+                    "status",
+                    "--porcelain=v1",
+                    "-z",
+                    "--untracked-files=all",
+                    "--ignored=no",
+                    "--ignore-submodules=dirty",
+                  ],
+                  { ...env, GIT_LITERAL_PATHSPECS: "0" },
+                  { maxOutputBytes: LISTING_MAX_OUTPUT_BYTES },
+                );
+              const runPrehashedAttributes = () =>
+                prehashAttrPaths !== undefined
+                  ? Effect.forEach(
+                      prehashAttrPaths,
+                      (file) => hashFile(file).pipe(Effect.map((hash) => [file, hash] as const)),
+                      { concurrency: 32 },
+                    ).pipe(Effect.map((entries) => new Map(entries)))
+                  : Effect.succeed<ReadonlyMap<string, string | null> | undefined>(undefined);
+              const loadTreeData = () =>
+                cachedTree !== undefined
+                  ? Effect.succeed(cachedTree)
+                  : input
+                      .git(["ls-tree", "-r", "-z", "--full-tree", input.tree!], baseEnv, {
+                        maxOutputBytes: LISTING_MAX_OUTPUT_BYTES,
+                      })
+                      .pipe(
+                        Effect.flatMap(completeOutput),
+                        Effect.map((stdout) => parseEntries(stdout, 2)),
+                        Effect.map((entries) => setCachedTreeEntries(treeCacheKey, entries)),
+                      );
+              // On a cold `.git/index` seed, run cheap config, tree, and index
+              // checks before spawning `git status`: on checkouts with nested
+              // `.gitattributes`, `core.autocrlf`, dirty index, or index flags,
+              // skipping `status` avoids hashing the entire checkout twice.
+              const wave1 = seededFromGitIndex
+                ? yield* Effect.gen(function* () {
+                    const preflight = yield* Effect.all(
+                      {
+                        configListing: input.git(["config", "-z", "--list"], baseEnv),
+                        treeData: loadTreeData(),
+                        cachedEntries: listing(["ls-files", "-s", "-z"]).pipe(
+                          Effect.map(parseStageZeroIndexEntries),
+                        ),
+                        verboseFlags: listing(["ls-files", "-v", "-z"]),
+                      },
+                      { concurrency: "unbounded" },
+                    );
+                    preloadedConfigListing = preflight.configListing;
+                    preloadedTreeEntries = preflight.treeData.entries;
+                    preloadedTreeFolders = preflight.treeData.folders;
+                    if (
+                      preflight.configListing.stdoutTruncated === true ||
+                      preflight.cachedEntries === null ||
+                      hasUndecodablePath(preflight.treeData.entries.map((entry) => entry.path)) ||
+                      hasUndecodablePath(preflight.cachedEntries.map((entry) => entry.path)) ||
+                      !entriesMatchTreeExactly(preflight.cachedEntries, preflight.treeData.entries)
+                    ) {
+                      return null;
+                    }
+                    const initialSettings = parseConfigList(preflight.configListing.stdout);
+                    if (
+                      cacheUnsafe(initialSettings, baseEnv) ||
+                      !gitIndexSeedConfigAndFlagsEligible(
+                        initialSettings,
+                        preflight.verboseFlags,
+                        preflight.cachedEntries.length,
+                      ) ||
+                      preflight.treeData.entries.some(
+                        (entry) =>
+                          entry.path === ".gitattributes" || entry.path.endsWith("/.gitattributes"),
+                      )
+                    ) {
+                      return null;
+                    }
+                    const [prehashedAttributes, statusResult] = yield* Effect.all(
+                      [runPrehashedAttributes(), runStatus()],
+                      { concurrency: 2 },
+                    );
+                    return {
+                      ...preflight,
+                      prehashedAttributes,
+                      statusResult,
+                    };
+                  }).pipe(Effect.orElseSucceed(() => null))
+                : yield* Effect.all(
+                    {
+                      configListing: input.git(["config", "-z", "--list"], baseEnv),
+                      treeData: loadTreeData(),
+                      cachedEntries: verifiedParityDigestHit
+                        ? Effect.succeed<ReadonlyArray<IndexEntry> | null>(null)
+                        : listing(["ls-files", "-s", "-z"]).pipe(
+                            Effect.map(parseStageZeroIndexEntries),
                           ),
-                  cachedEntries: verifiedParityDigestHit
-                    ? Effect.succeed<ReadonlyArray<IndexEntry> | null>(null)
-                    : listing(["ls-files", "-s", "-z"]).pipe(
-                        Effect.map(parseStageZeroIndexEntries),
-                      ),
-                  verboseFlags: seededFromGitIndex
-                    ? listing(["ls-files", "-v", "-z"])
-                    : Effect.succeed<string | null>(null),
-                  prehashedAttributes:
-                    prehashAttrPaths !== undefined
-                      ? Effect.forEach(
-                          prehashAttrPaths,
-                          (file) =>
-                            hashFile(file).pipe(Effect.map((hash) => [file, hash] as const)),
-                          { concurrency: 32 },
-                        ).pipe(Effect.map((entries) => new Map(entries)))
-                      : Effect.succeed<ReadonlyMap<string, string | null> | undefined>(undefined),
-                  statusResult: input.git(
-                    [
-                      "--no-optional-locks",
-                      "status",
-                      "--porcelain=v1",
-                      "-z",
-                      "--untracked-files=all",
-                      "--ignored=no",
-                      "--ignore-submodules=dirty",
-                    ],
-                    { ...env, GIT_LITERAL_PATHSPECS: "0" },
-                    { maxOutputBytes: LISTING_MAX_OUTPUT_BYTES },
-                  ),
-                },
-                { concurrency: "unbounded" },
-              ).pipe(Effect.orElseSucceed(() => null));
+                      verboseFlags: Effect.succeed<string | null>(null),
+                      prehashedAttributes: runPrehashedAttributes(),
+                      statusResult: runStatus(),
+                    },
+                    { concurrency: "unbounded" },
+                  ).pipe(Effect.orElseSucceed(() => null));
 
               if (wave1 !== null) {
                 preloadedConfigListing = wave1.configListing;
