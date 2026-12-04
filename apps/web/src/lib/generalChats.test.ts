@@ -14,12 +14,22 @@ describe("generalChats", () => {
     );
   });
 
-  it("falls back to the active environment before the projected system project exists", () => {
+  it("falls back to this computer before the projected system project exists", () => {
     expect(
       resolveGeneralChatsProjectRef({
         generalChatsProject: null,
         activeEnvironmentId: ACTIVE_ENVIRONMENT_ID,
         primaryEnvironmentId: PRIMARY_ENVIRONMENT_ID,
+      }),
+    ).toEqual(scopeProjectRef(PRIMARY_ENVIRONMENT_ID, GENERAL_CHATS_PROJECT_ID));
+  });
+
+  it("falls back to the active computer when there is no computer of its own", () => {
+    expect(
+      resolveGeneralChatsProjectRef({
+        generalChatsProject: null,
+        activeEnvironmentId: ACTIVE_ENVIRONMENT_ID,
+        primaryEnvironmentId: null,
       }),
     ).toEqual(scopeProjectRef(ACTIVE_ENVIRONMENT_ID, GENERAL_CHATS_PROJECT_ID));
   });

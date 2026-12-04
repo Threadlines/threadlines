@@ -336,6 +336,24 @@ describe("new thread defaults on a draft", () => {
     expect(session()?.runtimeMode).toBe("approval-required");
     expect(session()?.interactionMode).toBe("default");
   });
+  it("keeps a moved general chat local, whatever the new computer's Start in says", async () => {
+    const store = useComposerDraftStore.getState();
+    useSavedEnvironmentRuntimeStore.getState().patch(studio, {
+      serverConfig: computerConfig(studio, { defaultThreadEnvMode: "worktree" }),
+    });
+    store.setProjectDraftThreadId(scopeProjectRef(desktop, projectId), draftId, {
+      threadId: ThreadId.make("thread-moved-chat"),
+      envMode: "local",
+    });
+    store.setDraftThreadContext(draftId, { projectRef: scopeProjectRef(studio, projectId) });
+    await applyMovedDraftDefaults(draftId, studio, { generalChat: true });
+    expect(useComposerDraftStore.getState().getDraftSession(draftId)).toMatchObject({
+      branch: null,
+      worktreePath: null,
+      envMode: "local",
+    });
+  });
+
   it("keeps the last used model for a draft written in before the computer's settings came", async () => {
     const store = useComposerDraftStore.getState();
     store.setStickyModelSelection(opus);

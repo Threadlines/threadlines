@@ -4241,8 +4241,42 @@ export function selectWorkspaceProjectsAcrossEnvironments(state: AppState): Proj
   );
 }
 
-/** The hidden system project backing General Chat threads, when the server has created it. */
-export function selectGeneralChatsProjectAcrossEnvironments(state: AppState): Project | null {
+/** One computer's hidden General Chats system project, when its server has created it. */
+export function selectGeneralChatsProjectForEnvironment(
+  state: AppState,
+  environmentId: EnvironmentId | null | undefined,
+): Project | null {
+  if (!environmentId) return null;
+  return (
+    getProjects(selectEnvironmentState(state, environmentId)).find(
+      (project) => project.kind === "general-chat",
+    ) ?? null
+  );
+}
+
+/**
+ * The General Chats project new chats start in. On desktop that is this
+ * computer's (`primaryEnvironmentId`, its own server); while that server is
+ * still loading this returns null, so a linked computer that loads first
+ * doesn't win, and callers use this computer's stable id instead. A linked
+ * computer is used only once this one has loaded without General Chats.
+ * Phone and hosted web have no computer of their own: they prefer the active
+ * computer and otherwise take any connected one, so a paired computer that
+ * is asleep doesn't hold up new chats.
+ */
+export function selectGeneralChatsProjectAcrossEnvironments(
+  state: AppState,
+  primaryEnvironmentId: EnvironmentId | null | undefined,
+): Project | null {
+  const preferredEnvironmentId = primaryEnvironmentId ?? state.activeEnvironmentId;
+  const preferredProject = selectGeneralChatsProjectForEnvironment(state, preferredEnvironmentId);
+  if (preferredProject) return preferredProject;
+  if (
+    primaryEnvironmentId &&
+    !selectEnvironmentState(state, primaryEnvironmentId).bootstrapComplete
+  ) {
+    return null;
+  }
   return (
     selectProjectsAcrossEnvironments(state).find((project) => project.kind === "general-chat") ??
     null

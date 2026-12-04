@@ -220,6 +220,7 @@ import { getModelSelectionBooleanOptionValue } from "@threadlines/shared/model";
 import type { WorkflowRunActions, WorkflowRunViewTab } from "./chat/WorkflowRunCard";
 import { summarizeLiveAgents } from "./chat/agentsPanel.logic";
 import { BranchToolbar } from "./BranchToolbar";
+import { GeneralChatRunsOn } from "./chat/GeneralChatRunsOn";
 import { resolveShortcutCommand, shortcutLabelForCommand } from "../keybindings";
 import { ChevronDownIcon } from "lucide-react";
 import { ComposerFollowUpQueue } from "./chat/ComposerFollowUpQueue";
@@ -1766,10 +1767,15 @@ export default function ChatView(props: ChatViewProps) {
   const projectGroupingSettings = useSettings(selectProjectGroupingSettings);
   const logicalProjectEnvironments = useMemo(() => {
     if (!activeProject) return [];
+    // Each computer's General Chats is its own project; a general chat can
+    // run on any of them.
     const logicalKey = deriveLogicalProjectKeyFromSettings(activeProject, projectGroupingSettings);
-    const memberProjects = allProjects.filter(
-      (p) => deriveLogicalProjectKeyFromSettings(p, projectGroupingSettings) === logicalKey,
-    );
+    const memberProjects =
+      activeProject.kind === "general-chat"
+        ? allProjects.filter((p) => p.kind === "general-chat")
+        : allProjects.filter(
+            (p) => deriveLogicalProjectKeyFromSettings(p, projectGroupingSettings) === logicalKey,
+          );
     const seen = new Set<string>();
     const envs: Array<{
       environmentId: EnvironmentId;
@@ -1811,6 +1817,13 @@ export default function ChatView(props: ChatViewProps) {
     savedEnvironmentRuntimeById,
   ]);
   const hasMultipleEnvironments = logicalProjectEnvironments.length > 1;
+  // A general chat names its computer when there is a choice, or when it is
+  // on a computer other than this one. With one computer there's nothing to say.
+  const showGeneralChatRunsOn =
+    hasMultipleEnvironments ||
+    (primaryEnvironmentId !== null &&
+      activeProject !== undefined &&
+      activeProject.environmentId !== primaryEnvironmentId);
 
   const openPullRequestDialog = useCallback(
     (reference?: string) => {
@@ -3590,9 +3603,18 @@ export default function ChatView(props: ChatViewProps) {
         projectRef: scopeProjectRef(target.environmentId, target.projectId),
       });
       // The move drops the draft's agents: they were the old computer's.
-      void applyMovedDraftDefaults(draftId, target.environmentId);
+      void applyMovedDraftDefaults(draftId, target.environmentId, {
+        generalChat: isGeneralChatThread,
+      });
     },
-    [draftId, envLocked, isSendBusy, logicalProjectEnvironments, setDraftThreadContext],
+    [
+      draftId,
+      envLocked,
+      isGeneralChatThread,
+      isSendBusy,
+      logicalProjectEnvironments,
+      setDraftThreadContext,
+    ],
   );
 
   // A new thread can also go to a computer that hasn't got the project yet:
@@ -9926,7 +9948,16 @@ export default function ChatView(props: ChatViewProps) {
                   </AlertDialog>
                 </div>
               </div>
-              {isGitRepo && (
+              {isGeneralChatThread && showGeneralChatRunsOn ? (
+                <GeneralChatRunsOn
+                  environmentId={activeThread.environmentId}
+                  availableEnvironments={logicalProjectEnvironments}
+                  isDraft={!isServerThread}
+                  envLocked={envLocked || placementBusy}
+                  onEnvironmentChange={onEnvironmentChange}
+                />
+              ) : null}
+              {isGitRepo && !isGeneralChatThread && (
                 <BranchToolbar
                   environmentId={activeThread.environmentId}
                   threadId={activeThread.id}

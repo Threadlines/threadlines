@@ -139,8 +139,10 @@ export function DraftEmptyState({
 }: DraftEmptyStateProps) {
   const { handleNewThread, orderedProjects } = useHandleNewThread();
   const activeEnvironmentId = useStore((state) => state.activeEnvironmentId);
-  const generalChatsProject = useStore(selectGeneralChatsProjectAcrossEnvironments);
   const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const generalChatsProject = useStore((state) =>
+    selectGeneralChatsProjectAcrossEnvironments(state, primaryEnvironmentId),
+  );
   const generalChatsRef = useMemo(
     () =>
       resolveGeneralChatsProjectRef({

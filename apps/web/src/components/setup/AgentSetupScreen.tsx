@@ -39,7 +39,7 @@ import { cn } from "../../lib/utils";
 import { ensureLocalApi } from "../../localApi";
 import { useServerConfig, useServerProviders } from "../../rpc/serverState";
 import {
-  selectGeneralChatsProjectAcrossEnvironments,
+  selectGeneralChatsProjectForEnvironment,
   selectWorkspaceProjectsAcrossEnvironments,
   useStore,
 } from "../../store";
@@ -677,16 +677,18 @@ export function AgentSetupScreen({ routeStep }: { readonly routeStep: SetupStep 
   );
 
   const workspaceProjects = useStore(useShallow(selectWorkspaceProjectsAcrossEnvironments));
-  const generalChatsProject = useStore(selectGeneralChatsProjectAcrossEnvironments);
+  const generalChatsProject = useStore((state) =>
+    selectGeneralChatsProjectForEnvironment(state, environmentId),
+  );
   const environmentProjects = workspaceProjects.filter(
     (project) => project.environmentId === environmentId,
   );
   const generalChatsRef = useMemo(
     () =>
-      generalChatsProject && environmentId && generalChatsProject.environmentId === environmentId
+      generalChatsProject
         ? scopeProjectRef(generalChatsProject.environmentId, generalChatsProject.id)
         : null,
-    [environmentId, generalChatsProject],
+    [generalChatsProject],
   );
   const project =
     (progress.projectId

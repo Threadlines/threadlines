@@ -362,10 +362,16 @@ export function OpenCommandPaletteDialog() {
     [handleNewThread, navigate, threads],
   );
 
+  // Every computer's hidden General Chats project is left out; chats have
+  // their own New general chat and General chats commands.
+  const workspaceProjects = useMemo(
+    () => projects.filter((project) => project.kind !== "general-chat"),
+    [projects],
+  );
   const projectSearchItems = useMemo(
     () =>
       buildProjectActionItems({
-        projects,
+        projects: workspaceProjects,
         valuePrefix: "project",
         icon: (project) => (
           <ProjectFavicon
@@ -377,7 +383,7 @@ export function OpenCommandPaletteDialog() {
         ),
         runProject: openProjectFromSearch,
       }).map((row) => ({ ...row, verb: "Open project" })),
-    [openProjectFromSearch, projects],
+    [openProjectFromSearch, workspaceProjects],
   );
 
   const allThreadItems = useMemo(
@@ -628,11 +634,14 @@ export function OpenCommandPaletteDialog() {
   const projectEntries = useMemo<ReadonlyArray<PlaceSearchEntry<CommandPaletteActionItem>>>(
     () =>
       projectSearchItems.map((row, order) => ({
-        fields: { title: projects[order]?.name ?? "", about: projects[order]?.cwd ?? "" },
+        fields: {
+          title: workspaceProjects[order]?.name ?? "",
+          about: workspaceProjects[order]?.cwd ?? "",
+        },
         order,
         value: row,
       })),
-    [projectSearchItems, projects],
+    [projectSearchItems, workspaceProjects],
   );
   const searching = currentView === null && searchText.length > 0;
   const searchResult = useMemo(
