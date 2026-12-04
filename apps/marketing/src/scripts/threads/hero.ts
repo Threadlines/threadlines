@@ -1,5 +1,5 @@
 /**
- * The hero's nine threads: from each agent's logo, either side of the
+ * The hero's agent threads: from each agent's logo, either side of the
  * headline, through the twist and into the ring on the top edge of the live
  * window, over the thread's name. Each carries a heartbeat; when one arrives,
  * the ring flashes, a ripple runs along the window's edge, the window's
@@ -24,7 +24,6 @@ import {
 import type { Heartbeat } from "./pulses";
 import { createStrings, type StringThread } from "./strings";
 
-const ARRIVAL_PERIOD_MS = 9000;
 const ARRIVAL_GAP_MS = 1000;
 const FIRST_ARRIVAL_MS = 1800;
 const BOTTOM_ANSWER_MS = 380;
@@ -46,6 +45,7 @@ export function startHero(heartbeat: Heartbeat): Hero | null {
   const wrap = win?.parentElement;
   if (!hero || !svg || !win || !wrap) return null;
   const agents = [...hero.querySelectorAll<HTMLAnchorElement>(".nt-agent")];
+  const arrivalPeriodMs = Math.max(1, agents.length) * ARRIVAL_GAP_MS;
   const chipsEls = agents.map((agent) => agent.querySelector<HTMLElement>(".nt-chip")!);
   const h1 = hero.querySelector<HTMLElement>("#hero-title")!;
   const sub = hero.querySelector<HTMLElement>(".hero-sub")!;
@@ -188,7 +188,7 @@ export function startHero(heartbeat: Heartbeat): Hero | null {
           color: threadColor(thread.j),
           space: "hero",
           start: heartbeat.t0 + FIRST_ARRIVAL_MS + thread.j * ARRIVAL_GAP_MS - (L / speed) * 1000,
-          period: ARRIVAL_PERIOD_MS,
+          period: arrivalPeriodMs,
           speed,
           className: "nt-s",
           dataS: thread.j,

@@ -63,7 +63,6 @@ export const PICTURES: ReadonlyArray<Picture> = [
   { name: "onboarding", scene: "still-onboarding", setup: true },
   { name: "setup", scene: "still-setup", setup: true },
   { name: "picker-claude", scene: "still-picker-claude", holdAt: "sol-done", pickerTab: "Claude" },
-  { name: "picker-cursor", scene: "still-picker-cursor", holdAt: "sol-done", pickerTab: "Cursor" },
   { name: "picker-muse", scene: "still-picker-muse", holdAt: "sol-done", pickerTab: "Muse" },
   {
     name: "picker-opencode",
@@ -72,7 +71,7 @@ export const PICTURES: ReadonlyArray<Picture> = [
     pickerTab: "OpenCode",
   },
   { name: "picker-fx", scene: "still-picker-fx", holdAt: "sol-done", pickerTab: "fx" },
-  { name: "picker-grok", scene: "still-picker-grok", holdAt: "sol-done", pickerTab: "Grok" },
+  { name: "picker-grok", scene: "still-picker-grok", holdAt: "sol-done", pickerTab: "Grok Build" },
   { name: "picker-pi", scene: "still-picker-pi", holdAt: "sol-done", pickerTab: "Pi" },
 ];
 

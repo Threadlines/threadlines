@@ -422,7 +422,7 @@ export function startSpine(hero: Hero, heartbeat: Heartbeat): Spine | null {
 
     // Tools: each hangs off the trunk on a short branch.
     toolBranches = [];
-    const tones = [2, 4, 5, 6, 7, 8];
+    const tones = [2, 3, 4, 5, 6, 7];
     [...document.querySelectorAll<HTMLElement>(".nt-in .tool")].forEach((tool, i) => {
       const b = offBox(tool, page!);
       const y = b.t + 27;
@@ -446,7 +446,9 @@ export function startSpine(hero: Hero, heartbeat: Heartbeat): Spine | null {
       ).t;
       const tail = trunkFrom(toolsTop);
       const L = lengthOf(tail);
-      for (let j = 0; j < 9; j++) {
+      const count = hero.colors().length;
+      const period = Math.max(1, count) * 1000;
+      for (let j = 0; j < count; j++) {
         const speed = 330;
         heartbeat.lane({
           parent: trunkPulses,
@@ -454,21 +456,21 @@ export function startSpine(hero: Hero, heartbeat: Heartbeat): Spine | null {
           color: threadColor(j),
           space: "page",
           start: heartbeat.t0 + j * 1000 - (L / speed) * 1000,
-          period: 9000,
+          period,
           speed,
           width: sw + 0.8,
           hooks: [{ at: L - 6, fn: () => ringButton(j) }],
         });
       }
       // The pulse that reached the window carries on down the trunk, fading over a screen or so.
-      for (let j = 0; j < 9; j++) {
+      for (let j = 0; j < count; j++) {
         heartbeat.lane({
           parent: trunkPulses,
           pts: trunkFine,
           color: threadColor(j),
           space: "page",
           start: heartbeat.t0 + 1800 + j * 1000 + 380,
-          period: 9000,
+          period,
           speed: 330,
           fade: [380, phone ? 1100 : 1300],
           width: sw + 0.8,
@@ -693,7 +695,7 @@ function buildFleet(o: {
   };
   agentAt(mac[0] - 40, mac[1] - 46, "/agents/claude-code", 1, mac);
   agentAt(mac[0] + 34, mac[1] - 52, "/agents/codex", 0, mac);
-  agentAt(winP[0] + 42, winP[1] - 40, "/agents/cursor", 3, winP);
+  agentAt(winP[0] + 42, winP[1] - 40, "/agents/grok", 3, winP);
   let pcRing: SVGCircleElement | null = null;
   const computer = (p: Pt, laptop: boolean, name: string, sub: string) => {
     const g = mk("g", { transform: `translate(${f(p[0])} ${f(p[1])})` }, svg);

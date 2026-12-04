@@ -19,7 +19,7 @@ You can also set `CURSOR_API_KEY` or `GROK_BUILD_API_KEY` in the provider's envi
 
 ## Capabilities
 
-- **Access levels.** `Auto` asks before risky actions and `Full access` approves tools automatically.
+- **Access levels.** `Auto` enables automatic review for risky actions (sandboxed on macOS and Linux) and `Full access` disables review and the sandbox.
 - **Plan mode.** The Build/Plan toggle switches between build and plan mode.
 - **Goals.** Grok Build uses Threadlines' managed goal loop.
 - **Revert and fork.** Reverting restores files and rewinds the stored session checkpoints; forking carries context into the new thread.

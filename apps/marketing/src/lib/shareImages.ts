@@ -40,7 +40,7 @@ const NUMBER_WORDS = [
   "eleven",
   "twelve",
 ];
-/** The agent count as a word ("nine"), so the cards' words stay true as agents are added. */
+/** The agent count as a word ("eight"), so the cards' words stay true as agents change. */
 const AGENT_COUNT = NUMBER_WORDS[AGENTS.length] ?? String(AGENTS.length);
 
 export const MAIN_SHARE_CARD: ShareCard = {

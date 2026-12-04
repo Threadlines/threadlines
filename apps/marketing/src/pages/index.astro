@@ -233,7 +233,7 @@ const linuxIcon = `<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="tru
 
 <Layout
   title="Threadlines ADE: desktop app for Claude Code, Codex and more"
-  description="A free, open-source ADE for Claude Code, Codex, OpenCode, Cursor and more. Put several agents in one thread, with pull requests, a browser and Git in view."
+  description="A free, open-source ADE for Claude Code, Codex, OpenCode, Grok Build and more. Put several agents in one thread, with pull requests, a browser and Git in view."
   canonicalPath="/"
   structuredData={[appStructuredData]}
 >
@@ -244,7 +244,7 @@ const linuxIcon = `<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="tru
   </Fragment>
 
   <section class="hero nt-hero" aria-labelledby="hero-title">
-    <!-- The nine threads: drawn by the inline script at the end of this section. -->
+    <!-- The agent threads: drawn by the inline script at the end of this section. -->
     <svg class="nt-hero-art" aria-hidden="true"></svg>
     <div class="wrap hero-head">
       <h2 class="sr-only">Agents Threadlines runs</h2>
@@ -588,7 +588,7 @@ const linuxIcon = `<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="tru
   .hero {
     --h1: clamp(2.25rem, 2.9vw + 16px, 3.625rem);
     --clear: calc(var(--h1) * 11.2 + 88px);
-    --pitch: min(52px, calc((100vw - 40px) / 9));
+    --pitch: min(52px, calc((100vw - 40px) / 8));
     --chip: min(42px, calc(var(--pitch) - 6px));
     position: relative;
     text-align: center;
