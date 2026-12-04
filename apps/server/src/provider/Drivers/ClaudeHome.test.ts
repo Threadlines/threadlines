@@ -67,13 +67,23 @@ it.layer(NodeServices.layer)("ClaudeHome", (it) => {
       Effect.gen(function* () {
         const defaulted = yield* makeClaudeEnvironment({ homePath: "", accountFolder: "" }, {});
         expect(defaulted.BASH_MAX_TIMEOUT_MS).toBe("2147483647");
+        expect(defaulted.BASH_DEFAULT_BACKGROUND_TIMEOUT_MS).toBe("2147483647");
+        // Foreground commands keep Claude's own default.
         expect(defaulted.BASH_DEFAULT_TIMEOUT_MS).toBeUndefined();
 
+        // A lower ceiling the user set holds the background default too.
         const overridden = yield* makeClaudeEnvironment(
           { homePath: "", accountFolder: "" },
           { BASH_MAX_TIMEOUT_MS: "600000" },
         );
         expect(overridden.BASH_MAX_TIMEOUT_MS).toBe("600000");
+        expect(overridden.BASH_DEFAULT_BACKGROUND_TIMEOUT_MS).toBe("600000");
+
+        const ownDefault = yield* makeClaudeEnvironment(
+          { homePath: "", accountFolder: "" },
+          { BASH_DEFAULT_BACKGROUND_TIMEOUT_MS: "3600000" },
+        );
+        expect(ownDefault.BASH_DEFAULT_BACKGROUND_TIMEOUT_MS).toBe("3600000");
       }),
     );
 
