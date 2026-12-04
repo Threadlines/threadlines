@@ -1307,6 +1307,7 @@ export default function ChatView(props: ChatViewProps) {
   const sendInFlightRef = useRef(false);
   const terminalOpenByThreadRef = useRef<Record<string, boolean>>({});
   const timelineStickFrameIdsRef = useRef<number[]>([]);
+  const timelineReaderScrollEpochRef = useRef(0);
   const layoutStickThreadIdRef = useRef<ThreadId | null>(null);
   const programmaticStickToBottomSuppressUntilRef = useRef(0);
 
@@ -4932,9 +4933,16 @@ export default function ChatView(props: ChatViewProps) {
     timelineStickFrameIdsRef.current = [];
   }, []);
 
+  const handleTimelineReaderScrollInput = useCallback(() => {
+    timelineReaderScrollEpochRef.current += 1;
+    programmaticStickToBottomSuppressUntilRef.current = 0;
+    clearTimelineStickFrames();
+  }, [clearTimelineStickFrames]);
+
   const requestTimelineStickToBottom = useCallback(
     async (animated = false) => {
       clearTimelineStickFrames();
+      const requestEpoch = timelineReaderScrollEpochRef.current;
       programmaticStickToBottomSuppressUntilRef.current =
         window.performance.now() + PROGRAMMATIC_STICK_TO_BOTTOM_SUPPRESS_MS;
       const stickToBottom = (nextAnimated: boolean) => {
@@ -4946,6 +4954,10 @@ export default function ChatView(props: ChatViewProps) {
       };
       const scheduleSettlingFrame = (remainingFrames: number): void => {
         const frameId = window.requestAnimationFrame(() => {
+          if (timelineReaderScrollEpochRef.current !== requestEpoch) {
+            timelineStickFrameIdsRef.current = [];
+            return;
+          }
           void stickToBottom(false);
           if (remainingFrames > 1) {
             scheduleSettlingFrame(remainingFrames - 1);
@@ -4958,7 +4970,7 @@ export default function ChatView(props: ChatViewProps) {
 
       setStickToBottomRequestKey((current) => current + 1);
       await stickToBottom(animated);
-      if (!animated) {
+      if (!animated && timelineReaderScrollEpochRef.current === requestEpoch) {
         scheduleSettlingFrame(LAYOUT_STICK_TO_BOTTOM_FRAME_COUNT);
       }
     },
@@ -5031,8 +5043,12 @@ export default function ChatView(props: ChatViewProps) {
       return;
     }
 
+    const effectEpoch = timelineReaderScrollEpochRef.current;
     const frameIds: number[] = [];
     const stickToBottom = () => {
+      if (timelineReaderScrollEpochRef.current !== effectEpoch) {
+        return;
+      }
       isAtEndRef.current = true;
       showScrollDebouncer.current.cancel();
       setShowScrollToBottom(false);
@@ -5040,6 +5056,9 @@ export default function ChatView(props: ChatViewProps) {
     };
     const scheduleFrame = (remainingFrames: number) => {
       const frameId = window.requestAnimationFrame(() => {
+        if (timelineReaderScrollEpochRef.current !== effectEpoch) {
+          return;
+        }
         stickToBottom();
         if (remainingFrames > 1) {
           scheduleFrame(remainingFrames - 1);
@@ -9523,6 +9542,7 @@ export default function ChatView(props: ChatViewProps) {
                   mcpAuthReconnectStatusByServerName={activeMcpAuthReconnectStatusByServerName}
                   onRunMcpAuthReconnect={runMcpAuthReconnect}
                   onIsAtEndChange={onIsAtEndChange}
+                  onReaderScrollInput={handleTimelineReaderScrollInput}
                   scrollMemory={timelineScrollMemory}
                   onVisibleTurnIdsChange={handleVisibleTurnIdsChange}
                   searchTarget={timelineSearchTarget}
