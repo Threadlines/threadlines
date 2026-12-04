@@ -6,7 +6,6 @@ import {
 import {
   AntigravityIcon,
   ClaudeAI,
-  CursorIcon,
   FxIcon,
   GrokIcon,
   Icon,
@@ -27,7 +26,7 @@ export const PROVIDER_ICON_BY_PROVIDER: Partial<Record<ProviderDriverKind, Icon>
   [ProviderDriverKind.make("codex")]: OpenAI,
   [ProviderDriverKind.make("claudeAgent")]: ClaudeAI,
   [ProviderDriverKind.make("fx")]: FxIcon,
-  [ProviderDriverKind.make("cursor")]: CursorIcon,
+  [ProviderDriverKind.make("cursor")]: GrokIcon,
   [ProviderDriverKind.make("opencode")]: OpenCodeIcon,
   [ProviderDriverKind.make("antigravity")]: AntigravityIcon,
   [ProviderDriverKind.make("muse")]: MuseIcon,

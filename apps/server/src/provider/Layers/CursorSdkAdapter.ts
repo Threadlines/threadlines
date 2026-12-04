@@ -793,7 +793,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
 
       const failureCategory = failed ? classifyWireErrorCategory(event.error) : undefined;
       const errorMessage = failed
-        ? event.error?.message?.trim() || "Cursor SDK run failed."
+        ? event.error?.message?.trim() || "Grok Build run failed."
         : undefined;
 
       yield* emit({
@@ -1486,11 +1486,11 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
       const ctx = yield* requireSession(input.threadId);
       const activeRun = ctx.activeRun;
       if (!activeRun) {
-        return yield* steerRejectedError(PROVIDER, "Cursor", "no-active-turn");
+        return yield* steerRejectedError(PROVIDER, "Grok Build", "no-active-turn");
       }
       const text = input.input?.trim() ?? "";
       if (!text) {
-        return yield* steerRejectedError(PROVIDER, "Cursor", "no-active-turn");
+        return yield* steerRejectedError(PROVIDER, "Grok Build", "no-active-turn");
       }
       const result = yield* options.worker
         .request(
@@ -1501,7 +1501,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
         .pipe(Effect.mapError(toAdapterRequestError("agent.steer")));
 
       if (result.outcome === "revert_to_followup") {
-        return yield* steerRejectedError(PROVIDER, "Cursor", "turn-finishing");
+        return yield* steerRejectedError(PROVIDER, "Grok Build", "turn-finishing");
       }
 
       return {

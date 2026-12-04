@@ -62,9 +62,6 @@ import {
   cursorSdkInstancePaths,
   cursorSdkSessionsRoot,
 } from "../cursorSdk/CursorSdkPaths.ts";
-import { grokProcessEnvironment } from "../acp/GrokAcpSupport.ts";
-import { grokApiKeyHome, grokApiKeyRoot } from "../grok/GrokAccountFolder.ts";
-import { resolveGrokBinary } from "../grok/GrokBinary.ts";
 import { openCodeDataFolder } from "../opencode/OpenCodeDataPaths.ts";
 import { ProviderAuthSessions } from "../auth/ProviderAuthSessions.ts";
 import { claudeInstanceBaseEnvironment, resolveClaudeConfigDir } from "../Drivers/ClaudeHome.ts";
@@ -175,7 +172,8 @@ export const makeProviderAccounts = Effect.fn("makeProviderAccounts")(function* 
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
 
   const accountsRoot = path.join(serverConfig.stateDir, ACCOUNTS_DIRECTORY);
-  const grokApiKeysRoot = grokApiKeyRoot(serverConfig.stateDir);
+  const grokApiKeysRoot = path.join(serverConfig.stateDir, "grok", "api-key");
+  const grokApiKeyFolderFor = (instanceId: string) => path.join(grokApiKeysRoot, instanceId);
   const cursorAuthRoot = cursorSdkAuthRoot(serverConfig.stateDir);
   const cursorSessionsRoot = cursorSdkSessionsRoot(serverConfig.stateDir);
   const cleanupRoot = path.join(accountsRoot, CLEANUP_DIRECTORY);
@@ -253,7 +251,7 @@ export const makeProviderAccounts = Effect.fn("makeProviderAccounts")(function* 
           return [cursorSdkInstancePaths(serverConfig.stateDir, instanceId).authDir];
         case "grok": {
           const accountFolder = readConfigString(instance.config, "accountFolder");
-          const apiKeyFolder = path.resolve(grokApiKeyHome(serverConfig.stateDir, instanceId));
+          const apiKeyFolder = path.resolve(grokApiKeyFolderFor(instanceId));
           if (accountFolder) return [path.resolve(expandHomePath(accountFolder)), apiKeyFolder];
           const grokHome = readEnvVar(environment, "GROK_HOME")?.trim();
           return [
@@ -395,10 +393,10 @@ export const makeProviderAccounts = Effect.fn("makeProviderAccounts")(function* 
       );
     });
 
-  /** Grok's sign-in-free API-key overlay folder, exactly where Threadlines puts it. */
+  /** Legacy Grok sign-in-free API-key overlay folder, exactly where Threadlines put it. */
   const isOwnedGrokApiKeyFolder = (instanceId: string, folder: string) =>
     Effect.gen(function* () {
-      const expected = path.resolve(grokApiKeyHome(serverConfig.stateDir, instanceId));
+      const expected = path.resolve(grokApiKeyFolderFor(instanceId));
       const samePath = (left: string, right: string) =>
         normalizeOverlayPath(left, process.platform) ===
         normalizeOverlayPath(right, process.platform);
@@ -429,14 +427,7 @@ export const makeProviderAccounts = Effect.fn("makeProviderAccounts")(function* 
       const isClaude = record.driver === "claudeAgent";
       const privateLinkEntries = isClaude
         ? ([".credentials.json", ".claude.json"] as const)
-        : record.driver === "grok"
-          ? ([
-              "auth.json",
-              "mcp_credentials.json",
-              "auth.json.lock",
-              "auth.json.commit.lock",
-            ] as const)
-          : (["auth.json", "auth.json.lock", "auth.lock", ".login.lock", "secrets"] as const);
+        : (["auth.json", "auth.json.lock", "auth.lock", ".login.lock", "secrets"] as const);
       // Never let a sign-out follow a link into another folder's login; if a
       // link can't be removed, the sign-out doesn't run.
       for (const entryName of privateLinkEntries) {
@@ -444,23 +435,14 @@ export const makeProviderAccounts = Effect.fn("makeProviderAccounts")(function* 
       }
       const command = buildProviderSignOutCommand({
         driver: record.driver,
-        // Grok's installer folder may not be on the server's PATH.
-        binaryPath:
-          record.driver === "grok"
-            ? resolveGrokBinary(record.binaryPath, process.env)
-            : record.binaryPath,
+        binaryPath: record.binaryPath,
         homePath: record.homePath,
         ...(isClaude ? { accountFolder: folder } : { shadowHomePath: folder }),
       });
       if (!command) return;
-      // Grok's environment for the folder: never a GROK_AUTH_PATH or
-      // GROK_AUTH from the server, which would point the sign-out at another
-      // sign-in (the terminal's).
       const baseEnv = isClaude
         ? claudeInstanceBaseEnvironment({ accountFolder: folder })
-        : record.driver === "grok"
-          ? grokProcessEnvironment({ accountFolder: folder, authMethod: "subscription" })
-          : process.env;
+        : process.env;
       const env: NodeJS.ProcessEnv = { ...baseEnv };
       for (const [key, value] of Object.entries(command.env)) {
         setEnvVar(env, key, value);
@@ -508,7 +490,13 @@ export const makeProviderAccounts = Effect.fn("makeProviderAccounts")(function* 
         yield* fileSystem.remove(recordPath, { force: true });
         return;
       }
-      if (record.signOutFolder && owned.includes(record.signOutFolder)) {
+      // Retired drivers (such as legacy Grok CLI) have no CLI sign-out; skip
+      // spawning any external binary while still removing Threadlines-owned folders.
+      if (
+        record.driver !== "grok" &&
+        record.signOutFolder &&
+        owned.includes(record.signOutFolder)
+      ) {
         yield* signOut(record);
       }
       for (const folder of owned) {
@@ -710,14 +698,18 @@ export const makeProviderAccounts = Effect.fn("makeProviderAccounts")(function* 
       const instance = deriveProviderInstanceConfigMap(current)[instanceId];
       if (!instance) return yield* fail("unknownInstance", "That account no longer exists.");
       const driver = String(instance.driver);
+      const isExplicitInstance = instanceId in (current.providerInstances ?? {});
+      const isRetiredGrok = driver === "grok";
       if (
-        instanceId === defaultInstanceIdForDriver(instance.driver) ||
-        !(instanceId in (current.providerInstances ?? {}))
+        !isExplicitInstance ||
+        (!isRetiredGrok && instanceId === defaultInstanceIdForDriver(instance.driver))
       ) {
         return yield* fail("notAnAccount", "An agent's own row can be turned off, not removed.");
       }
 
-      const folderField = providerAccountFolderField(driver);
+      // Retired Grok instances stored their managed account folder in `accountFolder`
+      // even though `providerAccountFolderField("grok")` is now null.
+      const folderField = isRetiredGrok ? "accountFolder" : providerAccountFolderField(driver);
       const folder = folderField ? readConfigString(instance.config, folderField) : "";
       const managed = folder ? yield* isManagedFolder(instanceId, folder) : false;
       const antigravity =
@@ -727,9 +719,7 @@ export const makeProviderAccounts = Effect.fn("makeProviderAccounts")(function* 
       const cursorSdk =
         driver === "cursor" ? cursorSdkInstancePaths(serverConfig.stateDir, instanceId) : undefined;
       const grokApiKeyDir =
-        driver === "grok"
-          ? path.resolve(grokApiKeyHome(serverConfig.stateDir, instanceId))
-          : undefined;
+        driver === "grok" ? path.resolve(grokApiKeyFolderFor(instanceId)) : undefined;
       const managedFolders = [
         ...(managed ? [path.resolve(expandHomePath(folder))] : []),
         ...(grokApiKeyDir !== undefined ? [grokApiKeyDir] : []),
@@ -755,8 +745,8 @@ export const makeProviderAccounts = Effect.fn("makeProviderAccounts")(function* 
                 instanceId,
                 driver,
                 folders: managedFolders,
-                // OpenCode's login lives in the folder's database: deleting it is the sign-out.
-                ...(managed && driver !== "opencode"
+                // OpenCode's login lives in its database and retired Grok CLI is never spawned.
+                ...(managed && driver !== "opencode" && driver !== "grok"
                   ? { signOutFolder: path.resolve(expandHomePath(folder)) }
                   : {}),
                 binaryPath: readConfigString(instance.config, "binaryPath"),

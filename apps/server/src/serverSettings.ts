@@ -527,7 +527,11 @@ function fallbackTextGenerationSelection(
 function resolveTextGenerationProviders(settings: ServerSettings): ServerSettings {
   let resolved = settings;
   if (!textGenerationSelectionIsEnabled(settings, settings.textGenerationModelSelection)) {
-    const fallback = fallbackTextGenerationSelection(settings);
+    const backup = settings.textGenerationBackupModelSelection;
+    const fallback =
+      backup !== null && textGenerationSelectionIsEnabled(settings, backup)
+        ? backup
+        : fallbackTextGenerationSelection(settings);
     if (fallback) {
       resolved = {
         ...resolved,

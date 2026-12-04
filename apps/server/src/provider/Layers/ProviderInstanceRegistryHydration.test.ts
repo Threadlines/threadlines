@@ -19,7 +19,6 @@ describe("deriveProviderInstanceConfigMap", () => {
       "codex",
       "cursor",
       "fx",
-      "grok",
       "muse",
       "opencode",
       "pi",
@@ -79,6 +78,35 @@ describe("deriveProviderInstanceConfigMap", () => {
     expect(configMap[cursorId]).toMatchObject({
       displayName: "Explicit Cursor",
       config: { enabled: false },
+    });
+  });
+
+  it("does not synthesize a retired Grok instance from legacy providers.grok while preserving explicit providerInstances entries", () => {
+    const grokExtraId = ProviderInstanceId.make("grok_work_123456");
+    const settings: ServerSettings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      providers: {
+        ...DEFAULT_SERVER_SETTINGS.providers,
+        grok: {
+          ...DEFAULT_SERVER_SETTINGS.providers.grok,
+          enabled: true,
+        },
+      },
+      providerInstances: {
+        [grokExtraId]: {
+          driver: ProviderDriverKind.make("grok"),
+          displayName: "Grok Work",
+          config: { enabled: true },
+        },
+      },
+    };
+
+    const configMap = deriveProviderInstanceConfigMap(settings);
+
+    expect(configMap[ProviderInstanceId.make("grok")]).toBeUndefined();
+    expect(configMap[grokExtraId]).toMatchObject({
+      driver: ProviderDriverKind.make("grok"),
+      displayName: "Grok Work",
     });
   });
 });

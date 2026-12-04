@@ -3376,29 +3376,55 @@ describe("GeneralSettingsPanel observability", () => {
     });
   });
 
-  it("switches Grok to an xAI API key in one save, with no Sign out for the shared login", async () => {
-    const updateSettings = vi
-      .fn<LocalApi["server"]["updateSettings"]>()
-      .mockResolvedValue(DEFAULT_SERVER_SETTINGS);
+  it("shows Grok Build with Sign out and surfaces only explicit retired Grok entries for safe removal", async () => {
+    const removeProviderAccount = vi.fn().mockResolvedValue(undefined);
     window.nativeApi = {
       persistence: {
         getClientSettings: vi.fn().mockResolvedValue(null),
         updateClientSettings: vi.fn(async (patch: object) => patch),
         subscribeClientSettings: () => () => undefined,
       },
-      server: { updateSettings },
+      server: { removeProviderAccount },
       shell: { openExternal: vi.fn().mockResolvedValue(undefined) },
     } as unknown as LocalApi;
+    const grokExtraId = ProviderInstanceId.make("grok_work_123456");
     setServerConfigSnapshot({
       ...createBaseServerConfig(),
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providers: {
+          ...DEFAULT_SERVER_SETTINGS.providers,
+          cursor: {
+            ...DEFAULT_SERVER_SETTINGS.providers.cursor,
+            enabled: true,
+          },
+          grok: {
+            ...DEFAULT_SERVER_SETTINGS.providers.grok,
+            enabled: true,
+          },
+        },
+        providerInstances: {
+          [grokExtraId]: {
+            driver: ProviderDriverKind.make("grok"),
+            displayName: "Work",
+            enabled: true,
+            config: { enabled: true },
+          },
+        },
+      },
       providers: [
         {
           ...createClaudeProvider(),
-          instanceId: ProviderInstanceId.make("grok"),
-          driver: ProviderDriverKind.make("grok"),
-          displayName: "Grok",
-          version: "1.0.52",
-          auth: { status: "authenticated", type: "subscription", label: "Grok subscription" },
+          instanceId: ProviderInstanceId.make("cursor"),
+          driver: ProviderDriverKind.make("cursor"),
+          displayName: "Grok Build",
+          version: "1.5.4",
+          auth: {
+            status: "authenticated",
+            type: "oauth",
+            label: "Grok Build account",
+            email: "will@example.com",
+          },
         },
       ],
     });
@@ -3409,29 +3435,27 @@ describe("GeneralSettingsPanel observability", () => {
       </TestAppProviders>,
     );
 
-    await openProviderDetails("Grok");
-    await expect
-      .element(page.getByRole("radio", { name: /Grok subscription/ }))
-      .toHaveAttribute("aria-checked", "true");
-    await expect.element(page.getByRole("button", { name: "Sign in again" })).toBeVisible();
-    // The default Grok shares ~/.grok with the terminal: Threadlines never signs it out.
-    expect(page.getByRole("button", { name: "Sign out" }).elements()).toHaveLength(0);
+    // Grok Build renders under its new display name and supports Sign out.
+    await openProviderDetails("Grok Build");
+    await expect.element(page.getByRole("button", { name: "Sign out" })).toBeVisible();
 
-    await page.getByRole("radio", { name: /xAI API key/ }).click();
-    const switchButton = page.getByRole("button", { name: "Switch to xAI API key" });
-    await expect.element(switchButton).toBeDisabled();
-    await page.getByLabelText("xAI API key").fill("xai-test-key-0007");
-    await switchButton.click();
+    // Only the explicit providerInstances retired Grok entry appears under Retired,
+    // never a synthesized row from legacy settings.providers.grok.
+    const retiredRows = Array.from(
+      document.querySelectorAll<HTMLElement>('[data-agent-status="retired"]'),
+    );
+    expect(retiredRows.map((row) => row.dataset.providerInstanceId)).toEqual([String(grokExtraId)]);
+    await expect.element(page.getByText("Grok · Work", { exact: true })).toBeVisible();
+
+    // Removing the retired entry opens confirmation mentioning ~/.grok is untouched.
+    await page.getByRole("button", { name: "Remove", exact: true }).click();
+    const dialog = page.getByRole("alertdialog");
+    await expect.element(dialog.getByText(/~\/\.grok is left untouched/)).toBeVisible();
+    await dialog.getByRole("button", { name: "Remove", exact: true }).click();
 
     await vi.waitFor(() => {
-      expect(updateSettings).toHaveBeenCalledTimes(1);
+      expect(removeProviderAccount).toHaveBeenCalledWith({ instanceId: grokExtraId });
     });
-    const saved =
-      updateSettings.mock.calls[0]![0].providerInstances?.[ProviderInstanceId.make("grok")];
-    expect(saved?.config).toMatchObject({ authMethod: "api-key" });
-    expect(saved?.environment).toEqual([
-      { name: "XAI_API_KEY", value: "xai-test-key-0007", sensitive: true },
-    ]);
   });
 
   it("switches Codex to another ChatGPT workspace from its Account tab", async () => {
@@ -3516,8 +3540,8 @@ describe("GeneralSettingsPanel observability", () => {
     await expect.element(page.getByText("Switched to Acme.", { exact: true })).toBeVisible();
   });
 
-  it("opens Grok's sign-in page only on a device Grok didn't already open it on", async () => {
-    // The desktop app, whose own server runs Grok on this computer.
+  it("opens Grok Build's browser sign-in page only on a device it didn't already open it on", async () => {
+    // The desktop app, whose own server runs Grok Build on this computer.
     window.desktopBridge = createDesktopBridgeStub();
     const openExternal = vi.fn().mockResolvedValue(undefined);
     window.nativeApi = {
@@ -3531,14 +3555,24 @@ describe("GeneralSettingsPanel observability", () => {
     } as unknown as LocalApi;
     setServerConfigSnapshot({
       ...createBaseServerConfig(),
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providers: {
+          ...DEFAULT_SERVER_SETTINGS.providers,
+          cursor: {
+            ...DEFAULT_SERVER_SETTINGS.providers.cursor,
+            enabled: true,
+          },
+        },
+      },
       providers: [
         {
           ...createClaudeProvider(),
-          instanceId: ProviderInstanceId.make("grok"),
-          driver: ProviderDriverKind.make("grok"),
-          displayName: "Grok",
-          version: "1.0.52",
-          auth: { status: "authenticated", type: "subscription", label: "Grok subscription" },
+          instanceId: ProviderInstanceId.make("cursor"),
+          driver: ProviderDriverKind.make("cursor"),
+          displayName: "Grok Build",
+          version: "1.5.4",
+          auth: { status: "authenticated", type: "oauth", label: "Grok Build account" },
         },
       ],
     });
@@ -3547,17 +3581,17 @@ describe("GeneralSettingsPanel observability", () => {
         <ProviderSettingsPanel />
       </TestAppProviders>,
     );
-    await openProviderDetails("Grok");
+    await openProviderDetails("Grok Build");
 
-    // Grok's own run of its sign-in, which opens the page on Grok's computer.
-    const runGrokSignIn = (run: number, page: string) => {
+    // Grok Build's own run of its sign-in, which opens the page on the server's computer.
+    const runSignIn = (run: number, url: string) => {
       providerAuthHarness.emit({
-        instanceId: "grok",
+        instanceId: "cursor",
         createdAt: "2026-08-03T00:00:00.000Z",
         type: "command",
         flow: "login",
-        command: "Sign in with Grok",
-        flowId: `grok-${run}`,
+        command: "Sign in with Grok Build",
+        flowId: `cursor-${run}`,
         ...(providerAuthHarness.startRequestIds[run]
           ? { requestId: providerAuthHarness.startRequestIds[run] }
           : {}),
@@ -3565,7 +3599,7 @@ describe("GeneralSettingsPanel observability", () => {
         opensPageItself: true,
       });
       providerAuthHarness.emit({
-        instanceId: "grok",
+        instanceId: "cursor",
         createdAt: "2026-08-03T00:00:00.000Z",
         type: "status",
         status: "running",
@@ -3573,40 +3607,37 @@ describe("GeneralSettingsPanel observability", () => {
         detail: null,
       });
       providerAuthHarness.emit({
-        instanceId: "grok",
+        instanceId: "cursor",
         createdAt: "2026-08-03T00:00:01.000Z",
         type: "output",
-        data: `${page}\r\nApprove the sign-in on that page. The code is already filled in.\r\n`,
+        data: `${url}\r\nApprove the sign-in on that page.\r\n`,
       });
     };
 
-    // On Grok's computer: Grok opened it, so Threadlines only offers the link.
+    // On this computer: the server opened it, so Threadlines only offers the link.
     await page.getByRole("button", { name: "Sign in again" }).click();
     await vi.waitFor(() => {
       expect(providerAuthHarness.startRequestIds).toHaveLength(1);
     });
-    runGrokSignIn(0, "https://accounts.x.ai/device?user_code=HERE-0001");
+    runSignIn(0, "https://cursor.com/loginDeepControl?challenge=HERE-0001");
     await expect.element(page.getByRole("button", { name: "Open sign-in page" })).toBeVisible();
 
     // From another device: Threadlines opens it here.
     providerAuthHarness.emit({
-      instanceId: "grok",
+      instanceId: "cursor",
       createdAt: "2026-08-03T00:00:02.000Z",
       type: "status",
       status: "failed",
       exitCode: null,
       detail: "Sign-in timed out after 10 minutes. Try again.",
     });
-    // The Grok card's; the community agents list below has its own Try again.
     await page.getByRole("button", { name: "Try again" }).first().click();
     await vi.waitFor(() => {
       expect(providerAuthHarness.startRequestIds).toHaveLength(2);
     });
-    // Now a browser, which can't know where the server runs. Switched only
-    // now: the first run's effects ran before this click.
     Reflect.deleteProperty(window, "desktopBridge");
-    const remotePage = "https://accounts.x.ai/device?user_code=AWAY-0002";
-    runGrokSignIn(1, remotePage);
+    const remotePage = "https://cursor.com/loginDeepControl?challenge=AWAY-0002";
+    runSignIn(1, remotePage);
     await vi.waitFor(() => {
       expect(openExternal.mock.calls).toEqual([[remotePage]]);
     });

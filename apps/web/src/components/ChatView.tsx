@@ -101,6 +101,15 @@ import {
   useRoomAgentNames,
   useRoomRecipientStore,
 } from "../rooms";
+import {
+  isRetiredLegacyGrokThread,
+  isUnavailableOrRetiredInstanceId,
+  resolveRetiredGrokHandoffOptions,
+} from "../retiredProviders";
+import {
+  buildRetiredGrokLockedNotice,
+  buildRetiredGrokUnlockedNotice,
+} from "./chat/retiredGrokNotice";
 import { resolveFollowUpDelivery, useFollowUpDeliveryStore } from "../followUpDeliveryStore";
 import { ELECTRON_HEADER_HEIGHT_CLASS } from "../desktopChrome";
 import { useDevicesSupported } from "./device/deviceState";
@@ -2078,13 +2087,21 @@ export default function ChatView(props: ChatViewProps) {
   const chosenRoomRecipientId = useRoomRecipientStore((state) =>
     activeThreadRefKey !== null ? state.chosen[activeThreadRefKey] : undefined,
   );
+  const isUnavailableRoomInstanceId = useCallback(
+    (instanceId: ProviderInstanceId) =>
+      isUnavailableOrRetiredInstanceId(instanceId, providerInstanceEntries),
+    [providerInstanceEntries],
+  );
   // In a room, a new `/goal` targets the agent the user is addressing; an
   // existing goal's bar and actions always follow the agent that owns that goal
   // (so switching the model picker or addressing another room agent never hides
   // or misroutes an active goal).
   const addressedGoalParticipantId =
     roomsEnabled && activeThread !== undefined && isRoom(activeThread)
-      ? resolveRoomRecipient(activeThread, chosenRoomRecipientId)
+      ? resolveRoomRecipient(activeThread, chosenRoomRecipientId, {
+          isUnavailableInstanceId: isUnavailableRoomInstanceId,
+          ownModelSelection: selectedProviderSelection,
+        })
       : null;
   const addressedGoalEntry =
     addressedGoalParticipantId === null
@@ -2953,6 +2970,38 @@ export default function ChatView(props: ChatViewProps) {
     () => (threadMoveLockText === null ? null : { reason: threadMoveLockText }),
     [threadMoveLockText],
   );
+  const isRetiredGrokThread = useMemo(
+    () =>
+      isServerThread &&
+      isRetiredLegacyGrokThread({
+        thread: activeThread,
+        providers: providerStatuses,
+        roomsEnabled,
+      }),
+    [activeThread, isServerThread, providerStatuses, roomsEnabled],
+  );
+  const [retiredGrokHandoffTargetByThreadKey, setRetiredGrokHandoffTargetByThreadKey] = useState<
+    Readonly<Record<string, ProviderInstanceId>>
+  >({});
+  const retiredGrokHandoffTarget =
+    isRetiredGrokThread && routeThreadKey
+      ? (retiredGrokHandoffTargetByThreadKey[routeThreadKey] ?? null)
+      : null;
+  const isRetiredGrokThreadLocked = isRetiredGrokThread && retiredGrokHandoffTarget === null;
+  const retiredGrokComposerLock = useMemo(
+    () =>
+      isRetiredGrokThreadLocked
+        ? {
+            reason: "This thread is read-only. Pick an option above to continue.",
+          }
+        : null,
+    [isRetiredGrokThreadLocked],
+  );
+  const composerThreadLock = threadMoveComposerLock ?? retiredGrokComposerLock;
+  const retiredGrokHandoffOptions = useMemo(
+    () => resolveRetiredGrokHandoffOptions(providerInstanceEntries),
+    [providerInstanceEntries],
+  );
   // A move waiting for the thread to be free (Part 3b): the box still takes
   // typing and answers, but nothing that starts new work goes.
   const pendingMoveSendBlockText = activeThread?.pendingMove
@@ -2973,7 +3022,10 @@ export default function ChatView(props: ChatViewProps) {
         timelineEntries,
         turnDiffSummaryByAssistantMessageId,
         inferredCheckpointTurnCountByTurnId,
-        threadHasRoomHistory || agentRequestsInFlight || threadMoveLocked,
+        threadHasRoomHistory ||
+          agentRequestsInFlight ||
+          threadMoveLocked ||
+          isRetiredGrokThreadLocked,
       ),
     [
       inferredCheckpointTurnCountByTurnId,
@@ -2982,6 +3034,7 @@ export default function ChatView(props: ChatViewProps) {
       threadHasRoomHistory,
       agentRequestsInFlight,
       threadMoveLocked,
+      isRetiredGrokThreadLocked,
       derivationThreadKey,
     ],
   );
@@ -5602,6 +5655,7 @@ export default function ChatView(props: ChatViewProps) {
       isConnecting ||
       activeEnvironmentUnavailable ||
       activeThread.move ||
+      isRetiredGrokThreadLocked ||
       sendInFlightRef.current ||
       isGoalSettingUpThread(scopedThreadKey(scopeThreadRef(environmentId, activeThread.id)))
     )
@@ -5785,6 +5839,8 @@ export default function ChatView(props: ChatViewProps) {
         enabled: roomsEnabled,
         thread: activeThread,
         threadRef: scopeThreadRef(environmentId, activeThread.id),
+        isUnavailableInstanceId: isUnavailableRoomInstanceId,
+        ownModelSelection: ctxSelectedModelSelection,
       }).recipient?.id ?? null;
     const declineBeforeSend = async (approvals: ReadonlyArray<PendingApproval>) => {
       const recipientAtSend = roomRecipientNow();
@@ -5813,6 +5869,8 @@ export default function ChatView(props: ChatViewProps) {
         enabled: roomsEnabled,
         thread: activeThread,
         threadRef: scopeThreadRef(environmentId, activeThread.id),
+        isUnavailableInstanceId: isUnavailableRoomInstanceId,
+        ownModelSelection: ctxSelectedModelSelection,
       });
       if (
         planRoomSend.active &&
@@ -5951,6 +6009,8 @@ export default function ChatView(props: ChatViewProps) {
       enabled: roomsEnabled,
       thread: activeThread,
       threadRef: roomThreadRef,
+      isUnavailableInstanceId: isUnavailableRoomInstanceId,
+      ownModelSelection: ctxSelectedModelSelection,
     });
     const roomsActive = roomSend.active;
     const roomRecipient = roomSend.recipient;
@@ -6872,7 +6932,7 @@ export default function ChatView(props: ChatViewProps) {
 
   const onInterrupt = async () => {
     const api = readEnvironmentApi(environmentId);
-    if (!api || !activeThread) return;
+    if (!api || !activeThread || isRetiredGrokThreadLocked) return;
     const threadId = activeThread.id;
     const turnId = activeThread.session?.activeTurnId ?? activeThread.latestTurn?.turnId ?? null;
     if (interruptInFlightTurnByThreadRef.current.get(threadId) === turnId) {
@@ -6907,7 +6967,7 @@ export default function ChatView(props: ChatViewProps) {
    * the agent can't be asked to stop them (a usage limit, an error).
    */
   const stopBackgroundWork = async () => {
-    if (!activeThread) return;
+    if (!activeThread || isRetiredGrokThreadLocked) return;
     const threadId = activeThread.id;
     if (backgroundWorkStopInFlightRef.current.has(threadId)) return;
     backgroundWorkStopInFlightRef.current.add(threadId);
@@ -8188,6 +8248,7 @@ export default function ChatView(props: ChatViewProps) {
         !api ||
         !activeThread ||
         !isServerThread ||
+        isRetiredGrokThreadLocked ||
         isSendBusy ||
         isConnecting ||
         sendInFlightRef.current
@@ -8212,6 +8273,8 @@ export default function ChatView(props: ChatViewProps) {
         enabled: roomsEnabled,
         thread: activeThread,
         threadRef: scopeThreadRef(activeThread.environmentId, activeThread.id),
+        isUnavailableInstanceId: isUnavailableRoomInstanceId,
+        ownModelSelection: ctxSelectedModelSelection,
       });
       const roomRecipientId = roomSend.recipient?.id ?? null;
 
@@ -8313,8 +8376,10 @@ export default function ChatView(props: ChatViewProps) {
       addOptimisticThreadMessage,
       beginLocalDispatch,
       isConnecting,
+      isRetiredGrokThreadLocked,
       isSendBusy,
       isServerThread,
+      isUnavailableRoomInstanceId,
       markLocalDispatchAccepted,
       persistThreadSettingsForNextTurn,
       resetLocalDispatch,
@@ -8366,12 +8431,22 @@ export default function ChatView(props: ChatViewProps) {
   );
 
   const resolveInitialForkModelSelection = useCallback((): ModelSelection => {
+    if (isRetiredGrokThread && retiredGrokHandoffOptions.preferredEntry) {
+      const preferred = retiredGrokHandoffOptions.preferredEntry;
+      const resolved = buildForkModelSelection(
+        preferred.instanceId,
+        preferred.models[0]?.slug ?? DEFAULT_MODEL,
+      );
+      if (resolved) {
+        return resolved;
+      }
+    }
     const sendCtx = composerRef.current?.getSendContext();
-    if (sendCtx) {
+    if (sendCtx && !isUnavailableRoomInstanceId(sendCtx.selectedModelSelection.instanceId)) {
       return sendCtx.selectedModelSelection;
     }
     const persistedSelection = activeThread?.modelSelection ?? null;
-    if (persistedSelection) {
+    if (persistedSelection && !isUnavailableRoomInstanceId(persistedSelection.instanceId)) {
       const resolved = buildForkModelSelection(
         persistedSelection.instanceId,
         persistedSelection.model,
@@ -8382,6 +8457,7 @@ export default function ChatView(props: ChatViewProps) {
       }
     }
     const fallbackEntry =
+      retiredGrokHandoffOptions.preferredEntry ??
       providerInstanceEntries.find((entry) => entry.enabled && entry.isAvailable) ??
       providerInstanceEntries[0];
     if (fallbackEntry) {
@@ -8394,7 +8470,14 @@ export default function ChatView(props: ChatViewProps) {
       }
     }
     return createModelSelection(defaultInstanceIdForDriver(CODEX_PROVIDER_DRIVER), DEFAULT_MODEL);
-  }, [activeThread?.modelSelection, buildForkModelSelection, providerInstanceEntries]);
+  }, [
+    activeThread?.modelSelection,
+    buildForkModelSelection,
+    isRetiredGrokThread,
+    isUnavailableRoomInstanceId,
+    providerInstanceEntries,
+    retiredGrokHandoffOptions.preferredEntry,
+  ]);
 
   const onContinueMessageInNewThread = useCallback(
     (messageId: MessageId) => {
@@ -8577,16 +8660,94 @@ export default function ChatView(props: ChatViewProps) {
     thread: activeThread,
     computerLabel: activeThreadComputerLabel,
   });
+  const onBeginRetiredGrokHandoff = useCallback(
+    (entry: ProviderInstanceEntry) => {
+      if (!activeThread || !routeThreadKey) return;
+      const threadRef = scopeThreadRef(activeThread.environmentId, activeThread.id);
+      const resolvedModel =
+        resolveAppModelSelectionForInstance(entry.instanceId, settings, providerStatuses, null) ??
+        entry.models[0]?.slug ??
+        DEFAULT_MODEL;
+      setComposerDraftModelSelection(
+        threadRef,
+        createModelSelection(entry.instanceId, resolvedModel),
+      );
+      useRoomRecipientStore.getState().choose(threadRef, null);
+      setRetiredGrokHandoffTargetByThreadKey((prev) => ({
+        ...prev,
+        [routeThreadKey]: entry.instanceId,
+      }));
+      scheduleComposerFocus();
+    },
+    [
+      activeThread,
+      providerStatuses,
+      routeThreadKey,
+      scheduleComposerFocus,
+      setComposerDraftModelSelection,
+      settings,
+    ],
+  );
+  const onKeepRetiredGrokReadOnly = useCallback(() => {
+    if (!routeThreadKey) return;
+    setRetiredGrokHandoffTargetByThreadKey((prev) => {
+      if (!(routeThreadKey in prev)) return prev;
+      const { [routeThreadKey]: _removed, ...rest } = prev;
+      return rest;
+    });
+  }, [routeThreadKey]);
+  const retiredGrokNotice = useMemo(
+    () =>
+      isRetiredGrokThreadLocked
+        ? buildRetiredGrokLockedNotice({
+            options: retiredGrokHandoffOptions,
+            canContinueInNewThread: (activeThread?.messages.length ?? 0) > 0,
+            providerSettingsShown:
+              threadComputerEnvironmentId === null ||
+              isAppBackendEnvironment(threadComputerEnvironmentId),
+            onContinueInPlace: onBeginRetiredGrokHandoff,
+            onContinueInNewThread: continueHereAsNewThread,
+          })
+        : isRetiredGrokThread && retiredGrokHandoffTarget !== null
+          ? buildRetiredGrokUnlockedNotice({
+              targetLabel: selectedProviderEntry?.displayName ?? "your selected agent",
+              onKeepReadOnly: onKeepRetiredGrokReadOnly,
+            })
+          : null,
+    [
+      activeThread?.messages.length,
+      continueHereAsNewThread,
+      isRetiredGrokThread,
+      isRetiredGrokThreadLocked,
+      onBeginRetiredGrokHandoff,
+      onKeepRetiredGrokReadOnly,
+      retiredGrokHandoffOptions,
+      retiredGrokHandoffTarget,
+      selectedProviderEntry?.displayName,
+      threadComputerEnvironmentId,
+    ],
+  );
   const dockedComposerNotices = useMemo(
     () =>
       threadMoveNotice
         ? [threadMoveNotice]
-        : pendingMoveNotice === null
-          ? composerNotices
-          : replyingInChatTo !== null
-            ? [...composerNotices, pendingMoveNotice]
-            : [pendingMoveNotice, ...composerNotices],
-    [composerNotices, pendingMoveNotice, replyingInChatTo, threadMoveNotice],
+        : retiredGrokNotice && isRetiredGrokThreadLocked
+          ? [retiredGrokNotice]
+          : pendingMoveNotice === null
+            ? retiredGrokNotice
+              ? [retiredGrokNotice, ...composerNotices]
+              : composerNotices
+            : replyingInChatTo !== null
+              ? [...composerNotices, pendingMoveNotice]
+              : [pendingMoveNotice, ...composerNotices],
+    [
+      composerNotices,
+      isRetiredGrokThreadLocked,
+      pendingMoveNotice,
+      replyingInChatTo,
+      retiredGrokNotice,
+      threadMoveNotice,
+    ],
   );
 
   const updateForkDialogInstruction = useCallback((instruction: string) => {
@@ -8870,6 +9031,7 @@ export default function ChatView(props: ChatViewProps) {
 
   const canImplementProposedPlan =
     isServerThread &&
+    !isRetiredGrokThreadLocked &&
     !isSendBusy &&
     !isConnecting &&
     !activeEnvironmentUnavailable &&
@@ -8963,7 +9125,11 @@ export default function ChatView(props: ChatViewProps) {
       // deliberate, lossy handoff (the new instance gets a recap + the working
       // tree, not the outgoing model's full state): confirm once unless the
       // user has opted out.
-      if (classification === "confirm-handoff" && !suppressCrossProviderWarning) {
+      if (
+        classification === "confirm-handoff" &&
+        !suppressCrossProviderWarning &&
+        !(isRetiredGrokThread && !isRetiredGrokThreadLocked)
+      ) {
         // Name both sides the way the model picker does.
         const pickerLabel = (id: ProviderInstanceId | undefined) =>
           providerInstanceEntries.find((candidate) => candidate.instanceId === id)?.displayName;
@@ -8992,6 +9158,8 @@ export default function ChatView(props: ChatViewProps) {
     },
     [
       activeThread,
+      isRetiredGrokThread,
+      isRetiredGrokThreadLocked,
       lockedProvider,
       providerInstanceEntries,
       providerStatuses,
@@ -9602,7 +9770,7 @@ export default function ChatView(props: ChatViewProps) {
                     isSendBusy={isSendBusy}
                     isPreparingWorktree={isPreparingWorktree}
                     environmentUnavailable={activeEnvironmentUnavailableState}
-                    threadLocked={threadMoveComposerLock}
+                    threadLocked={composerThreadLock}
                     sendBlocked={pendingMoveSendBlock}
                     activePendingApproval={activePendingApproval}
                     pendingApprovals={pendingApprovals}

@@ -13,6 +13,7 @@
  * @module provider/otherProviderExtensions
  */
 import { homedir } from "node:os";
+import * as NodePath from "node:path";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -62,7 +63,7 @@ import {
   antigravityUserHome,
   readAntigravityDisabledSkills,
 } from "./antigravity/AntigravityUserConfig.ts";
-import { grokMainHome } from "./grok/GrokAccountFolder.ts";
+import { readEnvVar } from "./ProviderInstanceEnvironment.ts";
 import {
   antigravityProfileManagesSkillDir,
   evaluateOpenCodeSkillPolicy,
@@ -98,6 +99,11 @@ const decodeOpenCodeSettings = Schema.decodeUnknownSync(OpenCodeSettings);
 const decodePiSettings = Schema.decodeUnknownSync(PiSettings);
 const decodeMuseSettings = Schema.decodeUnknownSync(MuseSettings);
 const decodeFxSettings = Schema.decodeUnknownSync(FxSettings);
+
+function grokMainHome(environment: NodeJS.ProcessEnv): string {
+  const fromEnv = readEnvVar(environment, "GROK_HOME")?.trim();
+  return fromEnv ? NodePath.resolve(expandHomePath(fromEnv)) : NodePath.join(homedir(), ".grok");
+}
 const decodeAcpRegistrySettings = Schema.decodeUnknownSync(AcpRegistrySettings);
 
 const antigravitySkillsLister = makeAntigravitySkillsLister();
@@ -1772,13 +1778,13 @@ export const readOtherProviderInventory = Effect.fn(
       {
         root: path.join(cursorHome, "skills"),
         scope: "user",
-        source: "Cursor user",
+        source: "Grok Build user",
         priority: 10,
       },
       {
         root: path.join(cursorHome, "skills-cursor"),
         scope: "system",
-        source: "Cursor built-in",
+        source: "Grok Build built-in",
         priority: 5,
       },
     ];

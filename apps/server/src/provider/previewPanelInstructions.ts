@@ -51,7 +51,7 @@ const RIVALS: Record<PreviewPanelProvider, PreviewPanelRivals> = {
       "Do not use the Browser plugin, the Chrome plugin, or any other browser automation for the user's panel.",
   },
   cursor: {
-    notThePanel: "Cursor's built-in browser",
+    notThePanel: "Grok Build's built-in browser",
     doNotUse:
       "Do not use Chrome, Playwright, or any other browser automation for the user's panel.",
   },

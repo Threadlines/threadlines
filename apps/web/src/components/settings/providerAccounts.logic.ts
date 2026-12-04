@@ -51,20 +51,14 @@ export function accountFormCopy(driver: string, agentName: string): AccountFormC
       };
     case "cursor":
       return {
-        note: "It gets its own Cursor sign-in and local session store, separate from your other accounts.",
-        submitLabel: "Sign in with Cursor",
+        note: "It gets its own Grok Build sign-in and local session store, separate from your other accounts.",
+        submitLabel: "Sign in with Grok Build",
         startsSignIn: true,
       };
     case "antigravity":
       return {
         note: "It gets its own Google sign-in, separate from your other Antigravity accounts.",
         submitLabel: "Sign in with Google",
-        startsSignIn: true,
-      };
-    case "grok":
-      return {
-        note: "It gets its own Grok sign-in, separate from the one your terminal uses.",
-        submitLabel: "Sign in with Grok",
         startsSignIn: true,
       };
     default:

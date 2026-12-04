@@ -195,55 +195,57 @@ const withBackupFallback = <Input extends TextGenerationInput, Output extends Te
     textGeneration: ProviderInstance["textGeneration"],
     nextInput: Input,
   ) => Effect.Effect<Output, TextGenerationError>,
-): Effect.Effect<Output, TextGenerationError> =>
-  resolveInstance(registry, operation, input.modelSelection.instanceId).pipe(
-    Effect.flatMap((primaryInstance) =>
-      run(primaryInstance.textGeneration, input).pipe(
-        Effect.catch((primaryError: TextGenerationError) => {
-          const backupSelection = input.backupModelSelection;
-          if (!backupSelection) {
+): Effect.Effect<Output, TextGenerationError> => {
+  let primaryDriverKind: ProviderInstance["driverKind"] | undefined;
+  return resolveInstance(registry, operation, input.modelSelection.instanceId).pipe(
+    Effect.flatMap((primaryInstance) => {
+      primaryDriverKind = primaryInstance.driverKind;
+      return run(primaryInstance.textGeneration, input);
+    }),
+    Effect.catch((primaryError: TextGenerationError) => {
+      const backupSelection = input.backupModelSelection;
+      if (!backupSelection) {
+        return Effect.fail(primaryError);
+      }
+
+      return resolveInstance(registry, operation, backupSelection.instanceId).pipe(
+        Effect.catch(() => Effect.succeed(null as ProviderInstance | null)),
+        Effect.flatMap((backupInstance) => {
+          if (!backupInstance) {
+            return Effect.fail(primaryError);
+          }
+          if (primaryDriverKind !== undefined && backupInstance.driverKind === primaryDriverKind) {
             return Effect.fail(primaryError);
           }
 
-          return resolveInstance(registry, operation, backupSelection.instanceId).pipe(
-            Effect.catch(() => Effect.succeed(null as ProviderInstance | null)),
-            Effect.flatMap((backupInstance) => {
-              if (!backupInstance) {
-                return Effect.fail(primaryError);
-              }
-              if (backupInstance.driverKind === primaryInstance.driverKind) {
-                return Effect.fail(primaryError);
-              }
+          const backupInput = {
+            ...input,
+            modelSelection: backupSelection,
+            backupModelSelection: null,
+          } as Input;
 
-              const backupInput = {
-                ...input,
-                modelSelection: backupSelection,
-                backupModelSelection: null,
-              } as Input;
-
-              return Effect.logWarning("text generation primary failed; retrying backup provider", {
-                operation,
-                primaryInstanceId: primaryInstance.instanceId,
-                backupInstanceId: backupInstance.instanceId,
-                primaryDetail: primaryError.detail,
-              }).pipe(
-                Effect.andThen(run(backupInstance.textGeneration, backupInput)),
-                Effect.catch((backupError: TextGenerationError) =>
-                  Effect.fail(
-                    new TextGenerationError({
-                      operation,
-                      detail: `Primary provider failed: ${primaryError.detail} Backup provider failed: ${backupError.detail}`,
-                      cause: { primaryError, backupError },
-                    }),
-                  ),
-                ),
-              );
-            }),
+          return Effect.logWarning("text generation primary failed; retrying backup provider", {
+            operation,
+            primaryInstanceId: input.modelSelection.instanceId,
+            backupInstanceId: backupInstance.instanceId,
+            primaryDetail: primaryError.detail,
+          }).pipe(
+            Effect.andThen(run(backupInstance.textGeneration, backupInput)),
+            Effect.catch((backupError: TextGenerationError) =>
+              Effect.fail(
+                new TextGenerationError({
+                  operation,
+                  detail: `Primary provider failed: ${primaryError.detail} Backup provider failed: ${backupError.detail}`,
+                  cause: { primaryError, backupError },
+                }),
+              ),
+            ),
           );
         }),
-      ),
-    ),
+      );
+    }),
   );
+};
 
 export const makeTextGenerationFromRegistry = (
   registry: ProviderInstanceRegistryShape,

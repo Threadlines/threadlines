@@ -10,6 +10,7 @@ import {
   buildProviderInstanceUpdatePatch,
   buildRestoreDefaultsConfirmationMessage,
   deriveProviderSettingsRows,
+  deriveRetiredProviderSettingsRows,
   filterArchivedThreads,
   formatArchivedThreadDeleteAgeLabel,
   formatDiagnosticsDescription,
@@ -401,6 +402,42 @@ describe("deriveProviderSettingsRows", () => {
     expect(rows.map((row) => row.instanceId)).toEqual([
       ProviderInstanceId.make("codex"),
       ProviderInstanceId.make("claudeAgent"),
+    ]);
+  });
+
+  it("surfaces only explicit retired Grok providerInstances entries and never synthesizes from legacy providers.grok", () => {
+    const legacyOnly = deriveRetiredProviderSettingsRows({
+      ...DEFAULT_SERVER_SETTINGS,
+      providers: {
+        ...DEFAULT_SERVER_SETTINGS.providers,
+        grok: {
+          ...DEFAULT_SERVER_SETTINGS.providers.grok,
+          enabled: true,
+        },
+      },
+    });
+    expect(legacyOnly).toEqual([]);
+
+    const defaultGrokId = ProviderInstanceId.make("grok");
+    const extraGrokId = ProviderInstanceId.make("grok_work_123456");
+    const explicitRows = deriveRetiredProviderSettingsRows({
+      ...DEFAULT_SERVER_SETTINGS,
+      providerInstances: {
+        [defaultGrokId]: {
+          driver: ProviderDriverKind.make("grok"),
+          displayName: "Grok",
+          enabled: true,
+        },
+        [extraGrokId]: {
+          driver: ProviderDriverKind.make("grok"),
+          displayName: "Work",
+          enabled: true,
+        },
+      },
+    });
+    expect(explicitRows.map((row) => ({ id: row.instanceId, isDefault: row.isDefault }))).toEqual([
+      { id: defaultGrokId, isDefault: false },
+      { id: extraGrokId, isDefault: false },
     ]);
   });
 });

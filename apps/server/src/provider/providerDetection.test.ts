@@ -127,7 +127,7 @@ describe("provider and orchestration architectural invariants", () => {
     expect(forbidden).toEqual([]);
   });
 
-  it("keeps private credential files out of shared account overlay lists across Codex, Claude, and Grok", () => {
+  it("keeps private credential files out of shared account overlay lists across Codex and Claude", () => {
     const privateCredentials = [
       "auth.json",
       "secrets",
@@ -138,7 +138,6 @@ describe("provider and orchestration architectural invariants", () => {
     for (const relativePath of [
       "./Drivers/CodexHomeLayout.ts",
       "./Drivers/ClaudeAccountFolder.ts",
-      "./grok/GrokAccountFolder.ts",
     ]) {
       const source = readFileSync(fileURLToPath(new URL(relativePath, import.meta.url)), "utf8");
       const sharedBlocks = [

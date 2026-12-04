@@ -26,7 +26,6 @@ import { ClaudeDriver, type ClaudeDriverEnv } from "./Drivers/ClaudeDriver.ts";
 import { CodexDriver, type CodexDriverEnv } from "./Drivers/CodexDriver.ts";
 import { CursorDriver, type CursorDriverEnv } from "./Drivers/CursorDriver.ts";
 import { FxDriver, type FxDriverEnv } from "./Drivers/FxDriver.ts";
-import { GrokDriver, type GrokDriverEnv } from "./Drivers/GrokDriver.ts";
 import { MuseDriver, type MuseDriverEnv } from "./Drivers/MuseDriver.ts";
 import { OpenCodeDriver, type OpenCodeDriverEnv } from "./Drivers/OpenCodeDriver.ts";
 import { PiDriver, type PiDriverEnv } from "./Drivers/PiDriver.ts";
@@ -46,7 +45,6 @@ export type BuiltInDriversEnv =
   | MuseDriverEnv
   | PiDriverEnv
   | AntigravityDriverEnv
-  | GrokDriverEnv
   | AcpRegistryDriverEnv;
 
 /**
@@ -54,8 +52,8 @@ export type BuiltInDriversEnv =
  * UI presentation — the registry itself is keyed by `driverKind`, so
  * iteration order has no functional effect on instance lookup.
  *
- * Codex, Claude, OpenCode, Muse Code and Pi are native drivers; fx, Cursor, Antigravity
- * and Grok are ACP descriptors on the shared `acp/AcpProviderDriver` core, and so is
+ * Codex, Claude, Grok Build, OpenCode, Muse Code and Pi are native drivers; fx and Antigravity
+ * are ACP descriptors on the shared `acp/AcpProviderDriver` core, and so is
  * every community agent (`AcpRegistryDriver`, one instance per agent).
  */
 export const BUILT_IN_DRIVERS: ReadonlyArray<AnyProviderDriver<BuiltInDriversEnv>> = [
@@ -67,6 +65,5 @@ export const BUILT_IN_DRIVERS: ReadonlyArray<AnyProviderDriver<BuiltInDriversEnv
   MuseDriver,
   PiDriver,
   AntigravityDriver,
-  GrokDriver,
   AcpRegistryDriver,
 ];
