@@ -131,6 +131,12 @@ export interface McpAuthReconnectAction {
   terminalCommand: string;
 }
 
+export interface WorkLogMcpCall {
+  readonly server: string;
+  readonly tool: string;
+  readonly arguments?: unknown;
+}
+
 export interface WorkLogEntry {
   id: string;
   /** The app a finished MCP tool call's tool ships: the chat shows it as a
@@ -165,6 +171,10 @@ export interface WorkLogEntry {
    *  Preferred over checkpoint-derived turn diffs when present. */
   changedFileStats?: ReadonlyArray<FileChangeStat>;
   images?: ReadonlyArray<WorkLogImagePreview>;
+  /** Structured MCP call identity when the provider reported it directly
+   *  (`server`, `tool`, and `arguments`), so wording does not rely on
+   *  regex-parsing `detail`. */
+  mcpCall?: WorkLogMcpCall;
   tone: "thinking" | "tool" | "info" | "warning" | "error";
   toolTitle?: string;
   /** The projected activity kind this row was derived from. Every derived entry
@@ -3204,6 +3214,10 @@ function toDerivedWorkLogEntry(
       entry.toolResult = toolResult;
     }
   }
+  const mcpCall = extractWorkLogMcpCall(payload);
+  if (mcpCall) {
+    entry.mcpCall = mcpCall;
+  }
   // Codex reports the exit code on the finished item, not in the output.
   const itemExitCode = asRecord(asRecord(payload?.data)?.item)?.exitCode;
   if (typeof itemExitCode === "number" && Number.isInteger(itemExitCode)) {
@@ -3814,6 +3828,10 @@ function mergeDerivedWorkLogEntries(
   const subagentTask = next.subagentTask ?? previous.subagentTask;
   const spawnedAgentIds = next.spawnedAgentIds ?? previous.spawnedAgentIds;
   const completedAt = next.completedAt ?? previous.completedAt;
+  const mcpCall =
+    itemType === undefined || itemType === "mcp_tool_call" || itemType === "dynamic_tool_call"
+      ? mergeWorkLogMcpCall(previous.mcpCall, next.mcpCall)
+      : undefined;
   const browserReceipt = mergeBrowserReceipt(previous.browserReceipt, next.browserReceipt);
   return {
     ...previous,
@@ -3828,6 +3846,7 @@ function mergeDerivedWorkLogEntries(
     ...(description ? { description } : {}),
     ...(outputPreview ? { outputPreview } : {}),
     ...(toolResult ? { toolResult } : {}),
+    ...(mcpCall ? { mcpCall } : {}),
     ...(exitCode !== undefined ? { exitCode } : {}),
     ...(changedFiles.length > 0 ? { changedFiles } : {}),
     ...(changedFileStats.length > 0 ? { changedFileStats } : {}),
@@ -4596,6 +4615,62 @@ interface ToolCallIdentity {
 interface SemanticToolPresentation {
   readonly title: string;
   readonly detail?: string;
+}
+
+function extractWorkLogMcpCall(payload: Record<string, unknown> | null): WorkLogMcpCall | null {
+  const itemType = extractWorkLogItemType(payload);
+  if (itemType !== "mcp_tool_call" && itemType !== "dynamic_tool_call") {
+    return null;
+  }
+  const identity = extractToolCallIdentity(payload);
+  if (itemType === "mcp_tool_call" && identity?.serverOrNamespace && identity.tool) {
+    return {
+      server: identity.serverOrNamespace,
+      tool: identity.tool,
+      ...(identity.input !== undefined ? { arguments: identity.input } : {}),
+    };
+  }
+  const data = asRecord(payload?.data);
+  const toolName = asTrimmedString(data?.toolName);
+  const prefixed = toolName ? /^mcp__(.+?)__(.+)$/u.exec(toolName) : null;
+  if (prefixed) {
+    const args = Object.prototype.hasOwnProperty.call(data, "input") ? data?.input : undefined;
+    return {
+      server: prefixed[1]!,
+      tool: prefixed[2]!,
+      ...(args !== undefined ? { arguments: args } : {}),
+    };
+  }
+  return null;
+}
+
+function hasNonEmptyMcpArguments(value: unknown): boolean {
+  if (value === undefined || value === null) return false;
+  if (typeof value === "string") return value.trim().length > 0;
+  if (Array.isArray(value)) return value.length > 0;
+  if (typeof value === "object") return Object.keys(value).length > 0;
+  return true;
+}
+
+function mergeWorkLogMcpCall(
+  previous: WorkLogMcpCall | undefined,
+  next: WorkLogMcpCall | undefined,
+): WorkLogMcpCall | undefined {
+  if (!previous) return next;
+  if (!next) return previous;
+  const sameCall =
+    previous.server.toLowerCase() === next.server.toLowerCase() &&
+    previous.tool.toLowerCase() === next.tool.toLowerCase();
+  const args = hasNonEmptyMcpArguments(next.arguments)
+    ? next.arguments
+    : sameCall && previous.arguments !== undefined
+      ? previous.arguments
+      : next.arguments;
+  return {
+    server: next.server,
+    tool: next.tool,
+    ...(args !== undefined ? { arguments: args } : {}),
+  };
 }
 
 function extractToolCallIdentity(payload: Record<string, unknown> | null): ToolCallIdentity | null {

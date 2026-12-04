@@ -15,6 +15,12 @@
  * does not (Codex), the label is read off the command itself. The exact call
  * stays one click away in `detail`.
  */
+import {
+  COMPACT_DISPATCH_MCP_SERVERS,
+  COMPACT_DISPATCH_TOOL_CALL,
+  COMPACT_DISPATCH_TOOL_HELP,
+  KNOWN_MCP_BRAND_WORDS,
+} from "@threadlines/shared/threadlinesMcpTools";
 import { isRoomAgentKey, isValidParticipantId } from "@threadlines/shared/threadParticipants";
 
 import type { WorkLogEntry, WorkLogStepBlock } from "../../session-logic";
@@ -24,6 +30,7 @@ import {
   basePhrase,
   blockedPhrase,
   capitalize,
+  conjugateImperativePhrase,
   countWord,
   describeAgentLabel,
   failedPhrase,
@@ -434,6 +441,8 @@ function roomToolDraft(tool: string, agent: string | null): StepDraft | null {
       return routine(phrase("Checked its threads", "Checking its threads"));
     case "thread_read":
       return routine(phrase("Read one of its threads", "Reading a thread"));
+    case "thread_move":
+      return notable(phrase("Moved the thread", "Moving the thread"));
     // Scheduled tasks: a finished create or change leaves its own record in
     // the chat (MessagesTimeline); these words are for while it runs.
     case "schedule_create":
@@ -455,9 +464,178 @@ function roomToolDraft(tool: string, agent: string | null): StepDraft | null {
     // Settings the agent asked to change: a card asks the user to accept.
     case "settings_change":
       return notable(phrase("Asked to change settings", "Asking to change settings"));
+    case "secret_request":
+      return notable(phrase("Asked for a key", "Asking for a key"));
+    case "project_note_read":
+      return routine(phrase("Read a project note", "Reading a project note"), "read");
+    case "project_note_write":
+      return notable(phrase("Saved a project note", "Saving a project note"), "tool");
+    case "alert_assistants":
+      return routine(phrase("Alerted your assistants", "Alerting your assistants"), "info");
+    case COMPACT_DISPATCH_TOOL_HELP:
+      return {
+        routine: true,
+        icon: "tool",
+        label: "Looked up tools",
+        liveLabel: "Looking up tools",
+      };
+    case COMPACT_DISPATCH_TOOL_CALL:
+      return routine(phrase("Used a tool", "Using a tool"), "tool");
     default:
       return null;
   }
+}
+
+const DEVICE_TOOL_WORDING: Readonly<Record<string, NamedToolWording>> = {
+  device_list: {
+    past: "Checked simulators",
+    live: "Checking simulators",
+    routine: true,
+    icon: "list",
+  },
+  device_open: {
+    past: "Opened a simulator",
+    live: "Opening a simulator",
+    routine: false,
+    icon: "tool",
+  },
+  device_screenshot: {
+    past: "Took a device screenshot",
+    live: "Taking a device screenshot",
+    routine: true,
+    icon: "image",
+  },
+  device_close: {
+    past: "Closed a simulator",
+    live: "Closing a simulator",
+    routine: false,
+    icon: "tool",
+  },
+};
+
+interface ResolvedMcpCall {
+  readonly server: string;
+  readonly tool: string;
+  readonly args: string | null;
+  readonly structuredArgs?: unknown;
+  readonly callText?: string;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function formatArgsPreview(args: unknown): string | null {
+  if (typeof args === "string") {
+    const trimmed = args.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+  if (isRecord(args)) {
+    return Object.keys(args).length > 0 ? JSON.stringify(args) : null;
+  }
+  return null;
+}
+
+function parseJsonObject(text: string): Record<string, unknown> | null {
+  if (!text.trimStart().startsWith("{")) return null;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return isRecord(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Unwraps Threadlines' compact on-demand dispatcher (`tool_call({ tool,
+ * arguments })`) on `threadlines_room` and `threadlines_pages` so the chat
+ * words and routes the inner tool rather than showing `tool_call`.
+ */
+function unwrapCompactMcpCall(call: ResolvedMcpCall): ResolvedMcpCall {
+  if (
+    !COMPACT_DISPATCH_MCP_SERVERS.has(call.server) ||
+    call.tool.toLowerCase() !== COMPACT_DISPATCH_TOOL_CALL
+  ) {
+    return call;
+  }
+  let targetTool: string | null = null;
+  let innerStructuredArgs: unknown = undefined;
+  let parsedPayload = false;
+
+  if (isRecord(call.structuredArgs)) {
+    parsedPayload = true;
+    if (typeof call.structuredArgs.tool === "string" && call.structuredArgs.tool.trim()) {
+      targetTool = call.structuredArgs.tool.trim();
+    }
+    if (Object.prototype.hasOwnProperty.call(call.structuredArgs, "arguments")) {
+      innerStructuredArgs = call.structuredArgs.arguments;
+    }
+  } else if (call.args) {
+    const parsed = parseJsonObject(call.args);
+    if (parsed) {
+      parsedPayload = true;
+      if (typeof parsed.tool === "string" && parsed.tool.trim()) {
+        targetTool = parsed.tool.trim();
+      }
+      if (Object.prototype.hasOwnProperty.call(parsed, "arguments")) {
+        innerStructuredArgs = parsed.arguments;
+      }
+    } else {
+      const jsonMatch = /"tool"\s*:\s*"([^"]+)"/u.exec(call.args);
+      const kvMatch = /(?:^|\s)tool=([\w.-]+)/u.exec(call.args);
+      targetTool = (jsonMatch?.[1] ?? kvMatch?.[1])?.trim() || null;
+    }
+  }
+
+  if (
+    !targetTool ||
+    targetTool.toLowerCase() === COMPACT_DISPATCH_TOOL_CALL ||
+    targetTool.toLowerCase() === COMPACT_DISPATCH_TOOL_HELP
+  ) {
+    return call;
+  }
+
+  const innerArgsText =
+    innerStructuredArgs !== undefined
+      ? formatArgsPreview(innerStructuredArgs)
+      : parsedPayload
+        ? null
+        : call.args;
+  return {
+    server: call.server,
+    tool: targetTool,
+    args: innerArgsText,
+    ...(innerStructuredArgs !== undefined ? { structuredArgs: innerStructuredArgs } : {}),
+    callText: `${call.server} · ${targetTool}${innerArgsText ? `: ${innerArgsText}` : ""}`,
+  };
+}
+
+function mcpCallOfEntry(entry: WorkLogEntry): ResolvedMcpCall | null {
+  if (entry.mcpCall) {
+    return unwrapCompactMcpCall({
+      server: entry.mcpCall.server,
+      tool: entry.mcpCall.tool,
+      args: formatArgsPreview(entry.mcpCall.arguments),
+      ...(entry.mcpCall.arguments !== undefined ? { structuredArgs: entry.mcpCall.arguments } : {}),
+    });
+  }
+  for (const value of [entry.detail, entry.toolTitle, entry.label]) {
+    const text = value?.trim();
+    if (!text) continue;
+    const named = /^([\w.-]+):\s*(.*)$/su.exec(text);
+    const parsed =
+      parseMcpCall(text) ??
+      (named
+        ? (() => {
+            const inner = parseMcpCall(named[1]!);
+            return inner ? { ...inner, args: inner.args ?? (named[2]?.trim() || null) } : null;
+          })()
+        : null);
+    if (parsed) {
+      return unwrapCompactMcpCall(parsed);
+    }
+  }
+  return null;
 }
 
 /**
@@ -466,28 +644,51 @@ function roomToolDraft(tool: string, agent: string | null): StepDraft | null {
  * else. The chat gives some of them more than a line.
  */
 export function threadlinesRoomToolOf(entry: WorkLogEntry): string | null {
-  for (const value of [entry.detail, entry.toolTitle, entry.label]) {
-    const text = value?.trim();
-    if (!text) continue;
-    const named = /^([\w.-]+):\s*/su.exec(text);
-    const call = parseMcpCall(text) ?? (named ? parseMcpCall(named[1]!) : null);
-    if (call?.server === "threadlines_room") {
-      return call.tool.toLowerCase();
-    }
+  if (
+    entry.itemType !== undefined &&
+    entry.itemType !== "mcp_tool_call" &&
+    entry.itemType !== "dynamic_tool_call"
+  ) {
+    return null;
   }
-  return null;
+  const call = mcpCallOfEntry(entry);
+  return call?.server === "threadlines_room" ? call.tool.toLowerCase() : null;
 }
 
-/** The agent a call names, as the call wrote it, from its argument preview:
- *  `agent=GPT-6-Astra 2 text=…` (Claude, Codex steps) or
- *  `{"agent":"GPT-6-Astra 2",…}` (Codex transcripts). */
-function agentArgument(args: string | null): string | null {
+/** The agent a call names, as the call wrote it, from structured arguments or
+ *  its argument preview (`agent=GPT-6-Astra 2 text=…` or
+ *  `{"agent":"GPT-6-Astra 2",…}`). */
+function agentArgument(call: Pick<ResolvedMcpCall, "args" | "structuredArgs">): string | null {
+  if (isRecord(call.structuredArgs) && typeof call.structuredArgs.agent === "string") {
+    return call.structuredArgs.agent.trim() || null;
+  }
+  const args = call.args;
   if (!args) return null;
+  const parsed = parseJsonObject(args);
+  if (parsed && typeof parsed.agent === "string") {
+    return parsed.agent.trim() || null;
+  }
   // A JSON preview is read by its key, so `agent=` inside the request text
   // cannot stand in for the agent.
   const match = args.trimStart().startsWith("{")
     ? /"agent"\s*:\s*"([^"]+)"/u.exec(args)
     : /(?:^|\s)agent=(.+?)(?=\s+\w+=|$)/su.exec(args);
+  return match ? match[1]!.trim() || null : null;
+}
+
+function urlArgument(call: Pick<ResolvedMcpCall, "args" | "structuredArgs">): string | null {
+  if (isRecord(call.structuredArgs) && typeof call.structuredArgs.url === "string") {
+    return call.structuredArgs.url.trim() || null;
+  }
+  const args = call.args;
+  if (!args) return null;
+  const parsed = parseJsonObject(args);
+  if (parsed && typeof parsed.url === "string") {
+    return parsed.url.trim() || null;
+  }
+  const match = args.trimStart().startsWith("{")
+    ? /"url"\s*:\s*"([^"]+)"/u.exec(args)
+    : /(?:^|\s)url=(\S+)/u.exec(args);
   return match ? match[1]!.trim() || null : null;
 }
 
@@ -500,10 +701,10 @@ function agentArgument(args: string | null): string | null {
  * the name again could land on a different agent.
  */
 function roomToolAgent(
-  args: string | null,
+  call: Pick<ResolvedMcpCall, "args" | "structuredArgs">,
   roomAgentNames: ActivityStepOptions["roomAgentNames"],
 ): string | null {
-  const named = agentArgument(args);
+  const named = agentArgument(call);
   if (named === null) return null;
   // An id in quotes or before a stray comma is still an id to whoever reads
   // it. Only an id is read that loosely: "primary!" can be an agent's name.
@@ -513,6 +714,25 @@ function roomToolAgent(
   return name === null ? null : truncate(name, 40);
 }
 
+const ACRONYM_WORDS: Readonly<Record<string, string>> = {
+  api: "API",
+  apis: "APIs",
+  css: "CSS",
+  html: "HTML",
+  http: "HTTP",
+  https: "HTTPS",
+  id: "ID",
+  ids: "IDs",
+  json: "JSON",
+  mcp: "MCP",
+  pr: "PR",
+  prs: "PRs",
+  sql: "SQL",
+  url: "URL",
+  urls: "URLs",
+  vscode: "VS Code",
+};
+
 function words(identifier: string): string {
   return identifier
     .replace(/([a-z0-9])([A-Z])/gu, "$1 $2")
@@ -521,36 +741,77 @@ function words(identifier: string): string {
     .toLowerCase();
 }
 
+function humanizeWords(identifier: string): string {
+  const raw = words(identifier);
+  if (!raw) return raw;
+  return raw
+    .split(/\s+/u)
+    .map((word) => ACRONYM_WORDS[word] ?? word)
+    .join(" ");
+}
+
 function serverLabel(server: string): string {
   const name = server
     .replace(/^claude_ai_/iu, "")
     .replace(/^plugin_[^_]+_/iu, "")
     .replace(/_mcp$/iu, "");
-  return capitalize(words(name));
+  const raw = words(name);
+  if (!raw) return server;
+  return raw
+    .split(/\s+/u)
+    .map((word, index) => {
+      const brand = KNOWN_MCP_BRAND_WORDS[word];
+      if (brand) return brand;
+      return index === 0 ? capitalize(word) : word;
+    })
+    .join(" ");
 }
 
-/** Threadlines' own MCP servers: the room, the browser panel, pages, and `threadlines` itself. */
-const THREADLINES_MCP_SERVER = "threadlines(?:_room|_browser|_pages|_commands)?";
+function stripServerPrefix(server: string, tool: string): string {
+  const serverBase = server
+    .replace(/^claude_ai_/iu, "")
+    .replace(/^plugin_[^_]+_/iu, "")
+    .replace(/_mcp$/iu, "")
+    .toLowerCase();
+  const firstToken = serverBase.split(/[^a-z0-9]+/u).find((token) => token.length > 0);
+  const lowerTool = tool.toLowerCase();
+  for (const prefix of [serverBase, firstToken]) {
+    if (
+      prefix &&
+      prefix.length >= 3 &&
+      (lowerTool.startsWith(`${prefix}_`) || lowerTool.startsWith(`${prefix}-`)) &&
+      tool.length > prefix.length + 1
+    ) {
+      return tool.slice(prefix.length + 1);
+    }
+  }
+  return tool;
+}
+
+/** Threadlines' own MCP servers: the room, the browser panel, pages, commands, devices, and `threadlines` itself. */
+const THREADLINES_MCP_SERVER = "threadlines(?:_room|_browser|_pages|_commands|_device)?";
 
 /**
- * An MCP call as a provider names it: `server · tool: args` (Claude's step
- * detail) or `mcp__server__tool` (Claude's id) for any server. Codex
- * (`server.tool: args`) and Cursor (`server-tool: tool`) names are only read
- * for Threadlines' own servers, so free text such as `package.json` never
- * reads as a call.
+ * An MCP call as a provider names it: `server · tool: args` (Claude, Pi,
+ * Cursor SDK, OpenCode), `MCP tool server · tool {json}` (Antigravity), or
+ * `mcp__server__tool` (Claude's id) for any server. Codex (`server.tool: args`)
+ * and Cursor (`server-tool: tool`) names are only read for Threadlines' own
+ * servers, so free text such as `package.json` never reads as a call.
  */
 function parseMcpCall(value: string): { server: string; tool: string; args: string | null } | null {
   const trimmed = value.trim();
-  const dotted = /^([^·]+?)\s*·\s*([\w.-]+)(?::\s*(.*))?$/su.exec(trimmed);
+  const withoutPrefix = trimmed.replace(/^MCP\s+tool\s+/iu, "");
+  const dotted = /^([^·\r\n]+?)\s*·\s*([\w.-]+)(?::\s*(.*)|\s+(\{[\s\S]*))?$/su.exec(withoutPrefix);
   if (dotted) {
-    return { server: dotted[1]!.trim(), tool: dotted[2]!.trim(), args: dotted[3]?.trim() || null };
+    const args = (dotted[3] ?? dotted[4])?.trim() || null;
+    return { server: dotted[1]!.trim(), tool: dotted[2]!.trim(), args };
   }
-  const prefixed = /^mcp__(.+?)__(.+)$/u.exec(trimmed);
+  const prefixed = /^mcp__(.+?)__(.+)$/u.exec(withoutPrefix);
   if (prefixed) {
     return { server: prefixed[1]!, tool: prefixed[2]!, args: null };
   }
   const own = new RegExp(`^(${THREADLINES_MCP_SERVER})([.-])(\\w+)(?::\\s*(.*))?$`, "su").exec(
-    trimmed,
+    withoutPrefix,
   );
   if (own) {
     // Cursor repeats the tool name after the colon; it carries no arguments.
@@ -561,24 +822,44 @@ function parseMcpCall(value: string): { server: string; tool: string; args: stri
 }
 
 /**
- * The live wording for a call a provider names by its tool id, for surfaces
- * that only have the id (an approval request, an agent's reported step).
- * Null for anything that is not an MCP call.
+ * The live wording for a call a provider names by its tool id (or detail, when
+ * the tool id alone is a dispatcher such as `tool_call`), for surfaces that
+ * only have the id (an approval request, an agent's reported step). Null for
+ * anything that is not an MCP call.
  */
-export function mcpCallLiveLabel(name: string): string | null {
-  const call = parseMcpCall(name);
+export function mcpCallLiveLabel(name: string, detail?: string | null): string | null {
+  const parsedName = parseMcpCall(name);
+  const trimmedDetail = detail?.trim() ?? "";
+  const parsedDetail = trimmedDetail ? parseMcpCall(trimmedDetail) : null;
+  const unwrappedDetail = parsedDetail ? unwrapCompactMcpCall(parsedDetail) : null;
+  let call: ResolvedMcpCall | null = parsedName;
+  if (call && !call.args && unwrappedDetail) {
+    const isDispatcher =
+      COMPACT_DISPATCH_MCP_SERVERS.has(call.server) &&
+      call.tool.toLowerCase() === COMPACT_DISPATCH_TOOL_CALL;
+    const matchesSameCall =
+      unwrappedDetail.server.toLowerCase() === call.server.toLowerCase() &&
+      unwrappedDetail.tool.toLowerCase() === call.tool.toLowerCase();
+    if (isDispatcher || matchesSameCall) {
+      call = unwrappedDetail;
+    }
+  } else if (!call && unwrappedDetail && /^MCP\s+tool\s+/iu.test(trimmedDetail)) {
+    // Only fall back to parsing `detail` alone when it explicitly marks an
+    // Antigravity MCP call; arbitrary tool details containing `·` stay out.
+    call = unwrappedDetail;
+  }
   if (!call) return null;
-  const draft = mcpDraft(call);
+  const draft = mcpDraft(unwrapCompactMcpCall(call));
   return draft.liveLabel ?? draft.label;
 }
 
-function mcpDraft(
-  call: { server: string; tool: string; args: string | null },
-  options: StepWordingOptions = {},
-): StepDraft {
+function mcpDraft(rawCall: ResolvedMcpCall, options: StepWordingOptions = {}): StepDraft {
+  const call = unwrapCompactMcpCall(rawCall);
   const tool = call.tool.toLowerCase();
+  const callText =
+    call.callText ?? `${call.server} · ${call.tool}${call.args ? `: ${call.args}` : ""}`;
   if (/browser$/iu.test(call.server) || tool.startsWith("browser_")) {
-    const url = call.args ? /url=(\S+)/u.exec(call.args)?.[1] : undefined;
+    const url = urlArgument(call);
     const known =
       tool === "browser_navigate" && url
         ? phrase(`Opened ${urlLabel(url) ?? url}`, `Opening ${urlLabel(url) ?? url}`)
@@ -590,47 +871,86 @@ function mcpDraft(
       icon: "browser",
       label: wording.past,
       liveLabel: wording.live,
-      detail: { call: `${call.server} · ${call.tool}${call.args ? `: ${call.args}` : ""}` },
+      detail: { call: callText },
     };
   }
   if (call.server === "threadlines_room") {
-    const room = roomToolDraft(tool, roomToolAgent(call.args, options.roomAgentNames));
+    const room = roomToolDraft(tool, roomToolAgent(call, options.roomAgentNames));
     if (room) {
       return {
         ...room,
-        detail: { call: `${call.server} · ${call.tool}${call.args ? `: ${call.args}` : ""}` },
+        detail: { call: callText },
+      };
+    }
+  }
+  if (call.server === "threadlines_device") {
+    const device = DEVICE_TOOL_WORDING[tool];
+    if (device) {
+      return {
+        routine: device.routine,
+        ...(device.routine ? { tallies: [{ tally: device.tally ?? "tool" }] } : {}),
+        icon: device.icon,
+        label: device.past,
+        liveLabel: device.live,
+        detail: { call: callText },
       };
     }
   }
   // Agent pages and themes: showing one is part of the answer; a preview is checking work.
-  if (call.server === "threadlines_pages" && tool === "find_vscode_theme") {
-    const wording = phrase("Looked for a VS Code theme", "Looking for a VS Code theme");
-    return {
-      routine: true,
-      tallies: [{ tally: "tool" }],
-      icon: "tool",
-      label: wording.past,
-      liveLabel: wording.live,
-      detail: { call: `${call.server} · ${call.tool}${call.args ? `: ${call.args}` : ""}` },
-    };
-  }
   if (call.server === "threadlines_pages") {
-    const theme = tool === "show_theme" || tool === "preview_theme";
-    const showing = tool === "show_page" || tool === "show_theme";
-    const thing = theme ? "theme" : "page";
-    const wording = showing
-      ? theme
-        ? phrase("Offered a theme", "Offering a theme")
-        : phrase("Showed a page", "Showing a page")
-      : phrase(`Previewed a ${thing}`, `Previewing a ${thing}`);
-    return {
-      routine: !showing,
-      tallies: showing ? [] : [{ tally: "tool" }],
-      icon: "tool",
-      label: wording.past,
-      liveLabel: wording.live,
-      detail: { call: `${call.server} · ${call.tool}${call.args ? `: ${call.args}` : ""}` },
-    };
+    if (tool === "find_vscode_theme") {
+      const wording = phrase("Looked for a VS Code theme", "Looking for a VS Code theme");
+      return {
+        routine: true,
+        tallies: [{ tally: "tool" }],
+        icon: "tool",
+        label: wording.past,
+        liveLabel: wording.live,
+        detail: { call: callText },
+      };
+    }
+    if (tool === COMPACT_DISPATCH_TOOL_HELP) {
+      return {
+        routine: true,
+        icon: "tool",
+        label: "Looked up tools",
+        liveLabel: "Looking up tools",
+        detail: { call: callText },
+      };
+    }
+    if (tool === COMPACT_DISPATCH_TOOL_CALL) {
+      return {
+        routine: true,
+        tallies: [{ tally: "tool" }],
+        icon: "tool",
+        label: "Used a tool",
+        liveLabel: "Using a tool",
+        detail: { call: callText },
+      };
+    }
+    if (
+      tool === "show_page" ||
+      tool === "preview_page" ||
+      tool === "show_theme" ||
+      tool === "preview_theme"
+    ) {
+      const theme = tool === "show_theme" || tool === "preview_theme";
+      const showing = tool === "show_page" || tool === "show_theme";
+      const thing = theme ? "theme" : "page";
+      const wording = showing
+        ? theme
+          ? phrase("Offered a theme", "Offering a theme")
+          : phrase("Showed a page", "Showing a page")
+        : phrase(`Previewed a ${thing}`, `Previewing a ${thing}`);
+      return {
+        routine: !showing,
+        tallies: showing ? [] : [{ tally: "tool" }],
+        icon: "tool",
+        label: wording.past,
+        liveLabel: wording.live,
+        detail: { call: callText },
+      };
+    }
   }
   // A command card for the user (docs/terminal-command-runs.md): the card
   // itself shows in the chat, so the step only says it was asked.
@@ -642,7 +962,7 @@ function mcpDraft(
       icon: "tool",
       label: wording.past,
       liveLabel: wording.live,
-      detail: { call: `${call.server} · ${call.tool}${call.args ? `: ${call.args}` : ""}` },
+      detail: { call: callText },
     };
   }
   if (call.server === "threadlines" && tool === "mark_long_running") {
@@ -656,19 +976,24 @@ function mcpDraft(
       icon: "tool",
       label: wording.past,
       liveLabel: wording.live,
-      detail: { call: `${call.server} · ${call.tool}${call.args ? `: ${call.args}` : ""}` },
+      detail: { call: callText },
     };
   }
   const server = serverLabel(call.server);
-  const action = words(call.tool);
-  const label = `Used ${server}: ${action}`;
+  const strippedTool = stripServerPrefix(call.server, call.tool);
+  const action = humanizeWords(strippedTool);
+  const readOnly = READ_ONLY_TOOL_VERBS.test(strippedTool) || READ_ONLY_TOOL_VERBS.test(call.tool);
+  const conjugated = action.includes(" ") ? conjugateImperativePhrase(action) : null;
+  const wording = conjugated
+    ? phrase(`${conjugated.past} in ${server}`, `${conjugated.live} in ${server}`)
+    : phrase(`Used ${server}: ${action}`, `Using ${server}: ${action}`);
   return {
-    routine: READ_ONLY_TOOL_VERBS.test(call.tool),
-    tallies: READ_ONLY_TOOL_VERBS.test(call.tool) ? [{ tally: "tool" }] : [],
+    routine: readOnly,
+    tallies: readOnly ? [{ tally: "tool" }] : [],
     icon: "tool",
-    label,
-    liveLabel: `Using ${server}: ${action}`,
-    detail: { call: `${call.server} · ${call.tool}${call.args ? `: ${call.args}` : ""}` },
+    label: wording.past,
+    liveLabel: wording.live,
+    detail: { call: callText },
   };
 }
 
@@ -925,9 +1250,10 @@ function genericToolDraft(
     const args = named ? named[2]!.trim() : detail?.trim();
     return mcpDraft({ ...rawMcp, args: args || null }, options);
   }
-  const tool = truncate(named?.[1] ?? title, 40);
+  const rawTool = (named?.[1] ?? title).trim();
+  const tool = truncate(rawTool, 40);
   // A provider's placeholder title names no tool at all.
-  if (/^(?:mcp tool call|dynamic tool call|tool call|tool)$/iu.test(tool)) {
+  if (/^(?:mcp[\s_]tool[\s_]call|dynamic[\s_]tool[\s_]call|tool[\s_]call|tool)$/iu.test(tool)) {
     return {
       routine: true,
       tallies: [{ tally: "tool" }],
@@ -939,23 +1265,102 @@ function genericToolDraft(
   }
   // Some providers already title the call as a sentence ("Used context7").
   const sentence = /^used\s+(.+)$/iu.exec(tool);
+  if (sentence) {
+    return {
+      routine: true,
+      tallies: [{ tally: "tool" }],
+      icon: "tool",
+      label: tool,
+      liveLabel: `Using ${sentence[1]}`,
+      detail: detail ? { call: detail } : {},
+    };
+  }
+  // Multi-word imperative titles ("Add swarm worker @foo", "Check swarm status")
+  // conjugate directly rather than getting wrapped in "Using ...".
+  if (rawTool.includes(" ")) {
+    const conjugated = conjugateImperativePhrase(rawTool);
+    if (conjugated) {
+      return {
+        routine: true,
+        tallies: [{ tally: "tool" }],
+        icon: "tool",
+        label: conjugated.past,
+        liveLabel: conjugated.live,
+        detail: detail ? { call: detail } : {},
+      };
+    }
+  }
+  // Split raw snake_case or camelCase identifiers into plain words.
+  if (/^[\w.-]+$/u.test(tool) && /[_-]|[a-z0-9][A-Z]/u.test(tool)) {
+    const humanized = humanizeWords(tool);
+    const conjugated = humanized.includes(" ") ? conjugateImperativePhrase(humanized) : null;
+    if (conjugated) {
+      return {
+        routine: true,
+        tallies: [{ tally: "tool" }],
+        icon: "tool",
+        label: conjugated.past,
+        liveLabel: conjugated.live,
+        detail: detail ? { call: detail } : {},
+      };
+    }
+    return {
+      routine: true,
+      tallies: [{ tally: "tool" }],
+      icon: "tool",
+      label: `Used ${humanized}`,
+      liveLabel: `Using ${humanized}`,
+      detail: detail ? { call: detail } : {},
+    };
+  }
   return {
     routine: true,
     tallies: [{ tally: "tool" }],
     icon: "tool",
-    label: sentence ? tool : `Used ${tool}`,
-    liveLabel: `Using ${sentence ? sentence[1] : tool}`,
+    label: `Used ${tool}`,
+    liveLabel: `Using ${tool}`,
     detail: detail ? { call: detail } : {},
   };
 }
 
 function dynamicToolDraft(entry: WorkLogEntry, options: ActivityStepOptions): StepDraft {
+  if (entry.mcpCall) {
+    const call = mcpCallOfEntry(entry);
+    if (call) {
+      return mcpDraft(call, options);
+    }
+  }
   const title = toolTitleText(entry.toolTitle ?? entry.label);
   switch (title.toLowerCase()) {
     case "read file":
       return readDraft(entry.detail, options);
     case "search":
+    case "find files":
+    case "semantic search":
       return searchDraft(entry.detail);
+    case "list files": {
+      const folder =
+        entry.detail && entry.detail.trim() !== "." ? pathBasename(entry.detail) : null;
+      return {
+        routine: true,
+        tallies: [{ tally: "list" }],
+        icon: "list",
+        label: folder ? `Listed ${folder}` : "Listed files",
+        liveLabel: folder ? `Listing ${folder}` : "Listing files",
+        detail: entry.detail
+          ? { call: `List ${displayPath(entry.detail, options.workspaceRoot)}` }
+          : {},
+      };
+    }
+    case "read lints":
+      return {
+        routine: true,
+        tallies: [{ tally: "tool" }],
+        icon: "search",
+        label: "Checked lint errors",
+        liveLabel: "Checking lint errors",
+        detail: entry.detail ? { call: entry.detail } : {},
+      };
     case "web fetch": {
       const where = entry.detail ? urlLabel(entry.detail) : null;
       return {
@@ -979,12 +1384,30 @@ function dynamicToolDraft(entry: WorkLogEntry, options: ActivityStepOptions): St
     case "tasks":
       return genericToolDraft("TaskList", entry.detail, options);
     case "update tasks":
+    case "update todos":
+    case "plan":
       return {
         routine: true,
         tallies: [{ tally: "plan" }],
         icon: "tool",
         label: "Updated the plan",
         liveLabel: "Updating the plan",
+        detail: entry.detail ? { call: entry.detail } : {},
+      };
+    case "workflow":
+      return {
+        routine: false,
+        icon: "tool",
+        label: "Ran a workflow",
+        liveLabel: "Running a workflow",
+        detail: entry.detail ? { call: entry.detail } : {},
+      };
+    case "script":
+      return {
+        routine: false,
+        icon: "command",
+        label: "Ran a script",
+        liveLabel: "Running a script",
         detail: entry.detail ? { call: entry.detail } : {},
       };
     case "question":
@@ -1203,7 +1626,7 @@ function entryDraft(entry: WorkLogEntry, options: ActivityStepOptions, failed: b
   }
 
   if (entry.itemType === "mcp_tool_call") {
-    const call = entry.detail ? parseMcpCall(entry.detail) : null;
+    const call = mcpCallOfEntry(entry);
     return withOutcome(
       call
         ? mcpDraft(call, options)
@@ -1446,7 +1869,10 @@ function transcriptToolDraft(
   }
   const mcp = parseMcpCall(name);
   if (mcp) {
-    return mcpDraft({ ...mcp, args: summary && summary !== name ? summary : null }, options);
+    return mcpDraft(
+      unwrapCompactMcpCall({ ...mcp, args: summary && summary !== name ? summary : mcp.args }),
+      options,
+    );
   }
   return genericToolDraft(name, undefined, options);
 }

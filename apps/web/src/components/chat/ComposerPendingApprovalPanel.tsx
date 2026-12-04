@@ -13,7 +13,17 @@ const SHELL_TOOL_NAMES = new Set(["bash", "powershell", "shell", "terminal"]);
 
 function approvalHeading(approval: PendingApproval): string {
   // An MCP tool reads as what it does ("Opening a browser tab"), not its id.
-  const action = approval.toolName ? mcpCallLiveLabel(approval.toolName) : null;
+  // Never inspect shell or file approval details as MCP calls: a command like
+  // `echo "a · b"` is still a command approval.
+  const isMcpCandidate =
+    approval.requestKind === "command" &&
+    Boolean(approval.toolName) &&
+    !SHELL_TOOL_NAMES.has(approval.toolName!.toLowerCase());
+  const action = isMcpCandidate
+    ? mcpCallLiveLabel(approval.toolName!, approval.detail)
+    : approval.toolName
+      ? mcpCallLiveLabel(approval.toolName)
+      : null;
   if (action) return action;
   switch (approval.requestKind) {
     case "command":

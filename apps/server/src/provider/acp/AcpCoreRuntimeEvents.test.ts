@@ -100,6 +100,45 @@ describe("AcpCoreRuntimeEvents", () => {
     });
   });
 
+  it("names normalized MCP approvals by server and tool, unwrapping compact tool_call", () => {
+    const args = { sessionId: "session-1" };
+    const event = makeAcpRequestOpenedEvent({
+      stamp: { eventId: "event-1" as never, createdAt: "2026-09-25T00:00:00.000Z" },
+      provider: ProviderDriverKind.make("antigravity"),
+      threadId: "thread-1" as never,
+      turnId: TurnId.make("turn-1"),
+      requestId: RuntimeRequestId.make("request-1"),
+      permissionRequest: {
+        kind: "other",
+        detail: 'MCP tool threadlines_room · tool_call {"tool":"schedule_create"}',
+        toolCall: {
+          toolCallId: "tool-1",
+          kind: "other",
+          itemType: "mcp_tool_call",
+          status: "pending",
+          title: "tool_call",
+          data: {
+            server: "threadlines_room",
+            tool: "tool_call",
+            arguments: { tool: "schedule_create", arguments: { name: "Morning check" } },
+          },
+        },
+      },
+      detail: 'MCP tool threadlines_room · tool_call {"tool":"schedule_create"}',
+      args,
+      source: "acp.jsonrpc",
+      method: "session/request_permission",
+      rawPayload: args,
+    });
+    expect(event).toMatchObject({
+      type: "request.opened",
+      payload: {
+        requestType: "dynamic_tool_call",
+        args: { ...args, toolName: "mcp__threadlines_room__schedule_create" },
+      },
+    });
+  });
+
   it("maps ACP core plan, tool-call, and content updates", () => {
     const stamp = { eventId: "event-1" as never, createdAt: "2026-03-27T00:00:00.000Z" };
     const turnId = TurnId.make("turn-1");
