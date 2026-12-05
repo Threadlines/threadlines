@@ -219,7 +219,7 @@ export function FamilyTabs({ openKey, parentKey }: { openKey: string; parentKey?
  * `familyTabsOf`), fed by the same filing (`useInboxThreads`).
  */
 export function useFamilyTabs(openKey: string, parentKey?: string): FamilyTabsModel | null {
-  const { entries, nowIso } = useInboxThreads();
+  const { entries, nowIso, heldOpenKey } = useInboxThreads();
   const threads = useStore(useShallow(selectSidebarThreadsAcrossEnvironments));
   const remoteFamilyChildren = useRemoteFamilyChildren(nowIso);
   const readsLinked = useConnectedComputerCapabilityCheck("linkedThreadRead");
@@ -235,9 +235,19 @@ export function useFamilyTabs(openKey: string, parentKey?: string): FamilyTabsMo
           keys.has(scopedThreadKey({ environmentId: parent.thread.environmentId, threadId })),
         ),
       canReadLinked: (parent) => readsLinked(parent.thread.environmentId),
+      heldOpenKey,
       now: nowIso,
     });
-  }, [entries, nowIso, openKey, parentKey, readsLinked, remoteFamilyChildren, threads]);
+  }, [
+    entries,
+    heldOpenKey,
+    nowIso,
+    openKey,
+    parentKey,
+    readsLinked,
+    remoteFamilyChildren,
+    threads,
+  ]);
   return useKept(family, sameFamilyTabs);
 }
 

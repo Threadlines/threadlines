@@ -60,9 +60,11 @@ import {
   labelWrappedRowsByDay,
   resolveInboxLiveFoldLimit,
   windowInboxThreads,
+  wasOpenThreadInLiveFamily,
   type InboxDoneRemoteRow,
   type InboxDoneRow,
   type InboxFamilyEntry,
+  type InboxRemoteChild,
   type ThreadStatusPill,
 } from "./Sidebar.logic";
 import {
@@ -2058,6 +2060,8 @@ describe("child thread families", () => {
     options: {
       open?: readonly string[];
       active?: string;
+      /** The open thread its family held when opened; by default the active one. */
+      held?: string | null;
       inScope?: (entry: Entry) => boolean;
       now?: string;
     } = {},
@@ -2068,6 +2072,7 @@ describe("child thread families", () => {
       inScope: options.inScope ?? (() => true),
       isFamilyOpen: (key) => options.open?.includes(key) ?? false,
       activeThreadKey: options.active ?? null,
+      heldOpenKey: options.held === undefined ? (options.active ?? null) : options.held,
       now: options.now ?? "2026-10-01T12:00:00.000Z",
       sortLive: (heads) => [...heads],
       sortDone: (heads) => [...heads],
@@ -2246,7 +2251,7 @@ describe("child thread families", () => {
     const family = (
       parent: Parameters<typeof entry>[1],
       child: Parameters<typeof entry>[1],
-      options: { active?: string; now?: string } = {},
+      options: { active?: string; held?: string | null; now?: string } = {},
     ) =>
       sections(
         [
@@ -2288,6 +2293,13 @@ describe("child thread families", () => {
     expect(
       layout(family({ seenAt: "2026-10-01T12:00:00.000Z" }, {}, { active: "helper" })),
     ).toEqual(stays);
+    // Opened from Wrapped after it left, it stays in Wrapped.
+    expect(layout(family({}, { wrappedByUser: true }, { active: "helper", held: null }))).toEqual(
+      leaves,
+    );
+    expect(
+      layout(family({ seenAt: "2026-10-01T12:00:00.000Z" }, {}, { active: "helper", held: null })),
+    ).toEqual(leaves);
     // Reopened, it is a live child again.
     expect(layout(family({ seenAt: "2026-10-01T12:00:00.000Z" }, { done: false }))).toEqual(stays);
     // Once the parent wraps, the child folds back inside it.
@@ -2306,6 +2318,7 @@ describe("child thread families", () => {
       standsAlone: () => true,
       isFamilyOpen: () => false,
       activeThreadKey: null,
+      heldOpenKey: null,
       now: "2026-10-01T12:00:00.000Z",
       sortLive: (heads) => [...heads],
       sortDone: (heads) => [...heads],
@@ -2313,6 +2326,76 @@ describe("child thread families", () => {
     expect(scopedOut.done.map((row) => [row.entry.threadKey, row.startedBy?.threadKey])).toEqual([
       ["helper", "review"],
     ]);
+  });
+
+  it("holds an opened child in its family only if it was there when opened", () => {
+    const finishedAt = "2026-10-01T11:00:00.000Z";
+    const now = "2026-10-01T12:00:00.000Z";
+    const held = (
+      child: Parameters<typeof entry>[1],
+      openKey = "helper",
+      remote: readonly InboxRemoteChild[] = [],
+    ) =>
+      wasOpenThreadInLiveFamily({
+        openKey,
+        entries: [
+          entry("review"),
+          entry("helper", { parent: "review", done: true, settledAt: finishedAt, ...child }),
+        ],
+        parentKeyOf: (candidate) => candidate.parent,
+        remoteChildrenOf: (parent) => (parent.threadKey === "review" ? remote : []),
+        now,
+      });
+    // Still under its parent (wrapped itself, not yet seen): held.
+    expect(held({})).toBe(true);
+    // Already in Wrapped (the user wrapped it, or it was seen): not held.
+    expect(held({ wrappedByUser: true })).toBe(false);
+    expect(held({ seenAt: finishedAt })).toBe(false);
+    // A thread with no parent has no family to hold it in.
+    expect(held({}, "review")).toBe(true);
+    // Nothing known about it yet: undecided.
+    expect(held({}, "unknown")).toBeNull();
+    // A child on a computer this app can't see, by the parent's record.
+    const remote = {
+      threadKey: "remote-helper",
+      isDone: true,
+      status: null,
+      settledAt: finishedAt,
+      wrappedByUser: true,
+    } as unknown as InboxRemoteChild;
+    expect(held({}, "remote-helper", [remote])).toBe(false);
+    expect(held({}, "remote-helper", [{ ...remote, wrappedByUser: false }])).toBe(true);
+
+    // Its parent not loaded yet: undecided, unless it left on its own.
+    const orphan = (child: Parameters<typeof entry>[1], seenAtWhenOpened?: string) =>
+      wasOpenThreadInLiveFamily({
+        openKey: "helper",
+        entries: [
+          entry("helper", { parent: "review", done: true, settledAt: finishedAt, ...child }),
+        ],
+        parentKeyOf: (candidate) => candidate.parent,
+        remoteChildrenOf: () => [],
+        seenAtWhenOpened: seenAtWhenOpened === undefined ? undefined : { value: seenAtWhenOpened },
+        now,
+      });
+    expect(orphan({})).toBeNull();
+    expect(orphan({ wrappedByUser: true })).toBe(false);
+    // Judged by its seen stamp from before the visit, not the visit's own.
+    expect(orphan({ seenAt: now }, "2026-10-01T10:00:00.000Z")).toBeNull();
+    expect(held({ seenAt: now })).toBe(false);
+    expect(
+      wasOpenThreadInLiveFamily({
+        openKey: "helper",
+        entries: [
+          entry("review"),
+          entry("helper", { parent: "review", done: true, settledAt: finishedAt, seenAt: now }),
+        ],
+        parentKeyOf: (candidate) => candidate.parent,
+        remoteChildrenOf: () => [],
+        seenAtWhenOpened: { value: undefined },
+        now,
+      }),
+    ).toBe(true);
   });
 
   it("treats a separated child as a thread of its own, and scopes a family by its parent", () => {
@@ -2506,6 +2589,7 @@ describe("families across computers", () => {
         }),
       isFamilyOpen: () => options.open ?? false,
       activeThreadKey: null,
+      heldOpenKey: null,
       now,
       sortLive: (heads) => [...heads],
       sortDone: (heads) => [...heads],

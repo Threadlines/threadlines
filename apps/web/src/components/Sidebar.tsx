@@ -614,6 +614,7 @@ export default function Sidebar() {
     linkedPullRequestsByThreadKey,
     entries,
     nowIso,
+    heldOpenKey,
   } = useInboxThreads();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const doneThreadOverlays = useUiStateStore((store) => store.doneThreadOverlays);
@@ -919,6 +920,7 @@ export default function Sidebar() {
         ),
       isFamilyOpen: (parentKey) => childThreadFamilyOpenById[parentKey] === true,
       activeThreadKey: openInboxKey,
+      heldOpenKey,
       now: nowIso,
       sortLive: (heads) =>
         sortInboxThreadsBy(
@@ -942,6 +944,7 @@ export default function Sidebar() {
     childThreadFamilyOpenById,
     doneThreadOverlays,
     entries,
+    heldOpenKey,
     inboxCustomOrder,
     inboxSort,
     linkedRouteKey,

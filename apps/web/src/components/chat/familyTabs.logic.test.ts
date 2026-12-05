@@ -65,6 +65,7 @@ const tabsFor = (
   open: string,
   entries: readonly FamilyTabEntry[],
   threads: readonly SidebarThreadSummary[] = entries.map((member) => member.thread),
+  options: { held?: boolean } = {},
 ) =>
   familyTabsOf({
     openKey: keyOf(open),
@@ -72,6 +73,7 @@ const tabsFor = (
     threads,
     remoteChildrenOf: () => [],
     canReadLinked: () => true,
+    heldOpenKey: options.held === false ? null : keyOf(open),
     now: NOW,
   });
 
@@ -140,6 +142,8 @@ describe("family tabs", () => {
     ]);
     const openGone = tabsFor("gone", wrapped);
     expect(openGone?.tabs.find((tab) => tab.key === keyOf("gone"))).toMatchObject({ done: true });
+    // Opened from Wrapped after it left, it has no row: the sidebar keeps it in Wrapped.
+    expect(tabsFor("gone", wrapped, undefined, { held: false })).toBeNull();
   });
 
   it("ends with Stop on the open thread while its Stop reaches something still going", () => {
@@ -184,6 +188,7 @@ describe("family tabs with children on a computer this app can't see", () => {
       threads: [parent.thread],
       remoteChildrenOf: () => input.remote ?? children,
       canReadLinked: () => input.readsLinked ?? true,
+      heldOpenKey: input.open,
       now: NOW,
     });
 

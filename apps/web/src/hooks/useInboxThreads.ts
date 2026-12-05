@@ -13,17 +13,24 @@ import {
   useCallback,
   useContext,
   useMemo,
+  useState,
 } from "react";
+import { useParams } from "@tanstack/react-router";
 import { useShallow } from "zustand/react/shallow";
 
 import {
   canMarkThreadDone,
+  familyParentKeyOf,
   fileInboxThreads,
   freshThreadDoneOverride,
   resolveDoneTimestamp,
   resolveSeenThreadStatus,
   type ThreadStatusPill,
+  wasOpenThreadInLiveFamily,
 } from "../components/Sidebar.logic";
+import { resolveLinkedThreadRouteRef } from "../environments/links/linkedThreads";
+import { resolveThreadRouteRef } from "../threadRoutes";
+import { useRemoteFamilyChildren } from "./useRemoteFamilyChildren";
 import {
   resolveLinkedThreadPullRequests,
   resolveThreadPullRequest,
@@ -112,6 +119,13 @@ export interface InboxThreads {
   readonly leadThreadKeys: ReadonlySet<string>;
   readonly entries: InboxEntry[];
   readonly generalChatEntries: InboxGeneralChatEntry[];
+  /**
+   * The thread open in the chat when its family held it at the moment it was
+   * opened, else null: it stays in that family while open, even once it is
+   * wrapped or read (`isLiveFamilyMember`). A child opened from the Wrapped
+   * shelf is not held, so it stays in Wrapped.
+   */
+  readonly heldOpenKey: string | null;
 }
 
 const InboxThreadsContext = createContext<InboxThreads | null>(null);
@@ -400,6 +414,8 @@ function useDerivedInboxThreads(): InboxThreads {
     [generalChatThreads, seenThreadOverlays, threadSeedVisitedAtById],
   );
 
+  const heldOpenKey = useHeldOpenKey(entries, nowIso);
+
   return useMemo(
     () => ({
       projects,
@@ -417,10 +433,12 @@ function useDerivedInboxThreads(): InboxThreads {
       leadThreadKeys,
       entries,
       generalChatEntries,
+      heldOpenKey,
     }),
     [
       entries,
       generalChatEntries,
+      heldOpenKey,
       generalChatProjectKeys,
       inboxThreads,
       leadThreadKeys,
@@ -437,6 +455,82 @@ function useDerivedInboxThreads(): InboxThreads {
     ],
   );
 }
+
+/**
+ * The thread open in the chat if its family held it when it was opened
+ * (`InboxThreads.heldOpenKey`). Decided once per opening, from the filing at
+ * that moment: opening a thread marks it seen, which alone can release a
+ * child its family held.
+ */
+function useHeldOpenKey(entries: readonly InboxEntry[], nowIso: string): string | null {
+  const routeThreadKey = useParams({
+    strict: false,
+    select: (params) => {
+      const ref = resolveThreadRouteRef(params);
+      return ref === null ? null : scopedThreadKey(ref);
+    },
+  });
+  const linkedRouteKey = useParams({
+    strict: false,
+    select: (params) => {
+      const ref = resolveLinkedThreadRouteRef(params);
+      return ref === null ? null : scopedThreadKey(ref);
+    },
+  });
+  const openKey = routeThreadKey ?? linkedRouteKey;
+  const remoteFamilyChildren = useRemoteFamilyChildren(nowIso);
+  const [hold, setHold] = useState<OpenHold>(NO_OPEN_HOLD);
+  if (openKey === null) {
+    if (hold !== NO_OPEN_HOLD) setHold(NO_OPEN_HOLD);
+    return null;
+  }
+  const opening = hold.key !== openKey;
+  // Held stays held until it closes.
+  if (!opening && hold.held === true) return openKey;
+  // Its seen stamp from before this visit stamped it, kept from the first
+  // render that has it.
+  let seenAtWhenOpened = opening ? null : hold.seenAtWhenOpened;
+  if (seenAtWhenOpened === null) {
+    const open = entries.find((entry) => entry.threadKey === openKey);
+    if (open !== undefined) seenAtWhenOpened = { value: open.seenAt };
+  }
+  // Only a child on a computer this app can't see needs the key set.
+  const keys = entries.some((entry) => entry.threadKey === openKey)
+    ? null
+    : new Set(entries.map((entry) => entry.threadKey));
+  const result = wasOpenThreadInLiveFamily({
+    openKey,
+    entries,
+    parentKeyOf: (entry) => familyParentKeyOf(entry.thread),
+    remoteChildrenOf: (parent) =>
+      keys === null
+        ? []
+        : remoteFamilyChildren(parent.thread, (threadId) =>
+            keys.has(scopedThreadKey(scopeThreadRef(parent.thread.environmentId, threadId))),
+          ),
+    // Undecided, it is judged as it stood when opened. Not held, it is judged
+    // as it stands now: reopened (or sent a new message) it rejoins the family
+    // and is held from then on, so wrapping it again doesn't move it away.
+    seenAtWhenOpened: !opening && hold.held === false ? undefined : (seenAtWhenOpened ?? undefined),
+    now: nowIso,
+  });
+  const held = !opening && hold.held === false ? result === true : result;
+  if (opening || held !== hold.held || seenAtWhenOpened !== hold.seenAtWhenOpened) {
+    setHold({ key: openKey, held, seenAtWhenOpened });
+  }
+  return held === true ? openKey : null;
+}
+
+/** Whether the open thread's family holds it (see {@link useHeldOpenKey}). */
+interface OpenHold {
+  readonly key: string | null;
+  /** Null while its family can't be read. */
+  readonly held: boolean | null;
+  /** Its own seen stamp as it was opened; null until its row was there to read. */
+  readonly seenAtWhenOpened: { readonly value: string | undefined } | null;
+}
+
+const NO_OPEN_HOLD: OpenHold = { key: null, held: null, seenAtWhenOpened: null };
 
 /** Provides one shared {@link InboxThreads} derivation to all inbox consumers. */
 export function InboxThreadsProvider({ children }: { readonly children: ReactNode }) {

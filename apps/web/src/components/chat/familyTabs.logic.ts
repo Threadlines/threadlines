@@ -97,6 +97,12 @@ export function familyTabsOf<E extends FamilyTabEntry>(input: {
   readonly threads: readonly SidebarThreadSummary[];
   readonly remoteChildrenOf: (parent: E) => readonly InboxRemoteChild[];
   readonly canReadLinked: (parent: E) => boolean;
+  /**
+   * The open thread if its family held it when it was opened
+   * (`isLiveFamilyMember`). One opened from the Wrapped shelf is not held, and
+   * gets no tabs, as the sidebar keeps it in Wrapped.
+   */
+  readonly heldOpenKey: string | null;
   readonly now: string;
 }): FamilyTabs | null {
   const byKey = new Map(input.entries.map((entry) => [entry.threadKey, entry] as const));
@@ -113,11 +119,11 @@ export function familyTabsOf<E extends FamilyTabEntry>(input: {
         entry.threadKey !== parent.threadKey && familyParentKeyOf(entry.thread) === parentKey,
     ),
     remoteChildren: input.remoteChildrenOf(parent),
-    activeThreadKey: input.openKey,
+    heldOpenKey: input.heldOpenKey,
     now: input.now,
   });
   if (family === null) return null;
-  // The open child must be one of them (it always is while its parent is live).
+  // The open child must be one of them (it is while its parent is live and held it).
   if (
     parent.threadKey !== input.openKey &&
     !family.children.some((child) => child.threadKey === input.openKey) &&
