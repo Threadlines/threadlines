@@ -299,7 +299,9 @@ function FullSizePage(props: {
   return (
     <Dialog open onOpenChange={(open) => (open ? undefined : props.onClose())}>
       <DialogPopup
-        className="h-[min(88vh,1100px)] max-w-[min(1200px,94vw)] gap-0 overflow-hidden"
+        // Centered on the whole window rather than the chat column (zeroes the
+        // shift that `center-on-main-area` reads from the dialog viewport).
+        className="h-[min(88vh,1100px)] max-w-[min(1200px,94vw)] gap-0 overflow-hidden [--main-area-offset:0px]"
         bottomStickOnMobile={false}
       >
         <div className="flex min-w-0 items-center gap-1 py-2 ps-5 pe-12">
