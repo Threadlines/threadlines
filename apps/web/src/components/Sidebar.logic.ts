@@ -1925,7 +1925,8 @@ export function countThreadAttention(
  * not its parent's). `remoteChildrenOf` adds a parent's children on
  * computers this app can't see; one whose thread is in the list is the
  * thread, never both. A wrapped child leaves a live parent's family once
- * {@link hasLeftLiveFamily} says so, unless it is open in the chat. The live
+ * {@link hasLeftLiveFamily} says so, unless the family held it open in the chat
+ * ({@link isLiveFamilyMember}). The live
  * and wrapped orders come from the caller's sorts, applied to the rows that
  * stand on their own; children keep creation order and are never re-sorted.
  */
@@ -1951,13 +1952,62 @@ export function headsLiveFamily(
   );
 }
 
-/** Whether a child of a live parent is still in its family (the open thread always is). */
+/**
+ * Whether a child of a live parent is still in its family. The open thread
+ * the family held when the user opened it (`heldOpenKey`) stays while it is
+ * open, so wrapping it or reading it never moves it out from under them.
+ */
 export function isLiveFamilyMember(
   child: InboxFamilyExit & { readonly threadKey: string },
   parent: { readonly seenAt: string | undefined },
-  input: { readonly activeThreadKey: string | null; readonly now: string },
+  input: { readonly heldOpenKey: string | null; readonly now: string },
 ): boolean {
-  return child.threadKey === input.activeThreadKey || !hasLeftLiveFamily(child, parent, input.now);
+  return child.threadKey === input.heldOpenKey || !hasLeftLiveFamily(child, parent, input.now);
+}
+
+/**
+ * Whether the thread just opened in the chat was in its parent's live family
+ * at that moment, which decides {@link isLiveFamilyMember}'s `heldOpenKey`
+ * for as long as it stays open. A child opened from the Wrapped shelf had
+ * already left: opening it must not pull it back under its parent. True for
+ * a thread with no parent (nothing to hold it in). Null while its parent
+ * can't be read yet (not loaded, archived, or deleted).
+ */
+export function wasOpenThreadInLiveFamily<E extends InboxFamilyEntry>(input: {
+  readonly openKey: string;
+  readonly entries: readonly E[];
+  readonly parentKeyOf: (entry: E) => string | null;
+  /** A parent's children on computers this app can't see. */
+  readonly remoteChildrenOf: (parent: E) => readonly InboxRemoteChild[];
+  /**
+   * Its own seen stamp from before this visit, in place of its row's: the
+   * visit stamps it seen, and a parent that loads after that (one on another
+   * computer, at startup) must not count the visit.
+   */
+  readonly seenAtWhenOpened?: { readonly value: string | undefined } | undefined;
+  readonly now: string;
+}): boolean | null {
+  const found = input.entries.find((entry) => entry.threadKey === input.openKey);
+  if (found !== undefined) {
+    const open =
+      input.seenAtWhenOpened === undefined
+        ? found
+        : { ...found, seenAt: input.seenAtWhenOpened.value };
+    const parentKey = input.parentKeyOf(found);
+    if (parentKey === null || parentKey === found.threadKey) return true;
+    const parent = input.entries.find((entry) => entry.threadKey === parentKey);
+    if (parent !== undefined) return !hasLeftLiveFamily(open, parent, input.now);
+    // Left on its own word or its own reading, whatever the parent's: decided.
+    return hasLeftLiveFamily(open, { seenAt: undefined }, input.now) ? false : null;
+  }
+  // A child on a computer this app can't see, read through the link.
+  for (const parent of input.entries) {
+    const child = input
+      .remoteChildrenOf(parent)
+      .find((remote) => remote.threadKey === input.openKey);
+    if (child !== undefined) return !hasLeftLiveFamily(child, parent, input.now);
+  }
+  return null;
 }
 
 /**
@@ -1972,18 +2022,17 @@ export function liveFamilyOf<E extends InboxFamilyEntry>(input: {
   readonly children: readonly E[];
   /** Its children on computers this app can't see. */
   readonly remoteChildren: readonly InboxRemoteChild[];
-  readonly activeThreadKey: string | null;
+  /** See {@link isLiveFamilyMember}. */
+  readonly heldOpenKey: string | null;
   readonly now: string;
 }): { readonly children: E[]; readonly remoteChildren: InboxRemoteChild[] } | null {
   if (!headsLiveFamily(input.parent, input.remoteChildren)) return null;
   const children = sortFamilyChildren(input.children).filter((child) =>
     isLiveFamilyMember(child, input.parent, input),
   );
-  // One open in the chat (read through the link) stays, as a child here does.
-  const remoteChildren = input.remoteChildren.filter(
-    (child) =>
-      child.threadKey === input.activeThreadKey ||
-      !hasLeftLiveFamily(child, input.parent, input.now),
+  // One held open in the chat (read through the link) stays, as a child here does.
+  const remoteChildren = input.remoteChildren.filter((child) =>
+    isLiveFamilyMember(child, input.parent, input),
   );
   return children.length === 0 && remoteChildren.length === 0 ? null : { children, remoteChildren };
 }
@@ -1996,6 +2045,8 @@ export function buildInboxSections<E extends InboxFamilyEntry>(input: {
   readonly remoteChildrenOf?: ((parent: E) => readonly InboxRemoteChild[]) | undefined;
   readonly isFamilyOpen: (parentKey: string) => boolean;
   readonly activeThreadKey: string | null;
+  /** The open thread its family held when the user opened it; see {@link isLiveFamilyMember}. */
+  readonly heldOpenKey: string | null;
   /** The inbox clock, for {@link hasLeftLiveFamily}. */
   readonly now: string;
   readonly sortLive: (entries: readonly E[]) => E[];
@@ -2080,10 +2131,9 @@ export function buildInboxSections<E extends InboxFamilyEntry>(input: {
       : [];
     const remoteChildren: InboxRemoteChild[] = [];
     for (const child of heads ? remoteChildrenOf(entry) : []) {
-      // One open in the chat (read through the link) stays, as a child here does.
-      if (child.threadKey !== input.activeThreadKey && hasLeftLiveFamily(child, entry, input.now)) {
-        doneRemote.push({ child, startedBy: entry });
-      } else remoteChildren.push(child);
+      // One held open in the chat (read through the link) stays, as a child here does.
+      if (isLiveFamilyMember(child, entry, input)) remoteChildren.push(child);
+      else doneRemote.push({ child, startedBy: entry });
     }
     const open = input.isFamilyOpen(entry.threadKey);
     const shownChildren = open
