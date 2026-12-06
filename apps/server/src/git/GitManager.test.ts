@@ -408,6 +408,13 @@ function createGitHubCliWithFakeGh(scenario: FakeGhScenario = {}): {
   service: GitHubCliShape;
   ghCalls: string[];
   createdPrRepositories: Array<string | undefined>;
+  createdPrInputs: Array<{
+    readonly title: string;
+    readonly body: string;
+    readonly draft: boolean;
+    readonly baseBranch: string;
+    readonly headSelector: string;
+  }>;
   listedOpenPrRepositories: Array<string | undefined>;
 } {
   const prListQueue = [...(scenario.prListSequence ?? [])];
@@ -419,6 +426,13 @@ function createGitHubCliWithFakeGh(scenario: FakeGhScenario = {}): {
   );
   const ghCalls: string[] = [];
   const createdPrRepositories: Array<string | undefined> = [];
+  const createdPrInputs: Array<{
+    readonly title: string;
+    readonly body: string;
+    readonly draft: boolean;
+    readonly baseBranch: string;
+    readonly headSelector: string;
+  }> = [];
   const listedOpenPrRepositories: Array<string | undefined> = [];
 
   const execute: GitHubCliShape["execute"] = (input) => {
@@ -591,6 +605,16 @@ function createGitHubCliWithFakeGh(scenario: FakeGhScenario = {}): {
       },
       createPullRequest: (input) => {
         createdPrRepositories.push(input.repository);
+        const bodyContent = fs.existsSync(input.bodyFile)
+          ? fs.readFileSync(input.bodyFile, "utf8")
+          : "";
+        createdPrInputs.push({
+          title: input.title,
+          body: bodyContent,
+          draft: input.draft === true,
+          baseBranch: input.baseBranch,
+          headSelector: input.headSelector,
+        });
         return execute({
           cwd: input.cwd,
           args: [
@@ -604,6 +628,7 @@ function createGitHubCliWithFakeGh(scenario: FakeGhScenario = {}): {
             input.title,
             "--body-file",
             input.bodyFile,
+            ...(input.draft ? ["--draft"] : []),
           ],
         }).pipe(Effect.asVoid);
       },
@@ -649,6 +674,7 @@ function createGitHubCliWithFakeGh(scenario: FakeGhScenario = {}): {
     },
     ghCalls,
     createdPrRepositories,
+    createdPrInputs,
     listedOpenPrRepositories,
   };
 }
@@ -662,6 +688,11 @@ function runStackedAction(
     commitMessage?: string;
     featureBranch?: boolean;
     filePaths?: readonly string[];
+    prTitle?: string;
+    prBody?: string;
+    prDraft?: boolean;
+    expectedBranch?: string;
+    expectedHeadSha?: string;
   },
   options?: Parameters<GitManagerShape["runStackedAction"]>[1],
 ) {
@@ -715,6 +746,7 @@ function makeManager(input?: {
     service: gitHubCli,
     ghCalls,
     createdPrRepositories,
+    createdPrInputs,
     listedOpenPrRepositories,
   } = createGitHubCliWithFakeGh(input?.ghScenario);
   const textGeneration = createTextGeneration(input?.textGeneration);
@@ -777,6 +809,7 @@ function makeManager(input?: {
       manager,
       ghCalls,
       createdPrRepositories,
+      createdPrInputs,
       listedOpenPrRepositories,
     })),
   );
@@ -4134,6 +4167,307 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
           "@{upstream}",
         ]).pipe(Effect.map((r) => r.stdout.trim()));
         expect(pullUpstream).toBe("upstream/release-2");
+      }),
+    20_000,
+  );
+
+  it.effect(
+    "preparePullRequestDraft lists templates and generatePullRequestDraft diffs against origin/main on default-branch recovery",
+    () =>
+      Effect.gen(function* () {
+        const repoDir = yield* makeTempDir("threadlines-git-manager-");
+        yield* initRepo(repoDir);
+        const remoteDir = yield* createBareRemote();
+        yield* runGit(repoDir, ["remote", "add", "origin", remoteDir]);
+        fs.mkdirSync(path.join(repoDir, ".github", "PULL_REQUEST_TEMPLATE"), { recursive: true });
+        fs.writeFileSync(
+          path.join(repoDir, ".github", "PULL_REQUEST_TEMPLATE", "bug.md"),
+          "## Bug Summary\n",
+        );
+        fs.writeFileSync(
+          path.join(repoDir, ".github", "PULL_REQUEST_TEMPLATE", "feature.md"),
+          "## Feature Summary\n",
+        );
+        yield* runGit(repoDir, ["add", "."]);
+        yield* runGit(repoDir, ["commit", "-m", "Add PR templates"]);
+        yield* runGit(repoDir, ["push", "-u", "origin", "main"]);
+        yield* configureVisibleRemoteUrlWithLocalRewrite(
+          repoDir,
+          "origin",
+          "git@github.com:pingdotgg/codething-mvp.git",
+          remoteDir,
+        );
+        // Commit locally on default branch `main` ahead of `origin/main`.
+        fs.writeFileSync(path.join(repoDir, "feature.txt"), "new local work\n");
+        yield* runGit(repoDir, ["add", "feature.txt"]);
+        yield* runGit(repoDir, ["commit", "-m", "Add local work on main"]);
+
+        const receivedPrInputs: Array<{
+          readonly diffSummary: string;
+          readonly prTemplate?: string | undefined;
+        }> = [];
+        const { manager } = yield* makeManager({
+          ghScenario: {
+            prListSequence: [
+              // @effect-diagnostics-next-line preferSchemaOverJson:off
+              JSON.stringify([]),
+            ],
+          },
+          textGeneration: {
+            generatePrContent: (input) => {
+              receivedPrInputs.push({
+                diffSummary: input.diffSummary,
+                prTemplate: input.prTemplate,
+              });
+              return Effect.succeed({
+                title: "Generated PR title",
+                body: input.prTemplate ? `${input.prTemplate}\nFilled in` : "Plain generated body",
+              });
+            },
+          },
+        });
+
+        const prepared = yield* manager.preparePullRequestDraft({
+          cwd: repoDir,
+          featureBranch: true,
+        });
+        expect(prepared.baseBranch).toBe("main");
+        expect(prepared.expectedBranch).toBe("main");
+        expect(prepared.expectedHeadSha).toBeTruthy();
+        expect(prepared.headBranch).not.toBe("main");
+        expect(prepared.needsPush).toBe(true);
+        expect(prepared.existingPr).toBeNull();
+        expect(prepared.templates.map((entry) => entry.path)).toEqual([
+          ".github/PULL_REQUEST_TEMPLATE/bug.md",
+          ".github/PULL_REQUEST_TEMPLATE/feature.md",
+        ]);
+        expect(prepared.defaultTemplatePath).toBeNull();
+
+        // Checkout must not have moved yet.
+        const currentBranch = yield* runGit(repoDir, ["branch", "--show-current"]).pipe(
+          Effect.map((r) => r.stdout.trim()),
+        );
+        expect(currentBranch).toBe("main");
+
+        // Generating with a selected template uses origin/main..HEAD (non-empty diff).
+        const generatedWithTemplate = yield* manager.generatePullRequestDraft({
+          cwd: repoDir,
+          featureBranch: true,
+          templatePath: ".github/PULL_REQUEST_TEMPLATE/feature.md",
+          expectedBranch: prepared.expectedBranch!,
+          expectedHeadSha: prepared.expectedHeadSha!,
+        });
+        expect(generatedWithTemplate.body).toContain("## Feature Summary");
+        expect(receivedPrInputs[0]?.diffSummary).toContain("feature.txt");
+        expect(receivedPrInputs[0]?.prTemplate).toBe("## Feature Summary\n");
+
+        // Passing templatePath: null generates without any template.
+        const generatedNoTemplate = yield* manager.generatePullRequestDraft({
+          cwd: repoDir,
+          featureBranch: true,
+          templatePath: null,
+          expectedBranch: prepared.expectedBranch!,
+          expectedHeadSha: prepared.expectedHeadSha!,
+        });
+        expect(generatedNoTemplate.body).toBe("Plain generated body");
+        expect(receivedPrInputs[1]?.prTemplate).toBeUndefined();
+      }),
+    20_000,
+  );
+
+  it.effect(
+    "runStackedAction(create_pr) honors custom prTitle, empty prBody, and prDraft without calling AI generation",
+    () =>
+      Effect.gen(function* () {
+        const repoDir = yield* makeTempDir("threadlines-git-manager-");
+        yield* initRepo(repoDir);
+        const remoteDir = yield* createBareRemote();
+        yield* runGit(repoDir, ["remote", "add", "origin", remoteDir]);
+        yield* runGit(repoDir, ["push", "-u", "origin", "main"]);
+        yield* runGit(repoDir, ["checkout", "-b", "feature/custom-draft"]);
+        fs.writeFileSync(path.join(repoDir, "draft.txt"), "draft change\n");
+        yield* runGit(repoDir, ["add", "draft.txt"]);
+        yield* runGit(repoDir, ["commit", "-m", "Add draft change"]);
+        yield* runGit(repoDir, ["push", "-u", "origin", "feature/custom-draft"]);
+        const headSha = yield* runGit(repoDir, ["rev-parse", "HEAD"]).pipe(
+          Effect.map((r) => r.stdout.trim()),
+        );
+
+        let aiCalls = 0;
+        const { manager, createdPrInputs } = yield* makeManager({
+          ghScenario: {
+            prListSequence: [
+              // @effect-diagnostics-next-line preferSchemaOverJson:off
+              JSON.stringify([]),
+              // @effect-diagnostics-next-line preferSchemaOverJson:off
+              JSON.stringify([
+                {
+                  number: 77,
+                  title: "My edited PR title",
+                  url: "https://github.com/pingdotgg/codething-mvp/pull/77",
+                  baseRefName: "main",
+                  headRefName: "feature/custom-draft",
+                  state: "OPEN",
+                },
+              ]),
+            ],
+          },
+          textGeneration: {
+            generatePrContent: () => {
+              aiCalls += 1;
+              return Effect.succeed({ title: "AI title", body: "AI body" });
+            },
+          },
+        });
+
+        const result = yield* runStackedAction(manager, {
+          cwd: repoDir,
+          action: "create_pr",
+          prTitle: "My edited PR title",
+          prBody: "",
+          prDraft: true,
+          expectedBranch: "feature/custom-draft",
+          expectedHeadSha: headSha,
+        });
+
+        expect(result.pr.status).toBe("created");
+        expect(aiCalls).toBe(0);
+        expect(createdPrInputs).toEqual([
+          expect.objectContaining({
+            title: "My edited PR title",
+            body: "",
+            draft: true,
+          }),
+        ]);
+      }),
+    20_000,
+  );
+
+  it.effect(
+    "runStackedAction(create_pr) aborts before creating a branch or pushing when expectedHeadSha is stale",
+    () =>
+      Effect.gen(function* () {
+        const repoDir = yield* makeTempDir("threadlines-git-manager-");
+        yield* initRepo(repoDir);
+        const remoteDir = yield* createBareRemote();
+        yield* runGit(repoDir, ["remote", "add", "origin", remoteDir]);
+        yield* runGit(repoDir, ["push", "-u", "origin", "main"]);
+        fs.writeFileSync(path.join(repoDir, "first.txt"), "first\n");
+        yield* runGit(repoDir, ["add", "first.txt"]);
+        yield* runGit(repoDir, ["commit", "-m", "First local commit"]);
+        const staleSha = yield* runGit(repoDir, ["rev-parse", "HEAD"]).pipe(
+          Effect.map((r) => r.stdout.trim()),
+        );
+        // A second commit lands while the preview dialog was open.
+        fs.writeFileSync(path.join(repoDir, "second.txt"), "second\n");
+        yield* runGit(repoDir, ["add", "second.txt"]);
+        yield* runGit(repoDir, ["commit", "-m", "Second local commit"]);
+
+        const { manager, ghCalls } = yield* makeManager();
+        const error = yield* runStackedAction(manager, {
+          cwd: repoDir,
+          action: "create_pr",
+          featureBranch: true,
+          prTitle: "Stale preview",
+          prBody: "Keep my edits",
+          expectedBranch: "main",
+          expectedHeadSha: staleSha,
+        }).pipe(Effect.flip);
+
+        expect(error.message).toContain("changed");
+        expect(ghCalls).toEqual([]);
+        const currentBranch = yield* runGit(repoDir, ["branch", "--show-current"]).pipe(
+          Effect.map((r) => r.stdout.trim()),
+        );
+        expect(currentBranch).toBe("main");
+      }),
+    20_000,
+  );
+
+  it.effect(
+    "preserves configured gh-merge-base across feature-branch creation and rejects a branch switch right before push",
+    () =>
+      Effect.gen(function* () {
+        const repoDir = yield* makeTempDir("threadlines-git-manager-");
+        yield* initRepo(repoDir);
+        const remoteDir = yield* createBareRemote();
+        yield* runGit(repoDir, ["remote", "add", "origin", remoteDir]);
+        yield* runGit(repoDir, ["push", "-u", "origin", "main"]);
+        yield* runGit(repoDir, ["branch", "release"]);
+        yield* runGit(repoDir, ["push", "-u", "origin", "release"]);
+        yield* runGit(repoDir, ["config", "branch.main.gh-merge-base", "release"]);
+        yield* runGit(repoDir, ["checkout", "-b", "other-branch"]);
+        yield* runGit(repoDir, ["checkout", "main"]);
+        fs.writeFileSync(path.join(repoDir, "release-fix.txt"), "fix for release\n");
+        yield* runGit(repoDir, ["add", "release-fix.txt"]);
+        yield* runGit(repoDir, ["commit", "-m", "Fix release issue"]);
+        const headSha = yield* runGit(repoDir, ["rev-parse", "HEAD"]).pipe(
+          Effect.map((r) => r.stdout.trim()),
+        );
+
+        const { manager, createdPrInputs } = yield* makeManager({
+          ghScenario: {
+            prListSequence: [
+              // @effect-diagnostics-next-line preferSchemaOverJson:off
+              JSON.stringify([]),
+              // @effect-diagnostics-next-line preferSchemaOverJson:off
+              JSON.stringify([]),
+            ],
+          },
+        });
+
+        // 1) Preview from `main` sees `release` as base.
+        const prepared = yield* manager.preparePullRequestDraft({
+          cwd: repoDir,
+          featureBranch: true,
+        });
+        expect(prepared.baseBranch).toBe("release");
+
+        // 2) Switching checkout right as the push phase starts aborts before pushing.
+        const switchError = yield* runStackedAction(
+          manager,
+          {
+            cwd: repoDir,
+            action: "create_pr",
+            prTitle: "Switch race",
+            prBody: "",
+            expectedBranch: "main",
+            expectedHeadSha: headSha,
+          },
+          {
+            progressReporter: {
+              publish: (event) =>
+                event.kind === "phase_started" && event.phase === "push"
+                  ? Effect.sync(() => {
+                      runGitSyncForFakeGh(repoDir, ["checkout", "other-branch"]);
+                    })
+                  : Effect.void,
+            },
+          },
+        ).pipe(Effect.flip);
+        expect(switchError.message).toContain("switched from 'main' to 'other-branch'");
+        expect(createdPrInputs).toEqual([]);
+        const remoteOtherBranch = yield* runGit(remoteDir, [
+          "rev-parse",
+          "--verify",
+          "--quiet",
+          "refs/heads/other-branch",
+        ]).pipe(Effect.flip);
+        expect(remoteOtherBranch).toBeTruthy();
+
+        // 3) Returning to `main` and submitting with featureBranch: true keeps `release` as base.
+        yield* runGit(repoDir, ["checkout", "main"]);
+        const created = yield* runStackedAction(manager, {
+          cwd: repoDir,
+          action: "create_pr",
+          featureBranch: true,
+          prTitle: "Release fix",
+          prBody: "Targets release",
+          expectedBranch: "main",
+          expectedHeadSha: headSha,
+        });
+        expect(created.pr.status).toBe("created");
+        expect(createdPrInputs[0]?.baseBranch).toBe("release");
       }),
     20_000,
   );

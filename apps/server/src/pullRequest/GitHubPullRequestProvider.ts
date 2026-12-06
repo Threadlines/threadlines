@@ -13,6 +13,7 @@ import type {
   PullRequestBaseComparison,
   PullRequestCapabilities,
   PullRequestComment,
+  PullRequestFileViewedState,
   PullRequestListState,
   PullRequestMergeMethod,
   PullRequestReviewer,
@@ -52,12 +53,17 @@ import {
   decodeGitHubPullRequestConversationJson,
   decodeGitHubPullRequestLookupJson,
   decodeGitHubPullRequestNodeIdJson,
+  decodeGitHubPullRequestViewedFilesPageJson,
+  type GitHubPullRequestViewedFilesPage,
   decodeGitHubReviewerCandidatesJson,
   decodeGitHubSubjectScopeJson,
   DEQUEUE_PULL_REQUEST_GRAPHQL_MUTATION,
   DETAIL_BASE_STATE_GRAPHQL_QUERY,
   encodeGraphQlRequestJson,
   gitHubAuthoredSearchQuery,
+  MARK_FILE_AS_VIEWED_GRAPHQL_MUTATION,
+  PULL_REQUEST_FILES_VIEWED_GRAPHQL_QUERY,
+  UNMARK_FILE_AS_VIEWED_GRAPHQL_MUTATION,
   gitHubPullRequestLookupRequest,
   gitHubReactionContent,
   type GitHubDetailBaseState,
@@ -447,6 +453,22 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
   const baseStateKey = (input: { readonly repository: string; readonly number: number }) =>
     `${input.repository.toLowerCase()}#${input.number}`;
 
+  // Cached PR GraphQL node ids keyed by repository#number so marking files
+  // viewed skips an extra lookup round trip.
+  const pullRequestNodeIds = new Map<string, string>();
+  const rememberPullRequestNodeId = (
+    input: { readonly repository: string; readonly number: number },
+    nodeId: string,
+  ) => {
+    const key = baseStateKey(input);
+    pullRequestNodeIds.delete(key);
+    pullRequestNodeIds.set(key, nodeId);
+    if (pullRequestNodeIds.size > HELD_BASE_STATES_MAX) {
+      const oldest = pullRequestNodeIds.keys().next().value;
+      if (oldest !== undefined) pullRequestNodeIds.delete(oldest);
+    }
+  };
+
   const invalidateBaseState = (input: { readonly repository: string; readonly number: number }) => {
     const key = baseStateKey(input);
     heldBaseStates.delete(key);
@@ -817,6 +839,65 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
           capPullRequestDiff({ patch: output.stdout, truncated: output.stdoutTruncated }),
         ),
       ),
+
+    getViewedFiles: (input) =>
+      Effect.gen(function* () {
+        const files = new Map<string, PullRequestFileViewedState>();
+        let cursor: string | null = null;
+        let hasNextPage = false;
+        const maxPages = 10;
+
+        for (let page = 0; page < maxPages; page += 1) {
+          const result: GitHubPullRequestViewedFilesPage = yield* graphqlRead({
+            operation: "viewedFiles",
+            cwd: input.cwd,
+            query: PULL_REQUEST_FILES_VIEWED_GRAPHQL_QUERY,
+            variables: {
+              ...graphQlVariables(input),
+              ...(cursor === null ? {} : { after: cursor }),
+            },
+            decode: decodeGitHubPullRequestViewedFilesPageJson,
+          });
+          if (result.pullRequestId !== null) {
+            rememberPullRequestNodeId(input, result.pullRequestId);
+          }
+          for (const entry of result.files) {
+            files.set(entry.path, entry.state);
+          }
+          hasNextPage = result.hasNextPage;
+          cursor = result.endCursor;
+          if (!hasNextPage || cursor === null) {
+            break;
+          }
+        }
+
+        return {
+          files: files as ReadonlyMap<string, PullRequestFileViewedState>,
+          complete: !hasNextPage,
+        };
+      }),
+
+    setFileViewed: (input) =>
+      Effect.gen(function* () {
+        const cachedNodeId = pullRequestNodeIds.get(baseStateKey(input));
+        const id =
+          cachedNodeId ??
+          (yield* pullRequestNodeId("setFileViewed", input).pipe(
+            Effect.tap((resolved) =>
+              Effect.sync(() => {
+                rememberPullRequestNodeId(input, resolved);
+              }),
+            ),
+          ));
+        yield* graphql({
+          operation: "setFileViewed",
+          cwd: input.cwd,
+          query: input.viewed
+            ? MARK_FILE_AS_VIEWED_GRAPHQL_MUTATION
+            : UNMARK_FILE_AS_VIEWED_GRAPHQL_MUTATION,
+          variables: { pullRequestId: id, path: input.path },
+        });
+      }),
 
     runAction: (input) => {
       const [subcommand = input.action, ...flags] = actionArgs({

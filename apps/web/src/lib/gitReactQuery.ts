@@ -101,6 +101,10 @@ export const gitMutationKeys = {
     ["git", "mutation", "run-stacked-action", environmentId ?? null, cwd] as const,
   generateCommitMessage: (environmentId: EnvironmentId | null, cwd: string | null) =>
     ["git", "mutation", "generate-commit-message", environmentId ?? null, cwd] as const,
+  preparePullRequestDraft: (environmentId: EnvironmentId | null, cwd: string | null) =>
+    ["git", "mutation", "prepare-pull-request-draft", environmentId ?? null, cwd] as const,
+  generatePullRequestDraft: (environmentId: EnvironmentId | null, cwd: string | null) =>
+    ["git", "mutation", "generate-pull-request-draft", environmentId ?? null, cwd] as const,
   startProviderReview: (environmentId: EnvironmentId | null, cwd: string | null) =>
     ["git", "mutation", "start-provider-review", environmentId ?? null, cwd] as const,
   pull: (environmentId: EnvironmentId | null, cwd: string | null) =>
@@ -696,6 +700,12 @@ export function gitRunStackedActionMutationOptions(input: {
       commitMessage,
       featureBranch,
       filePaths,
+      prTitle,
+      prBody,
+      prDraft,
+      prBaseBranch,
+      expectedBranch,
+      expectedHeadSha,
       onProgress,
     }: {
       actionId: string;
@@ -703,6 +713,12 @@ export function gitRunStackedActionMutationOptions(input: {
       commitMessage?: string;
       featureBranch?: boolean;
       filePaths?: string[];
+      prTitle?: string;
+      prBody?: string;
+      prDraft?: boolean;
+      prBaseBranch?: string;
+      expectedBranch?: string;
+      expectedHeadSha?: string;
       onProgress?: (event: GitActionProgressEvent) => void;
     }) => {
       if (!input.cwd || !input.environmentId) throw new Error("Git action is unavailable.");
@@ -714,6 +730,12 @@ export function gitRunStackedActionMutationOptions(input: {
           ...(commitMessage ? { commitMessage } : {}),
           ...(featureBranch ? { featureBranch: true } : {}),
           ...(filePaths && filePaths.length > 0 ? { filePaths } : {}),
+          ...(prTitle !== undefined ? { prTitle } : {}),
+          ...(prBody !== undefined ? { prBody } : {}),
+          ...(prDraft !== undefined ? { prDraft } : {}),
+          ...(prBaseBranch !== undefined ? { prBaseBranch } : {}),
+          ...(expectedBranch !== undefined ? { expectedBranch } : {}),
+          ...(expectedHeadSha !== undefined ? { expectedHeadSha } : {}),
         },
         ...(onProgress ? [{ onProgress }] : []),
       );
@@ -737,6 +759,50 @@ export function gitGenerateCommitMessageMutationOptions(input: {
       return requireEnvironmentConnection(input.environmentId).client.git.generateCommitMessage({
         cwd: input.cwd,
         ...(args?.filePaths && args.filePaths.length > 0 ? { filePaths: args.filePaths } : {}),
+      });
+    },
+  });
+}
+
+export function gitPreparePullRequestDraftMutationOptions(input: {
+  environmentId: EnvironmentId | null;
+  cwd: string | null;
+}) {
+  return mutationOptions({
+    mutationKey: gitMutationKeys.preparePullRequestDraft(input.environmentId, input.cwd),
+    mutationFn: async (args?: { featureBranch?: boolean }) => {
+      if (!input.cwd || !input.environmentId) {
+        throw new Error("Pull request draft preparation is unavailable.");
+      }
+      return ensureEnvironmentApi(input.environmentId).git.preparePullRequestDraft({
+        cwd: input.cwd,
+        ...(args?.featureBranch ? { featureBranch: true } : {}),
+      });
+    },
+  });
+}
+
+export function gitGeneratePullRequestDraftMutationOptions(input: {
+  environmentId: EnvironmentId | null;
+  cwd: string | null;
+}) {
+  return mutationOptions({
+    mutationKey: gitMutationKeys.generatePullRequestDraft(input.environmentId, input.cwd),
+    mutationFn: async (args?: {
+      featureBranch?: boolean;
+      templatePath?: string | null;
+      expectedBranch?: string;
+      expectedHeadSha?: string;
+    }) => {
+      if (!input.cwd || !input.environmentId) {
+        throw new Error("Pull request draft generation is unavailable.");
+      }
+      return ensureEnvironmentApi(input.environmentId).git.generatePullRequestDraft({
+        cwd: input.cwd,
+        ...(args?.featureBranch ? { featureBranch: true } : {}),
+        ...(args?.templatePath !== undefined ? { templatePath: args.templatePath } : {}),
+        ...(args?.expectedBranch !== undefined ? { expectedBranch: args.expectedBranch } : {}),
+        ...(args?.expectedHeadSha !== undefined ? { expectedHeadSha: args.expectedHeadSha } : {}),
       });
     },
   });

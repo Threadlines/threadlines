@@ -637,12 +637,58 @@ export const PullRequestActivity = Schema.Struct({
 });
 export type PullRequestActivity = typeof PullRequestActivity.Type;
 
+export const PullRequestFileViewedState = Schema.Literals(["viewed", "unviewed", "dismissed"]);
+export type PullRequestFileViewedState = typeof PullRequestFileViewedState.Type;
+
+export const PullRequestFileViewedSource = Schema.Literals(["host", "local"]);
+export type PullRequestFileViewedSource = typeof PullRequestFileViewedSource.Type;
+
+/**
+ * Viewed standing for one file in a pull request diff. `dismissed` means the
+ * reviewer viewed an earlier revision and the file's diff has since changed.
+ * `digest` is the content fingerprint for the displayed diff block; `null`
+ * means freshness cannot be verified from the returned patch.
+ */
+export const PullRequestFileViewedEntry = Schema.Struct({
+  path: TrimmedNonEmptyString,
+  state: PullRequestFileViewedState,
+  digest: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
+});
+export type PullRequestFileViewedEntry = typeof PullRequestFileViewedEntry.Type;
+
 /** `truncated` means the host's patch did not fit and the tail was dropped. */
 export const PullRequestDiffResult = Schema.Struct({
   patch: Schema.String,
   truncated: Schema.Boolean,
+  /**
+   * Per-file viewed status from the host (GitHub) or server-local store.
+   * Absent on older servers or when the host refused the viewed-state read.
+   */
+  viewedFiles: Schema.optionalKey(Schema.Array(PullRequestFileViewedEntry)),
+  /** Whether `viewedFiles` syncs with the hosting provider or is stored locally on the server. */
+  viewedStateSource: Schema.optionalKey(PullRequestFileViewedSource),
 });
 export type PullRequestDiffResult = typeof PullRequestDiffResult.Type;
+
+export const PullRequestSetFileViewedInput = Schema.Struct({
+  ...PullRequestRef.fields,
+  path: TrimmedNonEmptyString,
+  viewed: Schema.Boolean,
+  /**
+   * Diff fingerprint returned with `PullRequestDiffResult.viewedFiles` for the
+   * revision the reviewer actually read, used by local storage to detect newer
+   * pushes without rereading the patch.
+   */
+  fileDigest: Schema.optionalKey(TrimmedNonEmptyString),
+});
+export type PullRequestSetFileViewedInput = typeof PullRequestSetFileViewedInput.Type;
+
+export const PullRequestSetFileViewedResult = Schema.Struct({
+  path: TrimmedNonEmptyString,
+  state: PullRequestFileViewedState,
+  source: PullRequestFileViewedSource,
+});
+export type PullRequestSetFileViewedResult = typeof PullRequestSetFileViewedResult.Type;
 
 export const PullRequestDetailInput = Schema.Struct({
   ...PullRequestRef.fields,

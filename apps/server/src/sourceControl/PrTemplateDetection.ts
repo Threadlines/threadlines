@@ -13,13 +13,17 @@
 import * as Effect from "effect/Effect";
 
 import type { ExecuteGitInput, ExecuteGitResult } from "../vcs/GitVcsDriver.ts";
-import type { GitCommandError } from "@threadlines/contracts";
+import type {
+  GitCommandError,
+  GitPrTemplateOption,
+  SourceControlProviderKind,
+} from "@threadlines/contracts";
 
 export type ExecuteGitCommand = (
   input: ExecuteGitInput,
 ) => Effect.Effect<ExecuteGitResult, GitCommandError>;
 
-/** Exact template locations, most specific first. */
+/** Exact GitHub template locations, most specific first. */
 export const PR_TEMPLATE_PATHS: ReadonlyArray<string> = [
   ".github/pull_request_template.md",
   ".github/PULL_REQUEST_TEMPLATE.md",
@@ -29,11 +33,43 @@ export const PR_TEMPLATE_PATHS: ReadonlyArray<string> = [
   "docs/PULL_REQUEST_TEMPLATE.md",
 ];
 
-/** Directories that may hold one or more template variants. */
+/** GitHub directories that may hold one or more template variants. */
 export const PR_TEMPLATE_DIRECTORIES: ReadonlyArray<string> = [
   ".github/PULL_REQUEST_TEMPLATE",
+  ".github/pull_request_template",
   "PULL_REQUEST_TEMPLATE",
+  "pull_request_template",
   "docs/PULL_REQUEST_TEMPLATE",
+  "docs/pull_request_template",
+];
+
+/** GitLab merge request template directory (direct markdown files; `Default.md` is default). */
+export const GITLAB_MR_TEMPLATE_DIRECTORIES: ReadonlyArray<string> = [
+  ".gitlab/merge_request_templates",
+];
+
+/** Exact Azure DevOps default pull request template paths, most specific first. */
+export const AZURE_DEVOPS_PR_TEMPLATE_PATHS: ReadonlyArray<string> = [
+  ".azuredevops/pull_request_template.md",
+  ".azuredevops/PULL_REQUEST_TEMPLATE.md",
+  ".vsts/pull_request_template.md",
+  ".vsts/PULL_REQUEST_TEMPLATE.md",
+  "docs/pull_request_template.md",
+  "docs/PULL_REQUEST_TEMPLATE.md",
+  "pull_request_template.md",
+  "PULL_REQUEST_TEMPLATE.md",
+];
+
+/** Azure DevOps directories that may hold additional template variants. */
+export const AZURE_DEVOPS_PR_TEMPLATE_DIRECTORIES: ReadonlyArray<string> = [
+  ".azuredevops/pull_request_template",
+  ".azuredevops/PULL_REQUEST_TEMPLATE",
+  ".vsts/pull_request_template",
+  ".vsts/PULL_REQUEST_TEMPLATE",
+  "docs/pull_request_template",
+  "docs/PULL_REQUEST_TEMPLATE",
+  "pull_request_template",
+  "PULL_REQUEST_TEMPLATE",
 ];
 
 /** Cap on the tree listing. A repository that needs more than this to list a
@@ -41,6 +77,8 @@ export const PR_TEMPLATE_DIRECTORIES: ReadonlyArray<string> = [
 const TREE_LISTING_MAX_OUTPUT_BYTES = 100_000;
 /** Cap on a single template blob. */
 const TEMPLATE_MAX_OUTPUT_BYTES = 8_000;
+/** Hard cap on how many templates are read for a repository preview picker. */
+const MAX_PR_TEMPLATES = 20;
 const TRUNCATION_MARKER = "\n\n[truncated]";
 const GIT_TIMEOUT_MS = 10_000;
 
@@ -52,6 +90,38 @@ const OBJECT_ID_PATTERN = /^[0-9a-f]{40,64}$/;
 interface TemplateBlob {
   readonly path: string;
   readonly objectId: string;
+}
+
+interface ProviderTemplateRules {
+  readonly defaultPaths: ReadonlyArray<string>;
+  readonly directories: ReadonlyArray<string>;
+  readonly directoryDefaultFilename?: string;
+}
+
+function templateRulesForProvider(
+  providerKind: SourceControlProviderKind | "unknown" | undefined,
+): ProviderTemplateRules | null {
+  switch (providerKind ?? "github") {
+    case "github":
+      return {
+        defaultPaths: PR_TEMPLATE_PATHS,
+        directories: PR_TEMPLATE_DIRECTORIES,
+      };
+    case "gitlab":
+      return {
+        defaultPaths: [],
+        directories: GITLAB_MR_TEMPLATE_DIRECTORIES,
+        directoryDefaultFilename: "default.md",
+      };
+    case "azure-devops":
+      return {
+        defaultPaths: AZURE_DEVOPS_PR_TEMPLATE_PATHS,
+        directories: AZURE_DEVOPS_PR_TEMPLATE_DIRECTORIES,
+      };
+    case "bitbucket":
+    case "unknown":
+      return null;
+  }
 }
 
 /**
@@ -85,27 +155,39 @@ function isDirectChildMarkdown(path: string, directory: string): boolean {
   );
 }
 
+function templateDisplayName(path: string, isDefaultFile: boolean): string {
+  if (isDefaultFile) {
+    return "Default";
+  }
+  const fileName = path.split("/").at(-1) ?? path;
+  const stem = fileName.replace(/\.md$/iu, "").trim();
+  return stem.length > 0 ? stem : fileName;
+}
+
 export interface DetectPrTemplateInput {
   readonly cwd: string;
   /** Commit-ish the template should be read from, usually the PR base branch. */
   readonly treeish: string;
+  /** Hosting provider whose repository template paths should be scanned. Defaults to GitHub. */
+  readonly providerKind?: SourceControlProviderKind | "unknown";
   readonly executeGit: ExecuteGitCommand;
 }
 
-const readPrTemplate = Effect.fn("readPrTemplate")(function* (input: DetectPrTemplateInput) {
+const readPrTemplates = Effect.fn("readPrTemplates")(function* (input: DetectPrTemplateInput) {
+  const rules = templateRulesForProvider(input.providerKind);
+  if (rules === null) {
+    return [] as ReadonlyArray<GitPrTemplateOption>;
+  }
+
+  const searchPaths = [...rules.defaultPaths, ...rules.directories];
+  if (searchPaths.length === 0) {
+    return [] as ReadonlyArray<GitPrTemplateOption>;
+  }
+
   const listing = yield* input.executeGit({
     operation: "PrTemplateDetection.listTemplates",
     cwd: input.cwd,
-    args: [
-      "ls-tree",
-      "-r",
-      "-z",
-      "--full-tree",
-      input.treeish,
-      "--",
-      ...PR_TEMPLATE_PATHS,
-      ...PR_TEMPLATE_DIRECTORIES,
-    ],
+    args: ["ls-tree", "-r", "-z", "--full-tree", input.treeish, "--", ...searchPaths],
     timeoutMs: GIT_TIMEOUT_MS,
     maxOutputBytes: TREE_LISTING_MAX_OUTPUT_BYTES,
     appendTruncationMarker: false,
@@ -114,12 +196,12 @@ const readPrTemplate = Effect.fn("readPrTemplate")(function* (input: DetectPrTem
   // A truncated listing may have cut a record mid-path, so no entry can be
   // trusted to point at the object it claims.
   if (listing.stdoutTruncated) {
-    return null;
+    return [] as ReadonlyArray<GitPrTemplateOption>;
   }
 
   const blobs = parseTreeBlobs(listing.stdout);
   if (blobs.length === 0) {
-    return null;
+    return [] as ReadonlyArray<GitPrTemplateOption>;
   }
   const blobsByPath = new Map(blobs.map((blob) => [blob.path, blob] as const));
 
@@ -136,46 +218,97 @@ const readPrTemplate = Effect.fn("readPrTemplate")(function* (input: DetectPrTem
     return content.trim().length > 0 ? content : null;
   });
 
-  for (const templatePath of PR_TEMPLATE_PATHS) {
+  const collected: GitPrTemplateOption[] = [];
+  const seenPaths = new Set<string>();
+  let hasDefault = false;
+
+  for (const templatePath of rules.defaultPaths) {
+    if (collected.length >= MAX_PR_TEMPLATES) break;
     const blob = blobsByPath.get(templatePath);
-    if (!blob) continue;
-    const template = yield* readTemplate(blob.objectId);
-    if (template !== null) {
-      return template;
-    }
+    if (!blob || seenPaths.has(blob.path)) continue;
+    const content = yield* readTemplate(blob.objectId);
+    if (content === null) continue;
+    seenPaths.add(blob.path);
+    const isDefault = !hasDefault;
+    hasDefault = true;
+    collected.push({
+      path: blob.path,
+      name: templateDisplayName(blob.path, isDefault),
+      content,
+      isDefault,
+    });
   }
 
-  for (const directory of PR_TEMPLATE_DIRECTORIES) {
-    const candidates = blobs.filter((blob) => isDirectChildMarkdown(blob.path, directory));
-    if (candidates.length === 0) continue;
-
-    const templates: string[] = [];
+  for (const directory of rules.directories) {
+    if (collected.length >= MAX_PR_TEMPLATES) break;
+    const candidates = blobs
+      .filter((blob) => isDirectChildMarkdown(blob.path, directory))
+      .toSorted((left, right) => left.path.localeCompare(right.path));
     for (const candidate of candidates) {
-      const template = yield* readTemplate(candidate.objectId);
-      if (template !== null) {
-        templates.push(template);
+      if (collected.length >= MAX_PR_TEMPLATES) break;
+      if (seenPaths.has(candidate.path)) continue;
+      const content = yield* readTemplate(candidate.objectId);
+      if (content === null) continue;
+      seenPaths.add(candidate.path);
+      const fileNameLower = (candidate.path.split("/").at(-1) ?? "").toLowerCase();
+      const matchesDirectoryDefault =
+        rules.directoryDefaultFilename !== undefined &&
+        fileNameLower === rules.directoryDefaultFilename &&
+        !hasDefault;
+      if (matchesDirectoryDefault) {
+        hasDefault = true;
       }
-    }
-
-    // Several variants means the repository expects the author to pick one.
-    // Guessing would silently apply the wrong structure, so apply none.
-    if (templates.length > 1) {
-      return null;
-    }
-    if (templates.length === 1) {
-      return templates[0] ?? null;
+      collected.push({
+        path: candidate.path,
+        name: templateDisplayName(candidate.path, matchesDirectoryDefault),
+        content,
+        isDefault: matchesDirectoryDefault,
+      });
     }
   }
 
-  return null;
+  // Keep the default template first in picker order when one exists.
+  collected.sort((left, right) => {
+    if (left.isDefault !== right.isDefault) {
+      return left.isDefault ? -1 : 1;
+    }
+    return 0;
+  });
+
+  return collected as ReadonlyArray<GitPrTemplateOption>;
 });
 
 /**
- * Read the repository's pull request template out of `treeish`, or `null` when
- * there is no template, more than one candidate in a template directory, or
- * git fails for any reason. Detection is best effort: it never fails the PR.
+ * List pull/merge request templates in `treeish` for the given hosting provider.
+ * Returns an empty list on hosts without file-based templates or on git errors.
+ */
+export const listPrTemplates = (
+  input: DetectPrTemplateInput,
+): Effect.Effect<ReadonlyArray<GitPrTemplateOption>, never> =>
+  readPrTemplates(input).pipe(Effect.orElseSucceed(() => []));
+
+/**
+ * Pick the single implicit default template from a template list, or `null`
+ * when no explicit default exists and multiple variants force a choice.
+ */
+export function selectDefaultPrTemplate(
+  templates: ReadonlyArray<GitPrTemplateOption>,
+): GitPrTemplateOption | null {
+  const explicitDefault = templates.find((template) => template.isDefault);
+  if (explicitDefault) {
+    return explicitDefault;
+  }
+  return templates.length === 1 ? (templates[0] ?? null) : null;
+}
+
+/**
+ * Read the repository's default pull request template out of `treeish`, or
+ * `null` when there is no template, more than one non-default variant exists,
+ * or git fails for any reason. Detection is best effort: it never fails the PR.
  */
 export const detectPrTemplate = (
   input: DetectPrTemplateInput,
 ): Effect.Effect<string | null, never> =>
-  readPrTemplate(input).pipe(Effect.orElseSucceed(() => null));
+  listPrTemplates(input).pipe(
+    Effect.map((templates) => selectDefaultPrTemplate(templates)?.content ?? null),
+  );

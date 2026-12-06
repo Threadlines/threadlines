@@ -277,6 +277,10 @@ import {
   GitApplyAuthRemediationResult,
   GitAuthRemediationPlan,
   GitAuthRemediationPlanInput,
+  GitGeneratePullRequestDraftInput,
+  GitGeneratePullRequestDraftResult,
+  GitPreparePullRequestDraftInput,
+  GitPreparePullRequestDraftResult,
   GitPreparePullRequestThreadInput,
   GitPreparePullRequestThreadResult,
   VcsApplyStashInput,
@@ -323,6 +327,8 @@ import {
   PullRequestReviewInput,
   PullRequestReviewResult,
   PullRequestServiceError,
+  PullRequestSetFileViewedInput,
+  PullRequestSetFileViewedResult,
   PullRequestThreadReplyInput,
   PullRequestThreadResolutionInput,
   PullRequestUpdateInput,
@@ -638,6 +644,8 @@ export const WS_METHODS = {
   // Git workflow methods
   gitRunStackedAction: "git.runStackedAction",
   gitGenerateCommitMessage: "git.generateCommitMessage",
+  gitPreparePullRequestDraft: "git.preparePullRequestDraft",
+  gitGeneratePullRequestDraft: "git.generatePullRequestDraft",
   gitResolvePullRequest: "git.resolvePullRequest",
   gitPreparePullRequestThread: "git.preparePullRequestThread",
   gitAuthRemediationPlan: "git.authRemediationPlan",
@@ -650,6 +658,7 @@ export const WS_METHODS = {
   pullRequestsDetail: "pullRequests.detail",
   pullRequestsActivity: "pullRequests.activity",
   pullRequestsDiff: "pullRequests.diff",
+  pullRequestsSetFileViewed: "pullRequests.setFileViewed",
   pullRequestsComment: "pullRequests.comment",
   pullRequestsRunAction: "pullRequests.runAction",
   pullRequestsSubmitReview: "pullRequests.submitReview",
@@ -1691,6 +1700,18 @@ export const WsGitGenerateCommitMessageRpc = Rpc.make(WS_METHODS.gitGenerateComm
   error: GitManagerServiceError,
 });
 
+export const WsGitPreparePullRequestDraftRpc = Rpc.make(WS_METHODS.gitPreparePullRequestDraft, {
+  payload: GitPreparePullRequestDraftInput,
+  success: GitPreparePullRequestDraftResult,
+  error: GitManagerServiceError,
+});
+
+export const WsGitGeneratePullRequestDraftRpc = Rpc.make(WS_METHODS.gitGeneratePullRequestDraft, {
+  payload: GitGeneratePullRequestDraftInput,
+  success: GitGeneratePullRequestDraftResult,
+  error: GitManagerServiceError,
+});
+
 export const WsGitResolvePullRequestRpc = Rpc.make(WS_METHODS.gitResolvePullRequest, {
   payload: GitPullRequestRefInput,
   success: GitResolvePullRequestResult,
@@ -1756,6 +1777,12 @@ export const WsPullRequestsActivityRpc = Rpc.make(WS_METHODS.pullRequestsActivit
 export const WsPullRequestsDiffRpc = Rpc.make(WS_METHODS.pullRequestsDiff, {
   payload: PullRequestDiffInput,
   success: PullRequestDiffResult,
+  error: PullRequestServiceError,
+});
+
+export const WsPullRequestsSetFileViewedRpc = Rpc.make(WS_METHODS.pullRequestsSetFileViewed, {
+  payload: PullRequestSetFileViewedInput,
+  success: PullRequestSetFileViewedResult,
   error: PullRequestServiceError,
 });
 
@@ -3096,6 +3123,8 @@ export const WsCoreRpcGroup = RpcGroup.make(
   WsVcsRefreshStatusRpc,
   WsGitRunStackedActionRpc,
   WsGitGenerateCommitMessageRpc,
+  WsGitPreparePullRequestDraftRpc,
+  WsGitGeneratePullRequestDraftRpc,
   WsGitResolvePullRequestRpc,
   WsGitPreparePullRequestThreadRpc,
   WsGitAuthRemediationPlanRpc,
@@ -3106,6 +3135,7 @@ export const WsCoreRpcGroup = RpcGroup.make(
   WsPullRequestsDetailRpc,
   WsPullRequestsActivityRpc,
   WsPullRequestsDiffRpc,
+  WsPullRequestsSetFileViewedRpc,
   WsPullRequestsCommentRpc,
   WsPullRequestsRunActionRpc,
   WsPullRequestsSubmitReviewRpc,

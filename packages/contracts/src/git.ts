@@ -307,6 +307,18 @@ export const GitRunStackedActionInput = Schema.Struct({
   filePaths: Schema.optional(
     Schema.Array(TrimmedNonEmptyStringSchema).check(Schema.isMinLength(1)),
   ),
+  /** Custom pull request title from the pre-submit preview dialog; skips AI generation when set. */
+  prTitle: Schema.optional(TrimmedNonEmptyStringSchema.check(Schema.isMaxLength(500))),
+  /** Custom pull request body from the pre-submit preview dialog; may be empty. */
+  prBody: Schema.optional(Schema.String.check(Schema.isMaxLength(65_536))),
+  /** Create the pull request as a draft across supported hosting providers. */
+  prDraft: Schema.optional(Schema.Boolean),
+  /** Confirmed target base branch from the pre-submit preview dialog. */
+  prBaseBranch: Schema.optional(TrimmedNonEmptyStringSchema),
+  /** Branch expected when submitting from a prepared preview; fails before push if checkout moved. */
+  expectedBranch: Schema.optional(TrimmedNonEmptyStringSchema),
+  /** HEAD SHA expected when submitting from a prepared preview; fails before push if checkout moved. */
+  expectedHeadSha: Schema.optional(VcsCommitSha),
 });
 export type GitRunStackedActionInput = typeof GitRunStackedActionInput.Type;
 
@@ -317,6 +329,39 @@ export const GitGenerateCommitMessageInput = Schema.Struct({
   ),
 });
 export type GitGenerateCommitMessageInput = typeof GitGenerateCommitMessageInput.Type;
+
+export const GitPrTemplateOption = Schema.Struct({
+  /** Repository-relative template path in the committed base tree. */
+  path: TrimmedNonEmptyStringSchema,
+  /** Human-readable template label shown in the picker. */
+  name: TrimmedNonEmptyStringSchema,
+  /** Template markdown content from the committed base tree. */
+  content: Schema.String,
+  /** True when the host convention treats this file as the repository's default template. */
+  isDefault: Schema.Boolean,
+});
+export type GitPrTemplateOption = typeof GitPrTemplateOption.Type;
+
+export const GitPreparePullRequestDraftInput = Schema.Struct({
+  cwd: TrimmedNonEmptyStringSchema,
+  /** True when creating a new feature branch off the current default branch before opening the PR. */
+  featureBranch: Schema.optional(Schema.Boolean),
+});
+export type GitPreparePullRequestDraftInput = typeof GitPreparePullRequestDraftInput.Type;
+
+export const GitGeneratePullRequestDraftInput = Schema.Struct({
+  cwd: TrimmedNonEmptyStringSchema,
+  /** True when generating from local commits ahead of the remote default branch. */
+  featureBranch: Schema.optional(Schema.Boolean),
+  /**
+   * Repository-relative template path from `preparePullRequestDraft`. Omit to
+   * use the default template policy; pass `null` to generate without any template.
+   */
+  templatePath: Schema.optional(Schema.NullOr(TrimmedNonEmptyStringSchema)),
+  expectedBranch: Schema.optional(TrimmedNonEmptyStringSchema),
+  expectedHeadSha: Schema.optional(VcsCommitSha),
+});
+export type GitGeneratePullRequestDraftInput = typeof GitGeneratePullRequestDraftInput.Type;
 
 export const VcsListRefsInput = Schema.Struct({
   cwd: TrimmedNonEmptyStringSchema,
@@ -736,6 +781,33 @@ export const GitGenerateCommitMessageResult = Schema.Struct({
   message: TrimmedNonEmptyStringSchema.check(Schema.isMaxLength(10_000)),
 });
 export type GitGenerateCommitMessageResult = typeof GitGenerateCommitMessageResult.Type;
+
+export const GitPreparePullRequestDraftResult = Schema.Struct({
+  provider: Schema.NullOr(SourceControlProviderInfo),
+  /** Target repository display identifier (for example `owner/repo` or group path), or null. */
+  repository: Schema.NullOr(TrimmedNonEmptyStringSchema),
+  baseBranch: TrimmedNonEmptyStringSchema,
+  /** Current or prospective head branch label shown in the preview dialog. */
+  headBranch: TrimmedNonEmptyStringSchema,
+  headSelector: TrimmedNonEmptyStringSchema,
+  /** Current checked-out branch name at prepare time, used to detect stale previews on submit. */
+  expectedBranch: Schema.NullOr(TrimmedNonEmptyStringSchema),
+  /** Current HEAD commit SHA at prepare time, used to detect stale previews on submit. */
+  expectedHeadSha: Schema.NullOr(VcsCommitSha),
+  needsPush: Schema.Boolean,
+  existingPr: Schema.NullOr(GitResolvedPullRequest),
+  defaultTitle: TrimmedNonEmptyStringSchema,
+  templates: Schema.Array(GitPrTemplateOption),
+  defaultTemplatePath: Schema.NullOr(TrimmedNonEmptyStringSchema),
+  followPrTemplates: Schema.Boolean,
+});
+export type GitPreparePullRequestDraftResult = typeof GitPreparePullRequestDraftResult.Type;
+
+export const GitGeneratePullRequestDraftResult = Schema.Struct({
+  title: TrimmedNonEmptyStringSchema,
+  body: Schema.String,
+});
+export type GitGeneratePullRequestDraftResult = typeof GitGeneratePullRequestDraftResult.Type;
 
 const VcsPullCompletedResult = Schema.Struct({
   status: Schema.Literals(["pulled", "skipped_up_to_date"]),

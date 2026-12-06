@@ -19,7 +19,12 @@ import type {
   PullRequestReviewerKind,
   PullRequestUpdateMethod,
 } from "@threadlines/contracts";
-import type { PullRequestDetail } from "@threadlines/contracts";
+import type {
+  PullRequestDetail,
+  PullRequestDiffResult,
+  PullRequestFileViewedEntry,
+  PullRequestFileViewedState,
+} from "@threadlines/contracts";
 import {
   PULL_REQUEST_CHECKS_POLL_INTERVAL_MS,
   pullRequestChecksWait,
@@ -583,8 +588,7 @@ function pullRequestWriteBase(
   };
 }
 
-/**
- * Posting a comment. The server drops its own caches for this pull request and
+/** Posting a comment. The server drops its own caches for this pull request and
  * every listing, so the client follows: the conversation gains the comment and
  * the list's "updated" column stops lying.
  */
@@ -596,6 +600,129 @@ export function pullRequestCommentMutationOptions(input: PullRequestWriteInput) 
         ...input.reference,
         body,
       }),
+  });
+}
+
+/**
+ * Per-path write sequence so an earlier failure never rolls back a newer toggle
+ * on the same file, and concurrent toggles on different files never clobber one
+ * another.
+ */
+const fileViewedWriteEpochs = new Map<string, number>();
+
+function fileViewedEpochKey(
+  environmentId: EnvironmentId,
+  reference: PullRequestRef,
+  path: string,
+): string {
+  return `${environmentId}\0${reference.projectId}\0${reference.repository}\0${reference.number}\0${path}`;
+}
+
+function updateCachedViewedFileState(
+  current: PullRequestDiffResult | undefined,
+  path: string,
+  nextState: PullRequestFileViewedState,
+  digest?: string | null,
+): PullRequestDiffResult | undefined {
+  if (!current) return current;
+  const existing = current.viewedFiles ?? [];
+  const index = existing.findIndex((entry) => entry.path === path);
+  const nextEntry: PullRequestFileViewedEntry = {
+    path,
+    state: nextState,
+    ...(digest !== undefined
+      ? { digest }
+      : index >= 0 && existing[index]?.digest !== undefined
+        ? { digest: existing[index].digest }
+        : {}),
+  };
+  const nextViewedFiles =
+    index >= 0
+      ? existing.map((entry, entryIndex) => (entryIndex === index ? nextEntry : entry))
+      : [...existing, nextEntry];
+  return {
+    ...current,
+    viewedFiles: nextViewedFiles,
+  };
+}
+
+/**
+ * Mark or unmark one diff file as viewed without invalidating the active patch
+ * cache. Updates and rolls back strictly by path so toggling multiple files in
+ * sequence never triggers redundant multi-megabyte diff fetches.
+ */
+export function pullRequestSetFileViewedMutationOptions(input: PullRequestWriteInput) {
+  const diffKey = pullRequestQueryKeys.diff(input.environmentId, input.reference);
+  return mutationOptions({
+    mutationKey: [
+      "pull-requests",
+      "set-file-viewed",
+      input.environmentId,
+      input.reference.projectId,
+      input.reference.repository,
+      input.reference.number,
+    ] as const,
+    mutationFn: (variables: {
+      readonly path: string;
+      readonly viewed: boolean;
+      readonly fileDigest?: string | null;
+    }) =>
+      ensureEnvironmentApi(input.environmentId).pullRequests.setFileViewed({
+        ...input.reference,
+        path: variables.path,
+        viewed: variables.viewed,
+        ...(variables.fileDigest ? { fileDigest: variables.fileDigest } : {}),
+      }),
+    onMutate: (variables) => {
+      const epochKey = fileViewedEpochKey(input.environmentId, input.reference, variables.path);
+      const epoch = (fileViewedWriteEpochs.get(epochKey) ?? 0) + 1;
+      fileViewedWriteEpochs.set(epochKey, epoch);
+
+      const currentDiff = input.queryClient.getQueryData<PullRequestDiffResult>(diffKey);
+      const snapshotPatch = currentDiff?.patch;
+      const previousEntry = currentDiff?.viewedFiles?.find(
+        (entry) => entry.path === variables.path,
+      );
+      const optimisticState: PullRequestFileViewedState = variables.viewed ? "viewed" : "unviewed";
+
+      input.queryClient.setQueryData<PullRequestDiffResult>(diffKey, (current) =>
+        updateCachedViewedFileState(current, variables.path, optimisticState, variables.fileDigest),
+      );
+      return { epochKey, epoch, snapshotPatch, previousEntry };
+    },
+    onSuccess: (result, variables, context) => {
+      if (context && fileViewedWriteEpochs.get(context.epochKey) !== context.epoch) {
+        return;
+      }
+      input.queryClient.setQueryData<PullRequestDiffResult>(diffKey, (current) => {
+        if (!current || (context && current.patch !== context.snapshotPatch)) {
+          return current;
+        }
+        const updated = updateCachedViewedFileState(current, result.path, result.state);
+        return updated ? { ...updated, viewedStateSource: result.source } : updated;
+      });
+      void variables;
+    },
+    onError: (_error, variables, context) => {
+      if (!context || fileViewedWriteEpochs.get(context.epochKey) !== context.epoch) {
+        return;
+      }
+      input.queryClient.setQueryData<PullRequestDiffResult>(diffKey, (current) => {
+        if (!current || current.patch !== context.snapshotPatch) return current;
+        if (context.previousEntry) {
+          return updateCachedViewedFileState(
+            current,
+            variables.path,
+            context.previousEntry.state,
+            context.previousEntry.digest,
+          );
+        }
+        return {
+          ...current,
+          viewedFiles: (current.viewedFiles ?? []).filter((entry) => entry.path !== variables.path),
+        };
+      });
+    },
   });
 }
 

@@ -27,6 +27,8 @@ import {
   type PullRequestDetailInput,
   type PullRequestDiffInput,
   type PullRequestDiffResult,
+  type PullRequestFileViewedEntry,
+  type PullRequestFileViewedState,
   type PullRequestListEntry,
   type PullRequestListEntryOrigin,
   type PullRequestListInput,
@@ -45,6 +47,8 @@ import {
   type PullRequestReviewerRequestInput,
   type PullRequestReviewInput,
   type PullRequestReviewResult,
+  type PullRequestSetFileViewedInput,
+  type PullRequestSetFileViewedResult,
   type PullRequestThreadReplyInput,
   type PullRequestThreadResolutionInput,
   type PullRequestUpdateInput,
@@ -59,6 +63,11 @@ import {
 
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { PullRequestObservations, type PullRequestRead } from "./PullRequestObservations.ts";
+import { extractPullRequestDiffFileDigests } from "./pullRequestDiff.ts";
+import {
+  makeMemoryPullRequestViewedFilesStore,
+  PullRequestViewedFilesStore,
+} from "./PullRequestViewedFilesStore.ts";
 import {
   PullRequestProviderRegistry,
   type ProviderAuthoredChangeRequest,
@@ -125,6 +134,9 @@ export interface PullRequestServiceShape {
   readonly diff: (
     input: PullRequestDiffInput,
   ) => Effect.Effect<PullRequestDiffResult, PullRequestServiceError>;
+  readonly setFileViewed: (
+    input: PullRequestSetFileViewedInput,
+  ) => Effect.Effect<PullRequestSetFileViewedResult, PullRequestServiceError>;
   readonly comment: (
     input: PullRequestCommentInput,
   ) => Effect.Effect<PullRequestCommentResult, PullRequestServiceError>;
@@ -695,6 +707,49 @@ export const make = Effect.fn("makePullRequestService")(function* () {
   const registry = yield* PullRequestProviderRegistry;
   const projections = yield* ProjectionSnapshotQuery;
   const observations = yield* PullRequestObservations;
+  const viewedFilesStoreOption = yield* Effect.serviceOption(PullRequestViewedFilesStore);
+  const viewedFilesStore = Option.getOrElse(viewedFilesStoreOption, () =>
+    makeMemoryPullRequestViewedFilesStore(),
+  );
+
+  // Separate lightweight cache for host-synced viewed states (GitHub) so
+  // toggling a file updates in place without dropping the 2MB patch cache.
+  const hostViewedFilesCache = new Map<
+    string,
+    {
+      readonly files: Map<string, PullRequestFileViewedState>;
+      readonly complete: boolean;
+      readonly readAtMs: number;
+    }
+  >();
+
+  const viewedFilesScopeKey = (target: PullRequestTarget): string => {
+    if (target.repository.toLowerCase() === target.project.repository.toLowerCase()) {
+      return target.project.remoteKey.toLowerCase();
+    }
+    const host =
+      target.project.remoteKey.split("/")[0]?.trim().toLowerCase() || target.project.provider;
+    return `${host}/${target.repository.toLowerCase()}`;
+  };
+
+  const hostViewedFilesCacheKey = (target: PullRequestTarget, number: number): string =>
+    `${target.project.provider}|${viewedFilesScopeKey(target)}|${number}`;
+
+  const storeHostViewedFiles = (
+    key: string,
+    entry: {
+      readonly files: Map<string, PullRequestFileViewedState>;
+      readonly complete: boolean;
+      readonly readAtMs: number;
+    },
+  ) => {
+    hostViewedFilesCache.delete(key);
+    hostViewedFilesCache.set(key, entry);
+    if (hostViewedFilesCache.size > PULL_REQUEST_CACHE_CAPACITY) {
+      const oldest = hostViewedFilesCache.keys().next().value;
+      if (oldest !== undefined) hostViewedFilesCache.delete(oldest);
+    }
+  };
 
   /** Every provider failure reaches the client as the host's own sentence. */
   const asServiceError = (operation: string) => (error: PullRequestProviderError) =>
@@ -1152,6 +1207,8 @@ export const make = Effect.fn("makePullRequestService")(function* () {
     readonly alsoInvalidate?: (target: PullRequestTarget) => Effect.Effect<void>;
     /** A cached read the caller already knows is out of date, dropped and read again. */
     readonly outdated?: (cached: A) => boolean;
+    /** Runs when `outdated` drops a cached entry (e.g. a newer head commit arrived). */
+    readonly onOutdated?: (target: PullRequestTarget) => Effect.Effect<void>;
   }) =>
     resolveReference(input.operation, input.reference).pipe(
       Effect.flatMap((target) => {
@@ -1169,7 +1226,11 @@ export const make = Effect.fn("makePullRequestService")(function* () {
                 Effect.andThen(Cache.invalidate(input.cache, key)),
               )
             : outdated
-              ? Cache.invalidateWhen(input.cache, key, outdated).pipe(Effect.asVoid)
+              ? Cache.invalidateWhen(input.cache, key, outdated).pipe(
+                  Effect.flatMap((invalidated) =>
+                    invalidated && input.onOutdated ? input.onOutdated(target) : Effect.void,
+                  ),
+                )
               : Effect.void
         ).pipe(Effect.andThen(Cache.get(input.cache, key)));
       }),
@@ -1353,6 +1414,7 @@ export const make = Effect.fn("makePullRequestService")(function* () {
       });
       yield* Cache.invalidate(detailCache, key);
       yield* Cache.invalidate(activityCache, key);
+      hostViewedFilesCache.delete(hostViewedFilesCacheKey(target, number));
       yield* Ref.update(lookupStateRef, (state) => ({
         ...state,
         answers: dropLookupAnswersFor(
@@ -1410,6 +1472,21 @@ export const make = Effect.fn("makePullRequestService")(function* () {
         : {
             outdated: (cached: PullRequestDetail) =>
               cached.headSha !== undefined && cached.headSha !== input.expectedHeadSha,
+            onOutdated: (target: PullRequestTarget) =>
+              Cache.invalidate(
+                diffCache,
+                pullRequestCacheKey({
+                  projectId: target.project.projectId,
+                  repository: target.repository,
+                  number: input.number,
+                }),
+              ).pipe(
+                Effect.andThen(
+                  Effect.sync(() => {
+                    hostViewedFilesCache.delete(hostViewedFilesCacheKey(target, input.number));
+                  }),
+                ),
+              ),
           }),
       alsoInvalidate: (target) =>
         Cache.invalidate(
@@ -1465,11 +1542,242 @@ export const make = Effect.fn("makePullRequestService")(function* () {
         force: input.force === true,
       }),
     diff: (input) =>
-      cachedRead({
-        operation: "diff",
-        cache: diffCache,
-        reference: input,
-        force: input.force === true,
+      Effect.gen(function* () {
+        const target = yield* resolveReference("diff", input);
+        yield* requireCapability({
+          operation: "diff",
+          allowed: target.provider.capabilities.diff,
+          detail: "This host cannot show a diff.",
+        });
+        const key = pullRequestCacheKey({
+          projectId: target.project.projectId,
+          repository: target.repository,
+          number: input.number,
+        });
+        const rawDiffEffect = (
+          input.force === true ? Cache.invalidate(diffCache, key) : Effect.void
+        ).pipe(Effect.andThen(Cache.get(diffCache, key)));
+
+        const hostGetViewedFiles = target.provider.getViewedFiles;
+        if (hostGetViewedFiles) {
+          const cacheKey = hostViewedFilesCacheKey(target, input.number);
+          const nowMs = yield* Clock.currentTimeMillis;
+          const cached = input.force === true ? undefined : hostViewedFilesCache.get(cacheKey);
+          const freshEnough =
+            cached !== undefined && nowMs - cached.readAtMs < Duration.toMillis(DIFF_CACHE_TTL);
+
+          const hostViewedEffect = freshEnough
+            ? Effect.succeed(cached)
+            : hostGetViewedFiles({
+                ...repositoryRef(target),
+                number: input.number,
+              }).pipe(
+                Effect.map((result) => {
+                  const entry = {
+                    files: new Map(result.files),
+                    complete: result.complete,
+                    readAtMs: nowMs,
+                  };
+                  storeHostViewedFiles(cacheKey, entry);
+                  return entry;
+                }),
+                // Degrade gracefully when the viewed-state GraphQL call fails so
+                // the diff remains readable.
+                Effect.catch(() => Effect.succeed(null)),
+              );
+
+          const [rawDiff, hostRead] = yield* Effect.all([rawDiffEffect, hostViewedEffect], {
+            concurrency: 2,
+          });
+          const wireDiff: PullRequestDiffResult = {
+            patch: rawDiff.patch,
+            truncated: rawDiff.truncated,
+          };
+          if (hostRead === null) {
+            return wireDiff;
+          }
+
+          const fileDigests = extractPullRequestDiffFileDigests(rawDiff.patch, {
+            truncated: rawDiff.truncated,
+            partialLastFile: rawDiff.partialLastFile === true,
+          });
+          const viewedFiles: PullRequestFileViewedEntry[] = [];
+          for (const [filePath, state] of hostRead.files) {
+            viewedFiles.push({
+              path: filePath,
+              state,
+              digest: fileDigests.get(filePath) ?? null,
+            });
+          }
+          return {
+            ...wireDiff,
+            viewedFiles,
+            viewedStateSource: "host" as const,
+          } satisfies PullRequestDiffResult;
+        }
+
+        const [rawDiff, stored] = yield* Effect.all(
+          [
+            rawDiffEffect,
+            viewedFilesStore.listForPullRequest({
+              provider: target.project.provider,
+              scopeKey: viewedFilesScopeKey(target),
+              number: input.number,
+            }),
+          ],
+          { concurrency: 2 },
+        );
+        const wireDiff: PullRequestDiffResult = {
+          patch: rawDiff.patch,
+          truncated: rawDiff.truncated,
+        };
+        const fileDigests = extractPullRequestDiffFileDigests(rawDiff.patch, {
+          truncated: rawDiff.truncated,
+          partialLastFile: rawDiff.partialLastFile === true,
+        });
+        const viewedFiles: PullRequestFileViewedEntry[] = [];
+        for (const [filePath, digest] of fileDigests) {
+          if (digest === null) {
+            viewedFiles.push({ path: filePath, state: "unviewed", digest: null });
+            continue;
+          }
+          const saved = stored.get(filePath);
+          const state: PullRequestFileViewedState =
+            saved === undefined
+              ? "unviewed"
+              : saved.patchDigest === digest
+                ? "viewed"
+                : "dismissed";
+          viewedFiles.push({ path: filePath, state, digest });
+        }
+        return {
+          ...wireDiff,
+          viewedFiles,
+          viewedStateSource: "local" as const,
+        } satisfies PullRequestDiffResult;
+      }),
+    setFileViewed: (input) =>
+      Effect.gen(function* () {
+        const target = yield* resolveReference("setFileViewed", input);
+        yield* requireCapability({
+          operation: "setFileViewed",
+          allowed: target.provider.capabilities.diff,
+          detail: "This host cannot show a diff.",
+        });
+
+        const hostSetFileViewed = target.provider.setFileViewed;
+        if (hostSetFileViewed) {
+          if (input.viewed) {
+            const diffKey = pullRequestCacheKey({
+              projectId: target.project.projectId,
+              repository: target.repository,
+              number: input.number,
+            });
+            const cachedDiff = yield* Cache.getOption(diffCache, diffKey);
+            if (Option.isSome(cachedDiff)) {
+              const digests = extractPullRequestDiffFileDigests(cachedDiff.value.patch, {
+                truncated: cachedDiff.value.truncated,
+                partialLastFile: cachedDiff.value.partialLastFile === true,
+              });
+              if (digests.has(input.path)) {
+                const currentDigest = digests.get(input.path) ?? null;
+                if (currentDigest === null) {
+                  return yield* Effect.fail(
+                    new PullRequestServiceError({
+                      operation: "setFileViewed",
+                      detail:
+                        "Cannot mark this file viewed because its full diff could not be shown.",
+                    }),
+                  );
+                }
+                if (input.fileDigest !== undefined && currentDigest !== input.fileDigest) {
+                  return yield* Effect.fail(
+                    new PullRequestServiceError({
+                      operation: "setFileViewed",
+                      detail:
+                        "This file changed since you loaded the diff. Refresh to review the latest changes.",
+                    }),
+                  );
+                }
+              }
+            }
+          }
+
+          yield* hostSetFileViewed({
+            ...repositoryRef(target),
+            number: input.number,
+            path: input.path,
+            viewed: input.viewed,
+          }).pipe(Effect.mapError(asServiceError("setFileViewed")));
+
+          const cacheKey = hostViewedFilesCacheKey(target, input.number);
+          const nextState: PullRequestFileViewedState = input.viewed ? "viewed" : "unviewed";
+          const cached = hostViewedFilesCache.get(cacheKey);
+          if (cached !== undefined) {
+            cached.files.set(input.path, nextState);
+          }
+          return {
+            path: input.path,
+            state: nextState,
+            source: "host" as const,
+          } satisfies PullRequestSetFileViewedResult;
+        }
+
+        const scopeKey = viewedFilesScopeKey(target);
+        if (!input.viewed) {
+          yield* viewedFilesStore.clearViewed({
+            provider: target.project.provider,
+            scopeKey,
+            number: input.number,
+            filePath: input.path,
+          });
+          return {
+            path: input.path,
+            state: "unviewed" as const,
+            source: "local" as const,
+          } satisfies PullRequestSetFileViewedResult;
+        }
+
+        let digest = input.fileDigest ?? null;
+        if (digest === null) {
+          const cacheKey = pullRequestCacheKey({
+            projectId: target.project.projectId,
+            repository: target.repository,
+            number: input.number,
+          });
+          const cachedDiff = yield* Cache.getOption(diffCache, cacheKey);
+          if (Option.isSome(cachedDiff)) {
+            const digests = extractPullRequestDiffFileDigests(cachedDiff.value.patch, {
+              truncated: cachedDiff.value.truncated,
+              partialLastFile: cachedDiff.value.partialLastFile === true,
+            });
+            digest = digests.get(input.path) ?? null;
+          }
+        }
+        if (digest === null) {
+          return yield* Effect.fail(
+            new PullRequestServiceError({
+              operation: "setFileViewed",
+              detail:
+                "Cannot mark this file viewed because its diff content could not be fingerprinted.",
+            }),
+          );
+        }
+
+        const nowMs = yield* Clock.currentTimeMillis;
+        yield* viewedFilesStore.setViewed({
+          provider: target.project.provider,
+          scopeKey,
+          number: input.number,
+          filePath: input.path,
+          patchDigest: digest,
+          viewedAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs)),
+        });
+        return {
+          path: input.path,
+          state: "viewed" as const,
+          source: "local" as const,
+        } satisfies PullRequestSetFileViewedResult;
       }),
     comment: (input) =>
       Effect.gen(function* () {

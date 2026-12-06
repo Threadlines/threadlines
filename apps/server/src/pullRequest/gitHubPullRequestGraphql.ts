@@ -5,6 +5,7 @@ import * as Schema from "effect/Schema";
 
 import type {
   PullRequestActor,
+  PullRequestFileViewedState,
   PullRequestListState,
   PullRequestMergeQueueRemoval,
   PullRequestReaction,
@@ -1364,4 +1365,140 @@ export function buildGitHubReviewerRequestJson(
       reviewer.kind === "team" ? [reviewer.id] : [],
     ),
   });
+}
+
+/**
+ * Paginated read of each changed file's `viewerViewedState` on a GitHub pull
+ * request, plus the PR node id so subsequent `markFileAsViewed` /
+ * `unmarkFileAsViewed` mutations do not pay an extra lookup.
+ */
+export const PULL_REQUEST_FILES_VIEWED_GRAPHQL_QUERY = `query($owner: String!, $name: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      id
+      files(first: ${GRAPHQL_PAGE_SIZE}, after: $after) {
+        nodes {
+          path
+          viewerViewedState
+        }
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+      }
+    }
+  }
+}`;
+
+export const MARK_FILE_AS_VIEWED_GRAPHQL_MUTATION = `mutation($pullRequestId: ID!, $path: String!) {
+  markFileAsViewed(input: { pullRequestId: $pullRequestId, path: $path }) {
+    pullRequest { id }
+  }
+}`;
+
+export const UNMARK_FILE_AS_VIEWED_GRAPHQL_MUTATION = `mutation($pullRequestId: ID!, $path: String!) {
+  unmarkFileAsViewed(input: { pullRequestId: $pullRequestId, path: $path }) {
+    pullRequest { id }
+  }
+}`;
+
+const GitHubPullRequestViewedFilesPageSchema = Schema.Struct({
+  data: Schema.optional(
+    Schema.NullOr(
+      Schema.Struct({
+        repository: Schema.optional(
+          Schema.NullOr(
+            Schema.Struct({
+              pullRequest: Schema.optional(
+                Schema.NullOr(
+                  Schema.Struct({
+                    id: Schema.optional(Schema.NullOr(Schema.String)),
+                    files: Schema.optional(
+                      Schema.NullOr(
+                        Schema.Struct({
+                          nodes: Schema.optional(
+                            Schema.NullOr(
+                              Schema.Array(
+                                Schema.NullOr(
+                                  Schema.Struct({
+                                    path: Schema.optional(Schema.NullOr(Schema.String)),
+                                    viewerViewedState: Schema.optional(
+                                      Schema.NullOr(Schema.String),
+                                    ),
+                                  }),
+                                ),
+                              ),
+                            ),
+                          ),
+                          pageInfo: Schema.optional(
+                            Schema.NullOr(
+                              Schema.Struct({
+                                hasNextPage: Schema.optional(Schema.NullOr(Schema.Boolean)),
+                                endCursor: Schema.optional(Schema.NullOr(Schema.String)),
+                              }),
+                            ),
+                          ),
+                        }),
+                      ),
+                    ),
+                  }),
+                ),
+              ),
+            }),
+          ),
+        ),
+      }),
+    ),
+  ),
+});
+
+export interface GitHubPullRequestViewedFilesPage {
+  readonly pullRequestId: string | null;
+  readonly files: ReadonlyArray<{
+    readonly path: string;
+    readonly state: PullRequestFileViewedState;
+  }>;
+  readonly hasNextPage: boolean;
+  readonly endCursor: string | null;
+}
+
+function normalizeGitHubViewedState(value: string | null | undefined): PullRequestFileViewedState {
+  switch (value?.trim().toUpperCase()) {
+    case "VIEWED":
+      return "viewed";
+    case "DISMISSED":
+      return "dismissed";
+    default:
+      return "unviewed";
+  }
+}
+
+const decodeViewedFilesPage = decodeJsonResult(GitHubPullRequestViewedFilesPageSchema);
+
+export function decodeGitHubPullRequestViewedFilesPageJson(
+  raw: string,
+): Result.Result<GitHubPullRequestViewedFilesPage, DecodeFailure> {
+  const decoded = decodeViewedFilesPage(raw);
+  if (Result.isFailure(decoded)) {
+    return Result.fail(decoded.failure);
+  }
+  const pullRequest = decoded.success.data?.repository?.pullRequest;
+  const pullRequestId = nonEmptyText(pullRequest?.id);
+  const files: Array<{ readonly path: string; readonly state: PullRequestFileViewedState }> = [];
+  for (const node of pullRequest?.files?.nodes ?? []) {
+    const path = nonEmptyText(node?.path);
+    if (path === null) continue;
+    files.push({
+      path,
+      state: normalizeGitHubViewedState(node?.viewerViewedState),
+    });
+  }
+  const hasNextPage = pullRequest?.files?.pageInfo?.hasNextPage === true;
+  const endCursor = nonEmptyText(pullRequest?.files?.pageInfo?.endCursor);
+  return Result.succeed({
+    pullRequestId,
+    files,
+    hasNextPage: hasNextPage && endCursor !== null,
+    endCursor,
+  } satisfies GitHubPullRequestViewedFilesPage);
 }

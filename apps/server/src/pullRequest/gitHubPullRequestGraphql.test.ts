@@ -8,6 +8,7 @@ import {
   decodeGitHubImmediatelyMergeableJson,
   decodeGitHubPullRequestConversationJson,
   decodeGitHubPullRequestLookupJson,
+  decodeGitHubPullRequestViewedFilesPageJson,
   decodeGitHubReviewerCandidatesJson,
   decodeGitHubSubjectScopeJson,
 } from "./gitHubPullRequestGraphql.ts";
@@ -560,5 +561,46 @@ describe("decodeGitHubPullRequestLookupJson", () => {
 
     assert.isNull(lookup.branches.get("main"));
     assert.isFalse(lookup.branches.has("shared-name"));
+  });
+});
+
+describe("decodeGitHubPullRequestViewedFilesPageJson", () => {
+  it("maps GitHub viewerViewedState values and pagination cursor", () => {
+    const page = decoded(
+      decodeGitHubPullRequestViewedFilesPageJson(
+        JSON.stringify({
+          data: {
+            repository: {
+              pullRequest: {
+                id: "PR_node_42",
+                files: {
+                  nodes: [
+                    { path: "src/a.ts", viewerViewedState: "VIEWED" },
+                    { path: "src/b.ts", viewerViewedState: "DISMISSED" },
+                    { path: "src/c.ts", viewerViewedState: "UNVIEWED" },
+                  ],
+                  pageInfo: {
+                    hasNextPage: true,
+                    endCursor: "cursor-1",
+                  },
+                },
+              },
+            },
+          },
+        }),
+      ),
+      "viewed files page",
+    );
+
+    assert.deepStrictEqual(page, {
+      pullRequestId: "PR_node_42",
+      files: [
+        { path: "src/a.ts", state: "viewed" },
+        { path: "src/b.ts", state: "dismissed" },
+        { path: "src/c.ts", state: "unviewed" },
+      ],
+      hasNextPage: true,
+      endCursor: "cursor-1",
+    });
   });
 });

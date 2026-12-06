@@ -485,4 +485,24 @@ describe("GitHubCli.layer", () => {
       assert.equal(error.message.includes("Pull request not found"), true);
     }).pipe(Effect.provide(layer)),
   );
+
+  it.effect("passes --draft when creating a draft pull request", () =>
+    Effect.gen(function* () {
+      mockRun.mockReturnValueOnce(Effect.succeed(processOutput("")));
+
+      const gh = yield* GitHubCli.GitHubCli;
+      yield* gh.createPullRequest({
+        cwd: "/repo",
+        baseBranch: "main",
+        headSelector: "feature/draft",
+        title: "WIP feature",
+        bodyFile: "/tmp/body.md",
+        draft: true,
+      });
+
+      const args = mockRun.mock.calls[0]?.[0].args ?? [];
+      expect(args).toContain("--draft");
+      expect(args.slice(0, 2)).toEqual(["pr", "create"]);
+    }).pipe(Effect.provide(layer)),
+  );
 });

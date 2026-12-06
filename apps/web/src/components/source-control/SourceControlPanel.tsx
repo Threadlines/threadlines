@@ -72,6 +72,8 @@ import * as Schema from "effect/Schema";
 import { openInPreferredEditor } from "~/editorPreferences";
 import { openFileInActiveViewer } from "~/fileViewerStore";
 import { useEnvironmentApiAvailable } from "~/environmentApi";
+import { useConnectedComputerCapability } from "~/environments/computerCapabilities";
+import { openExternalUrl } from "~/lib/externalLinks";
 import {
   gitBranchSearchInfiniteQueryOptions,
   gitApplyStashMutationOptions,
@@ -128,6 +130,10 @@ import { buildThreadRouteParams } from "~/threadRoutes";
 import { resolvePathLinkTarget } from "~/terminal-links";
 import { getVcsRefBadge, type WorktreeCleanupRow } from "~/worktreeCleanup";
 import { BranchMenuCleanupItem, WorktreeCleanupDialogBody } from "./WorktreeCleanupDialog";
+import {
+  CreatePullRequestDialog,
+  type CreatePullRequestSubmitPayload,
+} from "./CreatePullRequestDialog";
 import { PublishRepositoryDialog } from "../GitActionsControl";
 import { GitPullDialogs, type GitPullTarget, refreshGitCheckout, useGitPull } from "./GitPullFlow";
 import { useParentRepositoryApproval } from "./parentRepositoryApproval";
@@ -2039,6 +2045,9 @@ export function SourceControlPanel({
   const [pendingDropStash, setPendingDropStash] = useState<VcsStashEntry | null>(null);
   const [pendingDefaultBranchAction, setPendingDefaultBranchAction] =
     useState<DefaultBranchConfirmableAction | null>(null);
+  const [createPrDialogState, setCreatePrDialogState] = useState<{
+    readonly featureBranch: boolean;
+  } | null>(null);
   const [pendingDiscardChanges, setPendingDiscardChanges] = useState<PendingDiscardChanges | null>(
     null,
   );
@@ -2081,10 +2090,15 @@ export function SourceControlPanel({
   const environmentId = target?.environmentId ?? null;
   const cwd = target?.cwd ?? null;
   const environmentApiAvailable = useEnvironmentApiAvailable(environmentId);
+  const supportsPullRequestDraftPreview = useConnectedComputerCapability(
+    environmentId,
+    "pullRequestDraftPreview",
+  );
 
   useEffect(() => {
     setStashDialogMode(null);
     setPendingDropStash(null);
+    setCreatePrDialogState(null);
   }, [cwd, environmentId]);
   const activePanelThread = useStore(
     useMemo(() => createThreadCheckoutSelectorByRef(activeThreadRef), [activeThreadRef]),
@@ -2688,10 +2702,20 @@ export function SourceControlPanel({
   const runAction = useCallback(
     async (
       action: GitStackedAction,
-      options?: { readonly skipDefaultBranchPrompt?: boolean; readonly featureBranch?: boolean },
-    ) => {
+      options?: {
+        readonly skipDefaultBranchPrompt?: boolean;
+        readonly featureBranch?: boolean;
+        readonly prTitle?: string;
+        readonly prBody?: string;
+        readonly prDraft?: boolean;
+        readonly prBaseBranch?: string;
+        readonly expectedBranch?: string;
+        readonly expectedHeadSha?: string;
+        readonly suppressFailureToast?: boolean;
+      },
+    ): Promise<{ readonly ok: true } | { readonly ok: false; readonly error: string }> => {
       if (!environmentId || !cwd || isParentRepositoryConfirmationRequired) {
-        return;
+        return { ok: false, error: "Source control is not ready for this checkout." };
       }
       const createFeatureBranch = options?.featureBranch === true;
       if (
@@ -2708,7 +2732,7 @@ export function SourceControlPanel({
         ) {
           setPendingDefaultBranchAction(action);
         }
-        return;
+        return { ok: true };
       }
       const actionId = randomUUID();
       const trimmedMessage = commitMessage.trim();
@@ -2754,6 +2778,16 @@ export function SourceControlPanel({
           trimmedMessage.length > 0
             ? { commitMessage: trimmedMessage }
             : {}),
+          ...(options?.prTitle !== undefined ? { prTitle: options.prTitle } : {}),
+          ...(options?.prBody !== undefined ? { prBody: options.prBody } : {}),
+          ...(options?.prDraft !== undefined ? { prDraft: options.prDraft } : {}),
+          ...(options?.prBaseBranch !== undefined ? { prBaseBranch: options.prBaseBranch } : {}),
+          ...(options?.expectedBranch !== undefined
+            ? { expectedBranch: options.expectedBranch }
+            : {}),
+          ...(options?.expectedHeadSha !== undefined
+            ? { expectedHeadSha: options.expectedHeadSha }
+            : {}),
           onProgress: applyProgressEvent,
         });
         finishGitActionProgress(progressTarget, actionId);
@@ -2781,6 +2815,7 @@ export function SourceControlPanel({
         void queryClient.invalidateQueries({
           queryKey: gitQueryKeys.commitGraphPrefix(environmentId, cwd),
         });
+        return { ok: true };
       } catch (error) {
         finishGitActionProgress(progressTarget, actionId);
         void refreshGitStatus({ environmentId, cwd }, undefined, { force: true })
@@ -2790,13 +2825,17 @@ export function SourceControlPanel({
             }
           })
           .catch(() => undefined);
-        toastManager.add(
-          failureNotice({
-            title: "Couldn't finish the Git action",
-            reason: toGitActionErrorMessage(error),
-            ...(scopedToastData !== undefined ? { data: scopedToastData } : {}),
-          }),
-        );
+        const reason = toGitActionErrorMessage(error);
+        if (!options?.suppressFailureToast) {
+          toastManager.add(
+            failureNotice({
+              title: "Couldn't finish the Git action",
+              reason,
+              ...(scopedToastData !== undefined ? { data: scopedToastData } : {}),
+            }),
+          );
+        }
+        return { ok: false, error: reason };
       }
     },
     [
@@ -2820,6 +2859,60 @@ export function SourceControlPanel({
       target?.worktreePath,
       threadToastData,
     ],
+  );
+
+  const startCreatePullRequest = useCallback(() => {
+    if (!environmentId || !cwd || isParentRepositoryConfirmationRequired) {
+      return;
+    }
+    if (status?.isDefaultRef && requiresDefaultBranchConfirmation("create_pr", true)) {
+      setPendingDefaultBranchAction("create_pr");
+      return;
+    }
+    if (supportsPullRequestDraftPreview) {
+      setCreatePrDialogState({ featureBranch: false });
+      return;
+    }
+    void runAction("create_pr");
+  }, [
+    cwd,
+    environmentId,
+    isParentRepositoryConfirmationRequired,
+    runAction,
+    status?.isDefaultRef,
+    supportsPullRequestDraftPreview,
+  ]);
+
+  const handleSubmitCreatePrDialog = useCallback(
+    (payload: CreatePullRequestSubmitPayload) =>
+      runAction("create_pr", {
+        skipDefaultBranchPrompt: true,
+        featureBranch: payload.featureBranch,
+        prTitle: payload.title,
+        prBody: payload.body,
+        prDraft: payload.draft,
+        prBaseBranch: payload.baseBranch,
+        ...(payload.expectedBranch ? { expectedBranch: payload.expectedBranch } : {}),
+        ...(payload.expectedHeadSha ? { expectedHeadSha: payload.expectedHeadSha } : {}),
+        suppressFailureToast: true,
+      }),
+    [runAction],
+  );
+
+  const handleOpenExistingPrFromDialog = useCallback(
+    (existingPr: { readonly number: number; readonly url: string }) => {
+      if (environmentId && cwd) {
+        void refreshGitStatus({ environmentId, cwd }, undefined, { force: true }).catch(
+          () => undefined,
+        );
+      }
+      if (onOpenPullRequest && status?.pr?.number === existingPr.number) {
+        onOpenPullRequest();
+        return;
+      }
+      openExternalUrl(existingPr.url);
+    },
+    [cwd, environmentId, onOpenPullRequest, status?.pr?.number],
   );
 
   const createStash = useCallback(() => {
@@ -4632,7 +4725,7 @@ export function SourceControlPanel({
                       )
                     }
                     disabledReason={changeRequestDisabledReason}
-                    onClick={openPullRequest ? openExistingPr : () => void runAction("create_pr")}
+                    onClick={openPullRequest ? openExistingPr : startCreatePullRequest}
                   />
                 </div>
                 {openPullRequest && onOpenPullRequest ? (
@@ -5005,6 +5098,10 @@ export function SourceControlPanel({
               onClick={() => {
                 const action = pendingDefaultBranchAction;
                 setPendingDefaultBranchAction(null);
+                if (action === "create_pr" && supportsPullRequestDraftPreview) {
+                  setCreatePrDialogState({ featureBranch: false });
+                  return;
+                }
                 if (action) {
                   void runAction(action, { skipDefaultBranchPrompt: true });
                 }
@@ -5018,6 +5115,10 @@ export function SourceControlPanel({
               onClick={() => {
                 const action = pendingDefaultBranchAction;
                 setPendingDefaultBranchAction(null);
+                if (action === "create_pr" && supportsPullRequestDraftPreview) {
+                  setCreatePrDialogState({ featureBranch: true });
+                  return;
+                }
                 if (action) {
                   void runAction(action, { skipDefaultBranchPrompt: true, featureBranch: true });
                 }
@@ -5028,6 +5129,22 @@ export function SourceControlPanel({
           </DialogFooter>
         </DialogPopup>
       </Dialog>
+      {environmentId && cwd ? (
+        <CreatePullRequestDialog
+          open={createPrDialogState !== null}
+          onOpenChange={(open) => {
+            if (!open) {
+              setCreatePrDialogState(null);
+            }
+          }}
+          environmentId={environmentId}
+          cwd={cwd}
+          featureBranch={createPrDialogState?.featureBranch === true}
+          provider={status?.sourceControlProvider}
+          onOpenExistingPr={handleOpenExistingPrFromDialog}
+          onSubmit={handleSubmitCreatePrDialog}
+        />
+      ) : null}
       <Dialog
         open={stashDialogMode === "create"}
         onOpenChange={(open) => {

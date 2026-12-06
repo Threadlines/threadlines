@@ -7,6 +7,7 @@ import {
   ThreadId,
   type ScopedThreadRef,
   type GitActionProgressEvent,
+  type GitPreparePullRequestDraftResult,
   type GitRunStackedActionResult,
   type EnvironmentApi,
   type LocalApi,
@@ -278,11 +279,38 @@ async function hoverChangedFileRow(path: string) {
 
 function makeEnvironmentApi(
   overrides: {
+    readonly git?: Partial<EnvironmentApi["git"]>;
     readonly vcs?: Partial<EnvironmentApi["vcs"]>;
     readonly orchestration?: Partial<EnvironmentApi["orchestration"]>;
   } = {},
 ): EnvironmentApi {
   return {
+    git: {
+      preparePullRequestDraft: vi.fn(async () => ({
+        provider: {
+          kind: "github" as const,
+          name: "GitHub",
+          baseUrl: "https://github.com",
+        },
+        repository: "acme/widgets",
+        baseBranch: "main",
+        headBranch: "feature/preview",
+        headSelector: "feature/preview",
+        expectedBranch: "feature/preview",
+        expectedHeadSha: "0123456789abcdef0123456789abcdef01234567",
+        needsPush: true,
+        existingPr: null,
+        defaultTitle: "Add preview dialog",
+        templates: [],
+        defaultTemplatePath: null,
+        followPrTemplates: true,
+      })),
+      generatePullRequestDraft: vi.fn(async () => ({
+        title: "Generated PR title",
+        body: "## Summary\n- Generated details",
+      })),
+      ...overrides.git,
+    },
     orchestration: {
       getArchivedShellSnapshot: vi.fn(async () => ({
         snapshotSequence: 0,
@@ -3623,6 +3651,307 @@ describe("SourceControlPanel commit graph", () => {
         expect(onActiveBranchChange).toHaveBeenCalledWith("feature/created-before-failure", null);
       });
     } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("opens the PR preview dialog on capable servers, preserves user edits on late generation and submit error, and remembers Draft", async () => {
+    writePrimaryEnvironmentDescriptor({
+      environmentId: ENVIRONMENT_ID,
+      label: "Local",
+      platform: { os: "darwin", arch: "arm64" },
+      serverVersion: "0.9.0",
+      capabilities: { repositoryIdentity: true, pullRequestDraftPreview: true },
+    });
+
+    const generateGate: { resolve: ((value: { title: string; body: string }) => void) | null } = {
+      resolve: null,
+    };
+    const preparedResult: GitPreparePullRequestDraftResult = {
+      provider: {
+        kind: "github",
+        name: "GitHub",
+        baseUrl: "https://github.com",
+      },
+      repository: "acme/widgets",
+      baseBranch: "main",
+      headBranch: "feature/pr-preview",
+      headSelector: "feature/pr-preview",
+      expectedBranch: "feature/pr-preview",
+      expectedHeadSha: "1111111111111111111111111111111111111111",
+      needsPush: true,
+      existingPr: null,
+      defaultTitle: "Default commit title",
+      templates: [
+        {
+          path: ".github/PULL_REQUEST_TEMPLATE/bug.md",
+          name: "Bug",
+          content: "## Bug report\n- Steps",
+          isDefault: false,
+        },
+        {
+          path: ".github/PULL_REQUEST_TEMPLATE/feature.md",
+          name: "Feature",
+          content: "## Feature summary\n- Scope",
+          isDefault: false,
+        },
+      ],
+      defaultTemplatePath: null,
+      followPrTemplates: true,
+    };
+    const preparePullRequestDraft = vi.fn(async () => preparedResult);
+    const generatePullRequestDraft = vi.fn(
+      () =>
+        new Promise<{ title: string; body: string }>((resolve) => {
+          generateGate.resolve = resolve;
+        }),
+    );
+
+    gitActionMock.runStackedAction
+      .mockRejectedValueOnce(new Error("HEAD changed while preview was open"))
+      .mockResolvedValueOnce({
+        action: "create_pr",
+        branch: { status: "skipped_not_requested" },
+        commit: { status: "skipped_not_requested" },
+        push: { status: "pushed", branch: "feature/pr-preview" },
+        pr: {
+          status: "created",
+          number: 99,
+          title: "User typed title",
+          url: "https://github.com/acme/widgets/pull/99",
+          baseBranch: "main",
+          headBranch: "feature/pr-preview",
+        },
+        toast: {
+          title: "Created pull request #99",
+          description: "User typed title",
+          cta: { kind: "none" },
+        },
+      } satisfies GitRunStackedActionResult);
+
+    const status = makeStatus({
+      refName: "feature/pr-preview",
+      isDefaultRef: false,
+      aheadCount: 1,
+      aheadOfDefaultCount: 1,
+    });
+    const mounted = await renderPanel({
+      status,
+      environmentApi: makeEnvironmentApi({
+        git: { preparePullRequestDraft, generatePullRequestDraft },
+      }),
+    });
+
+    try {
+      await page.getByRole("button", { name: "New PR" }).click();
+      await expect.element(page.getByTestId("create-pr-dialog")).toBeVisible();
+      await expect.element(page.getByText("acme/widgets")).toBeVisible();
+      await expect
+        .element(page.getByTestId("create-pr-title-input"))
+        .toHaveValue("Default commit title");
+
+      // User edits title before late background generation arrives; late draft
+      // must fill the untouched body while keeping the user's edited title.
+      await page.getByTestId("create-pr-title-input").fill("User typed title");
+      generateGate.resolve?.({
+        title: "Late AI title that must not clobber",
+        body: "## AI Summary\n- Added preview",
+      });
+      await expect
+        .element(page.getByTestId("create-pr-title-input"))
+        .toHaveValue("User typed title");
+      await expect
+        .element(page.getByTestId("create-pr-body-input"))
+        .toHaveValue("## AI Summary\n- Added preview");
+
+      // Preview toggle renders markdown without losing body text.
+      await page.getByRole("button", { name: "Preview" }).click();
+      await expect.element(page.getByTestId("create-pr-body-preview")).toBeVisible();
+      await page.getByRole("button", { name: "Write" }).click();
+
+      // Toggle Create as draft.
+      await page.getByTestId("create-pr-draft-checkbox").click();
+      await expect
+        .element(page.getByTestId("create-pr-submit"))
+        .toHaveTextContent("Create draft PR");
+
+      // First submit fails: dialog stays open with error and user edits intact.
+      await page.getByTestId("create-pr-submit").click();
+      await expect
+        .element(page.getByTestId("create-pr-submit-error"))
+        .toHaveTextContent("HEAD changed while preview was open");
+      await expect
+        .element(page.getByTestId("create-pr-title-input"))
+        .toHaveValue("User typed title");
+
+      // Retry succeeds and forwards custom title, body, draft, and expected refs.
+      await page.getByTestId("create-pr-submit").click();
+      await vi.waitFor(() => {
+        expect(gitActionMock.runStackedAction).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            action: "create_pr",
+            prTitle: "User typed title",
+            prBody: "## AI Summary\n- Added preview",
+            prDraft: true,
+            expectedBranch: "feature/pr-preview",
+            expectedHeadSha: "1111111111111111111111111111111111111111",
+          }),
+          expect.anything(),
+        );
+      });
+      await vi.waitFor(() => {
+        expect(page.getByTestId("create-pr-dialog").query()).toBeNull();
+      });
+
+      // Reopening remembers Create as draft for the same repository, and typing
+      // while Regenerate is in flight is not overwritten when Regenerate lands.
+      const regenGate: { resolve: ((value: { title: string; body: string }) => void) | null } = {
+        resolve: null,
+      };
+      generatePullRequestDraft
+        .mockResolvedValueOnce({
+          title: "Second draft",
+          body: "Second body",
+        })
+        .mockImplementationOnce(
+          () =>
+            new Promise<{ title: string; body: string }>((resolve) => {
+              regenGate.resolve = resolve;
+            }),
+        );
+      await page.getByRole("button", { name: "New PR" }).click();
+      await expect.element(page.getByTestId("create-pr-draft-checkbox")).toBeChecked();
+      await expect
+        .element(page.getByTestId("create-pr-submit"))
+        .toHaveTextContent("Create draft PR");
+      await expect.element(page.getByTestId("create-pr-title-input")).toHaveValue("Second draft");
+
+      await page.getByTestId("create-pr-regenerate").click();
+      await page.getByTestId("create-pr-title-input").fill("Edited mid-regenerate");
+      regenGate.resolve?.({
+        title: "Stale regenerated title",
+        body: "Fresh regenerated body",
+      });
+      await expect
+        .element(page.getByTestId("create-pr-body-input"))
+        .toHaveValue("Fresh regenerated body");
+      await expect
+        .element(page.getByTestId("create-pr-title-input"))
+        .toHaveValue("Edited mid-regenerate");
+    } finally {
+      writePrimaryEnvironmentDescriptor(null);
+      await mounted.cleanup();
+    }
+  });
+
+  it("opens the PR preview dialog with featureBranch: true after confirming on the default branch", async () => {
+    writePrimaryEnvironmentDescriptor({
+      environmentId: ENVIRONMENT_ID,
+      label: "Local",
+      platform: { os: "darwin", arch: "arm64" },
+      serverVersion: "0.9.0",
+      capabilities: { repositoryIdentity: true, pullRequestDraftPreview: true },
+    });
+
+    const preparePullRequestDraft = vi.fn(async () => ({
+      provider: {
+        kind: "github" as const,
+        name: "GitHub",
+        baseUrl: "https://github.com",
+      },
+      repository: "acme/widgets",
+      baseBranch: "main",
+      headBranch: "feature/from-main",
+      headSelector: "feature/from-main",
+      expectedBranch: "main",
+      expectedHeadSha: "2222222222222222222222222222222222222222",
+      needsPush: true,
+      existingPr: null,
+      defaultTitle: "Move changes off main",
+      templates: [],
+      defaultTemplatePath: null,
+      followPrTemplates: true,
+    }));
+    const generatePullRequestDraft = vi.fn(async () => ({
+      title: "Move changes off main",
+      body: "Body",
+    }));
+
+    const status = makeStatus({
+      refName: "main",
+      isDefaultRef: true,
+      aheadCount: 1,
+      aheadOfDefaultCount: 0,
+    });
+    const mounted = await renderPanel({
+      status,
+      environmentApi: makeEnvironmentApi({
+        git: { preparePullRequestDraft, generatePullRequestDraft },
+      }),
+    });
+
+    try {
+      await page.getByRole("button", { name: "New PR" }).click();
+      await expect
+        .element(page.getByRole("heading", { name: "Push & create PR from default branch?" }))
+        .toBeVisible();
+      await page.getByRole("button", { name: "Create feature branch & continue" }).click();
+
+      await expect.element(page.getByTestId("create-pr-dialog")).toBeVisible();
+      expect(preparePullRequestDraft).toHaveBeenCalledWith({
+        cwd: CWD,
+        featureBranch: true,
+      });
+      await expect.element(page.getByText("(new branch)")).toBeVisible();
+    } finally {
+      writePrimaryEnvironmentDescriptor(null);
+      await mounted.cleanup();
+    }
+  });
+
+  it("falls back to direct create_pr on older servers without pullRequestDraftPreview capability", async () => {
+    writePrimaryEnvironmentDescriptor({
+      environmentId: ENVIRONMENT_ID,
+      label: "Local",
+      platform: { os: "darwin", arch: "arm64" },
+      serverVersion: "0.8.0",
+      capabilities: { repositoryIdentity: true },
+    });
+    gitActionMock.runStackedAction.mockResolvedValue({
+      action: "create_pr",
+      branch: { status: "skipped_not_requested" },
+      commit: { status: "skipped_not_requested" },
+      push: { status: "skipped_up_to_date" },
+      pr: {
+        status: "created",
+        number: 5,
+        title: "Direct",
+        url: "https://github.com/acme/widgets/pull/5",
+        baseBranch: "main",
+        headBranch: "feature/direct",
+      },
+      toast: { title: "Created pull request #5", description: "Direct", cta: { kind: "none" } },
+    } satisfies GitRunStackedActionResult);
+
+    const status = makeStatus({
+      refName: "feature/direct",
+      isDefaultRef: false,
+      aheadCount: 1,
+      aheadOfDefaultCount: 1,
+    });
+    const mounted = await renderPanel({ status });
+
+    try {
+      await page.getByRole("button", { name: "New PR" }).click();
+      await vi.waitFor(() => {
+        expect(gitActionMock.runStackedAction).toHaveBeenCalledWith(
+          expect.objectContaining({ action: "create_pr" }),
+          expect.anything(),
+        );
+      });
+      expect(page.getByTestId("create-pr-dialog").query()).toBeNull();
+    } finally {
+      writePrimaryEnvironmentDescriptor(null);
       await mounted.cleanup();
     }
   });

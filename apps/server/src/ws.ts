@@ -3191,6 +3191,18 @@ const makeCoreRpcLayer = (
             gitWorkflow.generateCommitMessage(input),
             { "rpc.aggregate": "git" },
           ),
+        [WS_METHODS.gitPreparePullRequestDraft]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.gitPreparePullRequestDraft,
+            gitWorkflow.preparePullRequestDraft(input),
+            { "rpc.aggregate": "git" },
+          ),
+        [WS_METHODS.gitGeneratePullRequestDraft]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.gitGeneratePullRequestDraft,
+            gitWorkflow.generatePullRequestDraft(input),
+            { "rpc.aggregate": "git" },
+          ),
         [WS_METHODS.gitResolvePullRequest]: (input) =>
           observeRpcEffect(
             WS_METHODS.gitResolvePullRequest,
@@ -3243,6 +3255,12 @@ const makeCoreRpcLayer = (
           observeRpcEffect(WS_METHODS.pullRequestsDiff, pullRequests.diff(input), {
             "rpc.aggregate": "pullRequests",
           }),
+        [WS_METHODS.pullRequestsSetFileViewed]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.pullRequestsSetFileViewed,
+            pullRequests.setFileViewed(input),
+            { "rpc.aggregate": "pullRequests" },
+          ),
         [WS_METHODS.pullRequestsComment]: (input) =>
           observeRpcEffect(WS_METHODS.pullRequestsComment, pullRequests.comment(input), {
             "rpc.aggregate": "pullRequests",

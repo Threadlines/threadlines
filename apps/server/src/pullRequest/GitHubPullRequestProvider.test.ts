@@ -757,3 +757,114 @@ describe("GitHubPullRequestProvider.listAuthoredChangeRequests", () => {
     }).pipe(Effect.provide(layer)),
   );
 });
+
+describe("GitHubPullRequestProvider viewed files", () => {
+  it.effect("paginates viewed file states and reuses the cached PR node id on setFileViewed", () =>
+    Effect.gen(function* () {
+      mockExecute
+        .mockReturnValueOnce(
+          Effect.succeed(
+            processOutput(
+              JSON.stringify({
+                data: {
+                  repository: {
+                    pullRequest: {
+                      id: "PR_node_99",
+                      files: {
+                        nodes: [{ path: "src/first.ts", viewerViewedState: "VIEWED" }],
+                        pageInfo: { hasNextPage: true, endCursor: "cursor-page-1" },
+                      },
+                    },
+                  },
+                },
+              }),
+            ),
+          ),
+        )
+        .mockReturnValueOnce(
+          Effect.succeed(
+            processOutput(
+              JSON.stringify({
+                data: {
+                  repository: {
+                    pullRequest: {
+                      id: "PR_node_99",
+                      files: {
+                        nodes: [{ path: "src/second.ts", viewerViewedState: "DISMISSED" }],
+                        pageInfo: { hasNextPage: false, endCursor: null },
+                      },
+                    },
+                  },
+                },
+              }),
+            ),
+          ),
+        )
+        .mockReturnValueOnce(
+          Effect.succeed(
+            processOutput(
+              JSON.stringify({ data: { markFileAsViewed: { pullRequest: { id: "PR_node_99" } } } }),
+            ),
+          ),
+        )
+        .mockReturnValueOnce(
+          Effect.succeed(
+            processOutput(
+              JSON.stringify({
+                data: { unmarkFileAsViewed: { pullRequest: { id: "PR_node_99" } } },
+              }),
+            ),
+          ),
+        );
+
+      const provider = yield* GitHubPullRequestProvider.make();
+      const viewed = yield* provider.getViewedFiles!({ ...repository, number: 99 });
+      assert.equal(viewed.complete, true);
+      assert.deepStrictEqual(
+        [...viewed.files.entries()],
+        [
+          ["src/first.ts", "viewed"],
+          ["src/second.ts", "dismissed"],
+        ],
+      );
+
+      yield* provider.setFileViewed!({
+        ...repository,
+        number: 99,
+        path: "src/second.ts",
+        viewed: true,
+      });
+      yield* provider.setFileViewed!({
+        ...repository,
+        number: 99,
+        path: "src/first.ts",
+        viewed: false,
+      });
+
+      // 2 paginated reads + 2 mutations (no extra node-id lookup query).
+      expect(calls()).toHaveLength(4);
+      const secondPageBody = JSON.parse(calls()[1]?.stdin ?? "{}") as {
+        variables: Record<string, unknown>;
+      };
+      assert.equal(secondPageBody.variables.after, "cursor-page-1");
+      const markBody = JSON.parse(calls()[2]?.stdin ?? "{}") as {
+        query: string;
+        variables: Record<string, unknown>;
+      };
+      assert.equal(markBody.query.includes("markFileAsViewed"), true);
+      assert.deepStrictEqual(markBody.variables, {
+        pullRequestId: "PR_node_99",
+        path: "src/second.ts",
+      });
+      const unmarkBody = JSON.parse(calls()[3]?.stdin ?? "{}") as {
+        query: string;
+        variables: Record<string, unknown>;
+      };
+      assert.equal(unmarkBody.query.includes("unmarkFileAsViewed"), true);
+      assert.deepStrictEqual(unmarkBody.variables, {
+        pullRequestId: "PR_node_99",
+        path: "src/first.ts",
+      });
+    }).pipe(Effect.provide(layer)),
+  );
+});

@@ -169,6 +169,8 @@ export function createEnvironmentApi(rpcClient: WsRpcClient): EnvironmentApi {
     },
     git: {
       generateCommitMessage: rpcClient.git.generateCommitMessage,
+      preparePullRequestDraft: rpcClient.git.preparePullRequestDraft,
+      generatePullRequestDraft: rpcClient.git.generatePullRequestDraft,
       resolvePullRequest: rpcClient.git.resolvePullRequest,
       preparePullRequestThread: rpcClient.git.preparePullRequestThread,
       authRemediationPlan: rpcClient.git.authRemediationPlan,
@@ -180,6 +182,7 @@ export function createEnvironmentApi(rpcClient: WsRpcClient): EnvironmentApi {
       detail: rpcClient.pullRequests.detail,
       activity: rpcClient.pullRequests.activity,
       diff: rpcClient.pullRequests.diff,
+      setFileViewed: rpcClient.pullRequests.setFileViewed,
       comment: rpcClient.pullRequests.comment,
       runAction: rpcClient.pullRequests.runAction,
       submitReview: rpcClient.pullRequests.submitReview,

@@ -2,6 +2,8 @@ import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
+import type { PullRequestProviderDiff } from "./pullRequestDiff.ts";
+
 import {
   SourceControlProviderKind,
   type PullRequestAction,
@@ -13,7 +15,7 @@ import {
   type PullRequestChecksState,
   type PullRequestCommentResult,
   type PullRequestCommentUpdateKind,
-  type PullRequestDiffResult,
+  type PullRequestFileViewedState,
   type PullRequestLabel,
   type PullRequestListState,
   type PullRequestMergeability,
@@ -257,7 +259,31 @@ export interface PullRequestProviderApi {
   /** Only called when `capabilities.diff` is true. */
   readonly getDiff: (
     input: ProviderRepositoryRef & { readonly number: number },
-  ) => Effect.Effect<PullRequestDiffResult, PullRequestProviderError>;
+  ) => Effect.Effect<PullRequestProviderDiff, PullRequestProviderError>;
+
+  /**
+   * Host-synced per-file viewed state (GitHub's `viewerViewedState`). Absent on
+   * hosts that do not track viewed files remotely; the service stores viewed
+   * state locally for those hosts instead.
+   */
+  readonly getViewedFiles?: (
+    input: ProviderRepositoryRef & { readonly number: number },
+  ) => Effect.Effect<
+    {
+      readonly files: ReadonlyMap<string, PullRequestFileViewedState>;
+      readonly complete: boolean;
+    },
+    PullRequestProviderError
+  >;
+
+  /** Syncs a file's viewed checkbox with hosts that support it remotely (GitHub). */
+  readonly setFileViewed?: (
+    input: ProviderRepositoryRef & {
+      readonly number: number;
+      readonly path: string;
+      readonly viewed: boolean;
+    },
+  ) => Effect.Effect<void, PullRequestProviderError>;
 
   /** Only called for an action the host declared in `capabilities.actions`. */
   readonly runAction: (

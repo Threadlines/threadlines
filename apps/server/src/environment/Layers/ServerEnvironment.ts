@@ -114,6 +114,7 @@ export const makeServerEnvironment = Effect.fn("makeServerEnvironment")(function
       projectSetup: true,
       stallReports: true,
       pullRequestObservations: true,
+      pullRequestDraftPreview: true,
       remoteStatusRefresh: true,
       terminalTabLists: true,
       signInAddressReplay: true,

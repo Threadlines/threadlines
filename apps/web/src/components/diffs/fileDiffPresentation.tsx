@@ -15,21 +15,21 @@ import { cn } from "~/lib/utils";
 import { DiffStatLabel } from "../chat/DiffStatLabel";
 import { TooltipWrapper } from "../ui/tooltip";
 
-/** The displayed path, with the patch's `a/` or `b/` prefix taken off. */
+/**
+ * The displayed repository-relative path. `@pierre/diffs` already strips git's
+ * synthetic `a/` and `b/` diff prefixes when parsing patches, so we preserve
+ * the parsed path verbatim (keeping real paths like `a/config` distinct from
+ * `config`).
+ */
 export function resolveFileDiffPath(fileDiff: FileDiffMetadata): string {
-  const raw = fileDiff.name ?? fileDiff.prevName ?? "";
-  if (raw.startsWith("a/") || raw.startsWith("b/")) {
-    return raw.slice(2);
-  }
-  return raw;
+  return fileDiff.name ?? fileDiff.prevName ?? "";
 }
 
 /** Rename source path, only when it differs from the displayed path. */
 export function resolveFileDiffPrevPath(fileDiff: FileDiffMetadata): string | null {
   const raw = fileDiff.prevName;
   if (!raw) return null;
-  const stripped = raw.startsWith("a/") || raw.startsWith("b/") ? raw.slice(2) : raw;
-  return stripped === resolveFileDiffPath(fileDiff) ? null : stripped;
+  return raw === resolveFileDiffPath(fileDiff) ? null : raw;
 }
 
 /** Matches workingTreeFileStatusClassName in SourceControlPanel: green added,

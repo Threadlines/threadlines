@@ -136,6 +136,13 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    */
   pullRequestObservations: Schema.optionalKey(Schema.Boolean),
   /**
+   * The server supports preparing and generating editable pull request drafts
+   * (`git.preparePullRequestDraft`, `git.generatePullRequestDraft`) and
+   * submitting custom titles, bodies, and Draft flags on `git.runStackedAction`.
+   * Older servers omit it; clients fall back to direct `create_pr` there.
+   */
+  pullRequestDraftPreview: Schema.optionalKey(Schema.Boolean),
+  /**
    * The server reads a checkout's remote status again on request, fetching
    * its upstream if older than asked (`vcs.refreshRemoteStatus`). Older
    * servers omit it; a new thread then shows whatever the last fetch saw.

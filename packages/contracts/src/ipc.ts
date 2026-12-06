@@ -27,6 +27,10 @@ import type {
   GitAuthRemediationPlanInput,
   GitGenerateCommitMessageInput,
   GitGenerateCommitMessageResult,
+  GitGeneratePullRequestDraftInput,
+  GitGeneratePullRequestDraftResult,
+  GitPreparePullRequestDraftInput,
+  GitPreparePullRequestDraftResult,
   GitPreparePullRequestThreadInput,
   GitPreparePullRequestThreadResult,
   GitPullRequestRefInput,
@@ -78,6 +82,8 @@ import type {
   PullRequestReviewerRequestInput,
   PullRequestReviewInput,
   PullRequestReviewResult,
+  PullRequestSetFileViewedInput,
+  PullRequestSetFileViewedResult,
   PullRequestThreadReplyInput,
   PullRequestThreadResolutionInput,
   PullRequestUpdateInput,
@@ -2285,6 +2291,12 @@ export interface EnvironmentApi {
     generateCommitMessage: (
       input: GitGenerateCommitMessageInput,
     ) => Promise<GitGenerateCommitMessageResult>;
+    preparePullRequestDraft: (
+      input: GitPreparePullRequestDraftInput,
+    ) => Promise<GitPreparePullRequestDraftResult>;
+    generatePullRequestDraft: (
+      input: GitGeneratePullRequestDraftInput,
+    ) => Promise<GitGeneratePullRequestDraftResult>;
     resolvePullRequest: (input: GitPullRequestRefInput) => Promise<GitResolvePullRequestResult>;
     preparePullRequestThread: (
       input: GitPreparePullRequestThreadInput,
@@ -2300,6 +2312,9 @@ export interface EnvironmentApi {
     detail: (input: PullRequestDetailInput) => Promise<PullRequestDetail>;
     activity: (input: PullRequestActivityInput) => Promise<PullRequestActivity>;
     diff: (input: PullRequestDiffInput) => Promise<PullRequestDiffResult>;
+    setFileViewed: (
+      input: PullRequestSetFileViewedInput,
+    ) => Promise<PullRequestSetFileViewedResult>;
     comment: (input: PullRequestCommentInput) => Promise<PullRequestCommentResult>;
     runAction: (input: PullRequestActionInput) => Promise<PullRequestActionResult>;
     submitReview: (input: PullRequestReviewInput) => Promise<PullRequestReviewResult>;

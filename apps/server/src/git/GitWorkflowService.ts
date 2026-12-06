@@ -39,7 +39,11 @@ import {
   type VcsListWorktreesResult,
   type GitGenerateCommitMessageInput,
   type GitGenerateCommitMessageResult,
+  type GitGeneratePullRequestDraftInput,
+  type GitGeneratePullRequestDraftResult,
   type GitManagerServiceError,
+  type GitPreparePullRequestDraftInput,
+  type GitPreparePullRequestDraftResult,
   type GitPreparePullRequestThreadInput,
   type GitPreparePullRequestThreadResult,
   type GitPullRequestRefInput,
@@ -112,6 +116,12 @@ export interface GitWorkflowServiceShape {
   readonly generateCommitMessage: (
     input: GitGenerateCommitMessageInput,
   ) => Effect.Effect<GitGenerateCommitMessageResult, GitManagerServiceError>;
+  readonly preparePullRequestDraft: (
+    input: GitPreparePullRequestDraftInput,
+  ) => Effect.Effect<GitPreparePullRequestDraftResult, GitManagerServiceError>;
+  readonly generatePullRequestDraft: (
+    input: GitGeneratePullRequestDraftInput,
+  ) => Effect.Effect<GitGeneratePullRequestDraftResult, GitManagerServiceError>;
   readonly resolvePullRequest: (
     input: GitPullRequestRefInput,
   ) => Effect.Effect<GitResolvePullRequestResult, GitManagerServiceError>;
@@ -473,6 +483,14 @@ export const make = Effect.fn("makeGitWorkflowService")(function* () {
     generateCommitMessage: (input) =>
       ensureGit("GitWorkflowService.generateCommitMessage", input.cwd).pipe(
         Effect.andThen(gitManager.generateCommitMessage(input)),
+      ),
+    preparePullRequestDraft: (input) =>
+      ensureGit("GitWorkflowService.preparePullRequestDraft", input.cwd).pipe(
+        Effect.andThen(gitManager.preparePullRequestDraft(input)),
+      ),
+    generatePullRequestDraft: (input) =>
+      ensureGit("GitWorkflowService.generatePullRequestDraft", input.cwd).pipe(
+        Effect.andThen(gitManager.generatePullRequestDraft(input)),
       ),
     resolvePullRequest: routeGitManager(
       "GitWorkflowService.resolvePullRequest",

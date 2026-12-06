@@ -167,6 +167,7 @@ import * as GitAuthRemediationService from "./git/GitAuthRemediationService.ts";
 import * as GitWorkflowService from "./git/GitWorkflowService.ts";
 import * as PullRequestProviderRegistry from "./pullRequest/PullRequestProviderRegistry.ts";
 import * as PullRequestService from "./pullRequest/PullRequestService.ts";
+import * as PullRequestViewedFilesStore from "./pullRequest/PullRequestViewedFilesStore.ts";
 import * as PullRequestObservations from "./pullRequest/PullRequestObservations.ts";
 import * as SourceControlProviderRegistry from "./sourceControl/SourceControlProviderRegistry.ts";
 import * as SourceControlRepositoryService from "./sourceControl/SourceControlRepositoryService.ts";
@@ -570,6 +571,7 @@ const PullRequestProviderRegistryLayerLive = PullRequestProviderRegistry.layer.p
 
 const PullRequestServiceLayerLive = PullRequestService.layer.pipe(
   Layer.provide(PullRequestProviderRegistryLayerLive),
+  Layer.provide(PullRequestViewedFilesStore.layer),
 );
 
 const VcsLayerLive = Layer.empty.pipe(

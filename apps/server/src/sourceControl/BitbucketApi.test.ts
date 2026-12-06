@@ -722,3 +722,41 @@ it.effect("accepts Bitbucket Cloud SSH-over-443 remotes on altssh.bitbucket.org"
     );
   }).pipe(Effect.provide(layer));
 });
+
+it.effect("sends draft: true in the Bitbucket Cloud pull request payload when requested", () => {
+  const bodies: Array<unknown> = [];
+  const { layer } = makeLayer({
+    response: (request) => {
+      if (request.body._tag === "Uint8Array") {
+        bodies.push(JSON.parse(new TextDecoder().decode(request.body.body)));
+      }
+      return Response.json(bitbucketPullRequest);
+    },
+  });
+
+  return Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const bodyFile = yield* fileSystem.makeTempFileScoped({ prefix: "bitbucket-draft-body-" });
+    yield* fileSystem.writeFileString(bodyFile, "Details");
+
+    const bitbucket = yield* BitbucketApi.BitbucketApi;
+    yield* bitbucket.createPullRequest({
+      cwd: "/repo",
+      baseBranch: "main",
+      headSelector: "feature/draft",
+      title: "Draft Bitbucket PR",
+      bodyFile,
+      draft: true,
+    });
+    yield* bitbucket.createPullRequest({
+      cwd: "/repo",
+      baseBranch: "main",
+      headSelector: "feature/ready",
+      title: "Ready Bitbucket PR",
+      bodyFile,
+    });
+
+    assert.equal((bodies[0] as { draft?: boolean })?.draft, true);
+    assert.equal("draft" in ((bodies[1] as Record<string, unknown>) ?? {}), false);
+  }).pipe(Effect.provide(layer));
+});

@@ -224,6 +224,10 @@ export interface WsRpcClient {
     readonly generateCommitMessage: (
       input: GitGenerateCommitMessageInput,
     ) => Promise<GitGenerateCommitMessageResult>;
+    readonly preparePullRequestDraft: RpcUnaryMethod<typeof WS_METHODS.gitPreparePullRequestDraft>;
+    readonly generatePullRequestDraft: RpcUnaryMethod<
+      typeof WS_METHODS.gitGeneratePullRequestDraft
+    >;
     readonly resolvePullRequest: RpcUnaryMethod<typeof WS_METHODS.gitResolvePullRequest>;
     readonly preparePullRequestThread: RpcUnaryMethod<
       typeof WS_METHODS.gitPreparePullRequestThread
@@ -241,6 +245,7 @@ export interface WsRpcClient {
     readonly detail: RpcUnaryMethod<typeof WS_METHODS.pullRequestsDetail>;
     readonly activity: RpcUnaryMethod<typeof WS_METHODS.pullRequestsActivity>;
     readonly diff: RpcUnaryMethod<typeof WS_METHODS.pullRequestsDiff>;
+    readonly setFileViewed: RpcUnaryMethod<typeof WS_METHODS.pullRequestsSetFileViewed>;
     readonly comment: RpcUnaryMethod<typeof WS_METHODS.pullRequestsComment>;
     readonly runAction: RpcUnaryMethod<typeof WS_METHODS.pullRequestsRunAction>;
     readonly submitReview: RpcUnaryMethod<typeof WS_METHODS.pullRequestsSubmitReview>;
@@ -980,6 +985,10 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
       },
       generateCommitMessage: (input) =>
         transport.request((client) => client[WS_METHODS.gitGenerateCommitMessage](input)),
+      preparePullRequestDraft: (input) =>
+        transport.request((client) => client[WS_METHODS.gitPreparePullRequestDraft](input)),
+      generatePullRequestDraft: (input) =>
+        transport.request((client) => client[WS_METHODS.gitGeneratePullRequestDraft](input)),
       resolvePullRequest: (input) =>
         transport.request((client) => client[WS_METHODS.gitResolvePullRequest](input)),
       preparePullRequestThread: (input) =>
@@ -1004,6 +1013,8 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
       activity: (input) =>
         transport.request((client) => client[WS_METHODS.pullRequestsActivity](input)),
       diff: (input) => transport.request((client) => client[WS_METHODS.pullRequestsDiff](input)),
+      setFileViewed: (input) =>
+        transport.request((client) => client[WS_METHODS.pullRequestsSetFileViewed](input)),
       comment: (input) =>
         transport.request((client) => client[WS_METHODS.pullRequestsComment](input)),
       runAction: (input) =>

@@ -256,6 +256,45 @@ export function PullRequestDetailPanel({
     enabled: codeOpened && detailData?.capabilities.diff === true,
   });
 
+  // When a newer commit arrives on the pull request while the Code tab has
+  // been opened, re-read the patch and viewed state past the server cache so
+  // changed files immediately transition to "dismissed" and reopen.
+  const observedHeadRef = useRef<{
+    readonly prKey: string;
+    readonly headSha: string | undefined;
+  } | null>(null);
+  const prKey = `${environmentId}\0${reference.projectId}\0${reference.repository}\0${reference.number}`;
+  useEffect(() => {
+    const nextHeadSha = detailData?.headSha;
+    const previous = observedHeadRef.current;
+    observedHeadRef.current = { prKey, headSha: nextHeadSha };
+    if (!codeOpened || detailData?.capabilities.diff !== true) {
+      return;
+    }
+    if (
+      previous &&
+      previous.prKey === prKey &&
+      previous.headSha !== undefined &&
+      nextHeadSha !== undefined &&
+      previous.headSha !== nextHeadSha
+    ) {
+      const forcedDiff = pullRequestDiffQueryOptions({
+        environmentId,
+        reference,
+        force: true,
+      });
+      void queryClient.fetchQuery({ ...forcedDiff, staleTime: 0 }).catch(() => undefined);
+    }
+  }, [
+    codeOpened,
+    detailData?.capabilities.diff,
+    detailData?.headSha,
+    environmentId,
+    prKey,
+    queryClient,
+    reference,
+  ]);
+
   const handleRefresh = useCallback(() => {
     setIsRefreshing(true);
     void refreshPullRequest(queryClient, { environmentId, reference }).finally(() => {
@@ -541,6 +580,8 @@ export function PullRequestDetailPanel({
                 detail={data}
                 patch={diff.data?.patch ?? null}
                 truncated={diff.data?.truncated ?? false}
+                viewedFiles={diff.data?.viewedFiles}
+                viewedStateSource={diff.data?.viewedStateSource}
                 isPending={diff.isPending}
                 isError={diff.isError}
                 onRetry={() => void diff.refetch()}

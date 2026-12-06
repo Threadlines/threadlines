@@ -539,6 +539,8 @@ describe("PullRequestAutomationWatcher", () => {
       preparePullRequestThread: () => Effect.die("unused"),
       runStackedAction: () => Effect.die("unused"),
       generateCommitMessage: () => Effect.die("unused"),
+      preparePullRequestDraft: () => Effect.die("unused"),
+      generatePullRequestDraft: () => Effect.die("unused"),
     };
 
     const pullRequestService: PullRequestServiceShape = {
@@ -555,6 +557,7 @@ describe("PullRequestAutomationWatcher", () => {
         })),
       activity: () => Effect.sync(() => script.activity),
       diff: () => Effect.die("unused"),
+      setFileViewed: () => Effect.die("unused"),
       comment: () => Effect.die("unused"),
       runAction: (action) =>
         Effect.suspend(() => {

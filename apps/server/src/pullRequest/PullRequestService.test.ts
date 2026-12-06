@@ -30,6 +30,9 @@ import {
 import * as PullRequestProviderRegistryLayer from "./PullRequestProviderRegistry.ts";
 import * as PullRequestService from "./PullRequestService.ts";
 import * as PullRequestObservations from "./PullRequestObservations.ts";
+import * as PullRequestViewedFilesStore from "./PullRequestViewedFilesStore.ts";
+import * as NodeSqliteClient from "../persistence/NodeSqliteClient.ts";
+import { runMigrations } from "../persistence/Migrations.ts";
 
 const processOutput = (stdout: string): VcsProcess.VcsProcessOutput => ({
   exitCode: ChildProcessSpawner.ExitCode(0),
@@ -1444,5 +1447,177 @@ describe("PullRequestService capabilities", () => {
         }),
       ),
     ),
+  );
+});
+
+describe("PullRequestService viewed files", () => {
+  const samplePatchV1 = [
+    "diff --git a/src/app.ts b/src/app.ts",
+    "index 1111111..2222222 100644",
+    "--- a/src/app.ts",
+    "+++ b/src/app.ts",
+    "@@ -1 +1,2 @@",
+    " const a = 1;",
+    "+const b = 2;",
+    "",
+  ].join("\n");
+
+  const samplePatchV2 = [
+    "diff --git a/src/app.ts b/src/app.ts",
+    "index 1111111..3333333 100644",
+    "--- a/src/app.ts",
+    "+++ b/src/app.ts",
+    "@@ -1 +1,2 @@",
+    " const a = 1;",
+    "+const b = 3;",
+    "",
+  ].join("\n");
+
+  it.effect(
+    "overlays GitHub viewed state and updates it in place without re-fetching the diff",
+    () =>
+      Effect.gen(function* () {
+        onlyGitHubProject();
+        let diffCalls = 0;
+        let viewedReads = 0;
+        mockExecute.mockImplementation((input) => {
+          if (input.args[0] === "pr" && input.args[1] === "diff") {
+            diffCalls += 1;
+            return Effect.succeed(processOutput(samplePatchV1));
+          }
+          const body = JSON.parse(input.stdin ?? "{}") as { query?: string };
+          if (body.query?.includes("viewerViewedState")) {
+            viewedReads += 1;
+            return Effect.succeed(
+              processOutput(
+                JSON.stringify({
+                  data: {
+                    repository: {
+                      pullRequest: {
+                        id: "PR_node_1",
+                        files: {
+                          nodes: [{ path: "src/app.ts", viewerViewedState: "UNVIEWED" }],
+                          pageInfo: { hasNextPage: false, endCursor: null },
+                        },
+                      },
+                    },
+                  },
+                }),
+              ),
+            );
+          }
+          if (body.query?.includes("markFileAsViewed")) {
+            return Effect.succeed(
+              processOutput(
+                JSON.stringify({
+                  data: { markFileAsViewed: { pullRequest: { id: "PR_node_1" } } },
+                }),
+              ),
+            );
+          }
+          return Effect.succeed(processOutput("{}"));
+        });
+
+        const service = yield* PullRequestService.PullRequestService;
+        const firstDiff = yield* service.diff(pullRequestReference);
+        assert.equal(firstDiff.viewedStateSource, "host");
+        assert.equal(firstDiff.viewedFiles?.[0]?.path, "src/app.ts");
+        assert.equal(firstDiff.viewedFiles?.[0]?.state, "unviewed");
+
+        const updated = yield* service.setFileViewed({
+          ...pullRequestReference,
+          path: "src/app.ts",
+          viewed: true,
+        });
+        assert.deepStrictEqual(updated, {
+          path: "src/app.ts",
+          state: "viewed",
+          source: "host",
+        });
+
+        const secondDiff = yield* service.diff(pullRequestReference);
+        assert.equal(secondDiff.viewedFiles?.[0]?.state, "viewed");
+        assert.equal(diffCalls, 1);
+        assert.equal(viewedReads, 1);
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "persists non-GitHub viewed files in SQLite, transitions changed files to dismissed, and isolates repos sharing a PR number",
+    () =>
+      Effect.gen(function* () {
+        yield* runMigrations();
+        let currentPatch = samplePatchV1;
+        const gitlabProvider: PullRequestProviderApi = {
+          ...stubProvider(GITHUB_PULL_REQUEST_CAPABILITIES),
+          kind: "gitlab",
+          getDiff: () => Effect.succeed({ patch: currentPatch, truncated: false }),
+        };
+        const projectOne = project({
+          id: "gl-1",
+          title: "Repo One",
+          provider: "gitlab",
+          repository: "group/repo-one",
+        });
+        const projectTwo = project({
+          id: "gl-2",
+          title: "Repo Two",
+          provider: "gitlab",
+          repository: "group/repo-two",
+        });
+        mockGetShellSnapshot.mockImplementation(() =>
+          Effect.succeed({
+            snapshotSequence: 1,
+            projects: [projectOne, projectTwo],
+            threads: [],
+            updatedAt: "2026-08-31T10:00:00.000Z",
+          }),
+        );
+
+        const sqliteLayer = PullRequestService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(PullRequestProviderRegistry, fromProviders([gitlabProvider])),
+              projectionsLayer,
+              PullRequestObservations.layer,
+              PullRequestViewedFilesStore.layer,
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* PullRequestService.PullRequestService;
+          const refOne = { projectId: projectOne.id, repository: "group/repo-one", number: 42 };
+          const refTwo = { projectId: projectTwo.id, repository: "group/repo-two", number: 42 };
+
+          const initial = yield* service.diff(refOne);
+          assert.equal(initial.viewedStateSource, "local");
+          assert.equal(initial.viewedFiles?.[0]?.state, "unviewed");
+          const digestV1 = initial.viewedFiles?.[0]?.digest;
+          if (!digestV1) {
+            return assert.fail("expected non-null diff digest");
+          }
+
+          yield* service.setFileViewed({
+            ...refOne,
+            path: "src/app.ts",
+            viewed: true,
+            fileDigest: digestV1,
+          });
+
+          const viewed = yield* service.diff(refOne);
+          assert.equal(viewed.viewedFiles?.[0]?.state, "viewed");
+
+          // Same PR number on a different repository must remain unviewed.
+          const otherRepo = yield* service.diff(refTwo);
+          assert.equal(otherRepo.viewedFiles?.[0]?.state, "unviewed");
+
+          // When the file changes in a later push, the stored digest no longer
+          // matches and the file transitions to "dismissed".
+          currentPatch = samplePatchV2;
+          const afterPush = yield* service.diff({ ...refOne, force: true });
+          assert.equal(afterPush.viewedFiles?.[0]?.state, "dismissed");
+        }).pipe(Effect.provide(sqliteLayer));
+      }).pipe(Effect.provide(NodeSqliteClient.layerMemory())),
   );
 });
