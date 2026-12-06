@@ -1,7 +1,9 @@
 import { scopeThreadRef } from "@threadlines/client-runtime";
 import type {
   DesktopBridge,
+  DesktopPreviewDialogEvent,
   EnvironmentId,
+  PreviewAutomationDialogEvent,
   PreviewAutomationHostFeature,
   PreviewAutomationHostMessage,
   PreviewAutomationOperation,
@@ -54,6 +56,21 @@ export const PREVIEW_AUTOMATION_HOST_OPERATIONS = [
   "resize",
   "setAppearance",
 ] as const satisfies ReadonlyArray<PreviewAutomationOperation>;
+
+/**
+ * Operations advertised to one environment's broker. Newer operations (such as
+ * `dialog`) are included only when both the server capability and the desktop
+ * bridge support them, so connecting to an older server never fails schema
+ * validation during host registration.
+ */
+export function supportedPreviewAutomationOperations(input: {
+  readonly browserDialogs?: boolean | undefined;
+  readonly bridge?: Pick<DesktopBridge, "previewSetDialogResponse"> | undefined;
+}): ReadonlyArray<PreviewAutomationOperation> {
+  return input.browserDialogs === true && input.bridge?.previewSetDialogResponse !== undefined
+    ? [...PREVIEW_AUTOMATION_HOST_OPERATIONS, "dialog"]
+    : PREVIEW_AUTOMATION_HOST_OPERATIONS;
+}
 
 /** Protocol features this build understands; see the contract for each. */
 export const PREVIEW_AUTOMATION_HOST_FEATURES = [
@@ -230,6 +247,7 @@ const ACTIVITY_VERBS: Record<PreviewAutomationOperation, string> = {
   screenshot: "looked at the page",
   resize: "resized",
   setAppearance: "restyled",
+  dialog: "set dialog response on",
 };
 
 const CONTROLLED_OPERATIONS: ReadonlySet<PreviewAutomationOperation> = new Set([
@@ -244,6 +262,7 @@ const CONTROLLED_OPERATIONS: ReadonlySet<PreviewAutomationOperation> = new Set([
   "waitFor",
   "resize",
   "setAppearance",
+  "dialog",
 ]);
 
 /** What the action was aimed at, said the way the user would say it. */
@@ -280,6 +299,9 @@ function describeSubject(operation: PreviewAutomationOperation, input: unknown):
       return from ?? to;
     }
     return `${from} \u2192 ${to}`;
+  }
+  if (operation === "dialog") {
+    return value.accept === true ? "accept" : "dismiss";
   }
   return nameTarget(value.target);
 }
@@ -323,12 +345,25 @@ export function createPreviewAutomationHandler(
   resolveTarget: (request: PreviewAutomationRequest) => PreviewAutomationHostTarget,
   /** Makes a page exist before the target is read; see `prepare` on the hook. */
   prepare?: (request: PreviewAutomationRequest) => Promise<void>,
+  options?: { readonly reportDialogs?: boolean | undefined },
 ): (
   request: PreviewAutomationRequest,
   signal?: AbortSignal,
 ) => Promise<PreviewAutomationResponse | null> {
   let sequence = 0;
   const tabTails = new Map<number, Promise<void>>();
+  const lastDialogSeqByGuest = new Map<number, number>();
+  const takeUnreadDialogs = (
+    guestId: number,
+    events: ReadonlyArray<DesktopPreviewDialogEvent> | undefined,
+  ): ReadonlyArray<PreviewAutomationDialogEvent> | undefined => {
+    if (events === undefined || events.length === 0) return undefined;
+    const lastSeq = lastDialogSeqByGuest.get(guestId) ?? 0;
+    const unread = events.filter((event) => event.seq > lastSeq);
+    if (unread.length === 0) return undefined;
+    lastDialogSeqByGuest.set(guestId, unread[unread.length - 1]!.seq);
+    return unread.map(({ seq: _seq, ...publicEvent }) => publicEvent);
+  };
   const serialize = async <T>(
     key: number | null,
     signal: AbortSignal | undefined,
@@ -411,6 +446,20 @@ export function createPreviewAutomationHandler(
         // Acting on a page can pull the user's focus into it; the guard puts
         // it back without waiting while it knows the agent is the cause.
         const releaseFocus = controlled ? holdFocusForAgent() : () => {};
+        const dialogCapture: {
+          guestId: number;
+          events: ReadonlyArray<DesktopPreviewDialogEvent>;
+        } | null = { guestId: -1, events: [] };
+        let capturedDialogs = false;
+        const captureDialogs = (
+          guestId: number,
+          events: ReadonlyArray<DesktopPreviewDialogEvent> | undefined,
+        ) => {
+          if (events === undefined) return;
+          dialogCapture.guestId = guestId;
+          dialogCapture.events = events;
+          capturedDialogs = true;
+        };
         const outcome = await dispatch(
           bridge,
           target,
@@ -418,6 +467,7 @@ export function createPreviewAutomationHandler(
           request,
           signal,
           before?.controlEpoch,
+          captureDialogs,
         )
           .then(
             (value) => ({ ok: true as const, value }),
@@ -447,6 +497,34 @@ export function createPreviewAutomationHandler(
           );
         }
         if (!outcome.ok) throw outcome.error;
+        // Assemble unread dialog events once at the agent-response boundary so
+        // internal status reads and failed calls never lose events.
+        const dialogGuestId =
+          capturedDialogs && dialogCapture.guestId >= 0
+            ? dialogCapture.guestId
+            : (target.webContentsId ?? -1);
+        const dialogEvents =
+          after?.dialogs !== undefined &&
+          target.webContentsId !== null &&
+          dialogGuestId === target.webContentsId
+            ? after.dialogs
+            : capturedDialogs
+              ? dialogCapture.events
+              : undefined;
+        const unreadDialogs =
+          options?.reportDialogs !== false && dialogGuestId >= 0
+            ? takeUnreadDialogs(dialogGuestId, dialogEvents)
+            : undefined;
+        if (
+          unreadDialogs !== undefined &&
+          request.operation !== "screenshot" &&
+          request.operation !== "tabs" &&
+          request.operation !== "closeTab" &&
+          typeof outcome.value === "object" &&
+          outcome.value !== null
+        ) {
+          return { ...(outcome.value as Record<string, unknown>), dialogs: unreadDialogs };
+        }
         return outcome.value;
       });
       // The key is omitted rather than set to undefined: an operation with
@@ -479,6 +557,10 @@ async function dispatch(
   signal: AbortSignal | undefined,
   /** The tab's controlEpoch as the action began; keys stop if the user takes over. */
   controlEpoch: number | undefined,
+  captureDialogs: (
+    guestId: number,
+    events: ReadonlyArray<DesktopPreviewDialogEvent> | undefined,
+  ) => void,
 ): Promise<unknown> {
   const input = (request.input ?? {}) as Record<string, never>;
   const sinceEpoch = controlEpoch === undefined ? {} : { controlEpoch };
@@ -511,12 +593,17 @@ async function dispatch(
   const windowsOpenedBefore = new Set(
     (target.windowsOpenedByPage?.() ?? []).map((popup) => popup.id),
   );
+  const readStatusOn = async (targetWebContentsId: number) => {
+    const status = await callOn(targetWebContentsId, bridge.previewStatus, {});
+    captureDialogs(targetWebContentsId, status.dialogs);
+    return status;
+  };
+  const readStatus = () => {
+    if (webContentsId === null) throw new Error("The browser tab is not attached yet.");
+    return readStatusOn(webContentsId);
+  };
   const actionStatus = async () => {
-    const status = toStatus(
-      target.tabId ?? "",
-      await call(bridge.previewStatus, {}),
-      target.viewport(),
-    );
+    const status = toStatus(target.tabId ?? "", await readStatus(), target.viewport());
     const openedTabs = (target.tabsOpenedByPage?.() ?? []).filter(
       (tab) => !tabsOpenedBefore.has(tab.id),
     );
@@ -532,9 +619,10 @@ async function dispatch(
 
   switch (request.operation) {
     case "status":
-      return toStatus(target.tabId ?? "", await call(bridge.previewStatus, {}), target.viewport());
+      return toStatus(target.tabId ?? "", await readStatus(), target.viewport());
     case "snapshot": {
       const snapshot = await call(bridge.previewSnapshot, {});
+      if (webContentsId !== null) captureDialogs(webContentsId, snapshot.dialogs);
       return {
         ...toStatus(target.tabId ?? "", snapshot, target.viewport()),
         page: snapshot.page,
@@ -545,14 +633,28 @@ async function dispatch(
         })),
       };
     }
-    case "navigate":
-      await target.navigate(String((input as { url?: unknown }).url ?? ""), signal);
-      return toStatus(target.tabId ?? "", await call(bridge.previewStatus, {}), target.viewport());
+    case "navigate": {
+      if (webContentsId !== null) {
+        await bridge.previewSetNavigationScope?.({ webContentsId, active: true }).catch(() => {});
+      }
+      try {
+        await target.navigate(String((input as { url?: unknown }).url ?? ""), signal);
+      } finally {
+        if (webContentsId !== null) {
+          await bridge
+            .previewSetNavigationScope?.({ webContentsId, active: false })
+            .catch(() => {});
+        }
+      }
+      return toStatus(target.tabId ?? "", await readStatus(), target.viewport());
+    }
     // Every action answers with where the page ended up. An action that
     // returned nothing failed MCP validation and was shown to the agent as an
     // error, which invited a retry -- and a retried click clicks twice.
     case "click": {
-      const point = await withAgentInputTurn(() => call(bridge.previewClick, input));
+      const point = await withAgentInputTurn(() =>
+        call(bridge.previewClick, { ...input, ...sinceEpoch }),
+      );
       // Shown before the page is asked what changed, so the mark lands while
       // the click is still the most recent thing that happened.
       target.onAgentPoint(point);
@@ -561,16 +663,18 @@ async function dispatch(
     case "move": {
       const point = await call(bridge.previewMove, input);
       target.onAgentPoint(point);
-      return toStatus(target.tabId ?? "", await call(bridge.previewStatus, {}), target.viewport());
+      return toStatus(target.tabId ?? "", await readStatus(), target.viewport());
     }
     case "drag": {
-      const gesture = await withAgentInputTurn(() => call(bridge.previewDrag, input));
+      const gesture = await withAgentInputTurn(() =>
+        call(bridge.previewDrag, { ...input, ...sinceEpoch }),
+      );
       // The whole drag has already happened by the time we hear about it, so
       // the pointer replays it: pressed at one end, travelling, released at the
       // other. Sending only the result would show the destination and lose the
       // gesture, which is the part worth seeing.
       target.onAgentPoint({ ...gesture.to, from: gesture.from });
-      return toStatus(target.tabId ?? "", await call(bridge.previewStatus, {}), target.viewport());
+      return toStatus(target.tabId ?? "", await readStatus(), target.viewport());
     }
     case "tabs":
       return { tabs: target.tabs(), panelOpen: target.panelOpen?.() ?? true };
@@ -580,7 +684,7 @@ async function dispatch(
       if (opened.webContentsId === null) throw new Error("The new browser tab did not attach.");
       return toStatus(
         opened.tabId ?? "",
-        await callOn(opened.webContentsId, bridge.previewStatus, {}),
+        await readStatusOn(opened.webContentsId),
         opened.viewport(),
       );
     }
@@ -607,7 +711,7 @@ async function dispatch(
         throw new Error("The selected browser tab did not attach.");
       return toStatus(
         selected.tabId ?? "",
-        await callOn(selected.webContentsId, bridge.previewStatus, {}),
+        await readStatusOn(selected.webContentsId),
         selected.viewport(),
       );
     }
@@ -617,7 +721,9 @@ async function dispatch(
       // Each takes its own turn; a slow click cannot run into the keys of
       // whichever agent goes next.
       const { target: field, ...keys } = input as { target?: unknown };
-      const point = await withAgentInputTurn(() => call(bridge.previewClick, { target: field }));
+      const point = await withAgentInputTurn(() =>
+        call(bridge.previewClick, { target: field, ...sinceEpoch }),
+      );
       target.onAgentPoint(point);
       await withAgentInputTurn(() =>
         withKeyboard(() => call(bridge.previewType, { ...keys, ...sinceEpoch })),
@@ -631,10 +737,10 @@ async function dispatch(
       return actionStatus();
     case "scroll":
       await call(bridge.previewScroll, input);
-      return toStatus(target.tabId ?? "", await call(bridge.previewStatus, {}), target.viewport());
+      return toStatus(target.tabId ?? "", await readStatus(), target.viewport());
     case "waitFor":
       await call(bridge.previewWaitFor, input);
-      return toStatus(target.tabId ?? "", await call(bridge.previewStatus, {}), target.viewport());
+      return toStatus(target.tabId ?? "", await readStatus(), target.viewport());
     case "evaluate":
       // Wrapped, because an expression that returns an array or a number is a
       // perfectly good answer and used to fail validation *after* running.
@@ -664,11 +770,14 @@ async function dispatch(
       // shows a size the page was not given.
       const size = input as { width?: number | null; height?: number | null };
       target.setViewport({ width: size.width ?? null, height: size.height ?? null });
-      return toStatus(target.tabId ?? "", await call(bridge.previewStatus, {}), target.viewport());
+      return toStatus(target.tabId ?? "", await readStatus(), target.viewport());
     }
     case "setAppearance":
       await call(bridge.previewSetColorScheme, input);
-      return toStatus(target.tabId ?? "", await call(bridge.previewStatus, {}), target.viewport());
+      return toStatus(target.tabId ?? "", await readStatus(), target.viewport());
+    case "dialog":
+      await call(bridge.previewSetDialogResponse, input);
+      return toStatus(target.tabId ?? "", await readStatus(), target.viewport());
   }
 }
 
@@ -749,6 +858,8 @@ export function connectEnvironmentBrowserHost(input: {
    * tunnel, so the server may give it threads though it is another computer.
    */
   readonly loopbackTunnel?: boolean;
+  /** Whether the server supports the `dialog` operation and `dialogs` responses. */
+  readonly browserDialogs?: boolean;
   readonly resolveTarget: (
     threadRef: ScopedThreadRef,
     request: PreviewAutomationRequest,
@@ -785,6 +896,7 @@ export function connectEnvironmentBrowserHost(input: {
       bridge,
       (request) => input.resolveTarget(threadRefOf(request, fallbackThreadId), request),
       (request) => input.prepare(threadRefOf(request, fallbackThreadId), request),
+      { reportDialogs: input.browserDialogs === true },
     );
     return (message: PreviewAutomationHostMessage) => {
       if ("_tag" in message) {
@@ -837,11 +949,16 @@ export function connectEnvironmentBrowserHost(input: {
     inFlight.clear();
   };
 
+  const operations = supportedPreviewAutomationOperations({
+    browserDialogs: input.browserDialogs,
+    bridge,
+  });
+
   if (input.clientHosts) {
     const unsubscribe = api.previewAutomation.connectClient(
       {
         hostId,
-        operations: PREVIEW_AUTOMATION_HOST_OPERATIONS,
+        operations,
         features:
           input.loopbackTunnel === true
             ? [...PREVIEW_AUTOMATION_HOST_FEATURES, "loopbackTunnel"]
@@ -876,7 +993,7 @@ export function connectEnvironmentBrowserHost(input: {
               {
                 threadId,
                 hostId: `${threadId}:${Math.random().toString(36).slice(2)}`,
-                operations: PREVIEW_AUTOMATION_HOST_OPERATIONS,
+                operations,
                 features: PREVIEW_AUTOMATION_HOST_FEATURES,
               },
               listen(threadId),

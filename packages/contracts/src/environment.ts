@@ -43,6 +43,13 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    */
   browserScreenshotTypes: Schema.optionalKey(Schema.Boolean),
   /**
+   * The server accepts the `dialog` browser automation operation and
+   * `dialogs` entries on browser tool responses. Older servers reject unknown
+   * operation names during host registration, so clients omit `dialog` unless
+   * this capability is present.
+   */
+  browserDialogs: Schema.optionalKey(Schema.Boolean),
+  /**
    * The server carries a client's browser traffic for `localhost` to its own
    * loopback (`previewTunnel.ts`), lists the web servers on its machine, and
    * sends a thread's browser to the computer the user is using. Older servers

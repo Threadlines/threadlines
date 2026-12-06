@@ -3,6 +3,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   createPreviewAutomationHandler as createHandler,
+  supportedPreviewAutomationOperations,
   type AgentActivity,
 } from "./previewAutomationHost";
 
@@ -747,5 +748,109 @@ describe("createPreviewAutomationHandler", () => {
     const response = await handle(request("press", { key: "Enter" }));
 
     expect(response.error).toContain("cannot perform press");
+  });
+
+  it("gates advertising the dialog operation on both server capability and bridge support", () => {
+    const withBridge = { previewSetDialogResponse: () => Promise.resolve() };
+    expect(
+      supportedPreviewAutomationOperations({ browserDialogs: false, bridge: withBridge }),
+    ).not.toContain("dialog");
+    expect(
+      supportedPreviewAutomationOperations({ browserDialogs: true, bridge: {} }),
+    ).not.toContain("dialog");
+    expect(
+      supportedPreviewAutomationOperations({ browserDialogs: true, bridge: withBridge }),
+    ).toContain("dialog");
+  });
+
+  it("reports unread dialogs once at the agent-response boundary without losing them on failed calls", async () => {
+    const dialogs: Array<{
+      seq: number;
+      type: "alert" | "confirm" | "prompt" | "beforeunload";
+      message: string;
+      accepted: boolean;
+    }> = [];
+    let shouldFailEval = true;
+    const handle = handlerFor({
+      previewStatus: async () => ({
+        webContentsId: 42,
+        url: "http://localhost:3000",
+        title: "App",
+        loading: false,
+        attached: true,
+        controlEpoch: 0,
+        console: [],
+        networkFailures: [],
+        ...(dialogs.length === 0 ? {} : { dialogs: [...dialogs] }),
+      }),
+      previewEvaluate: async () => {
+        if (shouldFailEval) {
+          dialogs.push({ seq: 1, type: "alert", message: "Before throw", accepted: true });
+          throw new Error("boom");
+        }
+        dialogs.push({ seq: 2, type: "confirm", message: "Replace save?", accepted: false });
+        return "ok";
+      },
+      previewSetDialogResponse: async () => {},
+    });
+
+    // A failed evaluate must not swallow the alert it triggered before throwing.
+    const failed = await handle(request("evaluate", { expression: "boom()" }));
+    expect(failed.error).toContain("boom");
+
+    shouldFailEval = false;
+    const succeeded = await handle(request("evaluate", { expression: "ok()" }));
+    expect(succeeded.result).toEqual({
+      result: "ok",
+      dialogs: [
+        { type: "alert", message: "Before throw", accepted: true },
+        { type: "confirm", message: "Replace save?", accepted: false },
+      ],
+    });
+
+    // Subsequent status reads do not re-emit already reported dialogs.
+    const next = await handle(request("status"));
+    expect(next.result).not.toHaveProperty("dialogs");
+  });
+
+  it("forwards dialog responses and wraps navigate in previewSetNavigationScope", async () => {
+    const calls: string[] = [];
+    const handle = handlerFor(
+      {
+        previewStatus: async () => ({
+          webContentsId: 42,
+          url: "http://localhost:3000",
+          title: "App",
+          loading: false,
+          attached: true,
+          controlEpoch: 0,
+          console: [],
+          networkFailures: [],
+        }),
+        previewSetDialogResponse: async (input) => {
+          calls.push(`dialog:${input.accept}:${input.promptText ?? ""}`);
+        },
+        previewSetNavigationScope: async (input) => {
+          calls.push(`nav:${input.active}`);
+        },
+      },
+      42,
+      async (url) => {
+        calls.push(`load:${url}`);
+      },
+    );
+
+    const dialogResp = await handle(request("dialog", { accept: true, promptText: "Level 13" }));
+    expect(dialogResp.error).toBeUndefined();
+
+    const navResp = await handle(request("navigate", { url: "http://localhost:3000/test" }));
+    expect(navResp.error).toBeUndefined();
+
+    expect(calls).toEqual([
+      "dialog:true:Level 13",
+      "nav:true",
+      "load:http://localhost:3000/test",
+      "nav:false",
+    ]);
   });
 });

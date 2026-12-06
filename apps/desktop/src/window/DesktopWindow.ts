@@ -846,8 +846,12 @@ const make = Effect.gen(function* () {
     window.webContents.on("did-attach-webview", (_event, guest) => {
       if (hiddenByClose) muteGuest(guest);
     });
+    const syncDialogVisibility = () => {
+      void runPromise(previewAutomation.refreshWindowVisibility(window)).catch(() => {});
+    };
     window.on("show", () => {
       hiddenByClose = false;
+      syncDialogVisibility();
       if (guestsMutedWhileHidden.size === 0) return;
       void runPromise(
         electronWindow.guestsOf(window).pipe(
@@ -862,6 +866,9 @@ const make = Effect.gen(function* () {
         ),
       );
     });
+    window.on("hide", syncDialogVisibility);
+    window.on("minimize", syncDialogVisibility);
+    window.on("restore", syncDialogVisibility);
 
     window.on("close", (event) => {
       if (environment.marketingCaptureMode) {

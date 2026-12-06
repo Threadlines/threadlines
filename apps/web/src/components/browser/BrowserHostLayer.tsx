@@ -177,6 +177,8 @@ interface ConnectedEnvironment {
    * the relay, whose server carries tunnels.
    */
   readonly loopbackTunnel: boolean;
+  /** Whether the server supports the `dialog` operation and `dialogs` responses. */
+  readonly browserDialogs: boolean;
 }
 
 /** This device's server and every connected saved computer, with what each can do. */
@@ -193,6 +195,7 @@ function useConnectedEnvironments(): ReadonlyArray<ConnectedEnvironment> {
         clientHosts: primary.capabilities.browserClientHosts === true,
         presence: primary.capabilities.browserLoopbackTunnel === true,
         loopbackTunnel: false,
+        browserDialogs: primary.capabilities.browserDialogs === true,
       });
     }
     for (const [environmentId, runtime] of Object.entries(saved)) {
@@ -205,6 +208,7 @@ function useConnectedEnvironments(): ReadonlyArray<ConnectedEnvironment> {
         clientHosts: runtime.descriptor.capabilities.browserClientHosts === true,
         presence: tunnels,
         loopbackTunnel: tunnels && runtime.route !== "relay",
+        browserDialogs: runtime.descriptor.capabilities.browserDialogs === true,
       });
     }
     return environments;
@@ -222,6 +226,7 @@ function EnvironmentBrowserHost({
   clientHosts,
   presence,
   loopbackTunnel,
+  browserDialogs,
 }: ConnectedEnvironment) {
   // Connected is not yet callable: a saved computer reads as connected from
   // the moment its socket opens, before its connection is registered.
@@ -236,6 +241,7 @@ function EnvironmentBrowserHost({
       machineLocal,
       clientHosts,
       loopbackTunnel,
+      browserDialogs,
       resolveTarget: resolveThreadBrowserTarget,
       prepare: prepareThreadBrowser,
       onReconnect: () => {
@@ -281,7 +287,15 @@ function EnvironmentBrowserHost({
       }
       connection.disconnect();
     };
-  }, [callable, clientHosts, environmentId, loopbackTunnel, machineLocal, presence]);
+  }, [
+    browserDialogs,
+    callable,
+    clientHosts,
+    environmentId,
+    loopbackTunnel,
+    machineLocal,
+    presence,
+  ]);
   return null;
 }
 

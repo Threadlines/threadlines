@@ -82,7 +82,10 @@ import {
   previewRevealElement,
   previewScroll,
   previewSetColorScheme,
+  previewSetDialogResponse,
   previewSetLifecycle,
+  previewSetNavigationScope,
+  previewSetVisibility,
   previewMemory,
   previewResolveAuthPrompt,
   previewSetNavigationPolicy,
@@ -136,6 +139,9 @@ export const installDesktopIpcHandlers = Effect.gen(function* () {
   yield* ipc.handle(previewOpenDevTools);
   yield* ipc.handle(previewSetColorScheme);
   yield* ipc.handle(previewSetLifecycle);
+  yield* ipc.handle(previewSetVisibility);
+  yield* ipc.handle(previewSetDialogResponse);
+  yield* ipc.handle(previewSetNavigationScope);
   yield* ipc.handle(previewMemory);
   yield* ipc.handle(previewPickElement);
   yield* ipc.handle(previewSetAnnotationMode);

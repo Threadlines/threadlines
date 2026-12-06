@@ -6,6 +6,7 @@ import {
   callWhenReady,
   registerPreviewWebview,
   selectThreadAgentState,
+  selectThreadBrowserOwnership,
   useBrowserPanelStore,
   type BrowserTab,
 } from "../../browserPanelStore";
@@ -123,18 +124,21 @@ export function PreviewTabFrame({
   const elementRef = useRef<PreviewWebview | null>(null);
   // The agent's last touch on this page, drawn over it while it is on screen.
   const agent = usePageAgentPoint(threadRef, tab.id, tab.url);
-  // Fixed at mount and never rewritten: navigation goes through `loadURL`, and
-  // a `src` that tracked the tab's URL would re-load pages React re-rendered.
-  // `about:blank` rather than no `src` because a webview with no `src` never
-  // attaches a guest at all, leaving a tab the agent can see but nothing --
-  // not even `navigate` -- can act on.
-  const [initialSrc] = useState(() => tab.url ?? "about:blank");
+  // Always seed the element at `about:blank` and load any initial URL only
+  // after `previewAttach` installs site identity and dialog interception, so a
+  // restored background tab or `window.open` tab cannot run inline `alert()` or
+  // `confirm()` scripts before the interceptor is in place.
+  const initialUrlRef = useRef<string | null>(
+    tab.url !== null && tab.url !== "" && tab.url !== "about:blank" ? tab.url : null,
+  );
   const setTabUrl = useBrowserPanelStore((store) => store.setTabUrl);
   const setTabTitle = useBrowserPanelStore((store) => store.setTabTitle);
   const setTabFavicon = useBrowserPanelStore((store) => store.setTabFavicon);
   const setNavState = useBrowserLiveStore((store) => store.setNavState);
   const isActiveRef = useRef(isActive);
   isActiveRef.current = isActive;
+  const modeRef = useRef(mode);
+  modeRef.current = mode;
   const colorSchemeRef = useRef(colorScheme);
   colorSchemeRef.current = colorScheme;
   const zoomFactorRef = useRef(zoomFactor);
@@ -181,20 +185,40 @@ export function PreviewTabFrame({
     if (webview === null || !isElectron) {
       return;
     }
+    const id = callWhenReady(() => webview.getWebContentsId());
+    if (id !== null) {
+      void window.desktopBridge?.previewSetVisibility?.({
+        webContentsId: id,
+        visible: mode === "visible",
+      });
+    }
+  }, [mode]);
+
+  useEffect(() => {
+    const webview = elementRef.current;
+    if (webview === null || !isElectron) {
+      return;
+    }
     let attachedId: number | null = null;
+    let disposed = false;
     const onAttached = () => {
       attachedId = webview.getWebContentsId();
-      // Re-announced now that the guest exists: registration happened at
-      // mount, before attach, and an agent waiting on this webview is waiting
-      // for the moment it can actually be driven.
-      registerPreviewWebview(threadRef, tab.id, webview);
+      const visibleAtAttach = modeRef.current === "visible";
+      const ownership = selectThreadBrowserOwnership(
+        useBrowserPanelStore.getState().browserOwnershipByThreadKey,
+        threadRef,
+      );
+      const agentControlledAtAttach =
+        ownership.agentOwnerByTabId[tab.id] !== undefined ||
+        (ownership.openedBy === "agent" && !ownership.userControlled);
       callWhenReady(() => webview.setZoomFactor(zoomFactorRef.current));
-      void window.desktopBridge?.previewAttach?.({ webContentsId: attachedId }).then(() => {
+      const finishAttach = (attachedOk: boolean) => {
+        if (disposed || attachedId === null) return;
         // A page that respects prefers-color-scheme should follow the app
         // rather than the OS: a dark app hosting a stubbornly light page is
         // the jarring part, and it is the app the page is embedded in.
         void window.desktopBridge?.previewSetColorScheme?.({
-          webContentsId: attachedId as number,
+          webContentsId: attachedId,
           colorScheme: colorSchemeRef.current,
         });
         // A tab that starts at a set size -- new tabs can, and restored ones
@@ -202,12 +226,43 @@ export function PreviewTabFrame({
         const { width, height } = viewportRef.current;
         if (width !== null && height !== null) {
           void window.desktopBridge?.previewSetViewport?.({
-            webContentsId: attachedId as number,
+            webContentsId: attachedId,
             width,
             height,
           });
         }
+        if ((modeRef.current === "visible") !== visibleAtAttach) {
+          void window.desktopBridge?.previewSetVisibility?.({
+            webContentsId: attachedId,
+            visible: modeRef.current === "visible",
+          });
+        }
+        // Re-announced before loading the initial URL so `useBrowserPageWatchers`
+        // pushes the project's navigation policy ahead of `loadURL`, while still
+        // happening after `previewAttach` installed the dialog interceptor.
+        registerPreviewWebview(threadRef, tab.id, webview);
+        const pendingUrl = initialUrlRef.current;
+        initialUrlRef.current = null;
+        if (pendingUrl !== null && (attachedOk || modeRef.current === "visible")) {
+          const currentUrl = callWhenReady(() => webview.getURL());
+          if (currentUrl === null || currentUrl === "" || currentUrl === "about:blank") {
+            void webview.loadURL(pendingUrl).catch(() => {});
+          }
+        }
+      };
+      const attachPromise = window.desktopBridge?.previewAttach?.({
+        webContentsId: attachedId,
+        visible: visibleAtAttach,
+        ...(agentControlledAtAttach ? { agentControlled: true } : {}),
       });
+      if (attachPromise === undefined) {
+        finishAttach(true);
+      } else {
+        void attachPromise.then(
+          () => finishAttach(true),
+          () => finishAttach(false),
+        );
+      }
     };
     const publishNav = (loading: boolean) => {
       // Only the visible tab drives the toolbar; a background tab finishing a
@@ -259,6 +314,7 @@ export function PreviewTabFrame({
     webview.addEventListener("did-start-loading", onStart);
     webview.addEventListener("did-stop-loading", onStop);
     return () => {
+      disposed = true;
       webview.removeEventListener("did-attach", onAttached);
       webview.removeEventListener("did-navigate", onNavigated);
       webview.removeEventListener("did-navigate-in-page", onNavigated);
@@ -348,7 +404,7 @@ export function PreviewTabFrame({
           // its project from its first moment (`PreviewScopes.ts`).
           webpreferences={`${PREVIEW_PROFILE_SCOPE_PREFERENCE}=${scope}`}
           {...ALLOW_POPUPS}
-          src={initialSrc}
+          src="about:blank"
         />
         {mode === "visible" ? (
           // Positioned in the same frame as the guest, so a page pixel and a

@@ -378,6 +378,7 @@ function makeTestLayer(input: {
         Layer.succeed(PreviewAutomation.PreviewAutomation, {
           // A new tab is attached to as it appears; these fake pages have no debugger.
           attachAhead: () => Effect.die("no debugger on a fake page"),
+          refreshWindowVisibility: () => Effect.void,
           guardPopup: () => Effect.void,
           allowSite: () => Effect.void,
           trustCertificate: () => Effect.void,

@@ -196,6 +196,12 @@ contextBridge.exposeInMainWorld("desktopBridge", {
     ipcRenderer.invoke(IpcChannels.PREVIEW_SET_COLOR_SCHEME_CHANNEL, input),
   previewSetLifecycle: (input) =>
     ipcRenderer.invoke(IpcChannels.PREVIEW_SET_LIFECYCLE_CHANNEL, input),
+  previewSetVisibility: (input) =>
+    ipcRenderer.invoke(IpcChannels.PREVIEW_SET_VISIBILITY_CHANNEL, input),
+  previewSetDialogResponse: (input) =>
+    ipcRenderer.invoke(IpcChannels.PREVIEW_SET_DIALOG_RESPONSE_CHANNEL, input),
+  previewSetNavigationScope: (input) =>
+    ipcRenderer.invoke(IpcChannels.PREVIEW_SET_NAVIGATION_SCOPE_CHANNEL, input),
   previewMemory: () => ipcRenderer.invoke(IpcChannels.PREVIEW_MEMORY_CHANNEL),
   previewSetViewport: (input) =>
     ipcRenderer.invoke(IpcChannels.PREVIEW_SET_VIEWPORT_CHANNEL, input),
