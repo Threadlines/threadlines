@@ -83,7 +83,7 @@ export const AGENTS: readonly Agent[] = [
       "Run OpenAI's Codex in a free, open-source desktop app with your ChatGPT sign-in. Goals, subagents, forks and usage meters, plus Claude Code in the same thread.",
     headline: "A desktop GUI for Codex",
     intro:
-      "Threadlines runs OpenAI's Codex with your ChatGPT sign-in and keeps each thread's plan, subagents, diffs and pull request in view. Add Claude Code to the same thread whenever you want a second opinion.",
+      "Threadlines runs OpenAI's Codex with your ChatGPT sign-in on macOS, Windows and Linux. Each thread keeps your plan, subagents, diffs and pull request in view, and you can add Claude Code to the same thread for a second opinion.",
     summary: "Goals, subagents you can message, and your ChatGPT limits on screen.",
     screenshot: {
       file: "codex-checks-claude",
@@ -126,9 +126,14 @@ export const AGENTS: readonly Agent[] = [
         title: "Skills, plugins and MCP",
         description: "Manage them all from Settings.",
       },
+      {
+        icon: "monitor",
+        title: "Mac, Windows and Linux",
+        description: "Signed macOS .dmg and Windows .exe installers, plus a Linux x64 AppImage.",
+      },
     ],
     setup: [
-      DOWNLOAD_STEP,
+      { icon: "download", text: "Download for macOS, Windows or Linux x64 AppImage" },
       { icon: "package", text: "Install Codex from Settings › Providers" },
       { icon: "key", text: "Sign in with ChatGPT or an API key" },
       START_STEP,
@@ -138,6 +143,11 @@ export const AGENTS: readonly Agent[] = [
         question: "Is Threadlines OpenAI's Codex app?",
         answer:
           "No. OpenAI's own Codex app is now part of the ChatGPT desktop app. Threadlines is a separate, free and open-source app that runs the Codex CLI with your ChatGPT sign-in, and can put Claude Code or another agent in the same thread.",
+      },
+      {
+        question: "Which platforms does Threadlines support for Codex?",
+        answer:
+          "macOS 13 or later with Apple Silicon and Intel .dmg installers, Windows x64 .exe, and a Linux x64 AppImage for systems with glibc 2.34 or newer such as Ubuntu 22.04, Debian 12 and RHEL 9. Every build runs the Codex CLI locally with your ChatGPT sign-in or API key.",
       },
       {
         question: "Can I run Codex on my other computers?",

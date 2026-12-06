@@ -1,6 +1,8 @@
 export type Device = "mac" | "windows" | "linux" | "mobile" | "unknown";
 
-export type MacArch = "arm64" | "x64";
+export type CpuArch = "arm64" | "x64";
+
+export type MacArch = CpuArch;
 
 interface UserAgentData {
   readonly platform?: string;
@@ -46,23 +48,37 @@ export function detectDevice(nav: NavigatorLike, touchOnly = false): Device {
 }
 
 // How long a browser gets to answer before the page stops waiting on it.
-const MAC_ARCH_TIMEOUT_MS = 1000;
+const ARCH_TIMEOUT_MS = 1000;
 
-// Which chip a Mac has. Every Mac browser's user agent says "Intel", so the
-// only honest source is Chromium's client hints. Safari and Firefox resolve
-// undefined, and the visitor picks an installer themselves. Never rejects.
-export async function detectMacArch(nav: NavigatorLike): Promise<MacArch | undefined> {
+async function readClientHintArch(nav: NavigatorLike): Promise<CpuArch | undefined> {
   const data = nav.userAgentData;
   if (!data?.getHighEntropyValues) return undefined;
   try {
     const hints = await Promise.race([
       data.getHighEntropyValues(["architecture"]),
-      new Promise<undefined>((resolve) => setTimeout(resolve, MAC_ARCH_TIMEOUT_MS)),
+      new Promise<undefined>((resolve) => setTimeout(resolve, ARCH_TIMEOUT_MS)),
     ]);
     if (hints?.architecture === "arm") return "arm64";
     if (hints?.architecture === "x86") return "x64";
   } catch {
     // The browser declined to share it.
   }
+  return undefined;
+}
+
+// Which chip a Mac has. Every Mac browser's user agent says "Intel", so the
+// only honest source is Chromium's client hints. Safari and Firefox resolve
+// undefined, and the visitor picks an installer themselves. Never rejects.
+export async function detectMacArch(nav: NavigatorLike): Promise<MacArch | undefined> {
+  return readClientHintArch(nav);
+}
+
+// Which CPU architecture a Linux browser reports. Chromium client hints answer
+// first; Firefox and WebKit include tokens like x86_64 or aarch64 in userAgent.
+export async function detectLinuxArch(nav: NavigatorLike): Promise<CpuArch | undefined> {
+  const fromHints = await readClientHintArch(nav);
+  if (fromHints) return fromHints;
+  if (/\b(?:aarch64|arm64|armv\d+\w*)\b/i.test(nav.userAgent)) return "arm64";
+  if (/\b(?:x86_64|x64|amd64)\b/i.test(nav.userAgent)) return "x64";
   return undefined;
 }

@@ -1,6 +1,6 @@
 import { getCollection } from "astro:content";
 
-import { releasedEntries, type ChangelogEntry } from "./changelog";
+import { compareVersions, releasedEntries, type ChangelogEntry } from "./changelog";
 
 const LATEST_RELEASE_PAGE = "https://github.com/Threadlines/threadlines/releases/latest";
 const RELEASE_TAG = /\/releases\/tag\/v(\d+\.\d+\.\d+)$/;
@@ -41,4 +41,29 @@ export async function getPublishedChangelog(): Promise<ReadonlyArray<ChangelogEn
   if (process.env.VERCEL_ENV !== "production") return entries;
   latestReleasedVersion ??= fetchLatestReleasedVersion();
   return releasedEntries(entries, await latestReleasedVersion);
+}
+
+/**
+ * The newest stable version that is already live on GitHub Releases, for direct
+ * installer links. Outside production, falls back to the newest local changelog
+ * entry only when GitHub cannot be reached so offline builds still succeed.
+ */
+export async function getPublishedReleaseVersion(): Promise<string> {
+  const entries = await getCollection("changelog");
+  const fallback =
+    entries
+      .map((entry) => entry.data.version)
+      .toSorted(compareVersions)
+      .at(-1) ?? "";
+  if (process.env.VERCEL_ENV === "production") {
+    latestReleasedVersion ??= fetchLatestReleasedVersion();
+    return await latestReleasedVersion;
+  }
+  try {
+    latestReleasedVersion ??= fetchLatestReleasedVersion();
+    return await latestReleasedVersion;
+  } catch {
+    if (!fallback) throw new Error("The changelog has no entries.");
+    return fallback;
+  }
 }

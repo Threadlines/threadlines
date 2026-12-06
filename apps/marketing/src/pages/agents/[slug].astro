@@ -17,8 +17,10 @@ import {
   agentThreadIndex,
   isInStableRelease,
   type Agent,
+  type AgentSlug,
 } from "../../lib/agents";
 import { latestStableVersion } from "../../lib/changelog";
+import { comparisonPath, COMPARISONS } from "../../lib/comparisons";
 import type { IconName } from "../../lib/icons";
 import {
   absoluteSiteUrl,
@@ -42,6 +44,14 @@ const inStable = isInStableRelease(agent, stableVersion);
 // Features newer than the stable app stay off the page until that release ships.
 const features = agent.features.filter((feature) => isInStableRelease(feature, stableVersion));
 const others = AGENTS.filter((other) => other.slug !== agent.slug);
+const RELATED_COMPARISON_SLUGS: Partial<Record<AgentSlug, readonly string[]>> = {
+  codex: ["codex-app", "conductor"],
+  "claude-code": ["claude-code-desktop", "conductor"],
+  antigravity: ["jules"],
+};
+const relatedComparisons = (RELATED_COMPARISON_SLUGS[agent.slug] ?? [])
+  .map((slug) => COMPARISONS.find((comparison) => comparison.slug === slug))
+  .filter((comparison) => comparison !== undefined);
 // The top button and the one the line runs into at the end go to the same place.
 const download = inStable
   ? { href: "/download", label: "Download Threadlines", external: false }
@@ -184,6 +194,26 @@ const structuredData = [
           ))
         }
       </ul>
+      <p class="k-small agent-compare">
+        {
+          relatedComparisons.length > 0 ? (
+            <>
+              Comparing desktop apps? See{" "}
+              {relatedComparisons.map((comparison, index) => (
+                <>
+                  {index > 0 && ", "}
+                  <a href={comparisonPath(comparison)}>Threadlines vs {comparison.name}</a>
+                </>
+              ))}
+              , or <a href="/compare">all comparisons</a>.
+            </>
+          ) : (
+            <>
+              Comparing coding agent apps? See <a href="/compare">how Threadlines stacks up</a>.
+            </>
+          )
+        }
+      </p>
     </section>
 
     <KitEnd slot="end" href={download.href} label={download.label} external={download.external}>
@@ -192,3 +222,9 @@ const structuredData = [
     </KitEnd>
   </KitFrame>
 </Layout>
+
+<style>
+  .agent-compare {
+    margin-top: 24px;
+  }
+</style>

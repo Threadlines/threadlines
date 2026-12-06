@@ -1,5 +1,5 @@
 ---
-import { getPublishedChangelog } from "../lib/publishedChangelog";
+import { getPublishedChangelog, getPublishedReleaseVersion } from "../lib/publishedChangelog";
 
 import HelpFeatures, { type HelpIdea } from "../components/HelpFeatures.astro";
 import HeroAgents from "../components/HeroAgents.astro";
@@ -39,6 +39,7 @@ const NUMBER_WORDS = ["no", "one", "two", "three", "four", "five", "six", "seven
 const otherCount = AGENTS.length - 3;
 const otherAgents = `${NUMBER_WORDS[otherCount] ?? otherCount} ${otherCount === 1 ? "other" : "others"}`;
 const stableVersion = latestStableVersion(changelog);
+const publishedVersion = await getPublishedReleaseVersion();
 const latestRelease = sortChangelogEntries(changelog)[0]!;
 
 const appStructuredData = {
@@ -255,7 +256,7 @@ const linuxIcon = `<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="tru
         in a thread. It's free and open source.
       </p>
       <div class="hero-cta rise" style="--d: 180ms">
-        <a class="btn" id="pv-download" href="/download"
+        <a class="btn" id="pv-download" href="/download" data-stable-version={publishedVersion}
           ><span class="btn-ico" id="pv-dl-mac" hidden set:html={appleIcon} /><span
             class="btn-ico"
             id="pv-dl-win"
@@ -399,28 +400,68 @@ const linuxIcon = `<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="tru
 </Layout>
 
 <script>
-  import { detectDevice, detectMacArch, isTouchOnly, type MacArch } from "../lib/platform";
-  import { classifyAssets, fetchLatestRelease, pickInstaller } from "../lib/releases";
+  import { trackInstallerDownload } from "../lib/analytics";
+  import {
+    detectDevice,
+    detectLinuxArch,
+    detectMacArch,
+    isTouchOnly,
+    type CpuArch,
+  } from "../lib/platform";
+  import {
+    classifyAssets,
+    fetchLatestRelease,
+    installerSlotFor,
+    isReleaseAtLeast,
+    pickInstaller,
+    stableInstallers,
+    type InstallerSet,
+    type InstallerSlot,
+  } from "../lib/releases";
 
   const dl = document.getElementById("pv-download") as HTMLAnchorElement | null;
   if (dl) {
     const device = detectDevice(navigator, isTouchOnly(window));
     const label = document.getElementById("pv-dl-label")!;
+    const stableVersion = dl.dataset.stableVersion;
+    let downloadSlot: InstallerSlot | undefined;
+
+    dl.addEventListener("click", () => {
+      if (downloadSlot) trackInstallerDownload(downloadSlot, location.pathname, "hero");
+    });
+
+    const applyHeroInstaller = (installers: InstallerSet, arch?: CpuArch) => {
+      const asset = pickInstaller(installers, device, arch);
+      if (!asset) return;
+      dl.href = asset.browser_download_url;
+      downloadSlot = installerSlotFor(installers, asset);
+    };
+
     // deep-link the button straight to the installer; /download stays the fallback
-    const linkInstaller = (macArch?: MacArch) =>
-      fetchLatestRelease()
-        .then((release) => {
-          const asset = pickInstaller(classifyAssets(release.assets), device, macArch);
-          if (asset) dl.href = asset.browser_download_url;
-        })
-        .catch(() => {});
+    const linkInstaller = async (arch?: CpuArch) => {
+      if (stableVersion) applyHeroInstaller(stableInstallers(stableVersion), arch);
+      try {
+        const release = await fetchLatestRelease(stableVersion);
+        if (!isReleaseAtLeast(release.tag_name, stableVersion)) return;
+        applyHeroInstaller(classifyAssets(release.assets), arch);
+      } catch {
+        // Build-time link already points at the published release; /download stays the fallback.
+      }
+    };
+
     if (device === "windows") {
       label.textContent = "Download for Windows";
       document.getElementById("pv-dl-win")!.hidden = false;
       linkInstaller();
     } else if (device === "linux") {
-      label.textContent = "Download for Linux";
-      linkInstaller();
+      detectLinuxArch(navigator).then((linuxArch) => {
+        if (linuxArch !== "x64") {
+          label.textContent = "Choose a Linux download";
+          return;
+        }
+        label.textContent = "Download Linux x64 AppImage";
+        linkInstaller(linuxArch);
+      });
     } else if (device === "mac") {
       document.getElementById("pv-dl-mac")!.hidden = false;
       // Only Chromium says which chip a Mac has; elsewhere the visitor chooses on /download.

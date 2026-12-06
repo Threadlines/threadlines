@@ -9,13 +9,13 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 [![As seen on Open Source Alternatives](https://www.opensourcealternatives.to/badge-osa.svg)](https://www.opensourcealternatives.to)
 
-**[Website](https://www.threadlines.dev/?ref=readme) · [Download](https://www.threadlines.dev/download?ref=readme) · [Supported agents](https://www.threadlines.dev/agents?ref=readme) · [Changelog](https://www.threadlines.dev/changelog?ref=readme) · [Latest release](https://github.com/Threadlines/threadlines/releases/latest)**
+**[Website](https://www.threadlines.dev/?ref=readme) · [Download](https://www.threadlines.dev/download?ref=readme) · [Supported agents](https://www.threadlines.dev/agents?ref=readme) · [Compare](https://www.threadlines.dev/compare?ref=readme) · [Changelog](https://www.threadlines.dev/changelog?ref=readme) · [Latest release](https://github.com/Threadlines/threadlines/releases/latest)**
 
-Threadlines is an open-source ADE (agentic development environment) for Claude
-Code, Codex, OpenCode, Cursor, and other coding agents. Keep the agent
-conversation, a live browser, project files, terminal, and source control open
-together so you can see, steer, and recover agent work without reconstructing
-context across tools.
+Threadlines is a free, open-source desktop GUI and agentic development
+environment (ADE) for Claude Code, Codex, OpenCode, Grok Build (formerly
+Cursor), and other coding agents. Keep the agent conversation, a live browser,
+project files, terminal, and source control open together so you can see, steer,
+and recover agent work without reconstructing context across tools.
 
 ## Why Threadlines
 
@@ -56,9 +56,9 @@ context across tools.
 
 ## Screenshots
 
-| See every computer                                                                                                                        | Every project in one sidebar                                                                                                                                     | Pick your agents                                                                                                                       |
-| ----------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| ![Fleet: a MacBook Pro and a Windows PC, the agents at work on each, and their threads](apps/marketing/public/Screenshots/app/fleet.webp) | ![The sidebar with threads from four projects, one running on a Windows PC under the thread that started it](apps/marketing/public/Screenshots/app/sidebar.webp) | ![Threadlines setup asking which agents you use, with nine agents to pick from](apps/marketing/public/Screenshots/app/onboarding.webp) |
+| See every computer                                                                                                                        | Every project in one sidebar                                                                                                                                     | Pick your agents                                                                                                                        |
+| ----------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| ![Fleet: a MacBook Pro and a Windows PC, the agents at work on each, and their threads](apps/marketing/public/Screenshots/app/fleet.webp) | ![The sidebar with threads from four projects, one running on a Windows PC under the thread that started it](apps/marketing/public/Screenshots/app/sidebar.webp) | ![Threadlines setup asking which agents you use, with eight agents to pick from](apps/marketing/public/Screenshots/app/onboarding.webp) |
 
 ## Installation
 
@@ -137,9 +137,8 @@ Threadlines runs these coding agents, signed in with your own accounts:
 - [Codex](https://www.threadlines.dev/agents/codex?ref=readme) by OpenAI
 - [Claude Code](https://www.threadlines.dev/agents/claude-code?ref=readme) by Anthropic
 - [OpenCode](https://www.threadlines.dev/agents/opencode?ref=readme) by Anomaly
-- [Cursor](https://www.threadlines.dev/agents/cursor?ref=readme), through the Cursor CLI
+- [Grok Build](https://www.threadlines.dev/agents/grok?ref=readme) by SpaceXSI, formerly Cursor
 - [Antigravity](https://www.threadlines.dev/agents/antigravity?ref=readme) by Google
-- [Grok Build](https://www.threadlines.dev/agents/grok?ref=readme) by xAI
 - [fx](https://www.threadlines.dev/agents/fx?ref=readme) by Vercel
 - [Muse Code](https://www.threadlines.dev/agents/muse-code?ref=readme) by Meta
 - [Pi](https://www.threadlines.dev/agents/pi?ref=readme) by Earendil

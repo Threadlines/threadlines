@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 
-import { detectDevice, detectMacArch } from "./platform";
+import { detectDevice, detectLinuxArch, detectMacArch } from "./platform";
 
 const MAC_SAFARI =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Safari/605.1.15";
@@ -74,5 +74,27 @@ describe("detectMacArch", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("detectLinuxArch", () => {
+  const LINUX_ARM =
+    "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
+
+  it("reads client hints first and falls back to the Linux user agent", async () => {
+    expect(
+      await detectLinuxArch({
+        userAgent: LINUX,
+        userAgentData: {
+          platform: "Linux",
+          getHighEntropyValues: async () => ({ architecture: "arm" }),
+        },
+      }),
+    ).toBe("arm64");
+    expect(await detectLinuxArch({ userAgent: LINUX })).toBe("x64");
+    expect(await detectLinuxArch({ userAgent: LINUX_ARM })).toBe("arm64");
+    expect(
+      await detectLinuxArch({ userAgent: "Mozilla/5.0 (X11; Linux) Gecko/20100101 Firefox/140.0" }),
+    ).toBeUndefined();
   });
 });
