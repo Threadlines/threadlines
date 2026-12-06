@@ -2287,4 +2287,47 @@ with zipfile.ZipFile(dst, "w") as zf:
       );
     });
   });
+
+  it.skipIf(process.platform === "win32")(
+    "disables CLI auto-update with the exact 'true' value when installing a plugin from a direct source",
+    async () => {
+      await withTempProfile(async ({ profileDir, root }) => {
+        const tempRoot = join(root, "tmp");
+        const fakeBin = join(root, "fake-agy.mjs");
+        const envRecordPath = join(root, "recorded-env.json");
+        await fs.writeFile(
+          fakeBin,
+          `#!/usr/bin/env node
+import * as fs from "node:fs";
+const args = process.argv.slice(2);
+if (args[0] !== "plugin" || args[1] !== "install") process.exit(2);
+fs.writeFileSync(${JSON.stringify(envRecordPath)}, JSON.stringify({
+  disableAutoUpdate: process.env.AGY_CLI_DISABLE_AUTO_UPDATE,
+  forceFileTokenStorage: process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE,
+  geminiHome: process.env.GEMINI_HOME,
+}));
+`,
+          { mode: 0o755 },
+        );
+
+        await installAntigravityPlugin({
+          profileDir,
+          tempRoot,
+          binaryPath: fakeBin,
+          env: process.env,
+          pluginName: "demo-plugin",
+          source: "https://example.com/demo-plugin.git",
+        });
+
+        const recorded = JSON.parse(await fs.readFile(envRecordPath, "utf8")) as {
+          disableAutoUpdate?: string;
+          forceFileTokenStorage?: string;
+          geminiHome?: string;
+        };
+        assert.equal(recorded.disableAutoUpdate, "true");
+        assert.equal(recorded.forceFileTokenStorage, "1");
+        assert.equal(recorded.geminiHome, profileDir);
+      });
+    },
+  );
 });

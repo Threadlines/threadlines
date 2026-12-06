@@ -47,7 +47,7 @@ import { ArchiveError, extractArchive } from "../managedRuntime/ArchiveExtractor
 import { makeHttpsFetch } from "../managedRuntime/HttpsFetch.ts";
 import type { DownloadFetch } from "../managedRuntime/VerifiedDownload.ts";
 import { readRegularFile } from "./AntigravityFileReads.ts";
-import { antigravityAgentDir } from "./AntigravityProfile.ts";
+import { ANTIGRAVITY_DISABLE_AUTO_UPDATE_ENV, antigravityAgentDir } from "./AntigravityProfile.ts";
 import {
   cleanupAntigravityProjectMcpServerOverrides,
   parseJsoncObject,
@@ -2048,7 +2048,7 @@ async function runAntigravityCliPluginInstall(input: {
       HOME: fakeHome,
       ...(process.platform === "win32" ? { USERPROFILE: fakeHome } : {}),
       GEMINI_HOME: input.profileDir,
-      AGY_CLI_DISABLE_AUTO_UPDATE: "1",
+      ...ANTIGRAVITY_DISABLE_AUTO_UPDATE_ENV,
       AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
     };
 
