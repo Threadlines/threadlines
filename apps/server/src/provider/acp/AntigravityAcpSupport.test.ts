@@ -14,7 +14,12 @@ import {
   resolveAntigravityMcpOAuthTarget,
   saveAntigravityMcpServer,
 } from "../antigravity/AntigravityExtensions.ts";
-import { antigravityEnvironment } from "../antigravity/AntigravityProfile.ts";
+import {
+  antigravityEnvironment,
+  readAntigravityCatalog,
+  writeAntigravityCatalog,
+} from "../antigravity/AntigravityProfile.ts";
+import { antigravityCredentialFingerprint } from "../antigravity/AntigravitySignInMethod.ts";
 import { removeAntigravitySessionFiles } from "../antigravity/AntigravitySessionLog.ts";
 import { supportedMcpServers } from "./AcpSessionRuntime.ts";
 import {
@@ -380,6 +385,209 @@ describe("Antigravity reasoning levels", () => {
       ["gemini-pro-orchestrator", "Orchestrator (Carbon)"],
     ]);
     expect(models[1]?.capabilities?.optionDescriptors).toEqual([]);
+  });
+
+  it("keeps cached default reasoning levels when a resumed session reports a user-chosen level", () => {
+    const probed = {
+      choices: [
+        { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+        { value: "claude-opus-5-5", name: "Claude Opus 5.5" },
+      ],
+      currentValue: "gemini-4-neon",
+      thoughtLevels: {
+        "gemini-4-neon": {
+          configId: "thought_level",
+          name: "Thinking Level",
+          currentValue: "high",
+          options: [
+            { value: "low", name: "Low" },
+            { value: "medium", name: "Medium" },
+            { value: "high", name: "High" },
+            { value: "xhigh", name: "Extra" },
+          ],
+        },
+        "claude-opus-5-5": {
+          configId: "thought_level",
+          name: "Thinking Level",
+          currentValue: "medium",
+          options: [
+            { value: "low", name: "Low" },
+            { value: "medium", name: "Medium" },
+            { value: "high", name: "High" },
+          ],
+        },
+      },
+      probed: true,
+    };
+
+    const resumedOptions = (
+      activeModel: string,
+      activeThought: string,
+      thoughtValues: ReadonlyArray<string>,
+    ): ReadonlyArray<EffectAcpSchema.SessionConfigOption> => [
+      {
+        id: "model",
+        name: "Model",
+        category: "model",
+        type: "select",
+        currentValue: activeModel,
+        options: probed.choices,
+      },
+      thought(activeThought, thoughtValues),
+    ];
+
+    // Resuming a Neon conversation that ran at xhigh must keep "high" as the default.
+    const afterNeonResume = nextAntigravityCatalog(
+      probed,
+      resumedOptions("gemini-4-neon", "xhigh", ["low", "medium", "high", "xhigh"]),
+      { preserveDefaults: true },
+    );
+    expect(afterNeonResume?.currentValue).toBe("gemini-4-neon");
+    expect(afterNeonResume?.thoughtLevels?.["gemini-4-neon"]?.currentValue).toBe("high");
+    expect(afterNeonResume?.probed).toBe(true);
+
+    // Resuming an Opus conversation that ran at high keeps both Neon's top-level default
+    // and Opus's "medium" default intact.
+    const afterOpusResume = nextAntigravityCatalog(
+      probed,
+      resumedOptions("claude-opus-5-5", "high", ["low", "medium", "high"]),
+      { preserveDefaults: true },
+    );
+    expect(afterOpusResume?.currentValue).toBe("gemini-4-neon");
+    expect(afterOpusResume?.thoughtLevels?.["claude-opus-5-5"]?.currentValue).toBe("medium");
+    expect(afterOpusResume?.probed).toBe(true);
+
+    // If a resumed session sees changed options (even when the old default is still
+    // offered, e.g. Opus gained xhigh and may now default to high), drop that model's
+    // entry and clear `probed` so the next check probes its fresh default cleanly.
+    const afterAddedOption = nextAntigravityCatalog(
+      probed,
+      resumedOptions("claude-opus-5-5", "high", ["low", "medium", "high", "xhigh"]),
+      { preserveDefaults: true },
+    );
+    expect(afterAddedOption?.thoughtLevels?.["claude-opus-5-5"]).toBeUndefined();
+    expect(afterAddedOption?.probed).toBeUndefined();
+
+    // Fresh session switched to Opus updates Opus's newly gained options and fresh
+    // default while preserving Neon as the top-level default model.
+    const afterFreshModelSwitch = nextAntigravityCatalog(
+      probed,
+      resumedOptions("claude-opus-5-5", "high", ["low", "medium", "high", "xhigh"]),
+      { preserveDefaults: false, preserveDefaultModel: true },
+    );
+    expect(afterFreshModelSwitch?.currentValue).toBe("gemini-4-neon");
+    expect(afterFreshModelSwitch?.thoughtLevels?.["claude-opus-5-5"]?.currentValue).toBe("high");
+    expect(
+      afterFreshModelSwitch?.thoughtLevels?.["claude-opus-5-5"]?.options.map((o) => o.value),
+    ).toEqual(["low", "medium", "high", "xhigh"]);
+    expect(afterFreshModelSwitch?.probed).toBe(true);
+
+    // If a resumed session drops the previously cached default option, clear `probed`
+    // and drop that model's entry so the next check re-probes cleanly.
+    const afterDroppedDefault = nextAntigravityCatalog(
+      probed,
+      resumedOptions("gemini-4-neon", "xhigh", ["low", "xhigh"]),
+      { preserveDefaults: true },
+    );
+    expect(afterDroppedDefault?.thoughtLevels?.["gemini-4-neon"]).toBeUndefined();
+    expect(afterDroppedDefault?.probed).toBeUndefined();
+
+    // Without a previous catalog, a resumed session must not seed its saved level as default.
+    const withoutPrevious = nextAntigravityCatalog(
+      undefined,
+      resumedOptions("gemini-4-neon", "xhigh", ["low", "medium", "high", "xhigh"]),
+      { preserveDefaults: true },
+    );
+    expect(withoutPrevious?.currentValue).toBeUndefined();
+    expect(withoutPrevious?.thoughtLevels).toBeUndefined();
+    expect(withoutPrevious?.probed).toBeUndefined();
+  });
+
+  it("keeps on-disk catalog defaults intact when descriptor onSessionConfigOptions runs on a resumed session", async () => {
+    const root = await NodeFS.mkdtemp(path.join(os.tmpdir(), "agy-on-session-opts-"));
+    try {
+      const profileDir = path.join(root, "profile");
+      const tempRoot = path.join(root, "tmp");
+      const fakeBinary = path.join(root, "agy");
+      await NodeFS.writeFile(fakeBinary, "#!/bin/sh\n", "utf8");
+      const stat = await NodeFS.stat(fakeBinary);
+      const tag = `custom:${path.resolve(fakeBinary)}:${stat.size}:${Math.trunc(stat.mtimeMs)}`;
+      const signIn = { method: "oauth-personal" as const, project: "", location: "", key: "" };
+      const fingerprint = antigravityCredentialFingerprint(signIn);
+      const choices = [
+        { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+        { value: "claude-opus-5-5", name: "Claude Opus 5.5" },
+      ];
+      await Effect.runPromise(
+        writeAntigravityCatalog(profileDir, {
+          choices,
+          currentValue: "gemini-4-neon",
+          thoughtLevels: {
+            "gemini-4-neon": {
+              configId: "thought_level",
+              name: "Thinking Level",
+              currentValue: "high",
+              options: [
+                { value: "low", name: "Low" },
+                { value: "medium", name: "Medium" },
+                { value: "high", name: "High" },
+                { value: "xhigh", name: "Extra" },
+              ],
+            },
+            "claude-opus-5-5": {
+              configId: "thought_level",
+              name: "Thinking Level",
+              currentValue: "medium",
+              options: [
+                { value: "low", name: "Low" },
+                { value: "medium", name: "Medium" },
+                { value: "high", name: "High" },
+              ],
+            },
+          },
+          probed: true,
+          fingerprint,
+          agentVersion: tag,
+        }),
+      );
+
+      const descriptor = makeAntigravityDescriptor({
+        paths: { profileDir, tempRoot },
+        runtime: undefined,
+        releases: undefined,
+        signIn,
+      });
+      const settings = { ...descriptor.defaultSettings(), binaryPath: fakeBinary };
+      await Effect.runPromise(
+        descriptor.onSessionConfigOptions!(
+          settings,
+          [
+            {
+              id: "model",
+              name: "Model",
+              category: "model",
+              type: "select",
+              currentValue: "gemini-4-neon",
+              options: choices,
+            },
+            thought("xhigh", ["low", "medium", "high", "xhigh"]),
+          ],
+          { preserveDefaults: true },
+        ),
+      );
+
+      const saved = await Effect.runPromise(
+        readAntigravityCatalog(profileDir, {
+          fingerprint,
+          isGoogleAccount: true,
+          agentVersion: tag,
+        }),
+      );
+      expect(saved?.thoughtLevels?.["gemini-4-neon"]?.currentValue).toBe("high");
+      expect(saved?.probed).toBe(true);
+    } finally {
+      await NodeFS.rm(root, { recursive: true, force: true });
+    }
   });
 });
 

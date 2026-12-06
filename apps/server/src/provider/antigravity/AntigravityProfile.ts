@@ -308,6 +308,13 @@ export interface AntigravityThoughtLevels {
   readonly currentValue?: string;
 }
 
+/**
+ * Cache format version for `threadlines-models.json`. Bumped whenever older
+ * caches must be re-probed cleanly (v2 clears caches whose per-model default
+ * `thought_level` could have been overwritten by a session's chosen level).
+ */
+export const ANTIGRAVITY_CATALOG_VERSION = 2;
+
 export interface AntigravityCatalogCache {
   readonly choices: ReadonlyArray<AntigravityModelChoice>;
   readonly currentValue?: string;
@@ -323,6 +330,8 @@ export interface AntigravityCatalogCache {
   readonly fingerprint?: string;
   /** The managed runtime version that listed it; absent for a custom binary. */
   readonly agentVersion?: string;
+  /** Cache format version (`ANTIGRAVITY_CATALOG_VERSION`). */
+  readonly catalogVersion?: number;
 }
 
 const catalogPath = (profileDir: string) => join(profileDir, "threadlines-models.json");
@@ -388,7 +397,13 @@ export const readAntigravityCatalog = (
         parsed.fingerprint === undefined
           ? sign.isGoogleAccount
           : parsed.fingerprint === sign.fingerprint;
-      if (!matches || parsed.agentVersion !== sign.agentVersion) return undefined;
+      if (
+        !matches ||
+        parsed.agentVersion !== sign.agentVersion ||
+        parsed.catalogVersion !== ANTIGRAVITY_CATALOG_VERSION
+      ) {
+        return undefined;
+      }
       const choices = modelChoicesOf(parsed.choices);
       const thoughtLevels = thoughtLevelsOf(parsed.thoughtLevels, choices);
       return choices.length > 0
@@ -401,6 +416,7 @@ export const readAntigravityCatalog = (
             ...(parsed.probed === true ? { probed: true } : {}),
             fingerprint: sign.fingerprint,
             ...(sign.agentVersion ? { agentVersion: sign.agentVersion } : {}),
+            catalogVersion: ANTIGRAVITY_CATALOG_VERSION,
           }
         : undefined;
     } catch {
@@ -413,7 +429,10 @@ export const writeAntigravityCatalog = (profileDir: string, catalog: Antigravity
     await fs.mkdir(profileDir, { recursive: true, mode: 0o700 });
     const target = catalogPath(profileDir);
     const temp = `${target}.${randomBytes(4).toString("hex")}.tmp`;
-    await fs.writeFile(temp, JSON.stringify(catalog));
+    await fs.writeFile(
+      temp,
+      JSON.stringify({ ...catalog, catalogVersion: ANTIGRAVITY_CATALOG_VERSION }),
+    );
     await fs.rename(temp, target);
   }).pipe(Effect.ignore);
 

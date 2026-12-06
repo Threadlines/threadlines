@@ -5,6 +5,7 @@ import path from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
+import * as EffectAcpErrors from "effect-acp/errors";
 import { HttpClient } from "effect/http";
 import { ChildProcessSpawner } from "effect/process";
 import {
@@ -335,6 +336,58 @@ describe.skipIf(process.platform === "win32")(
         message: "fx is installed but cannot start. Cannot find module './core.js'",
       });
       expect(fxAgent.calls()).toEqual(["--version"]);
+    });
+
+    it("bypasses the reusable in-memory catalog cache when probe sets bypassCatalogCache", async () => {
+      const cache = makeAcpCatalogCache();
+      const staleModels = [
+        {
+          slug: "gemini-4-neon",
+          name: "Gemini 4 Neon",
+          isCustom: false,
+          capabilities: { optionDescriptors: [] },
+        },
+      ];
+      cache.remember(
+        "1.5.25\u0000authenticated\u0000oauth-personal\u0000\u0000",
+        staleModels,
+        Date.now(),
+        {
+          capabilitiesProbed: true,
+        },
+      );
+
+      const descriptor = {
+        ...FX_ACP_DESCRIPTOR,
+        probe: () =>
+          Effect.succeed({
+            installed: true,
+            version: "1.5.25",
+            status: "ready" as const,
+            auth: { status: "authenticated" as const, type: "oauth-personal" },
+            bypassCatalogCache: true,
+          }),
+        spawn: () =>
+          Effect.fail(
+            new EffectAcpErrors.AcpSpawnError({
+              command: "fx",
+              cause: "forced discovery attempt",
+            }),
+          ),
+      };
+
+      const snapshot = await run(
+        checkAcpProviderStatus(
+          descriptor,
+          { enabled: true, binaryPath: "fx", customModels: [] },
+          { PATH: process.env.PATH },
+          process.platform,
+          { cache, reuse: true },
+        ),
+      );
+      // Reusing the cache would have returned `staleModels` without running discovery.
+      expect(snapshot.models).toEqual([]);
+      expect(snapshot.message).toContain("discovery failed");
     });
   },
 );

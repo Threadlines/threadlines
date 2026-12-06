@@ -168,6 +168,7 @@ import {
   defaultResolveAcpModelId,
   makeAcpProviderRuntime,
 } from "./AcpProviderRuntime.ts";
+import { selectConfigOptionCurrentValue } from "./AcpProviderModels.ts";
 import {
   type AcpPermissionRequest,
   type AcpToolCallReport,
@@ -177,6 +178,7 @@ import {
   type AcpToolCallState,
   acpTurnUsageTotals,
   describePermissionRequest,
+  findModelConfigOption,
   mergeToolCallState,
   toolCallSubstance,
   parsePermissionRequest,
@@ -1974,6 +1976,9 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             readonly options?: ReadonlyArray<ProviderOptionSelection> | null | undefined;
           }
         | undefined;
+      readonly onModelOptionsReady?: (
+        configOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption>,
+      ) => void;
     }): Effect.Effect<void, ProviderAdapterError> =>
       Effect.gen(function* () {
         if (input.modelSelection) {
@@ -1984,6 +1989,9 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             selections: input.modelSelection.options,
             mapError: ({ cause }) =>
               mapAcpToAdapterError(PROVIDER, input.threadId, "session/set_config_option", cause),
+            ...(input.onModelOptionsReady !== undefined
+              ? { onModelOptionsReady: input.onModelOptionsReady }
+              : {}),
           });
         }
 
@@ -3505,6 +3513,17 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             );
           }
 
+          // Capture the session's pre-reasoning options: start with the initial
+          // setup options, and if `setModel` switches to another model on this
+          // session, take the post-switch options right before any reasoning
+          // level write so catalog caching sees the selected model's fresh
+          // options without recording this thread's chosen reasoning level.
+          const initialSessionConfigOptions = yield* acp.getConfigOptions;
+          let catalogConfigOptions = initialSessionConfigOptions;
+          const initialModelValue = selectConfigOptionCurrentValue(
+            findModelConfigOption(initialSessionConfigOptions),
+          );
+
           const deferEarlyStartConfig =
             input.speculativeEarlyStart === true && descriptor.deferEarlyStartConfig === true;
           if (!deferEarlyStartConfig) {
@@ -3515,6 +3534,9 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               interactionMode: input.interactionMode,
               lockedDown: lockdown !== undefined,
               modelSelection: boundModelSelection,
+              onModelOptionsReady: (refreshed) => {
+                catalogConfigOptions = refreshed;
+              },
             });
           }
 
@@ -4087,11 +4109,19 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           }
           if (descriptor.onSessionConfigOptions) {
             const onSessionConfigOptions = descriptor.onSessionConfigOptions;
-            const configOptions = yield* acp.getConfigOptions;
-            yield* onSessionConfigOptions(effectiveSettings, configOptions).pipe(
-              Effect.ignore,
-              Effect.forkIn(sessionScope),
+            const reopenedExistingSession =
+              (resumeSessionId !== undefined || isFork) && resumeFailure === undefined;
+            const catalogModelValue = selectConfigOptionCurrentValue(
+              findModelConfigOption(catalogConfigOptions),
             );
+            const switchedModel =
+              initialModelValue !== undefined &&
+              catalogModelValue !== undefined &&
+              catalogModelValue !== initialModelValue;
+            yield* onSessionConfigOptions(effectiveSettings, catalogConfigOptions, {
+              preserveDefaults: reopenedExistingSession,
+              preserveDefaultModel: reopenedExistingSession || switchedModel,
+            }).pipe(Effect.ignore, Effect.forkIn(sessionScope));
           }
 
           return session;

@@ -203,6 +203,14 @@ export function applyAcpModelSelection<E>(input: {
   readonly model: string | null | undefined;
   readonly selections: ReadonlyArray<ProviderOptionSelection> | null | undefined;
   readonly mapError: (context: AcpModelSelectionErrorContext) => E;
+  /**
+   * Called with the session's `configOptions` after `setModel` and before
+   * trailing option writes (such as reasoning level), when no leading option
+   * write has mutated the session yet.
+   */
+  readonly onModelOptionsReady?: (
+    configOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption>,
+  ) => void;
 }): Effect.Effect<void, E> {
   const mapping = acpModelOptionMappingFor(input.descriptor);
   const resolveModelId = input.descriptor.resolveModelId ?? defaultResolveAcpModelId;
@@ -272,6 +280,9 @@ export function applyAcpModelSelection<E>(input: {
     }
 
     const refreshedOptions = yield* input.runtime.getConfigOptions;
+    if (leadingUpdates.length === 0) {
+      input.onModelOptionsReady?.(refreshedOptions);
+    }
     const trailingUpdates = mapping
       .configUpdatesFromSelections(refreshedOptions, input.selections)
       .filter((update) => !leadingUpdates.some((applied) => applied.configId === update.configId));
