@@ -285,6 +285,7 @@ import { foldedAnsweringSideTurnIds, type SideAnswerView } from "./sideAnswers";
 import { ChatFind } from "./chatFind/ChatFind";
 import { TranscriptSelectionLayer } from "./TranscriptSelectionPopover";
 import type { ChatFindRowContext } from "./chatFind/chatFindRows";
+import { useAllowedGitHubHosts } from "../pull-requests/PullRequestHoverCard";
 import { useChatFindStore } from "../../chatFindStore";
 import { detailEntranceRef, rowEntranceRef } from "./timelineEntrance";
 import { providerInstanceShowsBadge } from "../../providerInstances";
@@ -1585,14 +1586,16 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     onIsAtEndChange(false);
   }, [clearUserScrollLockTimer, onIsAtEndChange, setAutoStickToBottomState]);
 
+  const allowedGitHubHosts = useAllowedGitHubHosts();
   const findRowContext = useMemo<ChatFindRowContext>(
     () => ({
       cwd: markdownCwd,
       skills,
       visualizations: activeThreadId !== null,
       sideAnswerRequests,
+      ...(allowedGitHubHosts ? { allowedPullRequestHosts: allowedGitHubHosts } : {}),
     }),
-    [activeThreadId, markdownCwd, sideAnswerRequests, skills],
+    [activeThreadId, allowedGitHubHosts, markdownCwd, sideAnswerRequests, skills],
   );
 
   const enableAutoStickIfAtEnd = useCallback(() => {

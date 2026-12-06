@@ -12,6 +12,7 @@ import type {
   PullRequestRef,
   PullRequestReviewCommentDraft,
 } from "@threadlines/contracts";
+import { canonicalSourceControlHost } from "@threadlines/shared/sourceControl";
 import { create } from "zustand";
 
 export type PendingReviewComment = PullRequestReviewCommentDraft & { readonly id: string };
@@ -37,7 +38,8 @@ export function pullRequestReviewKey(
   environmentId: EnvironmentId,
   reference: PullRequestRef,
 ): string {
-  return `${environmentId}/${reference.projectId}/${reference.repository}#${reference.number}`;
+  const host = canonicalSourceControlHost(reference.host) ?? "";
+  return `${environmentId}/${reference.projectId}/${host}/${reference.repository}#${reference.number}`;
 }
 
 interface PullRequestReviewStoreState {

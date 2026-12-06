@@ -20,7 +20,8 @@ import type { ComposerNotice } from "./composerNotices";
 export interface CheckoutRecoveryActions {
   readonly onSwitchToProjectRoot: () => void;
   readonly onRecreateWorktree: () => void;
-  /** A recovery action is running; both buttons wait it out. */
+  readonly onRestoreSnapshot?: (() => void) | undefined;
+  /** A recovery action is running; all buttons wait it out. */
   readonly isBusy: boolean;
 }
 
@@ -31,6 +32,8 @@ export function buildCheckoutMissingNotice({
   recovery: CheckoutRecoveryState;
   actions: CheckoutRecoveryActions;
 }): ComposerNotice {
+  const showRestoreSnapshot =
+    recovery.canRestoreSnapshot && actions.onRestoreSnapshot !== undefined;
   return {
     id: "checkout-missing",
     severity: "warning",
@@ -38,9 +41,21 @@ export function buildCheckoutMissingNotice({
     detail: <span className="font-mono text-muted-foreground">{recovery.cwd}</span>,
     actions: (
       <>
+        {showRestoreSnapshot ? (
+          <Button
+            size="xs"
+            disabled={actions.isBusy}
+            onClick={actions.onRestoreSnapshot}
+            aria-label="Restore this thread's worktree and saved changes"
+          >
+            <RotateCcwIcon className="size-3" />
+            Restore worktree & changes
+          </Button>
+        ) : null}
         {recovery.canSwitchToProjectRoot ? (
           <Button
             size="xs"
+            variant={showRestoreSnapshot ? "outline" : "default"}
             disabled={actions.isBusy}
             onClick={actions.onSwitchToProjectRoot}
             aria-label="Switch this thread to the local checkout"
@@ -49,7 +64,7 @@ export function buildCheckoutMissingNotice({
             Switch to local checkout
           </Button>
         ) : null}
-        {recovery.canRecreateWorktree ? (
+        {!showRestoreSnapshot && recovery.canRecreateWorktree ? (
           <Button
             size="xs"
             variant="ghost"

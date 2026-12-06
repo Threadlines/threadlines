@@ -254,7 +254,11 @@ export function ScheduledEventFields({
               aria-label="Repository"
               data-testid="scheduled-event-repository"
               onChange={(event) =>
-                onChange({ repository: event.target.value, repositoryChosen: true })
+                onChange({
+                  host: webhook.host ?? context?.host ?? null,
+                  repository: event.target.value,
+                  repositoryChosen: true,
+                })
               }
             />
           </FieldRow>

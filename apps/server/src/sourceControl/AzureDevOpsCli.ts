@@ -81,6 +81,7 @@ export interface AzureDevOpsCliShape {
     readonly target?: SourceControlProvider.SourceControlRefSelector;
     readonly title: string;
     readonly bodyFile: string;
+    readonly draft?: boolean;
   }) => Effect.Effect<void, AzureDevOpsCliError>;
 
   readonly getDefaultBranch: (input: {
@@ -121,6 +122,18 @@ function normalizeAzureDevOpsCliError(
       operation,
       detail:
         "Azure CLI (`az`) with the Azure DevOps extension is required but not available on PATH.",
+      cause: error,
+    });
+  }
+
+  if (
+    lower.includes("extension azure-devops") ||
+    (lower.includes("azure-devops") && lower.includes("extension"))
+  ) {
+    return new AzureDevOpsCliError({
+      operation,
+      detail:
+        "Azure CLI (`az`) requires the `azure-devops` extension. Run `az extension add --name azure-devops` and retry.",
       cause: error,
     });
   }
@@ -405,6 +418,7 @@ export const make = Effect.fn("makeAzureDevOpsCli")(function* () {
           input.title,
           "--description",
           `@${input.bodyFile}`,
+          ...(input.draft ? ["--draft", "true"] : []),
         ],
       }).pipe(Effect.asVoid),
     getDefaultBranch: (input) =>

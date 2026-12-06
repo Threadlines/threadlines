@@ -52,6 +52,47 @@ export const discovery = {
   label: "Azure DevOps",
   executable: "az",
   versionArgs: ["--version"],
+  prerequisite: {
+    args: [
+      "extension",
+      "show",
+      "--name",
+      "azure-devops",
+      "--only-show-errors",
+      "--query",
+      "name",
+      "-o",
+      "tsv",
+    ],
+    evaluate: (input) => {
+      if (input.exitCode === 0 && input.stdout.trim().toLowerCase() === "azure-devops") {
+        return { status: "satisfied" };
+      }
+      const combined = SourceControlProviderDiscovery.combinedAuthOutput(input);
+      if (
+        input.exitCode !== 0 &&
+        (combined.length === 0 || /not installed|not found/iu.test(combined))
+      ) {
+        return {
+          status: "missing",
+          detail:
+            "Azure CLI is installed, but the `azure-devops` extension is missing. Run `az extension add --name azure-devops`.",
+          installHint:
+            "Install the Azure DevOps CLI extension with `az extension add --name azure-devops`.",
+        };
+      }
+      return {
+        status: "unknown",
+        detail:
+          SourceControlProviderDiscovery.firstSafeAuthLine(combined) ??
+          "Could not verify whether the `azure-devops` CLI extension is installed.",
+      };
+    },
+    unknownDetail: (cause) =>
+      cause instanceof Error && cause.message.trim().length > 0
+        ? `Could not verify the \`azure-devops\` CLI extension: ${cause.message.trim()}`
+        : "Could not verify whether the `azure-devops` CLI extension is installed.",
+  },
   authArgs: ["account", "show", "--query", "user.name", "-o", "tsv"],
   parseAuth: parseAzureAuth,
   installHint:
@@ -119,6 +160,7 @@ export const make = Effect.fn("makeAzureDevOpsSourceControlProvider")(function* 
           ...(input.target !== undefined ? { target: input.target } : {}),
           title: input.title,
           bodyFile: input.bodyFile,
+          ...(input.draft !== undefined ? { draft: input.draft } : {}),
         })
         .pipe(Effect.mapError((error) => providerError("createChangeRequest", error)));
     },

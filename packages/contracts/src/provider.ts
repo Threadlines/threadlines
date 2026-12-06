@@ -494,6 +494,13 @@ export const ProviderStartReviewInput = Schema.Struct({
   modelSelection: Schema.optional(ModelSelection),
   runtimeMode: Schema.optional(RuntimeMode),
   bootstrap: Schema.optional(ThreadBootstrapCreateThread),
+  /**
+   * Explicit opt-in from capable clients: when the selected provider does not
+   * support native `review/start`, run a read-only review turn instead and
+   * return `turnId: null` with `mode: "prompt"`. Omitted by older clients so
+   * they never receive a null `turnId`.
+   */
+  allowPromptFallback: Schema.optional(Schema.Boolean),
 });
 export type ProviderStartReviewInput = typeof ProviderStartReviewInput.Type;
 
@@ -528,12 +535,16 @@ export const ProviderTurnStartResult = Schema.Struct({
 });
 export type ProviderTurnStartResult = typeof ProviderTurnStartResult.Type;
 
+export const ProviderReviewExecutionMode = Schema.Literals(["native", "prompt"]);
+export type ProviderReviewExecutionMode = typeof ProviderReviewExecutionMode.Type;
+
 export const ProviderStartReviewResult = Schema.Struct({
   threadId: ThreadId,
-  turnId: TurnId,
+  turnId: Schema.NullOr(TurnId),
   resumeCursor: Schema.optional(Schema.Unknown),
   reviewThreadId: TrimmedNonEmptyString,
   delivery: ProviderReviewDelivery,
+  mode: Schema.optional(ProviderReviewExecutionMode),
 });
 export type ProviderStartReviewResult = typeof ProviderStartReviewResult.Type;
 

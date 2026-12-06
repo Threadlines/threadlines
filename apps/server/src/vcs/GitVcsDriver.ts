@@ -12,6 +12,8 @@ import { ChildProcessSpawner } from "effect/process";
 import {
   type CheckpointRef,
   GitCommandError,
+  type GitForceWithLeaseInput,
+  type GitInspectForcePushResult,
   type VcsError,
   VcsProcessExitError,
   type VcsSwitchRefInput,
@@ -54,6 +56,13 @@ import {
   type VcsPullInput,
   type VcsPullResult,
   type VcsRemoveWorktreeInput,
+  type VcsListWorktreeSnapshotsInput,
+  type VcsListWorktreeSnapshotsResult,
+  type VcsRestoreWorktreeSnapshotInput,
+  type VcsRestoreWorktreeSnapshotResult,
+  type VcsDeleteWorktreeSnapshotInput,
+  type VcsHandoffCheckoutInput,
+  type VcsHandoffCheckoutResult,
   type VcsStatusInput,
   type VcsStatusResult,
 } from "@threadlines/contracts";
@@ -113,6 +122,19 @@ export interface GitLocalStatusDetails {
 
 export interface GitStatusDetails extends GitLocalStatusDetails {
   hasUpstream: boolean;
+  /**
+   * Remote-tracking ref where pushes land once published (e.g. `fork/feat` in
+   * a triangular workflow, or `upstreamRef` otherwise). Null when unpublished.
+   */
+  pushRef?: string | null;
+  /** Remote name where pushes go (e.g. `branch.<name>.pushRemote` or `remote.pushDefault`). */
+  pushRemoteName?: string | null;
+  /** Commit SHA of `refs/remotes/${pushRef}` when that tracking ref exists locally. */
+  pushHeadSha?: string | null;
+  /** Commits ahead of `pushRef` when pushing to a distinct triangular remote. */
+  pushAheadCount?: number;
+  /** Commits behind `pushRef` when pushing to a distinct triangular remote. */
+  pushBehindCount?: number;
   aheadCount: number;
   behindCount: number;
   aheadOfDefaultCount: number;
@@ -126,6 +148,19 @@ export interface GitRemoteStatusDetails {
   hasUpstream: boolean;
   /** The commit the upstream branch is at; null without one. */
   upstreamHeadSha: string | null;
+  /**
+   * Remote-tracking ref where pushes land once published (e.g. `fork/feat` in
+   * a triangular workflow, or `upstreamRef` otherwise). Null when unpublished.
+   */
+  pushRef?: string | null;
+  /** Remote name where pushes go (e.g. `branch.<name>.pushRemote` or `remote.pushDefault`). */
+  pushRemoteName?: string | null;
+  /** Commit SHA of `refs/remotes/${pushRef}` when that tracking ref exists locally. */
+  pushHeadSha?: string | null;
+  /** Commits ahead of `pushRef` when pushing to a distinct triangular remote. */
+  pushAheadCount?: number;
+  /** Commits behind `pushRef` when pushing to a distinct triangular remote. */
+  pushBehindCount?: number;
   aheadCount: number;
   behindCount: number;
   aheadOfDefaultCount: number;
@@ -188,9 +223,32 @@ export interface GitCommitProgress {
   }) => Effect.Effect<void, never>;
 }
 
+export interface GitCommitExpectedCheckout {
+  readonly branch?: string | null;
+  readonly headSha?: string | null;
+  readonly treeSha?: string;
+}
+
 export interface GitCommitOptions {
   readonly timeoutMs?: number;
   readonly progress?: GitCommitProgress;
+  /**
+   * When non-empty, commits only these working-tree paths via a scratch index
+   * and synchronizes only the committed paths back into the real index so
+   * unrelated staged files and partial hunks stay untouched.
+   */
+  readonly filePaths?: readonly string[];
+  /** Bypass `pre-commit` and `commit-msg` hooks (`git commit --no-verify`). */
+  readonly noVerify?: boolean;
+  /** Verified atomically inside the commit mutation permit immediately before `git commit`. */
+  readonly expectedCheckout?: GitCommitExpectedCheckout;
+  /** Receives the exact prepared index tree SHA (`git write-tree`) right before `git commit` runs. */
+  readonly onPreparedTree?: (treeSha: string) => void;
+}
+
+export interface GitPushOptions {
+  readonly remoteName?: string | null;
+  readonly forceWithLease?: GitForceWithLeaseInput;
 }
 
 export interface GitPushResult {
@@ -303,8 +361,15 @@ export interface GitVcsDriverShape {
   readonly pushCurrentBranch: (
     cwd: string,
     fallbackBranch: string | null,
-    options?: { readonly remoteName?: string | null },
+    options?: GitPushOptions,
   ) => Effect.Effect<GitPushResult, GitCommandError>;
+  /**
+   * Inspects whether the current non-default branch is eligible for a safe
+   * `--force-with-lease` push against the live push destination. Read-only.
+   */
+  readonly inspectForcePush: (
+    cwd: string,
+  ) => Effect.Effect<GitInspectForcePushResult, GitCommandError>;
   readonly readRangeContext: (
     cwd: string,
     baseRef: string,
@@ -438,6 +503,18 @@ export interface GitVcsDriverShape {
     input: GitSetBranchUpstreamInput,
   ) => Effect.Effect<void, GitCommandError>;
   readonly removeWorktree: (input: VcsRemoveWorktreeInput) => Effect.Effect<void, GitCommandError>;
+  readonly listWorktreeSnapshots: (
+    input: VcsListWorktreeSnapshotsInput,
+  ) => Effect.Effect<VcsListWorktreeSnapshotsResult, GitCommandError>;
+  readonly restoreWorktreeSnapshot: (
+    input: VcsRestoreWorktreeSnapshotInput,
+  ) => Effect.Effect<VcsRestoreWorktreeSnapshotResult, GitCommandError>;
+  readonly deleteWorktreeSnapshot: (
+    input: VcsDeleteWorktreeSnapshotInput,
+  ) => Effect.Effect<void, GitCommandError>;
+  readonly handoffCheckout: (
+    input: VcsHandoffCheckoutInput,
+  ) => Effect.Effect<VcsHandoffCheckoutResult, GitCommandError>;
   readonly renameBranch: (
     input: GitRenameBranchInput,
   ) => Effect.Effect<GitRenameBranchResult, GitCommandError>;

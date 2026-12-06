@@ -30,6 +30,9 @@ import {
 import * as PullRequestProviderRegistryLayer from "./PullRequestProviderRegistry.ts";
 import * as PullRequestService from "./PullRequestService.ts";
 import * as PullRequestObservations from "./PullRequestObservations.ts";
+import * as PullRequestViewedFilesStore from "./PullRequestViewedFilesStore.ts";
+import * as NodeSqliteClient from "../persistence/NodeSqliteClient.ts";
+import { runMigrations } from "../persistence/Migrations.ts";
 
 const processOutput = (stdout: string): VcsProcess.VcsProcessOutput => ({
   exitCode: ChildProcessSpawner.ExitCode(0),
@@ -900,6 +903,7 @@ describe("PullRequestService pull request reads", () => {
 
       assert.deepStrictEqual(theirs.viewer, {
         canWrite: false,
+        writeAccess: "denied",
         canReview: true,
         canManage: false,
       });
@@ -914,8 +918,101 @@ describe("PullRequestService pull request reads", () => {
 
       // The author may close and rewrite their own pull request without any
       // rights over the repository it is aimed at.
-      assert.deepStrictEqual(mine.viewer, { canWrite: false, canReview: false, canManage: true });
+      assert.deepStrictEqual(mine.viewer, {
+        canWrite: false,
+        writeAccess: "denied",
+        canReview: false,
+        canManage: true,
+      });
     }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "carries explicit unknown write access without setting canWrite or viewerCanWrite to true",
+    () =>
+      Effect.gen(function* () {
+        onlyGitHubProject();
+        const provider: PullRequestProviderApi = {
+          ...stubProvider(GITHUB_PULL_REQUEST_CAPABILITIES),
+          listChangeRequests: () =>
+            Effect.succeed([
+              {
+                number: 1,
+                title: "Unknown write access PR",
+                url: "https://github.com/octocat/example-app/pull/1",
+                author: { login: "hubot", isBot: false, avatarUrl: null },
+                headBranch: "feature/unknown-access",
+                baseBranch: "main",
+                state: "open",
+                isDraft: false,
+                additions: 1,
+                deletions: 0,
+                createdAt: "2026-08-30T10:00:00.000Z",
+                updatedAt: "2026-08-31T10:00:00.000Z",
+                reviewRequestedLogins: [],
+                labels: [],
+              },
+            ]),
+          getChangeRequest: () =>
+            Effect.succeed({
+              number: 1,
+              title: "Unknown write access PR",
+              body: "Body",
+              url: "https://github.com/octocat/example-app/pull/1",
+              author: { login: "hubot", isBot: false, avatarUrl: null },
+              headBranch: "feature/unknown-access",
+              baseBranch: "main",
+              state: "open",
+              isDraft: false,
+              mergeability: "mergeable",
+              additions: 1,
+              deletions: 0,
+              changedFiles: 1,
+              createdAt: "2026-08-30T10:00:00.000Z",
+              updatedAt: "2026-08-31T10:00:00.000Z",
+              mergedAt: null,
+              closedAt: null,
+              reviewRequestedLogins: [],
+              reviewers: [],
+              labels: [],
+              checks: [],
+              baseComparison: "unknown",
+              behindBy: null,
+            }),
+          getRepositoryAccess: () =>
+            Effect.succeed({
+              writeAccess: "unknown",
+              mergeMethods: ["merge", "squash"],
+              defaultBranch: "main",
+            }),
+        };
+        const unknownAccessLayer = PullRequestService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(PullRequestProviderRegistry, fromProviders([provider])),
+              projectionsLayer,
+              PullRequestObservations.layer,
+            ),
+          ),
+        );
+
+        const [listed, detail] = yield* Effect.gen(function* () {
+          const service = yield* PullRequestService.PullRequestService;
+          return [
+            yield* service.list({ state: "open" }),
+            yield* service.detail(reference),
+          ] as const;
+        }).pipe(Effect.provide(unknownAccessLayer));
+
+        assert.equal(listed.entries[0]?.viewerCanWrite, undefined);
+        assert.equal(listed.entries[0]?.viewerWriteAccess, "unknown");
+        assert.deepStrictEqual(detail.viewer, {
+          canWrite: false,
+          writeAccess: "unknown",
+          canReview: true,
+          canManage: false,
+        });
+      }),
   );
 
   it.effect("reads again past a cached read of another commit than the one pushed", () =>
@@ -1350,5 +1447,824 @@ describe("PullRequestService capabilities", () => {
         }),
       ),
     ),
+  );
+});
+
+describe("PullRequestService viewed files", () => {
+  const samplePatchV1 = [
+    "diff --git a/src/app.ts b/src/app.ts",
+    "index 1111111..2222222 100644",
+    "--- a/src/app.ts",
+    "+++ b/src/app.ts",
+    "@@ -1 +1,2 @@",
+    " const a = 1;",
+    "+const b = 2;",
+    "",
+  ].join("\n");
+
+  const samplePatchV2 = [
+    "diff --git a/src/app.ts b/src/app.ts",
+    "index 1111111..3333333 100644",
+    "--- a/src/app.ts",
+    "+++ b/src/app.ts",
+    "@@ -1 +1,2 @@",
+    " const a = 1;",
+    "+const b = 3;",
+    "",
+  ].join("\n");
+
+  it.effect(
+    "overlays GitHub viewed state and updates it in place without re-fetching the diff",
+    () =>
+      Effect.gen(function* () {
+        onlyGitHubProject();
+        let diffCalls = 0;
+        let viewedReads = 0;
+        mockExecute.mockImplementation((input) => {
+          if (input.args[0] === "pr" && input.args[1] === "diff") {
+            diffCalls += 1;
+            return Effect.succeed(processOutput(samplePatchV1));
+          }
+          const body = JSON.parse(input.stdin ?? "{}") as { query?: string };
+          if (body.query?.includes("viewerViewedState")) {
+            viewedReads += 1;
+            return Effect.succeed(
+              processOutput(
+                JSON.stringify({
+                  data: {
+                    repository: {
+                      pullRequest: {
+                        id: "PR_node_1",
+                        files: {
+                          nodes: [{ path: "src/app.ts", viewerViewedState: "UNVIEWED" }],
+                          pageInfo: { hasNextPage: false, endCursor: null },
+                        },
+                      },
+                    },
+                  },
+                }),
+              ),
+            );
+          }
+          if (body.query?.includes("markFileAsViewed")) {
+            return Effect.succeed(
+              processOutput(
+                JSON.stringify({
+                  data: { markFileAsViewed: { pullRequest: { id: "PR_node_1" } } },
+                }),
+              ),
+            );
+          }
+          return Effect.succeed(processOutput("{}"));
+        });
+
+        const service = yield* PullRequestService.PullRequestService;
+        const firstDiff = yield* service.diff(pullRequestReference);
+        assert.equal(firstDiff.viewedStateSource, "host");
+        assert.equal(firstDiff.viewedFiles?.[0]?.path, "src/app.ts");
+        assert.equal(firstDiff.viewedFiles?.[0]?.state, "unviewed");
+
+        const updated = yield* service.setFileViewed({
+          ...pullRequestReference,
+          path: "src/app.ts",
+          viewed: true,
+        });
+        assert.deepStrictEqual(updated, {
+          path: "src/app.ts",
+          state: "viewed",
+          source: "host",
+        });
+
+        const secondDiff = yield* service.diff(pullRequestReference);
+        assert.equal(secondDiff.viewedFiles?.[0]?.state, "viewed");
+        assert.equal(diffCalls, 1);
+        assert.equal(viewedReads, 1);
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "persists non-GitHub viewed files in SQLite, transitions changed files to dismissed, and isolates repos sharing a PR number",
+    () =>
+      Effect.gen(function* () {
+        yield* runMigrations();
+        let currentPatch = samplePatchV1;
+        const gitlabProvider: PullRequestProviderApi = {
+          ...stubProvider(GITHUB_PULL_REQUEST_CAPABILITIES),
+          kind: "gitlab",
+          getDiff: () => Effect.succeed({ patch: currentPatch, truncated: false }),
+        };
+        const projectOne = project({
+          id: "gl-1",
+          title: "Repo One",
+          provider: "gitlab",
+          repository: "group/repo-one",
+        });
+        const projectTwo = project({
+          id: "gl-2",
+          title: "Repo Two",
+          provider: "gitlab",
+          repository: "group/repo-two",
+        });
+        mockGetShellSnapshot.mockImplementation(() =>
+          Effect.succeed({
+            snapshotSequence: 1,
+            projects: [projectOne, projectTwo],
+            threads: [],
+            updatedAt: "2026-08-31T10:00:00.000Z",
+          }),
+        );
+
+        const sqliteLayer = PullRequestService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(PullRequestProviderRegistry, fromProviders([gitlabProvider])),
+              projectionsLayer,
+              PullRequestObservations.layer,
+              PullRequestViewedFilesStore.layer,
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* PullRequestService.PullRequestService;
+          const refOne = { projectId: projectOne.id, repository: "group/repo-one", number: 42 };
+          const refTwo = { projectId: projectTwo.id, repository: "group/repo-two", number: 42 };
+
+          const initial = yield* service.diff(refOne);
+          assert.equal(initial.viewedStateSource, "local");
+          assert.equal(initial.viewedFiles?.[0]?.state, "unviewed");
+          const digestV1 = initial.viewedFiles?.[0]?.digest;
+          if (!digestV1) {
+            return assert.fail("expected non-null diff digest");
+          }
+
+          yield* service.setFileViewed({
+            ...refOne,
+            path: "src/app.ts",
+            viewed: true,
+            fileDigest: digestV1,
+          });
+
+          const viewed = yield* service.diff(refOne);
+          assert.equal(viewed.viewedFiles?.[0]?.state, "viewed");
+
+          // Same PR number on a different repository must remain unviewed.
+          const otherRepo = yield* service.diff(refTwo);
+          assert.equal(otherRepo.viewedFiles?.[0]?.state, "unviewed");
+
+          // When the file changes in a later push, the stored digest no longer
+          // matches and the file transitions to "dismissed".
+          currentPatch = samplePatchV2;
+          const afterPush = yield* service.diff({ ...refOne, force: true });
+          assert.equal(afterPush.viewedFiles?.[0]?.state, "dismissed");
+        }).pipe(Effect.provide(sqliteLayer));
+      }).pipe(Effect.provide(NodeSqliteClient.layerMemory())),
+  );
+
+  it.effect(
+    "isolates identical owner/repo#number across github.com and GHES for listing, authored search, write access, and host mismatch checks",
+    () =>
+      Effect.gen(function* () {
+        const cloudProject: OrchestrationProjectShell = {
+          id: ProjectId.make("gh-cloud"),
+          kind: "workspace",
+          title: "Cloud App",
+          workspaceRoot: "/workspaces/cloud-app",
+          repositoryIdentity: {
+            canonicalKey: "github.com/acme/app",
+            locator: {
+              source: "git-remote",
+              remoteName: "origin",
+              remoteUrl: "https://github.com/acme/app.git",
+            },
+            displayName: "acme/app",
+            provider: "github",
+            host: "github.com",
+            owner: "acme",
+            name: "app",
+          },
+          defaultModelSelection: null,
+          scripts: [],
+          createdAt: "2026-08-01T00:00:00.000Z",
+          updatedAt: "2026-08-01T00:00:00.000Z",
+        };
+        const enterpriseProject: OrchestrationProjectShell = {
+          ...cloudProject,
+          id: ProjectId.make("gh-enterprise"),
+          title: "Enterprise App",
+          workspaceRoot: "/workspaces/enterprise-app",
+          repositoryIdentity: {
+            canonicalKey: "github.acme.internal/acme/app",
+            locator: {
+              source: "git-remote",
+              remoteName: "origin",
+              remoteUrl: "https://github.acme.internal/acme/app.git",
+            },
+            displayName: "acme/app",
+            provider: "github",
+            host: "github.acme.internal",
+            owner: "acme",
+            name: "app",
+          },
+        };
+
+        let activeProjects: ReadonlyArray<OrchestrationProjectShell> = [
+          cloudProject,
+          enterpriseProject,
+        ];
+        mockGetShellSnapshot.mockImplementation(() =>
+          Effect.succeed({
+            snapshotSequence: 1,
+            projects: activeProjects,
+            threads: [],
+            updatedAt: "2026-08-31T10:00:00.000Z",
+          }),
+        );
+
+        const authoredHosts: string[] = [];
+        const provider: PullRequestProviderApi = {
+          ...stubProvider(GITHUB_PULL_REQUEST_CAPABILITIES),
+          kind: "github",
+          getViewer: (input) =>
+            Effect.succeed(input.host === "github.acme.internal" ? "corp-user" : "oss-user"),
+          getRepositoryAccess: (input) =>
+            Effect.succeed({
+              writeAccess: input.host === "github.acme.internal" ? "allowed" : "denied",
+              mergeMethods: ["squash"],
+              defaultBranch: "main",
+            }),
+          listChangeRequests: (input) =>
+            Effect.succeed([
+              {
+                number: 42,
+                title:
+                  input.host === "github.acme.internal" ? "Enterprise feature" : "Cloud feature",
+                url: `https://${input.host}/acme/app/pull/42`,
+                author: {
+                  login: input.host === "github.acme.internal" ? "corp-user" : "someone-else",
+                  avatarUrl: null,
+                  isBot: false,
+                },
+                headBranch: "feat/42",
+                baseBranch: "main",
+                state: "open",
+                isDraft: false,
+                additions: 1,
+                deletions: 0,
+                createdAt: "2026-08-30T10:00:00Z",
+                updatedAt: "2026-08-31T10:00:00Z",
+                reviewRequestedLogins: [],
+                labels: [],
+              },
+            ]),
+          listAuthoredChangeRequests: (input) => {
+            authoredHosts.push(input.host ?? "github.com");
+            return Effect.succeed([
+              {
+                repository: "other/repo",
+                number: 9,
+                title: `Authored on ${input.host}`,
+                url: `https://${input.host}/other/repo/pull/9`,
+                author: { login: input.viewer, avatarUrl: null, isBot: false },
+                headBranch: "feat/authored",
+                baseBranch: "main",
+                state: "open",
+                isDraft: false,
+                additions: 2,
+                deletions: 0,
+                createdAt: "2026-08-30T10:00:00Z",
+                updatedAt: "2026-08-31T10:00:00Z",
+                reviewRequestedLogins: [],
+                labels: [],
+                viewerCanWrite: input.host === "github.acme.internal",
+              },
+            ]);
+          },
+          getChangeRequest: (input) =>
+            Effect.succeed({
+              number: input.number,
+              title: `Detail on ${input.host}`,
+              body: "",
+              url: `https://${input.host}/${input.repository}/pull/${input.number}`,
+              author: { login: "corp-user", avatarUrl: null, isBot: false },
+              headBranch: "feat/42",
+              baseBranch: "main",
+              state: "open",
+              isDraft: false,
+              additions: 1,
+              deletions: 0,
+              changedFiles: 1,
+              mergeability: "mergeable",
+              createdAt: "2026-08-30T10:00:00Z",
+              updatedAt: "2026-08-31T10:00:00Z",
+              mergedAt: null,
+              closedAt: null,
+              reviewers: [],
+              labels: [],
+              checks: [],
+              reviewRequestedLogins: [],
+              baseComparison: "up-to-date",
+              behindBy: 0,
+            }),
+        };
+
+        const customLayer = PullRequestService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(PullRequestProviderRegistry, fromProviders([provider])),
+              projectionsLayer,
+              PullRequestObservations.layer,
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* PullRequestService.PullRequestService;
+          const listed = yield* service.list({ state: "open" });
+
+          assert.deepStrictEqual(authoredHosts.toSorted(), ["github.acme.internal", "github.com"]);
+          assert.equal(listed.entries.length, 4);
+
+          const cloudEntry = listed.entries.find(
+            (entry) => entry.host === "github.com" && entry.origin === "workspace",
+          );
+          const enterpriseEntry = listed.entries.find(
+            (entry) => entry.host === "github.acme.internal" && entry.origin === "workspace",
+          );
+          assert.equal(cloudEntry?.viewerCanWrite, false);
+          assert.equal(cloudEntry?.viewerIsAuthor, false);
+          assert.equal(enterpriseEntry?.viewerCanWrite, true);
+          assert.equal(enterpriseEntry?.viewerIsAuthor, true);
+
+          const detail = yield* service.detail({
+            projectId: enterpriseProject.id,
+            host: "github.acme.internal",
+            repository: "acme/app",
+            number: 42,
+          });
+          assert.equal(detail.host, "github.acme.internal");
+          assert.equal(detail.title, "Detail on github.acme.internal");
+
+          // If the project's remote switches hosts, a stale ref carrying the old host is rejected.
+          const movedError = yield* service
+            .detail({
+              projectId: enterpriseProject.id,
+              host: "github.com",
+              repository: "acme/app",
+              number: 42,
+            })
+            .pipe(Effect.flip);
+          assert.match(movedError.detail, /different host/i);
+
+          // Changing activeProjects simulates the checkout remote changing host; caches must stay isolated.
+          activeProjects = [
+            {
+              ...enterpriseProject,
+              repositoryIdentity: {
+                ...enterpriseProject.repositoryIdentity!,
+                canonicalKey: "github.com/acme/app",
+                host: "github.com",
+              },
+            },
+          ];
+          const movedDetail = yield* service.detail({
+            projectId: enterpriseProject.id,
+            host: "github.com",
+            repository: "acme/app",
+            number: 42,
+          });
+          assert.equal(movedDetail.host, "github.com");
+          assert.equal(movedDetail.title, "Detail on github.com");
+        }).pipe(Effect.provide(customLayer));
+      }),
+  );
+
+  it.effect(
+    "qualifies Azure DevOps repositories, normalizes legacy bare refs, and rejects stale org/project writes",
+    () =>
+      Effect.gen(function* () {
+        const orgA: OrchestrationProjectShell = {
+          id: ProjectId.make("ado-a"),
+          kind: "workspace",
+          title: "Tools A",
+          workspaceRoot: "/workspaces/tools-a",
+          repositoryIdentity: {
+            canonicalKey: "dev.azure.com/orga/proj1/_git/tools",
+            locator: {
+              source: "git-remote",
+              remoteName: "origin",
+              remoteUrl: "https://dev.azure.com/orgA/proj1/_git/tools",
+            },
+            displayName: "orgA/proj1/_git/tools",
+            provider: "azure-devops",
+            host: "dev.azure.com",
+            owner: "orgA",
+            name: "tools",
+          },
+          defaultModelSelection: null,
+          scripts: [],
+          createdAt: "2026-08-01T00:00:00.000Z",
+          updatedAt: "2026-08-01T00:00:00.000Z",
+        };
+        const orgB: OrchestrationProjectShell = {
+          ...orgA,
+          id: ProjectId.make("ado-b"),
+          title: "Tools B",
+          workspaceRoot: "/workspaces/tools-b",
+          repositoryIdentity: {
+            canonicalKey: "dev.azure.com/orgb/proj2/_git/tools",
+            locator: {
+              source: "git-remote",
+              remoteName: "origin",
+              remoteUrl: "https://dev.azure.com/orgB/proj2/_git/tools",
+            },
+            displayName: "orgB/proj2/_git/tools",
+            provider: "azure-devops",
+            host: "dev.azure.com",
+            owner: "orgB",
+            name: "tools",
+          },
+        };
+        mockGetShellSnapshot.mockImplementation(() =>
+          Effect.succeed({
+            snapshotSequence: 1,
+            projects: [orgA, orgB],
+            threads: [],
+            updatedAt: "2026-08-31T10:00:00.000Z",
+          }),
+        );
+
+        const seenDetailRepos: string[] = [];
+        const adoProvider: PullRequestProviderApi = {
+          ...stubProvider(GITHUB_PULL_REQUEST_CAPABILITIES),
+          kind: "azure-devops",
+          getRepositoryAccess: () =>
+            Effect.succeed({
+              writeAccess: "unknown",
+              mergeMethods: ["merge", "squash"],
+              defaultBranch: "main",
+            }),
+          listChangeRequests: (input) =>
+            Effect.succeed([
+              {
+                number: 7,
+                title: `PR in ${input.repository}`,
+                url: `https://dev.azure.com/${input.repository.replace(/\/([^/]+)$/, "/_git/$1")}/pullrequest/7`,
+                author: { login: "alice", avatarUrl: null, isBot: false },
+                headBranch: "feat/7",
+                baseBranch: "main",
+                state: "open",
+                isDraft: false,
+                additions: 0,
+                deletions: 0,
+                createdAt: "2026-08-30T10:00:00Z",
+                updatedAt: "2026-08-31T10:00:00Z",
+                reviewRequestedLogins: [],
+                labels: [],
+              },
+            ]),
+          getChangeRequest: (input) => {
+            seenDetailRepos.push(input.repository);
+            return Effect.succeed({
+              number: input.number,
+              title: `Detail for ${input.repository}`,
+              body: "",
+              url: `https://dev.azure.com/${input.repository.replace(/\/([^/]+)$/, "/_git/$1")}/pullrequest/${input.number}`,
+              author: { login: "alice", avatarUrl: null, isBot: false },
+              headBranch: "feat/7",
+              baseBranch: "main",
+              state: "open",
+              isDraft: false,
+              additions: 0,
+              deletions: 0,
+              changedFiles: 0,
+              mergeability: "mergeable",
+              createdAt: "2026-08-30T10:00:00Z",
+              updatedAt: "2026-08-31T10:00:00Z",
+              mergedAt: null,
+              closedAt: null,
+              reviewers: [],
+              labels: [],
+              checks: [],
+              reviewRequestedLogins: [],
+              baseComparison: "unknown",
+              behindBy: null,
+            });
+          },
+        };
+
+        const customLayer = PullRequestService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(PullRequestProviderRegistry, fromProviders([adoProvider])),
+              projectionsLayer,
+              PullRequestObservations.layer,
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* PullRequestService.PullRequestService;
+          const listed = yield* service.list({ state: "open" });
+          assert.deepStrictEqual(listed.entries.map((entry) => entry.repository).toSorted(), [
+            "orgA/proj1/tools",
+            "orgB/proj2/tools",
+          ]);
+
+          // Legacy client sending bare `tools` is normalized to `orgA/proj1/tools`.
+          const legacyDetail = yield* service.detail({
+            projectId: orgA.id,
+            repository: "tools",
+            number: 7,
+          });
+          assert.equal(legacyDetail.repository, "orgA/proj1/tools");
+          assert.deepStrictEqual(seenDetailRepos, ["orgA/proj1/tools"]);
+
+          // Stale qualified ref from orgA cannot touch orgB's project.
+          const mismatch = yield* service
+            .detail({
+              projectId: orgB.id,
+              host: "dev.azure.com",
+              repository: "orgA/proj1/tools",
+              number: 7,
+            })
+            .pipe(Effect.flip);
+          assert.match(mismatch.detail, /different Azure DevOps repository/i);
+        }).pipe(Effect.provide(customLayer));
+      }),
+  );
+
+  it.effect("keeps distinct HTTPS ports on the same hostname separate when listing projects", () =>
+    Effect.gen(function* () {
+      const defaultPort: OrchestrationProjectShell = {
+        id: ProjectId.make("ghes-443"),
+        kind: "workspace",
+        title: "GHES 443",
+        workspaceRoot: "/workspaces/ghes-443",
+        repositoryIdentity: {
+          canonicalKey: "git.corp.internal/acme/app",
+          locator: {
+            source: "git-remote",
+            remoteName: "origin",
+            remoteUrl: "https://git.corp.internal/acme/app.git",
+          },
+          displayName: "acme/app",
+          provider: "github",
+          host: "git.corp.internal",
+          owner: "acme",
+          name: "app",
+        },
+        defaultModelSelection: null,
+        scripts: [],
+        createdAt: "2026-08-01T00:00:00.000Z",
+        updatedAt: "2026-08-01T00:00:00.000Z",
+      };
+      const customPort: OrchestrationProjectShell = {
+        ...defaultPort,
+        id: ProjectId.make("ghes-8443"),
+        title: "GHES 8443",
+        workspaceRoot: "/workspaces/ghes-8443",
+        repositoryIdentity: {
+          ...defaultPort.repositoryIdentity!,
+          host: "git.corp.internal:8443",
+          locator: {
+            source: "git-remote",
+            remoteName: "origin",
+            remoteUrl: "https://git.corp.internal:8443/acme/app.git",
+          },
+        },
+      };
+      mockGetShellSnapshot.mockImplementation(() =>
+        Effect.succeed({
+          snapshotSequence: 1,
+          projects: [defaultPort, customPort],
+          threads: [],
+          updatedAt: "2026-08-31T10:00:00.000Z",
+        }),
+      );
+
+      const provider: PullRequestProviderApi = {
+        ...stubProvider(GITHUB_PULL_REQUEST_CAPABILITIES),
+        kind: "github",
+        getViewer: () => Effect.succeed("will"),
+        getRepositoryAccess: () =>
+          Effect.succeed({
+            writeAccess: "allowed",
+            mergeMethods: ["squash"],
+            defaultBranch: "main",
+          }),
+        listChangeRequests: (input) =>
+          Effect.succeed([
+            {
+              number: 1,
+              title: `PR on ${input.host}`,
+              url: `https://${input.host}/acme/app/pull/1`,
+              author: { login: "will", avatarUrl: null, isBot: false },
+              headBranch: "feat/port",
+              baseBranch: "main",
+              state: "open",
+              isDraft: false,
+              additions: 1,
+              deletions: 0,
+              createdAt: "2026-08-30T10:00:00Z",
+              updatedAt: "2026-08-31T10:00:00Z",
+              reviewRequestedLogins: [],
+              labels: [],
+            },
+          ]),
+      };
+
+      const customLayer = PullRequestService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.succeed(PullRequestProviderRegistry, {
+              get: (kind) => (kind === "github" ? provider : null),
+            }),
+            projectionsLayer,
+            PullRequestObservations.layer,
+          ),
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        const service = yield* PullRequestService.PullRequestService;
+        const listed = yield* service.list({ state: "open", includeAuthored: false });
+        assert.deepStrictEqual(listed.entries.map((entry) => entry.host).toSorted(), [
+          "git.corp.internal",
+          "git.corp.internal:8443",
+        ]);
+      }).pipe(Effect.provide(customLayer));
+    }),
+  );
+
+  it.effect(
+    "discards in-flight lookup and host viewed-file writes started before invalidateAuthCaches",
+    () =>
+      Effect.gen(function* () {
+        const oldLookupStarted = yield* Deferred.make<void>();
+        const releaseOldLookup = yield* Deferred.make<void>();
+        const oldViewedStarted = yield* Deferred.make<void>();
+        const releaseOldViewed = yield* Deferred.make<void>();
+        let account = "alice";
+        let lookupCalls = 0;
+        let viewedCalls = 0;
+        const projectId = ProjectId.make("auth-switch-project");
+        mockGetShellSnapshot.mockImplementation(() =>
+          Effect.succeed({
+            snapshotSequence: 1,
+            projects: [
+              project({
+                id: projectId,
+                title: "Private repo",
+                provider: "github",
+                repository: "acme/repo",
+              }),
+            ],
+            threads: [],
+            updatedAt: "2026-08-31T10:00:00.000Z",
+          }),
+        );
+
+        const provider: PullRequestProviderApi = {
+          ...stubProvider(GITHUB_PULL_REQUEST_CAPABILITIES),
+          kind: "github",
+          lookupChangeRequests: () =>
+            Effect.gen(function* () {
+              lookupCalls += 1;
+              const callAccount = account;
+              if (lookupCalls === 1) {
+                yield* Deferred.succeed(oldLookupStarted, undefined);
+                yield* Deferred.await(releaseOldLookup);
+              }
+              return {
+                numbers: new Map([
+                  [
+                    42,
+                    {
+                      number: 42,
+                      title: `PR seen by ${callAccount}`,
+                      url: "https://github.com/acme/repo/pull/42",
+                      author: { login: callAccount, avatarUrl: null, isBot: false },
+                      headBranch: "feat/private",
+                      baseBranch: "main",
+                      state: "merged" as const,
+                      isDraft: false,
+                      additions: 1,
+                      deletions: 0,
+                      createdAt: "2026-08-30T10:00:00Z",
+                      updatedAt: "2026-08-31T10:00:00Z",
+                      settledAt: "2026-08-31T10:00:00Z",
+                      reviewRequestedLogins: [],
+                      labels: [],
+                    },
+                  ],
+                ]),
+                branches: new Map(),
+              };
+            }),
+          getDiff: () =>
+            Effect.succeed({
+              patch: "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-old\n+new\n",
+              truncated: false,
+            }),
+          getViewedFiles: () =>
+            Effect.gen(function* () {
+              viewedCalls += 1;
+              const callAccount = account;
+              if (viewedCalls === 1) {
+                yield* Deferred.succeed(oldViewedStarted, undefined);
+                yield* Deferred.await(releaseOldViewed);
+              }
+              return {
+                files: new Map<string, "viewed" | "unviewed">([
+                  ["a.ts", callAccount === "alice" ? "viewed" : "unviewed"],
+                ]),
+                complete: true,
+              };
+            }),
+        };
+
+        const observationsLayer = PullRequestObservations.layer;
+        const customLayer = Layer.mergeAll(
+          PullRequestService.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.succeed(PullRequestProviderRegistry, {
+                  get: (kind) => (kind === "github" ? provider : null),
+                }),
+                projectionsLayer,
+                observationsLayer,
+              ),
+            ),
+          ),
+          observationsLayer,
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* PullRequestService.PullRequestService;
+          const observations = yield* PullRequestObservations.PullRequestObservations;
+
+          // Hold both an old-account lookup and viewed-files diff open across an account switch.
+          const oldLookupFiber = yield* service
+            .lookup({
+              projectId,
+              repository: "acme/repo",
+              items: [{ number: 42 }],
+            })
+            .pipe(Effect.forkChild);
+          const oldDiffFiber = yield* service
+            .diff({
+              projectId,
+              repository: "acme/repo",
+              number: 42,
+            })
+            .pipe(Effect.forkChild);
+
+          yield* Deferred.await(oldLookupStarted);
+          yield* Deferred.await(oldViewedStarted);
+
+          // Account switches while both old reads are still in flight.
+          account = "bob";
+          yield* service.invalidateAuthCaches!;
+
+          // Release the old-account reads; their late results must NOT repopulate caches or observations.
+          yield* Deferred.succeed(releaseOldLookup, undefined);
+          yield* Deferred.succeed(releaseOldViewed, undefined);
+          yield* Fiber.join(oldLookupFiber);
+          yield* Fiber.join(oldDiffFiber);
+
+          const knownAfterOldSettled = yield* observations.known({
+            repositoryKey: "github.com/acme/repo",
+            branch: "feat/private",
+            urls: ["https://github.com/acme/repo/pull/42"],
+          });
+          assert.deepStrictEqual(knownAfterOldSettled, []);
+
+          // New-account reads hit the provider fresh and never receive alice's cached data.
+          const freshLookup = yield* service.lookup({
+            projectId,
+            repository: "acme/repo",
+            items: [{ number: 42 }],
+          });
+          const freshDiff = yield* service.diff({
+            projectId,
+            repository: "acme/repo",
+            number: 42,
+          });
+
+          assert.strictEqual(lookupCalls, 2);
+          assert.strictEqual(viewedCalls, 2);
+          assert.strictEqual(freshLookup.answers[0]?.pullRequest?.title, "PR seen by bob");
+          assert.strictEqual(freshDiff.viewedFiles?.[0]?.state, "unviewed");
+
+          const knownAfterFresh = yield* observations.known({
+            repositoryKey: "github.com/acme/repo",
+            branch: "feat/private",
+            urls: ["https://github.com/acme/repo/pull/42"],
+          });
+          assert.strictEqual(knownAfterFresh.length, 1);
+          assert.strictEqual(knownAfterFresh[0]?.title, "PR seen by bob");
+        }).pipe(Effect.provide(customLayer));
+      }),
   );
 });

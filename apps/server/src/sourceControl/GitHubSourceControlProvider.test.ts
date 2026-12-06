@@ -261,11 +261,88 @@ it.effect("scopes GitHub PR creation to the detected repository context", () =>
 
     assert.deepStrictEqual(createInput, {
       cwd: "/repo",
+      host: "github.com",
       repository: "Threadlines/threadlines",
       baseBranch: "main",
       headSelector: "source-control-panel",
       title: "Provider PR",
       bodyFile: "/tmp/body.md",
+    });
+  }),
+);
+
+it.effect("passes host-qualified --repo and bare API repository for GHES contexts", () =>
+  Effect.gen(function* () {
+    let createInput: Parameters<GitHubCli.GitHubCliShape["createPullRequest"]>[0] | null = null;
+    let defaultBranchInput: Parameters<GitHubCli.GitHubCliShape["getDefaultBranch"]>[0] | null =
+      null;
+    let cloneUrlsInput: Parameters<GitHubCli.GitHubCliShape["getRepositoryCloneUrls"]>[0] | null =
+      null;
+    const provider = yield* makeProvider({
+      createPullRequest: (input) => {
+        createInput = input;
+        return Effect.void;
+      },
+      getDefaultBranch: (input) => {
+        defaultBranchInput = input;
+        return Effect.succeed("main");
+      },
+      getRepositoryCloneUrls: (input) => {
+        cloneUrlsInput = input;
+        return Effect.succeed({
+          nameWithOwner: "fork-owner/App",
+          url: "https://git.corp.internal/fork-owner/App.git",
+          sshUrl: "git@git.corp.internal:fork-owner/App.git",
+        });
+      },
+    });
+
+    const context = {
+      provider: {
+        kind: "github" as const,
+        name: "GitHub Self-Hosted",
+        baseUrl: "https://git.corp.internal",
+      },
+      remoteName: "origin",
+      remoteUrl: "ssh://git@git.corp.internal:2222/Acme/App.git",
+    };
+
+    yield* provider.createChangeRequest({
+      cwd: "/repo",
+      context,
+      baseRefName: "main",
+      headSelector: "feature/ghes",
+      title: "Enterprise PR",
+      bodyFile: "/tmp/body.md",
+    });
+    yield* provider.getDefaultBranch({
+      cwd: "/repo",
+      context,
+    });
+    yield* provider.getRepositoryCloneUrls({
+      cwd: "/repo",
+      context,
+      repository: "fork-owner/App",
+    });
+
+    assert.deepStrictEqual(createInput, {
+      cwd: "/repo",
+      host: "git.corp.internal",
+      repository: "git.corp.internal/Acme/App",
+      baseBranch: "main",
+      headSelector: "feature/ghes",
+      title: "Enterprise PR",
+      bodyFile: "/tmp/body.md",
+    });
+    assert.deepStrictEqual(defaultBranchInput, {
+      cwd: "/repo",
+      host: "git.corp.internal",
+      repository: "Acme/App",
+    });
+    assert.deepStrictEqual(cloneUrlsInput, {
+      cwd: "/repo",
+      host: "git.corp.internal",
+      repository: "git.corp.internal/fork-owner/App",
     });
   }),
 );
@@ -437,3 +514,72 @@ it.effect("samples merged pull requests written by people, newest first", () =>
     ]);
   }),
 );
+
+it("populates multi-host GitHub accounts and env token source in discovery auth", () => {
+  const auth = GitHubSourceControlProvider.discovery.parseAuth({
+    exitCode: ChildProcessSpawner.ExitCode(0),
+    stdout: JSON.stringify({
+      hosts: {
+        "github.acme.internal": [
+          {
+            state: "success",
+            active: true,
+            host: "github.acme.internal",
+            login: "corp-user",
+            gitProtocol: "ssh",
+            tokenSource: "keyring",
+          },
+        ],
+        "github.com": [
+          {
+            state: "success",
+            active: true,
+            host: "github.com",
+            login: "cloud-user",
+            gitProtocol: "https",
+            tokenSource: "GH_TOKEN",
+          },
+        ],
+      },
+    }),
+    stderr: "",
+  });
+
+  assert.strictEqual(auth.status, "authenticated");
+  assert.deepStrictEqual(auth.accounts, [
+    {
+      host: "github.com",
+      account: Option.some("cloud-user"),
+      status: "authenticated",
+      active: true,
+      preferredProtocol: "https",
+      source: "env",
+      detail: Option.none(),
+    },
+    {
+      host: "github.acme.internal",
+      account: Option.some("corp-user"),
+      status: "authenticated",
+      active: true,
+      preferredProtocol: "ssh",
+      source: "cli",
+      detail: Option.none(),
+    },
+  ]);
+});
+
+it("reports unknown with a fixed diagnostic when GitHub auth status output is truncated", () => {
+  const auth = GitHubSourceControlProvider.discovery.parseAuth({
+    exitCode: ChildProcessSpawner.ExitCode(0),
+    stdout: `{"hosts":{"github.com":[{"login":"partial`,
+    stderr: "",
+    stdoutTruncated: true,
+  });
+
+  assert.strictEqual(auth.status, "unknown");
+  assert.strictEqual(
+    Option.getOrNull(auth.detail),
+    "GitHub CLI auth status output was too large to parse completely.",
+  );
+  assert.strictEqual(auth.accounts, undefined);
+});

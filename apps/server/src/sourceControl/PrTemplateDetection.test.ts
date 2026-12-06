@@ -4,7 +4,11 @@ import * as Effect from "effect/Effect";
 import { ChildProcessSpawner } from "effect/process";
 
 import type { ExecuteGitResult } from "../vcs/GitVcsDriver.ts";
-import { detectPrTemplate, type ExecuteGitCommand } from "./PrTemplateDetection.ts";
+import {
+  detectPrTemplate,
+  listPrTemplates,
+  type ExecuteGitCommand,
+} from "./PrTemplateDetection.ts";
 
 const CWD = "/repo";
 const TREEISH = "main";
@@ -191,5 +195,164 @@ it.effect("applies no template when git fails", () =>
     });
 
     assert.equal(template, null);
+  }),
+);
+
+it.effect("lists GitLab merge request templates and marks Default.md as default", () =>
+  Effect.gen(function* () {
+    const executeGit = makeExecuteGit({
+      entries: [
+        {
+          path: ".gitlab/merge_request_templates/Bug.md",
+          objectId: objectId("1"),
+          content: "## Bug fix",
+        },
+        {
+          path: ".gitlab/merge_request_templates/Default.md",
+          objectId: objectId("2"),
+          content: "## Standard MR",
+        },
+        // Nested files under merge_request_templates are ignored.
+        {
+          path: ".gitlab/merge_request_templates/nested/ignored.md",
+          objectId: objectId("3"),
+          content: "## Ignored",
+        },
+      ],
+    });
+
+    const templates = yield* listPrTemplates({
+      cwd: CWD,
+      treeish: TREEISH,
+      providerKind: "gitlab",
+      executeGit,
+    });
+    assert.deepStrictEqual(
+      templates.map((entry) => ({
+        path: entry.path,
+        name: entry.name,
+        isDefault: entry.isDefault,
+      })),
+      [
+        {
+          path: ".gitlab/merge_request_templates/Default.md",
+          name: "Default",
+          isDefault: true,
+        },
+        {
+          path: ".gitlab/merge_request_templates/Bug.md",
+          name: "Bug",
+          isDefault: false,
+        },
+      ],
+    );
+
+    const detected = yield* detectPrTemplate({
+      cwd: CWD,
+      treeish: TREEISH,
+      providerKind: "gitlab",
+      executeGit,
+    });
+    assert.equal(detected, "## Standard MR");
+  }),
+);
+
+it.effect("discovers Azure DevOps single and variant pull request templates", () =>
+  Effect.gen(function* () {
+    const executeGit = makeExecuteGit({
+      entries: [
+        {
+          path: ".azuredevops/pull_request_template.md",
+          objectId: objectId("a"),
+          content: "## Azure Default",
+        },
+        {
+          path: ".vsts/pull_request_template/release.md",
+          objectId: objectId("b"),
+          content: "## Release Checklist",
+        },
+      ],
+    });
+
+    const templates = yield* listPrTemplates({
+      cwd: CWD,
+      treeish: TREEISH,
+      providerKind: "azure-devops",
+      executeGit,
+    });
+    assert.equal(templates.length, 2);
+    assert.equal(templates[0]?.path, ".azuredevops/pull_request_template.md");
+    assert.equal(templates[0]?.isDefault, true);
+    assert.equal(templates[1]?.path, ".vsts/pull_request_template/release.md");
+    assert.equal(templates[1]?.isDefault, false);
+
+    const detected = yield* detectPrTemplate({
+      cwd: CWD,
+      treeish: TREEISH,
+      providerKind: "azure-devops",
+      executeGit,
+    });
+    assert.equal(detected, "## Azure Default");
+  }),
+);
+
+it.effect("lists multiple GitHub templates while detectPrTemplate leaves default unset", () =>
+  Effect.gen(function* () {
+    const executeGit = makeExecuteGit({
+      entries: [
+        {
+          path: ".github/pull_request_template/bug_fix.md",
+          objectId: objectId("b"),
+          content: "## Bug",
+        },
+        {
+          path: ".github/pull_request_template/feature.md",
+          objectId: objectId("f"),
+          content: "## Feature",
+        },
+      ],
+    });
+
+    const templates = yield* listPrTemplates({
+      cwd: CWD,
+      treeish: TREEISH,
+      providerKind: "github",
+      executeGit,
+    });
+    assert.deepStrictEqual(
+      templates.map((entry) => ({ path: entry.path, isDefault: entry.isDefault })),
+      [
+        { path: ".github/pull_request_template/bug_fix.md", isDefault: false },
+        { path: ".github/pull_request_template/feature.md", isDefault: false },
+      ],
+    );
+
+    const detected = yield* detectPrTemplate({
+      cwd: CWD,
+      treeish: TREEISH,
+      providerKind: "github",
+      executeGit,
+    });
+    assert.equal(detected, null);
+  }),
+);
+
+it.effect("returns no committed templates for Bitbucket Cloud", () =>
+  Effect.gen(function* () {
+    const templates = yield* listPrTemplates({
+      cwd: CWD,
+      treeish: TREEISH,
+      providerKind: "bitbucket",
+      executeGit: makeExecuteGit({
+        entries: [
+          {
+            path: ".github/pull_request_template.md",
+            objectId: objectId("a"),
+            content: "## GitHub only",
+          },
+        ],
+      }),
+    });
+    assert.deepStrictEqual(templates, []);
   }),
 );

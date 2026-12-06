@@ -8,6 +8,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import { TestClock } from "effect/testing";
+import { ChildProcessSpawner } from "effect/process";
 
 import * as ProcessRunner from "../../processRunner.ts";
 import { RepositoryIdentityResolver } from "../Services/RepositoryIdentityResolver.ts";
@@ -110,9 +111,82 @@ it.layer(NodeServices.layer)("RepositoryIdentityResolverLive", (it) => {
       expectSameDirectory(identity?.rootPath ?? "", cwd);
       expect(identity?.displayName).toBe("t3tools/t3code");
       expect(identity?.provider).toBe("github");
+      expect(identity?.host).toBe("github.com");
       expect(identity?.owner).toBe("t3tools");
       expect(identity?.name).toBe("t3code");
     }).pipe(Effect.provide(RepositoryIdentityResolverLive)),
+  );
+
+  it.effect("refines custom-domain GHES remotes via cached gh auth status", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const cwd = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "t3-repository-identity-ghes-custom-",
+      });
+
+      yield* git(cwd, ["init"]);
+      yield* git(cwd, ["remote", "add", "origin", "ssh://git@git.corp.internal:2222/Acme/App.git"]);
+
+      let ghProbeCount = 0;
+      const customLayer = Layer.effect(
+        RepositoryIdentityResolver,
+        makeRepositoryIdentityResolver({ cacheCapacity: 16 }),
+      ).pipe(
+        Layer.provide(
+          Layer.effect(
+            ProcessRunner.ProcessRunner,
+            Effect.map(ProcessRunner.make(), (real) =>
+              ProcessRunner.ProcessRunner.of({
+                run: (input) => {
+                  if (input.command === "gh") {
+                    ghProbeCount += 1;
+                    return Effect.succeed({
+                      stdout: JSON.stringify({
+                        hosts: {
+                          "git.corp.internal": [
+                            {
+                              state: "success",
+                              active: true,
+                              host: "git.corp.internal",
+                              login: "corp-user",
+                            },
+                          ],
+                        },
+                      }),
+                      stderr: "",
+                      code: 0 as never,
+                      timedOut: false,
+                      stdoutTruncated: false,
+                      stderrTruncated: false,
+                    });
+                  }
+                  if (input.command === "glab") {
+                    return Effect.succeed({
+                      stdout: "",
+                      stderr: "",
+                      code: 1 as never,
+                      timedOut: false,
+                      stdoutTruncated: false,
+                      stderrTruncated: false,
+                    });
+                  }
+                  return real.run(input);
+                },
+              }),
+            ),
+          ),
+        ),
+      );
+
+      const identity = yield* Effect.flatMap(RepositoryIdentityResolver, (resolver) =>
+        resolver.resolve(cwd),
+      ).pipe(Effect.provide(customLayer));
+
+      expect(identity?.canonicalKey).toBe("git.corp.internal/acme/app");
+      expect(identity?.provider).toBe("github");
+      expect(identity?.host).toBe("git.corp.internal");
+      expect(ghProbeCount).toBe(1);
+    }),
   );
 
   it.effect("returns the git top-level root path when resolving from a nested workspace", () =>
@@ -452,4 +526,85 @@ it.layer(NodeServices.layer)("RepositoryIdentityResolverLive", (it) => {
       ),
     );
   });
+
+  it.effect(
+    "re-probes authenticated hosts immediately after invalidateAuthCache without waiting for TTL",
+    () => {
+      let signedIn = false;
+      const customRunner = Layer.succeed(ProcessRunner.ProcessRunner, {
+        run: (input) => {
+          if (input.command === "git" && input.args.includes("--show-toplevel")) {
+            return Effect.succeed({
+              stdout: `${input.cwd}\n`,
+              stderr: "",
+              code: ChildProcessSpawner.ExitCode(0),
+              timedOut: false,
+              stdoutTruncated: false,
+              stderrTruncated: false,
+            });
+          }
+          if (input.command === "git" && input.args.includes("remote")) {
+            return Effect.succeed({
+              stdout: "origin\thttps://code.corp.internal/acme/app.git (fetch)\n",
+              stderr: "",
+              code: ChildProcessSpawner.ExitCode(0),
+              timedOut: false,
+              stdoutTruncated: false,
+              stderrTruncated: false,
+            });
+          }
+          if (input.command === "gh") {
+            return Effect.succeed({
+              stdout: signedIn
+                ? JSON.stringify({
+                    hosts: {
+                      "code.corp.internal": [
+                        {
+                          state: "success",
+                          active: true,
+                          host: "code.corp.internal",
+                          login: "corp-dev",
+                        },
+                      ],
+                    },
+                  })
+                : JSON.stringify({ hosts: {} }),
+              stderr: "",
+              code: ChildProcessSpawner.ExitCode(0),
+              timedOut: false,
+              stdoutTruncated: false,
+              stderrTruncated: false,
+            });
+          }
+          return Effect.succeed({
+            stdout: "",
+            stderr: "",
+            code: ChildProcessSpawner.ExitCode(1),
+            timedOut: false,
+            stdoutTruncated: false,
+            stderrTruncated: false,
+          });
+        },
+      });
+      const resolverLayer = Layer.effect(
+        RepositoryIdentityResolver,
+        makeRepositoryIdentityResolver({ positiveCacheTtl: Duration.minutes(10) }),
+      ).pipe(Layer.provide(customRunner));
+
+      return Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const cwd = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-repository-identity-auth-invalidate-",
+        });
+        yield* fileSystem.makeDirectory(`${cwd}/.git`, { recursive: true });
+
+        const resolver = yield* RepositoryIdentityResolver;
+        expect((yield* resolver.resolve(cwd))?.provider).toBe("unknown");
+
+        signedIn = true;
+        yield* resolver.invalidateAuthCache!;
+        expect((yield* resolver.resolve(cwd))?.provider).toBe("github");
+      }).pipe(Effect.provide(resolverLayer));
+    },
+  );
 });

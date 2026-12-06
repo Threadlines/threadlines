@@ -93,6 +93,8 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import { resolveAttachmentPath, toSafeThreadAttachmentSegment } from "../attachmentStore.ts";
 import { ServerConfig } from "../config.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
+import { resolveActiveWorktreesDir, writeWorktreeOriginMarker } from "../vcs/worktreeRoots.ts";
 import { ServerEnvironment } from "../environment/Services/ServerEnvironment.ts";
 import { receivedPathRefusal, writeReceivedFile } from "../fs/receivedFiles.ts";
 import { ProjectSetupScriptRunner } from "../project/Services/ProjectSetupScriptRunner.ts";
@@ -638,6 +640,18 @@ const make = Effect.gen(function* () {
   const outboundLinks = yield* ComputerLinkRepository;
   const git = yield* GitVcsDriver;
   const config = yield* ServerConfig;
+  const serverSettings = yield* Effect.serviceOption(ServerSettingsService);
+  const readActiveWorktreesDir = () =>
+    Option.match(serverSettings, {
+      onNone: () => Effect.succeed(config.worktreesDir),
+      onSome: (service) =>
+        service.readStored.pipe(
+          Effect.map((settings) =>
+            resolveActiveWorktreesDir(config.worktreesDir, settings.worktreesDirectory),
+          ),
+          Effect.catch(() => Effect.succeed(config.worktreesDir)),
+        ),
+    });
   const devices = yield* RelayDeviceRepository;
   const identities = yield* RepositoryIdentityResolver;
   const setupScripts = yield* ProjectSetupScriptRunner;
@@ -1778,10 +1792,11 @@ const make = Effect.gen(function* () {
       if (moved === null) return yield* stop(`${ownLabel()} lost track of the move.`);
       const { headSha } = moved;
       const branch = row.branch ?? (yield* pickBranch(land.root, row));
+      const activeWorktreesDir = yield* readActiveWorktreesDir();
       const path =
         row.worktreePath ??
         NodePath.join(
-          config.worktreesDir,
+          activeWorktreesDir,
           NodePath.basename(row.repoRoot ?? land.root),
           `moved-${row.transferKey.slice(0, 12)}`,
         );
@@ -1838,8 +1853,12 @@ const make = Effect.gen(function* () {
           }
         }
       }
+      yield* Effect.promise(() =>
+        NodeFs.mkdir(NodePath.dirname(path), { recursive: true }).catch(() => undefined),
+      );
       const created = yield* runGit(land.root, ["worktree", "add", path, name]);
       if (!created.ok) return yield* stop(`${ownLabel()} couldn't make a worktree for it.`);
+      yield* writeWorktreeOriginMarker({ worktreePath: path, copyWorktreeInclude: false });
       const head = yield* runGit(path, ["rev-parse", "HEAD"]);
       if (!head.ok || head.out !== headSha) {
         return yield* stop(`${ownLabel()}'s worktree for it isn't at the moved commit.`);

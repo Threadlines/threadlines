@@ -1,4 +1,8 @@
-import type { GitStackedAction, VcsStatusResult } from "@threadlines/contracts";
+import type {
+  GitStackedAction,
+  SourceControlDefaultCommitAction,
+  VcsStatusResult,
+} from "@threadlines/contracts";
 import { isGitRepositoryMetadataCorruptionErrorMessage } from "@threadlines/shared/git";
 
 export type SourceControlPrimaryActionIcon = "sparkles" | "upload";
@@ -10,7 +14,7 @@ export interface CommitGraphErrorPresentation {
 }
 
 export interface SourceControlPrimaryAction {
-  readonly action: Extract<GitStackedAction, "commit_push" | "push">;
+  readonly action: Extract<GitStackedAction, "commit" | "commit_push" | "push">;
   readonly label: string;
   readonly disabledReason: string | null;
   readonly icon: SourceControlPrimaryActionIcon;
@@ -257,7 +261,7 @@ export function sourceControlActionDisabledReason(input: {
     if (status.refName === null) {
       return "Detached HEAD.";
     }
-    if (status.behindCount > 0) {
+    if ((status.pushBehindCount ?? status.behindCount) > 0) {
       return "Branch is behind upstream.";
     }
     if (!status.hasUpstream && !status.hasPrimaryRemote) {
@@ -284,30 +288,38 @@ export function sourceControlActionDisabledReason(input: {
     return status.behindCount > 0 ? null : "Branch is up to date.";
   }
 
+  const effectivePushAheadCount = status.pushAheadCount ?? status.aheadCount;
+  const effectivePushBehindCount = status.pushBehindCount ?? status.behindCount;
+
   if (status.refName === null) {
     return "Detached HEAD.";
   }
   if (status.hasWorkingTreeChanges) {
     return "Commit changes first.";
   }
-  if (status.behindCount > 0) {
+  if (effectivePushBehindCount > 0) {
     return "Branch is behind upstream.";
   }
   if (!status.hasUpstream && !status.hasPrimaryRemote) {
     return "No primary remote.";
   }
   if (input.action === "push") {
-    if (!status.hasUpstream && status.hasPrimaryRemote && !status.isDefaultRef) {
+    const needsPublishToPushRemote =
+      (!status.hasUpstream || status.pushRef === null) &&
+      (status.hasUpstream || status.hasPrimaryRemote) &&
+      !status.isDefaultRef;
+    if (needsPublishToPushRemote) {
       return null;
     }
-    return status.aheadCount > 0 ? null : "No local commits to push.";
+    return effectivePushAheadCount > 0 ? null : "No local commits to push.";
   }
   if (status.pr?.state === "open") {
     return null;
   }
-  return (status.aheadOfDefaultCount ?? status.aheadCount) > 0
-    ? null
-    : "No branch commits to include.";
+  const prCommitCount = status.isDefaultRef
+    ? effectivePushAheadCount
+    : (status.aheadOfDefaultCount ?? status.aheadCount);
+  return prCommitCount > 0 ? null : "No branch commits to include.";
 }
 
 /**
@@ -334,28 +346,70 @@ export function resolveSourceControlPullKind(
 export function resolveSourceControlPrimaryAction(input: {
   readonly status: VcsStatusResult | null;
   readonly hasCommitMessage: boolean;
+  readonly hasStagedChanges?: boolean;
+  readonly defaultCommitAction?: SourceControlDefaultCommitAction;
+  readonly commitDisabledReason?: string | null;
   readonly commitAndPushDisabledReason: string | null;
   readonly pushDisabledReason: string | null;
 }): SourceControlPrimaryAction {
   const status = input.status;
   if (status?.isRepo && !status.hasWorkingTreeChanges && input.pushDisabledReason === null) {
+    const effectivePushAheadCount = status.pushAheadCount ?? status.aheadCount;
     const shouldPublishBranch =
-      !status.hasUpstream && status.hasPrimaryRemote && !status.isDefaultRef;
+      (!status.hasUpstream || status.pushRef === null) &&
+      (status.hasUpstream || status.hasPrimaryRemote) &&
+      !status.isDefaultRef;
     return {
       action: "push",
       label: shouldPublishBranch
         ? "Publish branch"
-        : status.aheadCount > 0
-          ? `Push ${formatCommitCount(status.aheadCount)}`
+        : effectivePushAheadCount > 0
+          ? `Push ${formatCommitCount(effectivePushAheadCount)}`
           : "Push",
       disabledReason: input.pushDisabledReason,
       icon: "upload",
     };
   }
 
+  const hasChanges = Boolean(status?.hasWorkingTreeChanges);
+  if (input.defaultCommitAction === "commit") {
+    const label = !hasChanges
+      ? input.hasCommitMessage
+        ? "Commit"
+        : "Generate & commit"
+      : input.hasStagedChanges
+        ? input.hasCommitMessage
+          ? "Commit staged"
+          : "Generate & commit staged"
+        : input.hasCommitMessage
+          ? "Commit all"
+          : "Generate & commit all";
+    return {
+      action: "commit",
+      label,
+      disabledReason:
+        input.commitDisabledReason !== undefined
+          ? input.commitDisabledReason
+          : input.commitAndPushDisabledReason,
+      icon: "sparkles",
+    };
+  }
+
+  const label = !hasChanges
+    ? input.hasCommitMessage
+      ? "Commit & push"
+      : "Generate, commit & push"
+    : input.hasStagedChanges
+      ? input.hasCommitMessage
+        ? "Commit staged & push"
+        : "Generate, commit staged & push"
+      : input.hasCommitMessage
+        ? "Commit all & push"
+        : "Generate, commit all & push";
+
   return {
     action: "commit_push",
-    label: input.hasCommitMessage ? "Commit & push" : "Generate, commit & push",
+    label,
     disabledReason: input.commitAndPushDisabledReason,
     icon: "sparkles",
   };

@@ -7,6 +7,7 @@
  * six of them would be restoring someone else's afternoon.
  */
 import type { EnvironmentId, ProjectId, PullRequestState } from "@threadlines/contracts";
+import { canonicalSourceControlHost } from "@threadlines/shared/sourceControl";
 import { create } from "zustand";
 
 /** What the strip draws a tab's glyph from, as the listings last said it. */
@@ -18,10 +19,11 @@ export interface PullRequestTabStatus {
 }
 
 export interface PullRequestTab extends PullRequestTabStatus {
-  /** `environment:project:repository:number`, from {@link pullRequestTabId}. */
+  /** `environment:project:[host:]repository:number`, from {@link pullRequestTabId}. */
   readonly id: string;
   readonly environmentId: EnvironmentId;
   readonly projectId: ProjectId;
+  readonly host?: string | null;
   readonly repository: string;
   readonly number: number;
 }
@@ -40,7 +42,10 @@ export type PullRequestTabTarget = Omit<PullRequestTab, "id" | keyof PullRequest
  * remote and the same number means a different pull request on each.
  */
 export function pullRequestTabId(target: PullRequestTabTarget): string {
-  return `${target.environmentId}:${target.projectId}:${target.repository.toLowerCase()}:${target.number}`;
+  const host = canonicalSourceControlHost(target.host);
+  return host === null
+    ? `${target.environmentId}:${target.projectId}:${target.repository.toLowerCase()}:${target.number}`
+    : `${target.environmentId}:${target.projectId}:${host}:${target.repository.toLowerCase()}:${target.number}`;
 }
 
 interface PullRequestTabsState {
@@ -75,10 +80,12 @@ export const usePullRequestTabsStore = create<PullRequestTabsState>((set, get) =
       }
       return existing;
     }
+    const host = canonicalSourceControlHost(target.host);
     const tab: PullRequestTab = {
       id,
       environmentId: target.environmentId,
       projectId: target.projectId,
+      ...(host === null ? {} : { host }),
       repository: target.repository,
       number: target.number,
       state: target.state ?? "open",

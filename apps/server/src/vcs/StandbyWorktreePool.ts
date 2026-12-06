@@ -48,6 +48,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
 import { ServerConfig } from "../config.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import {
@@ -411,6 +412,7 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
   Effect.gen(function* () {
     const poolScope = yield* Effect.scope;
     const serverConfig = yield* ServerConfig;
+    const serverSettingsOption = yield* Effect.serviceOption(ServerSettingsService);
     const git = yield* GitVcsDriver;
     const repository = yield* StandbyWorktreeRepository;
     const snapshots = yield* ProjectionSnapshotQuery;
@@ -501,8 +503,52 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
           Effect.catch(() => Effect.succeed(null)),
         );
 
+    /**
+     * Standby worktrees live in the default `worktreesDir` and skip submodule
+     * initialization and `.worktreeinclude` copying, so fall back to normal
+     * `gitWorkflow.createWorktree` whenever any of those options apply.
+     */
+    const hasCustomWorktreeSetup = (
+      repoRoot: string,
+      baseCommitSha: string,
+    ): Effect.Effect<boolean> =>
+      Effect.gen(function* () {
+        if (Option.isSome(serverSettingsOption)) {
+          const settings = yield* serverSettingsOption.value.readStored.pipe(
+            Effect.catch(() => Effect.succeed(null)),
+          );
+          if (
+            settings !== null &&
+            (settings.worktreesDirectory.trim().length > 0 ||
+              settings.worktreeSubmodules !== "none")
+          ) {
+            return true;
+          }
+        }
+        if (
+          yield* Effect.promise(() =>
+            fileOrSymlinkExists(NodePath.join(repoRoot, ".worktreeinclude")),
+          )
+        ) {
+          return true;
+        }
+        const includeInBase = yield* git
+          .execute({
+            operation: "StandbyWorktreePool.eligibility.worktreeinclude",
+            cwd: repoRoot,
+            args: ["cat-file", "-e", `${baseCommitSha}:.worktreeinclude`],
+            allowNonZeroExit: true,
+            timeoutMs: GIT_QUICK_TIMEOUT_MS,
+          })
+          .pipe(Effect.catch(() => Effect.succeed(null)));
+        return includeInBase !== null && includeInBase.exitCode === 0;
+      });
+
     const checkRepoEligible = (repoRoot: string, baseCommitSha: string): Effect.Effect<boolean> =>
       Effect.gen(function* () {
+        if (yield* hasCustomWorktreeSetup(repoRoot, baseCommitSha)) {
+          return false;
+        }
         const freeBytes = yield* Effect.promise(() => readFreeDiskBytes(serverConfig.worktreesDir));
         if (freeBytes !== null && freeBytes < minFreeDiskBytes) {
           return false;
@@ -1557,6 +1603,9 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
     const claim: StandbyWorktreePoolShape["claim"] = (input) =>
       Effect.gen(function* () {
         if (shuttingDown) return null;
+        if (yield* hasCustomWorktreeSetup(input.repoRoot, input.expectedBaseCommitSha)) {
+          return null;
+        }
         const repoKey = yield* Effect.promise(() => normalizePathKey(input.repoRoot));
 
         // Join an in-flight creation if it is already building the exact commit we need.

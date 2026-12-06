@@ -2,6 +2,7 @@ import type * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import type * as Schema from "effect/Schema";
 
@@ -13,14 +14,17 @@ import type {
   PullRequestBaseComparison,
   PullRequestCapabilities,
   PullRequestComment,
+  PullRequestFileViewedState,
   PullRequestListState,
   PullRequestMergeMethod,
   PullRequestReviewer,
   PullRequestUpdateMethod,
 } from "@threadlines/contracts";
 import { formatSchemaError } from "@threadlines/shared/schemaJson";
+import { canonicalSourceControlHost } from "@threadlines/shared/sourceControl";
 
 import * as GitHubCli from "../sourceControl/GitHubCli.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
 import {
   findAuthenticatedGitHubAccount,
   parseGitHubAuthStatus,
@@ -43,21 +47,30 @@ import {
   ADD_REACTION_GRAPHQL_MUTATION,
   AUTHORED_PULL_REQUESTS_GRAPHQL_QUERY,
   AUTO_MERGE_READINESS_GRAPHQL_QUERY,
+  buildCleanedGitHubMergeMessage,
   buildGitHubReviewerRequestJson,
   buildGitHubReviewSubmissionJson,
   decodeGitHubAuthoredPullRequestsJson,
   decodeGitHubDetailBaseStateJson,
   decodeGitHubImmediatelyMergeableJson,
+  decodeGitHubMergeCreditsPageJson,
   decodeGitHubMergeQueueStandingJson,
   decodeGitHubPullRequestConversationJson,
   decodeGitHubPullRequestLookupJson,
   decodeGitHubPullRequestNodeIdJson,
+  decodeGitHubPullRequestViewedFilesPageJson,
+  type GitHubMergeCommitEntry,
+  type GitHubPullRequestViewedFilesPage,
   decodeGitHubReviewerCandidatesJson,
   decodeGitHubSubjectScopeJson,
   DEQUEUE_PULL_REQUEST_GRAPHQL_MUTATION,
   DETAIL_BASE_STATE_GRAPHQL_QUERY,
   encodeGraphQlRequestJson,
   gitHubAuthoredSearchQuery,
+  MARK_FILE_AS_VIEWED_GRAPHQL_MUTATION,
+  PULL_REQUEST_FILES_VIEWED_GRAPHQL_QUERY,
+  PULL_REQUEST_MERGE_CREDITS_GRAPHQL_QUERY,
+  UNMARK_FILE_AS_VIEWED_GRAPHQL_MUTATION,
   gitHubPullRequestLookupRequest,
   gitHubReactionContent,
   type GitHubDetailBaseState,
@@ -183,6 +196,34 @@ function parseResultUrl(stdout: string): string | null {
   return match === null ? null : match[0];
 }
 
+const GITHUB_REPOSITORY_PATTERN = /^[^/\s-][^/\s]*\/[^/\s]+$/u;
+
+function resolveHost(host: string | undefined): string {
+  return canonicalSourceControlHost(host) ?? "github.com";
+}
+
+function apiHostArgs(host: string | undefined): ReadonlyArray<string> {
+  const resolved = resolveHost(host);
+  return resolved === "github.com" ? [] : ["--hostname", resolved];
+}
+
+function requireGitHubRepository(
+  operation: string,
+  repository: string,
+): Effect.Effect<string, PullRequestProviderError> {
+  const trimmed = repository.trim();
+  return GITHUB_REPOSITORY_PATTERN.test(trimmed)
+    ? Effect.succeed(trimmed)
+    : Effect.fail(
+        new PullRequestProviderError({
+          provider: PROVIDER_KIND,
+          operation,
+          reason: "failed",
+          detail: `Invalid GitHub repository "${repository}". Expected owner/name.`,
+        }),
+      );
+}
+
 /** `owner/name` split for the endpoints and GraphQL variables that need the halves. */
 function repositoryParts(repository: string): { readonly owner: string; readonly name: string } {
   const [owner = "", name = ""] = repository.trim().split("/");
@@ -237,10 +278,23 @@ function toBaseComparison(behindBy: number | null): PullRequestBaseComparison {
 export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
   const github = yield* GitHubCli.GitHubCli;
   const fileSystem = yield* FileSystem.FileSystem;
+  const serverSettings = yield* Effect.serviceOption(ServerSettingsService);
+  const shouldStripAiCoAuthorTrailersOnMerge: Effect.Effect<boolean> = Option.match(
+    serverSettings,
+    {
+      onNone: () => Effect.succeed(false),
+      onSome: (service) =>
+        service.readStored.pipe(
+          Effect.map((settings) => settings.removeAgentCreditsOnMerge),
+          Effect.catch(() => Effect.succeed(false)),
+        ),
+    },
+  );
 
   const run = (input: {
     readonly operation: string;
     readonly cwd: string;
+    readonly host?: string;
     readonly args: ReadonlyArray<string>;
     readonly stdin?: string;
     readonly timeoutMs?: number;
@@ -249,6 +303,7 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
     github
       .execute({
         cwd: input.cwd,
+        ...(input.host === undefined ? {} : { host: resolveHost(input.host) }),
         args: input.args,
         ...(input.stdin === undefined ? {} : { stdin: input.stdin }),
         ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
@@ -264,19 +319,22 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
   const graphql = (input: {
     readonly operation: string;
     readonly cwd: string;
+    readonly host?: string;
     readonly query: string;
     readonly variables: Readonly<Record<string, GitHubGraphQlVariable>>;
   }) =>
     run({
       operation: input.operation,
       cwd: input.cwd,
-      args: ["api", "graphql", "--input", "-"],
+      host: resolveHost(input.host),
+      args: ["api", "graphql", ...apiHostArgs(input.host), "--input", "-"],
       stdin: encodeGraphQlRequestJson({ query: input.query, variables: input.variables }),
     });
 
   const graphqlRead = <A>(input: {
     readonly operation: string;
     readonly cwd: string;
+    readonly host?: string;
     readonly query: string;
     readonly variables: Readonly<Record<string, GitHubGraphQlVariable>>;
     readonly decode: (raw: string) => Result.Result<A, Cause.Cause<Schema.SchemaError>>;
@@ -304,6 +362,7 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
     graphqlRead({
       operation: "runAction",
       cwd: input.cwd,
+      ...(input.host === undefined ? {} : { host: input.host }),
       query: AUTO_MERGE_READINESS_GRAPHQL_QUERY,
       variables: graphQlVariables(input),
       decode: decodeGitHubImmediatelyMergeableJson,
@@ -341,6 +400,7 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
   >(input: {
     readonly operation: string;
     readonly cwd: string;
+    readonly host?: string;
     readonly rows: ReadonlyArray<A>;
   }): Effect.Effect<ReadonlyArray<A>, PullRequestProviderError> => {
     const derived = (row: A) =>
@@ -365,6 +425,7 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
         : graphqlRead({
             operation: input.operation,
             cwd: input.cwd,
+            ...(input.host === undefined ? {} : { host: input.host }),
             query: AVATAR_NODES_GRAPHQL_QUERY,
             variables: { ids: [...ids] },
             decode: decodeGitHubAvatarNodesJson,
@@ -444,10 +505,33 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
   // started before the write cannot repopulate `heldBaseStates` with stale data.
   const baseStateEpochs = new Map<string, number>();
 
-  const baseStateKey = (input: { readonly repository: string; readonly number: number }) =>
-    `${input.repository.toLowerCase()}#${input.number}`;
+  const baseStateKey = (input: {
+    readonly host?: string;
+    readonly repository: string;
+    readonly number: number;
+  }) => `${resolveHost(input.host)}/${input.repository.toLowerCase()}#${input.number}`;
 
-  const invalidateBaseState = (input: { readonly repository: string; readonly number: number }) => {
+  // Cached PR GraphQL node ids keyed by host/repository#number so marking files
+  // viewed skips an extra lookup round trip.
+  const pullRequestNodeIds = new Map<string, string>();
+  const rememberPullRequestNodeId = (
+    input: { readonly host?: string; readonly repository: string; readonly number: number },
+    nodeId: string,
+  ) => {
+    const key = baseStateKey(input);
+    pullRequestNodeIds.delete(key);
+    pullRequestNodeIds.set(key, nodeId);
+    if (pullRequestNodeIds.size > HELD_BASE_STATES_MAX) {
+      const oldest = pullRequestNodeIds.keys().next().value;
+      if (oldest !== undefined) pullRequestNodeIds.delete(oldest);
+    }
+  };
+
+  const invalidateBaseState = (input: {
+    readonly host?: string;
+    readonly repository: string;
+    readonly number: number;
+  }) => {
     const key = baseStateKey(input);
     heldBaseStates.delete(key);
     const nextEpoch = (baseStateEpochs.get(key) ?? 0) + 1;
@@ -486,6 +570,7 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
       const state = yield* graphqlRead({
         operation: "detail",
         cwd: input.cwd,
+        ...(input.host === undefined ? {} : { host: input.host }),
         query: DETAIL_BASE_STATE_GRAPHQL_QUERY,
         variables: {
           ...graphQlVariables(input),
@@ -526,58 +611,69 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
     if (input.numbers.length === 0 && input.branches.length === 0) {
       return Effect.succeed({ numbers: new Map(), branches: new Map() });
     }
-    const { owner, name } = repositoryParts(input.repository);
-    const request = gitHubPullRequestLookupRequest({
-      owner,
-      name,
-      numbers: input.numbers,
-      branches: input.branches,
-    });
-    const split = (): Effect.Effect<ProviderChangeRequestLookup, PullRequestProviderError> => {
-      const [first] = input.numbers;
-      if (input.numbers.length === 1 && input.branches.length === 0 && first !== undefined) {
-        return Effect.succeed({ numbers: new Map([[first, null]]), branches: new Map() });
-      }
-      const middle = Math.ceil(input.numbers.length / 2);
-      const halves =
-        input.branches.length > 0
-          ? [
-              { numbers: input.numbers, branches: [] },
-              { numbers: [], branches: input.branches },
-            ]
-          : [
-              { numbers: input.numbers.slice(0, middle), branches: [] },
-              { numbers: input.numbers.slice(middle), branches: [] },
-            ];
-      return Effect.forEach(halves, (half) => lookupChangeRequests({ ...input, ...half })).pipe(
-        Effect.map((reads) => ({
-          numbers: new Map(reads.flatMap((read) => [...read.numbers])),
-          branches: new Map(reads.flatMap((read) => [...read.branches])),
-        })),
-      );
-    };
-    return github
-      .execute({
-        cwd: input.cwd,
-        args: ["api", "graphql", "--input", "-"],
-        stdin: encodeGraphQlRequestJson(request),
-      })
-      .pipe(
-        Effect.catch((error) =>
-          GitHubCli.isGitHubPullRequestNotFound(error) && input.numbers.length > 0
-            ? Effect.succeed(null)
-            : Effect.fail(toProviderError("lookup", error)),
-        ),
-        Effect.flatMap((output) => {
-          if (output === null) {
-            return split();
+    return requireGitHubRepository("lookup", input.repository).pipe(
+      Effect.flatMap((validatedRepository) => {
+        const normalizedInput = { ...input, repository: validatedRepository };
+        const { owner, name } = repositoryParts(validatedRepository);
+        const request = gitHubPullRequestLookupRequest({
+          owner,
+          name,
+          numbers: input.numbers,
+          branches: input.branches,
+        });
+        const split = (): Effect.Effect<ProviderChangeRequestLookup, PullRequestProviderError> => {
+          const [first] = input.numbers;
+          if (input.numbers.length === 1 && input.branches.length === 0 && first !== undefined) {
+            return Effect.succeed({ numbers: new Map([[first, null]]), branches: new Map() });
           }
-          const decoded = decodeGitHubPullRequestLookupJson(output.stdout.trim(), input);
-          return Result.isSuccess(decoded)
-            ? Effect.succeed<ProviderChangeRequestLookup>(decoded.success)
-            : Effect.fail(decodeError("lookup", "GraphQL", decoded.failure));
-        }),
-      );
+          const middle = Math.ceil(input.numbers.length / 2);
+          const halves =
+            input.branches.length > 0
+              ? [
+                  { numbers: input.numbers, branches: [] },
+                  { numbers: [], branches: input.branches },
+                ]
+              : [
+                  { numbers: input.numbers.slice(0, middle), branches: [] },
+                  { numbers: input.numbers.slice(middle), branches: [] },
+                ];
+          return Effect.forEach(halves, (half) =>
+            lookupChangeRequests({ ...normalizedInput, ...half }),
+          ).pipe(
+            Effect.map((reads) => ({
+              numbers: new Map(reads.flatMap((read) => [...read.numbers])),
+              branches: new Map(reads.flatMap((read) => [...read.branches])),
+            })),
+          );
+        };
+        return github
+          .execute({
+            cwd: input.cwd,
+            host: resolveHost(input.host),
+            args: ["api", "graphql", ...apiHostArgs(input.host), "--input", "-"],
+            stdin: encodeGraphQlRequestJson(request),
+          })
+          .pipe(
+            Effect.catch((error) =>
+              GitHubCli.isGitHubPullRequestNotFound(error) && input.numbers.length > 0
+                ? Effect.succeed(null)
+                : Effect.fail(toProviderError("lookup", error)),
+            ),
+            Effect.flatMap((output) => {
+              if (output === null) {
+                return split();
+              }
+              const decoded = decodeGitHubPullRequestLookupJson(
+                output.stdout.trim(),
+                normalizedInput,
+              );
+              return Result.isSuccess(decoded)
+                ? Effect.succeed<ProviderChangeRequestLookup>(decoded.success)
+                : Effect.fail(decodeError("lookup", "GraphQL", decoded.failure));
+            }),
+          );
+      }),
+    );
   };
 
   const graphQlVariables = (input: ProviderRepositoryRef & { readonly number: number }) => {
@@ -598,6 +694,7 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
     graphqlRead({
       operation,
       cwd: input.cwd,
+      ...(input.host === undefined ? {} : { host: input.host }),
       query: PULL_REQUEST_NODE_ID_GRAPHQL_QUERY,
       variables: graphQlVariables(input),
       decode: decodeGitHubPullRequestNodeIdJson,
@@ -629,6 +726,7 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
     graphqlRead({
       operation,
       cwd: input.cwd,
+      ...(input.host === undefined ? {} : { host: input.host }),
       query: REACTION_SUBJECT_SCOPE_GRAPHQL_QUERY,
       variables: { ...graphQlVariables(input), subjectId: input.subjectId },
       decode: decodeGitHubSubjectScopeJson,
@@ -647,7 +745,19 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
       ),
     );
 
-  const repositoryArgs = (input: ProviderRepositoryRef) => ["--repo", input.repository];
+  const repositoryArgs = (repository: string, host: string | undefined) => {
+    const resolvedHost = resolveHost(host);
+    return ["--repo", resolvedHost === "github.com" ? repository : `${resolvedHost}/${repository}`];
+  };
+
+  const withValidatedRef = <T extends ProviderRepositoryRef, A>(
+    operation: string,
+    input: T,
+    body: (validated: T) => Effect.Effect<A, PullRequestProviderError>,
+  ): Effect.Effect<A, PullRequestProviderError> =>
+    requireGitHubRepository(operation, input.repository).pipe(
+      Effect.flatMap((repository) => body({ ...input, repository })),
+    );
 
   const provider: PullRequestProviderApi = {
     kind: PROVIDER_KIND,
@@ -661,41 +771,49 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
       }).pipe(
         Effect.map((output): string | null => {
           const status = parseGitHubAuthStatus(output.stdout);
-          const account = findAuthenticatedGitHubAccount(
-            status.accounts.filter((entry) => entry.host === "github.com"),
-          );
+          const account = findAuthenticatedGitHubAccount(status.accounts, resolveHost(input.host));
           return account?.account ?? null;
         }),
       ),
 
     listChangeRequests: (input) =>
-      run({
-        operation: "list",
-        cwd: input.cwd,
-        args: [
-          "pr",
-          "list",
-          ...repositoryArgs(input),
-          "--state",
-          input.state,
-          "--limit",
-          String(input.limit),
-          "--json",
-          listFieldsFor(input.state),
-        ],
-      }).pipe(
-        Effect.flatMap((output) => {
-          const raw = output.stdout.trim();
-          if (raw.length === 0) {
-            return Effect.succeed([]);
-          }
-          const decoded = decodeGitHubPullRequestListJson(raw);
-          return Result.isSuccess(decoded)
-            ? Effect.succeed(decoded.success)
-            : Effect.fail(decodeError("list", "PR list", decoded.failure));
-        }),
-        Effect.flatMap((rows) => withGitHubMergeQueue(github.execute, input.cwd, rows)),
-        Effect.flatMap((rows) => withAuthorAvatars({ operation: "list", cwd: input.cwd, rows })),
+      withValidatedRef("list", input, (validated) =>
+        run({
+          operation: "list",
+          cwd: validated.cwd,
+          host: resolveHost(validated.host),
+          args: [
+            "pr",
+            "list",
+            ...repositoryArgs(validated.repository, validated.host),
+            "--state",
+            validated.state,
+            "--limit",
+            String(validated.limit),
+            "--json",
+            listFieldsFor(validated.state),
+          ],
+        }).pipe(
+          Effect.flatMap((output) => {
+            const raw = output.stdout.trim();
+            if (raw.length === 0) {
+              return Effect.succeed([]);
+            }
+            const decoded = decodeGitHubPullRequestListJson(raw);
+            return Result.isSuccess(decoded)
+              ? Effect.succeed(decoded.success)
+              : Effect.fail(decodeError("list", "PR list", decoded.failure));
+          }),
+          Effect.flatMap((rows) => withGitHubMergeQueue(github.execute, validated.cwd, rows)),
+          Effect.flatMap((rows) =>
+            withAuthorAvatars({
+              operation: "list",
+              cwd: validated.cwd,
+              ...(validated.host === undefined ? {} : { host: validated.host }),
+              rows,
+            }),
+          ),
+        ),
       ),
 
     lookupChangeRequests: (input) => lookupChangeRequests(input),
@@ -704,6 +822,7 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
       graphqlRead({
         operation: "listAuthored",
         cwd: input.cwd,
+        ...(input.host === undefined ? {} : { host: input.host }),
         query: AUTHORED_PULL_REQUESTS_GRAPHQL_QUERY,
         variables: {
           q: gitHubAuthoredSearchQuery({ viewer: input.viewer, state: input.state }),
@@ -713,349 +832,596 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
       }),
 
     getChangeRequest: (input) =>
-      run({
-        operation: "detail",
-        cwd: input.cwd,
-        args: [
-          "pr",
-          "view",
-          String(input.number),
-          ...repositoryArgs(input),
-          "--json",
-          GITHUB_PULL_REQUEST_DETAIL_FIELDS.join(","),
-        ],
-      }).pipe(
-        Effect.flatMap((output) => {
-          const decoded = decodeGitHubPullRequestDetailJson(output.stdout.trim());
-          return Result.isSuccess(decoded)
-            ? Effect.succeed(decoded.success)
-            : Effect.fail(decodeError("detail", "pull request", decoded.failure));
-        }),
-        Effect.flatMap((row) =>
-          withAuthorAvatars({ operation: "detail", cwd: input.cwd, rows: [row] }).pipe(
-            Effect.map((rows) => rows[0] ?? row),
-            Effect.map((withAvatar) => ({
-              ...withAvatar,
-              reviewers: withAvatar.reviewers.map(
-                withReviewerAvatar(gitHubHostFromUrl(withAvatar.url)),
-              ),
-            })),
+      withValidatedRef("detail", input, (validated) =>
+        run({
+          operation: "detail",
+          cwd: validated.cwd,
+          host: resolveHost(validated.host),
+          args: [
+            "pr",
+            "view",
+            String(validated.number),
+            ...repositoryArgs(validated.repository, validated.host),
+            "--json",
+            GITHUB_PULL_REQUEST_DETAIL_FIELDS.join(","),
+          ],
+        }).pipe(
+          Effect.flatMap((output) => {
+            const decoded = decodeGitHubPullRequestDetailJson(output.stdout.trim());
+            return Result.isSuccess(decoded)
+              ? Effect.succeed(decoded.success)
+              : Effect.fail(decodeError("detail", "pull request", decoded.failure));
+          }),
+          Effect.flatMap((row) =>
+            withAuthorAvatars({
+              operation: "detail",
+              cwd: validated.cwd,
+              ...(validated.host === undefined ? {} : { host: validated.host }),
+              rows: [row],
+            }).pipe(
+              Effect.map((rows) => rows[0] ?? row),
+              Effect.map((withAvatar) => ({
+                ...withAvatar,
+                reviewers: withAvatar.reviewers.map(
+                  withReviewerAvatar(gitHubHostFromUrl(withAvatar.url)),
+                ),
+              })),
+            ),
           ),
-        ),
-        Effect.flatMap((row) =>
-          readBaseState(input, row).pipe(
-            Effect.map((base) => ({
-              ...row,
-              baseComparison: toBaseComparison(base.behindBy),
-              behindBy: base.behindBy,
-              ...(base.mergeQueue === undefined ? {} : { mergeQueue: base.mergeQueue }),
-            })),
+          Effect.flatMap((row) =>
+            readBaseState(validated, row).pipe(
+              Effect.map((base) => ({
+                ...row,
+                baseComparison: toBaseComparison(base.behindBy),
+                behindBy: base.behindBy,
+                ...(base.mergeQueue === undefined ? {} : { mergeQueue: base.mergeQueue }),
+              })),
+            ),
           ),
         ),
       ),
 
     getChangeRequestActivity: (input) =>
-      Effect.all(
-        [
-          run({
-            operation: "activity",
-            cwd: input.cwd,
-            args: [
-              "pr",
-              "view",
-              String(input.number),
-              ...repositoryArgs(input),
-              "--json",
-              GITHUB_PULL_REQUEST_ACTIVITY_FIELDS.join(","),
-            ],
-          }).pipe(
-            Effect.flatMap((output) => {
-              const decoded = decodeGitHubPullRequestActivityJson(output.stdout.trim());
-              return Result.isSuccess(decoded)
-                ? Effect.succeed(decoded.success)
-                : Effect.fail(decodeError("activity", "activity", decoded.failure));
+      withValidatedRef("activity", input, (validated) =>
+        Effect.all(
+          [
+            run({
+              operation: "activity",
+              cwd: validated.cwd,
+              host: resolveHost(validated.host),
+              args: [
+                "pr",
+                "view",
+                String(validated.number),
+                ...repositoryArgs(validated.repository, validated.host),
+                "--json",
+                GITHUB_PULL_REQUEST_ACTIVITY_FIELDS.join(","),
+              ],
+            }).pipe(
+              Effect.flatMap((output) => {
+                const decoded = decodeGitHubPullRequestActivityJson(output.stdout.trim());
+                return Result.isSuccess(decoded)
+                  ? Effect.succeed(decoded.success)
+                  : Effect.fail(decodeError("activity", "activity", decoded.failure));
+              }),
+            ),
+            graphqlRead({
+              operation: "activity",
+              cwd: validated.cwd,
+              ...(validated.host === undefined ? {} : { host: validated.host }),
+              query: PULL_REQUEST_CONVERSATION_GRAPHQL_QUERY,
+              variables: graphQlVariables(validated),
+              decode: decodeGitHubPullRequestConversationJson,
             }),
-          ),
-          graphqlRead({
-            operation: "activity",
-            cwd: input.cwd,
-            query: PULL_REQUEST_CONVERSATION_GRAPHQL_QUERY,
-            variables: graphQlVariables(input),
-            decode: decodeGitHubPullRequestConversationJson,
-          }),
-        ],
-        { concurrency: 2 },
-      ).pipe(
-        Effect.map(([activity, conversation]): PullRequestActivity => ({
-          comments: activity.comments.map((comment): PullRequestComment => {
-            const annotation = conversation.annotationsByCommentId.get(comment.id);
-            return annotation === undefined
-              ? comment
-              : {
-                  ...comment,
-                  reactions: annotation.reactions,
-                  viewerIsAuthor: annotation.viewerIsAuthor,
-                  // The GraphQL read is the only one that names a picture.
-                  author: annotation.author ?? comment.author,
-                };
-          }),
-          commits: activity.commits,
-          reviewThreads: conversation.reviewThreads,
-          reactions: conversation.reactions,
-        })),
+          ],
+          { concurrency: 2 },
+        ).pipe(
+          Effect.map(([activity, conversation]): PullRequestActivity => ({
+            comments: activity.comments.map((comment): PullRequestComment => {
+              const annotation = conversation.annotationsByCommentId.get(comment.id);
+              return annotation === undefined
+                ? comment
+                : {
+                    ...comment,
+                    reactions: annotation.reactions,
+                    viewerIsAuthor: annotation.viewerIsAuthor,
+                    // The GraphQL read is the only one that names a picture.
+                    author: annotation.author ?? comment.author,
+                  };
+            }),
+            commits: activity.commits,
+            reviewThreads: conversation.reviewThreads,
+            reactions: conversation.reactions,
+          })),
+        ),
       ),
 
     getDiff: (input) =>
-      run({
-        operation: "diff",
-        cwd: input.cwd,
-        args: ["pr", "diff", String(input.number), ...repositoryArgs(input), "--color", "never"],
-        timeoutMs: DIFF_TIMEOUT_MS,
-        maxOutputBytes: PULL_REQUEST_DIFF_MAX_BYTES,
-      }).pipe(
-        Effect.map((output) =>
-          capPullRequestDiff({ patch: output.stdout, truncated: output.stdoutTruncated }),
+      withValidatedRef("diff", input, (validated) =>
+        run({
+          operation: "diff",
+          cwd: validated.cwd,
+          host: resolveHost(validated.host),
+          args: [
+            "pr",
+            "diff",
+            String(validated.number),
+            ...repositoryArgs(validated.repository, validated.host),
+            "--color",
+            "never",
+          ],
+          timeoutMs: DIFF_TIMEOUT_MS,
+          maxOutputBytes: PULL_REQUEST_DIFF_MAX_BYTES,
+        }).pipe(
+          Effect.map((output) =>
+            capPullRequestDiff({ patch: output.stdout, truncated: output.stdoutTruncated }),
+          ),
         ),
       ),
 
-    runAction: (input) => {
-      const [subcommand = input.action, ...flags] = actionArgs({
-        action: input.action,
-        mergeMethod: input.mergeMethod,
-        updateMethod: input.updateMethod,
-        deleteBranch: input.deleteBranch,
-      });
-      const action = () =>
-        run({
-          operation: "runAction",
-          cwd: input.cwd,
-          args: ["pr", subcommand, String(input.number), ...repositoryArgs(input), ...flags],
-          ...(input.action === "merge" ? { timeoutMs: MERGE_TIMEOUT_MS } : {}),
-        }).pipe(Effect.asVoid);
-      // `gh pr merge --auto` merges outright when nothing is pending, which is
-      // not what someone arming a merge asked for. The readiness is read first
-      // and a ready pull request is sent back to the Merge button instead.
-      // `gh pr merge --disable-auto` stops short on a pull request the host has
-      // already taken into its merge queue and leaves it there, so that case
-      // is taken out of the queue by name instead.
-      const execute =
-        input.action === "enable-auto-merge"
-          ? refuseIfImmediatelyMergeable(input).pipe(Effect.flatMap(action))
-          : input.action === "disable-auto-merge"
-            ? graphqlRead({
-                operation: "runAction",
-                cwd: input.cwd,
-                query: MERGE_QUEUE_STANDING_GRAPHQL_QUERY,
-                variables: graphQlVariables(input),
-                decode: decodeGitHubMergeQueueStandingJson,
-              }).pipe(
-                Effect.flatMap((queuedId) =>
-                  queuedId === null
-                    ? action()
-                    : graphql({
-                        operation: "runAction",
-                        cwd: input.cwd,
-                        query: DEQUEUE_PULL_REQUEST_GRAPHQL_MUTATION,
-                        variables: { id: queuedId },
-                      }).pipe(Effect.asVoid),
-                ),
-              )
-            : action();
-      // Any action can move merge-queue standing or branch freshness without
-      // bumping `updatedAt` (entering a queue drops `autoMergeRequest`), so the
-      // follow-up detail read must ask the host fresh instead of reusing a
-      // held pre-action base state.
-      return execute.pipe(
-        Effect.tap(() =>
-          Effect.sync(() => {
-            invalidateBaseState(input);
-          }),
-        ),
-      );
-    },
+    getViewedFiles: (input) =>
+      withValidatedRef("viewedFiles", input, (validated) =>
+        Effect.gen(function* () {
+          const files = new Map<string, PullRequestFileViewedState>();
+          let cursor: string | null = null;
+          let hasNextPage = false;
+          const maxPages = 10;
 
-    comment: (input) =>
-      withBodyFile("comment", input.body).pipe(
-        Effect.flatMap((bodyFile) =>
-          run({
-            operation: "comment",
-            cwd: input.cwd,
+          for (let page = 0; page < maxPages; page += 1) {
+            const result: GitHubPullRequestViewedFilesPage = yield* graphqlRead({
+              operation: "viewedFiles",
+              cwd: validated.cwd,
+              ...(validated.host === undefined ? {} : { host: validated.host }),
+              query: PULL_REQUEST_FILES_VIEWED_GRAPHQL_QUERY,
+              variables: {
+                ...graphQlVariables(validated),
+                ...(cursor === null ? {} : { after: cursor }),
+              },
+              decode: decodeGitHubPullRequestViewedFilesPageJson,
+            });
+            if (result.pullRequestId !== null) {
+              rememberPullRequestNodeId(validated, result.pullRequestId);
+            }
+            for (const entry of result.files) {
+              files.set(entry.path, entry.state);
+            }
+            hasNextPage = result.hasNextPage;
+            cursor = result.endCursor;
+            if (!hasNextPage || cursor === null) {
+              break;
+            }
+          }
+
+          return {
+            files: files as ReadonlyMap<string, PullRequestFileViewedState>,
+            complete: !hasNextPage,
+          };
+        }),
+      ),
+
+    setFileViewed: (input) =>
+      withValidatedRef("setFileViewed", input, (validated) =>
+        Effect.gen(function* () {
+          const cachedNodeId = pullRequestNodeIds.get(baseStateKey(validated));
+          const id =
+            cachedNodeId ??
+            (yield* pullRequestNodeId("setFileViewed", validated).pipe(
+              Effect.tap((resolved) =>
+                Effect.sync(() => {
+                  rememberPullRequestNodeId(validated, resolved);
+                }),
+              ),
+            ));
+          yield* graphql({
+            operation: "setFileViewed",
+            cwd: validated.cwd,
+            ...(validated.host === undefined ? {} : { host: validated.host }),
+            query: validated.viewed
+              ? MARK_FILE_AS_VIEWED_GRAPHQL_MUTATION
+              : UNMARK_FILE_AS_VIEWED_GRAPHQL_MUTATION,
+            variables: { pullRequestId: id, path: validated.path },
+          });
+        }),
+      ),
+
+    runAction: (input) =>
+      withValidatedRef("runAction", input, (validated) => {
+        const prepareCleanedMergeMessage = (): Effect.Effect<
+          {
+            readonly subject: string;
+            readonly body: string;
+            readonly headRefOid: string | null;
+          } | null,
+          PullRequestProviderError
+        > =>
+          Effect.gen(function* () {
+            if (validated.action !== "merge" && validated.action !== "enable-auto-merge") {
+              return null;
+            }
+            const effectiveMethod = validated.mergeMethod ?? "merge";
+            if (effectiveMethod === "rebase") {
+              return null;
+            }
+            if (!(yield* shouldStripAiCoAuthorTrailersOnMerge)) {
+              return null;
+            }
+
+            const commits: GitHubMergeCommitEntry[] = [];
+            let after: string | null = null;
+            let firstPage: {
+              readonly squashMergeCommitTitle: string | null;
+              readonly squashMergeCommitMessage: string | null;
+              readonly mergeCommitTitle: string | null;
+              readonly mergeCommitMessage: string | null;
+              readonly title: string | null;
+              readonly body: string;
+              readonly headRefName: string | null;
+              readonly headRefOid: string | null;
+            } | null = null;
+
+            // Paginate up to 500 commits (5 pages of 100) only when the merge
+            // template actually uses commit messages. Templates that use PR_BODY,
+            // PR_TITLE, or BLANK finish on page 1 regardless of commit count.
+            const MAX_COMMIT_PAGES = 5;
+            for (let page = 0; page < MAX_COMMIT_PAGES; page += 1) {
+              const response: {
+                readonly squashMergeCommitTitle: string | null;
+                readonly squashMergeCommitMessage: string | null;
+                readonly mergeCommitTitle: string | null;
+                readonly mergeCommitMessage: string | null;
+                readonly title: string | null;
+                readonly body: string;
+                readonly headRefName: string | null;
+                readonly headRefOid: string | null;
+                readonly commits: ReadonlyArray<GitHubMergeCommitEntry>;
+                readonly hasNextPage: boolean;
+                readonly endCursor: string | null;
+              } = yield* graphqlRead({
+                operation: "runAction",
+                cwd: validated.cwd,
+                ...(validated.host === undefined ? {} : { host: validated.host }),
+                query: PULL_REQUEST_MERGE_CREDITS_GRAPHQL_QUERY,
+                variables: {
+                  ...graphQlVariables(validated),
+                  after,
+                },
+                decode: decodeGitHubMergeCreditsPageJson,
+              });
+              firstPage ??= response;
+              commits.push(...response.commits);
+              const needsAllCommits =
+                effectiveMethod === "squash" &&
+                (firstPage.squashMergeCommitMessage === null ||
+                  firstPage.squashMergeCommitMessage === "COMMIT_MESSAGES");
+              if (!needsAllCommits || !response.hasNextPage) {
+                after = null;
+                break;
+              }
+              if (page === MAX_COMMIT_PAGES - 1) {
+                yield* Effect.logWarning("pull-request.merge.strip-credits.too-many-commits", {
+                  repository: validated.repository,
+                  number: validated.number,
+                });
+                return null;
+              }
+              after = response.endCursor;
+            }
+
+            if (firstPage === null || firstPage.title === null) {
+              return null;
+            }
+
+            const cleaned = buildCleanedGitHubMergeMessage({
+              mergeMethod: effectiveMethod,
+              number: validated.number,
+              title: firstPage.title,
+              body: firstPage.body,
+              headRefName: firstPage.headRefName,
+              commits,
+              squashMergeCommitTitle: firstPage.squashMergeCommitTitle,
+              squashMergeCommitMessage: firstPage.squashMergeCommitMessage,
+              mergeCommitTitle: firstPage.mergeCommitTitle,
+              mergeCommitMessage: firstPage.mergeCommitMessage,
+            });
+            if (cleaned === null) {
+              return null;
+            }
+            return { ...cleaned, headRefOid: firstPage.headRefOid };
+          });
+
+        const [subcommand = validated.action, ...baseFlags] = actionArgs({
+          action: validated.action,
+          mergeMethod: validated.mergeMethod,
+          updateMethod: validated.updateMethod,
+          deleteBranch: validated.deleteBranch,
+        });
+        const action = (
+          cleanedMessage: {
+            readonly subject: string;
+            readonly body: string;
+            readonly headRefOid: string | null;
+          } | null,
+        ) => {
+          const messageFlags =
+            cleanedMessage === null
+              ? []
+              : [
+                  ...(cleanedMessage.headRefOid !== null
+                    ? ["--match-head-commit", cleanedMessage.headRefOid]
+                    : []),
+                  "--subject",
+                  cleanedMessage.subject,
+                  ...(cleanedMessage.body.length > 0 ? ["--body-file", "-"] : ["--body", ""]),
+                ];
+          return run({
+            operation: "runAction",
+            cwd: validated.cwd,
+            host: resolveHost(validated.host),
             args: [
               "pr",
-              "comment",
-              String(input.number),
-              ...repositoryArgs(input),
-              "--body-file",
-              bodyFile,
+              subcommand,
+              String(validated.number),
+              ...repositoryArgs(validated.repository, validated.host),
+              ...baseFlags,
+              ...messageFlags,
             ],
-          }),
+            ...(cleanedMessage !== null && cleanedMessage.body.length > 0
+              ? { stdin: cleanedMessage.body }
+              : {}),
+            ...(validated.action === "merge" ? { timeoutMs: MERGE_TIMEOUT_MS } : {}),
+          }).pipe(Effect.asVoid);
+        };
+        const execute =
+          validated.action === "enable-auto-merge"
+            ? prepareCleanedMergeMessage().pipe(
+                Effect.flatMap((cleanedMessage) =>
+                  refuseIfImmediatelyMergeable(validated).pipe(
+                    Effect.flatMap(() => action(cleanedMessage)),
+                  ),
+                ),
+              )
+            : validated.action === "disable-auto-merge"
+              ? graphqlRead({
+                  operation: "runAction",
+                  cwd: validated.cwd,
+                  ...(validated.host === undefined ? {} : { host: validated.host }),
+                  query: MERGE_QUEUE_STANDING_GRAPHQL_QUERY,
+                  variables: graphQlVariables(validated),
+                  decode: decodeGitHubMergeQueueStandingJson,
+                }).pipe(
+                  Effect.flatMap((queuedId) =>
+                    queuedId === null
+                      ? action(null)
+                      : graphql({
+                          operation: "runAction",
+                          cwd: validated.cwd,
+                          ...(validated.host === undefined ? {} : { host: validated.host }),
+                          query: DEQUEUE_PULL_REQUEST_GRAPHQL_MUTATION,
+                          variables: { id: queuedId },
+                        }).pipe(Effect.asVoid),
+                  ),
+                )
+              : prepareCleanedMergeMessage().pipe(Effect.flatMap(action));
+        return execute.pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              invalidateBaseState(validated);
+            }),
+          ),
+        );
+      }),
+
+    comment: (input) =>
+      withValidatedRef("comment", input, (validated) =>
+        withBodyFile("comment", validated.body).pipe(
+          Effect.flatMap((bodyFile) =>
+            run({
+              operation: "comment",
+              cwd: validated.cwd,
+              host: resolveHost(validated.host),
+              args: [
+                "pr",
+                "comment",
+                String(validated.number),
+                ...repositoryArgs(validated.repository, validated.host),
+                "--body-file",
+                bodyFile,
+              ],
+            }),
+          ),
+          Effect.map((output) => ({ url: parseResultUrl(output.stdout) })),
+          Effect.scoped,
         ),
-        Effect.map((output) => ({ url: parseResultUrl(output.stdout) })),
-        Effect.scoped,
       ),
 
-    submitReview: (input) => {
-      // A review with line comments has to go as one request body: `gh pr
-      // review` has no way to carry them, and nothing in the review is visible
-      // to anyone else until the whole thing lands.
-      if (input.comments.length > 0) {
-        const { owner, name } = repositoryParts(input.repository);
-        return run({
-          operation: "submitReview",
-          cwd: input.cwd,
-          args: [
-            "api",
-            "--method",
-            "POST",
-            `repos/${owner}/${name}/pulls/${input.number}/reviews`,
-            "--input",
-            "-",
-          ],
-          stdin: buildGitHubReviewSubmissionJson({
-            verdict: input.verdict,
-            body: input.body,
-            comments: input.comments,
-          }),
-        }).pipe(Effect.map((output) => ({ url: parseResultUrl(output.stdout) })));
-      }
+    submitReview: (input) =>
+      withValidatedRef("submitReview", input, (validated) => {
+        if (validated.comments.length > 0) {
+          const { owner, name } = repositoryParts(validated.repository);
+          return run({
+            operation: "submitReview",
+            cwd: validated.cwd,
+            host: resolveHost(validated.host),
+            args: [
+              "api",
+              ...apiHostArgs(validated.host),
+              "--method",
+              "POST",
+              `repos/${owner}/${name}/pulls/${validated.number}/reviews`,
+              "--input",
+              "-",
+            ],
+            stdin: buildGitHubReviewSubmissionJson({
+              verdict: validated.verdict,
+              body: validated.body,
+              comments: validated.comments,
+            }),
+          }).pipe(Effect.map((output) => ({ url: parseResultUrl(output.stdout) })));
+        }
 
-      return Effect.gen(function* () {
-        const bodyArgs =
-          input.body.trim().length === 0
-            ? []
-            : ["--body-file", yield* withBodyFile("submitReview", input.body)];
-        const output = yield* run({
-          operation: "submitReview",
-          cwd: input.cwd,
-          args: [
-            "pr",
-            "review",
-            String(input.number),
-            ...repositoryArgs(input),
-            `--${input.verdict}`,
-            ...bodyArgs,
-          ],
-        });
-        return { url: parseResultUrl(output.stdout) };
-      }).pipe(Effect.scoped);
-    },
+        return Effect.gen(function* () {
+          const bodyArgs =
+            validated.body.trim().length === 0
+              ? []
+              : ["--body-file", yield* withBodyFile("submitReview", validated.body)];
+          const output = yield* run({
+            operation: "submitReview",
+            cwd: validated.cwd,
+            host: resolveHost(validated.host),
+            args: [
+              "pr",
+              "review",
+              String(validated.number),
+              ...repositoryArgs(validated.repository, validated.host),
+              `--${validated.verdict}`,
+              ...bodyArgs,
+            ],
+          });
+          return { url: parseResultUrl(output.stdout) };
+        }).pipe(Effect.scoped);
+      }),
 
     replyToThread: (input) =>
-      graphql({
-        operation: "replyToThread",
-        cwd: input.cwd,
-        query: REVIEW_THREAD_REPLY_GRAPHQL_MUTATION,
-        variables: { threadId: input.threadId, body: input.body },
-      }).pipe(Effect.asVoid),
+      withValidatedRef("replyToThread", input, (validated) =>
+        graphql({
+          operation: "replyToThread",
+          cwd: validated.cwd,
+          ...(validated.host === undefined ? {} : { host: validated.host }),
+          query: REVIEW_THREAD_REPLY_GRAPHQL_MUTATION,
+          variables: { threadId: validated.threadId, body: validated.body },
+        }).pipe(Effect.asVoid),
+      ),
 
     setThreadResolution: (input) =>
-      graphql({
-        operation: "setThreadResolution",
-        cwd: input.cwd,
-        query: input.resolved
-          ? RESOLVE_REVIEW_THREAD_GRAPHQL_MUTATION
-          : UNRESOLVE_REVIEW_THREAD_GRAPHQL_MUTATION,
-        variables: { threadId: input.threadId },
-      }).pipe(Effect.asVoid),
+      withValidatedRef("setThreadResolution", input, (validated) =>
+        graphql({
+          operation: "setThreadResolution",
+          cwd: validated.cwd,
+          ...(validated.host === undefined ? {} : { host: validated.host }),
+          query: validated.resolved
+            ? RESOLVE_REVIEW_THREAD_GRAPHQL_MUTATION
+            : UNRESOLVE_REVIEW_THREAD_GRAPHQL_MUTATION,
+          variables: { threadId: validated.threadId },
+        }).pipe(Effect.asVoid),
+      ),
 
-    setReaction: (input) => {
-      const given = input.subjectId;
-      const subjectId =
-        given === undefined
-          ? pullRequestNodeId("setReaction", input)
-          : requireSubjectInPullRequest("setReaction", { ...input, subjectId: given });
-      return subjectId.pipe(
-        Effect.flatMap((resolved) =>
-          graphql({
-            operation: "setReaction",
-            cwd: input.cwd,
-            query: input.reacted ? ADD_REACTION_GRAPHQL_MUTATION : REMOVE_REACTION_GRAPHQL_MUTATION,
-            variables: { subjectId: resolved, content: gitHubReactionContent(input.content) },
-          }),
-        ),
-        Effect.asVoid,
-      );
-    },
+    setReaction: (input) =>
+      withValidatedRef("setReaction", input, (validated) => {
+        const given = validated.subjectId;
+        const subjectId =
+          given === undefined
+            ? pullRequestNodeId("setReaction", validated)
+            : requireSubjectInPullRequest("setReaction", { ...validated, subjectId: given });
+        return subjectId.pipe(
+          Effect.flatMap((resolved) =>
+            graphql({
+              operation: "setReaction",
+              cwd: validated.cwd,
+              ...(validated.host === undefined ? {} : { host: validated.host }),
+              query: validated.reacted
+                ? ADD_REACTION_GRAPHQL_MUTATION
+                : REMOVE_REACTION_GRAPHQL_MUTATION,
+              variables: { subjectId: resolved, content: gitHubReactionContent(validated.content) },
+            }),
+          ),
+          Effect.asVoid,
+        );
+      }),
 
     updateChangeRequest: (input) =>
-      Effect.gen(function* () {
-        const bodyArgs =
-          input.body === undefined
-            ? []
-            : ["--body-file", yield* withBodyFile("update", input.body)];
-        yield* run({
-          operation: "update",
-          cwd: input.cwd,
-          args: [
-            "pr",
-            "edit",
-            String(input.number),
-            ...repositoryArgs(input),
-            ...(input.title === undefined ? [] : ["--title", input.title]),
-            ...bodyArgs,
-          ],
-        });
-      }).pipe(Effect.scoped),
+      withValidatedRef("update", input, (validated) =>
+        Effect.gen(function* () {
+          const bodyArgs =
+            validated.body === undefined
+              ? []
+              : ["--body-file", yield* withBodyFile("update", validated.body)];
+          yield* run({
+            operation: "update",
+            cwd: validated.cwd,
+            host: resolveHost(validated.host),
+            args: [
+              "pr",
+              "edit",
+              String(validated.number),
+              ...repositoryArgs(validated.repository, validated.host),
+              ...(validated.title === undefined ? [] : ["--title", validated.title]),
+              ...bodyArgs,
+            ],
+          });
+        }).pipe(Effect.scoped),
+      ),
 
     updateComment: (input) =>
-      requireSubjectInPullRequest("updateComment", {
-        ...input,
-        subjectId: input.commentId,
-      }).pipe(
-        Effect.flatMap((commentId) =>
-          graphql({
-            operation: "updateComment",
-            cwd: input.cwd,
-            query:
-              input.kind === "issue-comment"
-                ? UPDATE_ISSUE_COMMENT_GRAPHQL_MUTATION
-                : UPDATE_REVIEW_COMMENT_GRAPHQL_MUTATION,
-            variables: { commentId, body: input.body },
-          }),
+      withValidatedRef("updateComment", input, (validated) =>
+        requireSubjectInPullRequest("updateComment", {
+          ...validated,
+          subjectId: validated.commentId,
+        }).pipe(
+          Effect.flatMap((commentId) =>
+            graphql({
+              operation: "updateComment",
+              cwd: validated.cwd,
+              ...(validated.host === undefined ? {} : { host: validated.host }),
+              query:
+                validated.kind === "issue-comment"
+                  ? UPDATE_ISSUE_COMMENT_GRAPHQL_MUTATION
+                  : UPDATE_REVIEW_COMMENT_GRAPHQL_MUTATION,
+              variables: { commentId, body: validated.body },
+            }),
+          ),
+          Effect.asVoid,
         ),
-        Effect.asVoid,
       ),
 
     listReviewerCandidates: (input) =>
-      graphqlRead({
-        operation: "reviewerCandidates",
-        cwd: input.cwd,
-        query: REVIEWER_CANDIDATES_GRAPHQL_QUERY,
-        variables: graphQlVariables(input),
-        decode: decodeGitHubReviewerCandidatesJson,
+      withValidatedRef("reviewerCandidates", input, (validated) =>
+        graphqlRead({
+          operation: "reviewerCandidates",
+          cwd: validated.cwd,
+          ...(validated.host === undefined ? {} : { host: validated.host }),
+          query: REVIEWER_CANDIDATES_GRAPHQL_QUERY,
+          variables: graphQlVariables(validated),
+          decode: decodeGitHubReviewerCandidatesJson,
+        }),
+      ),
+
+    setReviewerRequest: (input) =>
+      withValidatedRef("requestReviewers", input, (validated) => {
+        const { owner, name } = repositoryParts(validated.repository);
+        return run({
+          operation: "requestReviewers",
+          cwd: validated.cwd,
+          host: resolveHost(validated.host),
+          // GitHub takes a request back from exactly whoever it was made of, so
+          // the same body serves both methods.
+          args: [
+            "api",
+            ...apiHostArgs(validated.host),
+            "--method",
+            validated.requested ? "POST" : "DELETE",
+            `repos/${owner}/${name}/pulls/${validated.number}/requested_reviewers`,
+            "--input",
+            "-",
+          ],
+          stdin: buildGitHubReviewerRequestJson(validated.reviewers),
+        }).pipe(Effect.asVoid);
       }),
 
-    setReviewerRequest: (input) => {
-      const { owner, name } = repositoryParts(input.repository);
-      return run({
-        operation: "requestReviewers",
-        cwd: input.cwd,
-        // GitHub takes a request back from exactly whoever it was made of, so
-        // the same body serves both methods.
-        args: [
-          "api",
-          "--method",
-          input.requested ? "POST" : "DELETE",
-          `repos/${owner}/${name}/pulls/${input.number}/requested_reviewers`,
-          "--input",
-          "-",
-        ],
-        stdin: buildGitHubReviewerRequestJson(input.reviewers),
-      }).pipe(Effect.asVoid);
-    },
-
     getRepositoryAccess: (input) =>
-      run({
-        operation: "repository",
-        cwd: input.cwd,
-        args: ["api", `repos/${input.repository}`],
-      }).pipe(
-        Effect.flatMap((output) => {
-          const decoded = decodeGitHubRepositoryJson(output.stdout.trim());
-          return Result.isSuccess(decoded)
-            ? Effect.succeed(decoded.success)
-            : Effect.fail(decodeError("repository", "repository", decoded.failure));
-        }),
+      withValidatedRef("repository", input, (validated) =>
+        run({
+          operation: "repository",
+          cwd: validated.cwd,
+          host: resolveHost(validated.host),
+          args: ["api", ...apiHostArgs(validated.host), `repos/${validated.repository}`],
+        }).pipe(
+          Effect.flatMap((output) => {
+            const decoded = decodeGitHubRepositoryJson(output.stdout.trim());
+            return Result.isSuccess(decoded)
+              ? Effect.succeed(decoded.success)
+              : Effect.fail(decodeError("repository", "repository", decoded.failure));
+          }),
+        ),
       ),
   };
 

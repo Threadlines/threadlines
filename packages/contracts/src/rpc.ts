@@ -282,6 +282,12 @@ import {
   GitApplyAuthRemediationResult,
   GitAuthRemediationPlan,
   GitAuthRemediationPlanInput,
+  GitGeneratePullRequestDraftInput,
+  GitGeneratePullRequestDraftResult,
+  GitInspectForcePushInput,
+  GitInspectForcePushResult,
+  GitPreparePullRequestDraftInput,
+  GitPreparePullRequestDraftResult,
   GitPreparePullRequestThreadInput,
   GitPreparePullRequestThreadResult,
   VcsApplyStashInput,
@@ -296,6 +302,13 @@ import {
   GitPullRequestRefInput,
   VcsPullResult,
   VcsRemoveWorktreeInput,
+  VcsListWorktreeSnapshotsInput,
+  VcsListWorktreeSnapshotsResult,
+  VcsRestoreWorktreeSnapshotInput,
+  VcsRestoreWorktreeSnapshotResult,
+  VcsDeleteWorktreeSnapshotInput,
+  VcsHandoffCheckoutInput,
+  VcsHandoffCheckoutResult,
   GitResolvePullRequestResult,
   GitRunStackedActionInput,
   VcsRefreshRemoteStatusInput,
@@ -328,6 +341,8 @@ import {
   PullRequestReviewInput,
   PullRequestReviewResult,
   PullRequestServiceError,
+  PullRequestSetFileViewedInput,
+  PullRequestSetFileViewedResult,
   PullRequestThreadReplyInput,
   PullRequestThreadResolutionInput,
   PullRequestUpdateInput,
@@ -572,6 +587,13 @@ import {
   SourceControlToolUpdateResult,
   SourceControlSetupState,
   GitHubAuthState,
+  StartGitHubAuthInput,
+  CancelGitHubAuthInput,
+  SourceControlTokenSignInInput,
+  SourceControlHostSignOutInput,
+  SourceControlHostAuthResult,
+  BitbucketCredentialsSaveInput,
+  SourceControlProviderAuth,
   SourceControlProviderError,
 } from "./sourceControl.ts";
 import { VcsError } from "./vcs.ts";
@@ -635,6 +657,10 @@ export const WS_METHODS = {
   vcsCreateWorktree: "vcs.createWorktree",
   vcsListWorktrees: "vcs.listWorktrees",
   vcsRemoveWorktree: "vcs.removeWorktree",
+  vcsListWorktreeSnapshots: "vcs.listWorktreeSnapshots",
+  vcsRestoreWorktreeSnapshot: "vcs.restoreWorktreeSnapshot",
+  vcsDeleteWorktreeSnapshot: "vcs.deleteWorktreeSnapshot",
+  vcsHandoffCheckout: "vcs.handoffCheckout",
   vcsCreateRef: "vcs.createRef",
   vcsCreateTag: "vcs.createTag",
   vcsDeleteBranch: "vcs.deleteBranch",
@@ -644,7 +670,10 @@ export const WS_METHODS = {
 
   // Git workflow methods
   gitRunStackedAction: "git.runStackedAction",
+  gitInspectForcePush: "git.inspectForcePush",
   gitGenerateCommitMessage: "git.generateCommitMessage",
+  gitPreparePullRequestDraft: "git.preparePullRequestDraft",
+  gitGeneratePullRequestDraft: "git.generatePullRequestDraft",
   gitResolvePullRequest: "git.resolvePullRequest",
   gitPreparePullRequestThread: "git.preparePullRequestThread",
   gitAuthRemediationPlan: "git.authRemediationPlan",
@@ -657,6 +686,7 @@ export const WS_METHODS = {
   pullRequestsDetail: "pullRequests.detail",
   pullRequestsActivity: "pullRequests.activity",
   pullRequestsDiff: "pullRequests.diff",
+  pullRequestsSetFileViewed: "pullRequests.setFileViewed",
   pullRequestsComment: "pullRequests.comment",
   pullRequestsRunAction: "pullRequests.runAction",
   pullRequestsSubmitReview: "pullRequests.submitReview",
@@ -724,6 +754,10 @@ export const WS_METHODS = {
   serverGetSourceControlSetup: "server.getSourceControlSetup",
   serverStartGitHubAuth: "server.startGitHubAuth",
   serverCancelGitHubAuth: "server.cancelGitHubAuth",
+  serverSignInSourceControlToken: "server.signInSourceControlToken",
+  serverSignOutSourceControlHost: "server.signOutSourceControlHost",
+  serverSaveBitbucketCredentials: "server.saveBitbucketCredentials",
+  serverClearBitbucketCredentials: "server.clearBitbucketCredentials",
   serverGetReportProblemAccount: "server.getReportProblemAccount",
   serverReportProblem: "server.reportProblem",
   serverGetTraceDiagnostics: "server.getTraceDiagnostics",
@@ -1095,14 +1129,46 @@ export const WsServerGetSourceControlSetupRpc = Rpc.make(WS_METHODS.serverGetSou
   success: SourceControlSetupState,
 });
 export const WsServerStartGitHubAuthRpc = Rpc.make(WS_METHODS.serverStartGitHubAuth, {
-  payload: Schema.Struct({}),
+  payload: StartGitHubAuthInput,
   success: GitHubAuthState,
   error: SourceControlProviderError,
 });
 export const WsServerCancelGitHubAuthRpc = Rpc.make(WS_METHODS.serverCancelGitHubAuth, {
-  payload: Schema.Struct({}),
+  payload: CancelGitHubAuthInput,
   success: Schema.Void,
 });
+export const WsServerSignInSourceControlTokenRpc = Rpc.make(
+  WS_METHODS.serverSignInSourceControlToken,
+  {
+    payload: SourceControlTokenSignInInput,
+    success: SourceControlHostAuthResult,
+    error: SourceControlProviderError,
+  },
+);
+export const WsServerSignOutSourceControlHostRpc = Rpc.make(
+  WS_METHODS.serverSignOutSourceControlHost,
+  {
+    payload: SourceControlHostSignOutInput,
+    success: SourceControlHostAuthResult,
+    error: SourceControlProviderError,
+  },
+);
+export const WsServerSaveBitbucketCredentialsRpc = Rpc.make(
+  WS_METHODS.serverSaveBitbucketCredentials,
+  {
+    payload: BitbucketCredentialsSaveInput,
+    success: SourceControlProviderAuth,
+    error: SourceControlProviderError,
+  },
+);
+export const WsServerClearBitbucketCredentialsRpc = Rpc.make(
+  WS_METHODS.serverClearBitbucketCredentials,
+  {
+    payload: Schema.Struct({}),
+    success: SourceControlProviderAuth,
+    error: SourceControlProviderError,
+  },
+);
 
 /** Who "Report a problem" would post as on this computer. */
 export const WsServerGetReportProblemAccountRpc = Rpc.make(
@@ -1714,9 +1780,28 @@ export const WsGitRunStackedActionRpc = Rpc.make(WS_METHODS.gitRunStackedAction,
   stream: true,
 });
 
+/** Only on servers reporting the `gitPushForceWithLease` capability. */
+export const WsGitInspectForcePushRpc = Rpc.make(WS_METHODS.gitInspectForcePush, {
+  payload: GitInspectForcePushInput,
+  success: GitInspectForcePushResult,
+  error: GitManagerServiceError,
+});
+
 export const WsGitGenerateCommitMessageRpc = Rpc.make(WS_METHODS.gitGenerateCommitMessage, {
   payload: GitGenerateCommitMessageInput,
   success: GitGenerateCommitMessageResult,
+  error: GitManagerServiceError,
+});
+
+export const WsGitPreparePullRequestDraftRpc = Rpc.make(WS_METHODS.gitPreparePullRequestDraft, {
+  payload: GitPreparePullRequestDraftInput,
+  success: GitPreparePullRequestDraftResult,
+  error: GitManagerServiceError,
+});
+
+export const WsGitGeneratePullRequestDraftRpc = Rpc.make(WS_METHODS.gitGeneratePullRequestDraft, {
+  payload: GitGeneratePullRequestDraftInput,
+  success: GitGeneratePullRequestDraftResult,
   error: GitManagerServiceError,
 });
 
@@ -1785,6 +1870,12 @@ export const WsPullRequestsActivityRpc = Rpc.make(WS_METHODS.pullRequestsActivit
 export const WsPullRequestsDiffRpc = Rpc.make(WS_METHODS.pullRequestsDiff, {
   payload: PullRequestDiffInput,
   success: PullRequestDiffResult,
+  error: PullRequestServiceError,
+});
+
+export const WsPullRequestsSetFileViewedRpc = Rpc.make(WS_METHODS.pullRequestsSetFileViewed, {
+  payload: PullRequestSetFileViewedInput,
+  success: PullRequestSetFileViewedResult,
   error: PullRequestServiceError,
 });
 
@@ -1918,6 +2009,29 @@ export const WsVcsRemoveWorktreeRpc = Rpc.make(WS_METHODS.vcsRemoveWorktree, {
   payload: VcsRemoveWorktreeInput,
   // Removal is refused outright while a thread still works in the folder, so
   // callers get a distinct error naming them rather than a git failure.
+  error: Schema.Union([GitCommandError, VcsWorktreeInUseError]),
+});
+
+export const WsVcsListWorktreeSnapshotsRpc = Rpc.make(WS_METHODS.vcsListWorktreeSnapshots, {
+  payload: VcsListWorktreeSnapshotsInput,
+  success: VcsListWorktreeSnapshotsResult,
+  error: GitCommandError,
+});
+
+export const WsVcsRestoreWorktreeSnapshotRpc = Rpc.make(WS_METHODS.vcsRestoreWorktreeSnapshot, {
+  payload: VcsRestoreWorktreeSnapshotInput,
+  success: VcsRestoreWorktreeSnapshotResult,
+  error: GitCommandError,
+});
+
+export const WsVcsDeleteWorktreeSnapshotRpc = Rpc.make(WS_METHODS.vcsDeleteWorktreeSnapshot, {
+  payload: VcsDeleteWorktreeSnapshotInput,
+  error: GitCommandError,
+});
+
+export const WsVcsHandoffCheckoutRpc = Rpc.make(WS_METHODS.vcsHandoffCheckout, {
+  payload: VcsHandoffCheckoutInput,
+  success: VcsHandoffCheckoutResult,
   error: Schema.Union([GitCommandError, VcsWorktreeInUseError]),
 });
 
@@ -3071,6 +3185,10 @@ export const WsCoreRpcGroup = RpcGroup.make(
   WsServerGetSourceControlSetupRpc,
   WsServerStartGitHubAuthRpc,
   WsServerCancelGitHubAuthRpc,
+  WsServerSignInSourceControlTokenRpc,
+  WsServerSignOutSourceControlHostRpc,
+  WsServerSaveBitbucketCredentialsRpc,
+  WsServerClearBitbucketCredentialsRpc,
   WsServerGetReportProblemAccountRpc,
   WsServerReportProblemRpc,
   WsServerGetTraceDiagnosticsRpc,
@@ -3132,27 +3250,14 @@ export const WsCoreRpcGroup = RpcGroup.make(
   WsVcsRefreshRemoteStatusRpc,
   WsVcsRefreshStatusRpc,
   WsGitRunStackedActionRpc,
+  WsGitInspectForcePushRpc,
   WsGitGenerateCommitMessageRpc,
+  WsGitPreparePullRequestDraftRpc,
+  WsGitGeneratePullRequestDraftRpc,
   WsGitResolvePullRequestRpc,
   WsGitPreparePullRequestThreadRpc,
   WsGitAuthRemediationPlanRpc,
   WsGitApplyAuthRemediationRpc,
-  WsPullRequestsListRpc,
-  WsPullRequestsLookupRpc,
-  WsPullRequestsSubscribeObservationsRpc,
-  WsPullRequestsDetailRpc,
-  WsPullRequestsActivityRpc,
-  WsPullRequestsDiffRpc,
-  WsPullRequestsCommentRpc,
-  WsPullRequestsRunActionRpc,
-  WsPullRequestsSubmitReviewRpc,
-  WsPullRequestsReplyToThreadRpc,
-  WsPullRequestsSetThreadResolutionRpc,
-  WsPullRequestsSetReactionRpc,
-  WsPullRequestsUpdateRpc,
-  WsPullRequestsUpdateCommentRpc,
-  WsPullRequestsReviewerCandidatesRpc,
-  WsPullRequestsRequestReviewersRpc,
   WsVcsListRefsRpc,
   WsVcsCommitGraphRpc,
   WsVcsCommitDetailsRpc,
@@ -3164,6 +3269,10 @@ export const WsCoreRpcGroup = RpcGroup.make(
   WsVcsCreateWorktreeRpc,
   WsVcsListWorktreesRpc,
   WsVcsRemoveWorktreeRpc,
+  WsVcsListWorktreeSnapshotsRpc,
+  WsVcsRestoreWorktreeSnapshotRpc,
+  WsVcsDeleteWorktreeSnapshotRpc,
+  WsVcsHandoffCheckoutRpc,
   WsVcsCreateRefRpc,
   WsVcsCreateTagRpc,
   WsVcsDeleteBranchRpc,
@@ -3416,6 +3525,31 @@ export const WsSwarmRpcGroup = RpcGroup.make(
   WsServerReadSwarmMemberTranscriptRpc,
 );
 
+/**
+ * Pull request reads, observations, and review actions. Split into its own
+ * group merged into WsRpcGroup so WsCoreRpcGroup stays below TypeScript's cap
+ * on type work per statement.
+ */
+export const WsPullRequestsRpcGroup = RpcGroup.make(
+  WsPullRequestsListRpc,
+  WsPullRequestsLookupRpc,
+  WsPullRequestsSubscribeObservationsRpc,
+  WsPullRequestsDetailRpc,
+  WsPullRequestsActivityRpc,
+  WsPullRequestsDiffRpc,
+  WsPullRequestsSetFileViewedRpc,
+  WsPullRequestsCommentRpc,
+  WsPullRequestsRunActionRpc,
+  WsPullRequestsSubmitReviewRpc,
+  WsPullRequestsReplyToThreadRpc,
+  WsPullRequestsSetThreadResolutionRpc,
+  WsPullRequestsSetReactionRpc,
+  WsPullRequestsUpdateRpc,
+  WsPullRequestsUpdateCommentRpc,
+  WsPullRequestsReviewerCandidatesRpc,
+  WsPullRequestsRequestReviewersRpc,
+);
+
 export const WsRpcGroup = WsCoreRpcGroup.merge(
   WsProviderExtensionsRpcGroup,
   WsOutsideAgentsRpcGroup,
@@ -3426,4 +3560,5 @@ export const WsRpcGroup = WsCoreRpcGroup.merge(
   WsDeviceRpcGroup,
   WsLinkedThreadsRpcGroup,
   WsSwarmRpcGroup,
+  WsPullRequestsRpcGroup,
 );

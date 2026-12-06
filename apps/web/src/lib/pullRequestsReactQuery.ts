@@ -1,5 +1,6 @@
 import { isPageAttended, onPageAttentionChange, useSurfaceAttended } from "~/lib/pageAttention";
 import {
+  clearPullRequestRecordsForEnvironment,
   useAllPullRequestRecords,
   usePullRequestRecord,
 } from "~/environments/pullRequests/pullRequestRecordsStore";
@@ -19,13 +20,19 @@ import type {
   PullRequestReviewerKind,
   PullRequestUpdateMethod,
 } from "@threadlines/contracts";
-import type { PullRequestDetail } from "@threadlines/contracts";
+import type {
+  PullRequestDetail,
+  PullRequestDiffResult,
+  PullRequestFileViewedEntry,
+  PullRequestFileViewedState,
+} from "@threadlines/contracts";
 import {
   PULL_REQUEST_CHECKS_POLL_INTERVAL_MS,
   pullRequestChecksWait,
   shouldPollPullRequestDetail,
   type PullRequestChecksWait,
 } from "@threadlines/shared/pullRequestPolling";
+import { canonicalSourceControlHost } from "@threadlines/shared/sourceControl";
 import {
   keepPreviousData,
   mutationOptions,
@@ -50,6 +57,7 @@ import {
 import { ensureEnvironmentApi } from "~/environmentApi";
 import { usePrimaryEnvironmentDescriptor, usePrimaryEnvironmentId } from "~/environments/primary";
 import {
+  readEnvironmentDescriptor,
   useSavedEnvironmentRegistryStore,
   useSavedEnvironmentRuntimeStore,
 } from "~/environments/runtime";
@@ -87,6 +95,58 @@ const PULL_REQUEST_DETAIL_GC_TIME_MS = 30 * 60_000;
 const PULL_REQUEST_DIFF_STALE_TIME_MS = 60_000;
 const PULL_REQUEST_DIFF_GC_TIME_MS = 300_000;
 
+/**
+ * Evict every cached pull request query (lists, lookups, details, activity,
+ * diffs, reviewer candidates) and observed PR records for an environment after
+ * a host account sign-in, switch, or sign-out so private PR data from the
+ * previous account never remains visible.
+ */
+export function evictPullRequestQueriesForEnvironment(
+  queryClient: QueryClient,
+  environmentId: EnvironmentId | null | undefined,
+): void {
+  clearPullRequestRecordsForEnvironment(environmentId);
+  const predicate = (query: Query) => {
+    const key = query.queryKey;
+    if (!Array.isArray(key) || key[0] !== "pull-requests") return false;
+    if (!environmentId) return true;
+    return key[2] === environmentId;
+  };
+  queryClient.removeQueries({ type: "inactive", predicate });
+  void queryClient.resetQueries({ type: "active", predicate }, { cancelRefetch: true });
+}
+
+/** Whether the connected server accepts host-scoped pull request references and lookups. */
+export function supportsHostScopedPullRequests(environmentId: EnvironmentId): boolean {
+  return readEnvironmentDescriptor(environmentId)?.capabilities.hostScopedPullRequests === true;
+}
+
+/**
+ * Shape a pull request reference for the target server: include `host` only
+ * when the server advertises `hostScopedPullRequests`, and collapse qualified
+ * Azure DevOps `org/project/repo` names back to bare `repo` for older servers.
+ */
+export function wirePullRequestRef(
+  environmentId: EnvironmentId,
+  reference: PullRequestRef,
+): PullRequestRef {
+  if (supportsHostScopedPullRequests(environmentId)) {
+    return reference;
+  }
+  const { host, ...rest } = reference;
+  if (canonicalSourceControlHost(host) === "dev.azure.com") {
+    const parts = rest.repository.split("/").filter((part) => part.length > 0);
+    if (parts.length === 3) {
+      return { ...rest, repository: parts[2]! };
+    }
+  }
+  return rest;
+}
+
+function normalizedHostKey(host: string | null | undefined): string {
+  return canonicalSourceControlHost(host) ?? "";
+}
+
 export const pullRequestQueryKeys = {
   all: ["pull-requests"] as const,
   list: (environmentId: EnvironmentId, state: PullRequestListState) =>
@@ -96,19 +156,21 @@ export const pullRequestQueryKeys = {
     projectId: ProjectId,
     repository: string,
     item: PullRequestLookupItem,
+    host?: string | null,
   ) =>
     [
       "pull-requests",
       "lookup",
       environmentId,
       projectId,
+      normalizedHostKey(host),
       repository,
       ...("number" in item
         ? (["number", item.number] as const)
         : (["branch", item.branch] as const)),
     ] as const,
-  // One pull request's reads. The repository is part of the key: a project
-  // reads pull requests from more than one, and #42 in one is not #42 in another.
+  // One pull request's reads. The host and repository are part of the key:
+  // two hosts or repositories can each carry #42.
   detail: (environmentId: EnvironmentId, reference: PullRequestRef) =>
     pullRequestKey("detail", environmentId, reference),
   activity: (environmentId: EnvironmentId, reference: PullRequestRef) =>
@@ -129,6 +191,7 @@ function pullRequestKey<const Read extends string>(
     read,
     environmentId,
     reference.projectId,
+    normalizedHostKey(reference.host),
     reference.repository,
     reference.number,
   ] as const;
@@ -163,7 +226,10 @@ export interface PullRequestReadInput {
 }
 
 function readPayload(input: PullRequestReadInput) {
-  return { ...input.reference, ...(input.force ? { force: true as const } : {}) };
+  return {
+    ...wirePullRequestRef(input.environmentId, input.reference),
+    ...(input.force ? { force: true as const } : {}),
+  };
 }
 
 export function pullRequestDetailQueryOptions(input: PullRequestReadInput) {
@@ -311,7 +377,7 @@ export function usePullRequestDetail(input: {
   // perhaps one sent before the push, would spend itself on that read's
   // answer. Keyed on values, not the reference object, so a re-render does
   // not restart the wait.
-  const { projectId, repository, number } = reference;
+  const { projectId, host, repository, number } = reference;
   useEffect(() => {
     // Nobody is looking: the push is followed up once the user is back.
     if (
@@ -327,7 +393,7 @@ export function usePullRequestDetail(input: {
       () => {
         const options = pullRequestDetailQueryOptions({
           environmentId,
-          reference: { projectId, repository, number },
+          reference: { projectId, ...(host ? { host } : {}), repository, number },
           expectedHeadSha: pushedHead,
         });
         // Another surface's read started in the meantime; this one waits for
@@ -350,6 +416,7 @@ export function usePullRequestDetail(input: {
   }, [
     environmentId,
     projectId,
+    host,
     repository,
     number,
     pushedHead,
@@ -477,6 +544,7 @@ export function usePullRequestDetailFollowingRecord(input: {
   const { environmentId, reference, detail, attended, rereads } = input;
   const record = usePullRequestRecord(environmentId, {
     url: detail?.url,
+    host: reference?.host ?? detail?.host,
     repository: reference?.repository,
     number: reference?.number ?? 0,
   });
@@ -487,6 +555,7 @@ export function usePullRequestDetailFollowingRecord(input: {
   const behindRecord = recorded?.behind === true && attended ? record : undefined;
   const rereadFor = useRef<PullRequestObservation | undefined>(undefined);
   const projectId = reference?.projectId;
+  const host = reference?.host;
   const repository = reference?.repository;
   const number = reference?.number;
   // A read on its way may be the very one the record came from (the server
@@ -515,10 +584,20 @@ export function usePullRequestDetailFollowingRecord(input: {
     rereadFor.current = behindRecord;
     void refreshPullRequest(
       queryClient,
-      { environmentId, reference: { projectId, repository, number } },
+      { environmentId, reference: { projectId, ...(host ? { host } : {}), repository, number } },
       rereads,
     ).catch(() => undefined);
-  }, [behindRecord, environmentId, number, projectId, queryClient, reading, repository, rereads]);
+  }, [
+    behindRecord,
+    environmentId,
+    host,
+    number,
+    projectId,
+    queryClient,
+    reading,
+    repository,
+    rereads,
+  ]);
   return recorded?.detail;
 }
 
@@ -551,6 +630,8 @@ function pullRequestWriteBase(
       name,
       input.environmentId,
       input.reference.projectId,
+      normalizedHostKey(input.reference.host),
+      input.reference.repository,
       input.reference.number,
     ] as const,
     onSuccess: async () => {
@@ -583,8 +664,7 @@ function pullRequestWriteBase(
   };
 }
 
-/**
- * Posting a comment. The server drops its own caches for this pull request and
+/** Posting a comment. The server drops its own caches for this pull request and
  * every listing, so the client follows: the conversation gains the comment and
  * the list's "updated" column stops lying.
  */
@@ -593,9 +673,133 @@ export function pullRequestCommentMutationOptions(input: PullRequestWriteInput) 
     ...pullRequestWriteBase(input, "comment"),
     mutationFn: (body: string) =>
       ensureEnvironmentApi(input.environmentId).pullRequests.comment({
-        ...input.reference,
+        ...wirePullRequestRef(input.environmentId, input.reference),
         body,
       }),
+  });
+}
+
+/**
+ * Per-path write sequence so an earlier failure never rolls back a newer toggle
+ * on the same file, and concurrent toggles on different files never clobber one
+ * another.
+ */
+const fileViewedWriteEpochs = new Map<string, number>();
+
+function fileViewedEpochKey(
+  environmentId: EnvironmentId,
+  reference: PullRequestRef,
+  path: string,
+): string {
+  return `${environmentId}\0${reference.projectId}\0${normalizedHostKey(reference.host)}\0${reference.repository}\0${reference.number}\0${path}`;
+}
+
+function updateCachedViewedFileState(
+  current: PullRequestDiffResult | undefined,
+  path: string,
+  nextState: PullRequestFileViewedState,
+  digest?: string | null,
+): PullRequestDiffResult | undefined {
+  if (!current) return current;
+  const existing = current.viewedFiles ?? [];
+  const index = existing.findIndex((entry) => entry.path === path);
+  const nextEntry: PullRequestFileViewedEntry = {
+    path,
+    state: nextState,
+    ...(digest !== undefined
+      ? { digest }
+      : index >= 0 && existing[index]?.digest !== undefined
+        ? { digest: existing[index].digest }
+        : {}),
+  };
+  const nextViewedFiles =
+    index >= 0
+      ? existing.map((entry, entryIndex) => (entryIndex === index ? nextEntry : entry))
+      : [...existing, nextEntry];
+  return {
+    ...current,
+    viewedFiles: nextViewedFiles,
+  };
+}
+
+/**
+ * Mark or unmark one diff file as viewed without invalidating the active patch
+ * cache. Updates and rolls back strictly by path so toggling multiple files in
+ * sequence never triggers redundant multi-megabyte diff fetches.
+ */
+export function pullRequestSetFileViewedMutationOptions(input: PullRequestWriteInput) {
+  const diffKey = pullRequestQueryKeys.diff(input.environmentId, input.reference);
+  return mutationOptions({
+    mutationKey: [
+      "pull-requests",
+      "set-file-viewed",
+      input.environmentId,
+      input.reference.projectId,
+      normalizedHostKey(input.reference.host),
+      input.reference.repository,
+      input.reference.number,
+    ] as const,
+    mutationFn: (variables: {
+      readonly path: string;
+      readonly viewed: boolean;
+      readonly fileDigest?: string | null;
+    }) =>
+      ensureEnvironmentApi(input.environmentId).pullRequests.setFileViewed({
+        ...wirePullRequestRef(input.environmentId, input.reference),
+        path: variables.path,
+        viewed: variables.viewed,
+        ...(variables.fileDigest ? { fileDigest: variables.fileDigest } : {}),
+      }),
+    onMutate: (variables) => {
+      const epochKey = fileViewedEpochKey(input.environmentId, input.reference, variables.path);
+      const epoch = (fileViewedWriteEpochs.get(epochKey) ?? 0) + 1;
+      fileViewedWriteEpochs.set(epochKey, epoch);
+
+      const currentDiff = input.queryClient.getQueryData<PullRequestDiffResult>(diffKey);
+      const snapshotPatch = currentDiff?.patch;
+      const previousEntry = currentDiff?.viewedFiles?.find(
+        (entry) => entry.path === variables.path,
+      );
+      const optimisticState: PullRequestFileViewedState = variables.viewed ? "viewed" : "unviewed";
+
+      input.queryClient.setQueryData<PullRequestDiffResult>(diffKey, (current) =>
+        updateCachedViewedFileState(current, variables.path, optimisticState, variables.fileDigest),
+      );
+      return { epochKey, epoch, snapshotPatch, previousEntry };
+    },
+    onSuccess: (result, variables, context) => {
+      if (context && fileViewedWriteEpochs.get(context.epochKey) !== context.epoch) {
+        return;
+      }
+      input.queryClient.setQueryData<PullRequestDiffResult>(diffKey, (current) => {
+        if (!current || (context && current.patch !== context.snapshotPatch)) {
+          return current;
+        }
+        const updated = updateCachedViewedFileState(current, result.path, result.state);
+        return updated ? { ...updated, viewedStateSource: result.source } : updated;
+      });
+      void variables;
+    },
+    onError: (_error, variables, context) => {
+      if (!context || fileViewedWriteEpochs.get(context.epochKey) !== context.epoch) {
+        return;
+      }
+      input.queryClient.setQueryData<PullRequestDiffResult>(diffKey, (current) => {
+        if (!current || current.patch !== context.snapshotPatch) return current;
+        if (context.previousEntry) {
+          return updateCachedViewedFileState(
+            current,
+            variables.path,
+            context.previousEntry.state,
+            context.previousEntry.digest,
+          );
+        }
+        return {
+          ...current,
+          viewedFiles: (current.viewedFiles ?? []).filter((entry) => entry.path !== variables.path),
+        };
+      });
+    },
   });
 }
 
@@ -610,7 +814,7 @@ export function pullRequestActionMutationOptions(input: PullRequestWriteInput) {
       readonly deleteBranch?: boolean;
     }) =>
       ensureEnvironmentApi(input.environmentId).pullRequests.runAction({
-        ...input.reference,
+        ...wirePullRequestRef(input.environmentId, input.reference),
         ...variables,
       }),
   });
@@ -630,7 +834,7 @@ export function pullRequestReviewMutationOptions(input: PullRequestWriteInput) {
       readonly comments?: readonly PullRequestReviewCommentDraft[];
     }) =>
       ensureEnvironmentApi(input.environmentId).pullRequests.submitReview({
-        ...input.reference,
+        ...wirePullRequestRef(input.environmentId, input.reference),
         verdict: variables.verdict,
         body: variables.body,
         comments: variables.comments ?? [],
@@ -644,7 +848,7 @@ export function pullRequestThreadReplyMutationOptions(input: PullRequestWriteInp
     ...pullRequestWriteBase(input, "thread-reply"),
     mutationFn: (variables: { readonly threadId: string; readonly body: string }) =>
       ensureEnvironmentApi(input.environmentId).pullRequests.replyToThread({
-        ...input.reference,
+        ...wirePullRequestRef(input.environmentId, input.reference),
         ...variables,
       }),
   });
@@ -656,7 +860,7 @@ export function pullRequestThreadResolutionMutationOptions(input: PullRequestWri
     ...pullRequestWriteBase(input, "thread-resolution"),
     mutationFn: (variables: { readonly threadId: string; readonly resolved: boolean }) =>
       ensureEnvironmentApi(input.environmentId).pullRequests.setThreadResolution({
-        ...input.reference,
+        ...wirePullRequestRef(input.environmentId, input.reference),
         ...variables,
       }),
   });
@@ -672,7 +876,7 @@ export function pullRequestReactionMutationOptions(input: PullRequestWriteInput)
       readonly reacted: boolean;
     }) =>
       ensureEnvironmentApi(input.environmentId).pullRequests.setReaction({
-        ...input.reference,
+        ...wirePullRequestRef(input.environmentId, input.reference),
         ...variables,
       }),
   });
@@ -684,7 +888,7 @@ export function pullRequestUpdateMutationOptions(input: PullRequestWriteInput) {
     ...pullRequestWriteBase(input, "update", ["detail"]),
     mutationFn: (variables: { readonly title?: string; readonly body?: string }) =>
       ensureEnvironmentApi(input.environmentId).pullRequests.update({
-        ...input.reference,
+        ...wirePullRequestRef(input.environmentId, input.reference),
         ...variables,
       }),
   });
@@ -700,7 +904,7 @@ export function pullRequestCommentUpdateMutationOptions(input: PullRequestWriteI
       readonly body: string;
     }) =>
       ensureEnvironmentApi(input.environmentId).pullRequests.updateComment({
-        ...input.reference,
+        ...wirePullRequestRef(input.environmentId, input.reference),
         ...variables,
       }),
   });
@@ -718,7 +922,7 @@ export function pullRequestReviewerRequestMutationOptions(input: PullRequestWrit
       readonly requested: boolean;
     }) =>
       ensureEnvironmentApi(input.environmentId).pullRequests.requestReviewers({
-        ...input.reference,
+        ...wirePullRequestRef(input.environmentId, input.reference),
         ...variables,
       }),
   });
@@ -735,7 +939,9 @@ export function pullRequestReviewerCandidatesQueryOptions(input: {
   return queryOptions({
     queryKey: pullRequestQueryKeys.reviewerCandidates(input.environmentId, input.reference),
     queryFn: () =>
-      ensureEnvironmentApi(input.environmentId).pullRequests.reviewerCandidates(input.reference),
+      ensureEnvironmentApi(input.environmentId).pullRequests.reviewerCandidates(
+        wirePullRequestRef(input.environmentId, input.reference),
+      ),
     staleTime: PULL_REQUEST_READ_STALE_TIME_MS,
     refetchOnWindowFocus: false,
   });

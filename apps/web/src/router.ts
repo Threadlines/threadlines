@@ -3,10 +3,15 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createRouter, RouterHistory } from "@tanstack/react-router";
 
 import { AppAtomRegistryProvider } from "./rpc/atomRegistry";
+import { evictPullRequestQueriesForEnvironment } from "./lib/pullRequestsReactQuery";
+import { subscribeSourceControlAuthChanges } from "./lib/sourceControlDiscoveryState";
 import { routeTree } from "./routeTree.gen";
 
 export function getRouter(history: RouterHistory) {
   const queryClient = new QueryClient();
+  subscribeSourceControlAuthChanges((environmentId) => {
+    evictPullRequestQueriesForEnvironment(queryClient, environmentId);
+  });
 
   // Console preview tools for the updater surfaces; the dynamic import keeps
   // them out of production bundles entirely.

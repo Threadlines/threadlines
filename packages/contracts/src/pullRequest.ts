@@ -63,11 +63,21 @@ export const PullRequestListEntryOrigin = Schema.Literals(["workspace", "authore
 export type PullRequestListEntryOrigin = typeof PullRequestListEntryOrigin.Type;
 
 /**
+ * Whether the host confirmed push access on this repository. `unknown` means
+ * the host does not report repository permissions through the calls we make
+ * (Azure DevOps, or Bitbucket Cloud after it withdrew its permissions endpoint).
+ */
+export const PullRequestWriteAccess = Schema.Literals(["allowed", "denied", "unknown"]);
+export type PullRequestWriteAccess = typeof PullRequestWriteAccess.Type;
+
+/**
  * One pull request as the pull requests page renders it: the host's fields plus
  * the project it belongs to and how it relates to the signed-in viewer.
  */
 export const PullRequestListEntry = Schema.Struct({
   provider: SourceControlProviderKind,
+  /** Canonical lowercased host (e.g. `github.com`, `github.acme.internal`). Absent from older servers. */
+  host: Schema.optionalKey(TrimmedNonEmptyString),
   /**
    * The project whose checkout runs the host's tool for this row. An authored
    * row borrows a project on the same host, so it does not name the row's own
@@ -98,7 +108,17 @@ export const PullRequestListEntry = Schema.Struct({
    * update its branch at all. Absent where the host did not say, and a page
    * reading it then keeps whatever it does for a host that never says.
    */
+  /**
+   * Whether the signed-in viewer may push to the pull request's repository.
+   * Absent where the host did not say, or when access is unknown.
+   */
   viewerCanWrite: Schema.optionalKey(Schema.Boolean),
+  /**
+   * Explicit three-way push access on the pull request's repository. Distinct
+   * from `viewerCanWrite` so clients can tell confirmed push access apart from
+   * hosts that cannot answer. Absent on older servers or hosts not queried.
+   */
+  viewerWriteAccess: Schema.optionalKey(PullRequestWriteAccess),
   /** Absent when the host reports no decision. */
   reviewDecision: Schema.optionalKey(PullRequestReviewDecision),
   /** Absent when there are no checks, or when checks were not requested. */
@@ -179,6 +199,8 @@ export type PullRequestListResult = typeof PullRequestListResult.Type;
  */
 export const PullRequestObservation = Schema.Struct({
   provider: SourceControlProviderKind,
+  /** Canonical lowercased host (e.g. `github.com`, `github.acme.internal`). Absent from older servers. */
+  host: Schema.optionalKey(TrimmedNonEmptyString),
   /** `owner/name`, as the host spells it. Compared case-insensitively. */
   repository: TrimmedNonEmptyString,
   number: PositiveInt,
@@ -234,6 +256,8 @@ export const PullRequestLookupInput = Schema.Struct({
   projectId: ProjectId,
   /** `owner/name`. */
   repository: TrimmedNonEmptyString,
+  /** Expected canonical host for `projectId`; rejected if the project's remote moved elsewhere. */
+  host: Schema.optionalKey(TrimmedNonEmptyString),
   items: Schema.Array(PullRequestLookupItem).check(Schema.isMaxLength(PULL_REQUEST_LOOKUP_LIMIT)),
 });
 export type PullRequestLookupInput = typeof PullRequestLookupInput.Type;
@@ -304,6 +328,8 @@ export const PullRequestRef = Schema.Struct({
   /** `owner/name`, in whatever spelling the host reports. */
   repository: TrimmedNonEmptyString,
   number: PositiveInt,
+  /** Expected canonical host for `projectId`; rejected if the project's remote moved elsewhere. */
+  host: Schema.optionalKey(TrimmedNonEmptyString),
 });
 export type PullRequestRef = typeof PullRequestRef.Type;
 
@@ -516,16 +542,25 @@ export type PullRequestBaseComparison = typeof PullRequestBaseComparison.Type;
 
 /**
  * What the signed-in viewer may do to this pull request. The client hides what
- * it cannot do; the host still decides, and refuses anything that slips past.
+ * is known to be disallowed; when `writeAccess` is `unknown`, interactive write
+ * controls stay usable so the host decides, while unattended automation does
+ * not treat unknown as confirmed write access.
  */
 export const PullRequestViewerPermissions = Schema.Struct({
-  /** Push access on the repository: merge, update the branch, auto-merge. */
+  /** Confirmed push access on the repository; false when denied or unknown. */
   canWrite: Schema.Boolean,
+  /**
+   * Push access standing as reported by the host: `allowed`, `denied`, or
+   * `unknown` when the host does not say. Absent from older servers, where
+   * `canWrite` carries the known answer.
+   */
+  writeAccess: Schema.optionalKey(PullRequestWriteAccess),
   /** Signed in and not the author, since a host refuses a self-review. */
   canReview: Schema.Boolean,
   /**
-   * Push access or authorship, which is what a host lets the author do to their
-   * own pull request: close, reopen, ready, draft, and the title and description.
+   * Confirmed push access or authorship, which is what a host lets the author
+   * do to their own pull request: close, reopen, ready, draft, and the title
+   * and description.
    */
   canManage: Schema.Boolean,
 });
@@ -537,6 +572,8 @@ export type PullRequestViewerPermissions = typeof PullRequestViewerPermissions.T
  */
 export const PullRequestDetail = Schema.Struct({
   provider: SourceControlProviderKind,
+  /** Canonical lowercased host (e.g. `github.com`, `github.acme.internal`). Absent from older servers. */
+  host: Schema.optionalKey(TrimmedNonEmptyString),
   projectId: ProjectId,
   projectTitle: TrimmedNonEmptyString,
   workspaceRoot: TrimmedNonEmptyString,
@@ -610,12 +647,58 @@ export const PullRequestActivity = Schema.Struct({
 });
 export type PullRequestActivity = typeof PullRequestActivity.Type;
 
+export const PullRequestFileViewedState = Schema.Literals(["viewed", "unviewed", "dismissed"]);
+export type PullRequestFileViewedState = typeof PullRequestFileViewedState.Type;
+
+export const PullRequestFileViewedSource = Schema.Literals(["host", "local"]);
+export type PullRequestFileViewedSource = typeof PullRequestFileViewedSource.Type;
+
+/**
+ * Viewed standing for one file in a pull request diff. `dismissed` means the
+ * reviewer viewed an earlier revision and the file's diff has since changed.
+ * `digest` is the content fingerprint for the displayed diff block; `null`
+ * means freshness cannot be verified from the returned patch.
+ */
+export const PullRequestFileViewedEntry = Schema.Struct({
+  path: TrimmedNonEmptyString,
+  state: PullRequestFileViewedState,
+  digest: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
+});
+export type PullRequestFileViewedEntry = typeof PullRequestFileViewedEntry.Type;
+
 /** `truncated` means the host's patch did not fit and the tail was dropped. */
 export const PullRequestDiffResult = Schema.Struct({
   patch: Schema.String,
   truncated: Schema.Boolean,
+  /**
+   * Per-file viewed status from the host (GitHub) or server-local store.
+   * Absent on older servers or when the host refused the viewed-state read.
+   */
+  viewedFiles: Schema.optionalKey(Schema.Array(PullRequestFileViewedEntry)),
+  /** Whether `viewedFiles` syncs with the hosting provider or is stored locally on the server. */
+  viewedStateSource: Schema.optionalKey(PullRequestFileViewedSource),
 });
 export type PullRequestDiffResult = typeof PullRequestDiffResult.Type;
+
+export const PullRequestSetFileViewedInput = Schema.Struct({
+  ...PullRequestRef.fields,
+  path: TrimmedNonEmptyString,
+  viewed: Schema.Boolean,
+  /**
+   * Diff fingerprint returned with `PullRequestDiffResult.viewedFiles` for the
+   * revision the reviewer actually read, used by local storage to detect newer
+   * pushes without rereading the patch.
+   */
+  fileDigest: Schema.optionalKey(TrimmedNonEmptyString),
+});
+export type PullRequestSetFileViewedInput = typeof PullRequestSetFileViewedInput.Type;
+
+export const PullRequestSetFileViewedResult = Schema.Struct({
+  path: TrimmedNonEmptyString,
+  state: PullRequestFileViewedState,
+  source: PullRequestFileViewedSource,
+});
+export type PullRequestSetFileViewedResult = typeof PullRequestSetFileViewedResult.Type;
 
 export const PullRequestDetailInput = Schema.Struct({
   ...PullRequestRef.fields,

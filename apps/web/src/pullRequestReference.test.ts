@@ -69,6 +69,15 @@ describe("parsePullRequestReference", () => {
     );
   });
 
+  it("accepts GitHub Enterprise and self-hosted GitLab custom-domain URLs", () => {
+    expect(parsePullRequestReference("https://git.corp.internal/acme/app/pull/42")).toBe(
+      "https://git.corp.internal/acme/app/pull/42",
+    );
+    expect(
+      parsePullRequestReference("https://code.corp.internal/group/app/-/merge_requests/42"),
+    ).toBe("https://code.corp.internal/group/app/-/merge_requests/42");
+  });
+
   it("rejects non-pull-request input", () => {
     expect(parsePullRequestReference("feature/my-branch")).toBeNull();
   });

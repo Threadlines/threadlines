@@ -1,5 +1,6 @@
 import type { PullRequestObservation } from "@threadlines/contracts";
 import { assert, describe, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Stream from "effect/Stream";
@@ -154,5 +155,163 @@ describe("PullRequestObservations", () => {
       assert.deepStrictEqual(yield* numbersAt("gitlab.com/org/app"), [1]);
       assert.deepStrictEqual(yield* numbersAt("github.com/org/app"), []);
     }),
+  );
+
+  it.effect(
+    "keeps identical owner/repo#number separate across GitHub hosts and reconciles Azure bare vs qualified names",
+    () =>
+      Effect.gen(function* () {
+        const observations = yield* make;
+        yield* observations.observe(Effect.void, () => [
+          {
+            provider: "github",
+            host: "github.com",
+            repository: "acme/app",
+            number: 42,
+            title: "Cloud PR",
+            url: "https://github.com/acme/app/pull/42",
+            headBranch: "feat/shared",
+            state: "open",
+          },
+          {
+            provider: "github",
+            host: "github.acme.internal",
+            repository: "acme/app",
+            number: 42,
+            title: "Enterprise PR",
+            url: "https://github.acme.internal/acme/app/pull/42",
+            headBranch: "feat/shared",
+            state: "open",
+          },
+          {
+            provider: "azure-devops",
+            host: "dev.azure.com",
+            repository: "tools",
+            number: 7,
+            title: "Org A bare",
+            url: "https://dev.azure.com/orgA/proj1/_git/tools/pullrequest/7",
+            headBranch: "feat/a",
+            state: "open",
+          },
+          {
+            provider: "azure-devops",
+            host: "dev.azure.com",
+            repository: "orgA/proj1/tools",
+            number: 7,
+            title: "Org A qualified",
+            url: "https://dev.azure.com/orgA/proj1/_git/tools/pullrequest/7",
+            headBranch: "feat/a",
+            state: "merged",
+          },
+          {
+            provider: "azure-devops",
+            host: "dev.azure.com",
+            repository: "orgB/proj2/tools",
+            number: 7,
+            title: "Org B qualified",
+            url: "https://dev.azure.com/orgB/proj2/_git/tools/pullrequest/7",
+            headBranch: "feat/b",
+            state: "open",
+          },
+        ]);
+
+        const com = yield* observations.known({
+          repositoryKey: "github.com/acme/app",
+          branch: "feat/shared",
+          urls: [],
+        });
+        const ghes = yield* observations.known({
+          repositoryKey: "github.acme.internal/acme/app",
+          branch: "feat/shared",
+          urls: [],
+        });
+        const azure = yield* observations.known({
+          repositoryKey: null,
+          branch: null,
+          urls: [
+            "https://dev.azure.com/orgA/proj1/_git/tools/pullrequest/7",
+            "https://dev.azure.com/orgB/proj2/_git/tools/pullrequest/7",
+          ],
+        });
+
+        assert.deepStrictEqual(
+          com.map((entry) => ({ host: entry.host, title: entry.title })),
+          [{ host: "github.com", title: "Cloud PR" }],
+        );
+        assert.deepStrictEqual(
+          ghes.map((entry) => ({ host: entry.host, title: entry.title })),
+          [{ host: "github.acme.internal", title: "Enterprise PR" }],
+        );
+        assert.deepStrictEqual(
+          azure.map((entry) => ({ repo: entry.repository, state: entry.state })),
+          [
+            { repo: "orgA/proj1/tools", state: "merged" },
+            { repo: "orgB/proj2/tools", state: "open" },
+          ],
+        );
+      }),
+  );
+
+  it.effect(
+    "clears stored observations and discards in-flight reads started before an auth change",
+    () =>
+      Effect.gen(function* () {
+        const observations = yield* make;
+        const inFlightStarted = yield* Deferred.make<void>();
+        const releaseInFlight = yield* Deferred.make<void>();
+
+        yield* observations.observe(Effect.void, () => [read({ title: "Before clear" })]);
+
+        const inFlightFiber = yield* observations
+          .observe(
+            Effect.gen(function* () {
+              yield* Deferred.succeed(inFlightStarted, undefined);
+              yield* Deferred.await(releaseInFlight);
+            }),
+            () => [
+              read({
+                number: 99,
+                title: "Stale in-flight PR",
+                url: "https://github.com/owner/repo/pull/99",
+              }),
+            ],
+          )
+          .pipe(Effect.forkChild);
+
+        yield* Deferred.await(inFlightStarted);
+        yield* observations.clear!;
+
+        // A subscriber connecting after clear gets no stale snapshot, and late in-flight reads are ignored.
+        const receivedFiber = yield* observations.stream.pipe(
+          Stream.take(1),
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+        yield* Effect.yieldNow;
+
+        yield* Deferred.succeed(releaseInFlight, undefined);
+        yield* Fiber.join(inFlightFiber);
+
+        const knownAfterClear = yield* observations.known({
+          repositoryKey: "github.com/owner/repo",
+          branch: "fix-it",
+          urls: ["https://github.com/owner/repo/pull/42", "https://github.com/owner/repo/pull/99"],
+        });
+        assert.deepStrictEqual(knownAfterClear, []);
+
+        // New observations after clear still flow to both known() and subscribers.
+        yield* observations.observe(Effect.void, () => [
+          read({
+            number: 100,
+            title: "New account PR",
+            url: "https://github.com/owner/repo/pull/100",
+          }),
+        ]);
+        const streamed = Array.from(yield* Fiber.join(receivedFiber));
+        assert.deepStrictEqual(
+          streamed.map((entry) => ({ number: entry.number, title: entry.title })),
+          [{ number: 100, title: "New account PR" }],
+        );
+      }),
   );
 });

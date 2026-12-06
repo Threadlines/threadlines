@@ -15,6 +15,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 
 import { ProviderValidationError } from "./Errors.ts";
 import {
+  formatProviderReviewPrompt,
   formatProviderReviewRequest,
   startProviderReviewForThread,
 } from "./ProviderReviewCoordinator.ts";
@@ -153,6 +154,9 @@ describe("startProviderReviewForThread", () => {
                   interactionMode: command.interactionMode,
                   branch: command.branch,
                   worktreePath: command.worktreePath,
+                  ...(command.worktreeOrigin !== undefined
+                    ? { worktreeOrigin: command.worktreeOrigin }
+                    : {}),
                   createdAt: command.createdAt,
                   updatedAt: command.createdAt,
                 });
@@ -556,6 +560,352 @@ describe("startProviderReviewForThread", () => {
       { phase: "launching", providerInstanceId: ProviderInstanceId.make("codex-work") },
       null,
     ]);
+  });
+
+  it("runs a supervised read-only prompt review on non-Codex providers when allowPromptFallback is true", async () => {
+    let threadShell: OrchestrationThreadShell | undefined;
+    const commands: OrchestrationCommand[] = [];
+    const startReview = vi.fn(() => Effect.die("must not call native startReview"));
+    const claudeInstanceId = ProviderInstanceId.make("claudeAgent");
+    const claudeDriver = ProviderDriverKind.make("claudeAgent");
+    const claudeSelection = {
+      instanceId: claudeInstanceId,
+      model: "claude-sonnet-4-6",
+    } as const;
+    const input = reviewInput({
+      cwd: "/tmp/review-worktree",
+      modelSelection: claudeSelection,
+      runtimeMode: "full-access",
+      allowPromptFallback: true,
+      bootstrap: {
+        projectId: PROJECT_ID,
+        title: "Review: Fix the bug",
+        modelSelection: claudeSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: "threadlines/deadbeef",
+        worktreePath: null,
+        createdAt: NOW,
+      },
+    });
+
+    const result = await Effect.runPromise(
+      startProviderReviewForThread(input, {
+        projectionSnapshotQuery: {
+          getThreadShellById: () =>
+            Effect.succeed(threadShell ? Option.some(threadShell) : Option.none()),
+          getProjectShellById: () =>
+            Effect.succeed(
+              Option.some({
+                id: PROJECT_ID,
+                title: "Review Project",
+                workspaceRoot: "/tmp/review-project",
+                kind: "git",
+                defaultModelSelection: null,
+                scripts: [],
+                createdAt: NOW,
+                updatedAt: NOW,
+              } as never),
+            ),
+        },
+        orchestrationEngine: {
+          dispatch: (command) =>
+            Effect.sync(() => {
+              commands.push(command);
+              if (command.type === "thread.create") {
+                threadShell = makeThreadShell({
+                  title: command.title,
+                  modelSelection: command.modelSelection,
+                  runtimeMode: command.runtimeMode,
+                  interactionMode: command.interactionMode,
+                  branch: command.branch,
+                  worktreePath: command.worktreePath,
+                  ...(command.worktreeOrigin !== undefined
+                    ? { worktreeOrigin: command.worktreeOrigin }
+                    : {}),
+                  createdAt: command.createdAt,
+                  updatedAt: command.createdAt,
+                });
+              }
+              return { sequence: commands.length };
+            }),
+        },
+        providerService: {
+          listSessions: () => Effect.succeed([]),
+          earlyStartInFlight: () => Effect.succeed(undefined),
+          stopSession: () => Effect.void,
+          getCapabilities: () =>
+            Effect.succeed({ sessionModelSwitch: "unsupported", reviewStart: "unsupported" }),
+          getInstanceInfo: () =>
+            Effect.succeed({
+              instanceId: claudeInstanceId,
+              driverKind: claudeDriver,
+              displayName: "Claude",
+              enabled: true,
+              continuationIdentity: {
+                driverKind: claudeDriver,
+                continuationKey: "claudeAgent:instance:claudeAgent",
+              },
+            }),
+          startReview,
+        },
+      }),
+    );
+
+    expect(result).toEqual({
+      threadId: THREAD_ID,
+      turnId: null,
+      reviewThreadId: THREAD_ID,
+      delivery: "inline",
+      mode: "prompt",
+    });
+    expect(startReview).not.toHaveBeenCalled();
+    expect(commands.map((command) => command.type)).toEqual(["thread.create", "thread.turn.start"]);
+    const createCommand = commands[0];
+    expect(createCommand).toMatchObject({
+      type: "thread.create",
+      worktreePath: "/tmp/review-worktree",
+      worktreeOrigin: { kind: "existing" },
+      runtimeMode: "approval-required",
+    });
+    const turnStartCommand = commands[1];
+    expect(turnStartCommand).toMatchObject({
+      type: "thread.turn.start",
+      threadId: THREAD_ID,
+      modelSelection: claudeSelection,
+      participantId: null,
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+    });
+    if (turnStartCommand?.type === "thread.turn.start") {
+      expect(turnStartCommand.message.text).toContain("Do not modify, format, or commit any files");
+      expect(turnStartCommand.message.text).toContain("abc123");
+    }
+  });
+
+  it("rejects a disabled provider instance before creating a review thread", async () => {
+    const commands: OrchestrationCommand[] = [];
+    const claudeInstanceId = ProviderInstanceId.make("claudeAgent");
+    const claudeDriver = ProviderDriverKind.make("claudeAgent");
+    const input = reviewInput({
+      allowPromptFallback: true,
+      modelSelection: { instanceId: claudeInstanceId, model: "claude-sonnet-4-6" },
+      bootstrap: {
+        projectId: PROJECT_ID,
+        title: "Review: Fix the bug",
+        modelSelection: { instanceId: claudeInstanceId, model: "claude-sonnet-4-6" },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: "main",
+        worktreePath: null,
+        createdAt: NOW,
+      },
+    });
+
+    const error = await Effect.runPromise(
+      Effect.flip(
+        startProviderReviewForThread(input, {
+          projectionSnapshotQuery: {
+            getThreadShellById: () => Effect.succeed(Option.none()),
+          },
+          orchestrationEngine: {
+            dispatch: (command) =>
+              Effect.sync(() => {
+                commands.push(command);
+                return { sequence: commands.length };
+              }),
+          },
+          providerService: {
+            listSessions: () => Effect.succeed([]),
+            earlyStartInFlight: () => Effect.succeed(undefined),
+            stopSession: () => Effect.void,
+            getCapabilities: () =>
+              Effect.succeed({ sessionModelSwitch: "unsupported", reviewStart: "unsupported" }),
+            getInstanceInfo: () =>
+              Effect.succeed({
+                instanceId: claudeInstanceId,
+                driverKind: claudeDriver,
+                displayName: "Claude",
+                enabled: false,
+                continuationIdentity: {
+                  driverKind: claudeDriver,
+                  continuationKey: "claudeAgent:instance:claudeAgent",
+                },
+              }),
+            startReview: () => Effect.die("must not start"),
+          },
+        }),
+      ),
+    );
+
+    expect(error.message).toContain("is disabled");
+    expect(commands).toEqual([]);
+  });
+
+  it("keeps an existing Claude session model authoritative over a mismatched pending selection even with allowPromptFallback", async () => {
+    const commands: OrchestrationCommand[] = [];
+    const claudeInstanceId = ProviderInstanceId.make("claudeAgent");
+    const claudeDriver = ProviderDriverKind.make("claudeAgent");
+    const claudeSelection = { instanceId: claudeInstanceId, model: "claude-sonnet-4-6" } as const;
+    const threadShell = makeThreadShell({
+      modelSelection: claudeSelection,
+      runtimeMode: "full-access",
+      interactionMode: "plan",
+      branch: "threadlines/deadbeef",
+      worktreePath: "/tmp/review-worktree",
+      session: {
+        threadId: THREAD_ID,
+        status: "ready",
+        providerName: "claudeAgent",
+        providerInstanceId: claudeInstanceId,
+        providerSessionId: "session-claude",
+        providerThreadId: "provider-thread-claude",
+        runtimeMode: "full-access",
+        activeTurnId: null,
+        pendingBackgroundTaskCount: 0,
+        lastError: null,
+        updatedAt: NOW,
+      },
+    });
+
+    await Effect.runPromise(
+      startProviderReviewForThread(
+        reviewInput({ cwd: "/tmp/review-worktree", allowPromptFallback: true }),
+        {
+          projectionSnapshotQuery: {
+            getThreadShellById: () => Effect.succeed(Option.some(threadShell)),
+          },
+          orchestrationEngine: {
+            dispatch: (command) =>
+              Effect.sync(() => {
+                commands.push(command);
+                return { sequence: commands.length };
+              }),
+          },
+          providerService: {
+            listSessions: () => Effect.succeed([]),
+            earlyStartInFlight: () => Effect.succeed(undefined),
+            stopSession: () => Effect.void,
+            getCapabilities: () =>
+              Effect.succeed({ sessionModelSwitch: "unsupported", reviewStart: "unsupported" }),
+            getInstanceInfo: () =>
+              Effect.succeed({
+                instanceId: claudeInstanceId,
+                driverKind: claudeDriver,
+                displayName: "Claude",
+                enabled: true,
+                continuationIdentity: {
+                  driverKind: claudeDriver,
+                  continuationKey: "claudeAgent:instance:claudeAgent",
+                },
+              }),
+            startReview: () => Effect.die("must not start"),
+          },
+        },
+      ),
+    );
+
+    expect(commands.map((command) => command.type)).toEqual([
+      "thread.runtime-mode.set",
+      "thread.interaction-mode.set",
+      "thread.checkout.select",
+      "thread.turn.start",
+    ]);
+    expect(commands[0]).toMatchObject({
+      type: "thread.runtime-mode.set",
+      runtimeMode: "approval-required",
+    });
+    expect(commands[1]).toMatchObject({
+      type: "thread.interaction-mode.set",
+      interactionMode: "default",
+    });
+    expect(commands[2]).toMatchObject({
+      type: "thread.checkout.select",
+      branch: "threadlines/deadbeef",
+      worktreePath: "/tmp/review-worktree",
+      existingWorktree: true,
+    });
+    expect(commands[3]).toMatchObject({
+      type: "thread.turn.start",
+      modelSelection: claudeSelection,
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+    });
+  });
+
+  it("rejects prompt-backed reviews on an existing thread when input.cwd does not match the thread workspace", async () => {
+    const claudeInstanceId = ProviderInstanceId.make("claudeAgent");
+    const claudeDriver = ProviderDriverKind.make("claudeAgent");
+    const threadShell = makeThreadShell({
+      modelSelection: { instanceId: claudeInstanceId, model: "claude-sonnet-4-6" },
+      worktreePath: "/tmp/worktree-a",
+    });
+
+    const error = await Effect.runPromise(
+      Effect.flip(
+        startProviderReviewForThread(
+          reviewInput({
+            cwd: "/tmp/worktree-b",
+            modelSelection: { instanceId: claudeInstanceId, model: "claude-sonnet-4-6" },
+            allowPromptFallback: true,
+          }),
+          {
+            projectionSnapshotQuery: {
+              getThreadShellById: () => Effect.succeed(Option.some(threadShell)),
+              getProjectShellById: () =>
+                Effect.succeed(
+                  Option.some({
+                    id: PROJECT_ID,
+                    workspaceRoot: "/tmp/review-project",
+                  } as never),
+                ),
+            },
+            orchestrationEngine: {
+              dispatch: () => Effect.die("must not dispatch"),
+            },
+            providerService: {
+              listSessions: () => Effect.succeed([]),
+              earlyStartInFlight: () => Effect.succeed(undefined),
+              stopSession: () => Effect.void,
+              getCapabilities: () =>
+                Effect.succeed({ sessionModelSwitch: "unsupported", reviewStart: "unsupported" }),
+              getInstanceInfo: () =>
+                Effect.succeed({
+                  instanceId: claudeInstanceId,
+                  driverKind: claudeDriver,
+                  displayName: "Claude",
+                  enabled: true,
+                  continuationIdentity: {
+                    driverKind: claudeDriver,
+                    continuationKey: "claudeAgent:instance:claudeAgent",
+                  },
+                }),
+              startReview: () => Effect.die("must not start"),
+            },
+          },
+        ),
+      ),
+    );
+
+    expect(error.message).toContain("different checkout");
+  });
+});
+
+describe("formatProviderReviewPrompt", () => {
+  it("formats read-only review prompts with staged+untracked diff guidance and safely quoted Git refs", () => {
+    const uncommitted = formatProviderReviewPrompt({ type: "uncommittedChanges" });
+    expect(uncommitted).toContain("Do not modify, format, or commit any files");
+    expect(uncommitted).toContain("git diff HEAD");
+    expect(uncommitted).toContain("untracked files");
+    expect(
+      formatProviderReviewPrompt({ type: "baseBranch", branch: "feat/$(whoami)'x" }),
+    ).toContain("git diff 'feat/$(whoami)'\\''x...HEAD' --");
+    expect(formatProviderReviewPrompt({ type: "commit", sha: "abc1234", title: "Fix" })).toContain(
+      "git show 'abc1234' --",
+    );
+    expect(formatProviderReviewPrompt({ type: "custom", instructions: "Check auth" })).toContain(
+      "Check auth",
+    );
   });
 });
 

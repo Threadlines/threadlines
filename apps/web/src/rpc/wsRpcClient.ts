@@ -1,5 +1,7 @@
 import {
+  type CancelGitHubAuthInput,
   type GitActionProgressEvent,
+  type StartGitHubAuthInput,
   type GitGenerateCommitMessageInput,
   type GitGenerateCommitMessageResult,
   type GitRunStackedActionInput,
@@ -214,6 +216,10 @@ export interface WsRpcClient {
     readonly createWorktree: RpcUnaryMethod<typeof WS_METHODS.vcsCreateWorktree>;
     readonly listWorktrees: RpcUnaryMethod<typeof WS_METHODS.vcsListWorktrees>;
     readonly removeWorktree: RpcUnaryMethod<typeof WS_METHODS.vcsRemoveWorktree>;
+    readonly listWorktreeSnapshots: RpcUnaryMethod<typeof WS_METHODS.vcsListWorktreeSnapshots>;
+    readonly restoreWorktreeSnapshot: RpcUnaryMethod<typeof WS_METHODS.vcsRestoreWorktreeSnapshot>;
+    readonly deleteWorktreeSnapshot: RpcUnaryMethod<typeof WS_METHODS.vcsDeleteWorktreeSnapshot>;
+    readonly handoffCheckout: RpcUnaryMethod<typeof WS_METHODS.vcsHandoffCheckout>;
     readonly createRef: RpcUnaryMethod<typeof WS_METHODS.vcsCreateRef>;
     readonly createTag: RpcUnaryMethod<typeof WS_METHODS.vcsCreateTag>;
     readonly deleteBranch: RpcUnaryMethod<typeof WS_METHODS.vcsDeleteBranch>;
@@ -229,9 +235,14 @@ export interface WsRpcClient {
       input: GitRunStackedActionInput,
       options?: GitRunStackedActionOptions,
     ) => Promise<GitRunStackedActionResult>;
+    readonly inspectForcePush: RpcUnaryMethod<typeof WS_METHODS.gitInspectForcePush>;
     readonly generateCommitMessage: (
       input: GitGenerateCommitMessageInput,
     ) => Promise<GitGenerateCommitMessageResult>;
+    readonly preparePullRequestDraft: RpcUnaryMethod<typeof WS_METHODS.gitPreparePullRequestDraft>;
+    readonly generatePullRequestDraft: RpcUnaryMethod<
+      typeof WS_METHODS.gitGeneratePullRequestDraft
+    >;
     readonly resolvePullRequest: RpcUnaryMethod<typeof WS_METHODS.gitResolvePullRequest>;
     readonly preparePullRequestThread: RpcUnaryMethod<
       typeof WS_METHODS.gitPreparePullRequestThread
@@ -249,6 +260,7 @@ export interface WsRpcClient {
     readonly detail: RpcUnaryMethod<typeof WS_METHODS.pullRequestsDetail>;
     readonly activity: RpcUnaryMethod<typeof WS_METHODS.pullRequestsActivity>;
     readonly diff: RpcUnaryMethod<typeof WS_METHODS.pullRequestsDiff>;
+    readonly setFileViewed: RpcUnaryMethod<typeof WS_METHODS.pullRequestsSetFileViewed>;
     readonly comment: RpcUnaryMethod<typeof WS_METHODS.pullRequestsComment>;
     readonly runAction: RpcUnaryMethod<typeof WS_METHODS.pullRequestsRunAction>;
     readonly submitReview: RpcUnaryMethod<typeof WS_METHODS.pullRequestsSubmitReview>;
@@ -325,8 +337,24 @@ export interface WsRpcClient {
     readonly getSourceControlSetup: RpcUnaryNoArgMethod<
       typeof WS_METHODS.serverGetSourceControlSetup
     >;
-    readonly startGitHubAuth: RpcUnaryNoArgMethod<typeof WS_METHODS.serverStartGitHubAuth>;
-    readonly cancelGitHubAuth: RpcUnaryNoArgMethod<typeof WS_METHODS.serverCancelGitHubAuth>;
+    readonly startGitHubAuth: (
+      input?: StartGitHubAuthInput,
+    ) => ReturnType<RpcUnaryMethod<typeof WS_METHODS.serverStartGitHubAuth>>;
+    readonly cancelGitHubAuth: (
+      input?: CancelGitHubAuthInput,
+    ) => ReturnType<RpcUnaryMethod<typeof WS_METHODS.serverCancelGitHubAuth>>;
+    readonly signInSourceControlToken: RpcUnaryMethod<
+      typeof WS_METHODS.serverSignInSourceControlToken
+    >;
+    readonly signOutSourceControlHost: RpcUnaryMethod<
+      typeof WS_METHODS.serverSignOutSourceControlHost
+    >;
+    readonly saveBitbucketCredentials: RpcUnaryMethod<
+      typeof WS_METHODS.serverSaveBitbucketCredentials
+    >;
+    readonly clearBitbucketCredentials: RpcUnaryNoArgMethod<
+      typeof WS_METHODS.serverClearBitbucketCredentials
+    >;
     readonly getReportProblemAccount: RpcUnaryNoArgMethod<
       typeof WS_METHODS.serverGetReportProblemAccount
     >;
@@ -972,6 +1000,14 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
         transport.request((client) => client[WS_METHODS.vcsListWorktrees](input)),
       removeWorktree: (input) =>
         transport.request((client) => client[WS_METHODS.vcsRemoveWorktree](input)),
+      listWorktreeSnapshots: (input) =>
+        transport.request((client) => client[WS_METHODS.vcsListWorktreeSnapshots](input)),
+      restoreWorktreeSnapshot: (input) =>
+        transport.request((client) => client[WS_METHODS.vcsRestoreWorktreeSnapshot](input)),
+      deleteWorktreeSnapshot: (input) =>
+        transport.request((client) => client[WS_METHODS.vcsDeleteWorktreeSnapshot](input)),
+      handoffCheckout: (input) =>
+        transport.request((client) => client[WS_METHODS.vcsHandoffCheckout](input)),
       createRef: (input) => transport.request((client) => client[WS_METHODS.vcsCreateRef](input)),
       createTag: (input) => transport.request((client) => client[WS_METHODS.vcsCreateTag](input)),
       deleteBranch: (input) =>
@@ -1000,8 +1036,14 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
 
         throw new Error("Git action stream completed without a final result.");
       },
+      inspectForcePush: (input) =>
+        transport.request((client) => client[WS_METHODS.gitInspectForcePush](input)),
       generateCommitMessage: (input) =>
         transport.request((client) => client[WS_METHODS.gitGenerateCommitMessage](input)),
+      preparePullRequestDraft: (input) =>
+        transport.request((client) => client[WS_METHODS.gitPreparePullRequestDraft](input)),
+      generatePullRequestDraft: (input) =>
+        transport.request((client) => client[WS_METHODS.gitGeneratePullRequestDraft](input)),
       resolvePullRequest: (input) =>
         transport.request((client) => client[WS_METHODS.gitResolvePullRequest](input)),
       preparePullRequestThread: (input) =>
@@ -1026,6 +1068,8 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
       activity: (input) =>
         transport.request((client) => client[WS_METHODS.pullRequestsActivity](input)),
       diff: (input) => transport.request((client) => client[WS_METHODS.pullRequestsDiff](input)),
+      setFileViewed: (input) =>
+        transport.request((client) => client[WS_METHODS.pullRequestsSetFileViewed](input)),
       comment: (input) =>
         transport.request((client) => client[WS_METHODS.pullRequestsComment](input)),
       runAction: (input) =>
@@ -1119,10 +1163,22 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
         transport.request((client) => client[WS_METHODS.serverUpdateSourceControlTool](input)),
       getSourceControlSetup: () =>
         transport.request((client) => client[WS_METHODS.serverGetSourceControlSetup]({})),
-      startGitHubAuth: () =>
-        transport.request((client) => client[WS_METHODS.serverStartGitHubAuth]({})),
-      cancelGitHubAuth: () =>
-        transport.request((client) => client[WS_METHODS.serverCancelGitHubAuth]({})),
+      startGitHubAuth: (input) =>
+        transport.request((client) =>
+          client[WS_METHODS.serverStartGitHubAuth](input?.host ? { host: input.host } : {}),
+        ),
+      cancelGitHubAuth: (input) =>
+        transport.request((client) =>
+          client[WS_METHODS.serverCancelGitHubAuth](input?.host ? { host: input.host } : {}),
+        ),
+      signInSourceControlToken: (input) =>
+        transport.request((client) => client[WS_METHODS.serverSignInSourceControlToken](input)),
+      signOutSourceControlHost: (input) =>
+        transport.request((client) => client[WS_METHODS.serverSignOutSourceControlHost](input)),
+      saveBitbucketCredentials: (input) =>
+        transport.request((client) => client[WS_METHODS.serverSaveBitbucketCredentials](input)),
+      clearBitbucketCredentials: () =>
+        transport.request((client) => client[WS_METHODS.serverClearBitbucketCredentials]({})),
       getReportProblemAccount: () =>
         transport.request((client) => client[WS_METHODS.serverGetReportProblemAccount]({})),
       reportProblem: (input) =>

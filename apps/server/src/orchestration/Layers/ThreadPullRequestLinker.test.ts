@@ -184,10 +184,21 @@ describe("ThreadPullRequestLinker", () => {
   });
 
   /** A started linker whose host answers each read with `answer`. */
-  async function startLinker(answer: (number: number) => Effect.Effect<PullRequestDetail>) {
+  async function startLinker(
+    answer: (number: number) => Effect.Effect<PullRequestDetail>,
+    options?: {
+      readonly project?: OrchestrationProjectShell;
+      readonly messageText?: string;
+    },
+  ) {
     const domainEvents = Effect.runSync(Queue.unbounded<OrchestrationEvent>());
     const dispatched: OrchestrationCommand[] = [];
     const detailReads: number[] = [];
+    const detailInputs: Array<{
+      readonly host?: string;
+      readonly repository: string;
+      readonly number: number;
+    }> = [];
 
     const orchestrationEngine: OrchestrationEngineShape = {
       readEvents: () => Stream.empty,
@@ -203,18 +214,30 @@ describe("ThreadPullRequestLinker", () => {
     };
     const snapshotQuery = {
       getThreadShellById: () => Effect.succeed(Option.some(THREAD)),
-      getProjectShellById: () => Effect.succeed(Option.some(PROJECT)),
+      getProjectShellById: () => Effect.succeed(Option.some(options?.project ?? PROJECT)),
     } as unknown as ProjectionSnapshotQueryShape;
     const threadMessages = {
       getByMessageId: () =>
         Effect.succeed(
-          Option.some({ messageId: MESSAGE_ID, text: MESSAGE_TEXT } as ProjectionThreadMessage),
+          Option.some({
+            messageId: MESSAGE_ID,
+            text: options?.messageText ?? MESSAGE_TEXT,
+          } as ProjectionThreadMessage),
         ),
     } as unknown as ProjectionThreadMessageRepositoryShape;
     const pullRequests = {
-      detail: (input: { readonly number: number }) =>
+      detail: (input: {
+        readonly host?: string;
+        readonly repository: string;
+        readonly number: number;
+      }) =>
         Effect.suspend(() => {
           detailReads.push(input.number);
+          detailInputs.push({
+            ...(input.host !== undefined ? { host: input.host } : {}),
+            repository: input.repository,
+            number: input.number,
+          });
           return answer(input.number);
         }),
     } as unknown as PullRequestServiceShape;
@@ -233,6 +256,7 @@ describe("ThreadPullRequestLinker", () => {
     return {
       dispatched,
       detailReads,
+      detailInputs,
       linkCommands: () =>
         dispatched.filter((command) => command.type === "thread.pull-request.link"),
       finishMessage: () => Effect.runSync(Queue.offer(domainEvents, finishedMessage())),
@@ -275,5 +299,55 @@ describe("ThreadPullRequestLinker", () => {
 
     await vi.waitFor(() => expect(linkCommands()).toHaveLength(1));
     expect(linkCommands()[0]).toMatchObject({ number: 294 });
+  });
+
+  it("links a custom-domain GHES pull request for a GHES project and ignores github.com URLs", async () => {
+    const ghesProject: OrchestrationProjectShell = {
+      ...PROJECT,
+      repositoryIdentity: {
+        canonicalKey: "git.corp.internal/Threadlines/threadlines",
+        host: "git.corp.internal",
+        locator: {
+          source: "git-remote",
+          remoteName: "origin",
+          remoteUrl: "https://git.corp.internal/Threadlines/threadlines.git",
+        },
+        displayName: REPOSITORY,
+        provider: "github",
+        owner: "Threadlines",
+        name: "threadlines",
+      },
+    };
+    const { detailInputs, finishMessage, linkCommands } = await startLinker(
+      (number) =>
+        Effect.succeed({
+          ...pullRequest(number, { headBranch: "docs/ghes-fix" }),
+          url: `https://git.corp.internal/${REPOSITORY}/pull/${number}`,
+          host: "git.corp.internal",
+        } as PullRequestDetail),
+      {
+        project: ghesProject,
+        messageText: [
+          "Upstream discussion is at https://github.com/Threadlines/threadlines/pull/101.",
+          "Opened the enterprise PR at https://git.corp.internal/Threadlines/threadlines/pull/294.",
+        ].join("\n"),
+      },
+    );
+
+    finishMessage();
+    await vi.waitFor(() => expect(linkCommands()).toHaveLength(1));
+
+    expect(detailInputs).toEqual([
+      {
+        host: "git.corp.internal",
+        repository: REPOSITORY,
+        number: 294,
+      },
+    ]);
+    expect(linkCommands()[0]).toMatchObject({
+      threadId: THREAD_ID,
+      number: 294,
+      url: "https://git.corp.internal/Threadlines/threadlines/pull/294",
+    });
   });
 });

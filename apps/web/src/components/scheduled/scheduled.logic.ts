@@ -38,6 +38,7 @@ import {
   sameCadence,
   upcomingSlots,
 } from "@threadlines/shared/scheduledTasks";
+import { canonicalSourceControlHost } from "@threadlines/shared/sourceControl";
 import {
   compileGitHubTrigger,
   describeWebhookFilter,
@@ -442,6 +443,8 @@ export interface WebhookFilterRow {
 export interface WebhookForm {
   readonly source: "github" | "any";
   readonly sourceChosen: boolean;
+  /** Canonical GitHub host (null defaults to `github.com`). */
+  readonly host: string | null;
   /** "owner/name". */
   readonly repository: string;
   readonly repositoryChosen: boolean;
@@ -482,6 +485,7 @@ export const GITHUB_STYLE_SIGNATURE: WebhookSignature = {
 export const DEFAULT_WEBHOOK_FORM: WebhookForm = {
   source: "github",
   sourceChosen: false,
+  host: null,
   repository: "",
   repositoryChosen: false,
   when: "issue_labeled",
@@ -512,6 +516,7 @@ export function webhookFormOf(cadence: ScheduledTaskWebhookCadence): WebhookForm
     loginsChosen: true,
     ...(github
       ? {
+          host: github.host ?? null,
           repository: github.repository,
           when: github.when,
           label: github.label ?? "",
@@ -550,6 +555,7 @@ export function webhookFormWithContext(
   return {
     ...webhook,
     source: webhook.sourceChosen ? webhook.source : context.repository !== null ? "github" : "any",
+    host: webhook.repositoryChosen ? webhook.host : (context.host ?? null),
     repository: webhook.repositoryChosen ? webhook.repository : (context.repository ?? ""),
     logins: webhook.loginsChosen ? webhook.logins : context.login !== null ? [context.login] : [],
   };
@@ -567,7 +573,9 @@ function githubTriggerOf(webhook: WebhookForm, newThread: boolean): GitHubEventT
       ? nonEmpty(webhook.label)
       : undefined;
   const phrase = webhook.when === "comment_phrase" ? nonEmpty(webhook.phrase) : undefined;
+  const host = webhook.host !== null ? canonicalSourceControlHost(webhook.host) : null;
   return {
+    ...(host !== null && host !== "github.com" ? { host } : {}),
     repository: webhook.repository.trim(),
     when: webhook.when,
     ...(webhook.when === "custom" ? { events: [...webhook.events] } : {}),
@@ -1153,8 +1161,9 @@ export const WEBHOOK_EVENT_SOURCE_LABELS: Record<WebhookEventRecord["source"], s
 };
 
 /** GitHub's page for adding a webhook to a repository ("owner/name"). */
-export function githubNewHookUrl(repository: string): string {
-  return `https://github.com/${repository}/settings/hooks/new`;
+export function githubNewHookUrl(repository: string, host?: string | null): string {
+  const resolvedHost = canonicalSourceControlHost(host) ?? "github.com";
+  return `https://${resolvedHost}/${repository}/settings/hooks/new`;
 }
 
 /** Whose events an event task takes, in a few words: "@badcuban, bots ignored". */

@@ -1,7 +1,12 @@
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import { SourceControlProviderError, type ChangeRequest } from "@threadlines/contracts";
+import {
+  SourceControlProviderError,
+  type ChangeRequest,
+  type SourceControlProviderAccount,
+} from "@threadlines/contracts";
+import { canonicalSourceControlHost } from "@threadlines/shared/sourceControl";
 
 import * as GitLabCli from "./GitLabCli.ts";
 import { findAuthenticatedGitLabHost, parseGitLabAuthStatusHosts } from "./gitLabAuthStatus.ts";
@@ -42,9 +47,39 @@ function toChangeRequest(summary: GitLabCli.GitLabMergeRequestSummary): ChangeRe
   };
 }
 
+function toGitLabProviderAccounts(
+  hosts: ReadonlyArray<ReturnType<typeof parseGitLabAuthStatusHosts>[number]>,
+): ReadonlyArray<SourceControlProviderAccount> {
+  return [...hosts]
+    .toSorted((left, right) => {
+      if (left.host === "gitlab.com" && right.host !== "gitlab.com") return -1;
+      if (right.host === "gitlab.com" && left.host !== "gitlab.com") return 1;
+      return left.host.localeCompare(right.host);
+    })
+    .map((entry) => ({
+      host: entry.host,
+      account: entry.account ? Option.some(entry.account) : Option.none(),
+      status: entry.account !== null ? ("authenticated" as const) : ("unauthenticated" as const),
+      ...(entry.preferredProtocol !== undefined
+        ? { preferredProtocol: entry.preferredProtocol }
+        : {}),
+      source: entry.source ?? "cli",
+      detail: entry.error ? Option.some(entry.error) : Option.none(),
+    }));
+}
+
 function parseGitLabAuth(input: SourceControlProviderDiscovery.SourceControlAuthProbeInput) {
+  if (input.stdoutTruncated === true || input.stderrTruncated === true) {
+    return SourceControlProviderDiscovery.providerAuth({
+      status: "unknown",
+      detail: "GitLab CLI auth status output was too large to parse completely.",
+    });
+  }
+
   const output = SourceControlProviderDiscovery.combinedAuthOutput(input);
-  const authenticatedHost = findAuthenticatedGitLabHost(parseGitLabAuthStatusHosts(output));
+  const parsedHosts = parseGitLabAuthStatusHosts(output);
+  const accounts = parsedHosts.length > 0 ? toGitLabProviderAccounts(parsedHosts) : undefined;
+  const authenticatedHost = findAuthenticatedGitLabHost(parsedHosts);
   const account =
     authenticatedHost?.account ??
     SourceControlProviderDiscovery.matchFirst(output, [
@@ -53,9 +88,16 @@ function parseGitLabAuth(input: SourceControlProviderDiscovery.SourceControlAuth
       /account:\s*([^\s(]+)/iu,
     ]);
   const host = authenticatedHost?.host ?? SourceControlProviderDiscovery.parseCliHost(output);
+  const preferredProtocol = authenticatedHost?.preferredProtocol;
 
   if (account) {
-    return SourceControlProviderDiscovery.providerAuth({ status: "authenticated", account, host });
+    return SourceControlProviderDiscovery.providerAuth({
+      status: "authenticated",
+      account,
+      host,
+      ...(preferredProtocol !== undefined ? { preferredProtocol } : {}),
+      ...(accounts !== undefined ? { accounts } : {}),
+    });
   }
 
   if (input.exitCode !== 0) {
@@ -65,6 +107,7 @@ function parseGitLabAuth(input: SourceControlProviderDiscovery.SourceControlAuth
       detail:
         SourceControlProviderDiscovery.firstSafeAuthLine(output) ??
         "Run `glab auth login` to authenticate GitLab CLI.",
+      ...(accounts !== undefined ? { accounts } : {}),
     });
   }
 
@@ -74,16 +117,33 @@ function parseGitLabAuth(input: SourceControlProviderDiscovery.SourceControlAuth
     detail:
       SourceControlProviderDiscovery.firstSafeAuthLine(output) ??
       "GitLab CLI auth status could not be parsed.",
+    ...(accounts !== undefined ? { accounts } : {}),
   });
 }
 
 function refineUnknownGitLabRemote(
   input: SourceControlProviderDiscovery.SourceControlUnknownRemoteRefinementInput,
 ) {
-  const host = input.context.provider.name.toLowerCase();
+  const host = canonicalSourceControlHost(input.context.provider.name);
+  if (host === null) {
+    return null;
+  }
+  const hostname = host.replace(/:\d+$/u, "");
   const authenticated = parseGitLabAuthStatusHosts(
     SourceControlProviderDiscovery.combinedAuthOutput(input.auth),
-  ).some((entry) => entry.account !== null && entry.host === host);
+  ).some((entry) => {
+    if (entry.account === null) {
+      return false;
+    }
+    const entryHost = canonicalSourceControlHost(entry.host) ?? entry.host.toLowerCase();
+    if (entryHost === host) {
+      return true;
+    }
+    if (entryHost.includes(":") && host.includes(":")) {
+      return false;
+    }
+    return entryHost.replace(/:\d+$/u, "") === hostname;
+  });
 
   if (!authenticated) {
     return null;
@@ -148,6 +208,7 @@ export const make = Effect.fn("makeGitLabSourceControlProvider")(function* () {
           ...(input.target ? { target: input.target } : {}),
           title: input.title,
           bodyFile: input.bodyFile,
+          ...(input.draft !== undefined ? { draft: input.draft } : {}),
         })
         .pipe(Effect.mapError((error) => providerError("createChangeRequest", error)));
     },

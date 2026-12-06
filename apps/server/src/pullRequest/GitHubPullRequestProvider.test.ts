@@ -8,6 +8,7 @@ import * as Layer from "effect/Layer";
 import * as TestClock from "effect/testing/TestClock";
 import { ChildProcessSpawner } from "effect/process";
 
+import { ServerSettingsService } from "../serverSettings.ts";
 import * as GitHubCli from "../sourceControl/GitHubCli.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as GitHubPullRequestProvider from "./GitHubPullRequestProvider.ts";
@@ -755,5 +756,485 @@ describe("GitHubPullRequestProvider.listAuthoredChangeRequests", () => {
       });
       assert.equal(body.query.includes("search(query: $q, type: ISSUE, first: $first)"), true);
     }).pipe(Effect.provide(layer)),
+  );
+});
+
+describe("GitHubPullRequestProvider viewed files", () => {
+  it.effect("paginates viewed file states and reuses the cached PR node id on setFileViewed", () =>
+    Effect.gen(function* () {
+      mockExecute
+        .mockReturnValueOnce(
+          Effect.succeed(
+            processOutput(
+              JSON.stringify({
+                data: {
+                  repository: {
+                    pullRequest: {
+                      id: "PR_node_99",
+                      files: {
+                        nodes: [{ path: "src/first.ts", viewerViewedState: "VIEWED" }],
+                        pageInfo: { hasNextPage: true, endCursor: "cursor-page-1" },
+                      },
+                    },
+                  },
+                },
+              }),
+            ),
+          ),
+        )
+        .mockReturnValueOnce(
+          Effect.succeed(
+            processOutput(
+              JSON.stringify({
+                data: {
+                  repository: {
+                    pullRequest: {
+                      id: "PR_node_99",
+                      files: {
+                        nodes: [{ path: "src/second.ts", viewerViewedState: "DISMISSED" }],
+                        pageInfo: { hasNextPage: false, endCursor: null },
+                      },
+                    },
+                  },
+                },
+              }),
+            ),
+          ),
+        )
+        .mockReturnValueOnce(
+          Effect.succeed(
+            processOutput(
+              JSON.stringify({ data: { markFileAsViewed: { pullRequest: { id: "PR_node_99" } } } }),
+            ),
+          ),
+        )
+        .mockReturnValueOnce(
+          Effect.succeed(
+            processOutput(
+              JSON.stringify({
+                data: { unmarkFileAsViewed: { pullRequest: { id: "PR_node_99" } } },
+              }),
+            ),
+          ),
+        );
+
+      const provider = yield* GitHubPullRequestProvider.make();
+      const viewed = yield* provider.getViewedFiles!({ ...repository, number: 99 });
+      assert.equal(viewed.complete, true);
+      assert.deepStrictEqual(
+        [...viewed.files.entries()],
+        [
+          ["src/first.ts", "viewed"],
+          ["src/second.ts", "dismissed"],
+        ],
+      );
+
+      yield* provider.setFileViewed!({
+        ...repository,
+        number: 99,
+        path: "src/second.ts",
+        viewed: true,
+      });
+      yield* provider.setFileViewed!({
+        ...repository,
+        number: 99,
+        path: "src/first.ts",
+        viewed: false,
+      });
+
+      // 2 paginated reads + 2 mutations (no extra node-id lookup query).
+      expect(calls()).toHaveLength(4);
+      const secondPageBody = JSON.parse(calls()[1]?.stdin ?? "{}") as {
+        variables: Record<string, unknown>;
+      };
+      assert.equal(secondPageBody.variables.after, "cursor-page-1");
+      const markBody = JSON.parse(calls()[2]?.stdin ?? "{}") as {
+        query: string;
+        variables: Record<string, unknown>;
+      };
+      assert.equal(markBody.query.includes("markFileAsViewed"), true);
+      assert.deepStrictEqual(markBody.variables, {
+        pullRequestId: "PR_node_99",
+        path: "src/second.ts",
+      });
+      const unmarkBody = JSON.parse(calls()[3]?.stdin ?? "{}") as {
+        query: string;
+        variables: Record<string, unknown>;
+      };
+      assert.equal(unmarkBody.query.includes("unmarkFileAsViewed"), true);
+      assert.deepStrictEqual(unmarkBody.variables, {
+        pullRequestId: "PR_node_99",
+        path: "src/first.ts",
+      });
+    }).pipe(Effect.provide(layer)),
+  );
+});
+
+describe("GitHubPullRequestProvider removeAgentCreditsOnMerge", () => {
+  const stripCreditsLayer = Layer.mergeAll(
+    layer,
+    ServerSettingsService.layerTest({ removeAgentCreditsOnMerge: true }),
+  );
+
+  const mergeCreditsResponse = (
+    commits: ReadonlyArray<{ messageHeadline: string; messageBody: string }>,
+    overrides?: {
+      readonly squashMergeCommitMessage?: string;
+      readonly hasNextPage?: boolean;
+      readonly endCursor?: string | null;
+      readonly headRefOid?: string;
+    },
+  ) =>
+    JSON.stringify({
+      data: {
+        repository: {
+          squashMergeCommitTitle: "PR_TITLE",
+          squashMergeCommitMessage: overrides?.squashMergeCommitMessage ?? "COMMIT_MESSAGES",
+          mergeCommitTitle: "MERGE_MESSAGE",
+          mergeCommitMessage: "PR_TITLE",
+          pullRequest: {
+            number: 12,
+            title: "Ship feature",
+            body: "Summary\n\nCo-Authored-By: Claude <noreply@anthropic.com>",
+            headRefName: "feat/ship",
+            headRefOid: overrides?.headRefOid ?? "1111111111111111111111111111111111111111",
+            commits: {
+              nodes: commits.map((commit) => ({ commit })),
+              pageInfo: {
+                hasNextPage: overrides?.hasNextPage ?? false,
+                endCursor: overrides?.endCursor ?? null,
+              },
+            },
+          },
+        },
+      },
+    });
+
+  it.effect(
+    "strips AI co-author trailers on multi-commit squash, lifts human co-authors to the bottom, and pins headRefOid",
+    () =>
+      Effect.gen(function* () {
+        mockExecute
+          .mockReturnValueOnce(
+            Effect.succeed(
+              processOutput(
+                mergeCreditsResponse([
+                  {
+                    messageHeadline: "Add endpoint",
+                    messageBody: "Details here\n\nCo-Authored-By: Alice <alice@example.com>",
+                  },
+                  {
+                    messageHeadline: "Polish tests",
+                    messageBody: "Co-Authored-By: Claude Opus 4 <noreply@anthropic.com>",
+                  },
+                ]),
+              ),
+            ),
+          )
+          .mockReturnValueOnce(Effect.succeed(processOutput("")));
+
+        const provider = yield* GitHubPullRequestProvider.make();
+        yield* provider.runAction({
+          ...repository,
+          number: 12,
+          action: "merge",
+          mergeMethod: "squash",
+        });
+
+        assert.equal(calls().length, 2);
+        const mergeCall = calls()[1];
+        assert.deepStrictEqual(mergeCall?.args, [
+          "pr",
+          "merge",
+          "12",
+          "--repo",
+          "octocat/example-app",
+          "--squash",
+          "--match-head-commit",
+          "1111111111111111111111111111111111111111",
+          "--subject",
+          "Ship feature (#12)",
+          "--body-file",
+          "-",
+        ]);
+        // Alice's co-author trailer must sit at the end of the squash message, after the second commit.
+        assert.strictEqual(
+          mergeCall?.stdin,
+          "* Add endpoint\n\nDetails here\n\n* Polish tests\n\nCo-Authored-By: Alice <alice@example.com>",
+        );
+      }).pipe(Effect.provide(stripCreditsLayer)),
+  );
+
+  it.effect(
+    "strips PR_BODY AI trailers on large PRs without paginating past the first commit page",
+    () =>
+      Effect.gen(function* () {
+        mockExecute
+          .mockReturnValueOnce(
+            Effect.succeed(
+              processOutput(
+                mergeCreditsResponse([{ messageHeadline: "Commit 1", messageBody: "" }], {
+                  squashMergeCommitMessage: "PR_BODY",
+                  hasNextPage: true,
+                  endCursor: "cursor-page-2",
+                }),
+              ),
+            ),
+          )
+          .mockReturnValueOnce(Effect.succeed(processOutput("")));
+
+        const provider = yield* GitHubPullRequestProvider.make();
+        yield* provider.runAction({
+          ...repository,
+          number: 12,
+          action: "merge",
+          mergeMethod: "squash",
+        });
+
+        assert.equal(calls().length, 2);
+        assert.strictEqual(calls()[1]?.stdin, "Summary");
+      }).pipe(Effect.provide(stripCreditsLayer)),
+  );
+
+  it.effect("uses plain gh pr merge when commits contain no AI co-author trailers", () =>
+    Effect.gen(function* () {
+      mockExecute
+        .mockReturnValueOnce(
+          Effect.succeed(
+            processOutput(
+              mergeCreditsResponse([
+                {
+                  messageHeadline: "Add endpoint",
+                  messageBody: "Co-Authored-By: Alice <alice@example.com>",
+                },
+              ]),
+            ),
+          ),
+        )
+        .mockReturnValueOnce(Effect.succeed(processOutput("")));
+
+      const provider = yield* GitHubPullRequestProvider.make();
+      yield* provider.runAction({
+        ...repository,
+        number: 12,
+        action: "merge",
+        mergeMethod: "squash",
+      });
+
+      assert.deepStrictEqual(calls()[1]?.args, [
+        "pr",
+        "merge",
+        "12",
+        "--repo",
+        "octocat/example-app",
+        "--squash",
+      ]);
+      assert.equal(calls()[1]?.stdin, undefined);
+    }).pipe(Effect.provide(stripCreditsLayer)),
+  );
+
+  it.effect(
+    "prepares stripped message before the auto-merge readiness check and skips rebase merges",
+    () =>
+      Effect.gen(function* () {
+        mockExecute
+          .mockReturnValueOnce(
+            Effect.succeed(
+              processOutput(
+                mergeCreditsResponse([
+                  {
+                    messageHeadline: "Fix",
+                    messageBody: "Co-Authored-By: Codex <codex@openai.com>",
+                  },
+                ]),
+              ),
+            ),
+          )
+          .mockReturnValueOnce(
+            Effect.succeed(
+              processOutput(
+                JSON.stringify({
+                  data: {
+                    repository: {
+                      pullRequest: { mergeStateStatus: "CLEAN", isMergeQueueEnabled: false },
+                    },
+                  },
+                }),
+              ),
+            ),
+          );
+
+        const provider = yield* GitHubPullRequestProvider.make();
+        const error = yield* provider
+          .runAction({
+            ...repository,
+            number: 12,
+            action: "enable-auto-merge",
+            mergeMethod: "squash",
+          })
+          .pipe(Effect.flip);
+
+        assert.equal(error._tag, "PullRequestProviderError");
+        // Both GraphQL queries ran (credits first, readiness second), and gh pr merge was never invoked.
+        assert.equal(calls().length, 2);
+        assert.include(calls()[0]?.stdin ?? "", "squashMergeCommitTitle");
+        assert.include(calls()[1]?.stdin ?? "", "mergeStateStatus");
+
+        mockExecute.mockReset();
+        mockExecute.mockReturnValueOnce(Effect.succeed(processOutput("")));
+        yield* provider.runAction({
+          ...repository,
+          number: 12,
+          action: "merge",
+          mergeMethod: "rebase",
+        });
+        // Rebase skips GraphQL message rewriting completely.
+        assert.equal(calls().length, 1);
+        assert.deepStrictEqual(calls()[0]?.args, [
+          "pr",
+          "merge",
+          "12",
+          "--repo",
+          "octocat/example-app",
+          "--rebase",
+        ]);
+      }).pipe(Effect.provide(stripCreditsLayer)),
+  );
+});
+
+describe("GitHubPullRequestProvider host scoping", () => {
+  it.effect("pins GHES host on --repo, --hostname, viewer lookup, and internal caches", () =>
+    Effect.gen(function* () {
+      mockExecute.mockImplementation((input) => {
+        if (input.args[0] === "auth") {
+          return Effect.succeed(
+            processOutput(
+              JSON.stringify({
+                hosts: {
+                  "github.com": [
+                    { state: "success", active: true, host: "github.com", login: "oss-user" },
+                  ],
+                  "github.acme.internal": [
+                    {
+                      state: "success",
+                      active: true,
+                      host: "github.acme.internal",
+                      login: "corp-user",
+                    },
+                  ],
+                },
+              }),
+            ),
+          );
+        }
+        if (input.args[0] === "api" && String(input.stdin).includes("markFileAsViewed")) {
+          return Effect.succeed(processOutput(JSON.stringify({ data: {} })));
+        }
+        if (input.args[0] === "api" && String(input.stdin).includes("repository(owner:")) {
+          const isEnterprise = input.host === "github.acme.internal";
+          return Effect.succeed(
+            processOutput(
+              JSON.stringify({
+                data: {
+                  repository: {
+                    pullRequest: {
+                      id: isEnterprise ? "PR_GHES_42" : "PR_COM_42",
+                    },
+                  },
+                },
+              }),
+            ),
+          );
+        }
+        return Effect.succeed(processOutput(""));
+      });
+
+      const provider = yield* GitHubPullRequestProvider.make();
+
+      const comViewer = yield* provider.getViewer({ cwd: "/repo", host: "github.com" });
+      const ghesViewer = yield* provider.getViewer({
+        cwd: "/repo",
+        host: "github.acme.internal",
+      });
+      assert.equal(comViewer, "oss-user");
+      assert.equal(ghesViewer, "corp-user");
+
+      yield* provider.runAction({
+        cwd: "/repo",
+        host: "github.acme.internal",
+        repository: "acme/app",
+        number: 42,
+        action: "close",
+      });
+      const closeCall = calls().find((call) => call.args[0] === "pr" && call.args[1] === "close");
+      assert.equal(closeCall?.host, "github.acme.internal");
+      assert.deepStrictEqual(closeCall?.args, [
+        "pr",
+        "close",
+        "42",
+        "--repo",
+        "github.acme.internal/acme/app",
+      ]);
+
+      assert.isDefined(provider.setFileViewed);
+      yield* provider.setFileViewed!({
+        cwd: "/repo",
+        host: "github.com",
+        repository: "acme/app",
+        number: 42,
+        path: "src/index.ts",
+        viewed: true,
+      });
+      yield* provider.setFileViewed!({
+        cwd: "/repo",
+        host: "github.acme.internal",
+        repository: "acme/app",
+        number: 42,
+        path: "src/index.ts",
+        viewed: true,
+      });
+
+      const markCalls = calls().filter((call) => String(call.stdin).includes("markFileAsViewed"));
+      assert.equal(markCalls.length, 2);
+      assert.include(String(markCalls[0]?.stdin), '"pullRequestId":"PR_COM_42"');
+      assert.deepStrictEqual(markCalls[0]?.args, ["api", "graphql", "--input", "-"]);
+      assert.include(String(markCalls[1]?.stdin), '"pullRequestId":"PR_GHES_42"');
+      assert.deepStrictEqual(markCalls[1]?.args, [
+        "api",
+        "graphql",
+        "--hostname",
+        "github.acme.internal",
+        "--input",
+        "-",
+      ]);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "rejects host-prefixed or flag-shaped GitHub repository inputs before invoking gh",
+    () =>
+      Effect.gen(function* () {
+        const provider = yield* GitHubPullRequestProvider.make();
+        const hostPrefixed = yield* provider
+          .runAction({
+            cwd: "/repo",
+            host: "github.com",
+            repository: "github.acme.internal/acme/app",
+            number: 42,
+            action: "close",
+          })
+          .pipe(Effect.flip);
+        const flagLike = yield* provider
+          .getRepositoryAccess({
+            cwd: "/repo",
+            host: "github.com",
+            repository: "-evil/app",
+          })
+          .pipe(Effect.flip);
+
+        assert.match(hostPrefixed.detail, /Invalid GitHub repository/);
+        assert.match(flagLike.detail, /Invalid GitHub repository/);
+        assert.deepStrictEqual(calls(), []);
+      }).pipe(Effect.provide(layer)),
   );
 });

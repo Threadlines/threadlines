@@ -224,42 +224,13 @@ describe("GitWorkflowService", () => {
     ),
   );
 
-  it.effect("mergeRef merges and pushes the current branch", () => {
-    const statusDetails = vi.fn(() =>
-      Effect.succeed({
-        isRepo: true,
-        hasOriginRemote: true,
-        isDefaultBranch: true,
-        branch: "main",
-        headSha: null,
-        upstreamRef: "origin/main",
-        hasWorkingTreeChanges: false,
-        workingTree: {
-          files: [],
-          insertions: 0,
-          deletions: 0,
-        },
-        hasUpstream: true,
-        aheadCount: 0,
-        behindCount: 0,
-        aheadOfDefaultCount: 0,
-      }),
-    );
+  it.effect("mergeRef merges locally without pushing the current branch", () => {
     const mergeInputs: unknown[] = [];
-    const pushInputs: unknown[] = [];
     const mergeRef = vi.fn((input: unknown) => {
       mergeInputs.push(input);
       return Effect.succeed({ refName: "main" });
     });
-    const pushCurrentBranch = vi.fn((cwd: string, fallbackBranch: string | null) => {
-      pushInputs.push([cwd, fallbackBranch]);
-      return Effect.succeed({
-        status: "pushed" as const,
-        branch: "main",
-        upstreamBranch: "origin/main",
-        setUpstream: false,
-      });
-    });
+    const pushCurrentBranch = vi.fn();
 
     const testLayer = GitWorkflowService.layer.pipe(
       Layer.provideMerge(NodeServices.layer),
@@ -270,7 +241,6 @@ describe("GitWorkflowService", () => {
       ),
       Layer.provide(
         Layer.mock(GitVcsDriver.GitVcsDriver)({
-          statusDetails,
           mergeRef,
           pushCurrentBranch,
         }),
@@ -284,20 +254,14 @@ describe("GitWorkflowService", () => {
 
       assert.deepStrictEqual(result, {
         refName: "main",
-        push: {
-          status: "pushed",
-          branch: "main",
-          upstreamBranch: "origin/main",
-          setUpstream: false,
-        },
       });
       assert.deepStrictEqual(mergeInputs[0], { cwd: "/repo", refName: "feature" });
-      assert.deepStrictEqual(pushInputs[0], ["/repo", "main"]);
+      assert.equal(pushCurrentBranch.mock.calls.length, 0);
     }).pipe(Effect.provide(testLayer));
   });
 
-  it.effect("mergeRef refuses to merge when the current branch is behind upstream", () => {
-    const mergeRef = vi.fn();
+  it.effect("mergeRef still merges locally when behind upstream or without remotes", () => {
+    const mergeRef = vi.fn(() => Effect.succeed({ refName: "main" }));
     const pushCurrentBranch = vi.fn();
     const testLayer = GitWorkflowService.layer.pipe(
       Layer.provideMerge(NodeServices.layer),
@@ -308,25 +272,6 @@ describe("GitWorkflowService", () => {
       ),
       Layer.provide(
         Layer.mock(GitVcsDriver.GitVcsDriver)({
-          statusDetails: () =>
-            Effect.succeed({
-              isRepo: true,
-              hasOriginRemote: true,
-              isDefaultBranch: true,
-              branch: "main",
-              headSha: null,
-              upstreamRef: "origin/main",
-              hasWorkingTreeChanges: false,
-              workingTree: {
-                files: [],
-                insertions: 0,
-                deletions: 0,
-              },
-              hasUpstream: true,
-              aheadCount: 0,
-              behindCount: 1,
-              aheadOfDefaultCount: 0,
-            }),
           mergeRef,
           pushCurrentBranch,
         }),
@@ -336,12 +281,10 @@ describe("GitWorkflowService", () => {
 
     return Effect.gen(function* () {
       const workflow = yield* GitWorkflowService.GitWorkflowService;
-      const error = yield* workflow
-        .mergeRef({ cwd: "/repo", refName: "feature" })
-        .pipe(Effect.flip);
+      const result = yield* workflow.mergeRef({ cwd: "/repo", refName: "feature" });
 
-      assert.match(error.message, /behind upstream/i);
-      assert.equal(mergeRef.mock.calls.length, 0);
+      assert.deepStrictEqual(result, { refName: "main" });
+      assert.equal(mergeRef.mock.calls.length, 1);
       assert.equal(pushCurrentBranch.mock.calls.length, 0);
     }).pipe(Effect.provide(testLayer));
   });

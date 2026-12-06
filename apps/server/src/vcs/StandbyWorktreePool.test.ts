@@ -838,4 +838,49 @@ describe("StandbyWorktreePool", () => {
         );
       }).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  it.effect("skips standby creation and claiming when .worktreeinclude is present", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness();
+      const repoDir = yield* makeTmpDir("standby-worktreeinclude-");
+      const { branch, headSha } = yield* initRepoWithCommit(harness.driver, repoDir);
+
+      // Warm a standby before .worktreeinclude exists.
+      const lease = yield* harness.pool.ensureStandby({
+        repoRoot: repoDir,
+        baseBranch: branch,
+        baseCommitSha: headSha,
+      });
+      assert.isNotNull(lease);
+
+      // Adding .worktreeinclude causes claim to fall back to gitWorkflow.createWorktree.
+      yield* Effect.promise(() =>
+        NodeFs.writeFile(NodePath.join(repoDir, ".worktreeinclude"), ".env.local\n", "utf8"),
+      );
+      const claimed = yield* harness.pool.claim({
+        repoRoot: repoDir,
+        baseBranch: branch,
+        expectedBaseCommitSha: headSha,
+        newBranch: "threadlines/with-include",
+        claimantThreadId: ThreadId.make("thread-include"),
+      });
+      assert.isNull(claimed);
+
+      // And fresh standby creation is skipped for a repo with .worktreeinclude.
+      const repoDir2 = yield* makeTmpDir("standby-worktreeinclude-2-");
+      const { branch: branch2, headSha: headSha2 } = yield* initRepoWithCommit(
+        harness.driver,
+        repoDir2,
+      );
+      yield* Effect.promise(() =>
+        NodeFs.writeFile(NodePath.join(repoDir2, ".worktreeinclude"), ".env\n", "utf8"),
+      );
+      const lease2 = yield* harness.pool.ensureStandby({
+        repoRoot: repoDir2,
+        baseBranch: branch2,
+        baseCommitSha: headSha2,
+      });
+      assert.isNull(lease2);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
 });

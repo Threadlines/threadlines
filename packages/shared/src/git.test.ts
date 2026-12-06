@@ -7,22 +7,32 @@ import {
   buildSshRemoteUrl,
   buildTemporaryWorktreeBranchName,
   buildWorkBranchName,
+  classifyGitCommitHookFailure,
   classifyGitRemoteAuthFailure,
   deriveRepositoryDirectoryName,
   parseGitRemoteEndpoint,
   formatGitErrorMessage,
+  gitCommitHookFailureFromError,
+  gitPushNonFastForwardFailureFromError,
   gitRemoteAuthFailureFromError,
+  isGitPushNonFastForwardErrorMessage,
   isGitRepositoryMetadataCorruptionErrorMessage,
   isTemporaryWorktreeBranch,
+  normalizeBranchPrefix,
   convertGitRemoteUrl,
   gitRemoteProtocol,
   normalizeGitRemoteUrl,
   parseGitTransferProgress,
   stripGitRemoteCredentials,
+  parseCommitWebUrlFromRemoteUrl,
+  parseGitHubRemoteSpecFromRemoteUrl,
   parseGitHubRepositoryNameWithOwnerFromRemoteUrl,
   parseRepositoryWebUrlFromRemoteUrl,
+  resolveAutoFeatureBranchName,
   resolveNewWorktreeBaseBranch,
   sanitizeBranchFragment,
+  validateCustomGitBinaryPath,
+  validateWorktreesDirectory,
   WORKTREE_BRANCH_PREFIX,
   worktreeFolderNameForBranch,
 } from "./git.ts";
@@ -55,6 +65,24 @@ describe("normalizeGitRemoteUrl", () => {
     );
     expect(normalizeGitRemoteUrl("https://gitlab.com/T3Tools/platform/T3Code.git")).toBe(
       "gitlab.com/t3tools/platform/t3code",
+    );
+  });
+
+  it("canonicalizes Azure DevOps SSH and HTTPS remotes to the same key", () => {
+    expect(normalizeGitRemoteUrl("git@ssh.dev.azure.com:v3/Acme/Platform/Tools")).toBe(
+      "dev.azure.com/acme/platform/_git/tools",
+    );
+    expect(normalizeGitRemoteUrl("ssh://git@ssh.dev.azure.com/v3/Acme/Platform/Tools")).toBe(
+      "dev.azure.com/acme/platform/_git/tools",
+    );
+    expect(normalizeGitRemoteUrl("https://dev.azure.com/Acme/Platform/_git/Tools")).toBe(
+      "dev.azure.com/acme/platform/_git/tools",
+    );
+    expect(normalizeGitRemoteUrl("https://dev.azure.com/Acme/_git/Tools")).toBe(
+      "dev.azure.com/acme/tools/_git/tools",
+    );
+    expect(normalizeGitRemoteUrl("ssh://git@altssh.bitbucket.org:443/Team/App.git")).toBe(
+      "bitbucket.org/team/app",
     );
   });
 
@@ -109,6 +137,23 @@ describe("remote URLs across computers", () => {
     expect(convertGitRemoteUrl("https://user:tok3n@github.com/org/app.git", "ssh")).toBe(
       "git@github.com:org/app.git",
     );
+    expect(convertGitRemoteUrl("git@ssh.dev.azure.com:v3/acme/project/repo", "https")).toBe(
+      "https://dev.azure.com/acme/project/_git/repo",
+    );
+    expect(convertGitRemoteUrl("https://dev.azure.com/acme/project/_git/repo", "ssh")).toBe(
+      "git@ssh.dev.azure.com:v3/acme/project/repo",
+    );
+    expect(
+      normalizeGitRemoteUrl(
+        convertGitRemoteUrl("https://dev.azure.com/acme/project/_git/repo", "ssh")!,
+      ),
+    ).toBe(normalizeGitRemoteUrl("https://dev.azure.com/acme/project/_git/repo"));
+    expect(
+      normalizeGitRemoteUrl(convertGitRemoteUrl("https://dev.azure.com/acme/_git/tools", "ssh")!),
+    ).toBe(normalizeGitRemoteUrl("https://dev.azure.com/acme/_git/tools"));
+    expect(convertGitRemoteUrl("ssh://git@altssh.bitbucket.org:443/team/app.git", "https")).toBe(
+      "https://bitbucket.org/team/app.git",
+    );
     expect(convertGitRemoteUrl("ssh://git@host.example:2222/org/app.git", "https")).toBeNull();
     expect(convertGitRemoteUrl("/srv/git/app.git", "https")).toBeNull();
     expect(gitRemoteProtocol("git@github.com:org/app.git")).toBe("ssh");
@@ -133,6 +178,37 @@ describe("parseGitHubRepositoryNameWithOwnerFromRemoteUrl", () => {
     expect(
       parseGitHubRepositoryNameWithOwnerFromRemoteUrl("https://github.com/T3Tools/T3Code.git"),
     ).toBe("T3Tools/T3Code");
+    expect(
+      parseGitHubRepositoryNameWithOwnerFromRemoteUrl("https://github.acme.internal/Acme/App.git"),
+    ).toBeNull();
+  });
+});
+
+describe("parseGitHubRemoteSpecFromRemoteUrl", () => {
+  it("parses github.com, GHES, and explicitly allowed custom GitHub hosts", () => {
+    expect(parseGitHubRemoteSpecFromRemoteUrl("git@github.com:T3Tools/T3Code.git")).toEqual({
+      host: "github.com",
+      repository: "T3Tools/T3Code",
+      repoArg: "T3Tools/T3Code",
+    });
+    expect(
+      parseGitHubRemoteSpecFromRemoteUrl("ssh://git@github.acme.internal:2222/Acme/App.git"),
+    ).toEqual({
+      host: "github.acme.internal",
+      repository: "Acme/App",
+      repoArg: "github.acme.internal/Acme/App",
+    });
+    expect(parseGitHubRemoteSpecFromRemoteUrl("https://git.corp.internal/Acme/App.git")).toBeNull();
+    expect(
+      parseGitHubRemoteSpecFromRemoteUrl("https://git.corp.internal/Acme/App.git", {
+        allowAnyHost: true,
+      }),
+    ).toEqual({
+      host: "git.corp.internal",
+      repository: "Acme/App",
+      repoArg: "git.corp.internal/Acme/App",
+    });
+    expect(parseGitHubRemoteSpecFromRemoteUrl("https://github.com/-bad/App.git")).toBeNull();
   });
 });
 
@@ -197,11 +273,65 @@ describe("parseRepositoryWebUrlFromRemoteUrl", () => {
     expect(
       parseRepositoryWebUrlFromRemoteUrl("ssh://git@gitlab.company.com:2222/team/project.git"),
     ).toBe("https://gitlab.company.com/team/project");
+    expect(parseRepositoryWebUrlFromRemoteUrl("git@ssh.dev.azure.com:v3/acme/project/repo")).toBe(
+      "https://dev.azure.com/acme/project/_git/repo",
+    );
+    expect(
+      parseRepositoryWebUrlFromRemoteUrl("acme@vs-ssh.visualstudio.com:v3/acme/project/repo"),
+    ).toBe("https://dev.azure.com/acme/project/_git/repo");
+    expect(
+      parseRepositoryWebUrlFromRemoteUrl("ssh://git@altssh.bitbucket.org:443/team/app.git"),
+    ).toBe("https://bitbucket.org/team/app");
+    expect(parseRepositoryWebUrlFromRemoteUrl("git@ssh.dev.azure.com:invalid/path")).toBeNull();
   });
 
   it("returns null for local paths and missing remotes", () => {
     expect(parseRepositoryWebUrlFromRemoteUrl("/Users/demo/some/local/remote")).toBeNull();
     expect(parseRepositoryWebUrlFromRemoteUrl(null)).toBeNull();
+  });
+});
+
+describe("parseCommitWebUrlFromRemoteUrl", () => {
+  const sha = "abc1234def5678";
+
+  it("builds commit URLs for GitHub, GitLab, Bitbucket Cloud, and Azure DevOps", () => {
+    expect(parseCommitWebUrlFromRemoteUrl("git@github.com:Threadlines/threadlines.git", sha)).toBe(
+      `https://github.com/Threadlines/threadlines/commit/${sha}`,
+    );
+    expect(
+      parseCommitWebUrlFromRemoteUrl("https://github.acme.internal:8443/org/repo.git", sha),
+    ).toBe(`https://github.acme.internal:8443/org/repo/commit/${sha}`);
+    expect(
+      parseCommitWebUrlFromRemoteUrl("git://github.com/Threadlines/threadlines.git", sha),
+    ).toBe(`https://github.com/Threadlines/threadlines/commit/${sha}`);
+    expect(
+      parseCommitWebUrlFromRemoteUrl("https://gitlab.example.com:8443/acme/platform/app.git", sha),
+    ).toBe(`https://gitlab.example.com:8443/acme/platform/app/-/commit/${sha}`);
+    expect(parseCommitWebUrlFromRemoteUrl("git@gitlab.com:acme/platform/core/app.git", sha)).toBe(
+      `https://gitlab.com/acme/platform/core/app/-/commit/${sha}`,
+    );
+    expect(
+      parseCommitWebUrlFromRemoteUrl("ssh://git@altssh.bitbucket.org:443/team/app.git", sha),
+    ).toBe(`https://bitbucket.org/team/app/commits/${sha}`);
+    expect(parseCommitWebUrlFromRemoteUrl("git@ssh.dev.azure.com:v3/acme/project/repo", sha)).toBe(
+      `https://dev.azure.com/acme/project/_git/repo/commit/${sha}`,
+    );
+    expect(
+      parseCommitWebUrlFromRemoteUrl("acme@vs-ssh.visualstudio.com:v3/acme/project/repo", sha),
+    ).toBe(`https://dev.azure.com/acme/project/_git/repo/commit/${sha}`);
+    expect(parseCommitWebUrlFromRemoteUrl("https://acme.visualstudio.com/_git/repo", sha)).toBe(
+      `https://acme.visualstudio.com/_git/repo/commit/${sha}`,
+    );
+  });
+
+  it("returns null for unsupported hosts, local paths, or invalid SHAs", () => {
+    expect(parseCommitWebUrlFromRemoteUrl("https://git.example.com/org/repo.git", sha)).toBeNull();
+    expect(
+      parseCommitWebUrlFromRemoteUrl("https://bitbucket.acme.internal/team/app.git", sha),
+    ).toBeNull();
+    expect(parseCommitWebUrlFromRemoteUrl("/Users/demo/repo", sha)).toBeNull();
+    expect(parseCommitWebUrlFromRemoteUrl("git@github.com:org/repo.git", "not-a-sha")).toBeNull();
+    expect(parseCommitWebUrlFromRemoteUrl("git@github.com:org/repo.git", "abc12")).toBeNull();
   });
 });
 
@@ -234,6 +364,10 @@ describe("parseGitRemoteEndpoint", () => {
     const endpoint = parseGitRemoteEndpoint("https://github.com/badcuban/fire-alarm-tycoon.git");
     expect(endpoint && buildSshRemoteUrl(endpoint)).toBe(
       "git@github.com:badcuban/fire-alarm-tycoon.git",
+    );
+    const azureEndpoint = parseGitRemoteEndpoint("https://dev.azure.com/acme/project/_git/repo");
+    expect(azureEndpoint && buildSshRemoteUrl(azureEndpoint)).toBe(
+      "git@ssh.dev.azure.com:v3/acme/project/repo",
     );
   });
 });
@@ -317,6 +451,121 @@ describe("gitRemoteAuthFailureFromError", () => {
       host: "github.com",
     });
     expect(gitRemoteAuthFailureFromError(new Error("Branch is behind upstream."))).toBeNull();
+  });
+});
+
+describe("commit hook and push rejection classifiers", () => {
+  it("classifies explicit pre-commit and commit-msg failures without matching prepare-commit-msg or GPG", () => {
+    expect(classifyGitCommitHookFailure("husky - pre-commit script failed (code 1)")).toBe(
+      "pre-commit",
+    );
+    expect(classifyGitCommitHookFailure("husky - commit-msg hook failed (add --no-verify)")).toBe(
+      "commit-msg",
+    );
+    expect(classifyGitCommitHookFailure(".git/hooks/pre-commit: line 2: lint: not found")).toBe(
+      "pre-commit",
+    );
+    expect(classifyGitCommitHookFailure("prepare-commit-msg hook failed")).toBeNull();
+    expect(classifyGitCommitHookFailure("error: gpg failed to sign the data")).toBeNull();
+    expect(classifyGitCommitHookFailure("nothing to commit, working tree clean")).toBeNull();
+  });
+
+  it("extracts structured commitHookFailed metadata only when present on the error", () => {
+    const sha = "a".repeat(40);
+    const treeSha = "d".repeat(40);
+    const structured = Object.assign(new Error("commit failed"), {
+      commitHookFailed: {
+        hookName: "pre-commit",
+        branch: "feature/x",
+        headSha: sha,
+        expectedTreeSha: treeSha,
+        commitMessage: "feat: add change",
+      },
+    });
+    expect(gitCommitHookFailureFromError(structured)).toEqual({
+      hookName: "pre-commit",
+      branch: "feature/x",
+      headSha: sha,
+      expectedTreeSha: treeSha,
+      commitMessage: "feat: add change",
+    });
+    expect(
+      gitCommitHookFailureFromError(new Error("husky - pre-commit script failed (code 1)")),
+    ).toBeNull();
+  });
+
+  it("classifies non-fast-forward push rejections while excluding auth and protected-branch failures", () => {
+    expect(
+      isGitPushNonFastForwardErrorMessage(
+        "! [rejected] HEAD -> feature/x (non-fast-forward)\nerror: failed to push some refs",
+      ),
+    ).toBe(true);
+    expect(
+      isGitPushNonFastForwardErrorMessage("! [rejected] HEAD -> feature/x (fetch first)"),
+    ).toBe(true);
+    expect(isGitPushNonFastForwardErrorMessage("! [rejected] HEAD -> feature/x (stale info)")).toBe(
+      true,
+    );
+    expect(
+      isGitPushNonFastForwardErrorMessage(
+        "remote: error: GH006: Protected branch update failed for refs/heads/main.\n! [remote rejected] HEAD -> main (protected branch hook declined)",
+      ),
+    ).toBe(false);
+    expect(
+      isGitPushNonFastForwardErrorMessage(
+        "! [remote rejected] HEAD -> feature/x (pre-receive hook declined)",
+      ),
+    ).toBe(false);
+    expect(
+      isGitPushNonFastForwardErrorMessage(
+        "remote: Permission to acme/repo.git denied to alice.\nfatal: unable to access 'https://github.com/acme/repo.git/': The requested URL returned error: 403",
+      ),
+    ).toBe(false);
+  });
+
+  it("extracts structured pushRejected only when full SHAs and refs/heads/ ref are valid", () => {
+    const pushEndpointHash = "e".repeat(64);
+    const remoteHeadSha = "b".repeat(40);
+    const localHeadSha = "c".repeat(40);
+    const valid = Object.assign(new Error("rejected"), {
+      pushRejected: {
+        branch: "feature/x",
+        remoteName: "origin",
+        remoteBranch: "feature/x",
+        remoteRef: "refs/heads/feature/x",
+        remoteDisplayRef: "origin/feature/x",
+        pushEndpointHash,
+        remoteHeadSha,
+        localHeadSha,
+      },
+    });
+    expect(gitPushNonFastForwardFailureFromError(valid)).toEqual({
+      branch: "feature/x",
+      remoteName: "origin",
+      remoteBranch: "feature/x",
+      remoteRef: "refs/heads/feature/x",
+      remoteDisplayRef: "origin/feature/x",
+      pushEndpointHash,
+      remoteHeadSha,
+      localHeadSha,
+    });
+    // Abbreviated SHAs must be rejected.
+    expect(
+      gitPushNonFastForwardFailureFromError(
+        Object.assign(new Error("rejected"), {
+          pushRejected: {
+            branch: "feature/x",
+            remoteName: "origin",
+            remoteBranch: "feature/x",
+            remoteRef: "refs/heads/feature/x",
+            remoteDisplayRef: "origin/feature/x",
+            pushEndpointHash,
+            remoteHeadSha: "bbbbbbb",
+            localHeadSha,
+          },
+        }),
+      ),
+    ).toBeNull();
   });
 });
 
@@ -470,6 +719,68 @@ describe("buildWorkBranchName", () => {
     expect(buildWorkBranchName("constructor/update")).toBe("chore/constructor-update");
     expect(buildWorkBranchName("fix")).toBe("fix/update");
     expect(buildWorkBranchName("  ")).toBe("chore/update");
+  });
+
+  it("prepends a configured branch prefix without doubling an existing match", () => {
+    expect(buildWorkBranchName("fix/login-timeout", "will/")).toBe("will/fix/login-timeout");
+    expect(buildWorkBranchName("feat/dark-mode", "feat")).toBe("feat/dark-mode");
+    expect(buildWorkBranchName("login timeout", "team/will")).toBe("team/will/chore/login-timeout");
+  });
+});
+
+describe("normalizeBranchPrefix and resolveAutoFeatureBranchName", () => {
+  it("normalizes user branch prefixes into safe git ref segments", () => {
+    expect(normalizeBranchPrefix("  refs/heads/Will/Team..A.lock/  ")).toBe("will/team.a");
+    expect(normalizeBranchPrefix("///...---")).toBe("");
+    expect(normalizeBranchPrefix(null)).toBe("");
+  });
+
+  it("applies configured branch prefixes and deduplicates collisions", () => {
+    expect(resolveAutoFeatureBranchName([], "feature/add-login", "will/")).toBe("will/add-login");
+    expect(resolveAutoFeatureBranchName(["will/add-login"], "add-login", "will")).toBe(
+      "will/add-login-2",
+    );
+    expect(resolveAutoFeatureBranchName([], "will/add-login", "will")).toBe("will/add-login");
+    // Avoid Git D/F ref conflict when an existing branch equals the prefix.
+    expect(resolveAutoFeatureBranchName(["team"], "add-login", "team/")).toBe("team-add-login");
+  });
+
+  it("validates custom gitBinaryPath values as blank, bare git, or absolute paths only", () => {
+    expect(validateCustomGitBinaryPath("")).toBeNull();
+    expect(validateCustomGitBinaryPath("git")).toBeNull();
+    expect(validateCustomGitBinaryPath("/opt/homebrew/bin/git")).toBeNull();
+    expect(validateCustomGitBinaryPath("C:\\Program Files\\Git\\cmd\\git.exe")).toBeNull();
+    expect(validateCustomGitBinaryPath("./tools/git")).not.toBeNull();
+    expect(validateCustomGitBinaryPath("../git")).not.toBeNull();
+    expect(validateCustomGitBinaryPath("git-wrapper")).not.toBeNull();
+    expect(validateCustomGitBinaryPath("C:git.exe")).not.toBeNull();
+  });
+
+  it("validates custom worktreesDirectory paths per target platform", () => {
+    expect(validateWorktreesDirectory("", "posix")).toBeNull();
+    expect(validateWorktreesDirectory("~/worktrees", "posix")).toBeNull();
+    expect(validateWorktreesDirectory("/Users/will/worktrees", "posix")).toBeNull();
+    expect(validateWorktreesDirectory("C:\\worktrees\\threadlines", "windows")).toBeNull();
+    expect(validateWorktreesDirectory("\\\\server\\share\\worktrees", "windows")).toBeNull();
+    expect(validateWorktreesDirectory("~\\worktrees", "windows")).toBeNull();
+    expect(validateWorktreesDirectory("~/worktrees", "windows")).toBeNull();
+
+    // Platform mismatches must fail so Windows paths aren't resolved relative on POSIX.
+    expect(validateWorktreesDirectory("C:\\worktrees", "posix")).not.toBeNull();
+    expect(validateWorktreesDirectory("~\\worktrees", "posix")).not.toBeNull();
+    expect(validateWorktreesDirectory("/Users/will/worktrees", "windows")).not.toBeNull();
+
+    // Unsafe roots, traversal, .git segments, bare ~, and relative paths are rejected.
+    expect(validateWorktreesDirectory("~", "posix")).not.toBeNull();
+    expect(validateWorktreesDirectory("~/", "posix")).not.toBeNull();
+    expect(validateWorktreesDirectory("~other/worktrees", "posix")).not.toBeNull();
+    expect(validateWorktreesDirectory("/", "posix")).not.toBeNull();
+    expect(validateWorktreesDirectory("C:\\", "windows")).not.toBeNull();
+    expect(validateWorktreesDirectory("\\\\server\\share", "windows")).not.toBeNull();
+    expect(validateWorktreesDirectory("./worktrees", "posix")).not.toBeNull();
+    expect(validateWorktreesDirectory("/Users/will/../worktrees", "posix")).not.toBeNull();
+    expect(validateWorktreesDirectory("/Users/will/repo/.git/worktrees", "posix")).not.toBeNull();
+    expect(validateWorktreesDirectory("/Users/will/worktrees\0bad", "posix")).not.toBeNull();
   });
 });
 

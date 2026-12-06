@@ -13,6 +13,10 @@ import type {
   SourceControlProviderKind,
 } from "@threadlines/contracts";
 import { pullRequestArmedToMerge } from "@threadlines/shared/pullRequestPolling";
+import {
+  canAttemptPullRequestManage,
+  canAttemptPullRequestWrite,
+} from "@threadlines/shared/sourceControl";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import * as Schema from "effect/Schema";
@@ -251,6 +255,45 @@ export function PullRequestDetailPanel({
     // one would only fail.
     enabled: codeOpened && detailData?.capabilities.diff === true,
   });
+
+  // When a newer commit arrives on the pull request while the Code tab has
+  // been opened, re-read the patch and viewed state past the server cache so
+  // changed files immediately transition to "dismissed" and reopen.
+  const observedHeadRef = useRef<{
+    readonly prKey: string;
+    readonly headSha: string | undefined;
+  } | null>(null);
+  const prKey = `${environmentId}\0${reference.projectId}\0${reference.repository}\0${reference.number}`;
+  useEffect(() => {
+    const nextHeadSha = detailData?.headSha;
+    const previous = observedHeadRef.current;
+    observedHeadRef.current = { prKey, headSha: nextHeadSha };
+    if (!codeOpened || detailData?.capabilities.diff !== true) {
+      return;
+    }
+    if (
+      previous &&
+      previous.prKey === prKey &&
+      previous.headSha !== undefined &&
+      nextHeadSha !== undefined &&
+      previous.headSha !== nextHeadSha
+    ) {
+      const forcedDiff = pullRequestDiffQueryOptions({
+        environmentId,
+        reference,
+        force: true,
+      });
+      void queryClient.fetchQuery({ ...forcedDiff, staleTime: 0 }).catch(() => undefined);
+    }
+  }, [
+    codeOpened,
+    detailData?.capabilities.diff,
+    detailData?.headSha,
+    environmentId,
+    prKey,
+    queryClient,
+    reference,
+  ]);
 
   const handleRefresh = useCallback(() => {
     setIsRefreshing(true);
@@ -537,6 +580,8 @@ export function PullRequestDetailPanel({
                 detail={data}
                 patch={diff.data?.patch ?? null}
                 truncated={diff.data?.truncated ?? false}
+                viewedFiles={diff.data?.viewedFiles}
+                viewedStateSource={diff.data?.viewedStateSource}
                 isPending={diff.isPending}
                 isError={diff.isError}
                 onRetry={() => void diff.refetch()}
@@ -910,6 +955,7 @@ function PullRequestChecksRollup({
 function checkoutCommand(provider: SourceControlProviderKind, number: number): string | null {
   if (provider === "github") return `gh pr checkout ${number}`;
   if (provider === "gitlab") return `glab mr checkout ${number}`;
+  if (provider === "azure-devops") return `az repos pr checkout --id ${number}`;
   return null;
 }
 
@@ -962,7 +1008,8 @@ function PullRequestTitle({
   const update = useMutation(
     pullRequestUpdateMutationOptions({ environmentId, reference, queryClient }),
   );
-  const canEdit = detail.capabilities.edit.pullRequest && detail.viewer.canManage;
+  const canEdit =
+    detail.capabilities.edit.pullRequest && canAttemptPullRequestManage(detail.viewer);
 
   // The panel replaces the list on a press, so the cursor follows it here
   // rather than staying on a row that is no longer under it.
@@ -1158,9 +1205,11 @@ function usePullRequestActions({
   );
 
   // Landing a branch on someone else's repository needs push access; the state
-  // of your own pull request is yours to change wherever you opened it.
-  const canWrite = detail.viewer.canWrite;
-  const canManage = detail.viewer.canManage;
+  // of your own pull request is yours to change wherever you opened it. When
+  // the host cannot report permissions (`unknown`), interactive controls stay
+  // usable and the host enforces permissions on click.
+  const canWrite = canAttemptPullRequestWrite(detail.viewer);
+  const canManage = canAttemptPullRequestManage(detail.viewer);
   const isOpen = detail.state === "open";
   const isReopenable = detail.state === "closed" && detail.mergedAt === null;
 

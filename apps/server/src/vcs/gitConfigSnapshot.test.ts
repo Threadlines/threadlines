@@ -70,4 +70,20 @@ describe("parseGitConfigList", () => {
     }
     assert.deepStrictEqual(snapshot.remoteNames, git("remote").trim().split("\n"));
   });
+
+  it("interprets bare boolean keys and standard git boolean values", () => {
+    const { git, cwd } = makeRepo();
+    NodeFS.appendFileSync(
+      NodePath.join(cwd, ".git", "config"),
+      "[commit]\n\tgpgSign\n[tag]\n\tgpgSign = false\n[fetch]\n\tprune = yes\n[custom]\n\tnumericTrue = 2\n\tnumericFalse = 0\n",
+    );
+
+    const snapshot = parseGitConfigList(git("config", "-z", "--list"));
+    assert.strictEqual(snapshot.getBoolean("commit.gpgSign"), true);
+    assert.strictEqual(snapshot.getBoolean("tag.gpgSign"), false);
+    assert.strictEqual(snapshot.getBoolean("fetch.prune"), true);
+    assert.strictEqual(snapshot.getBoolean("custom.numericTrue"), true);
+    assert.strictEqual(snapshot.getBoolean("custom.numericFalse"), false);
+    assert.strictEqual(snapshot.getBoolean("core.unsetFlag"), null);
+  });
 });

@@ -91,6 +91,7 @@ export function applyServerSettingsPatch(
     automaticGitFetchInterval,
     newThreadModelSelection,
     newThreadRoomAgents,
+    sourceControlReviewModelSelection,
     ...patchForMerge
   } = patch;
   const next = deepMerge(current, patchForMerge);
@@ -104,6 +105,9 @@ export function applyServerSettingsPatch(
     ...(automaticGitFetchInterval !== undefined ? { automaticGitFetchInterval } : {}),
     ...(newThreadModelSelection !== undefined ? { newThreadModelSelection } : {}),
     ...(newThreadRoomAgents !== undefined ? { newThreadRoomAgents } : {}),
+    ...(sourceControlReviewModelSelection !== undefined
+      ? { sourceControlReviewModelSelection }
+      : {}),
   };
 
   const applyModelSelectionPatch = (

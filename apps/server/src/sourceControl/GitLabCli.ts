@@ -96,6 +96,7 @@ export interface GitLabCliShape {
     readonly target?: SourceControlProvider.SourceControlRefSelector;
     readonly title: string;
     readonly bodyFile: string;
+    readonly draft?: boolean;
   }) => Effect.Effect<void, GitLabCliError>;
 
   readonly getDefaultBranch: (input: {
@@ -429,6 +430,8 @@ export const make = Effect.fn("makeGitLabCli")(function* () {
     },
     createMergeRequest: (input) => {
       const sourceProject = sourceProjectIdentifier(input.source);
+      const hasDraftPrefix = /^(?:draft:|\[draft\]|\(draft\))/iu.test(input.title.trim());
+      const title = input.draft && !hasDraftPrefix ? `Draft: ${input.title}` : input.title;
       return execute({
         cwd: input.cwd,
         args: [
@@ -442,7 +445,7 @@ export const make = Effect.fn("makeGitLabCli")(function* () {
           `target_branch=${input.target?.refName ?? input.baseBranch}`,
           ...(sourceProject ? ["--raw-field", `source_project_id=${sourceProject}`] : []),
           "--raw-field",
-          `title=${input.title}`,
+          `title=${title}`,
           "--field",
           `description=@${input.bodyFile}`,
         ],

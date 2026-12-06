@@ -3,6 +3,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
@@ -21,8 +22,10 @@ import {
   type SourceControlRepositoryLookupInput,
 } from "@threadlines/contracts";
 import { deriveRepositoryDirectoryName } from "@threadlines/shared/git";
+import { resolveRemoteCloneProtocol } from "@threadlines/shared/sourceControl";
 
 import { ServerConfig } from "../config.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as SourceControlProviderRegistry from "./SourceControlProviderRegistry.ts";
 const isSourceControlRepositoryError = Schema.is(SourceControlRepositoryError);
@@ -109,15 +112,9 @@ function repositoryBaseUrl(url: string): string {
 
 function selectRemoteUrl(
   urls: SourceControlRepositoryCloneUrls,
-  protocol: SourceControlCloneProtocol | undefined,
+  protocol: "ssh" | "https",
 ): string {
-  switch (protocol ?? "auto") {
-    case "https":
-      return urls.url;
-    case "ssh":
-    case "auto":
-      return urls.sshUrl;
-  }
+  return protocol === "https" ? urls.url : urls.sshUrl;
 }
 
 function expandHomePath(input: string, path: Path.Path): string {
@@ -136,6 +133,46 @@ export const make = Effect.fn("makeSourceControlRepositoryService")(function* ()
   const git = yield* GitVcsDriver.GitVcsDriver;
   const path = yield* Path.Path;
   const providers = yield* SourceControlProviderRegistry.SourceControlProviderRegistry;
+  const serverSettings = yield* Effect.serviceOption(ServerSettingsService);
+
+  const resolveEffectiveProtocol = (input: {
+    readonly provider: SourceControlProviderKind;
+    readonly requestedProtocol: SourceControlCloneProtocol | undefined;
+  }): Effect.Effect<"ssh" | "https"> =>
+    Effect.gen(function* () {
+      if (input.requestedProtocol === "ssh" || input.requestedProtocol === "https") {
+        return input.requestedProtocol;
+      }
+      const configuredProtocol = yield* Option.match(serverSettings, {
+        onNone: () => Effect.succeed<SourceControlCloneProtocol>("auto"),
+        onSome: (service) =>
+          service.readStored.pipe(
+            Effect.map((settings) => settings.sourceControlRemoteProtocol),
+            Effect.catch(() => Effect.succeed<SourceControlCloneProtocol>("auto")),
+          ),
+      });
+      if (configuredProtocol === "ssh" || configuredProtocol === "https") {
+        return configuredProtocol;
+      }
+      const providerPreferredProtocol =
+        input.provider === "unknown"
+          ? null
+          : yield* providers.discover.pipe(
+              Effect.map(
+                (items) =>
+                  items.find((item) => item.kind === input.provider)?.auth.preferredProtocol ??
+                  null,
+              ),
+              Effect.catch(() => Effect.succeed(null)),
+            );
+      return resolveRemoteCloneProtocol({
+        ...(input.requestedProtocol !== undefined
+          ? { explicitProtocol: input.requestedProtocol }
+          : {}),
+        configuredProtocol,
+        providerPreferredProtocol,
+      });
+    });
 
   const ensureConcreteProvider = (input: {
     readonly operation: string;
@@ -292,7 +329,11 @@ export const make = Effect.fn("makeSourceControlRepositoryService")(function* ()
         repository: input.repository,
         cwd: preparedDestination.parentPath,
       });
-      remoteUrl = selectRemoteUrl(repository, input.protocol);
+      const effectiveProtocol = yield* resolveEffectiveProtocol({
+        provider: input.provider,
+        requestedProtocol: input.protocol,
+      });
+      remoteUrl = selectRemoteUrl(repository, effectiveProtocol);
       provider = input.provider;
     }
 
@@ -346,7 +387,11 @@ export const make = Effect.fn("makeSourceControlRepositoryService")(function* ()
         ...(input.description ? { description: input.description.trim() } : {}),
         ...(input.team ? { team: input.team.trim() } : {}),
       });
-      const remoteUrl = selectRemoteUrl(urls, input.protocol);
+      const effectiveProtocol = yield* resolveEffectiveProtocol({
+        provider: providerKind,
+        requestedProtocol: input.protocol,
+      });
+      const remoteUrl = selectRemoteUrl(urls, effectiveProtocol);
       const remoteName = yield* git.ensureRemote({
         cwd: input.cwd,
         preferredName: input.remoteName?.trim() || "origin",

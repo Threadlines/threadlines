@@ -18,7 +18,14 @@ import { renameWithWindowsRetry } from "../atomicWrite.ts";
  * activity, so the status watcher has to recognize and ignore them; both sides
  * go through this module so the names cannot drift apart.
  */
-const SCRATCH_INDEX_PURPOSES = ["checkpoint", "preview", "working-tree-diff"] as const;
+const SCRATCH_INDEX_PURPOSES = [
+  "checkpoint",
+  "preview",
+  "working-tree-diff",
+  "commit",
+  "worktree-snapshot",
+  "handoff",
+] as const;
 
 export type ScratchIndexPurpose = (typeof SCRATCH_INDEX_PURPOSES)[number];
 

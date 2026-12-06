@@ -164,7 +164,11 @@ const makeFakeRelay = Effect.gen(function* () {
  * badcuban, a new webhook is number 42); every call is recorded.
  */
 const makeFakeGitHub = () => {
-  const calls: Array<{ readonly args: ReadonlyArray<string>; readonly stdin?: string }> = [];
+  const calls: Array<{
+    readonly args: ReadonlyArray<string>;
+    readonly host?: string;
+    readonly stdin?: string;
+  }> = [];
   const state = {
     /** Runs before each call is answered: a test holds one here. */
     before: (_args: ReadonlyArray<string>): Effect.Effect<void> => Effect.void,
@@ -191,6 +195,7 @@ const makeFakeGitHub = () => {
       Effect.suspend(() => {
         calls.push({
           args: input.args,
+          ...(input.host !== undefined ? { host: input.host } : {}),
           ...(input.stdin !== undefined ? { stdin: input.stdin } : {}),
         });
         return state.before(input.args).pipe(
@@ -250,6 +255,23 @@ export const makeComputer = Effect.gen(function* () {
       ),
     ),
   );
+  let repositoryIdentity: {
+    readonly canonicalKey: string;
+    readonly host?: string;
+    readonly provider?: "github" | "gitlab" | "bitbucket" | "azure-devops";
+    readonly locator: {
+      readonly source: "git-remote";
+      readonly remoteName: string;
+      readonly remoteUrl: string;
+    };
+  } = {
+    canonicalKey: "github.com/acme/app",
+    locator: {
+      source: "git-remote",
+      remoteName: "origin",
+      remoteUrl: "git@github.com:acme/app.git",
+    },
+  };
   const base = Layer.mergeAll(
     bootstrapLayer,
     ScheduledTaskRepositoryLive,
@@ -260,15 +282,7 @@ export const makeComputer = Effect.gen(function* () {
     Layer.provideMerge(OrchestrationProjectionSnapshotQueryLive),
     Layer.provideMerge(
       Layer.mock(RepositoryIdentityResolver)({
-        resolve: () =>
-          Effect.succeed({
-            canonicalKey: "github.com/acme/app",
-            locator: {
-              source: "git-remote",
-              remoteName: "origin",
-              remoteUrl: "git@github.com:acme/app.git",
-            },
-          }),
+        resolve: () => Effect.sync(() => repositoryIdentity),
       }),
     ),
     Layer.provideMerge(SqlitePersistenceMemory),
@@ -390,6 +404,9 @@ export const makeComputer = Effect.gen(function* () {
     secrets,
     /** The computer wakes fully (true) or only for upkeep (false). */
     setFullyAwake: (awake: boolean) => Ref.set(fullyAwake, awake),
+    setRepositoryIdentity: (next: typeof repositoryIdentity) => {
+      repositoryIdentity = next;
+    },
   };
 });
 

@@ -106,6 +106,7 @@ import type { SidebarThreadSummary } from "../../types";
 import { resolveThreadStatusPill } from "../../components/Sidebar.logic";
 import { applyServerConfigStreamEvent } from "../../rpc/serverConfigEvents";
 import { getServerConfig } from "../../rpc/serverState";
+import { observeServerSourceControlAuthRevision } from "../../lib/sourceControlAuthEvents";
 import { TransportRequestRetriesExhaustedError } from "../../rpc/transportError";
 import { getWsConnectionStatus, getWsReconnectDelayMsForRetry } from "../../rpc/wsConnectionState";
 import { WsTransport } from "../../rpc/wsTransport";
@@ -2234,6 +2235,10 @@ async function ensureSavedEnvironmentConnection(
             useSavedEnvironmentRegistryStore
               .getState()
               .rename(activeRecord.environmentId, event.config.environment.label);
+            observeServerSourceControlAuthRevision(
+              activeRecord.environmentId,
+              event.config.sourceControlAuthRevision,
+            );
             return;
           }
           const currentConfig =

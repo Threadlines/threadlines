@@ -79,4 +79,13 @@ describe("pullRequestTabsStore", () => {
     expect(store().close(first.id)?.number).toBe(2);
     expect(numbers()).toEqual([2]);
   });
+
+  it("keeps tabs for the same repository and number separate across hosts", () => {
+    const publicTab = store().open({ ...target(42), host: "github.com" });
+    const ghesTab = store().open({ ...target(42), host: "github.acme.internal" });
+
+    expect(publicTab.id).not.toBe(ghesTab.id);
+    expect(store().tabs).toHaveLength(2);
+    expect(store().activeId).toBe(ghesTab.id);
+  });
 });

@@ -164,12 +164,16 @@ it.effect("routes authenticated self-hosted GitLab remotes on non-standard ports
     const registry = yield* makeRegistry({
       remotes: [{ name: "origin", url: "https://self-hosted.example.test:8443/group/project.git" }],
       process: {
-        run: () =>
+        run: (input) =>
           Effect.succeed(
-            processOutput(`self-hosted.example.test:8443
+            processOutput(
+              input.command === "glab"
+                ? `self-hosted.example.test:8443
   ✓ Logged in to self-hosted.example.test:8443 as gitlab-user
   ✓ Token found: ******
-`),
+`
+                : "",
+            ),
           ),
       },
     });
@@ -177,6 +181,71 @@ it.effect("routes authenticated self-hosted GitLab remotes on non-standard ports
     const provider = yield* registry.resolve({ cwd: "/repo" });
 
     assert.strictEqual(provider.kind, "gitlab");
+  }),
+);
+
+it.effect("routes custom-domain GHES remotes over SSH ports using gh auth status", () =>
+  Effect.gen(function* () {
+    const registry = yield* makeRegistry({
+      remotes: [{ name: "origin", url: "ssh://git@git.corp.internal:2222/acme/app.git" }],
+      process: {
+        run: (input) =>
+          Effect.succeed(
+            processOutput(
+              input.command === "gh"
+                ? JSON.stringify({
+                    hosts: {
+                      "git.corp.internal": [
+                        {
+                          state: "success",
+                          active: true,
+                          host: "git.corp.internal",
+                          login: "enterprise-user",
+                          gitProtocol: "ssh",
+                        },
+                      ],
+                    },
+                  })
+                : "",
+            ),
+          ),
+      },
+    });
+
+    const handle = yield* registry.resolveHandle({ cwd: "/repo" });
+
+    assert.strictEqual(handle.provider.kind, "github");
+    assert.deepStrictEqual(handle.context?.provider, {
+      kind: "github",
+      name: "GitHub Self-Hosted",
+      baseUrl: "https://git.corp.internal",
+    });
+  }),
+);
+
+it.effect("routes custom-domain GitLab remotes over custom SSH ports using glab auth status", () =>
+  Effect.gen(function* () {
+    const registry = yield* makeRegistry({
+      remotes: [{ name: "origin", url: "ssh://git@forge.corp.internal:2222/team/app.git" }],
+      process: {
+        run: (input) =>
+          Effect.succeed(
+            processOutput(
+              input.command === "glab"
+                ? `forge.corp.internal
+  ✓ Logged in to forge.corp.internal as gitlab-user
+  ✓ Token found: ******
+`
+                : "",
+            ),
+          ),
+      },
+    });
+
+    const handle = yield* registry.resolveHandle({ cwd: "/repo" });
+
+    assert.strictEqual(handle.provider.kind, "gitlab");
+    assert.strictEqual(handle.context?.provider.baseUrl, "https://forge.corp.internal");
   }),
 );
 
@@ -192,10 +261,34 @@ it.effect("routes Bitbucket remotes to the Bitbucket provider", () =>
   }),
 );
 
+it.effect("does not route self-hosted Bitbucket remotes to Bitbucket Cloud", () =>
+  Effect.gen(function* () {
+    const registry = yield* makeRegistry({
+      remotes: [{ name: "origin", url: "git@bitbucket.corp.internal:team/app.git" }],
+    });
+
+    const provider = yield* registry.resolve({ cwd: "/repo" });
+
+    assert.strictEqual(provider.kind, "unknown");
+  }),
+);
+
 it.effect("routes Azure DevOps remotes to the Azure DevOps provider", () =>
   Effect.gen(function* () {
     const registry = yield* makeRegistry({
       remotes: [{ name: "origin", url: "https://dev.azure.com/acme/project/_git/repo" }],
+    });
+
+    const provider = yield* registry.resolve({ cwd: "/repo" });
+
+    assert.strictEqual(provider.kind, "azure-devops");
+  }),
+);
+
+it.effect("routes Azure DevOps SSH remotes to the Azure DevOps provider", () =>
+  Effect.gen(function* () {
+    const registry = yield* makeRegistry({
+      remotes: [{ name: "origin", url: "git@ssh.dev.azure.com:v3/acme/project/repo" }],
     });
 
     const provider = yield* registry.resolve({ cwd: "/repo" });

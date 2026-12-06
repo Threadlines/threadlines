@@ -21,6 +21,10 @@
  * schedule that reads them starts after first paint (pullRequestBackground.ts).
  */
 import type { EnvironmentId, ProjectId } from "@threadlines/contracts";
+import {
+  canonicalHostFromUrl,
+  canonicalSourceControlHost,
+} from "@threadlines/shared/sourceControl";
 import { useEffect } from "react";
 
 /** A pull request a sidebar row shows. */
@@ -28,6 +32,7 @@ export interface WatchedPullRequest {
   readonly environmentId: EnvironmentId;
   /** The thread's project, whose checkout can read the repository. */
   readonly projectId: ProjectId;
+  readonly host?: string | null;
   readonly repository: string;
   readonly number: number;
   readonly url: string;
@@ -89,7 +94,9 @@ export function watchedPullRequestsOnScreen(): readonly WatchedPullRequest[] {
   const byKey = new Map<string, WatchedPullRequest>();
   for (const pullRequests of shownRows.values()) {
     for (const pullRequest of pullRequests) {
-      const key = `${pullRequest.environmentId}|${pullRequest.repository.toLowerCase()}#${pullRequest.number}`;
+      const host =
+        canonicalSourceControlHost(pullRequest.host) ?? canonicalHostFromUrl(pullRequest.url) ?? "";
+      const key = `${pullRequest.environmentId}|${host}|${pullRequest.repository.toLowerCase()}#${pullRequest.number}`;
       const held = byKey.get(key);
       // Two rows on one pull request: either one being busy makes it busy.
       if (held === undefined || (!held.busy && pullRequest.busy)) byKey.set(key, pullRequest);

@@ -897,6 +897,35 @@ it.layer(NodeServices.layer)("server settings", (it) => {
     }).pipe(Effect.provide(makeServerSettingsLayer())),
   );
 
+  it.effect("validates and persists custom worktreesDirectory paths", () =>
+    Effect.gen(function* () {
+      const serverSettings = yield* ServerSettingsService;
+
+      const updated = yield* serverSettings.updateSettings({
+        worktreesDirectory: "~/custom-worktrees",
+      });
+      assert.equal(updated.worktreesDirectory, "~/custom-worktrees");
+
+      const invalidRelative = yield* serverSettings
+        .updateSettings({ worktreesDirectory: "./relative-worktrees" })
+        .pipe(Effect.exit);
+      assert.equal(invalidRelative._tag, "Failure");
+
+      const invalidRoot = yield* serverSettings
+        .updateSettings({ worktreesDirectory: "/" })
+        .pipe(Effect.exit);
+      assert.equal(invalidRoot._tag, "Failure");
+
+      const invalidDotGit = yield* serverSettings
+        .updateSettings({ worktreesDirectory: "/tmp/repo/.git/wt" })
+        .pipe(Effect.exit);
+      assert.equal(invalidDotGit._tag, "Failure");
+
+      const cleared = yield* serverSettings.updateSettings({ worktreesDirectory: "" });
+      assert.equal(cleared.worktreesDirectory, "");
+    }).pipe(Effect.provide(makeServerSettingsLayer())),
+  );
+
   it.effect(
     "migrates legacy plaintext always-sensitive Grok and Muse keys into the secret store on unrelated Settings edits without data loss",
     () =>

@@ -27,6 +27,12 @@ import type {
   GitAuthRemediationPlanInput,
   GitGenerateCommitMessageInput,
   GitGenerateCommitMessageResult,
+  GitGeneratePullRequestDraftInput,
+  GitGeneratePullRequestDraftResult,
+  GitInspectForcePushInput,
+  GitInspectForcePushResult,
+  GitPreparePullRequestDraftInput,
+  GitPreparePullRequestDraftResult,
   GitPreparePullRequestThreadInput,
   GitPreparePullRequestThreadResult,
   GitPullRequestRefInput,
@@ -50,6 +56,13 @@ import type {
   VcsPullInput,
   VcsPullResult,
   VcsRemoveWorktreeInput,
+  VcsListWorktreeSnapshotsInput,
+  VcsListWorktreeSnapshotsResult,
+  VcsRestoreWorktreeSnapshotInput,
+  VcsRestoreWorktreeSnapshotResult,
+  VcsDeleteWorktreeSnapshotInput,
+  VcsHandoffCheckoutInput,
+  VcsHandoffCheckoutResult,
   GitResolvePullRequestResult,
   VcsRefreshRemoteStatusInput,
   VcsStatusInput,
@@ -78,6 +91,8 @@ import type {
   PullRequestReviewerRequestInput,
   PullRequestReviewInput,
   PullRequestReviewResult,
+  PullRequestSetFileViewedInput,
+  PullRequestSetFileViewedResult,
   PullRequestThreadReplyInput,
   PullRequestThreadResolutionInput,
   PullRequestUpdateInput,
@@ -329,6 +344,13 @@ import type {
   SourceControlToolUpdateResult,
   SourceControlSetupState,
   GitHubAuthState,
+  StartGitHubAuthInput,
+  CancelGitHubAuthInput,
+  SourceControlTokenSignInInput,
+  SourceControlHostSignOutInput,
+  SourceControlHostAuthResult,
+  BitbucketCredentialsSaveInput,
+  SourceControlProviderAuth,
 } from "./sourceControl.ts";
 import type {
   ReportProblemAccount,
@@ -2185,8 +2207,18 @@ export interface LocalApi {
     updateSettings: (patch: ServerSettingsPatch) => Promise<ServerSettings>;
     discoverSourceControl: () => Promise<SourceControlDiscoveryResult>;
     getSourceControlSetup: () => Promise<SourceControlSetupState>;
-    startGitHubAuth: () => Promise<GitHubAuthState>;
-    cancelGitHubAuth: () => Promise<void>;
+    startGitHubAuth: (input?: StartGitHubAuthInput) => Promise<GitHubAuthState>;
+    cancelGitHubAuth: (input?: CancelGitHubAuthInput) => Promise<void>;
+    signInSourceControlToken: (
+      input: SourceControlTokenSignInInput,
+    ) => Promise<SourceControlHostAuthResult>;
+    signOutSourceControlHost: (
+      input: SourceControlHostSignOutInput,
+    ) => Promise<SourceControlHostAuthResult>;
+    saveBitbucketCredentials: (
+      input: BitbucketCredentialsSaveInput,
+    ) => Promise<SourceControlProviderAuth>;
+    clearBitbucketCredentials: () => Promise<SourceControlProviderAuth>;
     /** Who "Report a problem" would post as. */
     getReportProblemAccount: () => Promise<ReportProblemAccount>;
     /** Posts a bug report to GitHub from this computer's GitHub account. */
@@ -2577,6 +2609,14 @@ export interface EnvironmentApi {
     createWorktree: (input: VcsCreateWorktreeInput) => Promise<VcsCreateWorktreeResult>;
     listWorktrees: (input: VcsListWorktreesInput) => Promise<VcsListWorktreesResult>;
     removeWorktree: (input: VcsRemoveWorktreeInput) => Promise<void>;
+    listWorktreeSnapshots: (
+      input: VcsListWorktreeSnapshotsInput,
+    ) => Promise<VcsListWorktreeSnapshotsResult>;
+    restoreWorktreeSnapshot: (
+      input: VcsRestoreWorktreeSnapshotInput,
+    ) => Promise<VcsRestoreWorktreeSnapshotResult>;
+    deleteWorktreeSnapshot: (input: VcsDeleteWorktreeSnapshotInput) => Promise<void>;
+    handoffCheckout: (input: VcsHandoffCheckoutInput) => Promise<VcsHandoffCheckoutResult>;
     createRef: (input: VcsCreateRefInput) => Promise<VcsCreateRefResult>;
     createTag: (input: VcsCreateTagInput) => Promise<VcsCreateTagResult>;
     deleteBranch: (input: VcsDeleteBranchInput) => Promise<VcsDeleteBranchResult>;
@@ -2601,9 +2641,16 @@ export interface EnvironmentApi {
     ) => () => void;
   };
   git: {
+    inspectForcePush: (input: GitInspectForcePushInput) => Promise<GitInspectForcePushResult>;
     generateCommitMessage: (
       input: GitGenerateCommitMessageInput,
     ) => Promise<GitGenerateCommitMessageResult>;
+    preparePullRequestDraft: (
+      input: GitPreparePullRequestDraftInput,
+    ) => Promise<GitPreparePullRequestDraftResult>;
+    generatePullRequestDraft: (
+      input: GitGeneratePullRequestDraftInput,
+    ) => Promise<GitGeneratePullRequestDraftResult>;
     resolvePullRequest: (input: GitPullRequestRefInput) => Promise<GitResolvePullRequestResult>;
     preparePullRequestThread: (
       input: GitPreparePullRequestThreadInput,
@@ -2619,6 +2666,9 @@ export interface EnvironmentApi {
     detail: (input: PullRequestDetailInput) => Promise<PullRequestDetail>;
     activity: (input: PullRequestActivityInput) => Promise<PullRequestActivity>;
     diff: (input: PullRequestDiffInput) => Promise<PullRequestDiffResult>;
+    setFileViewed: (
+      input: PullRequestSetFileViewedInput,
+    ) => Promise<PullRequestSetFileViewedResult>;
     comment: (input: PullRequestCommentInput) => Promise<PullRequestCommentResult>;
     runAction: (input: PullRequestActionInput) => Promise<PullRequestActionResult>;
     submitReview: (input: PullRequestReviewInput) => Promise<PullRequestReviewResult>;

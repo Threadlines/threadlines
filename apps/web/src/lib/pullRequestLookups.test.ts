@@ -5,6 +5,13 @@ vi.mock("../environmentApi", () => ({
   ensureEnvironmentApi: vi.fn(),
 }));
 
+const readEnvironmentDescriptorMock = vi.fn();
+vi.mock("~/environments/runtime", () => ({
+  readEnvironmentDescriptor: (...args: unknown[]) => readEnvironmentDescriptorMock(...args),
+  useSavedEnvironmentRegistryStore: vi.fn(),
+  useSavedEnvironmentRuntimeStore: vi.fn(),
+}));
+
 import {
   EnvironmentId,
   ProjectId,
@@ -32,6 +39,7 @@ describe("pull request lookups", () => {
   beforeEach(() => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-10-25T12:00:00.000Z"));
+    readEnvironmentDescriptorMock.mockReturnValue(null);
   });
   afterEach(() => {
     vi.useRealTimers();
@@ -88,5 +96,61 @@ describe("pull request lookups", () => {
     vi.setSystemTime(new Date("2026-10-25T12:12:00.000Z"));
     await mount();
     expect(asked.toSorted()).toEqual([1, 3]);
+  });
+
+  it("batches lookups per host and forwards host only when the server advertises hostScopedPullRequests", async () => {
+    const inputs: PullRequestLookupInput[] = [];
+    const lookup = vi.fn(
+      async (input: PullRequestLookupInput): Promise<PullRequestLookupResult> => {
+        inputs.push(input);
+        return {
+          supported: true,
+          answers: input.items.map((item) => ({
+            item,
+            answeredAt: new Date().toISOString(),
+            pullRequest: null,
+          })),
+        };
+      },
+    );
+    vi.mocked(ensureEnvironmentApi).mockReturnValue({ pullRequests: { lookup } } as never);
+
+    // Capable server receives host and separate batches per host.
+    readEnvironmentDescriptorMock.mockReturnValue({
+      capabilities: { hostScopedPullRequests: true },
+    });
+    const capableClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await Promise.all([
+      capableClient.fetchQuery(
+        pullRequestLookupQueryOptions({ ...lookupRequest(42), host: "github.com" }),
+      ),
+      capableClient.fetchQuery(
+        pullRequestLookupQueryOptions({ ...lookupRequest(42), host: "github.acme.internal" }),
+      ),
+    ]);
+    expect(inputs).toHaveLength(2);
+    expect(inputs.map((item) => item.host).toSorted()).toEqual([
+      "github.acme.internal",
+      "github.com",
+    ]);
+
+    // Older server omits host and collapses qualified Azure DevOps repo names to bare repo.
+    inputs.length = 0;
+    readEnvironmentDescriptorMock.mockReturnValue({ capabilities: {} });
+    const legacyClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await legacyClient.fetchQuery(
+      pullRequestLookupQueryOptions({
+        ...lookupRequest(7),
+        host: "dev.azure.com",
+        repository: "orgA/proj1/tools",
+      }),
+    );
+    expect(inputs).toEqual([
+      {
+        projectId: PROJECT,
+        repository: "tools",
+        items: [{ number: 7 }],
+      },
+    ]);
   });
 });

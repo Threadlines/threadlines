@@ -7,15 +7,21 @@ import {
   SourceControlProviderError,
   type ChangeRequest,
   type ChangeRequestState,
+  type SourceControlProviderAccount,
   type SourceControlRepositoryInfo,
 } from "@threadlines/contracts";
-import { parseGitHubRepositoryNameWithOwnerFromRemoteUrl } from "@threadlines/shared/git";
+import { parseGitHubRemoteSpecFromRemoteUrl, type GitHubRemoteSpec } from "@threadlines/shared/git";
 import { decodeJsonResult } from "@threadlines/shared/schemaJson";
+import { canonicalSourceControlHost } from "@threadlines/shared/sourceControl";
 
 import { withGitHubMergeQueue } from "./gitHubMergeQueue.ts";
 import * as GitHubCli from "./GitHubCli.ts";
 import { THREADLINES_GITHUB_CLI_ENV } from "./GitHubCliEnvironment.ts";
-import { findAuthenticatedGitHubAccount, parseGitHubAuthStatus } from "./gitHubAuthStatus.ts";
+import {
+  findAuthenticatedGitHubAccount,
+  hasAuthenticatedGitHubHost,
+  parseGitHubAuthStatus,
+} from "./gitHubAuthStatus.ts";
 import * as GitHubPullRequests from "./gitHubPullRequests.ts";
 import * as SourceControlProvider from "./SourceControlProvider.ts";
 import * as SourceControlProviderDiscovery from "./SourceControlProviderDiscovery.ts";
@@ -86,21 +92,28 @@ function toRepositoryInfo(
   };
 }
 
-function repositoryFromContext(
+function remoteFromContext(
   context: SourceControlProvider.SourceControlProviderContext | undefined,
-): string | undefined {
+): GitHubRemoteSpec | undefined {
   if (context?.provider.kind !== "github") {
     return undefined;
   }
 
-  return parseGitHubRepositoryNameWithOwnerFromRemoteUrl(context.remoteUrl) ?? undefined;
+  return parseGitHubRemoteSpecFromRemoteUrl(context.remoteUrl, { allowAnyHost: true }) ?? undefined;
 }
 
-function repositoryOptionFromContext(
+function repoTargetOptionsFromContext(
   context: SourceControlProvider.SourceControlProviderContext | undefined,
-): { readonly repository?: string } {
-  const repository = repositoryFromContext(context);
-  return repository !== undefined ? { repository } : {};
+): { readonly host?: string; readonly repository?: string } {
+  const remote = remoteFromContext(context);
+  return remote !== undefined ? { host: remote.host, repository: remote.repoArg } : {};
+}
+
+function apiRepositoryOptionsFromContext(
+  context: SourceControlProvider.SourceControlProviderContext | undefined,
+): { readonly host?: string; readonly repository?: string } {
+  const remote = remoteFromContext(context);
+  return remote !== undefined ? { host: remote.host, repository: remote.repository } : {};
 }
 
 function repositoryFlagArgs(repository: string | undefined): ReadonlyArray<string> {
@@ -108,9 +121,42 @@ function repositoryFlagArgs(repository: string | undefined): ReadonlyArray<strin
   return trimmed.length > 0 ? ["--repo", trimmed] : [];
 }
 
+function toGitHubProviderAccounts(
+  accounts: ReadonlyArray<ReturnType<typeof parseGitHubAuthStatus>["accounts"][number]>,
+): ReadonlyArray<SourceControlProviderAccount> {
+  return [...accounts]
+    .toSorted((left, right) => {
+      if (left.host !== right.host) {
+        if (left.host === "github.com") return -1;
+        if (right.host === "github.com") return 1;
+        return left.host.localeCompare(right.host);
+      }
+      if (left.authenticated !== right.authenticated) return left.authenticated ? -1 : 1;
+      if (left.active !== right.active) return left.active ? -1 : 1;
+      return left.account.localeCompare(right.account);
+    })
+    .map((entry) => ({
+      host: entry.host,
+      account: Option.some(entry.account),
+      status: entry.authenticated ? ("authenticated" as const) : ("unauthenticated" as const),
+      active: entry.active,
+      ...(entry.preferredProtocol !== null ? { preferredProtocol: entry.preferredProtocol } : {}),
+      source: entry.source ?? "cli",
+      detail: entry.error ? Option.some(entry.error) : Option.none(),
+    }));
+}
+
 function parseGitHubAuth(input: SourceControlProviderDiscovery.SourceControlAuthProbeInput) {
+  if (input.stdoutTruncated === true || input.stderrTruncated === true) {
+    return SourceControlProviderDiscovery.providerAuth({
+      status: "unknown",
+      detail: "GitHub CLI auth status output was too large to parse completely.",
+    });
+  }
+
   const output = SourceControlProviderDiscovery.combinedAuthOutput(input);
   const authStatus = parseGitHubAuthStatus(input.stdout);
+  const accounts = authStatus.parsed ? toGitHubProviderAccounts(authStatus.accounts) : undefined;
   const authenticatedAccount = findAuthenticatedGitHubAccount(authStatus.accounts);
   const host = authenticatedAccount?.host;
 
@@ -122,6 +168,7 @@ function parseGitHubAuth(input: SourceControlProviderDiscovery.SourceControlAuth
       ...(authenticatedAccount.preferredProtocol !== null
         ? { preferredProtocol: authenticatedAccount.preferredProtocol }
         : {}),
+      ...(accounts !== undefined ? { accounts } : {}),
     });
   }
 
@@ -133,6 +180,7 @@ function parseGitHubAuth(input: SourceControlProviderDiscovery.SourceControlAuth
       detail:
         failedAccount?.error ??
         "Run `gh auth login` to authenticate GitHub CLI with an active account.",
+      ...(accounts !== undefined ? { accounts } : {}),
     });
   }
 
@@ -149,10 +197,27 @@ function parseGitHubAuth(input: SourceControlProviderDiscovery.SourceControlAuth
   return SourceControlProviderDiscovery.providerAuth({
     status: "unknown",
     host,
-    detail:
-      SourceControlProviderDiscovery.firstSafeAuthLine(output) ??
-      "GitHub CLI auth status could not be parsed.",
+    detail: "GitHub CLI auth status could not be parsed.",
   });
+}
+
+function refineUnknownGitHubRemote(
+  input: SourceControlProviderDiscovery.SourceControlUnknownRemoteRefinementInput,
+) {
+  const host = canonicalSourceControlHost(input.context.provider.name);
+  if (host === null) {
+    return null;
+  }
+  const authStatus = parseGitHubAuthStatus(input.auth.stdout);
+  if (!hasAuthenticatedGitHubHost(authStatus.accounts, host)) {
+    return null;
+  }
+
+  return {
+    kind: "github",
+    name: "GitHub Self-Hosted",
+    baseUrl: input.context.provider.baseUrl,
+  } as const;
 }
 
 export const discovery = {
@@ -164,6 +229,7 @@ export const discovery = {
   authArgs: ["auth", "status", "--json", "hosts"],
   env: THREADLINES_GITHUB_CLI_ENV,
   parseAuth: parseGitHubAuth,
+  refineUnknownRemote: refineUnknownGitHubRemote,
   installHint:
     "Install the GitHub command-line tool (`gh`) via https://cli.github.com/ or your package manager (for example `brew install gh`).",
 } satisfies SourceControlProviderDiscovery.SourceControlCliDiscoverySpec;
@@ -173,12 +239,12 @@ export const make = Effect.fn("makeGitHubSourceControlProvider")(function* () {
 
   const listChangeRequests: SourceControlProvider.SourceControlProviderShape["listChangeRequests"] =
     (input) => {
-      const repository = repositoryFromContext(input.context);
+      const remote = remoteFromContext(input.context);
       if (input.state === "open") {
         return github
           .listOpenPullRequests({
             cwd: input.cwd,
-            ...(repository !== undefined ? { repository } : {}),
+            ...(remote !== undefined ? { host: remote.host, repository: remote.repoArg } : {}),
             headSelector: input.headSelector,
             ...(input.limit !== undefined ? { limit: input.limit } : {}),
           })
@@ -192,10 +258,11 @@ export const make = Effect.fn("makeGitHubSourceControlProvider")(function* () {
       return github
         .execute({
           cwd: input.cwd,
+          ...(remote !== undefined ? { host: remote.host } : {}),
           args: [
             "pr",
             "list",
-            ...repositoryFlagArgs(repository),
+            ...repositoryFlagArgs(remote?.repoArg),
             "--head",
             input.headSelector,
             "--state",
@@ -243,14 +310,16 @@ export const make = Effect.fn("makeGitHubSourceControlProvider")(function* () {
     };
 
   const listRecentMergedChangeRequests: SourceControlProvider.SourceControlProviderShape["listRecentMergedChangeRequests"] =
-    (input) =>
-      github
+    (input) => {
+      const remote = remoteFromContext(input.context);
+      return github
         .execute({
           cwd: input.cwd,
+          ...(remote !== undefined ? { host: remote.host } : {}),
           args: [
             "pr",
             "list",
-            ...repositoryFlagArgs(repositoryFromContext(input.context)),
+            ...repositoryFlagArgs(remote?.repoArg),
             "--state",
             "merged",
             // Bot pull requests (dependency bumps) are dropped below, so fetch
@@ -295,6 +364,7 @@ export const make = Effect.fn("makeGitHubSourceControlProvider")(function* () {
               : providerError("listRecentMergedChangeRequests", error),
           ),
         );
+    };
 
   return SourceControlProvider.SourceControlProvider.of({
     kind: "github",
@@ -304,7 +374,7 @@ export const make = Effect.fn("makeGitHubSourceControlProvider")(function* () {
       github
         .getPullRequest({
           cwd: input.cwd,
-          ...repositoryOptionFromContext(input.context),
+          ...repoTargetOptionsFromContext(input.context),
           reference: input.reference,
         })
         .pipe(
@@ -315,17 +385,29 @@ export const make = Effect.fn("makeGitHubSourceControlProvider")(function* () {
       github
         .createPullRequest({
           cwd: input.cwd,
-          ...repositoryOptionFromContext(input.context),
+          ...repoTargetOptionsFromContext(input.context),
           baseBranch: input.baseRefName,
           headSelector: input.headSelector,
           title: input.title,
           bodyFile: input.bodyFile,
+          ...(input.draft !== undefined ? { draft: input.draft } : {}),
         })
         .pipe(Effect.mapError((error) => providerError("createChangeRequest", error))),
-    getRepositoryCloneUrls: (input) =>
-      github
-        .getRepositoryCloneUrls(input)
-        .pipe(Effect.mapError((error) => providerError("getRepositoryCloneUrls", error))),
+    getRepositoryCloneUrls: (input) => {
+      const remote = remoteFromContext(input.context);
+      const host = remote?.host;
+      const repository =
+        host && host !== "github.com" && !input.repository.startsWith(`${host}/`)
+          ? `${host}/${input.repository}`
+          : input.repository;
+      return github
+        .getRepositoryCloneUrls({
+          cwd: input.cwd,
+          ...(host ? { host } : {}),
+          repository,
+        })
+        .pipe(Effect.mapError((error) => providerError("getRepositoryCloneUrls", error)));
+    },
     listRepositories: (input) =>
       github.listRepositories(input).pipe(
         Effect.map((repositories) => repositories.map(toRepositoryInfo)),
@@ -339,14 +421,14 @@ export const make = Effect.fn("makeGitHubSourceControlProvider")(function* () {
       github
         .getDefaultBranch({
           cwd: input.cwd,
-          ...repositoryOptionFromContext(input.context),
+          ...apiRepositoryOptionsFromContext(input.context),
         })
         .pipe(Effect.mapError((error) => providerError("getDefaultBranch", error))),
     checkoutChangeRequest: (input) =>
       github
         .checkoutPullRequest({
           cwd: input.cwd,
-          ...repositoryOptionFromContext(input.context),
+          ...repoTargetOptionsFromContext(input.context),
           reference: input.reference,
           ...(input.force !== undefined ? { force: input.force } : {}),
         })

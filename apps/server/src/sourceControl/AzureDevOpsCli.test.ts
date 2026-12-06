@@ -329,4 +329,28 @@ describe("AzureDevOpsCli.layer", () => {
       });
     }).pipe(Effect.provide(layer)),
   );
+
+  it.effect("passes --draft true when creating a draft pull request", () =>
+    Effect.gen(function* () {
+      mockRun.mockReturnValueOnce(Effect.succeed(processOutput("")));
+      const fileSystem = yield* FileSystem.FileSystem;
+      const bodyFile = yield* fileSystem.makeTempFileScoped({ prefix: "azure-draft-body-" });
+      yield* fileSystem.writeFileString(bodyFile, "Body text");
+
+      const az = yield* AzureDevOpsCli.AzureDevOpsCli;
+      yield* az.createPullRequest({
+        cwd: "/repo",
+        baseBranch: "main",
+        headSelector: "feature/draft",
+        title: "WIP Azure PR",
+        bodyFile,
+        draft: true,
+      });
+
+      const args = mockRun.mock.calls[0]?.[0].args ?? [];
+      const draftIndex = args.indexOf("--draft");
+      expect(draftIndex).toBeGreaterThan(-1);
+      expect(args[draftIndex + 1]).toBe("true");
+    }).pipe(Effect.provide(layer)),
+  );
 });

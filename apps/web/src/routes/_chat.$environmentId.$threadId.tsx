@@ -543,6 +543,7 @@ function ChatThreadRouteView() {
     }
     return {
       projectId: serverThread.projectId,
+      ...(threadPullRequest.host ? { host: threadPullRequest.host } : {}),
       repository: threadPullRequest.repository,
       number: threadPullRequest.number,
     };
@@ -583,6 +584,7 @@ function ChatThreadRouteView() {
               pullRequest,
               reference: {
                 projectId: threadProjectId,
+                ...(pullRequest.host ? { host: pullRequest.host } : {}),
                 repository: pullRequest.repository,
                 number: pullRequest.number,
               },

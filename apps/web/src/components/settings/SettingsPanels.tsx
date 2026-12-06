@@ -464,6 +464,9 @@ export function useSettingsRestore(onRestored?: () => void) {
       ...(settings.sidebarThreadPreviewCount !== DEFAULT_UNIFIED_SETTINGS.sidebarThreadPreviewCount
         ? ["Visible threads"]
         : []),
+      ...(settings.diffRenderMode !== DEFAULT_UNIFIED_SETTINGS.diffRenderMode
+        ? ["Diff layout"]
+        : []),
       ...(settings.diffWordWrap !== DEFAULT_UNIFIED_SETTINGS.diffWordWrap
         ? ["Wrap diff lines"]
         : []),
@@ -635,6 +638,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       settings.newWorktreeBase.from,
       settings.diffChangesOnly,
       settings.diffIgnoreWhitespace,
+      settings.diffRenderMode,
       settings.diffWordWrap,
       settings.automaticGitFetchInterval,
       settings.enableAssistantStreaming,
@@ -666,6 +670,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       themeSameEverywhere: DEFAULT_UNIFIED_SETTINGS.themeSameEverywhere,
       timestampFormat: DEFAULT_UNIFIED_SETTINGS.timestampFormat,
       diffChangesOnly: DEFAULT_UNIFIED_SETTINGS.diffChangesOnly,
+      diffRenderMode: DEFAULT_UNIFIED_SETTINGS.diffRenderMode,
       diffWordWrap: DEFAULT_UNIFIED_SETTINGS.diffWordWrap,
       diffIgnoreWhitespace: DEFAULT_UNIFIED_SETTINGS.diffIgnoreWhitespace,
       chatChangedFilesDefaultExpanded: DEFAULT_UNIFIED_SETTINGS.chatChangedFilesDefaultExpanded,

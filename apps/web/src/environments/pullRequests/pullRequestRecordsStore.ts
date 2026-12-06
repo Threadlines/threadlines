@@ -30,15 +30,17 @@ const MAX_RECORDS_PER_COMPUTER = 1_000;
  */
 export interface PullRequestRecordSubject {
   readonly url: string | null | undefined;
+  readonly host?: string | null | undefined;
   readonly repository: string | null | undefined;
   readonly number: number;
 }
 
 /** How a record is filed; null where the surface does not know enough to find one. */
 export function pullRequestRecordKey(subject: PullRequestRecordSubject): string | null {
-  if (!subject.url || !subject.repository) return null;
+  if ((!subject.url && !subject.host) || !subject.repository) return null;
   return pullRequestIdentityKey({
-    url: subject.url,
+    url: subject.url ?? "",
+    ...(subject.host !== undefined ? { host: subject.host } : {}),
     repository: subject.repository,
     number: subject.number,
   });
@@ -176,4 +178,18 @@ export function useAllPullRequestRecords(): (
     );
     return (environmentId) => lookups.get(environmentId) ?? noRecords;
   }, [byEnvironmentId]);
+}
+
+/** Drop observed pull request records after a host account sign-in or sign-out. */
+export function clearPullRequestRecordsForEnvironment(
+  environmentId: EnvironmentId | null | undefined,
+): void {
+  if (!environmentId) {
+    usePullRequestRecordsStore.setState({ byEnvironmentId: {} });
+    return;
+  }
+  const { byEnvironmentId } = usePullRequestRecordsStore.getState();
+  if (!(environmentId in byEnvironmentId)) return;
+  const { [environmentId]: _removed, ...rest } = byEnvironmentId;
+  usePullRequestRecordsStore.setState({ byEnvironmentId: rest });
 }

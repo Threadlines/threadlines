@@ -21,12 +21,18 @@ import type {
   PullRequestReviewState,
   PullRequestState,
   PullRequestUpdateMethod,
+  PullRequestWriteAccess,
   SourceControlProviderKind,
   VcsStatusResult,
 } from "@threadlines/contracts";
 import {
+  canonicalHostFromUrl,
+  canonicalSourceControlHost,
   changeRequestRepositoryName,
+  defaultSourceControlHost,
+  parseAzureDevOpsPullRequestUrlRepository,
   parsePullRequestUrl,
+  repositoryHostOf,
   toChangeRequestProviderKind,
 } from "@threadlines/shared/sourceControl";
 import { quotePullRequestBody } from "@threadlines/shared/pullRequestAutoFix";
@@ -105,6 +111,11 @@ export interface PullRequestGroup {
 export interface PullRequestSelection {
   readonly environmentId: EnvironmentId;
   readonly projectId: ProjectId;
+  /**
+   * Canonical host (`github.com`, `github.acme.internal`, etc.) when present,
+   * so identically named repositories on different hosts stay distinct.
+   */
+  readonly host?: string | null;
   /**
    * The repository the number belongs to: one project reads more than one
    * remote, and #214 is a different pull request on each. Null only for a link
@@ -268,16 +279,22 @@ export function pullRequestFiltersToSearch(
 const DIGITS = /^\d+$/;
 
 /**
- * `environment:project:number:repository`, the repository last and
- * percent-encoded so the `/` and `:` in a name cannot be read as separators.
+ * `environment:project:number:repository[@host]`, the repository last and
+ * percent-encoded so `/` and `:` cannot be read as separators, followed by an
+ * optional `@<host>` suffix (`encodeURIComponent` encodes `@` inside names).
  * A link written before the param carried a repository ends in its number
- * instead, which is how {@link parsePullRequestSelection} tells the two apart.
+ * instead, which is how {@link parsePullRequestSelection} tells them apart.
  */
 export function formatPullRequestSelection(selection: PullRequestSelection): string {
   const base = `${selection.environmentId}:${selection.projectId}:${selection.number}`;
-  return selection.repository === null
-    ? base
-    : `${base}:${encodeURIComponent(selection.repository)}`;
+  if (selection.repository === null) {
+    return base;
+  }
+  const encodedRepo = encodeURIComponent(selection.repository);
+  const host = canonicalSourceControlHost(selection.host);
+  return host === null
+    ? `${base}:${encodedRepo}`
+    : `${base}:${encodedRepo}@${encodeURIComponent(host)}`;
 }
 
 /**
@@ -290,11 +307,11 @@ export function formatPullRequestSelection(selection: PullRequestSelection): str
 export function parsePullRequestSelection(value: string): PullRequestSelection | null {
   const parts = value.split(":");
   const last = parts[parts.length - 1] ?? "";
-  // The last segment is the number in the old form and the repository in the
-  // new one, and only one of the two is ever all digits.
+  // The last segment is the number in the old form and the repository (with
+  // optional `@host`) in the new one; only a number is ever all digits.
   const carriesRepository = !DIGITS.test(last);
-  const repository = carriesRepository ? decodeRepositorySegment(last) : null;
-  if (carriesRepository && repository === null) {
+  const parsedTarget = carriesRepository ? decodeRepositoryTargetSegment(last) : null;
+  if (carriesRepository && parsedTarget === null) {
     return null;
   }
   const numberIndex = parts.length - (carriesRepository ? 2 : 1);
@@ -314,13 +331,41 @@ export function parsePullRequestSelection(value: string): PullRequestSelection |
   return {
     environmentId: EnvironmentId.make(environmentId),
     projectId: ProjectId.make(projectId),
-    repository,
+    ...(parsedTarget?.host ? { host: parsedTarget.host } : {}),
+    repository: parsedTarget?.repository ?? null,
     number,
   };
 }
 
-/** The repository the param spells, or null when it spells nothing readable. */
-function decodeRepositorySegment(value: string): string | null {
+/** The repository (and optional host) the param spells, or null when unreadable. */
+function decodeRepositoryTargetSegment(
+  value: string,
+): { readonly repository: string; readonly host: string | null } | null {
+  if (value.length === 0) {
+    return null;
+  }
+  const segments = value.split("@");
+  if (segments.length > 2) {
+    return null;
+  }
+  const repoSegment = segments[0] ?? "";
+  const hostSegment = segments[1];
+  const repository = decodeSegment(repoSegment);
+  if (repository === null) {
+    return null;
+  }
+  if (hostSegment === undefined) {
+    return { repository, host: null };
+  }
+  const rawHost = decodeSegment(hostSegment);
+  const host = canonicalSourceControlHost(rawHost);
+  if (host === null) {
+    return null;
+  }
+  return { repository, host };
+}
+
+function decodeSegment(value: string): string | null {
   if (value.length === 0) {
     return null;
   }
@@ -333,7 +378,7 @@ function decodeRepositorySegment(value: string): string | null {
 }
 
 /**
- * Whether a row is the one the route names. The repository and the number say
+ * Whether a row is the one the route names. The host, repository and number say
  * which pull request; the environment in the link only says which computer
  * reads it, and the row keeps matching after another one takes that seat. A
  * link written before the param carried a repository names none, and then the
@@ -344,6 +389,9 @@ export function matchesPullRequestSelection(
   entry: {
     readonly environmentId: EnvironmentId;
     readonly projectId: ProjectId;
+    readonly provider?: SourceControlProviderKind;
+    readonly host?: string | null;
+    readonly url?: string | null;
     readonly repository: string;
     readonly number: number;
   },
@@ -351,9 +399,74 @@ export function matchesPullRequestSelection(
   if (selection.number !== entry.number) {
     return false;
   }
-  return selection.repository === null
-    ? selection.environmentId === entry.environmentId && selection.projectId === entry.projectId
-    : repositoryKey(selection.repository) === repositoryKey(entry.repository);
+  if (selection.repository === null) {
+    return (
+      selection.environmentId === entry.environmentId && selection.projectId === entry.projectId
+    );
+  }
+  const entryRepository =
+    entry.provider === "azure-devops" && !entry.repository.includes("/") && entry.url
+      ? (parseAzureDevOpsPullRequestUrlRepository(entry.url) ?? entry.repository)
+      : entry.repository;
+  if (entry.provider === "azure-devops" && !selection.repository.includes("/")) {
+    if (
+      selection.environmentId !== entry.environmentId ||
+      selection.projectId !== entry.projectId
+    ) {
+      return false;
+    }
+    const bareSelection = repositoryKey(selection.repository);
+    const matchesBare =
+      repositoryKey(entry.repository) === bareSelection ||
+      repositoryKey(entryRepository).endsWith(`/${bareSelection}`);
+    if (!matchesBare) {
+      return false;
+    }
+  } else if (repositoryKey(selection.repository) !== repositoryKey(entryRepository)) {
+    return false;
+  }
+  const selectionHost = canonicalSourceControlHost(selection.host);
+  if (selectionHost !== null) {
+    const entryHost =
+      canonicalSourceControlHost(entry.host) ??
+      canonicalHostFromUrl(entry.url) ??
+      (entry.provider ? defaultSourceControlHost(entry.provider) : null);
+    if (entryHost !== null && entryHost !== selectionHost) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Canonical host for a listed pull request (explicit host, URL host, or provider default). */
+export function pullRequestEntryHost(
+  entry: Pick<PullRequestListEntry, "provider"> & {
+    readonly host?: string | null;
+    readonly url?: string | null;
+  },
+): string {
+  return (
+    canonicalSourceControlHost(entry.host) ??
+    canonicalHostFromUrl(entry.url) ??
+    defaultSourceControlHost(entry.provider) ??
+    entry.provider
+  );
+}
+
+/**
+ * Canonical repository name for a listed pull request. Older servers sent bare
+ * Azure DevOps repository names (`tools`) instead of `org/project/tools`;
+ * recover the qualified path from the PR URL so two repos sharing a name never collide.
+ */
+export function pullRequestEntryRepository(
+  entry: Pick<PullRequestListEntry, "provider" | "repository"> & {
+    readonly url?: string | null;
+  },
+): string {
+  if (entry.provider === "azure-devops" && !entry.repository.includes("/") && entry.url) {
+    return parseAzureDevOpsPullRequestUrlRepository(entry.url) ?? entry.repository;
+  }
+  return entry.repository;
 }
 
 /**
@@ -364,7 +477,7 @@ export function matchesPullRequestSelection(
  * same pull request, and {@link mergePullRequestListResults} keeps one row.
  */
 export function pullRequestEntryKey(entry: PullRequestEntry): string {
-  return `${repositoryScopeKey(entry.provider, entry.repository)}:${entry.number}`;
+  return `${pullRequestRepositoryScope(entry)}:${entry.number}`;
 }
 
 /** Repository names are case-insensitive on every host here, so comparisons are too. */
@@ -373,8 +486,12 @@ function repositoryKey(repository: string): string {
 }
 
 /** One repository on one host: `owner/name` means something else on another host. */
-function repositoryScopeKey(provider: SourceControlProviderKind, repository: string): string {
-  return `${provider}:${repositoryKey(repository)}`;
+function repositoryScopeKey(
+  provider: SourceControlProviderKind,
+  host: string,
+  repository: string,
+): string {
+  return `${provider}:${host.toLowerCase()}:${repositoryKey(repository)}`;
 }
 
 /**
@@ -390,18 +507,37 @@ export function projectProviderKind(project: Project): SourceControlProviderKind
   return toChangeRequestProviderKind(project.repositoryIdentity?.provider);
 }
 
+/** Canonical hostname for a project's PR remote, or null when it has none we can read. */
+export function projectRepositoryHost(project: Project): string | null {
+  const provider = projectProviderKind(project);
+  if (provider === null) {
+    return null;
+  }
+  return repositoryHostOf(project.repositoryIdentity) ?? defaultSourceControlHost(provider);
+}
+
 /** The project's remote as {@link repositoryScopeKey} spells it, or null when it has none we can read. */
 function projectRepositoryScope(project: Project): string | null {
   const provider = projectProviderKind(project);
   const repository = projectRepository(project);
-  return provider === null || repository === null ? null : repositoryScopeKey(provider, repository);
+  const host = projectRepositoryHost(project);
+  return provider === null || repository === null || host === null
+    ? null
+    : repositoryScopeKey(provider, host, repository);
 }
 
 /** The repository a listed pull request is on, spelled the way a project's is. */
 export function pullRequestRepositoryScope(
-  entry: Pick<PullRequestEntry, "provider" | "repository">,
+  entry: Pick<PullRequestEntry, "provider" | "repository"> & {
+    readonly host?: string | null;
+    readonly url?: string | null;
+  },
 ): string {
-  return repositoryScopeKey(entry.provider, entry.repository);
+  return repositoryScopeKey(
+    entry.provider,
+    pullRequestEntryHost(entry),
+    pullRequestEntryRepository(entry),
+  );
 }
 
 /**
@@ -542,7 +678,7 @@ export function linkThreadsToPullRequests(
   });
   for (const entry of entries) {
     if (entry.origin === "authored") continue;
-    const entryRepository = repositoryScopeKey(entry.provider, entry.repository);
+    const entryRepository = pullRequestRepositoryScope(entry);
     const matches = candidates.flatMap((candidate) =>
       candidate.repository === entryRepository && candidate.thread.branch === entry.headBranch
         ? [candidate.thread]
@@ -619,6 +755,8 @@ export interface ThreadPullRequest {
   readonly isDraft: boolean;
   readonly title: string;
   readonly url: string;
+  /** Canonical host (`github.com`, `github.acme.internal`, etc.) when known. */
+  readonly host?: string | null;
   /** The repository name, or null when the project sits on a host we cannot
    *  read. The detail surface needs it; the badge does not. */
   readonly repository: string | null;
@@ -663,6 +801,7 @@ export function withPullRequestRecord(
   const open = record.state === "open";
   return {
     ...pullRequest,
+    ...(record.host !== undefined ? { host: record.host } : {}),
     state: record.state,
     isDraft: open && (record.isDraft ?? pullRequest.isDraft),
     title: record.title,
@@ -745,10 +884,21 @@ export function pullRequestFromGitStatus(
   branch: string | null,
   gitStatus: VcsStatusResult | null,
   repository: string | null = null,
+  host: string | null = null,
 ): ThreadPullRequest | null {
   if (branch === null || gitStatus === null || gitStatus.refName !== branch || !gitStatus.pr) {
     return null;
   }
+  const statusHost =
+    canonicalSourceControlHost(host) ??
+    (gitStatus.sourceControlProvider?.kind === "github"
+      ? canonicalHostFromUrl(gitStatus.pr.url)
+      : null);
+  const parsed = parsePullRequestUrl(
+    gitStatus.pr.url,
+    statusHost ? { allowedHosts: new Set([statusHost]) } : undefined,
+  );
+  const resolvedHost = parsed?.host ?? statusHost ?? canonicalHostFromUrl(gitStatus.pr.url);
   return {
     number: gitStatus.pr.number,
     state: gitStatus.pr.state,
@@ -757,10 +907,11 @@ export function pullRequestFromGitStatus(
     isDraft: false,
     title: gitStatus.pr.title,
     url: gitStatus.pr.url,
+    ...(resolvedHost ? { host: resolvedHost } : {}),
     // The address names the repository the pull request lives in, which for a
     // fork's checkout is not the project's own; the project's is the fallback
     // for a host whose addresses this cannot read.
-    repository: parsePullRequestUrl(gitStatus.pr.url)?.repository ?? repository,
+    repository: parsed?.repository ?? repository,
     // The status read carries no dates.
     settledAt: null,
     autoMergeEnabled: gitStatus.pr.autoMergeEnabled === true,
@@ -932,8 +1083,9 @@ function resolveThreadPullRequestFromSources(
     return null;
   }
   const repository = projectRepository(project);
+  const host = projectRepositoryHost(project);
 
-  const fromStatus = pullRequestFromGitStatus(thread.branch, input.gitStatus, repository);
+  const fromStatus = pullRequestFromGitStatus(thread.branch, input.gitStatus, repository, host);
   if (fromStatus) {
     return fromStatus;
   }
@@ -982,6 +1134,7 @@ function threadPullRequestFromEntry(
     isDraft: entry.isDraft,
     title: entry.title,
     url: entry.url,
+    host: pullRequestEntryHost(entry),
     repository: entry.repository,
     // A host that does not date the landing gets the row's last update, which
     // is at or after it.
@@ -1002,13 +1155,16 @@ export function threadPullRequestFromLookup(
   repository: string,
   /** When the read behind the answer began, on its computer's clock; null where it did not say. */
   observedAt: number | null,
+  host?: string | null,
 ): ThreadPullRequest {
+  const resolvedHost = canonicalSourceControlHost(host) ?? canonicalHostFromUrl(entry.url);
   return {
     number: entry.number,
     state: entry.state,
     isDraft: entry.isDraft,
     title: entry.title,
     url: entry.url,
+    ...(resolvedHost ? { host: resolvedHost } : {}),
     repository,
     settledAt: entry.settledAt ?? (entry.state === "open" ? null : entry.updatedAt),
     autoMergeEnabled: entry.autoMergeEnabled,
@@ -1046,6 +1202,7 @@ export interface PullRequestLookupRequest {
   readonly key: string;
   readonly environmentId: EnvironmentId;
   readonly projectId: ProjectId;
+  readonly host?: string | null;
   readonly repository: string;
   readonly item: PullRequestLookupItem;
 }
@@ -1062,7 +1219,9 @@ export function threadPullRequestLookupRequests(input: {
   readonly threads: ReadonlyArray<
     ThreadPullRequestSubject & {
       readonly linkedPullRequests?: ReadonlyArray<
-        Pick<OrchestrationThreadLinkedPullRequest, "number">
+        Pick<OrchestrationThreadLinkedPullRequest, "number"> & {
+          readonly url?: string | null;
+        }
       >;
     }
   >;
@@ -1076,6 +1235,7 @@ export function threadPullRequestLookupRequests(input: {
     }
     const project = findThreadProject(thread, input.projects);
     const repository = project ? projectRepository(project) : null;
+    const host = project ? projectRepositoryHost(project) : null;
     const scope = project ? projectRepositoryScope(project) : null;
     if (project === undefined || repository === null || scope === null) {
       continue;
@@ -1087,6 +1247,7 @@ export function threadPullRequestLookupRequests(input: {
           key,
           environmentId: thread.environmentId,
           projectId: project.id,
+          ...(host ? { host } : {}),
           repository,
           item,
         });
@@ -1096,6 +1257,10 @@ export function threadPullRequestLookupRequests(input: {
       add({ branch: thread.branch });
     }
     for (const linked of thread.linkedPullRequests ?? []) {
+      const linkedHost = canonicalHostFromUrl(linked.url);
+      if (linkedHost !== null && host !== null && linkedHost !== host) {
+        continue;
+      }
       if (!findNumberedListEntry(scope, linked.number, input.openEntries)) {
         add({ number: linked.number });
       }
@@ -1154,7 +1319,7 @@ function findNumberedListEntry(
     (candidate) =>
       candidate.origin !== "authored" &&
       candidate.number === number &&
-      repositoryScopeKey(candidate.provider, candidate.repository) === scope,
+      pullRequestRepositoryScope(candidate) === scope,
   );
 }
 
@@ -1216,21 +1381,25 @@ function resolveLinkedFromSources(
     return [];
   }
   const repository = projectRepository(project);
+  const host = projectRepositoryHost(project);
   const scope = projectRepositoryScope(project);
   return linked.map((candidate) => {
+    const linkedHost = canonicalHostFromUrl(candidate.url);
+    const sameHost = linkedHost === null || host === null || linkedHost === host;
     const open =
-      scope === null
+      scope === null || !sameHost
         ? undefined
         : findNumberedListEntry(scope, candidate.number, input.openEntries);
     const known = open
       ? threadPullRequestFromEntry(open, input.thread.environmentId)
-      : scope === null
+      : scope === null || !sameHost
         ? undefined
         : newerSettledAnswer(
             input.thread.environmentId,
             findNumberedListEntry(scope, candidate.number, input.settledEntries ?? []),
             lookedUpNumber(input.lookups, scope, candidate.number),
           );
+    const fallbackHost = sameHost ? (host ?? linkedHost) : linkedHost;
     return (
       known ?? {
         number: candidate.number,
@@ -1238,7 +1407,8 @@ function resolveLinkedFromSources(
         isDraft: false,
         title: `#${candidate.number}`,
         url: candidate.url,
-        repository,
+        ...(fallbackHost ? { host: fallbackHost } : {}),
+        repository: sameHost ? repository : null,
         settledAt: null,
         autoMergeEnabled: false,
         headBranch: null,
@@ -1261,7 +1431,20 @@ export function withListedLanding(
   pullRequest: ThreadPullRequest,
   listed: ThreadPullRequest | null,
 ): ThreadPullRequest {
-  if (listed?.number !== pullRequest.number) {
+  if (listed === null || listed.number !== pullRequest.number) {
+    return pullRequest;
+  }
+  const prHost =
+    canonicalSourceControlHost(pullRequest.host) ?? canonicalHostFromUrl(pullRequest.url);
+  const listedHost = canonicalSourceControlHost(listed.host) ?? canonicalHostFromUrl(listed.url);
+  if (prHost !== null && listedHost !== null && prHost !== listedHost) {
+    return pullRequest;
+  }
+  if (
+    pullRequest.repository !== null &&
+    listed.repository !== null &&
+    repositoryKey(pullRequest.repository) !== repositoryKey(listed.repository)
+  ) {
     return pullRequest;
   }
   if (listed.state === "merged" && pullRequest.state !== "merged") {
@@ -1346,9 +1529,24 @@ function findThreadListEntry(
   return entries.find(
     (candidate) =>
       candidate.origin !== "authored" &&
-      repositoryScopeKey(candidate.provider, candidate.repository) === scope &&
+      pullRequestRepositoryScope(candidate) === scope &&
       candidate.headBranch === thread.branch,
   );
+}
+
+function resolveEntryWriteAccess(
+  entry: Pick<PullRequestListEntry, "viewerCanWrite" | "viewerWriteAccess">,
+): PullRequestWriteAccess {
+  if (entry.viewerWriteAccess !== undefined) {
+    return entry.viewerWriteAccess;
+  }
+  if (entry.viewerCanWrite === true) {
+    return "allowed";
+  }
+  if (entry.viewerCanWrite === false) {
+    return "denied";
+  }
+  return "unknown";
 }
 
 /**
@@ -1356,11 +1554,11 @@ function findThreadListEntry(
  * match wins so a row states one thing rather than a list of conditions.
  *
  * Reviewing needs nothing but an account, so a review request always counts.
- * The author-side reasons are all things the user answers by merging or
- * landing the work, so they count only where the user may push: a contribution
- * to someone else's repository is news however it is going, and belongs under
- * Yours rather than in front of them. A host that does not say whether they may
- * push is taken at its word and left as it was.
+ * When a host confirms the viewer cannot push, the author-side signals stay
+ * quiet because the row is a contribution elsewhere. When push access is
+ * unknown, author-side fixes (changes requested, failing checks) still count,
+ * while merge-ready grouping ("Approved") requires confirmed write access so
+ * rows the viewer may not be able to merge do not inflate Needs you.
  */
 export function resolveNeedsYouReason(entry: PullRequestEntry): PullRequestNeedsYouReason | null {
   if (entry.state !== "open") {
@@ -1369,7 +1567,8 @@ export function resolveNeedsYouReason(entry: PullRequestEntry): PullRequestNeeds
   if (entry.viewerReviewRequested) {
     return "Review required";
   }
-  if (!entry.viewerIsAuthor || entry.viewerCanWrite === false) {
+  const writeAccess = resolveEntryWriteAccess(entry);
+  if (!entry.viewerIsAuthor || writeAccess === "denied") {
     return null;
   }
   if (entry.reviewDecision === "changes-requested") {
@@ -1378,7 +1577,7 @@ export function resolveNeedsYouReason(entry: PullRequestEntry): PullRequestNeeds
   if (entry.checksState === "failure") {
     return "Checks failing";
   }
-  if (entry.reviewDecision === "approved" && !entry.isDraft) {
+  if (entry.reviewDecision === "approved" && !entry.isDraft && writeAccess === "allowed") {
     return "Approved";
   }
   return null;
@@ -1397,14 +1596,14 @@ export function countNeedsYou(entries: readonly PullRequestEntry[]): number {
 
 /**
  * Which of the open list's groups a row belongs to. A host that does not say
- * whether the viewer may push is taken as if they may, so a row is never
- * demoted on a silence: it stays under Yours or Incoming as it always did.
+ * whether the viewer may push is left under Yours or Incoming rather than
+ * demoted on silence.
  */
 export function pullRequestInvolvement(entry: PullRequestEntry): PullRequestInvolvement {
   if (resolveNeedsYouReason(entry) !== null) {
     return "needs-you";
   }
-  const canMerge = entry.viewerCanWrite !== false;
+  const canMerge = resolveEntryWriteAccess(entry) !== "denied";
   if (entry.viewerIsAuthor) {
     return canMerge ? "yours" : "contributions";
   }
@@ -1881,6 +2080,7 @@ function entryHaystack(entry: PullRequestEntry): string {
     String(entry.number),
     entry.author?.login ?? "",
     entry.headBranch,
+    pullRequestEntryHost(entry),
     entry.repository,
     ...entry.labels.map((label) => label.name),
   ]
@@ -1895,16 +2095,20 @@ function entryHaystack(entry: PullRequestEntry): string {
 export function resolvePullRequestListSpan(entries: readonly PullRequestEntry[]): {
   readonly multipleRepositories: boolean;
   readonly multipleEnvironments: boolean;
+  readonly multipleHosts: boolean;
 } {
   const repositories = new Set<string>();
   const environments = new Set<EnvironmentId>();
+  const hosts = new Set<string>();
   for (const entry of entries) {
-    repositories.add(entry.repository);
+    repositories.add(pullRequestRepositoryScope(entry));
     environments.add(entry.environmentId);
+    hosts.add(pullRequestEntryHost(entry));
   }
   return {
     multipleRepositories: repositories.size > 1,
     multipleEnvironments: environments.size > 1,
+    multipleHosts: hosts.size > 1,
   };
 }
 

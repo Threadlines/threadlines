@@ -1,4 +1,8 @@
 import type { EnvironmentId } from "@threadlines/contracts";
+import {
+  buildGitHubDeviceVerificationUrl,
+  normalizeSourceControlAuthHost,
+} from "@threadlines/shared/sourceControl";
 import { useEffect, useRef, useState } from "react";
 
 import { openExternalUrl } from "../../lib/externalLinks";
@@ -9,7 +13,7 @@ import {
 } from "../../lib/sourceControlDiscoveryState";
 import { Button } from "../ui/button";
 
-const GITHUB_DEVICE_URL = "https://github.com/login/device";
+const DEFAULT_GITHUB_HOST = "github.com";
 
 export function GitHubSignInStatus({
   environmentId,
@@ -26,53 +30,106 @@ export function GitHubSignInStatus({
 
 export function GitHubSignInAction({
   environmentId,
+  host,
+  buttonLabel,
+  onSucceeded,
 }: {
   readonly environmentId?: EnvironmentId | null | undefined;
+  readonly host?: string | undefined;
+  readonly buttonLabel?: string | undefined;
+  readonly onSucceeded?: (() => void) | undefined;
 }) {
   const { githubAuth } = useSourceControlSetup({ environmentId });
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const openWhenReady = useRef(false);
-  const running = pending || githubAuth.status === "running";
-  const canOpen = githubAuth.verificationUrl === GITHUB_DEVICE_URL;
+  const startedHere = useRef(false);
+
+  const requestedHost = host?.trim();
+  const normalizedHost =
+    requestedHost && requestedHost.length > 0
+      ? normalizeSourceControlAuthHost(requestedHost)
+      : DEFAULT_GITHUB_HOST;
+  const hostIsValid = normalizedHost !== null;
+  const expectedHost = normalizedHost ?? DEFAULT_GITHUB_HOST;
+  const activeHost = githubAuth.host ?? DEFAULT_GITHUB_HOST;
+  const matchesHost = hostIsValid && activeHost === expectedHost;
+  const runningHere = pending || (githubAuth.status === "running" && matchesHost);
+  const runningElsewhere = !pending && githubAuth.status === "running" && !matchesHost;
+  const expectedVerificationUrl = hostIsValid
+    ? buildGitHubDeviceVerificationUrl(expectedHost)
+    : null;
+  const canOpen =
+    matchesHost &&
+    expectedVerificationUrl !== null &&
+    githubAuth.verificationUrl === expectedVerificationUrl;
+  const hostLabel = expectedHost === DEFAULT_GITHUB_HOST ? "GitHub" : expectedHost;
 
   useEffect(() => {
-    if (openWhenReady.current && canOpen && githubAuth.userCode) {
+    if (openWhenReady.current && canOpen && githubAuth.userCode && expectedVerificationUrl) {
       openWhenReady.current = false;
-      openExternalUrl(GITHUB_DEVICE_URL);
+      openExternalUrl(expectedVerificationUrl);
     }
-  }, [canOpen, githubAuth.userCode]);
+  }, [canOpen, expectedVerificationUrl, githubAuth.userCode]);
+
+  useEffect(() => {
+    if (startedHere.current && matchesHost && githubAuth.status === "succeeded") {
+      startedHere.current = false;
+      onSucceeded?.();
+    } else if (
+      startedHere.current &&
+      matchesHost &&
+      (githubAuth.status === "failed" || githubAuth.status === "cancelled")
+    ) {
+      startedHere.current = false;
+    }
+  }, [githubAuth.status, matchesHost, onSucceeded]);
 
   const start = () => {
+    if (!hostIsValid) {
+      setError("Enter a valid GitHub hostname before starting browser sign-in.");
+      return;
+    }
     setPending(true);
     setError(null);
     openWhenReady.current = true;
-    void startGitHubSignIn({ environmentId })
+    startedHere.current = true;
+    void startGitHubSignIn({
+      environmentId,
+      ...(expectedHost !== DEFAULT_GITHUB_HOST ? { host: expectedHost } : {}),
+    })
       .catch((cause: unknown) => {
         openWhenReady.current = false;
-        setError(cause instanceof Error ? cause.message : "Could not start GitHub sign-in.");
+        startedHere.current = false;
+        setError(
+          cause instanceof Error ? cause.message : `Could not start sign-in for ${hostLabel}.`,
+        );
       })
       .finally(() => setPending(false));
   };
 
   return (
     <div className="flex max-w-80 flex-wrap items-center justify-end gap-2 text-xs">
-      {running ? (
+      {runningHere ? (
         <>
           <span role="status" className="text-muted-foreground">
             {githubAuth.userCode ? (
               <>
                 Enter code{" "}
                 <code className="select-all font-mono text-foreground">{githubAuth.userCode}</code>{" "}
-                on GitHub.
+                on {hostLabel}.
               </>
             ) : (
-              "Starting GitHub sign-in…"
+              `Starting sign-in for ${hostLabel}…`
             )}
           </span>
-          {canOpen ? (
-            <Button size="xs" variant="outline" onClick={() => openExternalUrl(GITHUB_DEVICE_URL)}>
-              Open GitHub
+          {canOpen && expectedVerificationUrl ? (
+            <Button
+              size="xs"
+              variant="outline"
+              onClick={() => openExternalUrl(expectedVerificationUrl)}
+            >
+              Open {hostLabel}
             </Button>
           ) : null}
           <Button
@@ -81,7 +138,11 @@ export function GitHubSignInAction({
             disabled={pending}
             onClick={() => {
               openWhenReady.current = false;
-              void cancelGitHubSignIn({ environmentId }).catch((cause: unknown) =>
+              startedHere.current = false;
+              void cancelGitHubSignIn({
+                environmentId,
+                ...(expectedHost !== DEFAULT_GITHUB_HOST ? { host: expectedHost } : {}),
+              }).catch((cause: unknown) =>
                 setError(cause instanceof Error ? cause.message : "Could not cancel sign-in."),
               );
             }}
@@ -89,13 +150,24 @@ export function GitHubSignInAction({
             Cancel
           </Button>
         </>
+      ) : runningElsewhere ? (
+        <span role="status" className="text-muted-foreground">
+          Sign-in in progress for <span className="font-mono text-foreground">{activeHost}</span>.
+        </span>
       ) : (
-        <Button size="xs" variant="outline" onClick={start} aria-label="Sign in to GitHub">
-          {githubAuth.status === "failed" ? "Retry sign-in" : "Sign in"}
+        <Button
+          size="xs"
+          variant="outline"
+          disabled={!hostIsValid}
+          onClick={start}
+          aria-label={`Sign in to ${hostLabel}`}
+        >
+          {buttonLabel ??
+            (matchesHost && githubAuth.status === "failed" ? "Retry sign-in" : "Sign in")}
         </Button>
       )}
-      {error || githubAuth.status === "failed" ? (
-        <span role="alert" className="w-full text-warning">
+      {error || (matchesHost && githubAuth.status === "failed") ? (
+        <span role="alert" className="w-full text-warning-foreground">
           {error ?? githubAuth.message}
         </span>
       ) : null}

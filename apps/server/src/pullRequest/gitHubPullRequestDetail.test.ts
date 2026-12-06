@@ -209,7 +209,7 @@ describe("decodeGitHubRepositoryJson", () => {
         default_branch: "main",
       }),
       {
-        canWrite: true,
+        writeAccess: "allowed",
         mergeMethods: ["squash", "rebase"],
         defaultBranch: "main",
         autoMergeAllowed: false,
@@ -219,7 +219,7 @@ describe("decodeGitHubRepositoryJson", () => {
 
   it("reads a repository with no permissions as read-only and an older host as allowing every method", () => {
     assert.deepStrictEqual(decodeRepository({ name: "example-app" }), {
-      canWrite: false,
+      writeAccess: "denied",
       mergeMethods: ["merge", "squash", "rebase"],
       defaultBranch: null,
     });

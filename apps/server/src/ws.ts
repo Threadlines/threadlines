@@ -68,6 +68,7 @@ import {
   SwarmRequestError,
   WS_METHODS,
   WsCoreRpcGroup,
+  WsPullRequestsRpcGroup,
   WsProviderExtensionsRpcGroup,
   WsOutsideAgentsRpcGroup,
   WsRpcGroup,
@@ -187,7 +188,7 @@ import { WorkspaceEntries } from "./workspace/Services/WorkspaceEntries.ts";
 import { WorkspaceFileSystem } from "./workspace/Services/WorkspaceFileSystem.ts";
 import { WorkspacePathOutsideRootError } from "./workspace/Services/WorkspacePaths.ts";
 import { VcsStatusBroadcaster } from "./vcs/VcsStatusBroadcaster.ts";
-import { ensureWorktreeRemovable } from "./vcs/WorktreeRemovalGuard.ts";
+import { ensureCheckoutHandoffSafe, ensureWorktreeRemovable } from "./vcs/WorktreeRemovalGuard.ts";
 import { VcsProvisioningService } from "./vcs/VcsProvisioningService.ts";
 import { GitAuthRemediationService } from "./git/GitAuthRemediationService.ts";
 import { GitWorkflowService } from "./git/GitWorkflowService.ts";
@@ -228,6 +229,8 @@ import * as TraceDiagnostics from "./diagnostics/TraceDiagnostics.ts";
 import * as SourceControlDiscoveryLayer from "./sourceControl/SourceControlDiscovery.ts";
 import * as SourceControlToolMaintenance from "./sourceControl/SourceControlToolMaintenance.ts";
 import * as GitHubAuth from "./sourceControl/GitHubAuth.ts";
+import * as GitLabAuth from "./sourceControl/GitLabAuth.ts";
+import { SourceControlAuthEvents } from "./sourceControl/SourceControlAuthEvents.ts";
 import * as ProblemReports from "./sourceControl/ProblemReports.ts";
 import { refreshWindowsPath } from "@threadlines/shared/shell";
 import { sessionKeyThreadId } from "@threadlines/shared/threadParticipants";
@@ -245,6 +248,7 @@ import {
   BootstrapCredentialService,
   type BootstrapCredentialChange,
 } from "./auth/Services/BootstrapCredentialService.ts";
+import { ServerSecretStore } from "./auth/Services/ServerSecretStore.ts";
 import {
   SessionCredentialService,
   type SessionCredentialChange,
@@ -1389,6 +1393,91 @@ const ProviderExtensionsRpcLayer = WsProviderExtensionsRpcGroup.toLayer(
   }),
 );
 
+const PullRequestsRpcLayer = WsPullRequestsRpcGroup.toLayer(
+  Effect.gen(function* () {
+    const pullRequests = yield* PullRequestService;
+    const pullRequestObservations = yield* PullRequestObservations;
+    return WsPullRequestsRpcGroup.of({
+      [WS_METHODS.pullRequestsList]: (input) =>
+        observeRpcEffect(WS_METHODS.pullRequestsList, pullRequests.list(input), {
+          "rpc.aggregate": "pullRequests",
+        }),
+      [WS_METHODS.pullRequestsLookup]: (input) =>
+        observeRpcEffect(WS_METHODS.pullRequestsLookup, pullRequests.lookup(input), {
+          "rpc.aggregate": "pullRequests",
+        }),
+      [WS_METHODS.pullRequestsSubscribeObservations]: (_input) =>
+        observeRpcStreamEffect(
+          WS_METHODS.pullRequestsSubscribeObservations,
+          Effect.succeed(pullRequestObservations.stream),
+          { "rpc.aggregate": "pullRequests" },
+        ),
+      [WS_METHODS.pullRequestsDetail]: (input) =>
+        observeRpcEffect(WS_METHODS.pullRequestsDetail, pullRequests.detail(input), {
+          "rpc.aggregate": "pullRequests",
+        }),
+      [WS_METHODS.pullRequestsActivity]: (input) =>
+        observeRpcEffect(WS_METHODS.pullRequestsActivity, pullRequests.activity(input), {
+          "rpc.aggregate": "pullRequests",
+        }),
+      [WS_METHODS.pullRequestsDiff]: (input) =>
+        observeRpcEffect(WS_METHODS.pullRequestsDiff, pullRequests.diff(input), {
+          "rpc.aggregate": "pullRequests",
+        }),
+      [WS_METHODS.pullRequestsSetFileViewed]: (input) =>
+        observeRpcEffect(WS_METHODS.pullRequestsSetFileViewed, pullRequests.setFileViewed(input), {
+          "rpc.aggregate": "pullRequests",
+        }),
+      [WS_METHODS.pullRequestsComment]: (input) =>
+        observeRpcEffect(WS_METHODS.pullRequestsComment, pullRequests.comment(input), {
+          "rpc.aggregate": "pullRequests",
+        }),
+      [WS_METHODS.pullRequestsRunAction]: (input) =>
+        observeRpcEffect(WS_METHODS.pullRequestsRunAction, pullRequests.runAction(input), {
+          "rpc.aggregate": "pullRequests",
+        }),
+      [WS_METHODS.pullRequestsSubmitReview]: (input) =>
+        observeRpcEffect(WS_METHODS.pullRequestsSubmitReview, pullRequests.submitReview(input), {
+          "rpc.aggregate": "pullRequests",
+        }),
+      [WS_METHODS.pullRequestsReplyToThread]: (input) =>
+        observeRpcEffect(WS_METHODS.pullRequestsReplyToThread, pullRequests.replyToThread(input), {
+          "rpc.aggregate": "pullRequests",
+        }),
+      [WS_METHODS.pullRequestsSetThreadResolution]: (input) =>
+        observeRpcEffect(
+          WS_METHODS.pullRequestsSetThreadResolution,
+          pullRequests.setThreadResolution(input),
+          { "rpc.aggregate": "pullRequests" },
+        ),
+      [WS_METHODS.pullRequestsSetReaction]: (input) =>
+        observeRpcEffect(WS_METHODS.pullRequestsSetReaction, pullRequests.setReaction(input), {
+          "rpc.aggregate": "pullRequests",
+        }),
+      [WS_METHODS.pullRequestsUpdate]: (input) =>
+        observeRpcEffect(WS_METHODS.pullRequestsUpdate, pullRequests.update(input), {
+          "rpc.aggregate": "pullRequests",
+        }),
+      [WS_METHODS.pullRequestsUpdateComment]: (input) =>
+        observeRpcEffect(WS_METHODS.pullRequestsUpdateComment, pullRequests.updateComment(input), {
+          "rpc.aggregate": "pullRequests",
+        }),
+      [WS_METHODS.pullRequestsReviewerCandidates]: (input) =>
+        observeRpcEffect(
+          WS_METHODS.pullRequestsReviewerCandidates,
+          pullRequests.reviewerCandidates(input),
+          { "rpc.aggregate": "pullRequests" },
+        ),
+      [WS_METHODS.pullRequestsRequestReviewers]: (input) =>
+        observeRpcEffect(
+          WS_METHODS.pullRequestsRequestReviewers,
+          pullRequests.requestReviewers(input),
+          { "rpc.aggregate": "pullRequests" },
+        ),
+    });
+  }),
+);
+
 /** Every RPC the WebSocket serves, for one connection. */
 const makeWsRpcLayer = (
   currentSession: {
@@ -1413,6 +1502,7 @@ const makeWsRpcLayer = (
     makeDeviceRpcLayer(viewerId),
     LinkedThreadsRpcLayer,
     SwarmRpcLayer,
+    PullRequestsRpcLayer,
   );
 
 const makeCoreRpcLayer = (
@@ -1465,7 +1555,6 @@ const makeCoreRpcLayer = (
       const standbyWorktreePool = yield* Effect.serviceOption(StandbyWorktreePool);
       const gitAuthRemediation = yield* GitAuthRemediationService;
       const pullRequests = yield* PullRequestService;
-      const pullRequestObservations = yield* PullRequestObservations;
       const vcsProvisioning = yield* VcsProvisioningService;
       const previewAutomationBroker = yield* PreviewAutomationBroker;
       const previewTunnel = yield* PreviewTunnel;
@@ -1502,6 +1591,30 @@ const makeCoreRpcLayer = (
       const sourceControlToolMaintenance =
         yield* SourceControlToolMaintenance.SourceControlToolMaintenance;
       const githubAuth = yield* GitHubAuth.GitHubAuth;
+      const gitlabAuth = yield* GitLabAuth.GitLabAuth;
+      const bitbucketApi = yield* BitbucketApi.BitbucketApi;
+      const sourceControlAuthEvents = yield* Effect.serviceOption(SourceControlAuthEvents);
+      const sourceControlProviderRegistry = yield* Effect.serviceOption(
+        SourceControlProviderRegistry.SourceControlProviderRegistry,
+      );
+      const invalidateSocketSourceControlProviderCache =
+        Option.isSome(sourceControlProviderRegistry) &&
+        sourceControlProviderRegistry.value.invalidateCache
+          ? sourceControlProviderRegistry.value.invalidateCache.pipe(Effect.ignore)
+          : Effect.void;
+      const invalidateSourceControlAuthCaches = Effect.gen(function* () {
+        yield* invalidateSocketSourceControlProviderCache;
+        if (Option.isSome(sourceControlAuthEvents)) {
+          yield* sourceControlAuthEvents.value.notifyChanged;
+        } else {
+          if (pullRequests.invalidateAuthCaches) {
+            yield* pullRequests.invalidateAuthCaches;
+          }
+          if (repositoryIdentityResolver.invalidateAuthCache) {
+            yield* repositoryIdentityResolver.invalidateAuthCache;
+          }
+        }
+      }).pipe(Effect.ignore);
       const problemReports = yield* ProblemReports.ProblemReports;
       const automaticGitFetchInterval = serverSettings.getSettings.pipe(
         Effect.map((settings) => settings.automaticGitFetchInterval),
@@ -1675,6 +1788,9 @@ const makeCoreRpcLayer = (
         const settings = redactServerSettingsForClient(rawSettings);
         const environment = serverEnvironment.describe(rawSettings.computerName);
         const auth = yield* serverAuth.getDescriptor();
+        const sourceControlAuthRevision = Option.isSome(sourceControlAuthEvents)
+          ? yield* sourceControlAuthEvents.value.currentRevision
+          : undefined;
 
         return {
           environment,
@@ -1700,6 +1816,7 @@ const makeCoreRpcLayer = (
             otlpMetricsEnabled: config.otlpMetricsUrl !== undefined,
           },
           settings,
+          ...(sourceControlAuthRevision !== undefined ? { sourceControlAuthRevision } : {}),
         };
       });
       const loadServerConfig = loadServerConfigWith();
@@ -2516,8 +2633,49 @@ const makeCoreRpcLayer = (
             tools: sourceControlToolMaintenance.getState,
             githubAuth: githubAuth.getState,
           }),
-        [WS_METHODS.serverStartGitHubAuth]: () => githubAuth.start,
-        [WS_METHODS.serverCancelGitHubAuth]: () => githubAuth.cancel,
+        [WS_METHODS.serverStartGitHubAuth]: (input) => githubAuth.start(input),
+        [WS_METHODS.serverCancelGitHubAuth]: (input) => githubAuth.cancel(input),
+        [WS_METHODS.serverSignInSourceControlToken]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.serverSignInSourceControlToken,
+            input.provider === "github"
+              ? githubAuth.signInWithToken({
+                  ...(input.host !== undefined ? { host: input.host } : {}),
+                  token: input.token,
+                })
+              : gitlabAuth.signInWithToken({
+                  ...(input.host !== undefined ? { host: input.host } : {}),
+                  token: input.token,
+                }),
+            { "rpc.aggregate": "server" },
+          ),
+        [WS_METHODS.serverSignOutSourceControlHost]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.serverSignOutSourceControlHost,
+            input.provider === "github"
+              ? githubAuth.signOut({
+                  host: input.host,
+                  ...(input.account !== undefined ? { account: input.account } : {}),
+                })
+              : gitlabAuth.signOut({
+                  host: input.host,
+                }),
+            { "rpc.aggregate": "server" },
+          ),
+        [WS_METHODS.serverSaveBitbucketCredentials]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.serverSaveBitbucketCredentials,
+            bitbucketApi
+              .saveCredentials(input)
+              .pipe(Effect.tap(() => invalidateSourceControlAuthCaches)),
+            { "rpc.aggregate": "server" },
+          ),
+        [WS_METHODS.serverClearBitbucketCredentials]: () =>
+          observeRpcEffect(
+            WS_METHODS.serverClearBitbucketCredentials,
+            bitbucketApi.clearCredentials.pipe(Effect.tap(() => invalidateSourceControlAuthCaches)),
+            { "rpc.aggregate": "server" },
+          ),
         [WS_METHODS.serverGetReportProblemAccount]: () =>
           observeRpcEffect(WS_METHODS.serverGetReportProblemAccount, problemReports.account, {
             "rpc.aggregate": "server",
@@ -3303,10 +3461,26 @@ const makeCoreRpcLayer = (
             ),
             { "rpc.aggregate": "vcs" },
           ),
+        [WS_METHODS.gitInspectForcePush]: (input) =>
+          observeRpcEffect(WS_METHODS.gitInspectForcePush, gitWorkflow.inspectForcePush(input), {
+            "rpc.aggregate": "git",
+          }),
         [WS_METHODS.gitGenerateCommitMessage]: (input) =>
           observeRpcEffect(
             WS_METHODS.gitGenerateCommitMessage,
             gitWorkflow.generateCommitMessage(input),
+            { "rpc.aggregate": "git" },
+          ),
+        [WS_METHODS.gitPreparePullRequestDraft]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.gitPreparePullRequestDraft,
+            gitWorkflow.preparePullRequestDraft(input),
+            { "rpc.aggregate": "git" },
+          ),
+        [WS_METHODS.gitGeneratePullRequestDraft]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.gitGeneratePullRequestDraft,
+            gitWorkflow.generatePullRequestDraft(input),
             { "rpc.aggregate": "git" },
           ),
         [WS_METHODS.gitResolvePullRequest]: (input) =>
@@ -3334,86 +3508,6 @@ const makeCoreRpcLayer = (
             WS_METHODS.gitApplyAuthRemediation,
             gitAuthRemediation.apply(input).pipe(Effect.tap(() => refreshGitStatus(input.cwd))),
             { "rpc.aggregate": "git" },
-          ),
-        [WS_METHODS.pullRequestsList]: (input) =>
-          observeRpcEffect(WS_METHODS.pullRequestsList, pullRequests.list(input), {
-            "rpc.aggregate": "pullRequests",
-          }),
-        [WS_METHODS.pullRequestsLookup]: (input) =>
-          observeRpcEffect(WS_METHODS.pullRequestsLookup, pullRequests.lookup(input), {
-            "rpc.aggregate": "pullRequests",
-          }),
-        [WS_METHODS.pullRequestsSubscribeObservations]: (_input) =>
-          observeRpcStreamEffect(
-            WS_METHODS.pullRequestsSubscribeObservations,
-            Effect.succeed(pullRequestObservations.stream),
-            { "rpc.aggregate": "pullRequests" },
-          ),
-        [WS_METHODS.pullRequestsDetail]: (input) =>
-          observeRpcEffect(WS_METHODS.pullRequestsDetail, pullRequests.detail(input), {
-            "rpc.aggregate": "pullRequests",
-          }),
-        [WS_METHODS.pullRequestsActivity]: (input) =>
-          observeRpcEffect(WS_METHODS.pullRequestsActivity, pullRequests.activity(input), {
-            "rpc.aggregate": "pullRequests",
-          }),
-        [WS_METHODS.pullRequestsDiff]: (input) =>
-          observeRpcEffect(WS_METHODS.pullRequestsDiff, pullRequests.diff(input), {
-            "rpc.aggregate": "pullRequests",
-          }),
-        [WS_METHODS.pullRequestsComment]: (input) =>
-          observeRpcEffect(WS_METHODS.pullRequestsComment, pullRequests.comment(input), {
-            "rpc.aggregate": "pullRequests",
-          }),
-        [WS_METHODS.pullRequestsRunAction]: (input) =>
-          observeRpcEffect(WS_METHODS.pullRequestsRunAction, pullRequests.runAction(input), {
-            "rpc.aggregate": "pullRequests",
-          }),
-        [WS_METHODS.pullRequestsSubmitReview]: (input) =>
-          observeRpcEffect(WS_METHODS.pullRequestsSubmitReview, pullRequests.submitReview(input), {
-            "rpc.aggregate": "pullRequests",
-          }),
-        [WS_METHODS.pullRequestsReplyToThread]: (input) =>
-          observeRpcEffect(
-            WS_METHODS.pullRequestsReplyToThread,
-            pullRequests.replyToThread(input),
-            {
-              "rpc.aggregate": "pullRequests",
-            },
-          ),
-        [WS_METHODS.pullRequestsSetThreadResolution]: (input) =>
-          observeRpcEffect(
-            WS_METHODS.pullRequestsSetThreadResolution,
-            pullRequests.setThreadResolution(input),
-            { "rpc.aggregate": "pullRequests" },
-          ),
-        [WS_METHODS.pullRequestsSetReaction]: (input) =>
-          observeRpcEffect(WS_METHODS.pullRequestsSetReaction, pullRequests.setReaction(input), {
-            "rpc.aggregate": "pullRequests",
-          }),
-        [WS_METHODS.pullRequestsUpdate]: (input) =>
-          observeRpcEffect(WS_METHODS.pullRequestsUpdate, pullRequests.update(input), {
-            "rpc.aggregate": "pullRequests",
-          }),
-        [WS_METHODS.pullRequestsUpdateComment]: (input) =>
-          observeRpcEffect(
-            WS_METHODS.pullRequestsUpdateComment,
-            pullRequests.updateComment(input),
-            {
-              "rpc.aggregate": "pullRequests",
-            },
-          ),
-        [WS_METHODS.pullRequestsReviewerCandidates]: (input) =>
-          observeRpcEffect(
-            WS_METHODS.pullRequestsReviewerCandidates,
-            pullRequests.reviewerCandidates(input),
-            { "rpc.aggregate": "pullRequests" },
-          ),
-        [WS_METHODS.pullRequestsRequestReviewers]: (input) =>
-          observeRpcEffect(
-            WS_METHODS.pullRequestsRequestReviewers,
-            pullRequests.requestReviewers(input),
-            { "rpc.aggregate": "pullRequests" },
           ),
         [WS_METHODS.vcsListRefs]: (input) =>
           observeRpcEffect(WS_METHODS.vcsListRefs, gitWorkflow.listRefs(input), {
@@ -3514,6 +3608,70 @@ const makeCoreRpcLayer = (
                 }),
               ),
             ),
+            { "rpc.aggregate": "vcs" },
+          ),
+        [WS_METHODS.vcsListWorktreeSnapshots]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.vcsListWorktreeSnapshots,
+            gitWorkflow.listWorktreeSnapshots(input),
+            { "rpc.aggregate": "vcs" },
+          ),
+        [WS_METHODS.vcsRestoreWorktreeSnapshot]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.vcsRestoreWorktreeSnapshot,
+            gitWorkflow
+              .restoreWorktreeSnapshot(input)
+              .pipe(
+                Effect.tap((result) =>
+                  Effect.all(
+                    [refreshGitStatus(input.cwd), refreshGitStatus(result.worktree.path)],
+                    { concurrency: "unbounded" },
+                  ),
+                ),
+              ),
+            { "rpc.aggregate": "vcs" },
+          ),
+        [WS_METHODS.vcsDeleteWorktreeSnapshot]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.vcsDeleteWorktreeSnapshot,
+            gitWorkflow.deleteWorktreeSnapshot(input),
+            { "rpc.aggregate": "vcs" },
+          ),
+        [WS_METHODS.vcsHandoffCheckout]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.vcsHandoffCheckout,
+            Effect.gen(function* () {
+              const protectedPaths: string[] = [];
+              if (input.mode === "move") {
+                protectedPaths.push(input.cwd);
+              }
+              if (input.direction === "worktree-to-local") {
+                protectedPaths.push(input.projectCwd);
+              }
+              // Resolve repo checkout roots so subdirectory projects protect the full checkout.
+              const resolvedProtectedPaths = yield* Effect.forEach(protectedPaths, (candidate) =>
+                gitWorkflow.localStatus({ cwd: candidate }).pipe(
+                  Effect.map((status) => status.repositoryRoot ?? candidate),
+                  Effect.catch(() => Effect.succeed(candidate)),
+                ),
+              );
+              yield* ensureCheckoutHandoffSafe({
+                protectedPaths: [...protectedPaths, ...resolvedProtectedPaths],
+                readThreads: projectionSnapshotQuery
+                  .getShellSnapshot()
+                  .pipe(Effect.map((snapshot) => snapshot.threads)),
+              });
+              const result = yield* gitWorkflow.handoffCheckout(input);
+              yield* Effect.all(
+                [
+                  refreshGitStatus(input.cwd),
+                  refreshGitStatus(input.projectCwd),
+                  refreshGitStatus(result.targetPath),
+                ],
+                { concurrency: "unbounded" },
+              );
+              return result;
+            }),
             { "rpc.aggregate": "vcs" },
           ),
         [WS_METHODS.vcsCreateRef]: (input) =>
@@ -3719,7 +3877,32 @@ const makeCoreRpcLayer = (
                   // Subscribed before the snapshot is read, so a change
                   // landing in between follows it instead of being lost.
                   const settingsChanges = yield* serverSettings.subscribeChanges;
+                  const sourceControlAuthChanges = Option.isSome(sourceControlAuthEvents)
+                    ? yield* sourceControlAuthEvents.value.subscribeChanges
+                    : Stream.empty;
                   const snapshot = yield* loadServerConfig;
+                  const snapshotAuthRevision = snapshot.sourceControlAuthRevision ?? 0;
+                  const authConfigUpdates: Stream.Stream<ServerConfigStreamEvent> =
+                    sourceControlAuthChanges.pipe(
+                      Stream.filter((revision) => revision > snapshotAuthRevision),
+                      Stream.mapEffect(() =>
+                        invalidateSocketSourceControlProviderCache.pipe(
+                          Effect.andThen(loadServerConfig),
+                          Effect.map((config): ServerConfigStreamEvent => ({
+                            version: 1,
+                            type: "snapshot",
+                            config,
+                          })),
+                          Effect.catchCause((cause) =>
+                            Effect.logWarning(
+                              "couldn't send config snapshot after source control auth change",
+                              { cause: Cause.pretty(cause) },
+                            ).pipe(Effect.as(null)),
+                          ),
+                        ),
+                      ),
+                      Stream.filter((event): event is ServerConfigStreamEvent => event !== null),
+                    );
                   return Stream.concat(
                     Stream.make({
                       version: 1 as const,
@@ -3727,8 +3910,11 @@ const makeCoreRpcLayer = (
                       config: snapshot,
                     }),
                     Stream.merge(
-                      liveConfigUpdates,
-                      configSettingsUpdates(settingsChanges, snapshot.settings.computerName),
+                      Stream.merge(
+                        liveConfigUpdates,
+                        configSettingsUpdates(settingsChanges, snapshot.settings.computerName),
+                      ),
+                      authConfigUpdates,
                     ),
                   );
                 }),
@@ -4089,6 +4275,9 @@ export const websocketRpcRouteLayer = Layer.unwrap(
     const maintenance = yield* SourceControlToolMaintenance.SourceControlToolMaintenance;
     const providerMaintenance = yield* ProviderMaintenanceRunner.ProviderMaintenanceRunner;
     const githubSignIn = yield* GitHubAuth.GitHubAuth;
+    const gitlabSignIn = yield* GitLabAuth.GitLabAuth;
+    const sourceControlAuthEventsOption = yield* Effect.serviceOption(SourceControlAuthEvents);
+    const secretStoreOption = yield* Effect.serviceOption(ServerSecretStore);
     const problemReports = yield* ProblemReports.ProblemReports;
     const threadBootstrap = yield* ThreadBootstrap;
     const terminalManager = yield* TerminalManager;
@@ -4232,6 +4421,7 @@ export const websocketRpcRouteLayer = Layer.unwrap(
         const request = yield* HttpServerRequest.HttpServerRequest;
         const serverAuth = yield* ServerAuth;
         const sessions = yield* SessionCredentialService;
+        const serverSettings = yield* ServerSettingsService;
         const session = yield* serverAuth.authenticateWebSocketUpgrade(request);
         const viewerId = randomUUIDv4Sync();
         const devicePlace = sessionDevicePlace(session);
@@ -4254,29 +4444,51 @@ export const websocketRpcRouteLayer = Layer.unwrap(
                 ),
               ),
               Layer.provide(Layer.succeed(GitHubAuth.GitHubAuth, githubSignIn)),
+              Layer.provide(Layer.succeed(GitLabAuth.GitLabAuth, gitlabSignIn)),
+              Layer.provide(
+                Option.isSome(sourceControlAuthEventsOption)
+                  ? Layer.succeed(SourceControlAuthEvents, sourceControlAuthEventsOption.value)
+                  : Layer.empty,
+              ),
               Layer.provide(Layer.succeed(ProblemReports.ProblemReports, problemReports)),
               Layer.provide(Layer.succeed(ThreadBootstrap, threadBootstrap)),
               Layer.provideMerge(RpcSerialization.layerJson),
               Layer.provide(
-                SourceControlDiscoveryLayer.layer.pipe(
-                  Layer.provide(
-                    SourceControlProviderRegistry.layer.pipe(
-                      Layer.provide(
-                        Layer.mergeAll(
-                          AzureDevOpsCli.layer,
-                          BitbucketApi.layer,
-                          GitHubCli.layer,
-                          GitLabCli.layer,
+                (() => {
+                  const vcsLayer = Layer.mergeAll(
+                    GitVcsDriver.layer,
+                    VcsDriverRegistry.layer.pipe(Layer.provide(VcsProjectConfig.layer)),
+                  );
+                  const bitbucketLayer = Option.isSome(secretStoreOption)
+                    ? BitbucketApi.layer.pipe(
+                        Layer.provide(vcsLayer),
+                        Layer.provide(Layer.succeed(ServerSecretStore, secretStoreOption.value)),
+                      )
+                    : BitbucketApi.layer.pipe(Layer.provide(vcsLayer));
+                  const discoveryLayer = SourceControlDiscoveryLayer.layer.pipe(
+                    Layer.provide(
+                      SourceControlProviderRegistry.layer.pipe(
+                        Layer.provide(
+                          Layer.mergeAll(
+                            AzureDevOpsCli.layer,
+                            bitbucketLayer,
+                            GitHubCli.layer,
+                            GitLabCli.layer,
+                          ),
+                        ),
+                        Layer.provideMerge(GitVcsDriver.layer),
+                        Layer.provide(
+                          VcsDriverRegistry.layer.pipe(Layer.provide(VcsProjectConfig.layer)),
                         ),
                       ),
-                      Layer.provideMerge(GitVcsDriver.layer),
-                      Layer.provide(
-                        VcsDriverRegistry.layer.pipe(Layer.provide(VcsProjectConfig.layer)),
-                      ),
                     ),
-                  ),
-                  Layer.provide(VcsProcess.layer),
-                ),
+                    Layer.provide(VcsProcess.layer),
+                    Layer.provide(Layer.succeed(ServerSettingsService, serverSettings)),
+                  );
+                  return Layer.mergeAll(discoveryLayer, bitbucketLayer).pipe(
+                    Layer.provide(VcsProcess.layer),
+                  );
+                })(),
               ),
             ),
           ),

@@ -6,6 +6,7 @@ import {
   type PullRequestLookupEntry,
   type PullRequestLookupItem,
 } from "@threadlines/contracts";
+import { canonicalSourceControlHost } from "@threadlines/shared/sourceControl";
 import { queryOptions, useQueries, type UseQueryResult } from "@tanstack/react-query";
 import { useCallback } from "react";
 
@@ -22,6 +23,7 @@ import {
   PULL_REQUEST_COUNT_REFETCH_INTERVAL_MS,
   PULL_REQUEST_SETTLED_REFETCH_INTERVAL_MS,
   pullRequestQueryKeys,
+  supportsHostScopedPullRequests,
 } from "./pullRequestsReactQuery";
 
 /** What one lookup holds: the host's answer, or word that this host cannot be asked. */
@@ -101,6 +103,7 @@ interface PendingLookup {
 interface PendingLookupBatch {
   readonly environmentId: EnvironmentId;
   readonly projectId: ProjectId;
+  readonly host?: string | null;
   readonly repository: string;
   readonly lookups: PendingLookup[];
 }
@@ -116,17 +119,19 @@ let pendingLookupFlush: ReturnType<typeof setTimeout> | null = null;
  * Each pull request is its own query, so an answer keeps its identity however
  * the set of threads changes around it, and follows its own schedule. The
  * reads still travel together: whatever is asked for within the batch window
- * goes to the server as one request per repository, at most
+ * goes to the server as one request per host and repository, at most
  * {@link PULL_REQUEST_LOOKUP_LIMIT} at a time.
  */
 function requestPullRequestLookup(
   request: PullRequestLookupRequest,
 ): Promise<PullRequestLookupData> {
   return new Promise((resolve, reject) => {
-    const batchKey = `${request.environmentId}\u0000${request.projectId}\u0000${request.repository}`;
+    const hostKey = canonicalSourceControlHost(request.host) ?? "";
+    const batchKey = `${request.environmentId}\u0000${request.projectId}\u0000${hostKey}\u0000${request.repository}`;
     const batch = pendingLookupBatches.get(batchKey) ?? {
       environmentId: request.environmentId,
       projectId: request.projectId,
+      ...(request.host ? { host: request.host } : {}),
       repository: request.repository,
       lookups: [],
     };
@@ -159,9 +164,19 @@ async function sendPullRequestLookups(
   lookups: readonly PendingLookup[],
 ): Promise<void> {
   try {
+    const hostScoped = supportsHostScopedPullRequests(batch.environmentId);
+    const canonicalHost = canonicalSourceControlHost(batch.host);
+    const wireRepository =
+      !hostScoped && canonicalHost === "dev.azure.com"
+        ? (() => {
+            const parts = batch.repository.split("/").filter((part) => part.length > 0);
+            return parts.length === 3 ? parts[2]! : batch.repository;
+          })()
+        : batch.repository;
     const result = await ensureEnvironmentApi(batch.environmentId).pullRequests.lookup({
       projectId: batch.projectId,
-      repository: batch.repository,
+      ...(hostScoped && canonicalHost !== null ? { host: canonicalHost } : {}),
+      repository: wireRepository,
       items: lookups.map((lookup) => lookup.item),
     });
     if (!result.supported) {
@@ -197,6 +212,7 @@ export function pullRequestLookupQueryOptions(request: PullRequestLookupRequest)
       request.projectId,
       request.repository,
       request.item,
+      request.host,
     ),
     queryFn: () => requestPullRequestLookup(request),
     staleTime: (query) => lookupStaleTimeMs(request.item, query.state.data),
@@ -222,6 +238,7 @@ function sameLookupRequests(
         request.key === other.key &&
         request.environmentId === other.environmentId &&
         request.projectId === other.projectId &&
+        (request.host ?? null) === (other.host ?? null) &&
         request.repository === other.repository
       );
     })
@@ -257,7 +274,12 @@ export function usePullRequestLookups(
           pullRequest:
             data.pullRequest === null
               ? null
-              : threadPullRequestFromLookup(data.pullRequest, request.repository, observedAt),
+              : threadPullRequestFromLookup(
+                  data.pullRequest,
+                  request.repository,
+                  observedAt,
+                  request.host,
+                ),
           updatedAt: data.pullRequest === null ? null : Date.parse(data.pullRequest.updatedAt) || 0,
           answeredAt,
         });

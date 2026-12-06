@@ -530,7 +530,11 @@ export function EventAddressSection({ located }: { readonly located: LocatedTask
               </Button>
             }
           >
-            <p className="font-mono text-[11.5px] text-muted-foreground">{github.repository}</p>
+            <p className="font-mono text-[11.5px] text-muted-foreground">
+              {github.host && github.host !== "github.com"
+                ? `${github.host}/${github.repository}`
+                : github.repository}
+            </p>
           </AddressRow>
         ) : canConnect ? (
           <AddressRow
@@ -583,7 +587,7 @@ export function EventAddressSection({ located }: { readonly located: LocatedTask
                 type="button"
                 size="xs"
                 variant="outline"
-                onClick={() => openExternalUrl(githubNewHookUrl(github.repository))}
+                onClick={() => openExternalUrl(githubNewHookUrl(github.repository, github.host))}
               >
                 <ExternalLinkIcon aria-hidden="true" className="size-3" />
                 Open on GitHub

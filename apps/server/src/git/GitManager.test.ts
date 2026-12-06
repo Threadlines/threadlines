@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
@@ -407,6 +408,15 @@ function createTextGeneration(overrides: Partial<FakeGitTextGeneration> = {}): T
 function createGitHubCliWithFakeGh(scenario: FakeGhScenario = {}): {
   service: GitHubCliShape;
   ghCalls: string[];
+  createdPrRepositories: Array<string | undefined>;
+  createdPrInputs: Array<{
+    readonly title: string;
+    readonly body: string;
+    readonly draft: boolean;
+    readonly baseBranch: string;
+    readonly headSelector: string;
+  }>;
+  listedOpenPrRepositories: Array<string | undefined>;
 } {
   const prListQueue = [...(scenario.prListSequence ?? [])];
   const prListQueueByHeadSelector = new Map(
@@ -416,6 +426,15 @@ function createGitHubCliWithFakeGh(scenario: FakeGhScenario = {}): {
     ]),
   );
   const ghCalls: string[] = [];
+  const createdPrRepositories: Array<string | undefined> = [];
+  const createdPrInputs: Array<{
+    readonly title: string;
+    readonly body: string;
+    readonly draft: boolean;
+    readonly baseBranch: string;
+    readonly headSelector: string;
+  }> = [];
+  const listedOpenPrRepositories: Array<string | undefined> = [];
 
   const execute: GitHubCliShape["execute"] = (input) => {
     const args = [...input.args];
@@ -560,8 +579,9 @@ function createGitHubCliWithFakeGh(scenario: FakeGhScenario = {}): {
   return {
     service: {
       execute,
-      listOpenPullRequests: (input) =>
-        execute({
+      listOpenPullRequests: (input) => {
+        listedOpenPrRepositories.push(input.repository);
+        return execute({
           cwd: input.cwd,
           args: [
             "pr",
@@ -582,9 +602,21 @@ function createGitHubCliWithFakeGh(scenario: FakeGhScenario = {}): {
               .map((entry) => normalizeFakePullRequestSummary(entry))
               .filter((entry): entry is GitHubPullRequestSummary => entry !== null),
           ),
-        ),
-      createPullRequest: (input) =>
-        execute({
+        );
+      },
+      createPullRequest: (input) => {
+        createdPrRepositories.push(input.repository);
+        const bodyContent = fs.existsSync(input.bodyFile)
+          ? fs.readFileSync(input.bodyFile, "utf8")
+          : "";
+        createdPrInputs.push({
+          title: input.title,
+          body: bodyContent,
+          draft: input.draft === true,
+          baseBranch: input.baseBranch,
+          headSelector: input.headSelector,
+        });
+        return execute({
           cwd: input.cwd,
           args: [
             "pr",
@@ -597,8 +629,10 @@ function createGitHubCliWithFakeGh(scenario: FakeGhScenario = {}): {
             input.title,
             "--body-file",
             input.bodyFile,
+            ...(input.draft ? ["--draft"] : []),
           ],
-        }).pipe(Effect.asVoid),
+        }).pipe(Effect.asVoid);
+      },
       getDefaultBranch: (input) =>
         execute({
           cwd: input.cwd,
@@ -640,18 +674,16 @@ function createGitHubCliWithFakeGh(scenario: FakeGhScenario = {}): {
         }).pipe(Effect.asVoid),
     },
     ghCalls,
+    createdPrRepositories,
+    createdPrInputs,
+    listedOpenPrRepositories,
   };
 }
 
 function runStackedAction(
   manager: GitManagerShape,
-  input: {
-    cwd: string;
-    action: "commit" | "push" | "create_pr" | "commit_push" | "commit_push_pr";
+  input: Omit<Parameters<GitManagerShape["runStackedAction"]>[0], "actionId"> & {
     actionId?: string;
-    commitMessage?: string;
-    featureBranch?: boolean;
-    filePaths?: readonly string[];
   },
   options?: Parameters<GitManagerShape["runStackedAction"]>[1],
 ) {
@@ -701,7 +733,13 @@ function makeManager(input?: {
   /** Records every process the git driver starts. */
   startedProcesses?: Array<ReadonlyArray<string>>;
 }) {
-  const { service: gitHubCli, ghCalls } = createGitHubCliWithFakeGh(input?.ghScenario);
+  const {
+    service: gitHubCli,
+    ghCalls,
+    createdPrRepositories,
+    createdPrInputs,
+    listedOpenPrRepositories,
+  } = createGitHubCliWithFakeGh(input?.ghScenario);
   const textGeneration = createTextGeneration(input?.textGeneration);
   const ServerConfigLayer = ServerConfig.layerTest(process.cwd(), {
     prefix: "t3-git-manager-test-",
@@ -758,7 +796,13 @@ function makeManager(input?: {
 
   return makeGitManager().pipe(
     Effect.provide(managerLayer),
-    Effect.map((manager) => ({ manager, ghCalls })),
+    Effect.map((manager) => ({
+      manager,
+      ghCalls,
+      createdPrRepositories,
+      createdPrInputs,
+      listedOpenPrRepositories,
+    })),
   );
 }
 
@@ -2008,6 +2052,27 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
         Effect.map((r) => r.stdout.trim()),
       );
       expect(mergeBase).toBe(mainSha);
+    }),
+  );
+
+  it.effect("featureBranch applies configured sourceControlBranchPrefix", () =>
+    Effect.gen(function* () {
+      const repoDir = yield* makeTempDir("threadlines-git-manager-");
+      yield* initRepo(repoDir);
+      fs.writeFileSync(path.join(repoDir, "README.md"), "hello\nprefixed-feature\n");
+
+      const { manager } = yield* makeManager({
+        settings: { sourceControlBranchPrefix: "will/" },
+      });
+      const result = yield* runStackedAction(manager, {
+        cwd: repoDir,
+        action: "commit",
+        featureBranch: true,
+        commitMessage: "feat: custom summary line",
+      });
+
+      expect(result.branch.status).toBe("created");
+      expect(result.branch.name).toBe("will/feat-custom-summary-line");
     }),
   );
 
@@ -3282,6 +3347,51 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
     }),
   );
 
+  it.effect("does not copy .worktreeinclude secrets into PR worktrees", () =>
+    Effect.gen(function* () {
+      const repoDir = yield* makeTempDir("threadlines-git-manager-");
+      yield* initRepo(repoDir);
+      fs.writeFileSync(path.join(repoDir, ".gitignore"), ".env\n");
+      fs.writeFileSync(path.join(repoDir, ".worktreeinclude"), ".env\n");
+      yield* runGit(repoDir, ["add", ".gitignore", ".worktreeinclude"]);
+      yield* runGit(repoDir, ["commit", "-m", "Add worktreeinclude"]);
+      fs.writeFileSync(path.join(repoDir, ".env"), "SECRET_TOKEN=keep-out\n");
+
+      const remoteDir = yield* createBareRemote();
+      yield* runGit(repoDir, ["remote", "add", "origin", remoteDir]);
+      yield* runGit(repoDir, ["push", "-u", "origin", "main"]);
+      yield* runGit(repoDir, ["checkout", "-b", "feature/untrusted-pr"]);
+      fs.writeFileSync(path.join(repoDir, "pr.txt"), "pr change\n");
+      yield* runGit(repoDir, ["add", "pr.txt"]);
+      yield* runGit(repoDir, ["commit", "-m", "Untrusted PR"]);
+      yield* runGit(repoDir, ["push", "-u", "origin", "feature/untrusted-pr"]);
+      yield* runGit(repoDir, ["push", "origin", "HEAD:refs/pull/188/head"]);
+      yield* runGit(repoDir, ["checkout", "main"]);
+
+      const { manager } = yield* makeManager({
+        ghScenario: {
+          pullRequest: {
+            number: 188,
+            title: "Untrusted PR",
+            url: "https://github.com/pingdotgg/codething-mvp/pull/188",
+            baseRefName: "main",
+            headRefName: "feature/untrusted-pr",
+            state: "open",
+          },
+        },
+      });
+
+      const result = yield* preparePullRequestThread(manager, {
+        cwd: repoDir,
+        reference: "188",
+        mode: "worktree",
+      });
+
+      expect(result.worktreePath).not.toBeNull();
+      expect(fs.existsSync(path.join(result.worktreePath!, ".env"))).toBe(false);
+    }),
+  );
+
   it.effect("preserves fork upstream tracking when preparing a worktree PR thread", () =>
     Effect.gen(function* () {
       const repoDir = yield* makeTempDir("threadlines-git-manager-");
@@ -3946,5 +4056,860 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
         }),
       ]);
     }),
+  );
+
+  it.effect(
+    "preserves unrelated staged files when committing selected filePaths via runStackedAction",
+    () =>
+      Effect.gen(function* () {
+        const repoDir = yield* makeTempDir("threadlines-git-manager-");
+        yield* initRepo(repoDir);
+        fs.writeFileSync(path.join(repoDir, "staged.txt"), "already staged\n");
+        yield* runGit(repoDir, ["add", "staged.txt"]);
+        fs.writeFileSync(path.join(repoDir, "selected.txt"), "selected\n");
+
+        const { manager } = yield* makeManager();
+        const result = yield* runStackedAction(manager, {
+          cwd: repoDir,
+          action: "commit",
+          filePaths: ["selected.txt"],
+        });
+
+        expect(result.commit.status).toBe("created");
+        const committed = yield* runGit(repoDir, [
+          "diff-tree",
+          "--no-commit-id",
+          "--name-only",
+          "-r",
+          "HEAD",
+        ]).pipe(Effect.map((r) => r.stdout.trim()));
+        expect(committed).toBe("selected.txt");
+        const statusStdout = yield* runGit(repoDir, ["status", "--porcelain"]).pipe(
+          Effect.map((r) => r.stdout.trim()),
+        );
+        expect(statusStdout).toBe("A  staged.txt");
+      }),
+  );
+
+  it.effect(
+    "creates a feature branch, inherits branch pushRemote, and pushes clean commits from the default branch",
+    () =>
+      Effect.gen(function* () {
+        const repoDir = yield* makeTempDir("threadlines-git-manager-");
+        yield* initRepo(repoDir);
+        const remoteDir = yield* createBareRemote();
+        const forkDir = yield* createBareRemote();
+        yield* runGit(repoDir, ["remote", "add", "origin", remoteDir]);
+        yield* runGit(repoDir, ["remote", "add", "fork", forkDir]);
+        yield* runGit(repoDir, ["push", "-u", "origin", "main"]);
+        yield* runGit(repoDir, ["config", "branch.main.pushRemote", "fork"]);
+        fs.writeFileSync(path.join(repoDir, "committed.txt"), "local commit on main\n");
+        yield* runGit(repoDir, ["add", "committed.txt"]);
+        yield* runGit(repoDir, ["commit", "-m", "Add default branch recovery"]);
+
+        const { manager } = yield* makeManager();
+        const result = yield* runStackedAction(manager, {
+          cwd: repoDir,
+          action: "push",
+          featureBranch: true,
+        });
+
+        expect(result.branch.status).toBe("created");
+        expect(result.branch.name).toBe("feature/add-default-branch-recovery");
+        expect(result.commit.status).toBe("skipped_not_requested");
+        expect(result.push.status).toBe("pushed");
+        expect(result.push.branch).toBe("feature/add-default-branch-recovery");
+        expect(result.push.upstreamBranch).toBe("fork/feature/add-default-branch-recovery");
+        const currentBranch = yield* runGit(repoDir, ["branch", "--show-current"]).pipe(
+          Effect.map((r) => r.stdout.trim()),
+        );
+        expect(currentBranch).toBe("feature/add-default-branch-recovery");
+      }),
+  );
+
+  it.effect(
+    "pushes to pushRemote and opens a cross-repo PR against the pull upstream repository and remote-only base ref",
+    () =>
+      Effect.gen(function* () {
+        const repoDir = yield* makeTempDir("threadlines-git-manager-");
+        yield* initRepo(repoDir);
+        const upstreamDir = yield* createBareRemote();
+        const forkDir = yield* createBareRemote();
+        // `origin` is the contributor's fork; `upstream` is the central repository.
+        yield* runGit(repoDir, ["remote", "add", "origin", forkDir]);
+        yield* runGit(repoDir, ["remote", "add", "upstream", upstreamDir]);
+        yield* runGit(repoDir, ["checkout", "-b", "release-2"]);
+        yield* runGit(repoDir, ["push", "-u", "upstream", "release-2"]);
+        yield* runGit(repoDir, ["config", "remote.pushDefault", "origin"]);
+        yield* runGit(repoDir, [
+          "checkout",
+          "-b",
+          "feature/triangular-pr",
+          "--track",
+          "upstream/release-2",
+        ]);
+        // Delete the local `release-2` branch so only `refs/remotes/upstream/release-2` exists.
+        yield* runGit(repoDir, ["branch", "-D", "release-2"]);
+        yield* configureVisibleRemoteUrlWithLocalRewrite(
+          repoDir,
+          "upstream",
+          "git@github.com:pingdotgg/codething-mvp.git",
+          upstreamDir,
+        );
+        yield* configureVisibleRemoteUrlWithLocalRewrite(
+          repoDir,
+          "origin",
+          "git@github.com:contributor/codething-mvp.git",
+          forkDir,
+        );
+        fs.writeFileSync(path.join(repoDir, "tri.txt"), "triangular pr\n");
+
+        const { manager, ghCalls, createdPrRepositories, listedOpenPrRepositories } =
+          yield* makeManager({
+            ghScenario: {
+              prListSequenceByHeadSelector: {
+                "contributor:feature/triangular-pr": [
+                  // @effect-diagnostics-next-line preferSchemaOverJson:off
+                  JSON.stringify([]),
+                  // @effect-diagnostics-next-line preferSchemaOverJson:off
+                  JSON.stringify([
+                    {
+                      number: 512,
+                      title: "Triangular PR",
+                      url: "https://github.com/pingdotgg/codething-mvp/pull/512",
+                      baseRefName: "release-2",
+                      headRefName: "feature/triangular-pr",
+                      state: "OPEN",
+                      isCrossRepository: true,
+                      headRepository: {
+                        nameWithOwner: "contributor/codething-mvp",
+                      },
+                      headRepositoryOwner: {
+                        login: "contributor",
+                      },
+                    },
+                  ]),
+                ],
+              },
+            },
+          });
+
+        const result = yield* runStackedAction(manager, {
+          cwd: repoDir,
+          action: "commit_push_pr",
+        });
+
+        expect(result.commit.status).toBe("created");
+        expect(result.push.status).toBe("pushed");
+        expect(result.push.upstreamBranch).toBe("origin/feature/triangular-pr");
+        expect(result.pr.status).toBe("created");
+        expect(result.pr.baseBranch).toBe("release-2");
+        expect(createdPrRepositories).toEqual(["pingdotgg/codething-mvp"]);
+        expect(listedOpenPrRepositories.length).toBeGreaterThan(0);
+        expect(listedOpenPrRepositories.every((repo) => repo === "pingdotgg/codething-mvp")).toBe(
+          true,
+        );
+        expect(
+          ghCalls.some(
+            (call) =>
+              call.startsWith("pr create ") &&
+              call.includes("--base release-2") &&
+              call.includes("--head contributor:feature/triangular-pr"),
+          ),
+        ).toBe(true);
+        const pullUpstream = yield* runGit(repoDir, [
+          "rev-parse",
+          "--abbrev-ref",
+          "--symbolic-full-name",
+          "@{upstream}",
+        ]).pipe(Effect.map((r) => r.stdout.trim()));
+        expect(pullUpstream).toBe("upstream/release-2");
+      }),
+    20_000,
+  );
+
+  it.effect(
+    "preparePullRequestDraft lists templates and generatePullRequestDraft diffs against origin/main on default-branch recovery",
+    () =>
+      Effect.gen(function* () {
+        const repoDir = yield* makeTempDir("threadlines-git-manager-");
+        yield* initRepo(repoDir);
+        const remoteDir = yield* createBareRemote();
+        yield* runGit(repoDir, ["remote", "add", "origin", remoteDir]);
+        fs.mkdirSync(path.join(repoDir, ".github", "PULL_REQUEST_TEMPLATE"), { recursive: true });
+        fs.writeFileSync(
+          path.join(repoDir, ".github", "PULL_REQUEST_TEMPLATE", "bug.md"),
+          "## Bug Summary\n",
+        );
+        fs.writeFileSync(
+          path.join(repoDir, ".github", "PULL_REQUEST_TEMPLATE", "feature.md"),
+          "## Feature Summary\n",
+        );
+        yield* runGit(repoDir, ["add", "."]);
+        yield* runGit(repoDir, ["commit", "-m", "Add PR templates"]);
+        yield* runGit(repoDir, ["push", "-u", "origin", "main"]);
+        yield* configureVisibleRemoteUrlWithLocalRewrite(
+          repoDir,
+          "origin",
+          "git@github.com:pingdotgg/codething-mvp.git",
+          remoteDir,
+        );
+        // Commit locally on default branch `main` ahead of `origin/main`.
+        fs.writeFileSync(path.join(repoDir, "feature.txt"), "new local work\n");
+        yield* runGit(repoDir, ["add", "feature.txt"]);
+        yield* runGit(repoDir, ["commit", "-m", "Add local work on main"]);
+
+        const receivedPrInputs: Array<{
+          readonly diffSummary: string;
+          readonly prTemplate?: string | undefined;
+        }> = [];
+        const { manager } = yield* makeManager({
+          ghScenario: {
+            prListSequence: [
+              // @effect-diagnostics-next-line preferSchemaOverJson:off
+              JSON.stringify([]),
+            ],
+          },
+          textGeneration: {
+            generatePrContent: (input) => {
+              receivedPrInputs.push({
+                diffSummary: input.diffSummary,
+                prTemplate: input.prTemplate,
+              });
+              return Effect.succeed({
+                title: "Generated PR title",
+                body: input.prTemplate ? `${input.prTemplate}\nFilled in` : "Plain generated body",
+              });
+            },
+          },
+        });
+
+        const prepared = yield* manager.preparePullRequestDraft({
+          cwd: repoDir,
+          featureBranch: true,
+        });
+        expect(prepared.baseBranch).toBe("main");
+        expect(prepared.expectedBranch).toBe("main");
+        expect(prepared.expectedHeadSha).toBeTruthy();
+        expect(prepared.headBranch).not.toBe("main");
+        expect(prepared.needsPush).toBe(true);
+        expect(prepared.existingPr).toBeNull();
+        expect(prepared.templates.map((entry) => entry.path)).toEqual([
+          ".github/PULL_REQUEST_TEMPLATE/bug.md",
+          ".github/PULL_REQUEST_TEMPLATE/feature.md",
+        ]);
+        expect(prepared.defaultTemplatePath).toBeNull();
+
+        // Checkout must not have moved yet.
+        const currentBranch = yield* runGit(repoDir, ["branch", "--show-current"]).pipe(
+          Effect.map((r) => r.stdout.trim()),
+        );
+        expect(currentBranch).toBe("main");
+
+        // Generating with a selected template uses origin/main..HEAD (non-empty diff).
+        const generatedWithTemplate = yield* manager.generatePullRequestDraft({
+          cwd: repoDir,
+          featureBranch: true,
+          templatePath: ".github/PULL_REQUEST_TEMPLATE/feature.md",
+          expectedBranch: prepared.expectedBranch!,
+          expectedHeadSha: prepared.expectedHeadSha!,
+        });
+        expect(generatedWithTemplate.body).toContain("## Feature Summary");
+        expect(receivedPrInputs[0]?.diffSummary).toContain("feature.txt");
+        expect(receivedPrInputs[0]?.prTemplate).toBe("## Feature Summary\n");
+
+        // Passing templatePath: null generates without any template.
+        const generatedNoTemplate = yield* manager.generatePullRequestDraft({
+          cwd: repoDir,
+          featureBranch: true,
+          templatePath: null,
+          expectedBranch: prepared.expectedBranch!,
+          expectedHeadSha: prepared.expectedHeadSha!,
+        });
+        expect(generatedNoTemplate.body).toBe("Plain generated body");
+        expect(receivedPrInputs[1]?.prTemplate).toBeUndefined();
+      }),
+    20_000,
+  );
+
+  it.effect(
+    "runStackedAction(create_pr) honors custom prTitle, empty prBody, and prDraft without calling AI generation",
+    () =>
+      Effect.gen(function* () {
+        const repoDir = yield* makeTempDir("threadlines-git-manager-");
+        yield* initRepo(repoDir);
+        const remoteDir = yield* createBareRemote();
+        yield* runGit(repoDir, ["remote", "add", "origin", remoteDir]);
+        yield* runGit(repoDir, ["push", "-u", "origin", "main"]);
+        yield* runGit(repoDir, ["checkout", "-b", "feature/custom-draft"]);
+        fs.writeFileSync(path.join(repoDir, "draft.txt"), "draft change\n");
+        yield* runGit(repoDir, ["add", "draft.txt"]);
+        yield* runGit(repoDir, ["commit", "-m", "Add draft change"]);
+        yield* runGit(repoDir, ["push", "-u", "origin", "feature/custom-draft"]);
+        const headSha = yield* runGit(repoDir, ["rev-parse", "HEAD"]).pipe(
+          Effect.map((r) => r.stdout.trim()),
+        );
+
+        let aiCalls = 0;
+        const { manager, createdPrInputs } = yield* makeManager({
+          ghScenario: {
+            prListSequence: [
+              // @effect-diagnostics-next-line preferSchemaOverJson:off
+              JSON.stringify([]),
+              // @effect-diagnostics-next-line preferSchemaOverJson:off
+              JSON.stringify([
+                {
+                  number: 77,
+                  title: "My edited PR title",
+                  url: "https://github.com/pingdotgg/codething-mvp/pull/77",
+                  baseRefName: "main",
+                  headRefName: "feature/custom-draft",
+                  state: "OPEN",
+                },
+              ]),
+            ],
+          },
+          textGeneration: {
+            generatePrContent: () => {
+              aiCalls += 1;
+              return Effect.succeed({ title: "AI title", body: "AI body" });
+            },
+          },
+        });
+
+        const result = yield* runStackedAction(manager, {
+          cwd: repoDir,
+          action: "create_pr",
+          prTitle: "My edited PR title",
+          prBody: "",
+          prDraft: true,
+          expectedBranch: "feature/custom-draft",
+          expectedHeadSha: headSha,
+        });
+
+        expect(result.pr.status).toBe("created");
+        expect(aiCalls).toBe(0);
+        expect(createdPrInputs).toEqual([
+          expect.objectContaining({
+            title: "My edited PR title",
+            body: "",
+            draft: true,
+          }),
+        ]);
+      }),
+    20_000,
+  );
+
+  it.effect(
+    "runStackedAction(create_pr) aborts before creating a branch or pushing when expectedHeadSha is stale",
+    () =>
+      Effect.gen(function* () {
+        const repoDir = yield* makeTempDir("threadlines-git-manager-");
+        yield* initRepo(repoDir);
+        const remoteDir = yield* createBareRemote();
+        yield* runGit(repoDir, ["remote", "add", "origin", remoteDir]);
+        yield* runGit(repoDir, ["push", "-u", "origin", "main"]);
+        fs.writeFileSync(path.join(repoDir, "first.txt"), "first\n");
+        yield* runGit(repoDir, ["add", "first.txt"]);
+        yield* runGit(repoDir, ["commit", "-m", "First local commit"]);
+        const staleSha = yield* runGit(repoDir, ["rev-parse", "HEAD"]).pipe(
+          Effect.map((r) => r.stdout.trim()),
+        );
+        // A second commit lands while the preview dialog was open.
+        fs.writeFileSync(path.join(repoDir, "second.txt"), "second\n");
+        yield* runGit(repoDir, ["add", "second.txt"]);
+        yield* runGit(repoDir, ["commit", "-m", "Second local commit"]);
+
+        const { manager, ghCalls } = yield* makeManager();
+        const error = yield* runStackedAction(manager, {
+          cwd: repoDir,
+          action: "create_pr",
+          featureBranch: true,
+          prTitle: "Stale preview",
+          prBody: "Keep my edits",
+          expectedBranch: "main",
+          expectedHeadSha: staleSha,
+        }).pipe(Effect.flip);
+
+        expect(error.message).toContain("changed");
+        expect(ghCalls).toEqual([]);
+        const currentBranch = yield* runGit(repoDir, ["branch", "--show-current"]).pipe(
+          Effect.map((r) => r.stdout.trim()),
+        );
+        expect(currentBranch).toBe("main");
+      }),
+    20_000,
+  );
+
+  it.effect(
+    "preserves configured gh-merge-base across feature-branch creation and rejects a branch switch right before push",
+    () =>
+      Effect.gen(function* () {
+        const repoDir = yield* makeTempDir("threadlines-git-manager-");
+        yield* initRepo(repoDir);
+        const remoteDir = yield* createBareRemote();
+        yield* runGit(repoDir, ["remote", "add", "origin", remoteDir]);
+        yield* runGit(repoDir, ["push", "-u", "origin", "main"]);
+        yield* runGit(repoDir, ["branch", "release"]);
+        yield* runGit(repoDir, ["push", "-u", "origin", "release"]);
+        yield* runGit(repoDir, ["config", "branch.main.gh-merge-base", "release"]);
+        yield* runGit(repoDir, ["checkout", "-b", "other-branch"]);
+        yield* runGit(repoDir, ["checkout", "main"]);
+        fs.writeFileSync(path.join(repoDir, "release-fix.txt"), "fix for release\n");
+        yield* runGit(repoDir, ["add", "release-fix.txt"]);
+        yield* runGit(repoDir, ["commit", "-m", "Fix release issue"]);
+        const headSha = yield* runGit(repoDir, ["rev-parse", "HEAD"]).pipe(
+          Effect.map((r) => r.stdout.trim()),
+        );
+
+        const { manager, createdPrInputs } = yield* makeManager({
+          ghScenario: {
+            prListSequence: [
+              // @effect-diagnostics-next-line preferSchemaOverJson:off
+              JSON.stringify([]),
+              // @effect-diagnostics-next-line preferSchemaOverJson:off
+              JSON.stringify([]),
+            ],
+          },
+        });
+
+        // 1) Preview from `main` sees `release` as base.
+        const prepared = yield* manager.preparePullRequestDraft({
+          cwd: repoDir,
+          featureBranch: true,
+        });
+        expect(prepared.baseBranch).toBe("release");
+
+        // 2) Switching checkout right as the push phase starts aborts before pushing.
+        const switchError = yield* runStackedAction(
+          manager,
+          {
+            cwd: repoDir,
+            action: "create_pr",
+            prTitle: "Switch race",
+            prBody: "",
+            expectedBranch: "main",
+            expectedHeadSha: headSha,
+          },
+          {
+            progressReporter: {
+              publish: (event) =>
+                event.kind === "phase_started" && event.phase === "push"
+                  ? Effect.sync(() => {
+                      runGitSyncForFakeGh(repoDir, ["checkout", "other-branch"]);
+                    })
+                  : Effect.void,
+            },
+          },
+        ).pipe(Effect.flip);
+        expect(switchError.message).toContain("switched from 'main' to 'other-branch'");
+        expect(createdPrInputs).toEqual([]);
+        const remoteOtherBranch = yield* runGit(remoteDir, [
+          "rev-parse",
+          "--verify",
+          "--quiet",
+          "refs/heads/other-branch",
+        ]).pipe(Effect.flip);
+        expect(remoteOtherBranch).toBeTruthy();
+
+        // 3) Returning to `main` and submitting with featureBranch: true keeps `release` as base.
+        yield* runGit(repoDir, ["checkout", "main"]);
+        const created = yield* runStackedAction(manager, {
+          cwd: repoDir,
+          action: "create_pr",
+          featureBranch: true,
+          prTitle: "Release fix",
+          prBody: "Targets release",
+          expectedBranch: "main",
+          expectedHeadSha: headSha,
+        });
+        expect(created.pr.status).toBe("created");
+        expect(createdPrInputs[0]?.baseBranch).toBe("release");
+      }),
+    20_000,
+  );
+
+  it.effect(
+    "attaches commitHookFailed on silent failing pre-commit hooks and allows one-off noVerify retry on regular and selected-file commits",
+    () =>
+      Effect.gen(function* () {
+        if (process.platform === "win32") {
+          return;
+        }
+        const repoDir = yield* makeTempDir("threadlines-git-manager-hooks-");
+        yield* initRepo(repoDir);
+        const headSha = yield* runGit(repoDir, ["rev-parse", "HEAD"]).pipe(
+          Effect.map((r) => r.stdout.trim()),
+        );
+
+        const preCommitPath = path.join(repoDir, ".git", "hooks", "pre-commit");
+        fs.writeFileSync(preCommitPath, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+        fs.writeFileSync(path.join(repoDir, "a.txt"), "change-a\n");
+        fs.writeFileSync(path.join(repoDir, "b.txt"), "change-b\n");
+
+        const { manager } = yield* makeManager({
+          textGeneration: {
+            generateCommitMessage: () =>
+              Effect.succeed({
+                subject: "feat: silent hook test",
+                body: "",
+              }),
+          },
+        });
+
+        // No progressReporter attached: Trace2 monitor still captures the silent pre-commit failure.
+        const failed = yield* runStackedAction(manager, {
+          cwd: repoDir,
+          action: "commit",
+        }).pipe(Effect.flip);
+        expect(failed._tag).toBe("GitCommandError");
+        let capturedTreeSha: string | undefined;
+        if (failed._tag === "GitCommandError") {
+          capturedTreeSha = failed.commitHookFailed?.expectedTreeSha;
+          expect(capturedTreeSha).toMatch(/^[0-9a-f]{40}$/u);
+          expect(failed.commitHookFailed).toEqual({
+            hookName: "pre-commit",
+            branch: "main",
+            headSha,
+            expectedTreeSha: capturedTreeSha,
+            commitMessage: "feat: silent hook test",
+          });
+        }
+
+        // Adding an extra file while the recovery dialog is open causes expectedTreeSha verification to reject.
+        fs.writeFileSync(path.join(repoDir, "unreviewed.txt"), "extra\n");
+        const changedTreeError = yield* runStackedAction(manager, {
+          cwd: repoDir,
+          action: "commit",
+          commitMessage: "feat: silent hook test",
+          noVerify: true,
+          expectedBranch: "main",
+          expectedHeadSha: headSha,
+          ...(capturedTreeSha !== undefined ? { expectedTreeSha: capturedTreeSha } : {}),
+        }).pipe(Effect.flip);
+        expect(changedTreeError.message).toContain("changed since the commit hook failed");
+        fs.unlinkSync(path.join(repoDir, "unreviewed.txt"));
+
+        // Retrying a selected-file commit with noVerify: true commits only a.txt cleanly.
+        const selectedResult = yield* runStackedAction(manager, {
+          cwd: repoDir,
+          action: "commit",
+          filePaths: ["a.txt"],
+          commitMessage: "feat: commit a without hooks",
+          noVerify: true,
+          expectedBranch: "main",
+          expectedHeadSha: headSha,
+        });
+        expect(selectedResult.commit.status).toBe("created");
+        const remainingStatus = yield* runGit(repoDir, ["status", "--porcelain"]).pipe(
+          Effect.map((r) => r.stdout),
+        );
+        expect(remainingStatus).toContain("?? b.txt");
+
+        // Detached HEAD failure records branch: null and refuses retry if switched to a named branch.
+        const currentSha = yield* runGit(repoDir, ["rev-parse", "HEAD"]).pipe(
+          Effect.map((r) => r.stdout.trim()),
+        );
+        yield* runGit(repoDir, ["checkout", "--detach", currentSha]);
+        const detachedFail = yield* runStackedAction(manager, {
+          cwd: repoDir,
+          action: "commit",
+          commitMessage: "detached commit",
+        }).pipe(Effect.flip);
+        expect(detachedFail._tag).toBe("GitCommandError");
+        if (detachedFail._tag === "GitCommandError") {
+          expect(detachedFail.commitHookFailed?.branch).toBeNull();
+        }
+        yield* runGit(repoDir, ["checkout", "main"]);
+        const branchMismatch = yield* runStackedAction(manager, {
+          cwd: repoDir,
+          action: "commit",
+          commitMessage: "detached commit",
+          noVerify: true,
+          expectedBranch: null,
+        }).pipe(Effect.flip);
+        expect(branchMismatch.message).toContain("detached HEAD");
+
+        // prepare-commit-msg is NOT bypassed by --no-verify, so it must not attach commitHookFailed.
+        fs.unlinkSync(preCommitPath);
+        const prepareHookPath = path.join(repoDir, ".git", "hooks", "prepare-commit-msg");
+        fs.writeFileSync(prepareHookPath, "#!/bin/sh\necho 'prepare failed' >&2\nexit 1\n", {
+          mode: 0o755,
+        });
+        const prepareFail = yield* runStackedAction(manager, {
+          cwd: repoDir,
+          action: "commit",
+          commitMessage: "should not offer no-verify",
+        }).pipe(Effect.flip);
+        expect(prepareFail._tag).toBe("GitCommandError");
+        if (prepareFail._tag === "GitCommandError") {
+          expect(prepareFail.commitHookFailed).toBeUndefined();
+        }
+      }),
+    20_000,
+  );
+
+  it.effect(
+    "attaches pushRejected for diverged non-default branches, enforces exact lease/local SHA/destination/default-branch safety, and supports inspectForcePush",
+    () =>
+      Effect.gen(function* () {
+        const readRev = (cwd: string, ref: string) =>
+          runGit(cwd, ["rev-parse", ref]).pipe(Effect.map((r) => r.stdout.trim()));
+
+        const repoDir = yield* makeTempDir("threadlines-git-manager-force-");
+        yield* initRepo(repoDir);
+        const remoteDir = yield* makeTempDir("threadlines-git-manager-remote-");
+        yield* runGit(remoteDir, ["init", "--bare", "--initial-branch=main"]);
+        yield* runGit(repoDir, ["remote", "add", "origin", remoteDir]);
+        yield* runGit(repoDir, ["push", "-u", "origin", "main"]);
+
+        // Create and push feature branch, then rewrite history locally so remote diverges.
+        yield* runGit(repoDir, ["checkout", "-b", "feature/rewrite"]);
+        fs.writeFileSync(path.join(repoDir, "feat.txt"), "v1\n");
+        yield* runGit(repoDir, ["add", "feat.txt"]);
+        yield* runGit(repoDir, ["commit", "-m", "feat: v1"]);
+        yield* runGit(repoDir, ["push", "-u", "origin", "feature/rewrite"]);
+        const remoteTipSha = yield* readRev(remoteDir, "refs/heads/feature/rewrite");
+
+        fs.writeFileSync(path.join(repoDir, "feat.txt"), "v2\n");
+        yield* runGit(repoDir, ["add", "feat.txt"]);
+        yield* runGit(repoDir, ["commit", "--amend", "-m", "feat: v2 amended"]);
+        const amendedLocalSha = yield* readRev(repoDir, "HEAD");
+
+        const { manager } = yield* makeManager();
+
+        // 1) Normal push fails and attaches structured pushRejected metadata with pushEndpointHash.
+        const rejected = yield* runStackedAction(manager, {
+          cwd: repoDir,
+          action: "push",
+        }).pipe(Effect.flip);
+        expect(rejected._tag).toBe("GitCommandError");
+        let originEndpointHash = "";
+        if (rejected._tag === "GitCommandError") {
+          originEndpointHash = rejected.pushRejected?.pushEndpointHash ?? "";
+          expect(originEndpointHash).toMatch(/^[0-9a-f]{64}$/u);
+          expect(rejected.pushRejected).toEqual({
+            branch: "feature/rewrite",
+            remoteName: "origin",
+            remoteBranch: "feature/rewrite",
+            remoteRef: "refs/heads/feature/rewrite",
+            remoteDisplayRef: "origin/feature/rewrite",
+            pushEndpointHash: originEndpointHash,
+            remoteHeadSha: remoteTipSha,
+            localHeadSha: amendedLocalSha,
+          });
+        }
+
+        // 2) inspectForcePush returns eligible with the exact same verified target.
+        const inspected = yield* manager.inspectForcePush({ cwd: repoDir });
+        expect(inspected).toEqual({
+          status: "eligible",
+          target: {
+            branch: "feature/rewrite",
+            remoteName: "origin",
+            remoteBranch: "feature/rewrite",
+            remoteRef: "refs/heads/feature/rewrite",
+            remoteDisplayRef: "origin/feature/rewrite",
+            pushEndpointHash: originEndpointHash,
+            remoteHeadSha: remoteTipSha,
+            localHeadSha: amendedLocalSha,
+          },
+        });
+
+        // 2b) A strictly behind branch (local ancestor of remote) is rejected by inspectForcePush.
+        const behindRepoDir = yield* makeTempDir("threadlines-git-manager-behind-");
+        yield* runGit(behindRepoDir, ["clone", remoteDir, "."]);
+        yield* runGit(behindRepoDir, ["checkout", "feature/rewrite"]);
+        yield* runGit(behindRepoDir, ["reset", "--hard", "HEAD~1"]);
+        const behindInspected = yield* manager.inspectForcePush({ cwd: behindRepoDir });
+        expect(behindInspected.status).toBe("ineligible");
+        if (behindInspected.status === "ineligible") {
+          expect(behindInspected.reason).toContain("behind");
+        }
+
+        // 3) Refuses forceWithLease when action includes a commit or featureBranch.
+        const invalidCommitForce = yield* runStackedAction(manager, {
+          cwd: repoDir,
+          action: "commit_push",
+          forceWithLease: {
+            remoteName: "origin",
+            remoteRef: "refs/heads/feature/rewrite",
+            expectedPushEndpointHash: originEndpointHash,
+            expectedRemoteSha: remoteTipSha,
+            expectedLocalSha: amendedLocalSha,
+          },
+        }).pipe(Effect.flip);
+        expect(invalidCommitForce.message).toContain("Force-with-lease push is only allowed");
+
+        // 4) Refuses if destination ref or push endpoint URL changed since confirmation.
+        const mismatchedDest = yield* runStackedAction(manager, {
+          cwd: repoDir,
+          action: "push",
+          forceWithLease: {
+            remoteName: "origin",
+            remoteRef: "refs/heads/other-branch",
+            expectedPushEndpointHash: originEndpointHash,
+            expectedRemoteSha: remoteTipSha,
+            expectedLocalSha: amendedLocalSha,
+          },
+        }).pipe(Effect.flip);
+        expect(mismatchedDest.message).toContain("Push destination changed");
+
+        const mismatchedEndpoint = yield* runStackedAction(manager, {
+          cwd: repoDir,
+          action: "push",
+          forceWithLease: {
+            remoteName: "origin",
+            remoteRef: "refs/heads/feature/rewrite",
+            expectedPushEndpointHash: "f".repeat(64),
+            expectedRemoteSha: remoteTipSha,
+            expectedLocalSha: amendedLocalSha,
+          },
+        }).pipe(Effect.flip);
+        expect(mismatchedEndpoint.message).toContain("Push endpoint URL");
+
+        // 5) Aborts safely when the remote tip moved concurrently (stale lease).
+        const staleLease = yield* runStackedAction(manager, {
+          cwd: repoDir,
+          action: "push",
+          expectedBranch: "feature/rewrite",
+          expectedHeadSha: amendedLocalSha,
+          forceWithLease: {
+            remoteName: "origin",
+            remoteRef: "refs/heads/feature/rewrite",
+            expectedPushEndpointHash: originEndpointHash,
+            expectedRemoteSha: "0".repeat(40),
+            expectedLocalSha: amendedLocalSha,
+          },
+        }).pipe(Effect.flip);
+        expect(staleLease._tag).toBe("GitCommandError");
+        expect(yield* readRev(remoteDir, "refs/heads/feature/rewrite")).toBe(remoteTipSha);
+
+        // 6) Confirmed forceWithLease succeeds and configures upstream explicitly when unset.
+        yield* runGit(repoDir, ["branch", "--unset-upstream"]);
+        const pushed = yield* runStackedAction(manager, {
+          cwd: repoDir,
+          action: "push",
+          expectedBranch: "feature/rewrite",
+          expectedHeadSha: amendedLocalSha,
+          forceWithLease: {
+            remoteName: "origin",
+            remoteRef: "refs/heads/feature/rewrite",
+            expectedPushEndpointHash: originEndpointHash,
+            expectedRemoteSha: remoteTipSha,
+            expectedLocalSha: amendedLocalSha,
+          },
+        });
+        expect(pushed.push.status).toBe("pushed");
+        expect(pushed.push.setUpstream).toBe(true);
+        expect(yield* readRev(remoteDir, "refs/heads/feature/rewrite")).toBe(amendedLocalSha);
+        const configuredUpstream = yield* runGit(repoDir, [
+          "rev-parse",
+          "--abbrev-ref",
+          "--symbolic-full-name",
+          "@{upstream}",
+        ]).pipe(Effect.map((r) => r.stdout.trim()));
+        expect(configuredUpstream).toBe("origin/feature/rewrite");
+
+        // 7) Hard-refuses force-with-lease on local default branch `main`.
+        yield* runGit(repoDir, ["checkout", "main"]);
+        const mainSha = yield* readRev(repoDir, "HEAD");
+        const mainRefusal = yield* runStackedAction(manager, {
+          cwd: repoDir,
+          action: "push",
+          expectedBranch: "main",
+          expectedHeadSha: mainSha,
+          forceWithLease: {
+            remoteName: "origin",
+            remoteRef: "refs/heads/main",
+            expectedPushEndpointHash: originEndpointHash,
+            expectedRemoteSha: mainSha,
+            expectedLocalSha: mainSha,
+          },
+        }).pipe(Effect.flip);
+        expect(mainRefusal.message).toContain("disabled on the default branch");
+
+        // 8) Hard-refuses pushing to a remote's advertised non-main default branch (`trunk`) even
+        //    when local `refs/remotes/origin/HEAD` is absent.
+        const trunkRemoteDir = yield* makeTempDir("threadlines-git-manager-trunk-remote-");
+        const trunkRepoDir = yield* makeTempDir("threadlines-git-manager-trunk-repo-");
+        yield* runGit(trunkRemoteDir, ["init", "--bare", "--initial-branch=trunk"]);
+        yield* runGit(trunkRepoDir, ["init", "--initial-branch=trunk"]);
+        yield* runGit(trunkRepoDir, ["config", "user.email", "test@example.com"]);
+        yield* runGit(trunkRepoDir, ["config", "user.name", "Test User"]);
+        fs.writeFileSync(path.join(trunkRepoDir, "README.md"), "trunk\n");
+        yield* runGit(trunkRepoDir, ["add", "README.md"]);
+        yield* runGit(trunkRepoDir, ["commit", "-m", "init trunk"]);
+        yield* runGit(trunkRepoDir, ["remote", "add", "origin", trunkRemoteDir]);
+        yield* runGit(trunkRepoDir, ["push", "-u", "origin", "trunk"]);
+        const trunkRemoteSha = yield* readRev(trunkRemoteDir, "refs/heads/trunk");
+        fs.writeFileSync(path.join(trunkRepoDir, "README.md"), "trunk amended\n");
+        yield* runGit(trunkRepoDir, ["add", "README.md"]);
+        yield* runGit(trunkRepoDir, ["commit", "--amend", "-m", "amended trunk"]);
+        const trunkLocalSha = yield* readRev(trunkRepoDir, "HEAD");
+
+        const trunkPushFail = yield* runStackedAction(manager, {
+          cwd: trunkRepoDir,
+          action: "push",
+        }).pipe(Effect.flip);
+        expect(trunkPushFail._tag).toBe("GitCommandError");
+        if (trunkPushFail._tag === "GitCommandError") {
+          expect(trunkPushFail.pushRejected).toBeUndefined();
+        }
+        const trunkEndpointHash = createHash("sha256").update(trunkRemoteDir).digest("hex");
+        const trunkForceFail = yield* runStackedAction(manager, {
+          cwd: trunkRepoDir,
+          action: "push",
+          expectedBranch: "trunk",
+          expectedHeadSha: trunkLocalSha,
+          forceWithLease: {
+            remoteName: "origin",
+            remoteRef: "refs/heads/trunk",
+            expectedPushEndpointHash: trunkEndpointHash,
+            expectedRemoteSha: trunkRemoteSha,
+            expectedLocalSha: trunkLocalSha,
+          },
+        }).pipe(Effect.flip);
+        expect(trunkForceFail.message).toContain("disabled when pushing to remote default branch");
+
+        // 9) Separate remote pushurl probes the actual push repository, not the fetch repository.
+        const forkPushDir = yield* makeTempDir("threadlines-git-manager-fork-");
+        yield* runGit(forkPushDir, ["init", "--bare", "--initial-branch=main"]);
+        yield* runGit(repoDir, ["checkout", "feature/rewrite"]);
+        yield* runGit(repoDir, ["remote", "set-url", "--push", "origin", forkPushDir]);
+        yield* runGit(repoDir, ["push", "origin", "HEAD:refs/heads/main"]);
+        yield* runGit(repoDir, ["push", "origin", "HEAD:refs/heads/feature/rewrite"]);
+        const forkTipSha = yield* readRev(forkPushDir, "refs/heads/feature/rewrite");
+        fs.writeFileSync(path.join(repoDir, "feat.txt"), "v3-fork\n");
+        yield* runGit(repoDir, ["add", "feat.txt"]);
+        yield* runGit(repoDir, ["commit", "--amend", "-m", "feat: v3 fork"]);
+        const forkLocalSha = yield* readRev(repoDir, "HEAD");
+        const forkInspected = yield* manager.inspectForcePush({ cwd: repoDir });
+        expect(forkInspected).toEqual({
+          status: "eligible",
+          target: {
+            branch: "feature/rewrite",
+            remoteName: "origin",
+            remoteBranch: "feature/rewrite",
+            remoteRef: "refs/heads/feature/rewrite",
+            remoteDisplayRef: "origin/feature/rewrite",
+            pushEndpointHash: createHash("sha256").update(forkPushDir).digest("hex"),
+            remoteHeadSha: forkTipSha,
+            localHeadSha: forkLocalSha,
+          },
+        });
+
+        // 10) Refuses when the push remote does not advertise a valid HEAD symref.
+        const unbornHeadRemoteDir = yield* makeTempDir("threadlines-git-manager-unborn-");
+        yield* runGit(unbornHeadRemoteDir, ["init", "--bare", "--initial-branch=nonexistent"]);
+        yield* runGit(repoDir, ["remote", "set-url", "--push", "origin", unbornHeadRemoteDir]);
+        yield* runGit(repoDir, ["push", "origin", "HEAD:refs/heads/feature/rewrite"]);
+        const unbornInspected = yield* manager.inspectForcePush({ cwd: repoDir });
+        expect(unbornInspected.status).toBe("ineligible");
+        if (unbornInspected.status === "ineligible") {
+          expect(unbornInspected.reason).toContain("Could not verify the default branch");
+        }
+      }),
+    25_000,
   );
 });

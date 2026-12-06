@@ -321,4 +321,133 @@ describe("resolveProviderReviewContext", () => {
     expect(context.providerInstanceEntries).toEqual([]);
     expect(context.unavailableReason).toBe("No Codex provider is configured.");
   });
+
+  it("includes all ready providers and prefers the active Claude composer when allowAllProviders is true", () => {
+    const context = resolveProviderReviewContext({
+      thread: serverThread({ provider: "claudeAgent" }),
+      draftSession: null,
+      composerDraft: {
+        activeProvider: ProviderInstanceId.make("claudeAgent"),
+        modelSelectionByProvider: {
+          [ProviderInstanceId.make("claudeAgent")]: {
+            instanceId: ProviderInstanceId.make("claudeAgent"),
+            model: "claude-sonnet-4-6",
+          },
+        },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+      },
+      project: { defaultModelSelection: null },
+      providers,
+      settings: DEFAULT_UNIFIED_SETTINGS,
+      allowAllProviders: true,
+      targetCwd: "/repo/.worktrees/feature-a",
+      projectCwd: "/repo",
+    });
+
+    expect(context.unavailableReason).toBeNull();
+    expect(context.providerDriver).toBe("claudeAgent");
+    expect(context.runtimeMode).toBe("approval-required");
+    expect(context.providerInstanceEntries.map((entry) => entry.instanceId)).toEqual([
+      "codex",
+      "claudeAgent",
+    ]);
+    expect(context.bootstrap).toMatchObject({
+      projectId: PROJECT_ID,
+      runtimeMode: "approval-required",
+      worktreePath: "/repo/.worktrees/feature-a",
+      worktreeOrigin: { kind: "existing" },
+    });
+  });
+
+  it("omits worktreeOrigin when targetCwd matches the project root", () => {
+    const context = resolveProviderReviewContext({
+      thread: serverThread({ provider: "claudeAgent" }),
+      draftSession: null,
+      composerDraft: null,
+      project: { defaultModelSelection: null },
+      providers: [provider("claudeAgent", "claude-sonnet-4-6")],
+      settings: DEFAULT_UNIFIED_SETTINGS,
+      allowAllProviders: true,
+      targetCwd: "/repo",
+      projectCwd: "/repo",
+    });
+
+    expect(context.unavailableReason).toBeNull();
+    expect(context.bootstrap?.worktreePath).toBeNull();
+    expect(context.bootstrap?.worktreeOrigin).toBeUndefined();
+  });
+
+  it("omits worktreeOrigin on older servers without worktreePickup and forces default interaction mode for plan-mode prompt reviews", () => {
+    const legacyCodex = resolveProviderReviewContext({
+      thread: serverThread({ provider: "codex" }),
+      draftSession: null,
+      composerDraft: null,
+      project: { defaultModelSelection: null },
+      providers,
+      settings: DEFAULT_UNIFIED_SETTINGS,
+      allowAllProviders: false,
+      allowExistingWorktreeOrigin: false,
+      targetCwd: "/repo/.worktrees/feature-a",
+      projectCwd: "/repo",
+    });
+    expect(legacyCodex.bootstrap?.worktreePath).toBe("/repo/.worktrees/feature-a");
+    expect(legacyCodex.bootstrap?.worktreeOrigin).toBeUndefined();
+
+    const planClaude = resolveProviderReviewContext({
+      thread: { ...serverThread({ provider: "claudeAgent" }), interactionMode: "plan" },
+      draftSession: null,
+      composerDraft: null,
+      project: { defaultModelSelection: null },
+      providers,
+      settings: DEFAULT_UNIFIED_SETTINGS,
+      allowAllProviders: true,
+      allowExistingWorktreeOrigin: true,
+      targetCwd: "/repo/.worktrees/feature-a",
+      projectCwd: "/repo",
+    });
+    expect(planClaude.bootstrap?.interactionMode).toBe("default");
+    expect(planClaude.bootstrap?.runtimeMode).toBe("approval-required");
+    expect(planClaude.bootstrap?.worktreeOrigin).toEqual({ kind: "existing" });
+  });
+
+  it("matches preferredReviewModelSelection only when the exact instance and model are ready", () => {
+    const matched = resolveProviderReviewContext({
+      thread: serverThread({ provider: "codex" }),
+      draftSession: null,
+      composerDraft: null,
+      project: { defaultModelSelection: null },
+      providers,
+      settings: DEFAULT_UNIFIED_SETTINGS,
+      allowAllProviders: true,
+      preferredReviewModelSelection: {
+        instanceId: ProviderInstanceId.make("claudeAgent"),
+        model: "claude-sonnet-4-6",
+      },
+    });
+    expect(matched.defaultReviewModelSelection).toEqual({
+      instanceId: "claudeAgent",
+      model: "claude-sonnet-4-6",
+    });
+    expect(matched.modelSelection).toEqual({
+      instanceId: "claudeAgent",
+      model: "claude-sonnet-4-6",
+    });
+
+    // Unavailable model falls back to asking (defaultReviewModelSelection is null).
+    const missingModel = resolveProviderReviewContext({
+      thread: serverThread({ provider: "codex" }),
+      draftSession: null,
+      composerDraft: null,
+      project: { defaultModelSelection: null },
+      providers,
+      settings: DEFAULT_UNIFIED_SETTINGS,
+      allowAllProviders: true,
+      preferredReviewModelSelection: {
+        instanceId: ProviderInstanceId.make("claudeAgent"),
+        model: "claude-opus-removed",
+      },
+    });
+    expect(missingModel.defaultReviewModelSelection).toBeNull();
+  });
 });

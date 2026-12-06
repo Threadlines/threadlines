@@ -20,6 +20,7 @@ import { ChildProcessSpawner } from "effect/process";
 
 import { GitCommandError } from "@threadlines/contracts";
 import { ServerConfig } from "../config.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 import { GitInstallProbe } from "./gitLaunch.ts";
 
@@ -2138,6 +2139,45 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
       }),
     );
 
+    it.effect("resolves commit URLs for GitLab and Azure DevOps remotes", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        yield* initRepoWithCommit(cwd);
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        const sha = yield* git(cwd, ["rev-parse", "HEAD"]);
+
+        yield* git(cwd, ["remote", "add", "origin", "git@gitlab.com:acme/platform/core/app.git"]);
+        const gitlabDetails = yield* driver.commitDetails({ cwd, sha });
+        assert.strictEqual(
+          gitlabDetails.commitUrl,
+          `https://gitlab.com/acme/platform/core/app/-/commit/${sha}`,
+        );
+
+        yield* git(cwd, [
+          "remote",
+          "set-url",
+          "origin",
+          "git@ssh.dev.azure.com:v3/acme/project/repo",
+        ]);
+        const azureDetails = yield* driver.commitDetails({ cwd, sha });
+        assert.strictEqual(
+          azureDetails.commitUrl,
+          `https://dev.azure.com/acme/project/_git/repo/commit/${sha}`,
+        );
+
+        // When the current branch tracks a non-origin remote, prefer that remote over origin.
+        const currentBranch = (yield* git(cwd, ["symbolic-ref", "--short", "HEAD"])).trim();
+        yield* git(cwd, ["remote", "set-url", "origin", "https://github.com/acme/repo.git"]);
+        yield* git(cwd, ["remote", "add", "upstream", "git@gitlab.com:acme/upstream/repo.git"]);
+        yield* git(cwd, ["config", `branch.${currentBranch}.remote`, "upstream"]);
+        const trackedDetails = yield* driver.commitDetails({ cwd, sha });
+        assert.strictEqual(
+          trackedDetails.commitUrl,
+          `https://gitlab.com/acme/upstream/repo/-/commit/${sha}`,
+        );
+      }),
+    );
+
     it.effect("omits symbolic remote HEAD decorations from graph refs", () =>
       Effect.gen(function* () {
         const cwd = yield* makeTmpDir();
@@ -2977,4 +3017,961 @@ it.live.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
       assert.equal(yield* fileSystem.exists(pathService.join(replacedPath, "unrelated.txt")), true);
     }).pipe(Effect.scoped, Effect.provide(TestLayer)),
   45_000,
+);
+
+it.effect("pushes triangular branches to pushRemote without clobbering pull upstream", () =>
+  Effect.gen(function* () {
+    const cwd = yield* makeTmpDir();
+    const upstreamDir = yield* makeTmpDir("git-upstream-");
+    const forkDir = yield* makeTmpDir("git-fork-");
+    const driver = yield* GitVcsDriver.GitVcsDriver;
+
+    yield* git(upstreamDir, ["init", "--bare"]);
+    yield* git(forkDir, ["init", "--bare"]);
+
+    const { initialBranch } = yield* initRepoWithCommit(cwd);
+    yield* git(cwd, ["remote", "add", "upstream", upstreamDir]);
+    yield* git(cwd, ["remote", "add", "fork", forkDir]);
+    yield* git(cwd, ["push", "-u", "upstream", initialBranch]);
+    yield* git(cwd, ["config", "remote.pushDefault", "fork"]);
+    yield* git(cwd, [
+      "checkout",
+      "-b",
+      "feature/triangular",
+      "--track",
+      `upstream/${initialBranch}`,
+    ]);
+    yield* writeTextFile(cwd, "triangular.txt", "from triangular branch\n");
+    yield* git(cwd, ["add", "triangular.txt"]);
+    yield* git(cwd, ["commit", "-m", "Add triangular feature"]);
+
+    const beforePush = yield* driver.statusDetails(cwd);
+    assert.equal(beforePush.upstreamRef, `upstream/${initialBranch}`);
+    assert.equal(beforePush.pushRef, null);
+    assert.equal(beforePush.pushRemoteName, "fork");
+    assert.equal(beforePush.aheadCount, 1);
+    assert.equal(beforePush.pushAheadCount, 1);
+    assert.equal(beforePush.pushBehindCount, 0);
+
+    const pushed = yield* driver.pushCurrentBranch(cwd, "feature/triangular");
+    assert.equal(pushed.status, "pushed");
+    assert.equal(pushed.setUpstream, false);
+    assert.equal(pushed.upstreamBranch, "fork/feature/triangular");
+
+    // Pull upstream stays pinned to upstream/<initialBranch>, not overwritten to fork.
+    assert.equal(
+      yield* git(cwd, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"]),
+      `upstream/${initialBranch}`,
+    );
+
+    const afterPush = yield* driver.statusDetails(cwd);
+    assert.equal(afterPush.upstreamRef, `upstream/${initialBranch}`);
+    assert.equal(afterPush.pushRef, "fork/feature/triangular");
+    // Pull-upstream divergence stays accurate while push-remote divergence is zero.
+    assert.equal(afterPush.aheadCount, 1);
+    assert.equal(afterPush.pushAheadCount, 0);
+    assert.equal(afterPush.pushBehindCount, 0);
+
+    const secondPush = yield* driver.pushCurrentBranch(cwd, "feature/triangular");
+    assert.equal(secondPush.status, "skipped_up_to_date");
+    assert.equal(secondPush.upstreamBranch, "fork/feature/triangular");
+
+    // A local branch whose name begins with another remote's name keeps its full name on push.
+    yield* git(cwd, [
+      "checkout",
+      "-b",
+      `upstream/${initialBranch}`,
+      "--track",
+      `upstream/${initialBranch}`,
+    ]);
+    yield* writeTextFile(cwd, "prefixed.txt", "prefixed branch\n");
+    yield* git(cwd, ["add", "prefixed.txt"]);
+    yield* git(cwd, ["commit", "-m", "Add commit on prefixed local branch"]);
+    const prefixedPush = yield* driver.pushCurrentBranch(cwd, `upstream/${initialBranch}`);
+    assert.equal(prefixedPush.status, "pushed");
+    assert.equal(prefixedPush.upstreamBranch, `fork/upstream/${initialBranch}`);
+    assert.equal(
+      yield* git(forkDir, [
+        "show-ref",
+        "--verify",
+        "--quiet",
+        `refs/heads/upstream/${initialBranch}`,
+      ]).pipe(
+        Effect.as(true),
+        Effect.catch(() => Effect.succeed(false)),
+      ),
+      true,
+    );
+  }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+);
+
+it.effect(
+  "commits selected files through a scratch index without disturbing unrelated staged work, merge metadata, or concurrent commits",
+  () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      const pathService = yield* Path.Path;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+
+      yield* initRepoWithCommit(cwd);
+      yield* writeTextFile(cwd, "partial.txt", "line1\nline2\n");
+      yield* writeTextFile(cwd, "delete-me.txt", "bye\n");
+      yield* writeTextFile(cwd, "sub/selected.txt", "before\n");
+      yield* git(cwd, ["add", "."]);
+      yield* git(cwd, ["commit", "-m", "Seed fixtures"]);
+
+      // Stage an unrelated new file and a partial hunk on partial.txt.
+      yield* writeTextFile(cwd, "staged-unrelated.txt", "keep staged\n");
+      yield* git(cwd, ["add", "staged-unrelated.txt"]);
+      yield* writeTextFile(cwd, "partial.txt", "line1-staged\nline2\n");
+      yield* git(cwd, ["add", "partial.txt"]);
+      yield* writeTextFile(cwd, "partial.txt", "line1-staged\nline2-unstaged\n");
+
+      // Modify, create (with bracketed pathspec characters), and delete selected files.
+      yield* writeTextFile(cwd, "sub/selected.txt", "after\n");
+      yield* writeTextFile(cwd, "routes/[id].tsx", "export const route = 1;\n");
+      yield* fileSystem.remove(pathService.join(cwd, "delete-me.txt"));
+
+      const result = yield* driver.commit(cwd, "Commit selected paths only", "", {
+        filePaths: ["sub/selected.txt", "routes/[id].tsx", "delete-me.txt"],
+      });
+      assert.ok(result.commitSha.length > 0);
+
+      const committedFiles = (yield* git(cwd, [
+        "diff-tree",
+        "--no-commit-id",
+        "--name-only",
+        "-r",
+        result.commitSha,
+      ]))
+        .split("\n")
+        .filter(Boolean)
+        .toSorted();
+      assert.deepStrictEqual(committedFiles, [
+        "delete-me.txt",
+        "routes/[id].tsx",
+        "sub/selected.txt",
+      ]);
+
+      const statusLines = (yield* git(cwd, ["status", "--porcelain"])).split("\n").filter(Boolean);
+      assert.deepStrictEqual(statusLines, ["MM partial.txt", "A  staged-unrelated.txt"]);
+      assert.equal(yield* git(cwd, ["show", ":partial.txt"]), "line1-staged\nline2");
+
+      // Overlapping selected-file commits serialize and preserve both files.
+      yield* writeTextFile(cwd, "concurrent-a.txt", "a\n");
+      yield* writeTextFile(cwd, "concurrent-b.txt", "b\n");
+      yield* Effect.all(
+        [
+          driver.commit(cwd, "Commit A", "", { filePaths: ["concurrent-a.txt"] }),
+          driver.commit(cwd, "Commit B", "", { filePaths: ["concurrent-b.txt"] }),
+        ],
+        { concurrency: "unbounded" },
+      );
+      const tracked = (yield* git(cwd, ["ls-tree", "-r", "--name-only", "HEAD"]))
+        .split("\n")
+        .filter(Boolean);
+      assert.include(tracked, "concurrent-a.txt");
+      assert.include(tracked, "concurrent-b.txt");
+
+      // Previewing selected files during a merge must preserve MERGE_HEAD.
+      const mergeCwd = yield* makeTmpDir("git-vcs-merge-preview-");
+      const { initialBranch } = yield* initRepoWithCommit(mergeCwd);
+      yield* git(mergeCwd, ["checkout", "-b", "merge-side"]);
+      yield* writeTextFile(mergeCwd, "merge-side.txt", "side\n");
+      yield* git(mergeCwd, ["add", "merge-side.txt"]);
+      yield* git(mergeCwd, ["commit", "-m", "Side commit"]);
+      yield* git(mergeCwd, ["checkout", initialBranch]);
+      yield* git(mergeCwd, ["merge", "--no-ff", "--no-commit", "merge-side"]);
+      const mergeHeadPath = pathService.join(mergeCwd, ".git", "MERGE_HEAD");
+      assert.equal(yield* fileSystem.exists(mergeHeadPath), true);
+      yield* driver.previewCommitContext(mergeCwd, ["merge-side.txt"]);
+      assert.equal(yield* fileSystem.exists(mergeHeadPath), true);
+    }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+);
+
+it.effect(
+  "reports exact Trace2 hook exit codes even when a failing pre-commit hook prints nothing",
+  () =>
+    Effect.gen(function* () {
+      if (process.platform === "win32") {
+        return;
+      }
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const pathService = yield* Path.Path;
+      const cwd = yield* makeTmpDir("git-vcs-silent-hook-");
+      yield* initRepoWithCommit(cwd);
+
+      const hookPath = pathService.join(cwd, ".git", "hooks", "pre-commit");
+      yield* fileSystem.writeFileString(hookPath, "#!/bin/sh\nexit 1\n");
+      yield* fileSystem.chmod(hookPath, 0o755);
+
+      yield* writeTextFile(cwd, "changed.txt", "updated\n");
+      yield* git(cwd, ["add", "changed.txt"]);
+
+      const startedHooks: string[] = [];
+      const finishedHooks: Array<{ hookName: string; exitCode: number | null }> = [];
+      const commitError = yield* driver
+        .commit(cwd, "Should fail silently", "", {
+          progress: {
+            onHookStarted: (hookName) =>
+              Effect.sync(() => {
+                startedHooks.push(hookName);
+              }),
+            onHookFinished: ({ hookName, exitCode }) =>
+              Effect.sync(() => {
+                finishedHooks.push({ hookName, exitCode });
+              }),
+          },
+        })
+        .pipe(Effect.flip);
+
+      assert.equal(commitError._tag, "GitCommandError");
+      assert.deepStrictEqual(startedHooks, ["pre-commit"]);
+      assert.deepStrictEqual(finishedHooks, [{ hookName: "pre-commit", exitCode: 1 }]);
+
+      // Retrying with noVerify skips the hook and commits cleanly.
+      const committed = yield* driver.commit(cwd, "Bypass silent hook", "", {
+        noVerify: true,
+      });
+      assert.match(committed.commitSha, /^[0-9a-f]{40}$/u);
+    }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+);
+
+it.effect(
+  "copies .worktreeinclude files by default and skips them when copyWorktreeInclude is false",
+  () =>
+    Effect.gen(function* () {
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const pathService = yield* Path.Path;
+      const cwd = yield* makeTmpDir("git-vcs-worktree-include-");
+      const { initialBranch } = yield* initRepoWithCommit(cwd);
+
+      yield* writeTextFile(cwd, ".gitignore", ".env\n");
+      yield* writeTextFile(cwd, ".worktreeinclude", ".env\n");
+      yield* git(cwd, ["add", ".gitignore", ".worktreeinclude"]);
+      yield* git(cwd, ["commit", "-m", "Add worktreeinclude"]);
+      yield* writeTextFile(cwd, ".env", "API_KEY=secret\n");
+
+      const copied = yield* driver.createWorktree({
+        cwd,
+        path: null,
+        refName: initialBranch,
+        newRefName: "wt-include-on",
+      });
+      assert.equal(
+        yield* fileSystem.readFileString(pathService.join(copied.worktree.path, ".env")),
+        "API_KEY=secret\n",
+      );
+
+      const skipped = yield* driver.createWorktree({
+        cwd,
+        path: null,
+        refName: initialBranch,
+        newRefName: "wt-include-off",
+        copyWorktreeInclude: false,
+      });
+      assert.equal(
+        yield* fileSystem.exists(pathService.join(skipped.worktree.path, ".env")),
+        false,
+      );
+    }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+);
+
+it.effect(
+  "keeps the created worktree and returns a warning when submodule initialization fails",
+  () => {
+    const settingsLayer = GitVcsDriver.layer.pipe(
+      Layer.provideMerge(ServerSettingsService.layerTest({ worktreeSubmodules: "top-level" })),
+      Layer.provideMerge(ServerConfigLayer),
+      Layer.provideMerge(NodeServices.layer),
+    );
+    return Effect.gen(function* () {
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const pathService = yield* Path.Path;
+      const cwd = yield* makeTmpDir("git-vcs-submodules-");
+      const { initialBranch } = yield* initRepoWithCommit(cwd);
+
+      // Register a submodule pointing at a missing local repository so update fails deterministically.
+      const subSource = yield* makeTmpDir("git-vcs-submodule-src-");
+      yield* initRepoWithCommit(subSource);
+      yield* git(cwd, [
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        subSource,
+        "deps/sub",
+      ]);
+      yield* git(cwd, ["commit", "-m", "Add submodule"]);
+
+      // Removing the submodule origin makes submodule update fail in the new worktree.
+      yield* fileSystem.remove(subSource, { recursive: true, force: true });
+
+      const result = yield* driver.createWorktree({
+        cwd,
+        path: null,
+        refName: initialBranch,
+        newRefName: "wt-broken-submodule",
+      });
+      assert.equal(
+        yield* fileSystem.exists(pathService.join(result.worktree.path, "README.md")),
+        true,
+      );
+      assert.ok((result.warnings?.length ?? 0) > 0);
+      assert.match(result.warnings?.[0] ?? "", /submodule/iu);
+    }).pipe(Effect.scoped, Effect.provide(settingsLayer));
+  },
+);
+
+it.effect("respects gitFetchPrune: false even when repository fetch.prune is enabled", () => {
+  const noPruneLayer = GitVcsDriver.layer.pipe(
+    Layer.provideMerge(ServerSettingsService.layerTest({ gitFetchPrune: false })),
+    Layer.provideMerge(ServerConfigLayer),
+    Layer.provideMerge(NodeServices.layer),
+  );
+  return Effect.gen(function* () {
+    const driver = yield* GitVcsDriver.GitVcsDriver;
+    const remoteDir = yield* makeTmpDir("git-vcs-no-prune-remote-");
+    yield* git(remoteDir, ["init", "--bare"]);
+
+    const repoDir = yield* makeTmpDir("git-vcs-no-prune-repo-");
+    const { initialBranch } = yield* initRepoWithCommit(repoDir);
+    yield* git(repoDir, ["remote", "add", "origin", remoteDir]);
+    yield* git(repoDir, ["push", "-u", "origin", initialBranch]);
+    yield* git(repoDir, ["checkout", "-b", "stale-remote"]);
+    yield* writeTextFile(repoDir, "stale.txt", "stale\n");
+    yield* git(repoDir, ["add", "stale.txt"]);
+    yield* git(repoDir, ["commit", "-m", "Stale branch"]);
+    yield* git(repoDir, ["push", "-u", "origin", "stale-remote"]);
+    yield* git(repoDir, ["checkout", initialBranch]);
+
+    // Turn on fetch.prune in repo config, then delete the remote branch.
+    yield* git(repoDir, ["config", "fetch.prune", "true"]);
+    yield* git(remoteDir, ["branch", "-D", "stale-remote"]);
+
+    // Fetch via driver with gitFetchPrune: false must pass --no-prune and keep the remote ref.
+    yield* driver.statusDetailsRemote(repoDir, { forceRefresh: true });
+    const refsAfterNoPrune = yield* git(repoDir, [
+      "for-each-ref",
+      "--format=%(refname)",
+      "refs/remotes/origin",
+    ]);
+    assert.include(refsAfterNoPrune, "refs/remotes/origin/stale-remote");
+  }).pipe(Effect.scoped, Effect.provide(noPruneLayer));
+});
+
+it.effect(
+  "creates worktrees in custom worktreesDirectory and tracks ownership via per-worktree admin marker",
+  () =>
+    Effect.gen(function* () {
+      const customRoot = yield* makeTmpDir("git-vcs-custom-wt-root-");
+      const settingsLayer = GitVcsDriver.layer.pipe(
+        Layer.provideMerge(ServerSettingsService.layerTest({ worktreesDirectory: customRoot })),
+        Layer.provideMerge(ServerConfigLayer),
+        Layer.provideMerge(NodeServices.layer),
+      );
+      yield* Effect.gen(function* () {
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        const pathService = yield* Path.Path;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const repoDir = yield* makeTmpDir("git-vcs-custom-wt-repo-");
+        const { initialBranch } = yield* initRepoWithCommit(repoDir);
+
+        // User already has a manual worktree inside the same custom root.
+        const manualWorktree = pathService.join(customRoot, "manual-user-wt");
+        yield* git(repoDir, ["worktree", "add", "-b", "user/manual", manualWorktree]);
+
+        // Threadlines creates a managed worktree inside customRoot.
+        const created = yield* driver.createWorktree({
+          cwd: repoDir,
+          refName: initialBranch,
+          newRefName: "feat/managed-custom",
+          path: null,
+        });
+        assert.isTrue(created.worktree.path.startsWith(customRoot));
+
+        // Working tree must remain completely clean (provenance lives in git admin dir).
+        const status = yield* git(created.worktree.path, ["status", "--porcelain"]);
+        assert.strictEqual(status, "");
+
+        const listed = yield* driver.listWorktreeStatuses({ cwd: repoDir });
+        const managedEntry = listed.worktrees.find((w) => w.refName === "feat/managed-custom");
+        const manualEntry = listed.worktrees.find((w) => w.refName === "user/manual");
+        assert.strictEqual(managedEntry?.managed, true);
+        assert.strictEqual(manualEntry?.managed, false);
+
+        // Manual worktree stays visible in "elsewhere" pickup scope; managed one stays hidden.
+        const elsewhere = yield* driver.listWorktreeStatuses({ cwd: repoDir, scope: "elsewhere" });
+        assert.deepStrictEqual(
+          elsewhere.worktrees.map((w) => w.refName),
+          ["user/manual"],
+        );
+
+        // Even if the managed worktree folder is deleted out of band, admin provenance persists.
+        yield* fileSystem.remove(created.worktree.path, { recursive: true, force: true });
+        const listedAfterMissing = yield* driver.listWorktreeStatuses({ cwd: repoDir });
+        const missingManaged = listedAfterMissing.worktrees.find(
+          (w) => w.refName === "feat/managed-custom",
+        );
+        assert.strictEqual(missingManaged?.missing, true);
+        assert.strictEqual(missingManaged?.managed, true);
+      }).pipe(Effect.scoped, Effect.provide(settingsLayer));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "saves recovery snapshots preserving staged, working-tree, binary, deleted, and .worktreeinclude policy",
+  () => {
+    const layer = GitVcsDriver.layer.pipe(
+      Layer.provideMerge(ServerSettingsService.layerTest()),
+      Layer.provideMerge(ServerConfigLayer),
+      Layer.provideMerge(NodeServices.layer),
+    );
+    return Effect.gen(function* () {
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const pathService = yield* Path.Path;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const repoDir = yield* makeTmpDir("git-vcs-snapshot-repo-");
+      const { initialBranch } = yield* initRepoWithCommit(repoDir);
+      yield* writeTextFile(repoDir, ".gitignore", ".env\n");
+      yield* writeTextFile(repoDir, ".worktreeinclude", ".env\n");
+      yield* writeTextFile(repoDir, "tracked.txt", "version-A\n");
+      yield* writeTextFile(repoDir, "to-delete.txt", "goodbye\n");
+      yield* git(repoDir, ["add", "."]);
+      yield* git(repoDir, ["commit", "-m", "Add baseline files"]);
+      yield* writeTextFile(repoDir, ".env", "SECRET_TOKEN=local-only\n");
+
+      // Create a normal worktree (copyWorktreeInclude: true by default).
+      const created = yield* driver.createWorktree({
+        cwd: repoDir,
+        refName: initialBranch,
+        newRefName: "feat/recoverable",
+        path: null,
+      });
+      const wtPath = created.worktree.path;
+      assert.strictEqual(yield* fileSystem.exists(pathService.join(wtPath, ".env")), true);
+
+      // Partially stage version B of tracked.txt, then edit disk to version C.
+      yield* writeTextFile(wtPath, "tracked.txt", "version-B-staged\n");
+      yield* git(wtPath, ["add", "tracked.txt"]);
+      yield* writeTextFile(wtPath, "tracked.txt", "version-C-working\n");
+      // Delete a tracked file, add a binary untracked file, and add a plain untracked file.
+      yield* fileSystem.remove(pathService.join(wtPath, "to-delete.txt"));
+      yield* writeTextFile(wtPath, "notes/new.txt", "brand new note\n");
+      const binaryBytes = new Uint8Array([0, 1, 2, 255, 254, 128, 0, 42]);
+      yield* fileSystem.writeFile(pathService.join(wtPath, "asset.bin"), binaryBytes);
+
+      // Removing must save a snapshot without touching refs/stash.
+      yield* driver.removeWorktree({ cwd: repoDir, path: wtPath, force: true });
+      const stashList = yield* git(repoDir, ["stash", "list"]);
+      assert.strictEqual(stashList, "");
+
+      const { snapshots } = yield* driver.listWorktreeSnapshots({ cwd: repoDir });
+      assert.strictEqual(snapshots.length, 1);
+      const snapshot = snapshots[0]!;
+      assert.strictEqual(snapshot.branch, "feat/recoverable");
+      assert.strictEqual(snapshot.hasStagedChanges, true);
+      assert.strictEqual(snapshot.hasWorkingTreeChanges, true);
+      assert.strictEqual(snapshot.copyWorktreeInclude, true);
+      assert.isTrue(snapshot.refName.startsWith("refs/threadlines/worktree-snapshots/"));
+
+      // Snapshot commit must NOT contain gitignored .env.
+      const snapshotTreeFiles = yield* git(repoDir, [
+        "ls-tree",
+        "-r",
+        "--name-only",
+        snapshot.commitSha,
+      ]);
+      assert.notInclude(snapshotTreeFiles, ".env");
+
+      // Pull-recovery ref under refs/threadlines/recovery/worktree/... must NEVER be deletable as a snapshot.
+      const headSha = yield* git(repoDir, ["rev-parse", "HEAD"]);
+      const pullRecoveryRef = "refs/threadlines/recovery/worktree/topic/abc";
+      yield* git(repoDir, ["update-ref", pullRecoveryRef, headSha]);
+      const badDelete = yield* driver
+        .deleteWorktreeSnapshot({ cwd: repoDir, refName: pullRecoveryRef })
+        .pipe(Effect.exit);
+      assert.strictEqual(badDelete._tag, "Failure");
+
+      // Restore the snapshot and verify BOTH index (B) and working tree (C) plus binary, delete, untracked, and .env!
+      const restored = yield* driver.restoreWorktreeSnapshot({
+        cwd: repoDir,
+        refName: snapshot.refName,
+      });
+      assert.strictEqual(restored.worktree.refName, "feat/recoverable");
+      assert.strictEqual(restored.restoredChanges, true);
+      assert.strictEqual(restored.snapshotDeleted, true);
+
+      const restoredPath = restored.worktree.path;
+      const stagedTracked = yield* git(restoredPath, ["show", ":tracked.txt"]);
+      assert.strictEqual(stagedTracked, "version-B-staged");
+      const diskTracked = yield* fileSystem.readFileString(
+        pathService.join(restoredPath, "tracked.txt"),
+      );
+      assert.strictEqual(diskTracked, "version-C-working\n");
+      assert.strictEqual(
+        yield* fileSystem.exists(pathService.join(restoredPath, "to-delete.txt")),
+        false,
+      );
+      assert.strictEqual(
+        yield* fileSystem.readFileString(pathService.join(restoredPath, "notes/new.txt")),
+        "brand new note\n",
+      );
+      const restoredBinary = yield* fileSystem.readFile(
+        pathService.join(restoredPath, "asset.bin"),
+      );
+      assert.deepStrictEqual(Array.from(restoredBinary), Array.from(binaryBytes));
+      // Because copyWorktreeInclude was true on the original worktree, .env is restored too.
+      assert.strictEqual(yield* fileSystem.exists(pathService.join(restoredPath, ".env")), true);
+
+      // Verify PR worktree (copyWorktreeInclude: false) NEVER copies .env on restore!
+      const prWorktree = yield* driver.createWorktree({
+        cwd: repoDir,
+        refName: initialBranch,
+        newRefName: "pr/untrusted-1",
+        path: null,
+        copyWorktreeInclude: false,
+      });
+      assert.strictEqual(
+        yield* fileSystem.exists(pathService.join(prWorktree.worktree.path, ".env")),
+        false,
+      );
+      yield* writeTextFile(prWorktree.worktree.path, "pr-note.txt", "review note\n");
+      yield* driver.removeWorktree({ cwd: repoDir, path: prWorktree.worktree.path, force: true });
+      const prSnapshots = (yield* driver.listWorktreeSnapshots({ cwd: repoDir })).snapshots;
+      const prSnap = prSnapshots.find((s) => s.branch === "pr/untrusted-1");
+      assert.ok(prSnap);
+      assert.strictEqual(prSnap!.copyWorktreeInclude, false);
+      const prRestored = yield* driver.restoreWorktreeSnapshot({
+        cwd: repoDir,
+        refName: prSnap!.refName,
+      });
+      assert.strictEqual(
+        yield* fileSystem.exists(pathService.join(prRestored.worktree.path, ".env")),
+        false,
+      );
+      assert.strictEqual(
+        yield* fileSystem.readFileString(pathService.join(prRestored.worktree.path, "pr-note.txt")),
+        "review note\n",
+      );
+    }).pipe(Effect.scoped, Effect.provide(layer));
+  },
+);
+
+it.effect(
+  "restores detached-HEAD, moved-branch, and unborn-repo worktree snapshots cleanly",
+  () => {
+    const layer = GitVcsDriver.layer.pipe(
+      Layer.provideMerge(ServerSettingsService.layerTest()),
+      Layer.provideMerge(ServerConfigLayer),
+      Layer.provideMerge(NodeServices.layer),
+    );
+    return Effect.gen(function* () {
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const pathService = yield* Path.Path;
+      const fileSystem = yield* FileSystem.FileSystem;
+
+      // 1. Detached HEAD + moved branch
+      const repoDir = yield* makeTmpDir("git-vcs-detached-snap-");
+      const { initialBranch } = yield* initRepoWithCommit(repoDir);
+      const created = yield* driver.createWorktree({
+        cwd: repoDir,
+        refName: initialBranch,
+        newRefName: "feat/will-detach",
+        path: null,
+      });
+      yield* git(created.worktree.path, ["checkout", "--detach", "HEAD"]);
+      yield* writeTextFile(created.worktree.path, "detached.txt", "detached commit\n");
+      yield* git(created.worktree.path, ["add", "detached.txt"]);
+      yield* git(created.worktree.path, ["commit", "-m", "Detached commit"]);
+      const detachedSha = yield* git(created.worktree.path, ["rev-parse", "HEAD"]);
+      yield* driver.removeWorktree({ cwd: repoDir, path: created.worktree.path, force: true });
+
+      const detachedSnap = (yield* driver.listWorktreeSnapshots({ cwd: repoDir })).snapshots[0];
+      assert.ok(detachedSnap);
+      assert.strictEqual(detachedSnap!.branch, null);
+      assert.strictEqual(detachedSnap!.headSha, detachedSha);
+
+      const restoredDetached = yield* driver.restoreWorktreeSnapshot({
+        cwd: repoDir,
+        refName: detachedSnap!.refName,
+      });
+      assert.strictEqual(
+        yield* git(restoredDetached.worktree.path, ["rev-parse", "HEAD"]),
+        detachedSha,
+      );
+
+      // 2. Unborn worktree snapshot & restore (--orphan)
+      const unbornRepo = yield* makeTmpDir("git-vcs-unborn-snap-");
+      yield* git(unbornRepo, ["init"]);
+      const orphanPath = pathService.join(yield* makeTmpDir("git-vcs-unborn-wt-"), "orphan-wt");
+      yield* git(unbornRepo, ["worktree", "add", "--orphan", "-b", "draft-init", orphanPath]);
+      yield* writeTextFile(orphanPath, "draft.txt", "before first commit\n");
+      yield* driver.removeWorktree({ cwd: unbornRepo, path: orphanPath, force: true });
+
+      const unbornSnap = (yield* driver.listWorktreeSnapshots({ cwd: unbornRepo })).snapshots[0];
+      assert.ok(unbornSnap);
+      assert.strictEqual(unbornSnap!.headSha, null);
+      assert.strictEqual(unbornSnap!.branch, "draft-init");
+
+      const restoredUnborn = yield* driver.restoreWorktreeSnapshot({
+        cwd: unbornRepo,
+        refName: unbornSnap!.refName,
+      });
+      assert.strictEqual(
+        yield* fileSystem.readFileString(
+          pathService.join(restoredUnborn.worktree.path, "draft.txt"),
+        ),
+        "before first commit\n",
+      );
+    }).pipe(Effect.scoped, Effect.provide(layer));
+  },
+);
+
+it.effect("refuses removeWorktree with snapshot when a submodule has dirty local edits", () => {
+  const layer = GitVcsDriver.layer.pipe(
+    Layer.provideMerge(ServerSettingsService.layerTest({ worktreeSubmodules: "top-level" })),
+    Layer.provideMerge(ServerConfigLayer),
+    Layer.provideMerge(NodeServices.layer),
+  );
+  return Effect.gen(function* () {
+    const driver = yield* GitVcsDriver.GitVcsDriver;
+    const pathService = yield* Path.Path;
+    const subSource = yield* makeTmpDir("git-vcs-dirty-sub-src-");
+    yield* initRepoWithCommit(subSource);
+    const repoDir = yield* makeTmpDir("git-vcs-dirty-sub-repo-");
+    const { initialBranch } = yield* initRepoWithCommit(repoDir);
+    yield* git(repoDir, [
+      "-c",
+      "protocol.file.allow=always",
+      "submodule",
+      "add",
+      subSource,
+      "deps/sub",
+    ]);
+    yield* git(repoDir, ["commit", "-m", "Add submodule"]);
+
+    const created = yield* driver.createWorktree({
+      cwd: repoDir,
+      refName: initialBranch,
+      newRefName: "feat/dirty-sub",
+      path: null,
+    });
+    // Git 2.38+ blocks file:// submodule clones by default unless explicitly enabled.
+    yield* git(created.worktree.path, [
+      "-c",
+      "protocol.file.allow=always",
+      "submodule",
+      "update",
+      "--init",
+    ]);
+    yield* writeTextFile(
+      pathService.join(created.worktree.path, "deps/sub"),
+      "dirty.txt",
+      "unsaved submodule edit\n",
+    );
+
+    const exit = yield* driver
+      .removeWorktree({ cwd: repoDir, path: created.worktree.path, force: true })
+      .pipe(Effect.exit);
+    assert.strictEqual(exit._tag, "Failure");
+  }).pipe(Effect.scoped, Effect.provide(layer));
+});
+
+it.effect(
+  "transfers changes between local and worktree in both directions preserving staged state, binary bytes, and gitignored files",
+  () => {
+    const layer = GitVcsDriver.layer.pipe(
+      Layer.provideMerge(ServerSettingsService.layerTest({ sourceControlBranchPrefix: "will/" })),
+      Layer.provideMerge(ServerConfigLayer),
+      Layer.provideMerge(NodeServices.layer),
+    );
+    return Effect.gen(function* () {
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const pathService = yield* Path.Path;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const repoDir = yield* makeTmpDir("git-vcs-handoff-repo-");
+      const { initialBranch } = yield* initRepoWithCommit(repoDir);
+      yield* writeTextFile(repoDir, ".gitignore", ".env\n");
+      yield* writeTextFile(repoDir, ".worktreeinclude", ".env\n");
+      yield* writeTextFile(repoDir, "app.ts", "export const v = 1;\n");
+      yield* writeTextFile(repoDir, "remove-me.txt", "bye\n");
+      yield* git(repoDir, ["add", "."]);
+      yield* git(repoDir, ["commit", "-m", "Baseline"]);
+      yield* writeTextFile(repoDir, ".env", "API_KEY=keep-me\n");
+
+      // 1. Local -> New Worktree (move): partially staged + deleted + binary + untracked + gitignored .env
+      yield* writeTextFile(repoDir, "app.ts", "export const v = 2;\n");
+      yield* git(repoDir, ["add", "app.ts"]);
+      yield* writeTextFile(repoDir, "app.ts", "export const v = 3;\n");
+      yield* fileSystem.remove(pathService.join(repoDir, "remove-me.txt"));
+      yield* writeTextFile(repoDir, "untracked/hello.txt", "hello\n");
+      const rawBytes = new Uint8Array([0x80, 0x81, 0x00, 0xff, 0xfe]);
+      yield* fileSystem.writeFile(pathService.join(repoDir, "raw.bin"), rawBytes);
+
+      const moveToWt = yield* driver.handoffCheckout({
+        cwd: repoDir,
+        projectCwd: repoDir,
+        direction: "local-to-worktree",
+        mode: "move",
+      });
+      assert.isTrue(moveToWt.targetBranch?.startsWith("will/") ?? false);
+      assert.isNotNull(moveToWt.snapshotRef);
+      assert.strictEqual(moveToWt.transferredFileCount, 4);
+
+      // Local must be clean of transferred changes while keeping gitignored .env intact!
+      assert.strictEqual(yield* git(repoDir, ["status", "--porcelain"]), "");
+      assert.strictEqual(
+        yield* fileSystem.readFileString(pathService.join(repoDir, ".env")),
+        "API_KEY=keep-me\n",
+      );
+
+      // New worktree must hold exact staged (2) + disk (3) + deleted + untracked + binary + .env!
+      const wtPath = moveToWt.targetPath;
+      assert.strictEqual(yield* git(wtPath, ["show", ":app.ts"]), "export const v = 2;");
+      assert.strictEqual(
+        yield* fileSystem.readFileString(pathService.join(wtPath, "app.ts")),
+        "export const v = 3;\n",
+      );
+      assert.strictEqual(
+        yield* fileSystem.exists(pathService.join(wtPath, "remove-me.txt")),
+        false,
+      );
+      assert.strictEqual(
+        yield* fileSystem.readFileString(pathService.join(wtPath, "untracked/hello.txt")),
+        "hello\n",
+      );
+      assert.deepStrictEqual(
+        Array.from(yield* fileSystem.readFile(pathService.join(wtPath, "raw.bin"))),
+        Array.from(rawBytes),
+      );
+      assert.strictEqual(
+        yield* fileSystem.readFileString(pathService.join(wtPath, ".env")),
+        "API_KEY=keep-me\n",
+      );
+
+      // 2. Worktree -> Local refused when Local is dirty (zero mutation).
+      yield* writeTextFile(repoDir, "dirty-local.txt", "dirty\n");
+      const dirtyRefusal = yield* driver
+        .handoffCheckout({
+          cwd: wtPath,
+          projectCwd: repoDir,
+          direction: "worktree-to-local",
+          mode: "copy",
+        })
+        .pipe(Effect.exit);
+      assert.strictEqual(dirtyRefusal._tag, "Failure");
+      yield* fileSystem.remove(pathService.join(repoDir, "dirty-local.txt"));
+
+      // 3. Worktree -> Local (different commit) refuses partially staged overlapping file cleanly!
+      yield* writeTextFile(repoDir, "other.txt", "local commit\n");
+      yield* git(repoDir, ["add", "other.txt"]);
+      yield* git(repoDir, ["commit", "-m", "Advance local"]);
+      const mixedRefusal = yield* driver
+        .handoffCheckout({
+          cwd: wtPath,
+          projectCwd: repoDir,
+          direction: "worktree-to-local",
+          mode: "copy",
+        })
+        .pipe(Effect.exit);
+      assert.strictEqual(mixedRefusal._tag, "Failure");
+      assert.strictEqual(yield* git(repoDir, ["status", "--porcelain"]), "");
+
+      // Unstage app.ts in worktree so all changes are unstaged, then Move to Local on different commit!
+      yield* git(wtPath, ["reset", "HEAD", "--", "app.ts"]);
+      const moveToLocal = yield* driver.handoffCheckout({
+        cwd: wtPath,
+        projectCwd: repoDir,
+        direction: "worktree-to-local",
+        mode: "move",
+      });
+      assert.strictEqual(moveToLocal.targetBranch, initialBranch);
+      assert.isNotNull(moveToLocal.snapshotRef);
+
+      // Local receives all edits including binary bytes; worktree is cleaned while keeping its .env!
+      assert.strictEqual(
+        yield* fileSystem.readFileString(pathService.join(repoDir, "app.ts")),
+        "export const v = 3;\n",
+      );
+      assert.strictEqual(
+        yield* fileSystem.exists(pathService.join(repoDir, "remove-me.txt")),
+        false,
+      );
+      assert.deepStrictEqual(
+        Array.from(yield* fileSystem.readFile(pathService.join(repoDir, "raw.bin"))),
+        Array.from(rawBytes),
+      );
+      assert.strictEqual(yield* git(wtPath, ["status", "--porcelain"]), "");
+      assert.strictEqual(
+        yield* fileSystem.readFileString(pathService.join(wtPath, ".env")),
+        "API_KEY=keep-me\n",
+      );
+    }).pipe(Effect.scoped, Effect.provide(layer));
+  },
+);
+
+it.effect(
+  "preserves force-added ignored edits, respects git rm --cached on ignored files, and resolves relative removeWorktree paths",
+  () => {
+    const layer = GitVcsDriver.layer.pipe(
+      Layer.provideMerge(ServerSettingsService.layerTest()),
+      Layer.provideMerge(ServerConfigLayer),
+      Layer.provideMerge(NodeServices.layer),
+    );
+    return Effect.gen(function* () {
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const pathService = yield* Path.Path;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const repoDir = yield* makeTmpDir("git-vcs-index-seed-repo-");
+      const { initialBranch } = yield* initRepoWithCommit(repoDir);
+      yield* writeTextFile(repoDir, ".gitignore", "*.secret\nforced.log\n");
+      yield* writeTextFile(repoDir, "kept.secret", "tracked-secret\n");
+      yield* git(repoDir, ["add", ".gitignore"]);
+      yield* git(repoDir, ["add", "-f", "kept.secret"]);
+      yield* git(repoDir, ["commit", "-m", "Add gitignore and tracked secret"]);
+
+      const created = yield* driver.createWorktree({
+        cwd: repoDir,
+        refName: initialBranch,
+        newRefName: "feat/index-seed",
+        path: null,
+      });
+      const wtPath = created.worktree.path;
+
+      // Force-add an ignored file, then edit it further on disk.
+      yield* writeTextFile(wtPath, "forced.log", "staged-ignored\n");
+      yield* git(wtPath, ["add", "-f", "forced.log"]);
+      yield* writeTextFile(wtPath, "forced.log", "disk-ignored\n");
+      // Untrack an ignored secret from the index while leaving it on disk.
+      yield* git(wtPath, ["rm", "--cached", "kept.secret"]);
+
+      // Remove using a relative path from repoDir to verify path resolution.
+      const relativeWtPath = pathService.relative(repoDir, wtPath);
+      yield* driver.removeWorktree({
+        cwd: repoDir,
+        path: relativeWtPath,
+        force: true,
+      });
+
+      const { snapshots } = yield* driver.listWorktreeSnapshots({ cwd: repoDir });
+      assert.strictEqual(snapshots.length, 1);
+      const restored = yield* driver.restoreWorktreeSnapshot({
+        cwd: repoDir,
+        refName: snapshots[0]!.refName,
+      });
+
+      assert.strictEqual(
+        yield* git(restored.worktree.path, ["show", ":forced.log"]),
+        "staged-ignored",
+      );
+      assert.strictEqual(
+        yield* fileSystem.readFileString(pathService.join(restored.worktree.path, "forced.log")),
+        "disk-ignored\n",
+      );
+      assert.strictEqual(yield* git(restored.worktree.path, ["ls-files", "kept.secret"]), "");
+      assert.strictEqual(
+        yield* fileSystem.exists(pathService.join(restored.worktree.path, "kept.secret")),
+        false,
+      );
+    }).pipe(Effect.scoped, Effect.provide(layer));
+  },
+);
+
+it.effect(
+  "refuses removeWorktree on embedded Git repos and ignores unverified snapshot path and include trailers",
+  () => {
+    const layer = GitVcsDriver.layer.pipe(
+      Layer.provideMerge(ServerSettingsService.layerTest()),
+      Layer.provideMerge(ServerConfigLayer),
+      Layer.provideMerge(NodeServices.layer),
+    );
+    return Effect.gen(function* () {
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const pathService = yield* Path.Path;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const repoDir = yield* makeTmpDir("git-vcs-embedded-forged-repo-");
+      const outsideDir = yield* makeTmpDir("git-vcs-forged-outside-");
+      const { initialBranch } = yield* initRepoWithCommit(repoDir);
+      yield* writeTextFile(repoDir, ".gitignore", ".env\n");
+      yield* writeTextFile(repoDir, ".worktreeinclude", ".env\n");
+      yield* git(repoDir, ["add", "."]);
+      yield* git(repoDir, ["commit", "-m", "Add worktreeinclude"]);
+      yield* writeTextFile(repoDir, ".env", "TOP_SECRET=do-not-leak\n");
+
+      // 1. Untracked embedded Git repository must refuse removal rather than destroy its .git DB.
+      const created = yield* driver.createWorktree({
+        cwd: repoDir,
+        refName: initialBranch,
+        newRefName: "feat/embedded-repo",
+        path: null,
+      });
+      const nestedRepoDir = pathService.join(created.worktree.path, "nested-repo");
+      yield* fileSystem.makeDirectory(nestedRepoDir, { recursive: true });
+      yield* initRepoWithCommit(nestedRepoDir);
+      yield* writeTextFile(nestedRepoDir, "wip.txt", "nested work\n");
+
+      const removeExit = yield* driver
+        .removeWorktree({ cwd: repoDir, path: created.worktree.path, force: true })
+        .pipe(Effect.exit);
+      assert.strictEqual(removeExit._tag, "Failure");
+      assert.strictEqual(
+        yield* fileSystem.exists(pathService.join(nestedRepoDir, "wip.txt")),
+        true,
+      );
+
+      // 2. Unverified/forged snapshot ref (absent from local provenance store) must
+      // never reuse its trailer path or copy `.worktreeinclude` secrets.
+      const headSha = yield* git(repoDir, ["rev-parse", "HEAD"]);
+      const headTree = yield* git(repoDir, ["rev-parse", "HEAD^{tree}"]);
+      const forgedPath = pathService.join(outsideDir, "forged-target");
+      const forgedMessage = [
+        "Threadlines worktree recovery snapshot",
+        "",
+        "Threadlines-Snapshot-Version: 1",
+        "Threadlines-Snapshot-Id: forged-id",
+        `Threadlines-Worktree-Path: ${forgedPath}`,
+        "Threadlines-Branch: feat/forged",
+        `Threadlines-Head-Sha: ${headSha}`,
+        `Threadlines-Working-Tree: ${headTree}`,
+        "Threadlines-Index-Tree: ",
+        "Threadlines-Index-Commit: ",
+        "Threadlines-Has-Working-Tree-Changes: false",
+        "Threadlines-Has-Staged-Changes: false",
+        "Threadlines-Changed-Files: 0",
+        "Threadlines-Captured-At: 2026-12-06T12:00:00.000Z",
+        "Threadlines-Copy-Worktree-Include: true",
+      ].join("\n");
+      const forgedCommit = yield* git(repoDir, [
+        "commit-tree",
+        headTree,
+        "-p",
+        headSha,
+        "-m",
+        forgedMessage,
+      ]);
+      const forgedRef = "refs/threadlines/worktree-snapshots/forged/20261206120000-forgedid";
+      yield* git(repoDir, ["update-ref", forgedRef, forgedCommit]);
+
+      const listed = yield* driver.listWorktreeSnapshots({ cwd: repoDir });
+      const listedForged = listed.snapshots.find((entry) => entry.refName === forgedRef);
+      assert.isDefined(listedForged);
+      assert.strictEqual(listedForged.copyWorktreeInclude, false);
+
+      const restored = yield* driver.restoreWorktreeSnapshot({
+        cwd: repoDir,
+        refName: forgedRef,
+      });
+      assert.notStrictEqual(restored.worktree.path, forgedPath);
+      assert.strictEqual(yield* fileSystem.exists(forgedPath), false);
+      assert.strictEqual(
+        yield* fileSystem.exists(pathService.join(restored.worktree.path, ".env")),
+        false,
+      );
+    }).pipe(Effect.scoped, Effect.provide(layer));
+  },
 );

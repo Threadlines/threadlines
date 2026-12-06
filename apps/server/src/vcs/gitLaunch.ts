@@ -4,8 +4,14 @@ import { statSync } from "node:fs";
 import { win32 as WindowsPath } from "node:path";
 
 import * as Context from "effect/Context";
+import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
+import { validateCustomGitBinaryPath } from "@threadlines/shared/git";
 import { makeCommandPathResolver } from "@threadlines/shared/shell";
+
+export class InvalidGitBinaryPathError extends Data.TaggedError("InvalidGitBinaryPathError")<{
+  readonly message: string;
+}> {}
 
 /**
  * How the server starts git on Windows, where every process start is felt.
@@ -32,6 +38,13 @@ export interface GitLaunch {
   readonly command: string;
   readonly detached?: true;
   readonly windowsHide?: true;
+  /**
+   * True when the user configured a custom git executable path explicitly.
+   * Explicit paths fail directly on spawn error instead of falling back to PATH `git`.
+   */
+  readonly explicit?: true;
+  /** Set when a configured custom `gitBinaryPath` fails safety validation (for example a relative path). */
+  readonly invalidReason?: string;
   readonly env: Readonly<Record<string, string>>;
 }
 
@@ -366,13 +379,25 @@ export const forgetGitInstall = Effect.fnUntraced(function* (env: NodeJS.Process
 });
 
 /**
- * How to start `git <args>` with `env`. Only a plain read looks up the real
- * binary; everything else starts as it always has, with no probe first.
+ * How to start `git <args>` with `env`. An explicit custom `gitBinaryPath`
+ * runs directly with no PATH fallback; otherwise only a plain read looks up
+ * the real Windows binary.
  */
 export const resolveGitLaunch = Effect.fnUntraced(function* (
   args: ReadonlyArray<string>,
   env: NodeJS.ProcessEnv,
+  gitBinaryPath?: string | null,
 ) {
+  const explicitBinary = gitBinaryPath?.trim() ?? "";
+  if (explicitBinary.length > 0 && explicitBinary !== "git") {
+    const invalidReason = validateCustomGitBinaryPath(explicitBinary);
+    return {
+      command: explicitBinary,
+      explicit: true,
+      ...(invalidReason !== null ? { invalidReason } : {}),
+      env: {},
+    } satisfies GitLaunch;
+  }
   if (!isPlainGitRead(args)) {
     return PLAIN_GIT_LAUNCH;
   }
@@ -380,16 +405,23 @@ export const resolveGitLaunch = Effect.fnUntraced(function* (
 });
 
 /**
- * Starts one git command as `launch` says, falling back to plain `git` when
- * the real binary cannot be started (Git upgraded or moved since the probe).
+ * Starts one git command as `launch` says, falling back to plain `git` only
+ * when the Windows direct-binary optimization could not be started (Git
+ * upgraded or moved since the probe). Explicit user-configured paths fail
+ * directly instead of silently running PATH `git`, and invalid relative paths
+ * are rejected before spawning anything.
  */
 export const spawnGitWithFallback = <A, E, R>(
   launch: GitLaunch,
   env: NodeJS.ProcessEnv,
   spawn: (launch: GitLaunch) => Effect.Effect<A, E, R>,
-): Effect.Effect<A, E, R> =>
-  launch.command === PLAIN_GIT_LAUNCH.command
+): Effect.Effect<A, E | InvalidGitBinaryPathError, R> => {
+  if (launch.invalidReason !== undefined) {
+    return Effect.fail(new InvalidGitBinaryPathError({ message: launch.invalidReason }));
+  }
+  return launch.explicit === true || launch.command === PLAIN_GIT_LAUNCH.command
     ? spawn(launch)
     : spawn(launch).pipe(
         Effect.catch(() => forgetGitInstall(env).pipe(Effect.andThen(spawn(PLAIN_GIT_LAUNCH)))),
       );
+};

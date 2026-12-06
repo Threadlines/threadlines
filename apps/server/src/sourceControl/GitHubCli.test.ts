@@ -6,6 +6,7 @@ import { VcsProcessExitError } from "@threadlines/contracts";
 
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as GitHubCli from "./GitHubCli.ts";
+import { THREADLINES_GITHUB_CLI_ENV } from "./GitHubCliEnvironment.ts";
 
 const processOutput = (stdout: string): VcsProcess.VcsProcessOutput => ({
   exitCode: ChildProcessSpawner.ExitCode(0),
@@ -16,10 +17,7 @@ const processOutput = (stdout: string): VcsProcess.VcsProcessOutput => ({
 });
 
 const mockRun = vi.fn<VcsProcess.VcsProcessShape["run"]>();
-const GITHUB_CLI_BACKGROUND_ENV = {
-  GH_NO_UPDATE_NOTIFIER: "1",
-  GH_TELEMETRY: "0",
-} as const;
+const GITHUB_CLI_BACKGROUND_ENV = THREADLINES_GITHUB_CLI_ENV;
 
 const layer = GitHubCli.layer.pipe(
   Layer.provide(
@@ -394,7 +392,7 @@ describe("GitHubCli.layer", () => {
         command: "gh",
         args: ["api", "repos/octocat/example-app", "--jq", ".default_branch"],
         cwd: "/repo",
-        env: GITHUB_CLI_BACKGROUND_ENV,
+        env: { ...GITHUB_CLI_BACKGROUND_ENV, GH_HOST: "github.com" },
         timeoutMs: 30_000,
       });
     }).pipe(Effect.provide(layer)),
@@ -483,6 +481,78 @@ describe("GitHubCli.layer", () => {
         .pipe(Effect.flip);
 
       assert.equal(error.message.includes("Pull request not found"), true);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("passes --draft when creating a draft pull request", () =>
+    Effect.gen(function* () {
+      mockRun.mockReturnValueOnce(Effect.succeed(processOutput("")));
+
+      const gh = yield* GitHubCli.GitHubCli;
+      yield* gh.createPullRequest({
+        cwd: "/repo",
+        baseBranch: "main",
+        headSelector: "feature/draft",
+        title: "WIP feature",
+        bodyFile: "/tmp/body.md",
+        draft: true,
+      });
+
+      const args = mockRun.mock.calls[0]?.[0].args ?? [];
+      expect(args).toContain("--draft");
+      expect(args.slice(0, 2)).toEqual(["pr", "create"]);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("pins GH_HOST and passes --hostname for GHES API operations", () =>
+    Effect.gen(function* () {
+      mockRun
+        .mockReturnValueOnce(Effect.succeed(processOutput("main\n")))
+        .mockReturnValueOnce(Effect.succeed(processOutput("[]")));
+
+      const gh = yield* GitHubCli.GitHubCli;
+      const defaultBranch = yield* gh.getDefaultBranch({
+        cwd: "/repo",
+        host: "github.acme.internal",
+        repository: "acme/app",
+      });
+      yield* gh.listRepositories({
+        cwd: "/repo",
+        host: "github.acme.internal",
+        limit: 10,
+      });
+
+      assert.strictEqual(defaultBranch, "main");
+      expect(mockRun).toHaveBeenNthCalledWith(1, {
+        operation: "GitHubCli.execute",
+        command: "gh",
+        args: [
+          "api",
+          "--hostname",
+          "github.acme.internal",
+          "repos/acme/app",
+          "--jq",
+          ".default_branch",
+        ],
+        cwd: "/repo",
+        env: { ...THREADLINES_GITHUB_CLI_ENV, GH_HOST: "github.acme.internal" },
+        timeoutMs: 30_000,
+      });
+      expect(mockRun).toHaveBeenNthCalledWith(2, {
+        operation: "GitHubCli.execute",
+        command: "gh",
+        args: [
+          "api",
+          "--hostname",
+          "github.acme.internal",
+          "user/repos?affiliation=owner,collaborator,organization_member&sort=updated&direction=desc&per_page=10&page=1",
+          "--jq",
+          "map({nameWithOwner: .full_name, url: .html_url, sshUrl: .ssh_url, archived: .archived})",
+        ],
+        cwd: "/repo",
+        env: { ...THREADLINES_GITHUB_CLI_ENV, GH_HOST: "github.acme.internal" },
+        timeoutMs: 30_000,
+      });
     }).pipe(Effect.provide(layer)),
   );
 });

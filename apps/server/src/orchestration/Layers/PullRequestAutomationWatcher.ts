@@ -4,12 +4,15 @@ import * as fsPromises from "node:fs/promises";
 
 import {
   CommandId,
+  DEFAULT_PULL_REQUEST_AUTO_FIX_MAX_ROUNDS,
+  DEFAULT_SERVER_SETTINGS,
   EventId,
   MessageId,
   type OrchestrationProjectShell,
   type OrchestrationSession,
   type OrchestrationThreadShell,
   type PullRequestActivity,
+  type PullRequestAutoFixDefaultMode,
   type PullRequestDetail,
   type PullRequestMergeMethod,
   type PullRequestRef,
@@ -40,8 +43,10 @@ import {
   pullRequestChecksWait,
 } from "@threadlines/shared/pullRequestPolling";
 import {
+  canonicalHostFromUrl,
   changeRequestRepositoryName,
   parsePullRequestUrl,
+  repositoryHostOf,
 } from "@threadlines/shared/sourceControl";
 import { resolveThreadWorkingCwd } from "@threadlines/shared/threadCwd";
 import * as Cause from "effect/Cause";
@@ -63,6 +68,7 @@ import { forkPullRequestBranchPrefix, GitManager } from "../../git/GitManager.ts
 import { GitWorkflowService } from "../../git/GitWorkflowService.ts";
 import { ThreadActionGate } from "../../moves/ThreadActionGate.ts";
 import { PullRequestService } from "../../pullRequest/PullRequestService.ts";
+import { ServerSettingsService } from "../../serverSettings.ts";
 import type { GitWorktreeEntry } from "../../vcs/GitVcsDriver.ts";
 import { OrchestrationEngineService } from "../Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
@@ -82,13 +88,6 @@ const DEFAULT_SWEEP_INTERVAL_MS = 120 * 1_000;
  * the usual pace from then on.
  */
 const MAX_IN_MOTION_MS = 30 * 60 * 1_000;
-
-/**
- * How many turns one thread's pull request may start on its own before the
- * watcher stands down. A fix that keeps failing is a conversation for the user,
- * not a loop for the agent. Counted per server lifetime, like the baseline.
- */
-const MAX_AUTO_TURNS_PER_PULL_REQUEST = 3;
 
 /**
  * The longest a thread with nothing to watch goes without a look. Such a
@@ -383,6 +382,7 @@ function combineOutcomes(left: LookOutcome, right: LookOutcome): LookOutcome {
 interface SweepCandidate {
   readonly thread: OrchestrationThreadShell;
   readonly project: OrchestrationProjectShell;
+  readonly host: string;
   readonly repository: string;
 }
 
@@ -395,7 +395,11 @@ function candidateOf(
     return null;
   }
   const repository = changeRequestRepositoryName(project.repositoryIdentity);
-  return repository === null ? null : { thread, project, repository };
+  if (repository === null) {
+    return null;
+  }
+  const host = repositoryHostOf(project.repositoryIdentity) ?? "github.com";
+  return { thread, project, host, repository };
 }
 
 /** Where the thread's agent works, which is where its unpushed commits are. */
@@ -475,6 +479,31 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
     // Shared with the move: an act holds it from the read that decides it
     // through the act, so a freeze lands before it or after it, never during.
     const actionGate = yield* ThreadActionGate;
+    const serverSettings = yield* Effect.serviceOption(ServerSettingsService);
+    const readAutoFixSettings = (): Effect.Effect<{
+      readonly mode: PullRequestAutoFixDefaultMode;
+      readonly maxRounds: number;
+    }> =>
+      Option.match(serverSettings, {
+        onNone: () =>
+          Effect.succeed({
+            mode: DEFAULT_SERVER_SETTINGS.pullRequestAutoFixDefault,
+            maxRounds: DEFAULT_PULL_REQUEST_AUTO_FIX_MAX_ROUNDS,
+          }),
+        onSome: (service) =>
+          service.readStored.pipe(
+            Effect.map((settings) => ({
+              mode: settings.pullRequestAutoFixDefault,
+              maxRounds: settings.pullRequestAutoFixMaxRounds,
+            })),
+            Effect.catch(() =>
+              Effect.succeed({
+                mode: DEFAULT_SERVER_SETTINGS.pullRequestAutoFixDefault,
+                maxRounds: DEFAULT_PULL_REQUEST_AUTO_FIX_MAX_ROUNDS,
+              }),
+            ),
+          ),
+      });
 
     const sweepIntervalMs = Math.max(1, options?.sweepIntervalMs ?? DEFAULT_SWEEP_INTERVAL_MS);
     const inMotionIntervalMs = Math.max(
@@ -859,6 +888,7 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
             return yield* Effect.exit(
               pullRequestService.runAction({
                 projectId: input.reference.projectId,
+                ...(input.reference.host === undefined ? {} : { host: input.reference.host }),
                 repository: input.reference.repository,
                 number,
                 action: "merge",
@@ -1009,6 +1039,7 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
             const outcome = yield* Effect.exit(
               pullRequestService.runAction({
                 projectId: input.reference.projectId,
+                ...(input.reference.host === undefined ? {} : { host: input.reference.host }),
                 repository: input.reference.repository,
                 number,
                 action: "enable-auto-merge",
@@ -1068,7 +1099,8 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
       const key = pairKey(thread.id, number);
       const turnCount = (yield* Ref.get(turnCountsRef)).get(key) ?? 0;
       const fixOn = fixSwitchOn(thread, number, holders);
-      const autoFixCapped = fixOn && turnCount >= MAX_AUTO_TURNS_PER_PULL_REQUEST;
+      const { maxRounds } = yield* readAutoFixSettings();
+      const autoFixCapped = fixOn && turnCount >= maxRounds;
       if (autoFixCapped) {
         const alreadyLogged = yield* Ref.modify(cappedLoggedRef, (logged) => {
           const seen = logged.has(key);
@@ -1079,7 +1111,7 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
           yield* Effect.logWarning("pull-request.auto-fix.cap-reached", {
             threadId: thread.id,
             number,
-            cap: MAX_AUTO_TURNS_PER_PULL_REQUEST,
+            cap: maxRounds,
           });
         }
       }
@@ -1262,9 +1294,13 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
             : detail.checks
                 .filter((check) => check.status === "failure" && !carriedFailing.has(check.name))
                 .map((check) => ({ name: check.name, url: check.url }));
-        const newComments: PullRequestAutoFixComment[] = comments
-          .filter((comment) => !comment.viewerIsAuthor && !baseline.commentIds.has(comment.id))
-          .map((comment) => ({ author: comment.author, body: comment.body }));
+        const { mode: autoFixMode } = yield* readAutoFixSettings();
+        const includeComments = autoFixMode !== "checks";
+        const newComments: PullRequestAutoFixComment[] = includeComments
+          ? comments
+              .filter((comment) => !comment.viewerIsAuthor && !baseline.commentIds.has(comment.id))
+              .map((comment) => ({ author: comment.author, body: comment.body }))
+          : [];
         const newQueueRemoval =
           queueRemoval !== null && queueRemoval.id !== baseline.queueRemovalId
             ? queueRemoval
@@ -1348,7 +1384,16 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
           }),
         );
         if (turn === null) {
-          yield* Ref.update(baselinesRef, (map) => map.set(key, baseline));
+          // When checks-only mode suppressed comments on this look, still record
+          // the observed comment IDs so switching back to comments later does
+          // not replay historical remarks, while keeping failing checks queued.
+          const deferredBaseline = includeComments
+            ? baseline
+            : {
+                ...baseline,
+                commentIds: new Set([...baseline.commentIds, ...commentIds]),
+              };
+          yield* Ref.update(baselinesRef, (map) => map.set(key, deferredBaseline));
           return "watching";
         }
         const { requestedAt } = turn;
@@ -1387,7 +1432,7 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
         input: SweepCandidate,
         remote: VcsStatusRemoteResult | null,
       ): Effect.fn.Return<LookOutcome> {
-        const { thread, project, repository } = input;
+        const { thread, project, host, repository } = input;
         // No pull request is not known to be none: a lookup the host did not
         // answer reads the same, so the thread keeps the usual pace.
         if (remote === null || remote.pr === null) {
@@ -1396,6 +1441,7 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
         const pullRequest = remote.pr;
         const reference = {
           projectId: project.id,
+          host,
           repository,
           number: pullRequest.number,
           force: true,
@@ -1536,7 +1582,8 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
       reads: LookReads,
       ownUrl: string | null,
     ): Effect.fn.Return<LookOutcome> {
-      const { thread, project, repository } = candidate;
+      const { thread, project, host, repository } = candidate;
+      const allowedHosts = new Set([host]);
       let outcome: LookOutcome = "nothing";
       for (const linked of thread.linkedPullRequests) {
         const holders = {
@@ -1554,21 +1601,28 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
         }
         const reference = {
           projectId: project.id,
+          host,
           repository,
           number: linked.number,
           force: true,
         } as const;
+        const linkedHost = canonicalHostFromUrl(linked.url);
+        const linkedParsed = parsePullRequestUrl(linked.url, { allowedHosts });
         // The one that was linked: still at the address stored then, or, where
-        // the host has since renamed the repository and moved its address,
-        // still in the repository it was matched to. A project that now points
-        // at another repository has another pull request under the number.
+        // the host has since renamed the repository and moved its address on
+        // the same host, still in the repository it was matched to. A project
+        // that moved to another host or repository has another pull request
+        // under the same number.
         const detail = yield* readDetail(
           thread.id,
           reference,
           linked.url,
           (read) =>
             isSamePullRequest(read.url, linked.url) ||
-            parsePullRequestUrl(linked.url)?.repository.toLowerCase() === repository.toLowerCase(),
+            (linkedHost !== null &&
+              linkedHost === host &&
+              canonicalHostFromUrl(read.url) === host &&
+              linkedParsed?.repository.toLowerCase() === repository.toLowerCase()),
         );
         if (detail === "unread" || detail === "elsewhere") {
           outcome = combineOutcomes(outcome, detail === "unread" ? "watching" : "nothing");

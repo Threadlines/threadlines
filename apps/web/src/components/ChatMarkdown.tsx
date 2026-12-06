@@ -86,6 +86,7 @@ import { ChatWebLink } from "./chat/ChatWebLink";
 import {
   PullRequestHoverCard,
   PullRequestLinkRead,
+  useAllowedGitHubHosts,
   usePullRequestChip,
 } from "./pull-requests/PullRequestHoverCard";
 import { pullRequestBadgeTone } from "./pull-requests/pullRequests.logic";
@@ -833,6 +834,7 @@ const InsideMarkdownLinkContext = createContext(false);
 
 function MarkdownAnchor({ node: _node, href, children, ...props }: MarkdownRendererProps<"a">) {
   const documentContext = useContext(MarkdownDocumentContext);
+  const allowedGitHubHosts = useAllowedGitHubHosts();
   const { cwd, threadRef, searchHighlightQuery, markdownFileLinkMetaByHref } = documentContext;
   if (href && isPlaceLinkHref(href)) {
     return (
@@ -853,7 +855,12 @@ function MarkdownAnchor({ node: _node, href, children, ...props }: MarkdownRende
       resolveMarkdownFileLinkMeta(normalizedHref, cwd))
     : null;
   if (!fileLinkMeta) {
-    const pullRequest = href ? parsePullRequestUrl(href) : null;
+    const pullRequest = href
+      ? parsePullRequestUrl(
+          href,
+          allowedGitHubHosts ? { allowedHosts: allowedGitHubHosts } : undefined,
+        )
+      : null;
     if (href && pullRequest) {
       const label = pullRequestLinkLabel(markdownChildrenText(children), href);
       return (

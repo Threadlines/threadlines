@@ -834,7 +834,30 @@ const make = Effect.gen(function* () {
       const current = found.value;
       const refusal = guard?.(current) ?? null;
       if (refusal !== null) return yield* taskError(refusal);
-      const { id: _id, status, ...fields } = input;
+      const { id: _id, status, ...rawFields } = input;
+      // Preserve a GHES host when an older client edits another field of a
+      // GitHub webhook task without knowing about `cadence.github.host`.
+      const fields =
+        rawFields.cadence?.kind === "webhook" &&
+        rawFields.cadence.source === "github" &&
+        rawFields.cadence.github !== undefined &&
+        rawFields.cadence.github.host === undefined &&
+        current.cadence.kind === "webhook" &&
+        current.cadence.source === "github" &&
+        current.cadence.github?.host !== undefined &&
+        rawFields.cadence.github.repository.toLowerCase() ===
+          current.cadence.github.repository.toLowerCase()
+          ? {
+              ...rawFields,
+              cadence: {
+                ...rawFields.cadence,
+                github: {
+                  ...rawFields.cadence.github,
+                  host: current.cadence.github.host,
+                },
+              },
+            }
+          : rawFields;
       // A schedule sent back as it was (a form sends every field) is no change.
       const timesChanged =
         (fields.cadence !== undefined && !sameCadence(fields.cadence, current.cadence)) ||

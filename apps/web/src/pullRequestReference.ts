@@ -1,7 +1,9 @@
 import { parsePullRequestUrl } from "@threadlines/shared/sourceControl";
 
+const GITHUB_PULL_REQUEST_URL_PATTERN =
+  /^https:\/\/[^/\s]+\/[^/\s]+\/[^/\s]+\/pull\/(\d+)(?:[/?#].*)?$/i;
 const GITLAB_MERGE_REQUEST_URL_PATTERN =
-  /^https:\/\/[^/\s]*gitlab[^/\s]*\/.+\/-\/merge_requests\/(\d+)(?:[/?#].*)?$/i;
+  /^https:\/\/[^/\s]+\/.+\/-\/merge_requests\/(\d+)(?:[/?#].*)?$/i;
 const AZURE_DEVOPS_PULL_REQUEST_URL_PATTERN =
   /^https:\/\/(?:dev\.azure\.com\/[^/\s]+\/[^/\s]+|[^/\s]+\.visualstudio\.com\/[^/\s]+)\/_git\/[^/\s]+\/pullrequest\/(\d+)(?:[/?#].*)?$/i;
 const PULL_REQUEST_NUMBER_PATTERN = /^#?(\d+)$/;
@@ -44,6 +46,7 @@ export function parsePullRequestReference(input: string): string | null {
 
   const urlMatch =
     parsePullRequestUrl(normalizedInput) !== null ||
+    GITHUB_PULL_REQUEST_URL_PATTERN.test(normalizedInput) ||
     GITLAB_MERGE_REQUEST_URL_PATTERN.test(normalizedInput) ||
     AZURE_DEVOPS_PULL_REQUEST_URL_PATTERN.test(normalizedInput);
   // Every pattern requires a number, so a match is already a whole reference.

@@ -31,7 +31,9 @@ import { useUiStateStore } from "../../uiStateStore";
 import {
   formatPullRequestSelection,
   linkThreadsToPullRequests,
+  pullRequestEntryHost,
   pullRequestEntryKey,
+  pullRequestEntryRepository,
   pullRequestRepositoryScope,
   pullRequestsOnProjectRepositories,
   type PullRequestEntry,
@@ -483,7 +485,8 @@ export function ProjectThreadMap({
                       pr: formatPullRequestSelection({
                         environmentId: entry.environmentId,
                         projectId: entry.projectId,
-                        repository: entry.repository,
+                        host: pullRequestEntryHost(entry),
+                        repository: pullRequestEntryRepository(entry),
                         number: entry.number,
                       }),
                     },

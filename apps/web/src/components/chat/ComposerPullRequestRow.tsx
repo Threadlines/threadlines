@@ -20,6 +20,7 @@ import type {
   PullRequestRef,
 } from "@threadlines/contracts";
 import type { PullRequestAutomationHold } from "@threadlines/shared/pullRequestAutoMerge";
+import { canAttemptPullRequestWrite } from "@threadlines/shared/sourceControl";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { ChevronDownIcon, ExternalLinkIcon, WrenchIcon, XIcon } from "lucide-react";
@@ -684,7 +685,8 @@ function ComposerPullRequestAutoMergeSection({
         <p className="flex items-center gap-2 px-3 py-1 text-muted-foreground">
           <PopoverRowDot className={cn(CHIP_TONE_CLASS.queued.dot, CHIP_TONE_CLASS.queued.chip)} />
           In the merge queue
-          {detail.viewer.canWrite && detail.capabilities.actions.includes("disable-auto-merge") ? (
+          {canAttemptPullRequestWrite(detail.viewer) &&
+          detail.capabilities.actions.includes("disable-auto-merge") ? (
             <button
               type="button"
               disabled={action.isPending}

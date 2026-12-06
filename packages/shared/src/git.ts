@@ -1,4 +1,6 @@
 import type {
+  GitCommitHookFailure,
+  GitPushNonFastForwardFailure,
   GitRemoteAuthFailure,
   NewWorktreeBaseSettings,
   VcsRef,
@@ -10,7 +12,10 @@ import type {
 } from "@threadlines/contracts";
 import { randomUUIDv4 } from "./uuid.ts";
 import * as Effect from "effect/Effect";
-import { detectSourceControlProviderFromRemoteUrl } from "./sourceControl.ts";
+import {
+  canonicalSourceControlHost,
+  detectSourceControlProviderFromRemoteUrl,
+} from "./sourceControl.ts";
 import { trimMatchingCharacters, trimMatchingCharactersEnd } from "./String.ts";
 
 export const WORKTREE_BRANCH_PREFIX = "threadlines";
@@ -80,25 +85,202 @@ export function sanitizeFeatureBranchName(raw: string): string {
 const AUTO_FEATURE_BRANCH_FALLBACK = "feature/update";
 
 /**
- * Resolve a unique `feature/…` refName name that doesn't collide with
- * any existing refName. Appends a numeric suffix when needed.
+ * Sanitize an optional user-configured branch prefix (e.g. `will/` or
+ * `team/will`) into a safe slash-separated git ref prefix without leading or
+ * trailing slashes. Returns `""` when empty or invalid.
+ */
+export function normalizeBranchPrefix(raw: string | null | undefined): string {
+  if (!raw) return "";
+  const trimmed = raw
+    .trim()
+    .replace(/^refs\/heads\//iu, "")
+    .replaceAll("\\", "/");
+  if (trimmed.length === 0) return "";
+  const isOuterSeparator = (character: string) =>
+    character === "." || character === "/" || character === "_" || character === "-";
+  const segments: string[] = [];
+  for (const part of trimmed.split("/")) {
+    const cleanedChars: string[] = [];
+    for (const character of part.trim().toLowerCase()) {
+      if (character === "'" || character === '"' || character === "`") continue;
+      const sanitized = /[a-z0-9._-]/u.test(character) ? character : "-";
+      const previous = cleanedChars.at(-1);
+      if (sanitized === "-" && previous === "-") continue;
+      if (sanitized === "." && previous === ".") continue;
+      cleanedChars.push(sanitized);
+    }
+    let segment = trimMatchingCharacters(cleanedChars.join(""), isOuterSeparator);
+    while (segment.endsWith(".lock")) {
+      segment = trimMatchingCharacters(segment.slice(0, -".lock".length), isOuterSeparator);
+    }
+    if (segment.length > 0) {
+      segments.push(segment);
+    }
+  }
+  const joined = segments.join("/").slice(0, 48);
+  return trimMatchingCharacters(joined, isOuterSeparator);
+}
+
+/**
+ * Validate an optional custom `gitBinaryPath` setting. Returns `null` when
+ * blank, bare `"git"`, or an absolute path; returns a user-facing error message
+ * for relative paths so a checked-out repository can never supply the server's
+ * Git executable.
+ */
+export function validateCustomGitBinaryPath(raw: string | null | undefined): string | null {
+  const trimmed = raw?.trim() ?? "";
+  if (trimmed.length === 0 || trimmed === "git") {
+    return null;
+  }
+  if (trimmed.includes("\0")) {
+    return "Git binary path contains invalid characters.";
+  }
+  const isPosixAbsolute = trimmed.startsWith("/");
+  const isWindowsDriveAbsolute = /^[a-zA-Z]:[\\/]/u.test(trimmed);
+  const isWindowsUncAbsolute = /^\\\\[^\\]+\\[^\\]+/u.test(trimmed);
+  if (isPosixAbsolute || isWindowsDriveAbsolute || isWindowsUncAbsolute) {
+    return null;
+  }
+  return "Git binary path must be an absolute path (for example /opt/homebrew/bin/git), or leave blank to use git from PATH.";
+}
+
+export type WorktreesDirectoryPlatform = "posix" | "windows" | "any";
+
+/**
+ * Validate an optional custom `worktreesDirectory` setting for the target
+ * server platform. Returns `null` when blank (default `~/.threadlines/worktrees`)
+ * or a safe absolute/home-relative subfolder path; returns a user-facing error
+ * string otherwise.
+ */
+export function validateWorktreesDirectory(
+  raw: string | null | undefined,
+  platform: WorktreesDirectoryPlatform = "any",
+): string | null {
+  const trimmed = raw?.trim() ?? "";
+  if (trimmed.length === 0) {
+    return null;
+  }
+  if (trimmed.includes("\0")) {
+    return "Worktrees directory contains invalid characters.";
+  }
+  if (/^~[^/\\]/u.test(trimmed)) {
+    return "Use ~/ followed by a folder name, or an absolute path.";
+  }
+  if (trimmed === "~" || trimmed === "~/" || trimmed === "~\\") {
+    return "Choose a subfolder inside your home directory, such as ~/worktrees.";
+  }
+
+  let remainder: string | null = null;
+  if (trimmed.startsWith("~/")) {
+    remainder = trimmed.slice(2);
+  } else if (trimmed.startsWith("~\\")) {
+    if (platform === "posix") {
+      return "Use forward slashes on macOS and Linux, such as ~/worktrees.";
+    }
+    remainder = trimmed.slice(2);
+  } else if (trimmed.startsWith("/")) {
+    if (platform === "windows") {
+      return "Worktrees directory must be an absolute Windows path (for example C:\\worktrees) or start with ~/.";
+    }
+    remainder = trimmed.replace(/^\/+/u, "");
+  } else if (/^[a-zA-Z]:[\\/]/u.test(trimmed)) {
+    if (platform === "posix") {
+      return "Worktrees directory must be a POSIX absolute path (for example /Users/you/worktrees) or start with ~/.";
+    }
+    remainder = trimmed.slice(3);
+  } else if (/^\\\\[^\\]+\\[^\\]+/u.test(trimmed)) {
+    if (platform === "posix") {
+      return "Worktrees directory must be a POSIX absolute path (for example /Users/you/worktrees) or start with ~/.";
+    }
+    const uncRemainder = trimmed.replace(/^\\\\[^\\]+\\[^\\]+/u, "").replace(/^[\\/]+/u, "");
+    remainder = uncRemainder;
+  } else {
+    return platform === "windows"
+      ? "Worktrees directory must be an absolute path (for example C:\\worktrees or ~/worktrees), or leave blank for the default."
+      : "Worktrees directory must be an absolute path (for example ~/worktrees or /Users/you/worktrees), or leave blank for the default.";
+  }
+
+  const segments = remainder.split(/[\\/]+/u).filter((segment) => segment.length > 0);
+  if (segments.length === 0) {
+    return "Choose a subfolder rather than a filesystem root or share root.";
+  }
+  if (segments.some((segment) => segment === "." || segment === "..")) {
+    return "Worktrees directory cannot contain relative '.' or '..' segments.";
+  }
+  if (segments.some((segment) => segment.toLowerCase() === ".git")) {
+    return "Worktrees directory cannot point inside a .git folder.";
+  }
+  return null;
+}
+
+/**
+ * Resolve a unique auto-created feature branch name that doesn't collide with
+ * any existing branch (including Git directory/file ref conflicts such as
+ * `team` vs `team/add-login`). Uses `branchPrefix` when configured (for example
+ * `will/add-login`), otherwise defaults to `feature/…`. Appends a numeric
+ * suffix when needed.
  */
 export function resolveAutoFeatureBranchName(
   existingBranchNames: readonly string[],
   preferredBranch?: string,
+  branchPrefix?: string | null,
 ): string {
   const preferred = preferredBranch?.trim();
-  const resolvedBase = sanitizeFeatureBranchName(
-    preferred && preferred.length > 0 ? preferred : AUTO_FEATURE_BRANCH_FALLBACK,
-  );
+  const prefix = normalizeBranchPrefix(branchPrefix);
   const existingNames = new Set(existingBranchNames.map((refName) => refName.toLowerCase()));
+  const hasRefConflict = (candidate: string): boolean => {
+    const normalized = candidate.toLowerCase();
+    if (existingNames.has(normalized)) {
+      return true;
+    }
+    for (const existing of existingNames) {
+      if (normalized.startsWith(`${existing}/`) || existing.startsWith(`${normalized}/`)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const hasAncestorBranchConflict = (candidate: string): boolean => {
+    const normalized = candidate.toLowerCase();
+    for (const existing of existingNames) {
+      if (normalized.startsWith(`${existing}/`)) {
+        return true;
+      }
+    }
+    return false;
+  };
 
-  if (!existingNames.has(resolvedBase)) {
+  let resolvedBase: string;
+  if (prefix.length > 0) {
+    const rawFragment = sanitizeBranchFragment(
+      preferred && preferred.length > 0 ? preferred : "update",
+    );
+    if (rawFragment === prefix || rawFragment.startsWith(`${prefix}/`)) {
+      resolvedBase = rawFragment;
+    } else if (rawFragment.startsWith("feature/") && prefix !== "feature") {
+      resolvedBase = `${prefix}/${rawFragment.slice("feature/".length) || "update"}`;
+    } else {
+      resolvedBase = `${prefix}/${rawFragment}`;
+    }
+  } else {
+    resolvedBase = sanitizeFeatureBranchName(
+      preferred && preferred.length > 0 ? preferred : AUTO_FEATURE_BRANCH_FALLBACK,
+    );
+  }
+
+  // If an existing branch occupies a directory prefix of `resolvedBase` (for
+  // example branch `team` exists and prefix is `team/`), appending `-2` still
+  // stays under `team/` and fails Git ref creation. Flatten slashes to `-`.
+  if (hasAncestorBranchConflict(resolvedBase)) {
+    resolvedBase = resolvedBase.replaceAll("/", "-");
+  }
+
+  if (!hasRefConflict(resolvedBase)) {
     return resolvedBase;
   }
 
   let suffix = 2;
-  while (existingNames.has(`${resolvedBase}-${suffix}`)) {
+  while (hasRefConflict(`${resolvedBase}-${suffix}`)) {
     suffix += 1;
   }
 
@@ -178,16 +360,71 @@ function resolveWorkBranchKind(segment: string): WorkBranchKind | null {
  * Normalize a model-suggested branch name into `<kind>/<description>`, e.g.
  * `Bugfix/Login Timeout` becomes `fix/login-timeout`. A missing or unknown
  * kind becomes `chore`, and the description is kept to one path segment.
+ * Prepends `branchPrefix` when non-empty and not already present.
  */
-export function buildWorkBranchName(raw: string): string {
+export function buildWorkBranchName(raw: string, branchPrefix?: string | null): string {
   const [head = "", ...rest] = sanitizeBranchFragment(raw.trim().replace(/^refs\/heads\//i, ""))
     .split("/")
     .filter((segment) => segment.length > 0);
   const kind = resolveWorkBranchKind(head);
-  if (kind !== null) {
-    return `${kind}/${rest.join("-") || "update"}`;
+  const base =
+    kind !== null
+      ? `${kind}/${rest.join("-") || "update"}`
+      : `chore/${[head, ...rest].join("-") || "update"}`;
+  const prefix = normalizeBranchPrefix(branchPrefix);
+  if (prefix.length === 0 || base === prefix || base.startsWith(`${prefix}/`)) {
+    return base;
   }
-  return `chore/${[head, ...rest].join("-") || "update"}`;
+  return `${prefix}/${base}`;
+}
+
+function parseAzureDevOpsSshSegments(
+  host: string,
+  repositoryPath: string,
+): { readonly organization: string; readonly project: string; readonly repository: string } | null {
+  if (host !== "ssh.dev.azure.com" && host !== "vs-ssh.visualstudio.com") {
+    return null;
+  }
+  const segments = repositoryPath.split("/").filter((segment) => segment.length > 0);
+  if (segments.length !== 4 || segments[0]?.toLowerCase() !== "v3") {
+    return null;
+  }
+  const [, organization, project, repository] = segments;
+  return organization && project && repository ? { organization, project, repository } : null;
+}
+
+function parseAzureDevOpsHttpsSegments(
+  host: string,
+  repositoryPath: string,
+): { readonly organization: string; readonly project: string; readonly repository: string } | null {
+  if (host !== "dev.azure.com") {
+    return null;
+  }
+  const segments = repositoryPath.split("/").filter((segment) => segment.length > 0);
+  if (segments.length === 4 && segments[2]?.toLowerCase() === "_git") {
+    const [organization, project, , repository] = segments;
+    return organization && project && repository ? { organization, project, repository } : null;
+  }
+  if (segments.length === 3 && segments[1]?.toLowerCase() === "_git") {
+    const [organization, , repository] = segments;
+    return organization && repository ? { organization, project: repository, repository } : null;
+  }
+  return null;
+}
+
+function normalizeHostAndRepositoryPath(host: string, repositoryPath: string): string {
+  const azureSsh = parseAzureDevOpsSshSegments(host, repositoryPath);
+  if (azureSsh) {
+    return `dev.azure.com/${azureSsh.organization}/${azureSsh.project}/_git/${azureSsh.repository}`;
+  }
+  const azureHttps = parseAzureDevOpsHttpsSegments(host, repositoryPath);
+  if (azureHttps) {
+    return `dev.azure.com/${azureHttps.organization}/${azureHttps.project}/_git/${azureHttps.repository}`;
+  }
+  if (host === "altssh.bitbucket.org") {
+    return `bitbucket.org/${repositoryPath}`;
+  }
+  return `${host}/${repositoryPath}`;
 }
 
 /**
@@ -207,7 +444,7 @@ export function normalizeGitRemoteUrl(value: string): string {
         .filter((segment) => segment.length > 0)
         .join("/");
       if (url.hostname && repositoryPath.length > 0) {
-        return `${url.hostname}/${repositoryPath}`;
+        return normalizeHostAndRepositoryPath(url.hostname, repositoryPath);
       }
     } catch {
       // Not a URL after all: fall through, without its credentials.
@@ -218,7 +455,7 @@ export function normalizeGitRemoteUrl(value: string): string {
   // scp-style `user@host:path`, whatever the user's name, one path part or more.
   const scpStyleHostAndPath = /^[^@\s/:]+@([^:/\s]+):\/?([^/\s]+(?:\/[^/\s]+)*)$/i.exec(normalized);
   if (scpStyleHostAndPath?.[1] && scpStyleHostAndPath[2]) {
-    return `${scpStyleHostAndPath[1]}/${scpStyleHostAndPath[2]}`;
+    return normalizeHostAndRepositoryPath(scpStyleHostAndPath[1], scpStyleHostAndPath[2]);
   }
 
   return normalized;
@@ -297,10 +534,37 @@ export function convertGitRemoteUrl(url: string, to: "ssh" | "https"): string | 
   if (from === to) return trimmed;
   if (from === "ssh") {
     const scp = SCP_REMOTE.exec(trimmed);
-    if (scp?.[2] && scp[3]) return `https://${scp[2]}/${scp[3].replace(/^\//, "")}`;
+    if (scp?.[2] && scp[3]) {
+      const host = scp[2].toLowerCase();
+      const path = scp[3].replace(/^\//, "");
+      if (host === "ssh.dev.azure.com" || host === "vs-ssh.visualstudio.com") {
+        const azure = parseAzureDevOpsSshSegments(host, stripGitSuffix(path));
+        return azure
+          ? `https://dev.azure.com/${azure.organization}/${azure.project}/_git/${azure.repository}`
+          : null;
+      }
+      if (host === "altssh.bitbucket.org") {
+        return `https://bitbucket.org/${path}`;
+      }
+      return `https://${scp[2]}/${path}`;
+    }
     try {
       const parsed = new URL(trimmed);
-      if (parsed.port !== "" || !parsed.hostname) return null;
+      if (!parsed.hostname) return null;
+      const host = parsed.hostname.toLowerCase();
+      if (host === "altssh.bitbucket.org" && (parsed.port === "" || parsed.port === "443")) {
+        return `https://bitbucket.org${parsed.pathname}`;
+      }
+      if (parsed.port !== "") return null;
+      if (host === "ssh.dev.azure.com" || host === "vs-ssh.visualstudio.com") {
+        const azure = parseAzureDevOpsSshSegments(
+          host,
+          stripGitSuffix(parsed.pathname.replace(/^\//, "")),
+        );
+        return azure
+          ? `https://dev.azure.com/${azure.organization}/${azure.project}/_git/${azure.repository}`
+          : null;
+      }
       return `https://${parsed.hostname}${parsed.pathname}`;
     } catch {
       return null;
@@ -310,6 +574,13 @@ export function convertGitRemoteUrl(url: string, to: "ssh" | "https"): string | 
     const parsed = new URL(trimmed);
     const path = parsed.pathname.replace(/^\//, "");
     if (parsed.port !== "" || !parsed.hostname || path.length === 0) return null;
+    const host = parsed.hostname.toLowerCase();
+    if (host === "dev.azure.com") {
+      const azure = parseAzureDevOpsHttpsSegments(host, stripGitSuffix(path));
+      return azure
+        ? `git@ssh.dev.azure.com:v3/${azure.organization}/${azure.project}/${azure.repository}`
+        : null;
+    }
     return `git@${parsed.hostname}:${path}`;
   } catch {
     return null;
@@ -421,6 +692,172 @@ export function describeGitRemoteAuthFailure(failure: GitRemoteAuthFailure): str
   }
 }
 
+const FULL_COMMIT_SHA_PATTERN = /^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/u;
+
+/**
+ * Fallback stderr classifier for bypassable Git commit hooks (`pre-commit` and
+ * `commit-msg`) when Trace2 hook exit telemetry is unavailable. Never matches
+ * `prepare-commit-msg`, GPG signing errors, or generic commit failures.
+ */
+export function classifyGitCommitHookFailure(message: string): "pre-commit" | "commit-msg" | null {
+  const normalized = message.trim();
+  if (normalized.length === 0) {
+    return null;
+  }
+  const lower = normalized.toLowerCase();
+  if (
+    /\bhusky\s*-\s*commit-msg\s+(?:script|hook)\s+failed\b/u.test(lower) ||
+    /(?<![a-z0-9-])commit-msg\s+hook\s+(?:failed|exited|rejected)\b/u.test(lower) ||
+    /\.git\/hooks\/commit-msg\b/u.test(lower)
+  ) {
+    return "commit-msg";
+  }
+  if (
+    /\bhusky\s*-\s*pre-commit\s+(?:script|hook)\s+failed\b/u.test(lower) ||
+    /(?<![a-z0-9-])pre-commit\s+hook\s+(?:failed|exited|rejected)\b/u.test(lower) ||
+    /\.git\/hooks\/pre-commit\b/u.test(lower) ||
+    /\blefthook\b[\s\S]*(?<![a-z0-9-])pre-commit\b/u.test(lower)
+  ) {
+    return "pre-commit";
+  }
+  return null;
+}
+
+/**
+ * Reads structured commit-hook failure details attached by the server on
+ * `GitCommandError`. Returns null when absent so the UI never guesses
+ * checkout/hook metadata from unstructured error strings.
+ */
+export function gitCommitHookFailureFromError(error: unknown): GitCommitHookFailure | null {
+  if (typeof error !== "object" || error === null) {
+    return null;
+  }
+  const raw = (error as { commitHookFailed?: unknown }).commitHookFailed;
+  if (typeof raw !== "object" || raw === null) {
+    return null;
+  }
+  const candidate = raw as Record<string, unknown>;
+  const hookName =
+    candidate.hookName === null || typeof candidate.hookName === "string"
+      ? candidate.hookName
+      : undefined;
+  const branch =
+    candidate.branch === null || typeof candidate.branch === "string"
+      ? candidate.branch
+      : undefined;
+  if (hookName === undefined || branch === undefined) {
+    return null;
+  }
+  const headSha =
+    candidate.headSha === undefined ||
+    candidate.headSha === null ||
+    (typeof candidate.headSha === "string" && FULL_COMMIT_SHA_PATTERN.test(candidate.headSha))
+      ? (candidate.headSha as string | null | undefined)
+      : undefined;
+  const expectedTreeSha =
+    typeof candidate.expectedTreeSha === "string" &&
+    FULL_COMMIT_SHA_PATTERN.test(candidate.expectedTreeSha)
+      ? candidate.expectedTreeSha
+      : undefined;
+  const commitMessage =
+    typeof candidate.commitMessage === "string" && candidate.commitMessage.trim().length > 0
+      ? candidate.commitMessage
+      : undefined;
+  return {
+    hookName,
+    branch,
+    ...(headSha !== undefined ? { headSha } : {}),
+    ...(expectedTreeSha !== undefined ? { expectedTreeSha } : {}),
+    ...(commitMessage !== undefined ? { commitMessage } : {}),
+  };
+}
+
+/**
+ * Returns true when `git push` stderr reports a non-fast-forward / diverged
+ * remote tip rejection. Explicitly excludes authentication, permission,
+ * protected-branch, and server hook rejections so those are never treated as
+ * force-with-lease candidates.
+ */
+export function isGitPushNonFastForwardErrorMessage(message: string): boolean {
+  const normalized = message.trim();
+  if (normalized.length === 0) {
+    return false;
+  }
+  if (classifyGitRemoteAuthFailure(normalized) !== null) {
+    return false;
+  }
+  const lower = normalized.toLowerCase();
+  if (
+    lower.includes("remote rejected") ||
+    lower.includes("protected branch") ||
+    lower.includes("gh006") ||
+    lower.includes("gh013") ||
+    lower.includes("pre-receive hook declined") ||
+    lower.includes("hook declined") ||
+    lower.includes("permission denied") ||
+    lower.includes("denied to ") ||
+    lower.includes("authentication failed") ||
+    lower.includes("could not read username") ||
+    lower.includes("returned error: 403")
+  ) {
+    return false;
+  }
+  return (
+    /\[\s*rejected\s*\][^\n]*\((?:non-fast-forward|fetch first|stale info)\)/u.test(lower) ||
+    lower.includes("updates were rejected because the tip of your current branch is behind") ||
+    lower.includes("updates were rejected because the remote contains work that you do not have") ||
+    lower.includes("updates were rejected because a pushed branch tip is behind its remote")
+  );
+}
+
+/**
+ * Reads structured non-fast-forward push rejection details attached by the
+ * server on `GitCommandError`. Requires valid full commit SHAs and never
+ * guesses remote tips from error strings.
+ */
+export function gitPushNonFastForwardFailureFromError(
+  error: unknown,
+): GitPushNonFastForwardFailure | null {
+  if (typeof error !== "object" || error === null) {
+    return null;
+  }
+  const raw = (error as { pushRejected?: unknown }).pushRejected;
+  if (typeof raw !== "object" || raw === null) {
+    return null;
+  }
+  const candidate = raw as Record<string, unknown>;
+  if (
+    typeof candidate.branch !== "string" ||
+    candidate.branch.trim().length === 0 ||
+    typeof candidate.remoteName !== "string" ||
+    candidate.remoteName.trim().length === 0 ||
+    typeof candidate.remoteBranch !== "string" ||
+    candidate.remoteBranch.trim().length === 0 ||
+    typeof candidate.remoteRef !== "string" ||
+    !candidate.remoteRef.startsWith("refs/heads/") ||
+    typeof candidate.remoteDisplayRef !== "string" ||
+    candidate.remoteDisplayRef.trim().length === 0 ||
+    typeof candidate.pushEndpointHash !== "string" ||
+    !FULL_COMMIT_SHA_PATTERN.test(candidate.pushEndpointHash) ||
+    typeof candidate.remoteHeadSha !== "string" ||
+    !FULL_COMMIT_SHA_PATTERN.test(candidate.remoteHeadSha) ||
+    typeof candidate.localHeadSha !== "string" ||
+    !FULL_COMMIT_SHA_PATTERN.test(candidate.localHeadSha)
+  ) {
+    return null;
+  }
+  return {
+    branch: candidate.branch,
+    remoteName: candidate.remoteName,
+    remoteBranch: candidate.remoteBranch,
+    remoteRef: candidate.remoteRef,
+    remoteDisplayRef: candidate.remoteDisplayRef,
+    pushEndpointHash: candidate.pushEndpointHash,
+    remoteHeadSha: candidate.remoteHeadSha,
+    localHeadSha: candidate.localHeadSha,
+  };
+}
+
 export interface GitRemoteEndpoint {
   readonly scheme: "https" | "ssh";
   readonly host: string;
@@ -468,6 +905,13 @@ export function parseGitRemoteEndpoint(url: string): GitRemoteEndpoint | null {
 }
 
 export function buildSshRemoteUrl(endpoint: Pick<GitRemoteEndpoint, "host" | "path">): string {
+  const host = endpoint.host.toLowerCase();
+  if (host === "dev.azure.com") {
+    const azure = parseAzureDevOpsHttpsSegments(host, endpoint.path);
+    if (azure) {
+      return `git@ssh.dev.azure.com:v3/${azure.organization}/${azure.project}/${azure.repository}`;
+    }
+  }
   return `git@${endpoint.host}:${endpoint.path}.git`;
 }
 
@@ -573,21 +1017,86 @@ export function deriveRepositoryDirectoryName(value: string | null | undefined):
   return candidate ? sanitizeRepositoryDirectoryName(candidate) : null;
 }
 
+export interface GitHubRemoteSpec {
+  /** Canonical lowercase host, e.g. `github.com` or `github.acme.internal`. */
+  readonly host: string;
+  /** `owner/name` with original casing preserved. */
+  readonly repository: string;
+  /** Value for `gh --repo`: `owner/name` on `github.com`, `host/owner/name` on GHES. */
+  readonly repoArg: string;
+}
+
+const GITHUB_OWNER_REPO_PATTERN = /^([^/\s-][^/\s]*\/[^/\s]+)$/u;
+
 /**
- * Best-effort parse of a GitHub `owner/repo` identifier from common remote URL shapes.
+ * Parse a GitHub or GitHub Enterprise Server remote URL into its canonical
+ * host, `owner/name` repository, and `gh --repo` argument. Accepts `github.com`
+ * and `*github*` hosts by default; pass `allowAnyHost: true` when the caller
+ * already verified a custom domain is a GitHub host.
  */
-export function parseGitHubRepositoryNameWithOwnerFromRemoteUrl(url: string | null): string | null {
+export function parseGitHubRemoteSpecFromRemoteUrl(
+  url: string | null | undefined,
+  options?: { readonly allowAnyHost?: boolean },
+): GitHubRemoteSpec | null {
   const trimmed = url?.trim() ?? "";
   if (trimmed.length === 0) {
     return null;
   }
 
-  const match =
-    /^(?:git@github\.com:|ssh:\/\/git@github\.com\/|https:\/\/github\.com\/|git:\/\/github\.com\/)([^/\s]+\/[^/\s]+?)(?:\.git)?\/?$/i.exec(
-      trimmed,
-    );
-  const repositoryNameWithOwner = match?.[1]?.trim() ?? "";
-  return repositoryNameWithOwner.length > 0 ? repositoryNameWithOwner : null;
+  let host: string | null = null;
+  let rawPath: string | null = null;
+
+  if (/^(?:https?|ssh|git):\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      host =
+        parsed.protocol === "http:" || parsed.protocol === "https:"
+          ? parsed.host.trim().toLowerCase()
+          : parsed.hostname.trim().toLowerCase();
+      rawPath = parsed.pathname.replace(/^\/+/u, "");
+    } catch {
+      return null;
+    }
+  } else {
+    const scpMatch = /^[^@\s/:]+@([^:/\s]+):\/?(.+)$/u.exec(trimmed);
+    if (scpMatch?.[1] && scpMatch[2]) {
+      host = scpMatch[1].trim().toLowerCase();
+      rawPath = scpMatch[2].trim();
+    }
+  }
+
+  if (!host || !rawPath) {
+    return null;
+  }
+
+  const canonicalHost = canonicalSourceControlHost(host);
+  if (canonicalHost === null) {
+    return null;
+  }
+  const hostname = canonicalHost.replace(/:\d+$/u, "");
+  if (!options?.allowAnyHost && hostname !== "github.com" && !hostname.includes("github")) {
+    return null;
+  }
+
+  const cleanedPath = stripGitSuffix(trimMatchingCharactersEnd(rawPath, isSlash));
+  const match = GITHUB_OWNER_REPO_PATTERN.exec(cleanedPath);
+  if (!match?.[1]) {
+    return null;
+  }
+  const repository = match[1];
+  return {
+    host: canonicalHost,
+    repository,
+    repoArg: canonicalHost === "github.com" ? repository : `${canonicalHost}/${repository}`,
+  };
+}
+
+/**
+ * Best-effort parse of a `github.com` `owner/repo` identifier from common remote URL shapes.
+ */
+export function parseGitHubRepositoryNameWithOwnerFromRemoteUrl(url: string | null): string | null {
+  const spec = parseGitHubRemoteSpecFromRemoteUrl(url);
+  return spec?.host === "github.com" ? spec.repository : null;
 }
 
 /**
@@ -596,8 +1105,93 @@ export function parseGitHubRepositoryNameWithOwnerFromRemoteUrl(url: string | nu
  * other shapes without a host and repository path.
  */
 export function parseRepositoryWebUrlFromRemoteUrl(url: string | null): string | null {
-  const endpoint = url === null ? null : parseGitRemoteEndpoint(url);
-  return endpoint ? `https://${endpoint.host}/${endpoint.path}` : null;
+  if (url === null) return null;
+  const trimmed = url.trim();
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      const path = parsed.pathname
+        .split("/")
+        .filter((segment) => segment.length > 0)
+        .join("/")
+        .replace(/\.git$/i, "");
+      const host = parsed.host.trim().toLowerCase();
+      return host.length > 0 && path.length > 0 ? `https://${host}/${path}` : null;
+    } catch {
+      return null;
+    }
+  }
+  if (/^git:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      const path = parsed.pathname
+        .split("/")
+        .filter((segment) => segment.length > 0)
+        .join("/")
+        .replace(/\.git$/i, "");
+      const host = parsed.hostname.trim().toLowerCase();
+      return host.length > 0 && path.length > 0 ? `https://${host}/${path}` : null;
+    } catch {
+      return null;
+    }
+  }
+  const endpoint = parseGitRemoteEndpoint(trimmed);
+  if (!endpoint) return null;
+  if (endpoint.host === "ssh.dev.azure.com" || endpoint.host === "vs-ssh.visualstudio.com") {
+    const azure = parseAzureDevOpsSshSegments(endpoint.host, endpoint.path);
+    return azure
+      ? `https://dev.azure.com/${azure.organization}/${azure.project}/_git/${azure.repository}`
+      : null;
+  }
+  if (endpoint.host === "altssh.bitbucket.org") {
+    return `https://bitbucket.org/${endpoint.path}`;
+  }
+  return `https://${endpoint.host}/${endpoint.path}`;
+}
+
+const COMMIT_SHA_PATTERN = /^[0-9a-f]{7,64}$/i;
+
+/**
+ * Convert a git remote URL and commit SHA into the hosting site's commit web URL
+ * across GitHub, GitLab, Bitbucket Cloud, and Azure DevOps.
+ */
+export function parseCommitWebUrlFromRemoteUrl(url: string | null, sha: string): string | null {
+  const trimmedSha = sha.trim();
+  if (!COMMIT_SHA_PATTERN.test(trimmedSha) || url === null) {
+    return null;
+  }
+
+  const provider = detectSourceControlProviderFromRemoteUrl(url);
+  const repositoryWebUrl = parseRepositoryWebUrlFromRemoteUrl(url);
+  if (!provider || !repositoryWebUrl || provider.kind === "unknown") {
+    return null;
+  }
+
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(repositoryWebUrl);
+  } catch {
+    return null;
+  }
+  const pathSegments = parsedUrl.pathname.split("/").filter((segment) => segment.length > 0);
+
+  switch (provider.kind) {
+    case "github":
+      return pathSegments.length === 2 ? `${repositoryWebUrl}/commit/${trimmedSha}` : null;
+    case "gitlab":
+      return pathSegments.length >= 2 ? `${repositoryWebUrl}/-/commit/${trimmedSha}` : null;
+    case "bitbucket":
+      return pathSegments.length === 2 ? `${repositoryWebUrl}/commits/${trimmedSha}` : null;
+    case "azure-devops": {
+      const gitSegmentIndex = pathSegments.findIndex((segment) => segment.toLowerCase() === "_git");
+      const minGitSegmentIndex = parsedUrl.hostname.toLowerCase().endsWith(".visualstudio.com")
+        ? 0
+        : 1;
+      return gitSegmentIndex >= minGitSegmentIndex && gitSegmentIndex === pathSegments.length - 2
+        ? `${repositoryWebUrl}/commit/${trimmedSha}`
+        : null;
+    }
+  }
 }
 
 function deriveLocalBranchNameCandidatesFromRemoteRef(
@@ -771,6 +1365,9 @@ function toRemoteStatusPart(status: VcsStatusResult): VcsStatusRemoteResult {
       ? {}
       : { aheadOfDefaultCount: status.aheadOfDefaultCount }),
     ...(status.upstreamHeadSha === undefined ? {} : { upstreamHeadSha: status.upstreamHeadSha }),
+    ...(status.pushRef === undefined ? {} : { pushRef: status.pushRef }),
+    ...(status.pushAheadCount === undefined ? {} : { pushAheadCount: status.pushAheadCount }),
+    ...(status.pushBehindCount === undefined ? {} : { pushBehindCount: status.pushBehindCount }),
     pr: status.pr,
   };
 }

@@ -55,6 +55,7 @@ export type AnnotatedDiffViewHandle<TAnnotation> = CodeViewHandle<TAnnotation, u
 export function AnnotatedDiffView<TAnnotation>({
   items,
   onToggleCollapsed,
+  renderHeaderTrailing,
   renderAnnotation,
   renderFooter,
   selectedLines,
@@ -66,6 +67,8 @@ export function AnnotatedDiffView<TAnnotation>({
 }: {
   readonly items: readonly CodeViewDiffItem<TAnnotation>[];
   readonly onToggleCollapsed: (id: string) => void;
+  /** Optional trailing controls placed inside each file's fixed-height header row. */
+  readonly renderHeaderTrailing?: (item: CodeViewDiffItem<TAnnotation>) => ReactNode;
   readonly renderAnnotation: (annotation: DiffLineAnnotation<TAnnotation>) => ReactNode;
   /** Drawn after the last file, inside the same scroller. Keep the identity stable. */
   readonly renderFooter?: () => ReactNode;
@@ -103,10 +106,11 @@ export function AnnotatedDiffView<TAnnotation>({
           collapsed={collapsed}
           onToggleCollapsed={() => onToggleCollapsed(item.id)}
           stat={computeFileDiffStat(item.fileDiff)}
+          trailing={renderHeaderTrailing?.(item)}
         />
       );
     },
-    [onToggleCollapsed],
+    [onToggleCollapsed, renderHeaderTrailing],
   );
 
   const renderItemAnnotation = useCallback(

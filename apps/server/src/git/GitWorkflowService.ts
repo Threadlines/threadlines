@@ -38,7 +38,13 @@ import {
   type VcsListWorktreesResult,
   type GitGenerateCommitMessageInput,
   type GitGenerateCommitMessageResult,
+  type GitGeneratePullRequestDraftInput,
+  type GitGeneratePullRequestDraftResult,
+  type GitInspectForcePushInput,
+  type GitInspectForcePushResult,
   type GitManagerServiceError,
+  type GitPreparePullRequestDraftInput,
+  type GitPreparePullRequestDraftResult,
   type GitPreparePullRequestThreadInput,
   type GitPreparePullRequestThreadResult,
   type GitPullRequestRefInput,
@@ -53,6 +59,13 @@ import {
   type VcsPullInput,
   type VcsPullResult,
   type VcsRemoveWorktreeInput,
+  type VcsListWorktreeSnapshotsInput,
+  type VcsListWorktreeSnapshotsResult,
+  type VcsRestoreWorktreeSnapshotInput,
+  type VcsRestoreWorktreeSnapshotResult,
+  type VcsDeleteWorktreeSnapshotInput,
+  type VcsHandoffCheckoutInput,
+  type VcsHandoffCheckoutResult,
   type GitResolvePullRequestResult,
   type GitRunStackedActionInput,
   type GitRunStackedActionResult,
@@ -110,9 +123,18 @@ export interface GitWorkflowServiceShape {
     input: GitRunStackedActionInput,
     options?: GitRunStackedActionOptions,
   ) => Effect.Effect<GitRunStackedActionResult, GitManagerServiceError>;
+  readonly inspectForcePush: (
+    input: GitInspectForcePushInput,
+  ) => Effect.Effect<GitInspectForcePushResult, GitManagerServiceError>;
   readonly generateCommitMessage: (
     input: GitGenerateCommitMessageInput,
   ) => Effect.Effect<GitGenerateCommitMessageResult, GitManagerServiceError>;
+  readonly preparePullRequestDraft: (
+    input: GitPreparePullRequestDraftInput,
+  ) => Effect.Effect<GitPreparePullRequestDraftResult, GitManagerServiceError>;
+  readonly generatePullRequestDraft: (
+    input: GitGeneratePullRequestDraftInput,
+  ) => Effect.Effect<GitGeneratePullRequestDraftResult, GitManagerServiceError>;
   readonly resolvePullRequest: (
     input: GitPullRequestRefInput,
   ) => Effect.Effect<GitResolvePullRequestResult, GitManagerServiceError>;
@@ -182,6 +204,18 @@ export interface GitWorkflowServiceShape {
     readonly branch: string;
   }) => Effect.Effect<void>;
   readonly removeWorktree: (input: VcsRemoveWorktreeInput) => Effect.Effect<void, GitCommandError>;
+  readonly listWorktreeSnapshots: (
+    input: VcsListWorktreeSnapshotsInput,
+  ) => Effect.Effect<VcsListWorktreeSnapshotsResult, GitCommandError>;
+  readonly restoreWorktreeSnapshot: (
+    input: VcsRestoreWorktreeSnapshotInput,
+  ) => Effect.Effect<VcsRestoreWorktreeSnapshotResult, GitCommandError>;
+  readonly deleteWorktreeSnapshot: (
+    input: VcsDeleteWorktreeSnapshotInput,
+  ) => Effect.Effect<void, GitCommandError>;
+  readonly handoffCheckout: (
+    input: VcsHandoffCheckoutInput,
+  ) => Effect.Effect<VcsHandoffCheckoutResult, GitCommandError>;
   readonly createRef: (
     input: VcsCreateRefInput,
   ) => Effect.Effect<VcsCreateRefResult, GitCommandError>;
@@ -493,9 +527,21 @@ export const make = Effect.fn("makeGitWorkflowService")(function* () {
       ensureGit("GitWorkflowService.runStackedAction", input.cwd).pipe(
         Effect.andThen(gitManager.runStackedAction(input, options)),
       ),
+    inspectForcePush: (input) =>
+      ensureGit("GitWorkflowService.inspectForcePush", input.cwd).pipe(
+        Effect.andThen(gitManager.inspectForcePush(input)),
+      ),
     generateCommitMessage: (input) =>
       ensureGit("GitWorkflowService.generateCommitMessage", input.cwd).pipe(
         Effect.andThen(gitManager.generateCommitMessage(input)),
+      ),
+    preparePullRequestDraft: (input) =>
+      ensureGit("GitWorkflowService.preparePullRequestDraft", input.cwd).pipe(
+        Effect.andThen(gitManager.preparePullRequestDraft(input)),
+      ),
+    generatePullRequestDraft: (input) =>
+      ensureGit("GitWorkflowService.generatePullRequestDraft", input.cwd).pipe(
+        Effect.andThen(gitManager.generatePullRequestDraft(input)),
       ),
     resolvePullRequest: routeGitManager(
       "GitWorkflowService.resolvePullRequest",
@@ -602,6 +648,27 @@ export const make = Effect.fn("makeGitWorkflowService")(function* () {
       ensureGitCommand("GitWorkflowService.removeWorktree", input.cwd).pipe(
         Effect.andThen(git.removeWorktree(input)),
       ),
+    listWorktreeSnapshots: (input) =>
+      detectGitRepositoryForCommand("GitWorkflowService.listWorktreeSnapshots", input.cwd).pipe(
+        Effect.flatMap((isGitRepository) =>
+          isGitRepository
+            ? git.listWorktreeSnapshots(input)
+            : Effect.succeed<VcsListWorktreeSnapshotsResult>({ snapshots: [] }),
+        ),
+      ),
+    restoreWorktreeSnapshot: (input) =>
+      ensureGitCommand("GitWorkflowService.restoreWorktreeSnapshot", input.cwd).pipe(
+        Effect.andThen(git.restoreWorktreeSnapshot(input)),
+      ),
+    deleteWorktreeSnapshot: (input) =>
+      ensureGitCommand("GitWorkflowService.deleteWorktreeSnapshot", input.cwd).pipe(
+        Effect.andThen(git.deleteWorktreeSnapshot(input)),
+      ),
+    handoffCheckout: (input) =>
+      ensureGitCommand("GitWorkflowService.handoffCheckout", input.cwd).pipe(
+        Effect.andThen(ensureGitCommand("GitWorkflowService.handoffCheckout", input.projectCwd)),
+        Effect.andThen(git.handoffCheckout(input)),
+      ),
     createRef: (input) =>
       ensureGitCommand("GitWorkflowService.createRef", input.cwd).pipe(
         Effect.andThen(git.createRef(input)),
@@ -620,25 +687,7 @@ export const make = Effect.fn("makeGitWorkflowService")(function* () {
       ),
     mergeRef: (input) =>
       ensureGitCommand("GitWorkflowService.mergeRef", input.cwd).pipe(
-        Effect.andThen(
-          Effect.gen(function* () {
-            const details = yield* git.statusDetails(input.cwd);
-            if (details.behindCount > 0) {
-              return yield* unsupportedGitCommand(
-                "GitWorkflowService.mergeRef",
-                input.cwd,
-                "Cannot merge and push because the current branch is behind upstream. Pull first.",
-              );
-            }
-            if (!details.hasUpstream) {
-              yield* git.resolvePrimaryRemoteName(input.cwd).pipe(Effect.asVoid);
-            }
-
-            const merged = yield* git.mergeRef(input);
-            const push = yield* git.pushCurrentBranch(input.cwd, merged.refName);
-            return { ...merged, push };
-          }),
-        ),
+        Effect.andThen(git.mergeRef(input)),
       ),
     renameBranch: (input) =>
       ensureGit("GitWorkflowService.renameBranch", input.cwd).pipe(

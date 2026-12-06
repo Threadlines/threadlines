@@ -9,6 +9,7 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { ChildProcessSpawner } from "effect/process";
 import { hideWindowsConsole, makeCommandWithShell } from "@threadlines/shared/childProcess";
+import { ServerSettingsService } from "./serverSettings.ts";
 import { type GitLaunch, resolveGitLaunch, spawnGitWithFallback } from "./vcs/gitLaunch.ts";
 import {
   collectUint8StreamText,
@@ -232,6 +233,7 @@ function finalizeRunProcess<R>(
 const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
   spawner: ChildProcessSpawner.ChildProcessSpawner["Service"],
   input: ProcessRunInput,
+  readGitBinaryPath: Effect.Effect<string>,
 ): Effect.fn.Return<ProcessRunOutput, ProcessRunError, Scope.Scope> {
   const maxOutputBytes = input.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
   const outputMode = input.outputMode ?? "error";
@@ -260,12 +262,17 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
       ),
     );
   };
-  // Git started directly (not through a shell) follows the same Windows
-  // launch rules as the git driver's own commands.
+  // Git started directly (not through a shell) follows the same launch rules
+  // (including any custom gitBinaryPath setting) as the git driver itself.
   const gitEnv = { ...process.env, ...input.env };
+  const gitBinaryPath = input.command === "git" && !input.shell ? yield* readGitBinaryPath : "";
   const child = yield* (
     input.command === "git" && !input.shell
-      ? spawnGitWithFallback(yield* resolveGitLaunch(input.args, gitEnv), gitEnv, spawn)
+      ? spawnGitWithFallback(
+          yield* resolveGitLaunch(input.args, gitEnv, gitBinaryPath),
+          gitEnv,
+          spawn,
+        )
       : spawn(null)
   ).pipe(
     Effect.mapError(
@@ -348,9 +355,18 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
 
 export const make = Effect.fn("makeProcessRunner")(function* () {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const serverSettings = yield* Effect.serviceOption(ServerSettingsService);
+  const readGitBinaryPath: Effect.Effect<string> = Option.match(serverSettings, {
+    onNone: () => Effect.succeed(""),
+    onSome: (service) =>
+      service.readStored.pipe(
+        Effect.map((settings) => settings.gitBinaryPath),
+        Effect.catch(() => Effect.succeed("")),
+      ),
+  });
 
   const run: ProcessRunnerShape["run"] = (input) =>
-    finalizeRunProcess(runProcessCore(spawner, input), input);
+    finalizeRunProcess(runProcessCore(spawner, input, readGitBinaryPath), input);
 
   return ProcessRunner.of({
     run,

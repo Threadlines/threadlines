@@ -1,11 +1,28 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  buildGitHubDeviceVerificationUrl,
+  canAttemptPullRequestManage,
+  canAttemptPullRequestWrite,
+  canonicalHostFromUrl,
+  canonicalSourceControlHost,
+  changeRequestRepositoryName,
+  defaultSourceControlHost,
   detectSourceControlProviderFromRemoteUrl,
   findPullRequestUrls,
   getChangeRequestTerminologyForKind,
+  hasConfirmedPullRequestWriteAccess,
+  isGitHubCloudHost,
+  isValidSourceControlAccountLogin,
+  normalizeSourceControlAuthHost,
+  parseAzureDevOpsPullRequestUrlRepository,
   parsePullRequestUrl,
+  pullRequestIdentityKey,
+  repositoryHostOf,
   resolveChangeRequestPresentation,
+  resolvePullRequestWriteAccess,
+  resolveRemoteCloneProtocol,
+  stripAiCoAuthorTrailers,
 } from "./sourceControl.ts";
 
 describe("source control presentation", () => {
@@ -55,8 +72,59 @@ describe("detectSourceControlProviderFromRemoteUrl", () => {
       detectSourceControlProviderFromRemoteUrl("https://dev.azure.com/org/project/_git/repo")?.kind,
     ).toBe("azure-devops");
     expect(
-      detectSourceControlProviderFromRemoteUrl("git@bitbucket.org:workspace/repo.git")?.kind,
-    ).toBe("bitbucket");
+      detectSourceControlProviderFromRemoteUrl("git@ssh.dev.azure.com:v3/org/project/repo"),
+    ).toEqual({
+      kind: "azure-devops",
+      name: "Azure DevOps",
+      baseUrl: "https://dev.azure.com",
+    });
+    expect(
+      detectSourceControlProviderFromRemoteUrl("ssh://git@ssh.dev.azure.com/v3/org/project/repo"),
+    ).toEqual({
+      kind: "azure-devops",
+      name: "Azure DevOps",
+      baseUrl: "https://dev.azure.com",
+    });
+    expect(
+      detectSourceControlProviderFromRemoteUrl("acme@vs-ssh.visualstudio.com:v3/acme/project/repo"),
+    ).toEqual({
+      kind: "azure-devops",
+      name: "Azure DevOps",
+      baseUrl: "https://dev.azure.com",
+    });
+    expect(
+      detectSourceControlProviderFromRemoteUrl("git@bitbucket.org:workspace/repo.git"),
+    ).toEqual({
+      kind: "bitbucket",
+      name: "Bitbucket",
+      baseUrl: "https://bitbucket.org",
+    });
+    expect(
+      detectSourceControlProviderFromRemoteUrl("ssh://git@altssh.bitbucket.org:443/team/app.git"),
+    ).toEqual({
+      kind: "bitbucket",
+      name: "Bitbucket",
+      baseUrl: "https://bitbucket.org",
+    });
+  });
+
+  it("does not route self-hosted Bitbucket domains to Bitbucket Cloud", () => {
+    expect(
+      detectSourceControlProviderFromRemoteUrl("git@bitbucket.corp.internal:team/app.git"),
+    ).toEqual({
+      kind: "unknown",
+      name: "bitbucket.corp.internal",
+      baseUrl: "https://bitbucket.corp.internal",
+    });
+    expect(
+      detectSourceControlProviderFromRemoteUrl(
+        "https://my-bitbucket.example.test/scm/proj/repo.git",
+      ),
+    ).toEqual({
+      kind: "unknown",
+      name: "my-bitbucket.example.test",
+      baseUrl: "https://my-bitbucket.example.test",
+    });
   });
 
   it("preserves ports while classifying by hostname", () => {
@@ -77,20 +145,160 @@ describe("detectSourceControlProviderFromRemoteUrl", () => {
       baseUrl: "https://self-hosted.example.test:8443",
     });
   });
+
+  it("drops SSH and git transport ports from web base URLs", () => {
+    expect(
+      detectSourceControlProviderFromRemoteUrl("ssh://git@forge.example:2222/team/app.git"),
+    ).toEqual({
+      kind: "unknown",
+      name: "forge.example",
+      baseUrl: "https://forge.example",
+    });
+    expect(
+      detectSourceControlProviderFromRemoteUrl("ssh://git@github.acme.internal:2222/team/app.git"),
+    ).toEqual({
+      kind: "github",
+      name: "GitHub Self-Hosted",
+      baseUrl: "https://github.acme.internal",
+    });
+  });
+});
+
+describe("host identity helpers", () => {
+  it("normalizes host aliases and resolves RepositoryIdentity hosts safely", () => {
+    expect(defaultSourceControlHost("github")).toBe("github.com");
+    expect(defaultSourceControlHost("azure-devops")).toBe("dev.azure.com");
+    expect(canonicalSourceControlHost("SSH.DEV.AZURE.COM")).toBe("dev.azure.com");
+    expect(canonicalSourceControlHost("acme.visualstudio.com")).toBe("dev.azure.com");
+    expect(canonicalSourceControlHost("altssh.bitbucket.org")).toBe("bitbucket.org");
+    expect(canonicalSourceControlHost("https://GitHub.Acme.Internal:8443/acme/app")).toBe(
+      "github.acme.internal:8443",
+    );
+    expect(canonicalHostFromUrl("ssh://git@git.corp.internal:2222/acme/app.git")).toBe(
+      "git.corp.internal",
+    );
+
+    expect(
+      repositoryHostOf({
+        canonicalKey: "github.acme.internal/acme/app",
+        locator: {
+          source: "git-remote",
+          remoteName: "origin",
+          remoteUrl: "git@github.acme.internal:acme/app.git",
+        },
+        rootPath: "/repo",
+        provider: "github",
+        host: "github.acme.internal",
+      }),
+    ).toBe("github.acme.internal");
+    expect(
+      repositoryHostOf({
+        canonicalKey: "github:acme/app",
+        locator: {
+          source: "git-remote",
+          remoteName: "origin",
+          remoteUrl: "https://example.com/acme/app.git",
+        },
+        rootPath: "/repo",
+        provider: "github",
+      }),
+    ).toBe("github.com");
+  });
+
+  it("qualifies Azure DevOps repositories and reconciles legacy bare names from URLs", () => {
+    expect(
+      changeRequestRepositoryName({
+        canonicalKey: "dev.azure.com/orga/proj1/_git/tools",
+        locator: {
+          source: "git-remote",
+          remoteName: "origin",
+          remoteUrl: "https://dev.azure.com/orgA/proj1/_git/tools",
+        },
+        rootPath: "/repo",
+        provider: "azure-devops",
+        displayName: "orgA/proj1/_git/tools",
+        name: "tools",
+      }),
+    ).toBe("orgA/proj1/tools");
+    expect(
+      changeRequestRepositoryName({
+        canonicalKey: "orga.visualstudio.com/proj1/_git/tools",
+        locator: {
+          source: "git-remote",
+          remoteName: "origin",
+          remoteUrl: "https://orgA.visualstudio.com/proj1/_git/tools",
+        },
+        rootPath: "/repo",
+        provider: "azure-devops",
+        displayName: "proj1/_git/tools",
+        name: "tools",
+      }),
+    ).toBe("orga/proj1/tools");
+
+    expect(
+      parseAzureDevOpsPullRequestUrlRepository(
+        "https://dev.azure.com/orgA/proj1/_git/tools/pullrequest/42",
+      ),
+    ).toBe("orgA/proj1/tools");
+    expect(
+      parseAzureDevOpsPullRequestUrlRepository(
+        "https://orgA.visualstudio.com/proj1/_git/tools/pullrequest/42",
+      ),
+    ).toBe("orga/proj1/tools");
+
+    expect(
+      pullRequestIdentityKey({
+        url: "https://dev.azure.com/orgA/proj1/_git/tools/pullrequest/42",
+        repository: "tools",
+        number: 42,
+      }),
+    ).toBe("dev.azure.com/orga/proj1/tools#42");
+    expect(
+      pullRequestIdentityKey({
+        url: "https://dev.azure.com/orgB/proj2/_git/tools/pullrequest/42",
+        repository: "tools",
+        number: 42,
+      }),
+    ).toBe("dev.azure.com/orgb/proj2/tools#42");
+    expect(
+      pullRequestIdentityKey({
+        url: "https://github.acme.internal/acme/app/pull/42",
+        repository: "acme/app",
+        number: 42,
+        host: "github.acme.internal",
+      }),
+    ).toBe("github.acme.internal/acme/app#42");
+  });
 });
 
 describe("parsePullRequestUrl", () => {
-  it("names the repository and number a GitHub address points at", () => {
+  it("names the host, repository, and number a GitHub or GHES address points at", () => {
     expect(parsePullRequestUrl("https://github.com/Threadlines/threadlines/pull/234")).toEqual({
+      host: "github.com",
       repository: "Threadlines/threadlines",
       number: 234,
+    });
+    expect(parsePullRequestUrl("https://github.acme.internal/acme/app/pull/42/files")).toEqual({
+      host: "github.acme.internal",
+      repository: "acme/app",
+      number: 42,
+    });
+    expect(parsePullRequestUrl("https://git.corp.internal/acme/app/pull/42")).toBeNull();
+    expect(
+      parsePullRequestUrl("https://git.corp.internal/acme/app/pull/42", {
+        allowedHosts: new Set(["git.corp.internal"]),
+      }),
+    ).toEqual({
+      host: "git.corp.internal",
+      repository: "acme/app",
+      number: 42,
     });
   });
 
   it("resolves a link into one part of the same pull request", () => {
     expect(
       parsePullRequestUrl("https://github.com/Threadlines/threadlines/pull/234/files"),
-    ).toEqual({ repository: "Threadlines/threadlines", number: 234 });
+    ).toEqual({ host: "github.com", repository: "Threadlines/threadlines", number: 234 });
   });
 
   it("names nothing for the hosts whose rows nothing here lists by repository", () => {
@@ -105,17 +313,185 @@ describe("parsePullRequestUrl", () => {
   });
 });
 
+describe("pull request write access helpers", () => {
+  it("distinguishes confirmed, denied, and unknown write access while supporting legacy payloads", () => {
+    const allowed = { canWrite: true, writeAccess: "allowed" as const, canManage: true };
+    const denied = { canWrite: false, writeAccess: "denied" as const, canManage: false };
+    const deniedAuthor = { canWrite: false, writeAccess: "denied" as const, canManage: true };
+    const unknown = { canWrite: false, writeAccess: "unknown" as const, canManage: false };
+    const legacyAllowed = { canWrite: true, canManage: true };
+    const legacyDenied = { canWrite: false, canManage: false };
+
+    expect(resolvePullRequestWriteAccess(allowed)).toBe("allowed");
+    expect(resolvePullRequestWriteAccess(denied)).toBe("denied");
+    expect(resolvePullRequestWriteAccess(unknown)).toBe("unknown");
+    expect(resolvePullRequestWriteAccess(legacyAllowed)).toBe("allowed");
+    expect(resolvePullRequestWriteAccess(legacyDenied)).toBe("denied");
+
+    expect(hasConfirmedPullRequestWriteAccess(allowed)).toBe(true);
+    expect(hasConfirmedPullRequestWriteAccess(unknown)).toBe(false);
+    expect(hasConfirmedPullRequestWriteAccess(denied)).toBe(false);
+
+    expect(canAttemptPullRequestWrite(allowed)).toBe(true);
+    expect(canAttemptPullRequestWrite(unknown)).toBe(true);
+    expect(canAttemptPullRequestWrite(denied)).toBe(false);
+
+    expect(canAttemptPullRequestManage(denied)).toBe(false);
+    expect(canAttemptPullRequestManage(deniedAuthor)).toBe(true);
+    expect(canAttemptPullRequestManage(unknown)).toBe(true);
+  });
+});
+
 describe("findPullRequestUrls", () => {
-  it("finds each pull request a message links to once, bare or as a markdown link", () => {
+  it("finds each pull request a message links to once per host, bare or as a markdown link", () => {
     const text = [
       "Done. The new PR is [#294](https://github.com/Threadlines/threadlines/pull/294).",
       "It builds on https://github.com/threadlines/Threadlines/pull/292/files, and",
-      "(https://github.com/Threadlines/threadlines/pull/294) again, not issue",
+      "(https://github.com/Threadlines/threadlines/pull/294) again, plus",
+      "https://github.acme.internal/Threadlines/threadlines/pull/294 and",
+      "https://git.corp.internal/acme/app/pull/9, not issue",
       "https://github.com/Threadlines/threadlines/issues/12.",
     ].join("\n");
-    expect(findPullRequestUrls(text)).toEqual([
-      { repository: "Threadlines/threadlines", number: 294 },
-      { repository: "threadlines/Threadlines", number: 292 },
+    expect(findPullRequestUrls(text, { allowedHosts: new Set(["git.corp.internal"]) })).toEqual([
+      { host: "github.com", repository: "Threadlines/threadlines", number: 294 },
+      { host: "github.com", repository: "threadlines/Threadlines", number: 292 },
+      { host: "github.acme.internal", repository: "Threadlines/threadlines", number: 294 },
+      { host: "git.corp.internal", repository: "acme/app", number: 9 },
     ]);
+  });
+});
+
+describe("resolveRemoteCloneProtocol", () => {
+  it("applies explicit override, configured setting, provider CLI default, then ssh fallback", () => {
+    expect(
+      resolveRemoteCloneProtocol({
+        explicitProtocol: "https",
+        configuredProtocol: "ssh",
+        providerPreferredProtocol: "ssh",
+      }),
+    ).toBe("https");
+    expect(
+      resolveRemoteCloneProtocol({
+        configuredProtocol: "https",
+        providerPreferredProtocol: "ssh",
+      }),
+    ).toBe("https");
+    expect(
+      resolveRemoteCloneProtocol({
+        configuredProtocol: "auto",
+        providerPreferredProtocol: "https",
+      }),
+    ).toBe("https");
+    expect(
+      resolveRemoteCloneProtocol({
+        configuredProtocol: "auto",
+        providerPreferredProtocol: null,
+      }),
+    ).toBe("ssh");
+    expect(
+      resolveRemoteCloneProtocol({
+        configuredProtocol: "auto",
+        providerPreferredProtocol: null,
+        fallbackProtocol: "https",
+      }),
+    ).toBe("https");
+  });
+});
+
+describe("stripAiCoAuthorTrailers", () => {
+  it("removes recognized AI co-author trailers while preserving human co-authors", () => {
+    const input = [
+      "Implement feature",
+      "",
+      "Co-Authored-By: Claude Opus 4 <noreply@anthropic.com>",
+      "Co-Authored-By: Claude Monet <claude@museum.org>",
+      "Co-Authored-By: Codex <codex@openai.com>",
+      "Co-Authored-By: 12345+copilot-swe-agent[bot]@users.noreply.github.com <12345+copilot-swe-agent[bot]@users.noreply.github.com>",
+      "Co-Authored-By: Gemini Code Assist <noreply@google.com>",
+      "Co-Authored-By: Alice <alice@example.com>",
+    ].join("\n");
+
+    expect(stripAiCoAuthorTrailers(input)).toEqual({
+      text: [
+        "Implement feature",
+        "",
+        "Co-Authored-By: Claude Monet <claude@museum.org>",
+        "Co-Authored-By: Alice <alice@example.com>",
+      ].join("\n"),
+      stripped: true,
+    });
+  });
+
+  it("returns stripped false and leaves text untouched when no AI trailers are present", () => {
+    const input = "Regular body\n\nCo-Authored-By: Bob <bob@example.com>\n";
+    expect(stripAiCoAuthorTrailers(input)).toEqual({
+      text: input,
+      stripped: false,
+    });
+  });
+
+  it("preserves AI co-author examples inside markdown fenced code blocks", () => {
+    const input = [
+      "Document how trailers work:",
+      "```text",
+      "Co-Authored-By: Codex <codex@openai.com>",
+      "```",
+    ].join("\n");
+    expect(stripAiCoAuthorTrailers(input)).toEqual({
+      text: input,
+      stripped: false,
+    });
+  });
+});
+
+describe("source control host auth validation", () => {
+  it("normalizes bare hostnames and https URLs while rejecting unsafe inputs", () => {
+    expect(normalizeSourceControlAuthHost("github.com")).toBe("github.com");
+    expect(normalizeSourceControlAuthHost("  HTTPS://GitHub.Acme.Internal/  ")).toBe(
+      "github.acme.internal",
+    );
+    expect(normalizeSourceControlAuthHost("https://gitlab.acme.internal:443/")).toBe(
+      "gitlab.acme.internal",
+    );
+    expect(normalizeSourceControlAuthHost("gitlab.acme.internal:8443")).toBe(
+      "gitlab.acme.internal:8443",
+    );
+    expect(normalizeSourceControlAuthHost("localhost:8443")).toBe("localhost:8443");
+    expect(normalizeSourceControlAuthHost("10.0.0.5")).toBe("10.0.0.5");
+
+    // Rejects http, flag injection, paths, userinfo, query, and Windows shell metacharacters.
+    expect(normalizeSourceControlAuthHost("")).toBeNull();
+    expect(normalizeSourceControlAuthHost("http://github.acme.internal")).toBeNull();
+    expect(normalizeSourceControlAuthHost("--hostname")).toBeNull();
+    expect(normalizeSourceControlAuthHost("-evil.example")).toBeNull();
+    expect(normalizeSourceControlAuthHost("github.acme.internal/path")).toBeNull();
+    expect(normalizeSourceControlAuthHost("user@github.acme.internal")).toBeNull();
+    expect(normalizeSourceControlAuthHost("github.acme.internal?foo=1")).toBeNull();
+    expect(normalizeSourceControlAuthHost("github.acme.internal#frag")).toBeNull();
+    expect(normalizeSourceControlAuthHost("github.com %PATH%")).toBeNull();
+    expect(normalizeSourceControlAuthHost("github.com!test")).toBeNull();
+    expect(normalizeSourceControlAuthHost("github.com&calc")).toBeNull();
+    expect(normalizeSourceControlAuthHost("999.0.0.1")).toBeNull();
+  });
+
+  it("validates account logins against safe non-shell grammar", () => {
+    expect(isValidSourceControlAccountLogin("octocat")).toBe(true);
+    expect(isValidSourceControlAccountLogin("jane.doe-1_2")).toBe(true);
+    expect(isValidSourceControlAccountLogin("-flag")).toBe(false);
+    expect(isValidSourceControlAccountLogin("%USERNAME%")).toBe(false);
+    expect(isValidSourceControlAccountLogin("user!bang")).toBe(false);
+    expect(isValidSourceControlAccountLogin("user name")).toBe(false);
+    expect(isValidSourceControlAccountLogin("user\nname")).toBe(false);
+  });
+
+  it("classifies GitHub cloud hosts and builds exact device URLs", () => {
+    expect(isGitHubCloudHost("github.com")).toBe(true);
+    expect(isGitHubCloudHost("acme.ghe.com")).toBe(true);
+    expect(isGitHubCloudHost("github.localhost")).toBe(true);
+    expect(isGitHubCloudHost("github.acme.internal")).toBe(false);
+    expect(buildGitHubDeviceVerificationUrl("github.acme.internal")).toBe(
+      "https://github.acme.internal/login/device",
+    );
+    expect(buildGitHubDeviceVerificationUrl("http://github.acme.internal")).toBeNull();
   });
 });

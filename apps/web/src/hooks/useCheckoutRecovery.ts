@@ -9,11 +9,13 @@
  *
  * @module useCheckoutRecovery
  */
-import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useMemo, useState } from "react";
 
 import type { EnvironmentId, ThreadId } from "@threadlines/contracts";
+import { areFilesystemPathsEqual } from "@threadlines/shared/path";
 import { readEnvironmentApi } from "../environmentApi";
+import { useConnectedComputerCapability } from "../environments/computerCapabilities";
 import {
   type CheckoutRecoveryState,
   type CheckoutStatusLike,
@@ -23,6 +25,8 @@ import {
   gitBranchSearchInfiniteQueryOptions,
   gitCreateWorktreeMutationOptions,
   invalidateGitQueries,
+  vcsListWorktreeSnapshotsQueryOptions,
+  vcsRestoreWorktreeSnapshotMutationOptions,
 } from "../lib/gitReactQuery";
 import { newCommandId } from "../lib/utils";
 import { failureNotice, toastManager } from "../components/ui/toast";
@@ -33,6 +37,7 @@ export interface CheckoutRecoveryView {
   readonly isBusy: boolean;
   readonly onSwitchToProjectRoot: () => void;
   readonly onRecreateWorktree: () => void;
+  readonly onRestoreSnapshot: () => void;
 }
 
 export function useCheckoutRecovery(input: {
@@ -49,9 +54,16 @@ export function useCheckoutRecovery(input: {
   const { mutateAsync: recreateWorktree } = useMutation(
     gitCreateWorktreeMutationOptions({ environmentId: input.environmentId }),
   );
+  const { mutateAsync: restoreSnapshot } = useMutation(
+    vcsRestoreWorktreeSnapshotMutationOptions({ environmentId: input.environmentId }),
+  );
   const [isBusy, setIsBusy] = useState(false);
   const pathMissing = input.status?.pathMissing === true;
   const branch = input.branch;
+  const supportsSnapshots = useConnectedComputerCapability(
+    input.environmentId,
+    "worktreeRecoverySnapshots",
+  );
 
   // Only runs once a checkout is known to be missing, so the ordinary case
   // costs nothing. Recreating a worktree needs its branch to still exist;
@@ -65,6 +77,40 @@ export function useCheckoutRecovery(input: {
       enabled: pathMissing && branch !== null && input.projectCwd !== null,
     }),
   );
+
+  const snapshotsQuery = useQuery(
+    vcsListWorktreeSnapshotsQueryOptions({
+      environmentId: input.environmentId,
+      cwd: input.projectCwd,
+      enabled: pathMissing && supportsSnapshots && input.projectCwd !== null && input.cwd !== null,
+    }),
+  );
+
+  const matchingSnapshot = useMemo(() => {
+    if (!supportsSnapshots || !pathMissing || !input.cwd || !snapshotsQuery.data) {
+      return null;
+    }
+    const found = snapshotsQuery.data.snapshots.find((snapshot) =>
+      areFilesystemPathsEqual(snapshot.worktreePath, input.cwd!),
+    );
+    if (!found) {
+      return null;
+    }
+    return {
+      refName: found.refName,
+      changedFileCount: found.changedFileCount,
+      hasWorkingTreeChanges: found.hasWorkingTreeChanges,
+      hasStagedChanges: found.hasStagedChanges,
+      capturedAt: found.capturedAt,
+    };
+  }, [input.cwd, pathMissing, snapshotsQuery.data, supportsSnapshots]);
+
+  const snapshotLookupPending =
+    supportsSnapshots &&
+    pathMissing &&
+    input.projectCwd !== null &&
+    input.cwd !== null &&
+    snapshotsQuery.isPending;
 
   const branchExists = useMemo(() => {
     if (!pathMissing || branch === null) {
@@ -86,8 +132,18 @@ export function useCheckoutRecovery(input: {
         branch,
         status: input.status,
         branchExists,
+        matchingSnapshot,
+        snapshotLookupPending,
       }),
-    [branch, branchExists, input.cwd, input.projectCwd, input.status],
+    [
+      branch,
+      branchExists,
+      input.cwd,
+      input.projectCwd,
+      input.status,
+      matchingSnapshot,
+      snapshotLookupPending,
+    ],
   );
 
   const run = useCallback(
@@ -151,5 +207,38 @@ export function useCheckoutRecovery(input: {
     void run(() => recreateWorktree({ cwd: projectCwd, refName, path }));
   }, [recovery, recreateWorktree, run]);
 
-  return { recovery, isBusy, onSwitchToProjectRoot, onRecreateWorktree };
+  const onRestoreSnapshot = useCallback(() => {
+    if (!supportsSnapshots || !recovery?.projectCwd || !recovery.matchingSnapshot) {
+      return;
+    }
+    const projectCwd = recovery.projectCwd;
+    const snapshotRef = recovery.matchingSnapshot.refName;
+    const originalPath = recovery.cwd;
+    const originalBranch = recovery.branch;
+    const threadId = input.threadId;
+    void run(async (api) => {
+      const result = await restoreSnapshot({
+        cwd: projectCwd,
+        refName: snapshotRef,
+        path: originalPath,
+      });
+      // If the original branch moved or was detached, sync the thread to the
+      // restored branch/path so it resumes cleanly.
+      if (
+        threadId &&
+        (!areFilesystemPathsEqual(result.worktree.path, originalPath) ||
+          result.worktree.refName !== originalBranch)
+      ) {
+        await api.orchestration.dispatchCommand({
+          type: "thread.checkout.select",
+          commandId: newCommandId(),
+          threadId,
+          branch: result.worktree.refName,
+          worktreePath: result.worktree.path,
+        });
+      }
+    });
+  }, [input.threadId, recovery, restoreSnapshot, run, supportsSnapshots]);
+
+  return { recovery, isBusy, onSwitchToProjectRoot, onRecreateWorktree, onRestoreSnapshot };
 }

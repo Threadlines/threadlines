@@ -12,6 +12,7 @@ import {
   type PullRequestMergeMethod,
   type PullRequestReviewer,
   type PullRequestReviewState,
+  type PullRequestWriteAccess,
 } from "@threadlines/contracts";
 import { decodeJsonResult } from "@threadlines/shared/schemaJson";
 
@@ -55,7 +56,7 @@ export const GITHUB_PULL_REQUEST_ACTIVITY_FIELDS = ["comments", "reviews", "comm
 
 /** What the repository itself allows: the viewer's access and the merge buttons. */
 export interface GitHubRepositoryAccess {
-  readonly canWrite: boolean;
+  readonly writeAccess: PullRequestWriteAccess;
   readonly mergeMethods: ReadonlyArray<PullRequestMergeMethod>;
   /** What a pull request has to target not to be stacked on other work. */
   readonly defaultBranch: string | null;
@@ -378,7 +379,7 @@ export function decodeGitHubRepositoryJson(
   const reported = switches.some((value) => value !== undefined && value !== null);
 
   return Result.succeed({
-    canWrite: row.permissions?.push === true,
+    writeAccess: row.permissions?.push === true ? "allowed" : "denied",
     mergeMethods: MERGE_METHOD_ORDER.filter(
       (_method, index) => !reported || switches[index] === true,
     ),

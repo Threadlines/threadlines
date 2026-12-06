@@ -9,8 +9,11 @@ import {
   type PullRequestActivity,
   type PullRequestComment,
   type PullRequestDetail,
+  type PullRequestDiffResult,
   type PullRequestRef,
   type PullRequestReviewThread,
+  type PullRequestSetFileViewedInput,
+  type PullRequestSetFileViewedResult,
   type ScopedThreadRef,
 } from "@threadlines/contracts";
 import { QueryClient, QueryClientProvider, onlineManager } from "@tanstack/react-query";
@@ -789,6 +792,10 @@ async function renderPanel(
     readonly activity?: Partial<PullRequestActivity>;
     /** Makes the conversation read fail, which the meta rows answer for. */
     readonly activityFails?: boolean;
+    readonly diff?: Partial<PullRequestDiffResult>;
+    readonly setFileViewed?: (
+      input: PullRequestSetFileViewedInput,
+    ) => Promise<PullRequestSetFileViewedResult>;
     readonly composerTarget?: ScopedThreadRef;
   } = {},
 ) {
@@ -797,6 +804,19 @@ async function renderPanel(
   const submitReview = vi.fn(async () => ({ url: null }));
   const setThreadResolution = vi.fn(async () => undefined);
   const requestReviewers = vi.fn(async () => undefined);
+  const readDiff = vi.fn(async (): Promise<PullRequestDiffResult> => ({
+    patch: PATCH,
+    truncated: false,
+    ...options.diff,
+  }));
+  const setFileViewed = vi.fn(
+    options.setFileViewed ??
+      (async (input: PullRequestSetFileViewedInput): Promise<PullRequestSetFileViewedResult> => ({
+        path: input.path,
+        state: input.viewed ? "viewed" : "unviewed",
+        source: options.diff?.viewedStateSource ?? "host",
+      })),
+  );
   __setEnvironmentApiOverrideForTests(ENVIRONMENT_ID, {
     pullRequests: {
       detail: vi.fn(async () => ({ ...DETAIL, ...options.detail })),
@@ -806,7 +826,8 @@ async function renderPanel(
         }
         return { ...ACTIVITY, ...options.activity };
       }),
-      diff: vi.fn(async () => ({ patch: PATCH, truncated: false })),
+      diff: readDiff,
+      setFileViewed,
       comment,
       runAction,
       submitReview,
@@ -857,6 +878,9 @@ async function renderPanel(
     submitReview,
     setThreadResolution,
     requestReviewers,
+    readDiff,
+    setFileViewed,
+    queryClient,
     async cleanup() {
       await screen.unmount();
       queryClient.clear();
@@ -977,6 +1001,29 @@ describe("PullRequestDetailPanel", () => {
         mergeMethod: "squash",
       });
     });
+
+    await rendered.cleanup();
+  });
+
+  it("keeps interactive write controls usable when the host reports unknown write access", async () => {
+    const rendered = await renderPanel({
+      detail: {
+        provider: "bitbucket",
+        viewerIsAuthor: false,
+        viewer: {
+          canWrite: false,
+          writeAccess: "unknown",
+          canReview: true,
+          canManage: false,
+        },
+      },
+    });
+
+    await expect.element(page.getByTestId("pull-request-merge")).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Close" })).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Edit title" })).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Edit description" })).toBeVisible();
+    await expect.element(page.getByTestId("pull-request-request-reviewers")).toBeVisible();
 
     await rendered.cleanup();
   });
@@ -1346,6 +1393,27 @@ describe("PullRequestDetailPanel", () => {
     }
   });
 
+  it("copies the Azure DevOps checkout command for Azure DevOps pull requests", async () => {
+    const writeText = vi.fn(async () => undefined);
+    const previous = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    const rendered = await renderPanel({
+      detail: { provider: "azure-devops", number: 42 },
+    });
+
+    try {
+      await userEvent.click(page.getByTestId("pull-request-checkout-command"));
+      await vi.waitFor(() => {
+        expect(writeText).toHaveBeenCalledWith("az repos pr checkout --id 42");
+      });
+    } finally {
+      if (previous) {
+        Object.defineProperty(navigator, "clipboard", previous);
+      }
+      await rendered.cleanup();
+    }
+  });
+
   it("says why the comment count is missing rather than offering a button with none", async () => {
     const rendered = await renderPanel({ activityFails: true });
 
@@ -1423,5 +1491,188 @@ describe("PullRequestDetailPanel", () => {
       .element(page.getByRole("alertdialog").getByText("Create a merge commit."))
       .toBeVisible();
     await second.cleanup();
+  });
+
+  it("tracks viewed files in the Code tab, collapses viewed files, keeps a/config distinct from config, and reopens dismissed files without re-fetching diff", async () => {
+    const multiFilePatch = [
+      "diff --git a/a/config b/a/config",
+      "index 1111111..2222222 100644",
+      "--- a/a/config",
+      "+++ b/a/config",
+      "@@ -1 +1,2 @@",
+      " mode=dev",
+      "+debug=true",
+      "diff --git a/config b/config",
+      "index 3333333..4444444 100644",
+      "--- a/config",
+      "+++ b/config",
+      "@@ -1 +1,2 @@",
+      " root=1",
+      "+root=2",
+      "diff --git a/src/changed.ts b/src/changed.ts",
+      "index 5555555..6666666 100644",
+      "--- a/src/changed.ts",
+      "+++ b/src/changed.ts",
+      "@@ -1 +1,2 @@",
+      " export const x = 1;",
+      "+export const y = 2;",
+      "",
+    ].join("\n");
+
+    const rendered = await renderPanel({
+      detail: { changedFiles: 3 },
+      diff: {
+        patch: multiFilePatch,
+        truncated: false,
+        viewedStateSource: "host",
+        viewedFiles: [
+          { path: "a/config", state: "viewed", digest: "digest-a" },
+          { path: "config", state: "unviewed", digest: "digest-root" },
+          { path: "src/changed.ts", state: "dismissed", digest: "digest-changed" },
+        ],
+      },
+    });
+
+    try {
+      await userEvent.click(page.getByRole("tab", { name: /^Code/ }));
+
+      await expect
+        .element(page.getByTestId("pull-request-viewed-progress"))
+        .toMatchTextContent("1 of 3 files viewed");
+      await expect
+        .element(page.getByTestId("pull-request-viewed-progress"))
+        .toMatchTextContent("1 changed since viewed");
+      await expect
+        .element(page.getByTestId("pull-request-viewed-progress"))
+        .toMatchTextContent("Synced with GitHub");
+
+      // a/config starts viewed and collapsed; config starts unviewed and expanded;
+      // src/changed.ts starts dismissed (expanded with Changed badge).
+      const aConfigToggle = page.getByRole("checkbox", { name: "Mark a/config as viewed" });
+      const rootConfigToggle = page.getByRole("checkbox", { name: "Mark config as viewed" });
+      const changedToggle = page.getByRole("checkbox", { name: "Mark src/changed.ts as viewed" });
+
+      await expect.element(aConfigToggle).toBeChecked();
+      await expect
+        .element(page.getByRole("button", { name: "Expand a/config" }))
+        .toHaveAttribute("aria-expanded", "false");
+      await expect.element(rootConfigToggle).not.toBeChecked();
+      await expect
+        .element(page.getByRole("button", { name: "Collapse config" }))
+        .toHaveAttribute("aria-expanded", "true");
+      await expect.element(changedToggle).not.toBeChecked();
+      await expect
+        .element(page.getByTestId("pull-request-file-changed-badge"))
+        .toMatchTextContent("Changed");
+
+      // Marking config viewed sends setFileViewed with its digest, updates count,
+      // auto-collapses config, and never triggers a second diff fetch.
+      await userEvent.click(rootConfigToggle);
+      await vi.waitFor(() => {
+        expect(rendered.setFileViewed).toHaveBeenCalledWith({
+          ...REFERENCE,
+          path: "config",
+          viewed: true,
+          fileDigest: "digest-root",
+        });
+      });
+      await expect
+        .element(page.getByTestId("pull-request-viewed-progress"))
+        .toMatchTextContent("2 of 3 files viewed");
+      await expect
+        .element(page.getByRole("button", { name: "Expand config" }))
+        .toHaveAttribute("aria-expanded", "false");
+      expect(rendered.readDiff).toHaveBeenCalledTimes(1);
+
+      // Unmarking a/config expands it back open.
+      await userEvent.click(aConfigToggle);
+      await vi.waitFor(() => {
+        expect(rendered.setFileViewed).toHaveBeenLastCalledWith({
+          ...REFERENCE,
+          path: "a/config",
+          viewed: false,
+          fileDigest: "digest-a",
+        });
+      });
+      await expect
+        .element(page.getByRole("button", { name: "Collapse a/config" }))
+        .toHaveAttribute("aria-expanded", "true");
+      await expect
+        .element(page.getByTestId("pull-request-viewed-progress"))
+        .toMatchTextContent("1 of 3 files viewed");
+    } finally {
+      await rendered.cleanup();
+    }
+  });
+
+  it("settles rapid concurrent viewed toggles on two files independently without leaving either disabled", async () => {
+    const multiPatch = [
+      "diff --git a/src/one.ts b/src/one.ts",
+      "index 1111111..2222222 100644",
+      "--- a/src/one.ts",
+      "+++ b/src/one.ts",
+      "@@ -1 +1,2 @@",
+      " const one = 1;",
+      "+export { one };",
+      "diff --git a/src/two.ts b/src/two.ts",
+      "index 3333333..4444444 100644",
+      "--- a/src/two.ts",
+      "+++ b/src/two.ts",
+      "@@ -1 +1,2 @@",
+      " const two = 2;",
+      "+export { two };",
+      "",
+    ].join("\n");
+
+    const resolvers = new Map<string, (result: PullRequestSetFileViewedResult) => void>();
+    const rendered = await renderPanel({
+      detail: { changedFiles: 2 },
+      diff: {
+        patch: multiPatch,
+        truncated: false,
+        viewedStateSource: "host",
+        viewedFiles: [
+          { path: "src/one.ts", state: "unviewed", digest: "d1" },
+          { path: "src/two.ts", state: "unviewed", digest: "d2" },
+        ],
+      },
+      setFileViewed: (input) =>
+        new Promise<PullRequestSetFileViewedResult>((resolve) => {
+          resolvers.set(input.path, resolve);
+        }),
+    });
+
+    try {
+      await userEvent.click(page.getByRole("tab", { name: /^Code/ }));
+      const firstToggle = page.getByRole("checkbox", { name: "Mark src/one.ts as viewed" });
+      const secondToggle = page.getByRole("checkbox", { name: "Mark src/two.ts as viewed" });
+
+      await userEvent.click(firstToggle);
+      await userEvent.click(secondToggle);
+      await expect.element(firstToggle).toBeDisabled();
+      await expect.element(secondToggle).toBeDisabled();
+
+      resolvers.get("src/one.ts")?.({ path: "src/one.ts", state: "viewed", source: "host" });
+      resolvers.get("src/two.ts")?.({ path: "src/two.ts", state: "viewed", source: "host" });
+
+      await expect.element(firstToggle).toBeEnabled();
+      await expect.element(secondToggle).toBeEnabled();
+      await expect.element(firstToggle).toBeChecked();
+      await expect.element(secondToggle).toBeChecked();
+    } finally {
+      await rendered.cleanup();
+    }
+  });
+
+  it("hides viewed controls in the Code tab when the server omits viewedFiles", async () => {
+    const rendered = await renderPanel();
+    try {
+      await userEvent.click(page.getByRole("tab", { name: /^Code/ }));
+      await expect.element(page.getByRole("button", { name: "Collapse src/app.ts" })).toBeVisible();
+      expect(page.getByTestId("pull-request-viewed-progress").query()).toBeNull();
+      expect(page.getByTestId("pull-request-file-viewed-toggle").query()).toBeNull();
+    } finally {
+      await rendered.cleanup();
+    }
   });
 });

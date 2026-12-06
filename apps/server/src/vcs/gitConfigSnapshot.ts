@@ -11,6 +11,11 @@
 export interface GitConfigSnapshot {
   /** As `git config --get <key>` answers: the last value, trimmed; null when unset or empty. */
   readonly get: (key: string) => string | null;
+  /**
+   * As `git config --type=bool --get <key>` answers: bare keys without `=`
+   * evaluate to `true`; `null` when absent or not a recognized git boolean.
+   */
+  readonly getBoolean: (key: string) => boolean | null;
   /** Remotes configured in git config, in the order `git remote` lists them. */
   readonly remoteNames: ReadonlyArray<string>;
 }
@@ -77,6 +82,31 @@ export function parseGitConfigList(stdout: string): GitConfigSnapshot {
       const value = parsed === null ? undefined : values.get(canonicalConfigKey(parsed));
       const trimmed = value?.trim();
       return trimmed ? trimmed : null;
+    },
+    getBoolean: (key) => {
+      const parsed = parseConfigKey(key);
+      if (parsed === null) return null;
+      const canonical = canonicalConfigKey(parsed);
+      if (!values.has(canonical)) return null;
+      const value = values.get(canonical);
+      // Git treats a bare key with no `=` value (e.g. `[commit]\n\tgpgSign`) as true.
+      if (value === null || value === undefined) return true;
+      const normalized = value.trim().toLowerCase();
+      if (normalized === "true" || normalized === "yes" || normalized === "on") {
+        return true;
+      }
+      if (
+        normalized === "" ||
+        normalized === "false" ||
+        normalized === "no" ||
+        normalized === "off"
+      ) {
+        return false;
+      }
+      if (/^[+-]?\d+$/u.test(normalized)) {
+        return Number(normalized) !== 0;
+      }
+      return null;
     },
     remoteNames: [...remoteNames].toSorted(compareBytewise),
   };

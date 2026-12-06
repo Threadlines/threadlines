@@ -8,9 +8,10 @@ import { VcsDriverKind } from "./vcs.ts";
 const TrimmedNonEmptyStringSchema = TrimmedNonEmptyString;
 const GIT_LIST_BRANCHES_MAX_LIMIT = 200;
 const VcsCommitSha = TrimmedNonEmptyStringSchema.check(Schema.isPattern(/^[0-9a-fA-F]{7,64}$/));
-const VcsStashId = TrimmedNonEmptyStringSchema.check(
+export const GitFullCommitSha = TrimmedNonEmptyStringSchema.check(
   Schema.isPattern(/^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/),
 );
+const VcsStashId = GitFullCommitSha;
 
 // Domain Types
 
@@ -298,6 +299,71 @@ export const GitApplyAuthRemediationResult = Schema.Struct({
 });
 export type GitApplyAuthRemediationResult = typeof GitApplyAuthRemediationResult.Type;
 
+export const GitCommitHookFailure = Schema.Struct({
+  /** Bypassable Git commit hook that exited non-zero (`pre-commit` or `commit-msg`), when identified. */
+  hookName: Schema.NullOr(TrimmedNonEmptyStringSchema),
+  /** Checked-out branch when the commit failed, or `null` for detached HEAD. */
+  branch: Schema.NullOr(TrimmedNonEmptyStringSchema),
+  /** Checked-out HEAD SHA when the commit failed, or `null` before the first commit. */
+  headSha: Schema.optional(Schema.NullOr(GitFullCommitSha)),
+  /** Prepared Git index tree SHA that failed the hook; verified on `--no-verify` retry so new edits cannot bypass hooks. */
+  expectedTreeSha: Schema.optional(GitFullCommitSha),
+  /** Exact commit message (user-written or generated) so a one-off retry reuses it without regenerating. */
+  commitMessage: Schema.optional(TrimmedNonEmptyStringSchema.check(Schema.isMaxLength(10_000))),
+});
+export type GitCommitHookFailure = typeof GitCommitHookFailure.Type;
+
+export const GitPushNonFastForwardFailure = Schema.Struct({
+  /** Checked-out local branch being pushed. */
+  branch: TrimmedNonEmptyStringSchema,
+  /** Target remote name resolved for the push. */
+  remoteName: TrimmedNonEmptyStringSchema,
+  /** Target branch name on the remote. */
+  remoteBranch: TrimmedNonEmptyStringSchema,
+  /** Full remote ref name, e.g. `refs/heads/feature/x`. */
+  remoteRef: TrimmedNonEmptyStringSchema,
+  /** Human-readable remote branch label, e.g. `origin/feature/x`. */
+  remoteDisplayRef: TrimmedNonEmptyStringSchema,
+  /** SHA-256 fingerprint of the exact push URL inspected (never exposes embedded credentials). */
+  pushEndpointHash: GitFullCommitSha,
+  /** Live tip SHA on the actual push destination when inspected. */
+  remoteHeadSha: GitFullCommitSha,
+  /** Exact local commit SHA confirmed for pushing. */
+  localHeadSha: GitFullCommitSha,
+});
+export type GitPushNonFastForwardFailure = typeof GitPushNonFastForwardFailure.Type;
+
+export const GitForceWithLeaseInput = Schema.Struct({
+  /** Exact remote name confirmed by the user. */
+  remoteName: TrimmedNonEmptyStringSchema,
+  /** Exact remote ref confirmed by the user (`refs/heads/...`). */
+  remoteRef: TrimmedNonEmptyStringSchema,
+  /** SHA-256 fingerprint of the exact push URL confirmed by the user. */
+  expectedPushEndpointHash: GitFullCommitSha,
+  /** Exact remote tip SHA pinned by `--force-with-lease`. */
+  expectedRemoteSha: GitFullCommitSha,
+  /** Exact local commit SHA used as the source of the push refspec. */
+  expectedLocalSha: GitFullCommitSha,
+});
+export type GitForceWithLeaseInput = typeof GitForceWithLeaseInput.Type;
+
+export const GitInspectForcePushInput = Schema.Struct({
+  cwd: TrimmedNonEmptyStringSchema,
+});
+export type GitInspectForcePushInput = typeof GitInspectForcePushInput.Type;
+
+export const GitInspectForcePushResult = Schema.Union([
+  Schema.Struct({
+    status: Schema.Literal("eligible"),
+    target: GitPushNonFastForwardFailure,
+  }),
+  Schema.Struct({
+    status: Schema.Literal("ineligible"),
+    reason: TrimmedNonEmptyStringSchema,
+  }),
+]);
+export type GitInspectForcePushResult = typeof GitInspectForcePushResult.Type;
+
 export const GitRunStackedActionInput = Schema.Struct({
   actionId: TrimmedNonEmptyStringSchema,
   cwd: TrimmedNonEmptyStringSchema,
@@ -307,6 +373,24 @@ export const GitRunStackedActionInput = Schema.Struct({
   filePaths: Schema.optional(
     Schema.Array(TrimmedNonEmptyStringSchema).check(Schema.isMinLength(1)),
   ),
+  /** Custom pull request title from the pre-submit preview dialog; skips AI generation when set. */
+  prTitle: Schema.optional(TrimmedNonEmptyStringSchema.check(Schema.isMaxLength(500))),
+  /** Custom pull request body from the pre-submit preview dialog; may be empty. */
+  prBody: Schema.optional(Schema.String.check(Schema.isMaxLength(65_536))),
+  /** Create the pull request as a draft across supported hosting providers. */
+  prDraft: Schema.optional(Schema.Boolean),
+  /** Confirmed target base branch from the pre-submit preview dialog. */
+  prBaseBranch: Schema.optional(TrimmedNonEmptyStringSchema),
+  /** Branch expected when submitting from a prepared preview or recovery dialog; `null` requires detached HEAD. */
+  expectedBranch: Schema.optional(Schema.NullOr(TrimmedNonEmptyStringSchema)),
+  /** HEAD SHA expected when submitting from a prepared preview or recovery dialog; `null` requires unborn HEAD. */
+  expectedHeadSha: Schema.optional(Schema.NullOr(VcsCommitSha)),
+  /** One-off bypass of `pre-commit` and `commit-msg` hooks (`git commit --no-verify`). */
+  noVerify: Schema.optional(Schema.Boolean),
+  /** Prepared index tree SHA expected when retrying a failed commit hook with `noVerify`. */
+  expectedTreeSha: Schema.optional(GitFullCommitSha),
+  /** Confirmed `--force-with-lease` target for non-default branch push recovery. */
+  forceWithLease: Schema.optional(GitForceWithLeaseInput),
 });
 export type GitRunStackedActionInput = typeof GitRunStackedActionInput.Type;
 
@@ -317,6 +401,39 @@ export const GitGenerateCommitMessageInput = Schema.Struct({
   ),
 });
 export type GitGenerateCommitMessageInput = typeof GitGenerateCommitMessageInput.Type;
+
+export const GitPrTemplateOption = Schema.Struct({
+  /** Repository-relative template path in the committed base tree. */
+  path: TrimmedNonEmptyStringSchema,
+  /** Human-readable template label shown in the picker. */
+  name: TrimmedNonEmptyStringSchema,
+  /** Template markdown content from the committed base tree. */
+  content: Schema.String,
+  /** True when the host convention treats this file as the repository's default template. */
+  isDefault: Schema.Boolean,
+});
+export type GitPrTemplateOption = typeof GitPrTemplateOption.Type;
+
+export const GitPreparePullRequestDraftInput = Schema.Struct({
+  cwd: TrimmedNonEmptyStringSchema,
+  /** True when creating a new feature branch off the current default branch before opening the PR. */
+  featureBranch: Schema.optional(Schema.Boolean),
+});
+export type GitPreparePullRequestDraftInput = typeof GitPreparePullRequestDraftInput.Type;
+
+export const GitGeneratePullRequestDraftInput = Schema.Struct({
+  cwd: TrimmedNonEmptyStringSchema,
+  /** True when generating from local commits ahead of the remote default branch. */
+  featureBranch: Schema.optional(Schema.Boolean),
+  /**
+   * Repository-relative template path from `preparePullRequestDraft`. Omit to
+   * use the default template policy; pass `null` to generate without any template.
+   */
+  templatePath: Schema.optional(Schema.NullOr(TrimmedNonEmptyStringSchema)),
+  expectedBranch: Schema.optional(TrimmedNonEmptyStringSchema),
+  expectedHeadSha: Schema.optional(VcsCommitSha),
+});
+export type GitGeneratePullRequestDraftInput = typeof GitGeneratePullRequestDraftInput.Type;
 
 export const VcsListRefsInput = Schema.Struct({
   cwd: TrimmedNonEmptyStringSchema,
@@ -417,6 +534,12 @@ export const VcsCreateWorktreeInput = Schema.Struct({
   refName: TrimmedNonEmptyStringSchema,
   newRefName: Schema.optional(TrimmedNonEmptyStringSchema),
   path: Schema.NullOr(TrimmedNonEmptyStringSchema),
+  /**
+   * Whether to copy gitignored files matching `.worktreeinclude` from the
+   * source checkout into the new worktree. Defaults to true; callers checking
+   * out untrusted PR heads set this to false.
+   */
+  copyWorktreeInclude: Schema.optional(Schema.Boolean),
 });
 export type VcsCreateWorktreeInput = typeof VcsCreateWorktreeInput.Type;
 
@@ -462,8 +585,90 @@ export const VcsRemoveWorktreeInput = Schema.Struct({
    * user ticked while it showed the lock.
    */
   unlock: Schema.optional(Schema.Boolean),
+  /**
+   * Whether to save a recovery snapshot ref before removing a dirty or
+   * detached-HEAD worktree. Defaults to true; internal rollback paths pass
+   * false so aborted creations do not leave recovery snapshots behind.
+   */
+  saveSnapshot: Schema.optional(Schema.Boolean),
 });
 export type VcsRemoveWorktreeInput = typeof VcsRemoveWorktreeInput.Type;
+
+export const VcsWorktreeSnapshot = Schema.Struct({
+  id: TrimmedNonEmptyStringSchema,
+  refName: TrimmedNonEmptyStringSchema,
+  commitSha: VcsCommitSha,
+  worktreePath: TrimmedNonEmptyStringSchema,
+  branch: Schema.NullOr(TrimmedNonEmptyStringSchema),
+  headSha: Schema.NullOr(VcsCommitSha),
+  hasWorkingTreeChanges: Schema.Boolean,
+  hasStagedChanges: Schema.Boolean,
+  changedFileCount: NonNegativeInt,
+  capturedAt: TrimmedNonEmptyStringSchema,
+  copyWorktreeInclude: Schema.Boolean,
+});
+export type VcsWorktreeSnapshot = typeof VcsWorktreeSnapshot.Type;
+
+export const VcsListWorktreeSnapshotsInput = Schema.Struct({
+  cwd: TrimmedNonEmptyStringSchema,
+});
+export type VcsListWorktreeSnapshotsInput = typeof VcsListWorktreeSnapshotsInput.Type;
+
+export const VcsListWorktreeSnapshotsResult = Schema.Struct({
+  snapshots: Schema.Array(VcsWorktreeSnapshot),
+});
+export type VcsListWorktreeSnapshotsResult = typeof VcsListWorktreeSnapshotsResult.Type;
+
+export const VcsRestoreWorktreeSnapshotInput = Schema.Struct({
+  cwd: TrimmedNonEmptyStringSchema,
+  refName: TrimmedNonEmptyStringSchema,
+  path: Schema.optional(Schema.NullOr(TrimmedNonEmptyStringSchema)),
+  branch: Schema.optional(Schema.NullOr(TrimmedNonEmptyStringSchema)),
+  /** Delete the recovery snapshot ref after a verified restore. Defaults to true. */
+  deleteSnapshot: Schema.optional(Schema.Boolean),
+});
+export type VcsRestoreWorktreeSnapshotInput = typeof VcsRestoreWorktreeSnapshotInput.Type;
+
+export const VcsRestoreWorktreeSnapshotResult = Schema.Struct({
+  worktree: Schema.Struct({
+    path: TrimmedNonEmptyStringSchema,
+    refName: TrimmedNonEmptyStringSchema,
+  }),
+  restoredChanges: Schema.Boolean,
+  snapshotDeleted: Schema.Boolean,
+  warnings: Schema.optional(Schema.Array(TrimmedNonEmptyStringSchema)),
+});
+export type VcsRestoreWorktreeSnapshotResult = typeof VcsRestoreWorktreeSnapshotResult.Type;
+
+export const VcsDeleteWorktreeSnapshotInput = Schema.Struct({
+  cwd: TrimmedNonEmptyStringSchema,
+  refName: TrimmedNonEmptyStringSchema,
+});
+export type VcsDeleteWorktreeSnapshotInput = typeof VcsDeleteWorktreeSnapshotInput.Type;
+
+export const VcsHandoffDirection = Schema.Literals(["local-to-worktree", "worktree-to-local"]);
+export type VcsHandoffDirection = typeof VcsHandoffDirection.Type;
+
+export const VcsHandoffMode = Schema.Literals(["copy", "move"]);
+export type VcsHandoffMode = typeof VcsHandoffMode.Type;
+
+export const VcsHandoffCheckoutInput = Schema.Struct({
+  cwd: TrimmedNonEmptyStringSchema,
+  projectCwd: TrimmedNonEmptyStringSchema,
+  direction: VcsHandoffDirection,
+  mode: VcsHandoffMode,
+  branchName: Schema.optional(Schema.NullOr(TrimmedNonEmptyStringSchema)),
+});
+export type VcsHandoffCheckoutInput = typeof VcsHandoffCheckoutInput.Type;
+
+export const VcsHandoffCheckoutResult = Schema.Struct({
+  targetPath: TrimmedNonEmptyStringSchema,
+  targetBranch: Schema.NullOr(TrimmedNonEmptyStringSchema),
+  transferredFileCount: NonNegativeInt,
+  snapshotRef: Schema.NullOr(TrimmedNonEmptyStringSchema),
+  warnings: Schema.optional(Schema.Array(TrimmedNonEmptyStringSchema)),
+});
+export type VcsHandoffCheckoutResult = typeof VcsHandoffCheckoutResult.Type;
 
 export const VcsCreateRefInput = Schema.Struct({
   cwd: TrimmedNonEmptyStringSchema,
@@ -598,6 +803,17 @@ const VcsStatusRemoteShape = {
    * Null without an upstream; absent on statuses from servers that predate it.
    */
   upstreamHeadSha: Schema.optional(Schema.NullOr(TrimmedNonEmptyStringSchema)),
+  /**
+   * Remote-tracking ref where pushes for the checked-out branch land (for
+   * example `fork/feature` in a triangular workflow, or the upstream ref
+   * otherwise). Null when the branch has not been pushed to its push remote
+   * yet; absent on statuses from servers that predate it.
+   */
+  pushRef: Schema.optional(Schema.NullOr(TrimmedNonEmptyStringSchema)),
+  /** Commits ahead of `pushRef` when pushing to a distinct triangular remote. */
+  pushAheadCount: Schema.optional(NonNegativeInt),
+  /** Commits behind `pushRef` when pushing to a distinct triangular remote. */
+  pushBehindCount: Schema.optional(NonNegativeInt),
   pr: Schema.NullOr(VcsStatusChangeRequest),
 };
 
@@ -665,6 +881,7 @@ export type VcsCommitDetailsResult = typeof VcsCommitDetailsResult.Type;
 
 export const VcsCreateWorktreeResult = Schema.Struct({
   worktree: VcsWorktree,
+  warnings: Schema.optional(Schema.Array(TrimmedNonEmptyStringSchema)),
 });
 export type VcsCreateWorktreeResult = typeof VcsCreateWorktreeResult.Type;
 
@@ -725,6 +942,33 @@ export const GitGenerateCommitMessageResult = Schema.Struct({
   message: TrimmedNonEmptyStringSchema.check(Schema.isMaxLength(10_000)),
 });
 export type GitGenerateCommitMessageResult = typeof GitGenerateCommitMessageResult.Type;
+
+export const GitPreparePullRequestDraftResult = Schema.Struct({
+  provider: Schema.NullOr(SourceControlProviderInfo),
+  /** Target repository display identifier (for example `owner/repo` or group path), or null. */
+  repository: Schema.NullOr(TrimmedNonEmptyStringSchema),
+  baseBranch: TrimmedNonEmptyStringSchema,
+  /** Current or prospective head branch label shown in the preview dialog. */
+  headBranch: TrimmedNonEmptyStringSchema,
+  headSelector: TrimmedNonEmptyStringSchema,
+  /** Current checked-out branch name at prepare time, used to detect stale previews on submit. */
+  expectedBranch: Schema.NullOr(TrimmedNonEmptyStringSchema),
+  /** Current HEAD commit SHA at prepare time, used to detect stale previews on submit. */
+  expectedHeadSha: Schema.NullOr(VcsCommitSha),
+  needsPush: Schema.Boolean,
+  existingPr: Schema.NullOr(GitResolvedPullRequest),
+  defaultTitle: TrimmedNonEmptyStringSchema,
+  templates: Schema.Array(GitPrTemplateOption),
+  defaultTemplatePath: Schema.NullOr(TrimmedNonEmptyStringSchema),
+  followPrTemplates: Schema.Boolean,
+});
+export type GitPreparePullRequestDraftResult = typeof GitPreparePullRequestDraftResult.Type;
+
+export const GitGeneratePullRequestDraftResult = Schema.Struct({
+  title: TrimmedNonEmptyStringSchema,
+  body: Schema.String,
+});
+export type GitGeneratePullRequestDraftResult = typeof GitGeneratePullRequestDraftResult.Type;
 
 const VcsPullCompletedResult = Schema.Struct({
   status: Schema.Literals(["pulled", "skipped_up_to_date"]),
@@ -834,6 +1078,8 @@ export class GitCommandError extends Schema.TaggedError<GitCommandError>()("GitC
   cwd: Schema.String,
   detail: Schema.String,
   remoteAuth: Schema.optional(GitRemoteAuthFailure),
+  commitHookFailed: Schema.optional(GitCommitHookFailure),
+  pushRejected: Schema.optional(GitPushNonFastForwardFailure),
   cause: Schema.optional(Schema.Defect()),
 }) {
   override get message(): string {

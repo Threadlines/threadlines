@@ -1,6 +1,6 @@
-import type { EnvironmentId, VcsWorktreeStatus } from "@threadlines/contracts";
+import type { EnvironmentId, VcsWorktreeSnapshot, VcsWorktreeStatus } from "@threadlines/contracts";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { FolderGit2Icon } from "lucide-react";
+import { FolderGit2Icon, RotateCcwIcon, Trash2Icon } from "lucide-react";
 import { useMemo, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 
@@ -9,7 +9,10 @@ import { useArchivedThreadSnapshots } from "~/lib/archivedThreadsState";
 import {
   gitRemoveWorktreeMutationOptions,
   invalidateGitQueries,
+  vcsDeleteWorktreeSnapshotMutationOptions,
   vcsListWorktreesQueryOptions,
+  vcsListWorktreeSnapshotsQueryOptions,
+  vcsRestoreWorktreeSnapshotMutationOptions,
 } from "~/lib/gitReactQuery";
 import { useConnectedComputerCapability } from "~/environments/computerCapabilities";
 import { cn } from "~/lib/utils";
@@ -35,6 +38,7 @@ import { Button } from "../ui/button";
 import { Checkbox } from "../ui/checkbox";
 import { MenuItem } from "../ui/menu";
 import { Spinner } from "../ui/spinner";
+import { failureNotice, stackedThreadToast, toastManager } from "../ui/toast";
 
 /** The repository a cleanup reads and deletes in. */
 export interface WorktreeCleanupTarget {
@@ -97,6 +101,30 @@ function useWorktreeCleanupRows(
  * whatever list is at hand; the dialog reads a fresh one, so a stale count
  * never turns into a stale deletion.
  */
+function describeSnapshotMeta(snapshot: VcsWorktreeSnapshot): string {
+  const parts: string[] = [];
+  if (snapshot.changedFileCount > 0) {
+    parts.push(
+      `${snapshot.changedFileCount} changed file${snapshot.changedFileCount === 1 ? "" : "s"}`,
+    );
+  } else if (snapshot.branch === null) {
+    parts.push("detached HEAD commit");
+  } else {
+    parts.push("saved state");
+  }
+  const timestamp = Date.parse(snapshot.capturedAt);
+  if (Number.isFinite(timestamp)) {
+    const formatted = new Intl.DateTimeFormat(undefined, {
+      month: "short",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+    }).format(new Date(timestamp));
+    parts.push(formatted);
+  }
+  return parts.join(" · ");
+}
+
 export function BranchMenuCleanupItem({
   target,
   onOpen,
@@ -104,28 +132,51 @@ export function BranchMenuCleanupItem({
   readonly target: WorktreeCleanupTarget;
   readonly onOpen: () => void;
 }) {
+  const supportsSnapshots = useConnectedComputerCapability(
+    target.environmentId,
+    "worktreeRecoverySnapshots",
+  );
   const worktreesQuery = useQuery(
     vcsListWorktreesQueryOptions({ environmentId: target.environmentId, cwd: target.cwd }),
+  );
+  const snapshotsQuery = useQuery(
+    vcsListWorktreeSnapshotsQueryOptions({
+      environmentId: target.environmentId,
+      cwd: target.projectCwd,
+      enabled: supportsSnapshots,
+    }),
   );
   const { rows, archiveLoading } = useWorktreeCleanupRows(
     target.environmentId,
     worktreesQuery.data?.worktrees,
   );
   const unusedCount = rows.filter((row) => row.state === "unused").length;
+  const snapshotCount = supportsSnapshots ? (snapshotsQuery.data?.snapshots.length ?? 0) : 0;
   const isCounting = worktreesQuery.isPending || archiveLoading;
-  // Only a fresh read that found nothing but the main checkout disables it.
+  // Stay reachable when saved recovery snapshots exist even after the last
+  // linked worktree is removed.
+  const snapshotsSettledEmpty =
+    !supportsSnapshots ||
+    (snapshotsQuery.isSuccess && !snapshotsQuery.isFetching && snapshotCount === 0);
   const nothingToClean =
-    worktreesQuery.isSuccess && !worktreesQuery.isFetching && rows.length === 0;
+    worktreesQuery.isSuccess &&
+    !worktreesQuery.isFetching &&
+    rows.length === 0 &&
+    snapshotsSettledEmpty;
 
   return (
     <MenuItem disabled={nothingToClean} onClick={onOpen}>
       <FolderGit2Icon className="size-3.5" />
       <span>Clean up worktrees...</span>
       {isCounting ? (
-        <Spinner className="ms-auto size-3 shrink-0 text-muted-foreground/60 motion-reduce:animate-none" />
+        <Spinner className="ms-auto size-3 shrink-0 text-muted-foreground motion-reduce:animate-none" />
       ) : unusedCount > 0 ? (
-        <span className="ms-auto shrink-0 text-[10px] text-muted-foreground/60">
+        <span className="ms-auto shrink-0 text-[10px] text-muted-foreground tabular-nums">
           {unusedCount} unused
+        </span>
+      ) : snapshotCount > 0 ? (
+        <span className="ms-auto shrink-0 text-[10px] text-muted-foreground tabular-nums">
+          {snapshotCount} saved
         </span>
       ) : null}
     </MenuItem>
@@ -162,14 +213,35 @@ export function WorktreeCleanupDialogBody({
   readonly onSwitchCheckout?: ((row: WorktreeCleanupRow) => void) | undefined;
 }) {
   const queryClient = useQueryClient();
+  const supportsSnapshots = useConnectedComputerCapability(
+    target.environmentId,
+    "worktreeRecoverySnapshots",
+  );
   // A mutation per worktree, so a pull in one being removed waits for it.
   const { mutateAsync: removeWorktree } = useMutation(
     gitRemoveWorktreeMutationOptions({ environmentId: target.environmentId }),
+  );
+  const { mutateAsync: restoreSnapshot } = useMutation(
+    vcsRestoreWorktreeSnapshotMutationOptions({ environmentId: target.environmentId }),
+  );
+  const { mutateAsync: deleteSnapshot } = useMutation(
+    vcsDeleteWorktreeSnapshotMutationOptions({ environmentId: target.environmentId }),
   );
   const worktreesQuery = useQuery({
     ...vcsListWorktreesQueryOptions({ environmentId: target.environmentId, cwd: target.cwd }),
     refetchOnMount: "always",
   });
+  const snapshotsQuery = useQuery({
+    ...vcsListWorktreeSnapshotsQueryOptions({
+      environmentId: target.environmentId,
+      cwd: target.projectCwd,
+      enabled: supportsSnapshots,
+    }),
+    refetchOnMount: "always",
+  });
+  const snapshots = supportsSnapshots ? (snapshotsQuery.data?.snapshots ?? []) : [];
+  const [busySnapshotRef, setBusySnapshotRef] = useState<string | null>(null);
+  const [confirmDiscardRef, setConfirmDiscardRef] = useState<string | null>(null);
   const freshWorktrees =
     worktreesQuery.isFetchedAfterMount && worktreesQuery.isSuccess
       ? worktreesQuery.data.worktrees
@@ -220,7 +292,73 @@ export function WorktreeCleanupDialogBody({
     setPickedPaths(next);
   };
 
+  const selectedRows = useMemo(
+    () => cleanableRows.filter((row) => selectedPaths.has(row.path)),
+    [cleanableRows, selectedPaths],
+  );
+  const willCaptureRecoverySnapshot =
+    supportsSnapshots && selectedRows.some((row) => row.dirty || row.refName === null);
+
+  const handleRestoreSnapshot = async (snapshot: VcsWorktreeSnapshot) => {
+    if (busySnapshotRef !== null || isRunning) {
+      return;
+    }
+    setConfirmDiscardRef(null);
+    setBusySnapshotRef(snapshot.refName);
+    try {
+      const restored = await restoreSnapshot({
+        cwd: target.projectCwd,
+        refName: snapshot.refName,
+      });
+      await invalidateGitQueries(queryClient, { environmentId: target.environmentId });
+      await Promise.all([worktreesQuery.refetch(), snapshotsQuery.refetch()]);
+      setRunRows(null);
+      setProgress(new Map());
+      toastManager.add(
+        stackedThreadToast({
+          type: "success",
+          title: "Restored worktree snapshot",
+          description: `Restored ${restored.worktree.refName} at ${formatWorktreePathForDisplay(restored.worktree.path)}.`,
+        }),
+      );
+    } catch (error) {
+      toastManager.add(
+        failureNotice({
+          title: "Couldn't restore worktree snapshot",
+          error,
+        }),
+      );
+    } finally {
+      setBusySnapshotRef(null);
+    }
+  };
+
+  const handleDiscardSnapshot = async (snapshot: VcsWorktreeSnapshot) => {
+    if (busySnapshotRef !== null || isRunning) {
+      return;
+    }
+    setConfirmDiscardRef(null);
+    setBusySnapshotRef(snapshot.refName);
+    try {
+      await deleteSnapshot({
+        cwd: target.projectCwd,
+        refName: snapshot.refName,
+      });
+      await snapshotsQuery.refetch();
+    } catch (error) {
+      toastManager.add(
+        failureNotice({
+          title: "Couldn't discard recovery snapshot",
+          error,
+        }),
+      );
+    } finally {
+      setBusySnapshotRef(null);
+    }
+  };
+
   const removeRows = async (targets: readonly WorktreeCleanupRow[]) => {
+    setConfirmDiscardRef(null);
     setRunRows((current) => current ?? rows);
     setIsRunning(true);
     const connected = readEnvironmentApi(target.environmentId) !== undefined;
@@ -249,6 +387,9 @@ export function WorktreeCleanupDialogBody({
     }
     setIsRunning(false);
     await invalidateGitQueries(queryClient, { environmentId: target.environmentId });
+    if (supportsSnapshots) {
+      await snapshotsQuery.refetch();
+    }
   };
 
   const safeCount = cleanableRows.filter(isWorktreeSafeToDelete).length;
@@ -310,9 +451,9 @@ export function WorktreeCleanupDialogBody({
       ) : null}
       {/* Sides match the header's p-6; the popup itself is unpadded. */}
       <div className={cn("max-h-72 overflow-y-auto px-6", !showSelectAll && "-mt-2")}>
-        {isLoading || listError !== null
-          ? null
-          : cleanableRows.map((row) => {
+        {!isLoading && listError === null && rows.length > 0 ? (
+          <div>
+            {cleanableRows.map((row) => {
               const notes = describeWorktreeNotes(row, defaultBranchName);
               const rowProgress = progress.get(row.path);
               return (
@@ -379,9 +520,7 @@ export function WorktreeCleanupDialogBody({
                 </div>
               );
             })}
-        {isLoading || listError !== null
-          ? null
-          : inUseRows.map((row) => (
+            {inUseRows.map((row) => (
               <div
                 className="flex items-baseline gap-2 border-border/55 border-b py-2 opacity-64 last:border-b-0"
                 key={row.path}
@@ -399,7 +538,97 @@ export function WorktreeCleanupDialogBody({
                 </span>
               </div>
             ))}
+          </div>
+        ) : null}
+        {!isLoading && listError === null && supportsSnapshots && snapshots.length > 0 ? (
+          <div className={cn(rows.length > 0 && "mt-2 border-border border-t pt-3")}>
+            <div className="mb-1.5 flex items-center justify-between gap-2">
+              <span className="text-xs font-medium text-foreground">Saved recovery snapshots</span>
+              <span className="text-[11px] text-muted-foreground tabular-nums">
+                {snapshots.length}
+              </span>
+            </div>
+            {snapshots.map((snapshot) => {
+              const isSnapshotBusy = busySnapshotRef === snapshot.refName;
+              const isConfirmingDiscard = confirmDiscardRef === snapshot.refName;
+              const snapshotLabel = formatWorktreePathForDisplay(snapshot.worktreePath);
+              return (
+                <div
+                  className="flex items-center gap-2 border-border/55 border-b py-2 last:border-b-0"
+                  key={snapshot.refName}
+                >
+                  <div className="flex min-w-0 flex-1 flex-col">
+                    <div className="flex min-w-0 items-baseline gap-2">
+                      <span className="truncate text-sm text-foreground">{snapshotLabel}</span>
+                      <span className="truncate text-xs text-muted-foreground">
+                        {snapshot.branch ?? "Detached HEAD"}
+                      </span>
+                    </div>
+                    <span className="text-xs text-muted-foreground">
+                      {describeSnapshotMeta(snapshot)}
+                    </span>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1">
+                    {isConfirmingDiscard ? (
+                      <>
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          disabled={isRunning || busySnapshotRef !== null}
+                          onClick={() => setConfirmDiscardRef(null)}
+                        >
+                          Cancel
+                        </Button>
+                        <Button
+                          aria-label={`Confirm discard snapshot for ${snapshotLabel}`}
+                          size="xs"
+                          variant="destructive"
+                          disabled={isRunning || busySnapshotRef !== null}
+                          onClick={() => {
+                            void handleDiscardSnapshot(snapshot);
+                          }}
+                        >
+                          Discard
+                        </Button>
+                      </>
+                    ) : (
+                      <>
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          disabled={isRunning || busySnapshotRef !== null}
+                          onClick={() => {
+                            void handleRestoreSnapshot(snapshot);
+                          }}
+                        >
+                          <RotateCcwIcon className="size-3" />
+                          {isSnapshotBusy ? "Working..." : "Restore"}
+                        </Button>
+                        <Button
+                          aria-label={`Discard snapshot for ${snapshotLabel}`}
+                          size="icon-xs"
+                          variant="ghost"
+                          tooltip="Discard snapshot"
+                          disabled={isRunning || busySnapshotRef !== null}
+                          onClick={() => setConfirmDiscardRef(snapshot.refName)}
+                        >
+                          <Trash2Icon className="size-3.5" />
+                        </Button>
+                      </>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        ) : null}
       </div>
+      {!hasRun && !isLoading && listError === null && willCaptureRecoverySnapshot ? (
+        <p className="mt-2 px-6 text-xs text-muted-foreground">
+          Worktrees with uncommitted changes or detached commits save a recovery snapshot before
+          deletion.
+        </p>
+      ) : null}
       <AlertDialogFooter className="mt-4">
         {hasRun ? (
           <>

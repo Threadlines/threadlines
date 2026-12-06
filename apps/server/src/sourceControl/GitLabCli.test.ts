@@ -339,4 +339,33 @@ layer("GitLabCli.layer", (it) => {
       assert.equal(error.message.includes("Merge request not found"), true);
     }),
   );
+
+  it.effect("prefixes Draft: on GitLab draft MRs without double-prefixing", () =>
+    Effect.gen(function* () {
+      mockedRun.mockReturnValue(Effect.succeed(processOutput("{}")));
+
+      const glab = yield* GitLabCli.GitLabCli;
+      yield* glab.createMergeRequest({
+        cwd: "/repo",
+        baseBranch: "main",
+        headSelector: "feature/draft",
+        title: "Add feature",
+        bodyFile: "/tmp/body.md",
+        draft: true,
+      });
+      yield* glab.createMergeRequest({
+        cwd: "/repo",
+        baseBranch: "main",
+        headSelector: "feature/draft",
+        title: "Draft: Already marked",
+        bodyFile: "/tmp/body.md",
+        draft: true,
+      });
+
+      const firstArgs = mockedRun.mock.calls[0]?.[0].args ?? [];
+      const secondArgs = mockedRun.mock.calls[1]?.[0].args ?? [];
+      expect(firstArgs).toContain("title=Draft: Add feature");
+      expect(secondArgs).toContain("title=Draft: Already marked");
+    }),
+  );
 });

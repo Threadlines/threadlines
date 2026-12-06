@@ -54,6 +54,7 @@ import {
 } from "@threadlines/shared/providerAuthCommands";
 import { isPiKeyEnvName } from "./provider/pi/PiBinary.ts";
 import { applyServerSettingsPatch } from "@threadlines/shared/serverSettings";
+import { validateServerWorktreesDirectory } from "./vcs/worktreeRoots.ts";
 import { ServerSecretStoreLive } from "./auth/Layers/ServerSecretStore.ts";
 import { ServerSecretStore } from "./auth/Services/ServerSecretStore.ts";
 
@@ -394,6 +395,19 @@ export class ServerSettingsService extends Context.Service<
           updateSettings: (patch) =>
             Ref.get(currentSettingsRef).pipe(
               Effect.map((currentSettings) => applyServerSettingsPatch(currentSettings, patch)),
+              Effect.tap((proposed) => {
+                const worktreesDirError = validateServerWorktreesDirectory(
+                  proposed.worktreesDirectory,
+                );
+                return worktreesDirError === null
+                  ? Effect.void
+                  : Effect.fail(
+                      new ServerSettingsError({
+                        settingsPath: "<memory>",
+                        detail: worktreesDirError,
+                      }),
+                    );
+              }),
               Effect.flatMap(normalizeServerSettings),
               Effect.tap((nextSettings) => Ref.set(currentSettingsRef, nextSettings)),
               Effect.tap(publish),
@@ -406,6 +420,19 @@ export class ServerSettingsService extends Context.Service<
                   Effect.map((patch) => applyServerSettingsPatch(currentSettings, patch)),
                 ),
               ),
+              Effect.tap((proposed) => {
+                const worktreesDirError = validateServerWorktreesDirectory(
+                  proposed.worktreesDirectory,
+                );
+                return worktreesDirError === null
+                  ? Effect.void
+                  : Effect.fail(
+                      new ServerSettingsError({
+                        settingsPath: "<memory>",
+                        detail: worktreesDirError,
+                      }),
+                    );
+              }),
               Effect.flatMap(normalizeServerSettings),
               Effect.tap((nextSettings) => Ref.set(currentSettingsRef, nextSettings)),
               Effect.tap(publish),
@@ -419,6 +446,19 @@ export class ServerSettingsService extends Context.Service<
                   Effect.map((patch) => applyServerSettingsPatch(currentSettings, patch)),
                 ),
               ),
+              Effect.tap((proposed) => {
+                const worktreesDirError = validateServerWorktreesDirectory(
+                  proposed.worktreesDirectory,
+                );
+                return worktreesDirError === null
+                  ? Effect.void
+                  : Effect.fail(
+                      new ServerSettingsError({
+                        settingsPath: "<memory>",
+                        detail: worktreesDirError,
+                      }),
+                    );
+              }),
               Effect.flatMap(normalizeServerSettings),
               Effect.tap((nextSettings) => Ref.set(currentSettingsRef, nextSettings)),
               Effect.tap(publish),
@@ -587,6 +627,7 @@ const ATOMIC_SETTINGS_KEYS: ReadonlySet<string> = new Set([
   "textGenerationModelSelection",
   "textGenerationBackupModelSelection",
   "sourceControlWriterModelSelection",
+  "sourceControlReviewModelSelection",
   "newThreadModelSelection",
 ]);
 
@@ -1021,6 +1062,13 @@ const makeServerSettings = Effect.gen(function* () {
         return yield* new ServerSettingsError({
           settingsPath,
           detail: CLAUDE_TOKEN_REFUSED_DETAIL,
+        });
+      }
+      const worktreesDirError = validateServerWorktreesDirectory(proposed.worktreesDirectory);
+      if (worktreesDirError !== null) {
+        return yield* new ServerSettingsError({
+          settingsPath,
+          detail: worktreesDirError,
         });
       }
       const persisted = yield* persistProviderEnvironmentSecrets(

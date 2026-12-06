@@ -165,8 +165,15 @@ function createBrowserLocalApi(resolveRpcClient?: () => WsRpcClient | null): Loc
       updateSourceControlTool: (input) =>
         withServer((server) => server.updateSourceControlTool(input)),
       getSourceControlSetup: () => withServer((server) => server.getSourceControlSetup()),
-      startGitHubAuth: () => withServer((server) => server.startGitHubAuth()),
-      cancelGitHubAuth: () => withServer((server) => server.cancelGitHubAuth()),
+      startGitHubAuth: (input) => withServer((server) => server.startGitHubAuth(input)),
+      cancelGitHubAuth: (input) => withServer((server) => server.cancelGitHubAuth(input)),
+      signInSourceControlToken: (input) =>
+        withServer((server) => server.signInSourceControlToken(input)),
+      signOutSourceControlHost: (input) =>
+        withServer((server) => server.signOutSourceControlHost(input)),
+      saveBitbucketCredentials: (input) =>
+        withServer((server) => server.saveBitbucketCredentials(input)),
+      clearBitbucketCredentials: () => withServer((server) => server.clearBitbucketCredentials()),
       getReportProblemAccount: () => withServer((server) => server.getReportProblemAccount()),
       reportProblem: (input) => withServer((server) => server.reportProblem(input)),
       getTraceDiagnostics: () => withServer((server) => server.getTraceDiagnostics()),

@@ -212,3 +212,32 @@ describe("AzureDevOpsPullRequestProvider.getDiff", () => {
     }).pipe(Effect.provide(layer)),
   );
 });
+
+describe("AzureDevOpsPullRequestProvider.getRepositoryAccess", () => {
+  it.effect("reports unknown write access instead of claiming push permission", () =>
+    Effect.gen(function* () {
+      mockExecute.mockReturnValue(
+        Effect.succeed(processOutput(JSON.stringify({ defaultBranch: "refs/heads/main" }))),
+      );
+      const provider = yield* AzureDevOpsPullRequestProvider.make();
+
+      const access = yield* provider.getRepositoryAccess(repository);
+
+      assert.deepStrictEqual(access, {
+        writeAccess: "unknown",
+        mergeMethods:
+          AzureDevOpsPullRequestProvider.AZURE_DEVOPS_PULL_REQUEST_CAPABILITIES.mergeMethods,
+        defaultBranch: "main",
+      });
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it("classifies missing azure-devops extension failures as missing-tool", () => {
+    assert.equal(
+      AzureDevOpsPullRequestProvider.classifyAzureDevOpsFailure(
+        "The command requires the extension azure-devops.",
+      ),
+      "missing-tool",
+    );
+  });
+});

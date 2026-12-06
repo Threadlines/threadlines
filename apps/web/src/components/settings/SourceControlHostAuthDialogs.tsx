@@ -1,0 +1,647 @@
+import type { BitbucketCredentialAuthType, EnvironmentId } from "@threadlines/contracts";
+import { normalizeSourceControlAuthHost } from "@threadlines/shared/sourceControl";
+import { useId, useState, type FormEvent } from "react";
+
+import {
+  saveBitbucketCredentials,
+  signInSourceControlToken,
+} from "../../lib/sourceControlDiscoveryState";
+import { Button } from "../ui/button";
+import {
+  Dialog,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogPanel,
+  DialogPopup,
+  DialogTitle,
+} from "../ui/dialog";
+import { Input } from "../ui/input";
+import { Label } from "../ui/label";
+import { SegmentedControl, SegmentedControlItem } from "../ui/segmented-control";
+import { GitHubSignInAction } from "./GitHubSignInAction";
+
+type GitHubAuthMethod = "browser" | "token";
+
+function GitHubHostAuthForm({
+  onClose,
+  environmentId,
+  defaultHost,
+  isAddingHost,
+}: {
+  readonly onClose: () => void;
+  readonly environmentId?: EnvironmentId | null | undefined;
+  readonly defaultHost: string;
+  readonly isAddingHost: boolean;
+}) {
+  const hostId = useId();
+  const tokenId = useId();
+  const [host, setHost] = useState(defaultHost);
+  const [method, setMethod] = useState<GitHubAuthMethod>("browser");
+  const [token, setToken] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const trimmedHost = host.trim();
+  const requireExplicitHost = isAddingHost && defaultHost.length === 0;
+  const normalizedHost =
+    trimmedHost.length === 0
+      ? requireExplicitHost
+        ? null
+        : "github.com"
+      : normalizeSourceControlAuthHost(trimmedHost);
+  const hostInvalid = trimmedHost.length > 0 && normalizedHost === null;
+  const browserHostReady = normalizedHost !== null;
+
+  const handleSubmit = async (event: FormEvent) => {
+    event.preventDefault();
+    if (method !== "token" || submitting) return;
+    if (normalizedHost === null) {
+      setError("Enter a valid GitHub hostname, such as github.com or github.company.internal.");
+      return;
+    }
+    const trimmedToken = token.trim();
+    if (trimmedToken.length === 0) {
+      setError("Enter a personal access token.");
+      return;
+    }
+    setSubmitting(true);
+    setError(null);
+    try {
+      await signInSourceControlToken({
+        environmentId,
+        provider: "github",
+        host: normalizedHost,
+        token: trimmedToken,
+      });
+      setToken("");
+      onClose();
+    } catch (cause: unknown) {
+      setError(cause instanceof Error ? cause.message : "Could not sign in to GitHub.");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <form onSubmit={(event) => void handleSubmit(event)} className="flex min-h-0 flex-1 flex-col">
+      <DialogPanel className="space-y-4">
+        <div className="space-y-1.5">
+          <Label htmlFor={hostId} className="text-xs font-medium text-foreground">
+            Hostname
+          </Label>
+          <Input
+            id={hostId}
+            size="sm"
+            className="font-mono text-xs"
+            value={host}
+            placeholder="github.company.internal"
+            spellCheck={false}
+            autoComplete="off"
+            disabled={submitting}
+            onChange={(event) => {
+              setHost(event.target.value);
+              setError(null);
+            }}
+          />
+          {hostInvalid ? (
+            <p className="text-xs text-destructive-foreground">
+              Enter a hostname like github.com or github.company.internal (no path or http://).
+            </p>
+          ) : (
+            <p className="text-xs text-muted-foreground">
+              {requireExplicitHost
+                ? "Enter your GitHub Enterprise hostname, or enter github.com to add another GitHub.com account."
+                : "Leave blank or enter github.com for GitHub.com, or enter your Enterprise hostname."}
+            </p>
+          )}
+        </div>
+
+        <div className="space-y-2">
+          <span className="block text-xs font-medium text-foreground">Sign-in method</span>
+          <SegmentedControl<GitHubAuthMethod>
+            value={method}
+            onValueChange={(next) => {
+              setMethod(next);
+              setError(null);
+            }}
+          >
+            <SegmentedControlItem value="browser">Browser</SegmentedControlItem>
+            <SegmentedControlItem value="token">Access token</SegmentedControlItem>
+          </SegmentedControl>
+        </div>
+
+        {method === "browser" ? (
+          <div className="space-y-3 rounded-lg bg-muted/50 px-3.5 py-3">
+            <p className="text-xs text-muted-foreground">
+              {browserHostReady ? (
+                <>
+                  Starts a device-code sign-in for{" "}
+                  <span className="font-mono text-foreground">{normalizedHost}</span> and opens the
+                  verification page in your browser.
+                </>
+              ) : (
+                "Enter a hostname above to start a browser device-code sign-in."
+              )}
+            </p>
+            {browserHostReady ? (
+              <div className="flex justify-start">
+                <GitHubSignInAction
+                  environmentId={environmentId}
+                  host={normalizedHost}
+                  buttonLabel="Start browser sign-in"
+                  onSucceeded={onClose}
+                />
+              </div>
+            ) : null}
+          </div>
+        ) : (
+          <div className="space-y-1.5">
+            <Label htmlFor={tokenId} className="text-xs font-medium text-foreground">
+              Personal access token
+            </Label>
+            <Input
+              id={tokenId}
+              type="password"
+              size="sm"
+              className="font-mono text-xs"
+              value={token}
+              placeholder="ghp_…"
+              spellCheck={false}
+              autoComplete="off"
+              disabled={submitting}
+              onChange={(event) => {
+                setToken(event.target.value);
+                setError(null);
+              }}
+            />
+            <p className="text-xs text-muted-foreground">
+              Include <code className="font-mono">repo</code> and{" "}
+              <code className="font-mono">read:org</code> scopes. Sent to{" "}
+              <code className="font-mono">gh</code> over stdin and never logged.
+            </p>
+          </div>
+        )}
+
+        {error ? (
+          <p role="alert" className="text-xs text-destructive-foreground">
+            {error}
+          </p>
+        ) : null}
+      </DialogPanel>
+      <DialogFooter>
+        <Button type="button" variant="outline" size="sm" disabled={submitting} onClick={onClose}>
+          Close
+        </Button>
+        {method === "token" ? (
+          <Button
+            type="submit"
+            size="sm"
+            disabled={submitting || normalizedHost === null || token.trim().length === 0}
+          >
+            {submitting ? "Signing in…" : "Sign in"}
+          </Button>
+        ) : null}
+      </DialogFooter>
+    </form>
+  );
+}
+
+export function GitHubHostAuthDialog({
+  open,
+  onOpenChange,
+  environmentId,
+  defaultHost,
+  isAddingHost,
+}: {
+  readonly open: boolean;
+  readonly onOpenChange: (open: boolean) => void;
+  readonly environmentId?: EnvironmentId | null | undefined;
+  readonly defaultHost: string;
+  readonly isAddingHost: boolean;
+}) {
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogPopup className="max-w-md">
+        <DialogHeader>
+          <DialogTitle>{isAddingHost ? "Add GitHub host" : "Sign in to GitHub"}</DialogTitle>
+          <DialogDescription>
+            Connect github.com or a GitHub Enterprise Server host using GitHub CLI on this server.
+          </DialogDescription>
+        </DialogHeader>
+        {open ? (
+          <GitHubHostAuthForm
+            onClose={() => onOpenChange(false)}
+            environmentId={environmentId}
+            defaultHost={defaultHost}
+            isAddingHost={isAddingHost}
+          />
+        ) : null}
+      </DialogPopup>
+    </Dialog>
+  );
+}
+
+function GitLabHostAuthForm({
+  onClose,
+  environmentId,
+  defaultHost,
+  isAddingHost,
+}: {
+  readonly onClose: () => void;
+  readonly environmentId?: EnvironmentId | null | undefined;
+  readonly defaultHost: string;
+  readonly isAddingHost: boolean;
+}) {
+  const hostId = useId();
+  const tokenId = useId();
+  const [host, setHost] = useState(defaultHost);
+  const [token, setToken] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const trimmedHost = host.trim();
+  const requireExplicitHost = isAddingHost && defaultHost.length === 0;
+  const normalizedHost =
+    trimmedHost.length === 0
+      ? requireExplicitHost
+        ? null
+        : "gitlab.com"
+      : normalizeSourceControlAuthHost(trimmedHost);
+  const hostInvalid = trimmedHost.length > 0 && normalizedHost === null;
+
+  const handleSubmit = async (event: FormEvent) => {
+    event.preventDefault();
+    if (submitting) return;
+    if (normalizedHost === null) {
+      setError("Enter a valid GitLab hostname, such as gitlab.com or gitlab.company.internal.");
+      return;
+    }
+    const trimmedToken = token.trim();
+    if (trimmedToken.length === 0) {
+      setError("Enter a personal access token.");
+      return;
+    }
+    setSubmitting(true);
+    setError(null);
+    try {
+      await signInSourceControlToken({
+        environmentId,
+        provider: "gitlab",
+        host: normalizedHost,
+        token: trimmedToken,
+      });
+      setToken("");
+      onClose();
+    } catch (cause: unknown) {
+      setError(cause instanceof Error ? cause.message : "Could not sign in to GitLab.");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <form onSubmit={(event) => void handleSubmit(event)} className="flex min-h-0 flex-1 flex-col">
+      <DialogPanel className="space-y-4">
+        <div className="space-y-1.5">
+          <Label htmlFor={hostId} className="text-xs font-medium text-foreground">
+            Hostname
+          </Label>
+          <Input
+            id={hostId}
+            size="sm"
+            className="font-mono text-xs"
+            value={host}
+            placeholder="gitlab.company.internal"
+            spellCheck={false}
+            autoComplete="off"
+            disabled={submitting}
+            onChange={(event) => {
+              setHost(event.target.value);
+              setError(null);
+            }}
+          />
+          {hostInvalid ? (
+            <p className="text-xs text-destructive-foreground">
+              Enter a hostname like gitlab.com or gitlab.company.internal (no path or http://).
+            </p>
+          ) : (
+            <p className="text-xs text-muted-foreground">
+              {requireExplicitHost
+                ? "Enter your self-hosted GitLab hostname, or enter gitlab.com."
+                : "Leave blank or enter gitlab.com for GitLab.com, or enter your self-hosted domain."}
+            </p>
+          )}
+        </div>
+
+        <div className="space-y-1.5">
+          <Label htmlFor={tokenId} className="text-xs font-medium text-foreground">
+            Personal access token
+          </Label>
+          <Input
+            id={tokenId}
+            type="password"
+            size="sm"
+            className="font-mono text-xs"
+            value={token}
+            placeholder="glpat-…"
+            spellCheck={false}
+            autoComplete="off"
+            disabled={submitting}
+            onChange={(event) => {
+              setToken(event.target.value);
+              setError(null);
+            }}
+          />
+          <p className="text-xs text-muted-foreground">
+            Include <code className="font-mono">api</code> or{" "}
+            <code className="font-mono">read_api</code> scope. Verified before updating{" "}
+            <code className="font-mono">glab</code> so an invalid token never replaces a working
+            sign-in.
+          </p>
+        </div>
+
+        {error ? (
+          <p role="alert" className="text-xs text-destructive-foreground">
+            {error}
+          </p>
+        ) : null}
+      </DialogPanel>
+      <DialogFooter>
+        <Button type="button" variant="outline" size="sm" disabled={submitting} onClick={onClose}>
+          Cancel
+        </Button>
+        <Button
+          type="submit"
+          size="sm"
+          disabled={submitting || normalizedHost === null || token.trim().length === 0}
+        >
+          {submitting ? "Verifying…" : "Verify and sign in"}
+        </Button>
+      </DialogFooter>
+    </form>
+  );
+}
+
+export function GitLabHostAuthDialog({
+  open,
+  onOpenChange,
+  environmentId,
+  defaultHost,
+  isAddingHost,
+}: {
+  readonly open: boolean;
+  readonly onOpenChange: (open: boolean) => void;
+  readonly environmentId?: EnvironmentId | null | undefined;
+  readonly defaultHost: string;
+  readonly isAddingHost: boolean;
+}) {
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogPopup className="max-w-md">
+        <DialogHeader>
+          <DialogTitle>{isAddingHost ? "Add GitLab host" : "Sign in to GitLab"}</DialogTitle>
+          <DialogDescription>
+            Verify a personal access token and sign in with GitLab CLI (glab) on this server.
+          </DialogDescription>
+        </DialogHeader>
+        {open ? (
+          <GitLabHostAuthForm
+            onClose={() => onOpenChange(false)}
+            environmentId={environmentId}
+            defaultHost={defaultHost}
+            isAddingHost={isAddingHost}
+          />
+        ) : null}
+      </DialogPopup>
+    </Dialog>
+  );
+}
+
+function BitbucketCredentialsForm({
+  onClose,
+  environmentId,
+  initialAuthType,
+  initialEmail,
+}: {
+  readonly onClose: () => void;
+  readonly environmentId?: EnvironmentId | null | undefined;
+  readonly initialAuthType: BitbucketCredentialAuthType;
+  readonly initialEmail: string;
+}) {
+  const emailId = useId();
+  const apiTokenId = useId();
+  const accessTokenId = useId();
+  const repositoryId = useId();
+  const [authType, setAuthType] = useState<BitbucketCredentialAuthType>(initialAuthType);
+  const [email, setEmail] = useState(initialEmail);
+  const [apiToken, setApiToken] = useState("");
+  const [accessToken, setAccessToken] = useState("");
+  const [repository, setRepository] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const canSubmit =
+    authType === "api-token"
+      ? email.trim().length > 0 && apiToken.trim().length > 0
+      : accessToken.trim().length > 0;
+
+  const handleSubmit = async (event: FormEvent) => {
+    event.preventDefault();
+    if (submitting || !canSubmit) return;
+    setSubmitting(true);
+    setError(null);
+    try {
+      if (authType === "api-token") {
+        await saveBitbucketCredentials({
+          environmentId,
+          authType: "api-token",
+          email: email.trim(),
+          apiToken: apiToken.trim(),
+        });
+      } else {
+        const trimmedRepo = repository.trim();
+        await saveBitbucketCredentials({
+          environmentId,
+          authType: "access-token",
+          accessToken: accessToken.trim(),
+          ...(trimmedRepo.length > 0 ? { repository: trimmedRepo } : {}),
+        });
+      }
+      setApiToken("");
+      setAccessToken("");
+      onClose();
+    } catch (cause: unknown) {
+      setError(cause instanceof Error ? cause.message : "Could not save Bitbucket credentials.");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <form onSubmit={(event) => void handleSubmit(event)} className="flex min-h-0 flex-1 flex-col">
+      <DialogPanel className="space-y-4">
+        <div className="space-y-2">
+          <span className="block text-xs font-medium text-foreground">Credential type</span>
+          <SegmentedControl<BitbucketCredentialAuthType>
+            value={authType}
+            onValueChange={(next) => {
+              setAuthType(next);
+              setError(null);
+            }}
+          >
+            <SegmentedControlItem value="api-token">Email & API token</SegmentedControlItem>
+            <SegmentedControlItem value="access-token">Access token</SegmentedControlItem>
+          </SegmentedControl>
+        </div>
+
+        {authType === "api-token" ? (
+          <>
+            <div className="space-y-1.5">
+              <Label htmlFor={emailId} className="text-xs font-medium text-foreground">
+                Atlassian email
+              </Label>
+              <Input
+                id={emailId}
+                type="email"
+                size="sm"
+                className="text-xs"
+                value={email}
+                placeholder="you@company.com"
+                spellCheck={false}
+                autoComplete="off"
+                disabled={submitting}
+                onChange={(event) => {
+                  setEmail(event.target.value);
+                  setError(null);
+                }}
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor={apiTokenId} className="text-xs font-medium text-foreground">
+                API token
+              </Label>
+              <Input
+                id={apiTokenId}
+                type="password"
+                size="sm"
+                className="font-mono text-xs"
+                value={apiToken}
+                placeholder="ATATT…"
+                spellCheck={false}
+                autoComplete="off"
+                disabled={submitting}
+                onChange={(event) => {
+                  setApiToken(event.target.value);
+                  setError(null);
+                }}
+              />
+              <p className="text-xs text-muted-foreground">
+                Create an API token with Bitbucket scopes in Atlassian account security settings.
+              </p>
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="space-y-1.5">
+              <Label htmlFor={accessTokenId} className="text-xs font-medium text-foreground">
+                Access token
+              </Label>
+              <Input
+                id={accessTokenId}
+                type="password"
+                size="sm"
+                className="font-mono text-xs"
+                value={accessToken}
+                placeholder="Workspace, project, or repository access token"
+                spellCheck={false}
+                autoComplete="off"
+                disabled={submitting}
+                onChange={(event) => {
+                  setAccessToken(event.target.value);
+                  setError(null);
+                }}
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor={repositoryId} className="text-xs font-medium text-foreground">
+                Repository to verify (optional)
+              </Label>
+              <Input
+                id={repositoryId}
+                size="sm"
+                className="font-mono text-xs"
+                value={repository}
+                placeholder="workspace/repository"
+                spellCheck={false}
+                autoComplete="off"
+                disabled={submitting}
+                onChange={(event) => {
+                  setRepository(event.target.value);
+                  setError(null);
+                }}
+              />
+              <p className="text-xs text-muted-foreground">
+                Optional for workspace tokens with workspace read access. Enter a private repository
+                (workspace/repo) to verify a repository-scoped access token.
+              </p>
+            </div>
+          </>
+        )}
+
+        {error ? (
+          <p role="alert" className="text-xs text-destructive-foreground">
+            {error}
+          </p>
+        ) : null}
+      </DialogPanel>
+      <DialogFooter>
+        <Button type="button" variant="outline" size="sm" disabled={submitting} onClick={onClose}>
+          Cancel
+        </Button>
+        <Button type="submit" size="sm" disabled={submitting || !canSubmit}>
+          {submitting ? "Verifying…" : "Verify and save"}
+        </Button>
+      </DialogFooter>
+    </form>
+  );
+}
+
+export function BitbucketCredentialsDialog({
+  open,
+  onOpenChange,
+  environmentId,
+  initialAuthType,
+  initialEmail,
+  isUpdating,
+}: {
+  readonly open: boolean;
+  readonly onOpenChange: (open: boolean) => void;
+  readonly environmentId?: EnvironmentId | null | undefined;
+  readonly initialAuthType: BitbucketCredentialAuthType;
+  readonly initialEmail: string;
+  readonly isUpdating: boolean;
+}) {
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogPopup className="max-w-md">
+        <DialogHeader>
+          <DialogTitle>
+            {isUpdating ? "Update Bitbucket credentials" : "Configure Bitbucket Cloud"}
+          </DialogTitle>
+          <DialogDescription>
+            Credentials are verified against Bitbucket Cloud and stored privately on this server.
+          </DialogDescription>
+        </DialogHeader>
+        {open ? (
+          <BitbucketCredentialsForm
+            onClose={() => onOpenChange(false)}
+            environmentId={environmentId}
+            initialAuthType={initialAuthType}
+            initialEmail={initialEmail}
+          />
+        ) : null}
+      </DialogPopup>
+    </Dialog>
+  );
+}

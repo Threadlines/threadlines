@@ -15,8 +15,18 @@ import { cn } from "../../lib/utils";
 import { MINI_HORIZONTAL_SCROLLBAR_CLASS, ScrollArea } from "../ui/scroll-area";
 import { moveBetweenTabs } from "../ui/page-tabs";
 import { TooltipWrapper } from "../ui/tooltip";
+import { canonicalSourceControlHost } from "@threadlines/shared/sourceControl";
 import { pullRequestBadgeTone } from "./pullRequests.logic";
 import type { PullRequestTab } from "./pullRequestTabsStore";
+
+const DEFAULT_HOSTS = new Set(["github.com", "gitlab.com", "bitbucket.org", "dev.azure.com"]);
+
+function pullRequestTabLabel(tab: PullRequestTab): string {
+  const host = canonicalSourceControlHost(tab.host);
+  return host && !DEFAULT_HOSTS.has(host)
+    ? `${host}/${tab.repository} #${tab.number}`
+    : `${tab.repository} #${tab.number}`;
+}
 
 /** Hover on the tab, or keyboard focus anywhere in it, including the ✕ itself. */
 const REVEAL_ON_TAB_HOVER_OR_FOCUS =
@@ -121,8 +131,9 @@ function PullRequestTabStripItem({
   readonly onClose: (fromKeyboard: boolean) => void;
 }) {
   const tone = pullRequestBadgeTone(tab.state, tab.isDraft, tab.autoMergeEnabled);
+  const label = pullRequestTabLabel(tab);
   return (
-    <TooltipWrapper side="bottom" tooltip={`${tab.repository} #${tab.number}`}>
+    <TooltipWrapper side="bottom" tooltip={label}>
       <div
         role="presentation"
         data-pull-request-tab={tab.id}
@@ -170,14 +181,14 @@ function PullRequestTabStripItem({
           <span aria-hidden className="font-mono whitespace-nowrap tabular-nums">
             #{tab.number}
           </span>
-          <span className="sr-only">{`${tab.repository} #${tab.number} ${tone.label}`}</span>
+          <span className="sr-only">{`${label} ${tone.label}`}</span>
         </button>
         {/* Overlaid on the tab's right edge rather than given a column of its
             own: reserving width for a control that is invisible most of the
             time is exactly what a strip of tabs cannot spare. */}
         <button
           type="button"
-          aria-label={`Close ${tab.repository} #${tab.number}`}
+          aria-label={`Close ${label}`}
           data-testid="pull-request-tab-close"
           // Only the active tab is in the tab order, as the tabs themselves
           // are: a strip of six would otherwise cost twelve stops, most of

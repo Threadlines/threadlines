@@ -14,6 +14,7 @@ import {
   resolveCommitGraphErrorPresentation,
   resolveSourceControlPrimaryAction,
   resolveSourceControlPullKind,
+  sourceControlActionDisabledReason,
   takeCommitGraphRowRefs,
 } from "./SourceControlPanel.logic";
 import type { VcsStatusResult } from "@threadlines/contracts";
@@ -78,7 +79,90 @@ describe("SourceControlPanel.logic", () => {
       }),
     ).toEqual({
       action: "commit_push",
-      label: "Commit & push",
+      label: "Commit all & push",
+      disabledReason: null,
+      icon: "sparkles",
+    });
+  });
+
+  it("switches the primary button to commit-only when configured, while keeping clean-tree push primary", () => {
+    expect(
+      resolveSourceControlPrimaryAction({
+        status: status({ hasWorkingTreeChanges: true }),
+        hasCommitMessage: false,
+        defaultCommitAction: "commit",
+        commitDisabledReason: null,
+        commitAndPushDisabledReason: null,
+        pushDisabledReason: "Commit changes first.",
+      }),
+    ).toEqual({
+      action: "commit",
+      label: "Generate & commit all",
+      disabledReason: null,
+      icon: "sparkles",
+    });
+
+    expect(
+      resolveSourceControlPrimaryAction({
+        status: status({ hasWorkingTreeChanges: true }),
+        hasCommitMessage: true,
+        hasStagedChanges: true,
+        defaultCommitAction: "commit",
+        commitDisabledReason: null,
+        commitAndPushDisabledReason: null,
+        pushDisabledReason: "Commit changes first.",
+      }),
+    ).toEqual({
+      action: "commit",
+      label: "Commit staged",
+      disabledReason: null,
+      icon: "sparkles",
+    });
+
+    // Clean tree with unpushed commits still promotes Push even in commit-only mode.
+    expect(
+      resolveSourceControlPrimaryAction({
+        status: status({ aheadCount: 2 }),
+        hasCommitMessage: false,
+        defaultCommitAction: "commit",
+        commitDisabledReason: "No working tree changes.",
+        commitAndPushDisabledReason: "No working tree changes.",
+        pushDisabledReason: null,
+      }),
+    ).toEqual({
+      action: "push",
+      label: "Push 2 commits",
+      disabledReason: null,
+      icon: "upload",
+    });
+  });
+
+  it("uses staged commit wording when changes are staged", () => {
+    expect(
+      resolveSourceControlPrimaryAction({
+        status: status({ hasWorkingTreeChanges: true }),
+        hasCommitMessage: false,
+        hasStagedChanges: true,
+        commitAndPushDisabledReason: null,
+        pushDisabledReason: "Commit changes first.",
+      }),
+    ).toEqual({
+      action: "commit_push",
+      label: "Generate, commit staged & push",
+      disabledReason: null,
+      icon: "sparkles",
+    });
+    expect(
+      resolveSourceControlPrimaryAction({
+        status: status({ hasWorkingTreeChanges: true }),
+        hasCommitMessage: true,
+        hasStagedChanges: true,
+        commitAndPushDisabledReason: null,
+        pushDisabledReason: "Commit changes first.",
+      }),
+    ).toEqual({
+      action: "commit_push",
+      label: "Commit staged & push",
       disabledReason: null,
       icon: "sparkles",
     });
@@ -98,6 +182,69 @@ describe("SourceControlPanel.logic", () => {
       disabledReason: null,
       icon: "upload",
     });
+  });
+
+  it("surfaces publish branch when a triangular push remote has not been published yet", () => {
+    expect(
+      resolveSourceControlPrimaryAction({
+        status: status({ hasUpstream: true, pushRef: null, aheadCount: 0 }),
+        hasCommitMessage: false,
+        commitAndPushDisabledReason: "No working tree changes.",
+        pushDisabledReason: null,
+      }),
+    ).toEqual({
+      action: "push",
+      label: "Publish branch",
+      disabledReason: null,
+      icon: "upload",
+    });
+  });
+
+  it("keeps pull divergence and push availability separate in triangular workflows", () => {
+    const triangularStatus = status({
+      hasUpstream: true,
+      aheadCount: 2,
+      behindCount: 1,
+      pushRef: "fork/development",
+      pushAheadCount: 1,
+      pushBehindCount: 0,
+    });
+    expect(resolveSourceControlPullKind(triangularStatus)).toBe("resolve_divergence");
+    expect(
+      sourceControlActionDisabledReason({
+        action: "push",
+        status: triangularStatus,
+        isBusy: false,
+      }),
+    ).toBeNull();
+    expect(
+      resolveSourceControlPrimaryAction({
+        status: triangularStatus,
+        hasCommitMessage: false,
+        commitAndPushDisabledReason: "No working tree changes.",
+        pushDisabledReason: null,
+      }),
+    ).toEqual({
+      action: "push",
+      label: "Push 1 commit",
+      disabledReason: null,
+      icon: "upload",
+    });
+  });
+
+  it("enables New PR on a default branch with unpushed commits so the feature-branch dialog can open", () => {
+    expect(
+      sourceControlActionDisabledReason({
+        action: "create_pr",
+        status: status({
+          refName: "main",
+          isDefaultRef: true,
+          aheadCount: 1,
+          aheadOfDefaultCount: 0,
+        }),
+        isBusy: false,
+      }),
+    ).toBeNull();
   });
 
   it("keeps ordinary commit graph failures generic", () => {

@@ -156,6 +156,33 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    */
   pullRequestObservations: Schema.optionalKey(Schema.Boolean),
   /**
+   * The server supports preparing and generating editable pull request drafts
+   * (`git.preparePullRequestDraft`, `git.generatePullRequestDraft`) and
+   * submitting custom titles, bodies, and Draft flags on `git.runStackedAction`.
+   * Older servers omit it; clients fall back to direct `create_pr` there.
+   */
+  pullRequestDraftPreview: Schema.optionalKey(Schema.Boolean),
+  /**
+   * The server accepts `allowPromptFallback` on `provider.startReview` so any
+   * ready provider can run a read-only code review in a fresh thread (using
+   * native review when supported, or a supervised review turn otherwise).
+   * Older servers omit it and only allow Codex native reviews.
+   */
+  multiProviderReview: Schema.optionalKey(Schema.Boolean),
+  /**
+   * The server accepts one-off `noVerify: true` on `git.runStackedAction` and
+   * reports structured `commitHookFailed` details on `GitCommandError` when a
+   * bypassable commit hook blocks a commit. Older servers omit it.
+   */
+  gitCommitNoVerify: Schema.optionalKey(Schema.Boolean),
+  /**
+   * The server exposes `git.inspectForcePush`, accepts confirmed
+   * `forceWithLease` on `git.runStackedAction`, and reports structured
+   * `pushRejected` details on non-fast-forward rejections of non-default
+   * branches. Older servers omit it.
+   */
+  gitPushForceWithLease: Schema.optionalKey(Schema.Boolean),
+  /**
    * The server reads a checkout's remote status again on request, fetching
    * its upstream if older than asked (`vcs.refreshRemoteStatus`). Older
    * servers omit it; a new thread then shows whatever the last fetch saw.
@@ -225,6 +252,38 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    * clients then don't offer to pick worktrees up.
    */
   worktreePickup: Schema.optionalKey(Schema.Boolean),
+  /**
+   * The server supports configuring a custom base directory for managed
+   * worktrees (`worktreesDirectory` server setting). Older servers omit it;
+   * clients hide that setting row for them.
+   */
+  customWorktreesDirectory: Schema.optionalKey(Schema.Boolean),
+  /**
+   * The server saves recovery snapshots before removing dirty or detached
+   * worktrees and exposes `vcs.listWorktreeSnapshots`,
+   * `vcs.restoreWorktreeSnapshot`, and `vcs.deleteWorktreeSnapshot`. Older
+   * servers omit it; clients hide snapshot recovery UI for them.
+   */
+  worktreeRecoverySnapshots: Schema.optionalKey(Schema.Boolean),
+  /**
+   * The server supports transferring uncommitted changes between the local
+   * checkout and a worktree (`vcs.handoffCheckout`). Older servers omit it;
+   * clients hide checkout handoff actions for them.
+   */
+  worktreeHandoff: Schema.optionalKey(Schema.Boolean),
+  /**
+   * The server scopes pull request identity, caching, and actions by canonical
+   * hostname (accepting optional `host` on pull request references and
+   * lookups). Older servers omit it; clients omit `host` on inputs to them.
+   */
+  hostScopedPullRequests: Schema.optionalKey(Schema.Boolean),
+  /**
+   * The server supports in-app source control host authentication (custom-host
+   * GitHub/GHES sign-in, GitHub/GitLab token sign-in and per-host sign-out, and
+   * saved Bitbucket Cloud credentials). Older servers omit it; clients keep
+   * default `github.com` browser sign-in only.
+   */
+  sourceControlHostAuth: Schema.optionalKey(Schema.Boolean),
   /**
    * A Grok agent can answer and review on the side in a room on this server:
    * it runs locked down in Grok's own read-only sandbox, which keeps a
@@ -297,6 +356,8 @@ export const RepositoryIdentity = Schema.Struct({
   rootPath: Schema.optionalKey(TrimmedNonEmptyString),
   displayName: Schema.optionalKey(TrimmedNonEmptyString),
   provider: Schema.optionalKey(TrimmedNonEmptyString),
+  /** Canonical lowercased host (e.g. `github.com`, `github.acme.internal`). Absent from older servers. */
+  host: Schema.optionalKey(TrimmedNonEmptyString),
   owner: Schema.optionalKey(TrimmedNonEmptyString),
   name: Schema.optionalKey(TrimmedNonEmptyString),
 });

@@ -940,6 +940,7 @@ const buildAppUnderTest = (options?: {
           start: Effect.void,
           ready: Effect.void,
           getSettings: Effect.succeed(DEFAULT_SERVER_SETTINGS),
+          readStored: Effect.succeed(DEFAULT_SERVER_SETTINGS),
           updateSettings: () => Effect.succeed(DEFAULT_SERVER_SETTINGS),
           streamChanges: Stream.empty,
           subscribeChanges: Effect.succeed(Stream.empty),

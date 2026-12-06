@@ -5,6 +5,7 @@ import * as Schema from "effect/Schema";
 
 import type {
   PullRequestActor,
+  PullRequestFileViewedState,
   PullRequestListState,
   PullRequestMergeQueueRemoval,
   PullRequestReaction,
@@ -18,6 +19,10 @@ import type {
   PullRequestReviewVerdict,
 } from "@threadlines/contracts";
 import { decodeJsonResult } from "@threadlines/shared/schemaJson";
+import {
+  extractTrailingCoAuthorTrailers,
+  stripAiCoAuthorTrailers,
+} from "@threadlines/shared/sourceControl";
 
 import {
   decodeGitHubPullRequestListRow,
@@ -156,6 +161,39 @@ export const MERGE_QUEUE_STANDING_GRAPHQL_QUERY = `query($owner: String!, $name:
 
 export const DEQUEUE_PULL_REQUEST_GRAPHQL_MUTATION = `mutation($id: ID!) {
   dequeuePullRequest(input: { id: $id }) { mergeQueueEntry { id } }
+}`;
+
+/**
+ * PR metadata, repository merge/squash commit defaults, and one page of
+ * commits, used before a GitHub merge or squash when stripping recognized AI
+ * `Co-Authored-By:` trailers.
+ */
+export const PULL_REQUEST_MERGE_CREDITS_GRAPHQL_QUERY = `query($owner: String!, $name: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    squashMergeCommitTitle
+    squashMergeCommitMessage
+    mergeCommitTitle
+    mergeCommitMessage
+    pullRequest(number: $number) {
+      number
+      title
+      body
+      headRefName
+      headRefOid
+      commits(first: ${GRAPHQL_PAGE_SIZE}, after: $after) {
+        nodes {
+          commit {
+            messageHeadline
+            messageBody
+          }
+        }
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+      }
+    }
+  }
 }`;
 
 /** Labels and outstanding review requests are short lists; this is room to spare. */
@@ -1364,4 +1402,365 @@ export function buildGitHubReviewerRequestJson(
       reviewer.kind === "team" ? [reviewer.id] : [],
     ),
   });
+}
+
+/**
+ * Paginated read of each changed file's `viewerViewedState` on a GitHub pull
+ * request, plus the PR node id so subsequent `markFileAsViewed` /
+ * `unmarkFileAsViewed` mutations do not pay an extra lookup.
+ */
+export const PULL_REQUEST_FILES_VIEWED_GRAPHQL_QUERY = `query($owner: String!, $name: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      id
+      files(first: ${GRAPHQL_PAGE_SIZE}, after: $after) {
+        nodes {
+          path
+          viewerViewedState
+        }
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+      }
+    }
+  }
+}`;
+
+export const MARK_FILE_AS_VIEWED_GRAPHQL_MUTATION = `mutation($pullRequestId: ID!, $path: String!) {
+  markFileAsViewed(input: { pullRequestId: $pullRequestId, path: $path }) {
+    pullRequest { id }
+  }
+}`;
+
+export const UNMARK_FILE_AS_VIEWED_GRAPHQL_MUTATION = `mutation($pullRequestId: ID!, $path: String!) {
+  unmarkFileAsViewed(input: { pullRequestId: $pullRequestId, path: $path }) {
+    pullRequest { id }
+  }
+}`;
+
+const GitHubPullRequestViewedFilesPageSchema = Schema.Struct({
+  data: Schema.optional(
+    Schema.NullOr(
+      Schema.Struct({
+        repository: Schema.optional(
+          Schema.NullOr(
+            Schema.Struct({
+              pullRequest: Schema.optional(
+                Schema.NullOr(
+                  Schema.Struct({
+                    id: Schema.optional(Schema.NullOr(Schema.String)),
+                    files: Schema.optional(
+                      Schema.NullOr(
+                        Schema.Struct({
+                          nodes: Schema.optional(
+                            Schema.NullOr(
+                              Schema.Array(
+                                Schema.NullOr(
+                                  Schema.Struct({
+                                    path: Schema.optional(Schema.NullOr(Schema.String)),
+                                    viewerViewedState: Schema.optional(
+                                      Schema.NullOr(Schema.String),
+                                    ),
+                                  }),
+                                ),
+                              ),
+                            ),
+                          ),
+                          pageInfo: Schema.optional(
+                            Schema.NullOr(
+                              Schema.Struct({
+                                hasNextPage: Schema.optional(Schema.NullOr(Schema.Boolean)),
+                                endCursor: Schema.optional(Schema.NullOr(Schema.String)),
+                              }),
+                            ),
+                          ),
+                        }),
+                      ),
+                    ),
+                  }),
+                ),
+              ),
+            }),
+          ),
+        ),
+      }),
+    ),
+  ),
+});
+
+export interface GitHubPullRequestViewedFilesPage {
+  readonly pullRequestId: string | null;
+  readonly files: ReadonlyArray<{
+    readonly path: string;
+    readonly state: PullRequestFileViewedState;
+  }>;
+  readonly hasNextPage: boolean;
+  readonly endCursor: string | null;
+}
+
+function normalizeGitHubViewedState(value: string | null | undefined): PullRequestFileViewedState {
+  switch (value?.trim().toUpperCase()) {
+    case "VIEWED":
+      return "viewed";
+    case "DISMISSED":
+      return "dismissed";
+    default:
+      return "unviewed";
+  }
+}
+
+const decodeViewedFilesPage = decodeJsonResult(GitHubPullRequestViewedFilesPageSchema);
+
+export function decodeGitHubPullRequestViewedFilesPageJson(
+  raw: string,
+): Result.Result<GitHubPullRequestViewedFilesPage, DecodeFailure> {
+  const decoded = decodeViewedFilesPage(raw);
+  if (Result.isFailure(decoded)) {
+    return Result.fail(decoded.failure);
+  }
+  const pullRequest = decoded.success.data?.repository?.pullRequest;
+  const pullRequestId = nonEmptyText(pullRequest?.id);
+  const files: Array<{ readonly path: string; readonly state: PullRequestFileViewedState }> = [];
+  for (const node of pullRequest?.files?.nodes ?? []) {
+    const path = nonEmptyText(node?.path);
+    if (path === null) continue;
+    files.push({
+      path,
+      state: normalizeGitHubViewedState(node?.viewerViewedState),
+    });
+  }
+  const hasNextPage = pullRequest?.files?.pageInfo?.hasNextPage === true;
+  const endCursor = nonEmptyText(pullRequest?.files?.pageInfo?.endCursor);
+  return Result.succeed({
+    pullRequestId,
+    files,
+    hasNextPage: hasNextPage && endCursor !== null,
+    endCursor,
+  } satisfies GitHubPullRequestViewedFilesPage);
+}
+
+const GitHubMergeCreditsPageSchema = Schema.Struct({
+  data: Schema.optional(
+    Schema.NullOr(
+      Schema.Struct({
+        repository: Schema.optional(
+          Schema.NullOr(
+            Schema.Struct({
+              squashMergeCommitTitle: Schema.optional(Schema.NullOr(Schema.String)),
+              squashMergeCommitMessage: Schema.optional(Schema.NullOr(Schema.String)),
+              mergeCommitTitle: Schema.optional(Schema.NullOr(Schema.String)),
+              mergeCommitMessage: Schema.optional(Schema.NullOr(Schema.String)),
+              pullRequest: Schema.optional(
+                Schema.NullOr(
+                  Schema.Struct({
+                    number: Schema.optional(Schema.NullOr(Schema.Number)),
+                    title: Schema.optional(Schema.NullOr(Schema.String)),
+                    body: Schema.optional(Schema.NullOr(Schema.String)),
+                    headRefName: Schema.optional(Schema.NullOr(Schema.String)),
+                    headRefOid: Schema.optional(Schema.NullOr(Schema.String)),
+                    commits: Schema.optional(
+                      Schema.NullOr(
+                        Schema.Struct({
+                          nodes: Schema.optional(
+                            Schema.NullOr(
+                              Schema.Array(
+                                Schema.NullOr(
+                                  Schema.Struct({
+                                    commit: Schema.optional(
+                                      Schema.NullOr(
+                                        Schema.Struct({
+                                          messageHeadline: Schema.optional(
+                                            Schema.NullOr(Schema.String),
+                                          ),
+                                          messageBody: Schema.optional(
+                                            Schema.NullOr(Schema.String),
+                                          ),
+                                        }),
+                                      ),
+                                    ),
+                                  }),
+                                ),
+                              ),
+                            ),
+                          ),
+                          pageInfo: Schema.optional(
+                            Schema.NullOr(
+                              Schema.Struct({
+                                hasNextPage: Schema.optional(Schema.NullOr(Schema.Boolean)),
+                                endCursor: Schema.optional(Schema.NullOr(Schema.String)),
+                              }),
+                            ),
+                          ),
+                        }),
+                      ),
+                    ),
+                  }),
+                ),
+              ),
+            }),
+          ),
+        ),
+      }),
+    ),
+  ),
+});
+
+export interface GitHubMergeCommitEntry {
+  readonly headline: string;
+  readonly body: string;
+}
+
+export interface GitHubMergeCreditsPage {
+  readonly squashMergeCommitTitle: string | null;
+  readonly squashMergeCommitMessage: string | null;
+  readonly mergeCommitTitle: string | null;
+  readonly mergeCommitMessage: string | null;
+  readonly number: number | null;
+  readonly title: string | null;
+  readonly body: string;
+  readonly headRefName: string | null;
+  readonly headRefOid: string | null;
+  readonly commits: ReadonlyArray<GitHubMergeCommitEntry>;
+  readonly hasNextPage: boolean;
+  readonly endCursor: string | null;
+}
+
+const decodeMergeCreditsPage = decodeJsonResult(GitHubMergeCreditsPageSchema);
+
+export function decodeGitHubMergeCreditsPageJson(
+  raw: string,
+): Result.Result<GitHubMergeCreditsPage, DecodeFailure> {
+  const decoded = decodeMergeCreditsPage(raw);
+  if (Result.isFailure(decoded)) {
+    return Result.fail(decoded.failure);
+  }
+  const repository = decoded.success.data?.repository;
+  const pullRequest = repository?.pullRequest;
+  const commits: GitHubMergeCommitEntry[] = [];
+  for (const node of pullRequest?.commits?.nodes ?? []) {
+    const commit = node?.commit;
+    if (!commit) continue;
+    commits.push({
+      headline: commit.messageHeadline ?? "",
+      body: commit.messageBody ?? "",
+    });
+  }
+  const hasNextPage = pullRequest?.commits?.pageInfo?.hasNextPage === true;
+  const endCursor = nonEmptyText(pullRequest?.commits?.pageInfo?.endCursor);
+  return Result.succeed({
+    squashMergeCommitTitle: nonEmptyText(repository?.squashMergeCommitTitle),
+    squashMergeCommitMessage: nonEmptyText(repository?.squashMergeCommitMessage),
+    mergeCommitTitle: nonEmptyText(repository?.mergeCommitTitle),
+    mergeCommitMessage: nonEmptyText(repository?.mergeCommitMessage),
+    number: typeof pullRequest?.number === "number" ? pullRequest.number : null,
+    title: nonEmptyText(pullRequest?.title),
+    body: pullRequest?.body ?? "",
+    headRefName: nonEmptyText(pullRequest?.headRefName),
+    headRefOid: nonEmptyText(pullRequest?.headRefOid),
+    commits,
+    hasNextPage: hasNextPage && endCursor !== null,
+    endCursor,
+  } satisfies GitHubMergeCreditsPage);
+}
+
+/**
+ * Build a cleaned commit subject + body for GitHub `merge` or `squash` with
+ * recognized AI `Co-Authored-By:` trailers removed. Returns `null` when no AI
+ * trailers were present so the caller can take the plain `gh pr merge` path.
+ */
+export function buildCleanedGitHubMergeMessage(input: {
+  readonly mergeMethod: "merge" | "squash";
+  readonly number: number;
+  readonly title: string;
+  readonly body: string;
+  readonly headRefName: string | null;
+  readonly commits: ReadonlyArray<GitHubMergeCommitEntry>;
+  readonly squashMergeCommitTitle: string | null;
+  readonly squashMergeCommitMessage: string | null;
+  readonly mergeCommitTitle: string | null;
+  readonly mergeCommitMessage: string | null;
+}): { readonly subject: string; readonly body: string } | null {
+  const defaultPrTitleSubject = `${input.title} (#${input.number})`;
+
+  if (input.mergeMethod === "merge") {
+    if (input.mergeCommitMessage !== "PR_BODY") {
+      return null;
+    }
+    const cleaned = stripAiCoAuthorTrailers(input.body);
+    if (!cleaned.stripped) {
+      return null;
+    }
+    const subject =
+      input.mergeCommitTitle === "PR_TITLE"
+        ? defaultPrTitleSubject
+        : `Merge pull request #${input.number}${input.headRefName ? ` from ${input.headRefName}` : ""}`;
+    return { subject, body: cleaned.text };
+  }
+
+  const messageMode = input.squashMergeCommitMessage ?? "COMMIT_MESSAGES";
+  if (messageMode === "BLANK") {
+    return null;
+  }
+
+  const singleCommit = input.commits.length === 1 ? input.commits[0] : undefined;
+  const subject =
+    input.squashMergeCommitTitle === "COMMIT_OR_PR_TITLE" &&
+    singleCommit !== undefined &&
+    singleCommit.headline.trim().length > 0
+      ? singleCommit.headline.trim()
+      : defaultPrTitleSubject;
+
+  if (messageMode === "PR_BODY") {
+    const cleaned = stripAiCoAuthorTrailers(input.body);
+    return cleaned.stripped ? { subject, body: cleaned.text } : null;
+  }
+
+  if (input.commits.length === 0) {
+    return null;
+  }
+
+  if (singleCommit !== undefined) {
+    const cleaned = stripAiCoAuthorTrailers(singleCommit.body);
+    return cleaned.stripped ? { subject, body: cleaned.text } : null;
+  }
+
+  let anyStripped = false;
+  const blocks: string[] = [];
+  const humanTrailers: string[] = [];
+  const seenHumanTrailers = new Set<string>();
+  for (const commit of input.commits) {
+    const cleaned = stripAiCoAuthorTrailers(commit.body);
+    if (cleaned.stripped) {
+      anyStripped = true;
+    }
+    const { body: bodyWithoutTrailers, trailers } = extractTrailingCoAuthorTrailers(cleaned.text);
+    for (const trailer of trailers) {
+      const key = trailer.toLowerCase();
+      if (!seenHumanTrailers.has(key)) {
+        seenHumanTrailers.add(key);
+        humanTrailers.push(trailer);
+      }
+    }
+    const headline = commit.headline.trim();
+    const trimmedBody = bodyWithoutTrailers.trim();
+    if (headline.length > 0) {
+      blocks.push(trimmedBody.length > 0 ? `* ${headline}\n\n${trimmedBody}` : `* ${headline}`);
+    } else if (trimmedBody.length > 0) {
+      blocks.push(trimmedBody);
+    }
+  }
+
+  if (!anyStripped) {
+    return null;
+  }
+
+  if (humanTrailers.length > 0) {
+    blocks.push(humanTrailers.join("\n"));
+  }
+
+  return {
+    subject,
+    body: blocks.join("\n\n"),
+  };
 }

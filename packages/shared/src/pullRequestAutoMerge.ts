@@ -12,6 +12,7 @@
 import type { PullRequestDetail } from "@threadlines/contracts";
 
 import { pullRequestChecksWait } from "./pullRequestPolling.ts";
+import { resolvePullRequestWriteAccess } from "./sourceControl.ts";
 
 /**
  * How long after the pull request last changed the server holds off. A push
@@ -113,7 +114,11 @@ export function resolvePullRequestAutoMergeStep(
   if (detail.state !== "open") {
     return { kind: "stop", reason: `The pull request is ${detail.state}` };
   }
-  if (!detail.viewer.canWrite || !detail.capabilities.actions.includes("merge")) {
+  const writeAccess = resolvePullRequestWriteAccess(detail.viewer);
+  if (writeAccess === "unknown") {
+    return { kind: "stop", reason: "Write access could not be confirmed" };
+  }
+  if (writeAccess !== "allowed" || !detail.capabilities.actions.includes("merge")) {
     return { kind: "stop", reason: "Write access is needed to merge" };
   }
   // Before the checks are weighed at all: a read of another commit than the
