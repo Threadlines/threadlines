@@ -1203,4 +1203,59 @@ describe("room_available_agents and room_invite", () => {
       expect(off.dispatched).toEqual([]);
     }),
   );
+
+  it.effect("refuses room_invite for the primary agent's model already in the thread", () =>
+    Effect.gen(function* () {
+      const reviewerCaller: McpInvocationScope = {
+        ...mainCaller(),
+        participantId: REVIEWER,
+      };
+      const room = yield* makeRoom({
+        thread: makeThread({
+          participants: [
+            {
+              id: REVIEWER,
+              handle: "Opus 5.5",
+              modelSelection: { instanceId: CLAUDE, model: "claude-opus-5-5" },
+              joinedAt: AT,
+              leftAt: null,
+            },
+          ],
+          session: {
+            threadId: THREAD,
+            participantId: REVIEWER,
+            status: "running",
+            providerName: "claudeAgent",
+            runtimeMode: "full-access",
+            activeTurnId: TURN,
+            lastError: null,
+            updatedAt: AT,
+          },
+        }),
+        providers: PROVIDERS,
+      });
+
+      const fromReviewer = yield* room.handlers.room_invite(reviewerCaller, {
+        agent: "codex/gpt-6-astra",
+        request: "Take a second look.",
+        reason: "Need a review.",
+      });
+      expect(fromReviewer).toMatchObject({
+        outcome: "refused",
+        detail: expect.stringContaining("already in this thread. Ask it with room_review."),
+      });
+
+      const fromPrimary = yield* room.handlers.room_invite(mainCaller(), {
+        agent: "codex/gpt-6-astra",
+        request: "Take a second look.",
+        reason: "Need a review.",
+      });
+      expect(fromPrimary).toMatchObject({
+        outcome: "refused",
+        detail: expect.stringContaining("already in this thread."),
+      });
+      expect(fromPrimary.detail).not.toContain("Ask it with room_review.");
+      expect(room.dispatched).toEqual([]);
+    }),
+  );
 });

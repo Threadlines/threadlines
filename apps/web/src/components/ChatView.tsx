@@ -580,6 +580,7 @@ const EMPTY_PROVIDER_SKILLS: ServerProvider["skills"] = [];
 const EMPTY_PENDING_USER_INPUT_ANSWERS: Record<string, PendingUserInputDraftAnswer> = {};
 const EMPTY_PENDING_USER_INPUTS: PendingUserInput[] = [];
 const EMPTY_SUBAGENT_ITEMS: ReadonlyArray<SubagentProgressItem> = [];
+const EMPTY_DETECTED_BACKGROUND_RUNS: ThreadBackgroundRunItem[] = [];
 /** A provider-tracked run as the run list renders it. The provider never gives
  *  us a pid or a terminal for one, so stopping it goes through the agent when
  *  its driver can stop the task, else the command and URL hints — which is
@@ -4056,18 +4057,55 @@ export default function ChatView(props: ChatViewProps) {
     [backgroundRunDetectionPids, stoppedBackgroundRunPidSet],
   );
   const [detectedBackgroundRuns, setDetectedBackgroundRuns] = useState<ThreadBackgroundRunItem[]>(
-    [],
+    () => EMPTY_DETECTED_BACKGROUND_RUNS,
   );
   const backgroundRunResolutionTailRef = useRef<Promise<void>>(Promise.resolve());
-
-  useEffect(() => {
+  const backgroundRunTurnRefreshKey = `${activeThread?.latestTurn?.turnId ?? ""}:${activeThread?.latestTurn?.state ?? ""}:${activeThread?.latestTurn?.completedAt ?? ""}`;
+  const providerBackgroundRunRefreshKey = useMemo(
+    () => providerBackgroundSnapshot.runs.map((run) => `${run.id}:${run.statusLabel}`).join(","),
+    [providerBackgroundSnapshot.runs],
+  );
+  const backgroundRunDetectionKey = useMemo(() => {
     if (
       !activeThreadId ||
       (backgroundRunDetectionUrls.length === 0 &&
         unresolvedBackgroundRunDetectionPids.length === 0 &&
         backgroundRunCommandHints.length === 0)
     ) {
-      setDetectedBackgroundRuns([]);
+      return "";
+    }
+    return JSON.stringify([
+      activeThreadId,
+      backgroundRunTurnRefreshKey,
+      providerBackgroundRunRefreshKey,
+      backgroundRunDetectionUrls,
+      unresolvedBackgroundRunDetectionPids,
+      backgroundRunCommandHints,
+    ]);
+  }, [
+    activeThreadId,
+    backgroundRunCommandHints,
+    backgroundRunDetectionUrls,
+    backgroundRunTurnRefreshKey,
+    providerBackgroundRunRefreshKey,
+    unresolvedBackgroundRunDetectionPids,
+  ]);
+  const backgroundRunDetectionSeedsRef = useRef({
+    urls: backgroundRunDetectionUrls,
+    pids: unresolvedBackgroundRunDetectionPids,
+    commandHints: backgroundRunCommandHints,
+  });
+  backgroundRunDetectionSeedsRef.current = {
+    urls: backgroundRunDetectionUrls,
+    pids: unresolvedBackgroundRunDetectionPids,
+    commandHints: backgroundRunCommandHints,
+  };
+
+  useEffect(() => {
+    if (backgroundRunDetectionKey.length === 0) {
+      setDetectedBackgroundRuns((current) =>
+        current.length === 0 ? current : EMPTY_DETECTED_BACKGROUND_RUNS,
+      );
       return;
     }
 
@@ -4075,10 +4113,13 @@ export default function ChatView(props: ChatViewProps) {
     try {
       localApi = ensureLocalApi();
     } catch {
-      setDetectedBackgroundRuns([]);
+      setDetectedBackgroundRuns((current) =>
+        current.length === 0 ? current : EMPTY_DETECTED_BACKGROUND_RUNS,
+      );
       return;
     }
 
+    const { urls, pids, commandHints } = backgroundRunDetectionSeedsRef.current;
     let cancelled = false;
     const retryTimers: number[] = [];
     function scheduleRetry(attemptIndex: number) {
@@ -4100,21 +4141,19 @@ export default function ChatView(props: ChatViewProps) {
         if (cancelled) return;
         try {
           const result = await localApi.server.resolveBackgroundRuns({
-            urls: backgroundRunDetectionUrls,
-            pids: unresolvedBackgroundRunDetectionPids,
-            commandHints: backgroundRunCommandHints,
+            urls,
+            pids,
+            commandHints,
           });
           if (cancelled) return;
           const resolvedAtMs = Date.now();
-          setDetectedBackgroundRuns(
-            result.runs.map((run) => {
-              const providerRun = matchDetectedProviderRun({
-                command: run.command,
-                urls: run.urls,
-                pid: run.pid,
-                providerBackgroundRuns: providerBackgroundSnapshot.runs,
-              });
-              return {
+          if (result.runs.length === 0) {
+            setDetectedBackgroundRuns((current) =>
+              current.length === 0 ? current : EMPTY_DETECTED_BACKGROUND_RUNS,
+            );
+          } else {
+            setDetectedBackgroundRuns(
+              result.runs.map((run) => ({
                 id: run.id,
                 source: "detected",
                 terminalId: null,
@@ -4123,37 +4162,33 @@ export default function ChatView(props: ChatViewProps) {
                 elapsed: run.elapsed ?? null,
                 startedAt: processStartedAt(run.elapsed, resolvedAtMs),
                 canStop: run.canStop,
-                label:
-                  providerRun?.label ??
-                  deriveDetectedBackgroundRunLabel({
-                    command: run.command,
-                    port: run.port,
-                    providerBackgroundRuns: [],
-                  }),
+                label: deriveDetectedBackgroundRunLabel({
+                  command: run.command,
+                  port: run.port,
+                  providerBackgroundRuns: [],
+                }),
                 command: run.command,
                 detail: run.detail,
                 cwd: null,
                 statusLabel: run.statusLabel,
                 urls: run.urls,
                 pids: [run.pid],
-                outputFile: providerRun?.outputFile ?? null,
-              };
-            }),
-          );
+                outputFile: null,
+              })),
+            );
+          }
           const detectedUrlSet = new Set(result.runs.flatMap((run) => run.urls));
           const detectedPidSet = new Set(result.runs.map((run) => run.pid));
-          const hasUndetectedUrl = backgroundRunDetectionUrls.some(
-            (url) => !detectedUrlSet.has(url),
-          );
-          const hasUndetectedPid = unresolvedBackgroundRunDetectionPids.some(
-            (pid) => !detectedPidSet.has(pid),
-          );
+          const hasUndetectedUrl = urls.some((url) => !detectedUrlSet.has(url));
+          const hasUndetectedPid = pids.some((pid) => !detectedPidSet.has(pid));
           if ((result.runs.length === 0 || hasUndetectedUrl || hasUndetectedPid) && !cancelled) {
             scheduleRetry(attemptIndex + 1);
           }
         } catch {
           if (cancelled) return;
-          setDetectedBackgroundRuns([]);
+          setDetectedBackgroundRuns((current) =>
+            current.length === 0 ? current : EMPTY_DETECTED_BACKGROUND_RUNS,
+          );
           scheduleRetry(attemptIndex + 1);
         }
       });
@@ -4168,13 +4203,29 @@ export default function ChatView(props: ChatViewProps) {
         window.clearTimeout(timer);
       }
     };
-  }, [
-    activeThreadId,
-    backgroundRunCommandHints,
-    backgroundRunDetectionUrls,
-    providerBackgroundSnapshot.runs,
-    unresolvedBackgroundRunDetectionPids,
-  ]);
+  }, [backgroundRunDetectionKey]);
+
+  const enrichedDetectedBackgroundRuns = useMemo(() => {
+    if (detectedBackgroundRuns.length === 0 || providerBackgroundSnapshot.runs.length === 0) {
+      return detectedBackgroundRuns;
+    }
+    return detectedBackgroundRuns.map((run) => {
+      const providerRun = matchDetectedProviderRun({
+        command: run.command ?? "",
+        urls: run.urls,
+        pid: run.pid ?? null,
+        providerBackgroundRuns: providerBackgroundSnapshot.runs,
+      });
+      if (!providerRun) {
+        return run;
+      }
+      return {
+        ...run,
+        label: providerRun.label,
+        outputFile: providerRun.outputFile ?? null,
+      };
+    });
+  }, [detectedBackgroundRuns, providerBackgroundSnapshot.runs]);
 
   const backgroundRuns = useMemo(() => {
     const terminalNumbers = terminalTabNumbers(terminalState.terminalIds, activeTerminalTabs);
@@ -4216,16 +4267,16 @@ export default function ChatView(props: ChatViewProps) {
     const unresolvedProviderRuns = filterUnresolvedProviderBackgroundRuns({
       providerBackgroundRuns,
       detectedBackgroundRuns: [
-        ...detectedBackgroundRuns,
+        ...enrichedDetectedBackgroundRuns,
         ...stoppedBackgroundRunPids.map((pid) => ({ urls: [], pids: [pid] })),
       ],
     });
 
-    return [...terminalRuns, ...detectedBackgroundRuns, ...unresolvedProviderRuns];
+    return [...terminalRuns, ...enrichedDetectedBackgroundRuns, ...unresolvedProviderRuns];
   }, [
     activeProject?.cwd,
     activeTerminalTabs,
-    detectedBackgroundRuns,
+    enrichedDetectedBackgroundRuns,
     gitCwd,
     providerBackgroundRuns,
     stoppedBackgroundRunPids,

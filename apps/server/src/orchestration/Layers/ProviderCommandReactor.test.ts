@@ -11864,6 +11864,263 @@ describe("ProviderCommandReactor", () => {
     );
   });
 
+  it("hands off with a seed when an added room agent switches to an incompatible same-driver instance", async () => {
+    const harness = await createHarness();
+    const now = "2026-01-01T00:00:00.000Z";
+    const threadId = ThreadId.make("thread-1");
+    const claudeId = ThreadParticipantId.make("8b1c2d3e-4f5a-4b6c-9d7e-8f9a0b1c2d3e");
+    const dispatch = (command: Parameters<typeof harness.engine.dispatch>[0]) =>
+      Effect.runPromise(harness.engine.dispatch(command));
+
+    await dispatch({
+      type: "thread.participant.add",
+      commandId: CommandId.make("cmd-added-handoff-add"),
+      threadId,
+      participant: {
+        id: claudeId,
+        handle: "Opus",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("claudeAgent"),
+          model: "claude-opus-4-6",
+        },
+      },
+      createdAt: now,
+    });
+    await dispatch({
+      type: "thread.turn.start",
+      commandId: CommandId.make("cmd-added-handoff-turn-1"),
+      threadId,
+      participantId: claudeId,
+      message: {
+        messageId: asMessageId("user-msg-added-handoff-1"),
+        role: "user",
+        text: "first turn",
+        attachments: [],
+      },
+      interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+      runtimeMode: "approval-required",
+      createdAt: now,
+    });
+    await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+    await dispatch({
+      type: "thread.session.set",
+      commandId: CommandId.make("cmd-added-handoff-ready"),
+      threadId,
+      session: {
+        threadId,
+        participantId: claudeId,
+        status: "ready",
+        providerName: "claudeAgent",
+        providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+        runtimeMode: "approval-required",
+        activeTurnId: null,
+        lastError: null,
+        updatedAt: now,
+      },
+      createdAt: now,
+    });
+
+    // Switch the added agent to another Claude account with its own history, then
+    // start a turn without an explicit modelSelection so the reactor must pick up
+    // the updated participant model instead of the cached threadModelSelections entry.
+    await dispatch({
+      type: "thread.participant.update",
+      commandId: CommandId.make("cmd-added-handoff-update"),
+      threadId,
+      participantId: claudeId,
+      modelSelection: {
+        instanceId: ProviderInstanceId.make("claudeAgent_work"),
+        model: "claude-opus-4-6",
+      },
+      createdAt: now,
+    });
+    await dispatch({
+      type: "thread.turn.start",
+      commandId: CommandId.make("cmd-added-handoff-turn-2"),
+      threadId,
+      participantId: claudeId,
+      message: {
+        messageId: asMessageId("user-msg-added-handoff-2"),
+        role: "user",
+        text: "second turn after account switch",
+        attachments: [],
+      },
+      interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+      runtimeMode: "approval-required",
+      createdAt: now,
+    });
+    await waitFor(() => harness.sendTurn.mock.calls.length === 2);
+    await harness.drain();
+
+    expect(harness.startSession.mock.calls.length).toBe(2);
+    const handoffStart = harness.startSession.mock.calls[1]?.[1] as
+      | ProviderSessionStartInput
+      | undefined;
+    expect(handoffStart?.providerInstanceId).toBe(ProviderInstanceId.make("claudeAgent_work"));
+    expect(handoffStart?.contextSeed?.fromProvider).toBe("claudeAgent");
+    expect(handoffStart?.resumeCursor).toBeUndefined();
+    expect(harness.seedBuildInputs[0]?.forParticipantId).toBe(claudeId);
+    const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+    expect(thread?.session?.providerInstanceId).toBe(ProviderInstanceId.make("claudeAgent_work"));
+    expect(
+      thread?.activities.some((activity) => activity.kind === "provider.turn.start.failed"),
+    ).toBe(false);
+  });
+
+  it("drops resumeCursor when an added room agent switches drivers", async () => {
+    const harness = await createHarness();
+    const now = "2026-01-01T00:00:00.000Z";
+    const threadId = ThreadId.make("thread-1");
+    const guestId = ThreadParticipantId.make("9c2d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f");
+    const dispatch = (command: Parameters<typeof harness.engine.dispatch>[0]) =>
+      Effect.runPromise(harness.engine.dispatch(command));
+
+    await dispatch({
+      type: "thread.participant.add",
+      commandId: CommandId.make("cmd-added-driver-add"),
+      threadId,
+      participant: {
+        id: guestId,
+        handle: "Opus",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("claudeAgent"),
+          model: "claude-opus-4-6",
+        },
+      },
+      createdAt: now,
+    });
+    await dispatch({
+      type: "thread.turn.start",
+      commandId: CommandId.make("cmd-added-driver-turn-1"),
+      threadId,
+      participantId: guestId,
+      message: {
+        messageId: asMessageId("user-msg-added-driver-1"),
+        role: "user",
+        text: "claude turn",
+        attachments: [],
+      },
+      interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+      runtimeMode: "approval-required",
+      createdAt: now,
+    });
+    await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+    await dispatch({
+      type: "thread.session.set",
+      commandId: CommandId.make("cmd-added-driver-ready"),
+      threadId,
+      session: {
+        threadId,
+        participantId: guestId,
+        status: "ready",
+        providerName: "claudeAgent",
+        providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+        runtimeMode: "approval-required",
+        activeTurnId: null,
+        lastError: null,
+        updatedAt: now,
+      },
+      createdAt: now,
+    });
+
+    await dispatch({
+      type: "thread.participant.update",
+      commandId: CommandId.make("cmd-added-driver-update"),
+      threadId,
+      participantId: guestId,
+      modelSelection: {
+        instanceId: ProviderInstanceId.make("codex"),
+        model: "gpt-5-codex",
+      },
+      createdAt: now,
+    });
+    await dispatch({
+      type: "thread.turn.start",
+      commandId: CommandId.make("cmd-added-driver-turn-2"),
+      threadId,
+      participantId: guestId,
+      message: {
+        messageId: asMessageId("user-msg-added-driver-2"),
+        role: "user",
+        text: "codex turn",
+        attachments: [],
+      },
+      interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+      runtimeMode: "approval-required",
+      createdAt: now,
+    });
+    await waitFor(() => harness.sendTurn.mock.calls.length === 2);
+    await harness.drain();
+
+    expect(harness.startSession.mock.calls.length).toBe(2);
+    const handoffStart = harness.startSession.mock.calls[1]?.[1] as
+      | ProviderSessionStartInput
+      | undefined;
+    expect(handoffStart?.providerInstanceId).toBe(ProviderInstanceId.make("codex"));
+    expect(handoffStart?.contextSeed?.fromProvider).toBe("claudeAgent");
+    expect(handoffStart?.resumeCursor).toBeUndefined();
+    expect(harness.seedBuildInputs[0]?.forParticipantId).toBe(guestId);
+  });
+
+  it("does not respawn a removed room participant on delayed warm-up", async () => {
+    const harness = await createHarness();
+    const now = "2026-01-01T00:00:00.000Z";
+    const threadId = ThreadId.make("thread-1");
+    const removedId = ThreadParticipantId.make("1d2e3f4a-5b6c-4d7e-8f9a-0b1c2d3e4f5a");
+    const dispatch = (command: Parameters<typeof harness.engine.dispatch>[0]) =>
+      Effect.runPromise(harness.engine.dispatch(command));
+
+    await dispatch({
+      type: "thread.participant.add",
+      commandId: CommandId.make("cmd-removed-warmup-add"),
+      threadId,
+      participant: {
+        id: removedId,
+        handle: "Opus",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("claudeAgent"),
+          model: "claude-opus-4-6",
+        },
+      },
+      createdAt: now,
+    });
+    await dispatch({
+      type: "thread.participant.remove",
+      commandId: CommandId.make("cmd-removed-warmup-remove"),
+      threadId,
+      participantId: removedId,
+      createdAt: now,
+    });
+    await harness.drain();
+    harness.startEarlySession.mockClear();
+    harness.startSession.mockClear();
+    harness.warmUpStandbySpy.mockClear();
+
+    await harness.warmUp({
+      threadId,
+      participantId: removedId,
+      modelSelection: {
+        instanceId: ProviderInstanceId.make("claudeAgent"),
+        model: "claude-opus-4-6",
+      },
+      runtimeMode: "approval-required",
+    });
+    await harness.warmUpStandby({
+      threadId,
+      participantId: removedId,
+      modelSelection: {
+        instanceId: ProviderInstanceId.make("claudeAgent"),
+        model: "claude-opus-4-6",
+      },
+      runtimeMode: "approval-required",
+    });
+    await harness.drain();
+
+    expect(harness.startEarlySession).not.toHaveBeenCalled();
+    expect(harness.startSession).not.toHaveBeenCalled();
+    expect(harness.warmUpStandbySpy).not.toHaveBeenCalled();
+  });
+
   describe("async question replies", () => {
     const now = "2026-01-01T00:00:00.000Z";
     const requestId = asApprovalRequestId("async-sign-in-question");

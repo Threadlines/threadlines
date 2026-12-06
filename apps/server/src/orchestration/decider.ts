@@ -3596,7 +3596,9 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       if (
         session !== null &&
         sessionSlotParticipantId(session) === participant.id &&
-        (session.status === "running" || session.status === "starting")
+        (session.status === "running" ||
+          session.status === "starting" ||
+          (session.awaitedBackgroundTaskCount ?? session.pendingBackgroundTaskCount ?? 0) > 0)
       ) {
         return yield* new OrchestrationCommandInvariantError({
           commandType: command.type,
@@ -5010,6 +5012,18 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           : queued.runtimeMode;
       const interactionMode =
         agentQueued || scheduledQueued ? targetThread.interactionMode : queued.interactionMode;
+      // The agent it was queued for, while it is still in the thread;
+      // otherwise the thread's current main agent takes it with its own model
+      // (never forcing the departed agent's model onto another agent).
+      const fallbackParticipantId = queuedParticipantPresent
+        ? (queued.participantId ?? null)
+        : resolveMainParticipantId(targetThread);
+      const effectiveModelSelection = queuedParticipantPresent
+        ? (queued.modelSelection ?? queuedAgentModel)
+        : fallbackParticipantId === null
+          ? targetThread.modelSelection
+          : activeParticipants(targetThread).find((entry) => entry.id === fallbackParticipantId)
+              ?.modelSelection;
       const turnEvents = yield* decideCommandSequence({
         readModel,
         // A room's hand-off or reply drains while a move waits: its turn too.
@@ -5048,18 +5062,10 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
               attachments: queued.attachments,
               ...(queued.skills !== undefined ? { skills: queued.skills } : {}),
             },
-            ...(queued.modelSelection !== undefined
-              ? { modelSelection: queued.modelSelection }
-              : queuedAgentModel !== undefined
-                ? { modelSelection: queuedAgentModel }
-                : {}),
-            // The agent it was queued for, while it is still in the thread;
-            // otherwise the thread's own agent takes it.
-            ...(queued.participantId !== undefined &&
-            queued.participantId !== null &&
-            activeParticipants(targetThread).some((entry) => entry.id === queued.participantId)
-              ? { participantId: queued.participantId }
+            ...(effectiveModelSelection !== undefined
+              ? { modelSelection: effectiveModelSelection }
               : {}),
+            ...(fallbackParticipantId !== null ? { participantId: fallbackParticipantId } : {}),
             runtimeMode,
             interactionMode,
             ...(fromThread !== undefined ? { fromThread } : {}),

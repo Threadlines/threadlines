@@ -1452,6 +1452,97 @@ describe("MessagesTimeline with the real virtual list", () => {
       await screen.unmount();
     }
   });
+
+  it("keeps mounted row DOM and state intact when a live working anchor settles", async () => {
+    const turnId = "turn-settles-preserve-dom" as TurnId;
+    // Use enough earlier rows that the tail sits far beyond the virtualized
+    // top window, catching any cache reset that zeroes totalSize and clamps
+    // the render window back to index 0.
+    const historyEntries: TimelineEntry[] = Array.from({ length: 60 }, (_, index) => {
+      const message: ChatMessage = {
+        id: `message-preserve-history-${index}` as ChatMessage["id"],
+        role: index % 2 === 0 ? "user" : "assistant",
+        text: [
+          `Earlier turn ${index + 1} with enough copy to fill the scrollable timeline viewport.`,
+          "",
+          "Extra paragraph so 60 rows push the settled tail well past the virtualized top window.",
+        ].join("\n"),
+        streaming: false,
+        createdAt: `2026-08-21T21:${String(30 + Math.floor(index / 60)).padStart(2, "0")}:${String(index % 60).padStart(2, "0")}.000Z`,
+      };
+      return {
+        id: message.id,
+        kind: "message",
+        createdAt: message.createdAt,
+        message,
+      };
+    });
+    const finalMessage: ChatMessage = {
+      id: "message-preserve-final" as ChatMessage["id"],
+      role: "assistant",
+      turnId,
+      text: "Final streamed answer that stays mounted across turn completion.",
+      streaming: false,
+      createdAt: "2026-08-21T21:38:05.801Z",
+      completedAt: "2026-08-21T21:38:08.221Z",
+    };
+    const entries: TimelineEntry[] = [
+      ...historyEntries,
+      {
+        id: finalMessage.id,
+        kind: "message",
+        createdAt: finalMessage.createdAt,
+        message: finalMessage,
+      },
+    ];
+    const props = buildProps();
+    const renderList = (active: boolean) => (
+      <div style={{ height: 710, width: 900 }}>
+        <MessagesTimeline
+          {...props}
+          isWorking={active}
+          activeTurnInProgress={active}
+          activeTurnId={turnId}
+          activeTurnStartedAt="2026-08-21T21:37:46.481Z"
+          timelineEntries={entries}
+        />
+      </div>
+    );
+    const screen = await renderTimeline(renderList(true));
+
+    try {
+      await vi.waitFor(() => {
+        expect(document.querySelector('[data-turn-working-anchor="true"]')).not.toBeNull();
+        expect(document.querySelector('[data-message-id="message-preserve-final"]')).not.toBeNull();
+      });
+      await new Promise((resolve) => window.setTimeout(resolve, 150));
+
+      const beforeList = document.querySelector<HTMLElement>('[data-chat-messages-list="true"]');
+      const beforeRow = document.querySelector<HTMLElement>(
+        '[data-message-id="message-preserve-final"]',
+      );
+      expect(beforeList).not.toBeNull();
+      expect(beforeRow).not.toBeNull();
+
+      await screen.rerender(renderList(false));
+      await vi.waitFor(() => {
+        expect(document.querySelector('[data-turn-working-anchor="true"]')).toBeNull();
+      });
+      await new Promise((resolve) => window.setTimeout(resolve, 150));
+
+      const afterList = document.querySelector<HTMLElement>('[data-chat-messages-list="true"]');
+      const afterRow = document.querySelector<HTMLElement>(
+        '[data-message-id="message-preserve-final"]',
+      );
+      expect(afterList).toBe(beforeList);
+      expect(afterRow).toBe(beforeRow);
+      const listRect = afterList!.getBoundingClientRect();
+      const rowRect = afterRow!.getBoundingClientRect();
+      expect(listRect.bottom - rowRect.bottom).toBeLessThan(64);
+    } finally {
+      await screen.unmount();
+    }
+  });
 });
 
 describe("mobile upward scroll stability", () => {

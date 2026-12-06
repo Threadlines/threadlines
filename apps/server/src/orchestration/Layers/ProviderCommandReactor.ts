@@ -225,6 +225,7 @@ type ProviderIntentEvent = Extract<
       | "thread.goal-set-requested"
       | "thread.goal-clear-requested"
       | "thread.effective-cwd-set"
+      | "thread.participant-updated"
       | "thread.participant-removed"
       | "thread.side-turn-started"
       | "thread.side-turn-interrupt-requested"
@@ -1553,7 +1554,9 @@ const make = Effect.gen(function* () {
     const participant =
       participantId === null
         ? null
-        : (thread.participants.find((entry) => entry.id === participantId) ?? null);
+        : (thread.participants.find(
+            (entry) => entry.id === participantId && entry.leftAt === null,
+          ) ?? null);
     if (participantId !== null && participant === null) {
       return yield* new ProviderAdapterRequestError({
         provider: providerErrorLabel(undefined),
@@ -1824,10 +1827,8 @@ const make = Effect.gen(function* () {
     );
     const currentSnapshotDriver =
       currentInfo === undefined ? yield* lookupSnapshotDriver(currentInstanceId) : undefined;
-    const replacementRequested =
-      requestedModelSelection !== undefined &&
-      requestedModelSelection.instanceId !== currentInstanceId;
-    if (currentInfo === undefined && (participantId !== null || !replacementRequested)) {
+    const replacementRequested = desiredInstanceId !== currentInstanceId;
+    if (currentInfo === undefined && !replacementRequested) {
       return yield* unknownCurrentInstanceError(currentSnapshotDriver);
     }
     const desiredInfoOption = yield* providerService
@@ -1866,7 +1867,8 @@ const make = Effect.gen(function* () {
     }
     const preferredProvider: ProviderDriverKind = desiredDriverKind;
     const hasProviderBinding =
-      activeThreadSession !== null || projectedSession?.providerName !== null;
+      activeSession !== undefined ||
+      (projectedSession !== null && projectedSession.providerName !== null);
     const instanceSwitchRequested = hasProviderBinding && replacementRequested;
     // Instances resume each other's conversations natively only when they
     // share a continuation key (same driver, same transcript store).
@@ -1881,28 +1883,8 @@ const make = Effect.gen(function* () {
     // rehydrated from a provider-agnostic context seed built from the
     // orchestration transcript, never from the outgoing instance's opaque,
     // non-portable resume cursor.
-    // A room agent never changes provider in place. The thread's own agent
-    // can, and is compared against its own runtime or saved selection even
-    // while another agent holds the slot, so the handoff seed still carries
-    // its history.
     const isSeededHandoff =
-      participantId === null &&
-      (currentInfo === undefined || (instanceSwitchRequested && !sharesResumeState));
-    // A room agent switching to a same-driver instance it can't resume would
-    // otherwise restart with a resume cursor the new instance can't read.
-    if (
-      participantId !== null &&
-      instanceSwitchRequested &&
-      currentInfo !== undefined &&
-      currentInfo.driverKind === desiredInfo.driverKind &&
-      !sharesResumeState
-    ) {
-      return yield* new ProviderAdapterRequestError({
-        provider: preferredProvider,
-        method: "thread.turn.start",
-        detail: `Thread '${threadId}' cannot switch from instance '${currentInstanceId}' to '${desiredInstanceId}' because their provider resume state is incompatible.`,
-      });
-    }
+      currentInfo === undefined || (instanceSwitchRequested && !sharesResumeState);
     const effectiveCwd =
       project?.kind === "general-chat"
         ? yield* ensureGeneralChatThreadScratchCwd({
@@ -2168,6 +2150,16 @@ const make = Effect.gen(function* () {
         !switchesBoundInstance &&
         (activeSession === undefined || (yield* providerService.isEarlySession(sessionKey)))
       ) {
+        if (participantId !== null) {
+          const latestThread = yield* resolveThread(threadId);
+          if (
+            !latestThread?.participants.some(
+              (entry) => entry.id === participantId && entry.leftAt === null,
+            )
+          ) {
+            return { sessionThreadId: sessionKey, nativeForkApplied: false };
+          }
+        }
         const startInput = sessionStartInput();
         const earlyOutcome = yield* providerService.startEarlySession(sessionKey, startInput);
         // Only record the startup fence/room-scope when a new runtime actually
@@ -2203,7 +2195,7 @@ const make = Effect.gen(function* () {
       // (a moved thread's restore handles its own `goalOwed` separately).
       const shouldClearOutgoingGoalOnHandoff =
         thread.goal !== null &&
-        (thread.goal.participantId ?? null) === null &&
+        (thread.goal.participantId ?? null) === participantId &&
         thread.goal.providerInstanceId !== desiredInstanceId &&
         (thread.moveRestoreOwed ?? null) === null &&
         thread.historySeedOwed !== true;
@@ -2245,6 +2237,7 @@ const make = Effect.gen(function* () {
             ? { excludeMessageId: options.excludeContextSeedMessageId }
             : {}),
           ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
+          ...(participantId !== null ? { forParticipantId: participantId } : {}),
         })
         .pipe(Effect.map(Option.getOrUndefined));
       yield* Effect.logInfo("provider command reactor seeded handoff", {
@@ -2514,9 +2507,10 @@ const make = Effect.gen(function* () {
         provider: preferredProvider,
         reason: restartReason,
       });
-      const resumeCursor = shouldRestartForModelChange
-        ? undefined
-        : (activeSession?.resumeCursor ?? undefined);
+      const resumeCursor =
+        shouldRestartForModelChange || (instanceChanged && !sharesResumeState)
+          ? undefined
+          : (activeSession?.resumeCursor ?? undefined);
       yield* Effect.logInfo("provider command reactor restarting provider session", {
         threadId,
         existingSessionThreadId,
@@ -8668,6 +8662,9 @@ const make = Effect.gen(function* () {
         return;
       }
       case "thread.meta-updated": {
+        if (event.payload.modelSelection !== undefined) {
+          threadModelSelections.delete(participantSessionKey(event.payload.threadId, null));
+        }
         // Only a checkout retarget can queue a switch; title/model updates
         // (which fire constantly, e.g. auto-titling) never need this.
         if (event.payload.worktreePath === undefined) {
@@ -8755,12 +8752,30 @@ const make = Effect.gen(function* () {
       case "thread.side-turn-settled":
         yield* processSideTurnSettled(event);
         return;
+      case "thread.participant-updated": {
+        if (event.payload.modelSelection !== undefined && event.payload.participantId !== null) {
+          threadModelSelections.delete(
+            participantSessionKey(event.payload.threadId, event.payload.participantId),
+          );
+        }
+        return;
+      }
       case "thread.participant-removed": {
+        const removedKey = participantSessionKey(
+          event.payload.threadId,
+          event.payload.participantId,
+        );
+        threadModelSelections.delete(removedKey);
         // The decider only lets an agent leave while it is not working, so its
-        // runtime is idle and can go.
+        // runtime (including any early start from typing) is idle and can go.
         const thread = yield* resolveThread(event.payload.threadId);
         if (thread !== undefined) {
           yield* stopIdleRoomAgentSessions(thread, event.payload.participantId);
+        }
+        if (yield* providerService.isEarlySession(removedKey)) {
+          yield* providerService
+            .stopSession({ threadId: removedKey })
+            .pipe(Effect.ignoreCause({ log: true }));
         }
         return;
       }
@@ -9416,6 +9431,7 @@ const make = Effect.gen(function* () {
         event.type === "thread.goal-set-requested" ||
         event.type === "thread.goal-clear-requested" ||
         event.type === "thread.effective-cwd-set" ||
+        event.type === "thread.participant-updated" ||
         event.type === "thread.participant-removed" ||
         event.type === "thread.side-turn-started" ||
         event.type === "thread.side-turn-interrupt-requested" ||
@@ -9740,6 +9756,12 @@ const make = Effect.gen(function* () {
         return;
       }
       const participantId = input.participantId ?? null;
+      if (
+        participantId !== null &&
+        !thread.participants.some((entry) => entry.id === participantId && entry.leftAt === null)
+      ) {
+        return;
+      }
       const sessionKey = participantSessionKey(input.threadId, participantId);
       if ((yield* resolveActiveSession(sessionKey)) !== undefined) {
         return;
