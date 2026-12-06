@@ -18,6 +18,7 @@ import {
   isGitPushNonFastForwardErrorMessage,
   isGitRepositoryMetadataCorruptionErrorMessage,
   isTemporaryWorktreeBranch,
+  normalizeBranchPrefix,
   convertGitRemoteUrl,
   gitRemoteProtocol,
   normalizeGitRemoteUrl,
@@ -26,8 +27,10 @@ import {
   parseCommitWebUrlFromRemoteUrl,
   parseGitHubRepositoryNameWithOwnerFromRemoteUrl,
   parseRepositoryWebUrlFromRemoteUrl,
+  resolveAutoFeatureBranchName,
   resolveNewWorktreeBaseBranch,
   sanitizeBranchFragment,
+  validateCustomGitBinaryPath,
   WORKTREE_BRANCH_PREFIX,
   worktreeFolderNameForBranch,
 } from "./git.ts";
@@ -683,6 +686,41 @@ describe("buildWorkBranchName", () => {
     expect(buildWorkBranchName("constructor/update")).toBe("chore/constructor-update");
     expect(buildWorkBranchName("fix")).toBe("fix/update");
     expect(buildWorkBranchName("  ")).toBe("chore/update");
+  });
+
+  it("prepends a configured branch prefix without doubling an existing match", () => {
+    expect(buildWorkBranchName("fix/login-timeout", "will/")).toBe("will/fix/login-timeout");
+    expect(buildWorkBranchName("feat/dark-mode", "feat")).toBe("feat/dark-mode");
+    expect(buildWorkBranchName("login timeout", "team/will")).toBe("team/will/chore/login-timeout");
+  });
+});
+
+describe("normalizeBranchPrefix and resolveAutoFeatureBranchName", () => {
+  it("normalizes user branch prefixes into safe git ref segments", () => {
+    expect(normalizeBranchPrefix("  refs/heads/Will/Team..A.lock/  ")).toBe("will/team.a");
+    expect(normalizeBranchPrefix("///...---")).toBe("");
+    expect(normalizeBranchPrefix(null)).toBe("");
+  });
+
+  it("applies configured branch prefixes and deduplicates collisions", () => {
+    expect(resolveAutoFeatureBranchName([], "feature/add-login", "will/")).toBe("will/add-login");
+    expect(resolveAutoFeatureBranchName(["will/add-login"], "add-login", "will")).toBe(
+      "will/add-login-2",
+    );
+    expect(resolveAutoFeatureBranchName([], "will/add-login", "will")).toBe("will/add-login");
+    // Avoid Git D/F ref conflict when an existing branch equals the prefix.
+    expect(resolveAutoFeatureBranchName(["team"], "add-login", "team/")).toBe("team-add-login");
+  });
+
+  it("validates custom gitBinaryPath values as blank, bare git, or absolute paths only", () => {
+    expect(validateCustomGitBinaryPath("")).toBeNull();
+    expect(validateCustomGitBinaryPath("git")).toBeNull();
+    expect(validateCustomGitBinaryPath("/opt/homebrew/bin/git")).toBeNull();
+    expect(validateCustomGitBinaryPath("C:\\Program Files\\Git\\cmd\\git.exe")).toBeNull();
+    expect(validateCustomGitBinaryPath("./tools/git")).not.toBeNull();
+    expect(validateCustomGitBinaryPath("../git")).not.toBeNull();
+    expect(validateCustomGitBinaryPath("git-wrapper")).not.toBeNull();
+    expect(validateCustomGitBinaryPath("C:git.exe")).not.toBeNull();
   });
 });
 

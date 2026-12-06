@@ -24,7 +24,10 @@ import {
   gitCommitHookFailureFromError,
   gitPushNonFastForwardFailureFromError,
 } from "@threadlines/shared/git";
-import { detectSourceControlProviderFromRemoteUrl } from "@threadlines/shared/sourceControl";
+import {
+  detectSourceControlProviderFromRemoteUrl,
+  parsePullRequestUrl,
+} from "@threadlines/shared/sourceControl";
 import {
   useInfiniteQuery,
   useIsMutating,
@@ -115,6 +118,7 @@ import {
   useGitStatus,
 } from "~/lib/gitStatusState";
 import { copyTextToClipboard } from "~/lib/clipboard";
+import { setThreadPullRequestAutoFix } from "~/lib/threadPullRequestCommands";
 import { cn, newThreadId, randomUUID } from "~/lib/utils";
 import { useLocalStorage } from "~/hooks/useLocalStorage";
 import { useEnvironmentProviders } from "~/hooks/useEnvironmentProviders";
@@ -525,6 +529,7 @@ type CommitGraphContextAction =
   | "copy-full-message"
   | "open-commit"
   | "review-commit"
+  | "review-commit-choose"
   | "create-tag"
   | `delete-branch:${string}`;
 
@@ -2156,6 +2161,26 @@ export function SourceControlPanel({
     environmentId,
     "gitPushForceWithLease",
   );
+  const supportsPullRequestSwitchesByNumber = useConnectedComputerCapability(
+    environmentId,
+    "pullRequestSwitchesByNumber",
+  );
+  const defaultCommitAction = useEnvironmentServerSetting(
+    environmentId,
+    "sourceControlDefaultCommitAction",
+  );
+  const defaultBranchPushPolicy = useEnvironmentServerSetting(
+    environmentId,
+    "sourceControlDefaultBranchPushPolicy",
+  );
+  const preferredReviewModelSelection = useEnvironmentServerSetting(
+    environmentId,
+    "sourceControlReviewModelSelection",
+  );
+  const pullRequestAutoFixDefault = useEnvironmentServerSetting(
+    environmentId,
+    "pullRequestAutoFixDefault",
+  );
 
   useEffect(() => {
     setStashDialogMode(null);
@@ -2237,9 +2262,11 @@ export function SourceControlPanel({
         allowExistingWorktreeOrigin: supportsWorktreePickup || supportsMultiProviderReview,
         targetCwd: cwd,
         projectCwd: target?.projectCwd ?? reviewProject?.cwd ?? null,
+        preferredReviewModelSelection,
       }),
     [
       cwd,
+      preferredReviewModelSelection,
       reviewComposerDraft,
       reviewDraftSession,
       reviewProject,
@@ -2705,6 +2732,9 @@ export function SourceControlPanel({
     : status?.hasWorkingTreeChanges
       ? "Commit or stash changes first."
       : repositorySafetyReason;
+  const primaryCommitDisabledReason = generateCommitMessageMutation.isPending
+    ? "Commit message generation in progress."
+    : commitDisabledReason;
   const primaryCommitPushDisabledReason = generateCommitMessageMutation.isPending
     ? "Commit message generation in progress."
     : commitAndPushDisabledReason;
@@ -2845,22 +2875,30 @@ export function SourceControlPanel({
       if (!environmentId || !cwd || isParentRepositoryConfirmationRequired) {
         return { ok: false, error: "Source control is not ready for this checkout." };
       }
-      const createFeatureBranch = options?.featureBranch === true;
-      if (
+      let createFeatureBranch = options?.featureBranch === true;
+      const shouldEvaluateDefaultBranchPolicy =
         !options?.skipDefaultBranchPrompt &&
-        !createFeatureBranch &&
+        options?.featureBranch === undefined &&
+        options?.forceWithLease === undefined &&
         status?.isDefaultRef &&
-        requiresDefaultBranchConfirmation(action, true)
-      ) {
-        if (
+        requiresDefaultBranchConfirmation(action, true);
+      if (shouldEvaluateDefaultBranchPolicy) {
+        if (defaultBranchPushPolicy === "feature_branch") {
+          createFeatureBranch = true;
+        } else if (
+          defaultBranchPushPolicy === "allow" &&
+          (action === "push" || action === "commit_push")
+        ) {
+          // Proceed directly on the default branch as configured.
+        } else if (
           action === "push" ||
           action === "create_pr" ||
           action === "commit_push" ||
           action === "commit_push_pr"
         ) {
           setPendingDefaultBranchAction(action);
+          return { ok: true };
         }
-        return { ok: true };
       }
       const originEnvironmentId = environmentId;
       const originCwd = cwd;
@@ -2947,12 +2985,75 @@ export function SourceControlPanel({
             dismissAfterVisibleMs: 10_000,
           },
         });
-        void refreshGitStatus({ environmentId: originEnvironmentId, cwd: originCwd }, undefined, {
-          force: true,
-        }).catch(() => undefined);
+        const refreshedStatusPromise = refreshGitStatus(
+          { environmentId: originEnvironmentId, cwd: originCwd },
+          undefined,
+          { force: true },
+        ).catch(() => null);
         void queryClient.invalidateQueries({
           queryKey: gitQueryKeys.commitGraphPrefix(originEnvironmentId, originCwd),
         });
+        if (
+          result.pr?.status === "created" &&
+          pullRequestAutoFixDefault !== "off" &&
+          activeThreadRef !== null &&
+          activeThreadRef.environmentId === originEnvironmentId
+        ) {
+          const createdPr = result.pr;
+          const isKnownGitHubProvider = status?.sourceControlProvider?.kind === "github";
+          const expectedPrBranch =
+            result.branch.status === "created" ? (result.branch.name ?? null) : previousBranch;
+          if (!activePanelThread) {
+            if (
+              isKnownGitHubProvider ||
+              (createdPr.url !== undefined && parsePullRequestUrl(createdPr.url) !== null)
+            ) {
+              toastManager.add({
+                type: "info",
+                title: "PR auto-fix wasn't enabled yet",
+                description:
+                  "Send a message to start this thread first, then turn on auto-fix on the pull request.",
+                ...(threadToastData !== undefined ? { data: threadToastData } : {}),
+              });
+            }
+          } else {
+            const threadRefForAutoFix = activeThreadRef;
+            void (async () => {
+              try {
+                let number = createdPr.number;
+                let url = createdPr.url;
+                if (number === undefined || url === undefined) {
+                  const refreshed = await refreshedStatusPromise;
+                  // Guard against a branch switch during refresh so we never arm
+                  // auto-fix against another branch's open PR.
+                  if (
+                    refreshed?.pr?.state === "open" &&
+                    expectedPrBranch !== null &&
+                    refreshed.refName === expectedPrBranch
+                  ) {
+                    number = refreshed.pr.number;
+                    url = refreshed.pr.url;
+                  }
+                }
+                if (
+                  number === undefined ||
+                  url === undefined ||
+                  (!isKnownGitHubProvider && parsePullRequestUrl(url) === null)
+                ) {
+                  return;
+                }
+                await setThreadPullRequestAutoFix(
+                  threadRefForAutoFix,
+                  true,
+                  supportsPullRequestSwitchesByNumber ? { number, url } : null,
+                );
+              } catch {
+                // PR creation succeeded; keep auto-fix arming best-effort so the UI
+                // never invites retrying an already-created pull request.
+              }
+            })();
+          }
+        }
         return { ok: true };
       } catch (error) {
         finishGitActionProgress(progressTarget, actionId);
@@ -3040,9 +3141,11 @@ export function SourceControlPanel({
       activeThreadRef,
       commitMessage,
       cwd,
+      defaultBranchPushPolicy,
       environmentId,
       isParentRepositoryConfirmationRequired,
       onActiveBranchChange,
+      pullRequestAutoFixDefault,
       queryClient,
       selectPanelThreadCheckout,
       sourceControlPresentation.terminology,
@@ -3053,8 +3156,10 @@ export function SourceControlPanel({
       status?.pushAheadCount,
       status?.pushRef,
       status?.refName,
+      status?.sourceControlProvider?.kind,
       supportsGitCommitNoVerify,
       supportsGitPushForceWithLease,
+      supportsPullRequestSwitchesByNumber,
       target?.worktreePath,
       threadToastData,
     ],
@@ -3174,6 +3279,14 @@ export function SourceControlPanel({
       return;
     }
     if (status?.isDefaultRef && requiresDefaultBranchConfirmation("create_pr", true)) {
+      if (defaultBranchPushPolicy === "feature_branch") {
+        if (supportsPullRequestDraftPreview) {
+          setCreatePrDialogState({ featureBranch: true });
+          return;
+        }
+        void runAction("create_pr", { skipDefaultBranchPrompt: true, featureBranch: true });
+        return;
+      }
       setPendingDefaultBranchAction("create_pr");
       return;
     }
@@ -3184,6 +3297,7 @@ export function SourceControlPanel({
     void runAction("create_pr");
   }, [
     cwd,
+    defaultBranchPushPolicy,
     environmentId,
     isParentRepositoryConfirmationRequired,
     runAction,
@@ -3779,8 +3893,91 @@ export function SourceControlPanel({
     threadToastData,
   ]);
 
+  const dispatchProviderReview = useCallback(
+    async (request: {
+      readonly environmentId: EnvironmentId;
+      readonly cwd: string;
+      readonly target: ProviderReviewTarget;
+      readonly targetDescription: string;
+      readonly threadTitle: string;
+      readonly modelSelection: ModelSelection;
+      readonly runtimeMode: RuntimeMode;
+      readonly bootstrap: ProviderReviewThreadBootstrap;
+    }): Promise<boolean> => {
+      const selectedEntry = providerReviewContext.providerInstanceEntries.find(
+        (entry) => entry.instanceId === request.modelSelection.instanceId,
+      );
+      const selectedDriver = selectedEntry?.driverKind ?? CODEX_PROVIDER_DRIVER;
+      const selectedProviderLabel =
+        selectedEntry?.displayName ?? PROVIDER_DISPLAY_NAMES[selectedDriver] ?? "Code";
+      const effectiveRuntimeMode =
+        selectedDriver === CODEX_PROVIDER_DRIVER
+          ? request.runtimeMode
+          : ("approval-required" as const);
+      const effectiveInteractionMode =
+        selectedDriver === CODEX_PROVIDER_DRIVER
+          ? request.bootstrap.interactionMode
+          : ("default" as const);
+      const reviewThreadId = newThreadId();
+      const reviewThreadRef = scopeThreadRef(request.environmentId, reviewThreadId);
+      try {
+        await providerReviewMutation.mutateAsync({
+          environmentId: request.environmentId,
+          cwd: request.cwd,
+          threadId: reviewThreadId,
+          target: request.target,
+          modelSelection: request.modelSelection,
+          runtimeMode: effectiveRuntimeMode,
+          bootstrap: {
+            ...request.bootstrap,
+            title: request.threadTitle,
+            modelSelection: request.modelSelection,
+            runtimeMode: effectiveRuntimeMode,
+            interactionMode: effectiveInteractionMode,
+            createdAt: new Date().toISOString(),
+          },
+          allowPromptFallback: supportsMultiProviderReview,
+        });
+      } catch (error) {
+        toastManager.add(
+          failureNotice({
+            title: "Couldn't start the review",
+            error,
+            ...(threadToastData !== undefined ? { data: threadToastData } : {}),
+          }),
+        );
+        return false;
+      }
+
+      toastManager.add(
+        stackedThreadToast({
+          type: "success",
+          title: `${selectedProviderLabel} review started in a new thread`,
+          description: request.targetDescription,
+          data: { threadRef: reviewThreadRef },
+        }),
+      );
+      void navigate({
+        to: "/$environmentId/$threadId",
+        params: buildThreadRouteParams(reviewThreadRef),
+      });
+      return true;
+    },
+    [
+      navigate,
+      providerReviewContext.providerInstanceEntries,
+      providerReviewMutation,
+      supportsMultiProviderReview,
+      threadToastData,
+    ],
+  );
+
   const startProviderReview = useCallback(
-    (reviewTarget: ProviderReviewTarget, targetDescription: string) => {
+    (
+      reviewTarget: ProviderReviewTarget,
+      targetDescription: string,
+      options?: { readonly forceDialog?: boolean },
+    ) => {
       const bootstrap = providerReviewContext.bootstrap;
       const unavailableReason =
         providerReviewContext.unavailableReason ??
@@ -3806,6 +4003,19 @@ export function SourceControlPanel({
           : reviewTarget.type === "uncommittedChanges"
             ? "Review working tree changes"
             : "Code review";
+      if (!options?.forceDialog && providerReviewContext.defaultReviewModelSelection !== null) {
+        void dispatchProviderReview({
+          environmentId,
+          cwd,
+          target: reviewTarget,
+          targetDescription,
+          threadTitle,
+          modelSelection: providerReviewContext.defaultReviewModelSelection,
+          runtimeMode: providerReviewContext.runtimeMode,
+          bootstrap,
+        });
+        return;
+      }
       setPendingProviderReview({
         environmentId,
         cwd,
@@ -3819,8 +4029,10 @@ export function SourceControlPanel({
     },
     [
       cwd,
+      dispatchProviderReview,
       environmentId,
       providerReviewContext.bootstrap,
+      providerReviewContext.defaultReviewModelSelection,
       providerReviewContext.modelSelection,
       providerReviewContext.runtimeMode,
       providerReviewContext.unavailableReason,
@@ -3833,73 +4045,11 @@ export function SourceControlPanel({
     if (!pendingProviderReview) {
       return;
     }
-
-    const selectedEntry = providerReviewContext.providerInstanceEntries.find(
-      (entry) => entry.instanceId === pendingProviderReview.modelSelection.instanceId,
-    );
-    const selectedDriver = selectedEntry?.driverKind ?? CODEX_PROVIDER_DRIVER;
-    const selectedProviderLabel =
-      selectedEntry?.displayName ?? PROVIDER_DISPLAY_NAMES[selectedDriver] ?? "Code";
-    const effectiveRuntimeMode =
-      selectedDriver === CODEX_PROVIDER_DRIVER
-        ? pendingProviderReview.runtimeMode
-        : ("approval-required" as const);
-    const effectiveInteractionMode =
-      selectedDriver === CODEX_PROVIDER_DRIVER
-        ? pendingProviderReview.bootstrap.interactionMode
-        : ("default" as const);
-    const reviewThreadId = newThreadId();
-    const reviewThreadRef = scopeThreadRef(pendingProviderReview.environmentId, reviewThreadId);
-    try {
-      await providerReviewMutation.mutateAsync({
-        environmentId: pendingProviderReview.environmentId,
-        cwd: pendingProviderReview.cwd,
-        threadId: reviewThreadId,
-        target: pendingProviderReview.target,
-        modelSelection: pendingProviderReview.modelSelection,
-        runtimeMode: effectiveRuntimeMode,
-        bootstrap: {
-          ...pendingProviderReview.bootstrap,
-          title: pendingProviderReview.threadTitle,
-          modelSelection: pendingProviderReview.modelSelection,
-          runtimeMode: effectiveRuntimeMode,
-          interactionMode: effectiveInteractionMode,
-          createdAt: new Date().toISOString(),
-        },
-        allowPromptFallback: supportsMultiProviderReview,
-      });
-    } catch (error) {
-      toastManager.add(
-        failureNotice({
-          title: "Couldn't start the review",
-          error,
-          ...(threadToastData !== undefined ? { data: threadToastData } : {}),
-        }),
-      );
-      return;
+    const started = await dispatchProviderReview(pendingProviderReview);
+    if (started) {
+      setPendingProviderReview(null);
     }
-
-    setPendingProviderReview(null);
-    toastManager.add(
-      stackedThreadToast({
-        type: "success",
-        title: `${selectedProviderLabel} review started in a new thread`,
-        description: pendingProviderReview.targetDescription,
-        data: { threadRef: reviewThreadRef },
-      }),
-    );
-    void navigate({
-      to: "/$environmentId/$threadId",
-      params: buildThreadRouteParams(reviewThreadRef),
-    });
-  }, [
-    navigate,
-    pendingProviderReview,
-    providerReviewContext.providerInstanceEntries,
-    providerReviewMutation,
-    supportsMultiProviderReview,
-    threadToastData,
-  ]);
+  }, [dispatchProviderReview, pendingProviderReview]);
 
   const handleProviderReviewDialogOpenChange = useCallback(
     (open: boolean) => {
@@ -3940,11 +4090,23 @@ export function SourceControlPanel({
             : []),
           {
             id: "review-commit",
-            label: supportsMultiProviderReview
-              ? "Review this commit..."
-              : "Review this commit with Codex...",
+            label:
+              providerReviewContext.defaultReviewModelSelection !== null
+                ? "Review this commit"
+                : supportsMultiProviderReview
+                  ? "Review this commit..."
+                  : "Review this commit with Codex...",
             disabled: reviewCommitDisabledReason !== null,
           },
+          ...(providerReviewContext.defaultReviewModelSelection !== null
+            ? ([
+                {
+                  id: "review-commit-choose",
+                  label: "Review this commit with...",
+                  disabled: reviewCommitDisabledReason !== null,
+                },
+              ] satisfies readonly ContextMenuItem<CommitGraphContextAction>[])
+            : []),
           {
             id: "create-tag",
             label: "Create tag...",
@@ -3979,7 +4141,7 @@ export function SourceControlPanel({
         openCommitUrl(commit);
         return;
       }
-      if (clicked === "review-commit") {
+      if (clicked === "review-commit" || clicked === "review-commit-choose") {
         void startProviderReview(
           {
             type: "commit",
@@ -3987,6 +4149,7 @@ export function SourceControlPanel({
             title: commit.subject.trim().length > 0 ? commit.subject : null,
           },
           commit.subject.trim().length > 0 ? commit.subject : commit.shortSha,
+          clicked === "review-commit-choose" ? { forceDialog: true } : undefined,
         );
         return;
       }
@@ -4013,6 +4176,7 @@ export function SourceControlPanel({
       openCreateTagDialog,
       openCommitUrl,
       openOnHostLabel,
+      providerReviewContext.defaultReviewModelSelection,
       reviewCommitDisabledReason,
       status?.refName,
       startProviderReview,
@@ -4082,6 +4246,8 @@ export function SourceControlPanel({
     status,
     hasCommitMessage,
     hasStagedChanges,
+    defaultCommitAction,
+    commitDisabledReason: primaryCommitDisabledReason,
     commitAndPushDisabledReason: primaryCommitPushDisabledReason,
     pushDisabledReason,
   });
@@ -4985,11 +5151,28 @@ export function SourceControlPanel({
                     >
                       <ListTreeIcon className="size-3.5" />
                       <span>
-                        {supportsMultiProviderReview
-                          ? "Review changes..."
-                          : "Review changes with Codex..."}
+                        {providerReviewContext.defaultReviewModelSelection !== null
+                          ? "Review changes"
+                          : supportsMultiProviderReview
+                            ? "Review changes..."
+                            : "Review changes with Codex..."}
                       </span>
                     </MenuItem>
+                    {providerReviewContext.defaultReviewModelSelection !== null ? (
+                      <MenuItem
+                        disabled={reviewChangesDisabledReason !== null}
+                        onClick={() =>
+                          void startProviderReview(
+                            { type: "uncommittedChanges" },
+                            "Working tree changes",
+                            { forceDialog: true },
+                          )
+                        }
+                      >
+                        <ListTreeIcon className="size-3.5" />
+                        <span>Review changes with...</span>
+                      </MenuItem>
+                    ) : null}
                     <MenuItem
                       disabled={commitDisabledReason !== null}
                       onClick={() => setCommitMessageEditorOpen(true)}

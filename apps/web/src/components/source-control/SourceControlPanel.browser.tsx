@@ -4,6 +4,8 @@ import { scopeThreadRef } from "@threadlines/client-runtime";
 import {
   EnvironmentId,
   GitCommandError,
+  ProviderDriverKind,
+  ProviderInstanceId,
   ThreadId,
   type ScopedThreadRef,
   type GitActionProgressEvent,
@@ -19,6 +21,7 @@ import {
   type VcsSwitchRefResult,
   type VcsWorktreeStatus,
 } from "@threadlines/contracts";
+import { DEFAULT_SERVER_SETTINGS } from "@threadlines/contracts/settings";
 import { MutationObserver, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   RouterProvider,
@@ -39,7 +42,7 @@ import {
 } from "../../environmentApi";
 import { __resetLocalApiForTests } from "../../localApi";
 import { AppAtomRegistryProvider, resetAppAtomRegistryForTests } from "../../rpc/atomRegistry";
-import { setServerConfigSnapshot } from "../../rpc/serverState";
+import { resetServerStateForTests, setServerConfigSnapshot } from "../../rpc/serverState";
 import { writePrimaryEnvironmentDescriptor } from "../../environments/primary/context";
 import { showOnScreenKeyboard } from "../../hooks/useOnScreenKeyboardInset.browser-harness";
 import { CHAT_HEADER_BOTTOM_CSS_VAR } from "../../rightPanelLayout";
@@ -64,6 +67,10 @@ const gitActionMock = vi.hoisted(() => ({
     subject: "Update app change",
     body: "",
     message: "Update app change",
+  })),
+  startProviderReview: vi.fn(async () => ({
+    threadId: ThreadId.make("review-thread-1"),
+    turnId: "review-turn-1",
   })),
   toastAdd: vi.fn(() => "toast-1"),
   toastClose: vi.fn(),
@@ -104,6 +111,9 @@ vi.mock("~/environments/runtime", () => {
       git: {
         runStackedAction: gitActionMock.runStackedAction,
         generateCommitMessage: gitActionMock.generateCommitMessage,
+      },
+      server: {
+        startProviderReview: gitActionMock.startProviderReview,
       },
     },
   };
@@ -4320,6 +4330,173 @@ describe("SourceControlPanel commit graph", () => {
       expect(page.getByRole("menuitem", { name: "Force push with lease..." }).query()).toBeNull();
     } finally {
       writePrimaryEnvironmentDescriptor(null);
+      await mounted.cleanup();
+    }
+  });
+
+  it("honors commit-only default action and feature_branch default-branch policy", async () => {
+    writePrimaryEnvironmentDescriptor({
+      environmentId: ENVIRONMENT_ID,
+      label: "Local",
+      platform: { os: "darwin", arch: "arm64" },
+      serverVersion: "0.9.0",
+      capabilities: { repositoryIdentity: true },
+    });
+    setServerConfigSnapshot({
+      availableEditors: ["cursor"],
+      providers: [],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        sourceControlDefaultCommitAction: "commit",
+        sourceControlDefaultBranchPushPolicy: "feature_branch",
+      },
+    } as unknown as ServerConfig);
+    gitActionMock.runStackedAction.mockResolvedValue({
+      action: "commit",
+      branch: { status: "skipped_not_requested" },
+      commit: { status: "created", commitSha: "1234567", subject: "Commit only" },
+      push: { status: "skipped_not_requested" },
+      pr: { status: "skipped_not_requested" },
+      toast: { title: "Committed", description: "Commit only" },
+    });
+
+    const status = makeStatus({
+      refName: "main",
+      isDefaultRef: true,
+      hasWorkingTreeChanges: true,
+      workingTree: {
+        files: [{ path: "src/app.ts", insertions: 2, deletions: 0, worktreeStatus: "modified" }],
+        insertions: 2,
+        deletions: 0,
+      },
+    });
+    const mounted = await renderPanel({ status });
+
+    try {
+      // Primary button switches to commit-only and runs `commit` directly.
+      const primaryButton = page.getByRole("button", { name: "Generate & commit all" });
+      await expect.element(primaryButton).toBeVisible();
+      await primaryButton.click();
+      await vi.waitFor(() => {
+        expect(gitActionMock.runStackedAction).toHaveBeenCalledWith(
+          expect.objectContaining({ action: "commit" }),
+          expect.anything(),
+        );
+      });
+
+      // Committing & pushing on the default branch auto-creates a feature branch without prompting.
+      await page.getByRole("button", { name: "Source control actions" }).click();
+      await page.getByRole("menuitem", { name: "Commit all & push" }).click();
+      await vi.waitFor(() => {
+        expect(gitActionMock.runStackedAction).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            action: "commit_push",
+            featureBranch: true,
+          }),
+          expect.anything(),
+        );
+      });
+    } finally {
+      writePrimaryEnvironmentDescriptor(null);
+      resetServerStateForTests();
+      await mounted.cleanup();
+    }
+  });
+
+  it("starts a review immediately when sourceControlReviewModelSelection matches a ready model", async () => {
+    const claudeInstanceId = ProviderInstanceId.make("claudeAgent");
+    writePrimaryEnvironmentDescriptor({
+      environmentId: ENVIRONMENT_ID,
+      label: "Local",
+      platform: { os: "darwin", arch: "arm64" },
+      serverVersion: "0.9.0",
+      capabilities: {
+        repositoryIdentity: true,
+        multiProviderReview: true,
+      },
+    });
+    setServerConfigSnapshot({
+      availableEditors: ["cursor"],
+      providers: [
+        {
+          instanceId: claudeInstanceId,
+          driver: ProviderDriverKind.make("claudeAgent"),
+          enabled: true,
+          installed: true,
+          version: null,
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-07-09T00:00:00.000Z",
+          models: [
+            {
+              slug: "claude-sonnet-4-6",
+              name: "Claude Sonnet 4.6",
+              isCustom: false,
+              capabilities: {},
+            },
+          ],
+          slashCommands: [],
+          skills: [],
+        },
+      ],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        sourceControlReviewModelSelection: {
+          instanceId: claudeInstanceId,
+          model: "claude-sonnet-4-6",
+        },
+      },
+    } as unknown as ServerConfig);
+
+    seedWorktreeThread(CWD);
+    gitActionMock.startProviderReview.mockClear();
+    const status = makeStatus({
+      refName: "feature/review-default",
+      isDefaultRef: false,
+      hasWorkingTreeChanges: true,
+      workingTree: {
+        files: [{ path: "src/app.ts", insertions: 2, deletions: 0, worktreeStatus: "modified" }],
+        insertions: 2,
+        deletions: 0,
+      },
+    });
+    const mounted = await renderPanel({
+      status,
+      activeThreadRef: scopeThreadRef(ENVIRONMENT_ID, ThreadId.make("source-control-live-thread")),
+    });
+
+    try {
+      await page.getByRole("button", { name: "Source control actions" }).click();
+      await expect
+        .element(page.getByRole("menuitem", { name: "Review changes", exact: true }))
+        .toBeVisible();
+      await expect
+        .element(page.getByRole("menuitem", { name: "Review changes with...", exact: true }))
+        .toBeVisible();
+
+      await page.getByRole("menuitem", { name: "Review changes", exact: true }).click();
+
+      await vi.waitFor(() => {
+        expect(gitActionMock.startProviderReview).toHaveBeenCalledWith(
+          expect.objectContaining({
+            cwd: CWD,
+            modelSelection: expect.objectContaining({
+              instanceId: claudeInstanceId,
+              model: "claude-sonnet-4-6",
+            }),
+            runtimeMode: "approval-required",
+            allowPromptFallback: true,
+            bootstrap: expect.objectContaining({
+              runtimeMode: "approval-required",
+              interactionMode: "default",
+            }),
+          }),
+        );
+      });
+    } finally {
+      resetSeededThreads();
+      writePrimaryEnvironmentDescriptor(null);
+      resetServerStateForTests();
       await mounted.cleanup();
     }
   });

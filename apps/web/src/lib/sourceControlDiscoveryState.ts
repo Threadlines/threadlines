@@ -135,9 +135,13 @@ const sourceControlDiscoveryAutoRefreshAtom = Atom.family((targetKey: string) =>
 );
 
 export function refreshSourceControlDiscovery(
-  input?: SourceControlDiscoveryTargetInput,
+  input?: SourceControlDiscoveryTargetInput & { readonly force?: boolean },
 ): Promise<SourceControlDiscoveryResult | null> {
-  return sourceControlDiscoveryManager.refresh(sourceControlDiscoveryTarget(input));
+  return sourceControlDiscoveryManager.refresh(
+    sourceControlDiscoveryTarget(input),
+    undefined,
+    input?.force === true ? { force: true } : undefined,
+  );
 }
 
 export function refreshSourceControlDiscoveryAfterReconnect(

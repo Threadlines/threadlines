@@ -228,10 +228,21 @@ const SourceControlDiscoverySharedFields = {
   versionAdvisory: Schema.optionalKey(SourceControlToolVersionAdvisory),
 } as const;
 
+export const GitDiscoveryDetails = Schema.Struct({
+  userName: Schema.NullOr(TrimmedNonEmptyString),
+  userEmail: Schema.NullOr(TrimmedNonEmptyString),
+  commitSigning: Schema.Boolean,
+  signingFormat: Schema.NullOr(TrimmedNonEmptyString),
+  signingKeyConfigured: Schema.Boolean,
+  resolvedBinaryPath: Schema.NullOr(TrimmedNonEmptyString),
+});
+export type GitDiscoveryDetails = typeof GitDiscoveryDetails.Type;
+
 export const VcsDiscoveryItem = Schema.Struct({
   kind: VcsDriverKind,
   implemented: Schema.Boolean,
   ...SourceControlDiscoverySharedFields,
+  gitDetails: Schema.optionalKey(GitDiscoveryDetails),
 });
 export type VcsDiscoveryItem = typeof VcsDiscoveryItem.Type;
 

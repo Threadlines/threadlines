@@ -4122,6 +4122,7 @@ export const websocketRpcRouteLayer = Layer.unwrap(
         const request = yield* HttpServerRequest.HttpServerRequest;
         const serverAuth = yield* ServerAuth;
         const sessions = yield* SessionCredentialService;
+        const serverSettings = yield* ServerSettingsService;
         const session = yield* serverAuth.authenticateWebSocketUpgrade(request);
         const viewerId = randomUUIDv4Sync();
         const devicePlace = sessionDevicePlace(session);
@@ -4166,6 +4167,7 @@ export const websocketRpcRouteLayer = Layer.unwrap(
                     ),
                   ),
                   Layer.provide(VcsProcess.layer),
+                  Layer.provide(Layer.succeed(ServerSettingsService, serverSettings)),
                 ),
               ),
             ),

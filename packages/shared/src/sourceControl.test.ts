@@ -10,6 +10,8 @@ import {
   parsePullRequestUrl,
   resolveChangeRequestPresentation,
   resolvePullRequestWriteAccess,
+  resolveRemoteCloneProtocol,
+  stripAiCoAuthorTrailers,
 } from "./sourceControl.ts";
 
 describe("source control presentation", () => {
@@ -201,5 +203,88 @@ describe("findPullRequestUrls", () => {
       { repository: "Threadlines/threadlines", number: 294 },
       { repository: "threadlines/Threadlines", number: 292 },
     ]);
+  });
+});
+
+describe("resolveRemoteCloneProtocol", () => {
+  it("applies explicit override, configured setting, provider CLI default, then ssh fallback", () => {
+    expect(
+      resolveRemoteCloneProtocol({
+        explicitProtocol: "https",
+        configuredProtocol: "ssh",
+        providerPreferredProtocol: "ssh",
+      }),
+    ).toBe("https");
+    expect(
+      resolveRemoteCloneProtocol({
+        configuredProtocol: "https",
+        providerPreferredProtocol: "ssh",
+      }),
+    ).toBe("https");
+    expect(
+      resolveRemoteCloneProtocol({
+        configuredProtocol: "auto",
+        providerPreferredProtocol: "https",
+      }),
+    ).toBe("https");
+    expect(
+      resolveRemoteCloneProtocol({
+        configuredProtocol: "auto",
+        providerPreferredProtocol: null,
+      }),
+    ).toBe("ssh");
+    expect(
+      resolveRemoteCloneProtocol({
+        configuredProtocol: "auto",
+        providerPreferredProtocol: null,
+        fallbackProtocol: "https",
+      }),
+    ).toBe("https");
+  });
+});
+
+describe("stripAiCoAuthorTrailers", () => {
+  it("removes recognized AI co-author trailers while preserving human co-authors", () => {
+    const input = [
+      "Implement feature",
+      "",
+      "Co-Authored-By: Claude Opus 4 <noreply@anthropic.com>",
+      "Co-Authored-By: Claude Monet <claude@museum.org>",
+      "Co-Authored-By: Codex <codex@openai.com>",
+      "Co-Authored-By: 12345+copilot-swe-agent[bot]@users.noreply.github.com <12345+copilot-swe-agent[bot]@users.noreply.github.com>",
+      "Co-Authored-By: Gemini Code Assist <noreply@google.com>",
+      "Co-Authored-By: Alice <alice@example.com>",
+    ].join("\n");
+
+    expect(stripAiCoAuthorTrailers(input)).toEqual({
+      text: [
+        "Implement feature",
+        "",
+        "Co-Authored-By: Claude Monet <claude@museum.org>",
+        "Co-Authored-By: Alice <alice@example.com>",
+      ].join("\n"),
+      stripped: true,
+    });
+  });
+
+  it("returns stripped false and leaves text untouched when no AI trailers are present", () => {
+    const input = "Regular body\n\nCo-Authored-By: Bob <bob@example.com>\n";
+    expect(stripAiCoAuthorTrailers(input)).toEqual({
+      text: input,
+      stripped: false,
+    });
+  });
+
+  it("preserves AI co-author examples inside markdown fenced code blocks", () => {
+    const input = [
+      "Document how trailers work:",
+      "```text",
+      "Co-Authored-By: Codex <codex@openai.com>",
+      "```",
+    ].join("\n");
+    expect(stripAiCoAuthorTrailers(input)).toEqual({
+      text: input,
+      stripped: false,
+    });
   });
 });

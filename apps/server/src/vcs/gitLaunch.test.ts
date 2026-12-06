@@ -1,6 +1,13 @@
 import { describe, expect, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
 
-import { isPlainGitRead, planGitLaunch, probeGitInstall } from "./gitLaunch.ts";
+import {
+  isPlainGitRead,
+  planGitLaunch,
+  probeGitInstall,
+  resolveGitLaunch,
+  spawnGitWithFallback,
+} from "./gitLaunch.ts";
 import type { GitInstallProbeShape } from "./gitLaunch.ts";
 
 const GIT_FOR_WINDOWS = "C:\\Program Files\\Git";
@@ -176,4 +183,42 @@ describe("probeGitInstall", () => {
       await probeGitInstall({}, { ...windowsProbe({ onPath: LAUNCHER }), platform: "darwin" }),
     ).toEqual(none);
   });
+});
+
+describe("custom gitBinaryPath launch", () => {
+  it.effect("uses explicit custom gitBinaryPath directly without falling back to PATH git", () =>
+    Effect.gen(function* () {
+      const launch = yield* resolveGitLaunch(["rev-parse", "HEAD"], {}, "/opt/custom/bin/git");
+      expect(launch).toEqual({
+        command: "/opt/custom/bin/git",
+        explicit: true,
+        env: {},
+      });
+
+      const attempted: string[] = [];
+      const error = yield* spawnGitWithFallback(launch, {}, (candidate) => {
+        attempted.push(candidate.command);
+        return Effect.fail("spawn-failed");
+      }).pipe(Effect.flip);
+
+      expect(error).toBe("spawn-failed");
+      expect(attempted).toEqual(["/opt/custom/bin/git"]);
+    }),
+  );
+
+  it.effect("rejects relative custom gitBinaryPath values before spawning anything", () =>
+    Effect.gen(function* () {
+      const launch = yield* resolveGitLaunch(["status"], {}, "./tools/git");
+      expect(launch.invalidReason).toMatch(/absolute path/iu);
+
+      const attempted: string[] = [];
+      const error = yield* spawnGitWithFallback(launch, {}, (candidate) => {
+        attempted.push(candidate.command);
+        return Effect.succeed("should-not-run");
+      }).pipe(Effect.flip);
+
+      expect(error).toMatchObject({ _tag: "InvalidGitBinaryPathError" });
+      expect(attempted).toEqual([]);
+    }),
+  );
 });

@@ -6,6 +6,7 @@ import type {
   SourceControlPublishRepositoryResult,
   SourceControlRepositoryVisibility,
 } from "@threadlines/contracts";
+import { resolveRemoteCloneProtocol } from "@threadlines/shared/sourceControl";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import * as Option from "effect/Option";
@@ -30,6 +31,7 @@ import {
 } from "~/components/ui/dialog";
 import { Input } from "~/components/ui/input";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "~/components/ui/tooltip";
+import { useEnvironmentServerSetting } from "~/hooks/useEnvironmentServerSetting";
 import { sourceControlPublishRepositoryMutationOptions } from "~/lib/gitReactQuery";
 import { refreshGitStatus, useGitStatus } from "~/lib/gitStatusState";
 import { useSourceControlDiscovery } from "~/lib/sourceControlDiscoveryState";
@@ -282,13 +284,28 @@ export function PublishRepositoryDialog(props: PublishRepositoryDialogProps) {
     setPublishRepository(publishRepositoryPrefill);
   }, [hasUserEditedPublishRepository, props.open, publishRepositoryPrefill]);
 
+  const configuredRemoteProtocol = useEnvironmentServerSetting(
+    props.environmentId,
+    "sourceControlRemoteProtocol",
+  );
   useEffect(() => {
     if (!props.open || hasUserEditedPublishProtocol) return;
     const discovered = sourceControlDiscovery.data?.sourceControlProviders.find(
       (provider) => provider.kind === publishProvider,
     );
-    setPublishProtocol(discovered?.auth.preferredProtocol ?? "ssh");
-  }, [hasUserEditedPublishProtocol, props.open, publishProvider, sourceControlDiscovery.data]);
+    setPublishProtocol(
+      resolveRemoteCloneProtocol({
+        configuredProtocol: configuredRemoteProtocol,
+        providerPreferredProtocol: discovered?.auth.preferredProtocol ?? null,
+      }),
+    );
+  }, [
+    configuredRemoteProtocol,
+    hasUserEditedPublishProtocol,
+    props.open,
+    publishProvider,
+    sourceControlDiscovery.data,
+  ]);
 
   useEffect(() => {
     if (!publishVisibilityOptions.some((option) => option.value === publishVisibility)) {

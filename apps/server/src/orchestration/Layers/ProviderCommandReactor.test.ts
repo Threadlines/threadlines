@@ -8581,6 +8581,92 @@ describe("ProviderCommandReactor", () => {
     expect(harness.renameBranch).not.toHaveBeenCalled();
   });
 
+  it("skips auto-renaming worktree branches when sourceControlAutoNameWorktreeBranches is false", async () => {
+    const harness = await createHarness({
+      serverSettings: { sourceControlAutoNameWorktreeBranches: false },
+    });
+    const now = "2026-01-01T00:00:00.000Z";
+
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.meta.update",
+        commandId: CommandId.make("cmd-thread-no-auto-branch"),
+        threadId: ThreadId.make("thread-1"),
+        title: "Keep this custom title",
+        branch: "t3code/1234abcd",
+        worktreePath: PROJECT_WORKTREE_ROOT,
+      }),
+    );
+
+    harness.generateBranchName.mockImplementation(() => Effect.succeed({ branch: "fix/unused" }));
+
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make("cmd-turn-start-no-auto-branch"),
+        threadId: ThreadId.make("thread-1"),
+        message: {
+          messageId: asMessageId("user-message-no-auto-branch"),
+          role: "user",
+          text: "Refactor the retry loop.",
+          attachments: [],
+        },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        createdAt: now,
+      }),
+    );
+
+    await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+    expect(harness.generateBranchName).not.toHaveBeenCalled();
+    expect(harness.renameBranch).not.toHaveBeenCalled();
+  });
+
+  it("applies sourceControlBranchPrefix when auto-renaming a worktree branch", async () => {
+    const harness = await createHarness({
+      serverSettings: { sourceControlBranchPrefix: "will/" },
+    });
+    const now = "2026-01-01T00:00:00.000Z";
+
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.meta.update",
+        commandId: CommandId.make("cmd-thread-prefix-branch"),
+        threadId: ThreadId.make("thread-1"),
+        title: "Keep this custom title",
+        branch: "t3code/1234abcd",
+        worktreePath: PROJECT_WORKTREE_ROOT,
+      }),
+    );
+
+    harness.generateBranchName.mockImplementation(() =>
+      Effect.succeed({ branch: "fix/reconnect-backoff" }),
+    );
+
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make("cmd-turn-start-prefix-branch"),
+        threadId: ThreadId.make("thread-1"),
+        message: {
+          messageId: asMessageId("user-message-prefix-branch"),
+          role: "user",
+          text: "Add a safer reconnect backoff.",
+          attachments: [],
+        },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        createdAt: now,
+      }),
+    );
+
+    await waitFor(() => harness.renameBranch.mock.calls.length === 1);
+    expect(harness.renameBranch.mock.calls[0]?.[0]).toMatchObject({
+      oldBranch: "t3code/1234abcd",
+      newBranch: "will/fix/reconnect-backoff",
+    });
+  });
+
   it("forwards codex model options through session start and turn send", async () => {
     const harness = await createHarness();
     const now = "2026-01-01T00:00:00.000Z";

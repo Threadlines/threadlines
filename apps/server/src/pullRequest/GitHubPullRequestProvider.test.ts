@@ -8,6 +8,7 @@ import * as Layer from "effect/Layer";
 import * as TestClock from "effect/testing/TestClock";
 import { ChildProcessSpawner } from "effect/process";
 
+import { ServerSettingsService } from "../serverSettings.ts";
 import * as GitHubCli from "../sourceControl/GitHubCli.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as GitHubPullRequestProvider from "./GitHubPullRequestProvider.ts";
@@ -866,5 +867,237 @@ describe("GitHubPullRequestProvider viewed files", () => {
         path: "src/first.ts",
       });
     }).pipe(Effect.provide(layer)),
+  );
+});
+
+describe("GitHubPullRequestProvider removeAgentCreditsOnMerge", () => {
+  const stripCreditsLayer = Layer.mergeAll(
+    layer,
+    ServerSettingsService.layerTest({ removeAgentCreditsOnMerge: true }),
+  );
+
+  const mergeCreditsResponse = (
+    commits: ReadonlyArray<{ messageHeadline: string; messageBody: string }>,
+    overrides?: {
+      readonly squashMergeCommitMessage?: string;
+      readonly hasNextPage?: boolean;
+      readonly endCursor?: string | null;
+      readonly headRefOid?: string;
+    },
+  ) =>
+    JSON.stringify({
+      data: {
+        repository: {
+          squashMergeCommitTitle: "PR_TITLE",
+          squashMergeCommitMessage: overrides?.squashMergeCommitMessage ?? "COMMIT_MESSAGES",
+          mergeCommitTitle: "MERGE_MESSAGE",
+          mergeCommitMessage: "PR_TITLE",
+          pullRequest: {
+            number: 12,
+            title: "Ship feature",
+            body: "Summary\n\nCo-Authored-By: Claude <noreply@anthropic.com>",
+            headRefName: "feat/ship",
+            headRefOid: overrides?.headRefOid ?? "1111111111111111111111111111111111111111",
+            commits: {
+              nodes: commits.map((commit) => ({ commit })),
+              pageInfo: {
+                hasNextPage: overrides?.hasNextPage ?? false,
+                endCursor: overrides?.endCursor ?? null,
+              },
+            },
+          },
+        },
+      },
+    });
+
+  it.effect(
+    "strips AI co-author trailers on multi-commit squash, lifts human co-authors to the bottom, and pins headRefOid",
+    () =>
+      Effect.gen(function* () {
+        mockExecute
+          .mockReturnValueOnce(
+            Effect.succeed(
+              processOutput(
+                mergeCreditsResponse([
+                  {
+                    messageHeadline: "Add endpoint",
+                    messageBody: "Details here\n\nCo-Authored-By: Alice <alice@example.com>",
+                  },
+                  {
+                    messageHeadline: "Polish tests",
+                    messageBody: "Co-Authored-By: Claude Opus 4 <noreply@anthropic.com>",
+                  },
+                ]),
+              ),
+            ),
+          )
+          .mockReturnValueOnce(Effect.succeed(processOutput("")));
+
+        const provider = yield* GitHubPullRequestProvider.make();
+        yield* provider.runAction({
+          ...repository,
+          number: 12,
+          action: "merge",
+          mergeMethod: "squash",
+        });
+
+        assert.equal(calls().length, 2);
+        const mergeCall = calls()[1];
+        assert.deepStrictEqual(mergeCall?.args, [
+          "pr",
+          "merge",
+          "12",
+          "--repo",
+          "octocat/example-app",
+          "--squash",
+          "--match-head-commit",
+          "1111111111111111111111111111111111111111",
+          "--subject",
+          "Ship feature (#12)",
+          "--body-file",
+          "-",
+        ]);
+        // Alice's co-author trailer must sit at the end of the squash message, after the second commit.
+        assert.strictEqual(
+          mergeCall?.stdin,
+          "* Add endpoint\n\nDetails here\n\n* Polish tests\n\nCo-Authored-By: Alice <alice@example.com>",
+        );
+      }).pipe(Effect.provide(stripCreditsLayer)),
+  );
+
+  it.effect(
+    "strips PR_BODY AI trailers on large PRs without paginating past the first commit page",
+    () =>
+      Effect.gen(function* () {
+        mockExecute
+          .mockReturnValueOnce(
+            Effect.succeed(
+              processOutput(
+                mergeCreditsResponse([{ messageHeadline: "Commit 1", messageBody: "" }], {
+                  squashMergeCommitMessage: "PR_BODY",
+                  hasNextPage: true,
+                  endCursor: "cursor-page-2",
+                }),
+              ),
+            ),
+          )
+          .mockReturnValueOnce(Effect.succeed(processOutput("")));
+
+        const provider = yield* GitHubPullRequestProvider.make();
+        yield* provider.runAction({
+          ...repository,
+          number: 12,
+          action: "merge",
+          mergeMethod: "squash",
+        });
+
+        assert.equal(calls().length, 2);
+        assert.strictEqual(calls()[1]?.stdin, "Summary");
+      }).pipe(Effect.provide(stripCreditsLayer)),
+  );
+
+  it.effect("uses plain gh pr merge when commits contain no AI co-author trailers", () =>
+    Effect.gen(function* () {
+      mockExecute
+        .mockReturnValueOnce(
+          Effect.succeed(
+            processOutput(
+              mergeCreditsResponse([
+                {
+                  messageHeadline: "Add endpoint",
+                  messageBody: "Co-Authored-By: Alice <alice@example.com>",
+                },
+              ]),
+            ),
+          ),
+        )
+        .mockReturnValueOnce(Effect.succeed(processOutput("")));
+
+      const provider = yield* GitHubPullRequestProvider.make();
+      yield* provider.runAction({
+        ...repository,
+        number: 12,
+        action: "merge",
+        mergeMethod: "squash",
+      });
+
+      assert.deepStrictEqual(calls()[1]?.args, [
+        "pr",
+        "merge",
+        "12",
+        "--repo",
+        "octocat/example-app",
+        "--squash",
+      ]);
+      assert.equal(calls()[1]?.stdin, undefined);
+    }).pipe(Effect.provide(stripCreditsLayer)),
+  );
+
+  it.effect(
+    "prepares stripped message before the auto-merge readiness check and skips rebase merges",
+    () =>
+      Effect.gen(function* () {
+        mockExecute
+          .mockReturnValueOnce(
+            Effect.succeed(
+              processOutput(
+                mergeCreditsResponse([
+                  {
+                    messageHeadline: "Fix",
+                    messageBody: "Co-Authored-By: Codex <codex@openai.com>",
+                  },
+                ]),
+              ),
+            ),
+          )
+          .mockReturnValueOnce(
+            Effect.succeed(
+              processOutput(
+                JSON.stringify({
+                  data: {
+                    repository: {
+                      pullRequest: { mergeStateStatus: "CLEAN", isMergeQueueEnabled: false },
+                    },
+                  },
+                }),
+              ),
+            ),
+          );
+
+        const provider = yield* GitHubPullRequestProvider.make();
+        const error = yield* provider
+          .runAction({
+            ...repository,
+            number: 12,
+            action: "enable-auto-merge",
+            mergeMethod: "squash",
+          })
+          .pipe(Effect.flip);
+
+        assert.equal(error._tag, "PullRequestProviderError");
+        // Both GraphQL queries ran (credits first, readiness second), and gh pr merge was never invoked.
+        assert.equal(calls().length, 2);
+        assert.include(calls()[0]?.stdin ?? "", "squashMergeCommitTitle");
+        assert.include(calls()[1]?.stdin ?? "", "mergeStateStatus");
+
+        mockExecute.mockReset();
+        mockExecute.mockReturnValueOnce(Effect.succeed(processOutput("")));
+        yield* provider.runAction({
+          ...repository,
+          number: 12,
+          action: "merge",
+          mergeMethod: "rebase",
+        });
+        // Rebase skips GraphQL message rewriting completely.
+        assert.equal(calls().length, 1);
+        assert.deepStrictEqual(calls()[0]?.args, [
+          "pr",
+          "merge",
+          "12",
+          "--repo",
+          "octocat/example-app",
+          "--rebase",
+        ]);
+      }).pipe(Effect.provide(stripCreditsLayer)),
   );
 });

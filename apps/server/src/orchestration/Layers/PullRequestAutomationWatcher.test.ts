@@ -53,6 +53,7 @@ import {
   ThreadActionGate,
   type ThreadActionGateShape,
 } from "../../moves/ThreadActionGate.ts";
+import { ServerSettingsService } from "../../serverSettings.ts";
 import { makePullRequestAutomationWatcherLive } from "./PullRequestAutomationWatcher.ts";
 
 const NOW_ISO = "2026-05-04T10:00:00.000Z";
@@ -476,6 +477,7 @@ describe("PullRequestAutomationWatcher", () => {
     readonly onEventHeard?: () => void;
     /** The gate the watcher shares with moves; its own when absent. */
     readonly gate?: ThreadActionGateShape;
+    readonly settings?: Parameters<typeof ServerSettingsService.layerTest>[0];
   }) {
     let script = input.script;
     let threads = input.threads;
@@ -618,6 +620,7 @@ describe("PullRequestAutomationWatcher", () => {
       ),
       Layer.provideMerge(Layer.succeed(PullRequestService, pullRequestService)),
       Layer.provideMerge(Layer.succeed(ThreadActionGate, input.gate ?? makeThreadActionGate())),
+      Layer.provideMerge(ServerSettingsService.layerTest(input.settings)),
     );
     runtime = ManagedRuntime.make(layer);
     const watcher = await runtime.runPromise(Effect.service(PullRequestAutomationWatcher));
@@ -2127,6 +2130,76 @@ describe("PullRequestAutomationWatcher", () => {
       } finally {
         await stop();
       }
+    });
+  });
+
+  describe("server auto-fix defaults", () => {
+    it("respects pullRequestAutoFixMaxRounds when capping fix rounds", async () => {
+      const { dispatched, setScript, sweep } = await createHarness({
+        threads: [thread()],
+        settings: { pullRequestAutoFixMaxRounds: 1 },
+        script: {
+          remote: OPEN_PULL_REQUEST,
+          detail: detail([]),
+          activity: activity(),
+        },
+      });
+
+      await sweep();
+      for (let index = 1; index <= 3; index += 1) {
+        setScript({
+          remote: OPEN_PULL_REQUEST,
+          detail: detail([]),
+          activity: activity(
+            Array.from({ length: index }, (_unused, position) =>
+              reviewerComment(`c${position + 1}`, `Remark ${position + 1}`),
+            ),
+          ),
+        });
+        await sweep();
+      }
+      expect(dispatched).toHaveLength(1);
+    });
+
+    it("ignores reviewer comments in checks mode and advances comment watermarks while deferred", async () => {
+      const { dispatched, setScript, setThreads, sweep } = await createHarness({
+        threads: [thread()],
+        settings: { pullRequestAutoFixDefault: "checks" },
+        script: {
+          remote: OPEN_PULL_REQUEST,
+          detail: detail([PASSING_CHECK]),
+          activity: activity(),
+        },
+      });
+
+      // Baseline sweep
+      await sweep();
+
+      // Reviewer comment arrives while a turn is running (deferred path) — must NOT trigger
+      setThreads([thread({ latestTurn: RUNNING_TURN })]);
+      setScript({
+        remote: OPEN_PULL_REQUEST,
+        detail: detail([PASSING_CHECK]),
+        activity: activity([reviewerComment("c-ignored", "Please rename this helper")]),
+      });
+      await sweep();
+      expect(dispatched).toEqual([]);
+
+      // Turn finishes, same comment is still present — still ignored in checks mode
+      setThreads([thread()]);
+      await sweep();
+      expect(dispatched).toEqual([]);
+
+      // A failing check DOES trigger in checks mode, without replaying the comment
+      setScript({
+        remote: OPEN_PULL_REQUEST,
+        detail: detail([FAILING_CHECK]),
+        activity: activity([reviewerComment("c-ignored", "Please rename this helper")]),
+      });
+      await sweep();
+      expect(dispatched).toHaveLength(1);
+      expect(dispatched[0]?.message.text).toContain("typecheck");
+      expect(dispatched[0]?.message.text).not.toContain("Please rename this helper");
     });
   });
 });

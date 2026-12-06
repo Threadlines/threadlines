@@ -3696,7 +3696,11 @@ const make = Effect.gen(function* () {
     readonly oldBranch: string;
     readonly generatedBranch: string;
   }) {
-    const targetBranch = buildWorkBranchName(input.generatedBranch);
+    const branchPrefix = yield* serverSettingsService.readStored.pipe(
+      Effect.map((settings) => settings.sourceControlBranchPrefix),
+      Effect.catch(() => Effect.succeed("")),
+    );
+    const targetBranch = buildWorkBranchName(input.generatedBranch, branchPrefix);
     if (targetBranch === input.oldBranch) return;
 
     const renamed = yield* gitWorkflow.renameBranch({
@@ -3735,6 +3739,9 @@ const make = Effect.gen(function* () {
     const attachments = input.attachments ?? [];
     yield* Effect.gen(function* () {
       const settings = yield* serverSettingsService.getSettings;
+      if (!settings.sourceControlAutoNameWorktreeBranches) {
+        return;
+      }
       // Branch names are source control text, so they follow the dedicated
       // writer model when one is set.
       const modelSelection = resolveSourceControlWriterModelSelection(settings);
@@ -4000,7 +4007,12 @@ const make = Effect.gen(function* () {
 
       // A worktree another thread lent is that thread's to name
       // (ThreadWorktreeOrigin): a guest's first message never renames it.
+      const autoNameWorktreeBranches = yield* serverSettingsService.readStored.pipe(
+        Effect.map((settings) => settings.sourceControlAutoNameWorktreeBranches),
+        Effect.catch(() => Effect.succeed(true)),
+      );
       const shouldRenameBranch =
+        autoNameWorktreeBranches &&
         (thread.worktreeOrigin ?? null) === null &&
         thread.branch !== null &&
         thread.worktreePath !== null &&

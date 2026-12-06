@@ -28,13 +28,18 @@ import type {
   NewWorktreeBaseFrom,
   ProjectNotesMode,
   ProviderInteractionMode,
+  PullRequestAutoFixDefaultMode,
   PushAlertKinds,
   ServerSettings,
   ServerSettingsPatch,
+  SourceControlCloneProtocol,
+  SourceControlDefaultBranchPushPolicy,
+  SourceControlDefaultCommitAction,
   SourceControlWritingStyleMode,
   ThreadEnvMode,
   ThemeMotion,
   TimestampFormat,
+  WorktreeSubmodulesMode,
 } from "@threadlines/contracts";
 import * as Duration from "effect/Duration";
 
@@ -162,7 +167,7 @@ export type EditControl =
        */
       readonly kind: "model";
       /** Which model setting this is: writing and its backup must stay on different providers. */
-      readonly role: "newThreads" | "writing" | "backupWriting" | "sourceControl";
+      readonly role: "newThreads" | "writing" | "backupWriting" | "sourceControl" | "review";
       /** The row's way to pick no model, which `NO_MODEL` asks for. Absent: it always has one. */
       readonly noneLabel?: string;
     };
@@ -392,6 +397,48 @@ export const SOURCE_CONTROL_WRITING_STYLE_LABELS: Readonly<
   repo_conventions: "Repository conventions",
   conventional_commits: "Conventional Commits",
   custom: "Custom instructions",
+};
+
+/** "Preferred remote protocol", as its menu words each choice. */
+export const SOURCE_CONTROL_REMOTE_PROTOCOL_LABELS: Readonly<
+  Record<SourceControlCloneProtocol, string>
+> = {
+  auto: "Match host CLI",
+  ssh: "SSH",
+  https: "HTTPS",
+};
+
+/** "Default commit action", as its menu words each choice. */
+export const SOURCE_CONTROL_DEFAULT_COMMIT_ACTION_LABELS: Readonly<
+  Record<SourceControlDefaultCommitAction, string>
+> = {
+  commit_push: "Commit & push",
+  commit: "Commit only",
+};
+
+/** "Pushes to the default branch", as its menu words each choice. */
+export const SOURCE_CONTROL_DEFAULT_BRANCH_PUSH_POLICY_LABELS: Readonly<
+  Record<SourceControlDefaultBranchPushPolicy, string>
+> = {
+  ask: "Ask first",
+  feature_branch: "Always create a feature branch",
+  allow: "Allow",
+};
+
+/** "Worktree submodules", as its menu words each choice. */
+export const WORKTREE_SUBMODULES_LABELS: Readonly<Record<WorktreeSubmodulesMode, string>> = {
+  none: "None",
+  "top-level": "Top-level",
+  recursive: "Recursive",
+};
+
+/** "PR auto-fix default", as its menu words each choice. */
+export const PULL_REQUEST_AUTO_FIX_DEFAULT_LABELS: Readonly<
+  Record<PullRequestAutoFixDefaultMode, string>
+> = {
+  off: "Off",
+  checks: "Failing checks only",
+  checks_and_comments: "Checks and review comments",
 };
 
 /** "Agents bringing in other agents", as its menu words each choice. */
@@ -855,7 +902,14 @@ const SECTIONS = [
     kind: "section",
     parent: "settings.sourceControl",
     title: "Version control",
-    about: "Git on this computer, and how often it fetches.",
+    about: "Git on this computer, background fetching, pruning, and remote protocol defaults.",
+  },
+  {
+    id: "sourceControl.commitsAndBranches",
+    kind: "section",
+    parent: "settings.sourceControl",
+    title: "Commits and branches",
+    about: "Default commit button, default-branch pushes, branch naming, and worktree submodules.",
   },
   {
     id: "sourceControl.providers",
@@ -864,6 +918,14 @@ const SECTIONS = [
     title: "Source control providers",
     about: "Sign-ins for the sites that host your code, like GitHub.",
     keywords: ["github", "gitlab", "sign in"],
+  },
+  {
+    id: "sourceControl.reviewsAndPullRequests",
+    kind: "section",
+    parent: "settings.sourceControl",
+    title: "Reviews and pull requests",
+    about: "Default code reviewer, pull request auto-fix defaults, and GitHub merge trailers.",
+    keywords: ["code review", "pull request", "auto-fix", "co-author"],
   },
   {
     id: "sourceControl.textGeneration",
@@ -1904,12 +1966,21 @@ const ROWS = [
   },
   // Source Control › Version control
   {
+    id: "sourceControl.gitBinaryPath",
+    kind: "row",
+    parent: "sourceControl.versionControl",
+    title: "Git binary path",
+    about: "Optional path to a custom git executable. Leave blank to use git from PATH.",
+    keywords: ["git", "binary", "executable", "path", "signing", "identity"],
+    widensAgents: true,
+  },
+  {
     id: "sourceControl.fetchInterval",
     kind: "row",
     parent: "sourceControl.versionControl",
     title: "Fetch interval",
     about:
-      "How often Git checks remote branches in the background. 0 seconds leaves it to the Git actions you run.",
+      "How often Git checks remote branches in the background. Off leaves fetching to the Git actions you run.",
     keywords: ["git fetch", "background", "remote branches"],
     value: { kind: "count", read: (settings) => fetchIntervalSeconds(settings), unit: "seconds" },
     edit: {
@@ -1919,6 +1990,139 @@ const ROWS = [
       read: (settings) => fetchIntervalSeconds(settings),
       patch: (value) => ({ automaticGitFetchInterval: Duration.seconds(value as number) }),
     },
+  },
+  {
+    id: "sourceControl.fetchPrune",
+    kind: "row",
+    parent: "sourceControl.versionControl",
+    title: "Prune deleted remote branches",
+    about: "Remove local remote-tracking refs when remote branches are deleted during fetch.",
+    keywords: ["git fetch", "prune", "stale branches", "remote"],
+    ...editableServerSwitch("gitFetchPrune"),
+  },
+  {
+    id: "sourceControl.remoteProtocol",
+    kind: "row",
+    parent: "sourceControl.versionControl",
+    title: "Preferred remote protocol",
+    about:
+      "Choose SSH or HTTPS when cloning or publishing repositories, or match your host CLI setting.",
+    keywords: ["clone", "publish", "ssh", "https", "remote"],
+    ...editableServerChoice("sourceControlRemoteProtocol", SOURCE_CONTROL_REMOTE_PROTOCOL_LABELS),
+  },
+  // Source Control › Commits and branches
+  {
+    id: "sourceControl.defaultCommitAction",
+    kind: "row",
+    parent: "sourceControl.commitsAndBranches",
+    title: "Default commit action",
+    about: "Whether the main button in the Source tab commits and pushes or commits locally only.",
+    keywords: ["commit", "push", "primary button", "source tab"],
+    ...editableServerChoice(
+      "sourceControlDefaultCommitAction",
+      SOURCE_CONTROL_DEFAULT_COMMIT_ACTION_LABELS,
+    ),
+  },
+  {
+    id: "sourceControl.defaultBranchPushPolicy",
+    kind: "row",
+    parent: "sourceControl.commitsAndBranches",
+    title: "Pushes to the default branch",
+    about:
+      "Whether pushing or committing and pushing on the default branch asks first, creates a feature branch automatically, or pushes directly.",
+    keywords: ["main", "master", "default branch", "feature branch", "push"],
+    value: {
+      kind: "choice",
+      read: (settings) => settings.sourceControlDefaultBranchPushPolicy,
+      options: SOURCE_CONTROL_DEFAULT_BRANCH_PUSH_POLICY_LABELS,
+    },
+    widensAgents: true,
+  },
+  {
+    id: "sourceControl.branchPrefix",
+    kind: "row",
+    parent: "sourceControl.commitsAndBranches",
+    title: "Branch prefix",
+    about:
+      "Optional prefix prepended to generated worktree and feature branch names, such as will/.",
+    keywords: ["branch", "prefix", "naming", "worktree"],
+  },
+  {
+    id: "sourceControl.autoNameWorktreeBranches",
+    kind: "row",
+    parent: "sourceControl.commitsAndBranches",
+    title: "Auto-name worktree branches",
+    about:
+      "Rename a new worktree's temporary branch automatically based on your first message in the thread.",
+    keywords: ["worktree", "branch name", "rename", "auto"],
+    ...editableServerSwitch("sourceControlAutoNameWorktreeBranches"),
+  },
+  {
+    id: "sourceControl.worktreeSubmodules",
+    kind: "row",
+    parent: "sourceControl.commitsAndBranches",
+    title: "Worktree submodules",
+    about: "Initialize Git submodules automatically when creating a new worktree.",
+    keywords: ["submodules", "worktree", "gitmodules", "recursive"],
+    value: {
+      kind: "choice",
+      read: (settings) => settings.worktreeSubmodules,
+      options: WORKTREE_SUBMODULES_LABELS,
+    },
+  },
+  // Source Control › Reviews and pull requests
+  {
+    id: "sourceControl.reviewModel",
+    kind: "row",
+    parent: "sourceControl.reviewsAndPullRequests",
+    title: "Default code review agent",
+    about:
+      "Provider and model used when starting a code review from the Source tab. Ask each time opens the reviewer picker.",
+    keywords: ["code review", "reviewer", "model", "provider"],
+    ...editableServerModel("sourceControlReviewModelSelection", {
+      role: "review",
+      noneLabel: "Ask each time",
+    }),
+  },
+  {
+    id: "sourceControl.pullRequestAutoFixDefault",
+    kind: "row",
+    parent: "sourceControl.reviewsAndPullRequests",
+    title: "PR auto-fix default",
+    about:
+      "Automatically turns on PR auto-fix for GitHub pull requests created in Threadlines, and chooses whether auto-fix responds to failing checks only or also review comments.",
+    keywords: ["pull request", "auto-fix", "checks", "ci", "comments"],
+    value: {
+      kind: "choice",
+      read: (settings) => settings.pullRequestAutoFixDefault,
+      options: PULL_REQUEST_AUTO_FIX_DEFAULT_LABELS,
+    },
+    widensAgents: true,
+  },
+  {
+    id: "sourceControl.pullRequestAutoFixMaxRounds",
+    kind: "row",
+    parent: "sourceControl.reviewsAndPullRequests",
+    title: "Max auto-fix rounds",
+    about:
+      "Maximum autonomous fix turns Threadlines starts for one pull request before standing down.",
+    keywords: ["pull request", "auto-fix", "rounds", "limit", "retries"],
+    value: {
+      kind: "count",
+      read: (settings) => settings.pullRequestAutoFixMaxRounds,
+      unit: "rounds",
+    },
+    widensAgents: true,
+  },
+  {
+    id: "sourceControl.removeAgentCreditsOnMerge",
+    kind: "row",
+    parent: "sourceControl.reviewsAndPullRequests",
+    title: "Strip AI co-author trailers on merge",
+    about:
+      "Remove recognized AI Co-Authored-By trailers from GitHub merge and squash commits while keeping human co-authors.",
+    keywords: ["co-authored-by", "attribution", "merge", "squash", "github", "trailers"],
+    ...editableServerSwitch("removeAgentCreditsOnMerge"),
   },
   // Source Control › Text generation
   {

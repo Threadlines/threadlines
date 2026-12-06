@@ -3,17 +3,20 @@ import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import { ChildProcessSpawner } from "effect/process";
 
 import {
   GitCommandError,
+  type SourceControlCloneProtocol,
   type SourceControlProviderError,
   SourceControlRepositoryError,
 } from "@threadlines/contracts";
 
 import { ServerConfig } from "../config.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import type * as SourceControlProvider from "./SourceControlProvider.ts";
 import * as SourceControlProviderRegistry from "./SourceControlProviderRegistry.ts";
@@ -63,12 +66,41 @@ function processOutput(): GitVcsDriver.ExecuteGitResult {
 function makeLayer(input: {
   readonly provider?: SourceControlProvider.SourceControlProviderShape;
   readonly git?: Partial<GitVcsDriver.GitVcsDriverShape>;
+  readonly configuredProtocol?: SourceControlCloneProtocol;
+  readonly discoveredPreferredProtocol?: "ssh" | "https" | null;
 }) {
   return SourceControlRepositoryService.layer.pipe(
     Layer.provide(
       Layer.mock(SourceControlProviderRegistry.SourceControlProviderRegistry)({
         get: () => Effect.succeed(input.provider ?? makeProvider()),
+        discover: Effect.succeed([
+          {
+            kind: "github" as const,
+            label: "GitHub",
+            executable: "gh",
+            status: "available" as const,
+            version: Option.some("2.98.0"),
+            installHint: "",
+            detail: Option.none(),
+            auth: {
+              status: "authenticated" as const,
+              account: Option.some("octocat"),
+              host: Option.some("github.com"),
+              detail: Option.none(),
+              ...(input.discoveredPreferredProtocol
+                ? { preferredProtocol: input.discoveredPreferredProtocol }
+                : {}),
+            },
+          },
+        ]),
       }),
+    ),
+    Layer.provide(
+      ServerSettingsService.layerTest(
+        input.configuredProtocol
+          ? { sourceControlRemoteProtocol: input.configuredProtocol }
+          : undefined,
+      ),
     ),
     Layer.provide(
       Layer.mock(GitVcsDriver.GitVcsDriver)({
@@ -472,3 +504,67 @@ it.effect("publish succeeds with status remote_added when the local repo has no 
     ),
   );
 });
+
+it.effect(
+  "honors sourceControlRemoteProtocol and falls back to the host CLI preference in auto mode",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const parent = yield* fs.makeTempDirectoryScoped({
+        prefix: "t3-source-control-proto-parent-",
+      });
+
+      const httpsConfigured = yield* Effect.gen(function* () {
+        const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+        return yield* service.cloneRepository({
+          provider: "github",
+          repository: "octocat/t3code",
+          destinationPath: path.join(parent, "https-configured"),
+        });
+      }).pipe(
+        Effect.provide(
+          makeLayer({
+            configuredProtocol: "https",
+            discoveredPreferredProtocol: "ssh",
+          }),
+        ),
+      );
+      assert.equal(httpsConfigured.remoteUrl, CLONE_URLS.url);
+
+      const autoFromCli = yield* Effect.gen(function* () {
+        const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+        return yield* service.cloneRepository({
+          provider: "github",
+          repository: "octocat/t3code",
+          destinationPath: path.join(parent, "auto-from-cli"),
+        });
+      }).pipe(
+        Effect.provide(
+          makeLayer({
+            configuredProtocol: "auto",
+            discoveredPreferredProtocol: "https",
+          }),
+        ),
+      );
+      assert.equal(autoFromCli.remoteUrl, CLONE_URLS.url);
+
+      const explicitOverridesSetting = yield* Effect.gen(function* () {
+        const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+        return yield* service.cloneRepository({
+          provider: "github",
+          repository: "octocat/t3code",
+          destinationPath: path.join(parent, "explicit-ssh"),
+          protocol: "ssh",
+        });
+      }).pipe(
+        Effect.provide(
+          makeLayer({
+            configuredProtocol: "https",
+            discoveredPreferredProtocol: "https",
+          }),
+        ),
+      );
+      assert.equal(explicitOverridesSetting.remoteUrl, CLONE_URLS.sshUrl);
+    }).pipe(Effect.provide(NodeServices.layer)),
+);

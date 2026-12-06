@@ -2055,6 +2055,27 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
     }),
   );
 
+  it.effect("featureBranch applies configured sourceControlBranchPrefix", () =>
+    Effect.gen(function* () {
+      const repoDir = yield* makeTempDir("threadlines-git-manager-");
+      yield* initRepo(repoDir);
+      fs.writeFileSync(path.join(repoDir, "README.md"), "hello\nprefixed-feature\n");
+
+      const { manager } = yield* makeManager({
+        settings: { sourceControlBranchPrefix: "will/" },
+      });
+      const result = yield* runStackedAction(manager, {
+        cwd: repoDir,
+        action: "commit",
+        featureBranch: true,
+        commitMessage: "feat: custom summary line",
+      });
+
+      expect(result.branch.status).toBe("created");
+      expect(result.branch.name).toBe("will/feat-custom-summary-line");
+    }),
+  );
+
   it.effect("skips commit when there are no uncommitted changes", () =>
     Effect.gen(function* () {
       const repoDir = yield* makeTempDir("threadlines-git-manager-");
@@ -3323,6 +3344,51 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
         projectCwd: repoDir,
         worktreePath: result.worktreePath as string,
       });
+    }),
+  );
+
+  it.effect("does not copy .worktreeinclude secrets into PR worktrees", () =>
+    Effect.gen(function* () {
+      const repoDir = yield* makeTempDir("threadlines-git-manager-");
+      yield* initRepo(repoDir);
+      fs.writeFileSync(path.join(repoDir, ".gitignore"), ".env\n");
+      fs.writeFileSync(path.join(repoDir, ".worktreeinclude"), ".env\n");
+      yield* runGit(repoDir, ["add", ".gitignore", ".worktreeinclude"]);
+      yield* runGit(repoDir, ["commit", "-m", "Add worktreeinclude"]);
+      fs.writeFileSync(path.join(repoDir, ".env"), "SECRET_TOKEN=keep-out\n");
+
+      const remoteDir = yield* createBareRemote();
+      yield* runGit(repoDir, ["remote", "add", "origin", remoteDir]);
+      yield* runGit(repoDir, ["push", "-u", "origin", "main"]);
+      yield* runGit(repoDir, ["checkout", "-b", "feature/untrusted-pr"]);
+      fs.writeFileSync(path.join(repoDir, "pr.txt"), "pr change\n");
+      yield* runGit(repoDir, ["add", "pr.txt"]);
+      yield* runGit(repoDir, ["commit", "-m", "Untrusted PR"]);
+      yield* runGit(repoDir, ["push", "-u", "origin", "feature/untrusted-pr"]);
+      yield* runGit(repoDir, ["push", "origin", "HEAD:refs/pull/188/head"]);
+      yield* runGit(repoDir, ["checkout", "main"]);
+
+      const { manager } = yield* makeManager({
+        ghScenario: {
+          pullRequest: {
+            number: 188,
+            title: "Untrusted PR",
+            url: "https://github.com/pingdotgg/codething-mvp/pull/188",
+            baseRefName: "main",
+            headRefName: "feature/untrusted-pr",
+            state: "open",
+          },
+        },
+      });
+
+      const result = yield* preparePullRequestThread(manager, {
+        cwd: repoDir,
+        reference: "188",
+        mode: "worktree",
+      });
+
+      expect(result.worktreePath).not.toBeNull();
+      expect(fs.existsSync(path.join(result.worktreePath!, ".env"))).toBe(false);
     }),
   );
 

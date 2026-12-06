@@ -1015,7 +1015,8 @@ export const makeServerLayer = Layer.unwrap(
       Layer.provideMerge(HttpServerLive),
       Layer.provide(ObservabilityLive),
       Layer.provideMerge(FetchHttpClient.layer),
-      Layer.provideMerge(VcsProcess.layer),
+      Layer.provideMerge(VcsProcess.layer.pipe(Layer.provide(ServerSettingsLive))),
+      Layer.provideMerge(ServerSettingsLive),
       Layer.provideMerge(PlatformServicesLive),
     );
   }),

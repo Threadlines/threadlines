@@ -1,31 +1,57 @@
 import { ChevronRightIcon, GitPullRequestIcon, RefreshCwIcon } from "lucide-react";
+import { useLocation } from "@tanstack/react-router";
 import * as Duration from "effect/Duration";
 import * as Option from "effect/Option";
 import { Fragment, type ReactNode, useState } from "react";
 import {
+  PULL_REQUEST_AUTO_FIX_DEFAULT_LABELS,
+  SOURCE_CONTROL_DEFAULT_BRANCH_PUSH_POLICY_LABELS,
+  SOURCE_CONTROL_DEFAULT_COMMIT_ACTION_LABELS,
+  SOURCE_CONTROL_REMOTE_PROTOCOL_LABELS,
   SOURCE_CONTROL_WRITING_STYLE_LABELS,
+  WORKTREE_SUBMODULES_LABELS,
   type SettingsPlaceId,
 } from "@threadlines/shared/appPlaces";
-import type {
-  EnvironmentId,
-  SourceControlProviderKind,
-  SourceControlDiscoveryResult,
-  SourceControlProviderAuth,
-  SourceControlProviderDiscoveryItem,
-  VcsDriverKind,
-  VcsDiscoveryItem,
+import {
+  buildWorkBranchName,
+  normalizeBranchPrefix,
+  validateCustomGitBinaryPath,
+} from "@threadlines/shared/git";
+import { createModelSelection } from "@threadlines/shared/model";
+import {
+  ProviderInstanceId,
+  type EnvironmentId,
+  type GitDiscoveryDetails,
+  type ModelSelection,
+  type PullRequestAutoFixDefaultMode,
+  type SourceControlCloneProtocol,
+  type SourceControlDefaultBranchPushPolicy,
+  type SourceControlDefaultCommitAction,
+  type SourceControlProviderKind,
+  type SourceControlDiscoveryResult,
+  type SourceControlProviderAuth,
+  type SourceControlProviderDiscoveryItem,
+  type VcsDriverKind,
+  type VcsDiscoveryItem,
+  type WorktreeSubmodulesMode,
 } from "@threadlines/contracts";
 import {
+  DEFAULT_PULL_REQUEST_AUTO_FIX_MAX_ROUNDS,
   DEFAULT_UNIFIED_SETTINGS,
+  PULL_REQUEST_AUTO_FIX_MAX_ROUNDS_MAX,
+  PULL_REQUEST_AUTO_FIX_MAX_ROUNDS_MIN,
   type SourceControlWritingStyleMode,
 } from "@threadlines/contracts/settings";
 
+import { placeIdFromArrivalHash } from "../../appPlaceLinks";
 import { usePrimaryEnvironmentId } from "../../environments/primary/context";
-import { useSettings, useUpdateSettings } from "../../hooks/useSettings";
+import { updateSettingsAndPersist, useSettings, useUpdateSettings } from "../../hooks/useSettings";
 import {
   resolveAppModelSelectionState,
   resolveSourceControlWriterModelSelectionState,
 } from "../../modelSelection";
+import { canRunOnComputer } from "../../newThreadDefaults";
+import { deriveDisplayProviderInstanceEntries } from "../../providerInstances";
 import { useServerProviders } from "../../rpc/serverState";
 import { cn } from "../../lib/utils";
 import {
@@ -34,6 +60,7 @@ import {
   useSourceControlSetup,
 } from "../../lib/sourceControlDiscoveryState";
 import { Button } from "../ui/button";
+import { DraftInput } from "../ui/draft-input";
 import {
   Empty,
   EmptyContent,
@@ -55,6 +82,7 @@ import { Switch } from "../ui/switch";
 import { DraftTextarea } from "../ui/draft-textarea";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import {
+  ModelSelectionControl,
   TextGenerationModelControl,
   textGenerationInstanceEntries,
 } from "./TextGenerationModelControl";
@@ -105,6 +133,53 @@ const VCS_ICONS: Partial<Record<VcsDriverKind, Icon>> = {
 
 const SOURCE_CONTROL_SKELETON_ROWS = ["primary", "secondary"] as const;
 const GIT_FETCH_INTERVAL_STEP_SECONDS = 5;
+
+const FETCH_INTERVAL_PRESETS = [
+  { value: "0", seconds: 0, label: "Off" },
+  { value: "60", seconds: 60, label: "1 minute" },
+  { value: "120", seconds: 120, label: "2 minutes" },
+  { value: "300", seconds: 300, label: "5 minutes" },
+  { value: "900", seconds: 900, label: "15 minutes" },
+] as const;
+
+type FetchIntervalSelectValue = (typeof FETCH_INTERVAL_PRESETS)[number]["value"] | "custom";
+
+function fetchIntervalPresetForSeconds(seconds: number): FetchIntervalSelectValue {
+  const match = FETCH_INTERVAL_PRESETS.find((preset) => preset.seconds === seconds);
+  return match ? match.value : "custom";
+}
+
+function fetchIntervalSelectLabel(value: FetchIntervalSelectValue): string {
+  const match = FETCH_INTERVAL_PRESETS.find((preset) => preset.value === value);
+  return match ? match.label : "Custom";
+}
+
+function clampAutoFixMaxRounds(value: number | null): number {
+  if (value === null || !Number.isFinite(value)) {
+    return DEFAULT_PULL_REQUEST_AUTO_FIX_MAX_ROUNDS;
+  }
+  return Math.min(
+    PULL_REQUEST_AUTO_FIX_MAX_ROUNDS_MAX,
+    Math.max(PULL_REQUEST_AUTO_FIX_MAX_ROUNDS_MIN, Math.round(value)),
+  );
+}
+
+function formatGitSigningStatus(details: GitDiscoveryDetails): string {
+  if (!details.commitSigning) {
+    return "Off";
+  }
+  const format = details.signingFormat?.toLowerCase();
+  const label =
+    format === "ssh" ? "SSH signing" : format === "x509" ? "X.509 signing" : "GPG signing";
+  return details.signingKeyConfigured ? `${label} (key configured)` : label;
+}
+
+function formatGitIdentity(details: GitDiscoveryDetails): string {
+  if (details.userName && details.userEmail) {
+    return `${details.userName} <${details.userEmail}>`;
+  }
+  return details.userName ?? details.userEmail ?? "Not configured";
+}
 
 function durationToSeconds(duration: Duration.Duration): number {
   return Math.round(Duration.toMillis(duration) / 1_000);
@@ -347,7 +422,7 @@ function DiscoveryItemRow({
 
 /**
  * How often Git checks remote branches in the background (Settings › Source
- * Control › Version control), a row of its own under the Git it applies to.
+ * Control › Version control), with presets plus a custom seconds fallback.
  */
 export function FetchIntervalRow() {
   const automaticGitFetchInterval = useSettings((settings) => settings.automaticGitFetchInterval);
@@ -356,6 +431,10 @@ export function FetchIntervalRow() {
   const defaultAutomaticGitFetchIntervalSeconds = durationToSeconds(
     DEFAULT_UNIFIED_SETTINGS.automaticGitFetchInterval,
   );
+  const presetValue = fetchIntervalPresetForSeconds(automaticGitFetchIntervalSeconds);
+  const [customSelected, setCustomSelected] = useState(presetValue === "custom");
+  const effectiveSelectValue: FetchIntervalSelectValue =
+    presetValue === "custom" || customSelected ? "custom" : presetValue;
 
   return (
     <SettingsRow
@@ -364,38 +443,775 @@ export function FetchIntervalRow() {
         automaticGitFetchIntervalSeconds !== defaultAutomaticGitFetchIntervalSeconds ? (
           <SettingResetButton
             label="fetch interval"
-            onClick={() =>
+            onClick={() => {
+              setCustomSelected(false);
               updateSettings({
                 automaticGitFetchInterval: DEFAULT_UNIFIED_SETTINGS.automaticGitFetchInterval,
+              });
+            }}
+          />
+        ) : null
+      }
+      control={
+        <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto sm:justify-end">
+          <Select
+            value={effectiveSelectValue}
+            onValueChange={(value) => {
+              if (value === "custom") {
+                setCustomSelected(true);
+                return;
+              }
+              const preset = FETCH_INTERVAL_PRESETS.find((entry) => entry.value === value);
+              if (!preset) return;
+              setCustomSelected(false);
+              updateSettings({
+                automaticGitFetchInterval: Duration.seconds(preset.seconds),
+              });
+            }}
+          >
+            <SelectTrigger
+              className={effectiveSelectValue === "custom" ? "w-full sm:w-28" : "w-full sm:w-44"}
+              aria-label="Fetch interval"
+            >
+              <SelectValue>{fetchIntervalSelectLabel(effectiveSelectValue)}</SelectValue>
+            </SelectTrigger>
+            <SelectPopup align="end" alignItemWithTrigger={false}>
+              {FETCH_INTERVAL_PRESETS.map((preset) => (
+                <SelectItem key={preset.value} value={preset.value}>
+                  {preset.label}
+                </SelectItem>
+              ))}
+              <SelectItem value="custom">Custom</SelectItem>
+            </SelectPopup>
+          </Select>
+          {effectiveSelectValue === "custom" ? (
+            <div className="flex items-center gap-1.5">
+              <NumberField
+                value={automaticGitFetchIntervalSeconds}
+                min={0}
+                step={GIT_FETCH_INTERVAL_STEP_SECONDS}
+                size="sm"
+                className="w-36"
+                onValueChange={(value) =>
+                  updateSettings({
+                    automaticGitFetchInterval: Duration.seconds(
+                      normalizeFetchIntervalSeconds(value),
+                    ),
+                  })
+                }
+              >
+                <NumberFieldGroup>
+                  <NumberFieldDecrement aria-label="Decrease fetch interval" />
+                  <NumberFieldInput aria-label="Automatic Git fetch interval in seconds" />
+                  <NumberFieldIncrement aria-label="Increase fetch interval" />
+                </NumberFieldGroup>
+              </NumberField>
+              <span className="text-xs text-muted-foreground">seconds</span>
+            </div>
+          ) : null}
+        </div>
+      }
+    />
+  );
+}
+
+export function GitBinaryPathRow() {
+  const gitBinaryPath = useSettings((settings) => settings.gitBinaryPath);
+  const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const [validationError, setValidationError] = useState<string | null>(null);
+
+  const commitPath = (next: string) => {
+    const trimmed = next.trim();
+    const invalidReason = validateCustomGitBinaryPath(trimmed);
+    if (invalidReason !== null) {
+      setValidationError(invalidReason);
+      return;
+    }
+    setValidationError(null);
+    if (trimmed === gitBinaryPath) return;
+    void updateSettingsAndPersist({ gitBinaryPath: trimmed })
+      .then(() =>
+        refreshSourceControlDiscovery({ environmentId: primaryEnvironmentId, force: true }),
+      )
+      .catch(() => undefined);
+  };
+
+  return (
+    <SettingsRow
+      place="sourceControl.gitBinaryPath"
+      status={
+        validationError ? (
+          <span className="text-destructive-foreground">{validationError}</span>
+        ) : null
+      }
+      resetAction={
+        gitBinaryPath.length > 0 ? (
+          <SettingResetButton label="Git binary path" onClick={() => commitPath("")} />
+        ) : null
+      }
+      control={
+        <DraftInput
+          size="sm"
+          className="w-full font-mono text-xs sm:w-56"
+          value={gitBinaryPath}
+          placeholder="git"
+          spellCheck={false}
+          aria-label="Git binary path"
+          onCommit={commitPath}
+        />
+      }
+    />
+  );
+}
+
+function GitDetailsDisclosure({
+  gitDetails,
+}: {
+  readonly gitDetails: GitDiscoveryDetails | undefined;
+}) {
+  const gitBinaryPath = useSettings((settings) => settings.gitBinaryPath);
+  const hash = useLocation({ select: (location) => location.hash });
+  const arrivedAtBinaryPath = placeIdFromArrivalHash(hash) === "sourceControl.gitBinaryPath";
+  const [userExpanded, setUserExpanded] = useState<{
+    readonly hash: string;
+    readonly open: boolean;
+  } | null>(null);
+
+  const open =
+    userExpanded !== null && (!arrivedAtBinaryPath || userExpanded.hash === hash)
+      ? userExpanded.open
+      : gitBinaryPath.length > 0 || arrivedAtBinaryPath;
+
+  const summaryHint =
+    gitBinaryPath.length > 0
+      ? gitBinaryPath
+      : gitDetails?.userName
+        ? gitDetails.userName
+        : (gitDetails?.resolvedBinaryPath ?? null);
+
+  return (
+    <>
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setUserExpanded({ hash, open: !open })}
+        className={cn(
+          SETTINGS_GROUP_ROW_CLASS,
+          "flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left transition-colors hover:bg-muted/40 focus-ring",
+        )}
+      >
+        <span className="flex min-w-0 items-center gap-2 text-[13px] font-medium text-foreground">
+          <ChevronRightIcon
+            className={cn(
+              "size-3.5 shrink-0 text-muted-foreground transition-transform",
+              open && "rotate-90",
+            )}
+            aria-hidden
+          />
+          <span className="shrink-0">Git details</span>
+          {summaryHint ? (
+            <span className="truncate font-normal text-muted-foreground">{summaryHint}</span>
+          ) : null}
+        </span>
+      </button>
+      <div hidden={!open} className={SETTINGS_GROUP_ROW_CLASS}>
+        {gitDetails ? (
+          <div className={cn(SETTINGS_GROUP_ROW_CLASS, "px-3.5 py-2.5")}>
+            <dl className="grid gap-1.5 text-[12.5px]">
+              <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-0.5">
+                <dt className="text-muted-foreground">Identity</dt>
+                <dd className="min-w-0 truncate text-foreground">
+                  {formatGitIdentity(gitDetails)}
+                </dd>
+              </div>
+              <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-0.5">
+                <dt className="text-muted-foreground">Commit signing</dt>
+                <dd className="text-foreground">{formatGitSigningStatus(gitDetails)}</dd>
+              </div>
+              {gitDetails.resolvedBinaryPath ? (
+                <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-0.5">
+                  <dt className="text-muted-foreground">Resolved binary</dt>
+                  <dd className="min-w-0 truncate font-mono text-[11.5px] text-foreground">
+                    {gitDetails.resolvedBinaryPath}
+                  </dd>
+                </div>
+              ) : null}
+            </dl>
+          </div>
+        ) : null}
+        <GitBinaryPathRow />
+      </div>
+    </>
+  );
+}
+
+export function FetchPruneRow() {
+  const gitFetchPrune = useSettings((settings) => settings.gitFetchPrune);
+  const { updateSettings } = useUpdateSettings();
+  return (
+    <SettingsRow
+      place="sourceControl.fetchPrune"
+      resetAction={
+        gitFetchPrune !== DEFAULT_UNIFIED_SETTINGS.gitFetchPrune ? (
+          <SettingResetButton
+            label="prune deleted remote branches"
+            onClick={() =>
+              updateSettings({ gitFetchPrune: DEFAULT_UNIFIED_SETTINGS.gitFetchPrune })
+            }
+          />
+        ) : null
+      }
+      control={
+        <Switch
+          checked={gitFetchPrune}
+          onCheckedChange={(checked) => updateSettings({ gitFetchPrune: Boolean(checked) })}
+          aria-label="Prune deleted remote branches"
+        />
+      }
+    />
+  );
+}
+
+const REMOTE_PROTOCOL_OPTIONS: ReadonlyArray<{
+  readonly value: SourceControlCloneProtocol;
+  readonly label: string;
+}> = [
+  { value: "auto", label: SOURCE_CONTROL_REMOTE_PROTOCOL_LABELS.auto },
+  { value: "ssh", label: SOURCE_CONTROL_REMOTE_PROTOCOL_LABELS.ssh },
+  { value: "https", label: SOURCE_CONTROL_REMOTE_PROTOCOL_LABELS.https },
+];
+
+export function RemoteProtocolRow() {
+  const protocol = useSettings((settings) => settings.sourceControlRemoteProtocol);
+  const { updateSettings } = useUpdateSettings();
+  return (
+    <SettingsRow
+      place="sourceControl.remoteProtocol"
+      resetAction={
+        protocol !== DEFAULT_UNIFIED_SETTINGS.sourceControlRemoteProtocol ? (
+          <SettingResetButton
+            label="preferred remote protocol"
+            onClick={() =>
+              updateSettings({
+                sourceControlRemoteProtocol: DEFAULT_UNIFIED_SETTINGS.sourceControlRemoteProtocol,
               })
             }
           />
         ) : null
       }
       control={
-        <>
-          <NumberField
-            value={automaticGitFetchIntervalSeconds}
-            min={0}
-            step={GIT_FETCH_INTERVAL_STEP_SECONDS}
-            size="sm"
-            className="w-32"
-            onValueChange={(value) =>
+        <Select
+          value={protocol}
+          onValueChange={(value) => {
+            if (value === "auto" || value === "ssh" || value === "https") {
+              updateSettings({ sourceControlRemoteProtocol: value });
+            }
+          }}
+        >
+          <SelectTrigger className="w-full sm:w-44" aria-label="Preferred remote protocol">
+            <SelectValue>{SOURCE_CONTROL_REMOTE_PROTOCOL_LABELS[protocol]}</SelectValue>
+          </SelectTrigger>
+          <SelectPopup align="end" alignItemWithTrigger={false}>
+            {REMOTE_PROTOCOL_OPTIONS.map((option) => (
+              <SelectItem key={option.value} value={option.value}>
+                {option.label}
+              </SelectItem>
+            ))}
+          </SelectPopup>
+        </Select>
+      }
+    />
+  );
+}
+
+const DEFAULT_COMMIT_ACTION_OPTIONS: ReadonlyArray<{
+  readonly value: SourceControlDefaultCommitAction;
+  readonly label: string;
+}> = [
+  { value: "commit_push", label: SOURCE_CONTROL_DEFAULT_COMMIT_ACTION_LABELS.commit_push },
+  { value: "commit", label: SOURCE_CONTROL_DEFAULT_COMMIT_ACTION_LABELS.commit },
+];
+
+export function DefaultCommitActionRow() {
+  const action = useSettings((settings) => settings.sourceControlDefaultCommitAction);
+  const { updateSettings } = useUpdateSettings();
+  return (
+    <SettingsRow
+      place="sourceControl.defaultCommitAction"
+      resetAction={
+        action !== DEFAULT_UNIFIED_SETTINGS.sourceControlDefaultCommitAction ? (
+          <SettingResetButton
+            label="default commit action"
+            onClick={() =>
               updateSettings({
-                automaticGitFetchInterval: Duration.seconds(normalizeFetchIntervalSeconds(value)),
+                sourceControlDefaultCommitAction:
+                  DEFAULT_UNIFIED_SETTINGS.sourceControlDefaultCommitAction,
               })
+            }
+          />
+        ) : null
+      }
+      control={
+        <Select
+          value={action}
+          onValueChange={(value) => {
+            if (value === "commit_push" || value === "commit") {
+              updateSettings({ sourceControlDefaultCommitAction: value });
+            }
+          }}
+        >
+          <SelectTrigger className="w-full sm:w-48" aria-label="Default commit action">
+            <SelectValue>{SOURCE_CONTROL_DEFAULT_COMMIT_ACTION_LABELS[action]}</SelectValue>
+          </SelectTrigger>
+          <SelectPopup align="end" alignItemWithTrigger={false}>
+            {DEFAULT_COMMIT_ACTION_OPTIONS.map((option) => (
+              <SelectItem key={option.value} value={option.value}>
+                {option.label}
+              </SelectItem>
+            ))}
+          </SelectPopup>
+        </Select>
+      }
+    />
+  );
+}
+
+const DEFAULT_BRANCH_PUSH_POLICY_OPTIONS: ReadonlyArray<{
+  readonly value: SourceControlDefaultBranchPushPolicy;
+  readonly label: string;
+  readonly description: string;
+}> = [
+  {
+    value: "ask",
+    label: SOURCE_CONTROL_DEFAULT_BRANCH_PUSH_POLICY_LABELS.ask,
+    description:
+      "Asks before pushing or committing and pushing directly on the repository's default branch.",
+  },
+  {
+    value: "feature_branch",
+    label: SOURCE_CONTROL_DEFAULT_BRANCH_PUSH_POLICY_LABELS.feature_branch,
+    description:
+      "Automatically creates a feature branch when pushing, committing and pushing, or opening a PR from the default branch.",
+  },
+  {
+    value: "allow",
+    label: SOURCE_CONTROL_DEFAULT_BRANCH_PUSH_POLICY_LABELS.allow,
+    description:
+      "Pushes directly on the default branch without asking. Opening a pull request from the default branch still prompts for a feature branch.",
+  },
+];
+
+export function DefaultBranchPushPolicyRow() {
+  const policy = useSettings((settings) => settings.sourceControlDefaultBranchPushPolicy);
+  const { updateSettings } = useUpdateSettings();
+  const selected =
+    DEFAULT_BRANCH_PUSH_POLICY_OPTIONS.find((option) => option.value === policy) ??
+    DEFAULT_BRANCH_PUSH_POLICY_OPTIONS[0]!;
+  return (
+    <SettingsRow
+      place="sourceControl.defaultBranchPushPolicy"
+      description={selected.description}
+      resetAction={
+        policy !== DEFAULT_UNIFIED_SETTINGS.sourceControlDefaultBranchPushPolicy ? (
+          <SettingResetButton
+            label="pushes to the default branch"
+            onClick={() =>
+              updateSettings({
+                sourceControlDefaultBranchPushPolicy:
+                  DEFAULT_UNIFIED_SETTINGS.sourceControlDefaultBranchPushPolicy,
+              })
+            }
+          />
+        ) : null
+      }
+      control={
+        <Select
+          value={policy}
+          onValueChange={(value) => {
+            if (value === "ask" || value === "feature_branch" || value === "allow") {
+              updateSettings({ sourceControlDefaultBranchPushPolicy: value });
+            }
+          }}
+        >
+          <SelectTrigger className="w-full sm:w-48" aria-label="Pushes to the default branch">
+            <SelectValue>{selected.label}</SelectValue>
+          </SelectTrigger>
+          <SelectPopup align="end" alignItemWithTrigger={false}>
+            {DEFAULT_BRANCH_PUSH_POLICY_OPTIONS.map((option) => (
+              <SelectItem key={option.value} value={option.value}>
+                {option.label}
+              </SelectItem>
+            ))}
+          </SelectPopup>
+        </Select>
+      }
+    />
+  );
+}
+
+export function BranchPrefixRow() {
+  const branchPrefix = useSettings((settings) => settings.sourceControlBranchPrefix);
+  const { updateSettings } = useUpdateSettings();
+  const normalized = normalizeBranchPrefix(branchPrefix);
+
+  return (
+    <SettingsRow
+      place="sourceControl.branchPrefix"
+      status={
+        normalized.length > 0 ? (
+          <span>
+            Example:{" "}
+            <code className="font-mono text-[11px] text-foreground">
+              {buildWorkBranchName("feat/add-login", normalized)}
+            </code>
+          </span>
+        ) : null
+      }
+      resetAction={
+        branchPrefix.length > 0 ? (
+          <SettingResetButton
+            label="branch prefix"
+            onClick={() => updateSettings({ sourceControlBranchPrefix: "" })}
+          />
+        ) : null
+      }
+      control={
+        <DraftInput
+          size="sm"
+          className="w-full font-mono text-xs sm:w-48"
+          value={branchPrefix}
+          placeholder="e.g. will/"
+          spellCheck={false}
+          aria-label="Branch prefix"
+          onCommit={(next) => {
+            const cleaned = next.trim();
+            if (cleaned !== branchPrefix) {
+              updateSettings({ sourceControlBranchPrefix: cleaned });
+            }
+          }}
+        />
+      }
+    />
+  );
+}
+
+export function AutoNameWorktreeBranchesRow() {
+  const enabled = useSettings((settings) => settings.sourceControlAutoNameWorktreeBranches);
+  const { updateSettings } = useUpdateSettings();
+  return (
+    <SettingsRow
+      place="sourceControl.autoNameWorktreeBranches"
+      resetAction={
+        enabled !== DEFAULT_UNIFIED_SETTINGS.sourceControlAutoNameWorktreeBranches ? (
+          <SettingResetButton
+            label="auto-name worktree branches"
+            onClick={() =>
+              updateSettings({
+                sourceControlAutoNameWorktreeBranches:
+                  DEFAULT_UNIFIED_SETTINGS.sourceControlAutoNameWorktreeBranches,
+              })
+            }
+          />
+        ) : null
+      }
+      control={
+        <Switch
+          checked={enabled}
+          onCheckedChange={(checked) =>
+            updateSettings({ sourceControlAutoNameWorktreeBranches: Boolean(checked) })
+          }
+          aria-label="Auto-name worktree branches"
+        />
+      }
+    />
+  );
+}
+
+const WORKTREE_SUBMODULES_OPTIONS: ReadonlyArray<{
+  readonly value: WorktreeSubmodulesMode;
+  readonly label: string;
+}> = [
+  { value: "none", label: WORKTREE_SUBMODULES_LABELS.none },
+  { value: "top-level", label: WORKTREE_SUBMODULES_LABELS["top-level"] },
+  { value: "recursive", label: WORKTREE_SUBMODULES_LABELS.recursive },
+];
+
+export function WorktreeSubmodulesRow() {
+  const mode = useSettings((settings) => settings.worktreeSubmodules);
+  const { updateSettings } = useUpdateSettings();
+  return (
+    <SettingsRow
+      place="sourceControl.worktreeSubmodules"
+      resetAction={
+        mode !== DEFAULT_UNIFIED_SETTINGS.worktreeSubmodules ? (
+          <SettingResetButton
+            label="worktree submodules"
+            onClick={() =>
+              updateSettings({
+                worktreeSubmodules: DEFAULT_UNIFIED_SETTINGS.worktreeSubmodules,
+              })
+            }
+          />
+        ) : null
+      }
+      control={
+        <Select
+          value={mode}
+          onValueChange={(value) => {
+            if (value === "none" || value === "top-level" || value === "recursive") {
+              updateSettings({ worktreeSubmodules: value });
+            }
+          }}
+        >
+          <SelectTrigger className="w-full sm:w-48" aria-label="Worktree submodules">
+            <SelectValue>{WORKTREE_SUBMODULES_LABELS[mode]}</SelectValue>
+          </SelectTrigger>
+          <SelectPopup align="end" alignItemWithTrigger={false}>
+            {WORKTREE_SUBMODULES_OPTIONS.map((option) => (
+              <SelectItem key={option.value} value={option.value}>
+                {option.label}
+              </SelectItem>
+            ))}
+          </SelectPopup>
+        </Select>
+      }
+    />
+  );
+}
+
+function CommitsAndBranchesSection({ description }: { readonly description?: ReactNode }) {
+  return (
+    <SettingsSection place="sourceControl.commitsAndBranches" description={description}>
+      <DefaultCommitActionRow />
+      <DefaultBranchPushPolicyRow />
+      <BranchPrefixRow />
+      <AutoNameWorktreeBranchesRow />
+      <WorktreeSubmodulesRow />
+    </SettingsSection>
+  );
+}
+
+function unusableReviewModelNote(
+  providers: ReturnType<typeof useServerProviders>,
+  selection: ModelSelection,
+): string | null {
+  if (canRunOnComputer(providers, selection.instanceId)) return null;
+  const entry = deriveDisplayProviderInstanceEntries(providers).find(
+    (candidate) => candidate.instanceId === selection.instanceId,
+  );
+  const name = entry?.displayName ?? "This provider";
+  return entry
+    ? `${name} is turned off. Code reviews will ask which reviewer to use until it's back.`
+    : `${name} isn't set up here. Code reviews will ask which reviewer to use.`;
+}
+
+export function ReviewModelRow() {
+  const settings = useSettings();
+  const { updateSettings } = useUpdateSettings();
+  const serverProviders = useServerProviders();
+  const instanceEntries = deriveDisplayProviderInstanceEntries(serverProviders);
+  const selection = settings.sourceControlReviewModelSelection;
+  const firstInstanceId = (instanceEntries.find((entry) => entry.enabled) ?? instanceEntries[0])
+    ?.instanceId;
+  const unusable = selection === null ? null : unusableReviewModelNote(serverProviders, selection);
+  return (
+    <SettingsRow
+      place="sourceControl.reviewModel"
+      description={
+        selection === null
+          ? "Opens the reviewer picker each time you start a code review from the Source tab."
+          : "Starts code reviews directly with this provider and model when it's ready."
+      }
+      status={unusable}
+      resetAction={
+        selection !== null ? (
+          <SettingResetButton
+            label="default code review agent"
+            onClick={() => updateSettings({ sourceControlReviewModelSelection: null })}
+          />
+        ) : null
+      }
+      control={
+        selection !== null || firstInstanceId !== undefined ? (
+          <ModelSelectionControl
+            selection={
+              selection ??
+              createModelSelection(firstInstanceId ?? ProviderInstanceId.make("codex"), "")
+            }
+            settings={settings}
+            serverProviders={serverProviders}
+            instanceEntries={instanceEntries}
+            onSelectionChange={(next) =>
+              updateSettings({ sourceControlReviewModelSelection: next })
+            }
+            leadingChoice={{
+              label: "Ask each time",
+              description: "Choose a reviewer when starting each code review",
+              selected: selection === null,
+              onSelect: () => updateSettings({ sourceControlReviewModelSelection: null }),
+            }}
+          />
+        ) : null
+      }
+    />
+  );
+}
+
+const PR_AUTO_FIX_DEFAULT_OPTIONS: ReadonlyArray<{
+  readonly value: PullRequestAutoFixDefaultMode;
+  readonly label: string;
+  readonly description: string;
+}> = [
+  {
+    value: "off",
+    label: PULL_REQUEST_AUTO_FIX_DEFAULT_LABELS.off,
+    description:
+      "Leave PR auto-fix off until you enable it on a pull request. When turned on manually, it watches both failing checks and review comments.",
+  },
+  {
+    value: "checks",
+    label: PULL_REQUEST_AUTO_FIX_DEFAULT_LABELS.checks,
+    description:
+      "Automatically turns on PR auto-fix for GitHub pull requests created in Threadlines, responding to failing checks and merge queue failures only.",
+  },
+  {
+    value: "checks_and_comments",
+    label: PULL_REQUEST_AUTO_FIX_DEFAULT_LABELS.checks_and_comments,
+    description:
+      "Automatically turns on PR auto-fix for GitHub pull requests created in Threadlines, responding to failing checks and new review comments.",
+  },
+];
+
+export function PullRequestAutoFixDefaultRow() {
+  const mode = useSettings((settings) => settings.pullRequestAutoFixDefault);
+  const { updateSettings } = useUpdateSettings();
+  const selected =
+    PR_AUTO_FIX_DEFAULT_OPTIONS.find((option) => option.value === mode) ??
+    PR_AUTO_FIX_DEFAULT_OPTIONS[0]!;
+  return (
+    <SettingsRow
+      place="sourceControl.pullRequestAutoFixDefault"
+      description={selected.description}
+      resetAction={
+        mode !== DEFAULT_UNIFIED_SETTINGS.pullRequestAutoFixDefault ? (
+          <SettingResetButton
+            label="PR auto-fix default"
+            onClick={() =>
+              updateSettings({
+                pullRequestAutoFixDefault: DEFAULT_UNIFIED_SETTINGS.pullRequestAutoFixDefault,
+              })
+            }
+          />
+        ) : null
+      }
+      control={
+        <Select
+          value={mode}
+          onValueChange={(value) => {
+            if (value === "off" || value === "checks" || value === "checks_and_comments") {
+              updateSettings({ pullRequestAutoFixDefault: value });
+            }
+          }}
+        >
+          <SelectTrigger className="w-full sm:w-48" aria-label="PR auto-fix default">
+            <SelectValue>{selected.label}</SelectValue>
+          </SelectTrigger>
+          <SelectPopup align="end" alignItemWithTrigger={false}>
+            {PR_AUTO_FIX_DEFAULT_OPTIONS.map((option) => (
+              <SelectItem key={option.value} value={option.value}>
+                {option.label}
+              </SelectItem>
+            ))}
+          </SelectPopup>
+        </Select>
+      }
+    />
+  );
+}
+
+export function PullRequestAutoFixMaxRoundsRow() {
+  const maxRounds = useSettings((settings) => settings.pullRequestAutoFixMaxRounds);
+  const { updateSettings } = useUpdateSettings();
+  return (
+    <SettingsRow
+      place="sourceControl.pullRequestAutoFixMaxRounds"
+      resetAction={
+        maxRounds !== DEFAULT_UNIFIED_SETTINGS.pullRequestAutoFixMaxRounds ? (
+          <SettingResetButton
+            label="max auto-fix rounds"
+            onClick={() =>
+              updateSettings({
+                pullRequestAutoFixMaxRounds: DEFAULT_UNIFIED_SETTINGS.pullRequestAutoFixMaxRounds,
+              })
+            }
+          />
+        ) : null
+      }
+      control={
+        <div className="flex items-center gap-1.5">
+          <NumberField
+            value={maxRounds}
+            min={PULL_REQUEST_AUTO_FIX_MAX_ROUNDS_MIN}
+            max={PULL_REQUEST_AUTO_FIX_MAX_ROUNDS_MAX}
+            step={1}
+            size="sm"
+            className="w-28"
+            onValueChange={(value) =>
+              updateSettings({ pullRequestAutoFixMaxRounds: clampAutoFixMaxRounds(value) })
             }
           >
             <NumberFieldGroup>
-              <NumberFieldDecrement aria-label="Decrease fetch interval" />
-              <NumberFieldInput aria-label="Automatic Git fetch interval in seconds" />
-              <NumberFieldIncrement aria-label="Increase fetch interval" />
+              <NumberFieldDecrement aria-label="Decrease max auto-fix rounds" />
+              <NumberFieldInput aria-label="Max PR auto-fix rounds" />
+              <NumberFieldIncrement aria-label="Increase max auto-fix rounds" />
             </NumberFieldGroup>
           </NumberField>
-          <span className="text-xs text-muted-foreground">seconds</span>
-        </>
+          <span className="text-xs text-muted-foreground">rounds</span>
+        </div>
       }
     />
+  );
+}
+
+export function RemoveAgentCreditsOnMergeRow() {
+  const enabled = useSettings((settings) => settings.removeAgentCreditsOnMerge);
+  const { updateSettings } = useUpdateSettings();
+  return (
+    <SettingsRow
+      place="sourceControl.removeAgentCreditsOnMerge"
+      resetAction={
+        enabled !== DEFAULT_UNIFIED_SETTINGS.removeAgentCreditsOnMerge ? (
+          <SettingResetButton
+            label="strip AI co-author trailers on merge"
+            onClick={() =>
+              updateSettings({
+                removeAgentCreditsOnMerge: DEFAULT_UNIFIED_SETTINGS.removeAgentCreditsOnMerge,
+              })
+            }
+          />
+        ) : null
+      }
+      control={
+        <Switch
+          checked={enabled}
+          onCheckedChange={(checked) =>
+            updateSettings({ removeAgentCreditsOnMerge: Boolean(checked) })
+          }
+          aria-label="Strip AI co-author trailers on merge"
+        />
+      }
+    />
+  );
+}
+
+function ReviewsAndPullRequestsSection({ description }: { readonly description?: ReactNode }) {
+  return (
+    <SettingsSection place="sourceControl.reviewsAndPullRequests" description={description}>
+      <ReviewModelRow />
+      <PullRequestAutoFixDefaultRow />
+      <PullRequestAutoFixMaxRoundsRow />
+      <RemoveAgentCreditsOnMergeRow />
+    </SettingsSection>
   );
 }
 
@@ -777,6 +1593,8 @@ export function SourceControlSettingsPanel({ surface }: { readonly surface?: Set
     </Tooltip>
   );
 
+  const gitDiscoveryItem = implementedVcs.find((item) => item.kind === "git");
+
   return (
     <SettingsSurfaceContext.Provider value={effectiveSurface}>
       <SettingsPageContainer>
@@ -792,8 +1610,12 @@ export function SourceControlSettingsPanel({ surface }: { readonly surface?: Set
               headerAction={scanButton}
             >
               <DiscoverySkeletonRow />
+              <GitDetailsDisclosure gitDetails={undefined} />
               <FetchIntervalRow />
+              <FetchPruneRow />
+              <RemoteProtocolRow />
             </SettingsSection>
+            <CommitsAndBranchesSection description={computerNote} />
             <SourceControlSectionSkeleton
               place="sourceControl.providers"
               description={computerNote}
@@ -811,8 +1633,13 @@ export function SourceControlSettingsPanel({ surface }: { readonly surface?: Set
                   <DiscoveryItemRow item={item} environmentId={primaryEnvironmentId} />
                 </Fragment>
               ))}
+              <GitDetailsDisclosure gitDetails={gitDiscoveryItem?.gitDetails} />
               <FetchIntervalRow />
+              <FetchPruneRow />
+              <RemoteProtocolRow />
             </SettingsSection>
+
+            <CommitsAndBranchesSection description={computerNote} />
 
             {result.sourceControlProviders.length > 0 ? (
               <SettingsSection place="sourceControl.providers" description={computerNote}>
@@ -868,8 +1695,12 @@ export function SourceControlSettingsPanel({ surface }: { readonly surface?: Set
         ) : (
           <>
             <SettingsSection place="sourceControl.versionControl" description={computerNote}>
+              <GitDetailsDisclosure gitDetails={undefined} />
               <FetchIntervalRow />
+              <FetchPruneRow />
+              <RemoteProtocolRow />
             </SettingsSection>
+            <CommitsAndBranchesSection description={computerNote} />
             <EmptySourceControlDiscovery
               description={computerNote}
               error={discovery.error}
@@ -878,6 +1709,7 @@ export function SourceControlSettingsPanel({ surface }: { readonly surface?: Set
             />
           </>
         )}
+        <ReviewsAndPullRequestsSection description={computerNote} />
         <TextGenerationSection description={computerNote} />
       </SettingsPageContainer>
     </SettingsSurfaceContext.Provider>

@@ -14,6 +14,7 @@ import {
   type SourceControlRepositoryInfo,
 } from "@threadlines/contracts";
 import { deriveRepositoryDirectoryName, normalizeGitRemoteUrl } from "@threadlines/shared/git";
+import { resolveRemoteCloneProtocol } from "@threadlines/shared/sourceControl";
 import { shortenHomePath } from "@threadlines/shared/path";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
@@ -1173,6 +1174,26 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
     ],
   );
 
+  const resolveCloneUrlForRepository = useCallback(
+    (environmentId: EnvironmentId, repository: SourceControlRepositoryInfo): string => {
+      const configuredProtocol =
+        primaryEnvironmentId !== null && environmentId === primaryEnvironmentId
+          ? settings.sourceControlRemoteProtocol
+          : (savedEnvironmentRuntimeById[environmentId]?.serverConfig?.settings
+              .sourceControlRemoteProtocol ?? "auto");
+      const discovered = getSourceControlDiscoverySnapshot({
+        environmentId,
+      }).data?.sourceControlProviders.find((item) => item.kind === repository.provider);
+      const effectiveProtocol = resolveRemoteCloneProtocol({
+        configuredProtocol,
+        providerPreferredProtocol: discovered?.auth.preferredProtocol ?? null,
+        fallbackProtocol: "https",
+      });
+      return effectiveProtocol === "https" ? repository.url : repository.sshUrl;
+    },
+    [primaryEnvironmentId, savedEnvironmentRuntimeById, settings.sourceControlRemoteProtocol],
+  );
+
   const continueAddProjectCloneFlowWithRepository = useCallback(
     (
       flow: Extract<AddProjectCloneFlow, { readonly step: "repository" }>,
@@ -1240,7 +1261,7 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
         continueAddProjectCloneFlowWithRepository(addProjectCloneFlow, {
           repositoryInput: rawRepository,
           repository,
-          remoteUrl: repository.url,
+          remoteUrl: resolveCloneUrlForRepository(addProjectCloneFlow.environmentId, repository),
         });
       } catch (error) {
         toastManager.add(
@@ -1390,7 +1411,7 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
           continueAddProjectCloneFlowWithRepository(addProjectCloneFlow, {
             repositoryInput: repository.nameWithOwner,
             repository,
-            remoteUrl: repository.url,
+            remoteUrl: resolveCloneUrlForRepository(addProjectCloneFlow.environmentId, repository),
           });
         },
       }));
@@ -1404,6 +1425,7 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
     existingGitHubRepositoryKeys,
     gitHubRepositoriesQuery.data?.repositories,
     isGitHubRepositorySelectionStep,
+    resolveCloneUrlForRepository,
   ]);
   const filteredGitHubRepositorySuggestionGroups = useMemo(
     () =>
@@ -1435,7 +1457,7 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
 
     return {
       title: addProjectCloneFlow.repository?.nameWithOwner ?? addProjectCloneFlow.repositoryInput,
-      description: addProjectCloneFlow.repository?.url ?? addProjectCloneFlow.remoteUrl,
+      description: addProjectCloneFlow.remoteUrl,
       icon: remoteProjectSourceIcon(addProjectCloneFlow.source, ITEM_ICON_CLASS),
     };
   }, [addProjectCloneFlow]);

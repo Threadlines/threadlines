@@ -578,6 +578,7 @@ const ATOMIC_SETTINGS_KEYS: ReadonlySet<string> = new Set([
   "textGenerationModelSelection",
   "textGenerationBackupModelSelection",
   "sourceControlWriterModelSelection",
+  "sourceControlReviewModelSelection",
   "newThreadModelSelection",
 ]);
 

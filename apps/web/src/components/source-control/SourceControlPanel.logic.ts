@@ -1,4 +1,8 @@
-import type { GitStackedAction, VcsStatusResult } from "@threadlines/contracts";
+import type {
+  GitStackedAction,
+  SourceControlDefaultCommitAction,
+  VcsStatusResult,
+} from "@threadlines/contracts";
 import { isGitRepositoryMetadataCorruptionErrorMessage } from "@threadlines/shared/git";
 
 export type SourceControlPrimaryActionIcon = "sparkles" | "upload";
@@ -10,7 +14,7 @@ export interface CommitGraphErrorPresentation {
 }
 
 export interface SourceControlPrimaryAction {
-  readonly action: Extract<GitStackedAction, "commit_push" | "push">;
+  readonly action: Extract<GitStackedAction, "commit" | "commit_push" | "push">;
   readonly label: string;
   readonly disabledReason: string | null;
   readonly icon: SourceControlPrimaryActionIcon;
@@ -343,6 +347,8 @@ export function resolveSourceControlPrimaryAction(input: {
   readonly status: VcsStatusResult | null;
   readonly hasCommitMessage: boolean;
   readonly hasStagedChanges?: boolean;
+  readonly defaultCommitAction?: SourceControlDefaultCommitAction;
+  readonly commitDisabledReason?: string | null;
   readonly commitAndPushDisabledReason: string | null;
   readonly pushDisabledReason: string | null;
 }): SourceControlPrimaryAction {
@@ -366,6 +372,29 @@ export function resolveSourceControlPrimaryAction(input: {
   }
 
   const hasChanges = Boolean(status?.hasWorkingTreeChanges);
+  if (input.defaultCommitAction === "commit") {
+    const label = !hasChanges
+      ? input.hasCommitMessage
+        ? "Commit"
+        : "Generate & commit"
+      : input.hasStagedChanges
+        ? input.hasCommitMessage
+          ? "Commit staged"
+          : "Generate & commit staged"
+        : input.hasCommitMessage
+          ? "Commit all"
+          : "Generate & commit all";
+    return {
+      action: "commit",
+      label,
+      disabledReason:
+        input.commitDisabledReason !== undefined
+          ? input.commitDisabledReason
+          : input.commitAndPushDisabledReason,
+      icon: "sparkles",
+    };
+  }
+
   const label = !hasChanges
     ? input.hasCommitMessage
       ? "Commit & push"

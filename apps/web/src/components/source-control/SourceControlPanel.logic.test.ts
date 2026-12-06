@@ -85,6 +85,58 @@ describe("SourceControlPanel.logic", () => {
     });
   });
 
+  it("switches the primary button to commit-only when configured, while keeping clean-tree push primary", () => {
+    expect(
+      resolveSourceControlPrimaryAction({
+        status: status({ hasWorkingTreeChanges: true }),
+        hasCommitMessage: false,
+        defaultCommitAction: "commit",
+        commitDisabledReason: null,
+        commitAndPushDisabledReason: null,
+        pushDisabledReason: "Commit changes first.",
+      }),
+    ).toEqual({
+      action: "commit",
+      label: "Generate & commit all",
+      disabledReason: null,
+      icon: "sparkles",
+    });
+
+    expect(
+      resolveSourceControlPrimaryAction({
+        status: status({ hasWorkingTreeChanges: true }),
+        hasCommitMessage: true,
+        hasStagedChanges: true,
+        defaultCommitAction: "commit",
+        commitDisabledReason: null,
+        commitAndPushDisabledReason: null,
+        pushDisabledReason: "Commit changes first.",
+      }),
+    ).toEqual({
+      action: "commit",
+      label: "Commit staged",
+      disabledReason: null,
+      icon: "sparkles",
+    });
+
+    // Clean tree with unpushed commits still promotes Push even in commit-only mode.
+    expect(
+      resolveSourceControlPrimaryAction({
+        status: status({ aheadCount: 2 }),
+        hasCommitMessage: false,
+        defaultCommitAction: "commit",
+        commitDisabledReason: "No working tree changes.",
+        commitAndPushDisabledReason: "No working tree changes.",
+        pushDisabledReason: null,
+      }),
+    ).toEqual({
+      action: "push",
+      label: "Push 2 commits",
+      disabledReason: null,
+      icon: "upload",
+    });
+  });
+
   it("uses staged commit wording when changes are staged", () => {
     expect(
       resolveSourceControlPrimaryAction({

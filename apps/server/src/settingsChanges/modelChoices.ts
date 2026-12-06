@@ -90,7 +90,9 @@ function settingProblem(input: {
 }): string | null {
   const { control, value, providers, writing, backup } = input;
   if (value === NO_MODEL) {
-    // Off hands source control text to the writing model, whatever bills it.
+    // Clearing reviewModel returns to "Ask each time", and clearing newThreads/backup
+    // doesn't hand work to a per-use model. Only clearing sourceControl hands text
+    // generation back to the writing model.
     if (control.role !== "sourceControl") return null;
     const provider = providerOf(writing, providers);
     return provider !== undefined && onAPlan(provider)

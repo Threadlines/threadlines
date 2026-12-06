@@ -20,6 +20,7 @@ import { ChildProcessSpawner } from "effect/process";
 
 import { GitCommandError } from "@threadlines/contracts";
 import { ServerConfig } from "../config.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 import { GitInstallProbe } from "./gitLaunch.ts";
 
@@ -3166,3 +3167,128 @@ it.effect(
       assert.match(committed.commitSha, /^[0-9a-f]{40}$/u);
     }).pipe(Effect.scoped, Effect.provide(TestLayer)),
 );
+
+it.effect(
+  "copies .worktreeinclude files by default and skips them when copyWorktreeInclude is false",
+  () =>
+    Effect.gen(function* () {
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const pathService = yield* Path.Path;
+      const cwd = yield* makeTmpDir("git-vcs-worktree-include-");
+      const { initialBranch } = yield* initRepoWithCommit(cwd);
+
+      yield* writeTextFile(cwd, ".gitignore", ".env\n");
+      yield* writeTextFile(cwd, ".worktreeinclude", ".env\n");
+      yield* git(cwd, ["add", ".gitignore", ".worktreeinclude"]);
+      yield* git(cwd, ["commit", "-m", "Add worktreeinclude"]);
+      yield* writeTextFile(cwd, ".env", "API_KEY=secret\n");
+
+      const copied = yield* driver.createWorktree({
+        cwd,
+        path: null,
+        refName: initialBranch,
+        newRefName: "wt-include-on",
+      });
+      assert.equal(
+        yield* fileSystem.readFileString(pathService.join(copied.worktree.path, ".env")),
+        "API_KEY=secret\n",
+      );
+
+      const skipped = yield* driver.createWorktree({
+        cwd,
+        path: null,
+        refName: initialBranch,
+        newRefName: "wt-include-off",
+        copyWorktreeInclude: false,
+      });
+      assert.equal(
+        yield* fileSystem.exists(pathService.join(skipped.worktree.path, ".env")),
+        false,
+      );
+    }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+);
+
+it.effect(
+  "keeps the created worktree and returns a warning when submodule initialization fails",
+  () => {
+    const settingsLayer = GitVcsDriver.layer.pipe(
+      Layer.provideMerge(ServerSettingsService.layerTest({ worktreeSubmodules: "top-level" })),
+      Layer.provideMerge(ServerConfigLayer),
+      Layer.provideMerge(NodeServices.layer),
+    );
+    return Effect.gen(function* () {
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const pathService = yield* Path.Path;
+      const cwd = yield* makeTmpDir("git-vcs-submodules-");
+      const { initialBranch } = yield* initRepoWithCommit(cwd);
+
+      // Register a submodule pointing at a missing local repository so update fails deterministically.
+      const subSource = yield* makeTmpDir("git-vcs-submodule-src-");
+      yield* initRepoWithCommit(subSource);
+      yield* git(cwd, [
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        subSource,
+        "deps/sub",
+      ]);
+      yield* git(cwd, ["commit", "-m", "Add submodule"]);
+
+      // Removing the submodule origin makes submodule update fail in the new worktree.
+      yield* fileSystem.remove(subSource, { recursive: true, force: true });
+
+      const result = yield* driver.createWorktree({
+        cwd,
+        path: null,
+        refName: initialBranch,
+        newRefName: "wt-broken-submodule",
+      });
+      assert.equal(
+        yield* fileSystem.exists(pathService.join(result.worktree.path, "README.md")),
+        true,
+      );
+      assert.ok((result.warnings?.length ?? 0) > 0);
+      assert.match(result.warnings?.[0] ?? "", /submodule/iu);
+    }).pipe(Effect.scoped, Effect.provide(settingsLayer));
+  },
+);
+
+it.effect("respects gitFetchPrune: false even when repository fetch.prune is enabled", () => {
+  const noPruneLayer = GitVcsDriver.layer.pipe(
+    Layer.provideMerge(ServerSettingsService.layerTest({ gitFetchPrune: false })),
+    Layer.provideMerge(ServerConfigLayer),
+    Layer.provideMerge(NodeServices.layer),
+  );
+  return Effect.gen(function* () {
+    const driver = yield* GitVcsDriver.GitVcsDriver;
+    const remoteDir = yield* makeTmpDir("git-vcs-no-prune-remote-");
+    yield* git(remoteDir, ["init", "--bare"]);
+
+    const repoDir = yield* makeTmpDir("git-vcs-no-prune-repo-");
+    const { initialBranch } = yield* initRepoWithCommit(repoDir);
+    yield* git(repoDir, ["remote", "add", "origin", remoteDir]);
+    yield* git(repoDir, ["push", "-u", "origin", initialBranch]);
+    yield* git(repoDir, ["checkout", "-b", "stale-remote"]);
+    yield* writeTextFile(repoDir, "stale.txt", "stale\n");
+    yield* git(repoDir, ["add", "stale.txt"]);
+    yield* git(repoDir, ["commit", "-m", "Stale branch"]);
+    yield* git(repoDir, ["push", "-u", "origin", "stale-remote"]);
+    yield* git(repoDir, ["checkout", initialBranch]);
+
+    // Turn on fetch.prune in repo config, then delete the remote branch.
+    yield* git(repoDir, ["config", "fetch.prune", "true"]);
+    yield* git(remoteDir, ["branch", "-D", "stale-remote"]);
+
+    // Fetch via driver with gitFetchPrune: false must pass --no-prune and keep the remote ref.
+    yield* driver.statusDetailsRemote(repoDir, { forceRefresh: true });
+    const refsAfterNoPrune = yield* git(repoDir, [
+      "for-each-ref",
+      "--format=%(refname)",
+      "refs/remotes/origin",
+    ]);
+    assert.include(refsAfterNoPrune, "refs/remotes/origin/stale-remote");
+  }).pipe(Effect.scoped, Effect.provide(noPruneLayer));
+});

@@ -2,6 +2,7 @@ import type {
   PullRequestViewerPermissions,
   PullRequestWriteAccess,
   RepositoryIdentity,
+  SourceControlCloneProtocol,
   SourceControlProviderInfo,
   SourceControlProviderKind,
 } from "@threadlines/contracts";
@@ -413,4 +414,186 @@ export function findPullRequestUrls(text: string): ReadonlyArray<PullRequestUrlR
     }
   }
   return [...found.values()];
+}
+
+/**
+ * Resolve the concrete clone/remote protocol (`ssh` or `https`) from an
+ * explicit override, the computer's configured preference, and the host CLI's
+ * reported preference.
+ */
+export function resolveRemoteCloneProtocol(input: {
+  readonly explicitProtocol?: SourceControlCloneProtocol | null;
+  readonly configuredProtocol?: SourceControlCloneProtocol | null;
+  readonly providerPreferredProtocol?: SourceControlCloneProtocol | null;
+  readonly fallbackProtocol?: "ssh" | "https";
+}): "ssh" | "https" {
+  if (input.explicitProtocol === "ssh" || input.explicitProtocol === "https") {
+    return input.explicitProtocol;
+  }
+  if (input.configuredProtocol === "ssh" || input.configuredProtocol === "https") {
+    return input.configuredProtocol;
+  }
+  if (input.providerPreferredProtocol === "https" || input.providerPreferredProtocol === "ssh") {
+    return input.providerPreferredProtocol;
+  }
+  return input.fallbackProtocol ?? "ssh";
+}
+
+const KNOWN_AI_CO_AUTHOR_EMAILS: ReadonlySet<string> = new Set([
+  "noreply@anthropic.com",
+  "claude@anthropic.com",
+  "codex@openai.com",
+  "noreply@openai.com",
+  "cursoragent@cursor.com",
+  "copilot@github.com",
+  "amp@ampcode.com",
+  "aider@aider.chat",
+  "noreply@factory.ai",
+  "noreply@opencode.ai",
+  "windsurf@codeium.com",
+  "noreply@augmentcode.com",
+  "noreply@junie.jetbrains.com",
+]);
+
+const KNOWN_AI_GITHUB_NOREPLY_PATTERN =
+  /^(?:\d+\+)?(?:copilot|copilot-swe-agent\[bot\]|openai-codex\[bot\]|gemini-code-assist\[bot\]|google-labs-jules\[bot\]|devin-ai-integration\[bot\]|factory-droid\[bot\]|claude\[bot\]|cursor\[bot\])@users\.noreply\.github\.com$/i;
+
+const CO_AUTHOR_TRAILER_LINE_PATTERN =
+  /^\s*co-authored-by:\s*(?<name>[^<]*?)\s*<(?<email>[^>\s]+)>\s*$/i;
+
+function isRecognizedAiCoAuthor(name: string, email: string): boolean {
+  const normalizedEmail = email.trim().toLowerCase();
+  if (KNOWN_AI_CO_AUTHOR_EMAILS.has(normalizedEmail)) {
+    return true;
+  }
+  if (KNOWN_AI_GITHUB_NOREPLY_PATTERN.test(normalizedEmail)) {
+    return true;
+  }
+  const normalizedName = name.trim();
+  if (
+    normalizedEmail === "noreply@google.com" &&
+    /^(?:gemini|antigravity|jules)\b/i.test(normalizedName)
+  ) {
+    return true;
+  }
+  if (normalizedEmail === "noreply@amazon.com" && /^(?:amazon\s+q|kiro)\b/i.test(normalizedName)) {
+    return true;
+  }
+  return false;
+}
+
+const MARKDOWN_FENCE_PATTERN = /^\s*(`{3,}|~{3,})/;
+
+/**
+ * Strip recognized AI `Co-Authored-By:` trailer lines from a commit or merge
+ * message while leaving human co-authors, fenced code examples, and all other
+ * prose intact.
+ */
+export function stripAiCoAuthorTrailers(text: string): {
+  readonly text: string;
+  readonly stripped: boolean;
+} {
+  const lineEnding = text.includes("\r\n") ? "\r\n" : "\n";
+  const lines = text.split(/\r?\n/);
+  const kept: string[] = [];
+  let stripped = false;
+  let activeFence: { readonly marker: string; readonly length: number } | null = null;
+
+  for (const line of lines) {
+    const fenceMatch = MARKDOWN_FENCE_PATTERN.exec(line);
+    if (fenceMatch !== null) {
+      const token = fenceMatch[1]!;
+      const marker = token[0]!;
+      if (activeFence === null) {
+        activeFence = { marker, length: token.length };
+      } else if (
+        activeFence.marker === marker &&
+        token.length >= activeFence.length &&
+        line.trim().slice(token.length).trim().length === 0
+      ) {
+        activeFence = null;
+      }
+      kept.push(line);
+      continue;
+    }
+
+    if (activeFence === null) {
+      const match = CO_AUTHOR_TRAILER_LINE_PATTERN.exec(line);
+      if (
+        match !== null &&
+        isRecognizedAiCoAuthor(match.groups?.["name"] ?? "", match.groups?.["email"] ?? "")
+      ) {
+        stripped = true;
+        continue;
+      }
+    }
+    kept.push(line);
+  }
+
+  if (!stripped) {
+    return { text, stripped: false };
+  }
+
+  // Collapse runs of blank lines exposed by removed trailers without touching
+  // intentional formatting elsewhere, and trim trailing blank lines.
+  const collapsed: string[] = [];
+  for (const line of kept) {
+    const isBlank = line.trim().length === 0;
+    const prevBlank = collapsed.length > 0 && collapsed.at(-1)?.trim().length === 0;
+    if (isBlank && prevBlank) {
+      continue;
+    }
+    collapsed.push(line);
+  }
+  while (collapsed.length > 0 && collapsed.at(-1)?.trim().length === 0) {
+    collapsed.pop();
+  }
+  while (collapsed.length > 0 && collapsed[0]?.trim().length === 0) {
+    collapsed.shift();
+  }
+
+  return {
+    text: collapsed.join(lineEnding),
+    stripped: true,
+  };
+}
+
+/**
+ * Split any trailing `Co-Authored-By:` trailer lines out of a commit body so a
+ * multi-commit squash message can lift surviving human co-author trailers into
+ * a single trailer block at the end (where `git interpret-trailers` and GitHub
+ * recognize them).
+ */
+export function extractTrailingCoAuthorTrailers(text: string): {
+  readonly body: string;
+  readonly trailers: ReadonlyArray<string>;
+} {
+  const lineEnding = text.includes("\r\n") ? "\r\n" : "\n";
+  const lines = text.split(/\r?\n/);
+  let end = lines.length;
+  while (end > 0 && lines[end - 1]?.trim().length === 0) {
+    end -= 1;
+  }
+  const trailingLines: string[] = [];
+  let trailerStart = end;
+  while (trailerStart > 0) {
+    const candidate = lines[trailerStart - 1] ?? "";
+    if (CO_AUTHOR_TRAILER_LINE_PATTERN.test(candidate)) {
+      trailingLines.unshift(candidate.trim());
+      trailerStart -= 1;
+      continue;
+    }
+    break;
+  }
+  if (trailingLines.length === 0) {
+    return { body: text, trailers: [] };
+  }
+  // Trim blank lines between the body and the extracted trailing co-author block.
+  while (trailerStart > 0 && lines[trailerStart - 1]?.trim().length === 0) {
+    trailerStart -= 1;
+  }
+  return {
+    body: lines.slice(0, trailerStart).join(lineEnding),
+    trailers: trailingLines,
+  };
 }

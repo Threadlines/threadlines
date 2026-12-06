@@ -14,7 +14,10 @@ import { areFilesystemPathsEqual } from "@threadlines/shared/path";
 
 import { type ComposerThreadDraftState, type DraftSessionState } from "../composerDraftStore";
 import { getComposerProviderState } from "../components/chat/composerProviderState";
-import { resolveAppModelSelectionForInstance } from "../modelSelection";
+import {
+  getAppModelOptionsForInstance,
+  resolveAppModelSelectionForInstance,
+} from "../modelSelection";
 import { deriveProviderInstanceEntries, type ProviderInstanceEntry } from "../providerInstances";
 import type { Project, Thread } from "../types";
 import { ownAgentSession } from "../rooms";
@@ -28,6 +31,12 @@ export type ProviderReviewThreadBootstrap = Omit<
 
 export interface ProviderReviewContext {
   readonly modelSelection: ModelSelection;
+  /**
+   * Non-null only when the computer's configured default review agent matches
+   * an exact ready, selectable provider instance and model on this computer.
+   * When set, starting a review can skip the picker dialog safely.
+   */
+  readonly defaultReviewModelSelection: ModelSelection | null;
   readonly runtimeMode: ThreadBootstrapCreateThread["runtimeMode"];
   readonly providerDriver: ProviderDriverKind | null;
   readonly providerLabel: string;
@@ -71,6 +80,8 @@ export function resolveProviderReviewContext(input: {
   readonly targetCwd?: string | null;
   /** Project workspace root for distinguishing main checkout from a reused worktree. */
   readonly projectCwd?: string | null;
+  /** Configured default code review agent on the target computer, or null for "Ask each time". */
+  readonly preferredReviewModelSelection?: ModelSelection | null;
 }): ProviderReviewContext {
   const allowAllProviders = input.allowAllProviders === true;
   const allowExistingWorktreeOrigin = input.allowExistingWorktreeOrigin ?? allowAllProviders;
@@ -86,12 +97,39 @@ export function resolveProviderReviewContext(input: {
   const selectableProviderEntries = allowAllProviders
     ? readyProviderEntries.filter((entry) => entry.models.length > 0)
     : readyProviderEntries;
+  const preferredReview = input.preferredReviewModelSelection ?? null;
+  const exactPreferredEntry =
+    preferredReview !== null
+      ? selectableProviderEntries.find((entry) => entry.instanceId === preferredReview.instanceId)
+      : undefined;
+  const exactPreferredModelAvailable =
+    preferredReview !== null &&
+    exactPreferredEntry !== undefined &&
+    getAppModelOptionsForInstance(input.settings, exactPreferredEntry).some(
+      (option) => option.slug === preferredReview.model,
+    );
+  const defaultReviewModelSelection =
+    preferredReview !== null && exactPreferredEntry !== undefined && exactPreferredModelAvailable
+      ? createModelSelection(
+          exactPreferredEntry.instanceId,
+          preferredReview.model,
+          getComposerProviderState({
+            provider: exactPreferredEntry.driverKind,
+            model: preferredReview.model,
+            models: exactPreferredEntry.models,
+            prompt: "",
+            modelOptions: preferredReview.options,
+          }).modelOptionsForDispatch,
+        )
+      : null;
+
   const sessionInstanceId = session
     ? allowAllProviders || session.provider === CODEX_DRIVER
       ? (session.providerInstanceId ?? defaultInstanceIdForDriver(session.provider))
       : null
     : null;
   const selectedInstanceIdCandidates = [
+    defaultReviewModelSelection?.instanceId,
     input.composerDraft?.activeProvider,
     sessionInstanceId,
     input.thread?.modelSelection.instanceId,
@@ -111,6 +149,9 @@ export function resolveProviderReviewContext(input: {
     providerEntry?.instanceId ?? defaultInstanceIdForDriver(resolvedDriverKind);
   const legacyInstanceId = ProviderInstanceId.make(resolvedDriverKind);
   const optionSource =
+    (defaultReviewModelSelection?.instanceId === selectedInstanceId
+      ? defaultReviewModelSelection
+      : undefined) ??
     input.composerDraft?.modelSelectionByProvider[selectedInstanceId] ??
     input.composerDraft?.modelSelectionByProvider[legacyInstanceId] ??
     (input.thread?.modelSelection.instanceId === selectedInstanceId
@@ -217,6 +258,7 @@ export function resolveProviderReviewContext(input: {
 
   return {
     modelSelection,
+    defaultReviewModelSelection,
     runtimeMode,
     providerDriver: providerEntry?.driverKind ?? null,
     providerLabel,

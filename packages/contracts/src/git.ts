@@ -534,6 +534,12 @@ export const VcsCreateWorktreeInput = Schema.Struct({
   refName: TrimmedNonEmptyStringSchema,
   newRefName: Schema.optional(TrimmedNonEmptyStringSchema),
   path: Schema.NullOr(TrimmedNonEmptyStringSchema),
+  /**
+   * Whether to copy gitignored files matching `.worktreeinclude` from the
+   * source checkout into the new worktree. Defaults to true; callers checking
+   * out untrusted PR heads set this to false.
+   */
+  copyWorktreeInclude: Schema.optional(Schema.Boolean),
 });
 export type VcsCreateWorktreeInput = typeof VcsCreateWorktreeInput.Type;
 
@@ -793,6 +799,7 @@ export type VcsCommitDetailsResult = typeof VcsCommitDetailsResult.Type;
 
 export const VcsCreateWorktreeResult = Schema.Struct({
   worktree: VcsWorktree,
+  warnings: Schema.optional(Schema.Array(TrimmedNonEmptyStringSchema)),
 });
 export type VcsCreateWorktreeResult = typeof VcsCreateWorktreeResult.Type;
 

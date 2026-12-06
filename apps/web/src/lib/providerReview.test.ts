@@ -410,4 +410,44 @@ describe("resolveProviderReviewContext", () => {
     expect(planClaude.bootstrap?.runtimeMode).toBe("approval-required");
     expect(planClaude.bootstrap?.worktreeOrigin).toEqual({ kind: "existing" });
   });
+
+  it("matches preferredReviewModelSelection only when the exact instance and model are ready", () => {
+    const matched = resolveProviderReviewContext({
+      thread: serverThread({ provider: "codex" }),
+      draftSession: null,
+      composerDraft: null,
+      project: { defaultModelSelection: null },
+      providers,
+      settings: DEFAULT_UNIFIED_SETTINGS,
+      allowAllProviders: true,
+      preferredReviewModelSelection: {
+        instanceId: ProviderInstanceId.make("claudeAgent"),
+        model: "claude-sonnet-4-6",
+      },
+    });
+    expect(matched.defaultReviewModelSelection).toEqual({
+      instanceId: "claudeAgent",
+      model: "claude-sonnet-4-6",
+    });
+    expect(matched.modelSelection).toEqual({
+      instanceId: "claudeAgent",
+      model: "claude-sonnet-4-6",
+    });
+
+    // Unavailable model falls back to asking (defaultReviewModelSelection is null).
+    const missingModel = resolveProviderReviewContext({
+      thread: serverThread({ provider: "codex" }),
+      draftSession: null,
+      composerDraft: null,
+      project: { defaultModelSelection: null },
+      providers,
+      settings: DEFAULT_UNIFIED_SETTINGS,
+      allowAllProviders: true,
+      preferredReviewModelSelection: {
+        instanceId: ProviderInstanceId.make("claudeAgent"),
+        model: "claude-opus-removed",
+      },
+    });
+    expect(missingModel.defaultReviewModelSelection).toBeNull();
+  });
 });

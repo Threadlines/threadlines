@@ -7,6 +7,7 @@ import { ChildProcessSpawner } from "effect/process";
 import { VcsProcessSpawnError, VcsProcessTimeoutError } from "@threadlines/contracts";
 
 import { ServerConfig } from "../config.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as AzureDevOpsCli from "./AzureDevOpsCli.ts";
@@ -351,7 +352,8 @@ it.effect("probes provider authentication without exposing token details", () =>
       if (input.command === "glab" && input.args.join(" ") === "auth status") {
         return Effect.succeed(
           processOutput(`gitlab.com
-Logged in to gitlab.com as gitlab-user
+  ✓ Logged in to gitlab.com as gitlab-user (/Users/test/.config/glab-cli/config.yml)
+  ✓ Git operations for gitlab.com configured to use https protocol.
 `),
         );
       }
@@ -443,6 +445,10 @@ Logged in to gitlab.com as gitlab-user
           detail: Option.none(),
         },
       ],
+    );
+    assert.strictEqual(
+      result.sourceControlProviders.find((item) => item.kind === "gitlab")?.auth.preferredProtocol,
+      "https",
     );
   }).pipe(Effect.provide(testLayer));
 });
@@ -758,5 +764,153 @@ it.effect("preserves timeout diagnostics when the azure-devops extension check t
       azArgs.some((entry) => entry.startsWith("account ")),
       false,
     );
+  }).pipe(Effect.provide(testLayer));
+});
+
+it.effect(
+  "uses configured gitBinaryPath, exposes global gitDetails, and suppresses system Git update actions",
+  () => {
+    const customGit = "/opt/custom/bin/git";
+    const invokedCommands: Array<{ readonly command: string; readonly args: readonly string[] }> =
+      [];
+    const processMock = {
+      run: (input: VcsProcess.VcsProcessInput) => {
+        invokedCommands.push({ command: input.command, args: input.args });
+        if (input.command === customGit && input.args[0] === "--version") {
+          return Effect.succeed(processOutput("git version 2.49.0\n"));
+        }
+        if (input.command === customGit && input.args[0] === "config") {
+          return Effect.succeed(
+            processOutput(
+              [
+                "user.name\nWill Test",
+                "user.email\nwill@example.com",
+                "commit.gpgsign",
+                "gpg.format\nssh",
+                "user.signingkey\n~/.ssh/id_ed25519.pub",
+              ].join("\0") + "\0",
+            ),
+          );
+        }
+        return Effect.fail(
+          new VcsProcessSpawnError({
+            operation: input.operation,
+            command: input.command,
+            cwd: input.cwd,
+            cause: new Error(`${input.command} not found`),
+          }),
+        );
+      },
+    } satisfies Partial<VcsProcess.VcsProcessShape>;
+
+    const commandAvailable = (command: string) => command === customGit || command === "winget";
+    const testLayer = Layer.effect(
+      SourceControlDiscovery.SourceControlDiscovery,
+      SourceControlDiscovery.make({
+        commandAvailable,
+        platform: "win32",
+        latestVersionResolver: (target) =>
+          Effect.succeed(target === "github-cli" ? null : "2.55.0.windows.4"),
+        winGetVersionResolver: (target) =>
+          Effect.succeed(target === "github-cli" ? null : "2.55.0.windows.4"),
+      }),
+    ).pipe(
+      Layer.provide(
+        ServerConfig.layerTest(process.cwd(), { prefix: "t3-source-control-custom-git-" }),
+      ),
+      Layer.provide(ServerSettingsService.layerTest({ gitBinaryPath: customGit })),
+      Layer.provide(Layer.mock(VcsProcess.VcsProcess)(processMock)),
+      Layer.provide(
+        sourceControlProviderRegistryTestLayer({
+          process: processMock,
+          commandAvailable,
+          bitbucket: {
+            probeAuth: Effect.succeed({
+              status: "unauthenticated",
+              account: Option.none(),
+              host: Option.none(),
+              detail: Option.none(),
+            }),
+          },
+        }),
+      ),
+      Layer.provideMerge(NodeServices.layer),
+    );
+
+    return Effect.gen(function* () {
+      const discovery = yield* SourceControlDiscovery.SourceControlDiscovery;
+      const result = yield* discovery.discover;
+      const gitItem = result.versionControlSystems.find((item) => item.kind === "git");
+
+      assert.ok(gitItem);
+      assert.strictEqual(gitItem.status, "available");
+      assert.strictEqual(gitItem.executable, customGit);
+      assert.deepStrictEqual(gitItem.gitDetails, {
+        userName: "Will Test",
+        userEmail: "will@example.com",
+        commitSigning: true,
+        signingFormat: "ssh",
+        signingKeyConfigured: true,
+        resolvedBinaryPath: customGit,
+      });
+      // Must not offer automatic Git-for-Windows / WinGet update over a custom binary path.
+      assert.strictEqual(
+        gitItem.versionAdvisory?.actions.some((action) => action.kind === "runUpdate") ?? false,
+        false,
+      );
+      assert.ok(invokedCommands.some((entry) => entry.command === customGit));
+    }).pipe(Effect.provide(testLayer));
+  },
+);
+
+it.effect("rejects relative gitBinaryPath values in discovery without spawning them", () => {
+  const invokedCommands: Array<string> = [];
+  const processMock = {
+    run: (input: VcsProcess.VcsProcessInput) => {
+      invokedCommands.push(input.command);
+      return Effect.succeed(processOutput("git version 2.49.0\n"));
+    },
+  } satisfies Partial<VcsProcess.VcsProcessShape>;
+  const testLayer = Layer.effect(
+    SourceControlDiscovery.SourceControlDiscovery,
+    SourceControlDiscovery.make({
+      commandAvailable: () => true,
+      latestVersionResolver: noLatestToolVersion,
+    }),
+  ).pipe(
+    Layer.provide(
+      ServerConfig.layerTest(process.cwd(), { prefix: "t3-source-control-relative-git-" }),
+    ),
+    Layer.provide(ServerSettingsService.layerTest({ gitBinaryPath: "./tools/git" })),
+    Layer.provide(Layer.mock(VcsProcess.VcsProcess)(processMock)),
+    Layer.provide(
+      sourceControlProviderRegistryTestLayer({
+        process: processMock,
+        commandAvailable: () => false,
+        bitbucket: {
+          probeAuth: Effect.succeed({
+            status: "unauthenticated",
+            account: Option.none(),
+            host: Option.none(),
+            detail: Option.none(),
+          }),
+        },
+      }),
+    ),
+    Layer.provideMerge(NodeServices.layer),
+  );
+
+  return Effect.gen(function* () {
+    const discovery = yield* SourceControlDiscovery.SourceControlDiscovery;
+    const result = yield* discovery.discover;
+    const gitItem = result.versionControlSystems.find((item) => item.kind === "git");
+
+    assert.ok(gitItem);
+    assert.strictEqual(gitItem.status, "missing");
+    assert.match(
+      Option.getOrElse(gitItem.detail, () => ""),
+      /absolute path/iu,
+    );
+    assert.strictEqual(invokedCommands.includes("./tools/git"), false);
   }).pipe(Effect.provide(testLayer));
 });

@@ -22,6 +22,7 @@ import {
 } from "./orchestration.ts";
 import { ProjectNotesMode } from "./projectContext.ts";
 import { ProviderInstanceConfig, ProviderInstanceId } from "./providerInstance.ts";
+import { SourceControlCloneProtocol } from "./sourceControl.ts";
 import { ThemeArtInThreads, ThemeGlassLevel, ThemeMotion } from "./themes.ts";
 import { ClaudeWorkflowSize } from "./workflow.ts";
 
@@ -953,6 +954,35 @@ export type SourceControlWritingStyleSettings = typeof SourceControlWritingStyle
 
 export const DEFAULT_AUTOMATIC_GIT_FETCH_INTERVAL = Duration.minutes(2);
 
+export const SourceControlDefaultCommitAction = Schema.Literals(["commit_push", "commit"]);
+export type SourceControlDefaultCommitAction = typeof SourceControlDefaultCommitAction.Type;
+
+export const SourceControlDefaultBranchPushPolicy = Schema.Literals([
+  "ask",
+  "feature_branch",
+  "allow",
+]);
+export type SourceControlDefaultBranchPushPolicy = typeof SourceControlDefaultBranchPushPolicy.Type;
+
+export const WorktreeSubmodulesMode = Schema.Literals(["none", "top-level", "recursive"]);
+export type WorktreeSubmodulesMode = typeof WorktreeSubmodulesMode.Type;
+
+export const PullRequestAutoFixDefaultMode = Schema.Literals([
+  "off",
+  "checks",
+  "checks_and_comments",
+]);
+export type PullRequestAutoFixDefaultMode = typeof PullRequestAutoFixDefaultMode.Type;
+
+export const PULL_REQUEST_AUTO_FIX_MAX_ROUNDS_MIN = 1;
+export const PULL_REQUEST_AUTO_FIX_MAX_ROUNDS_MAX = 10;
+export const DEFAULT_PULL_REQUEST_AUTO_FIX_MAX_ROUNDS = 3;
+
+export const PullRequestAutoFixMaxRounds = Schema.Int.check(
+  Schema.isGreaterThanOrEqualTo(PULL_REQUEST_AUTO_FIX_MAX_ROUNDS_MIN),
+).check(Schema.isLessThanOrEqualTo(PULL_REQUEST_AUTO_FIX_MAX_ROUNDS_MAX));
+export type PullRequestAutoFixMaxRounds = typeof PullRequestAutoFixMaxRounds.Type;
+
 /**
  * An agent every new thread on this computer starts with, beside its own
  * (Settings › Threads › Room). Becomes a `thread.create` participant with a
@@ -986,6 +1016,46 @@ export const ServerSettings = Schema.Struct({
       Effect.succeed(Duration.toMillis(DEFAULT_AUTOMATIC_GIT_FETCH_INTERVAL)),
     ),
   ),
+  /** Optional custom `git` executable path. Empty uses `git` from PATH. */
+  gitBinaryPath: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
+  /** Whether remote ref fetches prune deleted remote-tracking branches. */
+  gitFetchPrune: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  /** Preferred remote protocol when cloning or publishing repositories. */
+  sourceControlRemoteProtocol: SourceControlCloneProtocol.pipe(
+    Schema.withDecodingDefault(Effect.succeed("auto" as const)),
+  ),
+  /** Primary commit button behavior in the Source tab when changes exist. */
+  sourceControlDefaultCommitAction: SourceControlDefaultCommitAction.pipe(
+    Schema.withDecodingDefault(Effect.succeed("commit_push" as const)),
+  ),
+  /** How pushes or commit-and-push actions on the default branch behave. */
+  sourceControlDefaultBranchPushPolicy: SourceControlDefaultBranchPushPolicy.pipe(
+    Schema.withDecodingDefault(Effect.succeed("ask" as const)),
+  ),
+  /** Optional prefix prepended to generated worktree and feature branch names. */
+  sourceControlBranchPrefix: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
+  /** Whether a new worktree's temporary branch is auto-renamed after its first turn. */
+  sourceControlAutoNameWorktreeBranches: Schema.Boolean.pipe(
+    Schema.withDecodingDefault(Effect.succeed(true)),
+  ),
+  /** Whether new worktrees initialize Git submodules automatically. */
+  worktreeSubmodules: WorktreeSubmodulesMode.pipe(
+    Schema.withDecodingDefault(Effect.succeed("none" as const)),
+  ),
+  /** Default provider and model for Source Control code reviews. `null` asks each time. */
+  sourceControlReviewModelSelection: Schema.NullOr(ModelSelection).pipe(
+    Schema.withDecodingDefault(Effect.succeed(null)),
+  ),
+  /** Default PR auto-fix mode for newly created GitHub PRs and checks vs comments filtering. */
+  pullRequestAutoFixDefault: PullRequestAutoFixDefaultMode.pipe(
+    Schema.withDecodingDefault(Effect.succeed("off" as const)),
+  ),
+  /** Maximum autonomous PR auto-fix rounds per thread and pull request before standing down. */
+  pullRequestAutoFixMaxRounds: PullRequestAutoFixMaxRounds.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_PULL_REQUEST_AUTO_FIX_MAX_ROUNDS)),
+  ),
+  /** Strip recognized AI Co-Authored-By trailers on GitHub merge and squash commits. */
+  removeAgentCreditsOnMerge: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   defaultThreadEnvMode: ThreadEnvMode.pipe(
     Schema.withDecodingDefault(Effect.succeed("local" as const satisfies ThreadEnvMode)),
   ),
@@ -1319,6 +1389,18 @@ export const ServerSettingsPatch = Schema.Struct({
   preventSleepDuringActiveTurns: Schema.optionalKey(Schema.Boolean),
   usageAnalyticsEnabled: Schema.optionalKey(Schema.Boolean),
   automaticGitFetchInterval: Schema.optionalKey(Schema.DurationFromMillis),
+  gitBinaryPath: Schema.optionalKey(TrimmedString),
+  gitFetchPrune: Schema.optionalKey(Schema.Boolean),
+  sourceControlRemoteProtocol: Schema.optionalKey(SourceControlCloneProtocol),
+  sourceControlDefaultCommitAction: Schema.optionalKey(SourceControlDefaultCommitAction),
+  sourceControlDefaultBranchPushPolicy: Schema.optionalKey(SourceControlDefaultBranchPushPolicy),
+  sourceControlBranchPrefix: Schema.optionalKey(TrimmedString),
+  sourceControlAutoNameWorktreeBranches: Schema.optionalKey(Schema.Boolean),
+  worktreeSubmodules: Schema.optionalKey(WorktreeSubmodulesMode),
+  sourceControlReviewModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
+  pullRequestAutoFixDefault: Schema.optionalKey(PullRequestAutoFixDefaultMode),
+  pullRequestAutoFixMaxRounds: Schema.optionalKey(PullRequestAutoFixMaxRounds),
+  removeAgentCreditsOnMerge: Schema.optionalKey(Schema.Boolean),
   defaultThreadEnvMode: Schema.optionalKey(ThreadEnvMode),
   newWorktreeBase: Schema.optionalKey(
     Schema.Struct({

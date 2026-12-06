@@ -5527,9 +5527,7 @@ describe("SourceControlSettingsPanel discovery states", () => {
       )
       .toBeInTheDocument();
     await expect.element(page.getByRole("button", { name: "Scan" })).toBeInTheDocument();
-    await expect
-      .element(page.getByLabelText("Automatic Git fetch interval in seconds"))
-      .toBeVisible();
+    await expect.element(page.getByRole("combobox", { name: "Fetch interval" })).toBeVisible();
   });
 
   it("keeps discovered rows instead of showing the empty state", async () => {
@@ -5909,9 +5907,7 @@ describe("SourceControlSettingsPanel discovery states", () => {
     );
 
     // A place of its own, so search and place links can reach it.
-    await expect
-      .element(page.getByLabelText("Automatic Git fetch interval in seconds"))
-      .toBeVisible();
+    await expect.element(page.getByRole("combobox", { name: "Fetch interval" })).toBeVisible();
     expect(document.querySelector('[data-place="sourceControl.fetchInterval"]')).not.toBeNull();
     await expect
       .element(page.getByText("Automatic Git fetches run every 30 seconds"))
@@ -6227,6 +6223,78 @@ describe("SourceControlSettingsPanel discovery states", () => {
     expect(updateClientSettings).toHaveBeenCalledWith(
       expect.objectContaining({ diffRenderMode: DEFAULT_CLIENT_SETTINGS.diffRenderMode }),
     );
+  });
+
+  it("renders Git details disclosure, fetch presets, and new Source Control workflow sections", async () => {
+    const updateSettings = vi.fn(async (patch: object) => ({
+      ...DEFAULT_SERVER_SETTINGS,
+      ...patch,
+    }));
+    setServerConfigSnapshot(createBaseServerConfig());
+    setSourceControlDiscoveryStub(
+      async () => ({
+        versionControlSystems: [
+          {
+            kind: "git",
+            label: "Git",
+            executable: "git",
+            implemented: true,
+            status: "available",
+            version: Option.some("git version 2.50.0"),
+            installHint: "Install Git.",
+            detail: Option.none(),
+            gitDetails: {
+              userName: "Will Dev",
+              userEmail: "will@example.com",
+              commitSigning: true,
+              signingFormat: "ssh",
+              signingKeyConfigured: true,
+              resolvedBinaryPath: "/opt/homebrew/bin/git",
+            },
+          },
+        ],
+        sourceControlProviders: [],
+      }),
+      undefined,
+      {},
+    );
+    (window.nativeApi as unknown as { server: Record<string, unknown> }).server.updateSettings =
+      updateSettings;
+
+    mounted = await renderWithTestRouter(
+      <TestAppProviders>
+        <SourceControlSettingsPanel />
+      </TestAppProviders>,
+    );
+
+    await expect.element(page.getByText("Commits and branches")).toBeVisible();
+    await expect.element(page.getByText("Reviews and pull requests")).toBeVisible();
+
+    // Git details start collapsed and expand on click to show identity, signing, and binary input.
+    await expect.element(page.getByText("Will Dev <will@example.com>")).not.toBeVisible();
+    await page.getByRole("button", { name: /Git details/ }).click();
+    await expect.element(page.getByText("Will Dev <will@example.com>")).toBeVisible();
+    await expect.element(page.getByText("SSH signing (key configured)")).toBeVisible();
+    await expect.element(page.getByText("/opt/homebrew/bin/git")).toBeVisible();
+
+    // Selecting Custom on Fetch interval reveals the custom seconds field.
+    await page.getByRole("combobox", { name: "Fetch interval" }).click();
+    await page.getByRole("option", { name: "Custom" }).click();
+    await expect
+      .element(page.getByLabelText("Automatic Git fetch interval in seconds"))
+      .toBeVisible();
+
+    // Toggling Strip AI co-author trailers on merge dispatches a server settings update.
+    await page.getByRole("switch", { name: "Strip AI co-author trailers on merge" }).click();
+    await vi.waitFor(() => {
+      expect(updateSettings).toHaveBeenCalledWith({ removeAgentCreditsOnMerge: true });
+    });
+
+    // Toggling Prune deleted remote branches dispatches a server settings update.
+    await page.getByRole("switch", { name: "Prune deleted remote branches" }).click();
+    await vi.waitFor(() => {
+      expect(updateSettings).toHaveBeenCalledWith({ gitFetchPrune: false });
+    });
   });
 });
 

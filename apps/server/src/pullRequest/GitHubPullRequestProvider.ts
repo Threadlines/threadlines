@@ -2,6 +2,7 @@ import type * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import type * as Schema from "effect/Schema";
 
@@ -22,6 +23,7 @@ import type {
 import { formatSchemaError } from "@threadlines/shared/schemaJson";
 
 import * as GitHubCli from "../sourceControl/GitHubCli.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
 import {
   findAuthenticatedGitHubAccount,
   parseGitHubAuthStatus,
@@ -44,16 +46,19 @@ import {
   ADD_REACTION_GRAPHQL_MUTATION,
   AUTHORED_PULL_REQUESTS_GRAPHQL_QUERY,
   AUTO_MERGE_READINESS_GRAPHQL_QUERY,
+  buildCleanedGitHubMergeMessage,
   buildGitHubReviewerRequestJson,
   buildGitHubReviewSubmissionJson,
   decodeGitHubAuthoredPullRequestsJson,
   decodeGitHubDetailBaseStateJson,
   decodeGitHubImmediatelyMergeableJson,
+  decodeGitHubMergeCreditsPageJson,
   decodeGitHubMergeQueueStandingJson,
   decodeGitHubPullRequestConversationJson,
   decodeGitHubPullRequestLookupJson,
   decodeGitHubPullRequestNodeIdJson,
   decodeGitHubPullRequestViewedFilesPageJson,
+  type GitHubMergeCommitEntry,
   type GitHubPullRequestViewedFilesPage,
   decodeGitHubReviewerCandidatesJson,
   decodeGitHubSubjectScopeJson,
@@ -63,6 +68,7 @@ import {
   gitHubAuthoredSearchQuery,
   MARK_FILE_AS_VIEWED_GRAPHQL_MUTATION,
   PULL_REQUEST_FILES_VIEWED_GRAPHQL_QUERY,
+  PULL_REQUEST_MERGE_CREDITS_GRAPHQL_QUERY,
   UNMARK_FILE_AS_VIEWED_GRAPHQL_MUTATION,
   gitHubPullRequestLookupRequest,
   gitHubReactionContent,
@@ -243,6 +249,18 @@ function toBaseComparison(behindBy: number | null): PullRequestBaseComparison {
 export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
   const github = yield* GitHubCli.GitHubCli;
   const fileSystem = yield* FileSystem.FileSystem;
+  const serverSettings = yield* Effect.serviceOption(ServerSettingsService);
+  const shouldStripAiCoAuthorTrailersOnMerge: Effect.Effect<boolean> = Option.match(
+    serverSettings,
+    {
+      onNone: () => Effect.succeed(false),
+      onSome: (service) =>
+        service.readStored.pipe(
+          Effect.map((settings) => settings.removeAgentCreditsOnMerge),
+          Effect.catch(() => Effect.succeed(false)),
+        ),
+    },
+  );
 
   const run = (input: {
     readonly operation: string;
@@ -900,28 +918,165 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
       }),
 
     runAction: (input) => {
-      const [subcommand = input.action, ...flags] = actionArgs({
+      const prepareCleanedMergeMessage = (): Effect.Effect<
+        {
+          readonly subject: string;
+          readonly body: string;
+          readonly headRefOid: string | null;
+        } | null,
+        PullRequestProviderError
+      > =>
+        Effect.gen(function* () {
+          if (input.action !== "merge" && input.action !== "enable-auto-merge") {
+            return null;
+          }
+          const effectiveMethod = input.mergeMethod ?? "merge";
+          if (effectiveMethod === "rebase") {
+            return null;
+          }
+          if (!(yield* shouldStripAiCoAuthorTrailersOnMerge)) {
+            return null;
+          }
+
+          const commits: GitHubMergeCommitEntry[] = [];
+          let after: string | null = null;
+          let firstPage: {
+            readonly squashMergeCommitTitle: string | null;
+            readonly squashMergeCommitMessage: string | null;
+            readonly mergeCommitTitle: string | null;
+            readonly mergeCommitMessage: string | null;
+            readonly title: string | null;
+            readonly body: string;
+            readonly headRefName: string | null;
+            readonly headRefOid: string | null;
+          } | null = null;
+
+          // Paginate up to 500 commits (5 pages of 100) only when the merge
+          // template actually uses commit messages. Templates that use PR_BODY,
+          // PR_TITLE, or BLANK finish on page 1 regardless of commit count.
+          const MAX_COMMIT_PAGES = 5;
+          for (let page = 0; page < MAX_COMMIT_PAGES; page += 1) {
+            const response: {
+              readonly squashMergeCommitTitle: string | null;
+              readonly squashMergeCommitMessage: string | null;
+              readonly mergeCommitTitle: string | null;
+              readonly mergeCommitMessage: string | null;
+              readonly title: string | null;
+              readonly body: string;
+              readonly headRefName: string | null;
+              readonly headRefOid: string | null;
+              readonly commits: ReadonlyArray<GitHubMergeCommitEntry>;
+              readonly hasNextPage: boolean;
+              readonly endCursor: string | null;
+            } = yield* graphqlRead({
+              operation: "runAction",
+              cwd: input.cwd,
+              query: PULL_REQUEST_MERGE_CREDITS_GRAPHQL_QUERY,
+              variables: {
+                ...graphQlVariables(input),
+                after,
+              },
+              decode: decodeGitHubMergeCreditsPageJson,
+            });
+            firstPage ??= response;
+            commits.push(...response.commits);
+            const needsAllCommits =
+              effectiveMethod === "squash" &&
+              (firstPage.squashMergeCommitMessage === null ||
+                firstPage.squashMergeCommitMessage === "COMMIT_MESSAGES");
+            if (!needsAllCommits || !response.hasNextPage) {
+              after = null;
+              break;
+            }
+            if (page === MAX_COMMIT_PAGES - 1) {
+              yield* Effect.logWarning("pull-request.merge.strip-credits.too-many-commits", {
+                repository: input.repository,
+                number: input.number,
+              });
+              return null;
+            }
+            after = response.endCursor;
+          }
+
+          if (firstPage === null || firstPage.title === null) {
+            return null;
+          }
+
+          const cleaned = buildCleanedGitHubMergeMessage({
+            mergeMethod: effectiveMethod,
+            number: input.number,
+            title: firstPage.title,
+            body: firstPage.body,
+            headRefName: firstPage.headRefName,
+            commits,
+            squashMergeCommitTitle: firstPage.squashMergeCommitTitle,
+            squashMergeCommitMessage: firstPage.squashMergeCommitMessage,
+            mergeCommitTitle: firstPage.mergeCommitTitle,
+            mergeCommitMessage: firstPage.mergeCommitMessage,
+          });
+          if (cleaned === null) {
+            return null;
+          }
+          return { ...cleaned, headRefOid: firstPage.headRefOid };
+        });
+
+      const [subcommand = input.action, ...baseFlags] = actionArgs({
         action: input.action,
         mergeMethod: input.mergeMethod,
         updateMethod: input.updateMethod,
         deleteBranch: input.deleteBranch,
       });
-      const action = () =>
-        run({
+      const action = (
+        cleanedMessage: {
+          readonly subject: string;
+          readonly body: string;
+          readonly headRefOid: string | null;
+        } | null,
+      ) => {
+        const messageFlags =
+          cleanedMessage === null
+            ? []
+            : [
+                ...(cleanedMessage.headRefOid !== null
+                  ? ["--match-head-commit", cleanedMessage.headRefOid]
+                  : []),
+                "--subject",
+                cleanedMessage.subject,
+                ...(cleanedMessage.body.length > 0 ? ["--body-file", "-"] : ["--body", ""]),
+              ];
+        return run({
           operation: "runAction",
           cwd: input.cwd,
-          args: ["pr", subcommand, String(input.number), ...repositoryArgs(input), ...flags],
+          args: [
+            "pr",
+            subcommand,
+            String(input.number),
+            ...repositoryArgs(input),
+            ...baseFlags,
+            ...messageFlags,
+          ],
+          ...(cleanedMessage !== null && cleanedMessage.body.length > 0
+            ? { stdin: cleanedMessage.body }
+            : {}),
           ...(input.action === "merge" ? { timeoutMs: MERGE_TIMEOUT_MS } : {}),
         }).pipe(Effect.asVoid);
+      };
       // `gh pr merge --auto` merges outright when nothing is pending, which is
-      // not what someone arming a merge asked for. The readiness is read first
-      // and a ready pull request is sent back to the Merge button instead.
+      // not what someone arming a merge asked for. Prepare any cleaned merge
+      // message BEFORE reading readiness so the readiness guard stays right
+      // before `gh pr merge --auto`.
       // `gh pr merge --disable-auto` stops short on a pull request the host has
       // already taken into its merge queue and leaves it there, so that case
       // is taken out of the queue by name instead.
       const execute =
         input.action === "enable-auto-merge"
-          ? refuseIfImmediatelyMergeable(input).pipe(Effect.flatMap(action))
+          ? prepareCleanedMergeMessage().pipe(
+              Effect.flatMap((cleanedMessage) =>
+                refuseIfImmediatelyMergeable(input).pipe(
+                  Effect.flatMap(() => action(cleanedMessage)),
+                ),
+              ),
+            )
           : input.action === "disable-auto-merge"
             ? graphqlRead({
                 operation: "runAction",
@@ -932,7 +1087,7 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
               }).pipe(
                 Effect.flatMap((queuedId) =>
                   queuedId === null
-                    ? action()
+                    ? action(null)
                     : graphql({
                         operation: "runAction",
                         cwd: input.cwd,
@@ -941,7 +1096,7 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
                       }).pipe(Effect.asVoid),
                 ),
               )
-            : action();
+            : prepareCleanedMergeMessage().pipe(Effect.flatMap(action));
       // Any action can move merge-queue standing or branch freshness without
       // bumping `updatedAt` (entering a queue drops `autoMergeRequest`), so the
       // follow-up detail read must ask the host fresh instead of reusing a

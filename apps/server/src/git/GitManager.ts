@@ -720,6 +720,11 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
     ),
   );
 
+  const readBranchPrefix = serverSettingsService.readStored.pipe(
+    Effect.map((settings) => settings.sourceControlBranchPrefix),
+    Effect.catch(() => Effect.succeed("")),
+  );
+
   const createProgressEmitter = (
     input: { cwd: string; action: GitStackedAction },
     options?: GitRunStackedActionOptions,
@@ -2367,10 +2372,14 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
     let displayHeadBranch = headContext.headBranch;
     let displayHeadSelector = headContext.preferredHeadSelector;
     if (featureBranchMode) {
-      const existingBranchNames = yield* gitCore.listLocalBranchNames(input.cwd);
+      const [existingBranchNames, branchPrefix] = yield* Effect.all([
+        gitCore.listLocalBranchNames(input.cwd),
+        readBranchPrefix,
+      ]);
       const prospectiveBranch = resolveAutoFeatureBranchName(
         existingBranchNames,
         sanitizeFeatureBranchName(latestSubject || "feature"),
+        branchPrefix,
       );
       displayHeadBranch = prospectiveBranch;
       displayHeadSelector =
@@ -2724,6 +2733,9 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
         cwd: input.cwd,
         refName: localPullRequestBranch,
         path: null,
+        // Never copy local `.worktreeinclude` secrets (such as `.env`) into a
+        // PR checkout where setup scripts may execute untrusted PR code.
+        copyWorktreeInclude: false,
       });
       yield* ensureExistingWorktreeUpstream(worktree.worktree.path);
       yield* maybeRunSetupScript(worktree.worktree.path);
@@ -2789,8 +2801,15 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
     const sourceMergeBase = branch
       ? yield* gitCore.readConfigValue(cwd, `branch.${branch}.gh-merge-base`)
       : null;
-    const existingBranchNames = yield* gitCore.listLocalBranchNames(cwd);
-    const resolvedBranch = resolveAutoFeatureBranchName(existingBranchNames, preferredBranch);
+    const [existingBranchNames, branchPrefix] = yield* Effect.all([
+      gitCore.listLocalBranchNames(cwd),
+      readBranchPrefix,
+    ]);
+    const resolvedBranch = resolveAutoFeatureBranchName(
+      existingBranchNames,
+      preferredBranch,
+      branchPrefix,
+    );
 
     yield* gitCore.createRef({ cwd, refName: resolvedBranch });
     yield* Effect.scoped(gitCore.switchRef({ cwd, refName: resolvedBranch }));

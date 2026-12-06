@@ -23,9 +23,11 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { hideWindowsConsole } from "@threadlines/shared/childProcess";
 
 import {
+  DEFAULT_SERVER_SETTINGS,
   GitCommandError,
   type GitInspectForcePushResult,
   type GitPushNonFastForwardFailure,
+  type ServerSettings,
   type VcsCommitDetailsResult,
   type VcsCommitGraphResult,
   type VcsRef,
@@ -55,6 +57,8 @@ import {
   parseRemoteRefWithRemoteNames,
 } from "../git/remoteRefs.ts";
 import { ServerConfig } from "../config.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
+import { copyWorktreeIncludeFiles } from "./worktreeInclude.ts";
 const isGitCommandError = Schema.is(GitCommandError);
 
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -1199,6 +1203,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const scratchIndexes = yield* makeScratchIndexes;
   const commandSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const { worktreesDir } = yield* ServerConfig;
+  const serverSettings = yield* Effect.serviceOption(ServerSettingsService);
+  const readServerSettings = (): Effect.Effect<ServerSettings> =>
+    Option.match(serverSettings, {
+      onNone: () => Effect.succeed(DEFAULT_SERVER_SETTINGS),
+      onSome: (service) =>
+        service.readStored.pipe(Effect.catch(() => Effect.succeed(DEFAULT_SERVER_SETTINGS))),
+    });
   const backgroundScope = yield* Effect.acquireRelease(Scope.make(), (scope) =>
     Scope.close(scope, Exit.void),
   );
@@ -1240,8 +1251,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           ...input.env,
           ...trace2Monitor.env,
         };
+        const configuredGitBinary = (yield* readServerSettings()).gitBinaryPath;
         const child = yield* spawnGitWithFallback(
-          yield* resolveGitLaunch(commandInput.args, env),
+          yield* resolveGitLaunch(commandInput.args, env, configuredGitBinary),
           env,
           (launch) =>
             commandSpawner.spawn(
@@ -1802,6 +1814,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     remoteName: string,
     options?: { readonly includeTags?: boolean },
   ) {
+    const prune = (yield* readServerSettings()).gitFetchPrune;
     yield* withGitMutationPermitForCommonDir(
       gitCommonDir,
       Effect.gen(function* () {
@@ -1816,7 +1829,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           GIT_FETCH_NO_WRITE_FETCH_HEAD,
           "--quiet",
           "--no-tags",
-          "--prune",
+          prune ? "--prune" : "--no-prune",
           remoteName,
           `+refs/heads/*:refs/remotes/${remoteName}/*`,
         ];
@@ -1850,6 +1863,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           GIT_FETCH_NO_WRITE_FETCH_HEAD,
           "--quiet",
           "--no-tags",
+          ...(prune ? [] : ["--no-prune"]),
           remoteName,
           "refs/tags/*:refs/tags/*",
         ];
@@ -6400,11 +6414,97 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       ),
     );
 
+    const warnings: string[] = [];
+    const settings = yield* readServerSettings();
+    if (settings.worktreeSubmodules !== "none") {
+      const hasGitmodules = yield* fileSystem
+        .exists(path.join(worktreePath, ".gitmodules"))
+        .pipe(Effect.catch(() => Effect.succeed(false)));
+      if (hasGitmodules) {
+        const submoduleArgs = [
+          "submodule",
+          "update",
+          "--init",
+          ...(settings.worktreeSubmodules === "recursive" ? ["--recursive"] : []),
+        ];
+        yield* executeGit("GitVcsDriver.createWorktree.submodules", worktreePath, submoduleArgs, {
+          env: BACKGROUND_GIT_FETCH_ENV,
+          timeoutMs: WORKTREE_CREATE_TIMEOUT_MS,
+          fallbackErrorMessage: "git submodule update --init failed",
+        }).pipe(
+          Effect.catch((error) =>
+            Effect.logWarning("worktree.submodule-init.failed", {
+              worktreePath,
+              mode: settings.worktreeSubmodules,
+              detail: error.detail,
+            }).pipe(
+              Effect.tap(() =>
+                Effect.sync(() => {
+                  warnings.push(`Submodule initialization failed: ${error.detail}`);
+                }),
+              ),
+            ),
+          ),
+        );
+      }
+    }
+
+    if (input.copyWorktreeInclude !== false) {
+      const sourceRoot = yield* runGitStdout(
+        "GitVcsDriver.createWorktree.sourceTopLevel",
+        input.cwd,
+        ["rev-parse", "--show-toplevel"],
+        true,
+      ).pipe(
+        Effect.map((stdout) => stdout.trim() || input.cwd),
+        Effect.catch(() => Effect.succeed(input.cwd)),
+      );
+      const includeResult = yield* copyWorktreeIncludeFiles({
+        sourceRoot,
+        worktreePath,
+        runGit: (operation, cwd, gitArgs, options) =>
+          executeGit(operation, cwd, gitArgs, {
+            allowNonZeroExit: options?.allowNonZeroExit ?? true,
+            ...(options?.stdin !== undefined ? { stdin: options.stdin } : {}),
+            timeoutMs: 15_000,
+          }).pipe(
+            Effect.map((result) => ({
+              exitCode: Number(result.exitCode),
+              stdout: result.stdout,
+              stderr: result.stderr,
+            })),
+            Effect.catch(() => Effect.succeed({ exitCode: 128, stdout: "", stderr: "" })),
+          ),
+      }).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("worktree.include.copy-failed", {
+            sourceRoot,
+            worktreePath,
+            cause: Cause.pretty(cause),
+          }).pipe(
+            Effect.as({
+              copied: [] as ReadonlyArray<string>,
+              warnings: [] as ReadonlyArray<string>,
+            }),
+          ),
+        ),
+      );
+      for (const warning of includeResult.warnings) {
+        yield* Effect.logWarning("worktree.include.warning", {
+          sourceRoot,
+          worktreePath,
+          warning,
+        });
+        warnings.push(warning);
+      }
+    }
+
     return {
       worktree: {
         path: worktreePath,
         refName: targetBranch,
       },
+      ...(warnings.length > 0 ? { warnings } : {}),
     };
   });
 

@@ -53,9 +53,15 @@ function parseGitLabAuth(input: SourceControlProviderDiscovery.SourceControlAuth
       /account:\s*([^\s(]+)/iu,
     ]);
   const host = authenticatedHost?.host ?? SourceControlProviderDiscovery.parseCliHost(output);
+  const preferredProtocol = authenticatedHost?.preferredProtocol;
 
   if (account) {
-    return SourceControlProviderDiscovery.providerAuth({ status: "authenticated", account, host });
+    return SourceControlProviderDiscovery.providerAuth({
+      status: "authenticated",
+      account,
+      host,
+      ...(preferredProtocol !== undefined ? { preferredProtocol } : {}),
+    });
   }
 
   if (input.exitCode !== 0) {

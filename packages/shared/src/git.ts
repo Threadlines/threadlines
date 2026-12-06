@@ -82,25 +82,133 @@ export function sanitizeFeatureBranchName(raw: string): string {
 const AUTO_FEATURE_BRANCH_FALLBACK = "feature/update";
 
 /**
- * Resolve a unique `feature/…` refName name that doesn't collide with
- * any existing refName. Appends a numeric suffix when needed.
+ * Sanitize an optional user-configured branch prefix (e.g. `will/` or
+ * `team/will`) into a safe slash-separated git ref prefix without leading or
+ * trailing slashes. Returns `""` when empty or invalid.
+ */
+export function normalizeBranchPrefix(raw: string | null | undefined): string {
+  if (!raw) return "";
+  const trimmed = raw
+    .trim()
+    .replace(/^refs\/heads\//iu, "")
+    .replaceAll("\\", "/");
+  if (trimmed.length === 0) return "";
+  const isOuterSeparator = (character: string) =>
+    character === "." || character === "/" || character === "_" || character === "-";
+  const segments: string[] = [];
+  for (const part of trimmed.split("/")) {
+    const cleanedChars: string[] = [];
+    for (const character of part.trim().toLowerCase()) {
+      if (character === "'" || character === '"' || character === "`") continue;
+      const sanitized = /[a-z0-9._-]/u.test(character) ? character : "-";
+      const previous = cleanedChars.at(-1);
+      if (sanitized === "-" && previous === "-") continue;
+      if (sanitized === "." && previous === ".") continue;
+      cleanedChars.push(sanitized);
+    }
+    let segment = trimMatchingCharacters(cleanedChars.join(""), isOuterSeparator);
+    while (segment.endsWith(".lock")) {
+      segment = trimMatchingCharacters(segment.slice(0, -".lock".length), isOuterSeparator);
+    }
+    if (segment.length > 0) {
+      segments.push(segment);
+    }
+  }
+  const joined = segments.join("/").slice(0, 48);
+  return trimMatchingCharacters(joined, isOuterSeparator);
+}
+
+/**
+ * Validate an optional custom `gitBinaryPath` setting. Returns `null` when
+ * blank, bare `"git"`, or an absolute path; returns a user-facing error message
+ * for relative paths so a checked-out repository can never supply the server's
+ * Git executable.
+ */
+export function validateCustomGitBinaryPath(raw: string | null | undefined): string | null {
+  const trimmed = raw?.trim() ?? "";
+  if (trimmed.length === 0 || trimmed === "git") {
+    return null;
+  }
+  if (trimmed.includes("\0")) {
+    return "Git binary path contains invalid characters.";
+  }
+  const isPosixAbsolute = trimmed.startsWith("/");
+  const isWindowsDriveAbsolute = /^[a-zA-Z]:[\\/]/u.test(trimmed);
+  const isWindowsUncAbsolute = /^\\\\[^\\]+\\[^\\]+/u.test(trimmed);
+  if (isPosixAbsolute || isWindowsDriveAbsolute || isWindowsUncAbsolute) {
+    return null;
+  }
+  return "Git binary path must be an absolute path (for example /opt/homebrew/bin/git), or leave blank to use git from PATH.";
+}
+
+/**
+ * Resolve a unique auto-created feature branch name that doesn't collide with
+ * any existing branch (including Git directory/file ref conflicts such as
+ * `team` vs `team/add-login`). Uses `branchPrefix` when configured (for example
+ * `will/add-login`), otherwise defaults to `feature/…`. Appends a numeric
+ * suffix when needed.
  */
 export function resolveAutoFeatureBranchName(
   existingBranchNames: readonly string[],
   preferredBranch?: string,
+  branchPrefix?: string | null,
 ): string {
   const preferred = preferredBranch?.trim();
-  const resolvedBase = sanitizeFeatureBranchName(
-    preferred && preferred.length > 0 ? preferred : AUTO_FEATURE_BRANCH_FALLBACK,
-  );
+  const prefix = normalizeBranchPrefix(branchPrefix);
   const existingNames = new Set(existingBranchNames.map((refName) => refName.toLowerCase()));
+  const hasRefConflict = (candidate: string): boolean => {
+    const normalized = candidate.toLowerCase();
+    if (existingNames.has(normalized)) {
+      return true;
+    }
+    for (const existing of existingNames) {
+      if (normalized.startsWith(`${existing}/`) || existing.startsWith(`${normalized}/`)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const hasAncestorBranchConflict = (candidate: string): boolean => {
+    const normalized = candidate.toLowerCase();
+    for (const existing of existingNames) {
+      if (normalized.startsWith(`${existing}/`)) {
+        return true;
+      }
+    }
+    return false;
+  };
 
-  if (!existingNames.has(resolvedBase)) {
+  let resolvedBase: string;
+  if (prefix.length > 0) {
+    const rawFragment = sanitizeBranchFragment(
+      preferred && preferred.length > 0 ? preferred : "update",
+    );
+    if (rawFragment === prefix || rawFragment.startsWith(`${prefix}/`)) {
+      resolvedBase = rawFragment;
+    } else if (rawFragment.startsWith("feature/") && prefix !== "feature") {
+      resolvedBase = `${prefix}/${rawFragment.slice("feature/".length) || "update"}`;
+    } else {
+      resolvedBase = `${prefix}/${rawFragment}`;
+    }
+  } else {
+    resolvedBase = sanitizeFeatureBranchName(
+      preferred && preferred.length > 0 ? preferred : AUTO_FEATURE_BRANCH_FALLBACK,
+    );
+  }
+
+  // If an existing branch occupies a directory prefix of `resolvedBase` (for
+  // example branch `team` exists and prefix is `team/`), appending `-2` still
+  // stays under `team/` and fails Git ref creation. Flatten slashes to `-`.
+  if (hasAncestorBranchConflict(resolvedBase)) {
+    resolvedBase = resolvedBase.replaceAll("/", "-");
+  }
+
+  if (!hasRefConflict(resolvedBase)) {
     return resolvedBase;
   }
 
   let suffix = 2;
-  while (existingNames.has(`${resolvedBase}-${suffix}`)) {
+  while (hasRefConflict(`${resolvedBase}-${suffix}`)) {
     suffix += 1;
   }
 
@@ -180,16 +288,22 @@ function resolveWorkBranchKind(segment: string): WorkBranchKind | null {
  * Normalize a model-suggested branch name into `<kind>/<description>`, e.g.
  * `Bugfix/Login Timeout` becomes `fix/login-timeout`. A missing or unknown
  * kind becomes `chore`, and the description is kept to one path segment.
+ * Prepends `branchPrefix` when non-empty and not already present.
  */
-export function buildWorkBranchName(raw: string): string {
+export function buildWorkBranchName(raw: string, branchPrefix?: string | null): string {
   const [head = "", ...rest] = sanitizeBranchFragment(raw.trim().replace(/^refs\/heads\//i, ""))
     .split("/")
     .filter((segment) => segment.length > 0);
   const kind = resolveWorkBranchKind(head);
-  if (kind !== null) {
-    return `${kind}/${rest.join("-") || "update"}`;
+  const base =
+    kind !== null
+      ? `${kind}/${rest.join("-") || "update"}`
+      : `chore/${[head, ...rest].join("-") || "update"}`;
+  const prefix = normalizeBranchPrefix(branchPrefix);
+  if (prefix.length === 0 || base === prefix || base.startsWith(`${prefix}/`)) {
+    return base;
   }
-  return `chore/${[head, ...rest].join("-") || "update"}`;
+  return `${prefix}/${base}`;
 }
 
 function parseAzureDevOpsSshSegments(

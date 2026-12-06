@@ -1,9 +1,11 @@
 const HOST_LINE_PATTERN = /^(?:[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?|\[[a-f0-9:.]+\])(?::\d+)?$/iu;
 const LOGGED_IN_PATTERN = /Logged in to .+? as\s+([^\s(]+)/iu;
+const GIT_PROTOCOL_PATTERN = /Git operations for .+? configured to use\s+(https|ssh)\s+protocol/iu;
 
 export interface GitLabAuthStatusHost {
   readonly host: string;
   readonly account: string | null;
+  readonly preferredProtocol?: "ssh" | "https";
 }
 
 export function parseGitLabAuthStatusHosts(text: string): ReadonlyArray<GitLabAuthStatusHost> {
@@ -16,8 +18,16 @@ export function parseGitLabAuthStatusHosts(text: string): ReadonlyArray<GitLabAu
       return;
     }
 
-    const account = LOGGED_IN_PATTERN.exec(currentLines.join("\n"))?.[1]?.trim() || null;
-    hosts.push({ host: currentHost, account });
+    const joined = currentLines.join("\n");
+    const account = LOGGED_IN_PATTERN.exec(joined)?.[1]?.trim() || null;
+    const rawProtocol = GIT_PROTOCOL_PATTERN.exec(joined)?.[1]?.trim().toLowerCase();
+    const preferredProtocol =
+      rawProtocol === "ssh" || rawProtocol === "https" ? rawProtocol : undefined;
+    hosts.push({
+      host: currentHost,
+      account,
+      ...(preferredProtocol !== undefined ? { preferredProtocol } : {}),
+    });
     currentHost = null;
     currentLines = [];
   };
