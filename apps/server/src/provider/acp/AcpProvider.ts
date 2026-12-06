@@ -724,7 +724,10 @@ export const checkAcpProviderStatus = <Settings extends AcpProviderSettings>(
     let discoveryWarning: string | undefined;
     const identity = acpCatalogIdentity(probe);
     const nowMs = yield* Clock.currentTimeMillis;
-    const reusable = catalog?.reuse ? catalog.cache.reusable(identity, nowMs) : undefined;
+    const reusable =
+      catalog?.reuse && probe.bypassCatalogCache !== true
+        ? catalog.cache.reusable(identity, nowMs)
+        : undefined;
     // An agent that cannot start has no session to list models from.
     const readsCatalog =
       probe.models === undefined &&

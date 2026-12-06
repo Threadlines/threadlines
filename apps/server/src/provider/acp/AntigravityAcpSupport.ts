@@ -55,6 +55,7 @@ import {
 import { compareSemverVersions } from "@threadlines/shared/semver";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import { withUsualCommandLookup } from "@threadlines/shared/windowsCommandLookup";
 import * as EffectAcpErrors from "effect-acp/errors";
 import type * as EffectAcpSchema from "effect-acp/schema";
@@ -81,6 +82,7 @@ import {
 } from "../antigravity/AntigravityToolCalls.ts";
 import { antigravityTurnBehavior } from "../antigravity/AntigravityTurns.ts";
 import {
+  ANTIGRAVITY_CATALOG_VERSION,
   acquireAntigravityTempDir,
   recordAntigravityAgent,
   antigravityEnvironment,
@@ -664,31 +666,123 @@ export function antigravityModelsFromCatalog(
   );
 }
 
+function sameAntigravityChoices(
+  left: ReadonlyArray<AntigravityModelChoice>,
+  right: ReadonlyArray<AntigravityModelChoice>,
+): boolean {
+  return (
+    left.length === right.length &&
+    left.every((entry, index) => {
+      const other = right[index];
+      return other !== undefined && entry.value === other.value && entry.name === other.name;
+    })
+  );
+}
+
+function sameAntigravityOptionValues(
+  left: ReadonlyArray<AntigravityModelChoice>,
+  right: ReadonlyArray<AntigravityModelChoice>,
+): boolean {
+  if (left.length !== right.length) return false;
+  const rightValues = new Set(right.map((entry) => entry.value));
+  return rightValues.size === left.length && left.every((entry) => rightValues.has(entry.value));
+}
+
+function sameAntigravityThoughtLevels(
+  left: AntigravityCatalogCache["thoughtLevels"],
+  right: AntigravityCatalogCache["thoughtLevels"],
+): boolean {
+  const leftEntries = Object.entries(left ?? {});
+  const rightRecord = right ?? {};
+  if (leftEntries.length !== Object.keys(rightRecord).length) return false;
+  return leftEntries.every(([model, levels]) => {
+    if (!(model in rightRecord)) return false;
+    const other = rightRecord[model];
+    if (levels === null || other === null || other === undefined) return levels === other;
+    return (
+      levels.configId === other.configId &&
+      levels.name === other.name &&
+      levels.currentValue === other.currentValue &&
+      sameAntigravityChoices(levels.options, other.options)
+    );
+  });
+}
+
+function sameAntigravityCatalog(
+  left: AntigravityCatalogCache,
+  right: AntigravityCatalogCache,
+): boolean {
+  return (
+    left.currentValue === right.currentValue &&
+    left.probed === right.probed &&
+    left.fingerprint === right.fingerprint &&
+    left.agentVersion === right.agentVersion &&
+    left.catalogVersion === right.catalogVersion &&
+    sameAntigravityChoices(left.choices, right.choices) &&
+    sameAntigravityThoughtLevels(left.thoughtLevels, right.thoughtLevels)
+  );
+}
+
 /**
  * The saved list after a session reported `configOptions`: its models, and
  * the reasoning levels of the one selected, kept with what earlier sessions
- * saw of the others.
+ * saw of the others. When `preserveDefaults` is set (resumed or forked
+ * sessions), existing defaults stay put so a conversation's saved level never
+ * replaces the model's fresh-session default.
  */
 export function nextAntigravityCatalog(
   previous: AntigravityCatalogCache | undefined,
   configOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption>,
-): Pick<AntigravityCatalogCache, "choices" | "currentValue" | "thoughtLevels"> | undefined {
+  options?: { readonly preserveDefaults?: boolean; readonly preserveDefaultModel?: boolean },
+):
+  | Pick<AntigravityCatalogCache, "choices" | "currentValue" | "thoughtLevels" | "probed">
+  | undefined {
   const choices: ReadonlyArray<AntigravityModelChoice> = modelChoices(configOptions);
   if (choices.length === 0) return undefined;
-  const currentValue = selectConfigOptionCurrentValue(findModelConfigOption(configOptions));
+  const preserveDefaults = options?.preserveDefaults === true;
+  const preserveDefaultModel = preserveDefaults || options?.preserveDefaultModel === true;
+  const reportedModel = selectConfigOptionCurrentValue(findModelConfigOption(configOptions));
   const listed = new Set(choices.map((choice) => choice.value));
   const thoughtLevels: Record<string, AntigravityThoughtLevels | null> = {};
   for (const [model, levels] of Object.entries(previous?.thoughtLevels ?? {})) {
     if (listed.has(model)) thoughtLevels[model] = levels;
   }
   const current = antigravityThoughtLevels(configOptions);
-  // A model whose levels aren't an option of their own (older agents) records nothing.
-  if (currentValue && (current || Object.keys(thoughtLevels).length > 0)) {
-    thoughtLevels[currentValue] = current ?? null;
+  if (preserveDefaults) {
+    if (reportedModel && reportedModel in thoughtLevels) {
+      const existing = thoughtLevels[reportedModel];
+      if (!current) {
+        thoughtLevels[reportedModel] = null;
+      } else if (
+        existing !== null &&
+        existing !== undefined &&
+        existing.currentValue !== undefined &&
+        sameAntigravityOptionValues(existing.options, current.options)
+      ) {
+        thoughtLevels[reportedModel] = {
+          ...current,
+          currentValue: existing.currentValue,
+        };
+      } else {
+        // The model gained thought levels or its offered values changed: drop
+        // the entry so the next status check probes its fresh default cleanly.
+        delete thoughtLevels[reportedModel];
+      }
+    }
+  } else if (reportedModel && (current || Object.keys(thoughtLevels).length > 0)) {
+    // A model whose levels aren't an option of their own (older agents) records nothing.
+    thoughtLevels[reportedModel] = current ?? null;
   }
+  const currentValue = preserveDefaultModel
+    ? previous?.currentValue && listed.has(previous.currentValue)
+      ? previous.currentValue
+      : undefined
+    : reportedModel;
   const previousListed = new Set((previous?.choices ?? []).map((choice) => choice.value));
   const probed =
-    previous?.probed === true && choices.every((choice) => previousListed.has(choice.value));
+    previous?.probed === true &&
+    choices.every((choice) => previousListed.has(choice.value)) &&
+    choices.every((choice) => choice.value in thoughtLevels);
   return {
     choices,
     ...(currentValue ? { currentValue } : {}),
@@ -1413,6 +1507,10 @@ export function makeAntigravityDescriptor(
 
   const readCatalog = (agentVersion: string | undefined) =>
     readAntigravityCatalog(paths.profileDir, { fingerprint, isGoogleAccount, agentVersion });
+  // Serializes read-modify-write updates to `threadlines-models.json` across
+  // concurrent session starts and discovery probes so an earlier read cannot
+  // clobber a newer invalidation or probed catalog.
+  const catalogWriteLock = Semaphore.makeUnsafe(1);
 
   const spawnFailure = (cause: unknown) =>
     new EffectAcpErrors.AcpSpawnError({ command: "agy acp", cause });
@@ -1652,17 +1750,25 @@ export function makeAntigravityDescriptor(
     standbyWarmUp: true,
     diffEvidence: true,
     isolateTextGeneration: true,
-    onSessionConfigOptions: (settings, configOptions) =>
+    onSessionConfigOptions: (settings, configOptions, context) =>
       Effect.gen(function* () {
         if (usage) yield* usage.refresh;
         const agentVersion = yield* agentTag(settings);
-        const next = nextAntigravityCatalog(yield* readCatalog(agentVersion), configOptions);
-        if (!next) return;
-        yield* writeAntigravityCatalog(paths.profileDir, {
-          ...next,
-          fingerprint,
-          ...(agentVersion ? { agentVersion } : {}),
-        });
+        yield* catalogWriteLock.withPermits(1)(
+          Effect.gen(function* () {
+            const previous = yield* readCatalog(agentVersion);
+            const next = nextAntigravityCatalog(previous, configOptions, context);
+            if (!next) return;
+            const candidate: AntigravityCatalogCache = {
+              ...next,
+              fingerprint,
+              ...(agentVersion ? { agentVersion } : {}),
+              catalogVersion: ANTIGRAVITY_CATALOG_VERSION,
+            };
+            if (previous !== undefined && sameAntigravityCatalog(previous, candidate)) return;
+            yield* writeAntigravityCatalog(paths.profileDir, candidate);
+          }),
+        );
       }),
     ...(usage ? { reconcileSnapshot: (_previous, next) => usage.reconcile(next) } : {}),
     notInstalledMessage: NOT_INSTALLED_MESSAGE,
@@ -1767,7 +1873,7 @@ export function makeAntigravityDescriptor(
           ...latest,
           ...(catalog && isAntigravityCatalogComplete(catalog)
             ? { models: antigravityModelsFromCatalog(catalog) }
-            : {}),
+            : { bypassCatalogCache: true }),
         } satisfies AcpProviderProbeOutcome;
         return usage ? withAntigravityUsage(outcome, yield* usage.status) : outcome;
       }),
@@ -1797,14 +1903,16 @@ export function makeAntigravityDescriptor(
         if (!probed) return undefined;
         const init = yield* acp.getInitializeResult;
         const agentVersion = lastAgentTag ?? init?.agentInfo?.version?.trim() ?? undefined;
-        yield* writeAntigravityCatalog(paths.profileDir, {
-          choices: probed.choices,
-          ...(probed.currentValue ? { currentValue: probed.currentValue } : {}),
-          thoughtLevels: probed.thoughtLevels,
-          probed: true,
-          fingerprint,
-          ...(agentVersion ? { agentVersion } : {}),
-        });
+        yield* catalogWriteLock.withPermits(1)(
+          writeAntigravityCatalog(paths.profileDir, {
+            choices: probed.choices,
+            ...(probed.currentValue ? { currentValue: probed.currentValue } : {}),
+            thoughtLevels: probed.thoughtLevels,
+            probed: true,
+            fingerprint,
+            ...(agentVersion ? { agentVersion } : {}),
+          }),
+        );
         return probed.modelOptions;
       }),
     // Older agents name the level in the model: fold those. Newer agents are

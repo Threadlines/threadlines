@@ -78,6 +78,12 @@ export interface AcpProviderProbeOutcome extends ProviderProbeResult {
    */
   readonly models?: ReadonlyArray<ServerProviderModel>;
   /**
+   * Ignore any reusable in-memory discovery cache on this check and re-run
+   * ACP model discovery. Used when an agent's own on-disk catalog was
+   * invalidated (e.g. a model's option list changed) and needs a fresh probe.
+   */
+  readonly bypassCatalogCache?: boolean;
+  /**
    * Goal capabilities detected by the probe (explicit `null` overrides a
    * descriptor's default `threadGoals.capabilities` when an older CLI does not
    * advertise `/goal`).
@@ -626,6 +632,21 @@ export interface AcpModelOptions {
   readonly configOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption>;
 }
 
+export interface AcpSessionConfigOptionsContext {
+  /**
+   * True when the options came from a resumed or forked session rather than a
+   * fresh `session/new`. Their `currentValue` reflects that conversation's
+   * saved selection, not the provider's default for new sessions.
+   */
+  readonly preserveDefaults?: boolean;
+  /**
+   * True when the active model in `configOptions` is not the agent's own
+   * fresh-session default (for example after `setModel` switched to a
+   * non-default model on a fresh session, or on a resumed/forked session).
+   */
+  readonly preserveDefaultModel?: boolean;
+}
+
 export interface AcpProviderDescriptor<Settings extends AcpProviderSettings> {
   readonly driverKind: ProviderDriverKind;
   readonly presentation: ServerProviderPresentation;
@@ -949,10 +970,11 @@ export interface AcpProviderDescriptor<Settings extends AcpProviderSettings> {
    * settings can act before a denied tool call would stop them.
    */
   readonly isolateTextGeneration?: boolean;
-  /** Called with each session's catalog options, e.g. to cache the model list. */
+  /** Called with each session's initial catalog options, e.g. to cache the model list. */
   readonly onSessionConfigOptions?: (
     settings: Settings,
     configOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption>,
+    context?: AcpSessionConfigOptionsContext,
   ) => Effect.Effect<void>;
   /**
    * Whether a bare `binaryPath` should be resolved to an absolute host path

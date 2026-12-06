@@ -3833,3 +3833,303 @@ it.effect("blocks new sessions and standby warm-ups while launchGate is closed",
     ),
   ),
 );
+
+it.effect(
+  "passes pre-reasoning configOptions to onSessionConfigOptions across fresh, model-switched, resumed, forked, and fallback sessions",
+  () =>
+    Effect.gen(function* () {
+      const tempDir = yield* Effect.promise(() =>
+        mkdtemp(path.join(os.tmpdir(), "acp-config-options-callback-")),
+      );
+      const setConfigLog = path.join(tempDir, "set-config.jsonl");
+      const agentScript = path.join(tempDir, "agent.mjs");
+      yield* Effect.promise(() =>
+        writeFile(
+          agentScript,
+          `import { appendFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+const setConfigLog = ${JSON.stringify(setConfigLog)};
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let model = "gemini-4-neon";
+let thought = "high";
+const thoughtForModel = (m) =>
+  m === "claude-opus-5-5"
+    ? {
+        defaultValue: "medium",
+        options: [
+          { value: "low", name: "Low" },
+          { value: "medium", name: "Medium" },
+          { value: "high", name: "High" },
+          { value: "xhigh", name: "Extra" },
+        ],
+      }
+    : {
+        defaultValue: "high",
+        options: [
+          { value: "low", name: "Low" },
+          { value: "high", name: "High" },
+          { value: "xhigh", name: "Extra" },
+        ],
+      };
+const options = () => [
+  {
+    id: "model",
+    name: "Model",
+    category: "model",
+    type: "select",
+    currentValue: model,
+    options: [
+      { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+      { value: "claude-opus-5-5", name: "Claude Opus 5.5" },
+    ],
+  },
+  {
+    id: "thought_level",
+    name: "Thinking Level",
+    category: "thought_level",
+    type: "select",
+    currentValue: thought,
+    options: thoughtForModel(model).options,
+  },
+];
+const rl = createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentCapabilities: { sessionCapabilities: { resume: {}, fork: {} } },
+      },
+    });
+  } else if (msg.method === "session/new") {
+    model = "gemini-4-neon";
+    thought = "high";
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { sessionId: "sess-fresh", configOptions: options() },
+    });
+  } else if (msg.method === "session/resume") {
+    if (msg.params?.sessionId === "sess-missing") {
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        error: { code: -32002, message: "Session not found" },
+      });
+    } else {
+      model = "gemini-4-neon";
+      thought = "xhigh";
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { configOptions: options() },
+      });
+    }
+  } else if (msg.method === "session/fork") {
+    model = "gemini-4-neon";
+    thought = "xhigh";
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { sessionId: "sess-forked", configOptions: options() },
+    });
+  } else if (msg.method === "session/set_config_option") {
+    appendFileSync(setConfigLog, JSON.stringify(msg.params) + "\\n");
+    if (msg.params?.configId === "model") {
+      model = String(msg.params.value);
+      thought = thoughtForModel(model).defaultValue;
+    }
+    if (msg.params?.configId === "thought_level") thought = String(msg.params.value);
+    send({ jsonrpc: "2.0", id: msg.id, result: { configOptions: options() } });
+  } else {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+  }
+});
+`,
+          "utf8",
+        ),
+      );
+      const wrapper = path.join(tempDir, isWindows ? "agent.cmd" : "agent.sh");
+      yield* Effect.promise(() =>
+        writeFile(
+          wrapper,
+          isWindows
+            ? `@echo off\r\n"${nodeExe}" "${agentScript}" %*\r\n`
+            : `#!/bin/sh\nexec "${nodeExe}" "${agentScript}" "$@"\n`,
+          "utf8",
+        ),
+      );
+      if (!isWindows) {
+        yield* Effect.promise(() => chmod(wrapper, 0o755));
+      }
+
+      const observed = yield* Queue.unbounded<{
+        readonly thought: string | undefined;
+        readonly model: string | undefined;
+        readonly preserveDefaults: boolean | undefined;
+        readonly preserveDefaultModel: boolean | undefined;
+      }>();
+      const { modelOptions: _ignoredModelOptions, ...genericDescriptor } = CURSOR_ACP_DESCRIPTOR;
+      const adapter = yield* makeAcpAdapter(
+        {
+          ...genericDescriptor,
+          onSessionConfigOptions: (_settings, configOptions, context) =>
+            Queue.offer(observed, {
+              model: configOptions.find((opt) => opt.id === "model")?.currentValue as
+                | string
+                | undefined,
+              thought: configOptions.find((opt) => opt.id === "thought_level")?.currentValue as
+                | string
+                | undefined,
+              preserveDefaults: context?.preserveDefaults,
+              preserveDefaultModel: context?.preserveDefaultModel,
+            }).pipe(Effect.asVoid),
+        },
+        decodeCursorSettings({ enabled: true, binaryPath: wrapper }),
+      );
+
+      const readSetConfigs = () =>
+        Effect.promise(() =>
+          readFile(setConfigLog, "utf8").then((raw) =>
+            raw
+              .trim()
+              .split("\n")
+              .filter(Boolean)
+              .map((line) => JSON.parse(line) as { configId?: string; value?: string }),
+          ),
+        );
+
+      // 1. Fresh session selecting xhigh applies xhigh on the wire, yet still reports
+      //    the pre-selection default ("high") with preserveDefaults=false.
+      const freshThread = ThreadId.make("acp-config-fresh");
+      yield* adapter.startSession({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId: freshThread,
+        cwd: tempDir,
+        runtimeMode: "full-access",
+        modelSelection: createModelSelection(ProviderInstanceId.make("cursor"), "gemini-4-neon", [
+          { id: "thought_level", value: "xhigh" },
+        ]),
+      });
+      assert.deepEqual(yield* Queue.take(observed), {
+        model: "gemini-4-neon",
+        thought: "high",
+        preserveDefaults: false,
+        preserveDefaultModel: false,
+      });
+      assert.isTrue(
+        (yield* readSetConfigs()).some(
+          (entry) => entry.configId === "thought_level" && entry.value === "xhigh",
+        ),
+      );
+      yield* adapter.stopSession(freshThread);
+
+      // 2. Fresh session switching to a non-default model (Opus) captures Opus's
+      //    post-switch, pre-reasoning options ("medium") while preserving the
+      //    agent's top-level default model (Neon).
+      const switchedThread = ThreadId.make("acp-config-switched");
+      yield* adapter.startSession({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId: switchedThread,
+        cwd: tempDir,
+        runtimeMode: "full-access",
+        modelSelection: createModelSelection(ProviderInstanceId.make("cursor"), "claude-opus-5-5", [
+          { id: "thought_level", value: "high" },
+        ]),
+      });
+      assert.deepEqual(yield* Queue.take(observed), {
+        model: "claude-opus-5-5",
+        thought: "medium",
+        preserveDefaults: false,
+        preserveDefaultModel: true,
+      });
+      yield* adapter.stopSession(switchedThread);
+
+      // 3. Resumed session whose saved level is xhigh passes preserveDefaults=true.
+      const resumedThread = ThreadId.make("acp-config-resumed");
+      yield* adapter.startSession({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId: resumedThread,
+        cwd: tempDir,
+        runtimeMode: "full-access",
+        resumeCursor: { schemaVersion: 1, sessionId: "sess-existing" },
+        modelSelection: createModelSelection(ProviderInstanceId.make("cursor"), "gemini-4-neon", [
+          { id: "thought_level", value: "xhigh" },
+        ]),
+      });
+      assert.deepEqual(yield* Queue.take(observed), {
+        model: "gemini-4-neon",
+        thought: "xhigh",
+        preserveDefaults: true,
+        preserveDefaultModel: true,
+      });
+      yield* adapter.stopSession(resumedThread);
+
+      // 4. Forked session inheriting xhigh and requesting high writes high on the wire
+      //    and passes preserveDefaults=true.
+      const forkedThread = ThreadId.make("acp-config-forked");
+      yield* adapter.startSession({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId: forkedThread,
+        cwd: tempDir,
+        runtimeMode: "full-access",
+        forkFrom: {
+          providerThreadId: "sess-fork-source",
+          sourceResumeCursor: {
+            schemaVersion: 1,
+            sessionId: "sess-fork-source",
+            history: [{ turnId: "turn-1", messageId: "msg-1", position: 0 }],
+            newestPosition: 0,
+          },
+          lastTurnId: "turn-1",
+        },
+        modelSelection: createModelSelection(ProviderInstanceId.make("cursor"), "gemini-4-neon", [
+          { id: "thought_level", value: "high" },
+        ]),
+      });
+      assert.deepEqual(yield* Queue.take(observed), {
+        model: "gemini-4-neon",
+        thought: "xhigh",
+        preserveDefaults: true,
+        preserveDefaultModel: true,
+      });
+      assert.isTrue(
+        (yield* readSetConfigs()).some(
+          (entry) => entry.configId === "thought_level" && entry.value === "high",
+        ),
+      );
+      yield* adapter.stopSession(forkedThread);
+
+      // 5. Failed resume that falls back to session/new passes preserveDefaults=false
+      //    with the fresh session's initial default ("high").
+      const fallbackThread = ThreadId.make("acp-config-fallback");
+      yield* adapter.startSession({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId: fallbackThread,
+        cwd: tempDir,
+        runtimeMode: "full-access",
+        resumeCursor: { schemaVersion: 1, sessionId: "sess-missing" },
+        modelSelection: createModelSelection(ProviderInstanceId.make("cursor"), "gemini-4-neon", [
+          { id: "thought_level", value: "xhigh" },
+        ]),
+      });
+      assert.deepEqual(yield* Queue.take(observed), {
+        model: "gemini-4-neon",
+        thought: "high",
+        preserveDefaults: false,
+        preserveDefaultModel: false,
+      });
+      yield* adapter.stopSession(fallbackThread);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), {
+          prefix: "threadlines-acp-config-callback-test-",
+        }).pipe(Layer.provideMerge(NodeServices.layer)),
+      ),
+    ),
+);

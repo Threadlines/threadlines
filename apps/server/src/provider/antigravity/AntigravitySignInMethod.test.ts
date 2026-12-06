@@ -348,6 +348,33 @@ describe("readAntigravityCatalog", () => {
         fs.writeFile(join(dir, "threadlines-models.json"), JSON.stringify({ choices })),
       );
       assert.isUndefined(yield* readAntigravityCatalog(dir, sign));
+
+      // A list saved before catalogVersion was bumped is dropped so one clean
+      // probe replaces any poisoned per-model default thought_level.
+      yield* Effect.promise(() =>
+        fs.writeFile(
+          join(dir, "threadlines-models.json"),
+          JSON.stringify({
+            choices,
+            currentValue: "gemini-4-neon",
+            thoughtLevels: {
+              "gemini-4-neon": {
+                configId: "thought_level",
+                name: "Thinking Level",
+                options: [
+                  { value: "high", name: "High" },
+                  { value: "xhigh", name: "Extra" },
+                ],
+                currentValue: "xhigh",
+              },
+            },
+            probed: true,
+            fingerprint: "fp-a",
+            agentVersion: "1.5.2",
+          }),
+        ),
+      );
+      assert.isUndefined(yield* readAntigravityCatalog(dir, sign));
       yield* Effect.promise(() => fs.rm(dir, { recursive: true, force: true }));
     }),
   );
