@@ -248,3 +248,40 @@ describe("GitLabPullRequestProvider.setReviewerRequest", () => {
     }).pipe(Effect.provide(layer)),
   );
 });
+
+describe("GitLabPullRequestProvider host scoping", () => {
+  it.effect(
+    "passes --hostname on glab api and host-qualified --repo on glab mr for self-hosted GitLab",
+    () =>
+      Effect.gen(function* () {
+        mockExecute.mockReturnValue(Effect.succeed(processOutput("[]")));
+        const provider = yield* GitLabPullRequestProvider.make();
+
+        yield* provider.listChangeRequests({
+          ...repository,
+          host: "gitlab.corp.internal",
+          state: "open",
+          limit: 10,
+        });
+        yield* provider.runAction({
+          ...repository,
+          host: "gitlab.corp.internal",
+          number: 7,
+          action: "close",
+        });
+
+        assert.deepStrictEqual(calls()[0]?.args.slice(0, 3), [
+          "api",
+          "--hostname",
+          "gitlab.corp.internal",
+        ]);
+        assert.deepStrictEqual(calls()[1]?.args, [
+          "mr",
+          "close",
+          "7",
+          "--repo",
+          "gitlab.corp.internal/acme/platform/tools",
+        ]);
+      }).pipe(Effect.provide(layer)),
+  );
+});

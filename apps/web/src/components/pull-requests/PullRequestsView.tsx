@@ -6,6 +6,10 @@ import type {
   SourceControlProviderKind,
   ThreadId,
 } from "@threadlines/contracts";
+import {
+  canonicalSourceControlHost,
+  defaultSourceControlHost,
+} from "@threadlines/shared/sourceControl";
 import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import {
@@ -78,10 +82,13 @@ import {
   matchesPullRequestSelection,
   narrowPullRequests,
   projectRepository,
+  projectRepositoryHost,
   pullRequestBadgeTone,
   pullRequestAutoMergeLabel,
   pullRequestConflictLabel,
+  pullRequestEntryHost,
   pullRequestEntryKey,
+  pullRequestEntryRepository,
   pullRequestFilterChips,
   pullRequestProjectFacets,
   requiresHostSignIn,
@@ -318,6 +325,7 @@ export function PullRequestsView({
       onSelectionChange({
         environmentId: target.environmentId,
         projectId: target.projectId,
+        ...(target.host ? { host: target.host } : {}),
         repository: target.repository,
         number: target.number,
       });
@@ -336,17 +344,29 @@ export function PullRequestsView({
   // A row press replaces the list with the detail, so the cursor follows it.
   const handleSelect = useCallback(
     (entry: PullRequestEntry) => {
-      openTab({
+      const host = pullRequestEntryHost(entry);
+      const repository = pullRequestEntryRepository(entry);
+      const target: PullRequestTabTarget = {
         environmentId: entry.environmentId,
         projectId: entry.projectId,
-        repository: entry.repository,
+        host,
+        repository,
         number: entry.number,
         state: entry.state,
         isDraft: entry.isDraft,
         autoMergeEnabled: entry.autoMergeEnabled === true,
-      });
-      setPressedKey(formatPullRequestSelection(entry));
-      showPullRequest(entry);
+      };
+      openTab(target);
+      setPressedKey(
+        formatPullRequestSelection({
+          environmentId: entry.environmentId,
+          projectId: entry.projectId,
+          host,
+          repository,
+          number: entry.number,
+        }),
+      );
+      showPullRequest(target);
     },
     [openTab, showPullRequest],
   );
@@ -368,36 +388,68 @@ export function PullRequestsView({
     row?.focus();
   }, [selection]);
 
+  const selectedProject = useMemo(
+    () =>
+      selection
+        ? (projects.find(
+            (candidate) =>
+              candidate.environmentId === selection.environmentId &&
+              candidate.id === selection.projectId,
+          ) ?? null)
+        : null,
+    [projects, selection],
+  );
+  const selectedProjectHost = useMemo(
+    () => (selectedProject ? projectRepositoryHost(selectedProject) : null),
+    [selectedProject],
+  );
+  const effectiveSelection = useMemo(
+    () =>
+      selection && !selection.host && selectedProjectHost
+        ? { ...selection, host: selectedProjectHost }
+        : selection,
+    [selectedProjectHost, selection],
+  );
   // The row the URL names, so the detail column can address it and the row it
   // came from can mark itself. A selection whose row is not in this listing
   // (another tab, a search that filters it out) still opens: the reference is
   // enough, and dropping it would make Escape the only way back.
-  const selectedEntry = useMemo(
-    () =>
-      selection
-        ? (snapshot.entries.find((entry) => matchesPullRequestSelection(selection, entry)) ?? null)
-        : null,
-    [selection, snapshot.entries],
-  );
-  // The panel addresses a pull request by repository as well as number. The URL
-  // carries it, but a link written before it did carries only the project, and
-  // then the listing's own row answers for it, and only after that the
-  // project's remote: a project reads more than one repository now, so guessing
-  // would open whatever else wears that number.
+  const selectedEntry = useMemo(() => {
+    if (!effectiveSelection) return null;
+    const exactProjectMatch = snapshot.entries.find(
+      (entry) =>
+        entry.environmentId === effectiveSelection.environmentId &&
+        entry.projectId === effectiveSelection.projectId &&
+        matchesPullRequestSelection(effectiveSelection, entry),
+    );
+    return (
+      exactProjectMatch ??
+      snapshot.entries.find((entry) => matchesPullRequestSelection(effectiveSelection, entry)) ??
+      null
+    );
+  }, [effectiveSelection, snapshot.entries]);
+  // The panel addresses a pull request by host and repository as well as
+  // number. The URL carries them, and a legacy link without host uses the
+  // linked project's host before falling back to any matched list row.
   const selectedReference = useMemo(() => {
     if (!selection) return null;
-    const project = projects.find(
-      (candidate) =>
-        candidate.environmentId === selection.environmentId && candidate.id === selection.projectId,
-    );
     const repository =
       selection.repository ??
-      selectedEntry?.repository ??
-      (project ? projectRepository(project) : null);
+      (selectedEntry ? pullRequestEntryRepository(selectedEntry) : null) ??
+      (selectedProject ? projectRepository(selectedProject) : null);
+    const host =
+      canonicalSourceControlHost(selection.host) ??
+      selectedProjectHost ??
+      (selectedEntry ? pullRequestEntryHost(selectedEntry) : null);
     return repository
-      ? { projectId: selection.projectId, repository, number: selection.number }
+      ? {
+          projectId: selection.projectId,
+          ...(host ? { host } : {}),
+          repository,
+          number: selection.number,
+        }
       : null;
-  }, [projects, selectedEntry, selection]);
+  }, [selectedEntry, selectedProject, selectedProjectHost, selection]);
   const selectedThread = selectedEntry
     ? (threadsByEntryKey.get(pullRequestEntryKey(selectedEntry))?.[0] ?? null)
     : null;
@@ -414,6 +466,7 @@ export function PullRequestsView({
     openTab({
       environmentId: selection.environmentId,
       projectId: selection.projectId,
+      ...(selectedReference.host ? { host: selectedReference.host } : {}),
       repository: selectedReference.repository,
       number: selection.number,
     });
@@ -427,11 +480,20 @@ export function PullRequestsView({
   const tabStatuses = useMemo(() => {
     const byId = new Map<string, PullRequestTabStatus>();
     for (const entry of [...loadedEntries, ...snapshot.entries]) {
-      byId.set(pullRequestTabId(entry), {
-        state: entry.state,
-        isDraft: entry.isDraft,
-        autoMergeEnabled: entry.autoMergeEnabled === true,
-      });
+      byId.set(
+        pullRequestTabId({
+          environmentId: entry.environmentId,
+          projectId: entry.projectId,
+          host: pullRequestEntryHost(entry),
+          repository: pullRequestEntryRepository(entry),
+          number: entry.number,
+        }),
+        {
+          state: entry.state,
+          isDraft: entry.isDraft,
+          autoMergeEnabled: entry.autoMergeEnabled === true,
+        },
+      );
     }
     return byId;
   }, [loadedEntries, snapshot.entries]);
@@ -447,6 +509,7 @@ export function PullRequestsView({
       ? pullRequestTabId({
           environmentId: selection.environmentId,
           projectId: selection.projectId,
+          ...(selectedReference.host ? { host: selectedReference.host } : {}),
           repository: selectedReference.repository,
           number: selection.number,
         })
@@ -578,8 +641,12 @@ export function PullRequestsView({
               entry={entry}
               linkedThread={threadsByEntryKey.get(pullRequestEntryKey(entry))?.[0] ?? null}
               showRepository={span.multipleRepositories}
+              showHost={span.multipleHosts}
               showEnvironment={span.multipleEnvironments}
-              selected={selection !== null && matchesPullRequestSelection(selection, entry)}
+              selected={
+                effectiveSelection !== null &&
+                matchesPullRequestSelection(effectiveSelection, entry)
+              }
               onSelect={handleSelect}
               onOpenThread={handleOpenThread}
               onReviewInThread={handleReviewInThread}
@@ -940,6 +1007,7 @@ function PullRequestRow({
   entry,
   linkedThread,
   showRepository,
+  showHost,
   showEnvironment,
   selected,
   onSelect,
@@ -949,6 +1017,7 @@ function PullRequestRow({
   readonly entry: PullRequestEntry;
   readonly linkedThread: SidebarThreadSummary | null;
   readonly showRepository: boolean;
+  readonly showHost: boolean;
   readonly showEnvironment: boolean;
   readonly selected: boolean;
   readonly onSelect: (entry: PullRequestEntry) => void;
@@ -985,6 +1054,11 @@ function PullRequestRow({
   // check out into one; the repository is the only thing that places the row.
   const isAuthoredElsewhere = entry.origin === "authored";
   const namesRepository = showRepository || isAuthoredElsewhere;
+  const entryHost = pullRequestEntryHost(entry);
+  const repositoryLabel =
+    showHost && entryHost !== defaultSourceControlHost(entry.provider)
+      ? `${entryHost}/${entry.repository}`
+      : entry.repository;
   const visibleLabels = entry.labels.slice(0, 2);
   const hiddenLabelCount = entry.labels.length - visibleLabels.length;
   // A fixed, ordered set of optional slots, so the absent ones simply drop out
@@ -1011,7 +1085,7 @@ function PullRequestRow({
             // glyph; the repository only stays where it is the row's one
             // anchor (a pull request from outside the workspace).
             hideOnPhone: !isAuthoredElsewhere,
-            content: <span className="truncate">{entry.repository}</span>,
+            content: <span className="truncate">{repositoryLabel}</span>,
           },
         ]
       : []),

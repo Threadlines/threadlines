@@ -1,5 +1,6 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import { canonicalHostFromUrl } from "@threadlines/shared/sourceControl";
 
 import type { GitHubCliShape } from "./GitHubCli.ts";
 
@@ -56,7 +57,7 @@ export function withGitHubMergeQueue<
     const byHost = new Map<string, Set<string>>();
     for (const row of rows) {
       if (!row.id || row.state !== "open") continue;
-      const host = URL.parse(row.url)?.hostname;
+      const host = canonicalHostFromUrl(row.url);
       if (!host) continue;
       const ids = byHost.get(host) ?? new Set<string>();
       ids.add(row.id);
@@ -68,6 +69,7 @@ export function withGitHubMergeQueue<
       for (let offset = 0; offset < allIds.length; offset += 100) {
         const nodes = yield* execute({
           cwd,
+          host,
           args: ["api", "graphql", "--hostname", host, "--input", "-"],
           stdin: encodeRequest({ query, variables: { ids: allIds.slice(offset, offset + 100) } }),
         }).pipe(
@@ -83,7 +85,7 @@ export function withGitHubMergeQueue<
     }
     return rows.map((row) => {
       if (!row.id || row.state !== "open") return row;
-      const autoMergeEnabled = armed.get(`${URL.parse(row.url)?.hostname}/${row.id}`);
+      const autoMergeEnabled = armed.get(`${canonicalHostFromUrl(row.url)}/${row.id}`);
       return autoMergeEnabled === undefined ? row : { ...row, autoMergeEnabled };
     });
   });

@@ -110,9 +110,82 @@ it.layer(NodeServices.layer)("RepositoryIdentityResolverLive", (it) => {
       expectSameDirectory(identity?.rootPath ?? "", cwd);
       expect(identity?.displayName).toBe("t3tools/t3code");
       expect(identity?.provider).toBe("github");
+      expect(identity?.host).toBe("github.com");
       expect(identity?.owner).toBe("t3tools");
       expect(identity?.name).toBe("t3code");
     }).pipe(Effect.provide(RepositoryIdentityResolverLive)),
+  );
+
+  it.effect("refines custom-domain GHES remotes via cached gh auth status", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const cwd = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "t3-repository-identity-ghes-custom-",
+      });
+
+      yield* git(cwd, ["init"]);
+      yield* git(cwd, ["remote", "add", "origin", "ssh://git@git.corp.internal:2222/Acme/App.git"]);
+
+      let ghProbeCount = 0;
+      const customLayer = Layer.effect(
+        RepositoryIdentityResolver,
+        makeRepositoryIdentityResolver({ cacheCapacity: 16 }),
+      ).pipe(
+        Layer.provide(
+          Layer.effect(
+            ProcessRunner.ProcessRunner,
+            Effect.map(ProcessRunner.make(), (real) =>
+              ProcessRunner.ProcessRunner.of({
+                run: (input) => {
+                  if (input.command === "gh") {
+                    ghProbeCount += 1;
+                    return Effect.succeed({
+                      stdout: JSON.stringify({
+                        hosts: {
+                          "git.corp.internal": [
+                            {
+                              state: "success",
+                              active: true,
+                              host: "git.corp.internal",
+                              login: "corp-user",
+                            },
+                          ],
+                        },
+                      }),
+                      stderr: "",
+                      code: 0 as never,
+                      timedOut: false,
+                      stdoutTruncated: false,
+                      stderrTruncated: false,
+                    });
+                  }
+                  if (input.command === "glab") {
+                    return Effect.succeed({
+                      stdout: "",
+                      stderr: "",
+                      code: 1 as never,
+                      timedOut: false,
+                      stdoutTruncated: false,
+                      stderrTruncated: false,
+                    });
+                  }
+                  return real.run(input);
+                },
+              }),
+            ),
+          ),
+        ),
+      );
+
+      const identity = yield* Effect.flatMap(RepositoryIdentityResolver, (resolver) =>
+        resolver.resolve(cwd),
+      ).pipe(Effect.provide(customLayer));
+
+      expect(identity?.canonicalKey).toBe("git.corp.internal/acme/app");
+      expect(identity?.provider).toBe("github");
+      expect(identity?.host).toBe("git.corp.internal");
+      expect(ghProbeCount).toBe(1);
+    }),
   );
 
   it.effect("returns the git top-level root path when resolving from a nested workspace", () =>

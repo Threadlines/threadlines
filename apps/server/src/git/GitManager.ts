@@ -44,6 +44,7 @@ import {
 import {
   classifyGitCommitHookFailure,
   detectSourceControlProviderFromGitRemoteUrl,
+  parseGitHubRemoteSpecFromRemoteUrl,
   parseRepositoryWebUrlFromRemoteUrl,
   mergeGitStatusParts,
   resolveAutoFeatureBranchName,
@@ -51,8 +52,10 @@ import {
   sanitizeFeatureBranchName,
 } from "@threadlines/shared/git";
 import {
+  canonicalHostFromUrl,
   detectSourceControlProviderFromRemoteUrl,
   getChangeRequestTerminologyForKind,
+  parsePullRequestUrl,
   type ChangeRequestTerminology,
 } from "@threadlines/shared/sourceControl";
 
@@ -87,7 +90,6 @@ import {
   PullRequestObservations,
   type PullRequestRead,
 } from "../pullRequest/PullRequestObservations.ts";
-import { parsePullRequestUrl } from "@threadlines/shared/sourceControl";
 import type {
   ChangeRequestSample,
   SourceControlProviderContext,
@@ -286,20 +288,6 @@ function resolvePullRequestWorktreeLocalBranchName(
   return `${forkPullRequestBranchPrefix(pullRequest.number)}${suffix}`;
 }
 
-function parseGitHubRepositoryNameWithOwnerFromRemoteUrl(url: string | null): string | null {
-  const trimmed = url?.trim() ?? "";
-  if (trimmed.length === 0) {
-    return null;
-  }
-
-  const match =
-    /^(?:git@github\.com:|ssh:\/\/git@github\.com\/|https:\/\/github\.com\/|git:\/\/github\.com\/)([^/\s]+\/[^/\s]+?)(?:\.git)?\/?$/i.exec(
-      trimmed,
-    );
-  const repositoryNameWithOwner = match?.[1]?.trim() ?? "";
-  return repositoryNameWithOwner.length > 0 ? repositoryNameWithOwner : null;
-}
-
 function parseRepositoryOwnerLogin(nameWithOwner: string | null): string | null {
   const trimmed = nameWithOwner?.trim() ?? "";
   if (trimmed.length === 0) {
@@ -404,11 +392,16 @@ function matchesBranchHeadContext(
  * (GitHub's) are recorded; the search cannot tell drafts apart.
  */
 function changeRequestRead(summary: ChangeRequest): ReadonlyArray<PullRequestRead> {
-  const reference = parsePullRequestUrl(summary.url);
+  const urlHost = summary.provider === "github" ? canonicalHostFromUrl(summary.url) : null;
+  const reference = parsePullRequestUrl(
+    summary.url,
+    urlHost !== null ? { allowedHosts: new Set([urlHost]) } : undefined,
+  );
   if (reference === null || reference.number !== summary.number) return [];
   return [
     {
       provider: summary.provider,
+      host: reference.host,
       repository: reference.repository,
       number: summary.number,
       title: summary.title,
@@ -1223,6 +1216,7 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
       config: GitConfigSnapshot,
       remoteName: string,
       repositoryNameWithOwner: string,
+      repoArg?: string,
     ) {
       if (config.get(`remote.${remoteName}.gh-resolved`) === null) {
         return repositoryNameWithOwner;
@@ -1232,7 +1226,7 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
         Effect.flatMap((provider) =>
           provider.getRepositoryCloneUrls({
             cwd,
-            repository: repositoryNameWithOwner,
+            repository: repoArg ?? repositoryNameWithOwner,
           }),
         ),
         Effect.map((cloneUrls) => {
@@ -1260,6 +1254,7 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
     cwd: string,
     config: GitConfigSnapshot,
     remoteName: string | null,
+    allowAnyHost = false,
   ) {
     if (!remoteName) {
       return {
@@ -1269,14 +1264,16 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
     }
 
     const remoteUrl = config.get(`remote.${remoteName}.url`);
-    const parsedRepositoryNameWithOwner =
-      parseGitHubRepositoryNameWithOwnerFromRemoteUrl(remoteUrl);
-    const repositoryNameWithOwner = parsedRepositoryNameWithOwner
+    const parsedRemote = parseGitHubRemoteSpecFromRemoteUrl(remoteUrl, {
+      allowAnyHost: allowAnyHost || config.get(`remote.${remoteName}.gh-resolved`) !== null,
+    });
+    const repositoryNameWithOwner = parsedRemote
       ? yield* resolveCanonicalGitHubRepositoryName(
           cwd,
           config,
           remoteName,
-          parsedRepositoryNameWithOwner,
+          parsedRemote.repository,
+          parsedRemote.repoArg,
         )
       : null;
     return {
@@ -1318,9 +1315,42 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
 
     const baseRemoteName = isTriangular && pullRemoteName ? pullRemoteName : "origin";
     const baseRemoteUrl = config.get(`remote.${baseRemoteName}.url`);
-    const baseDetectedProvider = baseRemoteUrl
+    let baseDetectedProvider = baseRemoteUrl
       ? detectSourceControlProviderFromRemoteUrl(baseRemoteUrl)
       : null;
+    if (
+      baseRemoteUrl !== null &&
+      baseDetectedProvider !== null &&
+      baseDetectedProvider.kind === "unknown"
+    ) {
+      const resolvedHandle = yield* sourceControlProviders
+        .resolveHandle({ cwd })
+        .pipe(Effect.catch(() => Effect.succeed(null)));
+      const handleContext = resolvedHandle?.context ?? null;
+      const baseHost = canonicalHostFromUrl(baseRemoteUrl);
+      if (
+        handleContext !== null &&
+        handleContext.provider.kind !== "unknown" &&
+        baseHost !== null &&
+        canonicalHostFromUrl(handleContext.remoteUrl) === baseHost
+      ) {
+        baseDetectedProvider = handleContext.provider;
+      } else if (sourceControlProviders.refineContext) {
+        const refined = yield* sourceControlProviders
+          .refineContext({
+            cwd,
+            context: {
+              provider: baseDetectedProvider,
+              remoteName: baseRemoteName,
+              remoteUrl: baseRemoteUrl,
+            },
+          })
+          .pipe(Effect.catch(() => Effect.succeed(null)));
+        if (refined && refined.provider.kind !== "unknown") {
+          baseDetectedProvider = refined.provider;
+        }
+      }
+    }
     const targetContext: SourceControlProviderContext | null =
       isTriangular &&
       pullRemoteName !== null &&
@@ -1333,11 +1363,24 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
             remoteUrl: baseRemoteUrl,
           }
         : null;
-    const baseRepository = yield* resolveRemoteRepositoryContext(cwd, config, baseRemoteName);
+    const baseIsGitHub = baseDetectedProvider?.kind === "github";
+    const baseHost = baseRemoteUrl ? canonicalHostFromUrl(baseRemoteUrl) : null;
+    const pushRemoteUrl = remoteName ? config.get(`remote.${remoteName}.url`) : null;
+    const pushSharesGitHubHost =
+      baseIsGitHub &&
+      baseHost !== null &&
+      pushRemoteUrl !== null &&
+      canonicalHostFromUrl(pushRemoteUrl) === baseHost;
+    const baseRepository = yield* resolveRemoteRepositoryContext(
+      cwd,
+      config,
+      baseRemoteName,
+      baseIsGitHub,
+    );
     const remoteRepository =
       remoteName === baseRemoteName
         ? baseRepository
-        : yield* resolveRemoteRepositoryContext(cwd, config, remoteName);
+        : yield* resolveRemoteRepositoryContext(cwd, config, remoteName, pushSharesGitHubHost);
 
     const isCrossRepository =
       remoteRepository.repositoryNameWithOwner !== null &&

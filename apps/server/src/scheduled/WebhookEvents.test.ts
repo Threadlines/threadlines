@@ -1733,4 +1733,138 @@ it.layer(NodeServices.layer)("event tasks", (it) => {
       assert.isNull(older?.lastRun);
     }),
   );
+
+  it.effect(
+    "supports GitHub Enterprise Server hosts across context, webhook connection, delivery filtering, and legacy updates",
+    () =>
+      Effect.gen(function* () {
+        const computer = yield* makeComputer;
+        yield* setClock("2026-10-20T08:00:00.000Z");
+        computer.setRepositoryIdentity({
+          canonicalKey: "github.acme.internal/acme/app",
+          host: "github.acme.internal",
+          provider: "github",
+          locator: {
+            source: "git-remote",
+            remoteName: "origin",
+            remoteUrl: "git@github.acme.internal:acme/app.git",
+          },
+        });
+        computer.github.state.respond = (args) => {
+          if (args[0] === "auth") {
+            return {
+              stdout: JSON.stringify({
+                hosts: {
+                  "github.com": [
+                    { state: "success", active: true, host: "github.com", login: "public-user" },
+                  ],
+                  "github.acme.internal": [
+                    {
+                      state: "success",
+                      active: true,
+                      host: "github.acme.internal",
+                      login: "corp-user",
+                    },
+                  ],
+                },
+              }),
+            };
+          }
+          if (args.includes("POST")) return { stdout: JSON.stringify({ id: 99 }) };
+          return { stdout: "{}" };
+        };
+
+        const service = yield* computer.boot();
+        const context = yield* service.gitHubContext({ projectId: ProjectId.make("project-1") });
+        assert.deepEqual(context, {
+          repository: "acme/app",
+          host: "github.acme.internal",
+          login: "corp-user",
+          canConnect: true,
+        });
+
+        const task = yield* service.create(
+          draft({
+            name: "GHES Triage",
+            prompt: "Triage enterprise issue.",
+            cadence: githubCadence({
+              host: "github.acme.internal",
+              from: { kind: "people", logins: ["corp-user"] },
+            }),
+          }),
+        );
+        yield* service.connectGitHub({ id: task.id });
+        const createHookCall = computer.github.calls.find(
+          (call) => call.args.includes("POST") && call.args.includes("repos/acme/app/hooks"),
+        );
+        assert.isDefined(createHookCall);
+        assert.equal(createHookCall?.host, "github.acme.internal");
+        assert.include(createHookCall?.args ?? [], "--hostname");
+        assert.include(createHookCall?.args ?? [], "github.acme.internal");
+
+        // A payload claiming github.com is rejected for a GHES task even with the same owner/repo.
+        const secret = yield* secretOf(service, task.id);
+        const publicPayload = issueLabeled(1, { login: "corp-user" });
+        assert.equal(
+          yield* sendLocal(service, task.id, {
+            headers: githubHeaders({
+              event: "issues",
+              delivery: "g-public",
+              body: publicPayload,
+              secret,
+            }),
+            body: publicPayload,
+          }),
+          202,
+        );
+        const ghesPayload = JSON.stringify({
+          ...JSON.parse(publicPayload),
+          issue: {
+            ...JSON.parse(publicPayload).issue,
+            html_url: "https://github.acme.internal/acme/app/issues/2",
+          },
+          repository: {
+            full_name: "acme/app",
+            html_url: "https://github.acme.internal/acme/app",
+          },
+        });
+        assert.equal(
+          yield* sendLocal(service, task.id, {
+            headers: githubHeaders({
+              event: "issues",
+              delivery: "g-ghes",
+              body: ghesPayload,
+              secret,
+            }),
+            body: ghesPayload,
+          }),
+          202,
+        );
+        yield* service.tick;
+
+        const events = yield* eventsOf(computer, task.id);
+        assert.equal(events[0]?.status, "skipped");
+        assert.include(events[0]?.reason ?? "", "github.acme.internal");
+        assert.equal(events[1]?.status, "ran");
+
+        // Test webhook sample uses the GHES host URL.
+        const tested = yield* service.testWebhook({ id: task.id, startRun: false });
+        assert.equal(tested.event.status, "ran");
+
+        // Legacy client update omitting cadence.github.host preserves the stored GHES host.
+        const updated = yield* service.update({
+          id: task.id,
+          cadence: githubCadence({
+            repository: "acme/app",
+            from: { kind: "people", logins: ["corp-user"] },
+          }),
+        });
+        assert.equal(
+          updated.cadence.kind === "webhook" && updated.cadence.source === "github"
+            ? updated.cadence.github?.host
+            : undefined,
+          "github.acme.internal",
+        );
+      }),
+  );
 });

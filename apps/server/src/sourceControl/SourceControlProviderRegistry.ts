@@ -49,6 +49,10 @@ export interface SourceControlProviderRegistryShape {
   readonly resolve: (input: {
     readonly cwd: string;
   }) => Effect.Effect<SourceControlProvider.SourceControlProviderShape, SourceControlProviderError>;
+  readonly refineContext?: (input: {
+    readonly cwd: string;
+    readonly context: SourceControlProvider.SourceControlProviderContext;
+  }) => Effect.Effect<SourceControlProvider.SourceControlProviderContext>;
   readonly discover: Effect.Effect<ReadonlyArray<SourceControlProviderDiscoveryItem>>;
 }
 
@@ -229,10 +233,21 @@ export const makeWithProviders = Effect.fn("makeSourceControlProviderRegistryWit
     const commandAvailabilityOptions =
       options?.commandAvailable === undefined ? {} : { commandAvailable: options.commandAvailable };
 
+    const refineContext: NonNullable<SourceControlProviderRegistryShape["refineContext"]> = (
+      input,
+    ) =>
+      SourceControlProviderDiscovery.refineUnknownRemoteProvider({
+        specs: discoverySpecs,
+        process,
+        cwd: input.cwd,
+        context: input.context,
+      }).pipe(Effect.map((refined) => refined ?? input.context));
+
     return SourceControlProviderRegistry.of({
       get,
       resolveHandle,
       resolve: (input) => resolveHandle(input).pipe(Effect.map((handle) => handle.provider)),
+      refineContext,
       discover: Effect.all(
         discoverySpecs.map((spec) =>
           SourceControlProviderDiscovery.probeSourceControlProvider({

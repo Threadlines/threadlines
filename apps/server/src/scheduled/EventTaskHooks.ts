@@ -29,6 +29,8 @@ import type {
   ScheduledTaskWebhookAddress,
   ScheduledTaskWebhookCadence,
 } from "@threadlines/contracts";
+import { parseGitHubRemoteSpecFromRemoteUrl } from "@threadlines/shared/git";
+import { canonicalSourceControlHost } from "@threadlines/shared/sourceControl";
 import { compileGitHubTrigger, webhookKeptHeaders } from "@threadlines/shared/webhookTasks";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -84,14 +86,41 @@ const sameList = (left: ReadonlyArray<string> | null, right: ReadonlyArray<strin
   left.length === right.length &&
   [...left].toSorted().every((entry, index) => entry === [...right].toSorted()[index]);
 
-/** "owner/name" from a GitHub remote's URL (https, ssh or scp form), its case kept. */
-export const githubRepositoryOf = (remoteUrl: string): string | null => {
-  const match =
-    /^(?:git@github\.com:|ssh:\/\/git@github\.com\/|https:\/\/(?:[^@/]+@)?github\.com\/|git:\/\/github\.com\/)([^/\s]+\/[^/\s]+?)(?:\.git)?\/?$/i.exec(
-      remoteUrl.trim(),
-    );
-  return match?.[1] ?? null;
-};
+const DEFAULT_GITHUB_HOST = "github.com";
+
+function normalizeGitHubHost(host: string | null | undefined): string {
+  return canonicalSourceControlHost(host) ?? DEFAULT_GITHUB_HOST;
+}
+
+function apiHostArgs(host: string | null | undefined): ReadonlyArray<string> {
+  const resolved = normalizeGitHubHost(host);
+  return resolved === DEFAULT_GITHUB_HOST ? [] : ["--hostname", resolved];
+}
+
+function encodeStoredGitHubTarget(repository: string, host: string | null | undefined): string {
+  const canonicalHost = normalizeGitHubHost(host);
+  return canonicalHost === DEFAULT_GITHUB_HOST ? repository : `${canonicalHost}/${repository}`;
+}
+
+function decodeStoredGitHubTarget(stored: string): {
+  readonly host: string;
+  readonly repository: string;
+} {
+  const parts = stored.split("/").filter((part) => part.length > 0);
+  if (parts.length === 3) {
+    return {
+      host: normalizeGitHubHost(parts[0]),
+      repository: `${parts[1]}/${parts[2]}`,
+    };
+  }
+  return { host: DEFAULT_GITHUB_HOST, repository: stored };
+}
+
+/** "owner/name" from a GitHub or GHES remote's URL (https, ssh or scp form), its case kept. */
+export const githubRepositoryOf = (
+  remoteUrl: string,
+  options?: { readonly allowAnyHost?: boolean },
+): string | null => parseGitHubRemoteSpecFromRemoteUrl(remoteUrl, options)?.repository ?? null;
 
 /**
  * A GitHub CLI failure in plain words, for the repository `repository`, when
@@ -388,25 +417,31 @@ export const makeEventTaskHooks = (onChange: Effect.Effect<void>) =>
 
     const gh = (input: {
       readonly cwd: string;
+      readonly host?: string | null;
       readonly args: ReadonlyArray<string>;
       readonly stdin?: string;
-    }) =>
-      github.execute({
+    }) => {
+      const normalizedHost =
+        input.host === undefined || input.host === null
+          ? undefined
+          : normalizeGitHubHost(input.host);
+      return github.execute({
         cwd: input.cwd,
+        ...(normalizedHost !== undefined ? { host: normalizedHost } : {}),
         args: input.args,
         ...(input.stdin !== undefined ? { stdin: input.stdin } : {}),
         timeoutMs: GITHUB_TIMEOUT_MS,
       });
+    };
 
-    /** Who `gh` is signed in as on github.com; null when it isn't (or isn't installed). */
-    const githubLogin = (cwd: string) =>
+    /** Who `gh` is signed in as on `host` (default `github.com`); null when signed out or missing. */
+    const githubLogin = (cwd: string, host?: string | null) =>
       gh({ cwd, args: ["auth", "status", "--json", "hosts"] }).pipe(
         Effect.map((output) => {
           const status = parseGitHubAuthStatus(output.stdout);
           return (
-            findAuthenticatedGitHubAccount(
-              status.accounts.filter((entry) => entry.host === "github.com"),
-            )?.account ?? null
+            findAuthenticatedGitHubAccount(status.accounts, normalizeGitHubHost(host))?.account ??
+            null
           );
         }),
         Effect.orElseSucceed(() => null),
@@ -418,10 +453,18 @@ export const makeEventTaskHooks = (onChange: Effect.Effect<void>) =>
         if (root === null) return yield* refuse("That project isn't on this computer.");
         const identity = yield* identities.resolve(root);
         const remoteUrl = identity?.locator.remoteUrl ?? null;
-        const repository = remoteUrl === null ? null : githubRepositoryOf(remoteUrl);
-        const login = yield* githubLogin(root);
+        const spec =
+          remoteUrl === null
+            ? null
+            : parseGitHubRemoteSpecFromRemoteUrl(remoteUrl, {
+                allowAnyHost: identity?.provider === "github",
+              });
+        const repository = spec?.repository ?? null;
+        const host = spec?.host ?? null;
+        const login = yield* githubLogin(root, host);
         return {
           repository,
+          host,
           login,
           canConnect: repository !== null && login !== null,
         } satisfies ScheduledTaskGitHubContext;
@@ -486,9 +529,17 @@ export const makeEventTaskHooks = (onChange: Effect.Effect<void>) =>
       readonly hookId: string;
     }) =>
       Effect.gen(function* () {
+        const target = decodeStoredGitHubTarget(input.repository);
         const removed = yield* gh({
           cwd: process.cwd(),
-          args: ["api", "-X", "DELETE", `repos/${input.repository}/hooks/${input.hookId}`],
+          host: target.host,
+          args: [
+            "api",
+            ...apiHostArgs(target.host),
+            "-X",
+            "DELETE",
+            `repos/${target.repository}/hooks/${input.hookId}`,
+          ],
         }).pipe(Effect.result);
         const now = yield* nowIso;
         if (removed._tag === "Success" || isGone(removed.failure)) {
@@ -498,7 +549,7 @@ export const makeEventTaskHooks = (onChange: Effect.Effect<void>) =>
           });
           return true;
         }
-        const reason = githubRemovalProblem(removed.failure, input.repository);
+        const reason = githubRemovalProblem(removed.failure, target.repository);
         yield* Effect.logWarning("event tasks: couldn't remove a GitHub webhook", {
           taskId: input.taskId,
           detail: reason,
@@ -548,15 +599,18 @@ export const makeEventTaskHooks = (onChange: Effect.Effect<void>) =>
           if (Option.isNone(found)) return;
           const row = found.value;
           const githubHookId = row.githubHookId;
-          const repository = row.githubRepository;
-          if (githubHookId === null || repository === null) return;
+          const storedTarget = row.githubRepository;
+          if (githubHookId === null || storedTarget === null) return;
           const trigger = yield* githubTrigger(taskId);
-          if (trigger === null || trigger.repository !== repository) {
-            // No longer a GitHub task, or for another repository: its webhook goes.
-            yield* removeHookLocked({ taskId, repository, hookId: githubHookId });
+          const wantedTarget =
+            trigger === null ? null : encodeStoredGitHubTarget(trigger.repository, trigger.host);
+          if (trigger === null || wantedTarget !== storedTarget) {
+            // No longer a GitHub task, or for another repository or host: its webhook goes.
+            yield* removeHookLocked({ taskId, repository: storedTarget, hookId: githubHookId });
             yield* forgetProblems(taskId);
             return yield* clearGitHub(taskId, githubHookId);
           }
+          const target = decodeStoredGitHubTarget(storedTarget);
           const relayUrl = row.relayUrl;
           if (relayUrl === null) return;
           const events = compileGitHubTrigger(trigger).events;
@@ -572,11 +626,13 @@ export const makeEventTaskHooks = (onChange: Effect.Effect<void>) =>
           }
           const patched = yield* gh({
             cwd: yield* githubCwd(taskId),
+            host: target.host,
             args: [
               "api",
+              ...apiHostArgs(target.host),
               "-X",
               "PATCH",
-              `repos/${repository}/hooks/${githubHookId}`,
+              `repos/${target.repository}/hooks/${githubHookId}`,
               "--input",
               "-",
             ],
@@ -588,12 +644,12 @@ export const makeEventTaskHooks = (onChange: Effect.Effect<void>) =>
                 taskId,
               });
               yield* setProblem(updateProblems, taskId, null);
-              yield* setProblem(healthProblems, taskId, removedOnGitHub(repository));
+              yield* setProblem(healthProblems, taskId, removedOnGitHub(target.repository));
               return yield* clearGitHub(taskId, githubHookId);
             }
             // GitHub still has the old settings: said on the task, and tried
             // again on the scheduler's tick and at reconcile.
-            const why = githubProblem(patched.failure, repository, "change");
+            const why = githubProblem(patched.failure, target.repository, "change");
             // The next try comes 5 minutes on.
             lastUpdateRetry = yield* Clock.currentTimeMillis;
             yield* Effect.logWarning("event tasks: couldn't update a GitHub webhook", {
@@ -603,7 +659,7 @@ export const makeEventTaskHooks = (onChange: Effect.Effect<void>) =>
             return yield* setProblem(
               updateProblems,
               taskId,
-              `Threadlines couldn't update the webhook on ${repository}. ${why}`,
+              `Threadlines couldn't update the webhook on ${target.repository}. ${why}`,
             );
           }
           const now = yield* nowIso;
@@ -649,7 +705,9 @@ export const makeEventTaskHooks = (onChange: Effect.Effect<void>) =>
           const found = yield* webhooks.getTaskWebhook(taskId);
           if (Option.isNone(found)) return yield* refuse("This task has no address yet.");
           const row = found.value;
-          if (row.githubHookId !== null && row.githubRepository === trigger.repository) return;
+          const targetHost = normalizeGitHubHost(trigger.host);
+          const storedTarget = encodeStoredGitHubTarget(trigger.repository, targetHost);
+          if (row.githubHookId !== null && row.githubRepository === storedTarget) return;
           const relayUrl = row.relayUrl;
           if (relayUrl === null) {
             return yield* refuse(
@@ -662,7 +720,16 @@ export const makeEventTaskHooks = (onChange: Effect.Effect<void>) =>
           const events = compileGitHubTrigger(trigger).events;
           const output = yield* gh({
             cwd: yield* githubCwd(taskId),
-            args: ["api", "-X", "POST", `repos/${trigger.repository}/hooks`, "--input", "-"],
+            host: targetHost,
+            args: [
+              "api",
+              ...apiHostArgs(targetHost),
+              "-X",
+              "POST",
+              `repos/${trigger.repository}/hooks`,
+              "--input",
+              "-",
+            ],
             stdin: hookBody({ url: relayUrl, events, secret: secret.secret }),
           }).pipe(
             Effect.mapError(
@@ -682,7 +749,7 @@ export const makeEventTaskHooks = (onChange: Effect.Effect<void>) =>
           }
           if (hookId === null) return yield* refuse("GitHub didn't say which webhook it added.");
           if (row.githubHookId !== null && row.githubRepository !== null) {
-            // Connected to another repository before: that webhook goes.
+            // Connected to another repository or host before: that webhook goes.
             yield* removeHookLocked({
               taskId,
               repository: row.githubRepository,
@@ -694,7 +761,7 @@ export const makeEventTaskHooks = (onChange: Effect.Effect<void>) =>
             taskId,
             set: {
               githubHookId: hookId,
-              githubRepository: trigger.repository,
+              githubRepository: storedTarget,
               githubHookUrl: relayUrl,
               githubEvents: events,
               githubSecretGeneration: secret.generation,
@@ -705,7 +772,7 @@ export const makeEventTaskHooks = (onChange: Effect.Effect<void>) =>
           if (!recorded) {
             // The task was deleted (or stopped being an event task) while
             // GitHub added it: the new webhook goes, or waits to.
-            yield* removeHookLocked({ taskId, repository: trigger.repository, hookId });
+            yield* removeHookLocked({ taskId, repository: storedTarget, hookId });
             return;
           }
           yield* webhooks.updateTaskWebhook({
@@ -727,17 +794,27 @@ export const makeEventTaskHooks = (onChange: Effect.Effect<void>) =>
           if (Option.isNone(found)) return;
           const row = found.value;
           const githubHookId = row.githubHookId;
-          const repository = row.githubRepository;
-          if (githubHookId === null || repository === null) return;
+          const storedTarget = row.githubRepository;
+          if (githubHookId === null || storedTarget === null) return;
+          const target = decodeStoredGitHubTarget(storedTarget);
           yield* gh({
             cwd: yield* githubCwd(taskId),
-            args: ["api", "-X", "DELETE", `repos/${repository}/hooks/${githubHookId}`],
+            host: target.host,
+            args: [
+              "api",
+              ...apiHostArgs(target.host),
+              "-X",
+              "DELETE",
+              `repos/${target.repository}/hooks/${githubHookId}`,
+            ],
           }).pipe(
             Effect.catch((error) =>
               isGone(error)
                 ? Effect.void
                 : Effect.fail(
-                    new EventTaskHookRefusal({ detail: githubRemovalProblem(error, repository) }),
+                    new EventTaskHookRefusal({
+                      detail: githubRemovalProblem(error, target.repository),
+                    }),
                   ),
             ),
           );
@@ -807,27 +884,33 @@ export const makeEventTaskHooks = (onChange: Effect.Effect<void>) =>
           const found = yield* webhooks.getTaskWebhook(taskId);
           if (Option.isNone(found)) return;
           const githubHookId = found.value.githubHookId;
-          const repository = found.value.githubRepository;
-          if (githubHookId === null || repository === null) return;
+          const storedTarget = found.value.githubRepository;
+          if (githubHookId === null || storedTarget === null) return;
+          const target = decodeStoredGitHubTarget(storedTarget);
           const looked = yield* gh({
             cwd: yield* githubCwd(taskId),
-            args: ["api", `repos/${repository}/hooks/${githubHookId}`],
+            host: target.host,
+            args: [
+              "api",
+              ...apiHostArgs(target.host),
+              `repos/${target.repository}/hooks/${githubHookId}`,
+            ],
           }).pipe(Effect.result);
           if (looked._tag === "Failure") {
             if (!isGone(looked.failure)) {
               return yield* Effect.logInfo("event tasks: couldn't look at a GitHub webhook", {
                 taskId,
-                detail: githubProblem(looked.failure, repository, "change"),
+                detail: githubProblem(looked.failure, target.repository, "change"),
               });
             }
             yield* setProblem(updateProblems, taskId, null);
-            yield* setProblem(healthProblems, taskId, removedOnGitHub(repository));
+            yield* setProblem(healthProblems, taskId, removedOnGitHub(target.repository));
             return yield* clearGitHub(taskId, githubHookId);
           }
           yield* setProblem(
             healthProblems,
             taskId,
-            githubHookHealth(looked.success.stdout, repository),
+            githubHookHealth(looked.success.stdout, target.repository),
           );
         }),
       );

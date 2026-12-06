@@ -30,15 +30,17 @@ const MAX_RECORDS_PER_COMPUTER = 1_000;
  */
 export interface PullRequestRecordSubject {
   readonly url: string | null | undefined;
+  readonly host?: string | null | undefined;
   readonly repository: string | null | undefined;
   readonly number: number;
 }
 
 /** How a record is filed; null where the surface does not know enough to find one. */
 export function pullRequestRecordKey(subject: PullRequestRecordSubject): string | null {
-  if (!subject.url || !subject.repository) return null;
+  if ((!subject.url && !subject.host) || !subject.repository) return null;
   return pullRequestIdentityKey({
-    url: subject.url,
+    url: subject.url ?? "",
+    ...(subject.host !== undefined ? { host: subject.host } : {}),
     repository: subject.repository,
     number: subject.number,
   });

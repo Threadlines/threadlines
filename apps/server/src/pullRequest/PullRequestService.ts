@@ -57,7 +57,10 @@ import {
 } from "@threadlines/contracts";
 
 import {
+  canonicalSourceControlHost,
   changeRequestRepositoryName,
+  defaultSourceControlHost,
+  repositoryHostOf,
   toChangeRequestProviderKind,
 } from "@threadlines/shared/sourceControl";
 
@@ -176,14 +179,13 @@ export class PullRequestService extends Context.Service<
 interface PullRequestProject {
   readonly projectId: ProjectId;
   readonly provider: SourceControlProviderKind;
+  readonly host: string;
   readonly title: string;
   readonly workspaceRoot: string;
   readonly repository: string;
   /**
    * The remote itself, host and all. Two projects on one remote answer with the
-   * same rows, and this is what says so: `repository` cannot, because Azure
-   * DevOps names a repository by its own name and two projects of one
-   * organisation may each have a `tools`.
+   * same rows, and this is what says so.
    */
   readonly remoteKey: string;
 }
@@ -219,19 +221,20 @@ interface PullRequestProjectRead {
 
 /**
  * Identifies one pull request inside the caches keyed per pull request. The
- * repository is part of it because one project reads pull requests from more
- * than one repository: numbers collide across repositories, and the project
- * alone would serve one of them the other's answer.
+ * host and repository are both part of it so a project whose remote moves
+ * between hosts or repositories never serves stale cached answers.
  */
 interface PullRequestCacheKey {
   readonly projectId: ProjectId;
+  readonly host: string;
   readonly repository: string;
   readonly number: number;
 }
 
-/** The repository's own settings, which are per repository and not per project. */
+/** The repository's own settings, which are per host and repository as well as project. */
 interface RepositoryCacheKey {
   readonly projectId: ProjectId;
+  readonly host: string;
   readonly repository: string;
 }
 
@@ -239,32 +242,36 @@ const listCacheKey = (key: PullRequestListCacheKey) =>
   `${key.state}|${key.includeAuthored ? "1" : "0"}|${key.projectId ?? "*"}`;
 
 const pullRequestCacheKey = (key: PullRequestCacheKey) =>
-  `${key.projectId}|${key.repository.toLowerCase()}|${key.number}`;
+  `${key.projectId}|${key.host.toLowerCase()}|${key.repository.toLowerCase()}|${key.number}`;
 
 /**
  * Inverse of {@link pullRequestCacheKey}; only ever reads keys it produced. Read
- * from the right, since no host allows a `|` in a repository name but nothing
- * promises a project id has none.
+ * from the right, since neither a host nor a repository allows `|`, while a
+ * project id might.
  */
 function parsePullRequestCacheKey(key: string): PullRequestCacheKey {
   const numberIndex = key.lastIndexOf("|");
   const repositoryIndex = key.lastIndexOf("|", numberIndex - 1);
+  const hostIndex = key.lastIndexOf("|", repositoryIndex - 1);
   return {
-    projectId: ProjectId.make(key.slice(0, repositoryIndex)),
+    projectId: ProjectId.make(key.slice(0, hostIndex)),
+    host: key.slice(hostIndex + 1, repositoryIndex),
     repository: key.slice(repositoryIndex + 1, numberIndex),
     number: Number(key.slice(numberIndex + 1)),
   };
 }
 
 const repositoryCacheKey = (key: RepositoryCacheKey) =>
-  `${key.projectId}|${key.repository.toLowerCase()}`;
+  `${key.projectId}|${key.host.toLowerCase()}|${key.repository.toLowerCase()}`;
 
 /** Inverse of {@link repositoryCacheKey}; read from the right for the same reason. */
 function parseRepositoryCacheKey(key: string): RepositoryCacheKey {
-  const separatorIndex = key.lastIndexOf("|");
+  const repositoryIndex = key.lastIndexOf("|");
+  const hostIndex = key.lastIndexOf("|", repositoryIndex - 1);
   return {
-    projectId: ProjectId.make(key.slice(0, separatorIndex)),
-    repository: key.slice(separatorIndex + 1),
+    projectId: ProjectId.make(key.slice(0, hostIndex)),
+    host: key.slice(hostIndex + 1, repositoryIndex),
+    repository: key.slice(repositoryIndex + 1),
   };
 }
 
@@ -283,17 +290,21 @@ function parseListCacheKey(key: string): PullRequestListCacheKey {
   };
 }
 
-/** The viewer cache is keyed by both, since each host signs in on its own. */
-const viewerCacheKey = (provider: SourceControlProviderKind, cwd: string) => `${provider}|${cwd}`;
+/** The viewer cache is keyed by provider, canonical host, and checkout. */
+const viewerCacheKey = (provider: SourceControlProviderKind, host: string, cwd: string) =>
+  `${provider}|${host.toLowerCase()}|${cwd}`;
 
 function parseViewerCacheKey(key: string): {
   readonly provider: SourceControlProviderKind;
+  readonly host: string;
   readonly cwd: string;
 } {
-  const separatorIndex = key.indexOf("|");
+  const providerIndex = key.indexOf("|");
+  const hostIndex = key.indexOf("|", providerIndex + 1);
   return {
-    provider: key.slice(0, separatorIndex) as SourceControlProviderKind,
-    cwd: key.slice(separatorIndex + 1),
+    provider: key.slice(0, providerIndex) as SourceControlProviderKind,
+    host: key.slice(providerIndex + 1, hostIndex),
+    cwd: key.slice(hostIndex + 1),
   };
 }
 
@@ -322,13 +333,16 @@ function toPullRequestProject(
     return null;
   }
 
+  const host = repositoryHostOf(identity) ?? defaultSourceControlHost(provider) ?? provider;
+
   return {
     projectId: project.id,
     provider,
+    host,
     title: project.title,
     workspaceRoot: project.workspaceRoot,
     repository,
-    remoteKey: identity?.canonicalKey.trim().toLowerCase() ?? `${provider}|${repository}`,
+    remoteKey: `${host.toLowerCase()}/${repository.toLowerCase()}`,
   };
 }
 
@@ -343,41 +357,51 @@ function dedupeProjectsByRemote(
 ): ReadonlyArray<PullRequestProject> {
   const byRemote = new Map<string, PullRequestProject>();
   for (const project of projects) {
-    if (!byRemote.has(project.remoteKey)) {
-      byRemote.set(project.remoteKey, project);
+    const key = `${project.provider}|${project.remoteKey}`;
+    if (!byRemote.has(key)) {
+      byRemote.set(key, project);
     }
   }
   return [...byRemote.values()];
 }
 
 /**
- * One project per host: a host's account-wide search answers the same rows
- * whichever of its checkouts it is run from, so only the first is asked.
+ * One project per provider host: an account-wide search answers the same rows
+ * whichever checkout on that host it runs from, so only the first is asked per
+ * distinct `(provider, host)` pair.
  */
-function firstProjectPerProvider(
+function firstProjectPerHost(
   projects: ReadonlyArray<PullRequestProject>,
 ): ReadonlyArray<PullRequestProject> {
-  const byProvider = new Map<SourceControlProviderKind, PullRequestProject>();
+  const byHost = new Map<string, PullRequestProject>();
   for (const project of projects) {
-    if (!byProvider.has(project.provider)) {
-      byProvider.set(project.provider, project);
+    const key = `${project.provider}|${project.host.toLowerCase()}`;
+    if (!byHost.has(key)) {
+      byHost.set(key, project);
     }
   }
-  return [...byProvider.values()];
+  return [...byHost.values()];
 }
 
-/** One repository on one host. Repository names are case-insensitive, so this is too. */
-const repositoryScopeKey = (provider: SourceControlProviderKind, repository: string) =>
-  `${provider}|${repository.trim().toLowerCase()}`;
+/** One repository on one concrete host. Host and repository names are case-insensitive. */
+const repositoryScopeKey = (
+  provider: SourceControlProviderKind,
+  host: string,
+  repository: string,
+) => `${provider}|${host.toLowerCase()}|${repository.trim().toLowerCase()}`;
 
-/** One pull request on one host, which is what says two reads found the same one. */
-const listRowKey = (provider: SourceControlProviderKind, repository: string, number: number) =>
-  `${repositoryScopeKey(provider, repository)}|${number}`;
+/** One pull request on one concrete host, which is what says two reads found the same one. */
+const listRowKey = (
+  provider: SourceControlProviderKind,
+  host: string,
+  repository: string,
+  number: number,
+) => `${repositoryScopeKey(provider, host, repository)}|${number}`;
 
 /**
- * Whether an authored row is news. A repository the workspace already read
- * answers for its own rows, whatever the search says about it, and a row a
- * workspace read already carries is one pull request found twice.
+ * Whether an authored row is news. A repository the workspace already read on
+ * the same host answers for its own rows, whatever the search says about it,
+ * and a row a workspace read already carries is one pull request found twice.
  */
 function keepAuthoredRow(input: {
   readonly row: ProviderAuthoredChangeRequest;
@@ -385,10 +409,10 @@ function keepAuthoredRow(input: {
   readonly covered: ReadonlySet<string>;
   readonly seen: ReadonlySet<string>;
 }): boolean {
-  const { provider } = input.anchor;
+  const { provider, host } = input.anchor;
   return (
-    !input.covered.has(repositoryScopeKey(provider, input.row.repository)) &&
-    !input.seen.has(listRowKey(provider, input.row.repository, input.row.number))
+    !input.covered.has(repositoryScopeKey(provider, host, input.row.repository)) &&
+    !input.seen.has(listRowKey(provider, host, input.row.repository, input.row.number))
   );
 }
 
@@ -419,6 +443,7 @@ function toEntry(input: {
 
   return {
     provider: project.provider,
+    host: project.host,
     projectId: project.projectId,
     projectTitle: input.repository ?? project.title,
     repository: input.repository ?? project.repository,
@@ -466,7 +491,8 @@ function withWriteAccess(
   entry: PullRequestListEntry,
   writeAccess: ReadonlyMap<string, PullRequestWriteAccess>,
 ): PullRequestListEntry {
-  const access = writeAccess.get(repositoryScopeKey(entry.provider, entry.repository));
+  const entryHost = entry.host ?? defaultSourceControlHost(entry.provider) ?? entry.provider;
+  const access = writeAccess.get(repositoryScopeKey(entry.provider, entryHost, entry.repository));
   if (access === undefined) {
     return entry;
   }
@@ -495,6 +521,7 @@ function toDetail(input: {
 
   return {
     provider: project.provider,
+    host: project.host,
     projectId: project.projectId,
     projectTitle: project.title,
     workspaceRoot: project.workspaceRoot,
@@ -582,9 +609,9 @@ interface LookupClaim {
   readonly inFlight: ReadonlyMap<string, Deferred.Deferred<LookupCacheEntry | undefined>>;
 }
 
-/** Lookups are kept per project and repository, the way every other per-pull-request read is. */
-const lookupRepositoryKey = (projectId: ProjectId, repository: string) =>
-  `${projectId}\u0000${repository}`;
+/** Lookups are kept per project, host, and repository, like every other per-PR read. */
+const lookupRepositoryKey = (projectId: ProjectId, host: string, repository: string) =>
+  `${projectId}\u0000${host.toLowerCase()}\u0000${repository.toLowerCase()}`;
 
 /** A NUL cannot appear in a branch name, so no branch can spell another item's key. */
 const lookupItemKey = (repositoryKey: string, item: PullRequestLookupItem) =>
@@ -595,11 +622,13 @@ const lookupItemKey = (repositoryKey: string, item: PullRequestLookupItem) =>
 /** What a listing or lookup row says about its pull request, for the shared record. */
 function rowRead(
   provider: SourceControlProviderKind,
+  host: string,
   repository: string,
   row: ProviderChangeRequestSummary,
 ): PullRequestRead {
   return {
     provider,
+    host,
     repository,
     number: row.number,
     title: row.title,
@@ -615,12 +644,13 @@ function rowRead(
 /** A full read of one pull request: its row, plus its checks and how it is set to merge. */
 function detailRead(
   provider: SourceControlProviderKind,
+  host: string,
   repository: string,
   row: ProviderChangeRequestDetail,
 ): PullRequestRead {
   const queued = row.mergeQueue?.position != null;
   return {
-    ...rowRead(provider, repository, row),
+    ...rowRead(provider, host, repository, row),
     // Armed or queued, as listings and lookups report it.
     autoMergeEnabled:
       row.autoMergeEnabled === undefined && row.mergeQueue === undefined
@@ -723,14 +753,8 @@ export const make = Effect.fn("makePullRequestService")(function* () {
     }
   >();
 
-  const viewedFilesScopeKey = (target: PullRequestTarget): string => {
-    if (target.repository.toLowerCase() === target.project.repository.toLowerCase()) {
-      return target.project.remoteKey.toLowerCase();
-    }
-    const host =
-      target.project.remoteKey.split("/")[0]?.trim().toLowerCase() || target.project.provider;
-    return `${host}/${target.repository.toLowerCase()}`;
-  };
+  const viewedFilesScopeKey = (target: PullRequestTarget): string =>
+    `${target.project.host.toLowerCase()}/${target.repository.toLowerCase()}`;
 
   const hostViewedFilesCacheKey = (target: PullRequestTarget, number: number): string =>
     `${target.project.provider}|${viewedFilesScopeKey(target)}|${number}`;
@@ -792,16 +816,16 @@ export const make = Effect.fn("makePullRequestService")(function* () {
     timeToLive: VIEWER_CACHE_TTL,
     lookup: (key: string) =>
       Effect.suspend(() => {
-        const { provider, cwd } = parseViewerCacheKey(key);
-        const host = registry.get(provider);
-        return host === null
+        const { provider, host, cwd } = parseViewerCacheKey(key);
+        const providerApi = registry.get(provider);
+        return providerApi === null
           ? Effect.succeed<string | null>(null)
-          : host.getViewer({ cwd }).pipe(Effect.catch(() => Effect.succeed(null)));
+          : providerApi.getViewer({ cwd, host }).pipe(Effect.catch(() => Effect.succeed(null)));
       }),
   });
 
   const readViewer = (project: PullRequestProject) =>
-    Cache.get(viewerCache, viewerCacheKey(project.provider, project.workspaceRoot));
+    Cache.get(viewerCache, viewerCacheKey(project.provider, project.host, project.workspaceRoot));
 
   /** A project that fails becomes one error entry; the other projects still return. */
   const readProject = (input: {
@@ -810,20 +834,23 @@ export const make = Effect.fn("makePullRequestService")(function* () {
     readonly viewer: string | null;
   }) =>
     Effect.suspend(() => {
-      const host = registry.get(input.project.provider);
-      if (host === null) {
+      const providerApi = registry.get(input.project.provider);
+      if (providerApi === null) {
         return Effect.succeed<PullRequestProjectRead>({ entries: [], error: null });
       }
       return observations
         .observe(
-          host.listChangeRequests({
+          providerApi.listChangeRequests({
             cwd: input.project.workspaceRoot,
+            host: input.project.host,
             repository: input.project.repository,
             state: input.state,
             limit: input.state === "open" ? OPEN_LIST_LIMIT : PULL_REQUEST_SETTLED_LIST_LIMIT,
           }),
           (rows) =>
-            rows.map((row) => rowRead(input.project.provider, input.project.repository, row)),
+            rows.map((row) =>
+              rowRead(input.project.provider, input.project.host, input.project.repository, row),
+            ),
         )
         .pipe(
           Effect.map(({ result: rows, observedAt }): PullRequestProjectRead => ({
@@ -897,11 +924,15 @@ export const make = Effect.fn("makePullRequestService")(function* () {
             .observe(
               search({
                 cwd: input.anchor.workspaceRoot,
+                host: input.anchor.host,
                 viewer,
                 state: input.state,
                 limit: input.state === "open" ? OPEN_LIST_LIMIT : PULL_REQUEST_SETTLED_LIST_LIMIT,
               }),
-              (rows) => rows.map((row) => rowRead(input.anchor.provider, row.repository, row)),
+              (rows) =>
+                rows.map((row) =>
+                  rowRead(input.anchor.provider, input.anchor.host, row.repository, row),
+                ),
             )
             .pipe(
               Effect.map(({ result: rows, observedAt }): RawAuthoredRead => ({
@@ -941,7 +972,12 @@ export const make = Effect.fn("makePullRequestService")(function* () {
    */
   // One project's row and repository identity, not the whole shell snapshot:
   // that resolves every project's repository on each pull request read.
-  const requireTarget = (operation: string, projectId: ProjectId, repository: string) =>
+  const requireTarget = (
+    operation: string,
+    projectId: ProjectId,
+    repository: string,
+    expectedHost?: string,
+  ) =>
     projections.getProjectShellById(projectId).pipe(
       Effect.mapError((error) => new PullRequestServiceError({ operation, detail: error.message })),
       Effect.flatMap((found) => {
@@ -950,40 +986,89 @@ export const make = Effect.fn("makePullRequestService")(function* () {
           onSome: (shell) => toPullRequestProject(shell, registry),
         });
         const provider = project === null ? null : registry.get(project.provider);
-        return project === null || provider === null
-          ? Effect.fail(
-              new PullRequestServiceError({ operation, detail: FOREIGN_PULL_REQUEST_DETAIL }),
-            )
-          : Effect.succeed<PullRequestTarget>({
-              project,
-              provider,
-              repository: repository.trim(),
-            });
+        if (project === null || provider === null) {
+          return Effect.fail(
+            new PullRequestServiceError({ operation, detail: FOREIGN_PULL_REQUEST_DETAIL }),
+          );
+        }
+        if (expectedHost !== undefined) {
+          const normalizedExpectedHost = canonicalSourceControlHost(expectedHost);
+          if (
+            normalizedExpectedHost === null ||
+            normalizedExpectedHost !== project.host.toLowerCase()
+          ) {
+            return Effect.fail(
+              new PullRequestServiceError({
+                operation,
+                detail: "This project now points to a different host. Refresh and try again.",
+              }),
+            );
+          }
+        }
+        let resolvedRepository = repository.trim();
+        if (project.provider === "azure-devops") {
+          const projectRepoLower = project.repository.toLowerCase();
+          const requestedLower = resolvedRepository.toLowerCase();
+          if (requestedLower.includes("/")) {
+            if (requestedLower !== projectRepoLower) {
+              return Effect.fail(
+                new PullRequestServiceError({
+                  operation,
+                  detail:
+                    "This project now points to a different Azure DevOps repository. Refresh and try again.",
+                }),
+              );
+            }
+            resolvedRepository = project.repository;
+          } else {
+            const projectLeaf = project.repository.split("/").at(-1)?.toLowerCase() ?? "";
+            if (requestedLower !== projectLeaf) {
+              return Effect.fail(
+                new PullRequestServiceError({
+                  operation,
+                  detail:
+                    "This project now points to a different Azure DevOps repository. Refresh and try again.",
+                }),
+              );
+            }
+            // Normalize legacy bare Azure DevOps repository names (`tools`) to
+            // the project's qualified `org/project/repo` so caches and
+            // observations never split across legacy and upgraded callers.
+            resolvedRepository = project.repository;
+          }
+        }
+        return Effect.succeed<PullRequestTarget>({
+          project,
+          provider,
+          repository: resolvedRepository,
+        });
       }),
     );
 
   /** The target one reference names, guarded before it costs a host call. */
   const resolveReference = (operation: string, reference: PullRequestRef) =>
-    requireTarget(operation, reference.projectId, reference.repository);
+    requireTarget(operation, reference.projectId, reference.repository, reference.host);
 
   /** Where a provider call runs, for a target already resolved. */
   const repositoryRef = (target: PullRequestTarget) => ({
     cwd: target.project.workspaceRoot,
+    host: target.project.host,
     repository: target.repository,
   });
 
   /**
    * The repository's own settings: whether the viewer may push, how the host
    * lets a pull request land, and what its default branch is. Keyed by the
-   * repository as well as the project, since one project reads more than one.
+   * host and repository as well as the project, since one project reads more
+   * than one and its remote can move.
    */
   const repositoryCache = yield* Cache.make({
     capacity: REPOSITORY_CACHE_CAPACITY,
     timeToLive: REPOSITORY_CACHE_TTL,
     lookup: (key: string) =>
       Effect.suspend(() => {
-        const { projectId, repository } = parseRepositoryCacheKey(key);
-        return requireTarget("repository", projectId, repository).pipe(
+        const { projectId, host, repository } = parseRepositoryCacheKey(key);
+        return requireTarget("repository", projectId, repository, host).pipe(
           Effect.flatMap((target) =>
             target.provider
               .getRepositoryAccess(repositoryRef(target))
@@ -996,7 +1081,11 @@ export const make = Effect.fn("makePullRequestService")(function* () {
   const readRepositoryAccess = (target: PullRequestTarget) =>
     Cache.get(
       repositoryCache,
-      repositoryCacheKey({ projectId: target.project.projectId, repository: target.repository }),
+      repositoryCacheKey({
+        projectId: target.project.projectId,
+        host: target.project.host,
+        repository: target.repository,
+      }),
     );
 
   /**
@@ -1016,11 +1105,15 @@ export const make = Effect.fn("makePullRequestService")(function* () {
           repositoryCache,
           repositoryCacheKey({
             projectId: project.projectId,
+            host: project.host,
             repository: project.repository,
           }),
         ).pipe(
           Effect.map((access): ReadonlyArray<readonly [string, PullRequestWriteAccess]> => [
-            [repositoryScopeKey(project.provider, project.repository), access.writeAccess],
+            [
+              repositoryScopeKey(project.provider, project.host, project.repository),
+              access.writeAccess,
+            ],
           ]),
           Effect.catch(() =>
             Effect.succeed<ReadonlyArray<readonly [string, PullRequestWriteAccess]>>([]),
@@ -1038,7 +1131,7 @@ export const make = Effect.fn("makePullRequestService")(function* () {
 
     // The rows, write access, and account-wide authored search run together:
     // the viewer cache deduplicates the login lookup across all three.
-    const authoredAnchors = key.includeAuthored ? firstProjectPerProvider(projects) : [];
+    const authoredAnchors = key.includeAuthored ? firstProjectPerHost(projects) : [];
     const [viewer, results, writeAccess, rawAuthored] = yield* Effect.all(
       [
         readViewer(first),
@@ -1073,10 +1166,19 @@ export const make = Effect.fn("makePullRequestService")(function* () {
     }
 
     const covered = new Set(
-      projects.map((project) => repositoryScopeKey(project.provider, project.repository)),
+      projects.map((project) =>
+        repositoryScopeKey(project.provider, project.host, project.repository),
+      ),
     );
     const seen = new Set(
-      entries.map((entry) => listRowKey(entry.provider, entry.repository, entry.number)),
+      entries.map((entry) =>
+        listRowKey(
+          entry.provider,
+          entry.host ?? defaultSourceControlHost(entry.provider) ?? entry.provider,
+          entry.repository,
+          entry.number,
+        ),
+      ),
     );
     const authoredEntries = rawAuthored.flatMap((result) =>
       result.rows.flatMap((row) =>
@@ -1135,7 +1237,7 @@ export const make = Effect.fn("makePullRequestService")(function* () {
       rest.delete(cacheKey);
       return [true, rest];
     });
-    const target = yield* requireTarget("detail", key.projectId, key.repository);
+    const target = yield* requireTarget("detail", key.projectId, key.repository, key.host);
     const viewer = yield* readViewer(target.project);
     const repository = yield* readRepositoryAccess(target);
     const { result: row, observedAt } = yield* observations
@@ -1145,7 +1247,9 @@ export const make = Effect.fn("makePullRequestService")(function* () {
           number: key.number,
           ...(fresh ? { fresh: true } : {}),
         }),
-        (detail) => [detailRead(target.project.provider, target.repository, detail)],
+        (detail) => [
+          detailRead(target.project.provider, target.project.host, target.repository, detail),
+        ],
       )
       .pipe(Effect.mapError(asServiceError("detail")));
     return toDetail({
@@ -1161,14 +1265,14 @@ export const make = Effect.fn("makePullRequestService")(function* () {
   const loadActivity = Effect.fn("PullRequestService.loadActivity")(function* (
     key: PullRequestCacheKey,
   ) {
-    const target = yield* requireTarget("activity", key.projectId, key.repository);
+    const target = yield* requireTarget("activity", key.projectId, key.repository, key.host);
     return yield* target.provider
       .getChangeRequestActivity({ ...repositoryRef(target), number: key.number })
       .pipe(Effect.mapError(asServiceError("activity")));
   });
 
   const loadDiff = Effect.fn("PullRequestService.loadDiff")(function* (key: PullRequestCacheKey) {
-    const target = yield* requireTarget("diff", key.projectId, key.repository);
+    const target = yield* requireTarget("diff", key.projectId, key.repository, key.host);
     yield* requireCapability({
       operation: "diff",
       allowed: target.provider.capabilities.diff,
@@ -1214,6 +1318,7 @@ export const make = Effect.fn("makePullRequestService")(function* () {
       Effect.flatMap((target) => {
         const key = pullRequestCacheKey({
           projectId: target.project.projectId,
+          host: target.project.host,
           repository: target.repository,
           number: input.reference.number,
         });
@@ -1249,12 +1354,16 @@ export const make = Effect.fn("makePullRequestService")(function* () {
   });
 
   const lookup = Effect.fn("PullRequestService.lookup")(function* (input: PullRequestLookupInput) {
-    const target = yield* requireTarget("lookup", input.projectId, input.repository);
+    const target = yield* requireTarget("lookup", input.projectId, input.repository, input.host);
     const host = target.provider.lookupChangeRequests;
     if (host === undefined) {
       return { supported: false, answers: [] } satisfies PullRequestLookupResult;
     }
-    const repositoryKey = lookupRepositoryKey(target.project.projectId, target.repository);
+    const repositoryKey = lookupRepositoryKey(
+      target.project.projectId,
+      target.project.host,
+      target.repository,
+    );
     const items = [
       ...new Map(input.items.map((item) => [lookupItemKey(repositoryKey, item), item])).values(),
     ];
@@ -1303,7 +1412,9 @@ export const make = Effect.fn("makePullRequestService")(function* () {
             }),
             (answers) =>
               [...answers.numbers.values(), ...answers.branches.values()].flatMap((row) =>
-                row === null ? [] : [rowRead(target.project.provider, target.repository, row)],
+                row === null
+                  ? []
+                  : [rowRead(target.project.provider, target.project.host, target.repository, row)],
               ),
           )
           .pipe(
@@ -1409,6 +1520,7 @@ export const make = Effect.fn("makePullRequestService")(function* () {
     Effect.gen(function* () {
       const key = pullRequestCacheKey({
         projectId: target.project.projectId,
+        host: target.project.host,
         repository: target.repository,
         number,
       });
@@ -1419,7 +1531,7 @@ export const make = Effect.fn("makePullRequestService")(function* () {
         ...state,
         answers: dropLookupAnswersFor(
           state.answers,
-          lookupRepositoryKey(target.project.projectId, target.repository),
+          lookupRepositoryKey(target.project.projectId, target.project.host, target.repository),
           number,
         ),
       }));
@@ -1477,6 +1589,7 @@ export const make = Effect.fn("makePullRequestService")(function* () {
                 diffCache,
                 pullRequestCacheKey({
                   projectId: target.project.projectId,
+                  host: target.project.host,
                   repository: target.repository,
                   number: input.number,
                 }),
@@ -1493,6 +1606,7 @@ export const make = Effect.fn("makePullRequestService")(function* () {
           repositoryCache,
           repositoryCacheKey({
             projectId: target.project.projectId,
+            host: target.project.host,
             repository: target.repository,
           }),
         ).pipe(
@@ -1501,6 +1615,7 @@ export const make = Effect.fn("makePullRequestService")(function* () {
               new Set(keys).add(
                 pullRequestCacheKey({
                   projectId: target.project.projectId,
+                  host: target.project.host,
                   repository: target.repository,
                   number: input.number,
                 }),
@@ -1551,6 +1666,7 @@ export const make = Effect.fn("makePullRequestService")(function* () {
         });
         const key = pullRequestCacheKey({
           projectId: target.project.projectId,
+          host: target.project.host,
           repository: target.repository,
           number: input.number,
         });
@@ -1670,6 +1786,7 @@ export const make = Effect.fn("makePullRequestService")(function* () {
           if (input.viewed) {
             const diffKey = pullRequestCacheKey({
               projectId: target.project.projectId,
+              host: target.project.host,
               repository: target.repository,
               number: input.number,
             });
@@ -1742,6 +1859,7 @@ export const make = Effect.fn("makePullRequestService")(function* () {
         if (digest === null) {
           const cacheKey = pullRequestCacheKey({
             projectId: target.project.projectId,
+            host: target.project.host,
             repository: target.repository,
             number: input.number,
           });
@@ -1839,7 +1957,8 @@ export const make = Effect.fn("makePullRequestService")(function* () {
         // the client reads next are the same fresh detail.
         const detail = yield* readDetail({
           projectId: input.projectId,
-          repository: input.repository,
+          host: target.project.host,
+          repository: target.repository,
           number: input.number,
         });
         return { state: detail.state, isDraft: detail.isDraft } satisfies PullRequestActionResult;

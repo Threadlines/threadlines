@@ -1101,3 +1101,140 @@ describe("GitHubPullRequestProvider removeAgentCreditsOnMerge", () => {
       }).pipe(Effect.provide(stripCreditsLayer)),
   );
 });
+
+describe("GitHubPullRequestProvider host scoping", () => {
+  it.effect("pins GHES host on --repo, --hostname, viewer lookup, and internal caches", () =>
+    Effect.gen(function* () {
+      mockExecute.mockImplementation((input) => {
+        if (input.args[0] === "auth") {
+          return Effect.succeed(
+            processOutput(
+              JSON.stringify({
+                hosts: {
+                  "github.com": [
+                    { state: "success", active: true, host: "github.com", login: "oss-user" },
+                  ],
+                  "github.acme.internal": [
+                    {
+                      state: "success",
+                      active: true,
+                      host: "github.acme.internal",
+                      login: "corp-user",
+                    },
+                  ],
+                },
+              }),
+            ),
+          );
+        }
+        if (input.args[0] === "api" && String(input.stdin).includes("markFileAsViewed")) {
+          return Effect.succeed(processOutput(JSON.stringify({ data: {} })));
+        }
+        if (input.args[0] === "api" && String(input.stdin).includes("repository(owner:")) {
+          const isEnterprise = input.host === "github.acme.internal";
+          return Effect.succeed(
+            processOutput(
+              JSON.stringify({
+                data: {
+                  repository: {
+                    pullRequest: {
+                      id: isEnterprise ? "PR_GHES_42" : "PR_COM_42",
+                    },
+                  },
+                },
+              }),
+            ),
+          );
+        }
+        return Effect.succeed(processOutput(""));
+      });
+
+      const provider = yield* GitHubPullRequestProvider.make();
+
+      const comViewer = yield* provider.getViewer({ cwd: "/repo", host: "github.com" });
+      const ghesViewer = yield* provider.getViewer({
+        cwd: "/repo",
+        host: "github.acme.internal",
+      });
+      assert.equal(comViewer, "oss-user");
+      assert.equal(ghesViewer, "corp-user");
+
+      yield* provider.runAction({
+        cwd: "/repo",
+        host: "github.acme.internal",
+        repository: "acme/app",
+        number: 42,
+        action: "close",
+      });
+      const closeCall = calls().find((call) => call.args[0] === "pr" && call.args[1] === "close");
+      assert.equal(closeCall?.host, "github.acme.internal");
+      assert.deepStrictEqual(closeCall?.args, [
+        "pr",
+        "close",
+        "42",
+        "--repo",
+        "github.acme.internal/acme/app",
+      ]);
+
+      assert.isDefined(provider.setFileViewed);
+      yield* provider.setFileViewed!({
+        cwd: "/repo",
+        host: "github.com",
+        repository: "acme/app",
+        number: 42,
+        path: "src/index.ts",
+        viewed: true,
+      });
+      yield* provider.setFileViewed!({
+        cwd: "/repo",
+        host: "github.acme.internal",
+        repository: "acme/app",
+        number: 42,
+        path: "src/index.ts",
+        viewed: true,
+      });
+
+      const markCalls = calls().filter((call) => String(call.stdin).includes("markFileAsViewed"));
+      assert.equal(markCalls.length, 2);
+      assert.include(String(markCalls[0]?.stdin), '"pullRequestId":"PR_COM_42"');
+      assert.deepStrictEqual(markCalls[0]?.args, ["api", "graphql", "--input", "-"]);
+      assert.include(String(markCalls[1]?.stdin), '"pullRequestId":"PR_GHES_42"');
+      assert.deepStrictEqual(markCalls[1]?.args, [
+        "api",
+        "graphql",
+        "--hostname",
+        "github.acme.internal",
+        "--input",
+        "-",
+      ]);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "rejects host-prefixed or flag-shaped GitHub repository inputs before invoking gh",
+    () =>
+      Effect.gen(function* () {
+        const provider = yield* GitHubPullRequestProvider.make();
+        const hostPrefixed = yield* provider
+          .runAction({
+            cwd: "/repo",
+            host: "github.com",
+            repository: "github.acme.internal/acme/app",
+            number: 42,
+            action: "close",
+          })
+          .pipe(Effect.flip);
+        const flagLike = yield* provider
+          .getRepositoryAccess({
+            cwd: "/repo",
+            host: "github.com",
+            repository: "-evil/app",
+          })
+          .pipe(Effect.flip);
+
+        assert.match(hostPrefixed.detail, /Invalid GitHub repository/);
+        assert.match(flagLike.detail, /Invalid GitHub repository/);
+        assert.deepStrictEqual(calls(), []);
+      }).pipe(Effect.provide(layer)),
+  );
+});

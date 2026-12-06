@@ -80,7 +80,12 @@ import {
   USER_INPUT_ACTIVITY_KINDS,
 } from "@threadlines/shared/pendingRequests";
 import { exceedsRuntimeMode, saferRuntimeMode } from "@threadlines/shared/runtimeMode";
-import { changeRequestRepositoryName } from "@threadlines/shared/sourceControl";
+import {
+  canonicalHostFromUrl,
+  changeRequestRepositoryName,
+  defaultSourceControlHost,
+  repositoryHostOf,
+} from "@threadlines/shared/sourceControl";
 import { truncate } from "@threadlines/shared/String";
 import { resolveThreadWorkingCwd } from "@threadlines/shared/threadCwd";
 import * as Clock from "effect/Clock";
@@ -1235,7 +1240,14 @@ export const makeConnectToolHandlers = (
     ) =>
       Effect.gen(function* () {
         const repository = changeRequestRepositoryName(project.repositoryIdentity);
-        const linked = shell.linkedPullRequests.map((entry) => entry.number);
+        const projectHost = repositoryHostOf(project.repositoryIdentity);
+        const linked = shell.linkedPullRequests
+          .filter(
+            (entry) =>
+              projectHost === null ||
+              (canonicalHostFromUrl(entry.url) ?? "github.com") === projectHost,
+          )
+          .map((entry) => entry.number);
         if (
           deps.pullRequests === undefined ||
           repository === null ||
@@ -1244,12 +1256,18 @@ export const makeConnectToolHandlers = (
           return null;
         }
         const sameRepository = (other: string) => other.toLowerCase() === repository.toLowerCase();
+        const sameHost = (entry: PullRequestListEntry) =>
+          projectHost === null ||
+          (entry.host ??
+            canonicalHostFromUrl(entry.url) ??
+            defaultSourceControlHost(entry.provider)) === projectHost;
         // Both start at once; the open list (usually cached) answers alone
         // when it has the thread's own pull request, so a slow lookup can't
         // throw that away at the deadline.
         const lookup = yield* deps.pullRequests
           .lookup({
             projectId: project.id,
+            ...(projectHost !== null ? { host: projectHost } : {}),
             repository,
             items: [
               ...(shell.branch !== null ? [{ branch: shell.branch }] : []),
@@ -1262,7 +1280,8 @@ export const makeConnectToolHandlers = (
           .pipe(Effect.option);
         const open = Option.isSome(listed)
           ? listed.value.entries.filter(
-              (entry) => entry.origin !== "authored" && sameRepository(entry.repository),
+              (entry) =>
+                entry.origin !== "authored" && sameRepository(entry.repository) && sameHost(entry),
             )
           : [];
         const fromList = (entry: PullRequestListEntry): ThreadChangesPullRequest => ({

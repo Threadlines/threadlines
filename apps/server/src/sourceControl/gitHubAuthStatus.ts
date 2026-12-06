@@ -1,5 +1,6 @@
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { canonicalSourceControlHost } from "@threadlines/shared/sourceControl";
 
 const GitHubAuthStatusAccountSchema = Schema.Struct({
   state: Schema.String,
@@ -70,11 +71,43 @@ export function parseGitHubAuthStatus(text: string): GitHubAuthStatus {
   });
 }
 
+function hostMatches(accountHost: string, targetHost: string): boolean {
+  const normalizedAccount = canonicalSourceControlHost(accountHost) ?? accountHost.toLowerCase();
+  const normalizedTarget = canonicalSourceControlHost(targetHost) ?? targetHost.toLowerCase();
+  if (normalizedAccount === normalizedTarget) {
+    return true;
+  }
+  if (normalizedAccount.includes(":") && normalizedTarget.includes(":")) {
+    return false;
+  }
+  return normalizedAccount.replace(/:\d+$/u, "") === normalizedTarget.replace(/:\d+$/u, "");
+}
+
 export function findAuthenticatedGitHubAccount(
   accounts: ReadonlyArray<GitHubAuthStatusAccount>,
+  host?: string | null,
 ): GitHubAuthStatusAccount | undefined {
+  const normalizedHost = canonicalSourceControlHost(host);
+  const candidates =
+    normalizedHost === null
+      ? accounts
+      : accounts.filter((account) => hostMatches(account.host, normalizedHost));
   return (
-    accounts.find((account) => account.authenticated && account.active) ??
-    accounts.find((account) => account.authenticated)
+    candidates.find((account) => account.authenticated && account.active) ??
+    candidates.find((account) => account.authenticated)
   );
+}
+
+export function hasAuthenticatedGitHubHost(
+  accounts: ReadonlyArray<GitHubAuthStatusAccount>,
+  host: string,
+): boolean {
+  return findAuthenticatedGitHubAccount(accounts, host) !== undefined;
+}
+
+export function hasConfiguredGitHubHost(
+  accounts: ReadonlyArray<GitHubAuthStatusAccount>,
+  host: string,
+): boolean {
+  return accounts.some((account) => hostMatches(account.host, host));
 }

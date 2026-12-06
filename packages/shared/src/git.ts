@@ -12,7 +12,10 @@ import type {
 } from "@threadlines/contracts";
 import { randomUUIDv4 } from "./uuid.ts";
 import * as Effect from "effect/Effect";
-import { detectSourceControlProviderFromRemoteUrl } from "./sourceControl.ts";
+import {
+  canonicalSourceControlHost,
+  detectSourceControlProviderFromRemoteUrl,
+} from "./sourceControl.ts";
 import { trimMatchingCharacters, trimMatchingCharactersEnd } from "./String.ts";
 
 export const WORKTREE_BRANCH_PREFIX = "threadlines";
@@ -1014,21 +1017,86 @@ export function deriveRepositoryDirectoryName(value: string | null | undefined):
   return candidate ? sanitizeRepositoryDirectoryName(candidate) : null;
 }
 
+export interface GitHubRemoteSpec {
+  /** Canonical lowercase host, e.g. `github.com` or `github.acme.internal`. */
+  readonly host: string;
+  /** `owner/name` with original casing preserved. */
+  readonly repository: string;
+  /** Value for `gh --repo`: `owner/name` on `github.com`, `host/owner/name` on GHES. */
+  readonly repoArg: string;
+}
+
+const GITHUB_OWNER_REPO_PATTERN = /^([^/\s-][^/\s]*\/[^/\s]+)$/u;
+
 /**
- * Best-effort parse of a GitHub `owner/repo` identifier from common remote URL shapes.
+ * Parse a GitHub or GitHub Enterprise Server remote URL into its canonical
+ * host, `owner/name` repository, and `gh --repo` argument. Accepts `github.com`
+ * and `*github*` hosts by default; pass `allowAnyHost: true` when the caller
+ * already verified a custom domain is a GitHub host.
  */
-export function parseGitHubRepositoryNameWithOwnerFromRemoteUrl(url: string | null): string | null {
+export function parseGitHubRemoteSpecFromRemoteUrl(
+  url: string | null | undefined,
+  options?: { readonly allowAnyHost?: boolean },
+): GitHubRemoteSpec | null {
   const trimmed = url?.trim() ?? "";
   if (trimmed.length === 0) {
     return null;
   }
 
-  const match =
-    /^(?:git@github\.com:|ssh:\/\/git@github\.com\/|https:\/\/github\.com\/|git:\/\/github\.com\/)([^/\s]+\/[^/\s]+?)(?:\.git)?\/?$/i.exec(
-      trimmed,
-    );
-  const repositoryNameWithOwner = match?.[1]?.trim() ?? "";
-  return repositoryNameWithOwner.length > 0 ? repositoryNameWithOwner : null;
+  let host: string | null = null;
+  let rawPath: string | null = null;
+
+  if (/^(?:https?|ssh|git):\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      host =
+        parsed.protocol === "http:" || parsed.protocol === "https:"
+          ? parsed.host.trim().toLowerCase()
+          : parsed.hostname.trim().toLowerCase();
+      rawPath = parsed.pathname.replace(/^\/+/u, "");
+    } catch {
+      return null;
+    }
+  } else {
+    const scpMatch = /^[^@\s/:]+@([^:/\s]+):\/?(.+)$/u.exec(trimmed);
+    if (scpMatch?.[1] && scpMatch[2]) {
+      host = scpMatch[1].trim().toLowerCase();
+      rawPath = scpMatch[2].trim();
+    }
+  }
+
+  if (!host || !rawPath) {
+    return null;
+  }
+
+  const canonicalHost = canonicalSourceControlHost(host);
+  if (canonicalHost === null) {
+    return null;
+  }
+  const hostname = canonicalHost.replace(/:\d+$/u, "");
+  if (!options?.allowAnyHost && hostname !== "github.com" && !hostname.includes("github")) {
+    return null;
+  }
+
+  const cleanedPath = stripGitSuffix(trimMatchingCharactersEnd(rawPath, isSlash));
+  const match = GITHUB_OWNER_REPO_PATTERN.exec(cleanedPath);
+  if (!match?.[1]) {
+    return null;
+  }
+  const repository = match[1];
+  return {
+    host: canonicalHost,
+    repository,
+    repoArg: canonicalHost === "github.com" ? repository : `${canonicalHost}/${repository}`,
+  };
+}
+
+/**
+ * Best-effort parse of a `github.com` `owner/repo` identifier from common remote URL shapes.
+ */
+export function parseGitHubRepositoryNameWithOwnerFromRemoteUrl(url: string | null): string | null {
+  const spec = parseGitHubRemoteSpecFromRemoteUrl(url);
+  return spec?.host === "github.com" ? spec.repository : null;
 }
 
 /**

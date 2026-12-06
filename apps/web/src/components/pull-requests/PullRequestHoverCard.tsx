@@ -28,6 +28,10 @@ import type {
   PullRequestState,
 } from "@threadlines/contracts";
 import { pullRequestArmedToMerge } from "@threadlines/shared/pullRequestPolling";
+import {
+  canonicalHostFromUrl,
+  canonicalSourceControlHost,
+} from "@threadlines/shared/sourceControl";
 import { QueryClientContext, useQuery } from "@tanstack/react-query";
 import { createContext, useContext, useMemo, useState, type ReactNode } from "react";
 import { useShallow } from "zustand/shallow";
@@ -52,6 +56,7 @@ import { PullRequestActorAvatar } from "./pullRequestPresentation";
 import {
   projectProviderKind,
   projectRepository,
+  projectRepositoryHost,
   pullRequestBadgeTone,
   pullRequestDetailOutranksListing,
   type ThreadPullRequest,
@@ -105,7 +110,12 @@ type PullRequestCardHandle = ReturnType<
 interface PullRequestRepositoryScope {
   readonly environmentId: EnvironmentId;
   readonly projectId: PullRequestRef["projectId"];
+  readonly host: string;
   readonly repository: string;
+}
+
+function repositoryScopeMapKey(host: string, repository: string): string {
+  return `${host.toLowerCase()}/${repository.toLowerCase()}`;
 }
 
 /** What the surface itself knows about a pull request, and the computer that read it. */
@@ -122,11 +132,18 @@ interface PullRequestChipSurface {
   readonly handle: PullRequestCardHandle;
   /** The state a chip wears, keyed by {@link pullRequestRecordKey}: host, repository and number. */
   readonly stateByKey: ReadonlyMap<string, SurfaceChipState>;
-  /** Which project on each computer can read a repository, keyed by its lowercased name. */
+  /** Which project on each computer can read a repository, keyed by `host/repository`. */
   readonly scopesByRepository: ReadonlyMap<string, readonly PullRequestRepositoryScope[]>;
+  /** Canonical GitHub hostnames configured in workspace projects (includes custom GHES domains). */
+  readonly allowedGitHubHosts: ReadonlySet<string>;
 }
 
 const PullRequestChipSurfaceContext = createContext<PullRequestChipSurface | null>(null);
+
+/** GitHub hostnames configured across workspace projects (for parsing custom-domain GHES PR links). */
+export function useAllowedGitHubHosts(): ReadonlySet<string> | undefined {
+  return useContext(PullRequestChipSurfaceContext)?.allowedGitHubHosts;
+}
 
 /** How often a pull request a link on screen points at is read while the user looks. */
 const PULL_REQUEST_LINK_ON_SCREEN_POLL_INTERVAL_MS = 60_000;
@@ -145,10 +162,11 @@ export function usePullRequestChip(
   readonly payload: PullRequestHoverCardPayload | null;
 } {
   const surface = useContext(PullRequestChipSurfaceContext);
-  const subject = { url, repository, number };
+  const host = canonicalHostFromUrl(url) ?? "github.com";
+  const subject = { url, host, repository, number };
   const key = pullRequestRecordKey(subject);
   const surfaceState = (key === null ? undefined : surface?.stateByKey.get(key)) ?? null;
-  const scopes = surface?.scopesByRepository.get(repository.toLowerCase());
+  const scopes = surface?.scopesByRepository.get(repositoryScopeMapKey(host, repository));
   // The card reads on the computer the surface's answer came from where it
   // can, so the card and the chip weigh their reads on one clock.
   const scope =
@@ -173,7 +191,12 @@ export function usePullRequestChip(
           ? null
           : {
               environmentId: scope.environmentId,
-              reference: { projectId: scope.projectId, repository: scope.repository, number },
+              reference: {
+                projectId: scope.projectId,
+                host: scope.host,
+                repository: scope.repository,
+                number,
+              },
               state: state?.state ?? "open",
               isDraft: state?.isDraft ?? false,
               autoMergeEnabled: state?.autoMergeEnabled ?? false,
@@ -203,11 +226,13 @@ export function PullRequestLinkRead({
 
 function PullRequestLinkReadQuery({ payload }: { readonly payload: PullRequestHoverCardPayload }) {
   const attended = useSurfaceAttended();
+  const host = canonicalSourceControlHost(payload.reference.host) ?? "github.com";
   useQuery({
     ...pullRequestLookupQueryOptions({
-      key: `${payload.reference.repository.toLowerCase()}#${payload.reference.number}`,
+      key: `${host}/${payload.reference.repository.toLowerCase()}#${payload.reference.number}`,
       environmentId: payload.environmentId,
       projectId: payload.reference.projectId,
+      host,
       repository: payload.reference.repository,
       item: { number: payload.reference.number },
     }),
@@ -321,25 +346,34 @@ export function PullRequestHoverCardProvider({
     return byKey;
   }, [entries, environmentId, threadPullRequests]);
 
-  const scopesByRepository = useMemo(() => {
+  const { scopesByRepository, allowedGitHubHosts } = useMemo(() => {
     const byRepository = new Map<string, PullRequestRepositoryScope[]>();
+    const hosts = new Set<string>();
     for (const project of projects) {
       const repository = projectRepository(project);
       // A chip only ever names a GitHub pull request (parsePullRequestUrl), so
       // a GitLab project of the same name must not read it.
       if (repository === null || projectProviderKind(project) !== "github") continue;
-      const scopes = byRepository.get(repository.toLowerCase()) ?? [];
+      const host = projectRepositoryHost(project) ?? "github.com";
+      hosts.add(host);
+      const mapKey = repositoryScopeMapKey(host, repository);
+      const scopes = byRepository.get(mapKey) ?? [];
       // One project per computer is all a read needs.
       if (scopes.some((scope) => scope.environmentId === project.environmentId)) continue;
-      scopes.push({ environmentId: project.environmentId, projectId: project.id, repository });
-      byRepository.set(repository.toLowerCase(), scopes);
+      scopes.push({
+        environmentId: project.environmentId,
+        projectId: project.id,
+        host,
+        repository,
+      });
+      byRepository.set(mapKey, scopes);
     }
-    return byRepository;
+    return { scopesByRepository: byRepository, allowedGitHubHosts: hosts };
   }, [projects]);
 
   const surface = useMemo<PullRequestChipSurface>(
-    () => ({ handle, scopesByRepository, stateByKey }),
-    [handle, scopesByRepository, stateByKey],
+    () => ({ handle, scopesByRepository, stateByKey, allowedGitHubHosts }),
+    [allowedGitHubHosts, handle, scopesByRepository, stateByKey],
   );
 
   return (
@@ -389,6 +423,9 @@ function PullRequestHoverCardContent({
   );
   const settledAt = detail ? (detail.mergedAt ?? detail.closedAt) : null;
   const timestamp = detail ? formatRelativeTimeLabel(settledAt ?? detail.updatedAt, nowMs) : null;
+  const host = canonicalSourceControlHost(reference.host);
+  const repositoryLabel =
+    host && host !== "github.com" ? `${host}/${reference.repository}` : reference.repository;
 
   return (
     <>
@@ -405,7 +442,7 @@ function PullRequestHoverCardContent({
           {tone.label}
         </span>
         <span className="min-w-0 truncate font-mono text-muted-foreground">
-          {reference.repository} #{reference.number}
+          {repositoryLabel} #{reference.number}
         </span>
         {timestamp ? (
           <span className="ml-auto shrink-0 text-muted-foreground">{timestamp}</span>

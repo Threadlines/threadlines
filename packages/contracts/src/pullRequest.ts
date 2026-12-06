@@ -76,6 +76,8 @@ export type PullRequestWriteAccess = typeof PullRequestWriteAccess.Type;
  */
 export const PullRequestListEntry = Schema.Struct({
   provider: SourceControlProviderKind,
+  /** Canonical lowercased host (e.g. `github.com`, `github.acme.internal`). Absent from older servers. */
+  host: Schema.optionalKey(TrimmedNonEmptyString),
   /**
    * The project whose checkout runs the host's tool for this row. An authored
    * row borrows a project on the same host, so it does not name the row's own
@@ -197,6 +199,8 @@ export type PullRequestListResult = typeof PullRequestListResult.Type;
  */
 export const PullRequestObservation = Schema.Struct({
   provider: SourceControlProviderKind,
+  /** Canonical lowercased host (e.g. `github.com`, `github.acme.internal`). Absent from older servers. */
+  host: Schema.optionalKey(TrimmedNonEmptyString),
   /** `owner/name`, as the host spells it. Compared case-insensitively. */
   repository: TrimmedNonEmptyString,
   number: PositiveInt,
@@ -252,6 +256,8 @@ export const PullRequestLookupInput = Schema.Struct({
   projectId: ProjectId,
   /** `owner/name`. */
   repository: TrimmedNonEmptyString,
+  /** Expected canonical host for `projectId`; rejected if the project's remote moved elsewhere. */
+  host: Schema.optionalKey(TrimmedNonEmptyString),
   items: Schema.Array(PullRequestLookupItem).check(Schema.isMaxLength(PULL_REQUEST_LOOKUP_LIMIT)),
 });
 export type PullRequestLookupInput = typeof PullRequestLookupInput.Type;
@@ -322,6 +328,8 @@ export const PullRequestRef = Schema.Struct({
   /** `owner/name`, in whatever spelling the host reports. */
   repository: TrimmedNonEmptyString,
   number: PositiveInt,
+  /** Expected canonical host for `projectId`; rejected if the project's remote moved elsewhere. */
+  host: Schema.optionalKey(TrimmedNonEmptyString),
 });
 export type PullRequestRef = typeof PullRequestRef.Type;
 
@@ -564,6 +572,8 @@ export type PullRequestViewerPermissions = typeof PullRequestViewerPermissions.T
  */
 export const PullRequestDetail = Schema.Struct({
   provider: SourceControlProviderKind,
+  /** Canonical lowercased host (e.g. `github.com`, `github.acme.internal`). Absent from older servers. */
+  host: Schema.optionalKey(TrimmedNonEmptyString),
   projectId: ProjectId,
   projectTitle: TrimmedNonEmptyString,
   workspaceRoot: TrimmedNonEmptyString,

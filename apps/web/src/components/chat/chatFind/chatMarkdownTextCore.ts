@@ -138,6 +138,7 @@ interface DocumentContext {
   readonly bareImagePaths: boolean;
   readonly fileLinks: MarkdownDocumentFileLinks;
   readonly collector: BlockCollector;
+  readonly allowedPullRequestHosts?: ReadonlySet<string> | undefined;
 }
 
 /**
@@ -264,7 +265,14 @@ function walkAnchor(element: HastElement, context: WalkContext) {
     document.collector.add(context.block, fileChipLabel(fileLinkMeta, document), "chip");
     return;
   }
-  const pullRequest = href ? parsePullRequestUrl(href) : null;
+  const pullRequest = href
+    ? parsePullRequestUrl(
+        href,
+        document.allowedPullRequestHosts
+          ? { allowedHosts: document.allowedPullRequestHosts }
+          : undefined,
+      )
+    : null;
   if (href && pullRequest) {
     document.collector.add(context.block, `#${pullRequest.number}`, "chip");
     document.collector.add(
@@ -359,6 +367,7 @@ export function collectMarkdownDocument(
     readonly collector: BlockCollector;
     readonly root: object;
     readonly writtenFilePaths: readonly string[];
+    readonly allowedPullRequestHosts?: ReadonlySet<string> | undefined;
   },
 ) {
   // MarkdownBlock: math normalized, and a streaming tail drawn with its open
@@ -375,6 +384,9 @@ export function collectMarkdownDocument(
       writtenFilePaths: options.writtenFilePaths,
     }),
     collector: options.collector,
+    ...(options.allowedPullRequestHosts
+      ? { allowedPullRequestHosts: options.allowedPullRequestHosts }
+      : {}),
   };
   walkChildren(tree.children, { block: options.root, inlinePass: false, document });
 }

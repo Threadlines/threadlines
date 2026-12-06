@@ -25,6 +25,7 @@ import {
   parseGitTransferProgress,
   stripGitRemoteCredentials,
   parseCommitWebUrlFromRemoteUrl,
+  parseGitHubRemoteSpecFromRemoteUrl,
   parseGitHubRepositoryNameWithOwnerFromRemoteUrl,
   parseRepositoryWebUrlFromRemoteUrl,
   resolveAutoFeatureBranchName,
@@ -177,6 +178,37 @@ describe("parseGitHubRepositoryNameWithOwnerFromRemoteUrl", () => {
     expect(
       parseGitHubRepositoryNameWithOwnerFromRemoteUrl("https://github.com/T3Tools/T3Code.git"),
     ).toBe("T3Tools/T3Code");
+    expect(
+      parseGitHubRepositoryNameWithOwnerFromRemoteUrl("https://github.acme.internal/Acme/App.git"),
+    ).toBeNull();
+  });
+});
+
+describe("parseGitHubRemoteSpecFromRemoteUrl", () => {
+  it("parses github.com, GHES, and explicitly allowed custom GitHub hosts", () => {
+    expect(parseGitHubRemoteSpecFromRemoteUrl("git@github.com:T3Tools/T3Code.git")).toEqual({
+      host: "github.com",
+      repository: "T3Tools/T3Code",
+      repoArg: "T3Tools/T3Code",
+    });
+    expect(
+      parseGitHubRemoteSpecFromRemoteUrl("ssh://git@github.acme.internal:2222/Acme/App.git"),
+    ).toEqual({
+      host: "github.acme.internal",
+      repository: "Acme/App",
+      repoArg: "github.acme.internal/Acme/App",
+    });
+    expect(parseGitHubRemoteSpecFromRemoteUrl("https://git.corp.internal/Acme/App.git")).toBeNull();
+    expect(
+      parseGitHubRemoteSpecFromRemoteUrl("https://git.corp.internal/Acme/App.git", {
+        allowAnyHost: true,
+      }),
+    ).toEqual({
+      host: "git.corp.internal",
+      repository: "Acme/App",
+      repoArg: "git.corp.internal/Acme/App",
+    });
+    expect(parseGitHubRemoteSpecFromRemoteUrl("https://github.com/-bad/App.git")).toBeNull();
   });
 });
 

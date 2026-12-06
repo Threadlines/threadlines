@@ -31,10 +31,10 @@ export function toChangeRequestProviderKind(
  *
  * `displayName` is the whole path below the host, which is what a nested GitLab
  * group needs; `owner/name` is the two-segment fallback for an identity
- * recorded before that field existed. Azure DevOps is the exception:
- * `az repos pr` takes a repository's own name and reads the organisation and
- * project from the checkout it detects, so the recorded `org/project/_git/repo`
- * path is reduced to its last segment.
+ * recorded before that field existed. Azure DevOps qualifies repositories as
+ * `org/project/repo` so two repositories sharing a name across organizations or
+ * projects stay distinct; the Azure provider strips back to the final segment
+ * when calling `az repos`.
  *
  * Null for an identity that names no repository, and for a host with no change
  * requests to read.
@@ -52,11 +52,37 @@ export function changeRequestRepositoryName(
   const name = identity.name?.trim() ?? "";
 
   if (provider === "azure-devops") {
-    if (name.length > 0) {
-      return name;
+    const rawSegments = displayName
+      .split("/")
+      .map((segment) => segment.trim())
+      .filter((segment) => segment.length > 0);
+    const segments = rawSegments.filter((segment) => segment.toLowerCase() !== "_git");
+    const firstKeySegment = identity.canonicalKey.split("/")[0]?.trim().toLowerCase() ?? "";
+    if (
+      firstKeySegment.endsWith(".visualstudio.com") &&
+      firstKeySegment !== "vs-ssh.visualstudio.com"
+    ) {
+      const organization = firstKeySegment.slice(0, -".visualstudio.com".length);
+      if (organization.length > 0) {
+        if (segments.length === 2) {
+          return `${organization}/${segments[0]}/${segments[1]}`;
+        }
+        if (segments.length === 1) {
+          return `${organization}/${segments[0]}/${segments[0]}`;
+        }
+      }
     }
-    const segments = displayName.split("/").filter((segment) => segment !== "_git");
-    return segments.at(-1)?.trim() || null;
+    if (segments.length >= 3) {
+      return segments.join("/");
+    }
+    if (segments.length === 2) {
+      const hasGitMarker = rawSegments.some((segment) => segment.toLowerCase() === "_git");
+      return hasGitMarker ? `${segments[0]}/${segments[1]}/${segments[1]}` : segments.join("/");
+    }
+    if (segments.length === 1) {
+      return segments[0]!;
+    }
+    return name.length > 0 ? name : null;
   }
   if (displayName.includes("/")) {
     return displayName;
@@ -211,7 +237,12 @@ function parseRemoteHost(remoteUrl: string): string | null {
   }
 
   try {
-    return new URL(trimmed).host.toLowerCase();
+    const parsed = new URL(trimmed);
+    const host =
+      parsed.protocol === "http:" || parsed.protocol === "https:"
+        ? parsed.host.toLowerCase()
+        : parsed.hostname.toLowerCase();
+    return host.length > 0 ? host : null;
   } catch {
     return null;
   }
@@ -223,6 +254,158 @@ function parseHostName(host: string): string {
   } catch {
     return host.replace(/:\d+$/u, "").toLowerCase();
   }
+}
+
+/** Default canonical web host for a hosted source control provider kind. */
+export function defaultSourceControlHost(
+  provider: SourceControlProviderKind | string | null | undefined,
+): string | null {
+  switch (provider) {
+    case "github":
+      return "github.com";
+    case "gitlab":
+      return "gitlab.com";
+    case "bitbucket":
+      return "bitbucket.org";
+    case "azure-devops":
+      return "dev.azure.com";
+    default:
+      return null;
+  }
+}
+
+/**
+ * Normalize a host string or URL authority to a canonical lowercase host used
+ * for host-scoped identity (for example `github.com`, `github.acme.internal`,
+ * `github.acme.internal:8443`, `dev.azure.com`). Transport-only host aliases
+ * (`ssh.dev.azure.com`, `vs-ssh.visualstudio.com`, `*.visualstudio.com`,
+ * `altssh.bitbucket.org`) fold onto their canonical web host.
+ */
+export function canonicalSourceControlHost(rawHost: string | null | undefined): string | null {
+  const trimmed = rawHost?.trim() ?? "";
+  if (trimmed.length === 0) {
+    return null;
+  }
+  let parsed: URL;
+  try {
+    parsed = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)
+      ? new URL(trimmed)
+      : new URL(`https://${trimmed}`);
+  } catch {
+    return null;
+  }
+  const hostname = parsed.hostname.trim().toLowerCase();
+  if (hostname.length === 0) {
+    return null;
+  }
+  if (
+    hostname === "ssh.dev.azure.com" ||
+    hostname === "vs-ssh.visualstudio.com" ||
+    hostname.endsWith(".visualstudio.com")
+  ) {
+    return "dev.azure.com";
+  }
+  if (hostname === "altssh.bitbucket.org") {
+    return "bitbucket.org";
+  }
+  if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+    return parsed.host.toLowerCase();
+  }
+  return hostname;
+}
+
+/** Extract the canonical host from a full web or git remote URL. */
+export function canonicalHostFromUrl(url: string | null | undefined): string | null {
+  const trimmed = url?.trim() ?? "";
+  if (trimmed.length === 0) {
+    return null;
+  }
+  const host = parseRemoteHost(trimmed);
+  return host ? canonicalSourceControlHost(host) : null;
+}
+
+function isHostLikeSegment(segment: string): boolean {
+  if (segment.length === 0 || segment.includes("|") || segment.includes(" ")) {
+    return false;
+  }
+  const colonIndex = segment.indexOf(":");
+  if (colonIndex !== -1 && !/^\d+$/.test(segment.slice(colonIndex + 1))) {
+    return false;
+  }
+  const hostname = colonIndex === -1 ? segment : segment.slice(0, colonIndex);
+  return hostname === "localhost" || hostname.includes(".");
+}
+
+/**
+ * Resolve the canonical host for a `RepositoryIdentity`:
+ * 1. Explicit `identity.host` when recorded.
+ * 2. Leading host segment of `identity.canonicalKey` when it looks like a real
+ *    host (ignoring synthetic keys such as `github:owner/repo` or `github|...`).
+ * 3. Provider default host (`github.com`, `gitlab.com`, `bitbucket.org`, `dev.azure.com`).
+ */
+export function repositoryHostOf(identity: RepositoryIdentity | null | undefined): string | null {
+  if (!identity) {
+    return null;
+  }
+  const explicitHost = canonicalSourceControlHost(identity.host);
+  if (explicitHost !== null) {
+    return explicitHost;
+  }
+  const firstSegment = identity.canonicalKey.split("/")[0]?.trim() ?? "";
+  if (isHostLikeSegment(firstSegment)) {
+    const keyHost = canonicalSourceControlHost(firstSegment);
+    if (keyHost !== null) {
+      return keyHost;
+    }
+  }
+  return defaultSourceControlHost(identity.provider);
+}
+
+/**
+ * Extract the qualified `org/project/repo` repository name from an Azure DevOps
+ * pull request web URL (`dev.azure.com` or `*.visualstudio.com`). Used to
+ * reconcile older bare-name rows with qualified repository identities.
+ */
+export function parseAzureDevOpsPullRequestUrlRepository(url: string): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(url.trim());
+  } catch {
+    return null;
+  }
+  const hostname = parsed.hostname.toLowerCase();
+  const segments = parsed.pathname.split("/").filter((segment) => segment.length > 0);
+  const gitIndex = segments.findIndex((segment) => segment.toLowerCase() === "_git");
+  if (gitIndex < 0 || gitIndex + 1 >= segments.length) {
+    return null;
+  }
+  const repository = segments[gitIndex + 1];
+  if (!repository) {
+    return null;
+  }
+  if (hostname === "dev.azure.com") {
+    if (gitIndex === 2) {
+      return `${segments[0]}/${segments[1]}/${repository}`;
+    }
+    if (gitIndex === 1) {
+      return `${segments[0]}/${repository}/${repository}`;
+    }
+    return null;
+  }
+  if (hostname.endsWith(".visualstudio.com") && hostname !== "vs-ssh.visualstudio.com") {
+    const organization = hostname.slice(0, -".visualstudio.com".length);
+    if (organization.length === 0) {
+      return null;
+    }
+    if (gitIndex === 1) {
+      return `${organization}/${segments[0]}/${repository}`;
+    }
+    if (gitIndex === 0) {
+      return `${organization}/${repository}/${repository}`;
+    }
+    return null;
+  }
+  return null;
 }
 
 function toBaseUrl(host: string): string {
@@ -298,66 +481,114 @@ export function detectSourceControlProviderFromRemoteUrl(
   };
 }
 
-/** A GitHub pull request's address: `owner/name`, then the number, then anything deeper. */
+/** A GitHub pull request's address: host, `owner/name`, number, then anything deeper. */
 const GITHUB_PULL_REQUEST_URL_PATTERN =
-  /^https:\/\/github\.com\/(?<repository>[^/\s]+\/[^/\s]+)\/pull\/(?<number>\d+)(?:[/?#].*)?$/i;
+  /^https:\/\/(?<host>[^/\s?#]+)\/(?<repository>[^/\s]+\/[^/\s]+)\/pull\/(?<number>\d+)(?:[/?#].*)?$/i;
 
 /**
  * The same address inside a run of text, bare or as a markdown link's target.
  * The repository stops at whatever prose or markdown puts around a link.
  */
 const GITHUB_PULL_REQUEST_URL_IN_TEXT_PATTERN =
-  /https:\/\/github\.com\/([^/\s()[\]<>"'`]+\/[^/\s()[\]<>"'`]+)\/pull\/(\d+)/gi;
+  /https:\/\/([^/\s()[\]<>"'`]+)\/([^/\s()[\]<>"'`]+\/[^/\s()[\]<>"'`]+)\/pull\/(\d+)/gi;
 
-/** A GitHub pull request the app can address by itself: its repository and number. */
+/** A GitHub pull request the app can address by itself: its host, repository, and number. */
 export interface PullRequestUrlReference {
+  /** Canonical lowercase host, e.g. `github.com` or `github.acme.internal`. */
+  readonly host: string;
   /** `owner/name`, in the spelling the link used. */
   readonly repository: string;
   readonly number: number;
 }
 
+export interface PullRequestUrlParseOptions {
+  /**
+   * Additional canonical hostnames (beyond `github.com` and `*github*` hosts)
+   * known to be GitHub instances, such as custom-domain GitHub Enterprise
+   * Server hosts configured in the workspace.
+   */
+  readonly allowedHosts?: ReadonlySet<string>;
+}
+
+function isAllowedGitHubPullRequestHost(
+  host: string,
+  options?: PullRequestUrlParseOptions,
+): boolean {
+  const hostname = parseHostName(host);
+  if (isGitHubHost(hostname)) {
+    return true;
+  }
+  if (!options?.allowedHosts || options.allowedHosts.size === 0) {
+    return false;
+  }
+  return options.allowedHosts.has(host) || options.allowedHosts.has(hostname);
+}
+
 function toPullRequestUrlReference(
+  rawHost: string | undefined,
   repository: string | undefined,
   rawNumber: string | undefined,
+  options?: PullRequestUrlParseOptions,
 ): PullRequestUrlReference | null {
+  const host = canonicalSourceControlHost(rawHost);
   const number = Number(rawNumber ?? Number.NaN);
-  if (repository === undefined || !Number.isSafeInteger(number) || number <= 0) {
+  if (
+    host === null ||
+    !isAllowedGitHubPullRequestHost(host, options) ||
+    repository === undefined ||
+    !Number.isSafeInteger(number) ||
+    number <= 0
+  ) {
     return null;
   }
-  return { repository, number };
+  return { host, repository, number };
 }
 
 /**
  * The pull request a web address points at, or null when it points at
- * something else. GitHub only for now: nothing here lists GitLab or Azure
- * DevOps rows by repository yet.
+ * something else. Matches `github.com`, `*github*` enterprise hosts, and any
+ * custom GitHub host listed in `options.allowedHosts`.
  *
  * A deeper link into the same pull request (its files, one comment) still
  * names it, so it resolves the same way.
  */
-export function parsePullRequestUrl(href: string): PullRequestUrlReference | null {
+export function parsePullRequestUrl(
+  href: string,
+  options?: PullRequestUrlParseOptions,
+): PullRequestUrlReference | null {
   const match = GITHUB_PULL_REQUEST_URL_PATTERN.exec(href.trim());
-  return toPullRequestUrlReference(match?.groups?.["repository"], match?.groups?.["number"]);
+  return toPullRequestUrlReference(
+    match?.groups?.["host"],
+    match?.groups?.["repository"],
+    match?.groups?.["number"],
+    options,
+  );
 }
 
 /**
- * How one pull request is told apart from every other: the host its address
- * names, its repository (whose casing hosts ignore) and its number, since two
- * hosts can each have an `owner/name#42`. Null where the address is not one.
+ * How one pull request is told apart from every other: its canonical host, its
+ * repository (whose casing hosts ignore) and its number, since two hosts can
+ * each have an `owner/name#42`. Null when neither `host` nor `url` yields a
+ * host.
  */
 export function pullRequestIdentityKey(pullRequest: {
   readonly url: string;
   readonly repository: string;
   readonly number: number;
+  readonly host?: string | null | undefined;
 }): string | null {
-  let host: string;
-  try {
-    host = new URL(pullRequest.url).host.toLowerCase();
-  } catch {
-    return null;
+  const host =
+    canonicalSourceControlHost(pullRequest.host) ?? canonicalHostFromUrl(pullRequest.url);
+  if (host === null) return null;
+  let repository = pullRequest.repository.trim();
+  if (repository.length === 0) return null;
+  if (host === "dev.azure.com" && !repository.includes("/")) {
+    const qualified = parseAzureDevOpsPullRequestUrlRepository(pullRequest.url);
+    if (qualified !== null) {
+      repository = qualified;
+    }
   }
-  if (host === "") return null;
-  return `${host}/${pullRequest.repository.toLowerCase()}#${pullRequest.number}`;
+  return `${host}/${repository.toLowerCase()}#${pullRequest.number}`;
 }
 
 /**
@@ -400,15 +631,20 @@ export function canAttemptPullRequestManage(
 }
 
 /**
- * Every GitHub pull request a piece of text links to, each once, in the order
- * it is first mentioned. Casing is the host's to ignore, so the same pull
- * request spelled two ways is still one.
+ * Every GitHub pull request a piece of text links to, each once per host and
+ * repository, in the order it is first mentioned. Casing is the host's to
+ * ignore, so the same pull request spelled two ways is still one.
  */
-export function findPullRequestUrls(text: string): ReadonlyArray<PullRequestUrlReference> {
+export function findPullRequestUrls(
+  text: string,
+  options?: PullRequestUrlParseOptions,
+): ReadonlyArray<PullRequestUrlReference> {
   const found = new Map<string, PullRequestUrlReference>();
   for (const match of text.matchAll(GITHUB_PULL_REQUEST_URL_IN_TEXT_PATTERN)) {
-    const reference = toPullRequestUrlReference(match[1], match[2]);
-    const key = reference ? `${reference.repository.toLowerCase()}#${reference.number}` : null;
+    const reference = toPullRequestUrlReference(match[1], match[2], match[3], options);
+    const key = reference
+      ? `${reference.host}/${reference.repository.toLowerCase()}#${reference.number}`
+      : null;
     if (reference && key !== null && !found.has(key)) {
       found.set(key, reference);
     }

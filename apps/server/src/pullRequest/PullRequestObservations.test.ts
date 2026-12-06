@@ -155,4 +155,99 @@ describe("PullRequestObservations", () => {
       assert.deepStrictEqual(yield* numbersAt("github.com/org/app"), []);
     }),
   );
+
+  it.effect(
+    "keeps identical owner/repo#number separate across GitHub hosts and reconciles Azure bare vs qualified names",
+    () =>
+      Effect.gen(function* () {
+        const observations = yield* make;
+        yield* observations.observe(Effect.void, () => [
+          {
+            provider: "github",
+            host: "github.com",
+            repository: "acme/app",
+            number: 42,
+            title: "Cloud PR",
+            url: "https://github.com/acme/app/pull/42",
+            headBranch: "feat/shared",
+            state: "open",
+          },
+          {
+            provider: "github",
+            host: "github.acme.internal",
+            repository: "acme/app",
+            number: 42,
+            title: "Enterprise PR",
+            url: "https://github.acme.internal/acme/app/pull/42",
+            headBranch: "feat/shared",
+            state: "open",
+          },
+          {
+            provider: "azure-devops",
+            host: "dev.azure.com",
+            repository: "tools",
+            number: 7,
+            title: "Org A bare",
+            url: "https://dev.azure.com/orgA/proj1/_git/tools/pullrequest/7",
+            headBranch: "feat/a",
+            state: "open",
+          },
+          {
+            provider: "azure-devops",
+            host: "dev.azure.com",
+            repository: "orgA/proj1/tools",
+            number: 7,
+            title: "Org A qualified",
+            url: "https://dev.azure.com/orgA/proj1/_git/tools/pullrequest/7",
+            headBranch: "feat/a",
+            state: "merged",
+          },
+          {
+            provider: "azure-devops",
+            host: "dev.azure.com",
+            repository: "orgB/proj2/tools",
+            number: 7,
+            title: "Org B qualified",
+            url: "https://dev.azure.com/orgB/proj2/_git/tools/pullrequest/7",
+            headBranch: "feat/b",
+            state: "open",
+          },
+        ]);
+
+        const com = yield* observations.known({
+          repositoryKey: "github.com/acme/app",
+          branch: "feat/shared",
+          urls: [],
+        });
+        const ghes = yield* observations.known({
+          repositoryKey: "github.acme.internal/acme/app",
+          branch: "feat/shared",
+          urls: [],
+        });
+        const azure = yield* observations.known({
+          repositoryKey: null,
+          branch: null,
+          urls: [
+            "https://dev.azure.com/orgA/proj1/_git/tools/pullrequest/7",
+            "https://dev.azure.com/orgB/proj2/_git/tools/pullrequest/7",
+          ],
+        });
+
+        assert.deepStrictEqual(
+          com.map((entry) => ({ host: entry.host, title: entry.title })),
+          [{ host: "github.com", title: "Cloud PR" }],
+        );
+        assert.deepStrictEqual(
+          ghes.map((entry) => ({ host: entry.host, title: entry.title })),
+          [{ host: "github.acme.internal", title: "Enterprise PR" }],
+        );
+        assert.deepStrictEqual(
+          azure.map((entry) => ({ repo: entry.repository, state: entry.state })),
+          [
+            { repo: "orgA/proj1/tools", state: "merged" },
+            { repo: "orgB/proj2/tools", state: "open" },
+          ],
+        );
+      }),
+  );
 });

@@ -909,6 +909,7 @@ export const InboxThreadRow = memo(function InboxThreadRow(props: InboxThreadRow
                 {
                   environmentId: thread.environmentId,
                   projectId: thread.projectId,
+                  ...(pullRequest.host ? { host: pullRequest.host } : {}),
                   repository: pullRequest.repository,
                   number: pullRequest.number,
                   url: pullRequest.url,

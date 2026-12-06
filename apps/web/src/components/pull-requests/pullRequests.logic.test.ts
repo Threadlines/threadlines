@@ -44,6 +44,7 @@ import {
   pullRequestFilterChips,
   pullRequestProjectFacets,
   pullRequestFiltersFromSearch,
+  pullRequestFromGitStatus,
   pullRequestBadgeTone,
   pullRequestDetailOutranksListing,
   pullRequestFiltersToSearch,
@@ -601,6 +602,7 @@ describe("resolveThreadPullRequest", () => {
       isDraft: false,
       title: "Merged already",
       url: "https://github.com/threadlines/threadlines/pull/7",
+      host: "github.com",
       repository: "threadlines/threadlines",
       settledAt: null,
       autoMergeEnabled: false,
@@ -833,6 +835,7 @@ describe("resolveLinkedThreadPullRequests", () => {
         isDraft: false,
         title: "#295",
         url: linked[2]!.url,
+        host: "github.com",
         repository: "threadlines/threadlines",
         settledAt: null,
         autoMergeEnabled: false,
@@ -2113,5 +2116,373 @@ describe("threadViewBranch", () => {
     expect(
       threadViewBranch({ branch: "main", worktreePath: null }, { isRepo: false, refName: "x" }),
     ).toBe("main");
+  });
+});
+
+describe("host-scoped pull request identity", () => {
+  const PUBLIC_PROJECT_ID = ProjectId.make("project-public-acme");
+  const GHES_PROJECT_ID = ProjectId.make("project-ghes-acme");
+  const AZURE_A_PROJECT_ID = ProjectId.make("project-azure-a");
+  const AZURE_B_PROJECT_ID = ProjectId.make("project-azure-b");
+
+  const publicProject: Project = {
+    id: PUBLIC_PROJECT_ID,
+    environmentId: ENVIRONMENT_ID,
+    kind: "workspace",
+    name: "acme-public",
+    cwd: "/repos/acme-public",
+    repositoryIdentity: {
+      canonicalKey: "github.com/acme/app",
+      host: "github.com",
+      locator: {
+        source: "git-remote",
+        remoteName: "origin",
+        remoteUrl: "https://github.com/acme/app.git",
+      },
+      displayName: "acme/app",
+      provider: "github",
+      owner: "acme",
+      name: "app",
+    },
+    defaultModelSelection: null,
+    scripts: [],
+  };
+
+  const ghesProject: Project = {
+    id: GHES_PROJECT_ID,
+    environmentId: ENVIRONMENT_ID,
+    kind: "workspace",
+    name: "acme-ghes",
+    cwd: "/repos/acme-ghes",
+    repositoryIdentity: {
+      canonicalKey: "github.acme.internal/acme/app",
+      host: "github.acme.internal",
+      locator: {
+        source: "git-remote",
+        remoteName: "origin",
+        remoteUrl: "https://github.acme.internal/acme/app.git",
+      },
+      displayName: "acme/app",
+      provider: "github",
+      owner: "acme",
+      name: "app",
+    },
+    defaultModelSelection: null,
+    scripts: [],
+  };
+
+  const azureProjectA: Project = {
+    id: AZURE_A_PROJECT_ID,
+    environmentId: ENVIRONMENT_ID,
+    kind: "workspace",
+    name: "tools-a",
+    cwd: "/repos/tools-a",
+    repositoryIdentity: {
+      canonicalKey: "dev.azure.com/orga/proj1/tools",
+      host: "dev.azure.com",
+      locator: {
+        source: "git-remote",
+        remoteName: "origin",
+        remoteUrl: "https://dev.azure.com/orgA/proj1/_git/tools",
+      },
+      displayName: "orgA/proj1/tools",
+      provider: "azure-devops",
+      owner: "orgA/proj1",
+      name: "tools",
+    },
+    defaultModelSelection: null,
+    scripts: [],
+  };
+
+  const azureProjectB: Project = {
+    id: AZURE_B_PROJECT_ID,
+    environmentId: ENVIRONMENT_ID,
+    kind: "workspace",
+    name: "tools-b",
+    cwd: "/repos/tools-b",
+    repositoryIdentity: {
+      canonicalKey: "dev.azure.com/orgb/proj2/tools",
+      host: "dev.azure.com",
+      locator: {
+        source: "git-remote",
+        remoteName: "origin",
+        remoteUrl: "https://dev.azure.com/orgB/proj2/_git/tools",
+      },
+      displayName: "orgB/proj2/tools",
+      provider: "azure-devops",
+      owner: "orgB/proj2",
+      name: "tools",
+    },
+    defaultModelSelection: null,
+    scripts: [],
+  };
+
+  it("keeps acme/app#42 on github.com and github.acme.internal separate across merge, selection, linking, and lookups", () => {
+    const publicRow = entry({
+      projectId: PUBLIC_PROJECT_ID,
+      provider: "github",
+      host: "github.com",
+      repository: "acme/app",
+      number: 42,
+      headBranch: "feat/shared",
+      url: "https://github.com/acme/app/pull/42",
+    });
+    const ghesRow = entry({
+      projectId: GHES_PROJECT_ID,
+      provider: "github",
+      host: "github.acme.internal",
+      repository: "acme/app",
+      number: 42,
+      headBranch: "feat/shared",
+      url: "https://github.acme.internal/acme/app/pull/42",
+    });
+
+    const merged = mergePullRequestListResults({
+      state: "open",
+      results: [
+        {
+          environmentId: ENVIRONMENT_ID,
+          environmentLabel: "Local",
+          data: {
+            entries: [publicRow, ghesRow],
+            errors: [],
+            viewer: "will",
+          },
+        },
+      ],
+    });
+    expect(merged.entries).toHaveLength(2);
+    expect(pullRequestEntryKey(publicRow)).not.toBe(pullRequestEntryKey(ghesRow));
+
+    const ghesSelection = {
+      environmentId: ENVIRONMENT_ID,
+      projectId: GHES_PROJECT_ID,
+      host: "github.acme.internal",
+      repository: "acme/app",
+      number: 42,
+    };
+    const encoded = formatPullRequestSelection(ghesSelection);
+    expect(parsePullRequestSelection(encoded)).toEqual(ghesSelection);
+    expect(matchesPullRequestSelection(ghesSelection, ghesRow)).toBe(true);
+    expect(matchesPullRequestSelection(ghesSelection, publicRow)).toBe(false);
+
+    const ghesThread = thread({
+      id: ThreadId.make("thread-ghes"),
+      projectId: GHES_PROJECT_ID,
+      branch: "feat/shared",
+    });
+    const linked = linkThreadsToPullRequests(
+      [publicRow, ghesRow],
+      [ghesThread],
+      [publicProject, ghesProject],
+    );
+    expect(linked.get(pullRequestEntryKey(ghesRow))).toEqual([ghesThread]);
+    expect(linked.get(pullRequestEntryKey(publicRow))).toBeUndefined();
+
+    const lookups = threadPullRequestLookupRequests({
+      threads: [
+        thread({
+          id: ThreadId.make("thread-pub-lookup"),
+          projectId: PUBLIC_PROJECT_ID,
+          branch: "feat/settled",
+        }),
+        thread({
+          id: ThreadId.make("thread-ghes-lookup"),
+          projectId: GHES_PROJECT_ID,
+          branch: "feat/settled",
+        }),
+      ],
+      projects: [publicProject, ghesProject],
+      openEntries: [],
+    });
+    expect(lookups).toHaveLength(2);
+    expect(lookups.map((item) => item.host).toSorted()).toEqual([
+      "github.acme.internal",
+      "github.com",
+    ]);
+  });
+
+  it("keeps two Azure DevOps repos named tools separate even when an older server sends bare repo names", () => {
+    const legacyRowA = entry({
+      projectId: AZURE_A_PROJECT_ID,
+      provider: "azure-devops",
+      repository: "tools",
+      number: 7,
+      headBranch: "feat/a",
+      url: "https://dev.azure.com/orgA/proj1/_git/tools/pullrequest/7",
+    });
+    const legacyRowB = entry({
+      projectId: AZURE_B_PROJECT_ID,
+      provider: "azure-devops",
+      repository: "tools",
+      number: 7,
+      headBranch: "feat/a",
+      url: "https://dev.azure.com/orgB/proj2/_git/tools/pullrequest/7",
+    });
+
+    const merged = mergePullRequestListResults({
+      state: "open",
+      results: [
+        {
+          environmentId: ENVIRONMENT_ID,
+          environmentLabel: "Local",
+          data: {
+            entries: [legacyRowA, legacyRowB],
+            errors: [],
+            viewer: null,
+          },
+        },
+      ],
+    });
+    expect(merged.entries).toHaveLength(2);
+    expect(pullRequestEntryKey(legacyRowA)).not.toBe(pullRequestEntryKey(legacyRowB));
+
+    const threadA = thread({
+      id: ThreadId.make("thread-az-a"),
+      projectId: AZURE_A_PROJECT_ID,
+      branch: "feat/a",
+    });
+    const linked = linkThreadsToPullRequests(
+      [legacyRowA, legacyRowB],
+      [threadA],
+      [azureProjectA, azureProjectB],
+    );
+    expect(linked.get(pullRequestEntryKey(legacyRowA))).toEqual([threadA]);
+    expect(linked.get(pullRequestEntryKey(legacyRowB))).toBeUndefined();
+  });
+
+  it("extracts repository and host for a custom-domain GHES pull request from git status", () => {
+    const resolved = pullRequestFromGitStatus(
+      "feat/enterprise",
+      gitStatus({
+        refName: "feat/enterprise",
+        sourceControlProvider: {
+          kind: "github",
+          name: "GitHub",
+          baseUrl: "https://git.corp.internal",
+        },
+        pr: {
+          number: 18,
+          title: "Enterprise change",
+          url: "https://git.corp.internal/acme/app/pull/18",
+          baseRef: "main",
+          headRef: "feat/enterprise",
+          state: "open",
+        },
+      }),
+      "acme/app",
+      "git.corp.internal",
+    );
+    expect(resolved).toMatchObject({
+      number: 18,
+      host: "git.corp.internal",
+      repository: "acme/app",
+    });
+  });
+
+  it("does not cross-match a legacy bare Azure DevOps selection onto another project", () => {
+    const legacyRowA = entry({
+      projectId: AZURE_A_PROJECT_ID,
+      provider: "azure-devops",
+      repository: "tools",
+      number: 7,
+      url: "https://dev.azure.com/orgA/proj1/_git/tools/pullrequest/7",
+    });
+    const legacyRowB = entry({
+      projectId: AZURE_B_PROJECT_ID,
+      provider: "azure-devops",
+      repository: "tools",
+      number: 7,
+      url: "https://dev.azure.com/orgB/proj2/_git/tools/pullrequest/7",
+    });
+    const selectionForB = {
+      environmentId: ENVIRONMENT_ID,
+      projectId: AZURE_B_PROJECT_ID,
+      host: "dev.azure.com",
+      repository: "tools",
+      number: 7,
+    };
+    expect(matchesPullRequestSelection(selectionForB, legacyRowB)).toBe(true);
+    expect(matchesPullRequestSelection(selectionForB, legacyRowA)).toBe(false);
+  });
+
+  it("does not resolve or look up a saved github.com link after a project moves to GHES", () => {
+    const ghesRow = entry({
+      projectId: GHES_PROJECT_ID,
+      provider: "github",
+      host: "github.acme.internal",
+      repository: "acme/app",
+      number: 42,
+      url: "https://github.acme.internal/acme/app/pull/42",
+    });
+    const savedLink = { number: 42, url: "https://github.com/acme/app/pull/42" };
+    const resolved = resolveLinkedThreadPullRequests({
+      thread: {
+        environmentId: ENVIRONMENT_ID,
+        projectId: GHES_PROJECT_ID,
+        linkedPullRequests: [savedLink],
+      },
+      ownNumber: null,
+      projects: [ghesProject],
+      openEntries: [ghesRow],
+    });
+    expect(resolved).toEqual([
+      expect.objectContaining({
+        number: 42,
+        url: "https://github.com/acme/app/pull/42",
+        host: "github.com",
+        repository: null,
+      }),
+    ]);
+
+    const lookups = threadPullRequestLookupRequests({
+      threads: [
+        {
+          environmentId: ENVIRONMENT_ID,
+          projectId: GHES_PROJECT_ID,
+          branch: null,
+          archivedAt: null,
+          linkedPullRequests: [savedLink],
+        },
+      ],
+      projects: [ghesProject],
+      openEntries: [],
+    });
+    expect(lookups).toEqual([]);
+  });
+
+  it("does not let withListedLanding replace a checkout PR with a merged PR from another host or repo", () => {
+    const checkoutPr = {
+      number: 42,
+      state: "open" as const,
+      isDraft: false,
+      title: "Open upstream PR",
+      url: "https://github.com/upstream/app/pull/42",
+      host: "github.com",
+      repository: "upstream/app",
+      settledAt: null,
+      autoMergeEnabled: false,
+      headBranch: "feat/shared",
+      diffStat: null,
+      observedAt: null,
+    };
+    const mergedForkPr = {
+      ...checkoutPr,
+      state: "merged" as const,
+      title: "Merged fork PR",
+      url: "https://github.com/fork/app/pull/42",
+      repository: "fork/app",
+      settledAt: "2026-09-01T00:00:00.000Z",
+    };
+    const mergedOtherHostPr = {
+      ...checkoutPr,
+      state: "merged" as const,
+      title: "Merged GHES PR",
+      url: "https://github.acme.internal/upstream/app/pull/42",
+      host: "github.acme.internal",
+      settledAt: "2026-09-01T00:00:00.000Z",
+    };
+    expect(withListedLanding(checkoutPr, mergedForkPr)).toBe(checkoutPr);
+    expect(withListedLanding(checkoutPr, mergedOtherHostPr)).toBe(checkoutPr);
   });
 });

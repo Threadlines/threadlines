@@ -247,6 +247,12 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    */
   worktreeHandoff: Schema.optionalKey(Schema.Boolean),
   /**
+   * The server scopes pull request identity, caching, and actions by canonical
+   * hostname (accepting optional `host` on pull request references and
+   * lookups). Older servers omit it; clients omit `host` on inputs to them.
+   */
+  hostScopedPullRequests: Schema.optionalKey(Schema.Boolean),
+  /**
    * A Grok agent can answer and review on the side in a room on this server:
    * it runs locked down in Grok's own read-only sandbox, which keeps a
    * checkout read-only on macOS only. Codex and Claude always can. Older
@@ -318,6 +324,8 @@ export const RepositoryIdentity = Schema.Struct({
   rootPath: Schema.optionalKey(TrimmedNonEmptyString),
   displayName: Schema.optionalKey(TrimmedNonEmptyString),
   provider: Schema.optionalKey(TrimmedNonEmptyString),
+  /** Canonical lowercased host (e.g. `github.com`, `github.acme.internal`). Absent from older servers. */
+  host: Schema.optionalKey(TrimmedNonEmptyString),
   owner: Schema.optionalKey(TrimmedNonEmptyString),
   name: Schema.optionalKey(TrimmedNonEmptyString),
 });

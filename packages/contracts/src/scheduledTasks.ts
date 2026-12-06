@@ -91,6 +91,8 @@ export type WebhookSenders = typeof WebhookSenders.Type;
 export const GitHubEventTrigger = Schema.Struct({
   /** "owner/repo". */
   repository: TrimmedNonEmptyString,
+  /** Canonical lowercased GitHub hostname (defaults to `github.com` when absent). */
+  host: Schema.optionalKey(TrimmedNonEmptyString),
   when: GitHubEventPreset,
   /** `custom` only: the GitHub events to subscribe to ("issues", "push"). */
   events: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
@@ -459,6 +461,8 @@ export type ScheduledTaskSigningSecret = typeof ScheduledTaskSigningSecret.Type;
  */
 export const ScheduledTaskGitHubContext = Schema.Struct({
   repository: Schema.NullOr(Schema.String),
+  /** Canonical lowercased GitHub hostname (e.g. `github.com` or GHES host); absent from older servers. */
+  host: Schema.optionalKey(Schema.NullOr(Schema.String)),
   login: Schema.NullOr(Schema.String),
   canConnect: Schema.Boolean,
 });

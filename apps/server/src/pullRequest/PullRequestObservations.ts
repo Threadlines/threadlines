@@ -20,7 +20,11 @@ import type {
   SourceControlProviderKind,
 } from "@threadlines/contracts";
 import { normalizeGitRemoteUrl } from "@threadlines/shared/git";
-import { pullRequestIdentityKey } from "@threadlines/shared/sourceControl";
+import {
+  canonicalHostFromUrl,
+  canonicalSourceControlHost,
+  pullRequestIdentityKey,
+} from "@threadlines/shared/sourceControl";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -35,6 +39,8 @@ const MAX_RECORDS = 1_000;
 /** What one read of the host said about one pull request. */
 export interface PullRequestRead {
   readonly provider: SourceControlProviderKind;
+  /** Canonical lowercase host, e.g. `github.com` or `github.acme.internal`. */
+  readonly host?: string | undefined;
   /** `owner/name`, as the host spells it. */
   readonly repository: string;
   readonly number: number;
@@ -108,8 +114,12 @@ export function recordPullRequestRead(
       ? { headSha: read.checks.headSha, state: read.checks.state, observedAt: iso }
       : before?.checks;
 
+  const host =
+    canonicalSourceControlHost(read.host) ?? canonicalHostFromUrl(read.url) ?? before?.host;
+
   const observation: PullRequestObservation = {
     provider: read.provider,
+    ...(host === undefined ? {} : { host }),
     repository: takesState || before === undefined ? read.repository : before.repository,
     number: read.number,
     sequence: before?.sequence ?? 0,
@@ -137,6 +147,7 @@ export function recordPullRequestRead(
 /** Whether two records show the same thing, whatever their times. */
 function sameShownRecord(left: PullRequestObservation, right: PullRequestObservation): boolean {
   return (
+    left.host === right.host &&
     left.repository === right.repository &&
     left.title === right.title &&
     left.url === right.url &&

@@ -43,8 +43,10 @@ import {
   pullRequestChecksWait,
 } from "@threadlines/shared/pullRequestPolling";
 import {
+  canonicalHostFromUrl,
   changeRequestRepositoryName,
   parsePullRequestUrl,
+  repositoryHostOf,
 } from "@threadlines/shared/sourceControl";
 import { resolveThreadWorkingCwd } from "@threadlines/shared/threadCwd";
 import * as Cause from "effect/Cause";
@@ -380,6 +382,7 @@ function combineOutcomes(left: LookOutcome, right: LookOutcome): LookOutcome {
 interface SweepCandidate {
   readonly thread: OrchestrationThreadShell;
   readonly project: OrchestrationProjectShell;
+  readonly host: string;
   readonly repository: string;
 }
 
@@ -392,7 +395,11 @@ function candidateOf(
     return null;
   }
   const repository = changeRequestRepositoryName(project.repositoryIdentity);
-  return repository === null ? null : { thread, project, repository };
+  if (repository === null) {
+    return null;
+  }
+  const host = repositoryHostOf(project.repositoryIdentity) ?? "github.com";
+  return { thread, project, host, repository };
 }
 
 /** Where the thread's agent works, which is where its unpushed commits are. */
@@ -881,6 +888,7 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
             return yield* Effect.exit(
               pullRequestService.runAction({
                 projectId: input.reference.projectId,
+                ...(input.reference.host === undefined ? {} : { host: input.reference.host }),
                 repository: input.reference.repository,
                 number,
                 action: "merge",
@@ -1031,6 +1039,7 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
             const outcome = yield* Effect.exit(
               pullRequestService.runAction({
                 projectId: input.reference.projectId,
+                ...(input.reference.host === undefined ? {} : { host: input.reference.host }),
                 repository: input.reference.repository,
                 number,
                 action: "enable-auto-merge",
@@ -1423,7 +1432,7 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
         input: SweepCandidate,
         remote: VcsStatusRemoteResult | null,
       ): Effect.fn.Return<LookOutcome> {
-        const { thread, project, repository } = input;
+        const { thread, project, host, repository } = input;
         // No pull request is not known to be none: a lookup the host did not
         // answer reads the same, so the thread keeps the usual pace.
         if (remote === null || remote.pr === null) {
@@ -1432,6 +1441,7 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
         const pullRequest = remote.pr;
         const reference = {
           projectId: project.id,
+          host,
           repository,
           number: pullRequest.number,
           force: true,
@@ -1572,7 +1582,8 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
       reads: LookReads,
       ownUrl: string | null,
     ): Effect.fn.Return<LookOutcome> {
-      const { thread, project, repository } = candidate;
+      const { thread, project, host, repository } = candidate;
+      const allowedHosts = new Set([host]);
       let outcome: LookOutcome = "nothing";
       for (const linked of thread.linkedPullRequests) {
         const holders = {
@@ -1590,21 +1601,28 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
         }
         const reference = {
           projectId: project.id,
+          host,
           repository,
           number: linked.number,
           force: true,
         } as const;
+        const linkedHost = canonicalHostFromUrl(linked.url);
+        const linkedParsed = parsePullRequestUrl(linked.url, { allowedHosts });
         // The one that was linked: still at the address stored then, or, where
-        // the host has since renamed the repository and moved its address,
-        // still in the repository it was matched to. A project that now points
-        // at another repository has another pull request under the number.
+        // the host has since renamed the repository and moved its address on
+        // the same host, still in the repository it was matched to. A project
+        // that moved to another host or repository has another pull request
+        // under the same number.
         const detail = yield* readDetail(
           thread.id,
           reference,
           linked.url,
           (read) =>
             isSamePullRequest(read.url, linked.url) ||
-            parsePullRequestUrl(linked.url)?.repository.toLowerCase() === repository.toLowerCase(),
+            (linkedHost !== null &&
+              linkedHost === host &&
+              canonicalHostFromUrl(read.url) === host &&
+              linkedParsed?.repository.toLowerCase() === repository.toLowerCase()),
         );
         if (detail === "unread" || detail === "elsewhere") {
           outcome = combineOutcomes(outcome, detail === "unread" ? "watching" : "nothing");

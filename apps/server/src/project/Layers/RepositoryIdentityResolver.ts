@@ -1,4 +1,4 @@
-import type { RepositoryIdentity } from "@threadlines/contracts";
+import type { RepositoryIdentity, SourceControlProviderKind } from "@threadlines/contracts";
 import * as Cache from "effect/Cache";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -11,8 +11,23 @@ import {
   normalizeGitRemoteUrl,
 } from "@threadlines/shared/git";
 import { areFilesystemPathsEqual } from "@threadlines/shared/path";
+import {
+  canonicalHostFromUrl,
+  canonicalSourceControlHost,
+} from "@threadlines/shared/sourceControl";
 
 import * as ProcessRunner from "../../processRunner.ts";
+import { THREADLINES_GITHUB_CLI_ENV } from "../../sourceControl/GitHubCliEnvironment.ts";
+import {
+  hasAuthenticatedGitHubHost,
+  hasConfiguredGitHubHost,
+  parseGitHubAuthStatus,
+  type GitHubAuthStatusAccount,
+} from "../../sourceControl/gitHubAuthStatus.ts";
+import {
+  parseGitLabAuthStatusHosts,
+  type GitLabAuthStatusHost,
+} from "../../sourceControl/gitLabAuthStatus.ts";
 import {
   RepositoryIdentityResolver,
   type RepositoryIdentityResolverShape,
@@ -49,13 +64,97 @@ export function pickPrimaryRemote(
   return remoteName && remoteUrl ? { remoteName, remoteUrl } : null;
 }
 
+interface AuthenticatedHostInventory {
+  readonly githubAccounts: ReadonlyArray<GitHubAuthStatusAccount>;
+  readonly gitlabHosts: ReadonlyArray<GitLabAuthStatusHost>;
+}
+
+const AUTH_HOST_PROBE_TIMEOUT = Duration.seconds(3);
+
+function matchGitLabHost(hosts: ReadonlyArray<GitLabAuthStatusHost>, targetHost: string): boolean {
+  const normalizedTarget = canonicalSourceControlHost(targetHost) ?? targetHost.toLowerCase();
+  const targetHostname = normalizedTarget.replace(/:\d+$/u, "");
+  return hosts.some((entry) => {
+    if (entry.account === null) {
+      return false;
+    }
+    const entryHost = canonicalSourceControlHost(entry.host) ?? entry.host.toLowerCase();
+    if (entryHost === normalizedTarget) {
+      return true;
+    }
+    if (entryHost.includes(":") && normalizedTarget.includes(":")) {
+      return false;
+    }
+    return entryHost.replace(/:\d+$/u, "") === targetHostname;
+  });
+}
+
+function refineProviderKindFromAuthInventory(
+  host: string,
+  inventory: AuthenticatedHostInventory,
+): SourceControlProviderKind | null {
+  if (hasAuthenticatedGitHubHost(inventory.githubAccounts, host)) {
+    return "github";
+  }
+  if (matchGitLabHost(inventory.gitlabHosts, host)) {
+    return "gitlab";
+  }
+  if (hasConfiguredGitHubHost(inventory.githubAccounts, host)) {
+    return "github";
+  }
+  return null;
+}
+
+const probeAuthenticatedHostInventory = Effect.fn("probeAuthenticatedHostInventory")(function* () {
+  const processRunner = yield* ProcessRunner.ProcessRunner;
+  const [ghResult, glabResult] = yield* Effect.all(
+    [
+      processRunner
+        .run({
+          command: "gh",
+          args: ["auth", "status", "--json", "hosts"],
+          env: THREADLINES_GITHUB_CLI_ENV,
+          timeout: AUTH_HOST_PROBE_TIMEOUT,
+          timeoutBehavior: "timedOutResult",
+        })
+        .pipe(Effect.option),
+      processRunner
+        .run({
+          command: "glab",
+          args: ["auth", "status"],
+          timeout: AUTH_HOST_PROBE_TIMEOUT,
+          timeoutBehavior: "timedOutResult",
+        })
+        .pipe(Effect.option),
+    ],
+    { concurrency: 2 },
+  );
+
+  const githubAccounts =
+    ghResult._tag === "Some" && !ghResult.value.timedOut
+      ? parseGitHubAuthStatus(ghResult.value.stdout).accounts
+      : [];
+  const gitlabHosts =
+    glabResult._tag === "Some" && !glabResult.value.timedOut
+      ? parseGitLabAuthStatusHosts(`${glabResult.value.stdout}\n${glabResult.value.stderr}`)
+      : [];
+
+  return { githubAccounts, gitlabHosts } satisfies AuthenticatedHostInventory;
+});
+
 function buildRepositoryIdentity(input: {
   readonly remoteName: string;
   readonly remoteUrl: string;
   readonly rootPath: string;
+  readonly refinedProvider?: SourceControlProviderKind | null;
 }): RepositoryIdentity {
   const canonicalKey = normalizeGitRemoteUrl(input.remoteUrl);
   const sourceControlProvider = detectSourceControlProviderFromGitRemoteUrl(input.remoteUrl);
+  const host = canonicalHostFromUrl(input.remoteUrl);
+  const provider =
+    sourceControlProvider?.kind === "unknown" && input.refinedProvider
+      ? input.refinedProvider
+      : sourceControlProvider?.kind;
   const repositoryPath = canonicalKey.split("/").slice(1).join("/");
   const repositoryPathSegments = repositoryPath.split("/").filter((segment) => segment.length > 0);
   const [owner] = repositoryPathSegments;
@@ -70,7 +169,8 @@ function buildRepositoryIdentity(input: {
     },
     rootPath: input.rootPath,
     ...(repositoryPath ? { displayName: repositoryPath } : {}),
-    ...(sourceControlProvider ? { provider: sourceControlProvider.kind } : {}),
+    ...(provider ? { provider } : {}),
+    ...(host ? { host } : {}),
     ...(owner ? { owner } : {}),
     ...(repositoryName ? { name: repositoryName } : {}),
   };
@@ -218,6 +318,7 @@ const resolveRepositoryRoot = Effect.fn("resolveRepositoryIdentityCacheKey")(fun
 const resolveRepositoryIdentityFromCacheKey = Effect.fn("resolveRepositoryIdentityFromCacheKey")(
   function* (
     cacheKey: string,
+    getAuthHostInventory: Effect.Effect<AuthenticatedHostInventory>,
   ): Effect.fn.Return<RepositoryIdentity | null, never, ProcessRunner.ProcessRunner> {
     const processRunner = yield* ProcessRunner.ProcessRunner;
     const remoteResult = yield* processRunner
@@ -232,7 +333,19 @@ const resolveRepositoryIdentityFromCacheKey = Effect.fn("resolveRepositoryIdenti
     }
 
     const remote = pickPrimaryRemote(parseRemoteFetchUrls(remoteResult.value.stdout));
-    return remote ? buildRepositoryIdentity({ ...remote, rootPath: cacheKey }) : null;
+    if (!remote) {
+      return null;
+    }
+
+    const detected = detectSourceControlProviderFromGitRemoteUrl(remote.remoteUrl);
+    const host = canonicalHostFromUrl(remote.remoteUrl);
+    let refinedProvider: SourceControlProviderKind | null = null;
+    if (detected?.kind === "unknown" && host !== null) {
+      const inventory = yield* getAuthHostInventory;
+      refinedProvider = refineProviderKindFromAuthInventory(host, inventory);
+    }
+
+    return buildRepositoryIdentity({ ...remote, rootPath: cacheKey, refinedProvider });
   },
 );
 
@@ -275,11 +388,23 @@ export const makeRepositoryIdentityResolver = Effect.fn("makeRepositoryIdentityR
       },
     );
 
-    const repositoryIdentityCache = yield* Cache.makeWith<string, RepositoryIdentity | null>(
-      (cacheKey) =>
-        resolveRepositoryIdentityFromCacheKey(cacheKey).pipe(
+    const authHostInventoryCache = yield* Cache.makeWith<string, AuthenticatedHostInventory>(
+      () =>
+        probeAuthenticatedHostInventory().pipe(
           Effect.provideService(ProcessRunner.ProcessRunner, processRunner),
         ),
+      {
+        capacity: 1,
+        timeToLive: () => options.positiveCacheTtl ?? DEFAULT_POSITIVE_CACHE_TTL,
+      },
+    );
+
+    const repositoryIdentityCache = yield* Cache.makeWith<string, RepositoryIdentity | null>(
+      (cacheKey) =>
+        resolveRepositoryIdentityFromCacheKey(
+          cacheKey,
+          Cache.get(authHostInventoryCache, "auth-hosts"),
+        ).pipe(Effect.provideService(ProcessRunner.ProcessRunner, processRunner)),
       {
         capacity,
         timeToLive: Exit.match({

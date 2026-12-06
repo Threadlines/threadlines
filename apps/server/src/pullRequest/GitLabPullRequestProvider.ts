@@ -14,6 +14,7 @@ import type {
   PullRequestReviewThread,
 } from "@threadlines/contracts";
 import { formatSchemaError } from "@threadlines/shared/schemaJson";
+import { canonicalSourceControlHost } from "@threadlines/shared/sourceControl";
 
 import type * as GitLabCliModule from "../sourceControl/GitLabCli.ts";
 import { GitLabCli } from "../sourceControl/GitLabCli.ts";
@@ -149,6 +150,20 @@ function decodeError(operation: string, subject: string, failure: Cause.Cause<Sc
   });
 }
 
+function resolveGitLabHost(host: string | undefined): string {
+  return canonicalSourceControlHost(host) ?? "gitlab.com";
+}
+
+function gitLabApiHostArgs(host: string | undefined): ReadonlyArray<string> {
+  const resolved = resolveGitLabHost(host);
+  return resolved === "gitlab.com" ? [] : ["--hostname", resolved];
+}
+
+function gitLabRepoArg(repository: string, host: string | undefined): string {
+  const resolved = resolveGitLabHost(host);
+  return resolved === "gitlab.com" ? repository : `${resolved}/${repository}`;
+}
+
 /** A GitLab project is addressed by its whole path, encoded as one segment. */
 function projectPath(repository: string): string {
   return encodeURIComponent(repository.trim());
@@ -224,6 +239,7 @@ export const make = Effect.fn("makeGitLabPullRequestProvider")(function* () {
   const api = (input: {
     readonly operation: string;
     readonly cwd: string;
+    readonly host?: string;
     readonly path: string;
     readonly method?: "POST" | "PUT" | "DELETE";
     readonly stdin?: string;
@@ -235,6 +251,7 @@ export const make = Effect.fn("makeGitLabPullRequestProvider")(function* () {
       cwd: input.cwd,
       args: [
         "api",
+        ...gitLabApiHostArgs(input.host),
         input.path,
         ...(input.method === undefined ? [] : ["--method", input.method]),
         ...(input.stdin === undefined
@@ -250,6 +267,7 @@ export const make = Effect.fn("makeGitLabPullRequestProvider")(function* () {
     readonly operation: string;
     readonly subject: string;
     readonly cwd: string;
+    readonly host?: string;
     readonly path: string;
     readonly timeoutMs?: number;
     readonly maxOutputBytes?: number;
@@ -267,11 +285,15 @@ export const make = Effect.fn("makeGitLabPullRequestProvider")(function* () {
   const mergeRequestPath = (input: ProviderRepositoryRef & { readonly number: number }) =>
     `projects/${projectPath(input.repository)}/merge_requests/${input.number}`;
 
-  const readViewer = (operation: string, cwd: string) =>
+  const hostOpt = (host: string | undefined): { readonly host?: string } =>
+    host === undefined ? {} : { host };
+
+  const readViewer = (operation: string, cwd: string, host?: string) =>
     apiRead({
       operation,
       subject: "user",
       cwd,
+      ...hostOpt(host),
       path: "user",
       decode: decodeGitLabViewerJson,
     });
@@ -285,6 +307,7 @@ export const make = Effect.fn("makeGitLabPullRequestProvider")(function* () {
       operation,
       subject: "merge request",
       cwd: input.cwd,
+      ...hostOpt(input.host),
       // How far behind the target branch this one is comes only when asked for
       // by name, and it is asked for here because it is the same merge request.
       path: `${mergeRequestPath(input)}?${query([["include_diverged_commits_count", "true"]])}`,
@@ -324,13 +347,14 @@ export const make = Effect.fn("makeGitLabPullRequestProvider")(function* () {
     kind: PROVIDER_KIND,
     capabilities: GITLAB_PULL_REQUEST_CAPABILITIES,
 
-    getViewer: (input) => readViewer("getViewer", input.cwd),
+    getViewer: (input) => readViewer("getViewer", input.cwd, input.host),
 
     listChangeRequests: (input) =>
       apiRead({
         operation: "list",
         subject: "MR list",
         cwd: input.cwd,
+        ...hostOpt(input.host),
         path: `projects/${projectPath(input.repository)}/merge_requests?${query([
           ["state", stateParam(input.state)],
           ["order_by", "updated_at"],
@@ -361,6 +385,7 @@ export const make = Effect.fn("makeGitLabPullRequestProvider")(function* () {
             operation: "detail",
             subject: "approvals",
             cwd: input.cwd,
+            ...hostOpt(input.host),
             path: `${mergeRequestPath(input)}/approvals`,
             decode: decodeGitLabApprovalsJson,
           }).pipe(Effect.catch(() => Effect.succeed<ReadonlyArray<string>>([]))),
@@ -410,7 +435,7 @@ export const make = Effect.fn("makeGitLabPullRequestProvider")(function* () {
       Effect.gen(function* () {
         // GitLab names who wrote a note but never whether that is the reader,
         // so the account is read once and the comparison made here.
-        const viewer = yield* readViewer("activity", input.cwd).pipe(
+        const viewer = yield* readViewer("activity", input.cwd, input.host).pipe(
           Effect.catch(() => Effect.succeed<string | null>(null)),
         );
         const page = query([["per_page", String(MAX_PAGE_SIZE)]]);
@@ -420,6 +445,7 @@ export const make = Effect.fn("makeGitLabPullRequestProvider")(function* () {
               operation: "activity",
               subject: "notes",
               cwd: input.cwd,
+              ...hostOpt(input.host),
               path: `${mergeRequestPath(input)}/notes?${page}&${query([
                 ["order_by", "created_at"],
                 ["sort", "asc"],
@@ -430,6 +456,7 @@ export const make = Effect.fn("makeGitLabPullRequestProvider")(function* () {
               operation: "activity",
               subject: "discussions",
               cwd: input.cwd,
+              ...hostOpt(input.host),
               path: `${mergeRequestPath(input)}/discussions?${page}`,
               decode: (raw) => decodeGitLabDiscussionsJson(raw, viewer),
             }),
@@ -437,6 +464,7 @@ export const make = Effect.fn("makeGitLabPullRequestProvider")(function* () {
               operation: "activity",
               subject: "commits",
               cwd: input.cwd,
+              ...hostOpt(input.host),
               path: `${mergeRequestPath(input)}/commits?${page}`,
               decode: decodeGitLabCommitsJson,
             }),
@@ -446,6 +474,7 @@ export const make = Effect.fn("makeGitLabPullRequestProvider")(function* () {
             api({
               operation: "activity",
               cwd: input.cwd,
+              ...hostOpt(input.host),
               path: "graphql",
               method: "POST",
               stdin: buildGitLabGraphQlRequestJson({
@@ -491,6 +520,7 @@ export const make = Effect.fn("makeGitLabPullRequestProvider")(function* () {
       api({
         operation: "diff",
         cwd: input.cwd,
+        ...hostOpt(input.host),
         path: `${mergeRequestPath(input)}/diffs?${query([
           ["per_page", String(MAX_PAGE_SIZE)],
           ["page", "1"],
@@ -533,6 +563,7 @@ export const make = Effect.fn("makeGitLabPullRequestProvider")(function* () {
         return api({
           operation: "runAction",
           cwd: input.cwd,
+          ...hostOpt(input.host),
           path: `${mergeRequestPath(input)}/cancel_merge_when_pipeline_succeeds`,
           method: "POST",
         }).pipe(Effect.asVoid);
@@ -541,7 +572,14 @@ export const make = Effect.fn("makeGitLabPullRequestProvider")(function* () {
       return run({
         operation: "runAction",
         cwd: input.cwd,
-        args: ["mr", subcommand, String(input.number), "--repo", input.repository, ...flags],
+        args: [
+          "mr",
+          subcommand,
+          String(input.number),
+          "--repo",
+          gitLabRepoArg(input.repository, input.host),
+          ...flags,
+        ],
         ...(input.action === "merge" ? { timeoutMs: MERGE_TIMEOUT_MS } : {}),
       }).pipe(Effect.asVoid);
     },
@@ -550,6 +588,7 @@ export const make = Effect.fn("makeGitLabPullRequestProvider")(function* () {
       api({
         operation: "comment",
         cwd: input.cwd,
+        ...hostOpt(input.host),
         path: `${mergeRequestPath(input)}/notes`,
         method: "POST",
         stdin: buildGitLabNoteBodyJson(input.body),
@@ -585,6 +624,7 @@ export const make = Effect.fn("makeGitLabPullRequestProvider")(function* () {
               api({
                 operation: "submitReview",
                 cwd: input.cwd,
+                ...hostOpt(input.host),
                 path: `${mergeRequestPath(input)}/discussions`,
                 method: "POST",
                 stdin: buildGitLabDiscussionJson({ comment, refs }),
@@ -598,6 +638,7 @@ export const make = Effect.fn("makeGitLabPullRequestProvider")(function* () {
           yield* api({
             operation: "submitReview",
             cwd: input.cwd,
+            ...hostOpt(input.host),
             path: `${mergeRequestPath(input)}/notes`,
             method: "POST",
             stdin: buildGitLabNoteBodyJson(input.body),
@@ -608,6 +649,7 @@ export const make = Effect.fn("makeGitLabPullRequestProvider")(function* () {
           yield* api({
             operation: "submitReview",
             cwd: input.cwd,
+            ...hostOpt(input.host),
             path: `${mergeRequestPath(input)}/approve`,
             method: "POST",
           });
@@ -620,6 +662,7 @@ export const make = Effect.fn("makeGitLabPullRequestProvider")(function* () {
       api({
         operation: "replyToThread",
         cwd: input.cwd,
+        ...hostOpt(input.host),
         path: `${mergeRequestPath(input)}/discussions/${encodeURIComponent(input.threadId)}/notes`,
         method: "POST",
         stdin: buildGitLabNoteBodyJson(input.body),
@@ -629,6 +672,7 @@ export const make = Effect.fn("makeGitLabPullRequestProvider")(function* () {
       api({
         operation: "setThreadResolution",
         cwd: input.cwd,
+        ...hostOpt(input.host),
         path: `${mergeRequestPath(input)}/discussions/${encodeURIComponent(input.threadId)}`,
         method: "PUT",
         stdin: buildGitLabResolutionJson(input.resolved),
@@ -644,6 +688,7 @@ export const make = Effect.fn("makeGitLabPullRequestProvider")(function* () {
           yield* api({
             operation: "setReaction",
             cwd: input.cwd,
+            ...hostOpt(input.host),
             path: `${subject}?${query([["name", gitLabAwardName(input.content)]])}`,
             method: "POST",
           });
@@ -652,7 +697,7 @@ export const make = Effect.fn("makeGitLabPullRequestProvider")(function* () {
         // GitLab deletes an award by its id and takes no emoji name there, so
         // the reader's own award is looked up first. Nothing to delete is
         // success: the reaction the caller asked to take back is already gone.
-        const viewer = yield* readViewer("setReaction", input.cwd);
+        const viewer = yield* readViewer("setReaction", input.cwd, input.host);
         if (viewer === null) {
           return yield* Effect.fail(
             new PullRequestProviderError({
@@ -666,6 +711,7 @@ export const make = Effect.fn("makeGitLabPullRequestProvider")(function* () {
         const listed = yield* api({
           operation: "setReaction",
           cwd: input.cwd,
+          ...hostOpt(input.host),
           path: subject,
         });
         const own = decodeGitLabOwnAwardIdJson(listed.stdout.trim(), {
@@ -681,6 +727,7 @@ export const make = Effect.fn("makeGitLabPullRequestProvider")(function* () {
         yield* api({
           operation: "setReaction",
           cwd: input.cwd,
+          ...hostOpt(input.host),
           path: `${subject}/${own.success}`,
           method: "DELETE",
         });
@@ -690,6 +737,7 @@ export const make = Effect.fn("makeGitLabPullRequestProvider")(function* () {
       api({
         operation: "update",
         cwd: input.cwd,
+        ...hostOpt(input.host),
         path: mergeRequestPath(input),
         method: "PUT",
         stdin: buildGitLabMergeRequestUpdateJson({
@@ -704,6 +752,7 @@ export const make = Effect.fn("makeGitLabPullRequestProvider")(function* () {
       api({
         operation: "updateComment",
         cwd: input.cwd,
+        ...hostOpt(input.host),
         path: `${mergeRequestPath(input)}/notes/${encodeURIComponent(input.commentId)}`,
         method: "PUT",
         stdin: buildGitLabNoteBodyJson(input.body),
@@ -718,6 +767,7 @@ export const make = Effect.fn("makeGitLabPullRequestProvider")(function* () {
             operation: "reviewerCandidates",
             subject: "project users",
             cwd: input.cwd,
+            ...hostOpt(input.host),
             path: `projects/${projectPath(input.repository)}/users?${query([
               ["per_page", String(MAX_PAGE_SIZE)],
             ])}`,
@@ -748,6 +798,7 @@ export const make = Effect.fn("makeGitLabPullRequestProvider")(function* () {
           api({
             operation: "requestReviewers",
             cwd: input.cwd,
+            ...hostOpt(input.host),
             path: mergeRequestPath(input),
             method: "PUT",
             stdin: buildGitLabReviewerIdsJson({
@@ -765,6 +816,7 @@ export const make = Effect.fn("makeGitLabPullRequestProvider")(function* () {
         operation: "repository",
         subject: "project",
         cwd: input.cwd,
+        ...hostOpt(input.host),
         path: `projects/${projectPath(input.repository)}?license=false`,
         decode: decodeGitLabProjectJson,
       }),

@@ -551,12 +551,13 @@ describe("PullRequestAutomationWatcher", () => {
       lookup: () => Effect.die("unused"),
       // The host answers for the pull request that was asked for, as the
       // script says one looks.
-      detail: ({ repository, number }) =>
+      detail: ({ host, repository, number }) =>
         Effect.sync(() => ({
           ...script.detail,
+          ...(host !== undefined ? { host } : {}),
           repository,
           number,
-          url: `https://github.com/${script.renamedTo ?? repository}/pull/${number}`,
+          url: `https://${host ?? "github.com"}/${script.renamedTo ?? repository}/pull/${number}`,
         })),
       activity: () => Effect.sync(() => script.activity),
       diff: () => Effect.die("unused"),
@@ -1245,6 +1246,7 @@ describe("PullRequestAutomationWatcher", () => {
       expect(actions).toEqual([
         {
           projectId: PROJECT_ID,
+          host: "github.com",
           repository: REPOSITORY,
           number: PR_NUMBER,
           action: "enable-auto-merge",
@@ -1495,6 +1497,7 @@ describe("PullRequestAutomationWatcher", () => {
       expect(actions).toEqual([
         {
           projectId: PROJECT_ID,
+          host: "github.com",
           repository: REPOSITORY,
           number: 294,
           action: "merge",
@@ -1747,6 +1750,7 @@ describe("PullRequestAutomationWatcher", () => {
       expect(actions).toEqual([
         {
           projectId: PROJECT_ID,
+          host: "github.com",
           repository: REPOSITORY,
           number: PR_NUMBER,
           action: "merge",
@@ -1952,6 +1956,7 @@ describe("PullRequestAutomationWatcher", () => {
       expect(actions).toEqual([
         {
           projectId: PROJECT_ID,
+          host: "github.com",
           repository: REPOSITORY,
           number: 294,
           action: "merge",
@@ -2200,6 +2205,50 @@ describe("PullRequestAutomationWatcher", () => {
       expect(dispatched).toHaveLength(1);
       expect(dispatched[0]?.message.text).toContain("typecheck");
       expect(dispatched[0]?.message.text).not.toContain("Please rename this helper");
+    });
+
+    it("does not match a linked pull request from github.com when the project belongs to a GHES host", async () => {
+      const ghesProject = project({
+        repositoryIdentity: {
+          canonicalKey: "github.acme.internal/acme/widgets",
+          host: "github.acme.internal",
+          locator: {
+            source: "git-remote",
+            remoteName: "origin",
+            remoteUrl: "https://github.acme.internal/acme/widgets.git",
+          },
+          displayName: REPOSITORY,
+          provider: "github",
+          owner: "acme",
+          name: "widgets",
+        },
+      });
+      const linkedThread = thread({
+        pullRequestAutoFix: false,
+        pullRequestAutoMerge: null,
+        linkedPullRequests: [
+          {
+            number: PR_NUMBER,
+            url: `https://github.com/${REPOSITORY}/pull/${PR_NUMBER}`,
+            autoFix: true,
+            autoMerge: "squash",
+          },
+        ],
+      });
+      const { actions, dispatched, sweep } = await createHarness({
+        projects: [ghesProject],
+        threads: [linkedThread],
+        script: {
+          remote: null,
+          detail: mergeable([PASSING_CHECK]),
+          activity: activity([reviewerComment("c-cross-host", "Please fix this")]),
+          merge: () => Effect.succeed({ state: "merged" }),
+        },
+      });
+
+      await sweep();
+      expect(actions).toEqual([]);
+      expect(dispatched).toEqual([]);
     });
   });
 });

@@ -1620,4 +1620,480 @@ describe("PullRequestService viewed files", () => {
         }).pipe(Effect.provide(sqliteLayer));
       }).pipe(Effect.provide(NodeSqliteClient.layerMemory())),
   );
+
+  it.effect(
+    "isolates identical owner/repo#number across github.com and GHES for listing, authored search, write access, and host mismatch checks",
+    () =>
+      Effect.gen(function* () {
+        const cloudProject: OrchestrationProjectShell = {
+          id: ProjectId.make("gh-cloud"),
+          kind: "workspace",
+          title: "Cloud App",
+          workspaceRoot: "/workspaces/cloud-app",
+          repositoryIdentity: {
+            canonicalKey: "github.com/acme/app",
+            locator: {
+              source: "git-remote",
+              remoteName: "origin",
+              remoteUrl: "https://github.com/acme/app.git",
+            },
+            displayName: "acme/app",
+            provider: "github",
+            host: "github.com",
+            owner: "acme",
+            name: "app",
+          },
+          defaultModelSelection: null,
+          scripts: [],
+          createdAt: "2026-08-01T00:00:00.000Z",
+          updatedAt: "2026-08-01T00:00:00.000Z",
+        };
+        const enterpriseProject: OrchestrationProjectShell = {
+          ...cloudProject,
+          id: ProjectId.make("gh-enterprise"),
+          title: "Enterprise App",
+          workspaceRoot: "/workspaces/enterprise-app",
+          repositoryIdentity: {
+            canonicalKey: "github.acme.internal/acme/app",
+            locator: {
+              source: "git-remote",
+              remoteName: "origin",
+              remoteUrl: "https://github.acme.internal/acme/app.git",
+            },
+            displayName: "acme/app",
+            provider: "github",
+            host: "github.acme.internal",
+            owner: "acme",
+            name: "app",
+          },
+        };
+
+        let activeProjects: ReadonlyArray<OrchestrationProjectShell> = [
+          cloudProject,
+          enterpriseProject,
+        ];
+        mockGetShellSnapshot.mockImplementation(() =>
+          Effect.succeed({
+            snapshotSequence: 1,
+            projects: activeProjects,
+            threads: [],
+            updatedAt: "2026-08-31T10:00:00.000Z",
+          }),
+        );
+
+        const authoredHosts: string[] = [];
+        const provider: PullRequestProviderApi = {
+          ...stubProvider(GITHUB_PULL_REQUEST_CAPABILITIES),
+          kind: "github",
+          getViewer: (input) =>
+            Effect.succeed(input.host === "github.acme.internal" ? "corp-user" : "oss-user"),
+          getRepositoryAccess: (input) =>
+            Effect.succeed({
+              writeAccess: input.host === "github.acme.internal" ? "allowed" : "denied",
+              mergeMethods: ["squash"],
+              defaultBranch: "main",
+            }),
+          listChangeRequests: (input) =>
+            Effect.succeed([
+              {
+                number: 42,
+                title:
+                  input.host === "github.acme.internal" ? "Enterprise feature" : "Cloud feature",
+                url: `https://${input.host}/acme/app/pull/42`,
+                author: {
+                  login: input.host === "github.acme.internal" ? "corp-user" : "someone-else",
+                  avatarUrl: null,
+                  isBot: false,
+                },
+                headBranch: "feat/42",
+                baseBranch: "main",
+                state: "open",
+                isDraft: false,
+                additions: 1,
+                deletions: 0,
+                createdAt: "2026-08-30T10:00:00Z",
+                updatedAt: "2026-08-31T10:00:00Z",
+                reviewRequestedLogins: [],
+                labels: [],
+              },
+            ]),
+          listAuthoredChangeRequests: (input) => {
+            authoredHosts.push(input.host ?? "github.com");
+            return Effect.succeed([
+              {
+                repository: "other/repo",
+                number: 9,
+                title: `Authored on ${input.host}`,
+                url: `https://${input.host}/other/repo/pull/9`,
+                author: { login: input.viewer, avatarUrl: null, isBot: false },
+                headBranch: "feat/authored",
+                baseBranch: "main",
+                state: "open",
+                isDraft: false,
+                additions: 2,
+                deletions: 0,
+                createdAt: "2026-08-30T10:00:00Z",
+                updatedAt: "2026-08-31T10:00:00Z",
+                reviewRequestedLogins: [],
+                labels: [],
+                viewerCanWrite: input.host === "github.acme.internal",
+              },
+            ]);
+          },
+          getChangeRequest: (input) =>
+            Effect.succeed({
+              number: input.number,
+              title: `Detail on ${input.host}`,
+              body: "",
+              url: `https://${input.host}/${input.repository}/pull/${input.number}`,
+              author: { login: "corp-user", avatarUrl: null, isBot: false },
+              headBranch: "feat/42",
+              baseBranch: "main",
+              state: "open",
+              isDraft: false,
+              additions: 1,
+              deletions: 0,
+              changedFiles: 1,
+              mergeability: "mergeable",
+              createdAt: "2026-08-30T10:00:00Z",
+              updatedAt: "2026-08-31T10:00:00Z",
+              mergedAt: null,
+              closedAt: null,
+              reviewers: [],
+              labels: [],
+              checks: [],
+              reviewRequestedLogins: [],
+              baseComparison: "up-to-date",
+              behindBy: 0,
+            }),
+        };
+
+        const customLayer = PullRequestService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(PullRequestProviderRegistry, fromProviders([provider])),
+              projectionsLayer,
+              PullRequestObservations.layer,
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* PullRequestService.PullRequestService;
+          const listed = yield* service.list({ state: "open" });
+
+          assert.deepStrictEqual(authoredHosts.toSorted(), ["github.acme.internal", "github.com"]);
+          assert.equal(listed.entries.length, 4);
+
+          const cloudEntry = listed.entries.find(
+            (entry) => entry.host === "github.com" && entry.origin === "workspace",
+          );
+          const enterpriseEntry = listed.entries.find(
+            (entry) => entry.host === "github.acme.internal" && entry.origin === "workspace",
+          );
+          assert.equal(cloudEntry?.viewerCanWrite, false);
+          assert.equal(cloudEntry?.viewerIsAuthor, false);
+          assert.equal(enterpriseEntry?.viewerCanWrite, true);
+          assert.equal(enterpriseEntry?.viewerIsAuthor, true);
+
+          const detail = yield* service.detail({
+            projectId: enterpriseProject.id,
+            host: "github.acme.internal",
+            repository: "acme/app",
+            number: 42,
+          });
+          assert.equal(detail.host, "github.acme.internal");
+          assert.equal(detail.title, "Detail on github.acme.internal");
+
+          // If the project's remote switches hosts, a stale ref carrying the old host is rejected.
+          const movedError = yield* service
+            .detail({
+              projectId: enterpriseProject.id,
+              host: "github.com",
+              repository: "acme/app",
+              number: 42,
+            })
+            .pipe(Effect.flip);
+          assert.match(movedError.detail, /different host/i);
+
+          // Changing activeProjects simulates the checkout remote changing host; caches must stay isolated.
+          activeProjects = [
+            {
+              ...enterpriseProject,
+              repositoryIdentity: {
+                ...enterpriseProject.repositoryIdentity!,
+                canonicalKey: "github.com/acme/app",
+                host: "github.com",
+              },
+            },
+          ];
+          const movedDetail = yield* service.detail({
+            projectId: enterpriseProject.id,
+            host: "github.com",
+            repository: "acme/app",
+            number: 42,
+          });
+          assert.equal(movedDetail.host, "github.com");
+          assert.equal(movedDetail.title, "Detail on github.com");
+        }).pipe(Effect.provide(customLayer));
+      }),
+  );
+
+  it.effect(
+    "qualifies Azure DevOps repositories, normalizes legacy bare refs, and rejects stale org/project writes",
+    () =>
+      Effect.gen(function* () {
+        const orgA: OrchestrationProjectShell = {
+          id: ProjectId.make("ado-a"),
+          kind: "workspace",
+          title: "Tools A",
+          workspaceRoot: "/workspaces/tools-a",
+          repositoryIdentity: {
+            canonicalKey: "dev.azure.com/orga/proj1/_git/tools",
+            locator: {
+              source: "git-remote",
+              remoteName: "origin",
+              remoteUrl: "https://dev.azure.com/orgA/proj1/_git/tools",
+            },
+            displayName: "orgA/proj1/_git/tools",
+            provider: "azure-devops",
+            host: "dev.azure.com",
+            owner: "orgA",
+            name: "tools",
+          },
+          defaultModelSelection: null,
+          scripts: [],
+          createdAt: "2026-08-01T00:00:00.000Z",
+          updatedAt: "2026-08-01T00:00:00.000Z",
+        };
+        const orgB: OrchestrationProjectShell = {
+          ...orgA,
+          id: ProjectId.make("ado-b"),
+          title: "Tools B",
+          workspaceRoot: "/workspaces/tools-b",
+          repositoryIdentity: {
+            canonicalKey: "dev.azure.com/orgb/proj2/_git/tools",
+            locator: {
+              source: "git-remote",
+              remoteName: "origin",
+              remoteUrl: "https://dev.azure.com/orgB/proj2/_git/tools",
+            },
+            displayName: "orgB/proj2/_git/tools",
+            provider: "azure-devops",
+            host: "dev.azure.com",
+            owner: "orgB",
+            name: "tools",
+          },
+        };
+        mockGetShellSnapshot.mockImplementation(() =>
+          Effect.succeed({
+            snapshotSequence: 1,
+            projects: [orgA, orgB],
+            threads: [],
+            updatedAt: "2026-08-31T10:00:00.000Z",
+          }),
+        );
+
+        const seenDetailRepos: string[] = [];
+        const adoProvider: PullRequestProviderApi = {
+          ...stubProvider(GITHUB_PULL_REQUEST_CAPABILITIES),
+          kind: "azure-devops",
+          getRepositoryAccess: () =>
+            Effect.succeed({
+              writeAccess: "unknown",
+              mergeMethods: ["merge", "squash"],
+              defaultBranch: "main",
+            }),
+          listChangeRequests: (input) =>
+            Effect.succeed([
+              {
+                number: 7,
+                title: `PR in ${input.repository}`,
+                url: `https://dev.azure.com/${input.repository.replace(/\/([^/]+)$/, "/_git/$1")}/pullrequest/7`,
+                author: { login: "alice", avatarUrl: null, isBot: false },
+                headBranch: "feat/7",
+                baseBranch: "main",
+                state: "open",
+                isDraft: false,
+                additions: 0,
+                deletions: 0,
+                createdAt: "2026-08-30T10:00:00Z",
+                updatedAt: "2026-08-31T10:00:00Z",
+                reviewRequestedLogins: [],
+                labels: [],
+              },
+            ]),
+          getChangeRequest: (input) => {
+            seenDetailRepos.push(input.repository);
+            return Effect.succeed({
+              number: input.number,
+              title: `Detail for ${input.repository}`,
+              body: "",
+              url: `https://dev.azure.com/${input.repository.replace(/\/([^/]+)$/, "/_git/$1")}/pullrequest/${input.number}`,
+              author: { login: "alice", avatarUrl: null, isBot: false },
+              headBranch: "feat/7",
+              baseBranch: "main",
+              state: "open",
+              isDraft: false,
+              additions: 0,
+              deletions: 0,
+              changedFiles: 0,
+              mergeability: "mergeable",
+              createdAt: "2026-08-30T10:00:00Z",
+              updatedAt: "2026-08-31T10:00:00Z",
+              mergedAt: null,
+              closedAt: null,
+              reviewers: [],
+              labels: [],
+              checks: [],
+              reviewRequestedLogins: [],
+              baseComparison: "unknown",
+              behindBy: null,
+            });
+          },
+        };
+
+        const customLayer = PullRequestService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(PullRequestProviderRegistry, fromProviders([adoProvider])),
+              projectionsLayer,
+              PullRequestObservations.layer,
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* PullRequestService.PullRequestService;
+          const listed = yield* service.list({ state: "open" });
+          assert.deepStrictEqual(listed.entries.map((entry) => entry.repository).toSorted(), [
+            "orgA/proj1/tools",
+            "orgB/proj2/tools",
+          ]);
+
+          // Legacy client sending bare `tools` is normalized to `orgA/proj1/tools`.
+          const legacyDetail = yield* service.detail({
+            projectId: orgA.id,
+            repository: "tools",
+            number: 7,
+          });
+          assert.equal(legacyDetail.repository, "orgA/proj1/tools");
+          assert.deepStrictEqual(seenDetailRepos, ["orgA/proj1/tools"]);
+
+          // Stale qualified ref from orgA cannot touch orgB's project.
+          const mismatch = yield* service
+            .detail({
+              projectId: orgB.id,
+              host: "dev.azure.com",
+              repository: "orgA/proj1/tools",
+              number: 7,
+            })
+            .pipe(Effect.flip);
+          assert.match(mismatch.detail, /different Azure DevOps repository/i);
+        }).pipe(Effect.provide(customLayer));
+      }),
+  );
+
+  it.effect("keeps distinct HTTPS ports on the same hostname separate when listing projects", () =>
+    Effect.gen(function* () {
+      const defaultPort: OrchestrationProjectShell = {
+        id: ProjectId.make("ghes-443"),
+        kind: "workspace",
+        title: "GHES 443",
+        workspaceRoot: "/workspaces/ghes-443",
+        repositoryIdentity: {
+          canonicalKey: "git.corp.internal/acme/app",
+          locator: {
+            source: "git-remote",
+            remoteName: "origin",
+            remoteUrl: "https://git.corp.internal/acme/app.git",
+          },
+          displayName: "acme/app",
+          provider: "github",
+          host: "git.corp.internal",
+          owner: "acme",
+          name: "app",
+        },
+        defaultModelSelection: null,
+        scripts: [],
+        createdAt: "2026-08-01T00:00:00.000Z",
+        updatedAt: "2026-08-01T00:00:00.000Z",
+      };
+      const customPort: OrchestrationProjectShell = {
+        ...defaultPort,
+        id: ProjectId.make("ghes-8443"),
+        title: "GHES 8443",
+        workspaceRoot: "/workspaces/ghes-8443",
+        repositoryIdentity: {
+          ...defaultPort.repositoryIdentity!,
+          host: "git.corp.internal:8443",
+          locator: {
+            source: "git-remote",
+            remoteName: "origin",
+            remoteUrl: "https://git.corp.internal:8443/acme/app.git",
+          },
+        },
+      };
+      mockGetShellSnapshot.mockImplementation(() =>
+        Effect.succeed({
+          snapshotSequence: 1,
+          projects: [defaultPort, customPort],
+          threads: [],
+          updatedAt: "2026-08-31T10:00:00.000Z",
+        }),
+      );
+
+      const provider: PullRequestProviderApi = {
+        ...stubProvider(GITHUB_PULL_REQUEST_CAPABILITIES),
+        kind: "github",
+        getViewer: () => Effect.succeed("will"),
+        getRepositoryAccess: () =>
+          Effect.succeed({
+            writeAccess: "allowed",
+            mergeMethods: ["squash"],
+            defaultBranch: "main",
+          }),
+        listChangeRequests: (input) =>
+          Effect.succeed([
+            {
+              number: 1,
+              title: `PR on ${input.host}`,
+              url: `https://${input.host}/acme/app/pull/1`,
+              author: { login: "will", avatarUrl: null, isBot: false },
+              headBranch: "feat/port",
+              baseBranch: "main",
+              state: "open",
+              isDraft: false,
+              additions: 1,
+              deletions: 0,
+              createdAt: "2026-08-30T10:00:00Z",
+              updatedAt: "2026-08-31T10:00:00Z",
+              reviewRequestedLogins: [],
+              labels: [],
+            },
+          ]),
+      };
+
+      const customLayer = PullRequestService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.succeed(PullRequestProviderRegistry, {
+              get: (kind) => (kind === "github" ? provider : null),
+            }),
+            projectionsLayer,
+            PullRequestObservations.layer,
+          ),
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        const service = yield* PullRequestService.PullRequestService;
+        const listed = yield* service.list({ state: "open", includeAuthored: false });
+        assert.deepStrictEqual(listed.entries.map((entry) => entry.host).toSorted(), [
+          "git.corp.internal",
+          "git.corp.internal:8443",
+        ]);
+      }).pipe(Effect.provide(customLayer));
+    }),
+  );
 });

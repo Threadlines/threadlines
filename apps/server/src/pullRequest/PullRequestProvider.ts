@@ -58,10 +58,12 @@ export class PullRequestProviderError extends Schema.TaggedError<PullRequestProv
 export interface ProviderRepositoryRef {
   /** A checkout the host's tool is run in; the credentials come with it. */
   readonly cwd: string;
+  /** Canonical lowercase host, e.g. `github.com` or `github.acme.internal`. */
+  readonly host?: string;
   /**
    * Host-native repository identity: `owner/name` for GitHub and Bitbucket, the
-   * whole group path for GitLab, and the repository's own name for Azure
-   * DevOps, whose tool reads the rest from the checkout.
+   * whole group path for GitLab, and `org/project/repo` (or bare repo name for
+   * legacy callers) for Azure DevOps.
    */
   readonly repository: string;
 }
@@ -204,6 +206,7 @@ export interface PullRequestProviderApi {
   /** The signed-in account, or null when the host would not say. */
   readonly getViewer: (input: {
     readonly cwd: string;
+    readonly host?: string;
   }) => Effect.Effect<string | null, PullRequestProviderError>;
 
   readonly listChangeRequests: (
@@ -221,6 +224,7 @@ export interface PullRequestProviderApi {
    */
   readonly listAuthoredChangeRequests?: (input: {
     readonly cwd: string;
+    readonly host?: string;
     readonly viewer: string;
     readonly state: PullRequestListState;
     readonly limit: number;

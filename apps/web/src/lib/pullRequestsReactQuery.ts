@@ -31,6 +31,7 @@ import {
   shouldPollPullRequestDetail,
   type PullRequestChecksWait,
 } from "@threadlines/shared/pullRequestPolling";
+import { canonicalSourceControlHost } from "@threadlines/shared/sourceControl";
 import {
   keepPreviousData,
   mutationOptions,
@@ -55,6 +56,7 @@ import {
 import { ensureEnvironmentApi } from "~/environmentApi";
 import { usePrimaryEnvironmentDescriptor, usePrimaryEnvironmentId } from "~/environments/primary";
 import {
+  readEnvironmentDescriptor,
   useSavedEnvironmentRegistryStore,
   useSavedEnvironmentRuntimeStore,
 } from "~/environments/runtime";
@@ -92,6 +94,37 @@ const PULL_REQUEST_DETAIL_GC_TIME_MS = 30 * 60_000;
 const PULL_REQUEST_DIFF_STALE_TIME_MS = 60_000;
 const PULL_REQUEST_DIFF_GC_TIME_MS = 300_000;
 
+/** Whether the connected server accepts host-scoped pull request references and lookups. */
+export function supportsHostScopedPullRequests(environmentId: EnvironmentId): boolean {
+  return readEnvironmentDescriptor(environmentId)?.capabilities.hostScopedPullRequests === true;
+}
+
+/**
+ * Shape a pull request reference for the target server: include `host` only
+ * when the server advertises `hostScopedPullRequests`, and collapse qualified
+ * Azure DevOps `org/project/repo` names back to bare `repo` for older servers.
+ */
+export function wirePullRequestRef(
+  environmentId: EnvironmentId,
+  reference: PullRequestRef,
+): PullRequestRef {
+  if (supportsHostScopedPullRequests(environmentId)) {
+    return reference;
+  }
+  const { host, ...rest } = reference;
+  if (canonicalSourceControlHost(host) === "dev.azure.com") {
+    const parts = rest.repository.split("/").filter((part) => part.length > 0);
+    if (parts.length === 3) {
+      return { ...rest, repository: parts[2]! };
+    }
+  }
+  return rest;
+}
+
+function normalizedHostKey(host: string | null | undefined): string {
+  return canonicalSourceControlHost(host) ?? "";
+}
+
 export const pullRequestQueryKeys = {
   all: ["pull-requests"] as const,
   list: (environmentId: EnvironmentId, state: PullRequestListState) =>
@@ -101,19 +134,21 @@ export const pullRequestQueryKeys = {
     projectId: ProjectId,
     repository: string,
     item: PullRequestLookupItem,
+    host?: string | null,
   ) =>
     [
       "pull-requests",
       "lookup",
       environmentId,
       projectId,
+      normalizedHostKey(host),
       repository,
       ...("number" in item
         ? (["number", item.number] as const)
         : (["branch", item.branch] as const)),
     ] as const,
-  // One pull request's reads. The repository is part of the key: a project
-  // reads pull requests from more than one, and #42 in one is not #42 in another.
+  // One pull request's reads. The host and repository are part of the key:
+  // two hosts or repositories can each carry #42.
   detail: (environmentId: EnvironmentId, reference: PullRequestRef) =>
     pullRequestKey("detail", environmentId, reference),
   activity: (environmentId: EnvironmentId, reference: PullRequestRef) =>
@@ -134,6 +169,7 @@ function pullRequestKey<const Read extends string>(
     read,
     environmentId,
     reference.projectId,
+    normalizedHostKey(reference.host),
     reference.repository,
     reference.number,
   ] as const;
@@ -168,7 +204,10 @@ export interface PullRequestReadInput {
 }
 
 function readPayload(input: PullRequestReadInput) {
-  return { ...input.reference, ...(input.force ? { force: true as const } : {}) };
+  return {
+    ...wirePullRequestRef(input.environmentId, input.reference),
+    ...(input.force ? { force: true as const } : {}),
+  };
 }
 
 export function pullRequestDetailQueryOptions(input: PullRequestReadInput) {
@@ -316,7 +355,7 @@ export function usePullRequestDetail(input: {
   // perhaps one sent before the push, would spend itself on that read's
   // answer. Keyed on values, not the reference object, so a re-render does
   // not restart the wait.
-  const { projectId, repository, number } = reference;
+  const { projectId, host, repository, number } = reference;
   useEffect(() => {
     // Nobody is looking: the push is followed up once the user is back.
     if (
@@ -332,7 +371,7 @@ export function usePullRequestDetail(input: {
       () => {
         const options = pullRequestDetailQueryOptions({
           environmentId,
-          reference: { projectId, repository, number },
+          reference: { projectId, ...(host ? { host } : {}), repository, number },
           expectedHeadSha: pushedHead,
         });
         // Another surface's read started in the meantime; this one waits for
@@ -355,6 +394,7 @@ export function usePullRequestDetail(input: {
   }, [
     environmentId,
     projectId,
+    host,
     repository,
     number,
     pushedHead,
@@ -482,6 +522,7 @@ export function usePullRequestDetailFollowingRecord(input: {
   const { environmentId, reference, detail, attended, rereads } = input;
   const record = usePullRequestRecord(environmentId, {
     url: detail?.url,
+    host: reference?.host ?? detail?.host,
     repository: reference?.repository,
     number: reference?.number ?? 0,
   });
@@ -492,6 +533,7 @@ export function usePullRequestDetailFollowingRecord(input: {
   const behindRecord = recorded?.behind === true && attended ? record : undefined;
   const rereadFor = useRef<PullRequestObservation | undefined>(undefined);
   const projectId = reference?.projectId;
+  const host = reference?.host;
   const repository = reference?.repository;
   const number = reference?.number;
   // A read on its way may be the very one the record came from (the server
@@ -520,10 +562,20 @@ export function usePullRequestDetailFollowingRecord(input: {
     rereadFor.current = behindRecord;
     void refreshPullRequest(
       queryClient,
-      { environmentId, reference: { projectId, repository, number } },
+      { environmentId, reference: { projectId, ...(host ? { host } : {}), repository, number } },
       rereads,
     ).catch(() => undefined);
-  }, [behindRecord, environmentId, number, projectId, queryClient, reading, repository, rereads]);
+  }, [
+    behindRecord,
+    environmentId,
+    host,
+    number,
+    projectId,
+    queryClient,
+    reading,
+    repository,
+    rereads,
+  ]);
   return recorded?.detail;
 }
 
@@ -556,6 +608,8 @@ function pullRequestWriteBase(
       name,
       input.environmentId,
       input.reference.projectId,
+      normalizedHostKey(input.reference.host),
+      input.reference.repository,
       input.reference.number,
     ] as const,
     onSuccess: async () => {
@@ -597,7 +651,7 @@ export function pullRequestCommentMutationOptions(input: PullRequestWriteInput) 
     ...pullRequestWriteBase(input, "comment"),
     mutationFn: (body: string) =>
       ensureEnvironmentApi(input.environmentId).pullRequests.comment({
-        ...input.reference,
+        ...wirePullRequestRef(input.environmentId, input.reference),
         body,
       }),
   });
@@ -615,7 +669,7 @@ function fileViewedEpochKey(
   reference: PullRequestRef,
   path: string,
 ): string {
-  return `${environmentId}\0${reference.projectId}\0${reference.repository}\0${reference.number}\0${path}`;
+  return `${environmentId}\0${reference.projectId}\0${normalizedHostKey(reference.host)}\0${reference.repository}\0${reference.number}\0${path}`;
 }
 
 function updateCachedViewedFileState(
@@ -659,6 +713,7 @@ export function pullRequestSetFileViewedMutationOptions(input: PullRequestWriteI
       "set-file-viewed",
       input.environmentId,
       input.reference.projectId,
+      normalizedHostKey(input.reference.host),
       input.reference.repository,
       input.reference.number,
     ] as const,
@@ -668,7 +723,7 @@ export function pullRequestSetFileViewedMutationOptions(input: PullRequestWriteI
       readonly fileDigest?: string | null;
     }) =>
       ensureEnvironmentApi(input.environmentId).pullRequests.setFileViewed({
-        ...input.reference,
+        ...wirePullRequestRef(input.environmentId, input.reference),
         path: variables.path,
         viewed: variables.viewed,
         ...(variables.fileDigest ? { fileDigest: variables.fileDigest } : {}),
@@ -737,7 +792,7 @@ export function pullRequestActionMutationOptions(input: PullRequestWriteInput) {
       readonly deleteBranch?: boolean;
     }) =>
       ensureEnvironmentApi(input.environmentId).pullRequests.runAction({
-        ...input.reference,
+        ...wirePullRequestRef(input.environmentId, input.reference),
         ...variables,
       }),
   });
@@ -757,7 +812,7 @@ export function pullRequestReviewMutationOptions(input: PullRequestWriteInput) {
       readonly comments?: readonly PullRequestReviewCommentDraft[];
     }) =>
       ensureEnvironmentApi(input.environmentId).pullRequests.submitReview({
-        ...input.reference,
+        ...wirePullRequestRef(input.environmentId, input.reference),
         verdict: variables.verdict,
         body: variables.body,
         comments: variables.comments ?? [],
@@ -771,7 +826,7 @@ export function pullRequestThreadReplyMutationOptions(input: PullRequestWriteInp
     ...pullRequestWriteBase(input, "thread-reply"),
     mutationFn: (variables: { readonly threadId: string; readonly body: string }) =>
       ensureEnvironmentApi(input.environmentId).pullRequests.replyToThread({
-        ...input.reference,
+        ...wirePullRequestRef(input.environmentId, input.reference),
         ...variables,
       }),
   });
@@ -783,7 +838,7 @@ export function pullRequestThreadResolutionMutationOptions(input: PullRequestWri
     ...pullRequestWriteBase(input, "thread-resolution"),
     mutationFn: (variables: { readonly threadId: string; readonly resolved: boolean }) =>
       ensureEnvironmentApi(input.environmentId).pullRequests.setThreadResolution({
-        ...input.reference,
+        ...wirePullRequestRef(input.environmentId, input.reference),
         ...variables,
       }),
   });
@@ -799,7 +854,7 @@ export function pullRequestReactionMutationOptions(input: PullRequestWriteInput)
       readonly reacted: boolean;
     }) =>
       ensureEnvironmentApi(input.environmentId).pullRequests.setReaction({
-        ...input.reference,
+        ...wirePullRequestRef(input.environmentId, input.reference),
         ...variables,
       }),
   });
@@ -811,7 +866,7 @@ export function pullRequestUpdateMutationOptions(input: PullRequestWriteInput) {
     ...pullRequestWriteBase(input, "update", ["detail"]),
     mutationFn: (variables: { readonly title?: string; readonly body?: string }) =>
       ensureEnvironmentApi(input.environmentId).pullRequests.update({
-        ...input.reference,
+        ...wirePullRequestRef(input.environmentId, input.reference),
         ...variables,
       }),
   });
@@ -827,7 +882,7 @@ export function pullRequestCommentUpdateMutationOptions(input: PullRequestWriteI
       readonly body: string;
     }) =>
       ensureEnvironmentApi(input.environmentId).pullRequests.updateComment({
-        ...input.reference,
+        ...wirePullRequestRef(input.environmentId, input.reference),
         ...variables,
       }),
   });
@@ -845,7 +900,7 @@ export function pullRequestReviewerRequestMutationOptions(input: PullRequestWrit
       readonly requested: boolean;
     }) =>
       ensureEnvironmentApi(input.environmentId).pullRequests.requestReviewers({
-        ...input.reference,
+        ...wirePullRequestRef(input.environmentId, input.reference),
         ...variables,
       }),
   });
@@ -862,7 +917,9 @@ export function pullRequestReviewerCandidatesQueryOptions(input: {
   return queryOptions({
     queryKey: pullRequestQueryKeys.reviewerCandidates(input.environmentId, input.reference),
     queryFn: () =>
-      ensureEnvironmentApi(input.environmentId).pullRequests.reviewerCandidates(input.reference),
+      ensureEnvironmentApi(input.environmentId).pullRequests.reviewerCandidates(
+        wirePullRequestRef(input.environmentId, input.reference),
+      ),
     staleTime: PULL_REQUEST_READ_STALE_TIME_MS,
     refetchOnWindowFocus: false,
   });

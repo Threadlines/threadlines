@@ -34,6 +34,10 @@ import {
 } from "@threadlines/contracts";
 import { compileCadence, SCHEDULED_TASK_RUN_CAP } from "@threadlines/shared/scheduledTasks";
 import {
+  canonicalHostFromUrl,
+  canonicalSourceControlHost,
+} from "@threadlines/shared/sourceControl";
+import {
   describeWebhookFilter,
   firstFailingFilter,
   GITHUB_WEBHOOK_SIGNATURE,
@@ -124,6 +128,32 @@ const eventRepository = (body: unknown): string | null => {
     return null;
   }
   return typeof repository.full_name === "string" ? repository.full_name : null;
+};
+
+/** The canonical GitHub host a webhook payload points to, if present in its repository or subject URLs. */
+const eventRepositoryHost = (body: unknown): string | null => {
+  if (typeof body !== "object" || body === null) return null;
+  const record = body as Record<string, unknown>;
+  for (const key of [
+    "repository",
+    "issue",
+    "pull_request",
+    "comment",
+    "workflow_run",
+    "release",
+    "discussion",
+  ] as const) {
+    const nested = record[key];
+    if (typeof nested !== "object" || nested === null || !("html_url" in nested)) {
+      continue;
+    }
+    const htmlUrl = (nested as { readonly html_url?: unknown }).html_url;
+    if (typeof htmlUrl === "string") {
+      const host = canonicalHostFromUrl(htmlUrl);
+      if (host !== null) return host;
+    }
+  }
+  return null;
 };
 
 /** Why an event that came on its own waits while the computer woke only for upkeep. */
@@ -415,6 +445,11 @@ export const makeWebhookEvents = (deps: WebhookPipelineDeps) =>
           if (from.toLowerCase() !== cadence.github.repository.toLowerCase()) {
             return skip(`It came from ${from}, not ${cadence.github.repository}.`, checked);
           }
+          const expectedHost = canonicalSourceControlHost(cadence.github.host) ?? "github.com";
+          const fromHost = eventRepositoryHost(input.body);
+          if (fromHost !== null && fromHost !== expectedHost) {
+            return skip(`It came from ${fromHost}, not ${expectedHost}.`, checked);
+          }
         }
         if (event.headers["x-github-event"] === "ping") {
           return skip(REASON_GITHUB_CONNECTED, checked);
@@ -491,9 +526,17 @@ export const makeWebhookEvents = (deps: WebhookPipelineDeps) =>
           summary: event.summary ?? eventName ?? "A webhook event",
         };
         // 8. Its target: the task's own, or the issue's thread.
+        const triggerHost =
+          github && cadence.github
+            ? (canonicalSourceControlHost(cadence.github.host) ?? "github.com")
+            : null;
         const subjectKey =
           github && cadence.github?.onePerSubject === true && task.target.kind === "new_thread"
-            ? event.subject
+            ? event.subject === null
+              ? null
+              : triggerHost !== null && triggerHost !== "github.com"
+                ? `${triggerHost}/${event.subject}`
+                : event.subject
             : null;
         if (subjectKey === null) {
           return go({
@@ -988,7 +1031,10 @@ export const makeWebhookEvents = (deps: WebhookPipelineDeps) =>
         if (cadence.source === "github" && cadence.github) {
           const trigger = cadence.github;
           const login =
-            (yield* hooks.githubLogin((yield* deps.projectRoot(task)) ?? process.cwd())) ??
+            (yield* hooks.githubLogin(
+              (yield* deps.projectRoot(task)) ?? process.cwd(),
+              trigger.host,
+            )) ??
             (trigger.from.kind === "people" ? trigger.from.logins[0] : undefined) ??
             "octocat";
           const sample = sampleGitHubEvent(trigger, login);

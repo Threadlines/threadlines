@@ -23,6 +23,7 @@ export interface ChatFindRowContext {
   /** The timeline sits in a thread, so Codex inline visualizations render. */
   readonly visualizations: boolean;
   readonly sideAnswerRequests: { has(requestId: NonNullable<ChatMessage["requestId"]>): boolean };
+  readonly allowedPullRequestHosts?: ReadonlySet<string> | undefined;
 }
 
 const blocksCache = new WeakMap<object, { readonly key: string; readonly blocks: string[] }>();
@@ -60,6 +61,7 @@ function messageBlocks(
           skills: context.skills,
           isStreaming: streaming,
           visualizations: context.visualizations,
+          allowedPullRequestHosts: context.allowedPullRequestHosts,
         }),
       );
     }
@@ -84,6 +86,7 @@ function messageBlocks(
           skills: context.skills,
           isStreaming: false,
           visualizations: false,
+          allowedPullRequestHosts: context.allowedPullRequestHosts,
         }),
       );
     case "outside-message":
@@ -97,6 +100,7 @@ function messageBlocks(
           skills: context.skills,
           isStreaming: false,
           visualizations: false,
+          allowedPullRequestHosts: context.allowedPullRequestHosts,
         }),
       );
     case "thread-message":
@@ -108,6 +112,7 @@ function messageBlocks(
           skills: context.skills,
           isStreaming: false,
           visualizations: false,
+          allowedPullRequestHosts: context.allowedPullRequestHosts,
         }),
       );
     case "invite": {
@@ -122,7 +127,10 @@ function messageBlocks(
  * much as on its own words.
  */
 export function chatFindContextKey(context: ChatFindRowContext): string {
-  return `${context.cwd ?? ""}|${context.visualizations}|${skillsKey(context.skills)}`;
+  const hosts = context.allowedPullRequestHosts
+    ? [...context.allowedPullRequestHosts].toSorted().join(",")
+    : "";
+  return `${context.cwd ?? ""}|${context.visualizations}|${skillsKey(context.skills)}|${hosts}`;
 }
 
 /**
@@ -147,6 +155,7 @@ export function findableRowBlocks(
         skills: [],
         isStreaming: false,
         visualizations: context.visualizations,
+        allowedPullRequestHosts: context.allowedPullRequestHosts,
       }),
     ]);
   }

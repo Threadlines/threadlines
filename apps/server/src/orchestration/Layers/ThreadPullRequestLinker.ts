@@ -8,6 +8,7 @@ import { makeDrainableWorker, type DrainableWorker } from "@threadlines/shared/D
 import {
   changeRequestRepositoryName,
   findPullRequestUrls,
+  repositoryHostOf,
 } from "@threadlines/shared/sourceControl";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
@@ -106,8 +107,8 @@ const make = (options?: ThreadPullRequestLinkerLiveOptions) =>
     const processMessage = Effect.fn("ThreadPullRequestLinker.processMessage")(function* (
       event: MessageSentEvent,
     ) {
-      const links = findPullRequestUrls(yield* readMessageText(event));
-      if (links.length === 0) {
+      const text = yield* readMessageText(event);
+      if (!/https:\/\/[^/\s]+\/[^/\s]+\/[^/\s]+\/pull\/\d+/i.test(text)) {
         return false;
       }
       const threadId = event.payload.threadId;
@@ -125,12 +126,18 @@ const make = (options?: ThreadPullRequestLinkerLiveOptions) =>
       if (repository === null) {
         return false;
       }
+      const projectHost = repositoryHostOf(project.repositoryIdentity) ?? "github.com";
+      const links = findPullRequestUrls(text, { allowedHosts: new Set([projectHost]) });
+      if (links.length === 0) {
+        return false;
+      }
 
       let unanswered = false;
 
       for (const link of links) {
-        const key = `${threadId}#${link.number}`;
+        const key = `${threadId}|${projectHost}/${repository.toLowerCase()}#${link.number}`;
         if (
+          link.host !== projectHost ||
           link.repository.toLowerCase() !== repository.toLowerCase() ||
           thread.linkedPullRequests.some((linked) => linked.number === link.number) ||
           declined.has(key)
@@ -139,7 +146,7 @@ const make = (options?: ThreadPullRequestLinkerLiveOptions) =>
         }
         // A read that fails is no answer either way, so it is asked again later.
         const detail = yield* pullRequestService
-          .detail({ projectId: project.id, repository, number: link.number })
+          .detail({ projectId: project.id, host: projectHost, repository, number: link.number })
           .pipe(
             Effect.map(Option.some),
             Effect.catchCause((cause) =>

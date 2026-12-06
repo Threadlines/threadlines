@@ -1,4 +1,8 @@
-import { parsePullRequestUrl } from "@threadlines/shared/sourceControl";
+import {
+  canonicalHostFromUrl,
+  parseAzureDevOpsPullRequestUrlRepository,
+  parsePullRequestUrl,
+} from "@threadlines/shared/sourceControl";
 import { usePullRequestRecord } from "../environments/pullRequests/pullRequestRecordsStore";
 import { useAtomValue } from "@effect/atom-react";
 import {
@@ -412,13 +416,51 @@ export function useGitStatus(target: GitStatusTarget): GitStatusState {
   // The status may carry an answer kept from an earlier read; what the
   // computer has heard since about the same pull request, from any read, wins.
   const statusPullRequest = state.data?.pr ?? null;
-  const reference = statusPullRequest ? parsePullRequestUrl(statusPullRequest.url) : null;
+  const statusProviderKind = state.data?.sourceControlProvider?.kind;
+  const statusHost =
+    statusPullRequest && statusProviderKind === "github"
+      ? canonicalHostFromUrl(statusPullRequest.url)
+      : null;
+  const parsedGitHub = statusPullRequest
+    ? parsePullRequestUrl(
+        statusPullRequest.url,
+        statusHost ? { allowedHosts: new Set([statusHost]) } : undefined,
+      )
+    : null;
+  const parsedAzureRepository =
+    statusPullRequest && parsedGitHub === null
+      ? parseAzureDevOpsPullRequestUrlRepository(statusPullRequest.url)
+      : null;
+  const parsedGitLabRepository =
+    statusPullRequest && parsedGitHub === null && parsedAzureRepository === null
+      ? parseGitLabMergeRequestUrlRepository(statusPullRequest.url)
+      : null;
   const record = usePullRequestRecord(target.environmentId, {
     url: statusPullRequest?.url,
-    repository: reference?.repository,
+    host:
+      parsedGitHub?.host ??
+      (parsedAzureRepository !== null
+        ? "dev.azure.com"
+        : (canonicalHostFromUrl(statusPullRequest?.url) ?? statusHost ?? undefined)),
+    repository:
+      parsedGitHub?.repository ?? parsedAzureRepository ?? parsedGitLabRepository ?? undefined,
     number: statusPullRequest?.number ?? 0,
   });
   return useMemo(() => withRecordedStatusPullRequest(state, record), [state, record]);
+}
+
+function parseGitLabMergeRequestUrlRepository(url: string): string | null {
+  try {
+    const parsed = new URL(url.trim());
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return null;
+    }
+    const match = /^\/(.+?)\/-\/merge_requests\/\d+(?:\/|$)/i.exec(parsed.pathname);
+    const repository = match?.[1]?.trim();
+    return repository && repository.length > 0 ? repository : null;
+  } catch {
+    return null;
+  }
 }
 
 /** A status with its pull request as the computer's shared record of it says. */

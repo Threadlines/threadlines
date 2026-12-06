@@ -2,6 +2,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { SourceControlProviderError, type ChangeRequest } from "@threadlines/contracts";
+import { canonicalSourceControlHost } from "@threadlines/shared/sourceControl";
 
 import * as GitLabCli from "./GitLabCli.ts";
 import { findAuthenticatedGitLabHost, parseGitLabAuthStatusHosts } from "./gitLabAuthStatus.ts";
@@ -86,10 +87,26 @@ function parseGitLabAuth(input: SourceControlProviderDiscovery.SourceControlAuth
 function refineUnknownGitLabRemote(
   input: SourceControlProviderDiscovery.SourceControlUnknownRemoteRefinementInput,
 ) {
-  const host = input.context.provider.name.toLowerCase();
+  const host = canonicalSourceControlHost(input.context.provider.name);
+  if (host === null) {
+    return null;
+  }
+  const hostname = host.replace(/:\d+$/u, "");
   const authenticated = parseGitLabAuthStatusHosts(
     SourceControlProviderDiscovery.combinedAuthOutput(input.auth),
-  ).some((entry) => entry.account !== null && entry.host === host);
+  ).some((entry) => {
+    if (entry.account === null) {
+      return false;
+    }
+    const entryHost = canonicalSourceControlHost(entry.host) ?? entry.host.toLowerCase();
+    if (entryHost === host) {
+      return true;
+    }
+    if (entryHost.includes(":") && host.includes(":")) {
+      return false;
+    }
+    return entryHost.replace(/:\d+$/u, "") === hostname;
+  });
 
   if (!authenticated) {
     return null;
