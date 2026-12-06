@@ -1034,6 +1034,12 @@ export const makeScratchIndexes = Effect.gen(function* () {
           | undefined;
         let preloadedTreeEntries: ReadonlyArray<IndexEntry> | undefined;
         let preloadedTreeFolders: ReadonlyArray<string> | undefined;
+        let preloadedLinkedCache:
+          | {
+              readonly cacheName: string;
+              readonly cachedEntries: ReadonlyArray<IndexEntry>;
+            }
+          | undefined;
 
         // Pipelined HEAD-parity fast path: when a cache for `treeId` already
         // exists on disk, link it upfront; otherwise on a cold checkout copy
@@ -1166,10 +1172,12 @@ export const makeScratchIndexes = Effect.gen(function* () {
                         Effect.map((stdout) => parseEntries(stdout, 2)),
                         Effect.map((entries) => setCachedTreeEntries(treeCacheKey, entries)),
                       );
-              // On a cold `.git/index` seed, run cheap config, tree, and index
-              // checks before spawning `git status`: on checkouts with nested
-              // `.gitattributes`, `core.autocrlf`, dirty index, or index flags,
-              // skipping `status` avoids hashing the entire checkout twice.
+              // On a cold `.git/index` seed or an unverified cached scratch
+              // index (for example, a dirty cache from an earlier turn), run
+              // cheap config, tree, and index checks before spawning
+              // `git status`: skipping `status` when the index does not match
+              // HEAD avoids scanning the whole working tree only to discard
+              // the result and fall through to `stageOverCache`.
               const wave1 = seededFromGitIndex
                 ? yield* Effect.gen(function* () {
                     const preflight = yield* Effect.all(
@@ -1220,21 +1228,70 @@ export const makeScratchIndexes = Effect.gen(function* () {
                       statusResult,
                     };
                   }).pipe(Effect.orElseSucceed(() => null))
-                : yield* Effect.all(
-                    {
-                      configListing: input.git(["config", "-z", "--list"], baseEnv),
-                      treeData: loadTreeData(),
-                      cachedEntries: verifiedParityDigestHit
-                        ? Effect.succeed<ReadonlyArray<IndexEntry> | null>(null)
-                        : listing(["ls-files", "-s", "-z"]).pipe(
+                : verifiedParityDigestHit
+                  ? yield* Effect.all(
+                      {
+                        configListing: input.git(["config", "-z", "--list"], baseEnv),
+                        treeData: loadTreeData(),
+                        cachedEntries: Effect.succeed<ReadonlyArray<IndexEntry> | null>(null),
+                        verboseFlags: Effect.succeed<string | null>(null),
+                        prehashedAttributes: runPrehashedAttributes(),
+                        statusResult: runStatus(),
+                      },
+                      { concurrency: "unbounded" },
+                    ).pipe(Effect.orElseSucceed(() => null))
+                  : yield* Effect.gen(function* () {
+                      const preflight = yield* Effect.all(
+                        {
+                          configListing: input.git(["config", "-z", "--list"], baseEnv),
+                          treeData: loadTreeData(),
+                          cachedEntries: listing(["ls-files", "-s", "-z"]).pipe(
                             Effect.map(parseStageZeroIndexEntries),
                           ),
-                      verboseFlags: Effect.succeed<string | null>(null),
-                      prehashedAttributes: runPrehashedAttributes(),
-                      statusResult: runStatus(),
-                    },
-                    { concurrency: "unbounded" },
-                  ).pipe(Effect.orElseSucceed(() => null));
+                        },
+                        { concurrency: "unbounded" },
+                      );
+                      preloadedConfigListing = preflight.configListing;
+                      preloadedTreeEntries = preflight.treeData.entries;
+                      preloadedTreeFolders = preflight.treeData.folders;
+                      if (
+                        preflight.configListing.stdoutTruncated === true ||
+                        preflight.cachedEntries === null ||
+                        hasUndecodablePath(preflight.treeData.entries.map((entry) => entry.path)) ||
+                        hasUndecodablePath(preflight.cachedEntries.map((entry) => entry.path))
+                      ) {
+                        return null;
+                      }
+                      const initialSettings = parseConfigList(preflight.configListing.stdout);
+                      if (cacheUnsafe(initialSettings, baseEnv)) {
+                        return null;
+                      }
+                      if (
+                        !entriesMatchTreeExactly(
+                          preflight.cachedEntries,
+                          preflight.treeData.entries,
+                        )
+                      ) {
+                        // Keep the private hardlink and parsed entries so
+                        // `stageOverCache` can reuse them directly when this
+                        // cache file matches the active rules.
+                        preloadedLinkedCache = {
+                          cacheName: candidateName!,
+                          cachedEntries: preflight.cachedEntries,
+                        };
+                        return null;
+                      }
+                      const [prehashedAttributes, statusResult] = yield* Effect.all(
+                        [runPrehashedAttributes(), runStatus()],
+                        { concurrency: 2 },
+                      );
+                      return {
+                        ...preflight,
+                        verboseFlags: null as string | null,
+                        prehashedAttributes,
+                        statusResult,
+                      };
+                    }).pipe(Effect.orElseSucceed(() => null));
 
               if (wave1 !== null) {
                 preloadedConfigListing = wave1.configListing;
@@ -1383,7 +1440,9 @@ export const makeScratchIndexes = Effect.gen(function* () {
                   }
                 }
               }
-              yield* removeIndex;
+              if (preloadedLinkedCache === undefined) {
+                yield* removeIndex;
+              }
             }
           }
         }
@@ -1439,10 +1498,23 @@ export const makeScratchIndexes = Effect.gen(function* () {
           }
           const stagedOver = name.slice(cachePrefix.length + 1);
           return {
+            name,
             path: path.join(gitDir, name),
             stagedOver: stagedOver.length > 0 ? stagedOver : null,
           };
         });
+
+        const consumePreloadedLinkedCache = (expectedCacheName?: string) => {
+          const current = preloadedLinkedCache;
+          preloadedLinkedCache = undefined;
+          if (current === undefined) {
+            return Effect.succeed<ReadonlyArray<IndexEntry> | undefined>(undefined);
+          }
+          if (expectedCacheName !== undefined && current.cacheName === expectedCacheName) {
+            return Effect.succeed<ReadonlyArray<IndexEntry> | undefined>(current.cachedEntries);
+          }
+          return removeIndex.pipe(Effect.as<ReadonlyArray<IndexEntry> | undefined>(undefined));
+        };
 
         /**
          * Stages the whole checkout over the cache, keeping only what a cold
@@ -1463,15 +1535,25 @@ export const makeScratchIndexes = Effect.gen(function* () {
          * again.
          */
         const stageOverCache = (
-          cache: { readonly path: string; readonly stagedOver: string | null },
+          cache: {
+            readonly name: string;
+            readonly path: string;
+            readonly stagedOver: string | null;
+          },
           tree: string,
           ruleSources: RuleSources,
           ruleSet: Rules,
+          preloadedEntries?: ReadonlyArray<IndexEntry>,
         ) =>
           Effect.gen(function* () {
             const prepared = yield* Effect.gen(function* () {
-              yield* fileSystem.link(cache.path, indexPath);
-              const cached = parseEntries(yield* listing(["ls-files", "-s", "-z"]), 1);
+              const cached =
+                preloadedEntries !== undefined
+                  ? preloadedEntries
+                  : yield* fileSystem.link(cache.path, indexPath).pipe(
+                      Effect.andThen(listing(["ls-files", "-s", "-z"])),
+                      Effect.map((stdout) => parseEntries(stdout, 1)),
+                    );
               if (
                 hasUndecodablePath(cached.map((entry) => entry.path)) ||
                 hasUndecodablePath(ruleSources.treeEntries.map((entry) => entry.path)) ||
@@ -1586,15 +1668,24 @@ export const makeScratchIndexes = Effect.gen(function* () {
 
         /** Builds the index, from the cache when there is a usable one; true when it was. */
         const build = (
-          warmFrom: { readonly path: string; readonly stagedOver: string | null } | null,
+          warmFrom: {
+            readonly name: string;
+            readonly path: string;
+            readonly stagedOver: string | null;
+          } | null,
         ) =>
           Effect.gen(function* () {
             if (warmFrom !== null && input.tree !== null) {
               if (stagesWholeCheckout && sources !== null && rules !== null && !rules.sparse) {
-                if (treeId !== null && (yield* stageOverCache(warmFrom, treeId, sources, rules))) {
+                const preloadedEntries = yield* consumePreloadedLinkedCache(warmFrom.name);
+                if (
+                  treeId !== null &&
+                  (yield* stageOverCache(warmFrom, treeId, sources, rules, preloadedEntries))
+                ) {
                   return true;
                 }
               } else {
+                yield* consumePreloadedLinkedCache();
                 const loaded = yield* fileSystem.link(warmFrom.path, indexPath).pipe(
                   Effect.andThen(input.git(["read-tree", "-m", "-i", input.tree], env)),
                   Effect.as(true),
@@ -1607,6 +1698,8 @@ export const makeScratchIndexes = Effect.gen(function* () {
                   return true;
                 }
               }
+            } else {
+              yield* consumePreloadedLinkedCache();
             }
             yield* removeIndex;
             if (input.tree !== null) {
@@ -1622,6 +1715,7 @@ export const makeScratchIndexes = Effect.gen(function* () {
           options?.cacheOnly === true &&
           (sources === null || rules === null || cacheName === null)
         ) {
+          yield* consumePreloadedLinkedCache();
           return yield* input.use(env);
         }
 

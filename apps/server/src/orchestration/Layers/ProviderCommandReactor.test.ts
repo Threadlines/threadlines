@@ -99,6 +99,7 @@ import {
   type OrchestrationEngineShape,
 } from "../Services/OrchestrationEngine.ts";
 import { ProviderCommandReactor } from "../Services/ProviderCommandReactor.ts";
+import { CheckpointInvariantError } from "../../checkpointing/Errors.ts";
 import { PersistenceSqlError } from "../../persistence/Errors.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
 import { RemoteRequestGate, type RemoteRequestGateShape } from "../Services/RemoteRequestGate.ts";
@@ -3006,6 +3007,205 @@ describe("ProviderCommandReactor", () => {
     expect(stageCalls).toBe(1);
     expect(publishedCalls).toEqual([[preTurnRef]]);
     expect(captureCalls).toEqual([]);
+  });
+
+  it("does not re-run a pre-turn checkpoint that already failed in CheckpointReactor or during staging", async () => {
+    const threadId = ThreadId.make("thread-1");
+    let stageCalls = 0;
+    let captureCalls = 0;
+
+    const makeFailingOverrides = (): Partial<CheckpointStoreShape> => ({
+      hasCheckpointRef: () => Effect.succeed(false),
+      hasCheckpointRefs: ({ checkpointRefs }) =>
+        Effect.succeed(new Map(checkpointRefs.map((ref) => [ref, false]))),
+      resolveHeadCommit: () => Effect.succeed("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+      stageCheckpoint: () =>
+        Effect.suspend(() => {
+          stageCalls += 1;
+          return Effect.fail(
+            new CheckpointInvariantError({
+              operation: "stageCheckpoint",
+              detail: "git timed out after 30000ms",
+            }),
+          );
+        }),
+      publishCheckpointRefs: () => Effect.void,
+      captureCheckpoint: () =>
+        Effect.suspend(() => {
+          captureCalls += 1;
+          return Effect.fail(
+            new CheckpointInvariantError({
+              operation: "captureCheckpoint",
+              detail: "git timed out after 30000ms",
+            }),
+          );
+        }),
+    });
+
+    // Case 1: CheckpointReactor owns the claim and fails (for example, 30 s git timeout).
+    // ProviderCommandReactor waits for it, skips retrying, and sends the turn with checkpointFailed=true.
+    const harness1 = await createHarness({
+      checkpointStoreOverrides: makeFailingOverrides(),
+    });
+    const cmd1 = CommandId.make("cmd-fail-no-retry-1");
+    const msg1 = asMessageId("msg-fail-no-retry-1");
+    const createdAt1 = "2026-01-01T00:00:10.000Z";
+    const key1 = `${cmd1}:${msg1}:${createdAt1}`;
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const claimEntered = yield* Deferred.make<void>();
+        const releaseClaim = yield* Deferred.make<void>();
+        const claimFiber = yield* checkpointHandover
+          .withPreTurnClaim(threadId, key1, (claim) =>
+            Effect.gen(function* () {
+              expect(claim.claimed).toBe(true);
+              yield* Deferred.succeed(claimEntered, undefined);
+              yield* Deferred.await(releaseClaim);
+              return yield* Effect.fail("simulated-git-timeout" as const);
+            }),
+          )
+          .pipe(Effect.result, Effect.forkChild);
+
+        yield* Deferred.await(claimEntered);
+        yield* harness1.engine.dispatch({
+          type: "thread.turn.start",
+          commandId: cmd1,
+          threadId,
+          message: {
+            messageId: msg1,
+            role: "user",
+            text: "after checkpoint reactor failure",
+            attachments: [],
+          },
+          interactionMode: "default",
+          runtimeMode: "full-access",
+          createdAt: createdAt1,
+        });
+        yield* Deferred.succeed(releaseClaim, undefined);
+        yield* Fiber.join(claimFiber);
+      }),
+    );
+
+    await waitFor(() => harness1.sendTurn.mock.calls.length === 1);
+    expect(stageCalls).toBe(0);
+    expect(captureCalls).toBe(0);
+    expect(harness1.sendTurn.mock.calls[0]?.[0]).toMatchObject({
+      handoffSteps: { checkpointFailed: true },
+    });
+
+    // Case 2: ProviderCommandReactor owns the claim and stageCheckpoint fails.
+    // It must not fall back to capturePreTurnCheckpointForTurnStart for a second 30 s attempt.
+    const harness2 = await createHarness({
+      checkpointStoreOverrides: makeFailingOverrides(),
+    });
+    const cmd2 = CommandId.make("cmd-fail-no-retry-2");
+    const msg2 = asMessageId("msg-fail-no-retry-2");
+    const createdAt2 = "2026-01-01T00:00:20.000Z";
+    const key2 = `${cmd2}:${msg2}:${createdAt2}`;
+
+    await Effect.runPromise(
+      harness2.engine.dispatch({
+        type: "thread.turn.start",
+        commandId: cmd2,
+        threadId,
+        message: {
+          messageId: msg2,
+          role: "user",
+          text: "after staging failure",
+          attachments: [],
+        },
+        interactionMode: "default",
+        runtimeMode: "full-access",
+        createdAt: createdAt2,
+      }),
+    );
+
+    await waitFor(() => harness2.sendTurn.mock.calls.length === 1);
+    expect(stageCalls).toBe(1);
+    expect(captureCalls).toBe(0);
+    expect(harness2.sendTurn.mock.calls[0]?.[0]).toMatchObject({
+      handoffSteps: { checkpointFailed: true },
+    });
+
+    // A late CheckpointReactor duplicate event for key2 also sees "failed" and skips retrying.
+    const lateDuplicate = await Effect.runPromise(
+      checkpointHandover.withPreTurnClaim(threadId, key2, (claim) =>
+        claim.claimed ? Effect.succeed("claimed" as const) : claim.waitForInFlight,
+      ),
+    );
+    expect(lateDuplicate).toBe("failed");
+
+    // Case 3: stageCheckpoint succeeds, then publishCheckpointRefs fails.
+    // ProviderCommandReactor must not run a second full capture.
+    let case3StageCalls = 0;
+    let case3PublishCalls = 0;
+    let case3CaptureCalls = 0;
+    const harness3 = await createHarness({
+      checkpointStoreOverrides: {
+        hasCheckpointRef: () => Effect.succeed(false),
+        hasCheckpointRefs: ({ checkpointRefs }) =>
+          Effect.succeed(new Map(checkpointRefs.map((ref) => [ref, false]))),
+        resolveHeadCommit: () => Effect.succeed("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        stageCheckpoint: () =>
+          Effect.sync(() => {
+            case3StageCalls += 1;
+            return {
+              commitOid: "1111111111111111111111111111111111111111",
+              headCommit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            };
+          }),
+        publishCheckpointRefs: () =>
+          Effect.suspend(() => {
+            case3PublishCalls += 1;
+            return Effect.fail(
+              new CheckpointInvariantError({
+                operation: "publishCheckpointRefs",
+                detail: "git update-ref failed",
+              }),
+            );
+          }),
+        captureCheckpoint: () =>
+          Effect.sync(() => {
+            case3CaptureCalls += 1;
+          }),
+      },
+    });
+    const cmd3 = CommandId.make("cmd-fail-no-retry-3");
+    const msg3 = asMessageId("msg-fail-no-retry-3");
+    const createdAt3 = "2026-01-01T00:00:30.000Z";
+    const key3 = `${cmd3}:${msg3}:${createdAt3}`;
+
+    await Effect.runPromise(
+      harness3.engine.dispatch({
+        type: "thread.turn.start",
+        commandId: cmd3,
+        threadId,
+        message: {
+          messageId: msg3,
+          role: "user",
+          text: "after publish failure",
+          attachments: [],
+        },
+        interactionMode: "default",
+        runtimeMode: "full-access",
+        createdAt: createdAt3,
+      }),
+    );
+
+    await waitFor(() => harness3.sendTurn.mock.calls.length === 1);
+    expect(case3StageCalls).toBe(1);
+    expect(case3PublishCalls).toBe(1);
+    expect(case3CaptureCalls).toBe(0);
+    expect(harness3.sendTurn.mock.calls[0]?.[0]).toMatchObject({
+      handoffSteps: { checkpointFailed: true },
+    });
+    const lateDuplicate3 = await Effect.runPromise(
+      checkpointHandover.withPreTurnClaim(threadId, key3, (claim) =>
+        claim.claimed ? Effect.succeed("claimed" as const) : claim.waitForInFlight,
+      ),
+    );
+    expect(lateDuplicate3).toBe("failed");
   });
 
   it("gives no leave to resend a message nobody sent from an app", async () => {

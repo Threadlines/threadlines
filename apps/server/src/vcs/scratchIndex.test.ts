@@ -935,4 +935,119 @@ describe("makeScratchIndexes", () => {
         expect(commands.some((args) => args.includes("status"))).toBe(false);
       }).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  it.effect(
+    "skips speculative git status and duplicate ls-files on repeated dirty turns, recovers clean fast path after revert, and handles rule drift on a dirty cache",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const repo = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "threadlines-scratch-dirty-turns-",
+        });
+        const isolatedGitEnv: NodeJS.ProcessEnv = {
+          GIT_CONFIG_NOSYSTEM: "1",
+          GIT_CONFIG_GLOBAL: path.join(repo, ".git", "empty-global-gitconfig"),
+          GIT_ATTR_NOSYSTEM: "1",
+          XDG_CONFIG_HOME: path.join(repo, ".git", "empty-xdg-config"),
+        };
+        const run = (args: ReadonlyArray<string>, extraEnv?: NodeJS.ProcessEnv) =>
+          execFileSync("git", args, {
+            cwd: repo,
+            encoding: "utf8",
+            env: { ...process.env, ...isolatedGitEnv, ...extraEnv },
+          });
+        run(["init", "-q"]);
+        run(["config", "user.name", "Test"]);
+        run(["config", "user.email", "test@example.test"]);
+        run(["config", "core.attributesfile", path.join(repo, ".git", "empty-gitattributes")]);
+        yield* fileSystem.writeFileString(path.join(repo, "a.txt"), "one\n");
+        yield* fileSystem.writeFileString(path.join(repo, "b.txt"), "two\n");
+        run(["add", "-A"]);
+        run(["commit", "-qm", "init"]);
+
+        const commands: Array<ReadonlyArray<string>> = [];
+        const git: ScratchIndexGit<TestFailure> = (args, env, options) =>
+          Effect.try({
+            try: () => {
+              commands.push(args);
+              const result = spawnSync("git", args, {
+                cwd: repo,
+                env: { ...process.env, ...isolatedGitEnv, ...env },
+                encoding: "utf8",
+                ...(options?.stdin !== undefined ? { input: options.stdin } : {}),
+              });
+              if (result.status !== 0 && options?.allowNonZeroExit !== true) {
+                throw new Error(`git ${args.join(" ")} exited ${result.status}: ${result.stderr}`);
+              }
+              return {
+                stdout: result.stdout,
+                ...(result.status !== null ? { exitCode: result.status } : {}),
+              };
+            },
+            catch: (error) => new TestFailure({ message: String(error) }),
+          });
+        const coldTree = () => {
+          const env = { GIT_INDEX_FILE: path.join(repo, ".git", "cold-dirty-turns-index") };
+          run(["read-tree", "HEAD"], env);
+          run(["add", "-A", "--", "."], env);
+          return run(["write-tree"], env).trim();
+        };
+
+        const { withScratchIndex } = yield* makeScratchIndexes;
+        let cleanHits = 0;
+        const capture = () =>
+          withScratchIndex({
+            cwd: repo,
+            purpose: "checkpoint",
+            tree: "HEAD",
+            treeIsHead: true,
+            git,
+            stageCheckout: true,
+            onCleanTree: (treeOid) =>
+              Effect.sync(() => {
+                cleanHits += 1;
+                return treeOid;
+              }),
+            use: (env) => git(["write-tree"], env).pipe(Effect.map((r) => r.stdout.trim())),
+          });
+
+        // Turn 1 (clean): creates the HEAD-parity cache.
+        expect(yield* capture()).toBe(coldTree());
+        expect(cleanHits).toBe(1);
+
+        // Turn 2 (first dirty turn): stages the edit and writes a dirty cache.
+        yield* fileSystem.writeFileString(path.join(repo, "a.txt"), "edit-1\n");
+        expect(yield* capture()).toBe(coldTree());
+        expect(cleanHits).toBe(1);
+
+        // Turn 3 (subsequent dirty turn): must NOT run speculative `git status`
+        // and must only run `git ls-files -s -z` once (reused by stageOverCache).
+        yield* fileSystem.writeFileString(path.join(repo, "a.txt"), "edit-2\n");
+        yield* fileSystem.writeFileString(path.join(repo, "extra.txt"), "untracked\n");
+        commands.length = 0;
+        expect(yield* capture()).toBe(coldTree());
+        expect(commands.some((args) => args.includes("status"))).toBe(false);
+        expect(
+          commands.filter((args) => args[0] === "ls-files" && args.includes("-s")).length,
+        ).toBe(1);
+
+        // Turn 4 (dirty cache + .gitattributes rule drift): discards the stale
+        // hardlinked cache cleanly without EEXIST and matches coldTree().
+        yield* fileSystem.writeFileString(path.join(repo, ".gitattributes"), "*.txt text=auto\n");
+        yield* fileSystem.writeFileString(path.join(repo, "b.txt"), "two-edited\r\n");
+        commands.length = 0;
+        expect(yield* capture()).toBe(coldTree());
+        expect(commands.some((args) => args.includes("status"))).toBe(false);
+
+        // Revert back to HEAD: the next turn rebuilds a clean cache, and the
+        // turn after that recovers the `onCleanTree` fast path.
+        yield* fileSystem.remove(path.join(repo, ".gitattributes"));
+        yield* fileSystem.remove(path.join(repo, "extra.txt"));
+        run(["checkout", "--", "."]);
+        expect(yield* capture()).toBe(coldTree());
+        const hitsBeforeClean = cleanHits;
+        expect(yield* capture()).toBe(coldTree());
+        expect(cleanHits).toBe(hitsBeforeClean + 1);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
 });

@@ -1314,6 +1314,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
           threadId: input.threadId,
           providerThreadId: agentId,
           resumeCursor,
+          ...(roomTools ? { roomTools: true } : {}),
           ...(resumed ? { resumed: true } : {}),
           ...(resumeFailed ? { resumeFailed: true } : {}),
           createdAt: now,
