@@ -36,7 +36,6 @@ import type {
   ProviderExtensionSkill,
 } from "@threadlines/contracts";
 import type * as EffectAcpSchema from "effect-acp/schema";
-import { hideWindowsConsole } from "@threadlines/shared/childProcess";
 
 import { COMMANDS_MCP_SERVER_NAME } from "../../mcp/commandTools.ts";
 import { DEVICE_MCP_SERVER_NAME } from "../../mcp/deviceTools.ts";
@@ -2057,7 +2056,7 @@ async function runAntigravityCliPluginInstall(input: {
         env: childEnv,
         stdio: ["ignore", "pipe", "pipe"],
         detached: process.platform !== "win32",
-        ...hideWindowsConsole,
+        windowsHide: true,
       });
       let stdout = "";
       let stderr = "";

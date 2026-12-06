@@ -4907,7 +4907,7 @@ export const startProviderExtensionMcpOAuth = Effect.fn(
           stdio: ["pipe", "pipe", "pipe"],
           detached: process.platform !== "win32",
           ...spawnPlan.options,
-          ...hideWindowsConsole,
+          windowsHide: true,
         }),
       catch: toProviderExtensionsError,
     }).pipe(Effect.catch(failBeforeSpawn));
