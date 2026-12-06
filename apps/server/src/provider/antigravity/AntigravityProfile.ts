@@ -104,6 +104,17 @@ const FILE_SIGN_IN_STORAGE_ENV = {
   AGY_ACP_FORCE_FILE_STORAGE: "1",
 } as const;
 
+/**
+ * Turns off Antigravity CLI's background auto-updater. The CLI checks this
+ * variable strictly against the lowercase string `"true"` (`"1"` still spawns
+ * the updater), so every spawned CLI process must pass `"true"` or subcommands
+ * like `agy usage --json` overwrite the managed binary in place and fail
+ * `AntigravityRuntime`'s size check.
+ */
+export const ANTIGRAVITY_DISABLE_AUTO_UPDATE_ENV = {
+  AGY_CLI_DISABLE_AUTO_UPDATE: "true",
+} as const;
+
 const noopBrowserCache = new Map<string, string>();
 
 /**
@@ -151,7 +162,7 @@ export function antigravityEnvironment(input: {
   Object.assign(env, input.credentials);
   env.GEMINI_HOME = input.profileDir;
   Object.assign(env, FILE_SIGN_IN_STORAGE_ENV);
-  env.AGY_CLI_DISABLE_AUTO_UPDATE = "1";
+  Object.assign(env, ANTIGRAVITY_DISABLE_AUTO_UPDATE_ENV);
   env.SSH_CONNECTION = input.base.SSH_CONNECTION?.trim() || SSH_CONNECTION_STAND_IN;
   env.BROWSER = noopBrowser(input.platform, input.base);
   // Keep subcommands run by the agent non-interactive so pagers and git prompts never hang.

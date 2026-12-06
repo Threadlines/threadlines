@@ -100,7 +100,7 @@ describe("antigravity process environment", () => {
     // versions by what they take for SSH.
     assert.equal(value.AGY_CLI_FORCE_FILE_TOKEN_STORAGE, "1");
     assert.equal(value.SSH_CONNECTION, "127.0.0.1 0 127.0.0.1 0");
-    assert.equal(value.AGY_CLI_DISABLE_AUTO_UPDATE, "1");
+    assert.equal(value.AGY_CLI_DISABLE_AUTO_UPDATE, "true");
     assert.equal(value.GEMINI_HOME, "/state/profile");
   });
 

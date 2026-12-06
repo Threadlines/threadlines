@@ -1315,7 +1315,7 @@ import * as path from "node:path";
 const args = process.argv.slice(2);
 if (args[0] !== "usage" || args[1] !== "--json") process.exit(2);
 if (process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE !== "1") process.exit(3);
-if (process.env.AGY_CLI_DISABLE_AUTO_UPDATE !== "1") process.exit(4);
+if (process.env.AGY_CLI_DISABLE_AUTO_UPDATE !== "true") process.exit(4);
 const cliDir = path.join(process.env.HOME, ".gemini", "antigravity-cli");
 const tokPath = path.join(cliDir, "antigravity-oauth-token");
 const settingsPath = path.join(cliDir, "settings.json");

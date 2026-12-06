@@ -50,6 +50,7 @@ import {
 } from "../antigravity/AntigravityReleaseSource.ts";
 import { makeAntigravityAuthFlows } from "../antigravity/AntigravityAuth.ts";
 import {
+  ANTIGRAVITY_DISABLE_AUTO_UPDATE_ENV,
   antigravityInstancePaths,
   sweepAntigravityTempRoot,
 } from "../antigravity/AntigravityProfile.ts";
@@ -177,7 +178,11 @@ export const AntigravityDriver: ProviderDriver<AntigravitySettings, AntigravityD
           if (stat === undefined) return false;
           const tag = `${resolvePath(binaryPath)}:${stat.size}:${Math.trunc(stat.mtimeMs)}`;
           if (checkedCustomBinary?.tag === tag) return checkedCustomBinary.supported;
-          const plan = planCliSpawn(binaryPath, ["--version"], mergedEnvironment);
+          const probeEnv: NodeJS.ProcessEnv = {
+            ...mergedEnvironment,
+            ...ANTIGRAVITY_DISABLE_AUTO_UPDATE_ENV,
+          };
+          const plan = planCliSpawn(binaryPath, ["--version"], probeEnv);
           const result = yield* spawnAndCollect(
             binaryPath,
             ChildProcess.make(
@@ -185,7 +190,7 @@ export const AntigravityDriver: ProviderDriver<AntigravitySettings, AntigravityD
               [...plan.args],
               hideWindowsConsole({
                 ...plan.options,
-                env: mergedEnvironment,
+                env: probeEnv,
                 stdin: "ignore",
               }),
             ),
