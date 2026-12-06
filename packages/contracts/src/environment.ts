@@ -253,6 +253,13 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    */
   hostScopedPullRequests: Schema.optionalKey(Schema.Boolean),
   /**
+   * The server supports in-app source control host authentication (custom-host
+   * GitHub/GHES sign-in, GitHub/GitLab token sign-in and per-host sign-out, and
+   * saved Bitbucket Cloud credentials). Older servers omit it; clients keep
+   * default `github.com` browser sign-in only.
+   */
+  sourceControlHostAuth: Schema.optionalKey(Schema.Boolean),
+  /**
    * A Grok agent can answer and review on the side in a room on this server:
    * it runs locked down in Grok's own read-only sandbox, which keeps a
    * checkout read-only on macOS only. Codex and Claude always can. Older

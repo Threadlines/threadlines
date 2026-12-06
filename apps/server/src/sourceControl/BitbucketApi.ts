@@ -6,20 +6,29 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import {
+  SourceControlProviderError,
   TrimmedNonEmptyString,
+  type BitbucketCredentialsSaveInput,
+  type SourceControlProviderAccount,
   type SourceControlProviderAuth,
   type SourceControlRepositoryCloneUrls,
   type SourceControlRepositoryVisibility,
 } from "@threadlines/contracts";
-import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
+import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 import { parseGitRemoteEndpoint, sanitizeBranchFragment } from "@threadlines/shared/git";
 
+import { ServerSecretStore } from "../auth/Services/ServerSecretStore.ts";
 import * as BitbucketPullRequests from "./bitbucketPullRequests.ts";
 import * as SourceControlProvider from "./SourceControlProvider.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 
 const DEFAULT_API_BASE_URL = "https://api.bitbucket.org/2.0";
+export const BITBUCKET_CREDENTIALS_SECRET_KEY = "source-control-bitbucket-credentials";
+const CONTROL_CHAR_PATTERN = /[\r\n\0]/u;
+const NO_REDIRECT_FETCH_INIT: globalThis.RequestInit = { redirect: "manual" };
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
 
 const aliasedConfigOption = <A>(
   threadlinesConfig: Config.Config<A>,
@@ -123,6 +132,47 @@ const BitbucketUserSchema = Schema.Struct({
   account_id: Schema.optional(TrimmedNonEmptyString),
 });
 
+const BitbucketWorkspacesProbeSchema = Schema.Struct({
+  values: Schema.Array(Schema.Unknown),
+});
+
+const BitbucketRepositoryProbeSchema = Schema.Struct({
+  full_name: TrimmedNonEmptyString,
+  is_private: Schema.optional(Schema.Boolean),
+});
+
+const PersistedBitbucketCredentialsSchema = Schema.Union([
+  Schema.Struct({
+    version: Schema.Literal(1),
+    authType: Schema.Literal("api-token"),
+    email: TrimmedNonEmptyString,
+    apiToken: TrimmedNonEmptyString,
+  }),
+  Schema.Struct({
+    version: Schema.Literal(1),
+    authType: Schema.Literal("access-token"),
+    accessToken: TrimmedNonEmptyString,
+    repository: Schema.optional(TrimmedNonEmptyString),
+  }),
+]);
+const decodePersistedBitbucketCredentials = Schema.decodeUnknownOption(
+  Schema.fromJsonString(PersistedBitbucketCredentialsSchema),
+);
+
+type BitbucketActiveCredentials =
+  | {
+      readonly source: "env" | "saved";
+      readonly authType: "api-token";
+      readonly email: string;
+      readonly apiToken: string;
+    }
+  | {
+      readonly source: "env" | "saved";
+      readonly authType: "access-token";
+      readonly accessToken: string;
+      readonly repository?: string;
+    };
+
 export interface BitbucketRepositoryLocator {
   readonly workspace: string;
   readonly repoSlug: string;
@@ -147,6 +197,10 @@ export interface BitbucketApiShape {
     readonly body?: string;
   }) => Effect.Effect<BitbucketApiResponse, BitbucketApiError>;
   readonly probeAuth: Effect.Effect<SourceControlProviderAuth, never>;
+  readonly saveCredentials: (
+    input: BitbucketCredentialsSaveInput,
+  ) => Effect.Effect<SourceControlProviderAuth, SourceControlProviderError>;
+  readonly clearCredentials: Effect.Effect<SourceControlProviderAuth, SourceControlProviderError>;
   readonly listPullRequests: (input: {
     readonly cwd: string;
     readonly context?: SourceControlProvider.SourceControlProviderContext;
@@ -390,34 +444,146 @@ function repositoryOwnerName(repositoryName: string): string {
   return repositoryName.split("/")[0]?.trim() || "bitbucket";
 }
 
-function authFromConfig(
+function resolveEnvCredentials(
   config: Config.Success<typeof BitbucketApiEnvConfig>,
-): SourceControlProviderAuth {
+): BitbucketActiveCredentials | null {
   if (Option.isSome(config.accessToken)) {
-    return {
-      status: "unknown",
-      account: Option.none(),
-      host: Option.some("bitbucket.org"),
-      detail: Option.some("Bitbucket access token is configured."),
-    };
+    const accessToken = config.accessToken.value.trim();
+    if (accessToken.length > 0) {
+      return {
+        source: "env",
+        authType: "access-token",
+        accessToken,
+      };
+    }
   }
-
   if (Option.isSome(config.email) && Option.isSome(config.apiToken)) {
-    return {
-      status: "unknown",
-      account: config.email,
-      host: Option.some("bitbucket.org"),
-      detail: Option.some("Bitbucket API token is configured."),
-    };
+    const email = config.email.value.trim();
+    const apiToken = config.apiToken.value.trim();
+    if (email.length > 0 && apiToken.length > 0) {
+      return {
+        source: "env",
+        authType: "api-token",
+        email,
+        apiToken,
+      };
+    }
   }
+  return null;
+}
 
+function unauthenticatedBitbucketAuth(): SourceControlProviderAuth {
   return {
     status: "unauthenticated",
     account: Option.none(),
     host: Option.some("bitbucket.org"),
     detail: Option.some(
-      "Set THREADLINES_BITBUCKET_EMAIL and THREADLINES_BITBUCKET_API_TOKEN, or THREADLINES_BITBUCKET_ACCESS_TOKEN.",
+      "Configure Bitbucket Cloud credentials in Settings, or set THREADLINES_BITBUCKET_EMAIL and THREADLINES_BITBUCKET_API_TOKEN.",
     ),
+    accounts: [],
+  };
+}
+
+function bitbucketProviderError(operation: string, detail: string): SourceControlProviderError {
+  return new SourceControlProviderError({
+    provider: "bitbucket",
+    operation,
+    detail,
+  });
+}
+
+function applyBitbucketCredentials(
+  request: HttpClientRequest.HttpClientRequest,
+  credentials: BitbucketActiveCredentials | null,
+): HttpClientRequest.HttpClientRequest {
+  if (credentials === null) {
+    return request;
+  }
+  if (credentials.authType === "access-token") {
+    return request.pipe(HttpClientRequest.bearerToken(credentials.accessToken));
+  }
+  return request.pipe(HttpClientRequest.basicAuth(credentials.email, credentials.apiToken));
+}
+
+function resolveAuthorizedRequestUrl(
+  operation: string,
+  baseUrl: string,
+  path: string,
+): Effect.Effect<string, BitbucketApiError> {
+  const trimmed = path.trim();
+  if (trimmed.length === 0 || trimmed.startsWith("//")) {
+    return Effect.fail(
+      new BitbucketApiError({
+        operation,
+        detail: "Bitbucket request URL is invalid.",
+      }),
+    );
+  }
+
+  let expectedBase: URL;
+  try {
+    expectedBase = new URL(baseUrl);
+  } catch {
+    return Effect.fail(
+      new BitbucketApiError({
+        operation,
+        detail: "Configured Bitbucket API base URL is invalid.",
+      }),
+    );
+  }
+
+  if (!/^[a-z][a-z0-9+.-]*:/iu.test(trimmed)) {
+    const normalizedPath = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+    return Effect.succeed(`${baseUrl.replace(/\/+$/u, "")}${normalizedPath}`);
+  }
+
+  let target: URL;
+  try {
+    target = new URL(trimmed);
+  } catch {
+    return Effect.fail(
+      new BitbucketApiError({
+        operation,
+        detail: "Bitbucket request URL is invalid.",
+      }),
+    );
+  }
+
+  if (
+    (target.protocol !== "https:" && target.protocol !== "http:") ||
+    target.origin !== expectedBase.origin
+  ) {
+    return Effect.fail(
+      new BitbucketApiError({
+        operation,
+        detail: "Refused to send Bitbucket credentials to a different host.",
+      }),
+    );
+  }
+
+  return Effect.succeed(target.toString());
+}
+
+function toBitbucketAuthResult(input: {
+  readonly status: SourceControlProviderAuth["status"];
+  readonly account: Option.Option<string>;
+  readonly detail: Option.Option<string>;
+  readonly credentials: BitbucketActiveCredentials;
+}): SourceControlProviderAuth {
+  const accountEntry: SourceControlProviderAccount = {
+    host: "bitbucket.org",
+    account: input.account,
+    status: input.status,
+    source: input.credentials.source,
+    authType: input.credentials.authType,
+    detail: input.detail,
+  };
+  return {
+    status: input.status,
+    account: input.account,
+    host: Option.some("bitbucket.org"),
+    detail: input.detail,
+    accounts: [accountEntry],
   };
 }
 
@@ -460,18 +626,43 @@ export const make = Effect.fn("makeBitbucketApi")(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const git = yield* GitVcsDriver.GitVcsDriver;
   const vcsRegistry = yield* VcsDriverRegistry.VcsDriverRegistry;
+  const secretStore = yield* Effect.serviceOption(ServerSecretStore);
 
   const apiUrl = (path: string) => `${config.baseUrl.replace(/\/+$/u, "")}${path}`;
+  const envCredentials = resolveEnvCredentials(config);
 
-  const withAuth = (request: HttpClientRequest.HttpClientRequest) => {
-    if (Option.isSome(config.accessToken)) {
-      return request.pipe(HttpClientRequest.bearerToken(config.accessToken.value));
+  const readSavedCredentials = (): Effect.Effect<BitbucketActiveCredentials | null> => {
+    if (Option.isNone(secretStore)) {
+      return Effect.succeed(null);
     }
-    if (Option.isSome(config.email) && Option.isSome(config.apiToken)) {
-      return request.pipe(HttpClientRequest.basicAuth(config.email.value, config.apiToken.value));
-    }
-    return request;
+    return secretStore.value.get(BITBUCKET_CREDENTIALS_SECRET_KEY).pipe(
+      Effect.map((bytes): BitbucketActiveCredentials | null => {
+        if (bytes === null) return null;
+        const decoded = decodePersistedBitbucketCredentials(textDecoder.decode(bytes));
+        if (Option.isNone(decoded)) return null;
+        if (decoded.value.authType === "api-token") {
+          return {
+            source: "saved",
+            authType: "api-token",
+            email: decoded.value.email,
+            apiToken: decoded.value.apiToken,
+          };
+        }
+        return {
+          source: "saved",
+          authType: "access-token",
+          accessToken: decoded.value.accessToken,
+          ...(decoded.value.repository !== undefined
+            ? { repository: decoded.value.repository }
+            : {}),
+        };
+      }),
+      Effect.catch(() => Effect.succeed(null)),
+    );
   };
+
+  const resolveActiveCredentials = (): Effect.Effect<BitbucketActiveCredentials | null> =>
+    envCredentials !== null ? Effect.succeed(envCredentials) : readSavedCredentials();
 
   const decodeResponse = <S extends Schema.Top>(
     operation: string,
@@ -498,10 +689,270 @@ export const make = Effect.fn("makeBitbucketApi")(function* () {
     request: HttpClientRequest.HttpClientRequest,
     schema: S,
   ): Effect.Effect<S["Type"], BitbucketApiError, S["DecodingServices"]> =>
-    httpClient.execute(withAuth(request.pipe(HttpClientRequest.acceptJson))).pipe(
+    resolveActiveCredentials().pipe(
+      Effect.flatMap((credentials) =>
+        httpClient
+          .execute(
+            applyBitbucketCredentials(request.pipe(HttpClientRequest.acceptJson), credentials),
+          )
+          .pipe(Effect.provideService(FetchHttpClient.RequestInit, NO_REDIRECT_FETCH_INIT)),
+      ),
       Effect.mapError((cause) => requestError(operation, cause)),
       Effect.flatMap((response) => decodeResponse(operation, schema, response)),
     );
+
+  const verifyCredentials = (
+    credentials: BitbucketActiveCredentials,
+  ): Effect.Effect<SourceControlProviderAuth, never> => {
+    const fallbackAccount =
+      credentials.authType === "api-token" ? Option.some(credentials.email) : Option.none<string>();
+
+    const runProbe = (path: string) =>
+      httpClient
+        .execute(
+          applyBitbucketCredentials(
+            HttpClientRequest.get(apiUrl(path)).pipe(HttpClientRequest.acceptJson),
+            credentials,
+          ),
+        )
+        .pipe(
+          Effect.provideService(FetchHttpClient.RequestInit, NO_REDIRECT_FETCH_INIT),
+          Effect.timeout("15 seconds"),
+        );
+
+    return Effect.gen(function* () {
+      const userResponse = yield* runProbe("/user").pipe(Effect.result);
+      if (userResponse._tag === "Failure") {
+        return toBitbucketAuthResult({
+          status: "unknown",
+          account: fallbackAccount,
+          detail: Option.some("Could not reach Bitbucket to verify credentials."),
+          credentials,
+        });
+      }
+
+      const response = userResponse.success;
+      if (response.status >= 200 && response.status < 300) {
+        const parsedUser = yield* HttpClientResponse.schemaBodyJson(BitbucketUserSchema)(
+          response,
+        ).pipe(Effect.option);
+        const userAccount = Option.isSome(parsedUser)
+          ? nonEmpty(
+              parsedUser.value.username ??
+                parsedUser.value.display_name ??
+                parsedUser.value.account_id,
+            )
+          : Option.none<string>();
+        if (Option.isNone(userAccount)) {
+          return toBitbucketAuthResult({
+            status: "unknown",
+            account: fallbackAccount,
+            detail: Option.some("Bitbucket did not return a valid account response."),
+            credentials,
+          });
+        }
+        return toBitbucketAuthResult({
+          status: "authenticated",
+          account: userAccount,
+          detail: Option.none(),
+          credentials,
+        });
+      }
+
+      if (response.status >= 300 && response.status < 400) {
+        return toBitbucketAuthResult({
+          status: "unknown",
+          account: fallbackAccount,
+          detail: Option.some(
+            "Bitbucket redirected the verification request. Check your Bitbucket API configuration.",
+          ),
+          credentials,
+        });
+      }
+
+      if (credentials.authType === "api-token") {
+        if (response.status === 401 || response.status === 403) {
+          return toBitbucketAuthResult({
+            status: "unauthenticated",
+            account: fallbackAccount,
+            detail: Option.some(
+              "Bitbucket rejected these credentials. Check your Atlassian email and API token.",
+            ),
+            credentials,
+          });
+        }
+        return toBitbucketAuthResult({
+          status: "unknown",
+          account: fallbackAccount,
+          detail: Option.some(
+            `Bitbucket returned HTTP ${response.status} while verifying credentials.`,
+          ),
+          credentials,
+        });
+      }
+
+      // Scoped Bitbucket Cloud access tokens (workspace/project/repository)
+      // lack user context, so `/user` returns 403 while invalid tokens return 401.
+      if (response.status === 401) {
+        return toBitbucketAuthResult({
+          status: "unauthenticated",
+          account: Option.none(),
+          detail: Option.some(
+            "Bitbucket rejected this access token. Check that it is valid and has not expired.",
+          ),
+          credentials,
+        });
+      }
+      if (response.status !== 403) {
+        return toBitbucketAuthResult({
+          status: "unknown",
+          account: Option.none(),
+          detail: Option.some(
+            `Bitbucket returned HTTP ${response.status} while verifying this access token.`,
+          ),
+          credentials,
+        });
+      }
+
+      const workspacesResponse = yield* runProbe("/workspaces?pagelen=1").pipe(Effect.result);
+      if (workspacesResponse._tag === "Failure") {
+        return toBitbucketAuthResult({
+          status: "unknown",
+          account: Option.none(),
+          detail: Option.some("Could not reach Bitbucket to verify this access token."),
+          credentials,
+        });
+      }
+      if (workspacesResponse.success.status >= 200 && workspacesResponse.success.status < 300) {
+        const parsedWorkspaces = yield* HttpClientResponse.schemaBodyJson(
+          BitbucketWorkspacesProbeSchema,
+        )(workspacesResponse.success).pipe(Effect.option);
+        if (Option.isNone(parsedWorkspaces)) {
+          return toBitbucketAuthResult({
+            status: "unknown",
+            account: Option.none(),
+            detail: Option.some("Bitbucket did not return a valid workspace response."),
+            credentials,
+          });
+        }
+        return toBitbucketAuthResult({
+          status: "authenticated",
+          account: Option.none(),
+          detail: Option.some("Authenticated with Bitbucket access token."),
+          credentials,
+        });
+      }
+      if (workspacesResponse.success.status >= 300 && workspacesResponse.success.status < 400) {
+        return toBitbucketAuthResult({
+          status: "unknown",
+          account: Option.none(),
+          detail: Option.some(
+            "Bitbucket redirected the verification request. Check your Bitbucket API configuration.",
+          ),
+          credentials,
+        });
+      }
+      if (workspacesResponse.success.status === 401) {
+        return toBitbucketAuthResult({
+          status: "unauthenticated",
+          account: Option.none(),
+          detail: Option.some(
+            "Bitbucket rejected this access token. Check that it is valid and has not expired.",
+          ),
+          credentials,
+        });
+      }
+
+      if (workspacesResponse.success.status === 403 && credentials.repository !== undefined) {
+        const locator = parseBitbucketRepositorySlug(credentials.repository);
+        if (locator !== null) {
+          const repoResponse = yield* runProbe(
+            `/repositories/${encodeURIComponent(locator.workspace)}/${encodeURIComponent(locator.repoSlug)}`,
+          ).pipe(Effect.result);
+          if (repoResponse._tag === "Failure") {
+            return toBitbucketAuthResult({
+              status: "unknown",
+              account: Option.none(),
+              detail: Option.some("Could not reach Bitbucket to verify this access token."),
+              credentials,
+            });
+          }
+          if (repoResponse.success.status >= 200 && repoResponse.success.status < 300) {
+            const parsedRepo = yield* HttpClientResponse.schemaBodyJson(
+              BitbucketRepositoryProbeSchema,
+            )(repoResponse.success).pipe(Effect.option);
+            if (Option.isNone(parsedRepo)) {
+              return toBitbucketAuthResult({
+                status: "unknown",
+                account: Option.none(),
+                detail: Option.some("Bitbucket did not return a valid repository response."),
+                credentials,
+              });
+            }
+            if (parsedRepo.value.is_private !== true) {
+              return toBitbucketAuthResult({
+                status: "unknown",
+                account: Option.none(),
+                detail: Option.some(
+                  "Enter a private Bitbucket repository (workspace/repo) to verify a repository access token.",
+                ),
+                credentials,
+              });
+            }
+            return toBitbucketAuthResult({
+              status: "authenticated",
+              account: Option.none(),
+              detail: Option.some(
+                `Authenticated with Bitbucket access token for ${locator.workspace}/${locator.repoSlug}.`,
+              ),
+              credentials,
+            });
+          }
+          if (repoResponse.success.status >= 300 && repoResponse.success.status < 400) {
+            return toBitbucketAuthResult({
+              status: "unknown",
+              account: Option.none(),
+              detail: Option.some(
+                "Bitbucket redirected the verification request. Check your Bitbucket API configuration.",
+              ),
+              credentials,
+            });
+          }
+          if (
+            repoResponse.success.status === 401 ||
+            repoResponse.success.status === 403 ||
+            repoResponse.success.status === 404
+          ) {
+            return toBitbucketAuthResult({
+              status: "unauthenticated",
+              account: Option.none(),
+              detail: Option.some(
+                `Bitbucket rejected this access token for ${locator.workspace}/${locator.repoSlug}. Check the repository name and token scopes.`,
+              ),
+              credentials,
+            });
+          }
+          return toBitbucketAuthResult({
+            status: "unknown",
+            account: Option.none(),
+            detail: Option.some(
+              `Bitbucket returned HTTP ${repoResponse.success.status} while verifying this access token.`,
+            ),
+            credentials,
+          });
+        }
+      }
+
+      return toBitbucketAuthResult({
+        status: "unknown",
+        account: Option.none(),
+        detail: Option.some(
+          "Could not verify this access token automatically. Use a workspace access token with workspace read access, or enter a private repository (workspace/repo) to verify a repository access token.",
+        ),
+        credentials,
+      });
+    });
+  };
 
   const resolveRepository = Effect.fn("BitbucketApi.resolveRepository")(function* (input: {
     readonly cwd: string;
@@ -652,50 +1103,176 @@ export const make = Effect.fn("makeBitbucketApi")(function* () {
 
   return BitbucketApi.of({
     request: (input) =>
-      httpClient
-        .execute(
-          withAuth(
-            HttpClientRequest.make(input.method)(
-              input.path.startsWith("http") ? input.path : apiUrl(input.path),
-            ).pipe(HttpClientRequest.acceptJson, (request) =>
-              input.body === undefined
-                ? request
-                : HttpClientRequest.bodyText(request, input.body, "application/json"),
+      resolveAuthorizedRequestUrl("request", config.baseUrl, input.path).pipe(
+        Effect.flatMap((url) =>
+          resolveActiveCredentials().pipe(
+            Effect.flatMap((credentials) =>
+              httpClient
+                .execute(
+                  applyBitbucketCredentials(
+                    HttpClientRequest.make(input.method)(url).pipe(
+                      HttpClientRequest.acceptJson,
+                      (request) =>
+                        input.body === undefined
+                          ? request
+                          : HttpClientRequest.bodyText(request, input.body, "application/json"),
+                    ),
+                    credentials,
+                  ),
+                )
+                .pipe(
+                  Effect.provideService(FetchHttpClient.RequestInit, NO_REDIRECT_FETCH_INIT),
+                  Effect.mapError((cause) => requestError("request", cause)),
+                ),
             ),
           ),
-        )
-        .pipe(
-          Effect.mapError((cause) => requestError("request", cause)),
-          Effect.flatMap((response) =>
-            response.status >= 200 && response.status < 300
-              ? response.text.pipe(
-                  Effect.mapError(
-                    (cause) =>
-                      new BitbucketApiError({
-                        operation: "request",
-                        status: response.status,
-                        detail: "Bitbucket returned a response body that could not be read.",
-                        cause,
-                      }),
-                  ),
-                  Effect.map((body) => ({ status: response.status, body })),
-                )
-              : responseError("request", response),
-          ),
         ),
-    probeAuth: executeJson(
-      "probeAuth",
-      HttpClientRequest.get(apiUrl("/user")),
-      BitbucketUserSchema,
-    ).pipe(
-      Effect.map((user) => ({
-        status: "authenticated" as const,
-        account: nonEmpty(user.username ?? user.display_name ?? user.account_id),
-        host: Option.some("bitbucket.org"),
-        detail: Option.none<string>(),
-      })),
-      Effect.catch(() => Effect.succeed(authFromConfig(config))),
+        Effect.flatMap((response) =>
+          response.status >= 200 && response.status < 300
+            ? response.text.pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new BitbucketApiError({
+                      operation: "request",
+                      status: response.status,
+                      detail: "Bitbucket returned a response body that could not be read.",
+                      cause,
+                    }),
+                ),
+                Effect.map((body) => ({ status: response.status, body })),
+              )
+            : responseError("request", response),
+        ),
+      ),
+    probeAuth: Effect.suspend(() =>
+      resolveActiveCredentials().pipe(
+        Effect.flatMap((credentials) =>
+          credentials === null
+            ? Effect.succeed(unauthenticatedBitbucketAuth())
+            : verifyCredentials(credentials),
+        ),
+      ),
     ),
+    saveCredentials: (input) =>
+      Effect.gen(function* () {
+        if (envCredentials !== null) {
+          return yield* bitbucketProviderError(
+            "saveCredentials",
+            "Bitbucket credentials are set through server environment variables (THREADLINES_BITBUCKET_*). Update or remove those variables and restart Threadlines before configuring Bitbucket here.",
+          );
+        }
+        if (Option.isNone(secretStore)) {
+          return yield* bitbucketProviderError(
+            "saveCredentials",
+            "Secret storage is not available on this server.",
+          );
+        }
+
+        let candidate: BitbucketActiveCredentials;
+        let serializedPayload: typeof PersistedBitbucketCredentialsSchema.Type;
+        if (input.authType === "api-token") {
+          const email = input.email.trim();
+          const apiToken = input.apiToken.trim();
+          if (
+            email.length === 0 ||
+            apiToken.length === 0 ||
+            CONTROL_CHAR_PATTERN.test(email) ||
+            CONTROL_CHAR_PATTERN.test(apiToken) ||
+            email.includes(":")
+          ) {
+            return yield* bitbucketProviderError(
+              "saveCredentials",
+              "Enter a valid Atlassian email address and API token.",
+            );
+          }
+          candidate = { source: "saved", authType: "api-token", email, apiToken };
+          serializedPayload = { version: 1, authType: "api-token", email, apiToken };
+        } else {
+          const accessToken = input.accessToken.trim();
+          if (accessToken.length === 0 || CONTROL_CHAR_PATTERN.test(accessToken)) {
+            return yield* bitbucketProviderError(
+              "saveCredentials",
+              "Enter a valid Bitbucket access token without line breaks.",
+            );
+          }
+          const rawRepository = input.repository?.trim();
+          let normalizedRepository: string | undefined;
+          if (rawRepository !== undefined && rawRepository.length > 0) {
+            const locator = parseBitbucketRepositorySlug(rawRepository);
+            if (locator === null || CONTROL_CHAR_PATTERN.test(rawRepository)) {
+              return yield* bitbucketProviderError(
+                "saveCredentials",
+                "Enter the Bitbucket repository as workspace/repository.",
+              );
+            }
+            normalizedRepository = `${locator.workspace}/${locator.repoSlug}`;
+          }
+          candidate = {
+            source: "saved",
+            authType: "access-token",
+            accessToken,
+            ...(normalizedRepository !== undefined ? { repository: normalizedRepository } : {}),
+          };
+          serializedPayload = {
+            version: 1,
+            authType: "access-token",
+            accessToken,
+            ...(normalizedRepository !== undefined ? { repository: normalizedRepository } : {}),
+          };
+        }
+
+        const verified = yield* verifyCredentials(candidate);
+        if (verified.status !== "authenticated") {
+          return yield* bitbucketProviderError(
+            "saveCredentials",
+            Option.getOrElse(
+              verified.detail,
+              () =>
+                "Could not verify Bitbucket credentials. Existing credentials were not changed.",
+            ),
+          );
+        }
+
+        yield* secretStore.value
+          .set(
+            BITBUCKET_CREDENTIALS_SECRET_KEY,
+            textEncoder.encode(JSON.stringify(serializedPayload)),
+          )
+          .pipe(
+            Effect.mapError(() =>
+              bitbucketProviderError(
+                "saveCredentials",
+                "Could not save Bitbucket credentials to server secret storage.",
+              ),
+            ),
+          );
+        return verified;
+      }),
+    clearCredentials: Effect.gen(function* () {
+      if (envCredentials !== null) {
+        return yield* bitbucketProviderError(
+          "clearCredentials",
+          "Bitbucket credentials are set through server environment variables (THREADLINES_BITBUCKET_*) and cannot be removed from Settings.",
+        );
+      }
+      if (Option.isNone(secretStore)) {
+        return yield* bitbucketProviderError(
+          "clearCredentials",
+          "Secret storage is not available on this server.",
+        );
+      }
+      yield* secretStore.value
+        .remove(BITBUCKET_CREDENTIALS_SECRET_KEY)
+        .pipe(
+          Effect.mapError(() =>
+            bitbucketProviderError(
+              "clearCredentials",
+              "Could not remove saved Bitbucket credentials from server secret storage.",
+            ),
+          ),
+        );
+      return unauthenticatedBitbucketAuth();
+    }),
     listPullRequests: (input) =>
       resolveRepository(input).pipe(
         Effect.flatMap((repository) => {

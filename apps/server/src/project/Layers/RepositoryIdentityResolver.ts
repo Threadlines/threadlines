@@ -115,6 +115,7 @@ const probeAuthenticatedHostInventory = Effect.fn("probeAuthenticatedHostInvento
           args: ["auth", "status", "--json", "hosts"],
           env: THREADLINES_GITHUB_CLI_ENV,
           timeout: AUTH_HOST_PROBE_TIMEOUT,
+          maxOutputBytes: 131_072,
           timeoutBehavior: "timedOutResult",
         })
         .pipe(Effect.option),
@@ -123,6 +124,7 @@ const probeAuthenticatedHostInventory = Effect.fn("probeAuthenticatedHostInvento
           command: "glab",
           args: ["auth", "status"],
           timeout: AUTH_HOST_PROBE_TIMEOUT,
+          maxOutputBytes: 131_072,
           timeoutBehavior: "timedOutResult",
         })
         .pipe(Effect.option),
@@ -131,11 +133,14 @@ const probeAuthenticatedHostInventory = Effect.fn("probeAuthenticatedHostInvento
   );
 
   const githubAccounts =
-    ghResult._tag === "Some" && !ghResult.value.timedOut
+    ghResult._tag === "Some" && !ghResult.value.timedOut && !ghResult.value.stdoutTruncated
       ? parseGitHubAuthStatus(ghResult.value.stdout).accounts
       : [];
   const gitlabHosts =
-    glabResult._tag === "Some" && !glabResult.value.timedOut
+    glabResult._tag === "Some" &&
+    !glabResult.value.timedOut &&
+    !glabResult.value.stdoutTruncated &&
+    !glabResult.value.stderrTruncated
       ? parseGitLabAuthStatusHosts(`${glabResult.value.stdout}\n${glabResult.value.stderr}`)
       : [];
 
@@ -437,8 +442,13 @@ export const makeRepositoryIdentityResolver = Effect.fn("makeRepositoryIdentityR
       return yield* Cache.get(repositoryIdentityCache, cacheKey);
     });
 
+    const invalidateAuthCache = Cache.invalidateAll(authHostInventoryCache).pipe(
+      Effect.andThen(Cache.invalidateAll(repositoryIdentityCache)),
+    );
+
     return {
       resolve,
+      invalidateAuthCache,
     } satisfies RepositoryIdentityResolverShape;
   },
 );

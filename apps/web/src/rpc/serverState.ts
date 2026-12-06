@@ -17,6 +17,10 @@ import { useCallback, useRef } from "react";
 import type { WsRpcClient } from "./wsRpcClient";
 import { appAtomRegistry, resetAppAtomRegistryForTests } from "./atomRegistry";
 import { applyServerConfigStreamEvent } from "./serverConfigEvents";
+import {
+  observeServerSourceControlAuthRevision,
+  resetSourceControlAuthEventsForTests,
+} from "../lib/sourceControlAuthEvents";
 
 export type ServerConfigUpdateSource = ServerConfigStreamEvent["type"];
 
@@ -88,6 +92,10 @@ export function setServerConfigSnapshot(config: ServerConfig): void {
   resolveServerConfig(config);
   emitProvidersUpdated({ providers: config.providers });
   emitServerConfigUpdated(toServerConfigUpdatedPayload(config), "snapshot");
+  observeServerSourceControlAuthRevision(
+    config.environment.environmentId,
+    config.sourceControlAuthRevision,
+  );
 }
 
 export function applyServerConfigEvent(event: ServerConfigStreamEvent): void {
@@ -183,6 +191,7 @@ export function startServerStateSync(client: ServerStateClient): () => void {
 
 export function resetServerStateForTests() {
   resetAppAtomRegistryForTests();
+  resetSourceControlAuthEventsForTests();
   nextServerConfigUpdatedNotificationId = 1;
 }
 

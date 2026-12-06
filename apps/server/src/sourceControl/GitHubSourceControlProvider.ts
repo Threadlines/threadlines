@@ -7,6 +7,7 @@ import {
   SourceControlProviderError,
   type ChangeRequest,
   type ChangeRequestState,
+  type SourceControlProviderAccount,
   type SourceControlRepositoryInfo,
 } from "@threadlines/contracts";
 import { parseGitHubRemoteSpecFromRemoteUrl, type GitHubRemoteSpec } from "@threadlines/shared/git";
@@ -120,9 +121,42 @@ function repositoryFlagArgs(repository: string | undefined): ReadonlyArray<strin
   return trimmed.length > 0 ? ["--repo", trimmed] : [];
 }
 
+function toGitHubProviderAccounts(
+  accounts: ReadonlyArray<ReturnType<typeof parseGitHubAuthStatus>["accounts"][number]>,
+): ReadonlyArray<SourceControlProviderAccount> {
+  return [...accounts]
+    .toSorted((left, right) => {
+      if (left.host !== right.host) {
+        if (left.host === "github.com") return -1;
+        if (right.host === "github.com") return 1;
+        return left.host.localeCompare(right.host);
+      }
+      if (left.authenticated !== right.authenticated) return left.authenticated ? -1 : 1;
+      if (left.active !== right.active) return left.active ? -1 : 1;
+      return left.account.localeCompare(right.account);
+    })
+    .map((entry) => ({
+      host: entry.host,
+      account: Option.some(entry.account),
+      status: entry.authenticated ? ("authenticated" as const) : ("unauthenticated" as const),
+      active: entry.active,
+      ...(entry.preferredProtocol !== null ? { preferredProtocol: entry.preferredProtocol } : {}),
+      source: entry.source ?? "cli",
+      detail: entry.error ? Option.some(entry.error) : Option.none(),
+    }));
+}
+
 function parseGitHubAuth(input: SourceControlProviderDiscovery.SourceControlAuthProbeInput) {
+  if (input.stdoutTruncated === true || input.stderrTruncated === true) {
+    return SourceControlProviderDiscovery.providerAuth({
+      status: "unknown",
+      detail: "GitHub CLI auth status output was too large to parse completely.",
+    });
+  }
+
   const output = SourceControlProviderDiscovery.combinedAuthOutput(input);
   const authStatus = parseGitHubAuthStatus(input.stdout);
+  const accounts = authStatus.parsed ? toGitHubProviderAccounts(authStatus.accounts) : undefined;
   const authenticatedAccount = findAuthenticatedGitHubAccount(authStatus.accounts);
   const host = authenticatedAccount?.host;
 
@@ -134,6 +168,7 @@ function parseGitHubAuth(input: SourceControlProviderDiscovery.SourceControlAuth
       ...(authenticatedAccount.preferredProtocol !== null
         ? { preferredProtocol: authenticatedAccount.preferredProtocol }
         : {}),
+      ...(accounts !== undefined ? { accounts } : {}),
     });
   }
 
@@ -145,6 +180,7 @@ function parseGitHubAuth(input: SourceControlProviderDiscovery.SourceControlAuth
       detail:
         failedAccount?.error ??
         "Run `gh auth login` to authenticate GitHub CLI with an active account.",
+      ...(accounts !== undefined ? { accounts } : {}),
     });
   }
 
@@ -161,9 +197,7 @@ function parseGitHubAuth(input: SourceControlProviderDiscovery.SourceControlAuth
   return SourceControlProviderDiscovery.providerAuth({
     status: "unknown",
     host,
-    detail:
-      SourceControlProviderDiscovery.firstSafeAuthLine(output) ??
-      "GitHub CLI auth status could not be parsed.",
+    detail: "GitHub CLI auth status could not be parsed.",
   });
 }
 

@@ -2096,4 +2096,175 @@ describe("PullRequestService viewed files", () => {
       }).pipe(Effect.provide(customLayer));
     }),
   );
+
+  it.effect(
+    "discards in-flight lookup and host viewed-file writes started before invalidateAuthCaches",
+    () =>
+      Effect.gen(function* () {
+        const oldLookupStarted = yield* Deferred.make<void>();
+        const releaseOldLookup = yield* Deferred.make<void>();
+        const oldViewedStarted = yield* Deferred.make<void>();
+        const releaseOldViewed = yield* Deferred.make<void>();
+        let account = "alice";
+        let lookupCalls = 0;
+        let viewedCalls = 0;
+        const projectId = ProjectId.make("auth-switch-project");
+        mockGetShellSnapshot.mockImplementation(() =>
+          Effect.succeed({
+            snapshotSequence: 1,
+            projects: [
+              project({
+                id: projectId,
+                title: "Private repo",
+                provider: "github",
+                repository: "acme/repo",
+              }),
+            ],
+            threads: [],
+            updatedAt: "2026-08-31T10:00:00.000Z",
+          }),
+        );
+
+        const provider: PullRequestProviderApi = {
+          ...stubProvider(GITHUB_PULL_REQUEST_CAPABILITIES),
+          kind: "github",
+          lookupChangeRequests: () =>
+            Effect.gen(function* () {
+              lookupCalls += 1;
+              const callAccount = account;
+              if (lookupCalls === 1) {
+                yield* Deferred.succeed(oldLookupStarted, undefined);
+                yield* Deferred.await(releaseOldLookup);
+              }
+              return {
+                numbers: new Map([
+                  [
+                    42,
+                    {
+                      number: 42,
+                      title: `PR seen by ${callAccount}`,
+                      url: "https://github.com/acme/repo/pull/42",
+                      author: { login: callAccount, avatarUrl: null, isBot: false },
+                      headBranch: "feat/private",
+                      baseBranch: "main",
+                      state: "merged" as const,
+                      isDraft: false,
+                      additions: 1,
+                      deletions: 0,
+                      createdAt: "2026-08-30T10:00:00Z",
+                      updatedAt: "2026-08-31T10:00:00Z",
+                      settledAt: "2026-08-31T10:00:00Z",
+                      reviewRequestedLogins: [],
+                      labels: [],
+                    },
+                  ],
+                ]),
+                branches: new Map(),
+              };
+            }),
+          getDiff: () =>
+            Effect.succeed({
+              patch: "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-old\n+new\n",
+              truncated: false,
+            }),
+          getViewedFiles: () =>
+            Effect.gen(function* () {
+              viewedCalls += 1;
+              const callAccount = account;
+              if (viewedCalls === 1) {
+                yield* Deferred.succeed(oldViewedStarted, undefined);
+                yield* Deferred.await(releaseOldViewed);
+              }
+              return {
+                files: new Map<string, "viewed" | "unviewed">([
+                  ["a.ts", callAccount === "alice" ? "viewed" : "unviewed"],
+                ]),
+                complete: true,
+              };
+            }),
+        };
+
+        const observationsLayer = PullRequestObservations.layer;
+        const customLayer = Layer.mergeAll(
+          PullRequestService.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.succeed(PullRequestProviderRegistry, {
+                  get: (kind) => (kind === "github" ? provider : null),
+                }),
+                projectionsLayer,
+                observationsLayer,
+              ),
+            ),
+          ),
+          observationsLayer,
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* PullRequestService.PullRequestService;
+          const observations = yield* PullRequestObservations.PullRequestObservations;
+
+          // Hold both an old-account lookup and viewed-files diff open across an account switch.
+          const oldLookupFiber = yield* service
+            .lookup({
+              projectId,
+              repository: "acme/repo",
+              items: [{ number: 42 }],
+            })
+            .pipe(Effect.forkChild);
+          const oldDiffFiber = yield* service
+            .diff({
+              projectId,
+              repository: "acme/repo",
+              number: 42,
+            })
+            .pipe(Effect.forkChild);
+
+          yield* Deferred.await(oldLookupStarted);
+          yield* Deferred.await(oldViewedStarted);
+
+          // Account switches while both old reads are still in flight.
+          account = "bob";
+          yield* service.invalidateAuthCaches!;
+
+          // Release the old-account reads; their late results must NOT repopulate caches or observations.
+          yield* Deferred.succeed(releaseOldLookup, undefined);
+          yield* Deferred.succeed(releaseOldViewed, undefined);
+          yield* Fiber.join(oldLookupFiber);
+          yield* Fiber.join(oldDiffFiber);
+
+          const knownAfterOldSettled = yield* observations.known({
+            repositoryKey: "github.com/acme/repo",
+            branch: "feat/private",
+            urls: ["https://github.com/acme/repo/pull/42"],
+          });
+          assert.deepStrictEqual(knownAfterOldSettled, []);
+
+          // New-account reads hit the provider fresh and never receive alice's cached data.
+          const freshLookup = yield* service.lookup({
+            projectId,
+            repository: "acme/repo",
+            items: [{ number: 42 }],
+          });
+          const freshDiff = yield* service.diff({
+            projectId,
+            repository: "acme/repo",
+            number: 42,
+          });
+
+          assert.strictEqual(lookupCalls, 2);
+          assert.strictEqual(viewedCalls, 2);
+          assert.strictEqual(freshLookup.answers[0]?.pullRequest?.title, "PR seen by bob");
+          assert.strictEqual(freshDiff.viewedFiles?.[0]?.state, "unviewed");
+
+          const knownAfterFresh = yield* observations.known({
+            repositoryKey: "github.com/acme/repo",
+            branch: "feat/private",
+            urls: ["https://github.com/acme/repo/pull/42"],
+          });
+          assert.strictEqual(knownAfterFresh.length, 1);
+          assert.strictEqual(knownAfterFresh[0]?.title, "PR seen by bob");
+        }).pipe(Effect.provide(customLayer));
+      }),
+  );
 });

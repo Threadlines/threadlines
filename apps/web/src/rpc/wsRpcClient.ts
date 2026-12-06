@@ -1,5 +1,7 @@
 import {
+  type CancelGitHubAuthInput,
   type GitActionProgressEvent,
+  type StartGitHubAuthInput,
   type GitGenerateCommitMessageInput,
   type GitGenerateCommitMessageResult,
   type GitRunStackedActionInput,
@@ -327,8 +329,24 @@ export interface WsRpcClient {
     readonly getSourceControlSetup: RpcUnaryNoArgMethod<
       typeof WS_METHODS.serverGetSourceControlSetup
     >;
-    readonly startGitHubAuth: RpcUnaryNoArgMethod<typeof WS_METHODS.serverStartGitHubAuth>;
-    readonly cancelGitHubAuth: RpcUnaryNoArgMethod<typeof WS_METHODS.serverCancelGitHubAuth>;
+    readonly startGitHubAuth: (
+      input?: StartGitHubAuthInput,
+    ) => ReturnType<RpcUnaryMethod<typeof WS_METHODS.serverStartGitHubAuth>>;
+    readonly cancelGitHubAuth: (
+      input?: CancelGitHubAuthInput,
+    ) => ReturnType<RpcUnaryMethod<typeof WS_METHODS.serverCancelGitHubAuth>>;
+    readonly signInSourceControlToken: RpcUnaryMethod<
+      typeof WS_METHODS.serverSignInSourceControlToken
+    >;
+    readonly signOutSourceControlHost: RpcUnaryMethod<
+      typeof WS_METHODS.serverSignOutSourceControlHost
+    >;
+    readonly saveBitbucketCredentials: RpcUnaryMethod<
+      typeof WS_METHODS.serverSaveBitbucketCredentials
+    >;
+    readonly clearBitbucketCredentials: RpcUnaryNoArgMethod<
+      typeof WS_METHODS.serverClearBitbucketCredentials
+    >;
     readonly getReportProblemAccount: RpcUnaryNoArgMethod<
       typeof WS_METHODS.serverGetReportProblemAccount
     >;
@@ -1123,10 +1141,22 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
         transport.request((client) => client[WS_METHODS.serverUpdateSourceControlTool](input)),
       getSourceControlSetup: () =>
         transport.request((client) => client[WS_METHODS.serverGetSourceControlSetup]({})),
-      startGitHubAuth: () =>
-        transport.request((client) => client[WS_METHODS.serverStartGitHubAuth]({})),
-      cancelGitHubAuth: () =>
-        transport.request((client) => client[WS_METHODS.serverCancelGitHubAuth]({})),
+      startGitHubAuth: (input) =>
+        transport.request((client) =>
+          client[WS_METHODS.serverStartGitHubAuth](input?.host ? { host: input.host } : {}),
+        ),
+      cancelGitHubAuth: (input) =>
+        transport.request((client) =>
+          client[WS_METHODS.serverCancelGitHubAuth](input?.host ? { host: input.host } : {}),
+        ),
+      signInSourceControlToken: (input) =>
+        transport.request((client) => client[WS_METHODS.serverSignInSourceControlToken](input)),
+      signOutSourceControlHost: (input) =>
+        transport.request((client) => client[WS_METHODS.serverSignOutSourceControlHost](input)),
+      saveBitbucketCredentials: (input) =>
+        transport.request((client) => client[WS_METHODS.serverSaveBitbucketCredentials](input)),
+      clearBitbucketCredentials: () =>
+        transport.request((client) => client[WS_METHODS.serverClearBitbucketCredentials]({})),
       getReportProblemAccount: () =>
         transport.request((client) => client[WS_METHODS.serverGetReportProblemAccount]({})),
       reportProblem: (input) =>

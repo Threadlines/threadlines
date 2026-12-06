@@ -916,8 +916,9 @@ const SECTIONS = [
     kind: "section",
     parent: "settings.sourceControl",
     title: "Source control providers",
-    about: "Sign-ins for the sites that host your code, like GitHub.",
-    keywords: ["github", "gitlab", "sign in"],
+    about:
+      "Sign-ins and credentials for GitHub, GitHub Enterprise Server, GitLab, and Bitbucket Cloud.",
+    keywords: ["github", "github enterprise", "ghes", "gitlab", "bitbucket", "sign in", "token"],
   },
   {
     id: "sourceControl.reviewsAndPullRequests",

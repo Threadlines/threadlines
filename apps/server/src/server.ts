@@ -1,6 +1,7 @@
 import type { Server as NodeHttpServerInstance } from "node:http";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import { FetchHttpClient, HttpRouter, HttpServer } from "effect/http";
 
 import { ServerConfig, shouldEnableTransferCompression } from "./config.ts";
@@ -149,6 +150,7 @@ import { OutsideWorkLookupLive } from "./orchestration/Layers/OutsideWorkLookupL
 import { ServerSettingsLive } from "./serverSettings.ts";
 import { ProjectFaviconResolverLive } from "./project/Layers/ProjectFaviconResolver.ts";
 import { RepositoryIdentityResolverLive } from "./project/Layers/RepositoryIdentityResolver.ts";
+import { RepositoryIdentityResolver } from "./project/Services/RepositoryIdentityResolver.ts";
 import { WorkspaceEntriesLive } from "./workspace/Layers/WorkspaceEntries.ts";
 import { WorkspaceFileSystemLive } from "./workspace/Layers/WorkspaceFileSystem.ts";
 import { WorkspacePathsLive } from "./workspace/Layers/WorkspacePaths.ts";
@@ -158,6 +160,8 @@ import * as VcsProjectConfig from "./vcs/VcsProjectConfig.ts";
 import * as VcsProcess from "./vcs/VcsProcess.ts";
 import * as SourceControlToolMaintenance from "./sourceControl/SourceControlToolMaintenance.ts";
 import * as GitHubAuth from "./sourceControl/GitHubAuth.ts";
+import * as GitLabAuth from "./sourceControl/GitLabAuth.ts";
+import * as SourceControlAuthEvents from "./sourceControl/SourceControlAuthEvents.ts";
 import * as ProblemReports from "./sourceControl/ProblemReports.ts";
 import * as ProviderMaintenanceRunner from "./provider/providerMaintenanceRunner.ts";
 import * as VcsProvisioningService from "./vcs/VcsProvisioningService.ts";
@@ -524,7 +528,12 @@ const VcsDriverRegistryLayerLive = VcsDriverRegistry.layer.pipe(
 
 const SourceControlProviderRegistryLayerLive = SourceControlProviderRegistry.layer.pipe(
   Layer.provide(
-    Layer.mergeAll(AzureDevOpsCli.layer, BitbucketApi.layer, GitHubCli.layer, GitLabCli.layer),
+    Layer.mergeAll(
+      AzureDevOpsCli.layer,
+      BitbucketApi.layer.pipe(Layer.provide(ServerSecretStoreLive)),
+      GitHubCli.layer,
+      GitLabCli.layer,
+    ),
   ),
   Layer.provideMerge(GitVcsDriver.layer),
   Layer.provideMerge(VcsDriverRegistryLayerLive),
@@ -562,10 +571,12 @@ const SourceControlRepositoryServiceLayerLive = SourceControlRepositoryService.l
 // the service.
 const PullRequestProviderRegistryLayerLive = PullRequestProviderRegistry.layer.pipe(
   Layer.provide(
-    Layer.mergeAll(AzureDevOpsCli.layer, BitbucketApi.layer, GitHubCli.layer, GitLabCli.layer).pipe(
-      Layer.provide(GitVcsDriver.layer),
-      Layer.provide(VcsDriverRegistryLayerLive),
-    ),
+    Layer.mergeAll(
+      AzureDevOpsCli.layer,
+      BitbucketApi.layer.pipe(Layer.provide(ServerSecretStoreLive)),
+      GitHubCli.layer,
+      GitLabCli.layer,
+    ).pipe(Layer.provide(GitVcsDriver.layer), Layer.provide(VcsDriverRegistryLayerLive)),
   ),
 );
 
@@ -840,6 +851,54 @@ const RuntimeServicesLive = Layer.mergeAll(
   UsageServiceLive.pipe(Layer.provide(ServerSettingsLive)),
 );
 
+const makeSourceControlAuthInvalidation = Effect.gen(function* () {
+  const pullRequests = yield* Effect.serviceOption(PullRequestService.PullRequestService);
+  const identityResolver = yield* Effect.serviceOption(RepositoryIdentityResolver);
+  const providerRegistry = yield* Effect.serviceOption(
+    SourceControlProviderRegistry.SourceControlProviderRegistry,
+  );
+  return Effect.gen(function* () {
+    if (Option.isSome(pullRequests) && pullRequests.value.invalidateAuthCaches) {
+      yield* pullRequests.value.invalidateAuthCaches;
+    }
+    if (Option.isSome(identityResolver) && identityResolver.value.invalidateAuthCache) {
+      yield* identityResolver.value.invalidateAuthCache;
+    }
+    if (Option.isSome(providerRegistry) && providerRegistry.value.invalidateCache) {
+      yield* providerRegistry.value.invalidateCache;
+    }
+  }).pipe(Effect.ignore);
+});
+
+const SourceControlAuthEventsLayerLive = Layer.effect(
+  SourceControlAuthEvents.SourceControlAuthEvents,
+  makeSourceControlAuthInvalidation.pipe(
+    Effect.flatMap((onBeforePublish) => SourceControlAuthEvents.make({ onBeforePublish })),
+  ),
+);
+
+const GitHubAuthLayerLive = Layer.effect(
+  GitHubAuth.GitHubAuth,
+  SourceControlAuthEvents.SourceControlAuthEvents.pipe(
+    Effect.flatMap((authEvents) =>
+      GitHubAuth.make({ onAuthChanged: authEvents.notifyChanged.pipe(Effect.asVoid) }),
+    ),
+  ),
+);
+
+const GitLabAuthLayerLive = Layer.effect(
+  GitLabAuth.GitLabAuth,
+  SourceControlAuthEvents.SourceControlAuthEvents.pipe(
+    Effect.flatMap((authEvents) =>
+      GitLabAuth.make({ onAuthChanged: authEvents.notifyChanged.pipe(Effect.asVoid) }),
+    ),
+  ),
+);
+
+const SourceControlAuthLayerLive = Layer.mergeAll(GitHubAuthLayerLive, GitLabAuthLayerLive).pipe(
+  Layer.provideMerge(SourceControlAuthEventsLayerLive),
+);
+
 export const makeRoutesLayer = Layer.mergeAll(
   McpHttpServer.layer,
   McpRoomServer.layer,
@@ -879,7 +938,8 @@ export const makeRoutesLayer = Layer.mergeAll(
   Layer.provide(browserApiCorsLayer),
   // Build setup services once for the HTTP server, not once per WebSocket.
   Layer.provide(SourceControlToolMaintenance.layer.pipe(Layer.provide(VcsProcess.layer))),
-  Layer.provide(GitHubAuth.layer),
+  Layer.provide(SourceControlAuthLayerLive),
+  Layer.provide(ServerSecretStoreLive),
   // One for the server: it remembers reports posted and posts GitHub may have taken.
   Layer.provide(
     ProblemReports.layer.pipe(Layer.provide(GitHubCli.layer), Layer.provide(VcsProcess.layer)),

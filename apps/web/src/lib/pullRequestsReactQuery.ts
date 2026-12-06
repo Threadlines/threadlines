@@ -1,5 +1,6 @@
 import { isPageAttended, onPageAttentionChange, useSurfaceAttended } from "~/lib/pageAttention";
 import {
+  clearPullRequestRecordsForEnvironment,
   useAllPullRequestRecords,
   usePullRequestRecord,
 } from "~/environments/pullRequests/pullRequestRecordsStore";
@@ -93,6 +94,27 @@ const PULL_REQUEST_DETAIL_GC_TIME_MS = 30 * 60_000;
 /** A patch is the same until someone pushes, and it is the costliest read. */
 const PULL_REQUEST_DIFF_STALE_TIME_MS = 60_000;
 const PULL_REQUEST_DIFF_GC_TIME_MS = 300_000;
+
+/**
+ * Evict every cached pull request query (lists, lookups, details, activity,
+ * diffs, reviewer candidates) and observed PR records for an environment after
+ * a host account sign-in, switch, or sign-out so private PR data from the
+ * previous account never remains visible.
+ */
+export function evictPullRequestQueriesForEnvironment(
+  queryClient: QueryClient,
+  environmentId: EnvironmentId | null | undefined,
+): void {
+  clearPullRequestRecordsForEnvironment(environmentId);
+  const predicate = (query: Query) => {
+    const key = query.queryKey;
+    if (!Array.isArray(key) || key[0] !== "pull-requests") return false;
+    if (!environmentId) return true;
+    return key[2] === environmentId;
+  };
+  queryClient.removeQueries({ type: "inactive", predicate });
+  void queryClient.resetQueries({ type: "active", predicate }, { cancelRefetch: true });
+}
 
 /** Whether the connected server accepts host-scoped pull request references and lookups. */
 export function supportsHostScopedPullRequests(environmentId: EnvironmentId): boolean {

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  buildGitHubDeviceVerificationUrl,
   canAttemptPullRequestManage,
   canAttemptPullRequestWrite,
   canonicalHostFromUrl,
@@ -11,6 +12,9 @@ import {
   findPullRequestUrls,
   getChangeRequestTerminologyForKind,
   hasConfirmedPullRequestWriteAccess,
+  isGitHubCloudHost,
+  isValidSourceControlAccountLogin,
+  normalizeSourceControlAuthHost,
   parseAzureDevOpsPullRequestUrlRepository,
   parsePullRequestUrl,
   pullRequestIdentityKey,
@@ -437,5 +441,57 @@ describe("stripAiCoAuthorTrailers", () => {
       text: input,
       stripped: false,
     });
+  });
+});
+
+describe("source control host auth validation", () => {
+  it("normalizes bare hostnames and https URLs while rejecting unsafe inputs", () => {
+    expect(normalizeSourceControlAuthHost("github.com")).toBe("github.com");
+    expect(normalizeSourceControlAuthHost("  HTTPS://GitHub.Acme.Internal/  ")).toBe(
+      "github.acme.internal",
+    );
+    expect(normalizeSourceControlAuthHost("https://gitlab.acme.internal:443/")).toBe(
+      "gitlab.acme.internal",
+    );
+    expect(normalizeSourceControlAuthHost("gitlab.acme.internal:8443")).toBe(
+      "gitlab.acme.internal:8443",
+    );
+    expect(normalizeSourceControlAuthHost("localhost:8443")).toBe("localhost:8443");
+    expect(normalizeSourceControlAuthHost("10.0.0.5")).toBe("10.0.0.5");
+
+    // Rejects http, flag injection, paths, userinfo, query, and Windows shell metacharacters.
+    expect(normalizeSourceControlAuthHost("")).toBeNull();
+    expect(normalizeSourceControlAuthHost("http://github.acme.internal")).toBeNull();
+    expect(normalizeSourceControlAuthHost("--hostname")).toBeNull();
+    expect(normalizeSourceControlAuthHost("-evil.example")).toBeNull();
+    expect(normalizeSourceControlAuthHost("github.acme.internal/path")).toBeNull();
+    expect(normalizeSourceControlAuthHost("user@github.acme.internal")).toBeNull();
+    expect(normalizeSourceControlAuthHost("github.acme.internal?foo=1")).toBeNull();
+    expect(normalizeSourceControlAuthHost("github.acme.internal#frag")).toBeNull();
+    expect(normalizeSourceControlAuthHost("github.com %PATH%")).toBeNull();
+    expect(normalizeSourceControlAuthHost("github.com!test")).toBeNull();
+    expect(normalizeSourceControlAuthHost("github.com&calc")).toBeNull();
+    expect(normalizeSourceControlAuthHost("999.0.0.1")).toBeNull();
+  });
+
+  it("validates account logins against safe non-shell grammar", () => {
+    expect(isValidSourceControlAccountLogin("octocat")).toBe(true);
+    expect(isValidSourceControlAccountLogin("jane.doe-1_2")).toBe(true);
+    expect(isValidSourceControlAccountLogin("-flag")).toBe(false);
+    expect(isValidSourceControlAccountLogin("%USERNAME%")).toBe(false);
+    expect(isValidSourceControlAccountLogin("user!bang")).toBe(false);
+    expect(isValidSourceControlAccountLogin("user name")).toBe(false);
+    expect(isValidSourceControlAccountLogin("user\nname")).toBe(false);
+  });
+
+  it("classifies GitHub cloud hosts and builds exact device URLs", () => {
+    expect(isGitHubCloudHost("github.com")).toBe(true);
+    expect(isGitHubCloudHost("acme.ghe.com")).toBe(true);
+    expect(isGitHubCloudHost("github.localhost")).toBe(true);
+    expect(isGitHubCloudHost("github.acme.internal")).toBe(false);
+    expect(buildGitHubDeviceVerificationUrl("github.acme.internal")).toBe(
+      "https://github.acme.internal/login/device",
+    );
+    expect(buildGitHubDeviceVerificationUrl("http://github.acme.internal")).toBeNull();
   });
 });

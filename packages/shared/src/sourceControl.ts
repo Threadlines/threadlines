@@ -833,3 +833,122 @@ export function extractTrailingCoAuthorTrailers(text: string): {
     trailers: trailingLines,
   };
 }
+
+const AUTH_HOST_DISALLOWED_CHARS = /[\s%!&|^$"'`;<>()\\@?#]/u;
+
+function hasAsciiControlChar(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+const IPV4_HOSTNAME_PATTERN = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/u;
+const IPV6_HOSTNAME_PATTERN = /^\[[0-9a-f:.]+\]$/iu;
+const DNS_HOSTNAME_PATTERN =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/iu;
+const SAFE_ACCOUNT_LOGIN_PATTERN = /^[a-zA-Z0-9](?:[a-zA-Z0-9._-]{0,126}[a-zA-Z0-9])?$/u;
+
+function isValidAuthHostname(hostname: string): boolean {
+  if (hostname.length === 0 || hostname.length > 253 || hostname.startsWith("-")) {
+    return false;
+  }
+  if (hostname === "localhost") {
+    return true;
+  }
+  const ipv4 = IPV4_HOSTNAME_PATTERN.exec(hostname);
+  if (ipv4) {
+    return ipv4.slice(1).every((octet) => Number(octet) <= 255);
+  }
+  if (IPV6_HOSTNAME_PATTERN.test(hostname)) {
+    return true;
+  }
+  return DNS_HOSTNAME_PATTERN.test(hostname);
+}
+
+/**
+ * Strictly normalize a user-supplied source control hostname for CLI/API auth.
+ * Accepts a bare hostname (optional `:port`) or `https://<host>[:port][/]`, and
+ * rejects schemes other than `https:`, paths, credentials, query/fragment,
+ * leading dashes, whitespace, control characters, and shell metacharacters.
+ */
+export function normalizeSourceControlAuthHost(rawHost: string | null | undefined): string | null {
+  const trimmed = rawHost?.trim() ?? "";
+  if (trimmed.length === 0 || trimmed.length > 265) {
+    return null;
+  }
+  if (
+    trimmed.startsWith("-") ||
+    hasAsciiControlChar(trimmed) ||
+    AUTH_HOST_DISALLOWED_CHARS.test(trimmed)
+  ) {
+    return null;
+  }
+
+  let candidate = trimmed;
+  if (/^[a-z][a-z0-9+.-]*:\/\//iu.test(candidate)) {
+    if (!/^https:\/\//iu.test(candidate)) {
+      return null;
+    }
+  } else {
+    if (candidate.includes("/")) {
+      return null;
+    }
+    candidate = `https://${candidate}`;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    return null;
+  }
+
+  if (
+    parsed.protocol !== "https:" ||
+    parsed.username.length > 0 ||
+    parsed.password.length > 0 ||
+    parsed.search.length > 0 ||
+    parsed.hash.length > 0 ||
+    (parsed.pathname !== "" && parsed.pathname !== "/")
+  ) {
+    return null;
+  }
+
+  const hostname = parsed.hostname.toLowerCase();
+  if (!isValidAuthHostname(hostname)) {
+    return null;
+  }
+
+  const host = parsed.host.toLowerCase();
+  if (host.startsWith("-") || AUTH_HOST_DISALLOWED_CHARS.test(host)) {
+    return null;
+  }
+  return host;
+}
+
+/** Strict login grammar safe across POSIX exec and Windows batch shims. */
+export function isValidSourceControlAccountLogin(login: string): boolean {
+  return SAFE_ACCOUNT_LOGIN_PATTERN.test(login);
+}
+
+/**
+ * Matches GitHub CLI's host classification (`gh help environment`):
+ * `GH_TOKEN`/`GITHUB_TOKEN` apply to `github.com`, `*.ghe.com`, and
+ * `github.localhost`; all other hosts use `GH_ENTERPRISE_TOKEN` /
+ * `GITHUB_ENTERPRISE_TOKEN`.
+ */
+export function isGitHubCloudHost(host: string): boolean {
+  const hostname = parseHostName(host);
+  return (
+    hostname === "github.com" || hostname === "github.localhost" || hostname.endsWith(".ghe.com")
+  );
+}
+
+/** Build the exact expected GitHub device sign-in URL for a validated host. */
+export function buildGitHubDeviceVerificationUrl(host: string): string | null {
+  const normalized = normalizeSourceControlAuthHost(host);
+  return normalized === null ? null : `https://${normalized}/login/device`;
+}

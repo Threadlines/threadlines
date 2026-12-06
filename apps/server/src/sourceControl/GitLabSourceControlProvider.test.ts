@@ -153,3 +153,41 @@ selfhosted
     ],
   );
 });
+
+it("populates all parsed GitLab hosts and flags truncated output as unknown", () => {
+  const auth = GitLabSourceControlProvider.discovery.parseAuth({
+    exitCode: ChildProcessSpawner.ExitCode(1),
+    stdout: `gitlab.acme.internal
+  ✓ Logged in to gitlab.acme.internal as corp-user
+gitlab.com
+  x gitlab.com: API call failed: 401 Unauthorized
+`,
+    stderr: "",
+  });
+  assert.strictEqual(auth.status, "authenticated");
+  assert.deepStrictEqual(auth.accounts, [
+    {
+      host: "gitlab.com",
+      account: Option.none(),
+      status: "unauthenticated",
+      source: "cli",
+      detail: Option.some("gitlab.com: API call failed: 401 Unauthorized"),
+    },
+    {
+      host: "gitlab.acme.internal",
+      account: Option.some("corp-user"),
+      status: "authenticated",
+      source: "cli",
+      detail: Option.none(),
+    },
+  ]);
+
+  const truncated = GitLabSourceControlProvider.discovery.parseAuth({
+    exitCode: ChildProcessSpawner.ExitCode(0),
+    stdout: "gitlab.com\n  ✓ Logged in to gitlab.com as alice\n",
+    stderr: "",
+    stdoutTruncated: true,
+  });
+  assert.strictEqual(truncated.status, "unknown");
+  assert.strictEqual(truncated.accounts, undefined);
+});

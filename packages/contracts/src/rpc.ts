@@ -581,6 +581,13 @@ import {
   SourceControlToolUpdateResult,
   SourceControlSetupState,
   GitHubAuthState,
+  StartGitHubAuthInput,
+  CancelGitHubAuthInput,
+  SourceControlTokenSignInInput,
+  SourceControlHostSignOutInput,
+  SourceControlHostAuthResult,
+  BitbucketCredentialsSaveInput,
+  SourceControlProviderAuth,
   SourceControlProviderError,
 } from "./sourceControl.ts";
 import { VcsError } from "./vcs.ts";
@@ -740,6 +747,10 @@ export const WS_METHODS = {
   serverGetSourceControlSetup: "server.getSourceControlSetup",
   serverStartGitHubAuth: "server.startGitHubAuth",
   serverCancelGitHubAuth: "server.cancelGitHubAuth",
+  serverSignInSourceControlToken: "server.signInSourceControlToken",
+  serverSignOutSourceControlHost: "server.signOutSourceControlHost",
+  serverSaveBitbucketCredentials: "server.saveBitbucketCredentials",
+  serverClearBitbucketCredentials: "server.clearBitbucketCredentials",
   serverGetReportProblemAccount: "server.getReportProblemAccount",
   serverReportProblem: "server.reportProblem",
   serverGetTraceDiagnostics: "server.getTraceDiagnostics",
@@ -1109,14 +1120,46 @@ export const WsServerGetSourceControlSetupRpc = Rpc.make(WS_METHODS.serverGetSou
   success: SourceControlSetupState,
 });
 export const WsServerStartGitHubAuthRpc = Rpc.make(WS_METHODS.serverStartGitHubAuth, {
-  payload: Schema.Struct({}),
+  payload: StartGitHubAuthInput,
   success: GitHubAuthState,
   error: SourceControlProviderError,
 });
 export const WsServerCancelGitHubAuthRpc = Rpc.make(WS_METHODS.serverCancelGitHubAuth, {
-  payload: Schema.Struct({}),
+  payload: CancelGitHubAuthInput,
   success: Schema.Void,
 });
+export const WsServerSignInSourceControlTokenRpc = Rpc.make(
+  WS_METHODS.serverSignInSourceControlToken,
+  {
+    payload: SourceControlTokenSignInInput,
+    success: SourceControlHostAuthResult,
+    error: SourceControlProviderError,
+  },
+);
+export const WsServerSignOutSourceControlHostRpc = Rpc.make(
+  WS_METHODS.serverSignOutSourceControlHost,
+  {
+    payload: SourceControlHostSignOutInput,
+    success: SourceControlHostAuthResult,
+    error: SourceControlProviderError,
+  },
+);
+export const WsServerSaveBitbucketCredentialsRpc = Rpc.make(
+  WS_METHODS.serverSaveBitbucketCredentials,
+  {
+    payload: BitbucketCredentialsSaveInput,
+    success: SourceControlProviderAuth,
+    error: SourceControlProviderError,
+  },
+);
+export const WsServerClearBitbucketCredentialsRpc = Rpc.make(
+  WS_METHODS.serverClearBitbucketCredentials,
+  {
+    payload: Schema.Struct({}),
+    success: SourceControlProviderAuth,
+    error: SourceControlProviderError,
+  },
+);
 
 /** Who "Report a problem" would post as on this computer. */
 export const WsServerGetReportProblemAccountRpc = Rpc.make(
@@ -3108,6 +3151,10 @@ export const WsCoreRpcGroup = RpcGroup.make(
   WsServerGetSourceControlSetupRpc,
   WsServerStartGitHubAuthRpc,
   WsServerCancelGitHubAuthRpc,
+  WsServerSignInSourceControlTokenRpc,
+  WsServerSignOutSourceControlHostRpc,
+  WsServerSaveBitbucketCredentialsRpc,
+  WsServerClearBitbucketCredentialsRpc,
   WsServerGetReportProblemAccountRpc,
   WsServerReportProblemRpc,
   WsServerGetTraceDiagnosticsRpc,

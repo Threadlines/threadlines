@@ -9,7 +9,15 @@ const GitHubAuthStatusAccountSchema = Schema.Struct({
   host: Schema.String,
   login: Schema.String,
   gitProtocol: Schema.optional(Schema.String),
+  tokenSource: Schema.optional(Schema.String),
 });
+
+const GITHUB_ENV_TOKEN_SOURCE_PATTERN = /^(?:GH|GITHUB)_(?:ENTERPRISE_)?TOKEN$/u;
+
+export function isGitHubTokenEnvSource(tokenSource: string | undefined): boolean {
+  const trimmed = tokenSource?.trim() ?? "";
+  return trimmed.length > 0 && GITHUB_ENV_TOKEN_SOURCE_PATTERN.test(trimmed);
+}
 
 const GitHubAuthStatusSchema = Schema.Struct({
   hosts: Schema.Record(Schema.String, Schema.Array(GitHubAuthStatusAccountSchema)),
@@ -26,6 +34,7 @@ export interface GitHubAuthStatusAccount {
   readonly active: boolean;
   readonly error: string | null;
   readonly preferredProtocol: "ssh" | "https" | null;
+  readonly source?: "cli" | "env";
 }
 
 export interface GitHubAuthStatus {
@@ -52,6 +61,13 @@ export function parseGitHubAuthStatus(text: string): GitHubAuthStatus {
               return [];
             }
 
+            const source: "cli" | "env" | undefined =
+              account.tokenSource !== undefined
+                ? isGitHubTokenEnvSource(account.tokenSource)
+                  ? "env"
+                  : "cli"
+                : undefined;
+
             return [
               {
                 host: host.toLowerCase(),
@@ -63,6 +79,7 @@ export function parseGitHubAuthStatus(text: string): GitHubAuthStatus {
                   account.gitProtocol === "ssh" || account.gitProtocol === "https"
                     ? account.gitProtocol
                     : null,
+                ...(source !== undefined ? { source } : {}),
               },
             ];
           }),

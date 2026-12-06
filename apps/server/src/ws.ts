@@ -224,6 +224,8 @@ import * as TraceDiagnostics from "./diagnostics/TraceDiagnostics.ts";
 import * as SourceControlDiscoveryLayer from "./sourceControl/SourceControlDiscovery.ts";
 import * as SourceControlToolMaintenance from "./sourceControl/SourceControlToolMaintenance.ts";
 import * as GitHubAuth from "./sourceControl/GitHubAuth.ts";
+import * as GitLabAuth from "./sourceControl/GitLabAuth.ts";
+import { SourceControlAuthEvents } from "./sourceControl/SourceControlAuthEvents.ts";
 import * as ProblemReports from "./sourceControl/ProblemReports.ts";
 import { refreshWindowsPath } from "@threadlines/shared/shell";
 import { sessionKeyThreadId } from "@threadlines/shared/threadParticipants";
@@ -241,6 +243,7 @@ import {
   BootstrapCredentialService,
   type BootstrapCredentialChange,
 } from "./auth/Services/BootstrapCredentialService.ts";
+import { ServerSecretStore } from "./auth/Services/ServerSecretStore.ts";
 import {
   SessionCredentialService,
   type SessionCredentialChange,
@@ -1472,6 +1475,30 @@ const makeCoreRpcLayer = (
       const sourceControlToolMaintenance =
         yield* SourceControlToolMaintenance.SourceControlToolMaintenance;
       const githubAuth = yield* GitHubAuth.GitHubAuth;
+      const gitlabAuth = yield* GitLabAuth.GitLabAuth;
+      const bitbucketApi = yield* BitbucketApi.BitbucketApi;
+      const sourceControlAuthEvents = yield* Effect.serviceOption(SourceControlAuthEvents);
+      const sourceControlProviderRegistry = yield* Effect.serviceOption(
+        SourceControlProviderRegistry.SourceControlProviderRegistry,
+      );
+      const invalidateSocketSourceControlProviderCache =
+        Option.isSome(sourceControlProviderRegistry) &&
+        sourceControlProviderRegistry.value.invalidateCache
+          ? sourceControlProviderRegistry.value.invalidateCache.pipe(Effect.ignore)
+          : Effect.void;
+      const invalidateSourceControlAuthCaches = Effect.gen(function* () {
+        yield* invalidateSocketSourceControlProviderCache;
+        if (Option.isSome(sourceControlAuthEvents)) {
+          yield* sourceControlAuthEvents.value.notifyChanged;
+        } else {
+          if (pullRequests.invalidateAuthCaches) {
+            yield* pullRequests.invalidateAuthCaches;
+          }
+          if (repositoryIdentityResolver.invalidateAuthCache) {
+            yield* repositoryIdentityResolver.invalidateAuthCache;
+          }
+        }
+      }).pipe(Effect.ignore);
       const problemReports = yield* ProblemReports.ProblemReports;
       const automaticGitFetchInterval = serverSettings.getSettings.pipe(
         Effect.map((settings) => settings.automaticGitFetchInterval),
@@ -1645,6 +1672,9 @@ const makeCoreRpcLayer = (
         const settings = redactServerSettingsForClient(rawSettings);
         const environment = serverEnvironment.describe(rawSettings.computerName);
         const auth = yield* serverAuth.getDescriptor();
+        const sourceControlAuthRevision = Option.isSome(sourceControlAuthEvents)
+          ? yield* sourceControlAuthEvents.value.currentRevision
+          : undefined;
 
         return {
           environment,
@@ -1670,6 +1700,7 @@ const makeCoreRpcLayer = (
             otlpMetricsEnabled: config.otlpMetricsUrl !== undefined,
           },
           settings,
+          ...(sourceControlAuthRevision !== undefined ? { sourceControlAuthRevision } : {}),
         };
       });
       const loadServerConfig = loadServerConfigWith();
@@ -2475,8 +2506,49 @@ const makeCoreRpcLayer = (
             tools: sourceControlToolMaintenance.getState,
             githubAuth: githubAuth.getState,
           }),
-        [WS_METHODS.serverStartGitHubAuth]: () => githubAuth.start,
-        [WS_METHODS.serverCancelGitHubAuth]: () => githubAuth.cancel,
+        [WS_METHODS.serverStartGitHubAuth]: (input) => githubAuth.start(input),
+        [WS_METHODS.serverCancelGitHubAuth]: (input) => githubAuth.cancel(input),
+        [WS_METHODS.serverSignInSourceControlToken]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.serverSignInSourceControlToken,
+            input.provider === "github"
+              ? githubAuth.signInWithToken({
+                  ...(input.host !== undefined ? { host: input.host } : {}),
+                  token: input.token,
+                })
+              : gitlabAuth.signInWithToken({
+                  ...(input.host !== undefined ? { host: input.host } : {}),
+                  token: input.token,
+                }),
+            { "rpc.aggregate": "server" },
+          ),
+        [WS_METHODS.serverSignOutSourceControlHost]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.serverSignOutSourceControlHost,
+            input.provider === "github"
+              ? githubAuth.signOut({
+                  host: input.host,
+                  ...(input.account !== undefined ? { account: input.account } : {}),
+                })
+              : gitlabAuth.signOut({
+                  host: input.host,
+                }),
+            { "rpc.aggregate": "server" },
+          ),
+        [WS_METHODS.serverSaveBitbucketCredentials]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.serverSaveBitbucketCredentials,
+            bitbucketApi
+              .saveCredentials(input)
+              .pipe(Effect.tap(() => invalidateSourceControlAuthCaches)),
+            { "rpc.aggregate": "server" },
+          ),
+        [WS_METHODS.serverClearBitbucketCredentials]: () =>
+          observeRpcEffect(
+            WS_METHODS.serverClearBitbucketCredentials,
+            bitbucketApi.clearCredentials.pipe(Effect.tap(() => invalidateSourceControlAuthCaches)),
+            { "rpc.aggregate": "server" },
+          ),
         [WS_METHODS.serverGetReportProblemAccount]: () =>
           observeRpcEffect(WS_METHODS.serverGetReportProblemAccount, problemReports.account, {
             "rpc.aggregate": "server",
@@ -3674,7 +3746,32 @@ const makeCoreRpcLayer = (
                   // Subscribed before the snapshot is read, so a change
                   // landing in between follows it instead of being lost.
                   const settingsChanges = yield* serverSettings.subscribeChanges;
+                  const sourceControlAuthChanges = Option.isSome(sourceControlAuthEvents)
+                    ? yield* sourceControlAuthEvents.value.subscribeChanges
+                    : Stream.empty;
                   const snapshot = yield* loadServerConfig;
+                  const snapshotAuthRevision = snapshot.sourceControlAuthRevision ?? 0;
+                  const authConfigUpdates: Stream.Stream<ServerConfigStreamEvent> =
+                    sourceControlAuthChanges.pipe(
+                      Stream.filter((revision) => revision > snapshotAuthRevision),
+                      Stream.mapEffect(() =>
+                        invalidateSocketSourceControlProviderCache.pipe(
+                          Effect.andThen(loadServerConfig),
+                          Effect.map((config): ServerConfigStreamEvent => ({
+                            version: 1,
+                            type: "snapshot",
+                            config,
+                          })),
+                          Effect.catchCause((cause) =>
+                            Effect.logWarning(
+                              "couldn't send config snapshot after source control auth change",
+                              { cause: Cause.pretty(cause) },
+                            ).pipe(Effect.as(null)),
+                          ),
+                        ),
+                      ),
+                      Stream.filter((event): event is ServerConfigStreamEvent => event !== null),
+                    );
                   return Stream.concat(
                     Stream.make({
                       version: 1 as const,
@@ -3682,8 +3779,11 @@ const makeCoreRpcLayer = (
                       config: snapshot,
                     }),
                     Stream.merge(
-                      liveConfigUpdates,
-                      configSettingsUpdates(settingsChanges, snapshot.settings.computerName),
+                      Stream.merge(
+                        liveConfigUpdates,
+                        configSettingsUpdates(settingsChanges, snapshot.settings.computerName),
+                      ),
+                      authConfigUpdates,
                     ),
                   );
                 }),
@@ -4044,6 +4144,9 @@ export const websocketRpcRouteLayer = Layer.unwrap(
     const maintenance = yield* SourceControlToolMaintenance.SourceControlToolMaintenance;
     const providerMaintenance = yield* ProviderMaintenanceRunner.ProviderMaintenanceRunner;
     const githubSignIn = yield* GitHubAuth.GitHubAuth;
+    const gitlabSignIn = yield* GitLabAuth.GitLabAuth;
+    const sourceControlAuthEventsOption = yield* Effect.serviceOption(SourceControlAuthEvents);
+    const secretStoreOption = yield* Effect.serviceOption(ServerSecretStore);
     const problemReports = yield* ProblemReports.ProblemReports;
     const threadBootstrap = yield* ThreadBootstrap;
     const terminalManager = yield* TerminalManager;
@@ -4209,30 +4312,51 @@ export const websocketRpcRouteLayer = Layer.unwrap(
                 ),
               ),
               Layer.provide(Layer.succeed(GitHubAuth.GitHubAuth, githubSignIn)),
+              Layer.provide(Layer.succeed(GitLabAuth.GitLabAuth, gitlabSignIn)),
+              Layer.provide(
+                Option.isSome(sourceControlAuthEventsOption)
+                  ? Layer.succeed(SourceControlAuthEvents, sourceControlAuthEventsOption.value)
+                  : Layer.empty,
+              ),
               Layer.provide(Layer.succeed(ProblemReports.ProblemReports, problemReports)),
               Layer.provide(Layer.succeed(ThreadBootstrap, threadBootstrap)),
               Layer.provideMerge(RpcSerialization.layerJson),
               Layer.provide(
-                SourceControlDiscoveryLayer.layer.pipe(
-                  Layer.provide(
-                    SourceControlProviderRegistry.layer.pipe(
-                      Layer.provide(
-                        Layer.mergeAll(
-                          AzureDevOpsCli.layer,
-                          BitbucketApi.layer,
-                          GitHubCli.layer,
-                          GitLabCli.layer,
+                (() => {
+                  const vcsLayer = Layer.mergeAll(
+                    GitVcsDriver.layer,
+                    VcsDriverRegistry.layer.pipe(Layer.provide(VcsProjectConfig.layer)),
+                  );
+                  const bitbucketLayer = Option.isSome(secretStoreOption)
+                    ? BitbucketApi.layer.pipe(
+                        Layer.provide(vcsLayer),
+                        Layer.provide(Layer.succeed(ServerSecretStore, secretStoreOption.value)),
+                      )
+                    : BitbucketApi.layer.pipe(Layer.provide(vcsLayer));
+                  const discoveryLayer = SourceControlDiscoveryLayer.layer.pipe(
+                    Layer.provide(
+                      SourceControlProviderRegistry.layer.pipe(
+                        Layer.provide(
+                          Layer.mergeAll(
+                            AzureDevOpsCli.layer,
+                            bitbucketLayer,
+                            GitHubCli.layer,
+                            GitLabCli.layer,
+                          ),
+                        ),
+                        Layer.provideMerge(GitVcsDriver.layer),
+                        Layer.provide(
+                          VcsDriverRegistry.layer.pipe(Layer.provide(VcsProjectConfig.layer)),
                         ),
                       ),
-                      Layer.provideMerge(GitVcsDriver.layer),
-                      Layer.provide(
-                        VcsDriverRegistry.layer.pipe(Layer.provide(VcsProjectConfig.layer)),
-                      ),
                     ),
-                  ),
-                  Layer.provide(VcsProcess.layer),
-                  Layer.provide(Layer.succeed(ServerSettingsService, serverSettings)),
-                ),
+                    Layer.provide(VcsProcess.layer),
+                    Layer.provide(Layer.succeed(ServerSettingsService, serverSettings)),
+                  );
+                  return Layer.mergeAll(discoveryLayer, bitbucketLayer).pipe(
+                    Layer.provide(VcsProcess.layer),
+                  );
+                })(),
               ),
             ),
           ),

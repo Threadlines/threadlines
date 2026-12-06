@@ -514,3 +514,72 @@ it.effect("samples merged pull requests written by people, newest first", () =>
     ]);
   }),
 );
+
+it("populates multi-host GitHub accounts and env token source in discovery auth", () => {
+  const auth = GitHubSourceControlProvider.discovery.parseAuth({
+    exitCode: ChildProcessSpawner.ExitCode(0),
+    stdout: JSON.stringify({
+      hosts: {
+        "github.acme.internal": [
+          {
+            state: "success",
+            active: true,
+            host: "github.acme.internal",
+            login: "corp-user",
+            gitProtocol: "ssh",
+            tokenSource: "keyring",
+          },
+        ],
+        "github.com": [
+          {
+            state: "success",
+            active: true,
+            host: "github.com",
+            login: "cloud-user",
+            gitProtocol: "https",
+            tokenSource: "GH_TOKEN",
+          },
+        ],
+      },
+    }),
+    stderr: "",
+  });
+
+  assert.strictEqual(auth.status, "authenticated");
+  assert.deepStrictEqual(auth.accounts, [
+    {
+      host: "github.com",
+      account: Option.some("cloud-user"),
+      status: "authenticated",
+      active: true,
+      preferredProtocol: "https",
+      source: "env",
+      detail: Option.none(),
+    },
+    {
+      host: "github.acme.internal",
+      account: Option.some("corp-user"),
+      status: "authenticated",
+      active: true,
+      preferredProtocol: "ssh",
+      source: "cli",
+      detail: Option.none(),
+    },
+  ]);
+});
+
+it("reports unknown with a fixed diagnostic when GitHub auth status output is truncated", () => {
+  const auth = GitHubSourceControlProvider.discovery.parseAuth({
+    exitCode: ChildProcessSpawner.ExitCode(0),
+    stdout: `{"hosts":{"github.com":[{"login":"partial`,
+    stderr: "",
+    stdoutTruncated: true,
+  });
+
+  assert.strictEqual(auth.status, "unknown");
+  assert.strictEqual(
+    Option.getOrNull(auth.detail),
+    "GitHub CLI auth status output was too large to parse completely.",
+  );
+  assert.strictEqual(auth.accounts, undefined);
+});

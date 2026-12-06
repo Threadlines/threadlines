@@ -130,12 +130,31 @@ export const SourceControlProviderAuthStatus = Schema.Literals([
 ]);
 export type SourceControlProviderAuthStatus = typeof SourceControlProviderAuthStatus.Type;
 
+export const SourceControlProviderAuthSource = Schema.Literals(["cli", "saved", "env"]);
+export type SourceControlProviderAuthSource = typeof SourceControlProviderAuthSource.Type;
+
+export const BitbucketCredentialAuthType = Schema.Literals(["api-token", "access-token"]);
+export type BitbucketCredentialAuthType = typeof BitbucketCredentialAuthType.Type;
+
+export const SourceControlProviderAccount = Schema.Struct({
+  host: TrimmedNonEmptyString,
+  account: Schema.Option(TrimmedNonEmptyString),
+  status: SourceControlProviderAuthStatus,
+  active: Schema.optional(Schema.Boolean),
+  preferredProtocol: Schema.optional(SourceControlCloneProtocol),
+  source: Schema.optional(SourceControlProviderAuthSource),
+  authType: Schema.optional(BitbucketCredentialAuthType),
+  detail: Schema.Option(TrimmedNonEmptyString),
+});
+export type SourceControlProviderAccount = typeof SourceControlProviderAccount.Type;
+
 export const SourceControlProviderAuth = Schema.Struct({
   status: SourceControlProviderAuthStatus,
   account: Schema.Option(TrimmedNonEmptyString),
   host: Schema.Option(TrimmedNonEmptyString),
   detail: Schema.Option(TrimmedNonEmptyString),
   preferredProtocol: Schema.optional(SourceControlCloneProtocol),
+  accounts: Schema.optional(Schema.Array(SourceControlProviderAccount)),
 });
 export type SourceControlProviderAuth = typeof SourceControlProviderAuth.Type;
 
@@ -177,11 +196,61 @@ export const SOURCE_CONTROL_TOOL_PREFLIGHT_MESSAGE = "Checking availability befo
 
 export const GitHubAuthState = Schema.Struct({
   status: Schema.Literals(["idle", "running", "succeeded", "failed", "cancelled"]),
+  host: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
   verificationUrl: Schema.NullOr(Schema.String),
   userCode: Schema.NullOr(Schema.String),
   message: Schema.NullOr(Schema.String),
 });
 export type GitHubAuthState = typeof GitHubAuthState.Type;
+
+export const StartGitHubAuthInput = Schema.Struct({
+  host: Schema.optional(TrimmedNonEmptyString),
+});
+export type StartGitHubAuthInput = typeof StartGitHubAuthInput.Type;
+
+export const CancelGitHubAuthInput = Schema.Struct({
+  host: Schema.optional(TrimmedNonEmptyString),
+});
+export type CancelGitHubAuthInput = typeof CancelGitHubAuthInput.Type;
+
+export const SourceControlTokenAuthProvider = Schema.Literals(["github", "gitlab"]);
+export type SourceControlTokenAuthProvider = typeof SourceControlTokenAuthProvider.Type;
+
+export const SourceControlTokenSignInInput = Schema.Struct({
+  provider: SourceControlTokenAuthProvider,
+  host: Schema.optional(TrimmedNonEmptyString),
+  token: TrimmedNonEmptyString,
+});
+export type SourceControlTokenSignInInput = typeof SourceControlTokenSignInInput.Type;
+
+export const SourceControlHostSignOutInput = Schema.Struct({
+  provider: SourceControlTokenAuthProvider,
+  host: TrimmedNonEmptyString,
+  account: Schema.optional(TrimmedNonEmptyString),
+});
+export type SourceControlHostSignOutInput = typeof SourceControlHostSignOutInput.Type;
+
+export const SourceControlHostAuthResult = Schema.Struct({
+  provider: SourceControlTokenAuthProvider,
+  host: TrimmedNonEmptyString,
+  account: Schema.NullOr(TrimmedNonEmptyString),
+  message: TrimmedNonEmptyString,
+});
+export type SourceControlHostAuthResult = typeof SourceControlHostAuthResult.Type;
+
+export const BitbucketCredentialsSaveInput = Schema.Union([
+  Schema.Struct({
+    authType: Schema.Literal("api-token"),
+    email: TrimmedNonEmptyString,
+    apiToken: TrimmedNonEmptyString,
+  }),
+  Schema.Struct({
+    authType: Schema.Literal("access-token"),
+    accessToken: TrimmedNonEmptyString,
+    repository: Schema.optional(TrimmedNonEmptyString),
+  }),
+]);
+export type BitbucketCredentialsSaveInput = typeof BitbucketCredentialsSaveInput.Type;
 
 export const SourceControlSetupState = Schema.Struct({
   tools: Schema.Array(SourceControlToolMaintenanceState),

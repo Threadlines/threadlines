@@ -1,8 +1,9 @@
 import { ChevronRightIcon, GitPullRequestIcon, RefreshCwIcon } from "lucide-react";
+import { useQueryClient } from "@tanstack/react-query";
 import { useLocation } from "@tanstack/react-router";
 import * as Duration from "effect/Duration";
 import * as Option from "effect/Option";
-import { Fragment, type ReactNode, useState } from "react";
+import { Fragment, type ReactNode, useEffect, useState } from "react";
 import {
   PULL_REQUEST_AUTO_FIX_DEFAULT_LABELS,
   SOURCE_CONTROL_DEFAULT_BRANCH_PUSH_POLICY_LABELS,
@@ -31,6 +32,7 @@ import {
   type SourceControlDefaultCommitAction,
   type SourceControlProviderKind,
   type SourceControlDiscoveryResult,
+  type SourceControlProviderAccount,
   type SourceControlProviderAuth,
   type SourceControlProviderDiscoveryItem,
   type VcsDriverKind,
@@ -58,8 +60,12 @@ import { canRunOnComputer } from "../../newThreadDefaults";
 import { deriveDisplayProviderInstanceEntries } from "../../providerInstances";
 import { applySettingsUpdated, useServerProviders } from "../../rpc/serverState";
 import { cn } from "../../lib/utils";
+import { evictPullRequestQueriesForEnvironment } from "../../lib/pullRequestsReactQuery";
 import {
+  clearBitbucketCredentials,
   refreshSourceControlDiscovery,
+  signOutSourceControlHost,
+  subscribeSourceControlAuthChanges,
   useSourceControlDiscovery,
   useSourceControlSetup,
 } from "../../lib/sourceControlDiscoveryState";
@@ -115,6 +121,11 @@ import {
 } from "./settingsPlaceAvailability";
 import { CompactVersionAdvisory, SourceControlToolProgress } from "./CompactVersionAdvisory";
 import { GitHubSignInAction, GitHubSignInStatus } from "./GitHubSignInAction";
+import {
+  BitbucketCredentialsDialog,
+  GitHubHostAuthDialog,
+  GitLabHostAuthDialog,
+} from "./SourceControlHostAuthDialogs";
 
 const EMPTY_DISCOVERY_RESULT: SourceControlDiscoveryResult = {
   versionControlSystems: [],
@@ -209,6 +220,7 @@ function isProviderDiscoveryItem(
 function isPrimarySourceControlProvider(item: SourceControlProviderDiscoveryItem): boolean {
   if (item.kind === "github") return true;
   if (item.auth.status === "authenticated") return true;
+  if (item.auth.accounts?.some((entry) => entry.source === "saved")) return true;
   return (
     item.executable !== undefined && (item.status === "available" || Option.isSome(item.version))
   );
@@ -233,6 +245,7 @@ function itemStatusDot(item: VcsDiscoveryItem | SourceControlProviderDiscoveryIt
 
 function itemStatusLabel(
   item: VcsDiscoveryItem | SourceControlProviderDiscoveryItem,
+  hostAuthSupported: boolean,
 ): { readonly label: string; readonly tone: "muted" | "warning" } | null {
   if (isProviderDiscoveryItem(item)) {
     if (item.status !== "available") {
@@ -240,11 +253,19 @@ function itemStatusLabel(
         ? { label: "Setup required", tone: "warning" }
         : { label: "Not installed", tone: "muted" };
     }
+    const isBitbucketEnvManaged =
+      item.kind === "bitbucket" &&
+      Boolean(item.auth.accounts?.some((entry) => entry.source === "env"));
+    const hasInlineHostAuthAction =
+      hostAuthSupported &&
+      (item.kind === "github" ||
+        item.kind === "gitlab" ||
+        (item.kind === "bitbucket" && !isBitbucketEnvManaged));
     if (item.auth.status === "authenticated") {
-      return { label: "Ready", tone: "muted" };
+      return hasInlineHostAuthAction ? null : { label: "Ready", tone: "muted" };
     }
-    if (item.kind === "github") {
-      // GitHub renders its own inline Sign in action button when unauthenticated.
+    if (item.kind === "github" || hasInlineHostAuthAction) {
+      // Providers with an inline sign-in or configure action omit the trailing status text.
       return null;
     }
     if (item.auth.status === "unauthenticated") {
@@ -289,16 +310,45 @@ function itemSummary({
   item,
   auth,
   authAccount,
+  hostAuthSupported,
 }: {
   readonly item: VcsDiscoveryItem | SourceControlProviderDiscoveryItem;
   readonly auth: SourceControlProviderAuth | null;
   readonly authAccount: string | null;
+  readonly hostAuthSupported: boolean;
 }) {
   if (item.status !== "available") {
     return <span>Not available on this server: {item.installHint}</span>;
   }
 
   if (auth) {
+    const accounts = auth.accounts ?? [];
+    if (accounts.length > 0) {
+      if (item.kind === "bitbucket" && accounts.some((entry) => entry.source === "env")) {
+        return <span>Managed by server environment variables.</span>;
+      }
+      if (item.kind === "bitbucket") {
+        return auth.status === "authenticated" ? (
+          <span>Credentials saved on this server.</span>
+        ) : (
+          <span>Saved Bitbucket credentials need attention.</span>
+        );
+      }
+      const authenticatedCount = accounts.filter(
+        (entry) => entry.status === "authenticated",
+      ).length;
+      if (authenticatedCount > 0) {
+        return (
+          <span>
+            {authenticatedCount === 1
+              ? "Signed in on 1 host."
+              : `Signed in on ${authenticatedCount} hosts.`}
+          </span>
+        );
+      }
+      return <span>Configured hosts need sign-in.</span>;
+    }
+
     if (auth.status === "authenticated") {
       return (
         <>
@@ -314,12 +364,28 @@ function itemSummary({
     }
 
     if (!item.executable) {
+      if (item.kind === "bitbucket" && hostAuthSupported) {
+        return (
+          <span>
+            Configure Bitbucket Cloud with an Atlassian API token or access token to use pull
+            requests.
+          </span>
+        );
+      }
       return <span>{item.installHint}</span>;
     }
 
     if (auth.status === "unauthenticated") {
       if (item.kind === "github")
         return <span>Sign in to browse your repositories and use pull requests.</span>;
+      if (item.kind === "gitlab" && hostAuthSupported) {
+        return (
+          <span>
+            Sign in with a GitLab personal access token to browse repositories and use merge
+            requests.
+          </span>
+        );
+      }
       return (
         <span>
           {item.label} is not authenticated on this server. Sign in or configure credentials using
@@ -338,22 +404,216 @@ function itemSummary({
   return <span>Ready for local repositories and worktrees.</span>;
 }
 
+function ProviderAccountList({
+  provider,
+  accounts,
+  hostAuthSupported,
+  busyKey,
+  onSignOut,
+  onDisconnectBitbucket,
+}: {
+  readonly provider: SourceControlProviderKind;
+  readonly accounts: ReadonlyArray<SourceControlProviderAccount>;
+  readonly hostAuthSupported: boolean;
+  readonly busyKey: string | null;
+  readonly onSignOut: (entry: SourceControlProviderAccount) => void;
+  readonly onDisconnectBitbucket: () => void;
+}) {
+  if (accounts.length === 0) return null;
+
+  return (
+    <ul className="mt-2 space-y-1.5 pl-7" aria-label="Configured hosts">
+      {accounts.map((entry) => {
+        const account = optionLabel(entry.account);
+        const detail = optionLabel(entry.detail);
+        const entryKey = `${entry.host}:${account ?? ""}`;
+        const isBusy = busyKey === entryKey || busyKey === "bitbucket";
+        const canSignOutCli =
+          hostAuthSupported &&
+          (provider === "github" || provider === "gitlab") &&
+          entry.source !== "env";
+        const canDisconnectBitbucket =
+          hostAuthSupported && provider === "bitbucket" && entry.source === "saved";
+
+        return (
+          <li
+            key={entryKey}
+            className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-xs"
+          >
+            <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
+              <span
+                className={cn(
+                  "size-1.5 shrink-0 rounded-full",
+                  entry.status === "authenticated" ? "bg-success" : "bg-warning",
+                )}
+                aria-hidden
+              />
+              <span className="truncate font-mono text-[12px] text-foreground">{entry.host}</span>
+              {account ? (
+                <RedactedAccount account={account} />
+              ) : entry.authType === "access-token" ? (
+                <span className="text-muted-foreground">Access token</span>
+              ) : null}
+              {entry.authType === "api-token" ? (
+                <span className="text-muted-foreground">API token</span>
+              ) : entry.authType === "access-token" && account ? (
+                <span className="text-muted-foreground">Access token</span>
+              ) : null}
+              {entry.source === "env" ? (
+                <span className="text-muted-foreground">Environment</span>
+              ) : null}
+              {entry.status !== "authenticated" && detail ? (
+                <span className="text-warning-foreground">{detail}</span>
+              ) : null}
+            </div>
+            {canSignOutCli ? (
+              <Button
+                type="button"
+                size="xs"
+                variant="ghost"
+                className="h-6 px-2 text-xs text-muted-foreground hover:text-foreground"
+                disabled={busyKey !== null}
+                aria-label={
+                  account ? `Sign out ${account} from ${entry.host}` : `Sign out of ${entry.host}`
+                }
+                onClick={() => onSignOut(entry)}
+              >
+                {isBusy ? "Signing out…" : "Sign out"}
+              </Button>
+            ) : canDisconnectBitbucket ? (
+              <Button
+                type="button"
+                size="xs"
+                variant="ghost"
+                className="h-6 px-2 text-xs text-muted-foreground hover:text-foreground"
+                disabled={busyKey !== null}
+                aria-label="Disconnect Bitbucket"
+                onClick={onDisconnectBitbucket}
+              >
+                {isBusy ? "Disconnecting…" : "Disconnect"}
+              </Button>
+            ) : null}
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
 function DiscoveryItemRow({
   item,
   environmentId,
+  hostAuthSupported,
 }: {
   readonly item: VcsDiscoveryItem | SourceControlProviderDiscoveryItem;
   readonly environmentId?: EnvironmentId | null;
+  readonly hostAuthSupported: boolean;
 }) {
+  const { githubAuth } = useSourceControlSetup({ environmentId });
+  const [githubDialogOpen, setGitHubDialogOpen] = useState(false);
+  const [gitlabDialogOpen, setGitLabDialogOpen] = useState(false);
+  const [bitbucketDialogOpen, setBitbucketDialogOpen] = useState(false);
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+
   const version = optionLabel(item.version);
   const auth = isProviderDiscoveryItem(item) ? item.auth : null;
   const authAccount = auth ? optionLabel(auth.account) : null;
-  const statusLabel = itemStatusLabel(item);
+  const accounts = auth?.accounts ?? [];
+  const statusLabel = itemStatusLabel(item, hostAuthSupported);
+  const githubBrowserRunning =
+    isProviderDiscoveryItem(item) &&
+    item.kind === "github" &&
+    item.status === "available" &&
+    githubAuth.status === "running";
   const showGitHubSignInAction =
     isProviderDiscoveryItem(item) &&
     item.kind === "github" &&
     item.status === "available" &&
-    item.auth.status !== "authenticated";
+    (item.auth.status !== "authenticated" || (githubBrowserRunning && hostAuthSupported));
+  const showGitHubHostButton =
+    hostAuthSupported &&
+    isProviderDiscoveryItem(item) &&
+    item.kind === "github" &&
+    item.status === "available" &&
+    !githubBrowserRunning;
+  const showGitLabAuthButton =
+    hostAuthSupported &&
+    isProviderDiscoveryItem(item) &&
+    item.kind === "gitlab" &&
+    item.status === "available";
+  const isBitbucketEnvManaged =
+    isProviderDiscoveryItem(item) &&
+    item.kind === "bitbucket" &&
+    accounts.some((entry) => entry.source === "env");
+  const isBitbucketSaved =
+    isProviderDiscoveryItem(item) &&
+    item.kind === "bitbucket" &&
+    accounts.some((entry) => entry.source === "saved");
+  const showBitbucketConfigButton =
+    hostAuthSupported &&
+    isProviderDiscoveryItem(item) &&
+    item.kind === "bitbucket" &&
+    item.status === "available" &&
+    !isBitbucketEnvManaged;
+
+  const hasGitHubCloudSignedIn =
+    isProviderDiscoveryItem(item) &&
+    item.kind === "github" &&
+    (accounts.some((entry) => entry.host === "github.com" && entry.status === "authenticated") ||
+      (accounts.length === 0 &&
+        item.auth.status === "authenticated" &&
+        optionLabel(item.auth.host) === "github.com"));
+
+  const hasGitLabCloudSignedIn =
+    isProviderDiscoveryItem(item) &&
+    item.kind === "gitlab" &&
+    (accounts.some((entry) => entry.host === "gitlab.com" && entry.status === "authenticated") ||
+      (accounts.length === 0 &&
+        item.auth.status === "authenticated" &&
+        optionLabel(item.auth.host) === "gitlab.com"));
+
+  const handleSignOut = (entry: SourceControlProviderAccount) => {
+    if (!isProviderDiscoveryItem(item) || (item.kind !== "github" && item.kind !== "gitlab")) {
+      return;
+    }
+    const account = optionLabel(entry.account);
+    const entryKey = `${entry.host}:${account ?? ""}`;
+    setBusyKey(entryKey);
+    setActionError(null);
+    void signOutSourceControlHost({
+      environmentId,
+      provider: item.kind,
+      host: entry.host,
+      ...(item.kind === "github" && account ? { account } : {}),
+    })
+      .catch((cause: unknown) => {
+        setActionError(
+          cause instanceof Error ? cause.message : `Could not sign out of ${entry.host}.`,
+        );
+      })
+      .finally(() => setBusyKey(null));
+  };
+
+  const handleDisconnectBitbucket = () => {
+    setBusyKey("bitbucket");
+    setActionError(null);
+    void clearBitbucketCredentials({ environmentId })
+      .catch((cause: unknown) => {
+        setActionError(
+          cause instanceof Error ? cause.message : "Could not disconnect Bitbucket credentials.",
+        );
+      })
+      .finally(() => setBusyKey(null));
+  };
+
+  const savedBitbucketEntry = accounts.find((entry) => entry.source === "saved");
+  const initialBitbucketAuthType = savedBitbucketEntry?.authType ?? "api-token";
+  const initialBitbucketEmail =
+    initialBitbucketAuthType === "api-token"
+      ? (optionLabel(savedBitbucketEntry?.account ?? Option.none()) ?? "")
+      : "";
+
   return (
     <div className={SETTINGS_GROUP_ROW_CLASS}>
       <div className="px-3.5 py-2.5">
@@ -386,12 +646,12 @@ function DiscoveryItemRow({
               ) : null}
             </div>
             <p className="flex min-w-0 flex-wrap items-center gap-x-1 text-[12.5px] text-muted-foreground">
-              {itemSummary({ item, auth, authAccount })}
+              {itemSummary({ item, auth, authAccount, hostAuthSupported })}
             </p>
           </div>
           <div
             className={cn(
-              "flex shrink-0 items-center gap-2",
+              "flex shrink-0 flex-wrap items-center gap-2",
               showGitHubSignInAction
                 ? "w-full sm:w-auto sm:justify-end"
                 : "justify-end pt-0.5 sm:pt-0",
@@ -403,7 +663,65 @@ function DiscoveryItemRow({
               <GitHubSignInStatus environmentId={environmentId} />
             ) : null}
             {showGitHubSignInAction ? (
-              <GitHubSignInAction key={environmentId ?? "primary"} environmentId={environmentId} />
+              <GitHubSignInAction
+                key={environmentId ?? "primary"}
+                environmentId={environmentId}
+                host={
+                  githubBrowserRunning && hostAuthSupported
+                    ? (githubAuth.host ?? undefined)
+                    : undefined
+                }
+              />
+            ) : null}
+            {showGitHubHostButton ? (
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                aria-label={
+                  item.auth.status === "authenticated"
+                    ? "Add GitHub host"
+                    : "Sign in to GitHub Enterprise or with a token"
+                }
+                onClick={() => {
+                  setActionError(null);
+                  setGitHubDialogOpen(true);
+                }}
+              >
+                {item.auth.status === "authenticated" ? "Add host" : "Other host"}
+              </Button>
+            ) : null}
+            {showGitLabAuthButton ? (
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                aria-label={
+                  item.auth.status === "authenticated" ? "Add GitLab host" : "Sign in to GitLab"
+                }
+                onClick={() => {
+                  setActionError(null);
+                  setGitLabDialogOpen(true);
+                }}
+              >
+                {item.auth.status === "authenticated" ? "Add host" : "Sign in"}
+              </Button>
+            ) : null}
+            {showBitbucketConfigButton ? (
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                aria-label={
+                  isBitbucketSaved ? "Update Bitbucket credentials" : "Configure Bitbucket"
+                }
+                onClick={() => {
+                  setActionError(null);
+                  setBitbucketDialogOpen(true);
+                }}
+              >
+                {isBitbucketSaved ? "Update" : "Configure"}
+              </Button>
             ) : null}
             {statusLabel ? (
               <span
@@ -419,7 +737,50 @@ function DiscoveryItemRow({
             ) : null}
           </div>
         </div>
+        {isProviderDiscoveryItem(item) && accounts.length > 0 ? (
+          <ProviderAccountList
+            provider={item.kind}
+            accounts={accounts}
+            hostAuthSupported={hostAuthSupported}
+            busyKey={busyKey}
+            onSignOut={handleSignOut}
+            onDisconnectBitbucket={handleDisconnectBitbucket}
+          />
+        ) : null}
+        {actionError ? (
+          <p role="alert" className="mt-1.5 pl-7 text-xs text-destructive-foreground">
+            {actionError}
+          </p>
+        ) : null}
       </div>
+      {isProviderDiscoveryItem(item) && item.kind === "github" && hostAuthSupported ? (
+        <GitHubHostAuthDialog
+          open={githubDialogOpen}
+          onOpenChange={setGitHubDialogOpen}
+          environmentId={environmentId}
+          defaultHost={hasGitHubCloudSignedIn ? "" : "github.com"}
+          isAddingHost={item.auth.status === "authenticated"}
+        />
+      ) : null}
+      {isProviderDiscoveryItem(item) && item.kind === "gitlab" && hostAuthSupported ? (
+        <GitLabHostAuthDialog
+          open={gitlabDialogOpen}
+          onOpenChange={setGitLabDialogOpen}
+          environmentId={environmentId}
+          defaultHost={hasGitLabCloudSignedIn ? "" : "gitlab.com"}
+          isAddingHost={item.auth.status === "authenticated"}
+        />
+      ) : null}
+      {isProviderDiscoveryItem(item) && item.kind === "bitbucket" && hostAuthSupported ? (
+        <BitbucketCredentialsDialog
+          open={bitbucketDialogOpen}
+          onOpenChange={setBitbucketDialogOpen}
+          environmentId={environmentId}
+          initialAuthType={initialBitbucketAuthType}
+          initialEmail={initialBitbucketEmail}
+          isUpdating={isBitbucketSaved}
+        />
+      ) : null}
     </div>
   );
 }
@@ -1673,7 +2034,17 @@ export function SourceControlSettingsPanel({ surface }: { readonly surface?: Set
   const inheritedSurface = useSettingsSurface();
   const effectiveSurface = surface ?? inheritedSurface;
   const computerNote = effectiveSurface === "phone" ? PAIRED_COMPUTER_NOTE : undefined;
+  const queryClient = useQueryClient();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const primaryEnvironment = usePrimaryEnvironmentDescriptor();
+  const hostAuthSupported = primaryEnvironment?.capabilities.sourceControlHostAuth === true;
+  useEffect(
+    () =>
+      subscribeSourceControlAuthChanges((changedEnvironmentId) => {
+        evictPullRequestQueriesForEnvironment(queryClient, changedEnvironmentId);
+      }),
+    [queryClient],
+  );
   useSourceControlSetup({ environmentId: primaryEnvironmentId });
   const discovery = useSourceControlDiscovery({ environmentId: primaryEnvironmentId });
   const [showOtherProviders, setShowOtherProviders] = useState(false);
@@ -1750,7 +2121,11 @@ export function SourceControlSettingsPanel({ surface }: { readonly surface?: Set
             >
               {implementedVcs.map((item) => (
                 <Fragment key={`vcs:${item.kind}`}>
-                  <DiscoveryItemRow item={item} environmentId={primaryEnvironmentId} />
+                  <DiscoveryItemRow
+                    item={item}
+                    environmentId={primaryEnvironmentId}
+                    hostAuthSupported={hostAuthSupported}
+                  />
                 </Fragment>
               ))}
               <GitDetailsDisclosure gitDetails={gitDiscoveryItem?.gitDetails} />
@@ -1768,6 +2143,7 @@ export function SourceControlSettingsPanel({ surface }: { readonly surface?: Set
                     key={`provider:${item.kind}`}
                     item={item}
                     environmentId={primaryEnvironmentId}
+                    hostAuthSupported={hostAuthSupported}
                   />
                 ))}
                 {collapsedProviders.length > 0 ? (
@@ -1804,6 +2180,7 @@ export function SourceControlSettingsPanel({ surface }: { readonly surface?: Set
                             key={`provider:${item.kind}`}
                             item={item}
                             environmentId={primaryEnvironmentId}
+                            hostAuthSupported={hostAuthSupported}
                           />
                         ))
                       : null}

@@ -1,5 +1,6 @@
 import type {
   SourceControlCloneProtocol,
+  SourceControlProviderAccount,
   SourceControlProviderAuth,
   SourceControlProviderDiscoveryItem,
   SourceControlProviderInfo,
@@ -16,6 +17,8 @@ export interface SourceControlAuthProbeInput {
   readonly stdout: string;
   readonly stderr: string;
   readonly exitCode: VcsProcess.VcsProcessOutput["exitCode"];
+  readonly stdoutTruncated?: boolean;
+  readonly stderrTruncated?: boolean;
 }
 
 export interface SourceControlUnknownRemoteRefinementInput {
@@ -124,6 +127,7 @@ export function providerAuth(input: {
   readonly host?: string | undefined;
   readonly detail?: string | undefined;
   readonly preferredProtocol?: SourceControlCloneProtocol | undefined;
+  readonly accounts?: ReadonlyArray<SourceControlProviderAccount> | undefined;
 }): SourceControlProviderAuth {
   return {
     status: input.status,
@@ -133,6 +137,7 @@ export function providerAuth(input: {
     ...(input.preferredProtocol !== undefined
       ? { preferredProtocol: input.preferredProtocol }
       : {}),
+    ...(input.accounts !== undefined ? { accounts: input.accounts } : {}),
   };
 }
 
@@ -365,8 +370,8 @@ export function probeSourceControlProvider(input: {
           ...(spec.env !== undefined ? { env: spec.env } : {}),
           allowNonZeroExit: true,
           timeoutMs: 5_000,
-          maxOutputBytes: 8_000,
-          appendTruncationMarker: true,
+          maxOutputBytes: 131_072,
+          appendTruncationMarker: false,
         })
         .pipe(
           Effect.map(
@@ -409,8 +414,8 @@ export const refineUnknownRemoteProvider = Effect.fn("refineUnknownRemoteProvide
           ...(spec.env !== undefined ? { env: spec.env } : {}),
           allowNonZeroExit: true,
           timeoutMs: 5_000,
-          maxOutputBytes: 8_000,
-          appendTruncationMarker: true,
+          maxOutputBytes: 131_072,
+          appendTruncationMarker: false,
         })
         .pipe(
           Effect.map((auth) =>

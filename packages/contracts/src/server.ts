@@ -995,6 +995,13 @@ export const ServerConfig = Schema.Struct({
   availableEditors: Schema.Array(EditorId),
   observability: ServerObservability,
   settings: ServerSettings,
+  /**
+   * Monotonic counter bumped whenever source control host credentials change on
+   * this server. Delivered through config snapshots so every connected client
+   * drops cached pull request data and re-probes host auth without breaking
+   * older clients.
+   */
+  sourceControlAuthRevision: Schema.optionalKey(NonNegativeInt),
 });
 export type ServerConfig = typeof ServerConfig.Type;
 

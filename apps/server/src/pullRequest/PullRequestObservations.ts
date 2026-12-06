@@ -190,6 +190,11 @@ export interface PullRequestObservationsShape {
     readonly branch: string | null;
     readonly urls: ReadonlyArray<string>;
   }) => Effect.Effect<ReadonlyArray<PullRequestObservation>>;
+  /**
+   * Drop all retained records and advance the generation so reads already in
+   * flight under a previous host account cannot repopulate observations.
+   */
+  readonly clear?: Effect.Effect<void>;
 }
 
 export class PullRequestObservations extends Context.Service<
@@ -198,16 +203,24 @@ export class PullRequestObservations extends Context.Service<
 >()("threadlines/pullRequest/PullRequestObservations") {}
 
 interface State {
+  readonly generation: number;
   readonly sequence: number;
   readonly records: ReadonlyMap<string, StoredPullRequestRecord>;
 }
 
 export const make = Effect.gen(function* () {
   const pubsub = yield* PubSub.unbounded<PullRequestObservation>();
-  const state = yield* Ref.make<State>({ sequence: 0, records: new Map() });
+  const state = yield* Ref.make<State>({ generation: 0, sequence: 0, records: new Map() });
 
-  const record = (reads: ReadonlyArray<PullRequestRead>, readAtMs: number) =>
+  const record = (
+    reads: ReadonlyArray<PullRequestRead>,
+    readAtMs: number,
+    expectedGeneration: number,
+  ) =>
     Ref.modify(state, (current): [ReadonlyArray<PullRequestObservation>, State] => {
+      if (current.generation !== expectedGeneration) {
+        return [[], current];
+      }
       const records = new Map(current.records);
       let sequence = current.sequence;
       const changed: PullRequestObservation[] = [];
@@ -230,20 +243,34 @@ export const make = Effect.gen(function* () {
         if (oldest === undefined) break;
         records.delete(oldest);
       }
-      return [changed, { sequence, records }];
-    }).pipe(Effect.flatMap((changed) => PubSub.publishAll(pubsub, changed)));
+      return [changed, { generation: current.generation, sequence, records }];
+    }).pipe(
+      Effect.flatMap((changed) =>
+        changed.length > 0 ? PubSub.publishAll(pubsub, changed) : Effect.void,
+      ),
+    );
 
   const observe: PullRequestObservationsShape["observe"] = (read, toReads) =>
     Effect.gen(function* () {
+      const startGeneration = (yield* Ref.get(state)).generation;
       const startedAtMs = yield* Clock.currentTimeMillis;
       const result = yield* read;
-      yield* Effect.suspend(() => record(toReads(result), startedAtMs)).pipe(
+      yield* Effect.suspend(() => record(toReads(result), startedAtMs, startGeneration)).pipe(
         Effect.catchCause((cause) =>
           Effect.logWarning("pull request observation failed", { cause: String(cause) }),
         ),
       );
       return { result, observedAt: new Date(startedAtMs).toISOString() };
     });
+
+  const clear: NonNullable<PullRequestObservationsShape["clear"]> = Ref.update(
+    state,
+    (current) => ({
+      generation: current.generation + 1,
+      sequence: current.sequence,
+      records: new Map(),
+    }),
+  );
 
   // Subscribed before the snapshot is read, so nothing recorded in between is lost.
   const stream = Stream.unwrap(
@@ -281,7 +308,7 @@ export const make = Effect.gen(function* () {
       }),
     );
 
-  return { observe, stream, known } satisfies PullRequestObservationsShape;
+  return { observe, stream, known, clear } satisfies PullRequestObservationsShape;
 });
 
 export const layer = Layer.effect(PullRequestObservations, make);

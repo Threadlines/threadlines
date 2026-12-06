@@ -179,3 +179,17 @@ export function useAllPullRequestRecords(): (
     return (environmentId) => lookups.get(environmentId) ?? noRecords;
   }, [byEnvironmentId]);
 }
+
+/** Drop observed pull request records after a host account sign-in or sign-out. */
+export function clearPullRequestRecordsForEnvironment(
+  environmentId: EnvironmentId | null | undefined,
+): void {
+  if (!environmentId) {
+    usePullRequestRecordsStore.setState({ byEnvironmentId: {} });
+    return;
+  }
+  const { byEnvironmentId } = usePullRequestRecordsStore.getState();
+  if (!(environmentId in byEnvironmentId)) return;
+  const { [environmentId]: _removed, ...rest } = byEnvironmentId;
+  usePullRequestRecordsStore.setState({ byEnvironmentId: rest });
+}

@@ -8,6 +8,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import { TestClock } from "effect/testing";
+import { ChildProcessSpawner } from "effect/process";
 
 import * as ProcessRunner from "../../processRunner.ts";
 import { RepositoryIdentityResolver } from "../Services/RepositoryIdentityResolver.ts";
@@ -525,4 +526,85 @@ it.layer(NodeServices.layer)("RepositoryIdentityResolverLive", (it) => {
       ),
     );
   });
+
+  it.effect(
+    "re-probes authenticated hosts immediately after invalidateAuthCache without waiting for TTL",
+    () => {
+      let signedIn = false;
+      const customRunner = Layer.succeed(ProcessRunner.ProcessRunner, {
+        run: (input) => {
+          if (input.command === "git" && input.args.includes("--show-toplevel")) {
+            return Effect.succeed({
+              stdout: `${input.cwd}\n`,
+              stderr: "",
+              code: ChildProcessSpawner.ExitCode(0),
+              timedOut: false,
+              stdoutTruncated: false,
+              stderrTruncated: false,
+            });
+          }
+          if (input.command === "git" && input.args.includes("remote")) {
+            return Effect.succeed({
+              stdout: "origin\thttps://code.corp.internal/acme/app.git (fetch)\n",
+              stderr: "",
+              code: ChildProcessSpawner.ExitCode(0),
+              timedOut: false,
+              stdoutTruncated: false,
+              stderrTruncated: false,
+            });
+          }
+          if (input.command === "gh") {
+            return Effect.succeed({
+              stdout: signedIn
+                ? JSON.stringify({
+                    hosts: {
+                      "code.corp.internal": [
+                        {
+                          state: "success",
+                          active: true,
+                          host: "code.corp.internal",
+                          login: "corp-dev",
+                        },
+                      ],
+                    },
+                  })
+                : JSON.stringify({ hosts: {} }),
+              stderr: "",
+              code: ChildProcessSpawner.ExitCode(0),
+              timedOut: false,
+              stdoutTruncated: false,
+              stderrTruncated: false,
+            });
+          }
+          return Effect.succeed({
+            stdout: "",
+            stderr: "",
+            code: ChildProcessSpawner.ExitCode(1),
+            timedOut: false,
+            stdoutTruncated: false,
+            stderrTruncated: false,
+          });
+        },
+      });
+      const resolverLayer = Layer.effect(
+        RepositoryIdentityResolver,
+        makeRepositoryIdentityResolver({ positiveCacheTtl: Duration.minutes(10) }),
+      ).pipe(Layer.provide(customRunner));
+
+      return Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const cwd = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-repository-identity-auth-invalidate-",
+        });
+        yield* fileSystem.makeDirectory(`${cwd}/.git`, { recursive: true });
+
+        const resolver = yield* RepositoryIdentityResolver;
+        expect((yield* resolver.resolve(cwd))?.provider).toBe("unknown");
+
+        signedIn = true;
+        yield* resolver.invalidateAuthCache!;
+        expect((yield* resolver.resolve(cwd))?.provider).toBe("github");
+      }).pipe(Effect.provide(resolverLayer));
+    },
+  );
 });

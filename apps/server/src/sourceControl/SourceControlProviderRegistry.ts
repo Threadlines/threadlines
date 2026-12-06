@@ -53,6 +53,7 @@ export interface SourceControlProviderRegistryShape {
     readonly cwd: string;
     readonly context: SourceControlProvider.SourceControlProviderContext;
   }) => Effect.Effect<SourceControlProvider.SourceControlProviderContext>;
+  readonly invalidateCache?: Effect.Effect<void>;
   readonly discover: Effect.Effect<ReadonlyArray<SourceControlProviderDiscoveryItem>>;
 }
 
@@ -248,6 +249,7 @@ export const makeWithProviders = Effect.fn("makeSourceControlProviderRegistryWit
       resolveHandle,
       resolve: (input) => resolveHandle(input).pipe(Effect.map((handle) => handle.provider)),
       refineContext,
+      invalidateCache: Cache.invalidateAll(providerContextCache),
       discover: Effect.all(
         discoverySpecs.map((spec) =>
           SourceControlProviderDiscovery.probeSourceControlProvider({

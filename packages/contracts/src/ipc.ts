@@ -331,6 +331,13 @@ import type {
   SourceControlToolUpdateResult,
   SourceControlSetupState,
   GitHubAuthState,
+  StartGitHubAuthInput,
+  CancelGitHubAuthInput,
+  SourceControlTokenSignInInput,
+  SourceControlHostSignOutInput,
+  SourceControlHostAuthResult,
+  BitbucketCredentialsSaveInput,
+  SourceControlProviderAuth,
 } from "./sourceControl.ts";
 import type {
   ReportProblemAccount,
@@ -1889,8 +1896,18 @@ export interface LocalApi {
     updateSettings: (patch: ServerSettingsPatch) => Promise<ServerSettings>;
     discoverSourceControl: () => Promise<SourceControlDiscoveryResult>;
     getSourceControlSetup: () => Promise<SourceControlSetupState>;
-    startGitHubAuth: () => Promise<GitHubAuthState>;
-    cancelGitHubAuth: () => Promise<void>;
+    startGitHubAuth: (input?: StartGitHubAuthInput) => Promise<GitHubAuthState>;
+    cancelGitHubAuth: (input?: CancelGitHubAuthInput) => Promise<void>;
+    signInSourceControlToken: (
+      input: SourceControlTokenSignInInput,
+    ) => Promise<SourceControlHostAuthResult>;
+    signOutSourceControlHost: (
+      input: SourceControlHostSignOutInput,
+    ) => Promise<SourceControlHostAuthResult>;
+    saveBitbucketCredentials: (
+      input: BitbucketCredentialsSaveInput,
+    ) => Promise<SourceControlProviderAuth>;
+    clearBitbucketCredentials: () => Promise<SourceControlProviderAuth>;
     /** Who "Report a problem" would post as. */
     getReportProblemAccount: () => Promise<ReportProblemAccount>;
     /** Posts a bug report to GitHub from this computer's GitHub account. */

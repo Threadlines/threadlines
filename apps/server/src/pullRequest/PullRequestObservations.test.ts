@@ -1,5 +1,6 @@
 import type { PullRequestObservation } from "@threadlines/contracts";
 import { assert, describe, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Stream from "effect/Stream";
@@ -247,6 +248,69 @@ describe("PullRequestObservations", () => {
             { repo: "orgA/proj1/tools", state: "merged" },
             { repo: "orgB/proj2/tools", state: "open" },
           ],
+        );
+      }),
+  );
+
+  it.effect(
+    "clears stored observations and discards in-flight reads started before an auth change",
+    () =>
+      Effect.gen(function* () {
+        const observations = yield* make;
+        const inFlightStarted = yield* Deferred.make<void>();
+        const releaseInFlight = yield* Deferred.make<void>();
+
+        yield* observations.observe(Effect.void, () => [read({ title: "Before clear" })]);
+
+        const inFlightFiber = yield* observations
+          .observe(
+            Effect.gen(function* () {
+              yield* Deferred.succeed(inFlightStarted, undefined);
+              yield* Deferred.await(releaseInFlight);
+            }),
+            () => [
+              read({
+                number: 99,
+                title: "Stale in-flight PR",
+                url: "https://github.com/owner/repo/pull/99",
+              }),
+            ],
+          )
+          .pipe(Effect.forkChild);
+
+        yield* Deferred.await(inFlightStarted);
+        yield* observations.clear!;
+
+        // A subscriber connecting after clear gets no stale snapshot, and late in-flight reads are ignored.
+        const receivedFiber = yield* observations.stream.pipe(
+          Stream.take(1),
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+        yield* Effect.yieldNow;
+
+        yield* Deferred.succeed(releaseInFlight, undefined);
+        yield* Fiber.join(inFlightFiber);
+
+        const knownAfterClear = yield* observations.known({
+          repositoryKey: "github.com/owner/repo",
+          branch: "fix-it",
+          urls: ["https://github.com/owner/repo/pull/42", "https://github.com/owner/repo/pull/99"],
+        });
+        assert.deepStrictEqual(knownAfterClear, []);
+
+        // New observations after clear still flow to both known() and subscribers.
+        yield* observations.observe(Effect.void, () => [
+          read({
+            number: 100,
+            title: "New account PR",
+            url: "https://github.com/owner/repo/pull/100",
+          }),
+        ]);
+        const streamed = Array.from(yield* Fiber.join(receivedFiber));
+        assert.deepStrictEqual(
+          streamed.map((entry) => ({ number: entry.number, title: entry.title })),
+          [{ number: 100, title: "New account PR" }],
         );
       }),
   );

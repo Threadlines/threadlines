@@ -22,6 +22,12 @@ import {
   resetServerStateForTests,
   startServerStateSync,
 } from "./serverState";
+import {
+  readPullRequestRecord,
+  receivePullRequestRecord,
+  clearPullRequestRecordsForEnvironment,
+} from "../environments/pullRequests/pullRequestRecordsStore";
+import { subscribeSourceControlAuthChanges } from "../lib/sourceControlAuthEvents";
 
 function registerListener<T>(listeners: Set<(event: T) => void>, listener: (event: T) => void) {
   listeners.add(listener);
@@ -364,6 +370,69 @@ describe("serverState", () => {
 
     unsubscribeProviders();
     unsubscribeConfig();
+    stop();
+  });
+
+  it("evicts cached pull request records and notifies auth subscribers when sourceControlAuthRevision changes", async () => {
+    serverApi.getConfig.mockResolvedValueOnce({
+      ...baseServerConfig,
+      sourceControlAuthRevision: 0,
+    });
+    const authChanges: Array<readonly [EnvironmentId | null, string]> = [];
+    const unsubscribeAuth = subscribeSourceControlAuthChanges((envId, origin) => {
+      authChanges.push([envId, origin]);
+    });
+    const stop = startServerStateSync(serverApi);
+
+    await waitFor(() => {
+      expect(getServerConfig()?.sourceControlAuthRevision).toBe(0);
+    });
+
+    receivePullRequestRecord(baseEnvironment.environmentId, {
+      provider: "github",
+      host: "github.com",
+      repository: "acme/private",
+      number: 7,
+      sequence: 1,
+      observedAt: "2026-08-31T10:00:00.000Z",
+      title: "Private PR from previous account",
+      url: "https://github.com/acme/private/pull/7",
+      headBranch: "secret-branch",
+      state: "open",
+    });
+    expect(
+      readPullRequestRecord(baseEnvironment.environmentId, {
+        url: "https://github.com/acme/private/pull/7",
+        host: "github.com",
+        repository: "acme/private",
+        number: 7,
+      }),
+    ).toBeDefined();
+    // Initial snapshot with revision 0 must not trigger spurious eviction.
+    expect(authChanges).toEqual([]);
+
+    // Another tab or device changed host auth on the server, bumping the revision.
+    emitServerConfigEvent({
+      version: 1,
+      type: "snapshot",
+      config: {
+        ...baseServerConfig,
+        sourceControlAuthRevision: 1,
+      },
+    });
+
+    expect(
+      readPullRequestRecord(baseEnvironment.environmentId, {
+        url: "https://github.com/acme/private/pull/7",
+        host: "github.com",
+        repository: "acme/private",
+        number: 7,
+      }),
+    ).toBeUndefined();
+    expect(authChanges).toEqual([[baseEnvironment.environmentId, "server"]]);
+
+    clearPullRequestRecordsForEnvironment(baseEnvironment.environmentId);
+    unsubscribeAuth();
     stop();
   });
 });

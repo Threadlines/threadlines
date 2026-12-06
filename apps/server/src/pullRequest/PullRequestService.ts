@@ -168,6 +168,13 @@ export interface PullRequestServiceShape {
   readonly requestReviewers: (
     input: PullRequestReviewerRequestInput,
   ) => Effect.Effect<void, PullRequestServiceError>;
+  /**
+   * Drop all cached viewer, repository, listing, detail, activity, diff,
+   * lookup, and host viewed-file reads and advance the auth generation so
+   * in-flight reads started under the previous account cannot repopulate
+   * caches after a sign-in or sign-out.
+   */
+  readonly invalidateAuthCaches?: Effect.Effect<void>;
 }
 
 export class PullRequestService extends Context.Service<
@@ -594,6 +601,7 @@ interface LookupCacheEntry {
 
 /** Every lookup answer the service holds, and the items a host read is out for. */
 interface LookupState {
+  readonly generation: number;
   readonly answers: ReadonlyMap<string, LookupCacheEntry>;
   readonly inFlight: ReadonlyMap<string, Deferred.Deferred<LookupCacheEntry | undefined>>;
 }
@@ -603,6 +611,7 @@ interface LookupState {
  * reading, and its own, with the in-flight map its own were registered in.
  */
 interface LookupClaim {
+  readonly generation: number;
   readonly known: ReadonlyMap<string, LookupCacheEntry>;
   readonly awaiting: ReadonlyMap<string, Deferred.Deferred<LookupCacheEntry | undefined>>;
   readonly mine: ReadonlyMap<string, PullRequestLookupItem>;
@@ -744,6 +753,7 @@ export const make = Effect.fn("makePullRequestService")(function* () {
 
   // Separate lightweight cache for host-synced viewed states (GitHub) so
   // toggling a file updates in place without dropping the 2MB patch cache.
+  let hostViewedFilesGeneration = 0;
   const hostViewedFilesCache = new Map<
     string,
     {
@@ -1349,6 +1359,7 @@ export const make = Effect.fn("makePullRequestService")(function* () {
    * separate batches never queue behind each other.
    */
   const lookupStateRef = yield* Ref.make<LookupState>({
+    generation: 0,
     answers: new Map(),
     inFlight: new Map(),
   });
@@ -1389,7 +1400,7 @@ export const make = Effect.fn("makePullRequestService")(function* () {
         }
       }
       return [
-        { known, awaiting, mine, inFlight },
+        { generation: state.generation, known, awaiting, mine, inFlight },
         mine.size === 0 ? state : { ...state, inFlight },
       ];
     });
@@ -1446,25 +1457,37 @@ export const make = Effect.fn("makePullRequestService")(function* () {
     // and their waiters answered, so nobody waits on them for good.
     const release = (claimed: LookupClaim, answered: ReadonlyMap<string, LookupCacheEntry>) =>
       Effect.gen(function* () {
-        const released = yield* Ref.modify(
+        const { deferreds, stale } = yield* Ref.modify(
           lookupStateRef,
           (
             state,
           ): [
-            Array<readonly [string, Deferred.Deferred<LookupCacheEntry | undefined>]>,
+            {
+              readonly deferreds: Array<
+                readonly [string, Deferred.Deferred<LookupCacheEntry | undefined>]
+              >;
+              readonly stale: boolean;
+            },
             LookupState,
           ] => {
-            const inFlight = new Map(state.inFlight);
+            const stale = state.generation !== claimed.generation;
             const deferreds = [...claimed.mine.keys()].flatMap((key) => {
               const deferred = claimed.inFlight.get(key);
-              if (deferred !== undefined && inFlight.get(key) === deferred) {
-                inFlight.delete(key);
-              }
               return deferred === undefined ? [] : [[key, deferred] as const];
             });
+            if (stale) {
+              return [{ deferreds, stale: true }, state];
+            }
+            const inFlight = new Map(state.inFlight);
+            for (const [key, deferred] of deferreds) {
+              if (inFlight.get(key) === deferred) {
+                inFlight.delete(key);
+              }
+            }
             return [
-              deferreds,
+              { deferreds, stale: false },
               {
+                generation: state.generation,
                 answers:
                   answered.size === 0 ? state.answers : storeLookupAnswers(state.answers, answered),
                 inFlight,
@@ -1472,8 +1495,8 @@ export const make = Effect.fn("makePullRequestService")(function* () {
             ];
           },
         );
-        for (const [key, deferred] of released) {
-          yield* Deferred.succeed(deferred, answered.get(key));
+        for (const [key, deferred] of deferreds) {
+          yield* Deferred.succeed(deferred, stale ? undefined : answered.get(key));
         }
       });
 
@@ -1682,6 +1705,7 @@ export const make = Effect.fn("makePullRequestService")(function* () {
           const freshEnough =
             cached !== undefined && nowMs - cached.readAtMs < Duration.toMillis(DIFF_CACHE_TTL);
 
+          const readGeneration = hostViewedFilesGeneration;
           const hostViewedEffect = freshEnough
             ? Effect.succeed(cached)
             : hostGetViewedFiles({
@@ -1694,7 +1718,9 @@ export const make = Effect.fn("makePullRequestService")(function* () {
                     complete: result.complete,
                     readAtMs: nowMs,
                   };
-                  storeHostViewedFiles(cacheKey, entry);
+                  if (hostViewedFilesGeneration === readGeneration) {
+                    storeHostViewedFiles(cacheKey, entry);
+                  }
                   return entry;
                 }),
                 // Degrade gracefully when the viewed-state GraphQL call fails so
@@ -2162,6 +2188,25 @@ export const make = Effect.fn("makePullRequestService")(function* () {
         // A pending request is what the list rows call "review requested".
         yield* invalidateAfterWrite({ target, number: input.number, lists: true });
       }),
+    invalidateAuthCaches: Effect.gen(function* () {
+      hostViewedFilesGeneration += 1;
+      hostViewedFilesCache.clear();
+      if (observations.clear) {
+        yield* observations.clear;
+      }
+      yield* Ref.update(lookupStateRef, (state) => ({
+        generation: state.generation + 1,
+        answers: new Map(),
+        inFlight: new Map(),
+      }));
+      yield* Ref.set(freshDetailKeys, new Set());
+      yield* Cache.invalidateAll(viewerCache);
+      yield* Cache.invalidateAll(repositoryCache);
+      yield* Cache.invalidateAll(listCache);
+      yield* Cache.invalidateAll(detailCache);
+      yield* Cache.invalidateAll(activityCache);
+      yield* Cache.invalidateAll(diffCache);
+    }),
   });
 });
 
