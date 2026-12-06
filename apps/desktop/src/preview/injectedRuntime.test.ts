@@ -4,7 +4,12 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { INJECTED_SCRIPT_REQUIRED_MARKERS } from "@threadlines/shared/previewInjectedScript";
 
-import { buildInjectedRuntimeScript } from "./injectedRuntime.ts";
+import {
+  buildAriaSnapshotScript,
+  buildFindScript,
+  buildInjectedRuntimeScript,
+  buildSelectOptionFunction,
+} from "./injectedRuntime.ts";
 
 /**
  * These check the file on disk, so they live with the file. The extractor that
@@ -55,5 +60,29 @@ describe("the vendored copy", () => {
     // Parsed, not just pattern-matched. A literal that decoded wrongly would
     // sail past a substring check and throw the first time a page ran it.
     expect(() => new Function(`${vendored}\nreturn typeof pwExport;`)).not.toThrow();
+  });
+
+  it("ranks deepest matching elements before outer wrappers in text lookups", () => {
+    const script = buildFindScript({ text: "Save" });
+    expect(() => new Function(script)).not.toThrow();
+    expect(script).toContain("depth(right.element) - depth(left.element)");
+  });
+
+  it("generates parseable scoped aria snapshot scripts for selector and ref", () => {
+    const fullScript = buildAriaSnapshotScript();
+    const selectorScript = buildAriaSnapshotScript({ selector: "#checkout-form" });
+    const refScript = buildAriaSnapshotScript({ ref: "e12" });
+
+    expect(() => new Function(fullScript)).not.toThrow();
+    expect(() => new Function(selectorScript)).not.toThrow();
+    expect(() => new Function(refScript)).not.toThrow();
+    expect(selectorScript).toContain("document.querySelector");
+    expect(refScript).toContain("aria-ref=e12");
+  });
+
+  it("generates a parseable select-option function for single and multi-select controls", () => {
+    const fnSource = buildSelectOptionFunction(["us", "Canada"]);
+    const factory = new Function(`return (${fnSource});`);
+    expect(typeof factory()).toBe("function");
   });
 });

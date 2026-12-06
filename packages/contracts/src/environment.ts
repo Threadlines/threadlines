@@ -50,6 +50,19 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    */
   browserDialogs: Schema.optionalKey(Schema.Boolean),
   /**
+   * The server accepts extended browser automation operations (`history`,
+   * `select`, `upload`, `console`, `network`) and the `extendedAutomation`
+   * host feature (scoped snapshots, cropped/full-page screenshots, mobile
+   * emulation). Older servers omit this capability so newer clients do not
+   * register unknown operation names or feature tags.
+   */
+  browserExtendedAutomation: Schema.optionalKey(Schema.Boolean),
+  /**
+   * The server exposes `previewRemoteStatus` and `previewRemoteCommand` so web
+   * and phone clients can view and control a thread's desktop browser live.
+   */
+  browserRemotePreview: Schema.optionalKey(Schema.Boolean),
+  /**
    * The server carries a client's browser traffic for `localhost` to its own
    * loopback (`previewTunnel.ts`), lists the web servers on its machine, and
    * sends a thread's browser to the computer the user is using. Older servers

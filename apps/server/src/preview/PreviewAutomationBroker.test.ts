@@ -40,7 +40,9 @@ const attachHost = Effect.fn(function* (
   broker: PreviewAutomationBrokerService,
   options?: {
     readonly threadId?: ThreadId;
-    readonly operations?: ReadonlyArray<"click" | "snapshot" | "waitFor" | "screenshot">;
+    readonly operations?: ReadonlyArray<
+      "click" | "snapshot" | "waitFor" | "screenshot" | "resize" | "upload"
+    >;
     readonly features?: ReadonlyArray<PreviewAutomationHostFeature>;
   },
 ) {
@@ -72,12 +74,15 @@ const attachClient = Effect.fn(function* (
   hostId: string,
   machineLocal: boolean,
   features: ReadonlyArray<PreviewAutomationHostFeature> = ["cancel"],
+  operations: ReadonlyArray<
+    "click" | "snapshot" | "waitFor" | "screenshot" | "resize" | "upload"
+  > = ["click", "snapshot"],
 ) {
   const scope = yield* Scope.make();
   const messages = yield* broker
     .connectClient({
       hostId,
-      operations: ["click", "snapshot"],
+      operations,
       features,
       machineLocal,
     })
@@ -669,6 +674,209 @@ describe("PreviewAutomationBroker", () => {
         assert.strictEqual(failure._tag, "PreviewAutomationNoHostError");
         assert.isTrue(yield* broker.hasHost(threadId));
         assert.isFalse(yield* broker.hasHost(otherThreadId));
+      }),
+    ),
+  );
+
+  it.effect("sends cancel to a cancel-capable host when an in-flight call is interrupted", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const broker = yield* make;
+        const { nextMessage, nextRequest } = yield* attachHost(broker, { features: ["cancel"] });
+        const call = yield* broker
+          .invoke({ threadId, agentId, operation: "click", input: {} })
+          .pipe(Effect.forkChild);
+        const request = yield* nextRequest;
+
+        yield* Fiber.interrupt(call);
+        assert.deepStrictEqual(yield* nextMessage, {
+          _tag: "cancel",
+          requestId: request.requestId,
+        });
+      }),
+    ),
+  );
+
+  it.effect("keeps the moved flag when the first call on the new host fails before answering", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const broker = yield* make;
+        const mac = yield* attachClient(broker, "mac", true);
+        const windows = yield* attachClient(broker, "windows", false);
+
+        const firstCall = yield* broker
+          .invoke({ threadId, agentId, operation: "click", input: {} })
+          .pipe(Effect.forkChild);
+        const first = (yield* mac.nextMessage) as PreviewAutomationRequest;
+        yield* broker.respond({ requestId: first.requestId });
+        yield* Fiber.join(firstCall);
+
+        yield* broker.claim({ hostId: "windows", threadId });
+        assert.deepStrictEqual(yield* mac.nextMessage, { _tag: "release", threadId });
+
+        const interrupted = yield* broker
+          .invoke({ threadId, agentId, operation: "snapshot", input: {} })
+          .pipe(Effect.forkChild);
+        const movedAttempt = (yield* windows.nextMessage) as PreviewAutomationRequest;
+        assert.isTrue(movedAttempt.moved);
+
+        yield* Fiber.interrupt(interrupted);
+        assert.deepStrictEqual(yield* windows.nextMessage, {
+          _tag: "cancel",
+          requestId: movedAttempt.requestId,
+        });
+
+        const retry = yield* broker
+          .invoke({ threadId, agentId, operation: "snapshot", input: {} })
+          .pipe(Effect.forkChild);
+        const secondAttempt = (yield* windows.nextMessage) as PreviewAutomationRequest;
+        assert.isTrue(secondAttempt.moved);
+        yield* broker.respond({ requestId: secondAttempt.requestId, result: { ok: true } });
+        yield* Fiber.join(retry);
+      }),
+    ),
+  );
+
+  it.effect(
+    "refuses extended arguments on snapshot, screenshot, and resize when host lacks extendedAutomation",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const broker = yield* make;
+          yield* attachHost(broker, {
+            operations: ["snapshot", "screenshot", "resize"],
+            features: ["cancel"],
+          });
+
+          const scopedSnap = yield* broker
+            .invoke({ threadId, agentId, operation: "snapshot", input: { selector: "main" } })
+            .pipe(failureOf);
+          assert.strictEqual(scopedSnap._tag, "PreviewAutomationUnsupportedError");
+
+          const fullShot = yield* broker
+            .invoke({ threadId, agentId, operation: "screenshot", input: { fullPage: true } })
+            .pipe(failureOf);
+          assert.strictEqual(fullShot._tag, "PreviewAutomationUnsupportedError");
+
+          const mobileResize = yield* broker
+            .invoke({
+              threadId,
+              agentId,
+              operation: "resize",
+              input: { width: 390, height: 844, mobile: true },
+            })
+            .pipe(failureOf);
+          assert.strictEqual(mobileResize._tag, "PreviewAutomationUnsupportedError");
+        }),
+      ),
+  );
+
+  it.effect("refuses browser_upload when the browser runs on a remote computer", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const broker = yield* make;
+        yield* attachClient(
+          broker,
+          "windows-remote",
+          false,
+          ["cancel", "extendedAutomation"],
+          ["upload"],
+        );
+
+        const failure = yield* broker
+          .invoke({
+            threadId,
+            agentId,
+            operation: "upload",
+            input: { target: { selector: "input[type=file]" }, files: ["/tmp/demo.png"] },
+          })
+          .pipe(failureOf);
+        assert.strictEqual(failure._tag, "PreviewAutomationExecutionError");
+        assert.include(failure.message, "same computer");
+      }),
+    ),
+  );
+
+  it.effect("forwards agentLabel only to hosts advertising extendedAutomation", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const broker = yield* make;
+        const modern = yield* attachHost(broker, {
+          threadId,
+          operations: ["click"],
+          features: ["cancel", "extendedAutomation"],
+        });
+        const legacy = yield* attachHost(broker, {
+          threadId: otherThreadId,
+          operations: ["click"],
+          features: ["cancel"],
+        });
+
+        const modernCall = yield* broker
+          .invoke({ threadId, agentId, agentLabel: "Astra", operation: "click", input: {} })
+          .pipe(Effect.forkChild);
+        const modernReq = yield* modern.nextRequest;
+        assert.strictEqual(modernReq.agentLabel, "Astra");
+        yield* broker.respond({ requestId: modernReq.requestId, result: { ok: true } });
+        yield* Fiber.join(modernCall);
+
+        const legacyCall = yield* broker
+          .invoke({
+            threadId: otherThreadId,
+            agentId,
+            agentLabel: "Astra",
+            operation: "click",
+            input: {},
+          })
+          .pipe(Effect.forkChild);
+        const legacyReq = yield* legacy.nextRequest;
+        assert.strictEqual(legacyReq.agentLabel, undefined);
+        yield* broker.respond({ requestId: legacyReq.requestId, result: { ok: true } });
+        yield* Fiber.join(legacyCall);
+      }),
+    ),
+  );
+
+  it.effect("gates remotePreview commands on hosts advertising the remotePreview feature", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const broker = yield* make;
+        yield* attachHost(broker, {
+          threadId,
+          operations: ["click"],
+          features: ["cancel", "extendedAutomation"],
+        });
+
+        assert.strictEqual(yield* broker.hasRemoteHost(threadId), false);
+        const refused = yield* broker
+          .invoke({
+            threadId,
+            agentId: "remote-viewer:1",
+            operation: "click",
+            input: {},
+            requiredFeature: "remotePreview",
+          })
+          .pipe(failureOf);
+        assert.strictEqual(refused._tag, "PreviewAutomationUnsupportedError");
+
+        const modern = yield* attachHost(broker, {
+          threadId: otherThreadId,
+          operations: ["click"],
+          features: ["cancel", "extendedAutomation", "remotePreview"],
+        });
+        assert.strictEqual(yield* broker.hasRemoteHost(otherThreadId), true);
+        const call = yield* broker
+          .invoke({
+            threadId: otherThreadId,
+            agentId: "remote-viewer:1",
+            operation: "click",
+            input: {},
+            requiredFeature: "remotePreview",
+          })
+          .pipe(Effect.forkChild);
+        const req = yield* modern.nextRequest;
+        yield* broker.respond({ requestId: req.requestId, result: { ok: true } });
+        assert.deepStrictEqual(yield* Fiber.join(call), { ok: true });
       }),
     ),
   );

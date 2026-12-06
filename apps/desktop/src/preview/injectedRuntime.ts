@@ -201,7 +201,8 @@ export function buildFindScript(target: NamedTarget): string {
     const clickable =
       Number(right.element.matches(clickableSelector)) -
       Number(left.element.matches(clickableSelector));
-    return clickable !== 0 ? clickable : depth(left.element) - depth(right.element);
+    // Deepest element first so an inner span/div wins over <body> or wrappers.
+    return clickable !== 0 ? clickable : depth(right.element) - depth(left.element);
   };
   const exact = candidates.filter((candidate) => candidate.text === wanted).sort(rank);
   if (exact.length > 0) {
@@ -246,15 +247,53 @@ export const VISIBLE_FRAME_OWNERS_SCRIPT = `
 `;
 
 /**
- * A frame's document as an accessibility tree, with a ref on everything.
- *
- * This is what replaces our own tree walk. Ours kept only actionable and
- * landmark nodes that had an accessible name, which meant an agent could see
- * every button and not a word of what the page said. This carries the text too,
- * and the refs in it are what the other tools take. The engine numbers a
- * frame's refs itself, by the `frameSeq` it was built with.
+ * A frame's document (or a scoped element subtree) as an accessibility tree,
+ * with a ref on everything.
  */
-export function buildAriaSnapshotScript(): string {
+export function buildAriaSnapshotScript(scope?: {
+  readonly selector?: string;
+  readonly ref?: string;
+}): string {
+  if (scope?.ref !== undefined) {
+    return `
+(() => {
+  const injected = globalThis.${INJECTED_HANDLE};
+  if (!injected) {
+    throw new Error("the element engine is not loaded in this frame");
+  }
+  const parsed = injected.parseSelector(${JSON.stringify(`aria-ref=${scope.ref}`)});
+  const matches = injected.querySelectorAll(parsed, document);
+  if (matches.length === 0) {
+    throw new Error(
+      "ref " + ${JSON.stringify(scope.ref)} + " no longer resolves; take a new snapshot and use its refs",
+    );
+  }
+  return injected.ariaSnapshot(matches[0], { mode: "ai" });
+})();
+`;
+  }
+  if (scope?.selector !== undefined) {
+    return `
+(() => {
+  const injected = globalThis.${INJECTED_HANDLE};
+  if (!injected) {
+    throw new Error("the element engine is not loaded in this frame");
+  }
+  let target = null;
+  try {
+    target = document.querySelector(${JSON.stringify(scope.selector)});
+  } catch {
+    throw new Error(
+      "invalid selector " + ${JSON.stringify(JSON.stringify(scope.selector))} + "; use a valid CSS selector",
+    );
+  }
+  if (!target) {
+    return null;
+  }
+  return injected.ariaSnapshot(target, { mode: "ai" });
+})();
+`;
+  }
   return `
 (() => {
   const injected = globalThis.${INJECTED_HANDLE};
@@ -265,4 +304,41 @@ export function buildAriaSnapshotScript(): string {
   return injected.ariaSnapshot(document.body, { mode: "ai" });
 })();
 `;
+}
+
+/**
+ * Selects options on a `<select>` element by option value or visible label and
+ * dispatches bubbling `input` and `change` events. Executed via `Runtime.callFunctionOn`.
+ */
+export function buildSelectOptionFunction(values: ReadonlyArray<string>): string {
+  return `function () {
+    const el = this;
+    if (!el || el.tagName !== "SELECT") {
+      return { ok: false, error: "Target is not a <select> element." };
+    }
+    if (el.disabled) {
+      return { ok: false, error: "The <select> element is disabled." };
+    }
+    const wanted = ${JSON.stringify(values)};
+    if (!el.multiple && wanted.length > 1) {
+      return { ok: false, error: "This <select> does not allow selecting multiple values." };
+    }
+    const options = Array.from(el.options);
+    const matched = [];
+    for (const entry of wanted) {
+      const option =
+        options.find((opt) => !opt.disabled && opt.value === entry) ||
+        options.find((opt) => !opt.disabled && (opt.label || opt.textContent || "").trim() === entry);
+      if (!option) {
+        return { ok: false, error: "No enabled <option> matches " + JSON.stringify(entry) + "." };
+      }
+      matched.push(option);
+    }
+    for (const option of options) {
+      option.selected = matched.includes(option);
+    }
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+    return { ok: true };
+  }`;
 }

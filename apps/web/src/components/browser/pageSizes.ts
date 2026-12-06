@@ -24,6 +24,8 @@ export {
 export interface BrowserViewport {
   width: number | null;
   height: number | null;
+  /** True enables mobile viewport metrics and touch emulation. */
+  mobile?: boolean | undefined;
 }
 
 export const RESPONSIVE_VIEWPORT: BrowserViewport = Object.freeze({ width: null, height: null });
@@ -38,7 +40,9 @@ export function sameViewport(a: BrowserViewport, b: BrowserViewport): boolean {
   if (isResponsiveViewport(a) || isResponsiveViewport(b)) {
     return isResponsiveViewport(a) && isResponsiveViewport(b);
   }
-  return a.width === b.width && a.height === b.height;
+  return (
+    a.width === b.width && a.height === b.height && (a.mobile === true) === (b.mobile === true)
+  );
 }
 
 function settingDimension(value: number): number {
@@ -69,7 +73,13 @@ export function pageSizeChoiceId(viewport: BrowserViewport): string | null {
 export function viewportForPageSizeChoice(id: string): BrowserViewport | null {
   if (id === RESPONSIVE_PAGE_SIZE_ID) return RESPONSIVE_VIEWPORT;
   const preset = PRESETS.find((entry) => entry.id === id);
-  return preset === undefined ? null : { width: preset.width, height: preset.height };
+  return preset === undefined
+    ? null
+    : {
+        width: preset.width,
+        height: preset.height,
+        ...(preset.mobile === undefined ? {} : { mobile: preset.mobile }),
+      };
 }
 
 /** "402 × 874", as the size menus print a width and height. */

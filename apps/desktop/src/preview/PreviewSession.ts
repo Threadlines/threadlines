@@ -32,7 +32,7 @@ import { isAppWindow } from "../electron/ElectronWindow.ts";
 import { pageLoadUserAgent } from "./previewIdentity.ts";
 import { choosePasskeyAccount } from "./previewPasskeys.ts";
 import { isPreviewPartition } from "./previewPartitions.ts";
-import { isPreviewPermissionAllowed } from "./previewPermissions.ts";
+import * as PreviewPermissionPrompts from "./PreviewPermissionPrompts.ts";
 
 export class PreviewSessionCreationError extends Schema.TaggedError<PreviewSessionCreationError>()(
   "PreviewSessionCreationError",
@@ -89,7 +89,10 @@ export class PreviewSession extends Context.Service<PreviewSession, PreviewSessi
 // Chromium's own brand list it makes a whole, honest name, which is what a
 // page gives on Google's sites and wherever nothing else names it. The Chrome
 // claim is made per page: see `previewIdentity.ts`.
-function configurePreviewSession(previewSession: Electron.Session): void {
+function configurePreviewSession(
+  previewSession: Electron.Session,
+  permissionPrompts: PreviewPermissionPrompts.PreviewPermissionPromptsShape,
+): void {
   // Page loads only, so no other request waits on this: each request of one,
   // redirects included, carries the name of the site it goes to.
   previewSession.webRequest.onBeforeSendHeaders(
@@ -103,14 +106,35 @@ function configurePreviewSession(previewSession: Electron.Session): void {
       );
     },
   );
-  previewSession.setPermissionRequestHandler((_contents, permission, callback, details) => {
-    callback(isPreviewPermissionAllowed(permission, details.requestingUrl));
+  previewSession.setPermissionRequestHandler((contents, permission, callback, details) => {
+    const mediaTypes =
+      "mediaTypes" in details && Array.isArray(details.mediaTypes)
+        ? (details.mediaTypes.filter(
+            (kind): kind is "audio" | "video" => kind === "audio" || kind === "video",
+          ) as ReadonlyArray<"audio" | "video">)
+        : undefined;
+    permissionPrompts.requestPermission(contents, permission, callback, {
+      requestingUrl: details.requestingUrl,
+      ...(mediaTypes !== undefined && mediaTypes.length > 0 ? { mediaTypes } : {}),
+    });
   });
   // Async clipboard writes consult the *check* handler rather than the request
   // handler, so both have to agree or copy buttons fail.
-  previewSession.setPermissionCheckHandler((_contents, permission, requestingOrigin) =>
-    isPreviewPermissionAllowed(permission, requestingOrigin),
-  );
+  previewSession.setPermissionCheckHandler((contents, permission, requestingOrigin, details) => {
+    const mediaType =
+      "mediaType" in details &&
+      (details.mediaType === "audio" ||
+        details.mediaType === "video" ||
+        details.mediaType === "unknown")
+        ? details.mediaType
+        : undefined;
+    return permissionPrompts.checkPermission(
+      contents,
+      permission,
+      requestingOrigin,
+      mediaType === undefined ? undefined : { mediaType },
+    );
+  });
   // The partitioned session starts without any spellchecker configuration of
   // its own, so the note fields the annotate overlay injects never showed a
   // squiggle. The user's languages, narrowed to dictionaries that exist, with
@@ -157,7 +181,48 @@ function previewGuestsIn(previewSession: Electron.Session): Electron.WebContents
     );
 }
 
-export const make = Effect.sync(() => {
+function guestMatchesHosts(guest: Electron.WebContents, hosts: ReadonlyArray<string>): boolean {
+  let hostname: string;
+  try {
+    hostname = new URL(guest.getURL()).hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  } catch {
+    return false;
+  }
+  if (hostname === "") return false;
+  return hosts.some((raw) => {
+    const target = raw.toLowerCase();
+    return hostname === target || hostname.endsWith(`.${target}`);
+  });
+}
+
+/** Reloads open preview webviews in `previewSession` (optionally scoped to matching hosts). */
+export function reloadPreviewSessionGuests(
+  previewSession: Electron.Session,
+  options?: {
+    readonly destroyPopups?: boolean;
+    readonly hosts?: ReadonlyArray<string>;
+  },
+): void {
+  const filterHosts = options?.hosts;
+  for (const guest of previewGuestsIn(previewSession)) {
+    if (filterHosts === undefined || guestMatchesHosts(guest, filterHosts)) {
+      guest.reload();
+    }
+  }
+  if (options?.destroyPopups === true) {
+    // A sign-in pop-up is mid-way through signing in to what was just
+    // cleared. Reloading it would carry on with a flow its opener no longer
+    // matches, so it goes: destroyed, since a page can refuse a close.
+    for (const window of Electron.BrowserWindow.getAllWindows()) {
+      if (!isAppWindow(window) && runsIn(window.webContents, previewSession)) {
+        window.destroy();
+      }
+    }
+  }
+}
+
+export const make = Effect.gen(function* () {
+  const permissionPrompts = yield* PreviewPermissionPrompts.PreviewPermissionPrompts;
   const configured = new Map<string, Electron.Session>();
 
   const getSession = Effect.fn("PreviewSession.getSession")(function* (partition: string) {
@@ -171,7 +236,7 @@ export const make = Effect.sync(() => {
     return yield* Effect.try({
       try: () => {
         const previewSession = Electron.session.fromPartition(partition);
-        configurePreviewSession(previewSession);
+        configurePreviewSession(previewSession, permissionPrompts);
         configured.set(partition, previewSession);
         return previewSession;
       },
@@ -186,19 +251,7 @@ export const make = Effect.sync(() => {
     });
 
   const reloadGuests = (previewSession: Electron.Session) =>
-    Effect.sync(() => {
-      for (const guest of previewGuestsIn(previewSession)) {
-        guest.reload();
-      }
-      // A sign-in pop-up is mid-way through signing in to what was just
-      // cleared. Reloading it would carry on with a flow its opener no longer
-      // matches, so it goes: destroyed, since a page can refuse a close.
-      for (const window of Electron.BrowserWindow.getAllWindows()) {
-        if (!isAppWindow(window) && runsIn(window.webContents, previewSession)) {
-          window.destroy();
-        }
-      }
-    });
+    Effect.sync(() => reloadPreviewSessionGuests(previewSession, { destroyPopups: true }));
 
   return PreviewSession.of({
     getSession,

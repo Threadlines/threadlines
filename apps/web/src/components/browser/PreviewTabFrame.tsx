@@ -1,5 +1,6 @@
 import type { ScopedThreadRef } from "@threadlines/contracts";
 import { PREVIEW_PROFILE_SCOPE_PREFERENCE } from "@threadlines/shared/preview";
+import { RotateCwIcon, TriangleAlertIcon } from "lucide-react";
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 
 import {
@@ -10,6 +11,8 @@ import {
   useBrowserPanelStore,
   type BrowserTab,
 } from "../../browserPanelStore";
+import { Button } from "../ui/button";
+import { clearPageUserEdit } from "./browserLifecycle";
 import type { BrowserViewport } from "./pageSizes";
 import { useBrowserLiveStore } from "../../browserLiveStore";
 import { isElectron } from "../../env";
@@ -127,10 +130,20 @@ export function PreviewTabFrame({
   // Always seed the element at `about:blank` and load any initial URL only
   // after `previewAttach` installs site identity and dialog interception, so a
   // restored background tab or `window.open` tab cannot run inline `alert()` or
-  // `confirm()` scripts before the interceptor is in place.
-  const initialUrlRef = useRef<string | null>(
+  // `confirm()` scripts before the interceptor is in place. Track the latest
+  // tab URL dynamically so a navigation chosen before `did-attach` fires (for
+  // example clicking a local server on a blank tab) loads right after attach.
+  const pendingUrlRef = useRef<string | null>(
     tab.url !== null && tab.url !== "" && tab.url !== "about:blank" ? tab.url : null,
   );
+  const attachedRef = useRef(false);
+  useEffect(() => {
+    if (!attachedRef.current) {
+      pendingUrlRef.current =
+        tab.url !== null && tab.url !== "" && tab.url !== "about:blank" ? tab.url : null;
+    }
+  }, [tab.url]);
+  const [crashed, setCrashed] = useState(false);
   const setTabUrl = useBrowserPanelStore((store) => store.setTabUrl);
   const setTabTitle = useBrowserPanelStore((store) => store.setTabTitle);
   const setTabFavicon = useBrowserPanelStore((store) => store.setTabFavicon);
@@ -176,9 +189,10 @@ export function PreviewTabFrame({
         webContentsId: id,
         width: viewport.width,
         height: viewport.height,
+        ...(viewport.mobile === undefined ? {} : { mobile: viewport.mobile }),
       });
     }
-  }, [viewport.width, viewport.height]);
+  }, [viewport.width, viewport.height, viewport.mobile]);
 
   useEffect(() => {
     const webview = elementRef.current;
@@ -223,12 +237,13 @@ export function PreviewTabFrame({
         });
         // A tab that starts at a set size -- new tabs can, and restored ones
         // do -- had it set before there was a guest to take it.
-        const { width, height } = viewportRef.current;
+        const { width, height, mobile } = viewportRef.current;
         if (width !== null && height !== null) {
           void window.desktopBridge?.previewSetViewport?.({
             webContentsId: attachedId,
             width,
             height,
+            ...(mobile === undefined ? {} : { mobile }),
           });
         }
         if ((modeRef.current === "visible") !== visibleAtAttach) {
@@ -240,9 +255,10 @@ export function PreviewTabFrame({
         // Re-announced before loading the initial URL so `useBrowserPageWatchers`
         // pushes the project's navigation policy ahead of `loadURL`, while still
         // happening after `previewAttach` installed the dialog interceptor.
+        attachedRef.current = true;
         registerPreviewWebview(threadRef, tab.id, webview);
-        const pendingUrl = initialUrlRef.current;
-        initialUrlRef.current = null;
+        const pendingUrl = pendingUrlRef.current;
+        pendingUrlRef.current = null;
         if (pendingUrl !== null && (attachedOk || modeRef.current === "visible")) {
           const currentUrl = callWhenReady(() => webview.getURL());
           if (currentUrl === null || currentUrl === "" || currentUrl === "about:blank") {
@@ -298,30 +314,45 @@ export function PreviewTabFrame({
       }
       publishNav(false);
     };
+    const onFullNavigate = () => {
+      setCrashed(false);
+      clearPageUserEdit(threadRef, tab.id);
+      onNavigated();
+    };
     const onTitle = () => setTabTitle(threadRef, tab.id, webview.getTitle());
     const onFavicon = (event: Event) => {
       const favicons = (event as Event & { favicons?: string[] }).favicons;
       setTabFavicon(threadRef, tab.id, favicons?.[0] ?? null);
     };
-    const onStart = () => publishNav(true);
+    const onStart = () => {
+      setCrashed(false);
+      publishNav(true);
+    };
     const onStop = () => publishNav(false);
+    const onCrash = () => {
+      setCrashed(true);
+      publishNav(false);
+    };
 
     webview.addEventListener("did-attach", onAttached);
-    webview.addEventListener("did-navigate", onNavigated);
+    webview.addEventListener("did-navigate", onFullNavigate);
     webview.addEventListener("did-navigate-in-page", onNavigated);
     webview.addEventListener("page-title-updated", onTitle);
     webview.addEventListener("page-favicon-updated", onFavicon);
     webview.addEventListener("did-start-loading", onStart);
     webview.addEventListener("did-stop-loading", onStop);
+    webview.addEventListener("render-process-gone", onCrash);
     return () => {
       disposed = true;
+      attachedRef.current = false;
       webview.removeEventListener("did-attach", onAttached);
-      webview.removeEventListener("did-navigate", onNavigated);
+      webview.removeEventListener("did-navigate", onFullNavigate);
       webview.removeEventListener("did-navigate-in-page", onNavigated);
       webview.removeEventListener("page-title-updated", onTitle);
       webview.removeEventListener("page-favicon-updated", onFavicon);
       webview.removeEventListener("did-start-loading", onStart);
       webview.removeEventListener("did-stop-loading", onStop);
+      webview.removeEventListener("render-process-gone", onCrash);
       if (attachedId !== null) {
         void window.desktopBridge?.previewDetach?.({ webContentsId: attachedId });
       }
@@ -406,6 +437,35 @@ export function PreviewTabFrame({
           {...ALLOW_POPUPS}
           src="about:blank"
         />
+        {crashed && mode === "visible" ? (
+          <div
+            data-testid="browser-page-crashed"
+            className="pointer-events-auto absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 bg-background/95 px-6 text-center"
+          >
+            <TriangleAlertIcon className="size-5 text-destructive" />
+            <div className="space-y-1">
+              <p className="text-sm font-medium text-foreground">This page crashed</p>
+              <p className="max-w-xs text-xs text-muted-foreground">
+                The page process stopped responding. Reload to open it again.
+              </p>
+            </div>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => {
+                const webview = elementRef.current;
+                setCrashed(false);
+                if (webview !== null) {
+                  callWhenReady(() => webview.reload());
+                }
+              }}
+            >
+              <RotateCwIcon className="size-3.5" />
+              Reload page
+            </Button>
+          </div>
+        ) : null}
         {mode === "visible" ? (
           // Positioned in the same frame as the guest, so a page pixel and a
           // panel pixel mean the same thing to it.

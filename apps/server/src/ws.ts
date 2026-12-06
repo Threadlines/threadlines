@@ -126,8 +126,10 @@ import {
   observeRpcStream,
   observeRpcStreamEffect,
 } from "./observability/RpcInstrumentation.ts";
-import { LocalServers } from "./preview/LocalServers.ts";
+import { LocalServers, resolveLocalServerScanContext } from "./preview/LocalServers.ts";
+import { PreviewAutomationExecutionError } from "@threadlines/contracts";
 import { PreviewAutomationBroker } from "./preview/PreviewAutomationBroker.ts";
+import { mapPreviewRemoteCommand } from "./preview/previewRemoteCommand.ts";
 import { PreviewTunnel } from "./preview/PreviewTunnel.ts";
 import { DeviceChannels } from "./device/DeviceChannels.ts";
 import { DeviceService } from "./device/DeviceService.ts";
@@ -255,6 +257,7 @@ import { isInternalClientSession } from "./auth/utils.ts";
 const decodeCodexSettings = Schema.decodeUnknownEffect(CodexSettings);
 const isOrchestrationDispatchCommandError = Schema.is(OrchestrationDispatchCommandError);
 const isWorkspacePathOutsideRootError = Schema.is(WorkspacePathOutsideRootError);
+const isPreviewAutomationExecutionError = Schema.is(PreviewAutomationExecutionError);
 
 const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
 
@@ -3067,6 +3070,63 @@ const makeCoreRpcLayer = (
             { "rpc.aggregate": "preview" },
           ),
         [WS_METHODS.previewAutomationActive]: (input) => previewAutomationBroker.active(input),
+        [WS_METHODS.previewRemoteStatus]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.previewRemoteStatus,
+            Effect.gen(function* () {
+              const threadOption = yield* projectionSnapshotQuery
+                .getThreadShellById(input.threadId)
+                .pipe(Effect.orElseSucceed(() => Option.none()));
+              if (Option.isNone(threadOption)) {
+                return { connected: false };
+              }
+              const connected = yield* previewAutomationBroker.hasRemoteHost(input.threadId);
+              return { connected };
+            }),
+            { "rpc.aggregate": "preview" },
+          ),
+        [WS_METHODS.previewRemoteCommand]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.previewRemoteCommand,
+            Effect.gen(function* () {
+              const mapped = yield* Effect.try({
+                try: () => mapPreviewRemoteCommand(input.command),
+                catch: (cause) =>
+                  isPreviewAutomationExecutionError(cause)
+                    ? cause
+                    : new PreviewAutomationExecutionError({
+                        operation: input.command._tag,
+                        detail: cause instanceof Error ? cause.message : String(cause),
+                      }),
+              });
+              const threadOption = yield* projectionSnapshotQuery
+                .getThreadShellById(input.threadId)
+                .pipe(
+                  Effect.mapError(
+                    () =>
+                      new PreviewAutomationExecutionError({
+                        operation: mapped.operation,
+                        detail: "Could not look up thread.",
+                      }),
+                  ),
+                );
+              if (Option.isNone(threadOption)) {
+                return yield* new PreviewAutomationExecutionError({
+                  operation: mapped.operation,
+                  detail: "Thread not found.",
+                });
+              }
+              return yield* previewAutomationBroker.invoke({
+                threadId: input.threadId,
+                agentId: `remote-viewer:${currentSessionId}`,
+                agentLabel: "Remote",
+                operation: mapped.operation,
+                input: mapped.input,
+                requiredFeature: "remotePreview",
+              });
+            }),
+            { "rpc.aggregate": "preview" },
+          ),
         [WS_METHODS.previewTunnelOpen]: (input) =>
           // Scoped to the subscription: the client letting go, or its socket
           // dropping, closes the connection on this machine too.
@@ -3079,10 +3139,24 @@ const makeCoreRpcLayer = (
         // load: left out of the RPC metrics and traces they would drown.
         [WS_METHODS.previewTunnelWrite]: (input) => previewTunnel.write(currentSessionId, input),
         [WS_METHODS.previewTunnelCredit]: (input) => previewTunnel.credit(currentSessionId, input),
-        [WS_METHODS.previewLocalServers]: () =>
-          observeRpcEffect(WS_METHODS.previewLocalServers, localServers.scan(), {
-            "rpc.aggregate": "preview",
-          }),
+        [WS_METHODS.previewLocalServers]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.previewLocalServers,
+            Effect.gen(function* () {
+              const context =
+                input.threadId === undefined
+                  ? undefined
+                  : yield* resolveLocalServerScanContext({
+                      threadId: input.threadId,
+                      snapshots: Option.some(projectionSnapshotQuery),
+                      terminalManager: Option.some(terminalManager),
+                    });
+              return yield* localServers.scan(context);
+            }),
+            {
+              "rpc.aggregate": "preview",
+            },
+          ),
         [WS_METHODS.subscribeVcsStatus]: (input) =>
           observeRpcStream(
             WS_METHODS.subscribeVcsStatus,

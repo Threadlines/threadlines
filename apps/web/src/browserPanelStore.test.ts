@@ -377,3 +377,47 @@ describe("waitForPreviewWebview", () => {
     expect(await waited).toBeNull();
   });
 });
+
+describe("ephemeral private tabs", () => {
+  beforeEach(() => {
+    useBrowserPanelStore.setState({
+      browserStateByThreadKey: {},
+      browserOwnershipByThreadKey: {},
+      visitedUrls: [],
+    });
+  });
+
+  it("strips ephemeral tabs from persisted state, skips visitedUrls, and propagates to child tabs", () => {
+    const store = useBrowserPanelStore.getState();
+    const normalTabId = store.openTab(THREAD_REF, true);
+    store.setTabUrl(THREAD_REF, normalTabId, "https://public.example.com/");
+
+    const privateTabId = store.openTab(THREAD_REF, true, { ephemeral: true });
+    store.setTabUrl(THREAD_REF, privateTabId, "https://secret-private.example.com/token");
+
+    const childTabId = store.openTabFromPage(THREAD_REF, {
+      openerTabId: privateTabId,
+      url: "https://secret-child.example.com/step2",
+      activate: false,
+    });
+
+    const state = useBrowserPanelStore.getState();
+    const threadTabs = selectThreadBrowserState(state.browserStateByThreadKey, THREAD_REF).tabs;
+    expect(threadTabs.find((tab) => tab.id === privateTabId)?.ephemeral).toBe(true);
+    expect(threadTabs.find((tab) => tab.id === childTabId)?.ephemeral).toBe(true);
+
+    // Neither private tab nor its child may enter autocomplete history.
+    expect(state.visitedUrls.map((entry) => entry.url)).toEqual(["https://public.example.com/"]);
+
+    // Persistence partialize must omit ephemeral tabs completely.
+    const partialize = useBrowserPanelStore.persist.getOptions().partialize!;
+    const persisted = partialize(state) as {
+      browserStateByThreadKey: Record<string, { tabs: BrowserTab[]; activeTabId: string }>;
+    };
+    const persistedThread = persisted.browserStateByThreadKey[scopedThreadKey(THREAD_REF)];
+    expect(persistedThread).toBeDefined();
+    expect(persistedThread!.tabs.some((tab) => tab.ephemeral === true)).toBe(false);
+    expect(persistedThread!.tabs.some((tab) => tab.url?.includes("secret-"))).toBe(false);
+    expect(persistedThread!.tabs.some((tab) => tab.id === persistedThread!.activeTabId)).toBe(true);
+  });
+});

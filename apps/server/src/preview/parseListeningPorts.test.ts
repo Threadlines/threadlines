@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { parseListeningPorts } from "./parseListeningPorts.ts";
+import {
+  parseListeningPorts,
+  parseWindowsNetstatPortNumbers,
+  parseWindowsNetstatPorts,
+  parseWindowsTasklistCsv,
+} from "./parseListeningPorts.ts";
 
 describe("parseListeningPorts", () => {
   it("pairs each address with the process it was listed under", () => {
@@ -50,5 +55,35 @@ describe("parseListeningPorts", () => {
       { port: 3000, processName: "node", pid: 1, probeHost: "127.0.0.1" },
       { port: 4000, processName: "", pid: 2, probeHost: "127.0.0.1" },
     ]);
+  });
+});
+
+describe("parseWindowsNetstatPorts", () => {
+  const sample = [
+    "",
+    "Active Connections",
+    "",
+    "  Proto  Local Address          Foreign Address        State           PID",
+    "  TCP    0.0.0.0:5173           0.0.0.0:0              LISTENING       1234",
+    "  TCP    [::]:5173              [::]:0                 LISTENING       1234",
+    "  TCP    [::1]:4321             [::]:0                 LISTENING       5678",
+    "  TCP    192.168.1.20:9000      0.0.0.0:0              LISTENING       9000",
+    "  TCP    127.0.0.1:5173         127.0.0.1:61234        ESTABLISHED     1234",
+    "  TCP    127.0.0.1:8080         0.0.0.0:0              LISTENING       7777",
+  ].join("\r\n");
+
+  it("parses listening loopback addresses, prefers IPv4, and attaches process names", () => {
+    const names = parseWindowsTasklistCsv(
+      '"node.exe","1234","Console","1","45,000 K"\r\n"python.exe","7777","Console","1","12,000 K"\r\n',
+    );
+    expect(parseWindowsNetstatPorts(sample, names)).toEqual([
+      { port: 4321, processName: "", pid: 5678, probeHost: "::1" },
+      { port: 5173, processName: "node", pid: 1234, probeHost: "127.0.0.1" },
+      { port: 8080, processName: "python", pid: 7777, probeHost: "127.0.0.1" },
+    ]);
+  });
+
+  it("filters listening port numbers by PID set for device tool exclusion", () => {
+    expect(parseWindowsNetstatPortNumbers(sample, new Set([5678, 9000]))).toEqual([4321, 9000]);
   });
 });

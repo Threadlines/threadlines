@@ -12,20 +12,45 @@
  * after a reload.
  */
 
+import type { DesktopPreviewContainerStep } from "@threadlines/contracts";
+
 const REVEAL_ID = "__threadlines-reveal-overlay";
 /** Long enough to follow the scroll and register, short enough not to linger. */
 const REVEAL_VISIBLE_MS = 1600;
 
-export function buildRevealElementScript(selector: string): string {
+export function buildRevealElementScript(
+  selector: string,
+  containerPath?: ReadonlyArray<DesktopPreviewContainerStep>,
+): string {
   return `
 (() => {
   const SELECTOR = ${JSON.stringify(selector)};
+  const CONTAINER_PATH = ${JSON.stringify(containerPath ?? [])};
   const OVERLAY_ID = ${JSON.stringify(REVEAL_ID)};
   const VISIBLE_MS = ${REVEAL_VISIBLE_MS};
 
+  let root = document;
+  try {
+    for (const step of CONTAINER_PATH) {
+      if (!root || typeof root.querySelector !== "function") return false;
+      const host = root.querySelector(step.selector);
+      if (!host) return false;
+      if (step.kind === "shadow") {
+        root = host.shadowRoot;
+      } else if (step.kind === "frame") {
+        root = host.contentDocument;
+      } else {
+        return false;
+      }
+      if (!root) return false;
+    }
+  } catch {
+    return false;
+  }
+
   let element = null;
   try {
-    element = document.querySelector(SELECTOR);
+    element = root.querySelector(SELECTOR);
   } catch {
     // A selector that no longer parses is the same as one that finds nothing.
     return false;
@@ -34,15 +59,49 @@ export function buildRevealElementScript(selector: string): string {
     return false;
   }
 
-  document.getElementById(OVERLAY_ID)?.remove();
+  const topViewportRect = (node) => {
+    const raw = node.getBoundingClientRect();
+    let dx = 0;
+    let dy = 0;
+    let win = node.ownerDocument && node.ownerDocument.defaultView;
+    let guard = 0;
+    while (win && win !== window && guard < 12) {
+      guard += 1;
+      let frameEl = null;
+      try {
+        frameEl = win.frameElement;
+      } catch {
+        break;
+      }
+      if (!frameEl) break;
+      const frameRect = frameEl.getBoundingClientRect();
+      dx += frameRect.left;
+      dy += frameRect.top;
+      win = frameEl.ownerDocument && frameEl.ownerDocument.defaultView;
+    }
+    return {
+      left: raw.left + dx,
+      top: raw.top + dy,
+      right: raw.right + dx,
+      bottom: raw.bottom + dy,
+      width: raw.width,
+      height: raw.height,
+    };
+  };
+
+  const existing = document.getElementById(OVERLAY_ID);
+  if (existing) {
+    existing.__threadlinesDispose?.();
+    existing.remove();
+  }
 
   const host = document.createElement("div");
   host.id = OVERLAY_ID;
   host.style.cssText =
     "position:fixed;inset:0;pointer-events:none;z-index:2147483647;";
-  const root = host.attachShadow({ mode: "open" });
-  root.innerHTML =
-    "<style>" +
+  const shadow = host.attachShadow({ mode: "open" });
+  const styleEl = document.createElement("style");
+  styleEl.textContent =
     ":host{all:initial}" +
     // Outline, not border. The box is placed at the element's own rect, and a
     // border would be drawn outside that rect on the right and bottom while
@@ -52,13 +111,15 @@ export function buildRevealElementScript(selector: string): string {
     ".box{position:fixed;outline:2px solid #4c8dff;border-radius:3px;" +
     "background:rgba(76,141,255,0.14);pointer-events:none;" +
     "transition:opacity 220ms ease-out;opacity:1}" +
-    ".fade{opacity:0}" +
-    "</style><div class='box'></div>";
-  const box = root.querySelector(".box");
+    ".fade{opacity:0}";
+  const box = document.createElement("div");
+  box.className = "box";
+  shadow.appendChild(styleEl);
+  shadow.appendChild(box);
   document.documentElement.appendChild(host);
 
   const place = () => {
-    const rect = element.getBoundingClientRect();
+    const rect = topViewportRect(element);
     box.style.left = rect.left + "px";
     box.style.top = rect.top + "px";
     box.style.width = rect.width + "px";
@@ -68,17 +129,24 @@ export function buildRevealElementScript(selector: string): string {
 
   // Only scrolls when it needs to: an element already on screen should not be
   // yanked to the middle just for being named.
-  const rect = element.getBoundingClientRect();
+  const rect = topViewportRect(element);
   if (rect.bottom < 0 || rect.top > innerHeight || rect.right < 0 || rect.left > innerWidth) {
     element.scrollIntoView({ block: "center", inline: "center", behavior: "smooth" });
   }
 
   // Track the element through the scroll so the box does not lag behind it.
   const follow = setInterval(place, 60);
-  setTimeout(() => {
+  let fadeTimer = null;
+  let removeTimer = null;
+  host.__threadlinesDispose = () => {
+    clearInterval(follow);
+    if (fadeTimer !== null) clearTimeout(fadeTimer);
+    if (removeTimer !== null) clearTimeout(removeTimer);
+  };
+  fadeTimer = setTimeout(() => {
     clearInterval(follow);
     box.classList.add("fade");
-    setTimeout(() => host.remove(), 260);
+    removeTimer = setTimeout(() => host.remove(), 260);
   }, VISIBLE_MS);
 
   return true;
@@ -87,5 +155,11 @@ export function buildRevealElementScript(selector: string): string {
 }
 
 export const REVEAL_TEARDOWN_SCRIPT = `
-document.getElementById(${JSON.stringify(REVEAL_ID)})?.remove();
+(() => {
+  const existing = document.getElementById(${JSON.stringify(REVEAL_ID)});
+  if (existing) {
+    existing.__threadlinesDispose?.();
+    existing.remove();
+  }
+})();
 `;

@@ -37,6 +37,7 @@ function loopbackProbeHost(address: string): "127.0.0.1" | "::1" | null {
     case "[::1]":
     case "::1":
     case "[::]":
+    case "::":
       return "::1";
     default:
       return null;
@@ -109,6 +110,136 @@ export function parseListenerPortNumbers(lsofOutput: string): number[] {
     if (port !== null) ports.add(port);
   }
   return [...ports].sort((a, b) => a - b);
+}
+
+/**
+ * Parses `netstat -ano -p TCP` output on Windows into reachable loopback
+ * listeners, one per port, sorted by port. Prefers IPv4 when a port listens on
+ * both address families.
+ */
+export function parseWindowsNetstatPorts(
+  output: string,
+  processNames?: ReadonlyMap<number, string>,
+): ListeningPort[] {
+  const byPort = new Map<number, ListeningPort>();
+  for (const rawLine of output.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed.toUpperCase().startsWith("TCP ")) continue;
+    const parts = trimmed.split(/\s+/);
+    if (parts.length < 5) continue;
+    const localAddress = parts[1] ?? "";
+    const state = (parts[3] ?? "").toUpperCase();
+    const pid = Number.parseInt(parts[4] ?? "", 10);
+    if (state !== "LISTENING" || !Number.isInteger(pid) || pid <= 0) continue;
+    const port = listenerPort(localAddress);
+    const probeHost = port === null ? null : loopbackProbeHost(localAddress);
+    if (port === null || probeHost === null) continue;
+    const processName = processNames?.get(pid) ?? "";
+    const existing = byPort.get(port);
+    if (existing === undefined) {
+      byPort.set(port, { port, processName, pid, probeHost });
+    } else if (probeHost === "127.0.0.1") {
+      existing.probeHost = probeHost;
+      if (existing.processName === "" && processName !== "") {
+        existing.processName = processName;
+      }
+    }
+  }
+  return [...byPort.values()].sort((a, b) => a.port - b.port);
+}
+
+/**
+ * Every LISTENING TCP port in Windows `netstat -ano -p TCP` output, optionally
+ * restricted to a set of PIDs.
+ */
+export function parseWindowsNetstatPortNumbers(
+  output: string,
+  pids?: ReadonlySet<number>,
+): number[] {
+  const ports = new Set<number>();
+  for (const rawLine of output.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed.toUpperCase().startsWith("TCP ")) continue;
+    const parts = trimmed.split(/\s+/);
+    if (parts.length < 5) continue;
+    const localAddress = parts[1] ?? "";
+    const state = (parts[3] ?? "").toUpperCase();
+    const pid = Number.parseInt(parts[4] ?? "", 10);
+    if (state !== "LISTENING" || !Number.isInteger(pid) || pid <= 0) continue;
+    if (pids !== undefined && !pids.has(pid)) continue;
+    const port = listenerPort(localAddress);
+    if (port !== null) ports.add(port);
+  }
+  return [...ports].sort((a, b) => a - b);
+}
+
+/** Runs `netstat -ano -p TCP` on Windows, hiding any console window. */
+export function readWindowsListeningSockets(): Promise<string | null> {
+  if (process.platform !== "win32") return Promise.resolve("");
+  return new Promise((resolve) => {
+    execFile(
+      "netstat",
+      ["-ano", "-p", "TCP"],
+      { encoding: "utf8", timeout: LSOF_TIMEOUT_MS, maxBuffer: 4_000_000, windowsHide: true },
+      (error, stdout) => {
+        if (error !== null) {
+          resolve(null);
+          return;
+        }
+        resolve(stdout);
+      },
+    );
+  });
+}
+
+/**
+ * Best-effort PID -> executable name map on Windows via `tasklist /FO CSV /NH`,
+ * so discovered local servers still display a process name when a page has no
+ * `<title>`.
+ */
+export function parseWindowsTasklistCsv(output: string): Map<number, string> {
+  const names = new Map<number, string>();
+  for (const rawLine of output.split(/\r?\n/)) {
+    const match = /^"([^"]+)","(\d+)"/.exec(rawLine.trim());
+    if (!match) continue;
+    const image = match[1]!.replace(/\.exe$/i, "");
+    const pid = Number.parseInt(match[2]!, 10);
+    if (Number.isInteger(pid) && pid > 0) {
+      names.set(pid, image);
+    }
+  }
+  return names;
+}
+
+function readWindowsProcessNames(): Promise<Map<number, string>> {
+  if (process.platform !== "win32") return Promise.resolve(new Map());
+  return new Promise((resolve) => {
+    execFile(
+      "tasklist",
+      ["/FO", "CSV", "/NH"],
+      { encoding: "utf8", timeout: LSOF_TIMEOUT_MS, maxBuffer: 4_000_000, windowsHide: true },
+      (error, stdout) => {
+        if (error !== null) {
+          resolve(new Map());
+          return;
+        }
+        resolve(parseWindowsTasklistCsv(stdout));
+      },
+    );
+  });
+}
+
+/** Cross-platform loopback listener discovery for local HTTP server probing. */
+export async function readListeningPorts(): Promise<ListeningPort[] | null> {
+  if (process.platform === "win32") {
+    const [output, names] = await Promise.all([
+      readWindowsListeningSockets(),
+      readWindowsProcessNames(),
+    ]);
+    return output === null ? null : parseWindowsNetstatPorts(output, names);
+  }
+  const output = await readListeningSockets();
+  return output === null ? null : parseListeningPorts(output);
 }
 
 /**

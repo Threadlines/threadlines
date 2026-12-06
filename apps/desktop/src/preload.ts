@@ -182,6 +182,17 @@ contextBridge.exposeInMainWorld("desktopBridge", {
   previewStatus: (input) => ipcRenderer.invoke(IpcChannels.PREVIEW_STATUS_CHANNEL, input),
   previewEvaluate: (input) => ipcRenderer.invoke(IpcChannels.PREVIEW_EVALUATE_CHANNEL, input),
   previewSnapshot: (input) => ipcRenderer.invoke(IpcChannels.PREVIEW_SNAPSHOT_CHANNEL, input),
+  previewHistoryInfo: (input) =>
+    ipcRenderer.invoke(IpcChannels.PREVIEW_HISTORY_INFO_CHANNEL, input),
+  previewHistoryNavigate: (input) =>
+    ipcRenderer.invoke(IpcChannels.PREVIEW_HISTORY_NAVIGATE_CHANNEL, input),
+  previewSelect: (input) => ipcRenderer.invoke(IpcChannels.PREVIEW_SELECT_CHANNEL, input),
+  previewUpload: (input) => ipcRenderer.invoke(IpcChannels.PREVIEW_UPLOAD_CHANNEL, input),
+  previewDiagnostics: (input) => ipcRenderer.invoke(IpcChannels.PREVIEW_DIAGNOSTICS_CHANNEL, input),
+  previewDiagnosticsControl: (input) =>
+    ipcRenderer.invoke(IpcChannels.PREVIEW_DIAGNOSTICS_CONTROL_CHANNEL, input),
+  previewNetworkBody: (input) =>
+    ipcRenderer.invoke(IpcChannels.PREVIEW_NETWORK_BODY_CHANNEL, input),
   previewClick: (input) => ipcRenderer.invoke(IpcChannels.PREVIEW_CLICK_CHANNEL, input),
   previewMove: (input) => ipcRenderer.invoke(IpcChannels.PREVIEW_MOVE_CHANNEL, input),
   previewDrag: (input) => ipcRenderer.invoke(IpcChannels.PREVIEW_DRAG_CHANNEL, input),
@@ -300,6 +311,39 @@ contextBridge.exposeInMainWorld("desktopBridge", {
   },
   resolvePreviewAuthPrompt: (input) =>
     ipcRenderer.invoke(IpcChannels.PREVIEW_AUTH_PROMPT_RESOLVE_CHANNEL, input),
+  onPreviewPermissionPrompt: (listener) => {
+    const wrappedListener = (_event: Electron.IpcRendererEvent, request: unknown) => {
+      if (typeof request !== "object" || request === null) return;
+      listener(request as Parameters<typeof listener>[0]);
+    };
+
+    ipcRenderer.on(IpcChannels.PREVIEW_PERMISSION_PROMPT_CHANNEL, wrappedListener);
+    return () => {
+      ipcRenderer.removeListener(IpcChannels.PREVIEW_PERMISSION_PROMPT_CHANNEL, wrappedListener);
+    };
+  },
+  onPreviewPermissionPromptDismiss: (listener) => {
+    const wrappedListener = (_event: Electron.IpcRendererEvent, event: unknown) => {
+      if (typeof event !== "object" || event === null) return;
+      listener(event as Parameters<typeof listener>[0]);
+    };
+
+    ipcRenderer.on(IpcChannels.PREVIEW_PERMISSION_PROMPT_DISMISS_CHANNEL, wrappedListener);
+    return () => {
+      ipcRenderer.removeListener(
+        IpcChannels.PREVIEW_PERMISSION_PROMPT_DISMISS_CHANNEL,
+        wrappedListener,
+      );
+    };
+  },
+  resolvePreviewPermissionPrompt: (input) =>
+    ipcRenderer.invoke(IpcChannels.PREVIEW_PERMISSION_PROMPT_RESOLVE_CHANNEL, input),
+  previewImportCookies: (input) =>
+    ipcRenderer.invoke(IpcChannels.PREVIEW_IMPORT_COOKIES_CHANNEL, input),
+  previewStartFlowRecording: (input) =>
+    ipcRenderer.invoke(IpcChannels.PREVIEW_START_FLOW_RECORDING_CHANNEL, input),
+  previewStopFlowRecording: (input) =>
+    ipcRenderer.invoke(IpcChannels.PREVIEW_STOP_FLOW_RECORDING_CHANNEL, input),
   onPreviewUserControl: (listener) => {
     const wrappedListener = (_event: Electron.IpcRendererEvent, control: unknown) => {
       if (typeof control !== "object" || control === null) return;

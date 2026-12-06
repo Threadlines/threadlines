@@ -6,11 +6,12 @@ import {
 import { MAX_BROWSER_PAGE_DIMENSION } from "@threadlines/contracts";
 import type {
   AgentBrowserSitePolicy,
+  BrowserSignIns,
   DesktopPreviewAnnotationMode,
+  DesktopPreviewPermissionDecision,
+  DesktopPreviewPermissionPromptRequest,
   DesktopPreviewPickedElement,
   DesktopPreviewPickMode,
-  EnvironmentId,
-  PreviewLocalServer,
   ProjectId,
   ScopedThreadRef,
 } from "@threadlines/contracts";
@@ -19,7 +20,9 @@ import {
   ArrowRightIcon,
   CameraIcon,
   CheckIcon,
+  DownloadIcon,
   ExternalLinkIcon,
+  EyeOffIcon,
   GlobeIcon,
   MaximizeIcon,
   MinimizeIcon,
@@ -30,8 +33,9 @@ import {
   SquareDashedMousePointerIcon,
   MoreVerticalIcon,
   PlusIcon,
-  RadioTowerIcon,
   RotateCwIcon,
+  SquareIcon,
+  TerminalSquareIcon,
   XIcon,
 } from "lucide-react";
 import {
@@ -77,13 +81,48 @@ import {
   type BrowserViewport,
 } from "./pageSizes";
 import { PageSizeLabel } from "./PageSizeLabel";
+import { BrowserDiagnosticsDrawer, type DiagnosticsDrawerTab } from "./BrowserDiagnosticsDrawer";
 import { BrowserFindBar } from "./BrowserFindBar";
 import { BrowserPageErrorsButton } from "./BrowserPageErrors";
+import { BrowserRemoteView } from "./BrowserRemoteView";
+import { LocalServerPicker } from "./LocalServerPicker";
+import {
+  BrowserVisualDiffBar,
+  BrowserVisualDiffOverlay,
+  useBrowserVisualDiffStore,
+  visualDiffTabKey,
+  type PinnedBeforeCapture,
+  type VisualDiffComparison,
+} from "./BrowserVisualDiff";
+import {
+  retainBrowserPermissionSubscription,
+  useBrowserPermissionStore,
+} from "./browserPermissionStore";
+import {
+  activateBrowserRecording,
+  beginBrowserRecordingStart,
+  clearBrowserRecording,
+  discardBrowserRecordingForThread,
+  markBrowserRecordingStopping,
+  startBrowserMediaRecorder,
+  useActiveBrowserRecordingStore,
+} from "./browserRecorder";
+import { formatBrowserRecordingDuration } from "./browserRecording.logic";
+import {
+  dismissKeptBrowserRecording,
+  handOffBrowserRecording,
+  useKeptBrowserRecordings,
+  type KeptBrowserRecording,
+} from "./browserRecordingHandoff";
 import { distillPageErrors, type PageErrorItem } from "./pageErrors";
 import { isElectron } from "../../env";
-import { readEnvironmentApi } from "../../environmentApi";
-import { readEnvironmentDescriptor } from "../../environments/runtime/catalog";
-import { useBrowserProfile } from "../../lib/browserProfiles";
+import { usePrimaryEnvironmentDescriptor } from "../../environments/primary";
+import { useSavedEnvironmentRuntimeStore } from "../../environments/runtime/catalog";
+import {
+  forgetEphemeralBrowserProfile,
+  useBrowserProfile,
+  useEphemeralBrowserProfile,
+} from "../../lib/browserProfiles";
 import { ensureLocalApi } from "../../localApi";
 import { useTheme } from "../../hooks/useTheme";
 import { cn, isMacPlatform } from "../../lib/utils";
@@ -115,10 +154,13 @@ import {
 } from "./browserApprovals";
 import { answerBrowserApproval, type BrowserApprovalDecision } from "./browserApprovalRequests";
 import { noteBrowserUserIntent } from "./browserFocusGuard";
+import { setPageHasAnnotation } from "./browserLifecycle";
 import { completeUrl } from "./urlCompletion";
 import { type AgentActivity } from "./previewAutomationHost";
 import { resolveAddressEntry } from "./addressEntry";
 import { hostOf } from "./previewUrl";
+
+const EMPTY_KEPT_RECORDINGS: ReadonlyArray<KeptBrowserRecording> = [];
 
 /** Cmd (Ctrl off a Mac) with the key and nothing else. */
 function isPlainModShortcut(event: KeyboardEvent): boolean {
@@ -130,18 +172,7 @@ function isPlainModShortcut(event: KeyboardEvent): boolean {
   );
 }
 
-export function BrowserPanel({
-  threadRef,
-  projectId = null,
-  flexGrow,
-  onClose,
-  onPickElement,
-  onScreenshot,
-  onDrawing,
-  onAttachPageErrors,
-  pendingReveal,
-  onRevealHandled,
-}: {
+export interface BrowserPanelProps {
   threadRef: ScopedThreadRef;
   /** The thread's project, for approvals while the thread is still a local draft. */
   projectId?: ProjectId | null;
@@ -152,19 +183,67 @@ export function BrowserPanel({
   /** groupId ties the elements of one multi-element attach together; null on
    *  a lone pick. */
   onPickElement?:
-    | ((element: DesktopPreviewPickedElement, groupId: string | null) => void)
+    | ((
+        element: DesktopPreviewPickedElement,
+        groupId: string | null,
+        originThreadKey?: string,
+        options?: { readonly focus?: boolean },
+      ) => void)
     | undefined;
   /** Attaches a captured screenshot to the message being written. Returns
    *  whether it actually attached, so the panel confirms only what happened. */
-  onScreenshot?: ((input: { dataUrl: string; name: string }) => boolean) | undefined;
+  onScreenshot?:
+    | ((input: { dataUrl: string; name: string }, originThreadKey?: string) => boolean)
+    | undefined;
   /** Attaches a drawing made on the page: one chip carrying its picture. */
-  onDrawing?: ((context: DrawingContext) => void) | undefined;
+  onDrawing?: ((context: DrawingContext, originThreadKey?: string) => void) | undefined;
   /** Attaches the page's reported errors to the message as a text file. */
-  onAttachPageErrors?: ((attachment: { name: string; text: string }) => void) | undefined;
+  onAttachPageErrors?:
+    | ((attachment: { name: string; text: string }, originThreadKey?: string) => void)
+    | undefined;
   /** An element to show again, requested from a composer chip. */
   pendingReveal?: PickedElementContextDraft | null | undefined;
   onRevealHandled?: (() => void) | undefined;
-}) {
+}
+
+export function BrowserPanel(props: BrowserPanelProps) {
+  const expanded = useBrowserPanelStore((store) => store.expanded);
+  const toggleExpanded = useBrowserPanelStore((store) => store.toggleExpanded);
+  const primaryDescriptor = usePrimaryEnvironmentDescriptor();
+  const savedDescriptor = useSavedEnvironmentRuntimeStore(
+    (state) => state.byId[props.threadRef.environmentId]?.descriptor ?? null,
+  );
+  const descriptor =
+    primaryDescriptor?.environmentId === props.threadRef.environmentId
+      ? primaryDescriptor
+      : savedDescriptor;
+  if (!isElectron && descriptor?.capabilities.browserRemotePreview === true) {
+    return (
+      <BrowserRemoteView
+        threadRef={props.threadRef}
+        flexGrow={props.flexGrow}
+        expanded={expanded}
+        onToggleExpanded={toggleExpanded}
+        onClose={props.onClose}
+        onScreenshot={props.onScreenshot}
+      />
+    );
+  }
+  return <DesktopBrowserPanel {...props} />;
+}
+
+function DesktopBrowserPanel({
+  threadRef,
+  projectId = null,
+  flexGrow,
+  onClose,
+  onPickElement,
+  onScreenshot,
+  onDrawing,
+  onAttachPageErrors,
+  pendingReveal,
+  onRevealHandled,
+}: BrowserPanelProps) {
   const browserState = useBrowserPanelStore((store) =>
     selectThreadBrowserState(store.browserStateByThreadKey, threadRef),
   );
@@ -207,11 +286,24 @@ export function BrowserPanel({
   const profile = useBrowserProfile(threadRef.environmentId, projectId);
   const partition = profile.status === "ready" ? profile.partition : null;
   const sharedProfile = profile.status === "ready" && profile.shared;
+  const browserSignIns = useSettings((settings) => settings.browserSignIns);
 
   const guestColorScheme = appearance === "system" ? resolvedTheme : appearance;
 
   const activeTab = selectActiveTab(browserState);
   const activeTabId = activeTab?.id ?? "";
+  const ephemeralProfile = useEphemeralBrowserProfile(
+    threadRef.environmentId,
+    projectId,
+    activeTab?.ephemeral === true ? (activeTab.ephemeralSessionId ?? activeTab.id) : null,
+  );
+  const activePartition =
+    activeTab?.ephemeral === true
+      ? ephemeralProfile.status === "ready"
+        ? ephemeralProfile.partition
+        : null
+      : partition;
+  const isSharedActivePartition = activeTab?.ephemeral !== true && sharedProfile;
 
   // The pages themselves live in the app-wide browser layer, which draws them
   // over this panel's page area while it is on screen and keeps them running
@@ -277,6 +369,18 @@ export function BrowserPanel({
   const setAgentActivity = useBrowserPanelStore((store) => store.setAgentActivity);
   const agentTabId = agentState.tabId;
   const agentActivity = agentState.activity as AgentActivity | null;
+  const activeAgentLabel = (() => {
+    const entries = Object.values(agentState.agentsById ?? {});
+    if (agentActivity !== null) {
+      const match = entries.find((entry) => entry.activity?.sequence === agentActivity.sequence);
+      if (match?.label) return match.label;
+    }
+    if (agentTabId !== null) {
+      const match = entries.find((entry) => entry.tabId === agentTabId && entry.label);
+      if (match?.label) return match.label;
+    }
+    return null;
+  })();
 
   const activeWebview = () => webviewFor(activeTabId) ?? null;
 
@@ -512,9 +616,46 @@ export function BrowserPanel({
    * control up over nothing.
    */
   const [armedTool, setArmedTool] = useState<PageTool | null>(null);
-  // Read inside the pick round trip, which outlives the render that started it.
+  // Read inside the pick/draw round trips, which outlive the render that started them.
   const armedToolRef = useRef<PageTool | null>(null);
   const [selectedTool, setSelectedTool] = useState<PageTool>("element");
+  const mountedRef = useRef(true);
+  const toolSessionRef = useRef(0);
+  const activeOverlayRef = useRef<{
+    webContentsId: number;
+    tabId: string;
+    kind: "pick" | "ink" | "none";
+    hasParkedInk: boolean;
+  } | null>(null);
+  const threadKey = scopedThreadKey(threadRef);
+
+  const teardownActiveOverlay = useCallback(() => {
+    toolSessionRef.current += 1;
+    const current = activeOverlayRef.current;
+    activeOverlayRef.current = null;
+    armedToolRef.current = null;
+    if (current === null) {
+      return;
+    }
+    setPageHasAnnotation(threadRef, current.tabId, false);
+    if (current.kind === "pick") {
+      void window.desktopBridge?.previewCancelPick?.({ webContentsId: current.webContentsId });
+    }
+    if (current.kind === "ink" || current.hasParkedInk) {
+      void window.desktopBridge?.previewSetAnnotationMode?.({
+        webContentsId: current.webContentsId,
+        mode: null,
+      });
+    }
+  }, [threadRef]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      teardownActiveOverlay();
+    };
+  }, [teardownActiveOverlay]);
 
   const armTool = useCallback(
     async (requested: PageTool | null, options?: { readonly toggle?: boolean }) => {
@@ -522,7 +663,11 @@ export function BrowserPanel({
       if (webview === null || webview === undefined || !isElectron) {
         return;
       }
-      const webContentsId = webview.getWebContentsId();
+      const webContentsId = callWhenReady(() => webview.getWebContentsId());
+      if (webContentsId === null) {
+        return;
+      }
+      const tabIdAtStart = activeTabId;
       const previous = armedToolRef.current;
       // Pressing the lit control puts the tool away, which for ink is also how
       // you clear it: putting the pen down and being done are the same moment.
@@ -530,6 +675,8 @@ export function BrowserPanel({
       // a list means use this one, and having it turn the tool off because it
       // happened to already be on reads as the menu being broken.
       const next = options?.toggle !== false && previous === requested ? null : requested;
+      const stayingInInk = isInkTool(previous) && isInkTool(next);
+      const mySession = stayingInInk ? toolSessionRef.current : ++toolSessionRef.current;
 
       if (isInkTool(previous) && !isInkTool(next)) {
         // Parked, not binned. A drawing you have not attached yet is unsent
@@ -544,45 +691,134 @@ export function BrowserPanel({
         await window.desktopBridge?.previewCancelPick?.({ webContentsId });
       }
 
+      if (!mountedRef.current || toolSessionRef.current !== mySession) {
+        return;
+      }
+
+      const hadParkedInk =
+        (isInkTool(previous) && next !== null && !isInkTool(next)) ||
+        (activeOverlayRef.current?.tabId === tabIdAtStart &&
+          activeOverlayRef.current.hasParkedInk &&
+          !(isInkTool(previous) && next === null));
+
       armedToolRef.current = next;
       setArmedTool(next);
       if (next === null) {
+        if (hadParkedInk) {
+          activeOverlayRef.current = {
+            webContentsId,
+            tabId: tabIdAtStart,
+            kind: "none",
+            hasParkedInk: true,
+          };
+        } else {
+          activeOverlayRef.current = null;
+          setPageHasAnnotation(threadRef, tabIdAtStart, false);
+        }
         return;
       }
+
+      setPageHasAnnotation(threadRef, tabIdAtStart, true);
+      activeOverlayRef.current = {
+        webContentsId,
+        tabId: tabIdAtStart,
+        kind: isInkTool(next) ? "ink" : "pick",
+        hasParkedInk: isInkTool(next) ? false : hadParkedInk,
+      };
+
       if (isInkTool(next)) {
-        // Straight to the new mode when moving between the pen and the eraser:
-        // the eraser exists to fix the stroke you just drew, and clearing on
-        // the way there would leave nothing to fix.
-        await window.desktopBridge?.previewSetAnnotationMode?.({ webContentsId, mode: next });
-        // One wait covers a stretch with the pen, including trips to the
-        // eraser. Coming back after using another tool starts a fresh one,
-        // because parking the ink settled the last.
-        if (isInkTool(previous)) {
-          return;
+        try {
+          // Straight to the new mode when moving between the pen and the eraser:
+          // the eraser exists to fix the stroke you just drew, and clearing on
+          // the way there would leave nothing to fix.
+          await window.desktopBridge?.previewSetAnnotationMode?.({ webContentsId, mode: next });
+          if (!mountedRef.current || toolSessionRef.current !== mySession) {
+            return;
+          }
+          // One wait covers a stretch with the pen, including trips to the
+          // eraser. Coming back after using another tool starts a fresh one,
+          // because parking the ink settled the last.
+          if (stayingInInk) {
+            return;
+          }
+          for (;;) {
+            const drawing = await window.desktopBridge?.previewAwaitDrawing?.({ webContentsId });
+            if (!mountedRef.current || toolSessionRef.current !== mySession) {
+              return;
+            }
+            if (drawing === null || drawing === undefined) {
+              // User clicked Cancel or pressed Esc inside the drawing bar (or the
+              // page navigated/detached): clear the ink and disarm the toolbar.
+              await window.desktopBridge?.previewSetAnnotationMode?.({ webContentsId, mode: null });
+              if (mountedRef.current && toolSessionRef.current === mySession) {
+                activeOverlayRef.current = null;
+                setPageHasAnnotation(threadRef, tabIdAtStart, false);
+                armedToolRef.current = null;
+                setArmedTool(null);
+              }
+              return;
+            }
+            // Photographed before the marks come down, because the ink is half of
+            // what the drawing says.
+            let shot: { readonly dataUrl: string } | undefined;
+            try {
+              shot = await window.desktopBridge?.previewScreenshot?.({ webContentsId });
+            } catch {
+              shot = undefined;
+            }
+            if (!mountedRef.current || toolSessionRef.current !== mySession) {
+              return;
+            }
+            if (shot !== undefined && shot.dataUrl.slice(shot.dataUrl.indexOf(",") + 1) !== "") {
+              // One thing, because it was one act. The picture and whatever the
+              // closed strokes went round travel together behind a single chip
+              // rather than scattering across the composer.
+              onDrawing?.(
+                {
+                  note: drawing.note,
+                  imageDataUrl: shot.dataUrl,
+                  url: activeUrl ?? "",
+                  // An explicit arrow: map would pass the index into the optional
+                  // groupId parameter.
+                  elements: drawing.elements.map((element) => pickedElementFromPreview(element)),
+                },
+                threadKey,
+              );
+              await window.desktopBridge?.previewSetAnnotationMode?.({ webContentsId, mode: null });
+              if (mountedRef.current && toolSessionRef.current === mySession) {
+                activeOverlayRef.current = null;
+                setPageHasAnnotation(threadRef, tabIdAtStart, false);
+                armedToolRef.current = null;
+                setArmedTool(null);
+              }
+              return;
+            }
+            // Capture failed: keep the strokes and restore the attach bar so the
+            // user can retry without redrawing from scratch.
+            toastManager.add(
+              failureNotice({
+                title: "Couldn't attach the drawing",
+                reason: "The page did not produce an image. Try again.",
+              }),
+            );
+            const resumeMode = isInkTool(armedToolRef.current) ? armedToolRef.current : next;
+            await window.desktopBridge?.previewSetAnnotationMode?.({
+              webContentsId,
+              mode: resumeMode,
+            });
+            if (!mountedRef.current || toolSessionRef.current !== mySession) {
+              return;
+            }
+          }
+        } catch {
+          if (mountedRef.current && toolSessionRef.current === mySession) {
+            void window.desktopBridge?.previewSetAnnotationMode?.({ webContentsId, mode: null });
+            activeOverlayRef.current = null;
+            setPageHasAnnotation(threadRef, tabIdAtStart, false);
+            armedToolRef.current = null;
+            setArmedTool(null);
+          }
         }
-        const drawing = await window.desktopBridge?.previewAwaitDrawing?.({ webContentsId });
-        if (drawing === null || drawing === undefined) {
-          return;
-        }
-        // Photographed before the marks come down, because the ink is half of
-        // what the drawing says.
-        const shot = await window.desktopBridge?.previewScreenshot?.({ webContentsId });
-        if (shot !== undefined && shot.dataUrl.slice(shot.dataUrl.indexOf(",") + 1) !== "") {
-          // One thing, because it was one act. The picture and whatever the
-          // closed strokes went round travel together behind a single chip
-          // rather than scattering across the composer.
-          onDrawing?.({
-            note: drawing.note,
-            imageDataUrl: shot.dataUrl,
-            url: activeUrl ?? "",
-            // An explicit arrow: map would pass the index into the optional
-            // groupId parameter.
-            elements: drawing.elements.map((element) => pickedElementFromPreview(element)),
-          });
-        }
-        await window.desktopBridge?.previewSetAnnotationMode?.({ webContentsId, mode: null });
-        armedToolRef.current = null;
-        setArmedTool(null);
         return;
       }
       try {
@@ -597,13 +833,22 @@ export function BrowserPanel({
             colorScheme: guestColorScheme,
             mode: next,
           });
+          if (!mountedRef.current || toolSessionRef.current !== mySession) {
+            break;
+          }
+          const count = elements?.length ?? 0;
+          if (count === 0) {
+            break;
+          }
           // Several elements from one resolution are one annotation sharing
           // one note, and the id is what keeps them together downstream.
-          const groupId = (elements?.length ?? 0) > 1 ? crypto.randomUUID() : null;
+          const groupId = count > 1 ? crypto.randomUUID() : null;
+          // Keep focus in the page while annotating stays armed so continuous
+          // multi-element picking is not interrupted by composer refocus.
           for (const element of elements ?? []) {
-            onPickElement?.(element, groupId);
+            onPickElement?.(element, groupId, threadKey, { focus: false });
           }
-          if ((elements?.length ?? 0) === 0 || armedToolRef.current !== next) {
+          if (armedToolRef.current !== next) {
             break;
           }
         }
@@ -611,23 +856,46 @@ export function BrowserPanel({
         // Only if nothing else took the pointer while this was waiting: arming
         // another tool cancels this pick, and its resolution must not then
         // disarm the tool that replaced it.
-        if (armedToolRef.current === next) {
-          armedToolRef.current = null;
-          setArmedTool(null);
+        if (mountedRef.current && toolSessionRef.current === mySession) {
+          const parkedInk = activeOverlayRef.current?.hasParkedInk === true;
+          if (parkedInk) {
+            activeOverlayRef.current = {
+              webContentsId,
+              tabId: tabIdAtStart,
+              kind: "none",
+              hasParkedInk: true,
+            };
+          } else {
+            activeOverlayRef.current = null;
+            setPageHasAnnotation(threadRef, tabIdAtStart, false);
+          }
+          if (armedToolRef.current === next) {
+            armedToolRef.current = null;
+            setArmedTool(null);
+          }
         }
       }
     },
-    [activeTabId, activeUrl, guestColorScheme, onDrawing, onPickElement],
+    [
+      activeTabId,
+      activeUrl,
+      guestColorScheme,
+      onDrawing,
+      onPickElement,
+      threadKey,
+      threadRef,
+      webviewFor,
+    ],
   );
 
   // Everything these tools act on lives in the guest document, which a new
-  // address replaces. Switching tabs is the same story: the tool was armed on
-  // the other one.
+  // address replaces. Switching tabs is the same story: tear down any overlay
+  // left on the previous tab before clearing local state.
   const activeTabUrl = activeTab?.url ?? null;
   useEffect(() => {
-    armedToolRef.current = null;
+    teardownActiveOverlay();
     setArmedTool(null);
-  }, [activeTabUrl, activeTabId]);
+  }, [activeTabUrl, activeTabId, teardownActiveOverlay]);
 
   // The webview find-in-page is aimed at, fixed at open: the matches live in
   // one document, and the bar closes rather than silently retargeting when
@@ -667,6 +935,11 @@ export function BrowserPanel({
         event.preventDefault();
         openFindBar();
       } else if (key === "l") {
+        // Do not hijack Cmd/Ctrl+L when a modal dialog or terminal owns focus.
+        const active = document.activeElement;
+        if (active instanceof Element && active.closest('[role="dialog"], .xterm') !== null) {
+          return;
+        }
         event.preventDefault();
         addressRef.current?.focus();
         addressRef.current?.select();
@@ -675,6 +948,38 @@ export function BrowserPanel({
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [openFindBar]);
+
+  /**
+   * Closing the last tab closes the panel rather than leaving a blank one:
+   * clicking close and being handed a fresh tab reads as nothing having
+   * happened. The tab is still closed in the store -- which replaces a last
+   * tab with a blank one -- because tab state persists per thread, and a page
+   * that was closed must not come back the next time the panel opens.
+   */
+  const closeBrowserTab = useCallback(
+    (tabId: string) => {
+      discardBrowserRecordingForThread(threadKey, tabId);
+      const closing = browserState.tabs.find((tab) => tab.id === tabId);
+      if (closing?.ephemeral === true) {
+        const sessionId = closing.ephemeralSessionId ?? closing.id;
+        const remainingInSession = browserState.tabs.some(
+          (tab) =>
+            tab.id !== tabId &&
+            tab.ephemeral === true &&
+            (tab.ephemeralSessionId ?? tab.id) === sessionId,
+        );
+        if (!remainingInSession) {
+          forgetEphemeralBrowserProfile(threadRef.environmentId, projectId, sessionId);
+        }
+      }
+      useBrowserVisualDiffStore.getState().clearBefore(visualDiffTabKey(threadKey, tabId));
+      closeTab(threadRef, tabId);
+      if (browserState.tabs.length <= 1) {
+        onClose();
+      }
+    },
+    [browserState.tabs, closeTab, onClose, projectId, threadKey, threadRef],
+  );
 
   // Browser gestures the renderer cannot see itself, forwarded by the
   // desktop: the mouse's back/forward buttons (window-level app commands on
@@ -707,6 +1012,12 @@ export function BrowserPanel({
         }
         return;
       }
+      if (command === "close-tab") {
+        if (activeTabId !== "") {
+          closeBrowserTab(activeTabId);
+        }
+        return;
+      }
       const webview = webviewFor(activeTabId);
       if (webview === null) {
         return;
@@ -714,6 +1025,8 @@ export function BrowserPanel({
       callWhenReady(() => {
         if (command === "reload") {
           webview.reload();
+        } else if (command === "hard-reload") {
+          webview.reloadIgnoringCache();
         } else if (command === "back" && webview.canGoBack()) {
           webview.goBack();
         } else if (command === "forward" && webview.canGoForward()) {
@@ -721,13 +1034,25 @@ export function BrowserPanel({
         }
       });
     });
-  }, [activeTab, activeTabId, openFindBar, setTabZoom, threadRef, webviewFor]);
+  }, [activeTab, activeTabId, closeBrowserTab, openFindBar, setTabZoom, threadRef, webviewFor]);
 
   // Errors the page has reported since it last navigated, polled while the
   // panel is up. The collection lives in the desktop process alongside the
   // CDP attachment; a light status call every few seconds is what turns it
   // into a visible badge rather than something only the agent ever reads.
   const [pageErrors, setPageErrors] = useState<PageErrorItem[]>([]);
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
+  const [diagnosticsTab, setDiagnosticsTab] = useState<DiagnosticsDrawerTab>("console");
+  const getActiveWebContentsId = useCallback(() => {
+    const webview = webviewFor(activeTabId);
+    return webview === null ? null : callWhenReady(() => webview.getWebContentsId());
+  }, [activeTabId, webviewFor]);
+  const openActiveDevTools = useCallback(() => {
+    const id = getActiveWebContentsId();
+    if (id !== null) {
+      void window.desktopBridge?.previewOpenDevTools?.({ webContentsId: id });
+    }
+  }, [getActiveWebContentsId]);
   useEffect(() => {
     setPageErrors([]);
     if (!isElectron || activeTabId === "") {
@@ -741,7 +1066,11 @@ export function BrowserPanel({
         return;
       }
       try {
-        const next = await status({ webContentsId: webview.getWebContentsId() });
+        const webContentsId = callWhenReady(() => webview.getWebContentsId());
+        if (webContentsId === null) {
+          return;
+        }
+        const next = await status({ webContentsId });
         if (!cancelled) {
           setPageErrors(distillPageErrors(next));
         }
@@ -800,9 +1129,17 @@ export function BrowserPanel({
         onRevealHandled?.();
         return;
       }
+      const webContentsId = callWhenReady(() => webview.getWebContentsId());
+      if (webContentsId === null) {
+        onRevealHandled?.();
+        return;
+      }
       const found = await window.desktopBridge?.previewRevealElement?.({
-        webContentsId: webview.getWebContentsId(),
+        webContentsId,
         selector: pendingReveal.selector,
+        ...(pendingReveal.containerPath === undefined || pendingReveal.containerPath.length === 0
+          ? {}
+          : { containerPath: pendingReveal.containerPath }),
       });
       if (cancelled) return;
       setRevealMissing(found === true ? null : pendingReveal.id);
@@ -824,22 +1161,165 @@ export function BrowserPanel({
     return () => clearTimeout(timer);
   }, [revealMissing]);
 
-  /**
-   * Closing the last tab closes the panel rather than leaving a blank one:
-   * clicking close and being handed a fresh tab reads as nothing having
-   * happened. The tab is still closed in the store -- which replaces a last
-   * tab with a blank one -- because tab state persists per thread, and a page
-   * that was closed must not come back the next time the panel opens.
-   */
-  const closeBrowserTab = useCallback(
-    (tabId: string) => {
-      closeTab(threadRef, tabId);
-      if (browserState.tabs.length <= 1) {
-        onClose();
+  // Loopback-only hardware/fullscreen permission prompts survive thread switches
+  // in the app-wide permission store (`BrowserHostLayer` also retains the bridge subscription).
+  const permissionPrompts = useBrowserPermissionStore((store) => store.prompts);
+  const answerPermissionPrompt = useBrowserPermissionStore((store) => store.answerPrompt);
+  useEffect(() => retainBrowserPermissionSubscription(), []);
+
+  const activePermissionPrompt = (() => {
+    if (permissionPrompts.length === 0) return null;
+    const threadContentsIds = new Set<number>();
+    let activeContentsId: number | null = null;
+    for (const tab of browserState.tabs) {
+      const wv = webviewFor(tab.id);
+      const id = wv === null ? null : callWhenReady(() => wv.getWebContentsId());
+      if (id !== null) {
+        threadContentsIds.add(id);
+        if (tab.id === activeTabId) activeContentsId = id;
       }
-    },
-    [browserState.tabs.length, closeTab, onClose, threadRef],
+    }
+    if (activeContentsId !== null) {
+      const forActive = permissionPrompts.find((p) => p.webContentsId === activeContentsId);
+      if (forActive !== undefined) return forActive;
+    }
+    return permissionPrompts.find((p) => threadContentsIds.has(p.webContentsId)) ?? null;
+  })();
+
+  // Reproducible browser flow recording (DOM steps + video + keyframes -> composer draft).
+  // Kept in an app-wide store keyed by threadKey so switching threads preserves
+  // active recordings and cancels in-flight desktop starts if closed or discarded.
+  const keptRecordings = useKeptBrowserRecordings(
+    (state) => state[threadKey] ?? EMPTY_KEPT_RECORDINGS,
   );
+  const recordingSession = useActiveBrowserRecordingStore(
+    (state) => state.byThreadKey[threadKey] ?? null,
+  );
+  const [recordingTickNow, setRecordingTickNow] = useState(0);
+
+  useEffect(() => {
+    if (recordingSession === null) return;
+    const timer = window.setInterval(() => {
+      setRecordingTickNow(Date.now());
+    }, 500);
+    return () => window.clearInterval(timer);
+  }, [recordingSession]);
+
+  const stopFlowRecording = useCallback(
+    (endedEarly?: "time" | "size") => {
+      const active = markBrowserRecordingStopping(threadKey);
+      if (active === null || active.recorder === null) return;
+      const recorder = active.recorder;
+      void (async () => {
+        try {
+          const [flow, media] = await Promise.all([
+            window.desktopBridge?.previewStopFlowRecording?.({
+              webContentsId: active.webContentsId,
+            }),
+            recorder.stop(endedEarly),
+          ]);
+          const resolvedFlow = flow ?? {
+            startedAt: new Date(active.startedAt).toISOString(),
+            durationMs: Math.max(0, Date.now() - active.startedAt),
+            initialUrl: activeUrl ?? "",
+            events: [],
+            consoleErrors: [],
+            networkFailures: [],
+            truncated: false,
+          };
+          const summary = await handOffBrowserRecording({
+            threadKey,
+            threadRef,
+            flow: resolvedFlow,
+            media,
+          });
+          if (!summary.logAttached && !summary.video && summary.frames === 0) {
+            toastManager.add({
+              type: "info",
+              title: "Composer draft is full",
+              description: "Saved your recorded flow in the browser panel for download.",
+            });
+          } else {
+            toastManager.add({
+              type: "success",
+              title: "Browser flow attached",
+              description: `${summary.steps} step${summary.steps === 1 ? "" : "s"}${summary.video ? ", video" : ""}${summary.frames > 0 ? `, ${summary.frames} frame${summary.frames === 1 ? "" : "s"}` : ""} added to your draft.`,
+            });
+          }
+        } catch (error: unknown) {
+          toastManager.add(
+            failureNotice({
+              title: "Couldn't finish browser recording",
+              reason: error instanceof Error ? error.message : String(error),
+            }),
+          );
+        } finally {
+          clearBrowserRecording(threadKey, active.token);
+        }
+      })();
+    },
+    [activeUrl, threadKey, threadRef],
+  );
+
+  const discardFlowRecording = useCallback(() => {
+    discardBrowserRecordingForThread(threadKey);
+  }, [threadKey]);
+
+  const startFlowRecording = useCallback(() => {
+    if (!isElectron || activeTabId === "") return;
+    if (useActiveBrowserRecordingStore.getState().byThreadKey[threadKey] !== undefined) return;
+    const webview = webviewFor(activeTabId);
+    const webContentsId = webview === null ? null : callWhenReady(() => webview.getWebContentsId());
+    if (webContentsId === null || window.desktopBridge?.previewStartFlowRecording === undefined) {
+      toastManager.add(
+        failureNotice({
+          title: "Couldn't start browser recording",
+          reason: "Open a page first before recording a flow.",
+        }),
+      );
+      return;
+    }
+    const token = beginBrowserRecordingStart(threadKey, activeTabId, webContentsId);
+    if (token === null) return;
+    setRecordingTickNow(Date.now());
+    void window.desktopBridge
+      .previewStartFlowRecording({ webContentsId })
+      .then(() => {
+        const current = useActiveBrowserRecordingStore.getState().byThreadKey[threadKey];
+        if (current === undefined || current.token !== token || current.status !== "starting") {
+          // Discarded or closed while the start IPC was still in flight: stop
+          // desktop capture immediately so it never stays active invisibly.
+          void window.desktopBridge?.previewStopFlowRecording?.({ webContentsId }).catch(() => {});
+          return;
+        }
+        const recorder = startBrowserMediaRecorder({
+          captureFrame: async () => {
+            const shot = await window.desktopBridge?.previewScreenshot?.({
+              webContentsId,
+              forAgent: true,
+              jpeg: true,
+            });
+            return shot?.dataUrl ?? null;
+          },
+          onVideoFull: () => stopFlowRecording("size"),
+          onTimeLimit: () => stopFlowRecording("time"),
+        });
+        if (!activateBrowserRecording(threadKey, token, recorder)) {
+          void window.desktopBridge?.previewStopFlowRecording?.({ webContentsId }).catch(() => {});
+          return;
+        }
+        setRecordingTickNow(Date.now());
+      })
+      .catch((error: unknown) => {
+        clearBrowserRecording(threadKey, token);
+        toastManager.add(
+          failureNotice({
+            title: "Couldn't start browser recording",
+            reason: error instanceof Error ? error.message : String(error),
+          }),
+        );
+      });
+  }, [activeTabId, stopFlowRecording, threadKey, webviewFor]);
 
   /**
    * Straight into the composer rather than onto the clipboard.
@@ -902,6 +1382,119 @@ export function BrowserPanel({
     return () => observer.disconnect();
   }, []);
 
+  const visualDiffKey = visualDiffTabKey(threadKey, activeTabId);
+  const pinnedBefore = useBrowserVisualDiffStore(
+    (store) => store.pinnedByKey[visualDiffKey] ?? null,
+  );
+  const [visualDiffState, setVisualDiffState] = useState<{
+    readonly tabKey: string;
+    readonly comparison: VisualDiffComparison;
+  } | null>(null);
+  const activeVisualDiff =
+    visualDiffState !== null && visualDiffState.tabKey === visualDiffKey
+      ? visualDiffState.comparison
+      : null;
+
+  const captureVisualShot = useCallback(async (): Promise<PinnedBeforeCapture | null> => {
+    const webview = webviewFor(activeTabId);
+    if (webview === null || !isElectron) {
+      return null;
+    }
+    const webContentsId = callWhenReady(() => webview.getWebContentsId());
+    if (webContentsId === null) {
+      return null;
+    }
+    try {
+      const shot = await window.desktopBridge?.previewScreenshot?.({ webContentsId });
+      if (shot === undefined || shot.dataUrl.slice(shot.dataUrl.indexOf(",") + 1) === "") {
+        return null;
+      }
+      return {
+        dataUrl: shot.dataUrl,
+        width: shot.width ?? 0,
+        height: shot.height ?? 0,
+        url: activeUrl,
+        capturedAt: new Date().toISOString(),
+      };
+    } catch {
+      return null;
+    }
+  }, [activeTabId, activeUrl, webviewFor]);
+
+  const pinBeforeCapture = useCallback(() => {
+    if (activeTabId === "") return;
+    const targetKey = visualDiffTabKey(threadKey, activeTabId);
+    void captureVisualShot().then((capture) => {
+      if (!mountedRef.current) return;
+      if (capture === null) {
+        toastManager.add(
+          failureNotice({
+            title: "Couldn't pin before capture",
+            reason: "The page did not produce an image. Try again.",
+          }),
+        );
+        return;
+      }
+      useBrowserVisualDiffStore.getState().pinBefore(targetKey, capture);
+      setVisualDiffState((prev) => (prev?.tabKey === targetKey ? null : prev));
+    });
+  }, [activeTabId, captureVisualShot, threadKey]);
+
+  const compareWithPinnedBefore = useCallback(() => {
+    if (pinnedBefore === null || activeTabId === "") return;
+    const targetKey = visualDiffTabKey(threadKey, activeTabId);
+    void captureVisualShot().then((after) => {
+      if (!mountedRef.current) return;
+      if (after === null) {
+        toastManager.add(
+          failureNotice({
+            title: "Couldn't capture after view",
+            reason: "The page did not produce an image. Try again.",
+          }),
+        );
+        return;
+      }
+      setVisualDiffState({
+        tabKey: targetKey,
+        comparison: { before: pinnedBefore, after },
+      });
+    });
+  }, [activeTabId, captureVisualShot, pinnedBefore, threadKey]);
+
+  const attachVisualDiffPair = useCallback(
+    (explicitComparison?: VisualDiffComparison | null) => {
+      if (onScreenshot === undefined) return;
+      const run = async () => {
+        const before = explicitComparison?.before ?? pinnedBefore;
+        if (before === null) return;
+        const after = explicitComparison?.after ?? (await captureVisualShot());
+        if (!mountedRef.current) return;
+        if (after === null) {
+          toastManager.add(
+            failureNotice({
+              title: "Couldn't capture after view",
+              reason: "The page did not produce an image. Try again.",
+            }),
+          );
+          return;
+        }
+        const base = screenshotName();
+        const beforeAttached = onScreenshot(
+          { dataUrl: before.dataUrl, name: `before-${base}.png` },
+          threadKey,
+        );
+        const afterAttached = beforeAttached
+          ? onScreenshot({ dataUrl: after.dataUrl, name: `after-${base}.png` }, threadKey)
+          : false;
+        if (beforeAttached && afterAttached) {
+          confirmCapture();
+        }
+      };
+      void run();
+    },
+    [captureVisualShot, confirmCapture, onScreenshot, pinnedBefore, screenshotName, threadKey],
+  );
+
   const captureScreenshot = useCallback(() => {
     const webview = webviewFor(activeTabId);
     if (webview === null || !isElectron) {
@@ -918,9 +1511,17 @@ export function BrowserPanel({
         }),
       );
     };
+    const webContentsId = callWhenReady(() => webview.getWebContentsId());
+    if (webContentsId === null) {
+      captureFailed();
+      return;
+    }
     void window.desktopBridge
-      ?.previewScreenshot?.({ webContentsId: webview.getWebContentsId() })
+      ?.previewScreenshot?.({ webContentsId })
       .then((shot) => {
+        if (!mountedRef.current) {
+          return;
+        }
         // A payload-less data URL is still a non-empty string, so the emptiness
         // check has to look past the header.
         if (shot.dataUrl.slice(shot.dataUrl.indexOf(",") + 1) === "") {
@@ -928,7 +1529,8 @@ export function BrowserPanel({
           return;
         }
         const attached =
-          onScreenshot?.({ dataUrl: shot.dataUrl, name: `${screenshotName()}.png` }) ?? false;
+          onScreenshot?.({ dataUrl: shot.dataUrl, name: `${screenshotName()}.png` }, threadKey) ??
+          false;
         // When the composer declines the image it explains itself (its own
         // toast or thread error), so the panel only confirms, never doubles up.
         if (attached) {
@@ -936,7 +1538,7 @@ export function BrowserPanel({
         }
       })
       .catch(captureFailed);
-  }, [activeTabId, confirmCapture, onScreenshot, screenshotName]);
+  }, [activeTabId, confirmCapture, onScreenshot, screenshotName, threadKey, webviewFor]);
 
   return (
     <section
@@ -971,23 +1573,35 @@ export function BrowserPanel({
         >
           <div className="flex h-full items-stretch">
             <div ref={tabsRowRef} className="flex h-full items-stretch gap-px">
-              {browserState.tabs.map((tab) => (
-                <TabStripItem
-                  key={tab.id}
-                  tab={tab}
-                  isActive={tab.id === activeTabId}
-                  closable
-                  agentState={
-                    browserOwnership.agentOwnerByTabId[tab.id] === undefined
-                      ? "none"
-                      : tab.id === agentTabId && agentActivity?.phase === "running"
-                        ? "working"
-                        : "pinned"
-                  }
-                  onSelect={() => selectTab(threadRef, tab.id)}
-                  onClose={() => closeBrowserTab(tab.id)}
-                />
-              ))}
+              {browserState.tabs.map((tab) => {
+                const ownerAgentId = browserOwnership.agentOwnerByTabId[tab.id];
+                const agentsOnTab = Object.entries(agentState.agentsById ?? {}).filter(
+                  ([id, state]) => state.tabId === tab.id || id === ownerAgentId,
+                );
+                const hasAgent =
+                  ownerAgentId !== undefined || agentsOnTab.some(([, s]) => s.tabId === tab.id);
+                const agentRunning =
+                  agentsOnTab.some(
+                    ([, s]) => s.tabId === tab.id && s.activity?.phase === "running",
+                  ) ||
+                  (tab.id === agentTabId && agentActivity?.phase === "running");
+                const namedAgent =
+                  (ownerAgentId ? agentState.agentsById?.[ownerAgentId]?.label : undefined) ??
+                  agentsOnTab.find(([, s]) => s.tabId === tab.id && s.label)?.[1].label ??
+                  null;
+                return (
+                  <TabStripItem
+                    key={tab.id}
+                    tab={tab}
+                    isActive={tab.id === activeTabId}
+                    closable
+                    agentState={!hasAgent ? "none" : agentRunning ? "working" : "pinned"}
+                    agentLabel={namedAgent}
+                    onSelect={() => selectTab(threadRef, tab.id)}
+                    onClose={() => closeBrowserTab(tab.id)}
+                  />
+                );
+              })}
             </div>
             {newTabDocked ? null : <NewTabButton onClick={() => openTab(threadRef)} />}
           </div>
@@ -1018,18 +1632,18 @@ export function BrowserPanel({
         <NavButton
           label="Back"
           disabled={!navState.canGoBack}
-          onClick={() => activeWebview()?.goBack()}
+          onClick={() => callWhenReady(() => activeWebview()?.goBack())}
         >
           <ArrowLeftIcon className="size-3.5" />
         </NavButton>
         <NavButton
           label="Forward"
           disabled={!navState.canGoForward}
-          onClick={() => activeWebview()?.goForward()}
+          onClick={() => callWhenReady(() => activeWebview()?.goForward())}
         >
           <ArrowRightIcon className="size-3.5" />
         </NavButton>
-        <NavButton label="Reload" onClick={() => activeWebview()?.reload()}>
+        <NavButton label="Reload" onClick={() => callWhenReady(() => activeWebview()?.reload())}>
           <RotateCwIcon className={cn("size-3.5", navState.loading && "animate-spin")} />
         </NavButton>
 
@@ -1084,7 +1698,45 @@ export function BrowserPanel({
             void armTool(tool, { toggle: false });
           }}
         />
-        <BrowserPageErrorsButton url={activeUrl} items={pageErrors} onAttach={onAttachPageErrors} />
+        <BrowserPageErrorsButton
+          url={activeUrl}
+          items={pageErrors}
+          onOpenDiagnostics={() => {
+            setDiagnosticsTab("console");
+            setDiagnosticsOpen(true);
+          }}
+          onAttach={
+            onAttachPageErrors === undefined
+              ? undefined
+              : (attachment) => onAttachPageErrors(attachment, threadKey)
+          }
+        />
+        {isElectron ? (
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <button
+                  type="button"
+                  aria-label={diagnosticsOpen ? "Hide diagnostics" : "Show diagnostics"}
+                  aria-pressed={diagnosticsOpen}
+                  data-testid="browser-toggle-diagnostics"
+                  className={cn(
+                    "inline-flex size-6 shrink-0 items-center justify-center rounded-md transition-colors",
+                    diagnosticsOpen
+                      ? "bg-accent text-foreground"
+                      : "text-muted-foreground/70 hover:bg-accent hover:text-foreground",
+                  )}
+                  onClick={() => setDiagnosticsOpen((open) => !open)}
+                />
+              }
+            >
+              <TerminalSquareIcon className="size-3.5" />
+            </TooltipTrigger>
+            <TooltipPopup side="bottom">
+              {diagnosticsOpen ? "Hide diagnostics" : "Console & network"}
+            </TooltipPopup>
+          </Tooltip>
+        ) : null}
         <NavButton
           label={captureConfirmed ? "Screenshot attached" : "Capture screenshot"}
           onClick={captureScreenshot}
@@ -1113,6 +1765,12 @@ export function BrowserPanel({
             <MoreVerticalIcon className="size-3.5" />
           </MenuTrigger>
           <MenuPopup align="end">
+            <MenuItem
+              data-testid="browser-new-private-tab"
+              onClick={() => openTab(threadRef, true, { ephemeral: true })}
+            >
+              New private tab
+            </MenuItem>
             <MenuItem data-testid="browser-find-in-page" onClick={openFindBar}>
               Find in page
             </MenuItem>
@@ -1126,6 +1784,36 @@ export function BrowserPanel({
             </MenuItem>
             <MenuItem data-testid="browser-toggle-device-bar" onClick={toggleDeviceToolbar}>
               {deviceToolbarOpen ? "Hide device toolbar" : "Show device toolbar"}
+            </MenuItem>
+            <MenuItem
+              data-testid="browser-menu-diagnostics"
+              onClick={() => setDiagnosticsOpen((open) => !open)}
+            >
+              {diagnosticsOpen ? "Hide diagnostics" : "Show diagnostics"}
+            </MenuItem>
+            <MenuItem
+              data-testid="browser-pin-before"
+              disabled={!isElectron || activeTabId === ""}
+              onClick={pinBeforeCapture}
+            >
+              {pinnedBefore === null ? "Pin before capture" : "Update before capture"}
+            </MenuItem>
+            <MenuItem
+              data-testid="browser-record-flow"
+              disabled={
+                !isElectron ||
+                activeTabId === "" ||
+                window.desktopBridge?.previewStartFlowRecording === undefined
+              }
+              onClick={() => {
+                if (recordingSession !== null) {
+                  stopFlowRecording();
+                } else {
+                  startFlowRecording();
+                }
+              }}
+            >
+              {recordingSession !== null ? "Stop & attach recording" : "Record flow"}
             </MenuItem>
             <MenuSeparator />
             <MenuRadioGroup
@@ -1222,31 +1910,73 @@ export function BrowserPanel({
             >
               Copy address
             </MenuItem>
-            <MenuItem
-              data-testid="browser-open-devtools"
-              onClick={() => {
-                const webview = webviewFor(activeTabId);
-                const id =
-                  webview === null ? null : callWhenReady(() => webview.getWebContentsId());
-                if (id !== null) {
-                  void window.desktopBridge?.previewOpenDevTools?.({ webContentsId: id });
-                }
-              }}
-            >
+            <MenuItem data-testid="browser-open-devtools" onClick={openActiveDevTools}>
               Open developer tools
             </MenuItem>
             <MenuSeparator />
-            {/* Both act on this tab's profile: this project's own, or the one
-                every project on its computer shares. */}
+            <MenuRadioGroup
+              value={browserSignIns}
+              onValueChange={(value) => updateSettings({ browserSignIns: value as BrowserSignIns })}
+            >
+              <MenuGroupLabel>Sign-ins</MenuGroupLabel>
+              <MenuRadioItem value="shared" closeOnClick data-testid="browser-signins-shared">
+                Shared across projects
+              </MenuRadioItem>
+              <MenuRadioItem value="separate" closeOnClick data-testid="browser-signins-separate">
+                Separate per project
+              </MenuRadioItem>
+            </MenuRadioGroup>
+            <MenuSeparator />
+            {/* Acts on this tab's profile: private tab, this project's own, or shared. */}
+            <MenuItem
+              data-testid="browser-import-cookies"
+              disabled={
+                activePartition === null || window.desktopBridge?.previewImportCookies === undefined
+              }
+              onClick={() => {
+                if (activePartition === null) return;
+                void window.desktopBridge
+                  ?.previewImportCookies?.({ partition: activePartition })
+                  .then((result) => {
+                    if (result.cancelled) return;
+                    if (result.imported === 0) {
+                      toastManager.add({
+                        type: "info",
+                        title: "No cookies imported",
+                        description:
+                          result.skipped > 0
+                            ? `${result.skipped} expired or invalid entries were skipped.`
+                            : "The selected file contained no usable cookies.",
+                      });
+                      return;
+                    }
+                    toastManager.add({
+                      type: "success",
+                      title: `Imported ${result.imported} cookie${result.imported === 1 ? "" : "s"}`,
+                      description: `Loaded for ${result.hosts.length} site${result.hosts.length === 1 ? "" : "s"}${result.failed > 0 ? ` (${result.failed} failed)` : ""}.`,
+                    });
+                  })
+                  .catch((error: unknown) => {
+                    toastManager.add(
+                      failureNotice({
+                        title: "Couldn't import cookies",
+                        reason: error instanceof Error ? error.message : String(error),
+                      }),
+                    );
+                  });
+              }}
+            >
+              Import cookies…
+            </MenuItem>
             <MenuItem
               data-testid="browser-clear-cache"
-              disabled={partition === null}
+              disabled={activePartition === null}
               onClick={() => {
-                if (partition === null) {
+                if (activePartition === null) {
                   return;
                 }
                 void window.desktopBridge
-                  ?.previewClearCache?.({ partition })
+                  ?.previewClearCache?.({ partition: activePartition })
                   .then(() => {
                     callWhenReady(() => webviewFor(activeTabId)?.reloadIgnoringCache());
                   })
@@ -1259,21 +1989,23 @@ export function BrowserPanel({
             </MenuItem>
             <MenuItem
               data-testid="browser-clear-data"
-              disabled={partition === null}
+              disabled={activePartition === null}
               onClick={() => {
-                if (partition === null) {
+                if (activePartition === null) {
                   return;
                 }
                 // Signing out of the preview is the point, so the desktop
                 // reloads every open tab of the profile after clearing: a page
                 // would otherwise keep looking signed in from memory.
                 const clear = () =>
-                  window.desktopBridge?.previewClearBrowsingData?.({ partition }).catch(() => {
-                    toastManager.add(
-                      failureNotice({ title: "Couldn't clear cookies and storage" }),
-                    );
-                  });
-                if (!sharedProfile) {
+                  window.desktopBridge
+                    ?.previewClearBrowsingData?.({ partition: activePartition })
+                    .catch(() => {
+                      toastManager.add(
+                        failureNotice({ title: "Couldn't clear cookies and storage" }),
+                      );
+                    });
+                if (!isSharedActivePartition) {
                   void clear();
                   return;
                 }
@@ -1314,8 +2046,105 @@ export function BrowserPanel({
       ) : agentTabId !== null && agentActivity !== null ? (
         <AgentActivityLine
           activity={agentActivity}
+          agentLabel={activeAgentLabel}
           isOnAgentTab={agentTabId === activeTabId}
           onGoToAgentTab={() => selectTab(threadRef, agentTabId)}
+        />
+      ) : null}
+
+      {isElectron && activePermissionPrompt !== null ? (
+        <BrowserPermissionBar
+          request={activePermissionPrompt}
+          onDecision={(decision) =>
+            answerPermissionPrompt(activePermissionPrompt.requestId, decision)
+          }
+        />
+      ) : null}
+
+      {isElectron && recordingSession !== null ? (
+        <div
+          data-testid="browser-recording-bar"
+          className="flex h-8 shrink-0 items-center gap-2 border-b border-border bg-card px-2.5 text-[11px] select-none"
+        >
+          <span className="size-2 shrink-0 animate-pulse rounded-full bg-destructive" />
+          <span className="font-medium text-foreground">
+            {recordingSession.status === "stopping"
+              ? "Attaching recording…"
+              : recordingSession.status === "starting"
+                ? "Starting recording…"
+                : "Recording flow"}
+          </span>
+          <span className="font-mono text-[10px] tabular-nums text-muted-foreground">
+            {formatBrowserRecordingDuration(
+              Math.max(0, recordingTickNow - recordingSession.startedAt),
+            )}
+          </span>
+          <div className="ms-auto flex items-center gap-1.5">
+            <button
+              type="button"
+              disabled={recordingSession.status !== "recording"}
+              data-testid="browser-recording-stop"
+              className="inline-flex items-center gap-1 rounded-sm bg-primary px-2 py-0.5 text-[11px] font-medium text-primary-foreground hover:opacity-90 disabled:opacity-50"
+              onClick={() => stopFlowRecording()}
+            >
+              <SquareIcon className="size-2.5 fill-current" />
+              <span>Stop & attach</span>
+            </button>
+            <button
+              type="button"
+              disabled={recordingSession.status === "stopping"}
+              data-testid="browser-recording-discard"
+              className="rounded-sm px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-50"
+              onClick={discardFlowRecording}
+            >
+              Discard
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {keptRecordings.map((kept) => (
+        <div
+          key={kept.id}
+          data-testid="browser-kept-recording-bar"
+          className="flex min-h-8 shrink-0 flex-wrap items-center gap-2 border-b border-border bg-card px-2.5 py-1 text-[11px] text-muted-foreground"
+        >
+          <span className="min-w-0 flex-1 truncate">{kept.message}</span>
+          {kept.files.map((file) => (
+            <a
+              key={file.fileName}
+              href={file.url}
+              download={file.fileName}
+              className="inline-flex shrink-0 items-center gap-1 font-medium text-primary-readable hover:underline"
+            >
+              <DownloadIcon className="size-3" />
+              <span>Download</span>
+            </a>
+          ))}
+          <button
+            type="button"
+            aria-label="Dismiss kept recording"
+            className="inline-flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-accent hover:text-foreground"
+            onClick={() => dismissKeptBrowserRecording(threadKey, kept.id)}
+          >
+            <XIcon className="size-3" />
+          </button>
+        </div>
+      ))}
+
+      {isElectron && pinnedBefore !== null ? (
+        <BrowserVisualDiffBar
+          pinned={pinnedBefore}
+          comparing={activeVisualDiff !== null}
+          onCompare={compareWithPinnedBefore}
+          onAttachPair={
+            onScreenshot === undefined ? undefined : () => attachVisualDiffPair(activeVisualDiff)
+          }
+          onRepin={pinBeforeCapture}
+          onClear={() => {
+            useBrowserVisualDiffStore.getState().clearBefore(visualDiffKey);
+            setVisualDiffState(null);
+          }}
         />
       ) : null}
 
@@ -1358,6 +2187,11 @@ export function BrowserPanel({
             title="The browser couldn't load this project's profile."
             detail="Close the browser and open it again to retry."
           />
+        ) : activeTab?.ephemeral === true && ephemeralProfile.status === "failed" ? (
+          <BrowserUnavailableNotice
+            title="Private tabs require an updated desktop app."
+            detail="Update Threadlines Desktop to open isolated in-memory private tabs."
+          />
         ) : partition === null || overlayElement === null ? null : (
           // Drawn in the layer, over the page: anything rendered in this panel
           // would sit underneath it.
@@ -1367,6 +2201,7 @@ export function BrowserPanel({
                 <div className="pointer-events-auto absolute inset-0 z-10 overflow-auto bg-background px-3">
                   <LocalServerPicker
                     environmentId={threadRef.environmentId}
+                    threadId={threadRef.threadId}
                     onSelect={(port) => openAddress(activeTab.id, `http://localhost:${port}`)}
                   />
                 </div>
@@ -1376,11 +2211,39 @@ export function BrowserPanel({
                   <BrowserFindBar webview={findTarget} onClose={() => setFindTarget(null)} />
                 </div>
               )}
+              {activeVisualDiff === null ? null : (
+                <BrowserVisualDiffOverlay
+                  comparison={activeVisualDiff}
+                  onRefreshAfter={compareWithPinnedBefore}
+                  onAttachPair={
+                    onScreenshot === undefined
+                      ? undefined
+                      : () => attachVisualDiffPair(activeVisualDiff)
+                  }
+                  onClose={() => setVisualDiffState(null)}
+                />
+              )}
             </>,
             overlayElement,
           )
         )}
       </div>
+      {isElectron && diagnosticsOpen ? (
+        <BrowserDiagnosticsDrawer
+          key={`${activeTabId}:${activeTabUrl ?? ""}`}
+          getWebContentsId={getActiveWebContentsId}
+          pageUrl={activeUrl}
+          tab={diagnosticsTab}
+          onTabChange={setDiagnosticsTab}
+          onAttach={
+            onAttachPageErrors === undefined
+              ? undefined
+              : (attachment) => onAttachPageErrors(attachment, threadKey)
+          }
+          onOpenDevTools={openActiveDevTools}
+          onClose={() => setDiagnosticsOpen(false)}
+        />
+      ) : null}
     </section>
   );
 }
@@ -1409,6 +2272,7 @@ function TabStripItem({
   isActive,
   closable,
   agentState,
+  agentLabel = null,
   onSelect,
   onClose,
 }: {
@@ -1417,6 +2281,8 @@ function TabStripItem({
   closable: boolean;
   /** Whether the agent is working in this tab, and whether right now. */
   agentState: "none" | "pinned" | "working";
+  /** Optional named room agent label shown beside the indicator dot. */
+  agentLabel?: string | null;
   onSelect: () => void;
   onClose: () => void;
 }) {
@@ -1427,10 +2293,18 @@ function TabStripItem({
   // image. Keyed by URL so a later navigation gets to try again.
   const [failedFaviconUrl, setFailedFaviconUrl] = useState<string | null>(null);
   const favicon = faviconUrl !== null && faviconUrl !== failedFaviconUrl ? faviconUrl : null;
+  const agentAriaLabel =
+    agentState === "working"
+      ? agentLabel
+        ? `${agentLabel} working here`
+        : "Agent working here"
+      : agentLabel
+        ? `${agentLabel}'s tab`
+        : "The agent's tab";
   return (
     <div
       className={cn(
-        "group/tab flex min-w-0 max-w-44 shrink-0 items-center gap-1.5 rounded-t-md px-2 text-xs",
+        "group/tab flex min-w-0 max-w-52 shrink-0 items-center gap-1.5 rounded-t-md px-2 text-xs",
         // A hairline under the agent's tab, so it is findable at a glance
         // without competing with which tab is selected.
         agentState !== "none" && "border-b-2 border-primary-readable",
@@ -1446,24 +2320,41 @@ function TabStripItem({
         onClick={onSelect}
         title={label}
       >
-        {/* A dot rather than a badge: the tab still has to read as a tab, and
-            this only needs to answer "is the agent in here". It pulses while a
-            call is in flight and holds steady between them. */}
-        {agentState === "none" ? (
-          favicon !== null ? (
-            <img
-              src={favicon}
-              alt=""
-              aria-hidden
-              className="size-3 shrink-0"
-              onError={() => setFailedFaviconUrl(favicon)}
+        {tab.ephemeral === true ? (
+          <EyeOffIcon
+            aria-label="Private tab"
+            data-testid={`browser-tab-private-${tab.id}`}
+            className="size-3 shrink-0 text-muted-foreground"
+          />
+        ) : favicon !== null ? (
+          <img
+            src={favicon}
+            alt=""
+            aria-hidden
+            className="size-3 shrink-0"
+            onError={() => setFailedFaviconUrl(favicon)}
+          />
+        ) : (
+          <GlobeIcon className="size-3 shrink-0 opacity-70" />
+        )}
+        <span className="min-w-0 truncate">{label}</span>
+        {agentState === "none" ? null : agentLabel ? (
+          <span
+            aria-label={agentAriaLabel}
+            data-testid={`browser-tab-agent-${tab.id}`}
+            className="inline-flex shrink-0 items-center gap-1 rounded-sm bg-muted px-1 py-0.5 text-[10px] leading-none text-foreground"
+          >
+            <span
+              className={cn(
+                "size-1.5 shrink-0 rounded-full bg-primary-readable",
+                agentState === "working" && "animate-pulse",
+              )}
             />
-          ) : (
-            <GlobeIcon className="size-3 shrink-0 opacity-70" />
-          )
+            <span className="max-w-16 truncate">{agentLabel}</span>
+          </span>
         ) : (
           <span
-            aria-label={agentState === "working" ? "Agent working here" : "The agent's tab"}
+            aria-label={agentAriaLabel}
             data-testid={`browser-tab-agent-${tab.id}`}
             className={cn(
               "size-1.5 shrink-0 rounded-full bg-primary-readable",
@@ -1471,7 +2362,6 @@ function TabStripItem({
             )}
           />
         )}
-        <span className="min-w-0 truncate">{label}</span>
       </button>
       {closable ? (
         <button
@@ -1736,10 +2626,12 @@ export function AgentApprovalLine({
  */
 export function AgentActivityLine({
   activity,
+  agentLabel = null,
   isOnAgentTab,
   onGoToAgentTab,
 }: {
   activity: AgentActivity;
+  agentLabel?: string | null;
   isOnAgentTab: boolean;
   onGoToAgentTab: () => void;
 }) {
@@ -1751,7 +2643,7 @@ export function AgentActivityLine({
           activity.phase === "running" && "animate-pulse",
         )}
       />
-      <span className="shrink-0 text-foreground">Agent</span>
+      <span className="shrink-0 text-foreground">{agentLabel ?? "Agent"}</span>
       <span className="min-w-0 truncate">
         {activity.verb}
         {activity.detail === null ? "" : ` ${activity.detail}`}
@@ -1779,6 +2671,61 @@ export function AgentActivityLine({
       {body}
       <span className="ms-auto shrink-0 text-muted-foreground/60">show</span>
     </button>
+  );
+}
+
+function describeRequestedPermission(request: DesktopPreviewPermissionPromptRequest): string {
+  if (request.permission === "geolocation") return "your location";
+  if (request.permission === "fullscreen") return "fullscreen mode";
+  const hasAudio = request.mediaTypes?.includes("audio") === true;
+  const hasVideo = request.mediaTypes?.includes("video") === true;
+  if (hasAudio && hasVideo) return "camera and microphone";
+  if (hasVideo) return "camera";
+  if (hasAudio) return "microphone";
+  return "camera or microphone";
+}
+
+function BrowserPermissionBar({
+  request,
+  onDecision,
+}: {
+  readonly request: DesktopPreviewPermissionPromptRequest;
+  readonly onDecision: (decision: DesktopPreviewPermissionDecision) => void;
+}) {
+  return (
+    <div
+      data-testid="browser-permission-bar"
+      className="flex min-h-8 shrink-0 flex-wrap items-center gap-2 border-b border-border bg-card px-2.5 py-1 text-[11px] text-muted-foreground"
+    >
+      <span className="min-w-0 flex-1 truncate">
+        <span className="font-mono text-foreground">{request.origin}</span> wants to use{" "}
+        <span className="font-medium text-foreground">{describeRequestedPermission(request)}</span>
+      </span>
+      <button
+        type="button"
+        data-testid="browser-permission-allow-once"
+        className="shrink-0 font-medium text-primary-readable hover:underline"
+        onClick={() => onDecision("allow-once")}
+      >
+        Allow once
+      </button>
+      <button
+        type="button"
+        data-testid="browser-permission-allow-site"
+        className="shrink-0 font-medium text-foreground hover:underline"
+        onClick={() => onDecision("allow-site")}
+      >
+        Allow for site
+      </button>
+      <button
+        type="button"
+        data-testid="browser-permission-deny"
+        className="shrink-0 text-muted-foreground hover:text-foreground"
+        onClick={() => onDecision("deny")}
+      >
+        Deny
+      </button>
+    </div>
   );
 }
 
@@ -1818,95 +2765,6 @@ function NavButton({
       </TooltipTrigger>
       <TooltipPopup side="bottom">{label}</TooltipPopup>
     </Tooltip>
-  );
-}
-
-/**
- * What is listening right now, offered as destinations.
- *
- * A blank address bar is a worse starting point than it looks: the port a dev
- * server picked is exactly the thing nobody remembers. Rows rather than tiles,
- * separated by rules, so it reads as a list of facts.
- *
- * Asked of the thread's environment, since its `localhost` is that computer's
- * even when this browser runs on another one.
- */
-function LocalServerPicker({
-  environmentId,
-  onSelect,
-}: {
-  environmentId: EnvironmentId;
-  onSelect: (port: number) => void;
-}) {
-  const [servers, setServers] = useState<ReadonlyArray<PreviewLocalServer>>([]);
-  const [scanned, setScanned] = useState(false);
-
-  useEffect(() => {
-    let cancelled = false;
-    const scan = () => {
-      // An older server cannot say; its blank tab just shows nothing listening.
-      const capable =
-        readEnvironmentDescriptor(environmentId)?.capabilities.browserLoopbackTunnel === true;
-      const found = capable
-        ? readEnvironmentApi(environmentId)?.previewLoopback.localServers()
-        : Promise.resolve([]);
-      void found
-        ?.then((list) => {
-          if (!cancelled) {
-            setServers(list);
-            setScanned(true);
-          }
-        })
-        .catch(() => undefined);
-    };
-    scan();
-    // Servers start and stop while the panel is open; a stale list would send
-    // the user to a port that has since died.
-    const interval = window.setInterval(scan, 4000);
-    return () => {
-      cancelled = true;
-      window.clearInterval(interval);
-    };
-  }, [environmentId]);
-
-  return (
-    <div className="mx-auto w-full max-w-md py-8">
-      <div className="mb-2 flex items-center gap-2 px-2 text-muted-foreground">
-        <RadioTowerIcon className="size-4" />
-        <span className="text-sm">Local servers</span>
-      </div>
-      {servers.length === 0 ? (
-        <p className="px-2 py-6 text-xs text-muted-foreground/70">
-          {scanned ? "Nothing is listening right now." : "Looking for local servers…"}
-        </p>
-      ) : (
-        <div className="flex flex-col border-t border-border/60">
-          {servers.map((server) => (
-            <button
-              key={server.port}
-              type="button"
-              data-testid={`local-server-${server.port}`}
-              className="flex items-center gap-3 rounded-md border-b border-border/60 px-2 py-2.5 text-left hover:bg-accent"
-              onClick={() => onSelect(server.port)}
-            >
-              <span className="min-w-0 flex-1">
-                <span className="block truncate text-sm text-foreground">
-                  {server.title ??
-                    (server.processName === "" ? "Unknown server" : server.processName)}
-                </span>
-                <span className="block truncate font-mono text-[11px] text-muted-foreground/70">
-                  localhost:{server.port}
-                </span>
-              </span>
-              <span className="size-1.5 shrink-0 rounded-full bg-success" />
-            </button>
-          ))}
-        </div>
-      )}
-      <p className="px-2 pt-3 text-xs text-muted-foreground/60">
-        Select a listening port to open it here.
-      </p>
-    </div>
   );
 }
 
@@ -2028,7 +2886,13 @@ function DeviceToolbar({
         value={viewport.width}
         onCommit={(width) =>
           onViewportChange(
-            width === null ? RESPONSIVE_VIEWPORT : { width, height: viewport.height ?? 800 },
+            width === null
+              ? RESPONSIVE_VIEWPORT
+              : {
+                  width,
+                  height: viewport.height ?? 800,
+                  ...(viewport.mobile === undefined ? {} : { mobile: viewport.mobile }),
+                },
           )
         }
       />
@@ -2038,7 +2902,13 @@ function DeviceToolbar({
         value={viewport.height}
         onCommit={(height) =>
           onViewportChange(
-            height === null ? RESPONSIVE_VIEWPORT : { width: viewport.width ?? 1280, height },
+            height === null
+              ? RESPONSIVE_VIEWPORT
+              : {
+                  width: viewport.width ?? 1280,
+                  height,
+                  ...(viewport.mobile === undefined ? {} : { mobile: viewport.mobile }),
+                },
           )
         }
       />
@@ -2049,7 +2919,13 @@ function DeviceToolbar({
         data-testid="browser-device-rotate"
         disabled={viewport.width === null}
         className="hidden size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground/70 hover:bg-accent hover:text-foreground disabled:pointer-events-none disabled:opacity-40 @xs/browser:inline-flex"
-        onClick={() => onViewportChange({ width: viewport.height, height: viewport.width })}
+        onClick={() =>
+          onViewportChange({
+            width: viewport.height,
+            height: viewport.width,
+            ...(viewport.mobile === undefined ? {} : { mobile: viewport.mobile }),
+          })
+        }
       >
         <RotateDeviceIcon className="size-3.5" />
       </button>

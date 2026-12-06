@@ -3,6 +3,7 @@ import * as Rpc from "effect/rpc/Rpc";
 import * as RpcGroup from "effect/rpc/RpcGroup";
 
 import { ExternalLauncherError, LaunchEditorInput } from "./editor.ts";
+import { ThreadId } from "./baseSchemas.ts";
 import { AuthAccessStreamEvent } from "./auth.ts";
 import {
   OutsideAgentApproveInput,
@@ -186,8 +187,12 @@ import {
   PreviewAutomationProgressSchema,
   PreviewAutomationClaimSchema,
   PreviewAutomationClientHostSchema,
+  PreviewAutomationErrorSchema,
   PreviewAutomationResponseSchema,
   PreviewAutomationActivitySchema,
+  PreviewRemoteCommandInputSchema,
+  PreviewRemoteStatusInputSchema,
+  PreviewRemoteStatusResultSchema,
 } from "./previewAutomation.ts";
 import {
   PreviewLocalServerSchema,
@@ -781,6 +786,8 @@ export const WS_METHODS = {
   previewAutomationConnectClient: "previewAutomationConnectClient",
   previewAutomationClaim: "previewAutomationClaim",
   previewAutomationActive: "previewAutomationActive",
+  previewRemoteStatus: "previewRemoteStatus",
+  previewRemoteCommand: "previewRemoteCommand",
   previewTunnelOpen: "previewTunnelOpen",
   previewTunnelWrite: "previewTunnelWrite",
   previewTunnelCredit: "previewTunnelCredit",
@@ -1599,6 +1606,19 @@ export const WsPreviewAutomationActiveRpc = Rpc.make(WS_METHODS.previewAutomatio
   success: Schema.Void,
 });
 
+/** Whether a desktop browser host is currently connected to serve a thread remotely. */
+export const WsPreviewRemoteStatusRpc = Rpc.make(WS_METHODS.previewRemoteStatus, {
+  payload: PreviewRemoteStatusInputSchema,
+  success: PreviewRemoteStatusResultSchema,
+});
+
+/** Executes a closed-schema interactive browser command from a remote web/phone client. */
+export const WsPreviewRemoteCommandRpc = Rpc.make(WS_METHODS.previewRemoteCommand, {
+  payload: PreviewRemoteCommandInputSchema,
+  success: Schema.Unknown,
+  error: PreviewAutomationErrorSchema,
+});
+
 /**
  * One TCP connection to the server machine's loopback, for a browser page on
  * another computer. Open while subscribed: unsubscribing, or the socket
@@ -1626,7 +1646,9 @@ export const WsPreviewTunnelCreditRpc = Rpc.make(WS_METHODS.previewTunnelCredit,
 
 /** Web servers listening on the environment's machine, for the browser's blank tab. */
 export const WsPreviewLocalServersRpc = Rpc.make(WS_METHODS.previewLocalServers, {
-  payload: Schema.Struct({}),
+  payload: Schema.Struct({
+    threadId: Schema.optionalKey(ThreadId),
+  }),
   success: Schema.Array(PreviewLocalServerSchema),
 });
 
@@ -3094,6 +3116,8 @@ export const WsCoreRpcGroup = RpcGroup.make(
   WsPreviewAutomationConnectClientRpc,
   WsPreviewAutomationClaimRpc,
   WsPreviewAutomationActiveRpc,
+  WsPreviewRemoteStatusRpc,
+  WsPreviewRemoteCommandRpc,
   WsPreviewTunnelOpenRpc,
   WsPreviewTunnelWriteRpc,
   WsPreviewTunnelCreditRpc,

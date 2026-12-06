@@ -62,7 +62,11 @@ export function createEnvironmentApi(rpcClient: WsRpcClient): EnvironmentApi {
         rpcClient.previewLoopback.open(input, listener, { onComplete: onClosed }),
       write: (input) => rpcClient.previewLoopback.write(input),
       credit: (input) => rpcClient.previewLoopback.credit(input),
-      localServers: () => rpcClient.previewLoopback.localServers(),
+      localServers: (input) => rpcClient.previewLoopback.localServers(input),
+    },
+    previewRemote: {
+      status: (input) => rpcClient.previewRemote.status(input),
+      command: (input) => rpcClient.previewRemote.command(input),
     },
     settings: {
       update: rpcClient.server.updateSettings,

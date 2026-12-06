@@ -1,0 +1,208 @@
+/**
+ * Best-effort working directory lookup and worktree-aware ranking for local
+ * dev servers discovered on this machine.
+ */
+// @effect-diagnostics nodeBuiltinImport:off - inspects local process CWDs via lsof or /proc
+import { execFile } from "node:child_process";
+import * as NodeFs from "node:fs/promises";
+import * as NodePath from "node:path";
+
+import type { PreviewLocalServer } from "@threadlines/contracts";
+
+const CWD_LOOKUP_TIMEOUT_MS = 3_000;
+
+export interface LocalServerWorktreeEntry {
+  readonly path: string;
+  readonly branch: string | null;
+}
+
+export interface LocalServerScanContext {
+  readonly threadCwd?: string | null | undefined;
+  readonly threadBranch?: string | null | undefined;
+  readonly threadTerminalPids?: ReadonlySet<number> | undefined;
+  readonly projectWorktrees?: ReadonlyArray<LocalServerWorktreeEntry> | undefined;
+}
+
+/**
+ * Parses `lsof -a -p <pids> -d cwd -Fn` output into a PID -> CWD map.
+ * Only records `n<path>` lines that follow `fcwd` so other descriptors cannot
+ * pollute the mapping.
+ */
+export function parseLsofCwds(output: string): Map<number, string> {
+  const cwds = new Map<number, string>();
+  let pid: number | null = null;
+  let inCwd = false;
+
+  for (const line of output.split("\n")) {
+    const tag = line[0];
+    const value = line.slice(1);
+    if (tag === "p") {
+      const parsed = Number.parseInt(value, 10);
+      pid = Number.isInteger(parsed) && parsed > 0 ? parsed : null;
+      inCwd = false;
+      continue;
+    }
+    if (tag === "f") {
+      inCwd = value === "cwd";
+      continue;
+    }
+    if (tag === "n" && pid !== null && inCwd && value !== "") {
+      cwds.set(pid, value);
+      inCwd = false;
+    }
+  }
+  return cwds;
+}
+
+/**
+ * Looks up current working directories for a small set of discovered HTTP
+ * server PIDs. Batched into one `lsof` call on macOS, `/proc/<pid>/cwd` on
+ * Linux, and empty on Windows (where terminal PID matching still applies).
+ */
+export async function readProcessCwds(
+  pids: ReadonlyArray<number>,
+): Promise<ReadonlyMap<number, string>> {
+  const uniquePids = [...new Set(pids.filter((pid) => Number.isInteger(pid) && pid > 0))];
+  if (uniquePids.length === 0 || process.platform === "win32") {
+    return new Map();
+  }
+  if (process.platform === "linux") {
+    const entries = await Promise.all(
+      uniquePids.map(async (pid) => {
+        try {
+          const target = await NodeFs.readlink(`/proc/${pid}/cwd`);
+          return [pid, target] as const;
+        } catch {
+          return null;
+        }
+      }),
+    );
+    const map = new Map<number, string>();
+    for (const entry of entries) {
+      if (entry !== null) map.set(entry[0], entry[1]);
+    }
+    return map;
+  }
+  return new Promise((resolve) => {
+    execFile(
+      "lsof",
+      ["-a", "-p", uniquePids.join(","), "-d", "cwd", "-Fn"],
+      { encoding: "utf8", timeout: CWD_LOOKUP_TIMEOUT_MS, maxBuffer: 2_000_000 },
+      (error, stdout) => {
+        const exitedWithCode = typeof (error as { code?: unknown } | null)?.code === "number";
+        if (error !== null && (!exitedWithCode || error.killed === true)) {
+          resolve(new Map());
+          return;
+        }
+        resolve(parseLsofCwds(stdout));
+      },
+    );
+  });
+}
+
+function normalizePath(value: string): string {
+  const resolved = NodePath.resolve(value);
+  const trimmed = resolved.length > 1 ? resolved.replace(/[\\/]+$/, "") : resolved;
+  return process.platform === "win32" ? trimmed.toLowerCase() : trimmed;
+}
+
+function isPathWithin(root: string, candidate: string): boolean {
+  if (candidate === root) return true;
+  if (root === "/" || root === "\\") return candidate.startsWith(root);
+  return candidate.startsWith(`${root}${NodePath.sep}`);
+}
+
+const MATCH_RANK: Record<"thread" | "worktree" | "other", number> = {
+  thread: 0,
+  worktree: 1,
+  other: 2,
+};
+
+/**
+ * Classifies and sorts discovered local servers against the active thread's
+ * worktree, sibling project worktrees, and live terminal process trees.
+ * More specific (longer) worktree paths win over parent repo roots.
+ */
+export function rankLocalServers(
+  servers: ReadonlyArray<PreviewLocalServer>,
+  context: LocalServerScanContext,
+  cwdsByPid?: ReadonlyMap<number, string>,
+): ReadonlyArray<PreviewLocalServer> {
+  const candidates: Array<{
+    readonly kind: "thread" | "worktree";
+    readonly path: string;
+    readonly branch: string | null;
+  }> = [];
+
+  const threadCwd =
+    context.threadCwd !== undefined && context.threadCwd !== null && context.threadCwd.trim() !== ""
+      ? normalizePath(context.threadCwd)
+      : null;
+
+  if (threadCwd !== null) {
+    candidates.push({
+      kind: "thread",
+      path: threadCwd,
+      branch: context.threadBranch ?? null,
+    });
+  }
+
+  for (const worktree of context.projectWorktrees ?? []) {
+    if (worktree.path.trim() === "") continue;
+    const normalized = normalizePath(worktree.path);
+    if (normalized === threadCwd) continue;
+    candidates.push({
+      kind: "worktree",
+      path: normalized,
+      branch: worktree.branch ?? null,
+    });
+  }
+
+  const enriched = servers.map((server): PreviewLocalServer => {
+    const cwd = cwdsByPid?.get(server.pid) ?? server.cwd ?? null;
+    if (context.threadTerminalPids?.has(server.pid) === true) {
+      return {
+        ...server,
+        ...(cwd === null ? {} : { cwd }),
+        ...(context.threadBranch !== undefined ? { branch: context.threadBranch } : {}),
+        match: "thread",
+      };
+    }
+
+    if (cwd !== null && cwd.trim() !== "") {
+      const normalizedCwd = normalizePath(cwd);
+      let best: (typeof candidates)[number] | null = null;
+      for (const candidate of candidates) {
+        if (!isPathWithin(candidate.path, normalizedCwd)) continue;
+        if (
+          best === null ||
+          candidate.path.length > best.path.length ||
+          (candidate.path.length === best.path.length &&
+            candidate.kind === "thread" &&
+            best.kind !== "thread")
+        ) {
+          best = candidate;
+        }
+      }
+      if (best !== null) {
+        return {
+          ...server,
+          cwd,
+          ...(best.branch === null ? {} : { branch: best.branch }),
+          match: best.kind,
+        };
+      }
+    }
+
+    return {
+      ...server,
+      ...(cwd === null ? {} : { cwd }),
+      match: "other",
+    };
+  });
+
+  return [...enriched].sort((left, right) => {
+    const rankDiff = MATCH_RANK[left.match ?? "other"] - MATCH_RANK[right.match ?? "other"];
+    return rankDiff !== 0 ? rankDiff : left.port - right.port;
+  });
+}

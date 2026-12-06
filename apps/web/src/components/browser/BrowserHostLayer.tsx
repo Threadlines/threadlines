@@ -9,6 +9,7 @@ import {
   selectThreadBrowserState,
   subscribePreviewWebviews,
   useBrowserPanelStore,
+  type BrowserTab,
 } from "../../browserPanelStore";
 import {
   selectThreadPageStates,
@@ -21,7 +22,7 @@ import { usePrimaryEnvironmentDescriptor } from "../../environments/primary";
 import { useSavedEnvironmentRuntimeStore } from "../../environments/runtime/catalog";
 import { useSettings } from "../../hooks/useSettings";
 import { useTheme } from "../../hooks/useTheme";
-import { useBrowserProfile } from "../../lib/browserProfiles";
+import { useBrowserProfile, useEphemeralBrowserProfile } from "../../lib/browserProfiles";
 import { useStore } from "../../store";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import { resolveBrowserSiteAccess } from "@threadlines/shared/preview";
@@ -33,6 +34,8 @@ import {
 } from "./browserApprovals";
 import { nextBrowserApprovalId } from "./browserApprovalRequests";
 import { installBrowserFocusGuard } from "./browserFocusGuard";
+import { retainBrowserPermissionSubscription } from "./browserPermissionStore";
+import { discardBrowserRecordingForThread } from "./browserRecorder";
 import { openTabForPage } from "./openInBrowserPanel";
 import { noteSignInPopup } from "./signInPopups";
 import {
@@ -40,6 +43,7 @@ import {
   hasLifecycleWork,
   notePageHidden,
   notePageShown,
+  notePageUserEdit,
   runBrowserLifecycleCheck,
 } from "./browserLifecycle";
 import { serveLoopbackTunnels } from "./loopbackTunnels";
@@ -161,6 +165,7 @@ export function claimThreadBrowser(threadRef: ScopedThreadRef): void {
 
 /** Closes a thread's running browser: its pages end, its tabs stay. */
 export function closeThreadBrowser(threadRef: ScopedThreadRef): void {
+  discardBrowserRecordingForThread(scopedThreadKey(threadRef));
   useBrowserLiveStore.getState().closeLive(threadRef);
   forgetThreadPages(threadRef);
 }
@@ -179,6 +184,10 @@ interface ConnectedEnvironment {
   readonly loopbackTunnel: boolean;
   /** Whether the server supports the `dialog` operation and `dialogs` responses. */
   readonly browserDialogs: boolean;
+  /** Whether the server supports extended browser operations and feature negotiation. */
+  readonly browserExtendedAutomation: boolean;
+  /** Whether the server supports live remote/phone browser preview. */
+  readonly browserRemotePreview: boolean;
 }
 
 /** This device's server and every connected saved computer, with what each can do. */
@@ -196,6 +205,8 @@ function useConnectedEnvironments(): ReadonlyArray<ConnectedEnvironment> {
         presence: primary.capabilities.browserLoopbackTunnel === true,
         loopbackTunnel: false,
         browserDialogs: primary.capabilities.browserDialogs === true,
+        browserExtendedAutomation: primary.capabilities.browserExtendedAutomation === true,
+        browserRemotePreview: primary.capabilities.browserRemotePreview === true,
       });
     }
     for (const [environmentId, runtime] of Object.entries(saved)) {
@@ -209,6 +220,9 @@ function useConnectedEnvironments(): ReadonlyArray<ConnectedEnvironment> {
         presence: tunnels,
         loopbackTunnel: tunnels && runtime.route !== "relay",
         browserDialogs: runtime.descriptor.capabilities.browserDialogs === true,
+        browserExtendedAutomation:
+          runtime.descriptor.capabilities.browserExtendedAutomation === true,
+        browserRemotePreview: runtime.descriptor.capabilities.browserRemotePreview === true,
       });
     }
     return environments;
@@ -227,6 +241,8 @@ function EnvironmentBrowserHost({
   presence,
   loopbackTunnel,
   browserDialogs,
+  browserExtendedAutomation,
+  browserRemotePreview,
 }: ConnectedEnvironment) {
   // Connected is not yet callable: a saved computer reads as connected from
   // the moment its socket opens, before its connection is registered.
@@ -242,6 +258,8 @@ function EnvironmentBrowserHost({
       clientHosts,
       loopbackTunnel,
       browserDialogs,
+      browserExtendedAutomation,
+      browserRemotePreview,
       resolveTarget: resolveThreadBrowserTarget,
       prepare: prepareThreadBrowser,
       onReconnect: () => {
@@ -289,6 +307,8 @@ function EnvironmentBrowserHost({
     };
   }, [
     browserDialogs,
+    browserExtendedAutomation,
+    browserRemotePreview,
     callable,
     clientHosts,
     environmentId,
@@ -483,9 +503,14 @@ export function useBrowserPageWatchers(): void {
       const page = attachedPages().find((entry) => entry.webContentsId === control.webContentsId);
       if (page !== undefined) {
         useBrowserPanelStore.getState().markBrowserUserControlled(page.threadRef);
+        if (control.input === "keyboard") {
+          notePageUserEdit(page.threadRef, page.tabId);
+        }
       }
     });
   }, []);
+
+  useEffect(() => retainBrowserPermissionSubscription(), []);
 }
 
 /**
@@ -636,8 +661,10 @@ export function LiveThreadBrowserView({ browser }: { browser: LiveThreadBrowserR
         left: "anchor(left)",
         width: "anchor-size(width)",
         height: "anchor-size(height)",
-        // Over the app, under toasts (z-45) and menus and dialogs (z-50).
-        zIndex: 40,
+        // Over the normal workspace (z-0..z-30), strictly under floating
+        // workspace overlays like the overlay sidebar and selection popover
+        // (z-40), toasts (z-45), and menus and dialogs (z-50).
+        zIndex: 35,
       }
     : {
         // Nothing here is meant to be seen, only kept running at the size it
@@ -656,12 +683,32 @@ export function LiveThreadBrowserView({ browser }: { browser: LiveThreadBrowserR
       };
 
   return (
-    <div style={containerStyle} data-testid={`browser-live-${threadKey}`}>
+    <div
+      style={containerStyle}
+      data-testid={`browser-live-${threadKey}`}
+      data-find-region={shown ? "browser" : undefined}
+    >
       {browserState.tabs.map((tab) => {
         const page = pageStates[tab.id] ?? { drawn: false, evicted: false };
         if (page.evicted && tab.id !== visibleTabId) return null;
         const mode: PreviewFrameMode =
           tab.id === visibleTabId ? "visible" : page.drawn ? "drawn" : "hidden";
+        if (tab.ephemeral === true) {
+          return (
+            <EphemeralPreviewTabFrame
+              key={`ephemeral:${tab.ephemeralSessionId ?? tab.id}:${tab.id}`}
+              tab={tab}
+              threadRef={threadRef}
+              projectId={projectId}
+              isActive={tab.id === activeTabId}
+              mode={mode}
+              colorScheme={colorScheme}
+              onResize={
+                mode === "visible" ? (next) => setTabViewport(threadRef, tab.id, next) : undefined
+              }
+            />
+          );
+        }
         return (
           <PreviewTabFrame
             key={`${profile.partition}:${profile.scope}:${tab.id}`}
@@ -687,5 +734,48 @@ export function LiveThreadBrowserView({ browser }: { browser: LiveThreadBrowserR
         <div ref={setOverlayElement} className="pointer-events-none absolute inset-0" />
       ) : null}
     </div>
+  );
+}
+
+function EphemeralPreviewTabFrame({
+  tab,
+  threadRef,
+  projectId,
+  isActive,
+  mode,
+  colorScheme,
+  onResize,
+}: {
+  tab: BrowserTab;
+  threadRef: ScopedThreadRef;
+  projectId: LiveThreadBrowserRecord["projectId"];
+  isActive: boolean;
+  mode: PreviewFrameMode;
+  colorScheme: "light" | "dark";
+  onResize: ((next: BrowserTab["viewport"]) => void) | undefined;
+}) {
+  const sessionId = tab.ephemeralSessionId ?? tab.id;
+  const ephemeralProfile = useEphemeralBrowserProfile(
+    threadRef.environmentId,
+    projectId,
+    sessionId,
+  );
+  if (ephemeralProfile.status !== "ready") {
+    return null;
+  }
+  return (
+    <PreviewTabFrame
+      key={`${ephemeralProfile.partition}:${ephemeralProfile.scope}:${tab.id}`}
+      tab={tab}
+      threadRef={threadRef}
+      partition={ephemeralProfile.partition}
+      scope={ephemeralProfile.scope}
+      isActive={isActive}
+      mode={mode}
+      viewport={tab.viewport}
+      zoomFactor={tab.zoomFactor}
+      colorScheme={colorScheme}
+      onResize={onResize}
+    />
   );
 }

@@ -73,7 +73,14 @@ import {
   previewOpenDevTools,
   previewProfilePartition,
   systemIdleMs,
+  previewDiagnostics,
+  previewDiagnosticsControl,
+  previewHistoryInfo,
+  previewHistoryNavigate,
+  previewNetworkBody,
   previewScreenshot,
+  previewSelect,
+  previewUpload,
   previewCancelPick,
   previewPickElement,
   previewPress,
@@ -88,6 +95,10 @@ import {
   previewSetVisibility,
   previewMemory,
   previewResolveAuthPrompt,
+  previewResolvePermissionPrompt,
+  previewImportCookies,
+  previewStartFlowRecording,
+  previewStopFlowRecording,
   previewSetNavigationPolicy,
   previewSetViewport,
   previewSnapshot,
@@ -128,6 +139,13 @@ export const installDesktopIpcHandlers = Effect.gen(function* () {
   yield* ipc.handle(previewStatus);
   yield* ipc.handle(previewEvaluate);
   yield* ipc.handle(previewSnapshot);
+  yield* ipc.handle(previewHistoryInfo);
+  yield* ipc.handle(previewHistoryNavigate);
+  yield* ipc.handle(previewSelect);
+  yield* ipc.handle(previewUpload);
+  yield* ipc.handle(previewDiagnostics);
+  yield* ipc.handle(previewDiagnosticsControl);
+  yield* ipc.handle(previewNetworkBody);
   yield* ipc.handle(previewClick);
   yield* ipc.handle(previewMove);
   yield* ipc.handle(previewDrag);
@@ -151,6 +169,10 @@ export const installDesktopIpcHandlers = Effect.gen(function* () {
   yield* ipc.handle(previewSetViewport);
   yield* ipc.handle(previewSetNavigationPolicy);
   yield* ipc.handle(previewResolveAuthPrompt);
+  yield* ipc.handle(previewResolvePermissionPrompt);
+  yield* ipc.handle(previewImportCookies);
+  yield* ipc.handle(previewStartFlowRecording);
+  yield* ipc.handle(previewStopFlowRecording);
   yield* ipc.handle(previewClearBrowsingData);
   yield* ipc.handle(previewClearCache);
   yield* ipc.handle(previewClearAllBrowsingData);

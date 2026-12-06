@@ -471,7 +471,10 @@ export interface ChatComposerHandle {
   /** Add a note attached to selected transcript text. */
   addTranscriptHighlightContext: (selection: TranscriptHighlightContextSelection) => void;
   /** Attach an element picked in the browser preview. */
-  addPickedElementContext: (context: PickedElementContext) => void;
+  addPickedElementContext: (
+    context: PickedElementContext,
+    options?: { readonly focus?: boolean },
+  ) => void;
   /** Attach a screenshot captured from the browser preview. Returns whether
    *  it actually attached, so the capture surface can confirm honestly. */
   addScreenshotAttachment: (input: { dataUrl: string; name: string }) => boolean;
@@ -3618,7 +3621,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           composerEditorRef.current?.focusAtEnd();
         });
       },
-      addPickedElementContext: (context: PickedElementContext) => {
+      addPickedElementContext: (
+        context: PickedElementContext,
+        options?: { readonly focus?: boolean },
+      ) => {
         if (!activeThread) return;
         const existing = composerPickedElementContextsRef.current;
         // A re-pick that says nothing new -- same element, same note, same
@@ -3638,9 +3644,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
             createdAt: new Date().toISOString(),
           },
         ]);
-        window.requestAnimationFrame(() => {
-          composerEditorRef.current?.focusAtEnd();
-        });
+        if (options?.focus !== false) {
+          window.requestAnimationFrame(() => {
+            composerEditorRef.current?.focusAtEnd();
+          });
+        }
       },
       addDrawingContext: (context: DrawingContext) => {
         if (!activeThread) return;

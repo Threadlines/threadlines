@@ -37,6 +37,7 @@ import * as PreviewSession from "./PreviewSession.ts";
 import {
   isPreviewPartition,
   LEGACY_PREVIEW_PARTITION,
+  previewEphemeralPartition,
   previewProfilePartition,
   previewSharedPartition,
 } from "./previewPartitions.ts";
@@ -187,6 +188,11 @@ export const make = Effect.gen(function* PreviewProfilesMake() {
     profileFor: Effect.fn("PreviewProfiles.profileFor")(function* (input) {
       // A page's scope is its project's own partition name, wherever it runs.
       const scope = previewProfilePartition(input.environmentId, input.projectId);
+      if (input.ephemeral === true) {
+        // Ephemeral private tabs live in memory only and are never recorded in
+        // preview-profiles.json.
+        return { partition: previewEphemeralPartition(), scope };
+      }
       const shared = input.shared === true;
       const partition = shared ? previewSharedPartition(input.environmentId) : scope;
       const lastUsedAt = DateTime.formatIso(yield* DateTime.now);

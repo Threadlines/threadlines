@@ -52,6 +52,7 @@ import * as DesktopSavedEnvironments from "./settings/DesktopSavedEnvironments.t
 import * as DesktopScreenCapture from "./screenCapture/DesktopScreenCapture.ts";
 import * as PreviewAutomation from "./preview/PreviewAutomation.ts";
 import * as PreviewAuthPrompts from "./preview/PreviewAuthPrompts.ts";
+import * as PreviewPermissionPrompts from "./preview/PreviewPermissionPrompts.ts";
 import * as PreviewLoopbackProxy from "./preview/PreviewLoopbackProxy.ts";
 import * as PreviewPopups from "./preview/PreviewPopups.ts";
 import * as PreviewProfiles from "./preview/PreviewProfiles.ts";
@@ -378,6 +379,7 @@ const desktopWindowLayer = DesktopWindow.layer.pipe(
   // Moving the window from header controls that are also buttons.
   Layer.provideMerge(DesktopWindowDrag.layer),
   Layer.provideMerge(PreviewSession.layer),
+  Layer.provideMerge(PreviewPermissionPrompts.layer),
   Layer.provideMerge(PreviewAutomation.layer),
   Layer.provideMerge(PreviewAuthPrompts.layer),
   Layer.provideMerge(PreviewPopups.layer),

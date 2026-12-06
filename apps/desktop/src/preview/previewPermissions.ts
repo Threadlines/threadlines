@@ -8,9 +8,10 @@
  * - `clipboard-sanitized-write` (not `clipboard-write`, which Electron does not
  *   recognise) is what `navigator.clipboard.writeText()` checks. Allowed for
  *   every origin, so framework error overlays with a "copy" button keep working.
- * - Reading the clipboard and showing notifications are allowed only for pages
- *   served from this machine or this network. The browser goes to public sites
- *   too, and a public page has no business reading what you copied.
+ * - Reading the clipboard is allowed only for loopback origins on this machine
+ *   (`localhost`, `*.localhost`, `127.0.0.0/8`, `::1`, `0.0.0.0`), not LAN,
+ *   CGNAT, or tailnet peers. Notifications remain allowed on private-network
+ *   dev servers, and denied on public sites.
  * - Motion sensors, background sync, payment handlers and the screen wake lock
  *   are allowed for every origin, because Chrome allows them for every site
  *   without asking. A page can ask how each permission stands, and sign-in
@@ -21,7 +22,8 @@
  *   who has turned those off.
  */
 
-import { isPrivateNetworkHost } from "@threadlines/shared/preview";
+import type { DesktopPreviewPromptablePermission } from "@threadlines/contracts";
+import { isLoopbackHost, isPrivateNetworkHost } from "@threadlines/shared/preview";
 
 /**
  * Whether the page at `requestingUrl` may use `permission`.
@@ -43,22 +45,53 @@ export function isPreviewPermissionAllowed(
     case "screen-wake-lock":
       return true;
     case "clipboard-read":
+      return isOriginMatching(requestingUrl, isLoopbackHost);
     case "notifications":
-      return isPrivateNetworkOrigin(requestingUrl);
+      return isOriginMatching(requestingUrl, isPrivateNetworkHost);
     default:
       return false;
   }
 }
 
-function isPrivateNetworkOrigin(requestingUrl: string | null | undefined): boolean {
+/**
+ * Whether `permission` on `requestingUrl` may trigger an explicit user approval
+ * prompt in the browser panel. Restricted strictly to loopback origins on this
+ * machine and the hardware/fullscreen capabilities needed when developing local
+ * web apps.
+ */
+export function isLoopbackPromptablePermission(
+  permission: string,
+  requestingUrl: string | null | undefined,
+): permission is DesktopPreviewPromptablePermission {
+  if (permission !== "media" && permission !== "geolocation" && permission !== "fullscreen") {
+    return false;
+  }
+  return isOriginMatching(requestingUrl, isLoopbackHost);
+}
+
+/** Returns the normalized origin (`scheme://host[:port]`) for a URL, or null. */
+export function normalizedOriginOf(requestingUrl: string | null | undefined): string | null {
   if (requestingUrl === null || requestingUrl === undefined || requestingUrl === "") {
+    return null;
+  }
+  try {
+    const origin = new URL(requestingUrl).origin;
+    return origin === "null" ? null : origin.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function isOriginMatching(
+  requestingUrl: string | null | undefined,
+  predicate: (hostname: string) => boolean,
+): boolean {
+  const origin = normalizedOriginOf(requestingUrl);
+  if (origin === null) {
     return false;
   }
   try {
-    // Through the origin rather than the hostname, so a `blob:` document is
-    // judged by the page that made it rather than by its own empty host.
-    const origin = new URL(requestingUrl).origin;
-    return origin !== "null" && isPrivateNetworkHost(new URL(origin).hostname);
+    return predicate(new URL(origin).hostname);
   } catch {
     return false;
   }

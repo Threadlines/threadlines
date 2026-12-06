@@ -76,6 +76,12 @@ export interface LifecyclePage {
   readonly lastShownAt: number;
   /** This page's share of its process's memory, when known. */
   readonly memoryKb: number | null;
+  /**
+   * True when the user has typed into the page or left an unfinished annotation
+   * on it. Such pages can still freeze to save CPU, but are not evicted because
+   * unmounting the webview would destroy their in-memory drafts.
+   */
+  readonly preserveState?: boolean | undefined;
 }
 
 export interface LifecyclePlan {
@@ -118,7 +124,7 @@ export function planBrowserLifecycle(
     if (page.state !== "frozen" && !busy && idleFor >= limits.freezeAfterMs) {
       freeze.push(page.key);
     }
-    if (!busy && sinceAgent >= limits.agentGraceMs) {
+    if (!busy && !page.preserveState && sinceAgent >= limits.agentGraceMs) {
       evictable.push(page);
     }
   }

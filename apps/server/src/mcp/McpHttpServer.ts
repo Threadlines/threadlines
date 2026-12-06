@@ -232,6 +232,7 @@ const authenticate = Effect.gen(function* () {
       Effect.provideService(McpInvocationContext, {
         threadId: scope.threadId,
         agentId: scope.agentId,
+        participantId: scope.participantId,
         ...(outsideLimit !== null ? { outsideLimit } : {}),
       }),
       Effect.map(normalizeMcpHttpResponse),
@@ -298,7 +299,15 @@ const registerScreenshot = Effect.fn("McpHttpServer.registerScreenshot")(functio
               return Effect.succeed(
                 new McpSchema.CallToolResult({
                   isError: false,
-                  structuredContent: { width: shot.width, height: shot.height },
+                  structuredContent: {
+                    width: shot.width,
+                    height: shot.height,
+                    ...(shot.originX === undefined ? {} : { originX: shot.originX }),
+                    ...(shot.originY === undefined ? {} : { originY: shot.originY }),
+                    ...(shot.coordinateSpace === undefined
+                      ? {}
+                      : { coordinateSpace: shot.coordinateSpace }),
+                  },
                   content: [
                     { type: "text", text: describeScreenshot(shot) },
                     {
@@ -319,15 +328,31 @@ const registerScreenshot = Effect.fn("McpHttpServer.registerScreenshot")(functio
 
 /**
  * The words beside the picture. The size is in CSS pixels, the unit every
- * other browser tool takes; a picture shrunk to fit also says by how much, so
- * a point read off it can be turned back into a point on the page.
+ * other browser tool takes; cropped and full-page captures name their origin
+ * and coordinate space so the model does not click the wrong point.
  */
 const describeScreenshot = (shot: PreviewAutomationScreenshot): string => {
   const size = `${shot.width}x${shot.height} CSS pixels`;
-  if (shot.scale === undefined || shot.scale === 1) {
+  const scaled = shot.scale !== undefined && shot.scale !== 1;
+  const percent = scaled ? Math.round((shot.scale ?? 1) * 100) : 100;
+  if (shot.coordinateSpace === "document") {
+    const scaleNote = scaled ? `, shown at ${percent}% to fit` : "";
+    return `Full-page screenshot in document coordinates, ${size}${scaleNote}. Use browser_snapshot refs or scroll elements into view before clicking offscreen controls.`;
+  }
+  const hasOffset =
+    (shot.originX !== undefined && shot.originX !== 0) ||
+    (shot.originY !== undefined && shot.originY !== 0);
+  if (hasOffset) {
+    const ox = shot.originX ?? 0;
+    const oy = shot.originY ?? 0;
+    if (!scaled) {
+      return `Cropped element screenshot at viewport origin (${ox}, ${oy}), ${size}. Add (${ox}, ${oy}) to an image point to get viewport coordinates.`;
+    }
+    return `Cropped element screenshot at viewport origin (${ox}, ${oy}), ${size}, shown at ${percent}% to fit: divide an image position by ${shot.scale} and add (${ox}, ${oy}) to get viewport coordinates.`;
+  }
+  if (!scaled) {
     return `Screenshot of the page, ${size}.`;
   }
-  const percent = Math.round(shot.scale * 100);
   return `Screenshot of the page, ${size}, shown at ${percent}% to fit: divide a position in the image by ${shot.scale} to get the page position.`;
 };
 

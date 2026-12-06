@@ -14,10 +14,21 @@
 
 import type {
   DesktopPreviewAnnotationMode,
+  DesktopPreviewContainerStep,
+  DesktopPreviewDiagnostics,
+  DesktopPreviewDiagnosticsControlInput,
   DesktopPreviewDrawing,
   DesktopPreviewClickInput,
   DesktopPreviewDragInput,
   DesktopPreviewDragResult,
+  DesktopPreviewFlowEvent,
+  DesktopPreviewFlowRecordingResult,
+  DesktopPreviewFrameworkHint,
+  DesktopPreviewHistoryInfo,
+  DesktopPreviewHistoryNavigateInput,
+  DesktopPreviewNetworkBodyInput,
+  DesktopPreviewNetworkBodyResult,
+  DesktopPreviewNetworkRequest,
   DesktopPreviewPickedElement,
   DesktopPreviewPoint,
   DesktopPreviewPickMode,
@@ -31,12 +42,15 @@ import type {
   DesktopPreviewUserControl,
   DesktopPreviewPressInput,
   DesktopPreviewScrollInput,
+  DesktopPreviewSelectInput,
   DesktopPreviewSetDialogResponseInput,
   DesktopPreviewSnapshot,
+  DesktopPreviewSnapshotInput,
   DesktopPreviewScreenshot,
   DesktopPreviewScreenshotInput,
   DesktopPreviewStatus,
   DesktopPreviewTypeInput,
+  DesktopPreviewUploadInput,
   DesktopPreviewLifecycleState,
   DesktopPreviewMemory,
   DesktopPreviewWaitForInput,
@@ -57,6 +71,7 @@ import { randomBytes } from "node:crypto";
 import {
   app,
   BrowserWindow,
+  nativeImage,
   powerMonitor,
   session,
   webContents,
@@ -87,11 +102,25 @@ import {
   buildInjectedRuntimeScript,
   buildLocatorQueryScript,
   buildFindScript,
+  buildSelectOptionFunction,
   VISIBLE_FRAME_OWNERS_SCRIPT,
   INJECTED_WORLD_NAME,
   injectedRuntimeReadyExpression,
   type NamedTarget,
 } from "./injectedRuntime.ts";
+import {
+  boundConsoleText,
+  extractDiagnosticOrigin,
+  isBodyCaptureOriginAllowed,
+  isTextLikeMimeType,
+  MAX_CONSOLE_ENTRIES,
+  MAX_NETWORK_BODY_BYTES,
+  MAX_NETWORK_REQUESTS,
+  NETWORK_CAPTURE_RESOURCE_BUFFER_BYTES,
+  NETWORK_CAPTURE_TOTAL_BUFFER_BYTES,
+  sanitizeDiagnosticUrl,
+  truncateUtf8Text,
+} from "./networkDiagnostics.ts";
 import {
   type Affine,
   applyAffine,
@@ -112,6 +141,7 @@ import {
   DRAW_OVERLAY_BINDING,
   DRAW_OVERLAY_STASH,
   DRAW_OVERLAY_TEARDOWN_SCRIPT,
+  MAX_DRAW_ELEMENTS,
 } from "./drawOverlayScript.ts";
 import * as PreviewScopes from "./PreviewScopes.ts";
 import type { SignInPopupCertificateRefusal } from "./signInPopups.ts";
@@ -122,7 +152,18 @@ import {
   type TextReceiver,
 } from "./textReceiverScript.ts";
 import {
+  buildFlowRecorderScript,
+  FLOW_RECORDER_BINDING,
+  FLOW_RECORDER_TEARDOWN_SCRIPT,
+  FLOW_RECORDER_WORLD_NAME,
+  MAX_FLOW_EVENTS,
+  parseFlowRecorderPayload,
+  toFlowEvent,
+} from "./flowRecorderScript.ts";
+import {
   buildPickOverlayScript,
+  MAX_ANNOTATION_NOTE_CHARS,
+  MAX_PICK_ELEMENTS,
   PICK_OVERLAY_BINDING,
   PICK_OVERLAY_STASH,
   PICK_OVERLAY_TEARDOWN_SCRIPT,
@@ -134,13 +175,17 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
-/** Enough to explain a failure without letting a chatty page grow unboundedly. */
-const MAX_CONSOLE_ENTRIES = 200;
 /** Drag-and-drop and text selection depend on held movement between press and release. */
 const DRAG_MOVE_STEPS = 10;
 
 const MAX_NETWORK_FAILURES = 100;
 const MAX_TRACKED_REQUEST_URLS = 1000;
+const DEFAULT_MAX_SNAPSHOT_CHARS = 350_000;
+const MIN_SNAPSHOT_CHARS = 1_000;
+const MAX_SNAPSHOT_CHARS = 400_000;
+const MAX_FULL_PAGE_HEIGHT_CSS = 12_000;
+const MAX_FULL_PAGE_TILES = 8;
+const HISTORY_NAVIGATION_TIMEOUT_MS = 15_000;
 /** See `sendCommand`: comfortably inside the broker's twenty second deadline. */
 const CDP_COMMAND_TIMEOUT = "15 seconds";
 const PAGE_DID_NOT_ANSWER = "the page did not answer in time";
@@ -255,10 +300,44 @@ export class PreviewCommandError extends Schema.TaggedError<PreviewCommandError>
 
 export type PreviewAutomationError = PreviewTargetMissingError | PreviewCommandError;
 
+interface TrackedNetworkRequest {
+  readonly requestId: string;
+  readonly cdpRequestId: string;
+  readonly sessionId: string | undefined;
+  readonly method: string;
+  /** Sanitized URL safe for UI, MCP, and attachments (no userinfo, secret query params, or data: payloads). */
+  url: string;
+  /** HTTP(S) origin only (no credentials, path, or query) for body capture eligibility checks. */
+  origin: string | null;
+  /** Document navigation loaderId so main-document requests survive `Page.frameNavigated`. */
+  loaderId: string | null;
+  resourceType: string;
+  status: number | null;
+  statusText: string | null;
+  mimeType: string | null;
+  startedTimestamp: number | null;
+  durationMs: number | null;
+  encodedBytes: number | null;
+  errorText: string | null;
+  readonly at: string;
+  finished: boolean;
+  bodyBuffered: boolean;
+}
+
 interface AttachedTab {
   contents: WebContents;
   console: DesktopPreviewConsoleEntry[];
   networkFailures: DesktopPreviewNetworkFailure[];
+  /** Bounded chronological ring of allowlisted network requests (never holds POST data or headers). */
+  networkRequests: TrackedNetworkRequest[];
+  /** `${sessionId ?? ""}:${cdpRequestId}` -> request record. */
+  networkByKey: Map<string, TrackedNetworkRequest>;
+  /** True only when user or agent explicitly enabled bounded response body buffering. */
+  capturingBodies: boolean;
+  /** Monotonic id generator for public requestIds across sessions. */
+  nextRequestSeq: number;
+  /** Child CDP sessions (OOPIFs / workers) where Network.enable is kept in sync. */
+  childNetworkSessions: Set<string>;
   /**
    * requestId -> url, because `Network.loadingFailed` reports only the id.
    * Without this a request that fails below HTTP -- DNS, connection refused,
@@ -269,6 +348,8 @@ interface AttachedTab {
   expectedAgentInputs: Array<{ kind: "mouseDown" | "mouseWheel"; expiresAt: number }>;
   /** Until when the user's keys are kept out of the page; see `agentKeys`. */
   holdUserKeysUntil: number;
+  /** Identifies which `agentKeys` loan owns `holdUserKeysUntil` so release is scoped. */
+  holdUserKeysToken: number;
   /** Reference count of active element-description calls holding `Accessibility.enable` open. */
   accessibilityUsers: number;
   /** Frame id -> its own CDP session, for frames in other processes; see `routePoint`. */
@@ -420,12 +501,33 @@ export class PreviewAutomation extends Context.Service<
       input: DesktopPreviewEvaluateInput,
     ) => Effect.Effect<unknown, PreviewAutomationError>;
     readonly snapshot: (
-      webContentsId: number,
+      input: DesktopPreviewSnapshotInput,
     ) => Effect.Effect<DesktopPreviewSnapshot, PreviewAutomationError>;
+    readonly historyInfo: (
+      webContentsId: number,
+    ) => Effect.Effect<DesktopPreviewHistoryInfo, PreviewAutomationError>;
+    readonly historyNavigate: (
+      input: DesktopPreviewHistoryNavigateInput,
+    ) => Effect.Effect<void, PreviewAutomationError>;
+    readonly select: (
+      input: DesktopPreviewSelectInput,
+    ) => Effect.Effect<void, PreviewAutomationError>;
+    readonly upload: (
+      input: DesktopPreviewUploadInput,
+    ) => Effect.Effect<void, PreviewAutomationError>;
+    readonly diagnostics: (
+      webContentsId: number,
+    ) => Effect.Effect<DesktopPreviewDiagnostics, PreviewAutomationError>;
+    readonly diagnosticsControl: (
+      input: DesktopPreviewDiagnosticsControlInput,
+    ) => Effect.Effect<void, PreviewAutomationError>;
+    readonly networkBody: (
+      input: DesktopPreviewNetworkBodyInput,
+    ) => Effect.Effect<DesktopPreviewNetworkBodyResult, PreviewAutomationError>;
     readonly openDevTools: (webContentsId: number) => Effect.Effect<void, PreviewAutomationError>;
     readonly setViewport: (
       webContentsId: number,
-      size: { width: number | null; height: number | null },
+      size: { width: number | null; height: number | null; mobile?: boolean | undefined },
     ) => Effect.Effect<void, PreviewAutomationError>;
     readonly pickElement: (
       webContentsId: number,
@@ -445,6 +547,7 @@ export class PreviewAutomation extends Context.Service<
     readonly revealElement: (
       webContentsId: number,
       selector: string,
+      containerPath?: ReadonlyArray<DesktopPreviewContainerStep>,
     ) => Effect.Effect<boolean, PreviewAutomationError>;
     readonly setColorScheme: (
       webContentsId: number,
@@ -497,6 +600,12 @@ export class PreviewAutomation extends Context.Service<
     readonly waitFor: (
       input: DesktopPreviewWaitForInput,
     ) => Effect.Effect<void, PreviewAutomationError>;
+    readonly startFlowRecording: (
+      webContentsId: number,
+    ) => Effect.Effect<void, PreviewAutomationError>;
+    readonly stopFlowRecording: (
+      webContentsId: number,
+    ) => Effect.Effect<DesktopPreviewFlowRecordingResult, PreviewAutomationError>;
   }
 >()("@threadlines/desktop/preview/PreviewAutomation") {}
 
@@ -585,6 +694,15 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
   /** Whoever is waiting for a drawing to be attached, so turning the mode off
    *  can release them. */
   const drawWaiters = new Map<number, () => void>();
+  /** Per-tab binding token authenticating drawing overlay replies. */
+  const drawTokens = new Map<number, string>();
+  /** Monotonic generation per tab so stale setAnnotationMode calls cannot overwrite newer ones. */
+  const drawGenerations = new Map<number, number>();
+  /** Incremented whenever a drawing wait is cancelled (mode null/idle or crash) so in-flight awaitDrawing calls bail out. */
+  const drawWaitGenerations = new Map<number, number>();
+  /** Current annotation mode per tab; awaitDrawing only waits while "draw" or "erase" is active. */
+  const drawActiveModes = new Map<number, DesktopPreviewAnnotationMode>();
+  let nextKeyboardLoanToken = 0;
   const navigationGuards = new Map<number, NavigationGuard>();
   const popupCertificateHandlers = new Map<number, SignInPopupCertificateRefusal>();
 
@@ -890,7 +1008,7 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
   const resolve = (webContentsId: number) =>
     Effect.suspend(() => {
       const contents = webContents.fromId(webContentsId);
-      return contents === undefined || contents.isDestroyed()
+      return contents === undefined || contents.isDestroyed() || contents.getType() !== "webview"
         ? Effect.fail(new PreviewTargetMissingError({ webContentsId }))
         : Effect.succeed(contents);
     });
@@ -985,6 +1103,7 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
   ) =>
     Effect.suspend(() => {
       const startedAt = Date.now();
+      const loanToken = ++nextKeyboardLoanToken;
       const holdUserKeys = () => {
         const tab = attached.get(webContentsId);
         // Not for a page the user has taken over: these keys will be refused,
@@ -995,7 +1114,14 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
         ) {
           return;
         }
+        tab.holdUserKeysToken = loanToken;
         tab.holdUserKeysUntil = startedAt + PREVIEW_AGENT_KEYBOARD_HOLD_MS;
+      };
+      const releaseUserKeys = () => {
+        const tab = attached.get(webContentsId);
+        if (tab !== undefined && tab.holdUserKeysToken === loanToken) {
+          tab.holdUserKeysUntil = 0;
+        }
       };
       // On arrival, before anything that waits: the focus is right behind.
       holdUserKeys();
@@ -1031,6 +1157,7 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
             return yield* keys(send, { contents, refusal });
           }),
         ),
+        Effect.ensuring(Effect.sync(releaseUserKeys)),
       );
     });
 
@@ -1722,10 +1849,53 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
         returnByValue: true,
         functionDeclaration: `function () {
       const element = this;
-      const rect = element.getBoundingClientRect();
-      // A path that a person could paste into the console: id when it is
-      // unique, otherwise tag plus nth-of-type up to a sensible depth.
-      const path = (node) => {
+      const ownerDoc = element.ownerDocument || document;
+      const ownerWin = ownerDoc.defaultView || window;
+      // Climb through reachable same-origin frameElement ancestors rather than
+      // comparing against window: Runtime.callFunctionOn executes in the
+      // resolved node's own iframe realm when picking inside a same-origin frame.
+      let topWin = ownerWin;
+      for (let climb = 0; topWin && climb < 12; climb += 1) {
+        let frameEl = null;
+        try {
+          frameEl = topWin.frameElement;
+        } catch {
+          break;
+        }
+        if (!frameEl || !frameEl.ownerDocument || !frameEl.ownerDocument.defaultView) break;
+        topWin = frameEl.ownerDocument.defaultView;
+      }
+      const topViewportRect = (node) => {
+        const raw = node.getBoundingClientRect();
+        let dx = 0;
+        let dy = 0;
+        let win = node.ownerDocument && node.ownerDocument.defaultView;
+        let guard = 0;
+        while (win && guard < 12) {
+          guard += 1;
+          let frameEl = null;
+          try {
+            frameEl = win.frameElement;
+          } catch {
+            break;
+          }
+          if (!frameEl) break;
+          const fr = frameEl.getBoundingClientRect();
+          dx += fr.left;
+          dy += fr.top;
+          win = frameEl.ownerDocument && frameEl.ownerDocument.defaultView;
+        }
+        return {
+          x: Math.round(raw.x + dx),
+          y: Math.round(raw.y + dy),
+          width: Math.round(raw.width),
+          height: Math.round(raw.height),
+        };
+      };
+      // A path within one root (document or shadow root): id when unique,
+      // otherwise tag plus nth-of-type up to a sensible depth. Checks
+      // ShadowRoot.children too so direct same-tag children stay distinct.
+      const pathInRoot = (node) => {
         const parts = [];
         let current = node;
         while (current && current.nodeType === 1 && parts.length < 5) {
@@ -1734,19 +1904,189 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
             break;
           }
           const tag = current.tagName.toLowerCase();
-          const parent = current.parentElement;
-          if (!parent) {
+          const parentEl = current.parentElement;
+          const parentContainer =
+            parentEl || (current.parentNode && current.parentNode.children ? current.parentNode : null);
+          if (!parentContainer) {
             parts.unshift(tag);
             break;
           }
-          const siblings = [...parent.children].filter((c) => c.tagName === current.tagName);
+          const siblings = [...parentContainer.children].filter((c) => c.tagName === current.tagName);
           parts.unshift(
             siblings.length > 1 ? tag + ':nth-of-type(' + (siblings.indexOf(current) + 1) + ')' : tag,
           );
-          current = parent;
+          if (!parentEl) break;
+          current = parentEl;
         }
         return parts.join(' > ');
       };
+      // Walk out through open shadow hosts and same-origin iframes so sibling
+      // instances and nested frames stay uniquely addressable.
+      const containerPath = [];
+      let cursor = element;
+      for (let guard = 0; cursor && guard < 12; guard += 1) {
+        const root = typeof cursor.getRootNode === 'function' ? cursor.getRootNode() : null;
+        if (root && root.host && root.host.nodeType === 1) {
+          containerPath.unshift({ kind: 'shadow', selector: pathInRoot(root.host) });
+          cursor = root.host;
+          continue;
+        }
+        const doc = cursor.ownerDocument;
+        const win = doc && doc.defaultView;
+        if (win) {
+          let frameEl = null;
+          try {
+            frameEl = win.frameElement;
+          } catch {
+            frameEl = null;
+          }
+          if (frameEl && frameEl.nodeType === 1) {
+            containerPath.unshift({ kind: 'frame', selector: pathInRoot(frameEl) });
+            cursor = frameEl;
+            continue;
+          }
+        }
+        break;
+      }
+      const rawClassName =
+        typeof element.className === 'string'
+          ? element.className
+          : typeof element.getAttribute === 'function'
+            ? element.getAttribute('class') || ''
+            : '';
+      const className = rawClassName.replace(/\\s+/g, ' ').trim().slice(0, 200);
+      const testIdRaw =
+        (typeof element.getAttribute === 'function' &&
+          (element.getAttribute('data-testid') ||
+            element.getAttribute('data-test') ||
+            element.getAttribute('data-cy'))) ||
+        '';
+      const testId = testIdRaw.trim().slice(0, 120);
+      const computedStyles = [];
+      try {
+        const cs = ownerWin.getComputedStyle(element);
+        const picks = [
+          'display',
+          'position',
+          'color',
+          'background-color',
+          'font-size',
+          'font-weight',
+          'padding',
+          'border-radius',
+        ];
+        for (const prop of picks) {
+          const val = (cs.getPropertyValue(prop) || '').trim();
+          if (!val) continue;
+          if (prop === 'position' && val === 'static') continue;
+          if (prop === 'background-color' && (val === 'rgba(0, 0, 0, 0)' || val === 'transparent')) continue;
+          if ((prop === 'padding' || prop === 'border-radius') && val === '0px') continue;
+          computedStyles.push({ property: prop, value: val.slice(0, 80) });
+        }
+      } catch {
+        // Ignore unavailable computed style.
+      }
+      let framework = null;
+      try {
+        const formatDebugSource = (src) => {
+          if (!src || typeof src.fileName !== 'string' || !src.fileName.trim()) return null;
+          const file = src.fileName.trim();
+          const line = typeof src.lineNumber === 'number' ? ':' + src.lineNumber : '';
+          const col = typeof src.columnNumber === 'number' ? ':' + src.columnNumber : '';
+          return (file + line + col).slice(0, 240);
+        };
+        const keys = Object.keys(element);
+        const reactKey = keys.find(
+          (k) => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$'),
+        );
+        if (reactKey) {
+          const startFiber = element[reactKey];
+          let fiber = startFiber;
+          for (let step = 0; fiber && step < 25; step += 1) {
+            const type = fiber.type;
+            let compName = null;
+            if (typeof type === 'function') {
+              compName = type.displayName || type.name || null;
+            } else if (type && typeof type === 'object') {
+              compName =
+                type.displayName ||
+                (type.render && (type.render.displayName || type.render.name)) ||
+                (type.type && (type.type.displayName || type.type.name)) ||
+                null;
+            }
+            if (
+              typeof compName === 'string' &&
+              compName.trim() !== '' &&
+              !compName.startsWith('_') &&
+              compName !== 'Fragment' &&
+              compName !== 'Suspense'
+            ) {
+              const source =
+                formatDebugSource(startFiber && startFiber._debugSource) ||
+                formatDebugSource(fiber._debugSource) ||
+                formatDebugSource(fiber._debugOwner && fiber._debugOwner._debugSource);
+              const hasDevFiberMeta =
+                source !== null ||
+                (startFiber && (startFiber._debugOwner !== undefined || startFiber._debugStack !== undefined)) ||
+                fiber._debugOwner !== undefined ||
+                fiber._debugStack !== undefined;
+              if (hasDevFiberMeta) {
+                framework = {
+                  name: 'react',
+                  component: compName.trim().slice(0, 120),
+                  ...(source ? { source } : {}),
+                  provenance: 'dev-metadata',
+                };
+              }
+              break;
+            }
+            fiber = fiber.return;
+          }
+        }
+        if (!framework && element.__vueParentComponent) {
+          const comp = element.__vueParentComponent;
+          const type = comp && comp.type;
+          const compName = (type && (type.__name || type.name)) || null;
+          if (typeof compName === 'string' && compName.trim() !== '') {
+            const file = type && typeof type.__file === 'string' ? type.__file.trim().slice(0, 240) : null;
+            framework = {
+              name: 'vue',
+              component: compName.trim().slice(0, 120),
+              ...(file ? { source: file } : {}),
+              provenance: 'dev-metadata',
+            };
+          }
+        }
+        if (!framework && element.__vue__ && element.__vue__.$options) {
+          const opts = element.__vue__.$options;
+          const compName = opts.name || opts._componentTag || null;
+          if (typeof compName === 'string' && compName.trim() !== '') {
+            const file = typeof opts.__file === 'string' ? opts.__file.trim().slice(0, 240) : null;
+            framework = {
+              name: 'vue',
+              component: compName.trim().slice(0, 120),
+              ...(file ? { source: file } : {}),
+              provenance: 'dev-metadata',
+            };
+          }
+        }
+        if (!framework && element.__svelte_meta && element.__svelte_meta.loc) {
+          const loc = element.__svelte_meta.loc;
+          if (typeof loc.file === 'string' && loc.file.trim() !== '') {
+            const file = loc.file.trim();
+            const stem = (file.split(/[\\\\/]/).pop() || file).replace(/\\.svelte$/i, '');
+            const line = typeof loc.line === 'number' ? ':' + (loc.line + 1) : '';
+            framework = {
+              name: 'svelte',
+              component: stem.slice(0, 120),
+              source: (file + line).slice(0, 240),
+              provenance: 'dev-metadata',
+            };
+          }
+        }
+      } catch {
+        framework = null;
+      }
       // Spaces collapse but line breaks survive: a heading and the paragraph
       // after it are different lines, and squashing them together reads as one
       // run-on sentence wherever this is shown.
@@ -1754,17 +2094,27 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
         .replace(/[^\\S\\n]+/g, ' ')
         .replace(/\\n{2,}/g, '\\n')
         .trim();
+      const inSubframe = ownerWin !== topWin;
+      const frameUrl =
+        inSubframe && ownerDoc.location && typeof ownerDoc.location.href === 'string'
+          ? ownerDoc.location.href
+          : null;
+      const topUrl =
+        topWin && topWin.location && typeof topWin.location.href === 'string'
+          ? topWin.location.href
+          : location.href;
       return {
         tagName: element.tagName.toLowerCase(),
-        selector: path(element),
+        selector: pathInRoot(element),
         text: text === '' ? null : text.slice(0, 200),
-        rect: {
-          x: Math.round(rect.x),
-          y: Math.round(rect.y),
-          width: Math.round(rect.width),
-          height: Math.round(rect.height),
-        },
-        url: location.href,
+        rect: topViewportRect(element),
+        url: topUrl,
+        className: className === '' ? null : className,
+        testId: testId === '' ? null : testId,
+        computedStyles,
+        framework,
+        frameUrl,
+        containerPath,
       };
     }`,
       });
@@ -1792,6 +2142,20 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
         return typeof raw === "string" && raw.trim() !== "" ? raw.trim() : null;
       };
 
+      const className = typeof value.className === "string" ? value.className : null;
+      const testId = typeof value.testId === "string" ? value.testId : null;
+      const frameUrl = typeof value.frameUrl === "string" ? value.frameUrl : null;
+      const computedStyles = Array.isArray(value.computedStyles)
+        ? (value.computedStyles as ReadonlyArray<{ property: string; value: string }>)
+        : [];
+      const containerPath = Array.isArray(value.containerPath)
+        ? (value.containerPath as ReadonlyArray<DesktopPreviewContainerStep>)
+        : [];
+      const framework =
+        value.framework !== null && typeof value.framework === "object"
+          ? (value.framework as DesktopPreviewFrameworkHint)
+          : null;
+
       return {
         // Both come from the user rather than the DOM; the caller attaches them.
         note: null,
@@ -1802,7 +2166,13 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
         selector: String(value.selector ?? ""),
         text: (value.text as string | null) ?? null,
         rect: value.rect as { x: number; y: number; width: number; height: number },
-        url: String(value.url ?? ""),
+        url: contents.getURL() || String(value.url ?? ""),
+        ...(className === null ? {} : { className }),
+        ...(testId === null ? {} : { testId }),
+        ...(computedStyles.length === 0 ? {} : { computedStyles }),
+        ...(framework === null ? {} : { framework }),
+        ...(frameUrl === null ? {} : { frameUrl }),
+        ...(containerPath.length === 0 ? {} : { containerPath }),
       } satisfies DesktopPreviewPickedElement;
     });
 
@@ -1922,6 +2292,9 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
   const attachDebugger = Effect.fn("PreviewAutomation.attachDebugger")(function* (
     webContentsId: number,
   ) {
+    // Verify the guest exists before creating a per-id lock entry so destroyed
+    // ids cannot leak semaphores.
+    yield* resolve(webContentsId);
     return yield* attachLockOf(webContentsId).withPermits(1)(
       Effect.gen(function* () {
         const contents = yield* resolve(webContentsId);
@@ -1942,10 +2315,16 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
           contents,
           console: [],
           networkFailures: [],
+          networkRequests: [],
+          networkByKey: new Map(),
+          capturingBodies: false,
+          nextRequestSeq: 0,
+          childNetworkSessions: new Set(),
           requestUrls: new Map(),
           controlEpoch: 0,
           expectedAgentInputs: [],
           holdUserKeysUntil: 0,
+          holdUserKeysToken: 0,
           accessibilityUsers: 0,
           frameSessions: new Map(),
           sessionOwners: new Map(),
@@ -1955,13 +2334,16 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
           dispose: () => {},
         };
 
+        let attachedHere = false;
         if (!contents.debugger.isAttached()) {
           yield* Effect.try({
             try: () => contents.debugger.attach("1.3"),
             catch: (cause) =>
               new PreviewCommandError({ webContentsId, method: "debugger.attach", cause }),
           });
+          attachedHere = true;
         }
+        let committed = false;
         // First, ahead of everything that only the agent needs, and before this
         // waits on anything: the page's first request must already carry the name
         // its site gets (`previewIdentity.ts`).
@@ -1971,8 +2353,20 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
           if (isHostInjectedConsoleEntry(entry)) {
             return;
           }
-          tab.console.push(entry);
+          const bounded = {
+            ...entry,
+            text: boundConsoleText(entry.text),
+          };
+          tab.console.push(bounded);
           if (tab.console.length > MAX_CONSOLE_ENTRIES) tab.console.shift();
+          const flowState = flowRecordings.get(webContentsId);
+          if (
+            flowState !== undefined &&
+            (bounded.level === "error" || bounded.level === "warning") &&
+            flowState.consoleErrors.length < 50
+          ) {
+            flowState.consoleErrors.push(bounded);
+          }
         };
 
         const consumeExpectedAgentInput = (kind: "mouseDown" | "mouseWheel") => {
@@ -2047,13 +2441,37 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
             // A frame in another process (another site's, or a sandboxed one) or a
             // worker, with a CDP session of its own. Each names the browser for
             // itself, and reports the frames and workers inside it in turn.
-            // Nothing else is enabled in them.
             presentIdentityToChild(contents.debugger, siteIdentity.current(), childSession);
+            if (
+              info?.type === "iframe" ||
+              info?.type === "worker" ||
+              info?.type === "shared_worker"
+            ) {
+              tab.childNetworkSessions.add(childSession);
+              void contents.debugger
+                .sendCommand(
+                  "Network.enable",
+                  {
+                    maxTotalBufferSize: tab.capturingBodies
+                      ? NETWORK_CAPTURE_TOTAL_BUFFER_BYTES
+                      : 0,
+                    maxResourceBufferSize: tab.capturingBodies
+                      ? NETWORK_CAPTURE_RESOURCE_BUFFER_BYTES
+                      : 0,
+                  },
+                  childSession,
+                )
+                .catch(() => {});
+            }
             if (info?.type === "iframe" && typeof info.targetId === "string") {
               // Agent input goes straight into a frame's session (`routePoint`).
               // An iframe target's id is its frame's id, as DOM.describeNode names it.
               tab.frameSessions.set(info.targetId, childSession);
               installDialogInterceptorOnChild(contents, dialogStateOf(webContentsId), childSession);
+              const flowState = flowRecordings.get(webContentsId);
+              if (flowState !== undefined) {
+                installFlowRecorderOnChild(contents, flowState, childSession);
+              }
             }
             return;
           }
@@ -2062,12 +2480,47 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
               if (frameSession === params.sessionId) tab.frameSessions.delete(frameId);
             }
             if (typeof params.sessionId === "string") {
-              tab.sessionOwners.delete(params.sessionId);
+              const detachedSession = params.sessionId;
+              tab.childNetworkSessions.delete(detachedSession);
+              for (const [key, entry] of tab.networkByKey) {
+                if (entry.sessionId === detachedSession) {
+                  entry.bodyBuffered = false;
+                  tab.networkByKey.delete(key);
+                }
+              }
+              tab.sessionOwners.delete(detachedSession);
+              const flowState = flowRecordings.get(webContentsId);
+              if (flowState !== undefined) {
+                flowState.childNewDocumentScriptIds.delete(detachedSession);
+              }
               const dialogState = dialogStates.get(webContentsId);
               if (dialogState !== undefined) {
-                dialogState.childNewDocumentScriptIds.delete(params.sessionId);
-                if (dialogState.lastTargetSessionId === params.sessionId) {
+                dialogState.childNewDocumentScriptIds.delete(detachedSession);
+                if (dialogState.lastTargetSessionId === detachedSession) {
                   dialogState.lastTargetSessionId = undefined;
+                }
+              }
+            }
+            return;
+          }
+          if (method === "Runtime.bindingCalled" && params.name === FLOW_RECORDER_BINDING) {
+            const flowState = flowRecordings.get(webContentsId);
+            if (flowState !== undefined) {
+              const parsed = parseFlowRecorderPayload(
+                String(params.payload ?? ""),
+                flowState.token,
+              );
+              if (parsed !== null) {
+                if (flowState.events.length < MAX_FLOW_EVENTS) {
+                  flowState.events.push(
+                    toFlowEvent(
+                      parsed,
+                      Date.now() - flowState.startedAtMs,
+                      sanitizeDiagnosticUrl(contents.getURL()),
+                    ),
+                  );
+                } else {
+                  flowState.truncated = true;
                 }
               }
             }
@@ -2092,43 +2545,171 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
             }
             return;
           }
-          // A frame's own session reports nothing else this reads. The page's own
-          // messages come with an empty session id, not a missing one.
-          if (sessionId !== undefined && sessionId !== "") return;
+          const normalizedSession =
+            sessionId !== undefined && sessionId !== "" ? sessionId : undefined;
+          const netKey = (cdpRequestId: string) => `${normalizedSession ?? ""}:${cdpRequestId}`;
           if (method === "Network.requestWillBeSent") {
-            const requestId = String(params.requestId ?? "");
-            const request = params.request as { url?: string } | undefined;
-            if (requestId !== "" && request?.url !== undefined) {
-              tab.requestUrls.delete(requestId);
-              tab.requestUrls.set(requestId, request.url);
+            const cdpRequestId = String(params.requestId ?? "");
+            const request = params.request as { url?: string; method?: string } | undefined;
+            const rawUrl = typeof request?.url === "string" ? request.url : "";
+            if (cdpRequestId !== "" && rawUrl !== "") {
+              const key = netKey(cdpRequestId);
+              const sanitized = sanitizeDiagnosticUrl(rawUrl);
+              tab.requestUrls.delete(key);
+              tab.requestUrls.set(key, sanitized);
               if (tab.requestUrls.size > MAX_TRACKED_REQUEST_URLS) {
                 const oldestKey = tab.requestUrls.keys().next().value;
                 if (oldestKey !== undefined) {
                   tab.requestUrls.delete(oldestKey);
                 }
               }
+              // Explicit metadata allowlist: never store POST bodies, headers, or raw URLs with secrets.
+              const ts = typeof params.timestamp === "number" ? params.timestamp : null;
+              const resourceType =
+                typeof params.type === "string" && params.type !== "" ? params.type : "Other";
+              const origin = extractDiagnosticOrigin(rawUrl);
+              const loaderId =
+                typeof params.loaderId === "string" && params.loaderId !== ""
+                  ? params.loaderId
+                  : null;
+              const existing = tab.networkByKey.get(key);
+              if (existing !== undefined) {
+                // Redirect reuses the same CDP requestId; keep latest URL and reset timing.
+                existing.url = sanitized;
+                existing.origin = origin;
+                existing.loaderId = loaderId ?? existing.loaderId;
+                existing.resourceType = resourceType;
+                existing.startedTimestamp = ts;
+                existing.bodyBuffered = tab.capturingBodies;
+              } else {
+                tab.nextRequestSeq += 1;
+                const record: TrackedNetworkRequest = {
+                  requestId: `req-${tab.nextRequestSeq}`,
+                  cdpRequestId,
+                  sessionId: normalizedSession,
+                  method:
+                    typeof request?.method === "string" && request.method !== ""
+                      ? request.method.toUpperCase()
+                      : "GET",
+                  url: sanitized,
+                  origin,
+                  loaderId,
+                  resourceType,
+                  status: null,
+                  statusText: null,
+                  mimeType: null,
+                  startedTimestamp: ts,
+                  durationMs: null,
+                  encodedBytes: null,
+                  errorText: null,
+                  at: new Date().toISOString(),
+                  finished: false,
+                  bodyBuffered: tab.capturingBodies,
+                };
+                tab.networkByKey.set(key, record);
+                tab.networkRequests.push(record);
+                if (tab.networkRequests.length > MAX_NETWORK_REQUESTS) {
+                  const evicted = tab.networkRequests.shift();
+                  if (evicted !== undefined) {
+                    const evictedKey = `${evicted.sessionId ?? ""}:${evicted.cdpRequestId}`;
+                    if (tab.networkByKey.get(evictedKey) === evicted) {
+                      tab.networkByKey.delete(evictedKey);
+                    }
+                  }
+                }
+              }
+            }
+            return;
+          }
+          if (method === "Network.responseReceived") {
+            const cdpRequestId = String(params.requestId ?? "");
+            const key = netKey(cdpRequestId);
+            const response = params.response as
+              | { url?: string; status?: number; statusText?: string; mimeType?: string }
+              | undefined;
+            const record = tab.networkByKey.get(key);
+            if (record !== undefined && response !== undefined) {
+              if (typeof response.url === "string" && response.url !== "") {
+                record.origin = extractDiagnosticOrigin(response.url);
+                record.url = sanitizeDiagnosticUrl(response.url);
+              }
+              if (
+                record.loaderId === null &&
+                typeof params.loaderId === "string" &&
+                params.loaderId !== ""
+              ) {
+                record.loaderId = params.loaderId;
+              }
+              if (typeof response.status === "number") record.status = response.status;
+              if (typeof response.statusText === "string") record.statusText = response.statusText;
+              if (typeof response.mimeType === "string") record.mimeType = response.mimeType;
+            }
+            if (response?.status !== undefined && response.status >= 400) {
+              const failure: DesktopPreviewNetworkFailure = {
+                url: sanitizeDiagnosticUrl(response.url ?? tab.requestUrls.get(key) ?? ""),
+                status: response.status,
+                errorText: null,
+                at: new Date().toISOString(),
+              };
+              tab.networkFailures.push(failure);
+              if (tab.networkFailures.length > MAX_NETWORK_FAILURES) tab.networkFailures.shift();
+              const flowState = flowRecordings.get(webContentsId);
+              if (flowState !== undefined && flowState.networkFailures.length < 50) {
+                flowState.networkFailures.push(failure);
+              }
             }
             return;
           }
           if (method === "Network.loadingFinished") {
-            const requestId = String(params.requestId ?? "");
-            if (requestId !== "") {
-              tab.requestUrls.delete(requestId);
+            const cdpRequestId = String(params.requestId ?? "");
+            const key = netKey(cdpRequestId);
+            const record = tab.networkByKey.get(key);
+            if (record !== undefined) {
+              record.finished = true;
+              const ts = typeof params.timestamp === "number" ? params.timestamp : null;
+              if (ts !== null && record.startedTimestamp !== null) {
+                record.durationMs = Math.max(0, Math.round((ts - record.startedTimestamp) * 1000));
+              }
+              if (typeof params.encodedDataLength === "number") {
+                record.encodedBytes = Math.max(0, Math.round(params.encodedDataLength));
+              }
+            }
+            if (cdpRequestId !== "") {
+              tab.requestUrls.delete(key);
             }
             return;
           }
           if (method === "Network.loadingFailed") {
-            const requestId = String(params.requestId ?? "");
-            tab.networkFailures.push({
-              url: tab.requestUrls.get(requestId) ?? "",
+            const cdpRequestId = String(params.requestId ?? "");
+            const key = netKey(cdpRequestId);
+            const errorText = String(params.errorText ?? "request failed");
+            const record = tab.networkByKey.get(key);
+            if (record !== undefined) {
+              record.finished = true;
+              record.errorText = errorText;
+              record.bodyBuffered = false;
+              const ts = typeof params.timestamp === "number" ? params.timestamp : null;
+              if (ts !== null && record.startedTimestamp !== null) {
+                record.durationMs = Math.max(0, Math.round((ts - record.startedTimestamp) * 1000));
+              }
+            }
+            const failure: DesktopPreviewNetworkFailure = {
+              url: record?.url ?? tab.requestUrls.get(key) ?? "",
               status: null,
-              errorText: String(params.errorText ?? "request failed"),
+              errorText,
               at: new Date().toISOString(),
-            });
-            tab.requestUrls.delete(requestId);
+            };
+            tab.networkFailures.push(failure);
+            tab.requestUrls.delete(key);
             if (tab.networkFailures.length > MAX_NETWORK_FAILURES) tab.networkFailures.shift();
+            const flowState = flowRecordings.get(webContentsId);
+            if (flowState !== undefined && flowState.networkFailures.length < 50) {
+              flowState.networkFailures.push(failure);
+            }
             return;
           }
+          // Non-network page events apply only to the top session.
+          if (normalizedSession !== undefined) return;
           if (method === "Log.entryAdded") {
             // Only what the page's console never carries: a resource that failed
             // to load. The rest of this log (CSP violations, CORS refusals, mixed
@@ -2144,28 +2725,45 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
             });
             return;
           }
-          if (method === "Network.responseReceived") {
-            const response = params.response as { url?: string; status?: number } | undefined;
-            if (response?.status !== undefined && response.status >= 400) {
-              tab.networkFailures.push({
-                url: response.url ?? "",
-                status: response.status,
-                errorText: null,
-                at: new Date().toISOString(),
-              });
-              if (tab.networkFailures.length > MAX_NETWORK_FAILURES) tab.networkFailures.shift();
-            }
-            return;
-          }
           if (method === "Page.frameNavigated") {
-            const frame = params.frame as { id?: string; parentId?: string } | undefined;
+            const frame = params.frame as
+              | { id?: string; parentId?: string; loaderId?: string }
+              | undefined;
             // Only the main frame: an iframe navigating is not a new page, and
             // clearing on it would discard the diagnostics being asked about.
             if (frame?.parentId === undefined) {
               tab.mainFrameId = typeof frame?.id === "string" ? frame.id : undefined;
+              const committedLoaderId =
+                typeof frame?.loaderId === "string" && frame.loaderId !== ""
+                  ? frame.loaderId
+                  : null;
+              // Retain requests belonging to the committed navigation (the main
+              // document request arrives before Page.frameNavigated commits it).
+              const retained =
+                committedLoaderId === null
+                  ? []
+                  : tab.networkRequests.filter((entry) => entry.loaderId === committedLoaderId);
               tab.console.length = 0;
               tab.networkFailures.length = 0;
+              tab.networkRequests.length = 0;
+              tab.networkByKey.clear();
               tab.requestUrls.clear();
+              for (const entry of retained) {
+                const key = `${entry.sessionId ?? ""}:${entry.cdpRequestId}`;
+                tab.networkRequests.push(entry);
+                tab.networkByKey.set(key, entry);
+                if (!entry.finished) {
+                  tab.requestUrls.set(key, entry.url);
+                }
+                if ((entry.status !== null && entry.status >= 400) || entry.errorText !== null) {
+                  tab.networkFailures.push({
+                    url: entry.url,
+                    status: entry.status,
+                    errorText: entry.errorText,
+                    at: entry.at,
+                  });
+                }
+              }
               const dialogState = dialogStates.get(webContentsId);
               if (dialogState !== undefined) {
                 dialogState.lastTargetSessionId = undefined;
@@ -2185,6 +2783,17 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
                   .then(() =>
                     contents.debugger.sendCommand("Runtime.evaluate", { expression: rebindSource }),
                   )
+                  .catch(() => {});
+              }
+              const flowState = flowRecordings.get(webContentsId);
+              if (flowState !== undefined && typeof frame?.id === "string") {
+                const source = buildFlowRecorderScript(flowState.token);
+                void contents.debugger
+                  .sendCommand("Runtime.addBinding", {
+                    name: FLOW_RECORDER_BINDING,
+                    executionContextName: FLOW_RECORDER_WORLD_NAME,
+                  })
+                  .then(() => installFlowRecorderIntoFrameTree(contents, source))
                   .catch(() => {});
               }
               // A new page's frames: refs into the old ones' stop resolving. The
@@ -2215,46 +2824,66 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
         };
         attached.set(webContentsId, tab);
 
-        // Best effort. Without it, frames in other processes and workers are not
-        // told the browser's name separately, and input meant for such a frame
-        // lands as it did before, on the frame's element.
-        yield* sendCommand(contents, "Target.setAutoAttach", CHILD_TARGET_AUTO_ATTACH).pipe(
-          Effect.ignore,
+        return yield* Effect.gen(function* () {
+          // Best effort. Without it, frames in other processes and workers are not
+          // told the browser's name separately, and input meant for such a frame
+          // lands as it did before, on the frame's element.
+          yield* sendCommand(contents, "Target.setAutoAttach", CHILD_TARGET_AUTO_ATTACH).pipe(
+            Effect.ignore,
+          );
+
+          yield* sendCommand(contents, "Page.enable");
+          tab.pageDomainEnabled = true;
+          ensureUnloadListener(contents);
+          const dialogState = dialogStateOf(webContentsId);
+          // Reset stale CDP script ids from any prior attachment on this guest.
+          dialogState.newDocumentScriptId = undefined;
+          dialogState.childNewDocumentScriptIds.clear();
+          yield* sendCommand(contents, "Runtime.addBinding", {
+            name: PREVIEW_DIALOG_BINDING,
+          }).pipe(Effect.ignore);
+          yield* syncDialogInterceptor(contents, dialogState, {
+            armed: dialogState.navigationArmed ? dialogState.armed : null,
+            updateNewDocument: true,
+          }).pipe(Effect.ignore);
+          // We only record request URLs and failures and never call
+          // `Network.getResponseBody`, so tell Chromium not to buffer response bodies.
+          yield* sendCommand(contents, "Network.enable", {
+            maxTotalBufferSize: 0,
+            maxResourceBufferSize: 0,
+          });
+          yield* sendCommand(contents, "Log.enable");
+          // The guest believes it is focused even while the user's caret is
+          // elsewhere in the embedding window. Agent input pulls focus onto the
+          // <webview> and the web client hands it straight back (browserFocusGuard);
+          // without this, that hand-back would fire blur into the page and close
+          // the menus and dropdowns the agent just opened. Not for a page set to
+          // run in the background: see `setLifecycle`.
+          const lifecycleState = lifecycles.get(webContentsId)?.state ?? "active";
+          yield* sendCommand(contents, "Emulation.setFocusEmulationEnabled", {
+            enabled: runsInFull(lifecycleState),
+          }).pipe(Effect.ignore);
+
+          committed = true;
+          return buildStatus(webContentsId, contents);
+        }).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              if (committed) return;
+              tab.dispose();
+              if (attached.get(webContentsId) === tab) {
+                attached.delete(webContentsId);
+              }
+              if (attachedHere && !contents.isDestroyed() && contents.debugger.isAttached()) {
+                try {
+                  contents.debugger.detach();
+                } catch {
+                  // Already detached or destroyed.
+                }
+              }
+            }),
+          ),
         );
-
-        yield* sendCommand(contents, "Page.enable");
-        tab.pageDomainEnabled = true;
-        ensureUnloadListener(contents);
-        const dialogState = dialogStateOf(webContentsId);
-        // Reset stale CDP script ids from any prior attachment on this guest.
-        dialogState.newDocumentScriptId = undefined;
-        dialogState.childNewDocumentScriptIds.clear();
-        yield* sendCommand(contents, "Runtime.addBinding", {
-          name: PREVIEW_DIALOG_BINDING,
-        }).pipe(Effect.ignore);
-        yield* syncDialogInterceptor(contents, dialogState, {
-          armed: dialogState.navigationArmed ? dialogState.armed : null,
-          updateNewDocument: true,
-        }).pipe(Effect.ignore);
-        // We only record request URLs and failures and never call
-        // `Network.getResponseBody`, so tell Chromium not to buffer response bodies.
-        yield* sendCommand(contents, "Network.enable", {
-          maxTotalBufferSize: 0,
-          maxResourceBufferSize: 0,
-        });
-        yield* sendCommand(contents, "Log.enable");
-        // The guest believes it is focused even while the user's caret is
-        // elsewhere in the embedding window. Agent input pulls focus onto the
-        // <webview> and the web client hands it straight back (browserFocusGuard);
-        // without this, that hand-back would fire blur into the page and close
-        // the menus and dropdowns the agent just opened. Not for a page set to
-        // run in the background: see `setLifecycle`.
-        const lifecycleState = lifecycles.get(webContentsId)?.state ?? "active";
-        yield* sendCommand(contents, "Emulation.setFocusEmulationEnabled", {
-          enabled: runsInFull(lifecycleState),
-        }).pipe(Effect.ignore);
-
-        return buildStatus(webContentsId, contents);
       }),
     );
   });
@@ -2341,6 +2970,155 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
 
   let nextDialogSeq = 0;
   const dialogStates = new Map<number, GuestDialogState>();
+
+  interface GuestFlowRecordingState {
+    readonly token: string;
+    readonly startedAtMs: number;
+    readonly startedAtIso: string;
+    readonly initialUrl: string;
+    newDocumentScriptId: string | undefined;
+    readonly childNewDocumentScriptIds: Map<string, string>;
+    readonly events: DesktopPreviewFlowEvent[];
+    readonly consoleErrors: DesktopPreviewConsoleEntry[];
+    readonly networkFailures: DesktopPreviewNetworkFailure[];
+    truncated: boolean;
+    readonly cleanupListeners: () => void;
+  }
+
+  const flowRecordings = new Map<number, GuestFlowRecordingState>();
+
+  interface CdpFrameTreeNode {
+    frame?: { id?: string };
+    childFrames?: ReadonlyArray<CdpFrameTreeNode>;
+  }
+
+  const collectFrameIds = (node: CdpFrameTreeNode | undefined, out: string[] = []): string[] => {
+    if (node === undefined) return out;
+    if (typeof node.frame?.id === "string") out.push(node.frame.id);
+    if (Array.isArray(node.childFrames)) {
+      for (const child of node.childFrames) {
+        collectFrameIds(child, out);
+      }
+    }
+    return out;
+  };
+
+  const evalFlowScriptInFrames = async (
+    contents: WebContents,
+    script: string,
+    sessionId?: string,
+  ): Promise<void> => {
+    if (contents.isDestroyed() || !contents.debugger.isAttached()) return;
+    const tree = (await contents.debugger
+      .sendCommand("Page.getFrameTree", {}, sessionId)
+      .catch(() => ({}))) as { frameTree?: CdpFrameTreeNode };
+    const frameIds = collectFrameIds(tree.frameTree);
+    for (const frameId of frameIds) {
+      const world = (await contents.debugger
+        .sendCommand(
+          "Page.createIsolatedWorld",
+          {
+            frameId,
+            worldName: FLOW_RECORDER_WORLD_NAME,
+            grantUniveralAccess: false,
+          },
+          sessionId,
+        )
+        .catch(() => ({}))) as { executionContextId?: unknown };
+      if (typeof world.executionContextId === "number") {
+        await contents.debugger
+          .sendCommand(
+            "Runtime.evaluate",
+            {
+              expression: script,
+              contextId: world.executionContextId,
+            },
+            sessionId,
+          )
+          .catch(() => {});
+      }
+    }
+  };
+
+  const installFlowRecorderIntoFrameTree = (
+    contents: WebContents,
+    source: string,
+    sessionId?: string,
+  ): Promise<void> => evalFlowScriptInFrames(contents, source, sessionId);
+
+  const installFlowRecorderOnChild = (
+    contents: WebContents,
+    state: GuestFlowRecordingState,
+    childSession: string,
+  ): void => {
+    const source = buildFlowRecorderScript(state.token);
+    void contents.debugger
+      .sendCommand(
+        "Runtime.addBinding",
+        { name: FLOW_RECORDER_BINDING, executionContextName: FLOW_RECORDER_WORLD_NAME },
+        childSession,
+      )
+      .catch(() => {});
+    void contents.debugger
+      .sendCommand(
+        "Page.addScriptToEvaluateOnNewDocument",
+        { source, worldName: FLOW_RECORDER_WORLD_NAME },
+        childSession,
+      )
+      .then((res) => {
+        const identifier = (res as { identifier?: unknown } | undefined)?.identifier;
+        if (typeof identifier === "string") {
+          state.childNewDocumentScriptIds.set(childSession, identifier);
+        }
+      })
+      .catch(() => {});
+    void installFlowRecorderIntoFrameTree(contents, source, childSession);
+  };
+
+  const teardownFlowRecording = (
+    webContentsId: number,
+    contents: WebContents | undefined,
+  ): void => {
+    const state = flowRecordings.get(webContentsId);
+    if (state === undefined) return;
+    flowRecordings.delete(webContentsId);
+    state.cleanupListeners();
+    if (contents !== undefined && !contents.isDestroyed() && contents.debugger.isAttached()) {
+      if (state.newDocumentScriptId !== undefined) {
+        void contents.debugger
+          .sendCommand("Page.removeScriptToEvaluateOnNewDocument", {
+            identifier: state.newDocumentScriptId,
+          })
+          .catch(() => {});
+      }
+      void evalFlowScriptInFrames(contents, FLOW_RECORDER_TEARDOWN_SCRIPT);
+      void contents.debugger
+        .sendCommand("Runtime.removeBinding", { name: FLOW_RECORDER_BINDING })
+        .catch(() => {});
+      const tab = attached.get(webContentsId);
+      const childSessions = new Set<string>([
+        ...state.childNewDocumentScriptIds.keys(),
+        ...(tab?.frameSessions.values() ?? []),
+      ]);
+      for (const childSession of childSessions) {
+        const childScriptId = state.childNewDocumentScriptIds.get(childSession);
+        if (childScriptId !== undefined) {
+          void contents.debugger
+            .sendCommand(
+              "Page.removeScriptToEvaluateOnNewDocument",
+              { identifier: childScriptId },
+              childSession,
+            )
+            .catch(() => {});
+        }
+        void evalFlowScriptInFrames(contents, FLOW_RECORDER_TEARDOWN_SCRIPT, childSession);
+        void contents.debugger
+          .sendCommand("Runtime.removeBinding", { name: FLOW_RECORDER_BINDING }, childSession)
+          .catch(() => {});
+      }
+      state.childNewDocumentScriptIds.clear();
+    }
+  };
   const dialogStateOf = (webContentsId: number): GuestDialogState => {
     let state = dialogStates.get(webContentsId);
     if (state === undefined) {
@@ -2660,10 +3438,27 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
   const trackDestruction = (webContentsId: number, contents: WebContents) => {
     if (trackedDestruction.has(contents)) return;
     trackedDestruction.add(contents);
+    const onRenderGone = () => {
+      pendingPicks.get(webContentsId)?.supersede();
+      drawGenerations.set(webContentsId, (drawGenerations.get(webContentsId) ?? 0) + 1);
+      drawWaitGenerations.set(webContentsId, (drawWaitGenerations.get(webContentsId) ?? 0) + 1);
+      drawActiveModes.delete(webContentsId);
+      drawWaiters.get(webContentsId)?.();
+      drawTokens.delete(webContentsId);
+      attached.get(webContentsId)?.dispose();
+      attached.delete(webContentsId);
+    };
+    contents.on("render-process-gone", onRenderGone);
     contents.once("destroyed", () => {
+      contents.off("render-process-gone", onRenderGone);
       pendingPicks.get(webContentsId)?.supersede();
       drawWaiters.get(webContentsId)?.();
+      drawTokens.delete(webContentsId);
+      drawGenerations.delete(webContentsId);
+      drawWaitGenerations.delete(webContentsId);
+      drawActiveModes.delete(webContentsId);
       frameNumbering.delete(webContentsId);
+      attached.get(webContentsId)?.dispose();
       attached.delete(webContentsId);
       attachLocks.delete(webContentsId);
       lifecycles.delete(webContentsId);
@@ -2980,6 +3775,7 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
     detach: (webContentsId: number) =>
       Effect.sync(() => {
         const tab = attached.get(webContentsId);
+        teardownFlowRecording(webContentsId, tab?.contents);
         if (tab === undefined) return;
         tab.dispose();
         attached.delete(webContentsId);
@@ -3053,33 +3849,507 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
       recordScopeAccess(contents, access);
     }),
     status: Effect.fn("PreviewAutomation.status")(function* (webContentsId: number) {
-      const contents = yield* resolveAttached(webContentsId);
+      // Passive read: polling status from the UI must not force debugger
+      // reattachment while DevTools is open or wake a background/frozen tab.
+      const contents = yield* resolve(webContentsId);
       return buildStatus(webContentsId, contents);
     }),
-    snapshot: Effect.fn("PreviewAutomation.snapshot")(function* (webContentsId: number) {
-      const contents = yield* resolveAttached(webContentsId);
-      // Playwright's aria snapshot rather than our own walk of the CDP tree.
-      // Ours kept actionable and landmark nodes that had an accessible name,
-      // which meant an agent could see every button on a page and not one word
-      // of what the page said -- asked what a paragraph read, it had to fall
-      // back to running JavaScript. This carries the text, the structure and a
-      // ref on everything, in one string that costs less than the array did.
-      //
-      // Frames are read too, each in the engine running inside it, and nested
-      // under the frame's own line; their refs carry the frame's number.
+    snapshot: Effect.fn("PreviewAutomation.snapshot")(function* (
+      input: DesktopPreviewSnapshotInput,
+    ) {
+      const contents = yield* resolveAttached(input.webContentsId);
       const tab = attached.get(contents.id);
-      const page =
+      const budget: SnapshotBudget = {
+        deadline: Date.now() + SNAPSHOT_FRAMES_BUDGET_MS,
+        frames: 0,
+      };
+      const expandFrames = (
+        text: string,
+        frame: InjectedFrame | undefined,
+        depth: number,
+      ): Effect.Effect<string, PreviewCommandError | PreviewTargetMissingError> =>
+        Effect.gen(function* () {
+          if (tab === undefined || depth >= MAX_FRAME_DEPTH) return text;
+          const lines: string[] = [];
+          for (const line of text.split("\n")) {
+            const match = SNAPSHOT_FRAME_LINE.exec(line);
+            const remaining = budget.deadline - Date.now();
+            if (match === null || remaining <= 0 || budget.frames >= MAX_SNAPSHOT_FRAMES) {
+              lines.push(line);
+              continue;
+            }
+            budget.frames += 1;
+            const [, indent = "", head = "", ref = ""] = match;
+            const inner = yield* frameContents(contents, tab, frame, ref, depth, budget).pipe(
+              Effect.timeoutOrElse({
+                duration: Duration.millis(remaining),
+                orElse: () => Effect.succeed([] as ReadonlyArray<string>),
+              }),
+              Effect.orElseSucceed(() => [] as ReadonlyArray<string>),
+            );
+            if (inner.length === 0) {
+              lines.push(line);
+              continue;
+            }
+            lines.push(`${indent}${head}:`);
+            for (const innerLine of inner) lines.push(`${indent}  ${innerLine}`);
+          }
+          return lines.join("\n");
+        });
+
+      let rawPage = "";
+      if (tab !== undefined) {
+        if (input.ref !== undefined) {
+          const frameMatch = FRAME_REF.exec(input.ref);
+          const targetFrame =
+            frameMatch === null ? undefined : tab.framesByOrdinal.get(Number(frameMatch[1]));
+          if (frameMatch !== null && targetFrame === undefined) {
+            return yield* failCommand(
+              contents,
+              "snapshot",
+              `ref ${input.ref} no longer resolves; take a new snapshot and use its refs`,
+            );
+          }
+          const result = yield* evaluateInjected(
+            contents,
+            buildAriaSnapshotScript({ ref: input.ref }),
+            {
+              returnByValue: true,
+              ...(targetFrame === undefined ? {} : { frame: targetFrame }),
+            },
+          );
+          rawPage = yield* expandFrames(
+            typeof result.value === "string" ? result.value : "",
+            targetFrame,
+            targetFrame === undefined ? 0 : 1,
+          );
+        } else if (input.selector !== undefined) {
+          const script = buildAriaSnapshotScript({ selector: input.selector });
+          const topResult = yield* evaluateInjected(contents, script, { returnByValue: true });
+          if (typeof topResult.value === "string") {
+            rawPage = yield* expandFrames(topResult.value, undefined, 0);
+          } else {
+            const frames = yield* listFrames(contents, tab, Date.now() + FRAME_SEARCH_BUDGET_MS);
+            let matchedFrame: InjectedFrame | undefined;
+            let matchedText: string | null = null;
+            for (const frame of frames) {
+              const found = yield* evaluateInjected(contents, script, {
+                frame,
+                returnByValue: true,
+                timeout: SNAPSHOT_FRAME_TIMEOUT,
+              }).pipe(
+                Effect.catchTag("PreviewCommandError", (error) =>
+                  error.method === "injected.evaluate"
+                    ? Effect.fail(error)
+                    : Effect.succeed({ value: null }),
+                ),
+              );
+              if (typeof found.value === "string") {
+                matchedFrame = frame;
+                matchedText = found.value;
+                break;
+              }
+            }
+            if (matchedText === null) {
+              return yield* failCommand(
+                contents,
+                "snapshot",
+                `no element matches selector ${JSON.stringify(input.selector)}; take a full snapshot or use a different selector`,
+              );
+            }
+            rawPage = yield* expandFrames(matchedText, matchedFrame, 1);
+          }
+        } else {
+          rawPage = yield* snapshotFrame(contents, tab, undefined, 0, budget);
+        }
+      }
+
+      const maxChars =
+        input.maxChars === undefined || !Number.isFinite(input.maxChars)
+          ? DEFAULT_MAX_SNAPSHOT_CHARS
+          : Math.max(MIN_SNAPSHOT_CHARS, Math.min(MAX_SNAPSHOT_CHARS, Math.round(input.maxChars)));
+      let page = rawPage;
+      let truncated = false;
+      if (rawPage.length > maxChars) {
+        truncated = true;
+        const cut = rawPage.slice(0, maxChars);
+        const lastNewline = cut.lastIndexOf("\n");
+        const cleanCut = lastNewline > maxChars * 0.8 ? cut.slice(0, lastNewline) : cut;
+        page = `${cleanCut}\n... [truncated; pass selector, ref, or maxChars to inspect a subtree]`;
+      }
+
+      return {
+        ...buildStatus(input.webContentsId, contents),
+        page,
+        ...(truncated ? { truncated: true } : {}),
+      };
+    }),
+    historyInfo: Effect.fn("PreviewAutomation.historyInfo")(function* (webContentsId: number) {
+      const contents = yield* resolve(webContentsId);
+      const history = contents.navigationHistory;
+      const index = history.getActiveIndex();
+      const backUrl =
+        index > 0 && history.canGoBack() ? (history.getEntryAtIndex(index - 1)?.url ?? null) : null;
+      const forwardUrl = history.canGoForward()
+        ? (history.getEntryAtIndex(index + 1)?.url ?? null)
+        : null;
+      return { backUrl, forwardUrl } satisfies DesktopPreviewHistoryInfo;
+    }),
+    historyNavigate: Effect.fn("PreviewAutomation.historyNavigate")(function* (
+      input: DesktopPreviewHistoryNavigateInput,
+    ) {
+      const contents = yield* resolveAttached(input.webContentsId);
+      const waitForStop = (trigger: () => void) =>
+        Effect.callback<void, PreviewCommandError>((resume) => {
+          let settled = false;
+          const cleanup = () => {
+            clearTimeout(timer);
+            if (!contents.isDestroyed()) {
+              contents.off("did-stop-loading", onStop);
+              contents.off("did-fail-load", onFail);
+              contents.off("destroyed", onDestroyed);
+            }
+          };
+          const succeed = () => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            resume(Effect.void);
+          };
+          const fail = (cause: unknown) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            resume(
+              Effect.fail(
+                new PreviewCommandError({
+                  webContentsId: contents.id,
+                  method: "navigationHistory",
+                  cause,
+                }),
+              ),
+            );
+          };
+          const onStop = () => succeed();
+          const onDestroyed = () => fail("The browser tab closed during navigation.");
+          const onFail = (
+            _event: unknown,
+            errorCode: number,
+            errorDescription: string,
+            _validatedUrl: string,
+            isMainFrame: boolean,
+          ) => {
+            if (!isMainFrame || errorCode === -3) return;
+            fail(
+              errorDescription
+                ? `Navigation failed (${errorDescription}).`
+                : `Navigation failed (error ${errorCode}).`,
+            );
+          };
+          const timer = setTimeout(
+            () =>
+              fail(
+                `Timed out waiting for navigation to finish (${HISTORY_NAVIGATION_TIMEOUT_MS}ms).`,
+              ),
+            HISTORY_NAVIGATION_TIMEOUT_MS,
+          );
+          contents.on("did-stop-loading", onStop);
+          contents.on("did-fail-load", onFail);
+          contents.once("destroyed", onDestroyed);
+          try {
+            trigger();
+          } catch (cause) {
+            fail(cause);
+          }
+          return Effect.sync(() => {
+            if (!settled) {
+              settled = true;
+              cleanup();
+            }
+          });
+        });
+
+      if (input.action === "reload") {
+        yield* waitForStop(() => {
+          if (input.ignoreCache === true) {
+            contents.reloadIgnoringCache();
+          } else {
+            contents.reload();
+          }
+        });
+        return;
+      }
+
+      const history = contents.navigationHistory;
+      const offset = input.action === "back" ? -1 : 1;
+      const targetIndex = history.getActiveIndex() + offset;
+      if (!history.canGoToOffset(offset) || targetIndex < 0) {
+        return yield* failCommand(
+          contents,
+          "navigationHistory",
+          input.action === "back"
+            ? "There is no previous page in this tab's history."
+            : "There is no next page in this tab's history.",
+        );
+      }
+      const entry = history.getEntryAtIndex(targetIndex);
+      if (entry === null || entry === undefined) {
+        return yield* failCommand(
+          contents,
+          "navigationHistory",
+          input.action === "back"
+            ? "There is no previous page in this tab's history."
+            : "There is no next page in this tab's history.",
+        );
+      }
+      if (input.expectedUrl !== undefined && entry.url !== input.expectedUrl) {
+        return yield* failCommand(
+          contents,
+          "navigationHistory",
+          "Tab history changed while waiting for site approval; retry the action.",
+        );
+      }
+      yield* waitForStop(() => {
+        history.goToIndex(targetIndex);
+      });
+    }),
+    select: Effect.fn("PreviewAutomation.select")(function* (input: DesktopPreviewSelectInput) {
+      const contents = yield* resolveAttached(input.webContentsId);
+      yield* ensureControlEpochUnchanged(contents, input.controlEpoch, "previewSelect");
+      const node = yield* resolveNode(contents, input.target);
+      const resolved = (yield* sendCommand(
+        contents,
+        "DOM.resolveNode",
+        { backendNodeId: node.backendNodeId },
+        { sessionId: node.sessionId },
+      )) as { object?: { objectId?: string } };
+      const objectId = resolved.object?.objectId;
+      if (objectId === undefined) {
+        return yield* failCommand(
+          contents,
+          "previewSelect",
+          "The target element is no longer attached to the page.",
+        );
+      }
+      yield* ensureControlEpochUnchanged(contents, input.controlEpoch, "previewSelect");
+      const outcome = (yield* withAgentDialogScope(
+        contents,
+        node.sessionId,
+        sendCommand(
+          contents,
+          "Runtime.callFunctionOn",
+          {
+            objectId,
+            returnByValue: true,
+            functionDeclaration: buildSelectOptionFunction(input.values),
+          },
+          { sessionId: node.sessionId },
+        ),
+      ).pipe(Effect.ensuring(releaseInBackground(contents, objectId, node.sessionId)))) as {
+        result?: { value?: { ok?: boolean; error?: string } };
+      };
+      if (outcome.result?.value?.ok !== true) {
+        return yield* failCommand(
+          contents,
+          "previewSelect",
+          outcome.result?.value?.error ?? "Could not select the requested option.",
+        );
+      }
+    }),
+    upload: Effect.fn("PreviewAutomation.upload")(function* (input: DesktopPreviewUploadInput) {
+      const contents = yield* resolveAttached(input.webContentsId);
+      yield* ensureControlEpochUnchanged(contents, input.controlEpoch, "previewUpload");
+      const node = yield* resolveNode(contents, input.target);
+      const resolved = (yield* sendCommand(
+        contents,
+        "DOM.resolveNode",
+        { backendNodeId: node.backendNodeId },
+        { sessionId: node.sessionId },
+      )) as { object?: { objectId?: string } };
+      const objectId = resolved.object?.objectId;
+      if (objectId === undefined) {
+        return yield* failCommand(
+          contents,
+          "previewUpload",
+          "The target file input is no longer attached to the page.",
+        );
+      }
+      const check = (yield* sendCommand(
+        contents,
+        "Runtime.callFunctionOn",
+        {
+          objectId,
+          returnByValue: true,
+          functionDeclaration: `function () {
+            if (!this || this.tagName !== "INPUT" || String(this.type || "").toLowerCase() !== "file") {
+              return { ok: false, error: "Target is not an <input type=\\"file\\"> element." };
+            }
+            if (this.disabled) {
+              return { ok: false, error: "The file input is disabled." };
+            }
+            if (!this.multiple && ${input.files.length} > 1) {
+              return { ok: false, error: "This file input accepts only one file." };
+            }
+            return { ok: true };
+          }`,
+        },
+        { sessionId: node.sessionId },
+      ).pipe(Effect.ensuring(releaseInBackground(contents, objectId, node.sessionId)))) as {
+        result?: { value?: { ok?: boolean; error?: string } };
+      };
+      if (check.result?.value?.ok !== true) {
+        return yield* failCommand(
+          contents,
+          "previewUpload",
+          check.result?.value?.error ?? "Target is not a valid file input.",
+        );
+      }
+      yield* ensureControlEpochUnchanged(contents, input.controlEpoch, "previewUpload");
+      yield* withAgentDialogScope(
+        contents,
+        node.sessionId,
+        sendCommand(
+          contents,
+          "DOM.setFileInputFiles",
+          { backendNodeId: node.backendNodeId, files: [...input.files] },
+          { sessionId: node.sessionId },
+        ).pipe(Effect.asVoid),
+      );
+    }),
+    diagnostics: Effect.fn("PreviewAutomation.diagnostics")(function* (webContentsId: number) {
+      // Passive read: never force debugger reattachment when DevTools is open.
+      const contents = yield* resolve(webContentsId);
+      const tab = attached.get(webContentsId);
+      const isAttached = contents.debugger.isAttached() && tab !== undefined;
+      const pageUrl = contents.getURL();
+      const requests: DesktopPreviewNetworkRequest[] =
         tab === undefined
-          ? ""
-          : yield* snapshotFrame(contents, tab, undefined, 0, {
-              deadline: Date.now() + SNAPSHOT_FRAMES_BUDGET_MS,
-              frames: 0,
-            });
-      return { ...buildStatus(webContentsId, contents), page };
+          ? []
+          : tab.networkRequests.map((record) => ({
+              requestId: record.requestId,
+              method: record.method,
+              url: record.url,
+              resourceType: record.resourceType,
+              status: record.status,
+              statusText: record.statusText,
+              mimeType: record.mimeType,
+              durationMs: record.durationMs,
+              encodedBytes: record.encodedBytes,
+              errorText: record.errorText,
+              at: record.at,
+              bodyAvailable:
+                record.bodyBuffered &&
+                record.finished &&
+                record.errorText === null &&
+                record.origin !== null &&
+                isTextLikeMimeType(record.mimeType) &&
+                isBodyCaptureOriginAllowed(record.origin, pageUrl).ok,
+            }));
+      return {
+        attached: isAttached,
+        capturingBodies: tab?.capturingBodies ?? false,
+        console: tab === undefined ? [] : [...tab.console],
+        requests,
+      } satisfies DesktopPreviewDiagnostics;
+    }),
+    diagnosticsControl: Effect.fn("PreviewAutomation.diagnosticsControl")(function* (
+      input: DesktopPreviewDiagnosticsControlInput,
+    ) {
+      if (input.action === "clear" || input.action === "clear-console") {
+        yield* resolve(input.webContentsId);
+        const tab = attached.get(input.webContentsId);
+        if (tab === undefined) return;
+        tab.console.length = 0;
+        if (input.action === "clear") {
+          tab.networkRequests.length = 0;
+          tab.networkByKey.clear();
+          tab.networkFailures.length = 0;
+          tab.requestUrls.clear();
+        }
+        return;
+      }
+      const contents = yield* resolveAttached(input.webContentsId);
+      const tab = attached.get(input.webContentsId);
+      if (tab === undefined) return;
+      const enable = input.action === "enable-bodies";
+      tab.capturingBodies = enable;
+      const params = {
+        maxTotalBufferSize: enable ? NETWORK_CAPTURE_TOTAL_BUFFER_BYTES : 0,
+        maxResourceBufferSize: enable ? NETWORK_CAPTURE_RESOURCE_BUFFER_BYTES : 0,
+      };
+      yield* sendCommand(contents, "Network.enable", params);
+      for (const childSession of tab.childNetworkSessions) {
+        yield* sendCommand(contents, "Network.enable", params, { sessionId: childSession }).pipe(
+          Effect.ignore,
+        );
+      }
+    }),
+    networkBody: Effect.fn("PreviewAutomation.networkBody")(function* (
+      input: DesktopPreviewNetworkBodyInput,
+    ) {
+      const contents = yield* resolve(input.webContentsId);
+      const tab = attached.get(input.webContentsId);
+      if (!contents.debugger.isAttached() || tab === undefined) {
+        return {
+          ok: false,
+          reason: "DevTools is open or the debugger is detached; close DevTools to read bodies.",
+        } satisfies DesktopPreviewNetworkBodyResult;
+      }
+      const record = tab.networkRequests.find((entry) => entry.requestId === input.requestId);
+      if (record === undefined) {
+        return {
+          ok: false,
+          reason: `No recorded network request with id ${input.requestId}.`,
+        } satisfies DesktopPreviewNetworkBodyResult;
+      }
+      const originCheck = isBodyCaptureOriginAllowed(record.origin ?? "", contents.getURL());
+      if (!originCheck.ok) {
+        return originCheck satisfies DesktopPreviewNetworkBodyResult;
+      }
+      if (!isTextLikeMimeType(record.mimeType)) {
+        return {
+          ok: false,
+          reason: "Response body preview is only available for text and JSON responses.",
+        } satisfies DesktopPreviewNetworkBodyResult;
+      }
+      if (!record.bodyBuffered) {
+        return {
+          ok: false,
+          reason:
+            "Body capture was off when this request ran. Enable body capture and trigger the request again.",
+        } satisfies DesktopPreviewNetworkBodyResult;
+      }
+      const fetched = yield* sendCommand(
+        contents,
+        "Network.getResponseBody",
+        { requestId: record.cdpRequestId },
+        { sessionId: record.sessionId },
+      ).pipe(
+        Effect.map((value) => value as { body?: string; base64Encoded?: boolean }),
+        Effect.orElseSucceed(() => null),
+      );
+      if (fetched === null || typeof fetched.body !== "string") {
+        return {
+          ok: false,
+          reason: "Response body is no longer buffered by Chromium.",
+        } satisfies DesktopPreviewNetworkBodyResult;
+      }
+      const decoded =
+        fetched.base64Encoded === true
+          ? Buffer.from(fetched.body, "base64").toString("utf8")
+          : fetched.body;
+      const trimmed = truncateUtf8Text(decoded, MAX_NETWORK_BODY_BYTES);
+      return {
+        ok: true,
+        body: trimmed.text,
+        truncated: trimmed.truncated,
+        mimeType: record.mimeType,
+        bytes: trimmed.bytes,
+      } satisfies DesktopPreviewNetworkBodyResult;
     }),
     setViewport: Effect.fn("PreviewAutomation.setViewport")(function* (
       webContentsId: number,
-      size: { width: number | null; height: number | null },
+      size: { width: number | null; height: number | null; mobile?: boolean | undefined },
     ) {
       const contents = yield* resolveAttached(webContentsId);
       // Resizing the element alone leaves the page believing it is still the
@@ -3088,16 +4358,24 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
       // mobile one. Overriding the metrics is what device mode actually is.
       if (size.width === null || size.height === null) {
         yield* sendCommand(contents, "Emulation.clearDeviceMetricsOverride", {});
+        yield* sendCommand(contents, "Emulation.setTouchEmulationEnabled", {
+          enabled: false,
+        }).pipe(Effect.ignore);
         return;
       }
+      const mobile = size.mobile === true;
       yield* sendCommand(contents, "Emulation.setDeviceMetricsOverride", {
         width: size.width,
         height: size.height,
         // Zero means "use the host's", which keeps text crisp on a retina
         // display rather than rendering the page at 1x.
         deviceScaleFactor: 0,
-        mobile: false,
+        mobile,
       });
+      yield* sendCommand(contents, "Emulation.setTouchEmulationEnabled", {
+        enabled: mobile,
+        ...(mobile ? { maxTouchPoints: 5 } : {}),
+      }).pipe(Effect.ignore);
     }),
     /**
      * Uses DevTools' own element picker rather than injecting a script into the
@@ -3111,42 +4389,41 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
       mode: DesktopPreviewPickMode,
     ) {
       const contents = yield* resolveAttached(webContentsId);
-      let supersede = () => {};
-      const token = { supersede: () => supersede() };
-      pendingPicks.get(webContentsId)?.supersede();
-      pendingPicks.set(webContentsId, token);
+      const pickToken = randomBytes(16).toString("hex");
+      const clampPickCount = (value: unknown): number | null =>
+        typeof value === "number" && Number.isInteger(value) && value >= 0
+          ? Math.min(value, MAX_PICK_ELEMENTS)
+          : null;
 
-      yield* sendCommand(contents, "DOM.enable", {});
-      // The binding is how the injected overlay reports back. Adding it twice
-      // is harmless, and it must exist before the script that calls it runs.
-      // It lasts as long as the document, which is as long as the overlay.
-      yield* sendCommand(contents, "Runtime.addBinding", {
-        name: PICK_OVERLAY_BINDING,
-      }).pipe(Effect.ignore);
-
-      yield* sendCommand(contents, "Runtime.evaluate", {
-        expression: buildPickOverlayScript(colorScheme, mode),
-      });
-
-      // The wait is a loop rather than one promise, because the overlay now
-      // speaks twice: once when elements are chosen -- so they can be described
-      // while they still exist -- and once when the note is settled. Between
-      // the two the page is free to die (a dev server reloading it, most
-      // often), and the early description is what lets the annotation survive
-      // that. No timeout: writing a note takes as long as it takes, and an
-      // armed pick is settled by escape, by another tool, or by the page
-      // itself navigating away before anything was chosen.
       type PickEvent =
         | { readonly kind: "chosen"; readonly count: number }
         | { readonly kind: "final"; readonly result: PickResult | null };
       const eventQueue: PickEvent[] = [];
       let closed = false;
+      let superseded = false;
+      let listenersAttached = false;
+      let overlayInstalled = false;
       let notifyWaiter: (() => void) | null = null;
       const push = (event: PickEvent) => {
         if (closed) return;
         eventQueue.push(event);
         notifyWaiter?.();
       };
+
+      // Wire supersede synchronously before any async CDP setup so cancelling
+      // or replacing this pick mid-setup cannot leave an orphan overlay or waiter.
+      const token = {
+        supersede: () => {
+          superseded = true;
+          if (pendingPicks.get(webContentsId) === token) {
+            pendingPicks.delete(webContentsId);
+          }
+          push({ kind: "final", result: null });
+        },
+      };
+      pendingPicks.get(webContentsId)?.supersede();
+      pendingPicks.set(webContentsId, token);
+
       const onMessage = (_event: unknown, method: string, params: Record<string, unknown>) => {
         if (method === "Page.frameNavigated") {
           const frame = params.frame as { parentId?: string } | undefined;
@@ -3164,181 +4441,330 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
         }
         try {
           const payload = JSON.parse(String(params.payload ?? "{}")) as {
-            chosen?: number;
-            count?: number;
-            note?: string | null;
-            styleChanges?: ReadonlyArray<{ property: string; from: string; to: string }>;
-            cancelled?: boolean;
+            token?: unknown;
+            chosen?: unknown;
+            count?: unknown;
+            note?: unknown;
+            styleChanges?: unknown;
+            cancelled?: unknown;
           };
-          if (typeof payload.chosen === "number") {
-            push({ kind: "chosen", count: payload.chosen });
+          if (payload.token !== pickToken) {
             return;
           }
+          const chosenCount = clampPickCount(payload.chosen);
+          if (chosenCount !== null) {
+            push({ kind: "chosen", count: chosenCount });
+            return;
+          }
+          const finalCount = clampPickCount(payload.count);
+          const note =
+            typeof payload.note === "string"
+              ? payload.note.slice(0, MAX_ANNOTATION_NOTE_CHARS)
+              : null;
+          const styleChanges = Array.isArray(payload.styleChanges)
+            ? payload.styleChanges
+                .filter(
+                  (entry): entry is { property: string; from: string; to: string } =>
+                    typeof entry === "object" &&
+                    entry !== null &&
+                    typeof (entry as { property?: unknown }).property === "string" &&
+                    typeof (entry as { from?: unknown }).from === "string" &&
+                    typeof (entry as { to?: unknown }).to === "string",
+                )
+                .slice(0, 20)
+            : [];
           push({
             kind: "final",
             result:
-              payload.cancelled === true || payload.count === undefined || payload.count < 1
+              payload.cancelled === true || finalCount === null || finalCount < 1
                 ? null
                 : {
-                    count: payload.count,
-                    note: payload.note ?? null,
-                    styleChanges: payload.styleChanges ?? [],
+                    count: finalCount,
+                    note,
+                    styleChanges,
                   },
           });
         } catch {
-          push({ kind: "final", result: null });
+          // Ignore malformed unauthenticated binding calls from the guest page.
+          return;
         }
       };
-      contents.debugger.on("message", onMessage);
-      // Reaching for another tool settles this one, rather than leaving it
-      // waiting on a binding that will never be called.
-      supersede = () => {
-        pendingPicks.delete(webContentsId);
-        push({ kind: "final", result: null });
-      };
-      const nextEvent = () =>
-        new Promise<PickEvent>((resolve) => {
-          const take = () => {
-            const event = eventQueue.shift();
-            if (event === undefined) {
-              notifyWaiter = take;
-              return;
-            }
-            notifyWaiter = null;
-            resolve(event);
-          };
-          take();
+      const onClosed = () => push({ kind: "final", result: null });
+
+      return yield* Effect.gen(function* () {
+        yield* sendCommand(contents, "DOM.enable", {});
+        // The binding is how the injected overlay reports back. Adding it twice
+        // is harmless, and it must exist before the script that calls it runs.
+        // It lasts as long as the document, which is as long as the overlay.
+        yield* sendCommand(contents, "Runtime.addBinding", {
+          name: PICK_OVERLAY_BINDING,
+        }).pipe(Effect.ignore);
+
+        if (superseded) {
+          return [] as DesktopPreviewPickedElement[];
+        }
+
+        // Attach listeners before installing the overlay so early events
+        // cannot be missed.
+        contents.debugger.on("message", onMessage);
+        contents.debugger.on("detach", onClosed);
+        contents.on("render-process-gone", onClosed);
+        listenersAttached = true;
+        overlayInstalled = true;
+
+        yield* sendCommand(contents, "Runtime.evaluate", {
+          expression: buildPickOverlayScript(colorScheme, mode, pickToken),
         });
 
-      let earlyDescribed: DesktopPreviewPickedElement[] = [];
-      let picked: PickResult | null = null;
-      for (;;) {
-        const event = yield* Effect.promise(() => nextEvent());
-        if (event.kind === "chosen") {
-          earlyDescribed = yield* describeStashed(contents, PICK_OVERLAY_STASH, event.count).pipe(
-            Effect.orElseSucceed(() => []),
-          );
-          continue;
+        if (superseded) {
+          return [] as DesktopPreviewPickedElement[];
         }
-        picked = event.result;
-        break;
-      }
-      closed = true;
-      contents.debugger.off("message", onMessage);
 
-      // A superseded pick owns nothing on the page any more: its overlay was
-      // replaced, and tearing down would take its replacement with it.
-      const current = pendingPicks.get(webContentsId) === token;
-      if (current) {
-        pendingPicks.delete(webContentsId);
-      }
-
-      // Described before the teardown runs, because the teardown is what drops
-      // the overlay's handles on the elements it chose.
-      const described: DesktopPreviewPickedElement[] = [];
-      if (current && picked !== null) {
-        let elements = yield* describeStashed(contents, PICK_OVERLAY_STASH, picked.count).pipe(
-          Effect.orElseSucceed((): DesktopPreviewPickedElement[] => []),
-        );
-        // Fewer than were chosen means the document died with the stash --
-        // the note arrived from pagehide -- and the descriptions taken at
-        // choose time are the ones that still know the elements.
-        if (elements.length < picked.count && earlyDescribed.length > elements.length) {
-          elements = earlyDescribed;
-        }
-        for (const element of elements) {
-          described.push({
-            ...element,
-            note: picked.note,
-            // Attached to the element they were made on. A region shares one
-            // note but tweaks only ever apply to a lone element, so this is
-            // never spread across a set.
-            styleChanges: picked.styleChanges,
+        const nextEvent = () =>
+          new Promise<PickEvent>((resolve) => {
+            const take = () => {
+              const event = eventQueue.shift();
+              if (event === undefined) {
+                notifyWaiter = take;
+                return;
+              }
+              notifyWaiter = null;
+              resolve(event);
+            };
+            take();
           });
+
+        // The wait is a loop rather than one promise, because the overlay
+        // speaks twice: once when elements are chosen -- so they can be
+        // described while they still exist -- and once when the note is
+        // settled. Between the two the page is free to die (a dev server
+        // reloading it, most often), and the early description is what lets the
+        // annotation survive that.
+        let earlyDescribed: DesktopPreviewPickedElement[] = [];
+        let picked: PickResult | null = null;
+        for (;;) {
+          const event = yield* Effect.promise(() => nextEvent());
+          if (event.kind === "chosen") {
+            earlyDescribed = yield* describeStashed(contents, PICK_OVERLAY_STASH, event.count).pipe(
+              Effect.orElseSucceed(() => []),
+            );
+            continue;
+          }
+          picked = event.result;
+          break;
         }
-      }
 
-      if (current) {
-        yield* sendCommand(contents, "Runtime.evaluate", {
-          expression: PICK_OVERLAY_TEARDOWN_SCRIPT,
-        }).pipe(Effect.ignore);
-      }
-
-      return described;
+        // Described before the ensuring block runs teardown, because teardown
+        // drops the overlay's handles on the elements it chose.
+        const described: DesktopPreviewPickedElement[] = [];
+        const current = !superseded && pendingPicks.get(webContentsId) === token;
+        if (current && picked !== null) {
+          let elements = yield* describeStashed(contents, PICK_OVERLAY_STASH, picked.count).pipe(
+            Effect.orElseSucceed((): DesktopPreviewPickedElement[] => []),
+          );
+          // Fewer than were chosen means the document died with the stash --
+          // the note arrived from pagehide -- and the descriptions taken at
+          // choose time are the ones that still know the elements.
+          if (elements.length < picked.count && earlyDescribed.length > elements.length) {
+            elements = earlyDescribed;
+          }
+          for (const element of elements) {
+            described.push({
+              ...element,
+              note: picked.note,
+              // Attached to the element they were made on. A region shares one
+              // note but tweaks only ever apply to a lone element, so this is
+              // never spread across a set.
+              styleChanges: picked.styleChanges,
+            });
+          }
+        }
+        return described;
+      }).pipe(
+        Effect.ensuring(
+          Effect.gen(function* () {
+            closed = true;
+            if (listenersAttached && !contents.isDestroyed()) {
+              contents.debugger.off("message", onMessage);
+              contents.debugger.off("detach", onClosed);
+              contents.off("render-process-gone", onClosed);
+            }
+            const active = pendingPicks.get(webContentsId);
+            if (active === token) {
+              pendingPicks.delete(webContentsId);
+            }
+            // Tear down when we still own the pick OR when cancelPick cleared
+            // the slot while our setup was in flight. Never tear down when a
+            // newer pick replaced us in pendingPicks.
+            if (
+              overlayInstalled &&
+              (active === token || active === undefined) &&
+              !contents.isDestroyed()
+            ) {
+              yield* sendCommand(contents, "Runtime.evaluate", {
+                expression: PICK_OVERLAY_TEARDOWN_SCRIPT,
+              }).pipe(Effect.ignore);
+            }
+          }),
+        ),
+      );
     }),
     awaitDrawing: Effect.fn("PreviewAutomation.awaitDrawing")(function* (webContentsId: number) {
+      const expectedToken = drawTokens.get(webContentsId);
+      const startWaitGen = drawWaitGenerations.get(webContentsId) ?? 0;
+      const isInkModeActive = () => {
+        const activeMode = drawActiveModes.get(webContentsId);
+        return activeMode === "draw" || activeMode === "erase";
+      };
+      if (expectedToken === undefined || expectedToken === "" || !isInkModeActive()) {
+        return null;
+      }
       const contents = yield* resolveAttached(webContentsId);
       yield* sendCommand(contents, "DOM.enable", {});
       yield* sendCommand(contents, "Runtime.addBinding", {
         name: DRAW_OVERLAY_BINDING,
       }).pipe(Effect.ignore);
 
-      const attached = yield* Effect.tryPromise({
+      if (
+        drawTokens.get(webContentsId) !== expectedToken ||
+        (drawWaitGenerations.get(webContentsId) ?? 0) !== startWaitGen ||
+        !isInkModeActive()
+      ) {
+        return null;
+      }
+
+      // Settle any previous waiter before installing ours so it never leaks.
+      drawWaiters.get(webContentsId)?.();
+
+      let finishWaiter: (() => void) | null = null;
+      const attachedResult = yield* Effect.tryPromise({
         try: () =>
           new Promise<{ note: string | null; count: number } | null>((settle) => {
             let done = false;
+            const cleanup = () => {
+              if (!contents.isDestroyed()) {
+                contents.debugger.off("message", onMessage);
+                contents.debugger.off("detach", onClosed);
+                contents.off("render-process-gone", onClosed);
+              }
+              if (finishWaiter !== null && drawWaiters.get(webContentsId) === finishWaiter) {
+                drawWaiters.delete(webContentsId);
+              }
+            };
             const finish = (value: { note: string | null; count: number } | null) => {
               if (done) return;
               done = true;
-              contents.debugger.off("message", onMessage);
+              cleanup();
               settle(value);
             };
+            const onClosed = () => finish(null);
             const onMessage = (
               _event: unknown,
               method: string,
               params: Record<string, unknown>,
             ) => {
+              if (method === "Page.frameNavigated") {
+                const frame = params.frame as { parentId?: string } | undefined;
+                if (frame?.parentId === undefined) {
+                  finish(null);
+                }
+                return;
+              }
               if (method !== "Runtime.bindingCalled" || params.name !== DRAW_OVERLAY_BINDING) {
                 return;
               }
               try {
                 const payload = JSON.parse(String(params.payload ?? "{}")) as {
-                  note?: string | null;
-                  count?: number;
-                  cancelled?: boolean;
+                  token?: unknown;
+                  note?: unknown;
+                  count?: unknown;
+                  cancelled?: unknown;
                 };
-                finish(
-                  payload.cancelled === true
-                    ? null
-                    : { note: payload.note ?? null, count: payload.count ?? 0 },
-                );
+                if (payload.token !== expectedToken) {
+                  return;
+                }
+                const count =
+                  typeof payload.count === "number" &&
+                  Number.isInteger(payload.count) &&
+                  payload.count >= 0
+                    ? Math.min(payload.count, MAX_DRAW_ELEMENTS)
+                    : 0;
+                const note =
+                  typeof payload.note === "string"
+                    ? payload.note.slice(0, MAX_ANNOTATION_NOTE_CHARS)
+                    : null;
+                finish(payload.cancelled === true ? null : { note, count });
               } catch {
-                finish(null);
+                // Ignore malformed unauthenticated binding calls from the guest page.
+                return;
               }
             };
             contents.debugger.on("message", onMessage);
+            contents.debugger.on("detach", onClosed);
+            contents.on("render-process-gone", onClosed);
             // No timeout: unlike a pick, drawing is not a question waiting on an
             // answer. The mode stays armed until the user puts the pen down,
             // and turning it off is what cancels this.
-            drawWaiters.set(webContentsId, () => finish(null));
+            finishWaiter = () => finish(null);
+            drawWaiters.set(webContentsId, finishWaiter);
           }),
         catch: (cause) =>
           new PreviewCommandError({ webContentsId, method: "Runtime.bindingCalled", cause }),
-      });
-      drawWaiters.delete(webContentsId);
-      if (attached === null) {
+      }).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            if (finishWaiter !== null && drawWaiters.get(webContentsId) === finishWaiter) {
+              finishWaiter();
+            }
+          }),
+        ),
+      );
+      if (attachedResult === null) {
         return null;
       }
 
       // Described while the ink is still up, because the caller photographs the
       // page next and the strokes have to be in the picture.
-      const elements = yield* describeStashed(contents, DRAW_OVERLAY_STASH, attached.count);
+      const elements = yield* describeStashed(contents, DRAW_OVERLAY_STASH, attachedResult.count);
       return {
-        note: attached.note,
-        elements: elements.map((element) => ({ ...element, note: attached.note })),
+        note: attachedResult.note,
+        elements: elements.map((element) => ({ ...element, note: attachedResult.note })),
       } satisfies DesktopPreviewDrawing;
     }),
     setAnnotationMode: Effect.fn("PreviewAutomation.setAnnotationMode")(function* (
       webContentsId: number,
       mode: DesktopPreviewAnnotationMode | null,
     ) {
-      const contents = yield* resolveAttached(webContentsId);
+      const gen = (drawGenerations.get(webContentsId) ?? 0) + 1;
+      drawGenerations.set(webContentsId, gen);
       if (mode === null || mode === "idle") {
         // Clearing the marks is how a drawing is abandoned and parking them is
         // how it is set aside; either way whoever is waiting on one has to stop
         // waiting rather than outlive the pen. Coming back to it starts a new
         // wait, and the ink is still there to attach.
+        drawWaitGenerations.set(webContentsId, (drawWaitGenerations.get(webContentsId) ?? 0) + 1);
         drawWaiters.get(webContentsId)?.();
+      }
+      let reuseExisting = false;
+      let drawToken = "";
+      if (mode === null) {
+        drawActiveModes.delete(webContentsId);
+        drawTokens.delete(webContentsId);
+      } else {
+        drawActiveModes.set(webContentsId, mode);
+        const existingToken = drawTokens.get(webContentsId);
+        if (existingToken !== undefined) {
+          reuseExisting = true;
+          drawToken = existingToken;
+        } else {
+          drawToken = randomBytes(16).toString("hex");
+          drawTokens.set(webContentsId, drawToken);
+        }
+      }
+
+      const contents = yield* resolveAttached(webContentsId);
+      if (drawGenerations.get(webContentsId) !== gen) {
+        return;
       }
       if (mode !== null) {
         // A binding lasts only as long as its document. Whoever is waiting on
@@ -3347,20 +4773,27 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
         yield* sendCommand(contents, "Runtime.addBinding", {
           name: DRAW_OVERLAY_BINDING,
         }).pipe(Effect.ignore);
+        if (drawGenerations.get(webContentsId) !== gen) {
+          return;
+        }
       }
       // Nothing is read back, so this is a plain evaluation rather than the
       // binding round trip picking needs.
       yield* sendCommand(contents, "Runtime.evaluate", {
-        expression: mode === null ? DRAW_OVERLAY_TEARDOWN_SCRIPT : buildDrawOverlayScript(mode),
+        expression:
+          mode === null
+            ? DRAW_OVERLAY_TEARDOWN_SCRIPT
+            : buildDrawOverlayScript(mode, drawToken, { reuseExisting }),
       });
     }),
     revealElement: Effect.fn("PreviewAutomation.revealElement")(function* (
       webContentsId: number,
       selector: string,
+      containerPath?: ReadonlyArray<DesktopPreviewContainerStep>,
     ) {
       const contents = yield* resolveAttached(webContentsId);
       const result = (yield* sendCommand(contents, "Runtime.evaluate", {
-        expression: buildRevealElementScript(selector),
+        expression: buildRevealElementScript(selector, containerPath),
         returnByValue: true,
       })) as { result?: { value?: unknown } };
       return result.result?.value === true;
@@ -3378,6 +4811,7 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
       visible: boolean,
     ) {
       const contents = yield* resolve(webContentsId);
+      trackDestruction(webContentsId, contents);
       const state = dialogStateOf(webContentsId);
       if (state.visible === visible) return;
       state.visible = visible;
@@ -3409,6 +4843,14 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
     ) {
       const contents = yield* resolveAttached(input.webContentsId);
       const state = dialogStateOf(input.webContentsId);
+      if (input.clear === true) {
+        state.armed = null;
+        yield* syncDialogInterceptor(contents, state, {
+          armed: null,
+          updateNewDocument: false,
+        }).pipe(Effect.ignore);
+        return;
+      }
       const wasAgentControlled = state.agentControlled;
       state.agentControlled = true;
       state.armed = {
@@ -3480,7 +4922,7 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
       });
     }),
     openDevTools: Effect.fn("PreviewAutomation.openDevTools")(function* (webContentsId: number) {
-      const contents = yield* resolveAttached(webContentsId);
+      const contents = yield* resolve(webContentsId);
       // Undocked: the guest is a small pane inside our layout, and devtools
       // docked into it would leave almost nothing of the page visible.
       yield* Effect.sync(() => {
@@ -3492,47 +4934,279 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
     ) {
       const contents = yield* resolveAttached(input.webContentsId);
       const forAgent = input.forAgent === true;
-      // Copied from the page's own surface, so the image is the page itself
-      // (device size, zoom and the panel's scaling as CDP's capture had them),
-      // whether the window is covered, minimised or hidden (a hidden window's
-      // page has to be `working` on Windows; the panel makes an agent's pages
-      // so). Through `capturePage` with `stayAwake` off rather than CDP's
-      // Page.captureScreenshot, which holds a keep-the-display-on lock until
-      // the page draws: one that never drew again -- behind a locked screen,
-      // or in a window closed to the tray -- kept the monitors on long after
-      // we had stopped waiting, and nothing short of closing the page let go.
-      // (Chromium still re-takes that lock while a capture runs on a page
-      // whose own DevTools took a screenshot; the frame wait keeps any one
-      // capture to a moment.)
-      //
-      // `capturePage` copies the page's latest picture rather than asking for
-      // a new one, so the page draws twice first, or the picture can predate
-      // the click or the ink it is meant to show. Behind a locked screen
-      // nothing is painted, so then the wait is short, and the answer says
-      // why.
       const lockedAtStart = isScreenLocked();
-      const captured = yield* Effect.gen(function* () {
-        // Bounded by the deadline below, which also says why it ran out.
-        yield* evaluateInjected(contents, NEXT_TWO_FRAMES_SCRIPT, {
-          returnByValue: true,
-          timeout: Duration.infinity,
-        });
-        return yield* Effect.tryPromise({
-          try: () => contents.capturePage(undefined, { stayHidden: false, stayAwake: false }),
-          catch: (cause) =>
-            new PreviewCommandError({ webContentsId: contents.id, method: "capturePage", cause }),
-        });
-      }).pipe(
-        Effect.timeoutOrElse({
-          duration: lockedAtStart ? LOCKED_CAPTURE_TIMEOUT : CDP_COMMAND_TIMEOUT,
-          orElse: () =>
-            failCommand(
-              contents,
-              "capturePage",
-              lockedAtStart || isScreenLocked() ? SCREEN_LOCKED : PAGE_DID_NOT_DRAW,
+
+      const captureFrame = () =>
+        Effect.gen(function* () {
+          // Bounded by the deadline below, which also says why it ran out.
+          yield* evaluateInjected(contents, NEXT_TWO_FRAMES_SCRIPT, {
+            returnByValue: true,
+            timeout: Duration.infinity,
+          });
+          return yield* Effect.tryPromise({
+            try: () => contents.capturePage(undefined, { stayHidden: false, stayAwake: false }),
+            catch: (cause) =>
+              new PreviewCommandError({ webContentsId: contents.id, method: "capturePage", cause }),
+          });
+        }).pipe(
+          Effect.timeoutOrElse({
+            duration: lockedAtStart ? LOCKED_CAPTURE_TIMEOUT : CDP_COMMAND_TIMEOUT,
+            orElse: () =>
+              failCommand(
+                contents,
+                "capturePage",
+                lockedAtStart || isScreenLocked() ? SCREEN_LOCKED : PAGE_DID_NOT_DRAW,
+              ),
+          }),
+        );
+
+      const readDevicePixelRatio = () =>
+        evaluateInjected(contents, "window.devicePixelRatio", { returnByValue: true }).pipe(
+          Effect.map((ratio) => (typeof ratio.value === "number" ? ratio.value : 0)),
+        );
+
+      // Element-cropped screenshot: scroll target into view, capture viewport via
+      // capturePage (no display-on lock), and crop in device pixel space.
+      if (input.target !== undefined) {
+        const node = yield* resolveNode(contents, input.target);
+        yield* sendCommand(
+          contents,
+          "DOM.scrollIntoViewIfNeeded",
+          { backendNodeId: node.backendNodeId },
+          { sessionId: node.sessionId },
+        ).pipe(Effect.ignore);
+        const captured = yield* captureFrame();
+        if (captured.isEmpty()) {
+          return yield* failCommand(contents, "capturePage", PAGE_HAS_NO_PICTURE);
+        }
+        const metrics = (yield* sendCommand(contents, "Page.getLayoutMetrics", {})) as {
+          cssVisualViewport?: { clientWidth?: number; clientHeight?: number };
+        };
+        const viewportW = metrics.cssVisualViewport?.clientWidth ?? 0;
+        const viewportH = metrics.cssVisualViewport?.clientHeight ?? 0;
+        if (viewportW <= 0 || viewportH <= 0) {
+          return yield* failCommand(contents, "capturePage", PAGE_HAS_NO_PICTURE);
+        }
+        const box = (yield* sendCommand(
+          contents,
+          "DOM.getBoxModel",
+          { backendNodeId: node.backendNodeId },
+          { sessionId: node.sessionId },
+        )) as { model?: { border?: ReadonlyArray<number>; content?: ReadonlyArray<number> } };
+        const quad = box.model?.border ?? box.model?.content;
+        if (quad === undefined || quad.length < 8) {
+          return yield* failCommand(
+            contents,
+            "capturePage",
+            "Target element has no visible layout box.",
+          );
+        }
+        const corners = [
+          yield* toPagePoint(contents, node.sessionId, { x: quad[0]!, y: quad[1]! }),
+          yield* toPagePoint(contents, node.sessionId, { x: quad[2]!, y: quad[3]! }),
+          yield* toPagePoint(contents, node.sessionId, { x: quad[4]!, y: quad[5]! }),
+          yield* toPagePoint(contents, node.sessionId, { x: quad[6]!, y: quad[7]! }),
+        ];
+        const left = Math.max(0, Math.min(...corners.map((c) => c.x)));
+        const top = Math.max(0, Math.min(...corners.map((c) => c.y)));
+        const right = Math.min(viewportW, Math.max(...corners.map((c) => c.x)));
+        const bottom = Math.min(viewportH, Math.max(...corners.map((c) => c.y)));
+        const cssWidth = right - left;
+        const cssHeight = bottom - top;
+        if (cssWidth < 1 || cssHeight < 1) {
+          return yield* failCommand(
+            contents,
+            "capturePage",
+            "Target element is outside the visible viewport or has zero size.",
+          );
+        }
+        const imgSize = captured.getSize();
+        const pxPerCssX = imgSize.width / viewportW;
+        const pxPerCssY = imgSize.height / viewportH;
+        const cropX = Math.max(0, Math.min(imgSize.width - 1, Math.floor(left * pxPerCssX)));
+        const cropY = Math.max(0, Math.min(imgSize.height - 1, Math.floor(top * pxPerCssY)));
+        const cropW = Math.max(1, Math.min(imgSize.width - cropX, Math.ceil(cssWidth * pxPerCssX)));
+        const cropH = Math.max(
+          1,
+          Math.min(imgSize.height - cropY, Math.ceil(cssHeight * pxPerCssY)),
+        );
+        const cropped = captured.crop({ x: cropX, y: cropY, width: cropW, height: cropH });
+        const width = Math.round(cssWidth);
+        const height = Math.round(cssHeight);
+        const originX = Math.round(left);
+        const originY = Math.round(top);
+        if (!forAgent) {
+          return {
+            dataUrl: `data:image/png;base64,${cropped.toPNG().toString("base64")}`,
+            width,
+            height,
+            originX,
+            originY,
+            coordinateSpace: "viewport" as const,
+          };
+        }
+        return {
+          ...encodeForAgent(cropped, pxPerCssX, input.jpeg === true),
+          width,
+          height,
+          originX,
+          originY,
+          coordinateSpace: "viewport" as const,
+        };
+      }
+
+      // Full-page screenshot via bounded scroll + capturePage stitching so we
+      // never invoke Page.captureScreenshot (which leaks a display-on lock).
+      if (input.fullPage === true) {
+        const scrollInfo = (yield* evaluateInjected(
+          contents,
+          `(() => ({
+            scrollX: window.scrollX || 0,
+            scrollY: window.scrollY || 0,
+            vw: window.innerWidth || document.documentElement.clientWidth || 0,
+            vh: window.innerHeight || document.documentElement.clientHeight || 0,
+            scrollHeight: Math.max(
+              document.documentElement ? document.documentElement.scrollHeight : 0,
+              document.body ? document.body.scrollHeight : 0,
             ),
-        }),
-      );
+          }))()`,
+          { returnByValue: true },
+        )).value as
+          | { scrollX: number; scrollY: number; vw: number; vh: number; scrollHeight: number }
+          | undefined;
+        const origX = scrollInfo?.scrollX ?? 0;
+        const origY = scrollInfo?.scrollY ?? 0;
+        const vw = scrollInfo?.vw ?? 0;
+        const vh = scrollInfo?.vh ?? 0;
+        const totalCssHeight = Math.min(
+          Math.max(scrollInfo?.scrollHeight ?? vh, vh),
+          MAX_FULL_PAGE_HEIGHT_CSS,
+        );
+        if (vw <= 0 || vh <= 0 || totalCssHeight <= vh) {
+          // Fits in one viewport; fall through to single viewport capture with document space.
+          const captured = yield* captureFrame();
+          if (forAgent && captured.isEmpty()) {
+            return yield* failCommand(contents, "capturePage", PAGE_HAS_NO_PICTURE);
+          }
+          const width = Math.round(vw);
+          const height = Math.round(vh);
+          if (!forAgent) {
+            return {
+              dataUrl: `data:image/png;base64,${captured.toPNG().toString("base64")}`,
+              width,
+              height,
+              originX: 0,
+              originY: 0,
+              coordinateSpace: "document" as const,
+            };
+          }
+          const dpr = yield* readDevicePixelRatio();
+          return {
+            ...encodeForAgent(captured, dpr, input.jpeg === true),
+            width,
+            height,
+            originX: 0,
+            originY: 0,
+            coordinateSpace: "document" as const,
+          };
+        }
+
+        const stitched = yield* Effect.gen(function* () {
+          const bitmapChunks: Buffer[] = [];
+          let tileWidthPx = 0;
+          let totalRowsPx = 0;
+          let pxPerCssY = 1;
+          let coveredCssY = 0;
+
+          for (
+            let tileIndex = 0;
+            tileIndex < MAX_FULL_PAGE_TILES && coveredCssY < totalCssHeight;
+            tileIndex += 1
+          ) {
+            const targetY = coveredCssY;
+            const actualYRes = yield* evaluateInjected(
+              contents,
+              `(() => { window.scrollTo({ left: ${JSON.stringify(origX)}, top: ${JSON.stringify(targetY)}, behavior: "instant" }); return window.scrollY || 0; })()`,
+              { returnByValue: true },
+            );
+            const actualY = typeof actualYRes.value === "number" ? actualYRes.value : targetY;
+            const tile = yield* captureFrame();
+            if (tile.isEmpty()) {
+              return yield* failCommand(contents, "capturePage", PAGE_HAS_NO_PICTURE);
+            }
+            const size = tile.getSize();
+            if (size.width <= 0 || size.height <= 0) break;
+            if (tileIndex === 0) {
+              tileWidthPx = size.width;
+              pxPerCssY = size.height / vh;
+            } else if (size.width !== tileWidthPx) {
+              break;
+            }
+            const raw = tile.toBitmap();
+            const stride = tileWidthPx * 4;
+            const overlapCss = Math.max(0, coveredCssY - actualY);
+            const skipRows = Math.min(size.height, Math.round(overlapCss * pxPerCssY));
+            const remainingCss = Math.max(0, totalCssHeight - coveredCssY);
+            const takeRows = Math.min(
+              size.height - skipRows,
+              Math.max(1, Math.round(remainingCss * pxPerCssY)),
+            );
+            if (takeRows > 0) {
+              bitmapChunks.push(raw.subarray(skipRows * stride, (skipRows + takeRows) * stride));
+              totalRowsPx += takeRows;
+              coveredCssY += takeRows / pxPerCssY;
+            }
+            // If scroll clamped at the bottom of the page, we are done.
+            if (actualY + vh >= totalCssHeight - 1 || (tileIndex > 0 && overlapCss >= vh - 1)) {
+              break;
+            }
+          }
+
+          if (tileWidthPx <= 0 || totalRowsPx <= 0) {
+            return yield* failCommand(contents, "capturePage", PAGE_HAS_NO_PICTURE);
+          }
+          const combined = nativeImage.createFromBitmap(Buffer.concat(bitmapChunks), {
+            width: tileWidthPx,
+            height: totalRowsPx,
+          });
+          return {
+            image: combined,
+            cssHeight: Math.round(totalRowsPx / pxPerCssY),
+            pxPerCssX: tileWidthPx / vw,
+          };
+        }).pipe(
+          Effect.ensuring(
+            evaluateInjected(
+              contents,
+              `window.scrollTo({ left: ${JSON.stringify(origX)}, top: ${JSON.stringify(origY)}, behavior: "instant" })`,
+              { returnByValue: true },
+            ).pipe(Effect.ignore),
+          ),
+        );
+
+        const width = Math.round(vw);
+        if (!forAgent) {
+          return {
+            dataUrl: `data:image/png;base64,${stitched.image.toPNG().toString("base64")}`,
+            width,
+            height: stitched.cssHeight,
+            originX: 0,
+            originY: 0,
+            coordinateSpace: "document" as const,
+          };
+        }
+        return {
+          ...encodeForAgent(stitched.image, stitched.pxPerCssX, input.jpeg === true),
+          width,
+          height: stitched.cssHeight,
+          originX: 0,
+          originY: 0,
+          coordinateSpace: "document" as const,
+        };
+      }
+
+      // Standard viewport screenshot via capturePage (stayAwake: false).
+      const captured = yield* captureFrame();
       if (forAgent && captured.isEmpty()) {
         return yield* failCommand(contents, "capturePage", PAGE_HAS_NO_PICTURE);
       }
@@ -3549,11 +5223,7 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
           height,
         };
       }
-      // Read in the injected world, where the page cannot redefine it.
-      const ratio = yield* evaluateInjected(contents, "window.devicePixelRatio", {
-        returnByValue: true,
-      });
-      const devicePixelRatio = typeof ratio.value === "number" ? ratio.value : 0;
+      const devicePixelRatio = yield* readDevicePixelRatio();
       return {
         ...encodeForAgent(captured, devicePixelRatio, input.jpeg === true),
         width,
@@ -3565,37 +5235,40 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
       const point = yield* targetPoint(contents, input.target);
       const route = yield* routePoint(contents, point);
       const at = route.at;
-      const clickCount = input.doubleClick === true ? 2 : 1;
+      const totalClicks = input.doubleClick === true ? 2 : 1;
       return yield* withAgentDialogScope(
         contents,
         route.sessionId,
         Effect.gen(function* () {
-          yield* ensureControlEpochUnchanged(
-            contents,
-            input.controlEpoch,
-            "Input.dispatchMouseEvent",
-          );
-          expectAgentInput(contents.id, "mouseDown");
           // Real input events rather than element.click(): hover, focus and blur
           // fire as they would for a person, and a handler that checks isTrusted
-          // behaves the same way too.
-          yield* sendCommand(
-            contents,
-            "Input.dispatchMouseEvent",
-            { type: "mousePressed", x: at.x, y: at.y, button: "left", clickCount },
-            { sessionId: route.sessionId },
-          );
-          yield* ensureControlEpochUnchanged(
-            contents,
-            input.controlEpoch,
-            "Input.dispatchMouseEvent",
-          );
-          yield* sendCommand(
-            contents,
-            "Input.dispatchMouseEvent",
-            { type: "mouseReleased", x: at.x, y: at.y, button: "left", clickCount },
-            { sessionId: route.sessionId },
-          );
+          // behaves the same way too. A double-click dispatches clickCount 1
+          // followed by clickCount 2 so dblclick listeners fire reliably.
+          for (let clickCount = 1; clickCount <= totalClicks; clickCount += 1) {
+            yield* ensureControlEpochUnchanged(
+              contents,
+              input.controlEpoch,
+              "Input.dispatchMouseEvent",
+            );
+            expectAgentInput(contents.id, "mouseDown");
+            yield* sendCommand(
+              contents,
+              "Input.dispatchMouseEvent",
+              { type: "mousePressed", x: at.x, y: at.y, button: "left", clickCount },
+              { sessionId: route.sessionId },
+            );
+            yield* ensureControlEpochUnchanged(
+              contents,
+              input.controlEpoch,
+              "Input.dispatchMouseEvent",
+            );
+            yield* sendCommand(
+              contents,
+              "Input.dispatchMouseEvent",
+              { type: "mouseReleased", x: at.x, y: at.y, button: "left", clickCount },
+              { sessionId: route.sessionId },
+            );
+          }
           return point;
         }),
         { recordTargetSession: true },
@@ -3714,7 +5387,15 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
               yield* send("Input.dispatchKeyEvent", { type: "keyDown", ...chord });
               yield* send("Input.dispatchKeyEvent", { type: "keyUp", ...chord });
             }
-            yield* send("Input.insertText", { text: input.text });
+            if (input.text === "" && input.clear === true) {
+              // `Input.insertText({ text: "" })` is a no-op over selected text;
+              // Backspace removes the selection cleanly.
+              const backspace = toCdpKeyDefinition("Backspace");
+              yield* send("Input.dispatchKeyEvent", { type: "keyDown", ...backspace });
+              yield* send("Input.dispatchKeyEvent", { type: "keyUp", ...backspace });
+            } else {
+              yield* send("Input.insertText", { text: input.text });
+            }
             if (input.submit === true) {
               const enter = toCdpKeyDefinition("Enter");
               yield* send("Input.dispatchKeyEvent", { type: "keyDown", ...enter });
@@ -3884,6 +5565,114 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
         yield* Effect.sleep("150 millis");
       }
     }),
+    startFlowRecording: Effect.fn("PreviewAutomation.startFlowRecording")(function* (
+      webContentsId: number,
+    ) {
+      const contents = yield* resolveAttached(webContentsId);
+      teardownFlowRecording(webContentsId, contents);
+
+      const token = randomBytes(16).toString("hex");
+      const startedAtMs = Date.now();
+      const startedAtIso = new Date(startedAtMs).toISOString();
+      const initialUrl = sanitizeDiagnosticUrl(contents.getURL());
+
+      const recordNav = (_event: unknown, url: string) => {
+        const current = flowRecordings.get(webContentsId);
+        if (current === undefined) return;
+        if (current.events.length < MAX_FLOW_EVENTS) {
+          current.events.push({
+            atMs: Math.max(0, Date.now() - current.startedAtMs),
+            kind: "navigate",
+            url: sanitizeDiagnosticUrl(url),
+          });
+        } else {
+          current.truncated = true;
+        }
+      };
+      const onDestroyed = () => {
+        const current = flowRecordings.get(webContentsId);
+        if (current !== undefined) {
+          flowRecordings.delete(webContentsId);
+          current.cleanupListeners();
+        }
+      };
+      contents.on("did-navigate", recordNav);
+      contents.on("did-navigate-in-page", recordNav);
+      contents.once("destroyed", onDestroyed);
+
+      const state: GuestFlowRecordingState = {
+        token,
+        startedAtMs,
+        startedAtIso,
+        initialUrl,
+        newDocumentScriptId: undefined,
+        childNewDocumentScriptIds: new Map(),
+        events: [],
+        consoleErrors: [],
+        networkFailures: [],
+        truncated: false,
+        cleanupListeners: () => {
+          if (!contents.isDestroyed()) {
+            contents.off("did-navigate", recordNav);
+            contents.off("did-navigate-in-page", recordNav);
+            contents.off("destroyed", onDestroyed);
+          }
+        },
+      };
+      flowRecordings.set(webContentsId, state);
+
+      const source = buildFlowRecorderScript(token);
+      yield* Effect.gen(function* () {
+        yield* sendCommand(contents, "Runtime.addBinding", {
+          name: FLOW_RECORDER_BINDING,
+          executionContextName: FLOW_RECORDER_WORLD_NAME,
+        });
+        const added = (yield* sendCommand(contents, "Page.addScriptToEvaluateOnNewDocument", {
+          source,
+          worldName: FLOW_RECORDER_WORLD_NAME,
+        })) as { identifier?: unknown };
+        if (typeof added.identifier === "string") {
+          state.newDocumentScriptId = added.identifier;
+        }
+        // Immediately install into the currently loaded main document and all
+        // same-process child iframes, plus any out-of-process iframe sessions.
+        yield* Effect.promise(() => installFlowRecorderIntoFrameTree(contents, source));
+        const tab = attached.get(webContentsId);
+        if (tab !== undefined) {
+          for (const childSession of tab.frameSessions.values()) {
+            installFlowRecorderOnChild(contents, state, childSession);
+          }
+        }
+      }).pipe(
+        Effect.onError(() => Effect.sync(() => teardownFlowRecording(webContentsId, contents))),
+      );
+    }),
+    stopFlowRecording: (webContentsId: number) =>
+      Effect.sync(() => {
+        const state = flowRecordings.get(webContentsId);
+        if (state === undefined) {
+          return {
+            startedAt: new Date().toISOString(),
+            durationMs: 0,
+            initialUrl: "",
+            events: [],
+            consoleErrors: [],
+            networkFailures: [],
+            truncated: false,
+          };
+        }
+        const contents = webContents.fromId(webContentsId);
+        teardownFlowRecording(webContentsId, contents);
+        return {
+          startedAt: state.startedAtIso,
+          durationMs: Math.max(0, Date.now() - state.startedAtMs),
+          initialUrl: state.initialUrl,
+          events: [...state.events],
+          consoleErrors: [...state.consoleErrors],
+          networkFailures: [...state.networkFailures],
+          truncated: state.truncated,
+        };
+      }),
   });
 }).pipe(Effect.withSpan("PreviewAutomation.make"));
 

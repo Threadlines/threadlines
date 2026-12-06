@@ -1147,24 +1147,32 @@ const make = Effect.gen(function* () {
       // here first, they are taken from both and forwarded as commands for
       // the preview panel to act on.
       guest.on("before-input-event", (event, input) => {
-        if (input.type !== "keyDown" || (!input.control && !input.meta) || input.alt) {
+        const primary =
+          process.platform === "darwin"
+            ? input.meta && !input.control
+            : input.control && !input.meta;
+        if (input.type !== "keyDown" || !primary || input.alt) {
           return;
         }
         const key = input.key.toLowerCase();
         const command =
-          key === "f"
+          key === "f" && !input.shift
             ? "find"
-            : key === "l"
+            : key === "l" && !input.shift
               ? "address"
               : key === "r"
-                ? "reload"
-                : key === "=" || key === "+"
-                  ? "zoom-in"
-                  : key === "-"
-                    ? "zoom-out"
-                    : key === "0"
-                      ? "zoom-reset"
-                      : null;
+                ? input.shift
+                  ? "hard-reload"
+                  : "reload"
+                : key === "w" && !input.shift
+                  ? "close-tab"
+                  : key === "=" || key === "+"
+                    ? "zoom-in"
+                    : key === "-" && !input.shift
+                      ? "zoom-out"
+                      : key === "0" && !input.shift
+                        ? "zoom-reset"
+                        : null;
         if (command === null || window.webContents.isDestroyed()) {
           return;
         }

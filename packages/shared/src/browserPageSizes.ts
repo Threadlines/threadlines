@@ -12,13 +12,14 @@ export interface BrowserPageSizePreset {
   readonly label: string;
   readonly width: number;
   readonly height: number;
+  readonly mobile?: boolean;
 }
 
 export const BROWSER_PAGE_SIZE_PRESETS: ReadonlyArray<BrowserPageSizePreset> = [
-  { id: "phone", label: "Phone", width: 402, height: 874 },
-  { id: "tablet", label: "Tablet", width: 820, height: 1180 },
-  { id: "laptop", label: "Laptop", width: 1280, height: 800 },
-  { id: "desktop", label: "Desktop", width: 1920, height: 1080 },
+  { id: "phone", label: "Phone", width: 402, height: 874, mobile: true },
+  { id: "tablet", label: "Tablet", width: 820, height: 1180, mobile: true },
+  { id: "laptop", label: "Laptop", width: 1280, height: 800, mobile: false },
+  { id: "desktop", label: "Desktop", width: 1920, height: 1080, mobile: false },
 ];
 
 /** The choice id for a page that fills the panel. */

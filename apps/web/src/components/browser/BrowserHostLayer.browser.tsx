@@ -168,6 +168,8 @@ describe("LiveThreadBrowserView", () => {
           `[data-testid="browser-live-${scopedThreadKey(SHOWN)}"]`,
         );
       await vi.waitFor(() => expect(shownContainer()).not.toBeNull(), { timeout: 4_000 });
+      expect(shownContainer()!.dataset.findRegion).toBe("browser");
+      expect(Number(getComputedStyle(shownContainer()!).zIndex)).toBeLessThan(40);
       const slot = document.querySelector<HTMLElement>('[data-testid="slot"]')!;
       const sameBox = () => {
         const page = shownContainer()!.getBoundingClientRect();

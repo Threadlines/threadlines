@@ -1,4 +1,4 @@
-import { useCallback, useRef } from "react";
+import { useCallback, useRef, useState } from "react";
 
 import { clampBrowserSplitFraction } from "../../browserPanelStore";
 import { cn } from "../../lib/utils";
@@ -21,9 +21,11 @@ export function BrowserSplitHandle({
   orientation?: "vertical" | "horizontal";
 }) {
   const draggingRef = useRef(false);
+  const [dragging, setDragging] = useState(false);
 
   const handlePointerDown = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
     draggingRef.current = true;
+    setDragging(true);
     event.currentTarget.setPointerCapture(event.pointerId);
   }, []);
 
@@ -50,6 +52,7 @@ export function BrowserSplitHandle({
 
   const endDrag = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
     draggingRef.current = false;
+    setDragging(false);
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
@@ -72,26 +75,38 @@ export function BrowserSplitHandle({
   );
 
   return (
-    <div
-      // Wider than it looks: a 1px target is a hairline to hit, so the hit area
-      // is padded while only the rule itself is painted.
-      className={cn(
-        "group relative shrink-0 touch-none hover:bg-border",
-        orientation === "vertical"
-          ? "w-1 cursor-col-resize after:absolute after:inset-y-0 after:-left-1 after:-right-1"
-          : "h-1 cursor-row-resize after:absolute after:inset-x-0 after:-top-1 after:-bottom-1",
-      )}
-      data-testid="browser-split-handle"
-      role="separator"
-      aria-label="Resize browser panel"
-      aria-orientation={orientation}
-      aria-valuenow={Math.round(chatFraction * 100)}
-      tabIndex={0}
-      onPointerDown={handlePointerDown}
-      onPointerMove={handlePointerMove}
-      onPointerUp={endDrag}
-      onPointerCancel={endDrag}
-      onKeyDown={handleKeyDown}
-    />
+    <>
+      {dragging ? (
+        // Sits above the browser webview (z-35) while dragging so the
+        // separate-process guest cannot swallow pointer moves or flip cursors.
+        <div
+          className={cn(
+            "pointer-events-auto fixed inset-0 z-40",
+            orientation === "vertical" ? "cursor-col-resize" : "cursor-row-resize",
+          )}
+        />
+      ) : null}
+      <div
+        // Wider than it looks: a 1px target is a hairline to hit, so the hit area
+        // is padded while only the rule itself is painted.
+        className={cn(
+          "group relative z-36 shrink-0 touch-none hover:bg-border",
+          orientation === "vertical"
+            ? "w-1 cursor-col-resize after:absolute after:inset-y-0 after:-left-1 after:-right-1"
+            : "h-1 cursor-row-resize after:absolute after:inset-x-0 after:-top-1 after:-bottom-1",
+        )}
+        data-testid="browser-split-handle"
+        role="separator"
+        aria-label="Resize browser panel"
+        aria-orientation={orientation}
+        aria-valuenow={Math.round(chatFraction * 100)}
+        tabIndex={0}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={endDrag}
+        onPointerCancel={endDrag}
+        onKeyDown={handleKeyDown}
+      />
+    </>
   );
 }

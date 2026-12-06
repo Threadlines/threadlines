@@ -367,6 +367,28 @@ export const PersistedPickedElementContextDraft = Schema.Struct({
   // Elements attached in one act share a groupId; drafts from before groups
   // existed simply lack the key.
   groupId: Schema.optionalKey(Schema.String),
+  className: Schema.optionalKey(Schema.String),
+  testId: Schema.optionalKey(Schema.String),
+  computedStyles: Schema.optionalKey(
+    Schema.Array(Schema.Struct({ property: Schema.String, value: Schema.String })),
+  ),
+  framework: Schema.optionalKey(
+    Schema.Struct({
+      name: Schema.Literals(["react", "vue", "svelte"]),
+      component: Schema.String,
+      source: Schema.optionalKey(Schema.NullOr(Schema.String)),
+      provenance: Schema.Literal("dev-metadata"),
+    }),
+  ),
+  frameUrl: Schema.optionalKey(Schema.String),
+  containerPath: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        kind: Schema.Literals(["frame", "shadow"]),
+        selector: Schema.String,
+      }),
+    ),
+  ),
 });
 type PersistedPickedElementContextDraft = typeof PersistedPickedElementContextDraft.Type;
 
@@ -2560,7 +2582,18 @@ function partializeComposerDraftStoreState(
         : {}),
       ...(draft.pickedElementContexts.length > 0
         ? {
-            pickedElementContexts: draft.pickedElementContexts.map((context) => ({ ...context })),
+            pickedElementContexts: draft.pickedElementContexts.map((context) => {
+              const { computedStyles, containerPath, ...rest } = context;
+              return {
+                ...rest,
+                ...(computedStyles === undefined
+                  ? {}
+                  : { computedStyles: computedStyles.map((entry) => ({ ...entry })) }),
+                ...(containerPath === undefined
+                  ? {}
+                  : { containerPath: containerPath.map((step) => ({ ...step })) }),
+              };
+            }),
           }
         : {}),
       ...(draft.fileSelectionContexts.length > 0
