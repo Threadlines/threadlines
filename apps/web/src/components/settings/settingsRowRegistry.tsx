@@ -58,6 +58,7 @@ import {
   RemoveAgentCreditsOnMergeRow,
   ReviewModelRow,
   WorktreeSubmodulesRow,
+  WorktreesDirectoryRow,
   WriterModelRow,
   WritingStyleRow,
 } from "./SourceControlSettings";
@@ -201,6 +202,7 @@ export const SETTINGS_ROWS = {
   "sourceControl.branchPrefix": live(BranchPrefixRow),
   "sourceControl.autoNameWorktreeBranches": live(AutoNameWorktreeBranchesRow),
   "sourceControl.worktreeSubmodules": live(WorktreeSubmodulesRow),
+  "sourceControl.worktreesDirectory": live(WorktreesDirectoryRow),
   "sourceControl.reviewModel": live(ReviewModelRow),
   "sourceControl.pullRequestAutoFixDefault": live(PullRequestAutoFixDefaultRow),
   "sourceControl.pullRequestAutoFixMaxRounds": live(PullRequestAutoFixMaxRoundsRow),

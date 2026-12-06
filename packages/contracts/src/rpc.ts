@@ -297,6 +297,13 @@ import {
   GitPullRequestRefInput,
   VcsPullResult,
   VcsRemoveWorktreeInput,
+  VcsListWorktreeSnapshotsInput,
+  VcsListWorktreeSnapshotsResult,
+  VcsRestoreWorktreeSnapshotInput,
+  VcsRestoreWorktreeSnapshotResult,
+  VcsDeleteWorktreeSnapshotInput,
+  VcsHandoffCheckoutInput,
+  VcsHandoffCheckoutResult,
   GitResolvePullRequestResult,
   GitRunStackedActionInput,
   VcsRefreshRemoteStatusInput,
@@ -636,6 +643,10 @@ export const WS_METHODS = {
   vcsCreateWorktree: "vcs.createWorktree",
   vcsListWorktrees: "vcs.listWorktrees",
   vcsRemoveWorktree: "vcs.removeWorktree",
+  vcsListWorktreeSnapshots: "vcs.listWorktreeSnapshots",
+  vcsRestoreWorktreeSnapshot: "vcs.restoreWorktreeSnapshot",
+  vcsDeleteWorktreeSnapshot: "vcs.deleteWorktreeSnapshot",
+  vcsHandoffCheckout: "vcs.handoffCheckout",
   vcsCreateRef: "vcs.createRef",
   vcsCreateTag: "vcs.createTag",
   vcsDeleteBranch: "vcs.deleteBranch",
@@ -1929,6 +1940,29 @@ export const WsVcsRemoveWorktreeRpc = Rpc.make(WS_METHODS.vcsRemoveWorktree, {
   error: Schema.Union([GitCommandError, VcsWorktreeInUseError]),
 });
 
+export const WsVcsListWorktreeSnapshotsRpc = Rpc.make(WS_METHODS.vcsListWorktreeSnapshots, {
+  payload: VcsListWorktreeSnapshotsInput,
+  success: VcsListWorktreeSnapshotsResult,
+  error: GitCommandError,
+});
+
+export const WsVcsRestoreWorktreeSnapshotRpc = Rpc.make(WS_METHODS.vcsRestoreWorktreeSnapshot, {
+  payload: VcsRestoreWorktreeSnapshotInput,
+  success: VcsRestoreWorktreeSnapshotResult,
+  error: GitCommandError,
+});
+
+export const WsVcsDeleteWorktreeSnapshotRpc = Rpc.make(WS_METHODS.vcsDeleteWorktreeSnapshot, {
+  payload: VcsDeleteWorktreeSnapshotInput,
+  error: GitCommandError,
+});
+
+export const WsVcsHandoffCheckoutRpc = Rpc.make(WS_METHODS.vcsHandoffCheckout, {
+  payload: VcsHandoffCheckoutInput,
+  success: VcsHandoffCheckoutResult,
+  error: Schema.Union([GitCommandError, VcsWorktreeInUseError]),
+});
+
 export const WsVcsCreateRefRpc = Rpc.make(WS_METHODS.vcsCreateRef, {
   payload: VcsCreateRefInput,
   success: VcsCreateRefResult,
@@ -3168,6 +3202,10 @@ export const WsCoreRpcGroup = RpcGroup.make(
   WsVcsCreateWorktreeRpc,
   WsVcsListWorktreesRpc,
   WsVcsRemoveWorktreeRpc,
+  WsVcsListWorktreeSnapshotsRpc,
+  WsVcsRestoreWorktreeSnapshotRpc,
+  WsVcsDeleteWorktreeSnapshotRpc,
+  WsVcsHandoffCheckoutRpc,
   WsVcsCreateRefRpc,
   WsVcsCreateTagRpc,
   WsVcsDeleteBranchRpc,

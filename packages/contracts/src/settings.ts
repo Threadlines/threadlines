@@ -1042,6 +1042,8 @@ export const ServerSettings = Schema.Struct({
   worktreeSubmodules: WorktreeSubmodulesMode.pipe(
     Schema.withDecodingDefault(Effect.succeed("none" as const)),
   ),
+  /** Optional custom directory where new managed worktrees are created. Empty uses `~/.threadlines/worktrees`. */
+  worktreesDirectory: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
   /** Default provider and model for Source Control code reviews. `null` asks each time. */
   sourceControlReviewModelSelection: Schema.NullOr(ModelSelection).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
@@ -1397,6 +1399,7 @@ export const ServerSettingsPatch = Schema.Struct({
   sourceControlBranchPrefix: Schema.optionalKey(TrimmedString),
   sourceControlAutoNameWorktreeBranches: Schema.optionalKey(Schema.Boolean),
   worktreeSubmodules: Schema.optionalKey(WorktreeSubmodulesMode),
+  worktreesDirectory: Schema.optionalKey(TrimmedString),
   sourceControlReviewModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
   pullRequestAutoFixDefault: Schema.optionalKey(PullRequestAutoFixDefaultMode),
   pullRequestAutoFixMaxRounds: Schema.optionalKey(PullRequestAutoFixMaxRounds),

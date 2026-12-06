@@ -56,6 +56,13 @@ import type {
   VcsPullInput,
   VcsPullResult,
   VcsRemoveWorktreeInput,
+  VcsListWorktreeSnapshotsInput,
+  VcsListWorktreeSnapshotsResult,
+  VcsRestoreWorktreeSnapshotInput,
+  VcsRestoreWorktreeSnapshotResult,
+  VcsDeleteWorktreeSnapshotInput,
+  VcsHandoffCheckoutInput,
+  VcsHandoffCheckoutResult,
   GitResolvePullRequestResult,
   VcsRefreshRemoteStatusInput,
   VcsStatusInput,
@@ -2266,6 +2273,14 @@ export interface EnvironmentApi {
     createWorktree: (input: VcsCreateWorktreeInput) => Promise<VcsCreateWorktreeResult>;
     listWorktrees: (input: VcsListWorktreesInput) => Promise<VcsListWorktreesResult>;
     removeWorktree: (input: VcsRemoveWorktreeInput) => Promise<void>;
+    listWorktreeSnapshots: (
+      input: VcsListWorktreeSnapshotsInput,
+    ) => Promise<VcsListWorktreeSnapshotsResult>;
+    restoreWorktreeSnapshot: (
+      input: VcsRestoreWorktreeSnapshotInput,
+    ) => Promise<VcsRestoreWorktreeSnapshotResult>;
+    deleteWorktreeSnapshot: (input: VcsDeleteWorktreeSnapshotInput) => Promise<void>;
+    handoffCheckout: (input: VcsHandoffCheckoutInput) => Promise<VcsHandoffCheckoutResult>;
     createRef: (input: VcsCreateRefInput) => Promise<VcsCreateRefResult>;
     createTag: (input: VcsCreateTagInput) => Promise<VcsCreateTagResult>;
     deleteBranch: (input: VcsDeleteBranchInput) => Promise<VcsDeleteBranchResult>;

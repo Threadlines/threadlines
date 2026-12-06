@@ -132,6 +132,9 @@ export const makeServerEnvironment = Effect.fn("makeServerEnvironment")(function
       draftGoalSetup: true,
       pullRequestSwitchesByNumber: true,
       worktreePickup: true,
+      customWorktreesDirectory: true,
+      worktreeRecoverySnapshots: true,
+      worktreeHandoff: true,
       ...(driverAnswersOnTheSide("grok") ? { grokAnswersOnTheSide: true } : {}),
     },
   } satisfies Omit<ExecutionEnvironmentDescriptor, "label" | "systemLabel">;

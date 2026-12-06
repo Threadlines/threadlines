@@ -41,9 +41,11 @@ import {
   isGitPushNonFastForwardErrorMessage,
   isRefNamed,
   parseCommitWebUrlFromRemoteUrl,
+  resolveAutoFeatureBranchName,
   stripGitRemoteCredentials,
   worktreeFolderNameForBranch,
 } from "@threadlines/shared/git";
+import { areFilesystemPathsEqual } from "@threadlines/shared/path";
 import { compactTraceAttributes } from "@threadlines/shared/observability";
 import { decodeJsonResult } from "@threadlines/shared/schemaJson";
 import { gitCommandDuration, gitCommandsTotal, withMetrics } from "../observability/Metrics.ts";
@@ -59,6 +61,26 @@ import {
 import { ServerConfig } from "../config.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { copyWorktreeIncludeFiles } from "./worktreeInclude.ts";
+import {
+  deleteLocalWorktreeSnapshotMeta,
+  findWorktreeAdminEntry,
+  loadWorktreeAdminEntries,
+  readLocalWorktreeSnapshotMeta,
+  readWorktreeOriginMarker,
+  recordLocalWorktreeSnapshotMeta,
+  resolveActiveWorktreesDir,
+  writeWorktreeOriginMarker,
+  type LocalWorktreeSnapshotMetaMap,
+} from "./worktreeRoots.ts";
+import {
+  buildWorktreeSnapshotCommitMessage,
+  buildWorktreeSnapshotRefName,
+  isWorktreeSnapshotRefName,
+  parseWorktreeSnapshotCommit,
+  toPublicWorktreeSnapshot,
+  WORKTREE_SNAPSHOT_REF_PREFIX,
+  type ParsedWorktreeSnapshot,
+} from "./worktreeSnapshots.ts";
 const isGitCommandError = Schema.is(GitCommandError);
 
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -5701,7 +5723,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     }
     const mainWorktreePath = yield* resolveMainWorktreePath(input.cwd);
     const mainRealPath = mainWorktreePath === null ? null : yield* realPathOrSelf(mainWorktreePath);
-    const managedRoot = yield* realPathOrSelf(worktreesDir);
+    const legacyManagedRoot = yield* realPathOrSelf(worktreesDir);
+    const gitCommonDir = yield* resolveGitCommonDir(input.cwd).pipe(
+      Effect.catch(() => Effect.succeed(null)),
+    );
+    const adminEntries = gitCommonDir !== null ? yield* loadWorktreeAdminEntries(gitCommonDir) : [];
     const freshenedBaseRefs = new Map<string, string>();
     // Share repo-level config/remote/ref reads across all worktrees in this
     // listing instead of re-spawning git config/symbolic-ref per worktree.
@@ -5714,12 +5740,18 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         Effect.gen(function* () {
           const realPath = yield* realPathOrSelf(registration.path);
           const isRoot = mainRealPath !== null && realPath === mainRealPath;
-          // One Threadlines made for a thread: it lives in its own folder.
-          const relativeToManaged = path.relative(managedRoot, realPath);
-          const managed =
-            relativeToManaged.length > 0 &&
-            !relativeToManaged.startsWith("..") &&
-            !path.isAbsolute(relativeToManaged);
+          // Custom worktree directories use per-worktree admin provenance so
+          // a user's pre-existing worktrees under a shared root are never
+          // misclassified as Threadlines-managed. The default ~/.threadlines/worktrees
+          // containment rule stays as a legacy fallback for older unmarked worktrees.
+          const adminEntry = findWorktreeAdminEntry(adminEntries, registration.path, realPath);
+          const hasOriginMarker = adminEntry?.origin !== null && adminEntry?.origin !== undefined;
+          const relativeToLegacyManaged = path.relative(legacyManagedRoot, realPath);
+          const inLegacyManagedRoot =
+            relativeToLegacyManaged.length > 0 &&
+            !relativeToLegacyManaged.startsWith("..") &&
+            !path.isAbsolute(relativeToLegacyManaged);
+          const managed = !isRoot && (hasOriginMarker || inLegacyManagedRoot);
           // Only what a user could pick up: its statuses are the costly part,
           // and a repository can hold hundreds Threadlines made itself.
           if (input.scope === "elsewhere" && (isRoot || managed)) {
@@ -6270,7 +6302,12 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           Effect.orElseSucceed(() => false),
         );
         if (!sameFolder) return;
-        yield* removeWorktree({ cwd, path: onBranch.path, force: true, unlock: true });
+        yield* removeWorktreeUnlocked({
+          cwd,
+          path: onBranch.path,
+          force: true,
+          unlock: true,
+        });
       }
       if (
         input.madeBranchFrom === null ||
@@ -6303,13 +6340,19 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const createWorktree: GitVcsDriver.GitVcsDriverShape["createWorktree"] = Effect.fn(
     "createWorktree",
   )(function* (input) {
+    const settings = yield* readServerSettings();
+    const activeWorktreesDir = resolveActiveWorktreesDir(worktreesDir, settings.worktreesDirectory);
     const targetBranch = input.newRefName ?? input.refName;
     const repoName = path.basename(input.cwd);
     // Against the repository, where git resolves a relative path.
     const worktreePath = path.resolve(
       input.cwd,
-      input.path ?? path.join(worktreesDir, repoName, worktreeFolderNameForBranch(targetBranch)),
+      input.path ??
+        path.join(activeWorktreesDir, repoName, worktreeFolderNameForBranch(targetBranch)),
     );
+    yield* fileSystem
+      .makeDirectory(path.dirname(worktreePath), { recursive: true })
+      .pipe(Effect.catch(() => Effect.void));
     // `--no-track`: a thread's branch may start from a remote-tracking ref
     // (see resolveFreshWorktreeBase) and must not inherit it as upstream, or a
     // later push would target the base branch itself.
@@ -6415,7 +6458,15 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     );
 
     const warnings: string[] = [];
-    const settings = yield* readServerSettings();
+    const copyIncludeAllowed = input.copyWorktreeInclude !== false;
+    const createdCommonDir = yield* resolveGitCommonDir(worktreePath).pipe(
+      Effect.catch(() => Effect.succeed(null)),
+    );
+    yield* writeWorktreeOriginMarker({
+      worktreePath,
+      copyWorktreeInclude: copyIncludeAllowed,
+      gitCommonDir: createdCommonDir,
+    });
     if (settings.worktreeSubmodules !== "none") {
       const hasGitmodules = yield* fileSystem
         .exists(path.join(worktreePath, ".gitmodules"))
@@ -6760,6 +6811,689 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       input.branch,
     ]);
 
+  const SYNTHETIC_SNAPSHOT_ENV: NodeJS.ProcessEnv = {
+    GIT_AUTHOR_NAME: "Threadlines Recovery",
+    GIT_AUTHOR_EMAIL: "recovery@threadlines.local",
+    GIT_COMMITTER_NAME: "Threadlines Recovery",
+    GIT_COMMITTER_EMAIL: "recovery@threadlines.local",
+  };
+  const PATHSPEC_ARG_MAX_BYTES = 16 * 1024;
+
+  const chunkPathspecsByByteBudget = (
+    relativePaths: ReadonlyArray<string>,
+    maxBytes = PATHSPEC_ARG_MAX_BYTES,
+  ): ReadonlyArray<ReadonlyArray<string>> => {
+    const chunks: string[][] = [];
+    let current: string[] = [];
+    let currentBytes = 0;
+    for (const relPath of relativePaths) {
+      const size = Buffer.byteLength(relPath) + 1;
+      if (current.length > 0 && currentBytes + size > maxBytes) {
+        chunks.push(current);
+        current = [];
+        currentBytes = 0;
+      }
+      current.push(relPath);
+      currentBytes += size;
+    }
+    if (current.length > 0) {
+      chunks.push(current);
+    }
+    return chunks;
+  };
+
+  const resolveCheckoutTopLevel = Effect.fn("resolveCheckoutTopLevel")(function* (
+    operation: string,
+    cwd: string,
+  ) {
+    const top = (yield* runGitStdout(operation, cwd, ["rev-parse", "--show-toplevel"])).trim();
+    if (top.length === 0) {
+      return yield* createGitCommandError(
+        operation,
+        cwd,
+        ["rev-parse", "--show-toplevel"],
+        "Could not resolve the Git repository root for this checkout.",
+      );
+    }
+    return path.resolve(cwd, top);
+  });
+
+  const resolveEmptyTreeSha = Effect.fn("resolveEmptyTreeSha")(function* (
+    operation: string,
+    cwd: string,
+  ) {
+    const result = yield* executeGit(operation, cwd, ["mktree"], {
+      stdin: "",
+      timeoutMs: 10_000,
+    });
+    const sha = result.stdout.trim();
+    if (sha.length === 0) {
+      return yield* createGitCommandError(
+        operation,
+        cwd,
+        ["mktree"],
+        "Could not determine empty Git tree object ID.",
+      );
+    }
+    return sha;
+  });
+
+  const assertNoDirtySubmodules = Effect.fn("assertNoDirtySubmodules")(function* (
+    operation: string,
+    root: string,
+    reason: string,
+  ) {
+    const result = yield* executeGit(
+      operation,
+      root,
+      [
+        "-c",
+        "core.quotePath=false",
+        "status",
+        "--porcelain=v2",
+        "--ignore-submodules=none",
+        "--untracked-files=normal",
+      ],
+      {
+        timeoutMs: 15_000,
+        maxOutputBytes: 16 * 1024 * 1024,
+        fallbackErrorMessage: "git status failed while checking checkout state",
+      },
+    );
+    const lines = result.stdout.split(/\r?\n/gu);
+    const hasDirtySubmodule = lines.some((line) => {
+      if (!line.startsWith("1 ") && !line.startsWith("2 ")) {
+        return false;
+      }
+      const submoduleState = line.split(" ", 4)[2] ?? "";
+      return submoduleState.startsWith("S") && submoduleState !== "S...";
+    });
+    if (hasDirtySubmodule) {
+      return yield* createGitCommandError(operation, root, ["status"], reason);
+    }
+    for (const line of lines) {
+      if (!line.startsWith("? ")) {
+        continue;
+      }
+      const relPath = line.slice(2);
+      if (!relPath.endsWith("/")) {
+        continue;
+      }
+      const hasEmbeddedGit = yield* fileSystem
+        .exists(path.join(root, relPath, ".git"))
+        .pipe(Effect.catch(() => Effect.succeed(false)));
+      if (hasEmbeddedGit) {
+        return yield* createGitCommandError(
+          operation,
+          root,
+          ["status"],
+          `Embedded Git repository '${relPath.replace(/\/+$/u, "")}' cannot be saved in a recovery snapshot or handed off safely. Move or remove it first.`,
+        );
+      }
+    }
+    return result.stdout;
+  });
+
+  const assertNoChangedGitlinks = Effect.fn("assertNoChangedGitlinks")(function* (
+    operation: string,
+    root: string,
+    fromTree: string,
+    toTree: string,
+  ) {
+    if (fromTree === toTree) {
+      return;
+    }
+    const result = yield* executeGit(
+      operation,
+      root,
+      ["diff-tree", "-r", "-z", "--no-renames", fromTree, toTree],
+      {
+        timeoutMs: 15_000,
+        maxOutputBytes: 16 * 1024 * 1024,
+      },
+    );
+    const tokens = result.stdout.split("\0");
+    for (let index = 0; index < tokens.length; index += 1) {
+      const token = tokens[index] ?? "";
+      if (!token.startsWith(":")) {
+        continue;
+      }
+      const fields = token.slice(1).split(" ");
+      const newMode = fields[1];
+      if (newMode === "160000") {
+        const relPath = tokens[index + 1] ?? "";
+        return yield* createGitCommandError(
+          operation,
+          root,
+          ["diff-tree", fromTree, toTree],
+          `Nested Git repository or submodule changes at '${relPath}' cannot be preserved safely. Commit, move, or remove the nested repository first.`,
+        );
+      }
+      index += 1;
+    }
+  });
+
+  const diffTreePaths = Effect.fn("diffTreePaths")(function* (
+    operation: string,
+    cwd: string,
+    fromTree: string,
+    toTree: string,
+    extraArgs: ReadonlyArray<string> = [],
+  ) {
+    if (fromTree === toTree) {
+      return [] as ReadonlyArray<string>;
+    }
+    const result = yield* executeGit(
+      operation,
+      cwd,
+      ["diff-tree", "-r", "-z", "--no-renames", "--name-only", ...extraArgs, fromTree, toTree],
+      {
+        timeoutMs: 15_000,
+        maxOutputBytes: 16 * 1024 * 1024,
+      },
+    );
+    return result.stdout.split("\0").filter((entry) => entry.length > 0);
+  });
+
+  interface CapturedCheckoutState {
+    readonly root: string;
+    readonly headSha: string | null;
+    readonly headTreeSha: string;
+    readonly emptyTreeSha: string;
+    readonly branch: string | null;
+    readonly indexTreeSha: string;
+    readonly workingTreeSha: string;
+    readonly hasStagedChanges: boolean;
+    readonly hasWorkingTreeChanges: boolean;
+    readonly hasAnyChanges: boolean;
+    readonly changedFileCount: number;
+    readonly indexChangedPaths: ReadonlyArray<string>;
+    readonly workingChangedPaths: ReadonlyArray<string>;
+  }
+
+  const captureCheckoutState = Effect.fn("captureCheckoutState")(function* (
+    operation: string,
+    root: string,
+    purpose: "worktree-snapshot" | "handoff",
+  ) {
+    const [headResult, branchResult, emptyTreeSha] = yield* Effect.all([
+      executeGit(`${operation}.head`, root, ["rev-parse", "--verify", "--quiet", "HEAD"], {
+        allowNonZeroExit: true,
+        timeoutMs: 10_000,
+      }),
+      executeGit(`${operation}.branch`, root, ["symbolic-ref", "--quiet", "--short", "HEAD"], {
+        allowNonZeroExit: true,
+        timeoutMs: 10_000,
+      }),
+      resolveEmptyTreeSha(`${operation}.emptyTree`, root),
+    ]);
+    const headSha = headResult.exitCode === 0 ? headResult.stdout.trim() || null : null;
+    const branch = branchResult.exitCode === 0 ? branchResult.stdout.trim() || null : null;
+    const headTreeSha =
+      headSha === null
+        ? emptyTreeSha
+        : (yield* runGitStdout(`${operation}.headTree`, root, [
+            "rev-parse",
+            "--verify",
+            `${headSha}^{tree}`,
+          ])).trim();
+
+    const indexWriteResult = yield* executeGit(`${operation}.indexTree`, root, ["write-tree"], {
+      allowNonZeroExit: true,
+      timeoutMs: 15_000,
+    });
+    const indexTreeSha =
+      indexWriteResult.exitCode === 0 && indexWriteResult.stdout.trim().length > 0
+        ? indexWriteResult.stdout.trim()
+        : headSha === null
+          ? emptyTreeSha
+          : yield* createGitCommandError(
+              `${operation}.indexTree`,
+              root,
+              ["write-tree"],
+              indexWriteResult.stderr.trim() ||
+                "Could not capture the checkout index (resolve unmerged conflicts first).",
+            );
+
+    // Seed from the current index tree rather than HEAD so force-added ignored
+    // files retain disk updates and `git rm --cached` ignored files are not
+    // re-added by `git add -A`.
+    const workingTreeSha = yield* scratchIndexes.withScratchIndex({
+      cwd: root,
+      purpose,
+      tree: indexTreeSha,
+      stageCheckout: true,
+      git: (gitArgs, env, options) =>
+        executeGit(`${operation}.scratch`, root, gitArgs, { env, ...options }),
+      use: (env) =>
+        executeGit(`${operation}.workingTree`, root, ["write-tree"], {
+          env,
+          timeoutMs: 30_000,
+        }).pipe(Effect.map((result) => result.stdout.trim())),
+    });
+
+    yield* assertNoChangedGitlinks(`${operation}.indexGitlinks`, root, headTreeSha, indexTreeSha);
+    yield* assertNoChangedGitlinks(
+      `${operation}.workingGitlinks`,
+      root,
+      headTreeSha,
+      workingTreeSha,
+    );
+
+    const [indexChangedPaths, workingChangedPaths] = yield* Effect.all([
+      diffTreePaths(`${operation}.indexPaths`, root, headTreeSha, indexTreeSha),
+      diffTreePaths(`${operation}.workingPaths`, root, headTreeSha, workingTreeSha),
+    ]);
+    const allChanged = new Set([...indexChangedPaths, ...workingChangedPaths]);
+    const hasStagedChanges = indexTreeSha !== headTreeSha;
+    const hasWorkingTreeChanges = workingTreeSha !== headTreeSha || workingTreeSha !== indexTreeSha;
+
+    return {
+      root,
+      headSha,
+      headTreeSha,
+      emptyTreeSha,
+      branch,
+      indexTreeSha,
+      workingTreeSha,
+      hasStagedChanges,
+      hasWorkingTreeChanges,
+      hasAnyChanges: hasStagedChanges || hasWorkingTreeChanges,
+      changedFileCount: allChanged.size,
+      indexChangedPaths,
+      workingChangedPaths,
+    };
+  });
+
+  const applyLocalSnapshotProvenance = (
+    snapshot: ParsedWorktreeSnapshot,
+    localMetaMap: LocalWorktreeSnapshotMetaMap,
+  ): ParsedWorktreeSnapshot => {
+    const localMeta = localMetaMap[snapshot.commitSha.toLowerCase()];
+    if (localMeta === undefined) {
+      return {
+        ...snapshot,
+        copyWorktreeInclude: false,
+        trustedLocalProvenance: false,
+      };
+    }
+    return {
+      ...snapshot,
+      worktreePath: localMeta.worktreePath,
+      copyWorktreeInclude: localMeta.copyWorktreeInclude,
+      trustedLocalProvenance: true,
+    };
+  };
+
+  const listWorktreeSnapshotsParsed = Effect.fn("listWorktreeSnapshotsParsed")(function* (
+    cwd: string,
+  ) {
+    const result = yield* executeGit(
+      "GitVcsDriver.listWorktreeSnapshots",
+      cwd,
+      [
+        "for-each-ref",
+        "--sort=-committerdate",
+        "--format=%(refname)%00%(objectname)%00%(tree)%00%(committerdate:iso-strict)%00%(contents)%1e",
+        WORKTREE_SNAPSHOT_REF_PREFIX.slice(0, -1),
+      ],
+      {
+        allowNonZeroExit: true,
+        timeoutMs: 15_000,
+        maxOutputBytes: 16 * 1024 * 1024,
+      },
+    );
+    if (result.exitCode !== 0 || result.stdout.length === 0) {
+      return [];
+    }
+    const gitCommonDir = yield* resolveGitCommonDir(cwd).pipe(
+      Effect.catch(() => Effect.succeed(null)),
+    );
+    const localMetaMap =
+      gitCommonDir !== null ? yield* readLocalWorktreeSnapshotMeta(gitCommonDir) : {};
+    const snapshots: ParsedWorktreeSnapshot[] = [];
+    for (const rawRecord of result.stdout.split("\x1e")) {
+      const record = rawRecord.replace(/^\r?\n/u, "");
+      if (record.length === 0) {
+        continue;
+      }
+      const parts = record.split("\0");
+      const [refName = "", commitSha = "", treeSha = "", committerIsoDate = "", ...rest] = parts;
+      const contents = rest.join("\0");
+      const parsed = parseWorktreeSnapshotCommit({
+        refName: refName.trim(),
+        commitSha: commitSha.trim(),
+        treeSha: treeSha.trim(),
+        committerIsoDate: committerIsoDate.trim(),
+        contents,
+      });
+      if (parsed !== null) {
+        snapshots.push(applyLocalSnapshotProvenance(parsed, localMetaMap));
+      }
+    }
+    return snapshots;
+  });
+
+  const readVerifiedWorktreeSnapshot = Effect.fn("readVerifiedWorktreeSnapshot")(function* (
+    operation: string,
+    cwd: string,
+    refName: string,
+  ) {
+    const trimmedRef = refName.trim();
+    if (!isWorktreeSnapshotRefName(trimmedRef)) {
+      return yield* createGitCommandError(
+        operation,
+        cwd,
+        ["for-each-ref", trimmedRef],
+        "Invalid worktree recovery snapshot ref.",
+      );
+    }
+    const result = yield* executeGit(
+      operation,
+      cwd,
+      [
+        "for-each-ref",
+        "--format=%(refname)%00%(objectname)%00%(tree)%00%(committerdate:iso-strict)%00%(contents)%1e",
+        trimmedRef,
+      ],
+      {
+        allowNonZeroExit: true,
+        timeoutMs: 10_000,
+      },
+    );
+    if (result.exitCode === 0 && result.stdout.length > 0) {
+      const gitCommonDir = yield* resolveGitCommonDir(cwd).pipe(
+        Effect.catch(() => Effect.succeed(null)),
+      );
+      const localMetaMap =
+        gitCommonDir !== null ? yield* readLocalWorktreeSnapshotMeta(gitCommonDir) : {};
+      for (const rawRecord of result.stdout.split("\x1e")) {
+        const record = rawRecord.replace(/^\r?\n/u, "");
+        if (record.length === 0) continue;
+        const parts = record.split("\0");
+        const [foundRef = "", commitSha = "", treeSha = "", committerIsoDate = "", ...rest] = parts;
+        if (foundRef.trim() !== trimmedRef) {
+          continue;
+        }
+        const parsed = parseWorktreeSnapshotCommit({
+          refName: foundRef.trim(),
+          commitSha: commitSha.trim(),
+          treeSha: treeSha.trim(),
+          committerIsoDate: committerIsoDate.trim(),
+          contents: rest.join("\0"),
+        });
+        if (parsed !== null) {
+          return applyLocalSnapshotProvenance(parsed, localMetaMap);
+        }
+      }
+    }
+    return yield* createGitCommandError(
+      operation,
+      cwd,
+      ["for-each-ref", trimmedRef],
+      "Recovery snapshot was not found or is no longer valid.",
+    );
+  });
+
+  const createWorktreeSnapshotRefUnlocked = Effect.fn("createWorktreeSnapshotRefUnlocked")(
+    function* (
+      operation: string,
+      repoCwd: string,
+      captured: CapturedCheckoutState,
+      options: {
+        readonly worktreePath: string;
+        readonly copyWorktreeInclude: boolean;
+      },
+    ) {
+      const expectedIndexTree = captured.hasStagedChanges ? captured.indexTreeSha : null;
+      const existing = yield* listWorktreeSnapshotsParsed(repoCwd).pipe(
+        Effect.catch(() => Effect.succeed<ReadonlyArray<ParsedWorktreeSnapshot>>([])),
+      );
+      const duplicate = existing.find(
+        (entry) =>
+          entry.trustedLocalProvenance &&
+          areFilesystemPathsEqual(entry.worktreePath, options.worktreePath) &&
+          entry.headSha === captured.headSha &&
+          entry.branch === captured.branch &&
+          entry.workingTreeSha === captured.workingTreeSha &&
+          entry.indexTreeSha === expectedIndexTree &&
+          entry.copyWorktreeInclude === options.copyWorktreeInclude,
+      );
+      if (duplicate !== undefined) {
+        return duplicate.refName;
+      }
+
+      let indexCommitSha: string | null = null;
+      if (captured.hasStagedChanges) {
+        const indexCommitArgs = [
+          "commit-tree",
+          captured.indexTreeSha,
+          ...(captured.headSha !== null ? ["-p", captured.headSha] : []),
+        ];
+        const indexCommitResult = yield* executeGit(
+          `${operation}.indexCommit`,
+          repoCwd,
+          indexCommitArgs,
+          {
+            env: SYNTHETIC_SNAPSHOT_ENV,
+            stdin: "Threadlines worktree snapshot index\n",
+            timeoutMs: 15_000,
+          },
+        );
+        indexCommitSha = indexCommitResult.stdout.trim() || null;
+      }
+
+      const id = randomUUID();
+      const capturedAt = new Date().toISOString();
+      const message = buildWorktreeSnapshotCommitMessage({
+        id,
+        worktreePath: options.worktreePath,
+        branch: captured.branch,
+        headSha: captured.headSha,
+        workingTreeSha: captured.workingTreeSha,
+        indexTreeSha: expectedIndexTree,
+        indexCommitSha,
+        hasWorkingTreeChanges: captured.hasWorkingTreeChanges,
+        hasStagedChanges: captured.hasStagedChanges,
+        changedFileCount: captured.changedFileCount,
+        capturedAt,
+        copyWorktreeInclude: options.copyWorktreeInclude,
+      });
+
+      const snapshotCommitArgs = [
+        "commit-tree",
+        captured.workingTreeSha,
+        ...(captured.headSha !== null ? ["-p", captured.headSha] : []),
+        ...(indexCommitSha !== null ? ["-p", indexCommitSha] : []),
+      ];
+      const snapshotCommitResult = yield* executeGit(
+        `${operation}.commit`,
+        repoCwd,
+        snapshotCommitArgs,
+        {
+          env: SYNTHETIC_SNAPSHOT_ENV,
+          stdin: message,
+          timeoutMs: 15_000,
+        },
+      );
+      const snapshotCommitSha = snapshotCommitResult.stdout.trim();
+      const refName = buildWorktreeSnapshotRefName({
+        branch: captured.branch,
+        capturedAt,
+        id,
+      });
+      yield* executeGit(
+        `${operation}.updateRef`,
+        repoCwd,
+        ["update-ref", refName, snapshotCommitSha, ""],
+        { timeoutMs: 10_000 },
+      );
+      const gitCommonDir = yield* resolveGitCommonDir(repoCwd).pipe(
+        Effect.catch(() => Effect.succeed(null)),
+      );
+      if (gitCommonDir !== null) {
+        yield* recordLocalWorktreeSnapshotMeta(gitCommonDir, snapshotCommitSha, {
+          worktreePath: options.worktreePath,
+          copyWorktreeInclude: options.copyWorktreeInclude,
+        });
+      }
+      return refName;
+    },
+  );
+
+  const applyTreeAndIndexToCleanCheckout = Effect.fn("applyTreeAndIndexToCleanCheckout")(
+    function* (input: {
+      readonly operation: string;
+      readonly targetRoot: string;
+      readonly hasHead: boolean;
+      readonly workingTreeSha: string;
+      readonly indexTreeSha: string | null;
+    }) {
+      if (input.hasHead) {
+        yield* executeGit(
+          `${input.operation}.applyWorkingTree`,
+          input.targetRoot,
+          ["read-tree", "-m", "-u", "HEAD", input.workingTreeSha],
+          { timeoutMs: 30_000 },
+        );
+        yield* executeGit(
+          `${input.operation}.restoreIndex`,
+          input.targetRoot,
+          ["read-tree", input.indexTreeSha ?? "HEAD"],
+          { timeoutMs: 15_000 },
+        );
+      } else {
+        yield* executeGit(
+          `${input.operation}.applyUnbornWorkingTree`,
+          input.targetRoot,
+          ["read-tree", "--reset", "-u", input.workingTreeSha],
+          { timeoutMs: 30_000 },
+        );
+        yield* executeGit(
+          `${input.operation}.restoreUnbornIndex`,
+          input.targetRoot,
+          input.indexTreeSha !== null
+            ? ["read-tree", input.indexTreeSha]
+            : ["read-tree", "--empty"],
+          { timeoutMs: 15_000 },
+        );
+      }
+    },
+  );
+
+  const cleanTransferredSourceChanges = Effect.fn("cleanTransferredSourceChanges")(function* (
+    operation: string,
+    sourceRoot: string,
+    captured: CapturedCheckoutState,
+  ) {
+    const latest = yield* captureCheckoutState(`${operation}.revalidate`, sourceRoot, "handoff");
+    if (
+      latest.headSha !== captured.headSha ||
+      latest.indexTreeSha !== captured.indexTreeSha ||
+      latest.workingTreeSha !== captured.workingTreeSha
+    ) {
+      return {
+        cleaned: false,
+        warning:
+          "Source files changed during the move, so the original checkout was left untouched to avoid losing newer edits.",
+      };
+    }
+
+    const [stagedAddedPaths, workingAddedPaths] = yield* Effect.all([
+      diffTreePaths(
+        `${operation}.stagedAdded`,
+        sourceRoot,
+        captured.headTreeSha,
+        captured.indexTreeSha,
+        ["--diff-filter=A"],
+      ),
+      diffTreePaths(
+        `${operation}.workingAdded`,
+        sourceRoot,
+        captured.headTreeSha,
+        captured.workingTreeSha,
+        ["--diff-filter=A"],
+      ),
+    ]);
+    const addedNotInHeadSet = new Set([...stagedAddedPaths, ...workingAddedPaths]);
+    const addedNotInHead = [...addedNotInHeadSet];
+    const trackedInHeadChanged = [
+      ...new Set([...captured.indexChangedPaths, ...captured.workingChangedPaths]),
+    ].filter((relPath) => !addedNotInHeadSet.has(relPath));
+
+    for (const chunk of chunkPathspecsByByteBudget(stagedAddedPaths)) {
+      yield* executeGit(
+        `${operation}.rmStagedAdded`,
+        sourceRoot,
+        ["--literal-pathspecs", "rm", "--cached", "-f", "--ignore-unmatch", "--", ...chunk],
+        { allowNonZeroExit: true, timeoutMs: 15_000 },
+      );
+    }
+    for (const chunk of chunkPathspecsByByteBudget(addedNotInHead)) {
+      yield* executeGit(
+        `${operation}.cleanAdded`,
+        sourceRoot,
+        ["--literal-pathspecs", "clean", "-fd", "--", ...chunk],
+        { timeoutMs: 15_000 },
+      );
+    }
+    if (captured.headSha !== null) {
+      for (const chunk of chunkPathspecsByByteBudget(trackedInHeadChanged)) {
+        yield* executeGit(
+          `${operation}.restoreTracked`,
+          sourceRoot,
+          [
+            "--literal-pathspecs",
+            "restore",
+            "--source=HEAD",
+            "--staged",
+            "--worktree",
+            "--",
+            ...chunk,
+          ],
+          { timeoutMs: 15_000 },
+        );
+      }
+    }
+    return { cleaned: true, warning: null };
+  });
+
+  const copyWorktreeIncludeIntoWorktree = Effect.fn("copyWorktreeIncludeIntoWorktree")(function* (
+    sourceRoot: string,
+    worktreePath: string,
+  ) {
+    return yield* copyWorktreeIncludeFiles({
+      sourceRoot,
+      worktreePath,
+      runGit: (operation, cwd, gitArgs, options) =>
+        executeGit(operation, cwd, gitArgs, {
+          allowNonZeroExit: options?.allowNonZeroExit ?? true,
+          ...(options?.stdin !== undefined ? { stdin: options.stdin } : {}),
+          timeoutMs: 15_000,
+        }).pipe(
+          Effect.map((result) => ({
+            exitCode: Number(result.exitCode),
+            stdout: result.stdout,
+            stderr: result.stderr,
+          })),
+          Effect.catch(() => Effect.succeed({ exitCode: 128, stdout: "", stderr: "" })),
+        ),
+    }).pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("worktree.include.copy-failed", {
+          sourceRoot,
+          worktreePath,
+          cause: Cause.pretty(cause),
+        }).pipe(
+          Effect.as({
+            copied: [] as ReadonlyArray<string>,
+            warnings: [] as ReadonlyArray<string>,
+          }),
+        ),
+      ),
+    );
+  });
+
   /**
    * Folders whose worktree registration git dropped during one of this
    * server's removals while files inside would not delete yet, keyed by path
@@ -6784,9 +7518,79 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       Effect.catch(() => Effect.succeed(null)),
     );
 
-  const removeWorktree: GitVcsDriver.GitVcsDriverShape["removeWorktree"] = Effect.fn(
-    "removeWorktree",
-  )(function* (input) {
+  const resolveWorktreePathForRemoval = Effect.fn("resolveWorktreePathForRemoval")(function* (
+    cwd: string,
+    requestedPath: string,
+  ) {
+    const listing = yield* executeGit(
+      "GitVcsDriver.resolveWorktreePathForRemoval",
+      cwd,
+      ["worktree", "list", "--porcelain"],
+      { timeoutMs: 5_000, allowNonZeroExit: true },
+    ).pipe(Effect.catch(() => Effect.succeed(null)));
+    const resolvedFromCwd = path.resolve(cwd, requestedPath);
+    const realFromCwd = yield* realPathOrSelf(resolvedFromCwd);
+    const resolvedParentTarget = path.join(
+      yield* realPathOrSelf(path.dirname(resolvedFromCwd)),
+      path.basename(resolvedFromCwd),
+    );
+    if (listing === null || listing.exitCode !== 0) {
+      return {
+        resolvedPath: resolvedFromCwd,
+        registration: "registered" as const,
+        isMainCheckout: false,
+      };
+    }
+    const registrations = parseWorktreeRegistrations(listing.stdout);
+    const mainPath = registrations[0]?.path ?? null;
+
+    let matched = registrations.find(
+      (entry) =>
+        areFilesystemPathsEqual(entry.path, resolvedFromCwd) ||
+        areFilesystemPathsEqual(entry.path, realFromCwd) ||
+        areFilesystemPathsEqual(entry.path, resolvedParentTarget),
+    );
+
+    if (matched === undefined && !path.isAbsolute(requestedPath)) {
+      const normalizedReq = requestedPath.replaceAll("\\", "/").replace(/^\/+|\/+$/gu, "");
+      if (normalizedReq.length > 0 && !normalizedReq.startsWith(".")) {
+        const suffixMatches = registrations.filter((entry) => {
+          const normalizedEntry = entry.path.replaceAll("\\", "/").replace(/\/+$/gu, "");
+          return (
+            normalizedEntry === normalizedReq ||
+            normalizedEntry.endsWith(`/${normalizedReq}`) ||
+            (globalThis.process.platform === "win32" &&
+              (normalizedEntry.toLowerCase() === normalizedReq.toLowerCase() ||
+                normalizedEntry.toLowerCase().endsWith(`/${normalizedReq.toLowerCase()}`)))
+          );
+        });
+        if (suffixMatches.length === 1) {
+          matched = suffixMatches[0];
+        }
+      }
+    }
+
+    if (matched === undefined) {
+      return {
+        resolvedPath: resolvedFromCwd,
+        registration: "absent" as const,
+        isMainCheckout: false,
+      };
+    }
+    const isMainCheckout = mainPath !== null && areFilesystemPathsEqual(matched.path, mainPath);
+    return {
+      resolvedPath: matched.path,
+      registration: matched.prunable ? ("prunable" as const) : ("registered" as const),
+      isMainCheckout,
+    };
+  });
+
+  const removeWorktreeUnlocked = Effect.fn("removeWorktreeUnlocked")(function* (input: {
+    readonly cwd: string;
+    readonly path: string;
+    readonly force?: boolean | undefined;
+    readonly unlock?: boolean | undefined;
+  }) {
     // A worktree that has had its dependencies installed holds paths longer
     // than the Windows MAX_PATH limit. Without core.longpaths git deletes what
     // it can, drops the registration, and exits with "Filename too long",
@@ -6901,6 +7705,83 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       Effect.mapError((error) =>
         createGitCommandError("GitVcsDriver.removeWorktree", input.cwd, args, error.detail, error),
       ),
+    );
+  });
+
+  const removeWorktree: GitVcsDriver.GitVcsDriverShape["removeWorktree"] = Effect.fn(
+    "removeWorktree",
+  )(function* (input) {
+    yield* withGitMutationPermitForCwd(
+      input.cwd,
+      Effect.gen(function* () {
+        const target = yield* resolveWorktreePathForRemoval(input.cwd, input.path);
+        if (
+          input.saveSnapshot !== false &&
+          target.registration === "registered" &&
+          !target.isMainCheckout
+        ) {
+          const dotGitExists = yield* fileSystem
+            .exists(path.join(target.resolvedPath, ".git"))
+            .pipe(Effect.catch(() => Effect.succeed(false)));
+          if (dotGitExists) {
+            const worktreeRoot = yield* resolveCheckoutTopLevel(
+              "GitVcsDriver.removeWorktree.topLevel",
+              target.resolvedPath,
+            );
+            yield* assertNoDirtySubmodules(
+              "GitVcsDriver.removeWorktree.submodules",
+              worktreeRoot,
+              "A submodule in this worktree contains local changes that cannot be saved in a recovery snapshot. Commit, stash, or discard the submodule changes first.",
+            );
+            const captured = yield* captureCheckoutState(
+              "GitVcsDriver.removeWorktree.snapshot",
+              worktreeRoot,
+              "worktree-snapshot",
+            );
+            const needsSnapshot =
+              captured.hasAnyChanges || (captured.branch === null && captured.headSha !== null);
+            if (needsSnapshot) {
+              const origin = yield* readWorktreeOriginMarker(worktreeRoot);
+              yield* createWorktreeSnapshotRefUnlocked(
+                "GitVcsDriver.removeWorktree.saveSnapshot",
+                input.cwd,
+                captured,
+                {
+                  worktreePath: target.resolvedPath,
+                  // Fail closed: only allow `.worktreeinclude` copy on restore if
+                  // the original worktree explicitly allowed it.
+                  copyWorktreeInclude: origin?.copyWorktreeInclude === true,
+                },
+              );
+            }
+            // Revalidate right before deletion so external writes racing with
+            // snapshot capture are never lost on force-remove.
+            const latest = yield* captureCheckoutState(
+              "GitVcsDriver.removeWorktree.revalidate",
+              worktreeRoot,
+              "worktree-snapshot",
+            );
+            if (
+              latest.headSha !== captured.headSha ||
+              latest.indexTreeSha !== captured.indexTreeSha ||
+              latest.workingTreeSha !== captured.workingTreeSha
+            ) {
+              return yield* createGitCommandError(
+                "GitVcsDriver.removeWorktree.changedDuringRemoval",
+                input.cwd,
+                ["worktree", "remove", target.resolvedPath],
+                "Worktree files changed while saving a recovery snapshot. Retry removal once edits finish.",
+              );
+            }
+          }
+        }
+        yield* removeWorktreeUnlocked({
+          cwd: input.cwd,
+          path: target.resolvedPath,
+          force: input.force,
+          unlock: input.unlock,
+        });
+      }),
     );
   });
 
@@ -7275,6 +8156,776 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       ),
     );
 
+  const listWorktreeSnapshots: GitVcsDriver.GitVcsDriverShape["listWorktreeSnapshots"] = Effect.fn(
+    "listWorktreeSnapshots",
+  )(function* (input) {
+    const snapshots = yield* listWorktreeSnapshotsParsed(input.cwd);
+    return { snapshots: snapshots.map(toPublicWorktreeSnapshot) };
+  });
+
+  const deleteWorktreeSnapshot: GitVcsDriver.GitVcsDriverShape["deleteWorktreeSnapshot"] =
+    Effect.fn("deleteWorktreeSnapshot")(function* (input) {
+      yield* withGitMutationPermitForCwd(
+        input.cwd,
+        Effect.gen(function* () {
+          const verified = yield* readVerifiedWorktreeSnapshot(
+            "GitVcsDriver.deleteWorktreeSnapshot",
+            input.cwd,
+            input.refName,
+          );
+          yield* executeGit(
+            "GitVcsDriver.deleteWorktreeSnapshot.deleteRef",
+            input.cwd,
+            ["update-ref", "-d", verified.refName, verified.commitSha],
+            { timeoutMs: 10_000 },
+          );
+          const gitCommonDir = yield* resolveGitCommonDir(input.cwd).pipe(
+            Effect.catch(() => Effect.succeed(null)),
+          );
+          if (gitCommonDir !== null) {
+            yield* deleteLocalWorktreeSnapshotMeta(gitCommonDir, verified.commitSha);
+          }
+        }),
+      );
+    });
+
+  const restoreWorktreeSnapshot: GitVcsDriver.GitVcsDriverShape["restoreWorktreeSnapshot"] =
+    Effect.fn("restoreWorktreeSnapshot")(function* (input) {
+      const repoRoot = yield* resolveCheckoutTopLevel(
+        "GitVcsDriver.restoreWorktreeSnapshot.root",
+        input.cwd,
+      );
+      return yield* withGitMutationPermitForCwd(
+        repoRoot,
+        Effect.gen(function* () {
+          const verified = yield* readVerifiedWorktreeSnapshot(
+            "GitVcsDriver.restoreWorktreeSnapshot",
+            repoRoot,
+            input.refName,
+          );
+          const settings = yield* readServerSettings();
+          const activeWorktreesDir = resolveActiveWorktreesDir(
+            worktreesDir,
+            settings.worktreesDirectory,
+          );
+          const hasChangesToRestore = verified.hasWorkingTreeChanges || verified.hasStagedChanges;
+          if (hasChangesToRestore && verified.workingTreeSha === null) {
+            return yield* createGitCommandError(
+              "GitVcsDriver.restoreWorktreeSnapshot",
+              repoRoot,
+              ["rev-parse", verified.refName],
+              "Recovery snapshot is missing its saved tree object.",
+            );
+          }
+
+          // Only prune dead registrations if one actually blocks the target
+          // branch or target path of this restore, so unrelated unmounted
+          // worktrees are left untouched.
+          const rawListing = yield* executeGit(
+            "GitVcsDriver.restoreWorktreeSnapshot.listWorktrees",
+            repoRoot,
+            ["worktree", "list", "--porcelain"],
+            { timeoutMs: 10_000 },
+          );
+          const registrations = parseWorktreeRegistrations(rawListing.stdout);
+          const explicitPath = input.path?.trim() || null;
+          const desiredPathForPruneCheck =
+            explicitPath !== null
+              ? path.resolve(repoRoot, explicitPath)
+              : verified.trustedLocalProvenance
+                ? verified.worktreePath
+                : null;
+          const desiredRealPathForPruneCheck =
+            desiredPathForPruneCheck === null
+              ? null
+              : path.join(
+                  yield* realPathOrSelf(path.dirname(desiredPathForPruneCheck)),
+                  path.basename(desiredPathForPruneCheck),
+                );
+          const desiredBranchForPruneCheck = input.branch?.trim() || verified.branch;
+          const hasBlockingPrunableRegistration = registrations.some(
+            (entry) =>
+              entry.prunable &&
+              ((desiredBranchForPruneCheck !== null &&
+                entry.branch === desiredBranchForPruneCheck) ||
+                (desiredPathForPruneCheck !== null &&
+                  (areFilesystemPathsEqual(entry.path, desiredPathForPruneCheck) ||
+                    (desiredRealPathForPruneCheck !== null &&
+                      areFilesystemPathsEqual(entry.path, desiredRealPathForPruneCheck))))),
+          );
+          let liveRegistrations = registrations.filter((entry) => !entry.prunable);
+          if (hasBlockingPrunableRegistration) {
+            yield* executeGit(
+              "GitVcsDriver.restoreWorktreeSnapshot.prune",
+              repoRoot,
+              ["worktree", "prune"],
+              { timeoutMs: 10_000, allowNonZeroExit: true },
+            );
+            const liveListing = yield* executeGit(
+              "GitVcsDriver.restoreWorktreeSnapshot.liveWorktrees",
+              repoRoot,
+              ["worktree", "list", "--porcelain"],
+              { timeoutMs: 10_000 },
+            );
+            liveRegistrations = parseWorktreeRegistrations(liveListing.stdout).filter(
+              (entry) => !entry.prunable,
+            );
+          }
+          const existingBranches = yield* listLocalBranchNames(repoRoot);
+          const checkedOutBranches = new Set(
+            liveRegistrations
+              .map((entry) => entry.branch)
+              .filter((branch): branch is string => branch !== null),
+          );
+
+          let targetBranch: string;
+          let createNewBranch = false;
+          let isUnbornRestore = false;
+
+          if (verified.headSha === null) {
+            isUnbornRestore = true;
+            const desired = input.branch?.trim() || verified.branch || "restored-worktree";
+            const branchTaken = existingBranches.some(
+              (name) => name.toLowerCase() === desired.toLowerCase(),
+            );
+            targetBranch = branchTaken
+              ? resolveAutoFeatureBranchName(
+                  existingBranches,
+                  `${desired}-restored`,
+                  settings.sourceControlBranchPrefix,
+                )
+              : desired;
+            createNewBranch = true;
+          } else {
+            const baseCommit = yield* resolveCommit(repoRoot, verified.headSha);
+            if (baseCommit === null) {
+              return yield* createGitCommandError(
+                "GitVcsDriver.restoreWorktreeSnapshot.baseCommit",
+                repoRoot,
+                ["rev-parse", verified.headSha],
+                "The base commit for this recovery snapshot is no longer in the repository.",
+              );
+            }
+            const explicitBranch = input.branch?.trim() || null;
+            if (explicitBranch !== null) {
+              const exists = existingBranches.includes(explicitBranch);
+              if (exists) {
+                const branchTip = yield* resolveCommit(repoRoot, `refs/heads/${explicitBranch}`);
+                if (
+                  branchTip?.toLowerCase() !== verified.headSha.toLowerCase() ||
+                  checkedOutBranches.has(explicitBranch)
+                ) {
+                  return yield* createGitCommandError(
+                    "GitVcsDriver.restoreWorktreeSnapshot.branch",
+                    repoRoot,
+                    ["worktree", "add"],
+                    `Branch '${explicitBranch}' already exists on another commit or checkout.`,
+                  );
+                }
+                targetBranch = explicitBranch;
+                createNewBranch = false;
+              } else {
+                targetBranch = explicitBranch;
+                createNewBranch = true;
+              }
+            } else if (verified.branch !== null) {
+              const exists = existingBranches.includes(verified.branch);
+              if (!exists) {
+                targetBranch = verified.branch;
+                createNewBranch = true;
+              } else {
+                const branchTip = yield* resolveCommit(repoRoot, `refs/heads/${verified.branch}`);
+                if (
+                  branchTip?.toLowerCase() === verified.headSha.toLowerCase() &&
+                  !checkedOutBranches.has(verified.branch)
+                ) {
+                  targetBranch = verified.branch;
+                  createNewBranch = false;
+                } else {
+                  targetBranch = resolveAutoFeatureBranchName(
+                    existingBranches,
+                    `${verified.branch}-restored`,
+                    settings.sourceControlBranchPrefix,
+                  );
+                  createNewBranch = true;
+                }
+              }
+            } else {
+              targetBranch = resolveAutoFeatureBranchName(
+                existingBranches,
+                `restored-${verified.headSha.slice(0, 7)}`,
+                settings.sourceControlBranchPrefix,
+              );
+              createNewBranch = true;
+            }
+          }
+
+          const isPathOccupied = (candidate: string) =>
+            Effect.gen(function* () {
+              const existsOnDisk = yield* fileSystem
+                .exists(candidate)
+                .pipe(Effect.catch(() => Effect.succeed(true)));
+              if (existsOnDisk) {
+                return true;
+              }
+              return liveRegistrations.some((entry) =>
+                areFilesystemPathsEqual(entry.path, candidate),
+              );
+            });
+
+          let targetPath: string;
+          if (explicitPath !== null) {
+            const resolvedExplicit = path.resolve(repoRoot, explicitPath);
+            if (yield* isPathOccupied(resolvedExplicit)) {
+              return yield* createGitCommandError(
+                "GitVcsDriver.restoreWorktreeSnapshot.path",
+                repoRoot,
+                ["worktree", "add"],
+                `Target path '${resolvedExplicit}' already exists.`,
+              );
+            }
+            targetPath = resolvedExplicit;
+          } else if (
+            verified.trustedLocalProvenance &&
+            !(yield* isPathOccupied(verified.worktreePath))
+          ) {
+            targetPath = verified.worktreePath;
+          } else {
+            const repoName = path.basename(repoRoot);
+            targetPath = path.join(
+              activeWorktreesDir,
+              repoName,
+              `${worktreeFolderNameForBranch(targetBranch)}-${randomUUID().slice(0, 6)}`,
+            );
+          }
+
+          const rollbackCreatedRestore = () =>
+            Effect.gen(function* () {
+              yield* executeGit(
+                "GitVcsDriver.restoreWorktreeSnapshot.rollbackWorktree",
+                repoRoot,
+                ["worktree", "remove", "--force", targetPath],
+                { allowNonZeroExit: true, timeoutMs: 15_000 },
+              ).pipe(Effect.catch(() => Effect.void));
+              if (createNewBranch) {
+                yield* executeGit(
+                  "GitVcsDriver.restoreWorktreeSnapshot.rollbackBranch",
+                  repoRoot,
+                  ["branch", "-D", targetBranch],
+                  { allowNonZeroExit: true, timeoutMs: 10_000 },
+                ).pipe(Effect.catch(() => Effect.void));
+              }
+            });
+
+          const warnings: string[] = [];
+          if (isUnbornRestore) {
+            yield* fileSystem
+              .makeDirectory(path.dirname(targetPath), { recursive: true })
+              .pipe(Effect.catch(() => Effect.void));
+            yield* executeGit(
+              "GitVcsDriver.restoreWorktreeSnapshot.addOrphan",
+              repoRoot,
+              ["worktree", "add", "--orphan", "-b", targetBranch, targetPath],
+              {
+                env: { LC_ALL: "C" },
+                timeoutMs: WORKTREE_CREATE_TIMEOUT_MS,
+                fallbackErrorMessage: "git worktree add --orphan failed",
+              },
+            );
+          } else {
+            const created = yield* createWorktree({
+              cwd: repoRoot,
+              refName: createNewBranch ? verified.headSha! : targetBranch,
+              ...(createNewBranch ? { newRefName: targetBranch } : {}),
+              path: targetPath,
+              copyWorktreeInclude: false,
+            });
+            if (created.warnings) {
+              warnings.push(...created.warnings);
+            }
+          }
+
+          const restoreBody = Effect.gen(function* () {
+            const createdCommonDir = yield* resolveGitCommonDir(targetPath).pipe(
+              Effect.catch(() => Effect.succeed(null)),
+            );
+            yield* writeWorktreeOriginMarker({
+              worktreePath: targetPath,
+              copyWorktreeInclude: verified.copyWorktreeInclude,
+              gitCommonDir: createdCommonDir,
+            });
+
+            if (hasChangesToRestore && verified.workingTreeSha !== null) {
+              yield* applyTreeAndIndexToCleanCheckout({
+                operation: "GitVcsDriver.restoreWorktreeSnapshot",
+                targetRoot: targetPath,
+                hasHead: !isUnbornRestore,
+                workingTreeSha: verified.workingTreeSha,
+                indexTreeSha: verified.indexTreeSha,
+              });
+            }
+
+            if (verified.copyWorktreeInclude) {
+              const includeResult = yield* copyWorktreeIncludeIntoWorktree(repoRoot, targetPath);
+              warnings.push(...includeResult.warnings);
+            }
+          });
+
+          yield* restoreBody.pipe(Effect.tapError(() => rollbackCreatedRestore()));
+
+          let snapshotDeleted = false;
+          if (input.deleteSnapshot !== false) {
+            const deleted = yield* executeGit(
+              "GitVcsDriver.restoreWorktreeSnapshot.deleteRef",
+              repoRoot,
+              ["update-ref", "-d", verified.refName, verified.commitSha],
+              { allowNonZeroExit: true, timeoutMs: 10_000 },
+            );
+            snapshotDeleted = deleted.exitCode === 0;
+            if (snapshotDeleted) {
+              const gitCommonDir = yield* resolveGitCommonDir(repoRoot).pipe(
+                Effect.catch(() => Effect.succeed(null)),
+              );
+              if (gitCommonDir !== null) {
+                yield* deleteLocalWorktreeSnapshotMeta(gitCommonDir, verified.commitSha);
+              }
+            }
+          }
+
+          return {
+            worktree: {
+              path: targetPath,
+              refName: targetBranch,
+            },
+            restoredChanges: hasChangesToRestore,
+            snapshotDeleted,
+            ...(warnings.length > 0 ? { warnings } : {}),
+          };
+        }),
+      );
+    });
+
+  const handoffCheckout: GitVcsDriver.GitVcsDriverShape["handoffCheckout"] = Effect.fn(
+    "handoffCheckout",
+  )(function* (input) {
+    const [sourceRoot, projectRoot] = yield* Effect.all([
+      resolveCheckoutTopLevel("GitVcsDriver.handoffCheckout.sourceRoot", input.cwd),
+      resolveCheckoutTopLevel("GitVcsDriver.handoffCheckout.projectRoot", input.projectCwd),
+    ]);
+    const [sourceCommonDir, projectCommonDir, mainWorktreePath] = yield* Effect.all([
+      resolveGitCommonDir(sourceRoot),
+      resolveGitCommonDir(projectRoot),
+      resolveMainWorktreePath(projectRoot),
+    ]);
+    const [realSourceRoot, realProjectRoot, realSourceCommon, realProjectCommon, realMainPath] =
+      yield* Effect.all([
+        realPathOrSelf(sourceRoot),
+        realPathOrSelf(projectRoot),
+        realPathOrSelf(sourceCommonDir),
+        realPathOrSelf(projectCommonDir),
+        mainWorktreePath === null ? Effect.succeed(null) : realPathOrSelf(mainWorktreePath),
+      ]);
+
+    if (!areFilesystemPathsEqual(realSourceCommon, realProjectCommon)) {
+      return yield* createGitCommandError(
+        "GitVcsDriver.handoffCheckout.repo",
+        sourceRoot,
+        ["rev-parse", "--git-common-dir"],
+        "Source and target checkouts do not belong to the same Git repository.",
+      );
+    }
+    if (realMainPath !== null && !areFilesystemPathsEqual(realProjectRoot, realMainPath)) {
+      return yield* createGitCommandError(
+        "GitVcsDriver.handoffCheckout.projectRoot",
+        projectRoot,
+        ["worktree", "list"],
+        "Project path does not point to the repository's main local checkout.",
+      );
+    }
+    const sourceIsMain = areFilesystemPathsEqual(realSourceRoot, realProjectRoot);
+    if (input.direction === "local-to-worktree" && !sourceIsMain) {
+      return yield* createGitCommandError(
+        "GitVcsDriver.handoffCheckout.direction",
+        sourceRoot,
+        ["worktree", "list"],
+        "Source checkout must be the local checkout when moving changes to a new worktree.",
+      );
+    }
+    if (input.direction === "worktree-to-local" && sourceIsMain) {
+      return yield* createGitCommandError(
+        "GitVcsDriver.handoffCheckout.direction",
+        sourceRoot,
+        ["worktree", "list"],
+        "Source checkout must be a linked worktree when applying changes to local.",
+      );
+    }
+
+    // Both checkouts share one common dir: acquire its canonical permit once.
+    return yield* withGitMutationPermitForCommonDir(
+      projectCommonDir,
+      Effect.gen(function* () {
+        yield* assertNoDirtySubmodules(
+          "GitVcsDriver.handoffCheckout.submodules",
+          sourceRoot,
+          "A submodule contains local changes. Commit, stash, or discard submodule changes before handing off.",
+        );
+        const captured = yield* captureCheckoutState(
+          "GitVcsDriver.handoffCheckout.capture",
+          sourceRoot,
+          "handoff",
+        );
+        const settings = yield* readServerSettings();
+        const warnings: string[] = [];
+
+        if (input.direction === "local-to-worktree") {
+          if (captured.headSha === null) {
+            return yield* createGitCommandError(
+              "GitVcsDriver.handoffCheckout.unborn",
+              sourceRoot,
+              ["rev-parse", "HEAD"],
+              "Create an initial commit before moving local changes to a worktree.",
+            );
+          }
+
+          const existingBranches = yield* listLocalBranchNames(projectRoot);
+          let targetBranch: string;
+          const requestedBranch = input.branchName?.trim() || null;
+          if (requestedBranch !== null) {
+            const validCheck = yield* executeGit(
+              "GitVcsDriver.handoffCheckout.checkBranch",
+              projectRoot,
+              ["check-ref-format", "--branch", requestedBranch],
+              { allowNonZeroExit: true, timeoutMs: 5_000 },
+            );
+            if (validCheck.exitCode !== 0) {
+              return yield* createGitCommandError(
+                "GitVcsDriver.handoffCheckout.checkBranch",
+                projectRoot,
+                ["check-ref-format", "--branch", requestedBranch],
+                `Branch name '${requestedBranch}' is not a valid Git branch name.`,
+              );
+            }
+            if (existingBranches.includes(requestedBranch)) {
+              return yield* createGitCommandError(
+                "GitVcsDriver.handoffCheckout.branchExists",
+                projectRoot,
+                ["branch"],
+                `Branch '${requestedBranch}' already exists.`,
+              );
+            }
+            targetBranch = requestedBranch;
+          } else {
+            targetBranch = resolveAutoFeatureBranchName(
+              existingBranches,
+              "worktree",
+              settings.sourceControlBranchPrefix,
+            );
+          }
+
+          const created = yield* createWorktree({
+            cwd: projectRoot,
+            refName: captured.headSha,
+            newRefName: targetBranch,
+            path: null,
+            copyWorktreeInclude: false,
+          });
+          if (created.warnings) {
+            warnings.push(...created.warnings);
+          }
+          const newWorktreePath = created.worktree.path;
+
+          const rollbackNewWorktree = () =>
+            Effect.gen(function* () {
+              yield* executeGit(
+                "GitVcsDriver.handoffCheckout.rollbackWorktree",
+                projectRoot,
+                ["worktree", "remove", "--force", newWorktreePath],
+                { allowNonZeroExit: true, timeoutMs: 15_000 },
+              ).pipe(Effect.catch(() => Effect.void));
+              yield* executeGit(
+                "GitVcsDriver.handoffCheckout.rollbackBranch",
+                projectRoot,
+                ["branch", "-D", targetBranch],
+                { allowNonZeroExit: true, timeoutMs: 10_000 },
+              ).pipe(Effect.catch(() => Effect.void));
+            });
+
+          yield* Effect.gen(function* () {
+            if (captured.hasAnyChanges) {
+              yield* applyTreeAndIndexToCleanCheckout({
+                operation: "GitVcsDriver.handoffCheckout.localToWorktree",
+                targetRoot: newWorktreePath,
+                hasHead: true,
+                workingTreeSha: captured.workingTreeSha,
+                indexTreeSha: captured.hasStagedChanges ? captured.indexTreeSha : null,
+              });
+              const destVerify = yield* captureCheckoutState(
+                "GitVcsDriver.handoffCheckout.verifyDestination",
+                newWorktreePath,
+                "handoff",
+              );
+              if (
+                destVerify.workingTreeSha !== captured.workingTreeSha ||
+                destVerify.indexTreeSha !== captured.indexTreeSha
+              ) {
+                return yield* createGitCommandError(
+                  "GitVcsDriver.handoffCheckout.verifyDestination",
+                  newWorktreePath,
+                  ["write-tree"],
+                  "Transferred changes in the new worktree did not match the source checkout.",
+                );
+              }
+            }
+            yield* writeWorktreeOriginMarker({
+              worktreePath: newWorktreePath,
+              copyWorktreeInclude: true,
+              gitCommonDir: projectCommonDir,
+            });
+            const includeResult = yield* copyWorktreeIncludeIntoWorktree(
+              projectRoot,
+              newWorktreePath,
+            );
+            warnings.push(...includeResult.warnings);
+          }).pipe(Effect.tapError(() => rollbackNewWorktree()));
+
+          let snapshotRef: string | null = null;
+          if (input.mode === "move" && captured.hasAnyChanges) {
+            snapshotRef = yield* createWorktreeSnapshotRefUnlocked(
+              "GitVcsDriver.handoffCheckout.safetySnapshot",
+              projectRoot,
+              captured,
+              {
+                worktreePath: sourceRoot,
+                copyWorktreeInclude: true,
+              },
+            );
+            const cleanResult = yield* cleanTransferredSourceChanges(
+              "GitVcsDriver.handoffCheckout.cleanLocal",
+              sourceRoot,
+              captured,
+            );
+            if (cleanResult.warning !== null) {
+              warnings.push(cleanResult.warning);
+            }
+          }
+
+          return {
+            targetPath: newWorktreePath,
+            targetBranch,
+            transferredFileCount: captured.changedFileCount,
+            snapshotRef,
+            ...(warnings.length > 0 ? { warnings } : {}),
+          };
+        }
+
+        // Direction: worktree-to-local
+        if (!captured.hasAnyChanges) {
+          return yield* createGitCommandError(
+            "GitVcsDriver.handoffCheckout.noChanges",
+            sourceRoot,
+            ["status"],
+            "This worktree has no uncommitted changes to apply to local.",
+          );
+        }
+
+        const localPorcelain = yield* assertNoDirtySubmodules(
+          "GitVcsDriver.handoffCheckout.localStatus",
+          projectRoot,
+          "A submodule in the local checkout contains local changes. Commit, stash, or discard those changes first.",
+        );
+        const localHasChanges = localPorcelain
+          .split(/\r?\n/gu)
+          .some((line) => line.trim().length > 0 && !line.startsWith("#"));
+        if (localHasChanges) {
+          return yield* createGitCommandError(
+            "GitVcsDriver.handoffCheckout.dirtyLocal",
+            projectRoot,
+            ["status"],
+            "Local checkout has uncommitted changes. Commit, stash, or discard changes in local before applying worktree changes.",
+          );
+        }
+
+        const [localHeadResult, localBranchResult] = yield* Effect.all([
+          executeGit(
+            "GitVcsDriver.handoffCheckout.localHead",
+            projectRoot,
+            ["rev-parse", "--verify", "--quiet", "HEAD"],
+            { allowNonZeroExit: true, timeoutMs: 10_000 },
+          ),
+          executeGit(
+            "GitVcsDriver.handoffCheckout.localBranch",
+            projectRoot,
+            ["symbolic-ref", "--quiet", "--short", "HEAD"],
+            { allowNonZeroExit: true, timeoutMs: 10_000 },
+          ),
+        ]);
+        const localHeadSha =
+          localHeadResult.exitCode === 0 ? localHeadResult.stdout.trim() || null : null;
+        const localBranch =
+          localBranchResult.exitCode === 0 ? localBranchResult.stdout.trim() || null : null;
+
+        if (localHeadSha !== null && captured.headSha === localHeadSha) {
+          yield* applyTreeAndIndexToCleanCheckout({
+            operation: "GitVcsDriver.handoffCheckout.worktreeToLocalSameHead",
+            targetRoot: projectRoot,
+            hasHead: true,
+            workingTreeSha: captured.workingTreeSha,
+            indexTreeSha: captured.hasStagedChanges ? captured.indexTreeSha : null,
+          });
+        } else {
+          const unstagedPaths = yield* diffTreePaths(
+            "GitVcsDriver.handoffCheckout.unstagedPaths",
+            sourceRoot,
+            captured.indexTreeSha,
+            captured.workingTreeSha,
+          );
+          const stagedSet = new Set(captured.indexChangedPaths);
+          const hasMixedPaths = unstagedPaths.some((relPath) => stagedSet.has(relPath));
+          if (hasMixedPaths) {
+            return yield* createGitCommandError(
+              "GitVcsDriver.handoffCheckout.mixedStaging",
+              sourceRoot,
+              ["diff"],
+              "This worktree has partially staged files that differ from the working tree while local is on a different commit. Stage or unstage those changes first, then apply to local.",
+            );
+          }
+
+          const tempPatchDir = yield* fileSystem
+            .makeTempDirectory({ prefix: "threadlines-handoff-" })
+            .pipe(
+              Effect.mapError((cause) =>
+                createGitCommandError(
+                  "GitVcsDriver.handoffCheckout.tempDir",
+                  projectRoot,
+                  ["diff"],
+                  "Could not create a temporary directory for patch transfer.",
+                  cause,
+                ),
+              ),
+            );
+          const indexPatchPath =
+            captured.indexChangedPaths.length > 0 ? path.join(tempPatchDir, "index.patch") : null;
+          const worktreePatchPath =
+            unstagedPaths.length > 0 ? path.join(tempPatchDir, "worktree.patch") : null;
+
+          const cleanupPatchFiles = fileSystem
+            .remove(tempPatchDir, { recursive: true, force: true })
+            .pipe(Effect.ignore);
+
+          yield* Effect.gen(function* () {
+            if (indexPatchPath !== null) {
+              yield* executeGit(
+                "GitVcsDriver.handoffCheckout.diffIndex",
+                sourceRoot,
+                [
+                  "diff",
+                  "--binary",
+                  "--full-index",
+                  "--no-ext-diff",
+                  "--no-color",
+                  `--output=${indexPatchPath}`,
+                  captured.headTreeSha,
+                  captured.indexTreeSha,
+                ],
+                { timeoutMs: 30_000 },
+              );
+            }
+            if (worktreePatchPath !== null) {
+              yield* executeGit(
+                "GitVcsDriver.handoffCheckout.diffWorktree",
+                sourceRoot,
+                [
+                  "diff",
+                  "--binary",
+                  "--full-index",
+                  "--no-ext-diff",
+                  "--no-color",
+                  `--output=${worktreePatchPath}`,
+                  captured.indexTreeSha,
+                  captured.workingTreeSha,
+                ],
+                { timeoutMs: 30_000 },
+              );
+            }
+
+            // Dry-run check BOTH disjoint patches before mutating Local.
+            if (indexPatchPath !== null) {
+              yield* executeGit(
+                "GitVcsDriver.handoffCheckout.checkIndexPatch",
+                projectRoot,
+                ["apply", "--check", "--index", "--binary", indexPatchPath],
+                {
+                  timeoutMs: 30_000,
+                  fallbackErrorMessage:
+                    "Staged worktree changes do not apply cleanly to the local checkout's current branch.",
+                },
+              );
+            }
+            if (worktreePatchPath !== null) {
+              yield* executeGit(
+                "GitVcsDriver.handoffCheckout.checkWorktreePatch",
+                projectRoot,
+                ["apply", "--check", "--binary", worktreePatchPath],
+                {
+                  timeoutMs: 30_000,
+                  fallbackErrorMessage:
+                    "Worktree changes do not apply cleanly to the local checkout's current branch.",
+                },
+              );
+            }
+
+            if (indexPatchPath !== null) {
+              yield* executeGit(
+                "GitVcsDriver.handoffCheckout.applyIndexPatch",
+                projectRoot,
+                ["apply", "--index", "--binary", indexPatchPath],
+                { timeoutMs: 30_000 },
+              );
+            }
+            if (worktreePatchPath !== null) {
+              yield* executeGit(
+                "GitVcsDriver.handoffCheckout.applyWorktreePatch",
+                projectRoot,
+                ["apply", "--binary", worktreePatchPath],
+                { timeoutMs: 30_000 },
+              );
+            }
+          }).pipe(Effect.ensuring(cleanupPatchFiles));
+        }
+
+        let snapshotRef: string | null = null;
+        if (input.mode === "move") {
+          const origin = yield* readWorktreeOriginMarker(sourceRoot);
+          snapshotRef = yield* createWorktreeSnapshotRefUnlocked(
+            "GitVcsDriver.handoffCheckout.safetySnapshot",
+            projectRoot,
+            captured,
+            {
+              worktreePath: sourceRoot,
+              copyWorktreeInclude: origin?.copyWorktreeInclude === true,
+            },
+          );
+          const cleanResult = yield* cleanTransferredSourceChanges(
+            "GitVcsDriver.handoffCheckout.cleanWorktree",
+            sourceRoot,
+            captured,
+          );
+          if (cleanResult.warning !== null) {
+            warnings.push(cleanResult.warning);
+          }
+        }
+
+        return {
+          targetPath: projectRoot,
+          targetBranch: localBranch,
+          transferredFileCount: captured.changedFileCount,
+          snapshotRef,
+          ...(warnings.length > 0 ? { warnings } : {}),
+        };
+      }),
+    );
+  });
+
   const withListRefsInvalidation = <A, E, R>(
     cwd: string,
     effect: Effect.Effect<A, E, R>,
@@ -7323,6 +8974,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       withListRefsInvalidation(input.cwd, fetchRemoteTrackingBranch(input)),
     setBranchUpstream: (input) => withListRefsInvalidation(input.cwd, setBranchUpstream(input)),
     removeWorktree: (input) => withListRefsInvalidation(input.cwd, removeWorktree(input)),
+    listWorktreeSnapshots,
+    restoreWorktreeSnapshot: (input) =>
+      withListRefsInvalidation(input.cwd, restoreWorktreeSnapshot(input)),
+    deleteWorktreeSnapshot,
+    handoffCheckout: (input) => withListRefsInvalidation(input.projectCwd, handoffCheckout(input)),
     renameBranch: (input) => withListRefsInvalidation(input.cwd, renameBranch(input)),
     createRef: (input) => withListRefsInvalidation(input.cwd, createRef(input)),
     createTag,

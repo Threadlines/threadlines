@@ -228,6 +228,25 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    */
   worktreePickup: Schema.optionalKey(Schema.Boolean),
   /**
+   * The server supports configuring a custom base directory for managed
+   * worktrees (`worktreesDirectory` server setting). Older servers omit it;
+   * clients hide that setting row for them.
+   */
+  customWorktreesDirectory: Schema.optionalKey(Schema.Boolean),
+  /**
+   * The server saves recovery snapshots before removing dirty or detached
+   * worktrees and exposes `vcs.listWorktreeSnapshots`,
+   * `vcs.restoreWorktreeSnapshot`, and `vcs.deleteWorktreeSnapshot`. Older
+   * servers omit it; clients hide snapshot recovery UI for them.
+   */
+  worktreeRecoverySnapshots: Schema.optionalKey(Schema.Boolean),
+  /**
+   * The server supports transferring uncommitted changes between the local
+   * checkout and a worktree (`vcs.handoffCheckout`). Older servers omit it;
+   * clients hide checkout handoff actions for them.
+   */
+  worktreeHandoff: Schema.optionalKey(Schema.Boolean),
+  /**
    * A Grok agent can answer and review on the side in a room on this server:
    * it runs locked down in Grok's own read-only sandbox, which keeps a
    * checkout read-only on macOS only. Codex and Claude always can. Older

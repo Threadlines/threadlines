@@ -206,6 +206,10 @@ export interface WsRpcClient {
     readonly createWorktree: RpcUnaryMethod<typeof WS_METHODS.vcsCreateWorktree>;
     readonly listWorktrees: RpcUnaryMethod<typeof WS_METHODS.vcsListWorktrees>;
     readonly removeWorktree: RpcUnaryMethod<typeof WS_METHODS.vcsRemoveWorktree>;
+    readonly listWorktreeSnapshots: RpcUnaryMethod<typeof WS_METHODS.vcsListWorktreeSnapshots>;
+    readonly restoreWorktreeSnapshot: RpcUnaryMethod<typeof WS_METHODS.vcsRestoreWorktreeSnapshot>;
+    readonly deleteWorktreeSnapshot: RpcUnaryMethod<typeof WS_METHODS.vcsDeleteWorktreeSnapshot>;
+    readonly handoffCheckout: RpcUnaryMethod<typeof WS_METHODS.vcsHandoffCheckout>;
     readonly createRef: RpcUnaryMethod<typeof WS_METHODS.vcsCreateRef>;
     readonly createTag: RpcUnaryMethod<typeof WS_METHODS.vcsCreateTag>;
     readonly deleteBranch: RpcUnaryMethod<typeof WS_METHODS.vcsDeleteBranch>;
@@ -956,6 +960,14 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
         transport.request((client) => client[WS_METHODS.vcsListWorktrees](input)),
       removeWorktree: (input) =>
         transport.request((client) => client[WS_METHODS.vcsRemoveWorktree](input)),
+      listWorktreeSnapshots: (input) =>
+        transport.request((client) => client[WS_METHODS.vcsListWorktreeSnapshots](input)),
+      restoreWorktreeSnapshot: (input) =>
+        transport.request((client) => client[WS_METHODS.vcsRestoreWorktreeSnapshot](input)),
+      deleteWorktreeSnapshot: (input) =>
+        transport.request((client) => client[WS_METHODS.vcsDeleteWorktreeSnapshot](input)),
+      handoffCheckout: (input) =>
+        transport.request((client) => client[WS_METHODS.vcsHandoffCheckout](input)),
       createRef: (input) => transport.request((client) => client[WS_METHODS.vcsCreateRef](input)),
       createTag: (input) => transport.request((client) => client[WS_METHODS.vcsCreateTag](input)),
       deleteBranch: (input) =>

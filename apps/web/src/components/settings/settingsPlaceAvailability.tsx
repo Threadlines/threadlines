@@ -81,6 +81,8 @@ export interface PlaceSignals {
   readonly remotelyReachable: boolean;
   /** This computer keeps project briefs and notes. */
   readonly projectContext: boolean;
+  /** This computer's server supports configuring a custom worktrees directory. */
+  readonly customWorktreesDirectory: boolean;
   /** This computer's server has devices (capability `devices`). */
   readonly devices: boolean;
   /** At least one Claude Code instance is turned on. */
@@ -107,6 +109,7 @@ const SHOWN_WHEN: Partial<Record<SettingsPlaceSearchId, (signals: PlaceSignals) 
   "general.agentsPanel": (s) => !s.phone,
   "sourceControl.panel": (s) => !s.phone,
   "sourceControl.openPanelByDefault": (s) => !s.phone,
+  "sourceControl.worktreesDirectory": (s) => s.customWorktreesDirectory,
   "general.speechModel": (s) => s.dictationSupported,
   "general.holdToRecord": (s) => s.dictationSupported,
   "general.downloadedModels": (s) => s.dictationSupported && s.dictationModelsDownloaded,
@@ -165,6 +168,7 @@ const STATIC_SIGNALS: PlaceSignals = {
   outsideAgents: true,
   remotelyReachable: true,
   projectContext: true,
+  customWorktreesDirectory: true,
   devices: true,
   claudeEnabled: true,
   codexEnabled: true,
@@ -249,6 +253,7 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
   const primaryCapabilities = usePrimaryEnvironmentDescriptor()?.capabilities;
   const outsideAgents = primaryCapabilities?.outsideAgents === true;
   const projectContext = primaryCapabilities?.projectContext === true;
+  const customWorktreesDirectory = primaryCapabilities?.customWorktreesDirectory === true;
   const devices = primaryCapabilities?.devices === true;
   const alertsSupport = pushAlertsSupport();
   const alertsShown = alertsSupport !== "unsupported" && alertComputers > 0;
@@ -272,6 +277,7 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
       outsideAgents,
       remotelyReachable: isElectron ? desktopReach : authPolicy === "remote-reachable",
       projectContext,
+      customWorktreesDirectory,
       devices,
       claudeEnabled,
       codexEnabled,
@@ -288,6 +294,7 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
       canSetBackground,
       claudeEnabled,
       codexEnabled,
+      customWorktreesDirectory,
       desktopReach,
       devices,
       dictation,

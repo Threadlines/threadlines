@@ -60,6 +60,13 @@ import {
   type VcsPullInput,
   type VcsPullResult,
   type VcsRemoveWorktreeInput,
+  type VcsListWorktreeSnapshotsInput,
+  type VcsListWorktreeSnapshotsResult,
+  type VcsRestoreWorktreeSnapshotInput,
+  type VcsRestoreWorktreeSnapshotResult,
+  type VcsDeleteWorktreeSnapshotInput,
+  type VcsHandoffCheckoutInput,
+  type VcsHandoffCheckoutResult,
   type GitResolvePullRequestResult,
   type GitRunStackedActionInput,
   type GitRunStackedActionResult,
@@ -174,6 +181,18 @@ export interface GitWorkflowServiceShape {
     readonly branch: string;
   }) => Effect.Effect<void>;
   readonly removeWorktree: (input: VcsRemoveWorktreeInput) => Effect.Effect<void, GitCommandError>;
+  readonly listWorktreeSnapshots: (
+    input: VcsListWorktreeSnapshotsInput,
+  ) => Effect.Effect<VcsListWorktreeSnapshotsResult, GitCommandError>;
+  readonly restoreWorktreeSnapshot: (
+    input: VcsRestoreWorktreeSnapshotInput,
+  ) => Effect.Effect<VcsRestoreWorktreeSnapshotResult, GitCommandError>;
+  readonly deleteWorktreeSnapshot: (
+    input: VcsDeleteWorktreeSnapshotInput,
+  ) => Effect.Effect<void, GitCommandError>;
+  readonly handoffCheckout: (
+    input: VcsHandoffCheckoutInput,
+  ) => Effect.Effect<VcsHandoffCheckoutResult, GitCommandError>;
   readonly createRef: (
     input: VcsCreateRefInput,
   ) => Effect.Effect<VcsCreateRefResult, GitCommandError>;
@@ -575,6 +594,27 @@ export const make = Effect.fn("makeGitWorkflowService")(function* () {
     removeWorktree: (input) =>
       ensureGitCommand("GitWorkflowService.removeWorktree", input.cwd).pipe(
         Effect.andThen(git.removeWorktree(input)),
+      ),
+    listWorktreeSnapshots: (input) =>
+      detectGitRepositoryForCommand("GitWorkflowService.listWorktreeSnapshots", input.cwd).pipe(
+        Effect.flatMap((isGitRepository) =>
+          isGitRepository
+            ? git.listWorktreeSnapshots(input)
+            : Effect.succeed<VcsListWorktreeSnapshotsResult>({ snapshots: [] }),
+        ),
+      ),
+    restoreWorktreeSnapshot: (input) =>
+      ensureGitCommand("GitWorkflowService.restoreWorktreeSnapshot", input.cwd).pipe(
+        Effect.andThen(git.restoreWorktreeSnapshot(input)),
+      ),
+    deleteWorktreeSnapshot: (input) =>
+      ensureGitCommand("GitWorkflowService.deleteWorktreeSnapshot", input.cwd).pipe(
+        Effect.andThen(git.deleteWorktreeSnapshot(input)),
+      ),
+    handoffCheckout: (input) =>
+      ensureGitCommand("GitWorkflowService.handoffCheckout", input.cwd).pipe(
+        Effect.andThen(ensureGitCommand("GitWorkflowService.handoffCheckout", input.projectCwd)),
+        Effect.andThen(git.handoffCheckout(input)),
       ),
     createRef: (input) =>
       ensureGitCommand("GitWorkflowService.createRef", input.cwd).pipe(

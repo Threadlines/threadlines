@@ -7505,6 +7505,7 @@ export default function ChatView(props: ChatViewProps) {
               isBusy: checkoutRecoveryView.isBusy,
               onSwitchToProjectRoot: checkoutRecoveryView.onSwitchToProjectRoot,
               onRecreateWorktree: checkoutRecoveryView.onRecreateWorktree,
+              onRestoreSnapshot: checkoutRecoveryView.onRestoreSnapshot,
             },
           })
         : null,

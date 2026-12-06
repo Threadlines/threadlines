@@ -141,6 +141,75 @@ export function validateCustomGitBinaryPath(raw: string | null | undefined): str
   return "Git binary path must be an absolute path (for example /opt/homebrew/bin/git), or leave blank to use git from PATH.";
 }
 
+export type WorktreesDirectoryPlatform = "posix" | "windows" | "any";
+
+/**
+ * Validate an optional custom `worktreesDirectory` setting for the target
+ * server platform. Returns `null` when blank (default `~/.threadlines/worktrees`)
+ * or a safe absolute/home-relative subfolder path; returns a user-facing error
+ * string otherwise.
+ */
+export function validateWorktreesDirectory(
+  raw: string | null | undefined,
+  platform: WorktreesDirectoryPlatform = "any",
+): string | null {
+  const trimmed = raw?.trim() ?? "";
+  if (trimmed.length === 0) {
+    return null;
+  }
+  if (trimmed.includes("\0")) {
+    return "Worktrees directory contains invalid characters.";
+  }
+  if (/^~[^/\\]/u.test(trimmed)) {
+    return "Use ~/ followed by a folder name, or an absolute path.";
+  }
+  if (trimmed === "~" || trimmed === "~/" || trimmed === "~\\") {
+    return "Choose a subfolder inside your home directory, such as ~/worktrees.";
+  }
+
+  let remainder: string | null = null;
+  if (trimmed.startsWith("~/")) {
+    remainder = trimmed.slice(2);
+  } else if (trimmed.startsWith("~\\")) {
+    if (platform === "posix") {
+      return "Use forward slashes on macOS and Linux, such as ~/worktrees.";
+    }
+    remainder = trimmed.slice(2);
+  } else if (trimmed.startsWith("/")) {
+    if (platform === "windows") {
+      return "Worktrees directory must be an absolute Windows path (for example C:\\worktrees) or start with ~/.";
+    }
+    remainder = trimmed.replace(/^\/+/u, "");
+  } else if (/^[a-zA-Z]:[\\/]/u.test(trimmed)) {
+    if (platform === "posix") {
+      return "Worktrees directory must be a POSIX absolute path (for example /Users/you/worktrees) or start with ~/.";
+    }
+    remainder = trimmed.slice(3);
+  } else if (/^\\\\[^\\]+\\[^\\]+/u.test(trimmed)) {
+    if (platform === "posix") {
+      return "Worktrees directory must be a POSIX absolute path (for example /Users/you/worktrees) or start with ~/.";
+    }
+    const uncRemainder = trimmed.replace(/^\\\\[^\\]+\\[^\\]+/u, "").replace(/^[\\/]+/u, "");
+    remainder = uncRemainder;
+  } else {
+    return platform === "windows"
+      ? "Worktrees directory must be an absolute path (for example C:\\worktrees or ~/worktrees), or leave blank for the default."
+      : "Worktrees directory must be an absolute path (for example ~/worktrees or /Users/you/worktrees), or leave blank for the default.";
+  }
+
+  const segments = remainder.split(/[\\/]+/u).filter((segment) => segment.length > 0);
+  if (segments.length === 0) {
+    return "Choose a subfolder rather than a filesystem root or share root.";
+  }
+  if (segments.some((segment) => segment === "." || segment === "..")) {
+    return "Worktrees directory cannot contain relative '.' or '..' segments.";
+  }
+  if (segments.some((segment) => segment.toLowerCase() === ".git")) {
+    return "Worktrees directory cannot point inside a .git folder.";
+  }
+  return null;
+}
+
 /**
  * Resolve a unique auto-created feature branch name that doesn't collide with
  * any existing branch (including Git directory/file ref conflicts such as

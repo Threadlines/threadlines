@@ -184,7 +184,7 @@ import { WorkspaceEntries } from "./workspace/Services/WorkspaceEntries.ts";
 import { WorkspaceFileSystem } from "./workspace/Services/WorkspaceFileSystem.ts";
 import { WorkspacePathOutsideRootError } from "./workspace/Services/WorkspacePaths.ts";
 import { VcsStatusBroadcaster } from "./vcs/VcsStatusBroadcaster.ts";
-import { ensureWorktreeRemovable } from "./vcs/WorktreeRemovalGuard.ts";
+import { ensureCheckoutHandoffSafe, ensureWorktreeRemovable } from "./vcs/WorktreeRemovalGuard.ts";
 import { VcsProvisioningService } from "./vcs/VcsProvisioningService.ts";
 import { GitAuthRemediationService } from "./git/GitAuthRemediationService.ts";
 import { GitWorkflowService } from "./git/GitWorkflowService.ts";
@@ -3405,6 +3405,70 @@ const makeCoreRpcLayer = (
                 }),
               ),
             ),
+            { "rpc.aggregate": "vcs" },
+          ),
+        [WS_METHODS.vcsListWorktreeSnapshots]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.vcsListWorktreeSnapshots,
+            gitWorkflow.listWorktreeSnapshots(input),
+            { "rpc.aggregate": "vcs" },
+          ),
+        [WS_METHODS.vcsRestoreWorktreeSnapshot]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.vcsRestoreWorktreeSnapshot,
+            gitWorkflow
+              .restoreWorktreeSnapshot(input)
+              .pipe(
+                Effect.tap((result) =>
+                  Effect.all(
+                    [refreshGitStatus(input.cwd), refreshGitStatus(result.worktree.path)],
+                    { concurrency: "unbounded" },
+                  ),
+                ),
+              ),
+            { "rpc.aggregate": "vcs" },
+          ),
+        [WS_METHODS.vcsDeleteWorktreeSnapshot]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.vcsDeleteWorktreeSnapshot,
+            gitWorkflow.deleteWorktreeSnapshot(input),
+            { "rpc.aggregate": "vcs" },
+          ),
+        [WS_METHODS.vcsHandoffCheckout]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.vcsHandoffCheckout,
+            Effect.gen(function* () {
+              const protectedPaths: string[] = [];
+              if (input.mode === "move") {
+                protectedPaths.push(input.cwd);
+              }
+              if (input.direction === "worktree-to-local") {
+                protectedPaths.push(input.projectCwd);
+              }
+              // Resolve repo checkout roots so subdirectory projects protect the full checkout.
+              const resolvedProtectedPaths = yield* Effect.forEach(protectedPaths, (candidate) =>
+                gitWorkflow.localStatus({ cwd: candidate }).pipe(
+                  Effect.map((status) => status.repositoryRoot ?? candidate),
+                  Effect.catch(() => Effect.succeed(candidate)),
+                ),
+              );
+              yield* ensureCheckoutHandoffSafe({
+                protectedPaths: [...protectedPaths, ...resolvedProtectedPaths],
+                readThreads: projectionSnapshotQuery
+                  .getShellSnapshot()
+                  .pipe(Effect.map((snapshot) => snapshot.threads)),
+              });
+              const result = yield* gitWorkflow.handoffCheckout(input);
+              yield* Effect.all(
+                [
+                  refreshGitStatus(input.cwd),
+                  refreshGitStatus(input.projectCwd),
+                  refreshGitStatus(result.targetPath),
+                ],
+                { concurrency: "unbounded" },
+              );
+              return result;
+            }),
             { "rpc.aggregate": "vcs" },
           ),
         [WS_METHODS.vcsCreateRef]: (input) =>

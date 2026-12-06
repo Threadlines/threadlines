@@ -1,0 +1,387 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodeFs from "node:fs/promises";
+import { homedir } from "node:os";
+import * as NodePath from "node:path";
+
+import * as Effect from "effect/Effect";
+import {
+  validateWorktreesDirectory,
+  type WorktreesDirectoryPlatform,
+} from "@threadlines/shared/git";
+import { areFilesystemPathsEqual } from "@threadlines/shared/path";
+
+/**
+ * Per-worktree ownership file written inside Git's own per-worktree admin
+ * directory (`<git-common-dir>/worktrees/<name>/threadlines-origin.json`).
+ *
+ * Lives completely outside the working tree so it never dirties `git status`,
+ * never alters `.gitignore` or `extensions.worktreeConfig`, survives custom
+ * directory changes, and stays readable even if the checkout folder itself is
+ * deleted out of band.
+ */
+export const WORKTREE_ORIGIN_FILENAME = "threadlines-origin.json";
+
+export interface WorktreeOriginMarker {
+  readonly managedBy: "threadlines";
+  readonly version: 1;
+  readonly createdAt: string;
+  /** Whether `.worktreeinclude` gitignored files were allowed for this worktree. */
+  readonly copyWorktreeInclude: boolean;
+}
+
+export interface ManagedWorktreeAdminEntry {
+  readonly worktreePath: string;
+  readonly realWorktreePath: string;
+  readonly adminDir: string;
+  readonly origin: WorktreeOriginMarker | null;
+}
+
+export function serverWorktreesDirectoryPlatform(): WorktreesDirectoryPlatform {
+  return process.platform === "win32" ? "windows" : "posix";
+}
+
+function expandTildePath(raw: string, homeDir: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+    const rest = trimmed.slice(2).replaceAll("\\", NodePath.sep).replaceAll("/", NodePath.sep);
+    return NodePath.resolve(homeDir, rest);
+  }
+  return NodePath.resolve(trimmed);
+}
+
+/**
+ * Validate a configured `worktreesDirectory` against this server's OS path
+ * rules and return a user-facing error message when invalid, or `null` when
+ * blank or valid.
+ */
+export function validateServerWorktreesDirectory(
+  raw: string | null | undefined,
+  options?: {
+    readonly platform?: WorktreesDirectoryPlatform;
+    readonly homeDir?: string;
+  },
+): string | null {
+  const trimmed = raw?.trim() ?? "";
+  if (trimmed.length === 0) {
+    return null;
+  }
+  const platform = options?.platform ?? serverWorktreesDirectoryPlatform();
+  const baseError = validateWorktreesDirectory(trimmed, platform);
+  if (baseError !== null) {
+    return baseError;
+  }
+  const homeDir = options?.homeDir ?? homedir();
+  const expanded = expandTildePath(trimmed, homeDir);
+  if (!NodePath.isAbsolute(expanded)) {
+    return "Worktrees directory must resolve to an absolute path on this server.";
+  }
+  if (NodePath.dirname(expanded) === expanded) {
+    return "Choose a subfolder rather than a filesystem root.";
+  }
+  if (areFilesystemPathsEqual(expanded, homeDir)) {
+    return "Choose a subfolder inside your home directory, such as ~/worktrees.";
+  }
+  return null;
+}
+
+/**
+ * Resolve the active base directory where new Threadlines-managed worktrees
+ * are created. Falls back to `defaultWorktreesDir` when blank or invalid.
+ */
+export function resolveActiveWorktreesDir(
+  defaultWorktreesDir: string,
+  configuredWorktreesDirectory: string | null | undefined,
+  options?: {
+    readonly platform?: WorktreesDirectoryPlatform;
+    readonly homeDir?: string;
+  },
+): string {
+  const trimmed = configuredWorktreesDirectory?.trim() ?? "";
+  if (trimmed.length === 0) {
+    return defaultWorktreesDir;
+  }
+  if (validateServerWorktreesDirectory(trimmed, options) !== null) {
+    return defaultWorktreesDir;
+  }
+  const homeDir = options?.homeDir ?? homedir();
+  return expandTildePath(trimmed, homeDir);
+}
+
+function parseWorktreeOriginMarker(raw: string): WorktreeOriginMarker | null {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null) {
+      return null;
+    }
+    const candidate = parsed as Record<string, unknown>;
+    if (candidate.managedBy !== "threadlines" || candidate.version !== 1) {
+      return null;
+    }
+    return {
+      managedBy: "threadlines",
+      version: 1,
+      createdAt:
+        typeof candidate.createdAt === "string" && candidate.createdAt.length > 0
+          ? candidate.createdAt
+          : "",
+      copyWorktreeInclude: candidate.copyWorktreeInclude === true,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Read `<worktreePath>/.git` (`gitdir: <path>`) to locate a linked worktree's
+ * per-worktree admin directory without spawning `git`. Returns `null` for the
+ * main checkout (where `.git` is a directory) or when the folder is missing.
+ */
+export async function resolveLinkedWorktreeAdminDir(worktreePath: string): Promise<string | null> {
+  try {
+    const dotGitPath = NodePath.join(worktreePath, ".git");
+    const stat = await NodeFs.lstat(dotGitPath);
+    if (!stat.isFile()) {
+      return null;
+    }
+    const content = await NodeFs.readFile(dotGitPath, "utf8");
+    const match = /^gitdir:\s*(.+)$/mu.exec(content.trim());
+    const rawGitDir = match?.[1]?.trim();
+    if (!rawGitDir) {
+      return null;
+    }
+    const resolved = NodePath.isAbsolute(rawGitDir)
+      ? rawGitDir
+      : NodePath.resolve(worktreePath, rawGitDir);
+    return NodePath.normalize(resolved);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Write `threadlines-origin.json` inside a linked worktree's per-worktree admin
+ * directory. Refuses to write into `gitCommonDir` so the main repository `.git`
+ * directory is never stamped.
+ */
+export const writeWorktreeOriginMarker = (input: {
+  readonly worktreePath: string;
+  readonly copyWorktreeInclude: boolean;
+  readonly gitDir?: string | null;
+  readonly gitCommonDir?: string | null;
+}): Effect.Effect<boolean> =>
+  Effect.promise(async () => {
+    const adminDir = input.gitDir ?? (await resolveLinkedWorktreeAdminDir(input.worktreePath));
+    if (!adminDir) {
+      return false;
+    }
+    const realAdminDir = await NodeFs.realpath(adminDir).catch(() => adminDir);
+    if (input.gitCommonDir) {
+      const realCommonDir = await NodeFs.realpath(input.gitCommonDir).catch(
+        () => input.gitCommonDir!,
+      );
+      if (areFilesystemPathsEqual(realAdminDir, realCommonDir)) {
+        return false;
+      }
+    }
+    const marker: WorktreeOriginMarker = {
+      managedBy: "threadlines",
+      version: 1,
+      createdAt: new Date().toISOString(),
+      copyWorktreeInclude: input.copyWorktreeInclude,
+    };
+    const markerPath = NodePath.join(realAdminDir, WORKTREE_ORIGIN_FILENAME);
+    try {
+      await NodeFs.writeFile(markerPath, `${JSON.stringify(marker, null, 2)}\n`, "utf8");
+      return true;
+    } catch {
+      return false;
+    }
+  });
+
+export const readWorktreeOriginMarker = (
+  worktreePath: string,
+): Effect.Effect<WorktreeOriginMarker | null> =>
+  Effect.promise(async () => {
+    const adminDir = await resolveLinkedWorktreeAdminDir(worktreePath);
+    if (!adminDir) {
+      return null;
+    }
+    try {
+      const raw = await NodeFs.readFile(NodePath.join(adminDir, WORKTREE_ORIGIN_FILENAME), "utf8");
+      return parseWorktreeOriginMarker(raw);
+    } catch {
+      return null;
+    }
+  });
+
+/**
+ * Scan `<gitCommonDir>/worktrees/<name>` once to map every registered linked
+ * worktree (including folders deleted out of band) to its per-worktree admin
+ * directory and optional `threadlines-origin.json` marker.
+ */
+export const loadWorktreeAdminEntries = (
+  gitCommonDir: string,
+): Effect.Effect<ReadonlyArray<ManagedWorktreeAdminEntry>> =>
+  Effect.promise(async () => {
+    const worktreesAdminRoot = NodePath.join(gitCommonDir, "worktrees");
+    let dirEntries: Array<string>;
+    try {
+      dirEntries = await NodeFs.readdir(worktreesAdminRoot);
+    } catch {
+      return [];
+    }
+    const results: ManagedWorktreeAdminEntry[] = [];
+    for (const name of dirEntries) {
+      const adminDir = NodePath.join(worktreesAdminRoot, name);
+      let gitdirContent: string;
+      try {
+        gitdirContent = (await NodeFs.readFile(NodePath.join(adminDir, "gitdir"), "utf8")).trim();
+      } catch {
+        continue;
+      }
+      if (!gitdirContent) {
+        continue;
+      }
+      const dotGitPath = NodePath.isAbsolute(gitdirContent)
+        ? gitdirContent
+        : NodePath.resolve(adminDir, gitdirContent);
+      const worktreePath = NodePath.dirname(dotGitPath);
+      const realWorktreePath = await NodeFs.realpath(worktreePath).catch(() => worktreePath);
+      let origin: WorktreeOriginMarker | null = null;
+      try {
+        const rawOrigin = await NodeFs.readFile(
+          NodePath.join(adminDir, WORKTREE_ORIGIN_FILENAME),
+          "utf8",
+        );
+        origin = parseWorktreeOriginMarker(rawOrigin);
+      } catch {
+        origin = null;
+      }
+      results.push({
+        worktreePath,
+        realWorktreePath,
+        adminDir,
+        origin,
+      });
+    }
+    return results;
+  });
+
+export function findWorktreeAdminEntry(
+  entries: ReadonlyArray<ManagedWorktreeAdminEntry>,
+  worktreePath: string,
+  realWorktreePath?: string,
+): ManagedWorktreeAdminEntry | undefined {
+  return entries.find(
+    (entry) =>
+      areFilesystemPathsEqual(entry.worktreePath, worktreePath) ||
+      areFilesystemPathsEqual(entry.realWorktreePath, worktreePath) ||
+      (realWorktreePath !== undefined &&
+        (areFilesystemPathsEqual(entry.worktreePath, realWorktreePath) ||
+          areFilesystemPathsEqual(entry.realWorktreePath, realWorktreePath))),
+  );
+}
+
+/**
+ * Local-only provenance file stored in `<gitCommonDir>/threadlines-snapshots-meta.json`.
+ * Because `git fetch`/`git pull` only transfer Git objects and refs, never files
+ * inside `.git/`, only snapshots created locally on this machine appear here.
+ * Restore refuses to trust commit-trailer paths or `.worktreeinclude` flags for
+ * any commit absent from this file.
+ */
+const LOCAL_SNAPSHOT_META_FILENAME = "threadlines-snapshots-meta.json";
+
+export interface LocalWorktreeSnapshotMeta {
+  readonly worktreePath: string;
+  readonly copyWorktreeInclude: boolean;
+}
+
+export type LocalWorktreeSnapshotMetaMap = Readonly<Record<string, LocalWorktreeSnapshotMeta>>;
+
+function parseLocalSnapshotMetaMap(raw: string): Record<string, LocalWorktreeSnapshotMeta> {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return {};
+    }
+    const result: Record<string, LocalWorktreeSnapshotMeta> = {};
+    for (const [key, value] of Object.entries(parsed)) {
+      if (typeof value !== "object" || value === null || Array.isArray(value)) {
+        continue;
+      }
+      const record = value as Record<string, unknown>;
+      if (typeof record.worktreePath !== "string" || record.worktreePath.length === 0) {
+        continue;
+      }
+      result[key.toLowerCase()] = {
+        worktreePath: record.worktreePath,
+        copyWorktreeInclude: record.copyWorktreeInclude === true,
+      };
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
+
+export const readLocalWorktreeSnapshotMeta = (
+  gitCommonDir: string,
+): Effect.Effect<LocalWorktreeSnapshotMetaMap> =>
+  Effect.promise(async () => {
+    try {
+      const raw = await NodeFs.readFile(
+        NodePath.join(gitCommonDir, LOCAL_SNAPSHOT_META_FILENAME),
+        "utf8",
+      );
+      return parseLocalSnapshotMetaMap(raw);
+    } catch {
+      return {};
+    }
+  });
+
+async function writeLocalSnapshotMetaAtomically(
+  gitCommonDir: string,
+  map: Record<string, LocalWorktreeSnapshotMeta>,
+): Promise<void> {
+  const targetPath = NodePath.join(gitCommonDir, LOCAL_SNAPSHOT_META_FILENAME);
+  const tempPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    await NodeFs.writeFile(tempPath, `${JSON.stringify(map, null, 2)}\n`, "utf8");
+    await NodeFs.rename(tempPath, targetPath);
+  } catch {
+    await NodeFs.rm(tempPath, { force: true }).catch(() => undefined);
+  }
+}
+
+export const recordLocalWorktreeSnapshotMeta = (
+  gitCommonDir: string,
+  commitSha: string,
+  meta: LocalWorktreeSnapshotMeta,
+): Effect.Effect<void> =>
+  Effect.promise(async () => {
+    const targetPath = NodePath.join(gitCommonDir, LOCAL_SNAPSHOT_META_FILENAME);
+    const existing = await NodeFs.readFile(targetPath, "utf8")
+      .then(parseLocalSnapshotMetaMap)
+      .catch(() => ({}) as Record<string, LocalWorktreeSnapshotMeta>);
+    existing[commitSha.toLowerCase()] = {
+      worktreePath: meta.worktreePath,
+      copyWorktreeInclude: meta.copyWorktreeInclude,
+    };
+    await writeLocalSnapshotMetaAtomically(gitCommonDir, existing);
+  });
+
+export const deleteLocalWorktreeSnapshotMeta = (
+  gitCommonDir: string,
+  commitSha: string,
+): Effect.Effect<void> =>
+  Effect.promise(async () => {
+    const targetPath = NodePath.join(gitCommonDir, LOCAL_SNAPSHOT_META_FILENAME);
+    const existing = await NodeFs.readFile(targetPath, "utf8")
+      .then(parseLocalSnapshotMetaMap)
+      .catch(() => null);
+    if (!existing || !(commitSha.toLowerCase() in existing)) {
+      return;
+    }
+    delete existing[commitSha.toLowerCase()];
+    await writeLocalSnapshotMetaAtomically(gitCommonDir, existing);
+  });

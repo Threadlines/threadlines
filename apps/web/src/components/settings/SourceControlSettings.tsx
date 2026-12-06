@@ -16,6 +16,8 @@ import {
   buildWorkBranchName,
   normalizeBranchPrefix,
   validateCustomGitBinaryPath,
+  validateWorktreesDirectory,
+  type WorktreesDirectoryPlatform,
 } from "@threadlines/shared/git";
 import { createModelSelection } from "@threadlines/shared/model";
 import {
@@ -44,15 +46,17 @@ import {
 } from "@threadlines/contracts/settings";
 
 import { placeIdFromArrivalHash } from "../../appPlaceLinks";
+import { usePrimaryEnvironmentDescriptor } from "../../environments/primary";
 import { usePrimaryEnvironmentId } from "../../environments/primary/context";
 import { updateSettingsAndPersist, useSettings, useUpdateSettings } from "../../hooks/useSettings";
+import { ensureLocalApi, readLocalApi } from "../../localApi";
 import {
   resolveAppModelSelectionState,
   resolveSourceControlWriterModelSelectionState,
 } from "../../modelSelection";
 import { canRunOnComputer } from "../../newThreadDefaults";
 import { deriveDisplayProviderInstanceEntries } from "../../providerInstances";
-import { useServerProviders } from "../../rpc/serverState";
+import { applySettingsUpdated, useServerProviders } from "../../rpc/serverState";
 import { cn } from "../../lib/utils";
 import {
   refreshSourceControlDiscovery,
@@ -979,6 +983,119 @@ export function WorktreeSubmodulesRow() {
   );
 }
 
+export function WorktreesDirectoryRow() {
+  const worktreesDirectory = useSettings((settings) => settings.worktreesDirectory);
+  const primaryEnvironment = usePrimaryEnvironmentDescriptor();
+  const [validationError, setValidationError] = useState<string | null>(null);
+  const [isSaving, setIsSaving] = useState(false);
+  const [isPickingFolder, setIsPickingFolder] = useState(false);
+
+  const platform: WorktreesDirectoryPlatform =
+    primaryEnvironment?.platform.os === "windows"
+      ? "windows"
+      : primaryEnvironment?.platform.os === "darwin" || primaryEnvironment?.platform.os === "linux"
+        ? "posix"
+        : "any";
+  const canPickFolder = typeof window !== "undefined" && window.desktopBridge !== undefined;
+
+  const commitPath = (next: string) => {
+    const trimmed = next.trim();
+    const invalidReason = validateWorktreesDirectory(trimmed, platform);
+    if (invalidReason !== null) {
+      setValidationError(invalidReason);
+      return;
+    }
+    if (trimmed === worktreesDirectory && validationError === null) return;
+    setValidationError(null);
+    setIsSaving(true);
+    // Persist before updating local store so a server-side path rejection never
+    // leaves the rejected value stuck in client settings.
+    void ensureLocalApi()
+      .server.updateSettings({ worktreesDirectory: trimmed })
+      .then((updated) => {
+        applySettingsUpdated(updated);
+        setValidationError(null);
+      })
+      .catch((error: unknown) => {
+        setValidationError(
+          error instanceof Error ? error.message : "Could not save worktrees directory.",
+        );
+      })
+      .finally(() => {
+        setIsSaving(false);
+      });
+  };
+
+  const handleBrowse = async () => {
+    if (!canPickFolder || isPickingFolder) {
+      return;
+    }
+    const api = readLocalApi();
+    if (!api) {
+      return;
+    }
+    setIsPickingFolder(true);
+    try {
+      const trimmed = worktreesDirectory.trim();
+      const picked = await api.dialogs.pickFolder(
+        trimmed.length > 0 ? { initialPath: trimmed } : undefined,
+      );
+      if (picked) {
+        commitPath(picked);
+      }
+    } catch {
+      // Ignore picker cancellations or errors.
+    } finally {
+      setIsPickingFolder(false);
+    }
+  };
+
+  return (
+    <SettingsRow
+      place="sourceControl.worktreesDirectory"
+      status={
+        validationError ? (
+          <span className="text-destructive-foreground">{validationError}</span>
+        ) : null
+      }
+      resetAction={
+        worktreesDirectory.length > 0 ? (
+          <SettingResetButton label="worktrees directory" onClick={() => commitPath("")} />
+        ) : null
+      }
+      control={
+        <div className="flex w-full items-center gap-2 sm:w-72">
+          <DraftInput
+            size="sm"
+            className="min-w-0 flex-1 font-mono text-xs"
+            value={worktreesDirectory}
+            placeholder={
+              platform === "windows" ? "~\\.threadlines\\worktrees" : "~/.threadlines/worktrees"
+            }
+            spellCheck={false}
+            aria-label="Worktrees directory"
+            disabled={isSaving}
+            onCommit={commitPath}
+          />
+          {canPickFolder ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={isPickingFolder || isSaving}
+              onClick={() => {
+                void handleBrowse();
+              }}
+            >
+              Browse
+            </Button>
+          ) : null}
+        </div>
+      }
+    />
+  );
+}
+
 function CommitsAndBranchesSection({ description }: { readonly description?: ReactNode }) {
   return (
     <SettingsSection place="sourceControl.commitsAndBranches" description={description}>
@@ -987,6 +1104,9 @@ function CommitsAndBranchesSection({ description }: { readonly description?: Rea
       <BranchPrefixRow />
       <AutoNameWorktreeBranchesRow />
       <WorktreeSubmodulesRow />
+      <ShownPlace place="sourceControl.worktreesDirectory">
+        <WorktreesDirectoryRow />
+      </ShownPlace>
     </SettingsSection>
   );
 }

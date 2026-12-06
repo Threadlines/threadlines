@@ -24,6 +24,14 @@ export interface CheckoutStatusLike {
   readonly pathMissing?: boolean | undefined;
 }
 
+export interface CheckoutRecoverySnapshotSummary {
+  readonly refName: string;
+  readonly changedFileCount: number;
+  readonly hasWorkingTreeChanges: boolean;
+  readonly hasStagedChanges: boolean;
+  readonly capturedAt: string;
+}
+
 export interface CheckoutRecoveryState {
   /** Absolute path of the folder that is gone. */
   readonly cwd: string;
@@ -41,6 +49,10 @@ export interface CheckoutRecoveryState {
    * only way forward is the project root.
    */
   readonly canRecreateWorktree: boolean;
+  /** Matching saved recovery snapshot for this missing worktree, if any. */
+  readonly matchingSnapshot: CheckoutRecoverySnapshotSummary | null;
+  /** True when a matching saved recovery snapshot can restore both the worktree and its edits. */
+  readonly canRestoreSnapshot: boolean;
 }
 
 /** Trailing folder name of a path, tolerating either separator. */
@@ -77,6 +89,14 @@ export function selectCheckoutRecovery(input: {
    * than offering one that would fail.
    */
   readonly branchExists?: boolean | undefined;
+  /** Matching recovery snapshot for this missing worktree, if found. */
+  readonly matchingSnapshot?: CheckoutRecoverySnapshotSummary | null | undefined;
+  /**
+   * True while the server is still checking for a saved recovery snapshot.
+   * Withholds plain "Recreate worktree" until the snapshot check settles so
+   * users are not steered into recreating an empty checkout over a snapshot.
+   */
+  readonly snapshotLookupPending?: boolean | undefined;
 }): CheckoutRecoveryState | null {
   const cwd = input.cwd?.trim();
   if (!cwd || input.status?.pathMissing !== true) {
@@ -88,6 +108,7 @@ export function selectCheckoutRecovery(input: {
   // to and nothing to recreate the worktree from; the problem is stated plainly
   // and both actions stay off.
   const hasSeparateProjectRoot = projectCwd !== null && !samePath(projectCwd, cwd);
+  const matchingSnapshot = hasSeparateProjectRoot ? (input.matchingSnapshot ?? null) : null;
 
   return {
     cwd,
@@ -95,7 +116,13 @@ export function selectCheckoutRecovery(input: {
     projectCwd,
     branch,
     canSwitchToProjectRoot: hasSeparateProjectRoot,
-    canRecreateWorktree: hasSeparateProjectRoot && branch !== null && input.branchExists === true,
+    canRecreateWorktree:
+      hasSeparateProjectRoot &&
+      branch !== null &&
+      input.branchExists === true &&
+      input.snapshotLookupPending !== true,
+    matchingSnapshot,
+    canRestoreSnapshot: hasSeparateProjectRoot && matchingSnapshot !== null,
   };
 }
 

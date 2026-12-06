@@ -13,6 +13,7 @@ import {
   type ScopedThreadRef,
   type VcsCommitDetailsResult,
   type VcsCommitGraphCommit,
+  type VcsHandoffDirection,
   type VcsRef,
   type VcsStashEntry,
   type VcsStatusResult,
@@ -41,6 +42,7 @@ import {
   ChevronDownIcon,
   ChevronRightIcon,
   ArchiveIcon,
+  ArrowRightLeftIcon,
   CheckIcon,
   CloudIcon,
   CloudUploadIcon,
@@ -146,6 +148,7 @@ import { buildThreadRouteParams } from "~/threadRoutes";
 import { resolvePathLinkTarget } from "~/terminal-links";
 import { getVcsRefBadge, type WorktreeCleanupRow } from "~/worktreeCleanup";
 import { BranchMenuCleanupItem, WorktreeCleanupDialogBody } from "./WorktreeCleanupDialog";
+import { WorktreeHandoffDialog } from "./WorktreeHandoffDialog";
 import {
   CreatePullRequestDialog,
   type CreatePullRequestSubmitPayload,
@@ -1518,6 +1521,13 @@ function SourceControlBranchMenu({
   // Held in the panel, not the menu: opening the dialog closes the menu, which
   // would unmount a dialog rendered inside it.
   const [cleanupOpen, setCleanupOpen] = useState(false);
+  const [handoffDirection, setHandoffDirection] = useState<VcsHandoffDirection | null>(null);
+  const supportsWorktreeHandoff = useConnectedComputerCapability(
+    target.environmentId,
+    "worktreeHandoff",
+  );
+  const isWorktreeCheckout = target.worktreePath !== null;
+  const changedFileCount = status?.workingTree.files.length ?? 0;
   const branchSearch = useInfiniteQuery(
     gitBranchSearchInfiniteQueryOptions({
       environmentId: target.environmentId,
@@ -1580,6 +1590,11 @@ function SourceControlBranchMenu({
     action: "merge",
     repositorySafetyReason,
   });
+  const handoffBusy =
+    isBusy ||
+    checkoutMutation.isPending ||
+    createBranchMutation.isPending ||
+    mergeMutation.isPending;
 
   // A thread this panel sends into a worktree made outside Threadlines is a
   // guest there (docs/design/worktree-pickup.md).
@@ -1916,12 +1931,51 @@ function SourceControlBranchMenu({
                 )}
               </MenuSubPopup>
             </MenuSub>
+            {supportsWorktreeHandoff ? (
+              isWorktreeCheckout ? (
+                <MenuItem
+                  disabled={
+                    handoffBusy || repositorySafetyReason !== null || !status?.hasWorkingTreeChanges
+                  }
+                  onClick={() => setHandoffDirection("worktree-to-local")}
+                >
+                  <ArrowRightLeftIcon className="size-3.5" />
+                  <span>Apply changes to local...</span>
+                </MenuItem>
+              ) : (
+                <MenuItem
+                  disabled={handoffBusy || repositorySafetyReason !== null}
+                  onClick={() => setHandoffDirection("local-to-worktree")}
+                >
+                  <ArrowRightLeftIcon className="size-3.5" />
+                  <span>Move to new worktree...</span>
+                </MenuItem>
+              )
+            ) : null}
             {menuOpen ? (
               <BranchMenuCleanupItem target={target} onOpen={() => setCleanupOpen(true)} />
             ) : null}
           </MenuPopup>
         </Menu>
       </div>
+
+      {handoffDirection !== null ? (
+        <WorktreeHandoffDialog
+          open={handoffDirection !== null}
+          onOpenChange={(open) => {
+            if (!open) {
+              setHandoffDirection(null);
+            }
+          }}
+          direction={handoffDirection}
+          target={target}
+          currentBranch={currentBranch}
+          changedFileCount={changedFileCount}
+          canSwitchThread={Boolean(activeThreadRef || onActiveBranchChange)}
+          onSwitchCheckout={applyCheckoutSwitch}
+          onCompleted={refreshPanel}
+        />
+      ) : null}
 
       <AlertDialog open={cleanupOpen} onOpenChange={setCleanupOpen}>
         <AlertDialogPopup className="max-w-lg">
@@ -2308,7 +2362,7 @@ export function SourceControlPanel({
     environmentId,
     threadId: activeThreadRef?.threadId ?? null,
     cwd,
-    projectCwd: reviewProject?.cwd ?? null,
+    projectCwd: target?.projectCwd ?? reviewProject?.cwd ?? null,
     branch: reviewThread?.branch ?? null,
     status,
   });
@@ -4784,6 +4838,17 @@ export function SourceControlPanel({
               {checkoutRecoveryView.recovery.cwd}
             </p>
             <div className="mt-3 flex flex-wrap items-center gap-2">
+              {checkoutRecoveryView.recovery.canRestoreSnapshot ? (
+                <Button
+                  type="button"
+                  variant="default"
+                  size="xs"
+                  disabled={checkoutRecoveryView.isBusy}
+                  onClick={checkoutRecoveryView.onRestoreSnapshot}
+                >
+                  Restore worktree & changes
+                </Button>
+              ) : null}
               {checkoutRecoveryView.recovery.canSwitchToProjectRoot ? (
                 <Button
                   type="button"
@@ -4795,7 +4860,8 @@ export function SourceControlPanel({
                   Switch to local checkout
                 </Button>
               ) : null}
-              {checkoutRecoveryView.recovery.canRecreateWorktree ? (
+              {!checkoutRecoveryView.recovery.canRestoreSnapshot &&
+              checkoutRecoveryView.recovery.canRecreateWorktree ? (
                 <Button
                   type="button"
                   variant="ghost"

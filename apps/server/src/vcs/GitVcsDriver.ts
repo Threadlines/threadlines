@@ -56,6 +56,13 @@ import {
   type VcsPullInput,
   type VcsPullResult,
   type VcsRemoveWorktreeInput,
+  type VcsListWorktreeSnapshotsInput,
+  type VcsListWorktreeSnapshotsResult,
+  type VcsRestoreWorktreeSnapshotInput,
+  type VcsRestoreWorktreeSnapshotResult,
+  type VcsDeleteWorktreeSnapshotInput,
+  type VcsHandoffCheckoutInput,
+  type VcsHandoffCheckoutResult,
   type VcsStatusInput,
   type VcsStatusResult,
 } from "@threadlines/contracts";
@@ -448,6 +455,18 @@ export interface GitVcsDriverShape {
     input: GitSetBranchUpstreamInput,
   ) => Effect.Effect<void, GitCommandError>;
   readonly removeWorktree: (input: VcsRemoveWorktreeInput) => Effect.Effect<void, GitCommandError>;
+  readonly listWorktreeSnapshots: (
+    input: VcsListWorktreeSnapshotsInput,
+  ) => Effect.Effect<VcsListWorktreeSnapshotsResult, GitCommandError>;
+  readonly restoreWorktreeSnapshot: (
+    input: VcsRestoreWorktreeSnapshotInput,
+  ) => Effect.Effect<VcsRestoreWorktreeSnapshotResult, GitCommandError>;
+  readonly deleteWorktreeSnapshot: (
+    input: VcsDeleteWorktreeSnapshotInput,
+  ) => Effect.Effect<void, GitCommandError>;
+  readonly handoffCheckout: (
+    input: VcsHandoffCheckoutInput,
+  ) => Effect.Effect<VcsHandoffCheckoutResult, GitCommandError>;
   readonly renameBranch: (
     input: GitRenameBranchInput,
   ) => Effect.Effect<GitRenameBranchResult, GitCommandError>;

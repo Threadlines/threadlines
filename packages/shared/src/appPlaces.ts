@@ -2070,6 +2070,16 @@ const ROWS = [
       options: WORKTREE_SUBMODULES_LABELS,
     },
   },
+  {
+    id: "sourceControl.worktreesDirectory",
+    kind: "row",
+    parent: "sourceControl.commitsAndBranches",
+    title: "Worktrees directory",
+    about:
+      "Folder where Threadlines creates new worktrees. Leave blank to use the default ~/.threadlines/worktrees folder.",
+    keywords: ["worktree", "directory", "folder", "path", "location"],
+    widensAgents: true,
+  },
   // Source Control › Reviews and pull requests
   {
     id: "sourceControl.reviewModel",

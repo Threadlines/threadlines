@@ -31,6 +31,7 @@ import {
   resolveNewWorktreeBaseBranch,
   sanitizeBranchFragment,
   validateCustomGitBinaryPath,
+  validateWorktreesDirectory,
   WORKTREE_BRANCH_PREFIX,
   worktreeFolderNameForBranch,
 } from "./git.ts";
@@ -721,6 +722,33 @@ describe("normalizeBranchPrefix and resolveAutoFeatureBranchName", () => {
     expect(validateCustomGitBinaryPath("../git")).not.toBeNull();
     expect(validateCustomGitBinaryPath("git-wrapper")).not.toBeNull();
     expect(validateCustomGitBinaryPath("C:git.exe")).not.toBeNull();
+  });
+
+  it("validates custom worktreesDirectory paths per target platform", () => {
+    expect(validateWorktreesDirectory("", "posix")).toBeNull();
+    expect(validateWorktreesDirectory("~/worktrees", "posix")).toBeNull();
+    expect(validateWorktreesDirectory("/Users/will/worktrees", "posix")).toBeNull();
+    expect(validateWorktreesDirectory("C:\\worktrees\\threadlines", "windows")).toBeNull();
+    expect(validateWorktreesDirectory("\\\\server\\share\\worktrees", "windows")).toBeNull();
+    expect(validateWorktreesDirectory("~\\worktrees", "windows")).toBeNull();
+    expect(validateWorktreesDirectory("~/worktrees", "windows")).toBeNull();
+
+    // Platform mismatches must fail so Windows paths aren't resolved relative on POSIX.
+    expect(validateWorktreesDirectory("C:\\worktrees", "posix")).not.toBeNull();
+    expect(validateWorktreesDirectory("~\\worktrees", "posix")).not.toBeNull();
+    expect(validateWorktreesDirectory("/Users/will/worktrees", "windows")).not.toBeNull();
+
+    // Unsafe roots, traversal, .git segments, bare ~, and relative paths are rejected.
+    expect(validateWorktreesDirectory("~", "posix")).not.toBeNull();
+    expect(validateWorktreesDirectory("~/", "posix")).not.toBeNull();
+    expect(validateWorktreesDirectory("~other/worktrees", "posix")).not.toBeNull();
+    expect(validateWorktreesDirectory("/", "posix")).not.toBeNull();
+    expect(validateWorktreesDirectory("C:\\", "windows")).not.toBeNull();
+    expect(validateWorktreesDirectory("\\\\server\\share", "windows")).not.toBeNull();
+    expect(validateWorktreesDirectory("./worktrees", "posix")).not.toBeNull();
+    expect(validateWorktreesDirectory("/Users/will/../worktrees", "posix")).not.toBeNull();
+    expect(validateWorktreesDirectory("/Users/will/repo/.git/worktrees", "posix")).not.toBeNull();
+    expect(validateWorktreesDirectory("/Users/will/worktrees\0bad", "posix")).not.toBeNull();
   });
 });
 

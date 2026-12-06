@@ -30,7 +30,30 @@ describe("selectCheckoutRecovery", () => {
       branch: "feature/x",
       canSwitchToProjectRoot: true,
       canRecreateWorktree: true,
+      matchingSnapshot: null,
+      canRestoreSnapshot: false,
     });
+  });
+
+  it("offers snapshot restoration even when the original branch was deleted", () => {
+    const snapshot = {
+      refName: "refs/threadlines/worktree-snapshots/feature-x/20261206120000-abc",
+      changedFileCount: 3,
+      hasWorkingTreeChanges: true,
+      hasStagedChanges: false,
+      capturedAt: "2026-12-06T12:00:00.000Z",
+    };
+    const recovery = selectCheckoutRecovery({
+      cwd: WORKTREE,
+      projectCwd: PROJECT,
+      branch: "feature/x",
+      status: missingStatus,
+      branchExists: false,
+      matchingSnapshot: snapshot,
+    });
+    expect(recovery?.canRecreateWorktree).toBe(false);
+    expect(recovery?.canRestoreSnapshot).toBe(true);
+    expect(recovery?.matchingSnapshot).toEqual(snapshot);
   });
 
   it("withholds recreate when the branch is gone from the repository", () => {
@@ -90,6 +113,19 @@ describe("selectCheckoutRecovery", () => {
       branchExists: true,
     });
     expect(recovery?.canSwitchToProjectRoot).toBe(false);
+    expect(recovery?.canRecreateWorktree).toBe(false);
+  });
+
+  it("withholds recreate while snapshot lookup is still pending", () => {
+    const recovery = selectCheckoutRecovery({
+      cwd: WORKTREE,
+      projectCwd: PROJECT,
+      branch: "feature/wip",
+      status: missingStatus,
+      branchExists: true,
+      snapshotLookupPending: true,
+    });
+    expect(recovery?.canSwitchToProjectRoot).toBe(true);
     expect(recovery?.canRecreateWorktree).toBe(false);
   });
 });

@@ -9,7 +9,7 @@ import * as Exit from "effect/Exit";
 import * as Cause from "effect/Cause";
 import type { WorktreeUsageThread } from "@threadlines/shared/worktreeUsage";
 
-import { ensureWorktreeRemovable } from "./WorktreeRemovalGuard.ts";
+import { ensureCheckoutHandoffSafe, ensureWorktreeRemovable } from "./WorktreeRemovalGuard.ts";
 
 /** A failure the code under test only passes along. */
 class TestFailure extends Data.TaggedError("TestFailure")<{ readonly message: string }> {}
@@ -84,6 +84,69 @@ describe("ensureWorktreeRemovable", () => {
         worktreePath: WORKTREE,
         readThreads: Effect.fail(new TestFailure({ message: "projection unavailable" })),
       });
+    }),
+  );
+});
+
+describe("ensureCheckoutHandoffSafe", () => {
+  it.effect(
+    "blocks handoff when an active turn runs in the protected checkout or a subdirectory",
+    () =>
+      Effect.gen(function* () {
+        const exit = yield* ensureCheckoutHandoffSafe({
+          protectedPaths: ["/repo"],
+          readThreads: Effect.succeed([
+            thread({
+              id: "thread-sub",
+              title: "Subdir turn",
+              worktreePath: null,
+              effectiveCwd: "/repo/apps/web",
+              session: { status: "running", checkoutCwd: "/repo/apps/web" },
+            }),
+          ]),
+        }).pipe(Effect.exit);
+
+        assert.isTrue(Exit.isFailure(exit));
+        const error = Exit.isFailure(exit) ? Cause.squash(exit.cause) : null;
+        assert.strictEqual((error as { _tag?: string })?._tag, "VcsWorktreeInUseError");
+        assert.include(String((error as { message?: string })?.message), "Subdir turn");
+      }),
+  );
+
+  it.effect("allows handoff when threads are idle or running in a different nested worktree", () =>
+    Effect.gen(function* () {
+      yield* ensureCheckoutHandoffSafe({
+        protectedPaths: ["/repo"],
+        readThreads: Effect.succeed([
+          thread({
+            id: "thread-ready",
+            title: "Idle local",
+            worktreePath: null,
+            effectiveCwd: "/repo",
+            session: { status: "ready", checkoutCwd: "/repo" },
+          }),
+          thread({
+            id: "thread-nested-wt",
+            title: "Nested worktree",
+            worktreePath: "/repo/.worktrees/other",
+            effectiveCwd: "/repo/.worktrees/other",
+            session: { status: "running", checkoutCwd: "/repo/.worktrees/other" },
+          }),
+        ]),
+      });
+    }),
+  );
+
+  it.effect("fails closed when threads cannot be read", () =>
+    Effect.gen(function* () {
+      const exit = yield* ensureCheckoutHandoffSafe({
+        protectedPaths: ["/repo"],
+        readThreads: Effect.fail(new TestFailure({ message: "read model unavailable" })),
+      }).pipe(Effect.exit);
+
+      assert.isTrue(Exit.isFailure(exit));
+      const error = Exit.isFailure(exit) ? Cause.squash(exit.cause) : null;
+      assert.strictEqual((error as { _tag?: string })?._tag, "VcsWorktreeInUseError");
     }),
   );
 });

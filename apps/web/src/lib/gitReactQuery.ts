@@ -64,6 +64,8 @@ export const gitQueryKeys = {
     ["git", "stashes", environmentId ?? null, cwd] as const,
   worktrees: (environmentId: EnvironmentId | null, cwd: string | null) =>
     ["git", "worktrees", environmentId ?? null, cwd] as const,
+  worktreeSnapshots: (environmentId: EnvironmentId | null, cwd: string | null) =>
+    ["git", "worktree-snapshots", environmentId ?? null, cwd] as const,
   worktreesMadeElsewhere: (
     environmentId: EnvironmentId | null,
     cwd: string | null,
@@ -130,6 +132,12 @@ export const gitMutationKeys = {
   /** Keyed to the computer only: the worktree each call removes is in its input's `path`. */
   removeWorktree: (environmentId: EnvironmentId | null) =>
     ["git", "mutation", "remove-worktree", environmentId ?? null] as const,
+  restoreWorktreeSnapshot: (environmentId: EnvironmentId | null) =>
+    ["git", "mutation", "restore-worktree-snapshot", environmentId ?? null] as const,
+  deleteWorktreeSnapshot: (environmentId: EnvironmentId | null) =>
+    ["git", "mutation", "delete-worktree-snapshot", environmentId ?? null] as const,
+  handoffCheckout: (environmentId: EnvironmentId | null, cwd: string | null) =>
+    ["git", "mutation", "handoff-checkout", environmentId ?? null, cwd] as const,
   /** Keyed to the computer only: each clone's folder is in its input's `destinationPath`. */
   cloneRepository: (environmentId: EnvironmentId | null) =>
     ["git", "mutation", "clone-repository", environmentId ?? null] as const,
@@ -143,6 +151,7 @@ export const gitMutationKeys = {
 const CHECKOUT_INPUT_FIELDS: ReadonlyMap<string, "path" | "destinationPath"> = new Map([
   ["create-worktree", "path"],
   ["remove-worktree", "path"],
+  ["restore-worktree-snapshot", "path"],
   ["clone-repository", "destinationPath"],
 ]);
 
@@ -153,7 +162,10 @@ const CHECKOUT_READING_GIT_MUTATIONS: ReadonlySet<string> = new Set([
 ]);
 
 /** A string field of a mutation's input, when it has one. */
-function inputPath(variables: unknown, field: "cwd" | "path" | "destinationPath"): string | null {
+function inputPath(
+  variables: unknown,
+  field: "cwd" | "projectCwd" | "path" | "destinationPath",
+): string | null {
   if (typeof variables !== "object" || variables === null || !(field in variables)) {
     return null;
   }
@@ -162,25 +174,37 @@ function inputPath(variables: unknown, field: "cwd" | "path" | "destinationPath"
 }
 
 /**
- * The checkout a git mutation changes, or null. Adding or removing a worktree
- * changes the worktree at its input's `path`, and a clone the folder at its
- * `destinationPath` (`CHECKOUT_INPUT_FIELDS`). Any other mutation keyed to a
- * checkout (`["git", "mutation", kind, environmentId, cwd]`) changes the
- * checkout its input names in `cwd`, when it names one (a branch switch can
+ * The checkouts a git mutation changes. Adding or removing a worktree changes
+ * the worktree at its input's `path`, a clone the folder at its
+ * `destinationPath` (`CHECKOUT_INPUT_FIELDS`), and a checkout handoff touches
+ * both the source `cwd` and the project root `projectCwd`. Any other mutation
+ * keyed to a checkout (`["git", "mutation", kind, environmentId, cwd]`) changes
+ * the checkout its input names in `cwd`, when it names one (a branch switch can
  * land in another checkout than the picker's), else the one in its key.
  */
-function changedCheckoutOf(mutation: Mutation<unknown, Error, unknown, unknown>): string | null {
+function changedCheckoutsOf(
+  mutation: Mutation<unknown, Error, unknown, unknown>,
+): ReadonlyArray<string> {
   const key = mutation.options.mutationKey;
   const variables = mutation.state.variables;
-  const inputField = typeof key?.[2] === "string" ? CHECKOUT_INPUT_FIELDS.get(key[2]) : undefined;
+  const kind = typeof key?.[2] === "string" ? key[2] : undefined;
+  if (kind === "handoff-checkout") {
+    const keyCwd = key && key.length >= 5 && typeof key[4] === "string" ? key[4] : null;
+    const sourceCwd = inputPath(variables, "cwd") ?? keyCwd;
+    const projectCwd = inputPath(variables, "projectCwd");
+    return [sourceCwd, projectCwd].filter((value): value is string => value !== null);
+  }
+  const inputField = kind !== undefined ? CHECKOUT_INPUT_FIELDS.get(kind) : undefined;
   if (inputField !== undefined) {
-    return inputPath(variables, inputField);
+    const target = inputPath(variables, inputField);
+    return target !== null ? [target] : [];
   }
   if (key === undefined || key.length < 5) {
-    return null;
+    return [];
   }
   const keyCwd = key[4];
-  return inputPath(variables, "cwd") ?? (typeof keyCwd === "string" ? keyCwd : null);
+  const resolved = inputPath(variables, "cwd") ?? (typeof keyCwd === "string" ? keyCwd : null);
+  return resolved !== null ? [resolved] : [];
 }
 
 /**
@@ -207,7 +231,7 @@ export function checkoutChangingGitMutationFilters(
         typeof key[2] === "string" &&
         !CHECKOUT_READING_GIT_MUTATIONS.has(key[2]) &&
         key[3] === (environmentId ?? null) &&
-        isSameCheckout(changedCheckoutOf(mutation), cwd)
+        changedCheckoutsOf(mutation).some((changed) => isSameCheckout(changed, cwd))
       );
     },
   };
@@ -1168,6 +1192,79 @@ export function gitRemoveWorktreeMutationOptions(input: { environmentId: Environ
         throw new Error("Worktree removal is unavailable.");
       }
       return ensureEnvironmentApi(input.environmentId).vcs.removeWorktree(args);
+    },
+  });
+}
+
+export function vcsListWorktreeSnapshotsQueryOptions(input: {
+  environmentId: EnvironmentId | null;
+  cwd: string | null;
+  enabled?: boolean;
+}) {
+  return queryOptions({
+    queryKey: gitQueryKeys.worktreeSnapshots(input.environmentId, input.cwd),
+    queryFn: async () => {
+      if (!input.cwd || !input.environmentId) {
+        throw new Error("Worktree recovery snapshots are unavailable.");
+      }
+      return ensureEnvironmentApi(input.environmentId).vcs.listWorktreeSnapshots({
+        cwd: input.cwd,
+      });
+    },
+    enabled: input.environmentId !== null && input.cwd !== null && (input.enabled ?? true),
+    staleTime: 5_000,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+  });
+}
+
+export function vcsRestoreWorktreeSnapshotMutationOptions(input: {
+  environmentId: EnvironmentId | null;
+}) {
+  return mutationOptions({
+    mutationKey: gitMutationKeys.restoreWorktreeSnapshot(input.environmentId),
+    mutationFn: (
+      args: Parameters<
+        ReturnType<typeof ensureEnvironmentApi>["vcs"]["restoreWorktreeSnapshot"]
+      >[0],
+    ) => {
+      if (!input.environmentId) {
+        throw new Error("Worktree recovery is unavailable.");
+      }
+      return ensureEnvironmentApi(input.environmentId).vcs.restoreWorktreeSnapshot(args);
+    },
+  });
+}
+
+export function vcsDeleteWorktreeSnapshotMutationOptions(input: {
+  environmentId: EnvironmentId | null;
+}) {
+  return mutationOptions({
+    mutationKey: gitMutationKeys.deleteWorktreeSnapshot(input.environmentId),
+    mutationFn: (
+      args: Parameters<ReturnType<typeof ensureEnvironmentApi>["vcs"]["deleteWorktreeSnapshot"]>[0],
+    ) => {
+      if (!input.environmentId) {
+        throw new Error("Worktree recovery is unavailable.");
+      }
+      return ensureEnvironmentApi(input.environmentId).vcs.deleteWorktreeSnapshot(args);
+    },
+  });
+}
+
+export function vcsHandoffCheckoutMutationOptions(input: {
+  environmentId: EnvironmentId | null;
+  cwd: string | null;
+}) {
+  return mutationOptions({
+    mutationKey: gitMutationKeys.handoffCheckout(input.environmentId, input.cwd),
+    mutationFn: (
+      args: Parameters<ReturnType<typeof ensureEnvironmentApi>["vcs"]["handoffCheckout"]>[0],
+    ) => {
+      if (!input.environmentId) {
+        throw new Error("Checkout handoff is unavailable.");
+      }
+      return ensureEnvironmentApi(input.environmentId).vcs.handoffCheckout(args);
     },
   });
 }

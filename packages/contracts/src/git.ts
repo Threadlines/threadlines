@@ -585,8 +585,90 @@ export const VcsRemoveWorktreeInput = Schema.Struct({
    * user ticked while it showed the lock.
    */
   unlock: Schema.optional(Schema.Boolean),
+  /**
+   * Whether to save a recovery snapshot ref before removing a dirty or
+   * detached-HEAD worktree. Defaults to true; internal rollback paths pass
+   * false so aborted creations do not leave recovery snapshots behind.
+   */
+  saveSnapshot: Schema.optional(Schema.Boolean),
 });
 export type VcsRemoveWorktreeInput = typeof VcsRemoveWorktreeInput.Type;
+
+export const VcsWorktreeSnapshot = Schema.Struct({
+  id: TrimmedNonEmptyStringSchema,
+  refName: TrimmedNonEmptyStringSchema,
+  commitSha: VcsCommitSha,
+  worktreePath: TrimmedNonEmptyStringSchema,
+  branch: Schema.NullOr(TrimmedNonEmptyStringSchema),
+  headSha: Schema.NullOr(VcsCommitSha),
+  hasWorkingTreeChanges: Schema.Boolean,
+  hasStagedChanges: Schema.Boolean,
+  changedFileCount: NonNegativeInt,
+  capturedAt: TrimmedNonEmptyStringSchema,
+  copyWorktreeInclude: Schema.Boolean,
+});
+export type VcsWorktreeSnapshot = typeof VcsWorktreeSnapshot.Type;
+
+export const VcsListWorktreeSnapshotsInput = Schema.Struct({
+  cwd: TrimmedNonEmptyStringSchema,
+});
+export type VcsListWorktreeSnapshotsInput = typeof VcsListWorktreeSnapshotsInput.Type;
+
+export const VcsListWorktreeSnapshotsResult = Schema.Struct({
+  snapshots: Schema.Array(VcsWorktreeSnapshot),
+});
+export type VcsListWorktreeSnapshotsResult = typeof VcsListWorktreeSnapshotsResult.Type;
+
+export const VcsRestoreWorktreeSnapshotInput = Schema.Struct({
+  cwd: TrimmedNonEmptyStringSchema,
+  refName: TrimmedNonEmptyStringSchema,
+  path: Schema.optional(Schema.NullOr(TrimmedNonEmptyStringSchema)),
+  branch: Schema.optional(Schema.NullOr(TrimmedNonEmptyStringSchema)),
+  /** Delete the recovery snapshot ref after a verified restore. Defaults to true. */
+  deleteSnapshot: Schema.optional(Schema.Boolean),
+});
+export type VcsRestoreWorktreeSnapshotInput = typeof VcsRestoreWorktreeSnapshotInput.Type;
+
+export const VcsRestoreWorktreeSnapshotResult = Schema.Struct({
+  worktree: Schema.Struct({
+    path: TrimmedNonEmptyStringSchema,
+    refName: TrimmedNonEmptyStringSchema,
+  }),
+  restoredChanges: Schema.Boolean,
+  snapshotDeleted: Schema.Boolean,
+  warnings: Schema.optional(Schema.Array(TrimmedNonEmptyStringSchema)),
+});
+export type VcsRestoreWorktreeSnapshotResult = typeof VcsRestoreWorktreeSnapshotResult.Type;
+
+export const VcsDeleteWorktreeSnapshotInput = Schema.Struct({
+  cwd: TrimmedNonEmptyStringSchema,
+  refName: TrimmedNonEmptyStringSchema,
+});
+export type VcsDeleteWorktreeSnapshotInput = typeof VcsDeleteWorktreeSnapshotInput.Type;
+
+export const VcsHandoffDirection = Schema.Literals(["local-to-worktree", "worktree-to-local"]);
+export type VcsHandoffDirection = typeof VcsHandoffDirection.Type;
+
+export const VcsHandoffMode = Schema.Literals(["copy", "move"]);
+export type VcsHandoffMode = typeof VcsHandoffMode.Type;
+
+export const VcsHandoffCheckoutInput = Schema.Struct({
+  cwd: TrimmedNonEmptyStringSchema,
+  projectCwd: TrimmedNonEmptyStringSchema,
+  direction: VcsHandoffDirection,
+  mode: VcsHandoffMode,
+  branchName: Schema.optional(Schema.NullOr(TrimmedNonEmptyStringSchema)),
+});
+export type VcsHandoffCheckoutInput = typeof VcsHandoffCheckoutInput.Type;
+
+export const VcsHandoffCheckoutResult = Schema.Struct({
+  targetPath: TrimmedNonEmptyStringSchema,
+  targetBranch: Schema.NullOr(TrimmedNonEmptyStringSchema),
+  transferredFileCount: NonNegativeInt,
+  snapshotRef: Schema.NullOr(TrimmedNonEmptyStringSchema),
+  warnings: Schema.optional(Schema.Array(TrimmedNonEmptyStringSchema)),
+});
+export type VcsHandoffCheckoutResult = typeof VcsHandoffCheckoutResult.Type;
 
 export const VcsCreateRefInput = Schema.Struct({
   cwd: TrimmedNonEmptyStringSchema,

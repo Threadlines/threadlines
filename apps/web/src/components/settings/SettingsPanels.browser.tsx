@@ -6295,6 +6295,22 @@ describe("SourceControlSettingsPanel discovery states", () => {
     await vi.waitFor(() => {
       expect(updateSettings).toHaveBeenCalledWith({ gitFetchPrune: false });
     });
+
+    // Worktrees directory validates invalid paths inline and saves valid custom paths.
+    const worktreesInput = page.getByRole("textbox", { name: "Worktrees directory" });
+    await expect.element(worktreesInput).toBeVisible();
+    await userEvent.fill(worktreesInput, "./relative-worktrees");
+    await userEvent.keyboard("{Enter}");
+    await expect.element(page.getByText(/must be an absolute path/i)).toBeVisible();
+    expect(updateSettings).not.toHaveBeenCalledWith({
+      worktreesDirectory: "./relative-worktrees",
+    });
+
+    await userEvent.fill(worktreesInput, "~/my-worktrees");
+    await userEvent.keyboard("{Enter}");
+    await vi.waitFor(() => {
+      expect(updateSettings).toHaveBeenCalledWith({ worktreesDirectory: "~/my-worktrees" });
+    });
   });
 });
 

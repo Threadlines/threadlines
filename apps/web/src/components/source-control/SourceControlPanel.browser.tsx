@@ -32,7 +32,7 @@ import {
 } from "@tanstack/react-router";
 import { flushSync } from "react-dom";
 import { type ReactNode, useEffect, useState } from "react";
-import { page } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { render } from "vitest-browser-react";
 
@@ -43,7 +43,10 @@ import {
 import { __resetLocalApiForTests } from "../../localApi";
 import { AppAtomRegistryProvider, resetAppAtomRegistryForTests } from "../../rpc/atomRegistry";
 import { resetServerStateForTests, setServerConfigSnapshot } from "../../rpc/serverState";
-import { writePrimaryEnvironmentDescriptor } from "../../environments/primary/context";
+import {
+  resetPrimaryEnvironmentDescriptorForTests,
+  writePrimaryEnvironmentDescriptor,
+} from "../../environments/primary/context";
 import { showOnScreenKeyboard } from "../../hooks/useOnScreenKeyboardInset.browser-harness";
 import { CHAT_HEADER_BOTTOM_CSS_VAR } from "../../rightPanelLayout";
 import { useStore } from "../../store";
@@ -2510,6 +2513,291 @@ describe("SourceControlPanel changes", () => {
       await expect.element(page.getByRole("button", { name: "Close" })).toBeVisible();
     } finally {
       await mounted.cleanup();
+    }
+  });
+
+  it("keeps recovery snapshots reachable after removing the last worktree and supports restore and discard", async () => {
+    writePrimaryEnvironmentDescriptor({
+      environmentId: ENVIRONMENT_ID,
+      label: "Primary",
+      platform: { os: "darwin", arch: "arm64" },
+      serverVersion: "0.0.0",
+      capabilities: {
+        repositoryIdentity: true,
+        worktreePickup: true,
+        worktreeRecoverySnapshots: true,
+      },
+    });
+    const snapRef = "refs/threadlines/worktree-snapshots/feat-wip/20261206120000-abc123";
+    const discardSnapRef = "refs/threadlines/worktree-snapshots/feat-old/20261206110000-def456";
+    let snapshots = [
+      {
+        id: "abc123",
+        refName: snapRef,
+        commitSha: "1111111111111111111111111111111111111111",
+        worktreePath: "/Users/will/.threadlines/worktrees/repo/feat-wip",
+        branch: "feat/wip",
+        headSha: "2222222222222222222222222222222222222222",
+        hasWorkingTreeChanges: true,
+        hasStagedChanges: false,
+        changedFileCount: 3,
+        capturedAt: "2026-12-06T12:00:00.000Z",
+        copyWorktreeInclude: true,
+      },
+      {
+        id: "def456",
+        refName: discardSnapRef,
+        commitSha: "3333333333333333333333333333333333333333",
+        worktreePath: "/Users/will/.threadlines/worktrees/repo/feat-old",
+        branch: "feat/old",
+        headSha: "4444444444444444444444444444444444444444",
+        hasWorkingTreeChanges: true,
+        hasStagedChanges: false,
+        changedFileCount: 1,
+        capturedAt: "2026-12-06T11:00:00.000Z",
+        copyWorktreeInclude: false,
+      },
+    ];
+    const listWorktrees = vi.fn(async () => ({
+      worktrees: [makeWorktreeStatus({ path: CWD, refName: "main", isRoot: true })],
+    }));
+    const listWorktreeSnapshots = vi.fn(async () => ({ snapshots: [...snapshots] }));
+    const restoreWorktreeSnapshot = vi.fn(async (input: { cwd: string; refName: string }) => {
+      snapshots = snapshots.filter((entry) => entry.refName !== input.refName);
+      return {
+        worktree: {
+          path: "/Users/will/.threadlines/worktrees/repo/feat-wip",
+          refName: "feat/wip",
+        },
+        restoredChanges: true,
+        snapshotDeleted: true,
+      };
+    });
+    const deleteWorktreeSnapshot = vi.fn(async (input: { cwd: string; refName: string }) => {
+      snapshots = snapshots.filter((entry) => entry.refName !== input.refName);
+    });
+    const mounted = await renderPanel({
+      environmentApi: makeEnvironmentApi({
+        vcs: {
+          listWorktrees,
+          listWorktreeSnapshots,
+          restoreWorktreeSnapshot,
+          deleteWorktreeSnapshot,
+        } as unknown as Partial<EnvironmentApi["vcs"]>,
+      }),
+    });
+
+    try {
+      await page.getByRole("button", { name: "Branch: main" }).click();
+      const cleanupItem = page.getByRole("menuitem", { name: /Clean up worktrees/ });
+      await expect.element(cleanupItem).toBeVisible();
+      await expect.element(cleanupItem).not.toBeDisabled();
+      await expect.element(cleanupItem).toMatchTextContent("2 saved");
+      await cleanupItem.click();
+
+      await expect.element(page.getByText("Saved recovery snapshots")).toBeVisible();
+      await expect.element(page.getByText("feat/wip")).toBeVisible();
+      await expect.element(page.getByText("feat/old")).toBeVisible();
+
+      // Discarding a snapshot requires a second confirmation click.
+      await page.getByRole("button", { name: "Discard snapshot for feat-old" }).click();
+      expect(deleteWorktreeSnapshot).not.toHaveBeenCalled();
+      const confirmDiscard = page.getByRole("button", {
+        name: "Confirm discard snapshot for feat-old",
+      });
+      await expect.element(confirmDiscard).toBeVisible();
+      await confirmDiscard.click();
+      await vi.waitFor(() => {
+        expect(deleteWorktreeSnapshot).toHaveBeenCalledWith({
+          cwd: CWD,
+          refName: discardSnapRef,
+        });
+      });
+
+      await page.getByRole("button", { name: "Restore" }).click();
+      await vi.waitFor(() => {
+        expect(restoreWorktreeSnapshot).toHaveBeenCalledWith({
+          cwd: CWD,
+          refName: snapRef,
+        });
+      });
+    } finally {
+      await mounted.cleanup();
+      resetPrimaryEnvironmentDescriptorForTests();
+    }
+  });
+
+  it("offers Move to new worktree on local and Apply changes to local in a worktree", async () => {
+    writePrimaryEnvironmentDescriptor({
+      environmentId: ENVIRONMENT_ID,
+      label: "Primary",
+      platform: { os: "darwin", arch: "arm64" },
+      serverVersion: "0.0.0",
+      capabilities: {
+        repositoryIdentity: true,
+        worktreeHandoff: true,
+      },
+    });
+    const handoffCheckout = vi.fn(async () => ({
+      targetPath: "/Users/will/.threadlines/worktrees/repo/feat-handoff",
+      targetBranch: "feat/handoff",
+      transferredFileCount: 2,
+      snapshotRef: "refs/threadlines/worktree-snapshots/main/20261206120000-xyz",
+    }));
+    const onActiveBranchChange = vi.fn();
+    const mountedLocal = await renderPanel({
+      status: makeStatus({
+        refName: "main",
+        hasWorkingTreeChanges: true,
+        workingTree: {
+          files: [
+            { path: "a.ts", insertions: 2, deletions: 0 },
+            { path: "b.ts", insertions: 1, deletions: 1 },
+          ],
+          insertions: 3,
+          deletions: 1,
+        },
+      }),
+      onActiveBranchChange,
+      environmentApi: makeEnvironmentApi({
+        vcs: { handoffCheckout } as unknown as Partial<EnvironmentApi["vcs"]>,
+      }),
+    });
+
+    try {
+      await page.getByRole("button", { name: "Branch: main" }).click();
+      await page.getByRole("menuitem", { name: "Move to new worktree..." }).click();
+      await expect
+        .element(page.getByRole("heading", { name: "Move to new worktree" }))
+        .toBeVisible();
+      await userEvent.fill(page.getByLabelText("Branch name (optional)"), "feat/handoff");
+      await page.getByRole("button", { name: "Move to worktree" }).click();
+
+      await vi.waitFor(() => {
+        expect(handoffCheckout).toHaveBeenCalledWith({
+          cwd: CWD,
+          projectCwd: CWD,
+          direction: "local-to-worktree",
+          mode: "move",
+          branchName: "feat/handoff",
+        });
+      });
+      expect(onActiveBranchChange).toHaveBeenCalledWith(
+        "feat/handoff",
+        "/Users/will/.threadlines/worktrees/repo/feat-handoff",
+      );
+    } finally {
+      await mountedLocal.cleanup();
+    }
+
+    const worktreePath = "/Users/will/.threadlines/worktrees/repo/feat-handoff";
+    const handoffToLocal = vi.fn(async () => ({
+      targetPath: CWD,
+      targetBranch: "main",
+      transferredFileCount: 1,
+      snapshotRef: null,
+    }));
+    const mountedWorktree = await renderPanel({
+      target: { ...TARGET, cwd: worktreePath, worktreePath },
+      status: makeStatus({
+        refName: "feat/handoff",
+        hasWorkingTreeChanges: true,
+        workingTree: {
+          files: [{ path: "a.ts", insertions: 2, deletions: 0 }],
+          insertions: 2,
+          deletions: 0,
+        },
+      }),
+      environmentApi: makeEnvironmentApi({
+        vcs: { handoffCheckout: handoffToLocal } as unknown as Partial<EnvironmentApi["vcs"]>,
+      }),
+    });
+
+    try {
+      await page.getByRole("button", { name: "Branch: feat/handoff" }).click();
+      await page.getByRole("menuitem", { name: "Apply changes to local..." }).click();
+      await expect
+        .element(page.getByRole("heading", { name: "Apply changes to local" }))
+        .toBeVisible();
+      await page.getByRole("button", { name: "Copy to local" }).click();
+
+      await vi.waitFor(() => {
+        expect(handoffToLocal).toHaveBeenCalledWith({
+          cwd: worktreePath,
+          projectCwd: CWD,
+          direction: "worktree-to-local",
+          mode: "copy",
+        });
+      });
+    } finally {
+      await mountedWorktree.cleanup();
+      resetPrimaryEnvironmentDescriptorForTests();
+    }
+  });
+
+  it("offers Restore worktree & changes when a thread's missing folder has a saved snapshot", async () => {
+    writePrimaryEnvironmentDescriptor({
+      environmentId: ENVIRONMENT_ID,
+      label: "Primary",
+      platform: { os: "darwin", arch: "arm64" },
+      serverVersion: "0.0.0",
+      capabilities: {
+        repositoryIdentity: true,
+        worktreeRecoverySnapshots: true,
+      },
+    });
+    const missingPath = "/Users/will/.threadlines/worktrees/repo/feat-lost";
+    const snapRef = "refs/threadlines/worktree-snapshots/feat-lost/20261206120000-def456";
+    const listWorktreeSnapshots = vi.fn(async () => ({
+      snapshots: [
+        {
+          id: "def456",
+          refName: snapRef,
+          commitSha: "3333333333333333333333333333333333333333",
+          worktreePath: missingPath,
+          branch: "feat/lost",
+          headSha: "4444444444444444444444444444444444444444",
+          hasWorkingTreeChanges: true,
+          hasStagedChanges: false,
+          changedFileCount: 2,
+          capturedAt: "2026-12-06T12:00:00.000Z",
+          copyWorktreeInclude: true,
+        },
+      ],
+    }));
+    const restoreWorktreeSnapshot = vi.fn(async () => ({
+      worktree: { path: missingPath, refName: "feat/lost" },
+      restoredChanges: true,
+      snapshotDeleted: true,
+    }));
+    const mounted = await renderPanel({
+      target: { ...TARGET, cwd: missingPath, worktreePath: missingPath },
+      status: {
+        ...makeStatus({ isRepo: false, refName: null }),
+        pathMissing: true,
+      },
+      environmentApi: makeEnvironmentApi({
+        vcs: {
+          listWorktreeSnapshots,
+          restoreWorktreeSnapshot,
+        } as unknown as Partial<EnvironmentApi["vcs"]>,
+      }),
+    });
+
+    try {
+      const restoreButton = page.getByRole("button", { name: "Restore worktree & changes" });
+      await expect.element(restoreButton).toBeVisible();
+      await restoreButton.click();
+      await vi.waitFor(() => {
+        expect(restoreWorktreeSnapshot).toHaveBeenCalledWith({
+          cwd: CWD,
+          refName: snapRef,
+          path: missingPath,
+        });
+      });
+    } finally {
+      await mounted.cleanup();
+      resetPrimaryEnvironmentDescriptorForTests();
     }
   });
 });

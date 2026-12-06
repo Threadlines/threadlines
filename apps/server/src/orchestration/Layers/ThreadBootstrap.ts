@@ -51,10 +51,12 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import { ServerConfig } from "../../config.ts";
+import { ServerSettingsService } from "../../serverSettings.ts";
 import { GitWorkflowService } from "../../git/GitWorkflowService.ts";
 import { ProjectSetupScriptRunner } from "../../project/Services/ProjectSetupScriptRunner.ts";
 import { GIT_ADDING_LOCK_REASON } from "../../vcs/GitVcsDriver.ts";
 import { VcsStatusBroadcaster } from "../../vcs/VcsStatusBroadcaster.ts";
+import { resolveActiveWorktreesDir } from "../../vcs/worktreeRoots.ts";
 import {
   childRequestCommandId,
   childWorktreeBranch,
@@ -220,6 +222,18 @@ interface PlacedWorktree {
 
 const make = Effect.gen(function* () {
   const { worktreesDir } = yield* ServerConfig;
+  const serverSettings = yield* Effect.serviceOption(ServerSettingsService);
+  const readActiveWorktreesDir = () =>
+    Option.match(serverSettings, {
+      onNone: () => Effect.succeed(worktreesDir),
+      onSome: (service) =>
+        service.readStored.pipe(
+          Effect.map((settings) =>
+            resolveActiveWorktreesDir(worktreesDir, settings.worktreesDirectory),
+          ),
+          Effect.catch(() => Effect.succeed(worktreesDir)),
+        ),
+    });
   const orchestrationEngine = yield* OrchestrationEngineService;
   const projectionSnapshotQuery = yield* ProjectionSnapshotQuery;
   const gitWorkflow = yield* GitWorkflowService;
@@ -281,17 +295,24 @@ const make = Effect.gen(function* () {
             reason: existing.lockReason,
           });
         }
-        yield* gitWorkflow.removeWorktree({ cwd, path: existing.path, force: true, unlock: true });
+        yield* gitWorkflow.removeWorktree({
+          cwd,
+          path: existing.path,
+          force: true,
+          unlock: true,
+          saveSnapshot: false,
+        });
       }
       const refs = yield* gitWorkflow.listRefs({ cwd, query: worktree.branch, refresh: true });
       const branchExists = refs.refs.some(
         (ref) => ref.name === worktree.branch && ref.isRemote !== true,
       );
+      const activeWorktreesDir = yield* readActiveWorktreesDir();
       const created = branchExists
         ? yield* gitWorkflow.createWorktree({
             cwd,
             refName: worktree.branch,
-            path: `${join(worktreesDir, basename(cwd), worktreeFolderNameForBranch(worktree.branch))}-${crypto.randomUUID().slice(0, 4)}`,
+            path: `${join(activeWorktreesDir, basename(cwd), worktreeFolderNameForBranch(worktree.branch))}-${crypto.randomUUID().slice(0, 4)}`,
           })
         : yield* gitWorkflow.createWorktree({
             cwd,
@@ -353,7 +374,12 @@ const make = Effect.gen(function* () {
       if (!placed.madeWorktree) {
         return;
       }
-      yield* gitWorkflow.removeWorktree({ cwd: projectCwd, path: placed.path, force: false });
+      yield* gitWorkflow.removeWorktree({
+        cwd: projectCwd,
+        path: placed.path,
+        force: false,
+        saveSnapshot: false,
+      });
       if (placed.madeBranch) {
         yield* gitWorkflow.deleteBranch({ cwd: projectCwd, branchName: placed.branch });
       }
