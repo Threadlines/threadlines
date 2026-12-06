@@ -1,8 +1,10 @@
-import type { Device, MacArch } from "./platform";
+import { compareVersions } from "./changelog";
+import type { CpuArch, Device } from "./platform";
 
 const REPO = "Threadlines/threadlines";
 
 const LATEST_URL = `https://api.github.com/repos/${REPO}/releases/latest`;
+const RELEASE_DOWNLOAD_BASE = `https://github.com/${REPO}/releases/download`;
 const CACHE_KEY = "threadlines-latest-stable-release-v3";
 
 export interface ReleaseAsset {
@@ -34,11 +36,20 @@ async function fetchJson(url: string): Promise<unknown> {
   return response.json();
 }
 
-export async function fetchLatestRelease(): Promise<Release> {
+function bareVersion(tagOrVersion: string): string {
+  return tagOrVersion.replace(/^v/i, "");
+}
+
+export function isReleaseAtLeast(tagOrVersion: string, minVersion: string | undefined): boolean {
+  if (!minVersion) return true;
+  return compareVersions(bareVersion(tagOrVersion), bareVersion(minVersion)) >= 0;
+}
+
+export async function fetchLatestRelease(minVersion?: string): Promise<Release> {
   const cached = sessionStorage.getItem(CACHE_KEY);
   if (cached) {
     const parsed: unknown = JSON.parse(cached);
-    if (isRelease(parsed)) return parsed;
+    if (isRelease(parsed) && isReleaseAtLeast(parsed.tag_name, minVersion)) return parsed;
   }
 
   const data = await fetchJson(LATEST_URL);
@@ -55,6 +66,39 @@ export interface InstallerSet {
   winX64?: ReleaseAsset;
   winArm?: ReleaseAsset;
   linuxX64?: ReleaseAsset;
+}
+
+export type InstallerSlot = keyof InstallerSet;
+
+/**
+ * Direct installer links for a published stable version, matching docs/release.md.
+ * Renders real links in initial HTML before the browser fetches live sizes from GitHub.
+ */
+export function stableInstallers(version: string): InstallerSet {
+  const tag = version.startsWith("v") ? version : `v${version}`;
+  const bare = tag.slice(1);
+  const asset = (name: string): ReleaseAsset => ({
+    name,
+    browser_download_url: `${RELEASE_DOWNLOAD_BASE}/${tag}/${name}`,
+    size: 0,
+  });
+  return {
+    macArm: asset(`Threadlines-${bare}-mac-arm64.dmg`),
+    macX64: asset(`Threadlines-${bare}-mac-x64.dmg`),
+    winX64: asset(`Threadlines-${bare}-win-x64.exe`),
+    linuxX64: asset(`Threadlines-${bare}-linux-x86_64.AppImage`),
+  };
+}
+
+export function installerSlotFor(
+  installers: InstallerSet,
+  asset: ReleaseAsset | undefined,
+): InstallerSlot | undefined {
+  if (!asset) return undefined;
+  for (const slot of ["macArm", "macX64", "winX64", "winArm", "linuxX64"] as const) {
+    if (installers[slot] === asset) return slot;
+  }
+  return undefined;
 }
 
 export function classifyAssets(assets: ReadonlyArray<ReleaseAsset>): InstallerSet {
@@ -74,25 +118,25 @@ export function classifyAssets(assets: ReadonlyArray<ReleaseAsset>): InstallerSe
   return set;
 }
 
+export function hasAnyInstaller(installers: InstallerSet): boolean {
+  return Object.values(installers).some(Boolean);
+}
+
 // The installer a visitor can be handed without asking. Undefined when they
-// have to choose (a Mac whose chip the browser won't reveal) or can't install
-// here at all (phones, tablets, anything unrecognized).
+// have to choose (a Mac or Linux machine whose chip the browser won't reveal),
+// when their CPU isn't packaged (ARM Linux), or when they can't install here.
 export function pickInstaller(
   installers: InstallerSet,
   device: Device,
-  macArch: MacArch | undefined,
+  arch: CpuArch | undefined,
 ): ReleaseAsset | undefined {
   switch (device) {
     case "windows":
       return installers.winX64 ?? installers.winArm;
     case "linux":
-      return installers.linuxX64;
+      return arch === "x64" ? installers.linuxX64 : undefined;
     case "mac":
-      return macArch === "arm64"
-        ? installers.macArm
-        : macArch === "x64"
-          ? installers.macX64
-          : undefined;
+      return arch === "arm64" ? installers.macArm : arch === "x64" ? installers.macX64 : undefined;
     default:
       return undefined;
   }

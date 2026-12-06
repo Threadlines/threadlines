@@ -1,13 +1,16 @@
 ---
-import { getPublishedChangelog } from "../lib/publishedChangelog";
+import { getPublishedChangelog, getPublishedReleaseVersion } from "../lib/publishedChangelog";
 
 import KitFrame from "../components/kit/KitFrame.astro";
 import Layout from "../layouts/Layout.astro";
 import { AGENTS, isInStableRelease } from "../lib/agents";
 import { latestStableVersion } from "../lib/changelog";
+import { stableInstallers } from "../lib/releases";
 
 // The setup screenshot comes from the next release; name the agents that aren't in this download yet.
 const stableVersion = latestStableVersion(await getPublishedChangelog());
+const publishedVersion = await getPublishedReleaseVersion();
+const buildInstallers = stableInstallers(publishedVersion);
 const upcomingAgents = AGENTS.filter((agent) => !isInStableRelease(agent, stableVersion));
 const upcomingVersions = [...new Set(upcomingAgents.map((agent) => agent.since))];
 const upcomingNote =
@@ -23,12 +26,12 @@ const upcomingNote =
 >
   <KitFrame line="ink" region={false} as="section">
     <!-- The trunk runs from the title into the first download button shown (data-k-end). -->
-    <div class="dl-inner" data-k-region="ink">
+    <div class="dl-inner" data-k-region="ink" data-stable-version={publishedVersion}>
       <h1 class="k-h1 k-rise dl-title" data-k-node data-k-start>Download Threadlines</h1>
-      <p class="k-lede dl-sub" id="dl-version">Fetching the latest release…</p>
+      <p class="k-lede dl-sub" id="dl-version">Latest release: v{publishedVersion}</p>
 
       <div class="dl-primary-wrap">
-        <a class="btn dl-primary" id="dl-primary" href="#" data-k-end hidden>
+        <a class="btn dl-primary" id="dl-primary" data-k-end hidden>
           <span class="dl-ico" id="dl-ico-mac"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12.152 6.896c-.948 0-2.415-1.078-3.96-1.04-2.04.027-3.91 1.183-4.961 3.014-2.117 3.675-.546 9.103 1.519 12.09 1.013 1.454 2.208 3.09 3.792 3.039 1.52-.065 2.09-.987 3.935-.987 1.831 0 2.35.987 3.96.948 1.637-.026 2.676-1.48 3.676-2.948 1.156-1.688 1.636-3.325 1.662-3.415-.039-.013-3.182-1.221-3.22-4.857-.026-3.04 2.48-4.494 2.597-4.559-1.429-2.09-3.623-2.324-4.39-2.376-2-.156-3.675 1.09-4.61 1.09zM15.53 3.83c.843-1.012 1.4-2.427 1.245-3.83-1.207.052-2.662.805-3.532 1.818-.78.896-1.454 2.338-1.273 3.714 1.338.104 2.715-.688 3.559-1.701"/></svg></span>
           <span class="dl-ico" id="dl-ico-win" hidden><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M3 3h8.5v8.5H3zM12.5 3H21v8.5h-8.5zM3 12.5h8.5V21H3zM12.5 12.5H21V21h-8.5z"/></svg></span>
           <span class="dl-ico" id="dl-ico-linux" hidden><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M4 3h16a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm2.94 4.3 4 3.06a.9.9 0 0 1 0 1.43l-4 3.06a.9.9 0 1 1-1.1-1.43L9 11.07 5.84 8.73A.9.9 0 1 1 6.94 7.3ZM12.5 14.4h4.7a.9.9 0 1 1 0 1.8h-4.7a.9.9 0 1 1 0-1.8Z"/></svg></span>
@@ -40,36 +43,39 @@ const upcomingNote =
           Not sure which one? Open the Apple menu, then About This Mac. "Chip" means Apple
           Silicon. "Processor" means Intel.
         </p>
+        <p class="dl-hint" id="dl-linux-hint" hidden>
+          Linux builds are currently x64 (x86_64) AppImage only. ARM Linux isn't packaged yet.
+        </p>
         <p class="dl-hint" id="dl-mobile-hint" hidden>
           <button class="dl-link" id="dl-show-installers" type="button">Show the installers anyway</button>
         </p>
       </div>
 
-      <div class="dl-list" id="dl-list" hidden>
+      <div class="dl-list" id="dl-list">
         <div class="dl-row" data-slot="macArm">
           <span class="dl-row-name"><span class="dl-row-ico"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12.152 6.896c-.948 0-2.415-1.078-3.96-1.04-2.04.027-3.91 1.183-4.961 3.014-2.117 3.675-.546 9.103 1.519 12.09 1.013 1.454 2.208 3.09 3.792 3.039 1.52-.065 2.09-.987 3.935-.987 1.831 0 2.35.987 3.96.948 1.637-.026 2.676-1.48 3.676-2.948 1.156-1.688 1.636-3.325 1.662-3.415-.039-.013-3.182-1.221-3.22-4.857-.026-3.04 2.48-4.494 2.597-4.559-1.429-2.09-3.623-2.324-4.39-2.376-2-.156-3.675 1.09-4.61 1.09zM15.53 3.83c.843-1.012 1.4-2.427 1.245-3.83-1.207.052-2.662.805-3.532 1.818-.78.896-1.454 2.338-1.273 3.714 1.338.104 2.715-.688 3.559-1.701"/></svg></span>macOS · Apple Silicon</span>
           <span class="dl-row-size"></span>
-          <a class="dl-link" href="#">Download .dmg</a>
+          <a class="dl-link" href={buildInstallers.macArm!.browser_download_url}>Download .dmg</a>
         </div>
         <div class="dl-row" data-slot="macX64">
           <span class="dl-row-name"><span class="dl-row-ico"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12.152 6.896c-.948 0-2.415-1.078-3.96-1.04-2.04.027-3.91 1.183-4.961 3.014-2.117 3.675-.546 9.103 1.519 12.09 1.013 1.454 2.208 3.09 3.792 3.039 1.52-.065 2.09-.987 3.935-.987 1.831 0 2.35.987 3.96.948 1.637-.026 2.676-1.48 3.676-2.948 1.156-1.688 1.636-3.325 1.662-3.415-.039-.013-3.182-1.221-3.22-4.857-.026-3.04 2.48-4.494 2.597-4.559-1.429-2.09-3.623-2.324-4.39-2.376-2-.156-3.675 1.09-4.61 1.09zM15.53 3.83c.843-1.012 1.4-2.427 1.245-3.83-1.207.052-2.662.805-3.532 1.818-.78.896-1.454 2.338-1.273 3.714 1.338.104 2.715-.688 3.559-1.701"/></svg></span>macOS · Intel</span>
           <span class="dl-row-size"></span>
-          <a class="dl-link" href="#">Download .dmg</a>
+          <a class="dl-link" href={buildInstallers.macX64!.browser_download_url}>Download .dmg</a>
         </div>
         <div class="dl-row" data-slot="winX64">
           <span class="dl-row-name"><span class="dl-row-ico"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M3 3h8.5v8.5H3zM12.5 3H21v8.5h-8.5zM3 12.5h8.5V21H3zM12.5 12.5H21V21h-8.5z"/></svg></span>Windows · x64</span>
           <span class="dl-row-size"></span>
-          <a class="dl-link" href="#">Download .exe</a>
+          <a class="dl-link" href={buildInstallers.winX64!.browser_download_url}>Download .exe</a>
         </div>
-        <div class="dl-row" data-slot="winArm">
+        <div class="dl-row" data-slot="winArm" hidden>
           <span class="dl-row-name"><span class="dl-row-ico"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M3 3h8.5v8.5H3zM12.5 3H21v8.5h-8.5zM3 12.5h8.5V21H3zM12.5 12.5H21V21h-8.5z"/></svg></span>Windows · ARM64</span>
           <span class="dl-row-size"></span>
-          <a class="dl-link" href="#">Download .exe</a>
+          <a class="dl-link">Download .exe</a>
         </div>
         <div class="dl-row" data-slot="linuxX64">
-          <span class="dl-row-name"><span class="dl-row-ico"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M4 3h16a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm2.94 4.3 4 3.06a.9.9 0 0 1 0 1.43l-4 3.06a.9.9 0 1 1-1.1-1.43L9 11.07 5.84 8.73A.9.9 0 1 1 6.94 7.3ZM12.5 14.4h4.7a.9.9 0 1 1 0 1.8h-4.7a.9.9 0 1 1 0-1.8Z"/></svg></span>Linux · x64</span>
+          <span class="dl-row-name"><span class="dl-row-ico"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M4 3h16a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm2.94 4.3 4 3.06a.9.9 0 0 1 0 1.43l-4 3.06a.9.9 0 1 1-1.1-1.43L9 11.07 5.84 8.73A.9.9 0 1 1 6.94 7.3ZM12.5 14.4h4.7a.9.9 0 1 1 0 1.8h-4.7a.9.9 0 1 1 0-1.8Z"/></svg></span>Linux · x64 AppImage</span>
           <span class="dl-row-size"></span>
-          <a class="dl-link" href="#">Download .AppImage</a>
+          <a class="dl-link" href={buildInstallers.linuxX64!.browser_download_url}>Download .AppImage</a>
         </div>
       </div>
 
@@ -105,7 +111,7 @@ const upcomingNote =
       </noscript>
 
       <p class="k-small dl-note">
-        Signed and notarized for macOS 13 or later · Signed for Windows · AppImage for Linux · All releases and checksums on&nbsp;<a
+        Signed and notarized for macOS 13 or later · Signed for Windows · x64 AppImage for Linux · All releases and checksums on&nbsp;<a
           class="dl-link"
           href="https://github.com/Threadlines/threadlines/releases/latest"
           target="_blank"
@@ -134,30 +140,53 @@ const upcomingNote =
 </Layout>
 
 <script>
-  import { detectDevice, detectMacArch, isTouchOnly } from "../lib/platform";
+  import { trackInstallerDownload } from "../lib/analytics";
+  import { detectDevice, detectLinuxArch, detectMacArch, isTouchOnly, type CpuArch } from "../lib/platform";
   import {
     classifyAssets,
     fetchLatestRelease,
     formatAssetSize,
+    hasAnyInstaller,
+    installerSlotFor,
+    isReleaseAtLeast,
     pickInstaller,
+    stableInstallers,
+    type InstallerSet,
+    type InstallerSlot,
   } from "../lib/releases";
   import { absoluteSiteUrl } from "../lib/site";
 
   const versionEl = document.getElementById("dl-version")!;
+  const inner = versionEl.closest<HTMLElement>(".dl-inner")!;
   const primary = document.getElementById("dl-primary") as HTMLAnchorElement;
   const primaryLabel = document.getElementById("dl-primary-label")!;
   const primarySize = document.getElementById("dl-primary-size")!;
   const macHint = document.getElementById("dl-mac-hint")!;
+  const linuxHint = document.getElementById("dl-linux-hint")!;
   const list = document.getElementById("dl-list")!;
   const fallback = document.getElementById("dl-fallback")!;
 
   const device = detectDevice(navigator, isTouchOnly(window));
   const isMobile = device === "mobile";
+  const stableVersion = inner.dataset.stableVersion;
+  let primarySlot: InstallerSlot | undefined;
+
+  primary.addEventListener("click", () => {
+    if (primarySlot) trackInstallerDownload(primarySlot, location.pathname, "primary");
+  });
+  for (const row of list.querySelectorAll<HTMLElement>(".dl-row")) {
+    const slot = row.dataset.slot as InstallerSlot | undefined;
+    const link = row.querySelector<HTMLAnchorElement>("a");
+    if (slot && link) {
+      link.addEventListener("click", () => {
+        trackInstallerDownload(slot, location.pathname, "list");
+      });
+    }
+  }
 
   if (isMobile) {
     // A phone or tablet can't install Threadlines: offer the link to pass along,
     // and keep the installers one tap away in case the detection is wrong.
-    const page = versionEl.closest(".dl-inner")!;
     const share = document.getElementById("dl-share") as HTMLButtonElement;
     const mobileHint = document.getElementById("dl-mobile-hint")!;
     const url = absoluteSiteUrl("/download");
@@ -167,7 +196,7 @@ const upcomingNote =
     // Absent outside secure contexts and in some in-app browsers.
     const canCopy = "clipboard" in navigator;
 
-    page.classList.add("dl-hold-installers");
+    inner.classList.add("dl-hold-installers");
     mobileHint.hidden = false;
     if (canShare || canCopy) {
       versionEl.textContent = `${about} ${openIt}, or send yourself the link.`;
@@ -197,39 +226,36 @@ const upcomingNote =
       }
     });
     document.getElementById("dl-show-installers")!.addEventListener("click", () => {
-      page.classList.remove("dl-hold-installers");
+      inner.classList.remove("dl-hold-installers");
       mobileHint.hidden = true;
     });
   }
 
-  try {
-    const [release, macArch] = await Promise.all([
-      fetchLatestRelease(),
-      device === "mac" ? detectMacArch(navigator) : undefined,
-    ]);
-    const installers = classifyAssets(release.assets);
-
-    if (!isMobile) versionEl.textContent = `Latest release: ${release.tag_name}`;
+  function applyInstallers(installers: InstallerSet, arch: CpuArch | undefined): boolean {
+    if (!hasAnyInstaller(installers)) return false;
 
     const rows = list.querySelectorAll<HTMLElement>(".dl-row");
-    let anyRow = false;
     for (const row of rows) {
-      const asset = installers[row.dataset.slot as keyof typeof installers];
+      const asset = installers[row.dataset.slot as InstallerSlot];
       if (!asset) {
         row.hidden = true;
         continue;
       }
-      anyRow = true;
+      row.hidden = false;
       row.querySelector(".dl-row-size")!.textContent = formatAssetSize(asset.size);
       row.querySelector("a")!.href = asset.browser_download_url;
     }
-    list.hidden = !anyRow;
+    list.hidden = false;
 
     // A Mac whose browser won't name its chip gets the common one, labelled, with a hint.
-    const chipUnknown = device === "mac" && macArch === undefined;
+    // Linux only assigns the x64 AppImage primary button when x64 is confirmed.
+    const chipUnknown = device === "mac" && arch === undefined;
+    const showLinuxHint = device === "linux" && arch !== "x64";
     const primaryAsset =
-      pickInstaller(installers, device, macArch) ??
+      pickInstaller(installers, device, arch) ??
       (chipUnknown ? (installers.macArm ?? installers.macX64) : undefined);
+    primarySlot = installerSlotFor(installers, primaryAsset);
+
     if (primaryAsset) {
       primary.href = primaryAsset.browser_download_url;
       document.getElementById("dl-ico-mac")!.hidden = device !== "mac";
@@ -239,22 +265,56 @@ const upcomingNote =
         device === "windows"
           ? "Download for Windows"
           : device === "linux"
-            ? "Download for Linux"
+            ? "Download for Linux (x64 AppImage)"
             : primaryAsset === installers.macArm
               ? "Download for macOS (Apple Silicon)"
               : "Download for macOS (Intel)";
       primarySize.textContent = formatAssetSize(primaryAsset.size);
       primary.hidden = false;
       macHint.hidden = !chipUnknown;
+      linuxHint.hidden = true;
+    } else {
+      primary.hidden = true;
+      macHint.hidden = true;
+      linuxHint.textContent =
+        arch === "arm64"
+          ? "Linux builds are currently x64 (x86_64) AppImage only. ARM Linux isn't packaged yet."
+          : "Linux builds are currently x64 (x86_64) AppImage only. Pick the Linux installer below if you're on x64.";
+      linuxHint.hidden = !showLinuxHint;
     }
 
-    if (!anyRow) throw new Error("No installers in release");
+    fallback.hidden = true;
+    return true;
+  }
+
+  const archPromise =
+    device === "mac"
+      ? detectMacArch(navigator)
+      : device === "linux"
+        ? detectLinuxArch(navigator)
+        : Promise.resolve(undefined);
+
+  const arch = await archPromise;
+  const hasBuildInstallers = stableVersion
+    ? applyInstallers(stableInstallers(stableVersion), arch)
+    : false;
+
+  try {
+    const release = await fetchLatestRelease(stableVersion);
+    if (isReleaseAtLeast(release.tag_name, stableVersion)) {
+      const installers = classifyAssets(release.assets);
+      if (!applyInstallers(installers, arch)) throw new Error("No installers in release");
+      if (!isMobile) versionEl.textContent = `Latest release: ${release.tag_name}`;
+    }
   } catch {
-    if (!isMobile) versionEl.textContent = "Free and open source · macOS, Windows, and Linux";
-    primary.hidden = true;
-    macHint.hidden = true;
-    list.hidden = true;
-    fallback.hidden = false;
+    if (!hasBuildInstallers) {
+      if (!isMobile) versionEl.textContent = "Free and open source · macOS, Windows, and Linux";
+      primary.hidden = true;
+      macHint.hidden = true;
+      linuxHint.hidden = true;
+      list.hidden = true;
+      fallback.hidden = false;
+    }
   }
 </script>
 
