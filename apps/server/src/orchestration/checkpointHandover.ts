@@ -18,10 +18,12 @@
  * In memory: captures and provider turns do not outlive the process, so a
  * turn this process never saw has nothing in flight and is closed at once.
  */
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 import * as Semaphore from "effect/Semaphore";
 
@@ -46,14 +48,20 @@ export interface LatestPreTurnCapture {
   consumedByTurnId: string | null;
 }
 
+export type PreTurnClaimOutcome = "succeeded" | "failed" | "interrupted";
+
 export type PreTurnClaimHandle =
   | {
       readonly claimed: true;
       readonly isInvalidated: () => boolean;
+      /** Marks this claim's capture as failed so waiting or duplicate callers do not retry it. */
+      readonly markFailed: () => void;
     }
   | {
       readonly claimed: false;
-      readonly waitForInFlight: Effect.Effect<void>;
+      readonly waitForInFlight: Effect.Effect<PreTurnClaimOutcome>;
+      /** Marks this request key as failed after a fallback recapture fails so duplicate callers do not retry it. */
+      readonly markFailed: () => void;
     };
 
 export interface PreTurnCaptureGate {
@@ -63,8 +71,9 @@ export interface PreTurnCaptureGate {
 }
 
 interface InFlightPreTurnClaim {
-  readonly done: Deferred.Deferred<void>;
+  readonly done: Deferred.Deferred<PreTurnClaimOutcome>;
   invalidated: boolean;
+  failed: boolean;
 }
 
 interface ThreadGate {
@@ -73,6 +82,8 @@ interface ThreadGate {
   latestPreTurn: LatestPreTurnCapture | null;
   /** Active single-flight pre-turn captures keyed by requestKey. */
   readonly inFlightPreTurn: Map<string, InFlightPreTurnClaim>;
+  /** Request keys whose pre-turn capture already failed, so duplicate events do not retry. */
+  readonly failedPreTurn: Set<string>;
   /** Turns owing their final capture, each with what finishing it resolves. */
   readonly pending: Map<string, Deferred.Deferred<void>>;
   /** Turns whose final capture is done, so a late registration owes nothing. */
@@ -93,6 +104,7 @@ const getOrCreateGate = (threadId: string): ThreadGate => {
     preTurnLock: Semaphore.makeUnsafe(1),
     latestPreTurn: null,
     inFlightPreTurn: new Map(),
+    failedPreTurn: new Set(),
     pending: new Map(),
     finished: new Set(),
     closed: new Set(),
@@ -202,11 +214,23 @@ export const checkpointHandover = {
     Effect.acquireUseRelease(
       Effect.sync(() => {
         const gate = getOrCreateGate(threadId);
+        const markWaiterFailed = () => {
+          gate.failedPreTurn.add(requestKey);
+          remember(gate.failedPreTurn);
+        };
         const existingInFlight = gate.inFlightPreTurn.get(requestKey);
         if (existingInFlight !== undefined) {
           return {
             claimed: false as const,
             waitForInFlight: Deferred.await(existingInFlight.done),
+            markFailed: markWaiterFailed,
+          };
+        }
+        if (gate.failedPreTurn.has(requestKey)) {
+          return {
+            claimed: false as const,
+            waitForInFlight: Effect.succeed<PreTurnClaimOutcome>("failed"),
+            markFailed: markWaiterFailed,
           };
         }
         if (
@@ -216,12 +240,14 @@ export const checkpointHandover = {
         ) {
           return {
             claimed: false as const,
-            waitForInFlight: Effect.void,
+            waitForInFlight: Effect.succeed<PreTurnClaimOutcome>("succeeded"),
+            markFailed: markWaiterFailed,
           };
         }
         const entry: InFlightPreTurnClaim = {
-          done: Deferred.makeUnsafe<void>(),
+          done: Deferred.makeUnsafe<PreTurnClaimOutcome>(),
           invalidated: false,
+          failed: false,
         };
         gate.inFlightPreTurn.set(requestKey, entry);
         return {
@@ -229,21 +255,43 @@ export const checkpointHandover = {
           gate,
           entry,
           isInvalidated: () => entry.invalidated,
+          markFailed: () => {
+            entry.failed = true;
+          },
         };
       }),
       (acquired) =>
         run(
           acquired.claimed
-            ? { claimed: true, isInvalidated: acquired.isInvalidated }
-            : { claimed: false, waitForInFlight: acquired.waitForInFlight },
+            ? {
+                claimed: true,
+                isInvalidated: acquired.isInvalidated,
+                markFailed: acquired.markFailed,
+              }
+            : {
+                claimed: false,
+                waitForInFlight: acquired.waitForInFlight,
+                markFailed: acquired.markFailed,
+              },
         ),
-      (acquired) =>
+      (acquired, exit) =>
         acquired.claimed
           ? Effect.suspend(() => {
               if (acquired.gate.inFlightPreTurn.get(requestKey) === acquired.entry) {
                 acquired.gate.inFlightPreTurn.delete(requestKey);
               }
-              return Deferred.succeed(acquired.entry.done, undefined).pipe(Effect.asVoid);
+              const outcome: PreTurnClaimOutcome = acquired.entry.failed
+                ? "failed"
+                : Exit.isFailure(exit)
+                  ? Cause.hasInterruptsOnly(exit.cause)
+                    ? "interrupted"
+                    : "failed"
+                  : "succeeded";
+              if (outcome === "failed") {
+                acquired.gate.failedPreTurn.add(requestKey);
+                remember(acquired.gate.failedPreTurn);
+              }
+              return Deferred.succeed(acquired.entry.done, outcome).pipe(Effect.asVoid);
             })
           : Effect.void,
     ),

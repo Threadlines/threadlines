@@ -368,6 +368,7 @@ describe("CursorSdkAdapter, Auth, and TextGeneration", () => {
             threadId,
             cwd: repoDir,
             runtimeMode: "auto",
+            roomTools: true,
             modelSelection: {
               instanceId,
               model: "gpt-5.4",
@@ -375,6 +376,8 @@ describe("CursorSdkAdapter, Auth, and TextGeneration", () => {
             },
           });
           expect(session.resumeFailed).toBeUndefined();
+          expect(session.roomTools).toBe(true);
+          expect(fallbackSession.roomTools).toBeUndefined();
 
           // Send turn and await completion
           yield* adapter.sendTurn({
