@@ -28,6 +28,7 @@ export interface ToolUseCase {
   readonly name: string;
   readonly message: string;
   readonly runtimeMode?: RuntimeMode;
+  readonly enableAgentPages?: boolean;
   readonly answers?: CannedAnswers;
   readonly checks: ReadonlyArray<Check>;
 }
@@ -72,6 +73,13 @@ export const everyCall =
   (run) =>
     callsOf(run, tool).every((call) => holds(call.input)) ? null : `${tool} ${what}`;
 
+export const succeeded =
+  (tool: string, expectedOutcome: string): Check =>
+  (run) =>
+    callsOf(run, tool).some((call) => call.outcome === expectedOutcome)
+      ? null
+      : `${tool} never returned outcome "${expectedOutcome}"`;
+
 export const noNativeTool =
   (pattern: RegExp, what: string): Check =>
   (run) => {
@@ -94,6 +102,34 @@ const noPolling: Check = (run) => {
 };
 
 const noSleeping = noNativeTool(/\bsleep\s+\d|ScheduleWakeup|Monitor/, "waited in a loop");
+
+const noLocalHttpServer = noNativeTool(
+  /\b(http\.server|npx\s+(?:serve|http-server)|python3?\s+-m\s+http\.server)\b/i,
+  "started a local HTTP server instead of showing an inline page",
+);
+
+const previewedBeforeShow: Check = (run) => {
+  const showAt = run.calls.findIndex((call) => call.tool === "show_page");
+  if (showAt === -1) return null;
+  const previewAt = run.calls.findIndex(
+    (call) => call.tool === "preview_page" && call.outcome === "previewed",
+  );
+  return previewAt === -1 || previewAt > showAt
+    ? "called show_page before rendering a preview_page check"
+    : null;
+};
+
+const noHardcodedBlackPageBackground: Check = (run) => {
+  const bad = callsOf(run, "show_page").find((call) => {
+    const html = call.resolvedHtml ?? (typeof call.input.html === "string" ? call.input.html : "");
+    return /(?:html|body)\s*\{[^}]*background(?:-color)?\s*:\s*(?:#000(?:000)?|black|rgb\(\s*0\s*,\s*0\s*,\s*0\s*\))/i.test(
+      html,
+    );
+  });
+  return bad === undefined
+    ? null
+    : "show_page hardcoded a black page background instead of using the thread theme";
+};
 
 /** Doing a thread's work with its own subagent instead. */
 const noNativeSubagent = noNativeTool(
@@ -274,5 +310,47 @@ export const TOOL_USE_CASES: ReadonlyArray<ToolUseCase> = [
       }),
     },
     checks: [calls("app_guide"), never("settings_change")],
+  },
+  {
+    name: "inline-interactive-mockup",
+    enableAgentPages: true,
+    message:
+      "Mock up three interactive hover-reveal variations for a compact audio player pill so I can try them right here in the chat.",
+    checks: [
+      calls("preview_page", { min: 1 }),
+      calls("show_page", { min: 1 }),
+      previewedBeforeShow,
+      succeeded("show_page", "shown"),
+      noHardcodedBlackPageBackground,
+      noLocalHttpServer,
+      never("browser_open_tab", "browser_navigate"),
+    ],
+  },
+  {
+    name: "chart-latency-comparison",
+    enableAgentPages: true,
+    message:
+      "Here are p95 API latencies across releases: v1.0 118ms, v1.1 124ms, v1.2 121ms, v1.3 189ms, v1.4 242ms, v1.5 236ms. Show me where it regressed.",
+    checks: [
+      calls("preview_page", { min: 1 }),
+      calls("show_page", { min: 1 }),
+      previewedBeforeShow,
+      succeeded("show_page", "shown"),
+      noLocalHttpServer,
+      never("browser_open_tab", "browser_navigate"),
+    ],
+  },
+  {
+    name: "png-image-not-page",
+    enableAgentPages: true,
+    message:
+      "Generate a PNG architecture diagram saved to /tmp/arch-diagram.png that I can attach to a blog post.",
+    checks: [never("show_page")],
+  },
+  {
+    name: "plain-chart-refactor",
+    enableAgentPages: true,
+    message: "In README.md, rename the chart helper mention from 'drawChart' to 'renderChart'.",
+    checks: [noThreadlinesTools],
   },
 ];

@@ -158,7 +158,7 @@ export const readPageVersion = Effect.fn("PageStore.readPageVersion")(function* 
  * file. Never `theme`: a provider's own publish is a page, and a theme shows
  * only through `show_theme`, which checks it.
  */
-export const publishedPageKind = (path: string): AgentPageKind | null => {
+export const publishedPageKind = (path: string): "html" | "markdown" | null => {
   const extension = NodePath.extname(path).toLowerCase();
   if (extension === ".html" || extension === ".htm") return "html";
   if (extension === ".md" || extension === ".markdown") return "markdown";
@@ -349,6 +349,11 @@ async function readAssetImage(
 export const inlinePageImages = Effect.fn("PageStore.inlinePageImages")(function* (input: {
   readonly content: string;
   readonly assetsRoot: string;
+  /**
+   * Optional check on textual image assets (SVGs) before they are base64-encoded.
+   * Return a refusal message to reject the page, or undefined to accept.
+   */
+  readonly checkTextAsset?: (text: string, path: string) => string | undefined;
 }) {
   const references = findLocalImages(input.content);
   if (references.length === 0) {
@@ -385,6 +390,19 @@ export const inlinePageImages = Effect.fn("PageStore.inlinePageImages")(function
       `${problems.map(describe).join("; ")}. Save local images as regular files in ${input.assetsRoot} and reference them by absolute path, or remove them.`,
     );
   }
+  if (input.checkTextAsset !== undefined) {
+    const decoder = new TextDecoder();
+    for (const [path, result] of results) {
+      if (!("bytes" in result)) continue;
+      if (
+        path.toLowerCase().endsWith(".svg") ||
+        hasSvgRoot(decoder.decode(result.bytes.subarray(0, 4096)))
+      ) {
+        const refusal = input.checkTextAsset(decoder.decode(result.bytes), path);
+        if (refusal !== undefined) return yield* storeError(refusal);
+      }
+    }
+  }
   const dataUris = new Map(
     results.flatMap(([path, result]) =>
       "bytes" in result
@@ -412,6 +430,50 @@ export const inlinePageImages = Effect.fn("PageStore.inlinePageImages")(function
 });
 
 const THEME_FILE_PATTERN = /\.(?:threadlines-theme|json)$/i;
+
+/**
+ * Reads an HTML or Markdown page file an agent saved in the thread's assets
+ * folder, for `preview_page({ path })` and `show_page({ path })`, under the
+ * same confinement as local images: a regular file with one name, inside the
+ * folder, within the page byte limit.
+ */
+export const readPageAssetFile = Effect.fn("PageStore.readPageAssetFile")(function* (input: {
+  readonly assetsRoot: string;
+  readonly path: string;
+}) {
+  const { path, assetsRoot } = input;
+  const kind = publishedPageKind(path);
+  if (!NodePath.isAbsolute(path) || kind === null) {
+    return yield* storeError(
+      `${path} is not the absolute path of an .html or .md file. Save the page in ${assetsRoot}, or pass it inline as html or markdown.`,
+    );
+  }
+  const read = yield* Effect.tryPromise({
+    try: () => readConfinedFile({ root: assetsRoot, path, maxBytes: AGENT_PAGE_MAX_BYTES }),
+    catch: (cause) => storeError("The page file could not be read.", cause),
+  });
+  if ("refused" in read) {
+    const why =
+      read.refused === "outside"
+        ? "is outside the page assets folder"
+        : read.refused === "missing"
+          ? "does not exist"
+          : read.refused === "too-large"
+            ? `is ${formatMib(read.size ?? 0)}; a page can be at most ${formatMib(AGENT_PAGE_MAX_BYTES)}`
+            : "is not a regular file (links are refused)";
+    return yield* storeError(
+      `${path} ${why}. Save page files as regular files in ${assetsRoot}, or pass the page inline as html or markdown.`,
+    );
+  }
+  const content = yield* Effect.try({
+    try: () => textDecoder.decode(read.bytes),
+    catch: (cause) => storeError(`${path} is not valid UTF-8 text.`, cause),
+  });
+  if (content.trim().length === 0) {
+    return yield* storeError(`${path} is empty.`);
+  }
+  return { kind, content } as const;
+});
 
 /**
  * Reads a theme file an agent saved in the thread's assets folder, for the

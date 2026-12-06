@@ -2918,6 +2918,12 @@ const makeCoreRpcLayer = (
           observeRpcEffect(WS_METHODS.pagesRead, agentPages.read(input), {
             "rpc.aggregate": "pages",
           }),
+        [WS_METHODS.pagesReportViewerTheme]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.pagesReportViewerTheme,
+            agentPages.reportViewerTheme(viewerId, input),
+            { "rpc.aggregate": "pages" },
+          ),
         [WS_METHODS.commandRunsStart]: (input) =>
           observeRpcEffect(WS_METHODS.commandRunsStart, commandRuns.start(input), {
             "rpc.aggregate": "commandRuns",
@@ -3984,6 +3990,7 @@ export const websocketRpcRouteLayer = Layer.unwrap(
     const threadBootstrap = yield* ThreadBootstrap;
     const terminalManager = yield* TerminalManager;
     const pushAlerts = yield* PushAlerts;
+    const agentPages = yield* AgentPages;
     const deviceChannels = yield* DeviceChannels;
     const orchestrationEngine = yield* OrchestrationEngineService;
     const projectionSnapshotQuery = yield* ProjectionSnapshotQuery;
@@ -4210,6 +4217,7 @@ export const websocketRpcRouteLayer = Layer.unwrap(
               .pipe(
                 Effect.andThen(terminalManager.releaseViewer(viewerId)),
                 Effect.andThen(pushAlerts.releaseViewer(viewerId)),
+                Effect.andThen(agentPages.releaseViewer(viewerId)),
                 Effect.andThen(deviceChannels.releaseConnection(viewerId)),
               ),
         );

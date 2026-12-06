@@ -2801,8 +2801,13 @@ function estimateRowContentHeight(
     case "proposed-plan":
       return 240;
     case "page":
-      // Its panel and title line, then the page at the height measured for
-      // the frame's width: the content box less the panel's sides.
+      if (row.page.kind === "html") {
+        // Borderless HTML sits straight on the canvas with an 8px gutter each side
+        // compensated by -mx-2, plus a 1-line note only when updated or shared.
+        const captionPx = row.updated || row.page.shareUrl !== undefined ? 22 : 0;
+        return captionPx + agentPageFrameHeight(row.page, Math.max(80, contentWidth + 16));
+      }
+      // Markdown and theme rows keep their quiet panel and title line.
       return (
         AGENT_PAGE_PANEL_PX.chrome +
         agentPageFrameHeight(row.page, Math.max(80, contentWidth - AGENT_PAGE_PANEL_PX.sides))

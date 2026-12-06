@@ -121,6 +121,7 @@ export function createEnvironmentApi(rpcClient: WsRpcClient): EnvironmentApi {
     },
     pages: {
       read: rpcClient.pages.read,
+      reportViewerTheme: rpcClient.pages.reportViewerTheme,
     },
     commandRuns: {
       start: rpcClient.commandRuns.start,

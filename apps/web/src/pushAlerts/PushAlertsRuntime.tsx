@@ -23,6 +23,7 @@ import { isPageInUse, onPageUseChange, pageIdleMs, usePageInUse } from "../lib/p
 import { joinerKindForThisBrowser } from "../relayDevice";
 import { useWsConnectionStatus } from "../rpc/wsConnectionState";
 import { resolveThreadRouteTarget } from "../threadRoutes";
+import { useAgentPageTheme, viewerPreviewThemePayload } from "../components/chat/agentPageClient";
 import { startPushAlerts } from "./pushAlerts";
 
 /** How often an open thread's presence is renewed; the computer's lease is 90 s. */
@@ -53,6 +54,26 @@ function usePresenceReporting() {
         ? "connected"
         : null;
   const inUse = usePageInUse();
+  const pageTheme = useAgentPageTheme("canvas");
+
+  useEffect(() => {
+    if (environmentId === null || !inUse || connectedSince === null) {
+      return;
+    }
+    const payload = viewerPreviewThemePayload(pageTheme);
+    const reportTheme = (viewing: ThreadId | null) => {
+      if (readEnvironmentDescriptor(environmentId)?.capabilities.pagePreviewTheme !== true) return;
+      void readEnvironmentConnection(environmentId)
+        ?.client.pages.reportViewerTheme({ threadId: viewing, ...payload })
+        .catch(() => undefined);
+    };
+    reportTheme(threadId);
+    const stopWatching = subscribeEnvironmentConnections(() => reportTheme(threadId));
+    return () => {
+      stopWatching();
+      if (threadId !== null) reportTheme(null);
+    };
+  }, [environmentId, threadId, inUse, connectedSince, pageTheme]);
 
   useEffect(() => {
     if (environmentId === null || threadId === null || !inUse || connectedSince === null) {

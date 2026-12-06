@@ -17,17 +17,23 @@ import { AgentPageFrame } from "./AgentPageFrame";
 import { AgentPageRow } from "./AgentPageRow";
 import { ExpandedImageViewerHost } from "./ExpandedImageViewerHost";
 import { TranscriptSelectionLayer } from "./TranscriptSelectionPopover";
+import { publishMainAreaEndInset, publishMainAreaStart } from "../../mainAreaLayout";
 
 // Stored pages by version id: what `pages.read` would return.
-const storedPages = vi.hoisted(() => new Map<string, string>());
+const storedPages = vi.hoisted(
+  () =>
+    new Map<string, string | { readonly kind: "html" | "markdown"; readonly content: string }>(),
+);
 
 vi.mock("./agentPageClient", async () => {
   const { AGENT_PAGE_FALLBACK_THEMES } = await import("@threadlines/shared/agentPages");
   const theme = AGENT_PAGE_FALLBACK_THEMES.dark;
-  const stored = (ref: { readonly versionId: string }) => ({
-    kind: "html" as const,
-    content: storedPages.get(ref.versionId) ?? "",
-  });
+  const stored = (ref: { readonly versionId: string }) => {
+    const entry = storedPages.get(ref.versionId);
+    return typeof entry === "string"
+      ? { kind: "html" as const, content: entry }
+      : (entry ?? { kind: "html" as const, content: "" });
+  };
   return {
     cachedAgentPageContent: stored,
     readAgentPageContent: (ref: { readonly versionId: string }) => Promise.resolve(stored(ref)),
@@ -183,9 +189,10 @@ describe("AgentPageFrame", () => {
     );
     await vi.waitFor(() => expect(sizes.some((size) => size.loaded)).toBe(true));
     await settled();
+    // HTML pages include an 8px top+bottom gutter (+16px) so shadows and focus rings never clip.
     expect(sizes[0]?.loaded).toBe(false);
-    expect(sizes[0]?.height).toBeLessThan(300);
-    expect(sizes.filter((size) => size.loaded).map((size) => size.height)).toEqual([300]);
+    expect(sizes[0]?.height).toBeLessThan(316);
+    expect(sizes.filter((size) => size.loaded).map((size) => size.height)).toEqual([316]);
   });
 
   it("fades the edge a page goes on past, and follows the reader's scrolling", async () => {
@@ -268,10 +275,10 @@ describe("AgentPageRow", () => {
               participantId: null,
               title: "Chart",
               kind: "html",
-              height: 300,
+              height: 316,
               heights: [
-                [288, 300],
-                [1144, 300],
+                [288, 316],
+                [1144, 316],
               ],
               createdAt: "2026-10-23T12:00:00.000Z",
               updatedAt: "2026-10-23T12:00:00.000Z",
@@ -285,7 +292,7 @@ describe("AgentPageRow", () => {
         .poll(() => frame.element().getBoundingClientRect().height, { timeout: 5_000 })
         .toBe(AGENT_PAGE_MIN_HEIGHT);
       const drawn = frameHeights.filter((height, index) => height !== frameHeights[index - 1]);
-      expect(drawn).toEqual([300, 120, AGENT_PAGE_MIN_HEIGHT]);
+      expect(drawn).toEqual([316, 120, AGENT_PAGE_MIN_HEIGHT]);
       expect(shrunkAt! - lastLoadingReportAt).toBeGreaterThanOrEqual(1_950);
     } finally {
       watch.disconnect();
@@ -459,5 +466,185 @@ describe("AgentPageRow", () => {
       selectedText: "fire-lite-ann-rly.html",
       note: "Discontinued",
     });
+  });
+
+  it("renders HTML pages borderless on canvas, collapses to a titled row, and keeps Markdown paneled", async () => {
+    const htmlVersion = versionOf("canvas-html", "<p>Interactive demo</p>");
+    const mdVersion = {
+      environmentId: EnvironmentId.make("environment-local"),
+      threadId: ThreadId.make("thread-pages"),
+      pageId: AgentPageId.make("page-md"),
+      versionId: AgentPageVersionId.make("panel-md"),
+    };
+    storedPages.set("panel-md", { kind: "markdown", content: "# Notes\n\nDetails." });
+
+    await render(
+      <div style={{ width: 640 }}>
+        <AgentPageRow
+          environmentId={htmlVersion.environmentId}
+          threadId={htmlVersion.threadId}
+          page={{
+            pageId: htmlVersion.pageId,
+            versionId: htmlVersion.versionId,
+            version: 1,
+            turnId: TurnId.make("turn-1"),
+            participantId: null,
+            title: "Hover pills",
+            kind: "html",
+            height: 120,
+            createdAt: "2026-12-05T12:00:00.000Z",
+            updatedAt: "2026-12-05T12:00:00.000Z",
+          }}
+          updated={false}
+        />
+        <AgentPageRow
+          environmentId={mdVersion.environmentId}
+          threadId={mdVersion.threadId}
+          page={{
+            pageId: mdVersion.pageId,
+            versionId: mdVersion.versionId,
+            version: 1,
+            turnId: TurnId.make("turn-1"),
+            participantId: null,
+            title: "Design Notes",
+            kind: "markdown",
+            height: 120,
+            createdAt: "2026-12-05T12:00:00.000Z",
+            updatedAt: "2026-12-05T12:00:00.000Z",
+          }}
+          updated={false}
+        />
+      </div>,
+    );
+
+    const htmlRow = document.querySelector(`[data-agent-page-row="${htmlVersion.pageId}"]`)!;
+    const mdRow = document.querySelector(`[data-agent-page-row="${mdVersion.pageId}"]`)!;
+    expect(htmlRow.getAttribute("data-agent-page-surface")).toBe("canvas");
+    expect(mdRow.getAttribute("data-agent-page-surface")).toBe("panel");
+    await expect.element(page.getByText("Design Notes")).toBeVisible();
+
+    // Minimizing a borderless HTML page folds it into a quiet titled row.
+    await page.getByRole("button", { name: "Minimize Hover pills" }).click();
+    expect(htmlRow.getAttribute("data-agent-page-surface")).toBe("panel");
+    await expect.element(page.getByText("Hover pills")).toBeVisible();
+
+    // Clicking the collapsed title restores the borderless HTML canvas.
+    await page.getByText("Hover pills").click();
+    expect(htmlRow.getAttribute("data-agent-page-surface")).toBe("canvas");
+  });
+
+  it("contains scrollIntoView inside inline frames and closes full-size on unhandled Escape", async () => {
+    const version = versionOf(
+      "scroll-and-esc",
+      `<button id="btn" type="button" onclick="document.getElementById('target').scrollIntoView()">Jump</button>` +
+        `<div style="height: 220px"></div><div id="target">Bottom</div>`,
+    );
+    await render(
+      <div data-testid="chat-scroller" style={{ width: 640, height: 260, overflowY: "auto" }}>
+        <div style={{ height: 400 }}>Older messages</div>
+        <AgentPageRow
+          environmentId={version.environmentId}
+          threadId={version.threadId}
+          page={{
+            pageId: version.pageId,
+            versionId: version.versionId,
+            version: 1,
+            turnId: TurnId.make("turn-1"),
+            participantId: null,
+            title: "Scroll test",
+            kind: "html",
+            height: 180,
+            createdAt: "2026-12-05T12:00:00.000Z",
+            updatedAt: "2026-12-05T12:00:00.000Z",
+          }}
+          updated={false}
+        />
+      </div>,
+    );
+
+    const scroller = page.getByTestId("chat-scroller").element() as HTMLDivElement;
+    scroller.scrollTop = 300;
+    const beforeScroll = scroller.scrollTop;
+    const inlineFrame = page.frameLocator(page.getByTitle("Scroll test"));
+    await inlineFrame.getByRole("button", { name: "Jump" }).click();
+    await settled();
+    expect(scroller.scrollTop).toBe(beforeScroll);
+
+    // Open full size, focus inside the iframe, and press Escape to close the dialog.
+    await page.getByRole("button", { name: "Open Scroll test full size" }).click();
+    const dialog = page.getByRole("dialog");
+    await expect.element(dialog).toBeVisible();
+    await pastTypingWindow();
+    const dialogFrame = page.frameLocator(dialog.getByTitle("Scroll test"));
+    await dialogFrame.getByRole("button", { name: "Jump" }).click();
+    await userEvent.keyboard("{Escape}");
+    await expect.poll(() => page.getByRole("dialog").elements()).toHaveLength(0);
+  });
+
+  it("reveals the expand button on hover and centers full-size over the whole window above sidebars", async () => {
+    const version = versionOf("centered-full-size", `<p>Wide chart</p>`);
+    await page.viewport(1_600, 1_000);
+    publishMainAreaStart(360);
+    publishMainAreaEndInset(0);
+    try {
+      await render(
+        <div style={{ width: 640 }}>
+          <AgentPageRow
+            environmentId={version.environmentId}
+            threadId={version.threadId}
+            page={{
+              pageId: version.pageId,
+              versionId: version.versionId,
+              version: 1,
+              turnId: TurnId.make("turn-1"),
+              participantId: null,
+              title: "Wide chart",
+              kind: "html",
+              height: 120,
+              createdAt: "2026-12-05T12:00:00.000Z",
+              updatedAt: "2026-12-05T12:00:00.000Z",
+            }}
+            updated={false}
+          />
+        </div>,
+      );
+      const expandButton = page.getByRole("button", { name: "Open Wide chart full size" });
+      const pill = expandButton.element().parentElement!;
+      // Hovering inside the page iframe reveals the floating corner controls.
+      await userEvent.hover(page.getByTitle("Wide chart"));
+      await expect
+        .poll(() => Number.parseFloat(window.getComputedStyle(pill).opacity))
+        .toBeGreaterThan(0.95);
+
+      await expandButton.click();
+      const dialog = page.getByRole("dialog");
+      await expect.element(dialog).toBeVisible();
+      const viewport = document.querySelector<HTMLElement>('[data-slot="dialog-viewport"]')!;
+      const popup = document.querySelector<HTMLElement>('[data-slot="dialog-popup"]')!;
+
+      const assertCenteredOnWindow = async () => {
+        await vi.waitFor(() => {
+          const vpRect = viewport.getBoundingClientRect();
+          expect(vpRect.left).toBe(0);
+          expect(vpRect.right).toBe(window.innerWidth);
+          expect(Number(window.getComputedStyle(viewport).zIndex)).toBeGreaterThanOrEqual(50);
+          const rect = popup.getBoundingClientRect();
+          expect((rect.left + rect.right) / 2).toBeCloseTo(window.innerWidth / 2, 0);
+          // 1200px dialog on a 1600px window starts at 200px, overlaying a 360px left sidebar.
+          expect(rect.left).toBeLessThan(360);
+        });
+      };
+
+      await assertCenteredOnWindow();
+      // Right sidebar open too: still centered on the full window, overlaying both sidebars.
+      publishMainAreaEndInset(420);
+      await assertCenteredOnWindow();
+      // Left closed, right open: still centered on the full window.
+      publishMainAreaStart(0);
+      await assertCenteredOnWindow();
+    } finally {
+      publishMainAreaStart(0);
+      publishMainAreaEndInset(0);
+    }
   });
 });

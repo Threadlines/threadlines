@@ -263,6 +263,7 @@ import type {
   CodexInlineVisualizationReadResult,
   AgentPageReadInput,
   AgentPageReadResult,
+  AgentPageViewerThemeInput,
   CommandRunSendOutputInput,
   CommandRunSendOutputResult,
   CommandRunStartInput,
@@ -2259,6 +2260,7 @@ export interface EnvironmentApi {
   /** Optional so newer clients can still connect to older Threadlines servers. */
   pages?: {
     read: (input: AgentPageReadInput) => Promise<AgentPageReadResult>;
+    reportViewerTheme?: (input: AgentPageViewerThemeInput) => Promise<void>;
   };
   /**
    * Suggested commands run from the chat (docs/terminal-command-runs.md).

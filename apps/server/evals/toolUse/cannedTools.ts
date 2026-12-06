@@ -4,7 +4,9 @@
  * setting changes. Each call is logged for the graders. Answers are typed by
  * the real tools, so they stay valid when a tool's result changes.
  */
+import { AGENT_PAGE_AUTHORING_GUIDE, findViewportHeightUnit } from "@threadlines/shared/agentPages";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import type { Toolkit } from "effect/ai";
 
 import type { RuntimeMode } from "@threadlines/contracts";
@@ -12,10 +14,23 @@ import type { RuntimeMode } from "@threadlines/contracts";
 import { RoomEndpointToolkit } from "../../src/mcp/McpRoomServer.ts";
 import { launchAccess, lowerAccessNote, startedDetail } from "../../src/mcp/threadToolHandlers.ts";
 import { BrowserScreenshotToolkit, BrowserStandardToolkit } from "../../src/mcp/browserTools.ts";
+import {
+  AgentPages,
+  type PreviewPageInput,
+  type ShowPageInput,
+} from "../../src/pages/AgentPages.ts";
+import {
+  ensurePageAssetsDir,
+  pageAssetsDir,
+  readPageAssetFile,
+} from "../../src/pages/PageStore.ts";
 
 export interface ToolCall {
   readonly tool: string;
   readonly input: Record<string, unknown>;
+  readonly outcome?: string;
+  /** Resolved HTML published by `show_page`, including `path` and `previewId` calls. */
+  readonly resolvedHtml?: string;
 }
 
 type RoomHandlers = Parameters<typeof RoomEndpointToolkit.toLayer>[0];
@@ -220,19 +235,159 @@ export function makeCannedRoomHandlers(
   });
 }
 
-const notInEvals = (tool: string) => () =>
-  Effect.die(new Error(`${tool} is not available in tool-use evals.`));
+const notInEvals = (calls: Array<ToolCall>, tool: string) => (input: Record<string, unknown>) =>
+  Effect.suspend(() => {
+    calls.push({ tool, input: input ?? {}, outcome: "refused" });
+    return Effect.die(new Error(`${tool} is not available in tool-use evals.`));
+  });
 
-/** Browser tools are listed as in production; an eval that calls one gets an error. */
-export const refusingBrowserHandlers = {
-  standard: BrowserStandardToolkit.toLayer(
-    Object.fromEntries(
-      Object.keys(BrowserStandardToolkit.tools).map((tool) => [tool, notInEvals(tool)]),
-    ) as unknown as Toolkit.HandlersFrom<typeof BrowserStandardToolkit.tools>,
-  ),
-  screenshot: BrowserScreenshotToolkit.toLayer(
-    Object.fromEntries(
-      Object.keys(BrowserScreenshotToolkit.tools).map((tool) => [tool, notInEvals(tool)]),
-    ) as unknown as Toolkit.HandlersFrom<typeof BrowserScreenshotToolkit.tools>,
-  ),
-};
+/** Browser tools are listed as in production; an eval that calls one is logged and refused. */
+export function makeRefusingBrowserHandlers(calls: Array<ToolCall>) {
+  return {
+    standard: BrowserStandardToolkit.toLayer(
+      Object.fromEntries(
+        Object.keys(BrowserStandardToolkit.tools).map((tool) => [tool, notInEvals(calls, tool)]),
+      ) as unknown as Toolkit.HandlersFrom<typeof BrowserStandardToolkit.tools>,
+    ),
+    screenshot: BrowserScreenshotToolkit.toLayer(
+      Object.fromEntries(
+        Object.keys(BrowserScreenshotToolkit.tools).map((tool) => [tool, notInEvals(calls, tool)]),
+      ) as unknown as Toolkit.HandlersFrom<typeof BrowserScreenshotToolkit.tools>,
+    ),
+  };
+}
+
+// 1x1 transparent PNG so canned preview_page responses carry a valid image block.
+const CANNED_PREVIEW_PNG =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+/**
+ * Canned `AgentPages` service for tool-use evals: exercises the real MCP
+ * `/mcp/pages` endpoint, validates confined paths, `previewId`, and viewport
+ * height units, and logs every call with its outcome.
+ */
+export function makeCannedPagesLayer(calls: Array<ToolCall>) {
+  let previewCount = 0;
+  let versionCount = 0;
+  const previews = new Map<
+    string,
+    { readonly kind: "html" | "markdown"; readonly content: string }
+  >();
+
+  const readSource = (
+    threadId: string,
+    input: {
+      readonly html?: string | undefined;
+      readonly markdown?: string | undefined;
+      readonly path?: string | undefined;
+    },
+  ) =>
+    Effect.gen(function* () {
+      const path = input.path?.trim();
+      const hasPath = path !== undefined && path.length > 0;
+      const count =
+        (input.html !== undefined ? 1 : 0) +
+        (input.markdown !== undefined ? 1 : 0) +
+        (hasPath ? 1 : 0);
+      if (count !== 1)
+        return { refused: "Give the page as exactly one of html, markdown, or path." } as const;
+      if (input.html !== undefined) return { kind: "html" as const, content: input.html };
+      if (input.markdown !== undefined)
+        return { kind: "markdown" as const, content: input.markdown };
+      const assetsRoot = yield* ensurePageAssetsDir(threadId);
+      return yield* readPageAssetFile({ assetsRoot, path: path! });
+    }).pipe(
+      Effect.catchTag("PageStoreError", (error) =>
+        Effect.succeed({ refused: error.message } as const),
+      ),
+    );
+
+  return Layer.mock(AgentPages)({
+    preview: (scope, input: PreviewPageInput) =>
+      Effect.gen(function* () {
+        if (input.guide === true) {
+          calls.push({ tool: "preview_page", input: { ...input }, outcome: "guide" });
+          return { outcome: "guide" as const, text: AGENT_PAGE_AUTHORING_GUIDE };
+        }
+        const source = yield* readSource(scope.threadId, input);
+        if ("refused" in source) {
+          calls.push({ tool: "preview_page", input: { ...input }, outcome: "refused" });
+          return { outcome: "refused" as const, detail: source.refused };
+        }
+        if (source.kind === "html") {
+          const unit = findViewportHeightUnit(source.content);
+          if (unit !== undefined) {
+            calls.push({ tool: "preview_page", input: { ...input }, outcome: "refused" });
+            return {
+              outcome: "refused" as const,
+              detail: `The page uses a viewport height unit (${unit}). Let content set the height.`,
+            };
+          }
+        }
+        const previewId = `preview-eval-${++previewCount}`;
+        previews.set(previewId, source);
+        calls.push({ tool: "preview_page", input: { ...input }, outcome: "previewed" });
+        return {
+          outcome: "previewed" as const,
+          previewId,
+          preview: {
+            png: CANNED_PREVIEW_PNG,
+            width: input.width ?? 832,
+            contentHeight: 420,
+            capturedHeight: 420,
+            consoleMessages: [],
+          },
+        };
+      }),
+    show: (scope, input: ShowPageInput) =>
+      Effect.gen(function* () {
+        const previewId = input.previewId?.trim();
+        const hasPreviewId = previewId !== undefined && previewId.length > 0;
+        let source:
+          | { readonly kind: "html" | "markdown"; readonly content: string }
+          | { readonly refused: string };
+        if (hasPreviewId) {
+          const saved = previews.get(previewId);
+          source =
+            saved ??
+            ({
+              refused:
+                "That previewId is missing or expired for this thread. Call preview_page again.",
+            } as const);
+        } else {
+          source = yield* readSource(scope.threadId, input);
+        }
+        if ("refused" in source) {
+          calls.push({ tool: "show_page", input: { ...input }, outcome: "refused" });
+          return { outcome: "refused" as const, detail: source.refused };
+        }
+        if (source.kind === "html") {
+          const unit = findViewportHeightUnit(source.content);
+          if (unit !== undefined) {
+            calls.push({ tool: "show_page", input: { ...input }, outcome: "refused" });
+            return {
+              outcome: "refused" as const,
+              detail: `The page uses a viewport height unit (${unit}). Let content set the height.`,
+            };
+          }
+        }
+        const version = ++versionCount;
+        calls.push({
+          tool: "show_page",
+          input: { ...input },
+          outcome: "shown",
+          ...(source.kind === "html" ? { resolvedHtml: source.content } : {}),
+        });
+        return {
+          outcome: "shown" as const,
+          pageId: input.pageId?.trim() || "page-eval-1",
+          version,
+          message:
+            "Shown to the reader above your reply. Don't mention or describe the page; reply with only what it doesn't already say.",
+        };
+      }),
+    assetsDirOf: (threadId) => pageAssetsDir(threadId),
+    reportViewerTheme: () => Effect.void,
+    releaseViewer: () => Effect.void,
+  });
+}
