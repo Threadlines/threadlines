@@ -63,6 +63,18 @@ function makeFakeClaudeBinary(dir: string) {
           '  [Console]::Error.WriteLine("HOME was $env:HOME")',
           "  exit 5",
           "}",
+          "if ($env:T3_FAKE_CLAUDE_DISABLE_MDS_MUST_BE -and $env:CLAUDE_CODE_DISABLE_CLAUDE_MDS -ne $env:T3_FAKE_CLAUDE_DISABLE_MDS_MUST_BE) {",
+          '  [Console]::Error.WriteLine("CLAUDE_CODE_DISABLE_CLAUDE_MDS was $env:CLAUDE_CODE_DISABLE_CLAUDE_MDS")',
+          "  exit 6",
+          "}",
+          "if ($env:T3_FAKE_CLAUDE_DISABLE_MDS_MUST_BE_UNSET -and $null -ne $env:CLAUDE_CODE_DISABLE_CLAUDE_MDS) {",
+          '  [Console]::Error.WriteLine("CLAUDE_CODE_DISABLE_CLAUDE_MDS was unexpectedly set: $env:CLAUDE_CODE_DISABLE_CLAUDE_MDS")',
+          "  exit 7",
+          "}",
+          "if ($env:T3_FAKE_CLAUDE_DISABLE_TITLE_MUST_BE -and $env:CLAUDE_CODE_DISABLE_TERMINAL_TITLE -ne $env:T3_FAKE_CLAUDE_DISABLE_TITLE_MUST_BE) {",
+          '  [Console]::Error.WriteLine("CLAUDE_CODE_DISABLE_TERMINAL_TITLE was $env:CLAUDE_CODE_DISABLE_TERMINAL_TITLE")',
+          "  exit 8",
+          "}",
           "if ($env:T3_FAKE_CLAUDE_STDERR) {",
           "  [Console]::Error.WriteLine($env:T3_FAKE_CLAUDE_STDERR)",
           "}",
@@ -112,6 +124,18 @@ function makeFakeClaudeBinary(dir: string) {
         '  printf "%s\\n" "HOME was $HOME" >&2',
         "  exit 5",
         "fi",
+        'if [ -n "$T3_FAKE_CLAUDE_DISABLE_MDS_MUST_BE" ] && [ "$CLAUDE_CODE_DISABLE_CLAUDE_MDS" != "$T3_FAKE_CLAUDE_DISABLE_MDS_MUST_BE" ]; then',
+        '  printf "%s\\n" "CLAUDE_CODE_DISABLE_CLAUDE_MDS was $CLAUDE_CODE_DISABLE_CLAUDE_MDS" >&2',
+        "  exit 6",
+        "fi",
+        'if [ -n "$T3_FAKE_CLAUDE_DISABLE_MDS_MUST_BE_UNSET" ] && [ -n "${CLAUDE_CODE_DISABLE_CLAUDE_MDS+x}" ]; then',
+        '  printf "%s\\n" "CLAUDE_CODE_DISABLE_CLAUDE_MDS was unexpectedly set: $CLAUDE_CODE_DISABLE_CLAUDE_MDS" >&2',
+        "  exit 7",
+        "fi",
+        'if [ -n "$T3_FAKE_CLAUDE_DISABLE_TITLE_MUST_BE" ] && [ "$CLAUDE_CODE_DISABLE_TERMINAL_TITLE" != "$T3_FAKE_CLAUDE_DISABLE_TITLE_MUST_BE" ]; then',
+        '  printf "%s\\n" "CLAUDE_CODE_DISABLE_TERMINAL_TITLE was $CLAUDE_CODE_DISABLE_TERMINAL_TITLE" >&2',
+        "  exit 8",
+        "fi",
         'if [ -n "$T3_FAKE_CLAUDE_STDERR" ]; then',
         '  printf "%s\\n" "$T3_FAKE_CLAUDE_STDERR" >&2',
         "fi",
@@ -134,6 +158,9 @@ function withFakeClaudeEnv<A, E, R>(
     argsMustNotContain?: string;
     stdinMustContain?: string;
     homeMustBe?: string;
+    disableClaudeMdsMustBe?: string | "unset";
+    disableTerminalTitleMustBe?: string;
+    environment?: NodeJS.ProcessEnv;
     claudeConfig?: Partial<ClaudeSettings>;
     /** What the provider lists for a model, as the driver would answer. */
     listedCapabilities?: ModelCapabilities;
@@ -152,6 +179,11 @@ function withFakeClaudeEnv<A, E, R>(
     const previousArgsMustNotContain = process.env.T3_FAKE_CLAUDE_ARGS_MUST_NOT_CONTAIN;
     const previousStdinMustContain = process.env.T3_FAKE_CLAUDE_STDIN_MUST_CONTAIN;
     const previousHomeMustBe = process.env.T3_FAKE_CLAUDE_HOME_MUST_BE;
+    const previousDisableMdsMustBe = process.env.T3_FAKE_CLAUDE_DISABLE_MDS_MUST_BE;
+    const previousDisableMdsMustBeUnset = process.env.T3_FAKE_CLAUDE_DISABLE_MDS_MUST_BE_UNSET;
+    const previousDisableTitleMustBe = process.env.T3_FAKE_CLAUDE_DISABLE_TITLE_MUST_BE;
+    const previousDisableMds = process.env.CLAUDE_CODE_DISABLE_CLAUDE_MDS;
+    const previousDisableTitle = process.env.CLAUDE_CODE_DISABLE_TERMINAL_TITLE;
 
     yield* Effect.acquireRelease(
       Effect.sync(() => {
@@ -192,6 +224,26 @@ function withFakeClaudeEnv<A, E, R>(
           process.env.T3_FAKE_CLAUDE_HOME_MUST_BE = input.homeMustBe;
         } else {
           delete process.env.T3_FAKE_CLAUDE_HOME_MUST_BE;
+        }
+
+        delete process.env.CLAUDE_CODE_DISABLE_CLAUDE_MDS;
+        delete process.env.CLAUDE_CODE_DISABLE_TERMINAL_TITLE;
+
+        if (input.disableClaudeMdsMustBe === "unset") {
+          delete process.env.T3_FAKE_CLAUDE_DISABLE_MDS_MUST_BE;
+          process.env.T3_FAKE_CLAUDE_DISABLE_MDS_MUST_BE_UNSET = "1";
+        } else if (input.disableClaudeMdsMustBe !== undefined) {
+          process.env.T3_FAKE_CLAUDE_DISABLE_MDS_MUST_BE = input.disableClaudeMdsMustBe;
+          delete process.env.T3_FAKE_CLAUDE_DISABLE_MDS_MUST_BE_UNSET;
+        } else {
+          delete process.env.T3_FAKE_CLAUDE_DISABLE_MDS_MUST_BE;
+          delete process.env.T3_FAKE_CLAUDE_DISABLE_MDS_MUST_BE_UNSET;
+        }
+
+        if (input.disableTerminalTitleMustBe !== undefined) {
+          process.env.T3_FAKE_CLAUDE_DISABLE_TITLE_MUST_BE = input.disableTerminalTitleMustBe;
+        } else {
+          delete process.env.T3_FAKE_CLAUDE_DISABLE_TITLE_MUST_BE;
         }
       }),
       () =>
@@ -239,6 +291,36 @@ function withFakeClaudeEnv<A, E, R>(
           } else {
             process.env.T3_FAKE_CLAUDE_HOME_MUST_BE = previousHomeMustBe;
           }
+
+          if (previousDisableMdsMustBe === undefined) {
+            delete process.env.T3_FAKE_CLAUDE_DISABLE_MDS_MUST_BE;
+          } else {
+            process.env.T3_FAKE_CLAUDE_DISABLE_MDS_MUST_BE = previousDisableMdsMustBe;
+          }
+
+          if (previousDisableMdsMustBeUnset === undefined) {
+            delete process.env.T3_FAKE_CLAUDE_DISABLE_MDS_MUST_BE_UNSET;
+          } else {
+            process.env.T3_FAKE_CLAUDE_DISABLE_MDS_MUST_BE_UNSET = previousDisableMdsMustBeUnset;
+          }
+
+          if (previousDisableTitleMustBe === undefined) {
+            delete process.env.T3_FAKE_CLAUDE_DISABLE_TITLE_MUST_BE;
+          } else {
+            process.env.T3_FAKE_CLAUDE_DISABLE_TITLE_MUST_BE = previousDisableTitleMustBe;
+          }
+
+          if (previousDisableMds === undefined) {
+            delete process.env.CLAUDE_CODE_DISABLE_CLAUDE_MDS;
+          } else {
+            process.env.CLAUDE_CODE_DISABLE_CLAUDE_MDS = previousDisableMds;
+          }
+
+          if (previousDisableTitle === undefined) {
+            delete process.env.CLAUDE_CODE_DISABLE_TERMINAL_TITLE;
+          } else {
+            process.env.CLAUDE_CODE_DISABLE_TERMINAL_TITLE = previousDisableTitle;
+          }
         }),
     );
 
@@ -246,7 +328,7 @@ function withFakeClaudeEnv<A, E, R>(
     const listedCapabilities = input.listedCapabilities;
     const textGeneration = yield* makeClaudeTextGeneration(
       config,
-      undefined,
+      input.environment ? { ...process.env, ...input.environment } : undefined,
       listedCapabilities
         ? { resolveModelCapabilities: () => Effect.succeed(listedCapabilities) }
         : undefined,
@@ -266,7 +348,7 @@ it.layer(ClaudeTextGenerationTestLayer)("ClaudeTextGeneration", (it) => {
           },
         }),
         argsMustContain:
-          '--settings {"alwaysThinkingEnabled":false,"workflowKeywordTriggerEnabled":false}',
+          '--settings {"alwaysThinkingEnabled":false,"workflowKeywordTriggerEnabled":false,"disableAllHooks":true}',
         argsMustNotContain: "--effort",
       },
       (textGeneration) =>
@@ -299,7 +381,7 @@ it.layer(ClaudeTextGenerationTestLayer)("ClaudeTextGeneration", (it) => {
           },
         }),
         argsMustContain:
-          '--effort max --settings {"fastMode":true,"workflowKeywordTriggerEnabled":false}',
+          '--effort max --settings {"fastMode":true,"workflowKeywordTriggerEnabled":false,"disableAllHooks":true}',
       },
       (textGeneration) =>
         Effect.gen(function* () {
@@ -335,7 +417,8 @@ it.layer(ClaudeTextGenerationTestLayer)("ClaudeTextGeneration", (it) => {
             body: "Body",
           },
         }),
-        argsMustContain: '--effort xhigh --settings {"workflowKeywordTriggerEnabled":false}',
+        argsMustContain:
+          '--effort xhigh --settings {"workflowKeywordTriggerEnabled":false,"disableAllHooks":true}',
         argsMustNotContain: "ultracode",
       },
       (textGeneration) =>
@@ -666,6 +749,135 @@ it.layer(ClaudeTextGenerationTestLayer)("ClaudeTextGeneration", (it) => {
 
           expect(generated.title).toBe("Fix reconnect backoff");
           expect(generated.branch).toBe("fix/reconnect-backoff");
+        }),
+    ),
+  );
+
+  it.effect("skips CLAUDE.md and terminal-title calls for thread titles and branch names", () =>
+    Effect.gen(function* () {
+      yield* withFakeClaudeEnv(
+        {
+          output: JSON.stringify({ structured_output: { title: "Fix login race" } }),
+          argsMustContain: '"disableAllHooks":true',
+          disableClaudeMdsMustBe: "1",
+          disableTerminalTitleMustBe: "1",
+        },
+        (textGeneration) =>
+          Effect.gen(function* () {
+            const generated = yield* textGeneration.generateThreadTitle({
+              cwd: process.cwd(),
+              message: "Fix the login race condition.",
+              modelSelection: {
+                instanceId: ProviderInstanceId.make("claudeAgent"),
+                model: "claude-haiku-4-5",
+              },
+            });
+            expect(generated.title).toBe("Fix login race");
+          }),
+      );
+
+      yield* withFakeClaudeEnv(
+        {
+          output: JSON.stringify({ structured_output: { branch: "fix/login-race" } }),
+          argsMustContain: '"disableAllHooks":true',
+          disableClaudeMdsMustBe: "1",
+          disableTerminalTitleMustBe: "1",
+        },
+        (textGeneration) =>
+          Effect.gen(function* () {
+            const generated = yield* textGeneration.generateBranchName({
+              cwd: process.cwd(),
+              message: "Fix the login race condition.",
+              modelSelection: {
+                instanceId: ProviderInstanceId.make("claudeAgent"),
+                model: "claude-haiku-4-5",
+              },
+            });
+            expect(generated.branch).toBe("fix/login-race");
+          }),
+      );
+    }),
+  );
+
+  it.effect(
+    "keeps CLAUDE.md enabled for commit messages and PR text while disabling hooks and terminal titles",
+    () =>
+      Effect.gen(function* () {
+        yield* withFakeClaudeEnv(
+          {
+            output: JSON.stringify({
+              structured_output: { subject: "Fix login race", body: "" },
+            }),
+            argsMustContain: '"disableAllHooks":true',
+            disableClaudeMdsMustBe: "unset",
+            disableTerminalTitleMustBe: "1",
+          },
+          (textGeneration) =>
+            Effect.gen(function* () {
+              const generated = yield* textGeneration.generateCommitMessage({
+                cwd: process.cwd(),
+                branch: "fix/login-race",
+                stagedSummary: "M auth.ts",
+                stagedPatch: "diff --git a/auth.ts b/auth.ts",
+                modelSelection: {
+                  instanceId: ProviderInstanceId.make("claudeAgent"),
+                  model: "claude-haiku-4-5",
+                },
+              });
+              expect(generated.subject).toBe("Fix login race");
+            }),
+        );
+
+        yield* withFakeClaudeEnv(
+          {
+            output: JSON.stringify({
+              structured_output: {
+                title: "Fix login race",
+                body: "Prevent concurrent token refresh.",
+              },
+            }),
+            argsMustContain: '"disableAllHooks":true',
+            disableClaudeMdsMustBe: "unset",
+            disableTerminalTitleMustBe: "1",
+          },
+          (textGeneration) =>
+            Effect.gen(function* () {
+              const generated = yield* textGeneration.generatePrContent({
+                cwd: process.cwd(),
+                baseBranch: "main",
+                headBranch: "fix/login-race",
+                commitSummary: "Fix login race",
+                diffSummary: "1 file changed",
+                diffPatch: "diff --git a/auth.ts b/auth.ts",
+                modelSelection: {
+                  instanceId: ProviderInstanceId.make("claudeAgent"),
+                  model: "claude-haiku-4-5",
+                },
+              });
+              expect(generated.title).toBe("Fix login race");
+            }),
+        );
+      }),
+  );
+
+  it.effect("respects an explicit CLAUDE_CODE_DISABLE_CLAUDE_MDS override on thread titles", () =>
+    withFakeClaudeEnv(
+      {
+        output: JSON.stringify({ structured_output: { title: "Fix login race" } }),
+        environment: { CLAUDE_CODE_DISABLE_CLAUDE_MDS: "0" },
+        disableClaudeMdsMustBe: "0",
+      },
+      (textGeneration) =>
+        Effect.gen(function* () {
+          const generated = yield* textGeneration.generateThreadTitle({
+            cwd: process.cwd(),
+            message: "Fix the login race condition.",
+            modelSelection: {
+              instanceId: ProviderInstanceId.make("claudeAgent"),
+              model: "claude-haiku-4-5",
+            },
+          });
+          expect(generated.title).toBe("Fix login race");
         }),
     ),
   );

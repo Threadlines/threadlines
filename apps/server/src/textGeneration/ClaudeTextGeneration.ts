@@ -48,6 +48,7 @@ import {
   resolveClaudeApiModelId,
 } from "../provider/Layers/ClaudeProvider.ts";
 import { makeClaudeEnvironment } from "../provider/Drivers/ClaudeHome.ts";
+import { readEnvVar } from "../provider/ProviderInstanceEnvironment.ts";
 import { planCliSpawn } from "../cliSpawn.ts";
 
 const CLAUDE_TIMEOUT_MS = 180_000;
@@ -55,7 +56,8 @@ const CLAUDE_TIMEOUT_MS = 180_000;
 /**
  * The whole system prompt of a text-generation run. The message that follows
  * carries the task and its rules (TextGenerationPrompts.ts); this only says
- * what kind of run it is. The user's own instruction files still load.
+ * what kind of run it is. Commit messages and pull request text still load
+ * instruction files; thread titles and branch names skip CLAUDE.md files.
  */
 export const CLAUDE_TEXT_GENERATION_SYSTEM_PROMPT =
   "You write short pieces of text for a developer tool: thread titles, branch names, commit messages and pull request text. Follow the instructions in the message exactly. Answer in one step with only what they ask for: never ask a question, and never write anything before or after the answer.";
@@ -176,6 +178,9 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
       // The word "ultracode" in a prompt starts agent workflows, and these
       // prompts carry diffs and commit text that may contain it.
       workflowKeywordTriggerEnabled: false,
+      // One-shot text generation runs in the background and should not fire
+      // user or repository hooks.
+      disableAllHooks: true,
     };
     const settingsJson = yield* encodeJsonForOperation(
       operation,
@@ -185,10 +190,21 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
 
     const runClaudeCommand = Effect.fn("runClaudeJson.runClaudeCommand")(function* () {
       const claudeBinary = claudeSettings.binaryPath || "claude";
-      const runEnv = {
+      // Thread titles and branch names carry their own policy in the prompt.
+      // Skipping CLAUDE.md and .claude/rules keeps agent coding instructions
+      // off every new thread while keeping settings.json (auth, proxy, gateway)
+      // intact. Commit messages and PR text keep instruction files loaded so
+      // repository and user writing rules still apply.
+      const skipClaudeMdFiles =
+        operation === "generateThreadTitle" || operation === "generateBranchName";
+      const runEnv: NodeJS.ProcessEnv = {
         ...claudeEnvironment,
         // One-shot text generation needs no auto-memory files loaded.
         CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
+        ...(skipClaudeMdFiles &&
+        readEnvVar(claudeEnvironment, "CLAUDE_CODE_DISABLE_CLAUDE_MDS") === undefined
+          ? { CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1" }
+          : {}),
       };
       // `--json-schema` (and `--settings`) carry inline JSON that must reach
       // the CLI verbatim; planCliSpawn spawns native executables directly and
