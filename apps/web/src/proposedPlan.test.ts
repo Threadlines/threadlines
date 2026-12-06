@@ -109,6 +109,19 @@ describe("resolvePlanFollowUpSubmission", () => {
       interactionMode: "plan",
     });
   });
+
+  it("stays in plan mode when attachments or context are present without text", () => {
+    expect(
+      resolvePlanFollowUpSubmission({
+        draftText: "   ",
+        planMarkdown: "## Ship it\n\n- step 1\n",
+        hasNonTextContent: true,
+      }),
+    ).toEqual({
+      text: "",
+      interactionMode: "plan",
+    });
+  });
 });
 
 describe("buildPlanImplementationThreadTitle", () => {

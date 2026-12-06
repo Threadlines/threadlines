@@ -1,12 +1,16 @@
 import {
   EventId,
   ORCHESTRATION_WS_METHODS,
+  OrchestrationDispatchCommandError,
   MessageId,
   OutsideAgentConnectionId,
+  ProviderDriverKind,
   ProviderInstanceId,
+  ThreadParticipantId,
   type TurnId,
 } from "@threadlines/contracts";
-import { createModelCapabilities } from "@threadlines/shared/model";
+import { createModelCapabilities, createModelSelection } from "@threadlines/shared/model";
+import * as Effect from "effect/Effect";
 import { page, userEvent } from "vite-plus/test/browser";
 import { describe, expect, it, vi } from "vite-plus/test";
 
@@ -48,6 +52,7 @@ import {
   waitForButtonByAriaLabel,
   waitForButtonByTextWithin,
   waitForButtonContainingText,
+  waitForLayout,
   expectComposerActionsContained,
   expectQuestionActionsContained,
   dragRightPanelFarWider,
@@ -1780,6 +1785,274 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
         },
         { timeout: 8_000, interval: 16 },
       );
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("sends plan feedback attachments in plan mode instead of implementing and restores feedback on failure", async () => {
+    let failNextTurnStart = false;
+    const mounted = await mountChatView({
+      viewport: WIDE_FOOTER_VIEWPORT,
+      snapshot: createSnapshotWithPlanFollowUpPrompt(),
+      resolveRpc: (body) => {
+        if (
+          body._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+          body.type === "thread.turn.start"
+        ) {
+          if (failNextTurnStart) {
+            failNextTurnStart = false;
+            return Effect.fail(
+              new OrchestrationDispatchCommandError({ message: "Plan feedback failed." }),
+            );
+          }
+          return { sequence: fixture.snapshot.snapshotSequence + 1 };
+        }
+        return undefined;
+      },
+    });
+
+    const turnStartCommands = () =>
+      wsRequests.filter(
+        (request) =>
+          request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+          request.type === "thread.turn.start",
+      ) as Array<{
+        interactionMode?: string;
+        sourceProposedPlan?: unknown;
+        message?: { text?: string; attachments?: ReadonlyArray<{ name?: string; type?: string }> };
+      }>;
+
+    const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+    const makeAttachment = (id: string, name: string) => {
+      const file = new File([pngBytes], name, { type: "image/png" });
+      return {
+        type: "image" as const,
+        id,
+        name,
+        mimeType: "image/png",
+        sizeBytes: pngBytes.byteLength,
+        previewUrl: URL.createObjectURL(file),
+        file,
+      };
+    };
+
+    try {
+      await waitForButtonByText("Implement");
+
+      // When feedback dispatch fails, both text and attachment are restored to the composer.
+      failNextTurnStart = true;
+      useComposerDraftStore.getState().setPrompt(THREAD_REF, "Adjust step 2 for this mockup");
+      useComposerDraftStore
+        .getState()
+        .addAttachments(THREAD_REF, [makeAttachment("plan-img-2", "retry-mockup.png")]);
+      await waitForComposerText("Adjust step 2 for this mockup");
+
+      (await waitForButtonByText("Refine")).click();
+
+      await vi.waitFor(
+        () => {
+          expect(turnStartCommands()).toHaveLength(1);
+        },
+        { timeout: 8_000, interval: 16 },
+      );
+      await vi.waitFor(
+        () => {
+          const draft = useComposerDraftStore.getState().draftsByThreadKey[THREAD_KEY];
+          expect(draft?.prompt).toBe("Adjust step 2 for this mockup");
+          expect(draft?.attachments.some((a) => a.name === "retry-mockup.png")).toBe(true);
+        },
+        { timeout: 8_000, interval: 16 },
+      );
+
+      // Clearing the text while keeping the attachment keeps Refine (not Implement) and sends in plan mode.
+      useComposerDraftStore.getState().setPrompt(THREAD_REF, "");
+      await waitForComposerText("");
+      const refineButton = await waitForButtonByText("Refine");
+      refineButton.click();
+
+      await vi.waitFor(
+        () => {
+          expect(turnStartCommands()).toHaveLength(2);
+        },
+        { timeout: 8_000, interval: 16 },
+      );
+
+      const secondCommand = turnStartCommands()[1]!;
+      expect(secondCommand.interactionMode).toBe("plan");
+      expect(secondCommand.sourceProposedPlan).toBeUndefined();
+      expect(secondCommand.message?.text).not.toContain("PLEASE IMPLEMENT THIS PLAN:");
+      expect(secondCommand.message?.attachments).toHaveLength(1);
+      expect(secondCommand.message?.attachments?.[0]?.name).toBe("retry-mockup.png");
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("uses the room planner's model when implementing a plan in a new thread", async () => {
+    const codexParticipantId = ThreadParticipantId.make("4d5e6f70-1234-4abc-8def-1234567890ab");
+    const claudeInstanceId = ProviderInstanceId.make("claudeAgent");
+    const codexInstanceId = ProviderInstanceId.make("codex");
+    const codexSelection = createModelSelection(codexInstanceId, "gpt-5.3-codex");
+    const baseSnapshot = createSnapshotWithPlanFollowUpPrompt({
+      modelSelection: { instanceId: claudeInstanceId, model: "claude-opus-4-7" },
+      planMarkdown: "# Room plan\n\n- Implement with Codex.",
+    });
+    const roomSnapshot = {
+      ...baseSnapshot,
+      threads: baseSnapshot.threads.map((thread) =>
+        thread.id === THREAD_ID
+          ? {
+              ...thread,
+              participants: [
+                {
+                  id: codexParticipantId,
+                  handle: "GPT-5.3 Codex",
+                  modelSelection: codexSelection,
+                  joinedAt: NOW_ISO,
+                  leftAt: null,
+                },
+              ],
+              session: {
+                threadId: thread.id,
+                status: "ready" as const,
+                providerName: "codex" as const,
+                providerInstanceId: codexInstanceId,
+                participantId: codexParticipantId,
+                runtimeMode: "full-access" as const,
+                activeTurnId: null,
+                lastError: null,
+                updatedAt: NOW_ISO,
+              },
+            }
+          : thread,
+      ),
+    };
+
+    const mounted = await mountChatView({
+      viewport: WIDE_FOOTER_VIEWPORT,
+      snapshot: roomSnapshot,
+      configureFixture: (nextFixture) => {
+        const codexProvider = nextFixture.serverConfig.providers[0]!;
+        nextFixture.serverConfig = {
+          ...nextFixture.serverConfig,
+          settings: {
+            ...nextFixture.serverConfig.settings,
+            enableRooms: true,
+            newThreadRoomAgents: [{ modelSelection: codexSelection }],
+          },
+          providers: [
+            {
+              ...codexProvider,
+              models: [
+                ...codexProvider.models,
+                {
+                  slug: "gpt-5.3-codex",
+                  name: "GPT-5.3 Codex",
+                  isCustom: false,
+                  capabilities: createModelCapabilities({ optionDescriptors: [] }),
+                },
+              ],
+            },
+            {
+              driver: ProviderDriverKind.make("claudeAgent"),
+              instanceId: claudeInstanceId,
+              displayName: "Claude",
+              enabled: true,
+              installed: true,
+              version: "2.1.117",
+              status: "ready",
+              auth: { status: "authenticated" },
+              checkedAt: NOW_ISO,
+              models: [
+                {
+                  slug: "claude-opus-4-7",
+                  name: "Opus 4.7",
+                  isCustom: false,
+                  capabilities: createModelCapabilities({ optionDescriptors: [] }),
+                },
+              ],
+              slashCommands: [],
+              skills: [],
+            },
+          ],
+        };
+      },
+      resolveRpc: (body) => {
+        if (
+          body._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+          body.type === "thread.turn.start" &&
+          body.threadId !== THREAD_ID
+        ) {
+          return Effect.fail(
+            new OrchestrationDispatchCommandError({ message: "Captured new-thread command." }),
+          );
+        }
+        return undefined;
+      },
+    });
+
+    const newThreadTurnStarts = () =>
+      wsRequests.filter(
+        (request) =>
+          request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+          request.type === "thread.turn.start" &&
+          request.threadId !== THREAD_ID,
+      ) as Array<{
+        modelSelection?: { instanceId?: string; model?: string };
+        bootstrap?: {
+          createThread?: {
+            modelSelection?: { instanceId?: string; model?: string };
+            participants?: ReadonlyArray<{
+              handle?: string;
+              modelSelection?: { instanceId?: string; model?: string };
+            }>;
+          };
+        };
+      }>;
+
+    try {
+      await waitForButtonByText("Implement");
+      const actionsTrigger = await waitForElement(
+        () =>
+          document.querySelector<HTMLButtonElement>('button[aria-label="Implementation actions"]'),
+        "Unable to find implementation actions trigger.",
+      );
+      actionsTrigger.click();
+
+      const implementInNewThreadItem = await waitForElement(
+        () =>
+          Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]')).find(
+            (element) => element.textContent?.trim() === "Implement in a new thread",
+          ) ?? null,
+        "Unable to find Implement in a new thread menu item.",
+      );
+      implementInNewThreadItem.click();
+
+      await vi.waitFor(
+        () => {
+          expect(newThreadTurnStarts()).toHaveLength(1);
+        },
+        { timeout: 8_000, interval: 16 },
+      );
+      await waitForLayout();
+
+      const command = newThreadTurnStarts()[0]!;
+      expect(command.modelSelection).toMatchObject({
+        instanceId: "codex",
+        model: "gpt-5.3-codex",
+      });
+      expect(command.bootstrap?.createThread?.modelSelection).toMatchObject({
+        instanceId: "codex",
+        model: "gpt-5.3-codex",
+      });
+      // Default room agents are numbered past the new thread's primary planner model.
+      expect(command.bootstrap?.createThread?.participants).toMatchObject([
+        {
+          handle: "GPT-5.3 Codex 2",
+          modelSelection: { instanceId: "codex", model: "gpt-5.3-codex" },
+        },
+      ]);
     } finally {
       await mounted.cleanup();
     }

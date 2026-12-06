@@ -88,12 +88,16 @@ export function buildPlanImplementationPrompt(planMarkdown: string): string {
   return `PLEASE IMPLEMENT THIS PLAN:\n${planMarkdown.trim()}\n\nTrack your progress with your plan/todo tool as you implement, one entry per plan step.`;
 }
 
-export function resolvePlanFollowUpSubmission(input: { draftText: string; planMarkdown: string }): {
+export function resolvePlanFollowUpSubmission(input: {
+  draftText: string;
+  planMarkdown: string;
+  hasNonTextContent?: boolean;
+}): {
   text: string;
   interactionMode: "default" | "plan";
 } {
   const trimmedDraftText = input.draftText.trim();
-  if (trimmedDraftText.length > 0) {
+  if (trimmedDraftText.length > 0 || input.hasNonTextContent === true) {
     return {
       text: trimmedDraftText,
       interactionMode: "plan",

@@ -1712,7 +1712,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       return `running:${composerSendState.hasSendableContent}:${isSendBusy}:${isConnecting}`;
     }
     if (showPlanFollowUpPrompt) {
-      return prompt.trim().length > 0
+      return prompt.trim().length > 0 || composerSendState.hasSendableContent
         ? "plan:refine"
         : `plan:implement:${isWaitingOnBackgroundWork}`;
     }
