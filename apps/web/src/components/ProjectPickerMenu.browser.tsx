@@ -171,10 +171,15 @@ describe("ProjectPickerMenu", () => {
     const mounted = await renderHarness(vi.fn(), { trailing: true });
     try {
       await page.getByTestId("picker-trigger").click();
-      const popup = document.querySelector<HTMLElement>('[data-slot="menu-popup"]');
-      expect(popup).not.toBeNull();
-      const trailing = document.querySelector<HTMLElement>('[data-testid="trailing-gateway"]');
-      expect(trailing).not.toBeNull();
+      // The menu mounts after the click resolves: wait for it and its rows
+      // before measuring.
+      const { popup, trailing } = await vi.waitFor(() => {
+        const popup = document.querySelector<HTMLElement>('[data-slot="menu-popup"]');
+        const trailing = document.querySelector<HTMLElement>('[data-testid="trailing-gateway"]');
+        expect(popup).not.toBeNull();
+        expect(trailing).not.toBeNull();
+        return { popup, trailing };
+      });
 
       const restWidth = popup!.getBoundingClientRect().width;
       const restTrailingLeft = trailing!.getBoundingClientRect().left;

@@ -104,6 +104,17 @@ const FILE_SIGN_IN_STORAGE_ENV = {
   AGY_ACP_FORCE_FILE_STORAGE: "1",
 } as const;
 
+/**
+ * Turns off Antigravity CLI's background auto-updater. The CLI checks this
+ * variable strictly against the lowercase string `"true"` (`"1"` still spawns
+ * the updater), so every spawned CLI process must pass `"true"` or subcommands
+ * like `agy usage --json` overwrite the managed binary in place and fail
+ * `AntigravityRuntime`'s size check.
+ */
+export const ANTIGRAVITY_DISABLE_AUTO_UPDATE_ENV = {
+  AGY_CLI_DISABLE_AUTO_UPDATE: "true",
+} as const;
+
 const noopBrowserCache = new Map<string, string>();
 
 /**
@@ -122,6 +133,15 @@ function noopBrowser(platform: NodeJS.Platform, env: NodeJS.ProcessEnv): string 
   return resolved;
 }
 
+/** Strips ambient Google/Antigravity/Electron env keys so child processes run consistently. */
+export function stripAntigravityAmbientEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(base)) {
+    if (value !== undefined && !STRIPPED_ENV_KEY.test(key)) env[key] = value;
+  }
+  return env;
+}
+
 /**
  * The complete environment for an Antigravity process: the server's own,
  * minus ambient Google credentials, plus the sign-in method's own
@@ -138,14 +158,11 @@ export function antigravityEnvironment(input: {
   /** Test seam for Linux CA bundle discovery. */
   readonly pathExists?: (path: string) => boolean;
 }): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = {};
-  for (const [key, value] of Object.entries(input.base)) {
-    if (value !== undefined && !STRIPPED_ENV_KEY.test(key)) env[key] = value;
-  }
+  const env = stripAntigravityAmbientEnv(input.base);
   Object.assign(env, input.credentials);
   env.GEMINI_HOME = input.profileDir;
   Object.assign(env, FILE_SIGN_IN_STORAGE_ENV);
-  env.AGY_CLI_DISABLE_AUTO_UPDATE = "1";
+  Object.assign(env, ANTIGRAVITY_DISABLE_AUTO_UPDATE_ENV);
   env.SSH_CONNECTION = input.base.SSH_CONNECTION?.trim() || SSH_CONNECTION_STAND_IN;
   env.BROWSER = noopBrowser(input.platform, input.base);
   // Keep subcommands run by the agent non-interactive so pagers and git prompts never hang.
@@ -291,6 +308,13 @@ export interface AntigravityThoughtLevels {
   readonly currentValue?: string;
 }
 
+/**
+ * Cache format version for `threadlines-models.json`. Bumped whenever older
+ * caches must be re-probed cleanly (v2 clears caches whose per-model default
+ * `thought_level` could have been overwritten by a session's chosen level).
+ */
+export const ANTIGRAVITY_CATALOG_VERSION = 2;
+
 export interface AntigravityCatalogCache {
   readonly choices: ReadonlyArray<AntigravityModelChoice>;
   readonly currentValue?: string;
@@ -306,6 +330,8 @@ export interface AntigravityCatalogCache {
   readonly fingerprint?: string;
   /** The managed runtime version that listed it; absent for a custom binary. */
   readonly agentVersion?: string;
+  /** Cache format version (`ANTIGRAVITY_CATALOG_VERSION`). */
+  readonly catalogVersion?: number;
 }
 
 const catalogPath = (profileDir: string) => join(profileDir, "threadlines-models.json");
@@ -371,7 +397,13 @@ export const readAntigravityCatalog = (
         parsed.fingerprint === undefined
           ? sign.isGoogleAccount
           : parsed.fingerprint === sign.fingerprint;
-      if (!matches || parsed.agentVersion !== sign.agentVersion) return undefined;
+      if (
+        !matches ||
+        parsed.agentVersion !== sign.agentVersion ||
+        parsed.catalogVersion !== ANTIGRAVITY_CATALOG_VERSION
+      ) {
+        return undefined;
+      }
       const choices = modelChoicesOf(parsed.choices);
       const thoughtLevels = thoughtLevelsOf(parsed.thoughtLevels, choices);
       return choices.length > 0
@@ -384,6 +416,7 @@ export const readAntigravityCatalog = (
             ...(parsed.probed === true ? { probed: true } : {}),
             fingerprint: sign.fingerprint,
             ...(sign.agentVersion ? { agentVersion: sign.agentVersion } : {}),
+            catalogVersion: ANTIGRAVITY_CATALOG_VERSION,
           }
         : undefined;
     } catch {
@@ -396,7 +429,10 @@ export const writeAntigravityCatalog = (profileDir: string, catalog: Antigravity
     await fs.mkdir(profileDir, { recursive: true, mode: 0o700 });
     const target = catalogPath(profileDir);
     const temp = `${target}.${randomBytes(4).toString("hex")}.tmp`;
-    await fs.writeFile(temp, JSON.stringify(catalog));
+    await fs.writeFile(
+      temp,
+      JSON.stringify({ ...catalog, catalogVersion: ANTIGRAVITY_CATALOG_VERSION }),
+    );
     await fs.rename(temp, target);
   }).pipe(Effect.ignore);
 

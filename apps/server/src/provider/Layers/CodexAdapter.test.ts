@@ -35,6 +35,7 @@ import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import * as CodexErrors from "effect-codex-app-server/errors";
 import type * as CodexClient from "effect-codex-app-server/client";
 import type * as EffectCodexSchema from "effect-codex-app-server/schema";
@@ -254,17 +255,25 @@ class FakeCodexRuntime implements CodexSessionRuntimeShape {
   private readonly eventQueue = Effect.runSync(Queue.unbounded<ProviderEvent>());
   private readonly now = "2026-01-01T00:00:00.000Z";
 
-  public readonly startImpl = vi.fn((): Promise<ProviderSession> =>
-    Promise.resolve({
-      provider: ProviderDriverKind.make("codex"),
-      status: "ready" as const,
-      runtimeMode: this.options.runtimeMode,
-      threadId: this.options.threadId,
-      cwd: this.options.cwd,
-      ...(this.options.model ? { model: this.options.model } : {}),
-      createdAt: this.now,
-      updatedAt: this.now,
-    }),
+  public readonly initializeOnlyImpl = vi.fn((): Promise<void> => Promise.resolve(undefined));
+
+  public readonly startImpl = vi.fn(
+    (overrides?: {
+      readonly model?: string | undefined;
+      readonly cwd?: string | undefined;
+    }): Promise<ProviderSession> =>
+      Promise.resolve({
+        provider: ProviderDriverKind.make("codex"),
+        status: "ready" as const,
+        runtimeMode: this.options.runtimeMode,
+        threadId: this.options.threadId,
+        cwd: overrides?.cwd ?? this.options.cwd,
+        ...((overrides?.model ?? this.options.model)
+          ? { model: overrides?.model ?? this.options.model }
+          : {}),
+        createdAt: this.now,
+        updatedAt: this.now,
+      }),
   );
 
   public readonly sendTurnImpl = vi.fn(
@@ -317,12 +326,25 @@ class FakeCodexRuntime implements CodexSessionRuntimeShape {
     readonly expectedTurnId: string;
     readonly prompt: string;
     readonly effort?: string | undefined;
+    readonly disableMcp?: boolean | undefined;
   }) => Effect.Effect<EffectCodexSchema.V2ThreadSampleResponse> = (input) =>
     Effect.succeed({ responseId: "sample-1", sourceTurnId: input.expectedTurnId, text: null });
   public readonly sampleThreadCalls: Array<{
     readonly expectedTurnId: string;
     readonly effort?: string | undefined;
+    readonly disableMcp?: boolean | undefined;
   }> = [];
+
+  public readonly listSkillsCalls: Array<{
+    readonly cwds: ReadonlyArray<string>;
+    readonly forceReload?: boolean | undefined;
+  }> = [];
+  public listSkillsImpl = vi.fn(
+    (_input: {
+      readonly cwds: ReadonlyArray<string>;
+      readonly forceReload?: boolean | undefined;
+    }): Promise<EffectCodexSchema.V2SkillsListResponse> => Promise.resolve({ data: [] }),
+  );
 
   public goalState: CodexThreadGoal | null = null;
 
@@ -412,8 +434,12 @@ class FakeCodexRuntime implements CodexSessionRuntimeShape {
     this.options = options;
   }
 
-  start() {
-    return Effect.promise(() => this.startImpl());
+  initializeOnly() {
+    return Effect.promise(() => this.initializeOnlyImpl());
+  }
+
+  start(overrides?: { readonly model?: string | undefined; readonly cwd?: string | undefined }) {
+    return Effect.promise(() => this.startImpl(overrides));
   }
 
   getSession = Effect.promise(() => this.startImpl());
@@ -450,13 +476,24 @@ class FakeCodexRuntime implements CodexSessionRuntimeShape {
     readonly expectedTurnId: string;
     readonly prompt: string;
     readonly effort?: string | undefined;
+    readonly disableMcp?: boolean | undefined;
   }) =>
     Effect.suspend(() => {
       this.sampleThreadCalls.push({
         expectedTurnId: input.expectedTurnId,
         ...(input.effort !== undefined ? { effort: input.effort } : {}),
+        ...(input.disableMcp !== undefined ? { disableMcp: input.disableMcp } : {}),
       });
       return this.sampleThreadEffect(input);
+    });
+
+  listSkills = (input: {
+    readonly cwds: ReadonlyArray<string>;
+    readonly forceReload?: boolean | undefined;
+  }) =>
+    Effect.suspend(() => {
+      this.listSkillsCalls.push(input);
+      return Effect.promise(() => this.listSkillsImpl(input));
     });
 
   readMcpResource = () =>
@@ -1421,7 +1458,7 @@ sessionErrorLayer("CodexAdapterLive session errors", (it) => {
         assert.equal(suggested.value.payload.suggestion, "Run the tests.");
       }
       assert.deepStrictEqual(runtime.sampleThreadCalls, [
-        { expectedTurnId: "turn-person", effort: "low" },
+        { expectedTurnId: "turn-person", effort: "low", disableMcp: true },
       ]);
 
       // Another agent's or a task's turn: nobody is about to type.
@@ -1463,7 +1500,10 @@ sessionErrorLayer("CodexAdapterLive session errors", (it) => {
         suggestNextMessage: true,
       });
       yield* settle;
-      assert.deepStrictEqual(runtime.sampleThreadCalls.at(-1), { expectedTurnId: "turn-quick" });
+      assert.deepStrictEqual(runtime.sampleThreadCalls.at(-1), {
+        expectedTurnId: "turn-quick",
+        disableMcp: true,
+      });
 
       // Switched off: no sample at all.
       suggestionsOn = false;
@@ -3684,6 +3724,221 @@ it.effect(
           target: { type: "uncommittedChanges" },
         });
         assert.equal(runtime.reloadMcpServersImpl.mock.calls.length, 3);
+      }).pipe(Effect.provide(layer));
+    }),
+);
+
+it.effect(
+  "coalesces skills/changed into one live skills/list refresh and invalidates apps on app/list/updated",
+  () =>
+    Effect.gen(function* () {
+      const runtimeFactory = makeRuntimeFactory();
+      const skillsUpdates: Array<{
+        readonly response: EffectCodexSchema.V2SkillsListResponse;
+        readonly cwd: string;
+      }> = [];
+      let appListInvalidations = 0;
+      let extensionInvalidations = 0;
+
+      const layer = Layer.effect(
+        CodexAdapter,
+        makeCodexAdapter(decodeCodexSettings({}), {
+          makeRuntime: runtimeFactory.factory,
+          skillsChangedDebounce: "10 millis",
+          onSkillsUpdated: (response, cwd) =>
+            Effect.sync(() => {
+              skillsUpdates.push({ response, cwd });
+            }),
+          onAppListUpdated: () =>
+            Effect.sync(() => {
+              appListInvalidations += 1;
+            }),
+          onExtensionsChanged: () =>
+            Effect.sync(() => {
+              extensionInvalidations += 1;
+            }),
+        }),
+      ).pipe(
+        Layer.provideMerge(ServerConfig.layerTest(process.cwd(), process.cwd())),
+        Layer.provideMerge(ServerSettingsService.layerTest()),
+        Layer.provideMerge(providerSessionDirectoryTestLayer),
+        Layer.provideMerge(NodeServices.layer),
+      );
+
+      yield* Effect.gen(function* () {
+        const adapter = yield* CodexAdapter;
+        const threadId = asThreadId("thread-live-extensions");
+        yield* adapter.startSession({
+          provider: ProviderDriverKind.make("codex"),
+          threadId,
+          runtimeMode: "full-access",
+        });
+        const runtime = runtimeFactory.lastRuntime;
+        assert.ok(runtime);
+
+        runtime.listSkillsImpl.mockResolvedValue({
+          data: [
+            {
+              cwd: process.cwd(),
+              errors: [],
+              skills: [
+                {
+                  name: "my-skill",
+                  description: "Updated skill",
+                  path: "/tmp/my-skill/SKILL.md",
+                  scope: "user",
+                  enabled: true,
+                },
+              ],
+            },
+          ],
+        });
+
+        // A spaced burst of skills/changed notifications (at 0ms, 6ms, 12ms with 10ms debounce)
+        // resets the trailing timer and coalesces into one forceReload read after the final event.
+        for (let i = 0; i < 3; i += 1) {
+          yield* runtime.emit({
+            id: EventId.make(`evt-skills-${i}`),
+            kind: "notification",
+            provider: ProviderDriverKind.make("codex"),
+            createdAt: "2026-12-03T00:00:00.000Z",
+            threadId,
+            method: "skills/changed",
+            payload: {},
+          });
+          if (i < 2) {
+            yield* TestClock.adjust("6 millis");
+          }
+        }
+        assert.equal(runtime.listSkillsCalls.length, 0);
+
+        // Wait past the trailing debounce window using TestClock.
+        yield* TestClock.adjust("20 millis");
+        for (let attempt = 0; attempt < 20 && skillsUpdates.length === 0; attempt += 1) {
+          yield* Effect.yieldNow;
+        }
+
+        assert.equal(runtime.listSkillsCalls.length, 1);
+        assert.deepStrictEqual(runtime.listSkillsCalls[0], {
+          cwds: [process.cwd()],
+          forceReload: true,
+        });
+        assert.equal(skillsUpdates.length, 1);
+        assert.equal(skillsUpdates[0]?.cwd, process.cwd());
+        assert.equal(skillsUpdates[0]?.response.data[0]?.skills[0]?.name, "my-skill");
+
+        // app/list/updated triggers the app-cache invalidation callback.
+        yield* runtime.emit({
+          id: EventId.make("evt-apps-updated"),
+          kind: "notification",
+          provider: ProviderDriverKind.make("codex"),
+          createdAt: "2026-12-03T00:00:01.000Z",
+          threadId,
+          method: "app/list/updated",
+          payload: { data: [] },
+        });
+        for (let attempt = 0; attempt < 20 && appListInvalidations === 0; attempt += 1) {
+          yield* Effect.yieldNow;
+        }
+        assert.equal(appListInvalidations, 1);
+
+        // noteExtensionsChanged notifies extension invalidation and refreshes skills on the open session.
+        yield* adapter.noteExtensionsChanged!();
+        assert.equal(extensionInvalidations, 1);
+        yield* TestClock.adjust("50 millis");
+        for (let attempt = 0; attempt < 20 && skillsUpdates.length < 2; attempt += 1) {
+          yield* Effect.yieldNow;
+        }
+        assert.equal(runtime.listSkillsCalls.length, 2);
+        assert.equal(skillsUpdates.length, 2);
+      }).pipe(Effect.provide(layer));
+    }),
+);
+
+it.effect(
+  "warmUpStandby pre-initializes without starting a thread and startSession adopts or discards it",
+  () =>
+    Effect.gen(function* () {
+      const runtimeFactory = makeRuntimeFactory();
+      const layer = Layer.effect(
+        CodexAdapter,
+        makeCodexAdapter(decodeCodexSettings({}), {
+          makeRuntime: runtimeFactory.factory,
+        }),
+      ).pipe(
+        Layer.provideMerge(ServerConfig.layerTest(process.cwd(), process.cwd())),
+        Layer.provideMerge(ServerSettingsService.layerTest()),
+        Layer.provideMerge(providerSessionDirectoryTestLayer),
+        Layer.provideMerge(NodeServices.layer),
+      );
+
+      yield* Effect.gen(function* () {
+        const adapter = yield* CodexAdapter;
+        const threadA = asThreadId("thread-standby-adopt");
+        const threadB = asThreadId("thread-standby-discard");
+
+        // Warm up draft thread A: initializes without calling start() (`thread/start`).
+        yield* adapter.warmUpStandby!({
+          provider: ProviderDriverKind.make("codex"),
+          threadId: threadA,
+          cwd: process.cwd(),
+          runtimeMode: "full-access",
+          agentPages: true,
+        });
+        for (
+          let attempt = 0;
+          attempt < 20 &&
+          (runtimeFactory.lastRuntime?.initializeOnlyImpl.mock.calls.length ?? 0) === 0;
+          attempt += 1
+        ) {
+          yield* Effect.yieldNow;
+        }
+        assert.equal(runtimeFactory.factory.mock.calls.length, 1);
+        const standbyRuntime = runtimeFactory.lastRuntime;
+        assert.ok(standbyRuntime);
+        assert.equal(standbyRuntime.initializeOnlyImpl.mock.calls.length, 1);
+        assert.equal(standbyRuntime.startImpl.mock.calls.length, 0);
+
+        // Sending on thread A with matching launch options adopts the standby runtime.
+        const session = yield* adapter.startSession({
+          provider: ProviderDriverKind.make("codex"),
+          threadId: threadA,
+          cwd: process.cwd(),
+          runtimeMode: "full-access",
+          agentPages: true,
+          modelSelection: {
+            instanceId: ProviderInstanceId.make("codex"),
+            model: "gpt-6.1-sol",
+          },
+        });
+        assert.equal(runtimeFactory.factory.mock.calls.length, 1);
+        assert.equal(standbyRuntime.startImpl.mock.calls.length, 1);
+        assert.equal(standbyRuntime.startImpl.mock.calls[0]?.[0]?.model, "gpt-6.1-sol");
+        assert.equal(session.model, "gpt-6.1-sol");
+
+        // Standby on thread B is discarded when extensions change before startSession.
+        yield* adapter.warmUpStandby!({
+          provider: ProviderDriverKind.make("codex"),
+          threadId: threadB,
+          cwd: process.cwd(),
+          runtimeMode: "full-access",
+        });
+        for (
+          let attempt = 0;
+          attempt < 20 && runtimeFactory.factory.mock.calls.length < 2;
+          attempt += 1
+        ) {
+          yield* Effect.yieldNow;
+        }
+        assert.equal(runtimeFactory.factory.mock.calls.length, 2);
+        yield* adapter.noteExtensionsChanged!();
+        yield* adapter.startSession({
+          provider: ProviderDriverKind.make("codex"),
+          threadId: threadB,
+          cwd: process.cwd(),
+          runtimeMode: "full-access",
+        });
+        assert.equal(runtimeFactory.factory.mock.calls.length, 3);
       }).pipe(Effect.provide(layer));
     }),
 );

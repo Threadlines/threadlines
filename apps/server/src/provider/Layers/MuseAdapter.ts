@@ -462,8 +462,13 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
     const sessions = new Map<ThreadId, SessionContext>();
     /** Each host it started, until proven gone (confirmThreadStopped). */
     const processes = yield* makeAgentProcessLedger();
-    /** Thread-scoped, fingerprint-keyed standby Muse hosts (before `session/start`). */
-    const standbyHosts = yield* makeStandbyRegistry<{ readonly host: MuseHost }>();
+    /** Pooled standby Muse host (`muse serve` + `initialize` + `account/read`, before `session/start`). */
+    const standbyHosts = yield* makeStandbyRegistry<{ readonly host: MuseHost }>({ maxEntries: 1 });
+    let poolWarmedByThreadId: ThreadId | undefined;
+    const isRelativeMuseBinaryPath = (binaryPath: string): boolean => {
+      const trimmed = binaryPath.trim();
+      return trimmed.length > 0 && !NodePath.isAbsolute(trimmed) && /[\\/]/u.test(trimmed);
+    };
 
     const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
     const stamp = Effect.all({
@@ -2027,18 +2032,27 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
     /**
      * Starts a host for `ctx` and loads its conversation on it: resume, fork,
      * or a new one. The previous host must be gone (its lease released).
+     *
+     * When `binaryPath` is a bare command or absolute path, `muse serve` does
+     * not depend on its spawn `cwd` (`session/start` takes `directory`), so
+     * the pool key omits `directory` and allows cross-worktree adoption. A
+     * relative binary path stays scoped to `directory`.
      */
-    const museStandbyFingerprint = (input: {
-      readonly directory: string;
+    const museStandbyPoolKey = (input: {
+      readonly directory: string | undefined;
       readonly runtimeMode: RuntimeMode;
       readonly plan: boolean;
       readonly contributorMode: boolean | undefined;
       readonly sandboxAvailable: boolean | undefined;
       readonly binaryPath: string;
       readonly hostArgs: ReadonlyArray<string>;
-    }) =>
-      [
-        input.directory,
+    }): string | undefined => {
+      const relativeBinary = isRelativeMuseBinaryPath(input.binaryPath);
+      if (relativeBinary && !input.directory) {
+        return undefined;
+      }
+      return [
+        relativeBinary ? input.directory! : "",
         input.runtimeMode,
         input.plan ? "plan" : "chat",
         String(input.contributorMode ?? ""),
@@ -2046,6 +2060,7 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
         input.binaryPath,
         JSON.stringify(input.hostArgs),
       ].join("\u0000");
+    };
 
     const launchHost = (
       ctx: SessionContext,
@@ -2062,38 +2077,59 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
       },
     ) =>
       Effect.gen(function* () {
-        const contributorMode = yield* options.readContributorMode;
-        const sandboxAvailable = options.sandboxAvailable();
-        const binaryPath = options.binaryPath();
-        const hostArgs = options.hostArgs ?? [];
-        const profile = museHostProfile({
-          purpose: input.plan ? "plan" : "chat",
-          runtimeMode: ctx.runtimeMode,
-          contributorMode,
-          sandboxAvailable,
-        });
-        const fingerprint = museStandbyFingerprint({
-          directory: ctx.directory,
-          runtimeMode: ctx.runtimeMode,
-          plan: input.plan,
-          contributorMode,
-          sandboxAvailable,
-          binaryPath,
-          hostArgs,
-        });
-        const rawAdopted = yield* standbyHosts.take(ctx.threadId, fingerprint);
-        const adopted =
-          rawAdopted !== undefined && !(yield* rawAdopted.value.host.hasExited)
-            ? rawAdopted
-            : rawAdopted !== undefined
-              ? yield* Scope.close(rawAdopted.scope, Exit.void).pipe(
-                  Effect.ignore,
-                  Effect.as(undefined),
-                )
-              : undefined;
-        const scope = adopted ? adopted.scope : yield* Scope.make("sequential");
-        const generation = ctx.nextGeneration++;
+        let ownedScope: Scope.Closeable | undefined;
+        let scopeTransferred = false;
+        let installedState: HostState | undefined;
         return yield* Effect.gen(function* () {
+          const contributorMode = yield* options.readContributorMode;
+          const sandboxAvailable = options.sandboxAvailable();
+          const binaryPath = options.binaryPath();
+          const hostArgs = options.hostArgs ?? [];
+          const profile = museHostProfile({
+            purpose: input.plan ? "plan" : "chat",
+            runtimeMode: ctx.runtimeMode,
+            contributorMode,
+            sandboxAvailable,
+          });
+          const poolKey = museStandbyPoolKey({
+            directory: ctx.directory,
+            runtimeMode: ctx.runtimeMode,
+            plan: input.plan,
+            contributorMode,
+            sandboxAvailable,
+            binaryPath,
+            hostArgs,
+          });
+          const rawAdopted = yield* standbyHosts.take(ctx.threadId, "", poolKey, (scope) => {
+            ownedScope = scope;
+            poolWarmedByThreadId = undefined;
+          });
+          const adopted =
+            rawAdopted !== undefined && !(yield* rawAdopted.value.host.hasExited)
+              ? rawAdopted
+              : rawAdopted !== undefined
+                ? yield* Scope.close(rawAdopted.scope, Exit.void).pipe(
+                    Effect.ignore,
+                    Effect.tap(() =>
+                      Effect.sync(() => {
+                        ownedScope = undefined;
+                      }),
+                    ),
+                    Effect.as(undefined),
+                  )
+                : undefined;
+          const scope = adopted
+            ? adopted.scope
+            : yield* Effect.uninterruptible(
+                Scope.make("sequential").pipe(
+                  Effect.tap((created) =>
+                    Effect.sync(() => {
+                      ownedScope = created;
+                    }),
+                  ),
+                ),
+              );
+          const generation = ctx.nextGeneration++;
           const host = adopted
             ? adopted.value.host
             : yield* (options.startHost ?? startMuseHost)({
@@ -2116,7 +2152,9 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
                     }),
                 ),
               );
-          if (!adopted && host.pid !== undefined) {
+          // Pooled standbys are never tracked under the warming thread; track
+          // ownership here once adopted (or spawned) by `ctx.threadId`.
+          if (host.pid !== undefined) {
             yield* processes.track(ctx.threadId, {
               pid: host.pid,
               exited: Effect.asVoid(host.exited),
@@ -2252,6 +2290,7 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
             plan: input.plan,
             closing: false,
           };
+          installedState = state;
           ctx.host = state;
           yield* Stream.merge(
             host.notifications.pipe(
@@ -2272,10 +2311,23 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
             ),
             Effect.forkIn(scope),
           );
+          scopeTransferred = true;
           // Pending approvals and questions on resume come back as server
           // requests right after the response; nothing more to read here.
           return session;
-        }).pipe(Effect.onError(() => Scope.close(scope, Exit.void)));
+        }).pipe(
+          Effect.onExit((exit) => {
+            if (scopeTransferred && Exit.isSuccess(exit)) {
+              return Effect.void;
+            }
+            if (installedState !== undefined && ctx.host === installedState) {
+              ctx.host = undefined;
+            }
+            return ownedScope !== undefined
+              ? Scope.close(ownedScope, Exit.void).pipe(Effect.ignore)
+              : Effect.void;
+          }),
+        );
       });
 
     /** Closes the thread's host on purpose and waits for the process to go. */
@@ -3148,6 +3200,10 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
     const stopSession: MuseAdapterShape["stopSession"] = (threadId) =>
       Effect.gen(function* () {
         yield* standbyHosts.discard(threadId);
+        if (poolWarmedByThreadId === threadId) {
+          poolWarmedByThreadId = undefined;
+          yield* standbyHosts.discardAllPools;
+        }
         const ctx = sessions.get(threadId);
         if (!ctx) return;
         yield* stopSessionContext(ctx);
@@ -3155,6 +3211,7 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
 
     const stopAll: MuseAdapterShape["stopAll"] = () =>
       Effect.gen(function* () {
+        poolWarmedByThreadId = undefined;
         yield* standbyHosts.closeAll;
         const exits = yield* Effect.forEach(
           Array.from(sessions.values()),
@@ -3172,16 +3229,22 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
     );
 
     /**
-     * Thread-scoped zero-session-artifact standby warm-up: starts `muse serve`
-     * + `initialize` + `account/read` before `session/start` so Send skips
+     * Pooled zero-session-artifact standby warm-up: starts `muse serve` +
+     * `initialize` + `account/read` before `session/start` so Send skips
      * process spawn and handshake while leaving no Muse session on disk if the
-     * draft is abandoned.
+     * draft is abandoned. Transferable across threads and worktrees unless
+     * `binaryPath` is a relative path.
      */
     const warmUpStandby: NonNullable<MuseAdapterShape["warmUpStandby"]> = (input) =>
       Effect.gen(function* () {
-        if (input.lockdown !== undefined || !input.cwd?.trim()) return;
-        if (sessions.has(input.threadId)) return;
-        const directory = NodePath.resolve(input.cwd.trim());
+        if (input.lockdown !== undefined) return;
+        if (input.poolOnly !== true && sessions.has(input.threadId)) return;
+        const rawCwd = input.cwd?.trim();
+        const directory = rawCwd
+          ? yield* fileSystem
+              .realPath(rawCwd)
+              .pipe(Effect.orElseSucceed(() => NodePath.resolve(rawCwd)))
+          : undefined;
         const plan = input.interactionMode === "plan";
         const contributorMode = yield* options.readContributorMode;
         const sandboxAvailable = options.sandboxAvailable();
@@ -3193,7 +3256,7 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
           contributorMode,
           sandboxAvailable,
         });
-        const fingerprint = museStandbyFingerprint({
+        const poolKey = museStandbyPoolKey({
           directory,
           runtimeMode: input.runtimeMode,
           plan,
@@ -3202,28 +3265,63 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
           binaryPath,
           hostArgs,
         });
-        yield* standbyHosts.warmUp(input.threadId, fingerprint, (standbyScope) =>
+        if (poolKey === undefined) return;
+        poolWarmedByThreadId = input.poolOnly === true ? undefined : input.threadId;
+        yield* standbyHosts.warmUpPool(poolKey, (standbyScope) =>
           Effect.gen(function* () {
             const host = yield* (options.startHost ?? startMuseHost)({
               binaryPath,
               args: [...profile.args, ...hostArgs],
               environment: options.environment,
-              cwd: directory,
+              // Process-pooled hosts stay transferable across worktrees and must not
+              // hold an OS directory handle on an ephemeral standby checkout.
+              cwd: isRelativeMuseBinaryPath(binaryPath)
+                ? (directory ?? serverConfig.cwd)
+                : serverConfig.cwd,
               experimentalApi: true,
               requestedCapabilities: ["sessionMcp"],
             }).pipe(
               Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
               Effect.provideService(Scope.Scope, standbyScope),
             );
-            if (host.pid !== undefined) {
-              yield* processes.track(input.threadId, {
-                pid: host.pid,
-                exited: Effect.asVoid(host.exited),
-              });
-            }
             yield* checkBilling(host);
             return { host };
           }),
+        );
+      }).pipe(Effect.ignoreCause({ log: false }));
+
+    const discardStandby: NonNullable<MuseAdapterShape["discardStandby"]> = (key, options) =>
+      key === "pool"
+        ? Effect.sync(() => {
+            poolWarmedByThreadId = undefined;
+          }).pipe(
+            Effect.andThen(
+              options?.awaitInterrupt === true
+                ? standbyHosts.discardAllPoolsAwaiting
+                : standbyHosts.discardAllPools,
+            ),
+          )
+        : standbyHosts.discard(key, options);
+
+    const releaseCwdCache: NonNullable<MuseAdapterShape["releaseCwdCache"]> = (cwd) =>
+      Effect.gen(function* () {
+        const trimmed = cwd.trim();
+        if (!trimmed) return;
+        const resolved = NodePath.resolve(trimmed);
+        const real = yield* fileSystem.realPath(trimmed).pipe(Effect.orElseSucceed(() => resolved));
+        const prefixes = new Set(
+          [trimmed, resolved, real].map((value) =>
+            process.platform === "win32" ? value.toLowerCase() : value,
+          ),
+        );
+        yield* standbyHosts.discardPoolsMatching(
+          (poolKey) => {
+            const sep = poolKey.indexOf("\u0000");
+            if (sep <= 0) return false;
+            const keyDir = poolKey.slice(0, sep);
+            return prefixes.has(process.platform === "win32" ? keyDir.toLowerCase() : keyDir);
+          },
+          { awaitInterrupt: true },
         );
       }).pipe(Effect.ignoreCause({ log: false }));
 
@@ -3241,6 +3339,9 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
       sendsDeviceNote: true,
       startSession,
       warmUpStandby,
+      discardStandby,
+      releaseCwdCache,
+      standbyPoolScope: "process" as const,
       sendTurn,
       steerTurn,
       interruptTurn,

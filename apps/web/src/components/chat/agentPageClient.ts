@@ -91,14 +91,24 @@ function agentPageThemeFonts(theme: ActiveTheme): {
 }
 
 /**
+ * Where a framed page sits:
+ * - `"canvas"`: directly on the thread background (HTML pages). The iframe
+ *   paints transparent so it matches the thread canvas and custom glass
+ *   backdrops with no seam, while `--background` holds the canvas hex color.
+ * - `"panel"`: inside a quiet `surface-group` panel (Markdown pages, MCP app
+ *   cards). The iframe paints the panel fill and uses the group's secondary
+ *   text color.
+ */
+export type AgentPageSurface = "canvas" | "panel";
+
+/**
  * The theme a page is handed: the app's live tokens as hex, falling back per
- * token, and a custom theme's fonts. A page sits on its panel in the chat
- * (AgentPageRow), a quiet group's fill laid over the thread, so its
- * background is that fill.
+ * token, and a custom theme's fonts.
  */
 export function readAgentPageTheme(
   appearance: AgentPageAppearance,
   theme: ActiveTheme = readActiveTheme(),
+  surface: AgentPageSurface = "panel",
 ): AgentPageTheme {
   const fallback = AGENT_PAGE_FALLBACK_THEMES[appearance];
   const computed = getComputedStyle(document.documentElement);
@@ -108,14 +118,22 @@ export function readAgentPageTheme(
     if (hex !== null) variables[pageVariable] = hex;
   }
   const thread = computed.getPropertyValue("--background").trim();
-  const group = computed.getPropertyValue("--group").trim();
-  const panel = cssColorToHex(group, thread);
-  if (panel !== null) {
-    variables["--background"] = panel;
-    // The page paints the panel's exact fill, the way the panel lays it, not
-    // its hex copy: a copy can round a shade off, and the page then reads as
-    // a box inside the panel.
-    variables["--tl-surface"] = `linear-gradient(${group}, ${group}) ${thread}`;
+  if (surface === "canvas") {
+    // Transparent html lets the thread canvas (and frosted glass custom themes)
+    // show directly behind the page, while `--background` keeps the solid hex.
+    variables["--tl-surface"] = "transparent";
+  } else {
+    const groupMuted = cssColorToHex(computed.getPropertyValue("--group-muted-foreground"));
+    if (groupMuted !== null) variables["--muted-foreground"] = groupMuted;
+    const group = computed.getPropertyValue("--group").trim();
+    const panel = cssColorToHex(group, thread);
+    if (panel !== null) {
+      variables["--background"] = panel;
+      // The page paints the panel's exact fill, the way the panel lays it, not
+      // its hex copy: a copy can round a shade off, and the page then reads as
+      // a box inside the panel.
+      variables["--tl-surface"] = `linear-gradient(${group}, ${group}) ${thread}`;
+    }
   }
   const { fonts, fontFaces } = agentPageThemeFonts(theme);
   return agentPageTheme({ appearance, variables, ...(fontFaces ? { fontFaces } : {}) }, fonts);
@@ -125,10 +143,26 @@ export function readAgentPageTheme(
  * The current page theme; a new object only when the app's theme changes:
  * its light-or-dark, or (a same-base switch) the custom theme's content.
  */
-export function useAgentPageTheme(): AgentPageTheme {
+export function useAgentPageTheme(surface: AgentPageSurface = "panel"): AgentPageTheme {
   // The store hands out a new active theme only when what shows changes.
   const active = useActiveTheme();
-  return useMemo(() => readAgentPageTheme(active.base, active), [active]);
+  return useMemo(() => readAgentPageTheme(active.base, active, surface), [active, surface]);
+}
+
+/**
+ * The resolved canvas color tokens sent to the server so `preview_page`
+ * renders in the reader's live light/dark mode and theme palette.
+ */
+export function viewerPreviewThemePayload(theme: AgentPageTheme): {
+  readonly appearance: AgentPageAppearance;
+  readonly variables: Record<string, string>;
+} {
+  const variables: Record<string, string> = {};
+  for (const key of Object.keys(AGENT_PAGE_THEME_TOKENS)) {
+    const value = theme.variables[key];
+    if (value !== undefined) variables[key] = value;
+  }
+  return { appearance: theme.appearance, variables };
 }
 
 // ---------------------------------------------------------------------------

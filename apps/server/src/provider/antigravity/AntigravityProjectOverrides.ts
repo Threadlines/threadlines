@@ -775,16 +775,53 @@ export async function materializeAntigravityProjectOverlay(input: {
   readonly userHome?: string | undefined;
   readonly platform: NodeJS.Platform;
   /**
-   * User MCP server names attached synchronously over ACP session setup for this
-   * session. Disabled inside the overlay's `config/mcp_config.json` so Antigravity
-   * does not spawn duplicate background copies.
+   * User MCP server names disabled inside the overlay's `config/mcp_config.json`
+   * for this session (e.g. servers preloaded synchronously over ACP session setup
+   * so Antigravity does not spawn duplicate background copies, or unauthenticated
+   * `mcp-remote` servers so session startup never pops unsolicited OAuth tabs).
    */
   readonly disableMcpServers?: ReadonlySet<string> | undefined;
+  /**
+   * Per-server `env` key overrides applied inside the overlay's `config/mcp_config.json`
+   * (e.g. ensuring `MCP_REMOTE_CONFIG_DIR` points at this profile's OAuth auth dir).
+   */
+  readonly mcpServerEnvOverrides?:
+    | Readonly<Record<string, Readonly<Record<string, string>>>>
+    | undefined;
+  /**
+   * Pre-validated snapshot of `<profileDir>/config/mcp_config.json` to materialize into the
+   * overlay instead of re-reading disk, eliminating races with concurrent URL edits.
+   */
+  readonly baseMcpConfigSnapshot?: Record<string, unknown> | null | undefined;
+  /**
+   * Materializes the overlay even when no overrides differ from base, pinning `config/mcp_config.json`
+   * to `baseMcpConfigSnapshot` for this session.
+   */
+  readonly forceMcpConfigOverlay?: boolean | undefined;
+  /**
+   * Optional per-server transform applied to each entry in the overlay's `config/mcp_config.json`
+   * after overrides, env patches, and disable flags have been merged (e.g. wrapping stdio entries
+   * with the MCP elicitation proxy).
+   */
+  readonly transformMcpServerEntry?: (
+    serverName: string,
+    entry: Record<string, unknown>,
+  ) => Record<string, unknown>;
 }): Promise<string> {
   const overrides = await readAntigravityProjectOverrides(input.profileDir, input.cwd);
-  const hasPreloadDisabledServers =
+  const hasDisableMcpServers =
     input.disableMcpServers !== undefined && input.disableMcpServers.size > 0;
-  if (!hasAnyAntigravityProjectOverrides(overrides) && !hasPreloadDisabledServers) {
+  const hasMcpEnvOverrides =
+    input.mcpServerEnvOverrides !== undefined &&
+    Object.keys(input.mcpServerEnvOverrides).length > 0;
+  const hasForcedMcpOverlay =
+    input.forceMcpConfigOverlay === true && input.baseMcpConfigSnapshot != null;
+  if (
+    !hasAnyAntigravityProjectOverrides(overrides) &&
+    !hasDisableMcpServers &&
+    !hasMcpEnvOverrides &&
+    !hasForcedMcpOverlay
+  ) {
     return input.profileDir;
   }
 
@@ -821,7 +858,10 @@ export async function materializeAntigravityProjectOverlay(input: {
   await fs.mkdir(overlayConfigDir, { recursive: true, mode: 0o700 });
   const hasConfigSkillOverrides = Object.keys(overrides.skills["config/skills"]).length > 0;
   const hasMcpServerOverrides =
-    Object.keys(overrides.mcpServers).length > 0 || hasPreloadDisabledServers;
+    Object.keys(overrides.mcpServers).length > 0 ||
+    hasDisableMcpServers ||
+    hasMcpEnvOverrides ||
+    hasForcedMcpOverlay;
   const profileConfigDir = join(input.profileDir, "config");
   const configEntries = await fs.readdir(profileConfigDir).catch(() => []);
   for (const name of configEntries) {
@@ -854,7 +894,10 @@ export async function materializeAntigravityProjectOverlay(input: {
   );
 
   if (hasMcpServerOverrides) {
-    const baseMcpConfig = await readProfileMcpConfigDoc(input.profileDir);
+    const baseMcpConfig =
+      input.baseMcpConfigSnapshot !== undefined
+        ? input.baseMcpConfigSnapshot
+        : await readProfileMcpConfigDoc(input.profileDir);
     if (baseMcpConfig !== null) {
       const mergedMcpServers: Record<string, unknown> = isRecord(baseMcpConfig.mcpServers)
         ? { ...baseMcpConfig.mcpServers }
@@ -865,6 +908,22 @@ export async function materializeAntigravityProjectOverlay(input: {
         if (!isRecord(existing)) continue;
         mergedMcpServers[serverName] = { ...existing, disabled: !enabled };
       }
+      if (input.mcpServerEnvOverrides) {
+        for (const key of Object.keys(mergedMcpServers)) {
+          const envPatch =
+            (Object.prototype.hasOwnProperty.call(input.mcpServerEnvOverrides, key)
+              ? input.mcpServerEnvOverrides[key]
+              : undefined) ??
+            (Object.prototype.hasOwnProperty.call(input.mcpServerEnvOverrides, key.trim())
+              ? input.mcpServerEnvOverrides[key.trim()]
+              : undefined);
+          if (!envPatch) continue;
+          const existing = mergedMcpServers[key];
+          if (!isRecord(existing)) continue;
+          const existingEnv = isRecord(existing.env) ? existing.env : {};
+          mergedMcpServers[key] = { ...existing, env: { ...existingEnv, ...envPatch } };
+        }
+      }
       if (input.disableMcpServers) {
         for (const key of Object.keys(mergedMcpServers)) {
           if (!input.disableMcpServers.has(key) && !input.disableMcpServers.has(key.trim())) {
@@ -873,6 +932,13 @@ export async function materializeAntigravityProjectOverlay(input: {
           const existing = mergedMcpServers[key];
           if (!isRecord(existing)) continue;
           mergedMcpServers[key] = { ...existing, disabled: true };
+        }
+      }
+      if (input.transformMcpServerEntry) {
+        for (const key of Object.keys(mergedMcpServers)) {
+          const existing = mergedMcpServers[key];
+          if (!isRecord(existing)) continue;
+          mergedMcpServers[key] = input.transformMcpServerEntry(key, existing);
         }
       }
       const mergedMcpConfig: Record<string, unknown> = {

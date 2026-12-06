@@ -14,7 +14,7 @@
  * project, not to the partition it happens to share.
  */
 
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 
 /**
  * The single shared partition every tab used before profiles were per project.
@@ -27,6 +27,8 @@ const PROJECT_PARTITION_PREFIX = "persist:threadlines-preview-";
 const PROJECT_PARTITION_PATTERN = /^persist:threadlines-preview-[0-9a-f]{32}$/;
 const SHARED_PARTITION_PREFIX = "persist:threadlines-preview-shared-";
 const SHARED_PARTITION_PATTERN = /^persist:threadlines-preview-shared-[0-9a-f]{32}$/;
+const EPHEMERAL_PARTITION_PREFIX = "threadlines-preview-ephemeral-";
+const EPHEMERAL_PARTITION_PATTERN = /^threadlines-preview-ephemeral-[0-9a-f]{32}$/;
 
 /** A fixed-length, filesystem-safe name out of ids of any shape. */
 function digestOf(parts: ReadonlyArray<string>): string {
@@ -59,6 +61,16 @@ export function previewSharedPartition(environmentId: string): string {
   return `${SHARED_PARTITION_PREFIX}${digestOf(["shared", environmentId])}`;
 }
 
+/**
+ * An in-memory-only partition for a private tab (no `persist:` prefix, so
+ * Electron never writes cookies, storage, or cache to disk).
+ */
+export function previewEphemeralPartition(token?: string): string {
+  const hex =
+    token !== undefined && /^[0-9a-f]{32}$/.test(token) ? token : randomBytes(16).toString("hex");
+  return `${EPHEMERAL_PARTITION_PREFIX}${hex}`;
+}
+
 /** Whether a partition is one project's own. */
 export function isProjectPreviewPartition(partition: unknown): partition is string {
   return typeof partition === "string" && PROJECT_PARTITION_PATTERN.test(partition);
@@ -69,11 +81,17 @@ export function isSharedPreviewPartition(partition: unknown): partition is strin
   return typeof partition === "string" && SHARED_PARTITION_PATTERN.test(partition);
 }
 
+/** Whether a partition is an in-memory private tab session. */
+export function isEphemeralPreviewPartition(partition: unknown): partition is string {
+  return typeof partition === "string" && EPHEMERAL_PARTITION_PATTERN.test(partition);
+}
+
 /** Whether a partition is one the in-app browser may run in. */
 export function isPreviewPartition(partition: unknown): partition is string {
   return (
     partition === LEGACY_PREVIEW_PARTITION ||
     isProjectPreviewPartition(partition) ||
-    isSharedPreviewPartition(partition)
+    isSharedPreviewPartition(partition) ||
+    isEphemeralPreviewPartition(partition)
   );
 }

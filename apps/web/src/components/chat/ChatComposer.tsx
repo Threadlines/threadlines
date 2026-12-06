@@ -212,6 +212,7 @@ import {
   useRoomAgentOptions,
   useRoomRecipientStore,
 } from "../../rooms";
+import { isUnavailableOrRetiredInstanceId } from "../../retiredProviders";
 import { getPickerModelName } from "./providerIconUtils";
 import {
   composerProviderSlashList,
@@ -470,7 +471,10 @@ export interface ChatComposerHandle {
   /** Add a note attached to selected transcript text. */
   addTranscriptHighlightContext: (selection: TranscriptHighlightContextSelection) => void;
   /** Attach an element picked in the browser preview. */
-  addPickedElementContext: (context: PickedElementContext) => void;
+  addPickedElementContext: (
+    context: PickedElementContext,
+    options?: { readonly focus?: boolean },
+  ) => void;
   /** Attach a screenshot captured from the browser preview. Returns whether
    *  it actually attached, so the capture surface can confirm honestly. */
   addScreenshotAttachment: (input: { dataUrl: string; name: string }) => boolean;
@@ -933,10 +937,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     ],
   );
   const selectedProvider: ProviderDriverKind = lockedProvider ?? providerSelection.driverKind;
-  // Claude runs a message holding "ultracode" as a workflow; the composer says
-  // so as it is typed (and offers to send it as plain text instead).
-  const workflowKeywordActive =
-    selectedProvider === CLAUDE_AGENT_PROVIDER && containsWorkflowKeyword(prompt);
   const threadGoal = optimisticGoal !== undefined ? optimisticGoal : (activeThread?.goal ?? null);
   const hasPendingCommandWait = activeThread ? hasWaitingCommandCard(activeThread) : false;
   // A goal Threadlines paused while the thread waits says what for, in the
@@ -995,32 +995,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       getProviderDisplayName(providerStatuses, selectedProvider),
     [providerStatuses, selectedProvider, selectedProviderStatus],
   );
-  const projectSkillsQuery = useQuery(
-    providerSkillsQueryOptions({
-      environmentId,
-      cwd: gitCwd,
-      providerInstanceId: selectedInstanceId,
-      enabled: selectedProvider === CODEX_AGENT_PROVIDER,
-    }),
-  );
-  const composerSkills = projectSkillsQuery.data ?? EMPTY_PROVIDER_SKILLS;
-  // `$skill` is Codex-native, so a draft carried to another provider sends its
-  // chips as literal words. Chips read this to warn; the list only counts as
-  // authoritative once Codex's skills have actually loaded.
-  const composerSkillAvailability = useMemo<ComposerSkillAvailability>(
-    () => ({
-      knownSkillNames: new Set(
-        composerSkills.filter((skill) => skill.enabled).map((skill) => skill.name),
-      ),
-      authoritative:
-        selectedProvider !== CODEX_AGENT_PROVIDER || projectSkillsQuery.data !== undefined,
-      staleReason:
-        selectedProvider === CODEX_AGENT_PROVIDER
-          ? "Skill not found in this workspace"
-          : "Not available with the selected provider",
-    }),
-    [composerSkills, projectSkillsQuery.data, selectedProvider],
-  );
   const {
     isConsumingRateLimitResetCredit,
     requestRateLimitResetCredit,
@@ -1031,20 +1005,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     () => selectedProviderEntry?.models ?? [],
     [selectedProviderEntry],
   );
-  const selectedModelSupportsImages = useMemo(
-    () =>
-      providerModelSupportsInputModality(
-        selectedProviderModels,
-        selectedModel,
-        selectedProvider,
-        "image",
-      ),
-    [selectedProvider, selectedProviderModels, selectedModel],
-  );
-  // A device recording asks before it attaches screenshots to this thread.
-  useEffect(() => {
-    publishComposerImageSupport(scopedThreadKey(routeThreadRef), selectedModelSupportsImages);
-  }, [routeThreadRef, selectedModelSupportsImages]);
 
   const composerProviderState = useMemo(
     () =>
@@ -1067,15 +1027,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
 
   const selectedPromptEffort = composerProviderState.promptEffort;
   const selectedModelOptionsForDispatch = composerProviderState.modelOptionsForDispatch;
-  const composerProviderControls = useMemo(
-    () => ({
-      showInteractionModeToggle: getProviderInteractionModeToggle(
-        providerStatuses,
-        selectedProvider,
-      ),
-    }),
-    [providerStatuses, selectedProvider],
-  );
   const selectedModelSelection = useMemo<ModelSelection>(
     () => createModelSelection(selectedInstanceId, selectedModel, selectedModelOptionsForDispatch),
     [selectedInstanceId, selectedModel, selectedModelOptionsForDispatch],
@@ -1111,19 +1062,53 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const chosenRoomRecipientId = useRoomRecipientStore(
     (state) => state.chosen[scopedThreadKey(routeThreadRef)],
   );
+  const isUnavailableRoomInstanceId = useCallback(
+    (instanceId: ProviderInstanceId) =>
+      isUnavailableOrRetiredInstanceId(instanceId, providerInstanceEntries),
+    [providerInstanceEntries],
+  );
   const roomRecipientId =
-    activeThread !== undefined ? resolveRoomRecipient(activeThread, chosenRoomRecipientId) : null;
+    activeThread !== undefined
+      ? resolveRoomRecipient(activeThread, chosenRoomRecipientId, {
+          isUnavailableInstanceId: isUnavailableRoomInstanceId,
+          ownModelSelection: selectedModelSelection,
+        })
+      : null;
   // Start the agent this message is for while it's being written, so it's
   // ready when sent (docs/early-agent-start.md). Picked the way sending
   // picks it, Rooms switch included.
   const warmUpRoute =
     activeThread !== undefined
-      ? resolveRoomSend({ enabled: roomsEnabled, thread: activeThread, threadRef: routeThreadRef })
+      ? resolveRoomSend({
+          enabled: roomsEnabled,
+          thread: activeThread,
+          threadRef: routeThreadRef,
+          isUnavailableInstanceId: isUnavailableRoomInstanceId,
+          ownModelSelection: selectedModelSelection,
+        })
       : null;
+  const [composerFocusState, setComposerFocusState] = useState<{
+    readonly focused: boolean;
+    readonly epoch: number;
+  }>({ focused: false, epoch: 0 });
+  const handleComposerEditorFocusCapture = useCallback(() => {
+    setComposerFocusState((prev) => ({ focused: true, epoch: prev.epoch + 1 }));
+  }, []);
+  const handleComposerEditorBlurCapture = useCallback((event: React.FocusEvent<HTMLDivElement>) => {
+    if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+      setComposerFocusState((prev) =>
+        prev.focused ? { focused: false, epoch: prev.epoch } : prev,
+      );
+    }
+  }, []);
+  const warmUpModelSelection = warmUpRoute?.modelSelection ?? selectedModelSelection;
   useAgentWarmUp(
     environmentId,
     {
-      enabled: settings.startAgentsWhileTyping !== false,
+      enabled:
+        settings.startAgentsWhileTyping !== false &&
+        threadLocked === null &&
+        !isUnavailableRoomInstanceId(warmUpModelSelection.instanceId),
       threadId: activeThread?.id ?? null,
       serverThreadExists,
       ...(draftWarmUp !== undefined ? { draft: draftWarmUp } : {}),
@@ -1134,11 +1119,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         (activeThread !== undefined && getThreadInFlightStatus(activeThread) !== null) ||
         isWaitingOnBackgroundTasks(activeThread?.latestTurn ?? null, activeThread?.session ?? null),
       participantId: warmUpRoute?.recipient?.id ?? null,
-      modelSelection: warmUpRoute?.modelSelection ?? selectedModelSelection,
+      modelSelection: warmUpModelSelection,
       runtimeMode,
       interactionMode,
     },
     prompt,
+    composerFocusState,
   );
   // "Send when done" picked for the message being written; asking now is the
   // default for each new one.
@@ -1152,8 +1138,82 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     [routeThreadRef, roomTurnId],
   );
   // An added agent keeps the model and reasoning it joined with; the model and
-  // reasoning controls belong to the thread's own agent.
+  // reasoning controls belong to the thread's own agent. Capabilities that
+  // apply to the outgoing message (images, Build/Plan, Codex `$` skills, and
+  // Claude's `ultracode` hint) follow the addressed agent in a room.
   const addressingRoomAgent = roomsShown && roomRecipientId !== null;
+  const addressedRoomAgent =
+    addressingRoomAgent && activeThread
+      ? (activeThread.participants ?? []).find((entry) => entry.id === roomRecipientId)
+      : undefined;
+  const addressedRoomAgentEntry = addressedRoomAgent
+    ? providerInstanceEntries.find(
+        (entry) => entry.instanceId === addressedRoomAgent.modelSelection.instanceId,
+      )
+    : undefined;
+  const targetProvider: ProviderDriverKind =
+    addressedRoomAgentEntry?.driverKind ?? selectedProvider;
+  const targetInstanceId: ProviderInstanceId =
+    addressedRoomAgentEntry?.instanceId ?? selectedInstanceId;
+  const targetProviderModels: ReadonlyArray<ServerProvider["models"][number]> =
+    addressedRoomAgentEntry?.models ?? selectedProviderModels;
+  const targetModel: string = addressedRoomAgent?.modelSelection.model ?? selectedModel;
+  // Claude runs a message holding "ultracode" as a workflow; the composer says
+  // so as it is typed (and offers to send it as plain text instead).
+  const workflowKeywordActive =
+    targetProvider === CLAUDE_AGENT_PROVIDER && containsWorkflowKeyword(prompt);
+  const projectSkillsQuery = useQuery(
+    providerSkillsQueryOptions({
+      environmentId,
+      cwd: gitCwd,
+      providerInstanceId: targetInstanceId,
+      enabled: targetProvider === CODEX_AGENT_PROVIDER,
+    }),
+  );
+  // Gate on Codex even when reading the query result: React Query still serves
+  // cached data for a disabled query when another query (such as Antigravity's
+  // slash-skills query) populates the same instance/workspace key.
+  const composerSkills =
+    targetProvider === CODEX_AGENT_PROVIDER
+      ? (projectSkillsQuery.data ?? EMPTY_PROVIDER_SKILLS)
+      : EMPTY_PROVIDER_SKILLS;
+  // `$skill` is Codex-native, so a draft carried to another provider sends its
+  // chips as literal words. Chips read this to warn; the list only counts as
+  // authoritative once Codex's skills have actually loaded.
+  const composerSkillAvailability = useMemo<ComposerSkillAvailability>(
+    () => ({
+      knownSkillNames: new Set(
+        composerSkills.filter((skill) => skill.enabled).map((skill) => skill.name),
+      ),
+      authoritative:
+        targetProvider !== CODEX_AGENT_PROVIDER || projectSkillsQuery.data !== undefined,
+      staleReason:
+        targetProvider === CODEX_AGENT_PROVIDER
+          ? "Skill not found in this workspace"
+          : "Not available with the selected provider",
+    }),
+    [composerSkills, projectSkillsQuery.data, targetProvider],
+  );
+  const selectedModelSupportsImages = useMemo(
+    () =>
+      providerModelSupportsInputModality(
+        targetProviderModels,
+        targetModel,
+        targetProvider,
+        "image",
+      ),
+    [targetProvider, targetProviderModels, targetModel],
+  );
+  // A device recording asks before it attaches screenshots to this thread.
+  useEffect(() => {
+    publishComposerImageSupport(scopedThreadKey(routeThreadRef), selectedModelSupportsImages);
+  }, [routeThreadRef, selectedModelSupportsImages]);
+  const composerProviderControls = useMemo(
+    () => ({
+      showInteractionModeToggle: getProviderInteractionModeToggle(providerStatuses, targetProvider),
+    }),
+    [providerStatuses, targetProvider],
+  );
   const roomWorkingId =
     activeThread?.session?.orchestrationStatus === "running" ||
     activeThread?.session?.orchestrationStatus === "starting"
@@ -1282,13 +1342,15 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     if (roomAgentLabels === null || activeThread === undefined || !isRoom(activeThread)) {
       return [];
     }
-    return roomAgents.rows.map((row) => ({
-      participantId: row.id,
-      name: row.name,
-      entry: row.entry,
-      status: row.status ?? (row.isMain ? "main" : ""),
-    }));
-  }, [activeThread, roomAgentLabels, roomAgents.rows]);
+    return roomAgents.rows
+      .filter((row) => !isUnavailableRoomInstanceId(row.modelSelection.instanceId))
+      .map((row) => ({
+        participantId: row.id,
+        name: row.name,
+        entry: row.entry,
+        status: row.status ?? (row.isMain ? "main" : ""),
+      }));
+  }, [activeThread, isUnavailableRoomInstanceId, roomAgentLabels, roomAgents.rows]);
   const activeFallbackModelDisplayName = useMemo(() => {
     if (!activeModelFallback) {
       return null;
@@ -1382,8 +1444,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       }),
     [goalSupported, sessionCommands, slashProjectSkillsQuery.data, slashProviderStatus],
   );
-  // Codex's `$` skills belong to the thread's own Codex, not an added agent.
-  const slashListCodexSkills = slashAgent.addedAgent ? EMPTY_PROVIDER_SKILLS : composerSkills;
+  // Codex's `$` skills follow the addressed agent (empty for non-Codex agents).
+  const slashListCodexSkills = composerSkills;
   const recognizedSlashCommands = useMemo(
     () => [
       "plan",
@@ -1563,7 +1625,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       const skillItems = [
         ...buildComposerSkillItems(
           searchProviderSkills(slashListCodexSkills, query),
-          selectedProvider,
+          targetProvider,
         ),
         ...buildComposerSkillItems(
           searchProviderSkills(providerSlashList.slashSkills, query),
@@ -1590,7 +1652,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     if (composerTrigger.kind === "skill") {
       return buildComposerSkillItems(
         searchProviderSkills(composerSkills, composerTrigger.query),
-        selectedProvider,
+        targetProvider,
       );
     }
     return [];
@@ -1599,9 +1661,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     composerTrigger,
     goalSupported,
     providerSlashList,
-    selectedProvider,
+    roomMentionAgents,
     slashListCodexSkills,
     slashProvider,
+    targetProvider,
     threadGoal,
     workspaceEntries,
   ]);
@@ -1674,7 +1737,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       return `running:${composerSendState.hasSendableContent}:${isSendBusy}:${isConnecting}`;
     }
     if (showPlanFollowUpPrompt) {
-      return prompt.trim().length > 0
+      return prompt.trim().length > 0 || composerSendState.hasSendableContent
         ? "plan:refine"
         : `plan:implement:${isWaitingOnBackgroundWork}`;
     }
@@ -1788,15 +1851,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const ownTraitsWorking = (hasActiveTurn && roomWorkingId == null) || ownWorkflowRunning;
   // An added agent keeps its own reasoning and the like. Picking them here
   // holds them until the next turn for that agent, which carries them.
-  const addressedRoomAgent =
-    addressingRoomAgent && activeThread
-      ? (activeThread.participants ?? []).find((entry) => entry.id === roomRecipientId)
-      : undefined;
-  const addressedRoomAgentEntry = addressedRoomAgent
-    ? providerInstanceEntries.find(
-        (entry) => entry.instanceId === addressedRoomAgent.modelSelection.instanceId,
-      )
-    : undefined;
   const pendingRoomAgentOptions = useRoomAgentOptions(routeThreadRef, roomRecipientId);
   const roomAgentTraitsProps =
     addressedRoomAgent && addressedRoomAgentEntry
@@ -3567,7 +3621,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           composerEditorRef.current?.focusAtEnd();
         });
       },
-      addPickedElementContext: (context: PickedElementContext) => {
+      addPickedElementContext: (
+        context: PickedElementContext,
+        options?: { readonly focus?: boolean },
+      ) => {
         if (!activeThread) return;
         const existing = composerPickedElementContextsRef.current;
         // A re-pick that says nothing new -- same element, same note, same
@@ -3587,9 +3644,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
             createdAt: new Date().toISOString(),
           },
         ]);
-        window.requestAnimationFrame(() => {
-          composerEditorRef.current?.focusAtEnd();
-        });
+        if (options?.focus !== false) {
+          window.requestAnimationFrame(() => {
+            composerEditorRef.current?.focusAtEnd();
+          });
+        }
       },
       addDrawingContext: (context: DrawingContext) => {
         if (!activeThread) return;
@@ -4221,7 +4280,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     />
                   )}
 
-                <div className="relative">
+                <div
+                  className="relative"
+                  onFocusCapture={handleComposerEditorFocusCapture}
+                  onBlurCapture={handleComposerEditorBlurCapture}
+                >
                   <ComposerPromptEditor
                     editorRef={composerEditorRef}
                     value={prompt}

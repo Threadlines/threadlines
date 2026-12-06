@@ -12,9 +12,8 @@ export type AgentSlug =
   | "codex"
   | "claude-code"
   | "opencode"
-  | "cursor"
-  | "antigravity"
   | "grok"
+  | "antigravity"
   | "fx"
   | "muse-code"
   | "pi";
@@ -84,7 +83,7 @@ export const AGENTS: readonly Agent[] = [
       "Run OpenAI's Codex in a free, open-source desktop app with your ChatGPT sign-in. Goals, subagents, forks and usage meters, plus Claude Code in the same thread.",
     headline: "A desktop GUI for Codex",
     intro:
-      "Threadlines runs OpenAI's Codex with your ChatGPT sign-in and keeps each thread's plan, subagents, diffs and pull request in view. Add Claude Code to the same thread whenever you want a second opinion.",
+      "Threadlines runs OpenAI's Codex with your ChatGPT sign-in on macOS, Windows and Linux. Each thread keeps your plan, subagents, diffs and pull request in view, and you can add Claude Code to the same thread for a second opinion.",
     summary: "Goals, subagents you can message, and your ChatGPT limits on screen.",
     screenshot: {
       file: "codex-checks-claude",
@@ -127,9 +126,14 @@ export const AGENTS: readonly Agent[] = [
         title: "Skills, plugins and MCP",
         description: "Manage them all from Settings.",
       },
+      {
+        icon: "monitor",
+        title: "Mac, Windows and Linux",
+        description: "Signed macOS .dmg and Windows .exe installers, plus a Linux x64 AppImage.",
+      },
     ],
     setup: [
-      DOWNLOAD_STEP,
+      { icon: "download", text: "Download for macOS, Windows or Linux x64 AppImage" },
       { icon: "package", text: "Install Codex from Settings › Providers" },
       { icon: "key", text: "Sign in with ChatGPT or an API key" },
       START_STEP,
@@ -139,6 +143,11 @@ export const AGENTS: readonly Agent[] = [
         question: "Is Threadlines OpenAI's Codex app?",
         answer:
           "No. OpenAI's own Codex app is now part of the ChatGPT desktop app. Threadlines is a separate, free and open-source app that runs the Codex CLI with your ChatGPT sign-in, and can put Claude Code or another agent in the same thread.",
+      },
+      {
+        question: "Which platforms does Threadlines support for Codex?",
+        answer:
+          "macOS 13 or later with Apple Silicon and Intel .dmg installers, Windows x64 .exe, and a Linux x64 AppImage for systems with glibc 2.34 or newer such as Ubuntu 22.04, Debian 12 and RHEL 9. Every build runs the Codex CLI locally with your ChatGPT sign-in or API key.",
       },
       {
         question: "Can I run Codex on my other computers?",
@@ -340,68 +349,90 @@ export const AGENTS: readonly Agent[] = [
     ],
   },
   {
-    slug: "cursor",
-    name: "Cursor",
-    maker: "Anysphere",
-    since: "0.5.0",
-    title: "Cursor CLI agent in a desktop app | Threadlines",
+    slug: "grok",
+    name: "Grok Build",
+    maker: "SpaceXSI",
+    since: "0.7.0",
+    title: "Grok Build GUI: a desktop app for Grok Build | Threadlines",
     description:
-      "Run Cursor's command-line agent in a free, open-source desktop app with your Cursor sign-in. Plan mode, to-do lists and Cursor's models.",
-    headline: "A desktop GUI for the Cursor CLI",
+      "Run Grok Build in a free, open-source desktop app with your Grok Build sign-in or API key. One-click install, plan mode, steering, revert and multi-account support.",
+    headline: "A desktop GUI for Grok Build",
     intro:
-      "Cursor's agent also runs outside the editor, as the cursor-agent CLI. Threadlines drives it with your Cursor sign-in, so Cursor's models sit next to your other agents.",
-    summary: "Cursor's CLI agent, with plan mode, questions and to-do lists.",
+      "Grok Build is SpaceXSI's coding agent, formerly Cursor. Threadlines downloads the Grok Build runtime for you, signs you in through the browser, and puts its models beside Claude Code and Codex.",
+    summary: "One-click install, plan mode, mid-turn steering and revert.",
     screenshot: {
-      file: "picker-cursor",
-      alt: "The model picker showing Cursor's models, with Auto at the top",
-      caption: "Cursor's models, Auto included, in the model picker.",
+      file: "picker-grok",
+      alt: "The model picker on the Grok Build tab, showing Grok models and a tab for each agent",
+      caption: "Pick any Grok Build model, or switch tabs to another agent.",
     },
     features: [
       {
+        icon: "package",
+        title: "One-click install",
+        description: "Threadlines downloads the runtime on demand. No separate CLI to install.",
+      },
+      {
         icon: "account",
-        title: "Your Cursor account",
-        description: "Sign in once and turns use your plan.",
+        title: "Your Grok Build account",
+        description: "Sign in through the browser, or use an API key. Free plans work.",
       },
       {
         icon: "plan",
         title: "Plan mode",
-        description: "Questions and to-do lists show in the thread.",
+        description: "Get a plan before Grok Build edits files.",
       },
       {
-        icon: "shield",
-        title: "Access levels",
-        description: "Approve each step, or give full access.",
+        icon: "message",
+        title: "Steer mid-turn",
+        description: "Grok Build reads your message in the same turn.",
       },
       {
-        icon: "sliders",
-        title: "Cursor's models",
-        description: "Auto, or any model your plan includes.",
+        icon: "fork",
+        title: "Fork and revert",
+        description: "Reverting restores files and rewinds checkpoints.",
       },
       {
-        icon: "globe",
-        title: "Browser and other agents",
-        description: "Cursor can open pages and ask other agents for help.",
+        icon: "accounts",
+        title: "More than one account",
+        description: "Separate sign-ins, sessions and Team ID per account.",
+      },
+      {
+        icon: "target",
+        title: "Goals",
+        description: "Give Grok Build a goal and follow progress in the thread.",
       },
     ],
     setup: [
       DOWNLOAD_STEP,
-      { icon: "package", text: "Install the Cursor CLI from Settings › Providers" },
-      { icon: "key", text: "Sign in with your Cursor account" },
+      { icon: "package", text: "Enable Grok Build in Settings › Providers" },
+      { icon: "key", text: "Sign in with Grok Build, or add an API key" },
       START_STEP,
     ],
     faq: [
       {
-        question: "Do I need the Cursor editor?",
+        question: "Do I need the Grok Build or Cursor desktop app?",
         answer:
-          "No. Threadlines uses Cursor's command-line agent, which installs on its own. You need a Cursor CLI from April 2026 or later.",
+          "No. Threadlines downloads the Grok Build SDK runtime on its own and runs a warm background worker per account. You don't need to install a separate CLI or editor first.",
       },
       {
-        question: "Does it use my Cursor subscription?",
-        answer: "Yes. The CLI uses your Cursor sign-in, so turns count against your Cursor plan.",
+        question: "Does it use my Grok Build or Cursor plan?",
+        answer:
+          "Yes. Sign in through the browser with your Grok Build account, and turns count against your plan. Free plans work too, or you can set CURSOR_API_KEY or GROK_BUILD_API_KEY.",
+      },
+      {
+        question: "Which access levels does Grok Build support?",
+        answer:
+          "Auto and Full access. Auto uses automatic review for risky actions and runs in a sandbox on macOS and Linux. Full access turns off review and the sandbox.",
+      },
+      {
+        question: "What happened to my old Grok or Cursor threads?",
+        answer:
+          "Cursor settings and threads carry over into Grok Build. Threads from the retired Grok CLI stay readable in read-only mode, with one-click handoff to continue in Grok Build or another agent.",
       },
       {
         question: "What does it cost?",
-        answer: "Threadlines is free and MIT-licensed. You only pay for your Cursor plan.",
+        answer:
+          "Threadlines is free and MIT-licensed. You only pay for your Grok Build plan or API usage.",
       },
     ],
   },
@@ -419,7 +450,7 @@ export const AGENTS: readonly Agent[] = [
     summary: "Gemini models, a one-click install and four ways to sign in.",
     screenshot: {
       file: "onboarding",
-      alt: "Threadlines setup asking which agents you use, with Antigravity among nine agents",
+      alt: "Threadlines setup asking which agents you use, with Antigravity among the built-in agents",
       caption: "Setup lists every agent. Pick Antigravity and Threadlines installs it.",
     },
     features: [
@@ -479,78 +510,6 @@ export const AGENTS: readonly Agent[] = [
         question: "What does it cost?",
         answer:
           "Threadlines is free and MIT-licensed. Antigravity's cost depends on how you sign in.",
-      },
-    ],
-  },
-  {
-    slug: "grok",
-    name: "Grok",
-    maker: "xAI",
-    since: "0.7.0",
-    title: "Grok Build GUI: a desktop app for Grok Build | Threadlines",
-    description:
-      "Run xAI's Grok Build in a free, open-source desktop app with your SuperGrok or X Premium sign-in. Live subagents, steering, forks and credit meters.",
-    headline: "A desktop GUI for Grok Build",
-    intro:
-      "Grok Build is xAI's coding agent. Threadlines runs it with your Grok subscription and shows its subagents and shells as they run.",
-    summary: "Live subagents and shells, mid-turn steering and credit meters.",
-    screenshot: {
-      file: "picker-grok",
-      alt: "The model picker on the Grok tab, showing Grok's models and a tab for each agent",
-      caption: "Pick any Grok model, or switch tabs to another agent.",
-    },
-    features: [
-      {
-        icon: "gauge",
-        title: "Your Grok subscription",
-        description: "SuperGrok or X Premium, with credit meters.",
-      },
-      {
-        icon: "plan",
-        title: "Plan mode",
-        description: "Get a plan before Grok touches files.",
-      },
-      {
-        icon: "agents",
-        title: "Subagents and shells",
-        description: "Watch them live in the thread.",
-      },
-      {
-        icon: "message",
-        title: "Steer mid-turn",
-        description: "Grok reads your message in the same turn.",
-      },
-      {
-        icon: "fork",
-        title: "Fork and revert",
-        description: "Grok's own history follows.",
-      },
-      {
-        icon: "accounts",
-        title: "More than one account",
-        description: "Pick which one each thread uses.",
-      },
-    ],
-    setup: [
-      DOWNLOAD_STEP,
-      { icon: "package", text: "Install Grok Build from Settings › Providers" },
-      { icon: "key", text: "Sign in with your Grok subscription or an xAI key" },
-      START_STEP,
-    ],
-    faq: [
-      {
-        question: "Does an xAI API key cost extra?",
-        answer:
-          "Yes, a key bills per request. Threadlines keeps a stray XAI_API_KEY in your environment away from your subscription sign-in, so you don't pay by accident.",
-      },
-      {
-        question: "Which access levels does Grok support?",
-        answer: "Approval required, Auto and Full access. Grok has no accept-edits-only mode.",
-      },
-      {
-        question: "What does it cost?",
-        answer:
-          "Threadlines is free and MIT-licensed. You pay xAI for your Grok plan, or per request with an API key.",
       },
     ],
   },

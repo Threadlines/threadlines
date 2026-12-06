@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  BROWSER_SIGN_IN_DRIVERS,
+  browserSignInLabel,
   buildClaudeAuthLoginCommand,
   buildCodexLoginCommand,
   buildProviderAuthCommand,
@@ -45,7 +47,7 @@ describe("Codex login command helpers", () => {
 });
 
 describe("buildProviderAuthCommand", () => {
-  it("runs the ACP providers' own login commands with no environment overrides", () => {
+  it("runs fx's login command with no environment overrides and uses browser OAuth for Cursor", () => {
     expect(
       buildProviderAuthCommand({ driver: "fx", flow: "login", binaryPath: "", homePath: "" }),
     ).toEqual({ file: "fx", args: ["login"], env: {}, display: "fx login" });
@@ -56,21 +58,10 @@ describe("buildProviderAuthCommand", () => {
         binaryPath: "/opt/cursor/agent",
         homePath: "",
       }),
-    ).toEqual({
-      file: "/opt/cursor/agent",
-      args: ["login"],
-      env: {},
-      display: "/opt/cursor/agent login",
-    });
-    // `agent`, Cursor's old default, can be Grok Build's own `agent` on PATH.
-    expect(
-      buildProviderAuthCommand({
-        driver: "cursor",
-        flow: "login",
-        binaryPath: "agent",
-        homePath: "",
-      }),
-    ).toEqual({ file: "cursor-agent", args: ["login"], env: {}, display: "cursor-agent login" });
+    ).toBeNull();
+    expect(BROWSER_SIGN_IN_DRIVERS.has("cursor")).toBe(true);
+    expect(BROWSER_SIGN_IN_DRIVERS.has("grok")).toBe(false);
+    expect(browserSignInLabel("cursor")).toBe("Sign in with Grok Build");
     expect(
       buildProviderAuthCommand({
         driver: "fx",

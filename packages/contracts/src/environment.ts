@@ -43,6 +43,26 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    */
   browserScreenshotTypes: Schema.optionalKey(Schema.Boolean),
   /**
+   * The server accepts the `dialog` browser automation operation and
+   * `dialogs` entries on browser tool responses. Older servers reject unknown
+   * operation names during host registration, so clients omit `dialog` unless
+   * this capability is present.
+   */
+  browserDialogs: Schema.optionalKey(Schema.Boolean),
+  /**
+   * The server accepts extended browser automation operations (`history`,
+   * `select`, `upload`, `console`, `network`) and the `extendedAutomation`
+   * host feature (scoped snapshots, cropped/full-page screenshots, mobile
+   * emulation). Older servers omit this capability so newer clients do not
+   * register unknown operation names or feature tags.
+   */
+  browserExtendedAutomation: Schema.optionalKey(Schema.Boolean),
+  /**
+   * The server exposes `previewRemoteStatus` and `previewRemoteCommand` so web
+   * and phone clients can view and control a thread's desktop browser live.
+   */
+  browserRemotePreview: Schema.optionalKey(Schema.Boolean),
+  /**
    * The server carries a client's browser traffic for `localhost` to its own
    * loopback (`previewTunnel.ts`), lists the web servers on its machine, and
    * sends a thread's browser to the computer the user is using. Older servers
@@ -175,6 +195,11 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   eventTasks: Schema.optionalKey(Schema.Boolean),
   /** Takes phone alert registrations (`push.register`, `presence.setViewing`). */
   pushAlerts: Schema.optionalKey(Schema.Boolean),
+  /**
+   * Accepts the active reader's resolved theme (`pages.reportViewerTheme`) so
+   * `preview_page` screenshots match the reader's light/dark mode and palette.
+   */
+  pagePreviewTheme: Schema.optionalKey(Schema.Boolean),
   /**
    * Phone alerts stay quiet while a computer is in use
    * (`presence.noteActive`, `PushRegisterInput.quietAtComputer`) and a project

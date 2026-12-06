@@ -6,9 +6,6 @@
  *
  * @module providerAuthCommands
  */
-import { CursorSettings } from "@threadlines/contracts";
-import * as Schema from "effect/Schema";
-
 import { bashWord, wslCommand } from "./wsl.ts";
 
 export const CODEX_DRIVER_KIND = "codex";
@@ -23,11 +20,11 @@ export const PI_DRIVER_KIND = "pi";
 
 /**
  * Drivers whose sign-in runs in the browser, inside the agent itself, with no
- * terminal command (Antigravity's Google sign-in, Grok's xAI sign-in).
+ * terminal command (Antigravity's Google sign-in, Grok Build's SDK browser OAuth).
  */
 export const BROWSER_SIGN_IN_DRIVERS: ReadonlySet<string> = new Set([
   ANTIGRAVITY_DRIVER_KIND,
-  GROK_DRIVER_KIND,
+  CURSOR_DRIVER_KIND,
 ]);
 
 /**
@@ -40,21 +37,21 @@ export const GUIDED_SIGN_IN_DRIVERS: ReadonlySet<string> = new Set([PI_DRIVER_KI
 /**
  * Drivers whose sign-in commands open the sign-in page in the browser
  * themselves and print its address only for when the browser didn't open
- * (`codex login`, `claude auth login` and `claude setup-token`, `cursor-agent
- * login`, `opencode auth login`, `/login` in `pi`). Threadlines offers that
+ * (`codex login`, `claude auth login` and `claude setup-token`,
+ * `opencode auth login`, `/login` in `pi`). Threadlines offers that
  * address as a link instead of opening the page a second time.
  */
 export const SELF_OPENING_SIGN_IN_DRIVERS: ReadonlySet<string> = new Set([
   CODEX_DRIVER_KIND,
   CLAUDE_DRIVER_KIND,
-  CURSOR_DRIVER_KIND,
   OPENCODE_DRIVER_KIND,
   PI_DRIVER_KIND,
 ]);
 
 /** What a driver's browser sign-in is called where a command would be shown. */
 export function browserSignInLabel(driver: string): string {
-  return driver === GROK_DRIVER_KIND ? "Sign in with Grok" : "Sign in with Google";
+  if (driver === CURSOR_DRIVER_KIND) return "Sign in with Grok Build";
+  return "Sign in with Google";
 }
 
 /**
@@ -191,18 +188,6 @@ export function buildCodexLoginCommand(input: {
   return authHomePath ? `CODEX_HOME=${shellWord(authHomePath)} ${command}` : command;
 }
 
-const decodeCursorSettings = Schema.decodeSync(CursorSettings);
-
-/** The Cursor binary a configured path runs: the settings default, retired names included. */
-function cursorBinary(binaryPath: string): string {
-  return decodeCursorSettings({ binaryPath }).binaryPath;
-}
-
-/** `cursor-agent login` — Cursor's browser sign-in. */
-export function buildCursorLoginCommand(input: { readonly binaryPath: string }): string {
-  return `${shellWord(cursorBinary(input.binaryPath))} login`;
-}
-
 /** `fx login` — Vercel AI Gateway sign-in (device/browser flow). */
 export function buildFxLoginCommand(input: { readonly binaryPath: string }): string {
   return `${shellWord(input.binaryPath.trim() || "fx")} login`;
@@ -285,13 +270,11 @@ export function buildProviderAuthCommand(
     };
   }
 
-  // ACP providers sign in with their own CLI and keep credentials in the
-  // user's home; nothing to override in the environment.
-  if (input.driver === CURSOR_DRIVER_KIND || input.driver === FX_DRIVER_KIND) {
+  // fx signs in with its own CLI and keeps credentials in the user's home.
+  if (input.driver === FX_DRIVER_KIND) {
     if (input.flow !== "login") return null;
-    const binary =
-      input.driver === CURSOR_DRIVER_KIND ? cursorBinary(binaryPath) : binaryPath || "fx";
-    if (input.driver === FX_DRIVER_KIND && input.platform === "win32") {
+    const binary = binaryPath || "fx";
+    if (input.platform === "win32") {
       const command = wslCommand(binary, ["login"]);
       return {
         file: command.file,
@@ -361,13 +344,6 @@ export function buildProviderSignOutCommand(input: {
       args: ["auth", "logout"],
       env: claudeAuthEnvironment(input),
     };
-  }
-  // An extra Grok account's folder is its GROK_HOME (`shadowHomePath` here).
-  if (input.driver === GROK_DRIVER_KIND) {
-    const grokHome = input.shadowHomePath?.trim();
-    return grokHome
-      ? { file: binaryPath || "grok", args: ["logout"], env: { GROK_HOME: grokHome } }
-      : null;
   }
   return null;
 }

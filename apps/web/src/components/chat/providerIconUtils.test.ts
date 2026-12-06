@@ -6,7 +6,13 @@ import {
 } from "@threadlines/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { providerIconMaskImage, resolveProviderGlyph } from "./providerIconUtils";
+import { CursorIcon, GrokIcon } from "../Icons";
+import { PROVIDER_CLIENT_DEFINITION_BY_VALUE } from "../settings/providerDriverMeta";
+import {
+  PROVIDER_ICON_BY_PROVIDER,
+  providerIconMaskImage,
+  resolveProviderGlyph,
+} from "./providerIconUtils";
 
 const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
 const ICON_SVG = `<svg xmlns="${SVG_NAMESPACE}" viewBox="0 0 16 16"><path d="M2 2h12v12H2z"/></svg>`;
@@ -141,5 +147,13 @@ describe("resolveProviderGlyph", () => {
     // A label off the wire that happens to name something every object has.
     expect(resolveProviderGlyph({ driver: "constructor", providers: [] })).toEqual(generic);
     expect(resolveProviderGlyph({ providers: [] })).toEqual(generic);
+  });
+
+  it("maps Grok Build (cursor) to the cube mark and keeps the Grok swirl for retired grok", () => {
+    const cursor = ProviderDriverKind.make("cursor");
+    const grok = ProviderDriverKind.make("grok");
+    expect(PROVIDER_ICON_BY_PROVIDER[cursor]).toBe(CursorIcon);
+    expect(PROVIDER_CLIENT_DEFINITION_BY_VALUE[cursor]?.icon).toBe(CursorIcon);
+    expect(PROVIDER_ICON_BY_PROVIDER[grok]).toBe(GrokIcon);
   });
 });

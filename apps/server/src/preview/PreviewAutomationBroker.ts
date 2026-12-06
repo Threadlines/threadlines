@@ -104,12 +104,40 @@ export function previewAutomationDeadlineMs(
   );
 }
 
+/**
+ * Extended arguments added to existing operations (`snapshot`, `screenshot`,
+ * `resize`) require the connected desktop host to advertise `extendedAutomation`
+ * so an older host never silently ignores scoping/cropping/mobile flags.
+ */
+function requiresExtendedAutomation(
+  operation: PreviewAutomationOperation,
+  input: unknown,
+): boolean {
+  if (typeof input !== "object" || input === null) return false;
+  const record = input as Record<string, unknown>;
+  if (operation === "snapshot") {
+    return (
+      record.selector !== undefined || record.ref !== undefined || record.maxChars !== undefined
+    );
+  }
+  if (operation === "screenshot") {
+    return record.fullPage === true || record.target !== undefined;
+  }
+  if (operation === "resize") {
+    return record.mobile !== undefined;
+  }
+  return false;
+}
+
 export interface PreviewAutomationInvokeInput {
   readonly threadId: ThreadId;
   readonly agentId: string;
+  readonly agentLabel?: string | undefined;
   readonly operation: PreviewAutomationOperation;
   readonly input: unknown;
   readonly timeoutMs?: number | undefined;
+  /** Optional host protocol feature that must be advertised by the target desktop host. */
+  readonly requiredFeature?: PreviewAutomationHostFeature | undefined;
 }
 
 export class PreviewAutomationBroker extends Context.Service<
@@ -152,6 +180,8 @@ export class PreviewAutomationBroker extends Context.Service<
     /** Whether a thread has a browser standing by, for callers that would
      *  rather not offer a tool that cannot work. */
     readonly hasHost: (threadId: ThreadId) => Effect.Effect<boolean>;
+    /** Whether a thread's browser host supports safe remote viewer control (per-agent dialog isolation). */
+    readonly hasRemoteHost: (threadId: ThreadId) => Effect.Effect<boolean>;
   }
 >()("@threadlines/server/preview/PreviewAutomationBroker") {}
 
@@ -565,6 +595,31 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
         new PreviewAutomationUnsupportedError({ operation: input.operation }),
       );
     }
+    if (
+      requiresExtendedAutomation(input.operation, input.input) &&
+      !connection.features.has("extendedAutomation")
+    ) {
+      return yield* Effect.fail(
+        new PreviewAutomationUnsupportedError({ operation: input.operation }),
+      );
+    }
+    if (input.requiredFeature !== undefined && !connection.features.has(input.requiredFeature)) {
+      return yield* Effect.fail(
+        new PreviewAutomationUnsupportedError({ operation: input.operation }),
+      );
+    }
+    if (
+      input.operation === "upload" &&
+      !("machineLocal" in connection && connection.machineLocal === true)
+    ) {
+      return yield* Effect.fail(
+        new PreviewAutomationExecutionError({
+          operation: "upload",
+          detail:
+            "File upload is only available when the Threadlines desktop browser runs on the same computer as this workspace.",
+        }),
+      );
+    }
 
     // A per-thread host predates moving between computers; only client-wide
     // hosts are held to account for which agents saw which pages.
@@ -622,15 +677,59 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
         ),
       ),
     );
+    let responded = false;
+    const restoreMovedIfUndelivered = () => {
+      if (
+        moved &&
+        !responded &&
+        hosts.get(input.threadId) !== connection &&
+        holders.get(input.threadId)?.hostId === connection.hostId
+      ) {
+        const set = movedAgents.get(input.threadId) ?? new Set<string>();
+        set.add(input.agentId);
+        movedAgents.set(input.threadId, set);
+      }
+    };
+    const sendCancelIfStillPending = () =>
+      pending.has(requestId) && connection.features.has("cancel")
+        ? Queue.offer(connection.queue, { _tag: "cancel", requestId }).pipe(Effect.asVoid)
+        : Effect.void;
     const result = yield* Queue.offer(connection.queue, {
       requestId,
       threadId: input.threadId,
       agentId: input.agentId,
+      ...(input.agentLabel !== undefined && connection.features.has("extendedAutomation")
+        ? { agentLabel: input.agentLabel }
+        : {}),
       operation: input.operation,
       input: input.input as PreviewAutomationRequest["input"],
       ...(moved ? { moved: true as const } : {}),
     }).pipe(
-      Effect.andThen(Effect.raceFirst(Deferred.await(deferred), timedOut)),
+      Effect.andThen(
+        Effect.raceFirst(
+          Deferred.await(deferred).pipe(
+            Effect.tap(() =>
+              Effect.sync(() => {
+                responded = true;
+              }),
+            ),
+          ),
+          timedOut,
+        ),
+      ),
+      // If the caller is interrupted (for example, the user hit Stop), tell a
+      // cancel-capable desktop host to drop the queued action or approval bar.
+      Effect.onInterrupt(() =>
+        Effect.suspend(() => {
+          restoreMovedIfUndelivered();
+          return sendCancelIfStillPending();
+        }),
+      ),
+      Effect.onError(() =>
+        Effect.sync(() => {
+          restoreMovedIfUndelivered();
+        }),
+      ),
       // Whatever settled it, this request is over. Left behind, its entry would
       // catch a late response meant for nobody and hold the deferred forever.
       Effect.ensuring(Effect.sync(() => pending.delete(requestId))),
@@ -670,6 +769,10 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
     progress,
     invoke,
     hasHost: (threadId: ThreadId) => Effect.sync(() => hosts.has(threadId) || clientHosts.size > 0),
+    hasRemoteHost: (threadId: ThreadId) =>
+      resolveHost(threadId).pipe(
+        Effect.map((connection) => connection?.features.has("remotePreview") === true),
+      ),
   };
   return service;
 });

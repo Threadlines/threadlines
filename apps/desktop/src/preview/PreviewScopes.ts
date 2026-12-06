@@ -21,7 +21,11 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { app, type WebContents } from "electron";
 
-import { isPreviewPartition, isSharedPreviewPartition } from "./previewPartitions.ts";
+import {
+  isEphemeralPreviewPartition,
+  isPreviewPartition,
+  isSharedPreviewPartition,
+} from "./previewPartitions.ts";
 
 export interface PreviewScopesShape {
   /** Records that pages of `scope` may run in the shared `partition`. */
@@ -56,7 +60,7 @@ export function makePreviewScopeRegistry(): PreviewScopesShape & {
 
   const resolve = (partition: string, scope: string | undefined): string | null => {
     if (!isPreviewPartition(partition)) return null;
-    if (isSharedPreviewPartition(partition)) {
+    if (isSharedPreviewPartition(partition) || isEphemeralPreviewPartition(partition)) {
       return scope !== undefined && issued.get(partition)?.has(scope) === true ? scope : null;
     }
     // A project's own partition, or the legacy shared one: the partition is

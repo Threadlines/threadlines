@@ -49,16 +49,16 @@ export function accountFormCopy(driver: string, agentName: string): AccountFormC
         submitLabel: `Sign in to ${agentName}`,
         startsSignIn: true,
       };
+    case "cursor":
+      return {
+        note: "It gets its own Grok Build sign-in and local session store, separate from your other accounts.",
+        submitLabel: "Sign in with Grok Build",
+        startsSignIn: true,
+      };
     case "antigravity":
       return {
         note: "It gets its own Google sign-in, separate from your other Antigravity accounts.",
         submitLabel: "Sign in with Google",
-        startsSignIn: true,
-      };
-    case "grok":
-      return {
-        note: "It gets its own Grok sign-in, separate from the one your terminal uses.",
-        submitLabel: "Sign in with Grok",
         startsSignIn: true,
       };
     default:
@@ -87,7 +87,7 @@ export function isThreadlinesAccountFolder(input: {
   readonly driver: string;
   readonly config: unknown;
 }): boolean {
-  if (input.driver === "antigravity") return true;
+  if (input.driver === "antigravity" || input.driver === "cursor") return true;
   const config = (input.config ?? {}) as Record<string, unknown>;
   const folder = [config.accountFolder, config.shadowHomePath].find(
     (value): value is string => typeof value === "string" && value.trim().length > 0,

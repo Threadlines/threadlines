@@ -10,6 +10,7 @@
 import "../styles/window-parts.css";
 
 import AgentMark from "./AgentMark.astro";
+import { agentThreadIndex } from "../lib/agents";
 
 export interface HelpIdea {
   id: "rooms" | "threads" | "fleet";
@@ -100,7 +101,7 @@ const order: HelpIdea["id"][] = ["rooms", "threads", "fleet"];
                 <p>Checkout got slow this week. I'll start three threads to look in parallel.</p>
               </div>
               <div class="nt-kids">
-                <div class="hw-tokens nt-mini nt-kid" data-nt-kid="5">
+                <div class="hw-tokens nt-mini nt-kid" data-nt-kid={agentThreadIndex({ slug: "grok" })}>
                   <p class="nt-kid-title"><b>Time the payments</b><span class="nt-tag">reply</span></p>
                   <p class="hw-who"><span class="hw-mark hw-mark-codex"><AgentMark slug="grok" /></span><b>Grok 4.7</b></p>
                   <div class="nt-cell" style="--at: 0.8s">
@@ -108,7 +109,7 @@ const order: HelpIdea["id"][] = ["rooms", "threads", "fleet"];
                     <p class="nt-after nt-quote">Payments answer in 90 ms, same as last week.</p>
                   </div>
                 </div>
-                <div class="hw-tokens nt-mini nt-kid" data-nt-kid="7">
+                <div class="hw-tokens nt-mini nt-kid" data-nt-kid={agentThreadIndex({ slug: "muse-code" })}>
                   <p class="nt-kid-title"><b>Count the queries</b><span class="nt-tag">reply</span></p>
                   <p class="hw-who"><span class="hw-mark hw-mark-codex"><AgentMark slug="muse-code" /></span><b>Muse Code</b></p>
                   <div class="nt-cell" style="--at: 1.7s">
@@ -116,7 +117,7 @@ const order: HelpIdea["id"][] = ["rooms", "threads", "fleet"];
                     <p class="nt-after nt-quote">One checkout runs 120 queries: one for each item in the cart.</p>
                   </div>
                 </div>
-                <div class="hw-tokens nt-mini nt-kid" data-nt-kid="2">
+                <div class="hw-tokens nt-mini nt-kid" data-nt-kid={agentThreadIndex({ slug: "opencode" })}>
                   <p class="nt-kid-title"><b>Measure the page</b><span class="nt-tag">reply</span></p>
                   <p class="hw-who"><span class="hw-mark hw-mark-codex"><AgentMark slug="opencode" /></span><b>OpenCode</b></p>
                   <div class="nt-cell" style="--at: 1.25s">
@@ -157,7 +158,7 @@ const order: HelpIdea["id"][] = ["rooms", "threads", "fleet"];
                   </li>
                   <li>
                     <span class="nt-fdot" />
-                    <span class="t"><b>Windows probe: background screenshots</b><small>Windows PC · Cursor</small></span>
+                    <span class="t"><b>Windows probe: background screenshots</b><small>Windows PC · Grok Build</small></span>
                     <span class="nt-cell nt-mono st" style="--at: 1.9s"><span class="nt-before">working</span><span class="nt-after nt-st-done">done</span></span>
                   </li>
                 </ul>

@@ -45,6 +45,7 @@ import {
   parseClaudePluginList,
   getProviderExtensionOperationStatus,
   invalidateCodexAppsCache,
+  invalidateCodexAppsCacheForInstance,
   readProviderInstructionFiles,
   readProviderExtensionsInventory,
   readProviderExtensionSkill,
@@ -1899,6 +1900,79 @@ Per-component (rounded)
       );
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, spawnerLayer)));
   });
+
+  it.effect(
+    "invalidateCodexAppsCacheForInstance isolates env-configured instances and prevents stale in-flight writes",
+    () => {
+      let peerCalls = 0;
+      let invalidateOnCall = false;
+      const peer = makeCodexAppServerPeer({
+        ...codexInventoryPeerHandlers,
+        "app/list": () => {
+          peerCalls += 1;
+          if (invalidateOnCall) {
+            invalidateOnCall = false;
+            invalidateCodexAppsCacheForInstance(ProviderInstanceId.make("codex"));
+          }
+          return {
+            data: [{ id: `connector-${peerCalls}`, name: `App ${peerCalls}`, isAccessible: true }],
+          };
+        },
+      });
+      const spawnerLayer = Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, peer.spawner);
+      const settingsWithTwoCodexInstances = makeSettings({
+        providerInstances: {
+          codex: {
+            driver: ProviderDriverKind.make("codex"),
+            enabled: true,
+            environment: [{ name: "CODEX_HOME", value: "/tmp/codex-env-a", sensitive: false }],
+            config: {
+              binaryPath: "codex",
+            },
+          },
+          "codex-work": {
+            driver: ProviderDriverKind.make("codex"),
+            enabled: true,
+            environment: [{ name: "CODEX_HOME", value: "/tmp/codex-env-b", sensitive: false }],
+            config: {
+              binaryPath: "codex",
+            },
+          },
+        },
+      });
+
+      return Effect.gen(function* () {
+        invalidateCodexAppsCache();
+        const request = { cwd: process.cwd(), includeMcpServers: false, includeApps: true };
+        yield* readProviderExtensionsInventory({
+          request,
+          settings: settingsWithTwoCodexInstances,
+          providers: [],
+        });
+        assert.equal(peerCalls, 2);
+
+        // Invalidate only `codex`; `codex-work` remains cached even though neither sets config.homePath.
+        invalidateCodexAppsCacheForInstance(ProviderInstanceId.make("codex"));
+        // Simulate another invalidation arriving while the refreshed `app/list` is still in flight.
+        invalidateOnCall = true;
+
+        yield* readProviderExtensionsInventory({
+          request,
+          settings: settingsWithTwoCodexInstances,
+          providers: [],
+        });
+        assert.equal(peerCalls, 3);
+
+        // Because the in-flight read was invalidated before finishing, it did not repopulate the cache.
+        yield* readProviderExtensionsInventory({
+          request,
+          settings: settingsWithTwoCodexInstances,
+          providers: [],
+        });
+        assert.equal(peerCalls, 4);
+      }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, spawnerLayer)));
+    },
+  );
 
   it.effect("falls back to the last loaded apps when a refresh times out", () => {
     const appListHandlers = {
@@ -4705,6 +4779,175 @@ Per-component (rounded)
         assert.isTrue(yield* fs.exists(tokenPath));
         assert.include(yield* fs.readFileString(tokenPath), "original-token");
         assert.isFalse(yield* fs.exists(lockPath));
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            NodeServices.layer,
+            Layer.succeed(
+              ChildProcessSpawner.ChildProcessSpawner,
+              ChildProcessSpawner.make(() => Effect.die("unused")),
+            ),
+            makeStubPtyLayer({ calls: [] }),
+          ),
+        ),
+      ),
+  );
+
+  it.effect(
+    "omits client authorizationUrl when mcp-remote opens the browser automatically and returns it when automatic browser launch fails",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "tl-ag-oauth-single-open-" });
+        const stateDir = path.join(root, "state");
+        const { antigravityInstancePaths } = yield* Effect.promise(
+          () => import("./antigravity/AntigravityProfile.ts"),
+        );
+        const {
+          antigravityProfileMcpConfigPath,
+          antigravityProfileMcpRemoteAuthDir,
+          mcpRemoteServerUrlHash,
+        } = yield* Effect.promise(() => import("./antigravity/AntigravityExtensions.ts"));
+        const profileDir = antigravityInstancePaths(stateDir, "antigravity").profileDir;
+        const authDir = antigravityProfileMcpRemoteAuthDir(profileDir);
+        const autoUrl = "https://mcp.auto-open.example/mcp";
+        const fallbackUrl = "https://mcp.fallback-open.example/mcp";
+        const fakeAutoOpen = path.join(root, "auto", "mcp-remote");
+        const fakeFallbackOpen = path.join(root, "fallback", "mcp-remote");
+
+        yield* fs.makeDirectory(authDir, { recursive: true });
+        yield* fs.makeDirectory(path.dirname(fakeAutoOpen), { recursive: true });
+        yield* fs.makeDirectory(path.dirname(fakeFallbackOpen), { recursive: true });
+        yield* fs.makeDirectory(path.dirname(antigravityProfileMcpConfigPath(profileDir)), {
+          recursive: true,
+        });
+        const autoTokenPath = path.join(
+          authDir,
+          "mcp-remote-v1",
+          `${mcpRemoteServerUrlHash(autoUrl)}_tokens.json`,
+        );
+        const fallbackTokenPath = path.join(
+          authDir,
+          "mcp-remote-v1",
+          `${mcpRemoteServerUrlHash(fallbackUrl)}_tokens.json`,
+        );
+        yield* fs.writeFileString(
+          fakeAutoOpen,
+          [
+            `#!${process.execPath}`,
+            'const fs = require("node:fs");',
+            `const tokenPath = ${JSON.stringify(autoTokenPath)};`,
+            'process.stderr.write("Please authorize this client by visiting:\\nhttps://auth.example/auto-opened\\n");',
+            'setTimeout(() => process.stderr.write("Browser opened automatically.\\n"), 20);',
+            "setInterval(() => { if (fs.existsSync(tokenPath)) process.exit(0); }, 20);",
+          ].join("\n"),
+        );
+        yield* fs.chmod(fakeAutoOpen, 0o755);
+
+        yield* fs.writeFileString(
+          fakeFallbackOpen,
+          [
+            `#!${process.execPath}`,
+            'const fs = require("node:fs");',
+            `const tokenPath = ${JSON.stringify(fallbackTokenPath)};`,
+            'process.stderr.write("Please authorize this client by visiting:\\nhttps://auth.example/fallback-open\\n");',
+            'setTimeout(() => process.stderr.write("Could not open a browser automatically. Please copy and paste the URL above into your browser.\\n"), 20);',
+            "setInterval(() => { if (fs.existsSync(tokenPath)) process.exit(0); }, 20);",
+          ].join("\n"),
+        );
+        yield* fs.chmod(fakeFallbackOpen, 0o755);
+
+        yield* fs.writeFileString(
+          antigravityProfileMcpConfigPath(profileDir),
+          JSON.stringify({
+            mcpServers: {
+              "auto-opened": {
+                command: fakeAutoOpen,
+                args: [autoUrl],
+                env: { MCP_REMOTE_CONFIG_DIR: authDir },
+              },
+              "fallback-open": {
+                command: fakeFallbackOpen,
+                args: [fallbackUrl],
+                env: { MCP_REMOTE_CONFIG_DIR: authDir },
+              },
+            },
+          }),
+        );
+
+        const settings = makeSettings({
+          providers: {
+            codex: { enabled: false },
+            claudeAgent: { enabled: false },
+            cursor: { enabled: false },
+            opencode: { enabled: false },
+          },
+          providerInstances: {
+            antigravity: {
+              driver: "antigravity",
+              displayName: "Antigravity",
+              enabled: true,
+              config: { enabled: true },
+            },
+          },
+        });
+
+        const autoRun = yield* startProviderExtensionMcpOAuth({
+          request: {
+            providerInstanceId: ProviderInstanceId.make("antigravity"),
+            serverName: "auto-opened",
+            timeoutSecs: 30,
+          },
+          settings,
+          stateDir,
+        });
+        assert.isUndefined(autoRun.authorizationUrl);
+        const autoStatus = yield* getProviderExtensionOperationStatus({
+          operationId: autoRun.operationId,
+        });
+        assert.equal(autoStatus.status, "running");
+        assert.isUndefined(autoStatus.authorizationUrl);
+
+        const waitForSettled = (operationId: string) =>
+          Effect.gen(function* () {
+            for (let attempt = 0; attempt < 40; attempt += 1) {
+              const status = yield* getProviderExtensionOperationStatus({ operationId });
+              if (status.status !== "running") return status;
+              yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 25)));
+            }
+            return yield* getProviderExtensionOperationStatus({ operationId });
+          });
+
+        // Complete the auto-opened flow so the child exits cleanly.
+        const autoTokenDir = path.join(authDir, "mcp-remote-v1");
+        yield* fs.makeDirectory(autoTokenDir, { recursive: true });
+        yield* fs.writeFileString(autoTokenPath, JSON.stringify({ access_token: "auto-token" }));
+        const autoDone = yield* waitForSettled(autoRun.operationId);
+        assert.equal(autoDone.status, "completed");
+
+        const fallbackRun = yield* startProviderExtensionMcpOAuth({
+          request: {
+            providerInstanceId: ProviderInstanceId.make("antigravity"),
+            serverName: "fallback-open",
+            timeoutSecs: 30,
+          },
+          settings,
+          stateDir,
+        });
+        assert.equal(fallbackRun.authorizationUrl, "https://auth.example/fallback-open");
+        const fallbackStatus = yield* getProviderExtensionOperationStatus({
+          operationId: fallbackRun.operationId,
+        });
+        assert.equal(fallbackStatus.authorizationUrl, "https://auth.example/fallback-open");
+
+        // Complete the fallback flow so the child exits cleanly.
+        yield* fs.writeFileString(
+          fallbackTokenPath,
+          JSON.stringify({ access_token: "fallback-token" }),
+        );
+        const fallbackDone = yield* waitForSettled(fallbackRun.operationId);
+        assert.equal(fallbackDone.status, "completed");
       }).pipe(
         Effect.provide(
           Layer.mergeAll(

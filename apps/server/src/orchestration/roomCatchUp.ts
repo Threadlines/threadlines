@@ -210,6 +210,9 @@ export function buildRoomCatchUp(input: RoomCatchUpInput): RoomCatchUp | undefin
       : undefined;
   const nameOf = (id: ThreadParticipantId | null) => roomAgentName(thread, id);
 
+  const queuedMessageIds = new Set(
+    (thread.queuedFollowUps ?? []).map((queued) => queued.messageId),
+  );
   // A reply still streaming is kept: the slot can change hands in the moment
   // between an agent's turn settling and its last words being flushed, and a
   // reply dropped here would sit behind the next agent's cursor for good.
@@ -244,6 +247,26 @@ export function buildRoomCatchUp(input: RoomCatchUpInput): RoomCatchUp | undefin
     input.fresh !== true && message.sideTurnId === undefined && ownerOf(message) === participantId;
   const sequenceOf = (message: OrchestrationMessage) => message.eventSequence ?? 0;
   const currentFrame = input.lane === "main" ? agentMessageFrame(thread, current) : undefined;
+  const nextThroughSequence = Math.max(
+    input.cursor?.throughSequence ?? 0,
+    ...history.map(sequenceOf),
+  );
+  // Messages excluded now because they are still queued or streaming without
+  // visible text keep their original event sequence when they later run or
+  // gain text. Track any that sit at or before `nextThroughSequence` so later
+  // catch-ups deliver them once eligible instead of skipping them permanently.
+  const pendingMessageIds = thread.messages
+    .filter(
+      (message) =>
+        message.id !== input.messageId &&
+        (message.role === "user" || message.role === "assistant") &&
+        message.notSent !== true &&
+        !inConversation(message) &&
+        sequenceOf(message) <= nextThroughSequence &&
+        (queuedMessageIds.has(message.id) ||
+          (message.streaming && message.text.trim().length === 0)),
+    )
+    .map((message) => message.id);
 
   // Outside a room the only other agents are guests, brought in for one
   // review each: there is no room to catch up on, only the review to frame.
@@ -253,8 +276,9 @@ export function buildRoomCatchUp(input: RoomCatchUpInput): RoomCatchUp | undefin
     return {
       note: repliedTo === "invite" ? currentFrame : undefined,
       cursor: {
-        throughSequence: Math.max(input.cursor?.throughSequence ?? 0, ...history.map(sequenceOf)),
+        throughSequence: nextThroughSequence,
         partialMessageIds: [],
+        ...(pendingMessageIds.length > 0 ? { pendingMessageIds } : {}),
       },
     };
   }
@@ -264,11 +288,14 @@ export function buildRoomCatchUp(input: RoomCatchUpInput): RoomCatchUp | undefin
   let leftOut = 0;
   if (input.cursor !== null && input.fresh !== true) {
     const { throughSequence, partialMessageIds } = input.cursor;
+    const cursorPendingIds = input.cursor.pendingMessageIds ?? [];
     missed = history.filter(
       (message) =>
         message !== replySource &&
         !inConversation(message) &&
-        (sequenceOf(message) > throughSequence || partialMessageIds.includes(message.id)),
+        (sequenceOf(message) > throughSequence ||
+          partialMessageIds.includes(message.id) ||
+          cursorPendingIds.includes(message.id)),
     );
   } else {
     let lastOwnIndex = -1;
@@ -287,8 +314,9 @@ export function buildRoomCatchUp(input: RoomCatchUpInput): RoomCatchUp | undefin
   }
 
   const cursor = {
-    throughSequence: Math.max(input.cursor?.throughSequence ?? 0, ...history.map(sequenceOf)),
+    throughSequence: nextThroughSequence,
     partialMessageIds: missed.filter((message) => message.streaming).map((message) => message.id),
+    ...(pendingMessageIds.length > 0 ? { pendingMessageIds } : {}),
   };
   // A turn another agent handed over, or a hand-off's reply, always says
   // where it came from, even with nothing else to tell.

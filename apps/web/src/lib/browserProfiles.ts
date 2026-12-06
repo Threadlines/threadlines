@@ -177,3 +177,140 @@ export function useBrowserProfile(
   }
   return profile === null ? FAILED : { status: "ready", ...profile, shared: signIns === "shared" };
 }
+
+const ephemeralProfileByKey = new Map<string, DesktopPreviewProfileAssignment>();
+const ephemeralPendingByKey = new Map<string, Promise<DesktopPreviewProfileAssignment | null>>();
+
+function ephemeralKey(
+  environmentId: EnvironmentId,
+  projectId: ProjectId,
+  sessionId: string,
+): string {
+  return JSON.stringify(["ephemeral", environmentId, projectId, sessionId]);
+}
+
+async function requestEphemeralProfile(
+  environmentId: EnvironmentId,
+  projectId: ProjectId,
+  sessionId: string,
+): Promise<DesktopPreviewProfileAssignment | null> {
+  const request = window.desktopBridge?.previewProfilePartition;
+  if (request === undefined) {
+    return null;
+  }
+  const loopbackTunnel =
+    getSavedEnvironmentRecord(environmentId) !== null &&
+    readPrimaryEnvironmentDescriptor()?.environmentId !== environmentId;
+  try {
+    const profile = await request({
+      environmentId,
+      projectId,
+      ephemeral: true,
+      ...(loopbackTunnel ? { loopbackTunnel: true } : {}),
+    });
+    // Fail closed if an older desktop build ignored `ephemeral: true` and
+    // returned a persistent project/shared partition instead of an in-memory one.
+    if (!profile.partition.startsWith("threadlines-preview-ephemeral-")) {
+      return null;
+    }
+    ephemeralProfileByKey.set(ephemeralKey(environmentId, projectId, sessionId), profile);
+    return profile;
+  } catch (error) {
+    console.warn("Failed to create an ephemeral browser profile", {
+      environmentId,
+      projectId,
+      error,
+    });
+    return null;
+  }
+}
+
+function loadEphemeralBrowserProfile(
+  environmentId: EnvironmentId,
+  projectId: ProjectId,
+  sessionId: string,
+): Promise<DesktopPreviewProfileAssignment | null> {
+  const key = ephemeralKey(environmentId, projectId, sessionId);
+  const cached = ephemeralProfileByKey.get(key);
+  if (cached !== undefined) {
+    return Promise.resolve(cached);
+  }
+  const pending = ephemeralPendingByKey.get(key);
+  if (pending !== undefined) {
+    return pending;
+  }
+  const request = requestEphemeralProfile(environmentId, projectId, sessionId).finally(() => {
+    ephemeralPendingByKey.delete(key);
+  });
+  ephemeralPendingByKey.set(key, request);
+  return request;
+}
+
+/** Returns the cached ephemeral partition for a private tab session, if already provisioned. */
+export function getCachedEphemeralBrowserPartition(
+  environmentId: EnvironmentId,
+  projectId: ProjectId | null,
+  sessionId: string | null,
+): string | null {
+  if (projectId === null || sessionId === null) return null;
+  return (
+    ephemeralProfileByKey.get(ephemeralKey(environmentId, projectId, sessionId))?.partition ?? null
+  );
+}
+
+/** Drops an in-memory ephemeral profile cache entry when its final private tab closes. */
+export function forgetEphemeralBrowserProfile(
+  environmentId: EnvironmentId,
+  projectId: ProjectId | null,
+  sessionId: string,
+): void {
+  if (projectId === null) return;
+  ephemeralProfileByKey.delete(ephemeralKey(environmentId, projectId, sessionId));
+}
+
+/**
+ * Provisions a one-off in-memory partition for a private tab session while
+ * retaining the project's scope for navigation approvals and certificates.
+ */
+export function useEphemeralBrowserProfile(
+  environmentId: EnvironmentId,
+  projectId: ProjectId | null,
+  sessionId: string | null,
+): BrowserProfileState {
+  const key =
+    projectId === null || sessionId === null
+      ? null
+      : ephemeralKey(environmentId, projectId, sessionId);
+  const [settled, setSettled] = useState<{
+    key: string;
+    profile: DesktopPreviewProfileAssignment | null;
+  } | null>(null);
+
+  useEffect(() => {
+    if (
+      projectId === null ||
+      sessionId === null ||
+      key === null ||
+      ephemeralProfileByKey.has(key)
+    ) {
+      return;
+    }
+    let active = true;
+    void loadEphemeralBrowserProfile(environmentId, projectId, sessionId).then((profile) => {
+      if (active) {
+        setSettled({ key, profile });
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [environmentId, key, projectId, sessionId]);
+
+  if (projectId === null) return NO_PROJECT;
+  if (key === null) return LOADING;
+  const profile =
+    ephemeralProfileByKey.get(key) ??
+    (settled !== null && settled.key === key ? settled.profile : undefined);
+  if (profile === undefined) return LOADING;
+  return profile === null ? FAILED : { status: "ready", ...profile, shared: false };
+}

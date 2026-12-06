@@ -71,7 +71,6 @@ describe("filterMaintainedProviderInstanceEntries", () => {
       ProviderInstanceId.make("fx"),
       ProviderInstanceId.make("cursor"),
       ProviderInstanceId.make("opencode"),
-      ProviderInstanceId.make("grok"),
     ]);
   });
 

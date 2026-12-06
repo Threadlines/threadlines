@@ -127,7 +127,9 @@ import {
 } from "./otherProviderExtensions.ts";
 import {
   type AntigravityMcpRemoteCredentialBackup,
+  type McpRemoteBrowserLaunchOutcome,
   clearAntigravityMcpRemoteCredentials,
+  detectMcpRemoteBrowserLaunchOutcome,
   extractMcpRemoteAuthorizationUrl,
   hasAntigravityMcpRemoteTokens,
   installAntigravityPlugin,
@@ -145,7 +147,10 @@ import {
   terminateAntigravityChildProcessGroup,
   uninstallAntigravityPlugin,
 } from "./antigravity/AntigravityExtensions.ts";
-import { antigravityInstancePaths } from "./antigravity/AntigravityProfile.ts";
+import {
+  antigravityInstancePaths,
+  stripAntigravityAmbientEnv,
+} from "./antigravity/AntigravityProfile.ts";
 import { mergeProviderInstanceEnvironment } from "./ProviderInstanceEnvironment.ts";
 import { spawnAndCollect } from "./providerSnapshot.ts";
 import { planCliSpawn } from "../cliSpawn.ts";
@@ -1322,19 +1327,41 @@ type CodexAppsCacheEntry = {
 };
 
 const codexAppsCache = new Map<string, CodexAppsCacheEntry>();
+let codexAppsCacheGlobalGeneration = 0;
+const codexAppsCacheInstanceGenerations = new Map<ProviderInstanceId, number>();
+
+function codexAppsCacheGeneration(instanceId: ProviderInstanceId): string {
+  return `${codexAppsCacheGlobalGeneration}:${codexAppsCacheInstanceGenerations.get(instanceId) ?? 0}`;
+}
 
 export function invalidateCodexAppsCache(): void {
+  codexAppsCacheGlobalGeneration += 1;
   codexAppsCache.clear();
 }
 
+export function invalidateCodexAppsCacheForInstance(instanceId: ProviderInstanceId): void {
+  codexAppsCacheInstanceGenerations.set(
+    instanceId,
+    (codexAppsCacheInstanceGenerations.get(instanceId) ?? 0) + 1,
+  );
+  const prefix = `${instanceId}|`;
+  for (const key of codexAppsCache.keys()) {
+    if (key.startsWith(prefix)) {
+      codexAppsCache.delete(key);
+    }
+  }
+}
+
 function codexAppsCacheKey(input: {
+  readonly instanceId: ProviderInstanceId;
   readonly binaryPath: string | undefined;
   readonly effectiveHomePath: string | undefined;
   readonly providerThreadId: string | undefined;
 }): string {
   return [
-    input.binaryPath ?? "codex",
-    input.effectiveHomePath ?? "default-home",
+    input.instanceId,
+    input.binaryPath?.trim() || "codex",
+    input.effectiveHomePath?.trim() || "default-home",
     input.providerThreadId ?? "no-thread",
   ].join("|");
 }
@@ -1474,6 +1501,36 @@ export function isCurrentProviderExtensionSkillPath(
 ): boolean {
   return findReportedExtensionSkillEntry(filePath, providerInstanceId) !== null;
 }
+
+/**
+ * The reported skill a read or delete names, matched by its exact path or,
+ * failing that, by the file it resolves to. Create returns the path it wrote,
+ * and the inventory can list the same file through a different spelling of a
+ * linked folder (macOS's /var is /private/var); both still name one reported
+ * skill, so the request is no wider than the inventory.
+ */
+const findReportedSkillEntryForRequest = (
+  filePath: string,
+  providerInstanceId?: ProviderInstanceId | string,
+) =>
+  Effect.gen(function* () {
+    const exact = findReportedExtensionSkillEntry(filePath, providerInstanceId);
+    if (exact !== null) return exact;
+    const fileSystem = yield* FileSystem.FileSystem;
+    const realPathOf = (target: string) =>
+      fileSystem.realPath(target).pipe(Effect.option, Effect.map(Option.getOrUndefined));
+    const requested = yield* realPathOf(filePath);
+    if (requested === undefined) return null;
+    const expectedInstance =
+      providerInstanceId !== undefined ? String(providerInstanceId) : undefined;
+    for (const entry of reportedExtensionPaths.values()) {
+      if (expectedInstance !== undefined && entry.instanceId !== expectedInstance) continue;
+      for (const [reportedPath, found] of entry.skillPaths) {
+        if ((yield* realPathOf(reportedPath)) === requested) return found;
+      }
+    }
+    return null;
+  });
 
 function recordProviderExtensionOperation(
   status: ProviderExtensionOperationStatusResult,
@@ -1736,6 +1793,7 @@ function runCodexAppServerAction<A>(
 
 const readCodexAppServerInventory = Effect.fn("providerExtensions.readCodexAppServerInventory")(
   function* (input: {
+    readonly instanceId: ProviderInstanceId;
     readonly config: CodexSettings;
     readonly cwd: string;
     readonly environment: NodeJS.ProcessEnv;
@@ -1790,10 +1848,12 @@ const readCodexAppServerInventory = Effect.fn("providerExtensions.readCodexAppSe
     const includeApps = input.includeApps ?? true;
     const includePluginCatalog = input.includePluginCatalog ?? true;
     const appsCacheKey = codexAppsCacheKey({
+      instanceId: input.instanceId,
       binaryPath: input.config.binaryPath,
-      effectiveHomePath: layout.effectiveHomePath,
+      effectiveHomePath: layout.effectiveHomePath ?? env.CODEX_HOME,
       providerThreadId: input.providerThreadId,
     });
+    const appsCacheGeneration = codexAppsCacheGeneration(input.instanceId);
     const cachedApps = codexAppsCache.get(appsCacheKey);
     const nowMillis = DateTime.toEpochMillis(yield* DateTime.now);
     const freshCachedApps =
@@ -1894,10 +1954,12 @@ const readCodexAppServerInventory = Effect.fn("providerExtensions.readCodexAppSe
               Effect.map(mapCodexApps),
               Effect.tap((apps) =>
                 Effect.map(DateTime.now, (now) => {
-                  codexAppsCache.set(appsCacheKey, {
-                    apps,
-                    fetchedAtMillis: DateTime.toEpochMillis(now),
-                  });
+                  if (codexAppsCacheGeneration(input.instanceId) === appsCacheGeneration) {
+                    codexAppsCache.set(appsCacheKey, {
+                      apps,
+                      fetchedAtMillis: DateTime.toEpochMillis(now),
+                    });
+                  }
                 }),
               ),
               collectCodexRequest("apps", CODEX_APP_SERVER_APPS_REQUEST_TIMEOUT),
@@ -4463,6 +4525,7 @@ const readProviderInventory = Effect.fn("providerExtensions.readProviderInventor
       }
 
       const inventory = yield* readCodexAppServerInventory({
+        instanceId: input.instanceId,
         config: { ...decoded, enabled },
         cwd: input.cwd,
         environment: processEnv,
@@ -4616,6 +4679,8 @@ const resolveAntigravityActionContext = Effect.fn(
   };
 });
 
+const MCP_REMOTE_BROWSER_OUTCOME_WAIT_MS = 5_000;
+
 export const startProviderExtensionMcpOAuth = Effect.fn(
   "providerExtensions.startProviderExtensionMcpOAuth",
 )(function* (input: {
@@ -4640,12 +4705,13 @@ export const startProviderExtensionMcpOAuth = Effect.fn(
       settings: input.settings,
       stateDir: input.stateDir,
     });
+    const sanitizedEnv = stripAntigravityAmbientEnv(context.env);
     const target = yield* Effect.tryPromise({
       try: () =>
         resolveAntigravityMcpOAuthTarget({
           profileDir: context.profileDir,
           serverName: input.request.serverName,
-          runtimeEnv: context.env,
+          runtimeEnv: sanitizedEnv,
         }),
       catch: toProviderExtensionsError,
     });
@@ -4673,8 +4739,12 @@ export const startProviderExtensionMcpOAuth = Effect.fn(
     }
 
     let combinedOutput = "";
-    let resolvedUrl: string | undefined;
+    let detectedUrl: string | undefined;
+    let browserLaunchOutcome: McpRemoteBrowserLaunchOutcome | undefined;
+    let clientAuthorizationUrl: string | undefined;
+    let urlWaitResolved = false;
     let urlWaitResolve: ((url: string | undefined) => void) | null = null;
+    let browserOutcomeTimer: ReturnType<typeof setTimeout> | null = null;
     let settled = false;
     let pollTimer: ReturnType<typeof setTimeout> | null = null;
     let childProcess: ReturnType<typeof spawnNodeProcess> | null = null;
@@ -4682,7 +4752,24 @@ export const startProviderExtensionMcpOAuth = Effect.fn(
       ? previousByHash.backup
       : { urlHash: target.urlHash, files: [] };
 
+    const clearBrowserOutcomeTimer = () => {
+      if (browserOutcomeTimer !== null) {
+        clearTimeout(browserOutcomeTimer);
+        browserOutcomeTimer = null;
+      }
+    };
+
+    const resolveUrlWait = (url: string | undefined) => {
+      if (urlWaitResolved) return;
+      urlWaitResolved = true;
+      clientAuthorizationUrl = url;
+      clearBrowserOutcomeTimer();
+      urlWaitResolve?.(url);
+      urlWaitResolve = null;
+    };
+
     const finishChild = (): Promise<void> => {
+      clearBrowserOutcomeTimer();
       if (pollTimer !== null) {
         clearTimeout(pollTimer);
         pollTimer = null;
@@ -4723,8 +4810,7 @@ export const startProviderExtensionMcpOAuth = Effect.fn(
     const cancelRun = (): Promise<void> => {
       if (settled) return Promise.resolve();
       settled = true;
-      urlWaitResolve?.(undefined);
-      urlWaitResolve = null;
+      resolveUrlWait(undefined);
       clearActiveRun();
       const stopPromise = finishChild();
       recordProviderExtensionOperation({
@@ -4811,7 +4897,7 @@ export const startProviderExtensionMcpOAuth = Effect.fn(
       message: `Starting ${input.request.serverName} OAuth sign-in via mcp-remote.`,
     });
 
-    const spawnEnv = { ...context.env, ...target.env };
+    const spawnEnv = { ...sanitizedEnv, ...target.env };
     const spawnPlan = planCliSpawn(target.command, [...target.args], spawnEnv);
     const child = yield* Effect.try({
       try: () =>
@@ -4821,7 +4907,7 @@ export const startProviderExtensionMcpOAuth = Effect.fn(
           stdio: ["pipe", "pipe", "pipe"],
           detached: process.platform !== "win32",
           ...spawnPlan.options,
-          ...hideWindowsConsole,
+          windowsHide: true,
         }),
       catch: toProviderExtensionsError,
     }).pipe(Effect.catch(failBeforeSpawn));
@@ -4832,22 +4918,63 @@ export const startProviderExtensionMcpOAuth = Effect.fn(
       if (combinedOutput.length > 32_000) {
         combinedOutput = combinedOutput.slice(-32_000);
       }
-      if (!resolvedUrl) {
+      if (!detectedUrl) {
         const extracted = extractMcpRemoteAuthorizationUrl(combinedOutput);
         if (extracted) {
-          resolvedUrl = extracted;
+          detectedUrl = extracted;
+        }
+      }
+      const outcome = detectMcpRemoteBrowserLaunchOutcome(combinedOutput);
+      if (outcome && outcome !== browserLaunchOutcome) {
+        if (outcome === "opened") {
+          browserLaunchOutcome = "opened";
           if (!settled) {
             recordProviderExtensionOperation({
               operationId,
               kind: "mcp-oauth",
               status: "running",
-              authorizationUrl: extracted,
+              message: `Browser opened for ${input.request.serverName} sign-in. Waiting for OAuth completion.`,
+            });
+          }
+          resolveUrlWait(undefined);
+          return;
+        }
+        if (outcome === "failed" && detectedUrl) {
+          browserLaunchOutcome = "failed";
+          if (!settled) {
+            recordProviderExtensionOperation({
+              operationId,
+              kind: "mcp-oauth",
+              status: "running",
+              authorizationUrl: detectedUrl,
               message: `Waiting for ${input.request.serverName} OAuth completion.`,
             });
           }
-          urlWaitResolve?.(extracted);
-          urlWaitResolve = null;
+          resolveUrlWait(detectedUrl);
+          return;
         }
+      }
+      if (
+        detectedUrl &&
+        !browserLaunchOutcome &&
+        browserOutcomeTimer === null &&
+        !urlWaitResolved
+      ) {
+        // `mcp-remote` prints the authorize URL immediately before launching the browser itself.
+        // Wait briefly for its launch result so we only open externally when it could not.
+        browserOutcomeTimer = setTimeout(() => {
+          browserOutcomeTimer = null;
+          if (settled || browserLaunchOutcome || !detectedUrl) return;
+          recordProviderExtensionOperation({
+            operationId,
+            kind: "mcp-oauth",
+            status: "running",
+            authorizationUrl: detectedUrl,
+            message: `Waiting for ${input.request.serverName} OAuth completion.`,
+          });
+          resolveUrlWait(detectedUrl);
+        }, MCP_REMOTE_BROWSER_OUTCOME_WAIT_MS);
+        browserOutcomeTimer.unref?.();
       }
     };
 
@@ -4857,8 +4984,7 @@ export const startProviderExtensionMcpOAuth = Effect.fn(
     child.on("error", (error) => {
       if (settled) return;
       settled = true;
-      urlWaitResolve?.(undefined);
-      urlWaitResolve = null;
+      resolveUrlWait(undefined);
       clearActiveRun();
       finishChild();
       void restoreBackupIfNeeded().finally(() => {
@@ -4874,8 +5000,7 @@ export const startProviderExtensionMcpOAuth = Effect.fn(
     });
 
     child.on("close", (code) => {
-      urlWaitResolve?.(undefined);
-      urlWaitResolve = null;
+      resolveUrlWait(undefined);
       if (settled) return;
       void hasAntigravityMcpRemoteTokens(context.profileDir, target.urlHash).then(
         async (hasTokens) => {
@@ -4909,18 +5034,20 @@ export const startProviderExtensionMcpOAuth = Effect.fn(
       );
     });
 
-    // Wait briefly so we can hand the authorization URL straight to the client when available.
+    // Wait briefly so we know whether `mcp-remote` already opened the browser itself or
+    // needs the client to open the authorization URL externally.
     const authorizationUrl = yield* Effect.promise(
       () =>
         new Promise<string | undefined>((resolvePromise) => {
-          if (resolvedUrl) {
-            resolvePromise(resolvedUrl);
+          if (urlWaitResolved) {
+            resolvePromise(clientAuthorizationUrl);
             return;
           }
           urlWaitResolve = resolvePromise;
           const timer = setTimeout(() => {
+            const resolve = urlWaitResolve;
             urlWaitResolve = null;
-            resolvePromise(resolvedUrl);
+            resolve?.(undefined);
           }, 8_000);
           timer.unref?.();
         }),
@@ -5633,7 +5760,9 @@ export const deleteProviderExtensionSkill = Effect.fn(
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const skillPath = input.request.path;
-  if (!isCurrentProviderExtensionSkillPath(skillPath, input.request.providerInstanceId)) {
+  if (
+    (yield* findReportedSkillEntryForRequest(skillPath, input.request.providerInstanceId)) === null
+  ) {
     return yield* new ProviderExtensionsError({
       message: "Skill is not in the current provider extensions inventory.",
     });
@@ -5899,7 +6028,7 @@ export const readProviderExtensionSkill = Effect.fn(
       message: "Remote OpenCode skills cannot be read from this machine.",
     });
   }
-  const reportedEntry = findReportedExtensionSkillEntry(
+  const reportedEntry = yield* findReportedSkillEntryForRequest(
     input.request.path,
     input.request.providerInstanceId,
   );

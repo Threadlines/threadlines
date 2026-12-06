@@ -56,7 +56,6 @@ import {
   resolveClaudeMainConfigDir,
 } from "../provider/Drivers/ClaudeHome.ts";
 import { resolveCodexHomeLayout } from "../provider/Drivers/CodexHomeLayout.ts";
-import { grokMainHome } from "../provider/grok/GrokAccountFolder.ts";
 import { deriveProviderInstanceConfigMap } from "../provider/Layers/ProviderInstanceRegistryHydration.ts";
 import { museHostEnvironment } from "../provider/muse/MuseLaunch.ts";
 import { museSessionsDir } from "../provider/muse/MuseSettingsFile.ts";
@@ -64,7 +63,10 @@ import {
   OPENCODE_DATABASE_FILE_NAME,
   openCodeDatabaseLocation,
 } from "../provider/opencode/OpenCodeDataPaths.ts";
-import { mergeProviderInstanceEnvironment } from "../provider/ProviderInstanceEnvironment.ts";
+import {
+  mergeProviderInstanceEnvironment,
+  readEnvVar,
+} from "../provider/ProviderInstanceEnvironment.ts";
 import { piAgentDir } from "../provider/pi/PiBinary.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { hourStartOf, UsageAggregator } from "./usageAggregation.ts";
@@ -364,7 +366,11 @@ export const make = Effect.gen(function* () {
 
     // The main Grok folder: extra accounts link their `sessions` back to it.
     // Grok is opt-in, so it is a source only once it has kept a conversation.
-    const grokSessions = path.join(grokMainHome(process.env), "sessions");
+    const grokEnvHome = readEnvVar(process.env, "GROK_HOME")?.trim();
+    const grokHomeDir = grokEnvHome
+      ? path.resolve(expandHomePath(grokEnvHome))
+      : path.join(NodeOS.homedir(), ".grok");
+    const grokSessions = path.join(grokHomeDir, "sessions");
     const grokUsed = yield* fileSystem
       .exists(grokSessions)
       .pipe(Effect.catchCause(() => Effect.succeed(false)));

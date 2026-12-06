@@ -15,6 +15,10 @@
       "types": "./src/mcpElicitation.ts",
       "import": "./src/mcpElicitation.ts"
     },
+    "./threadlinesMcpTools": {
+      "types": "./src/threadlinesMcpTools.ts",
+      "import": "./src/threadlinesMcpTools.ts"
+    },
     "./transcriptOrder": {
       "types": "./src/transcriptOrder.ts",
       "import": "./src/transcriptOrder.ts"

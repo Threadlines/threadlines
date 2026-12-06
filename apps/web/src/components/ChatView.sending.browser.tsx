@@ -10,6 +10,7 @@ import {
   ThreadParticipantId,
   WS_METHODS,
 } from "@threadlines/contracts";
+import { scopedThreadKey, scopeThreadRef } from "@threadlines/client-runtime";
 import { createModelCapabilities, createModelSelection } from "@threadlines/shared/model";
 import * as Effect from "effect/Effect";
 import { page } from "vite-plus/test/browser";
@@ -737,6 +738,268 @@ describe("ChatView (full app): first sends and worktree setup", () => {
       expect(useComposerDraftStore.getState().draftsByThreadKey[THREAD_KEY]?.prompt).toBe(
         "Explain this repo",
       );
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("does not send thread B's draft to thread A when switching threads during I've signed in recheck", async () => {
+    const secondThreadId = "thread-signin-recheck-b" as ThreadId;
+    const secondThreadRef = scopeThreadRef(LOCAL_ENVIRONMENT_ID, secondThreadId);
+    const secondThreadKey = scopedThreadKey(secondThreadRef);
+    const snapshot = addThreadToSnapshot(
+      createSnapshotForTargetUser({
+        targetMessageId: "msg-user-signin-recheck-a" as MessageId,
+        targetText: "Thread A prompt",
+      }),
+      secondThreadId,
+    );
+
+    let signedOutProvider: ServerProvider | null = null;
+    let resolveRefresh!: (value: unknown) => void;
+    const refreshPromise = new Promise<unknown>((resolve) => {
+      resolveRefresh = resolve;
+    });
+    let refreshRequests = 0;
+
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot,
+      configureFixture: (nextFixture) => {
+        signedOutProvider = {
+          ...nextFixture.serverConfig.providers[0]!,
+          status: "warning",
+          auth: { status: "unauthenticated" },
+        };
+        nextFixture.serverConfig = {
+          ...nextFixture.serverConfig,
+          providers: [signedOutProvider],
+        };
+      },
+      resolveRpc: (body) => {
+        if (body._tag === ORCHESTRATION_WS_METHODS.dispatchCommand) {
+          return { sequence: fixture.snapshot.snapshotSequence + 1 };
+        }
+        if (body._tag === WS_METHODS.serverRefreshProviders) {
+          refreshRequests += 1;
+          return refreshPromise;
+        }
+        return undefined;
+      },
+    });
+
+    const turnStartRequests = () =>
+      wsRequests.filter(
+        (request) =>
+          request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+          request.type === "thread.turn.start",
+      );
+
+    try {
+      useComposerDraftStore.getState().setPrompt(THREAD_REF, "Held message for A");
+      useComposerDraftStore.getState().setPrompt(secondThreadRef, "Unsent draft in B");
+      await waitForComposerText("Held message for A");
+
+      (await waitForSendButton()).click();
+      const confirmSignedIn = await waitForButtonByText("I've signed in");
+      expect(turnStartRequests()).toHaveLength(0);
+
+      // Start the recheck in thread A, then switch to thread B before it returns.
+      confirmSignedIn.click();
+      await vi.waitFor(
+        () => {
+          expect(refreshRequests).toBe(1);
+        },
+        { timeout: 8_000, interval: 16 },
+      );
+
+      // Switch A -> B, trigger a fresh preflight notice on B, then return to A while
+      // A's original refresh is still pending.
+      await mounted.router.navigate({
+        to: "/$environmentId/$threadId",
+        params: {
+          environmentId: LOCAL_ENVIRONMENT_ID,
+          threadId: secondThreadId,
+        },
+      });
+      await waitForURL(
+        mounted.router,
+        (path) => path === serverThreadPath(secondThreadId),
+        "Route should switch to thread B.",
+      );
+      await vi.waitFor(
+        async () => {
+          const editor = await waitForComposerEditor();
+          expect(editor.textContent).toContain("Unsent draft in B");
+        },
+        { timeout: 8_000, interval: 16 },
+      );
+
+      // Returning to thread A before its stale refresh resolves must still invalidate
+      // that earlier recheck so it neither dispatches on A nor touches B.
+      await mounted.router.navigate({
+        to: "/$environmentId/$threadId",
+        params: {
+          environmentId: LOCAL_ENVIRONMENT_ID,
+          threadId: THREAD_ID,
+        },
+      });
+      await waitForURL(
+        mounted.router,
+        (path) => path === serverThreadPath(THREAD_ID),
+        "Route should return to thread A.",
+      );
+      await waitForComposerText("Held message for A");
+
+      // Now thread A's stale refresh comes back authenticated: it must NOT dispatch.
+      resolveRefresh({
+        providers: encodeServerConfig({
+          ...fixture.serverConfig,
+          providers: [
+            {
+              ...signedOutProvider!,
+              status: "ready",
+              auth: { status: "authenticated" },
+            },
+          ],
+        }).providers,
+      });
+      await waitForLayout();
+
+      expect(turnStartRequests()).toHaveLength(0);
+      expect(useComposerDraftStore.getState().draftsByThreadKey[THREAD_KEY]?.prompt).toBe(
+        "Held message for A",
+      );
+      expect(useComposerDraftStore.getState().draftsByThreadKey[secondThreadKey]?.prompt).toBe(
+        "Unsent draft in B",
+      );
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("keeps per-thread send guards and isolates failed-send recovery when switching threads", async () => {
+    const secondThreadId = "thread-send-isolation-b" as ThreadId;
+    const secondThreadRef = scopeThreadRef(LOCAL_ENVIRONMENT_ID, secondThreadId);
+    const secondThreadKey = scopedThreadKey(secondThreadRef);
+    const snapshot = addThreadToSnapshot(
+      createSnapshotForTargetUser({
+        targetMessageId: "msg-user-send-iso-a" as MessageId,
+        targetText: "Existing A",
+      }),
+      secondThreadId,
+    );
+
+    let releaseThreadAFailure!: () => void;
+    const threadAFailureGate = new Promise<void>((resolve) => {
+      releaseThreadAFailure = resolve;
+    });
+    let threadADispatches = 0;
+
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot,
+      resolveRpc: (body) => {
+        if (
+          body._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+          body.type === "thread.turn.start"
+        ) {
+          if (body.threadId === THREAD_ID) {
+            threadADispatches += 1;
+            return Effect.promise(() => threadAFailureGate).pipe(
+              Effect.flatMap(() =>
+                Effect.fail(new OrchestrationDispatchCommandError({ message: "Thread A failed." })),
+              ),
+            );
+          }
+          return { sequence: fixture.snapshot.snapshotSequence + 1 };
+        }
+        return undefined;
+      },
+    });
+
+    const turnStartRequestsFor = (targetId: ThreadId) =>
+      wsRequests.filter(
+        (request) =>
+          request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+          request.type === "thread.turn.start" &&
+          request.threadId === targetId,
+      );
+
+    try {
+      useComposerDraftStore.getState().setPrompt(THREAD_REF, "Prompt for A");
+      await waitForComposerText("Prompt for A");
+      (await waitForSendButton()).click();
+
+      await vi.waitFor(
+        () => {
+          expect(threadADispatches).toBe(1);
+        },
+        { timeout: 8_000, interval: 16 },
+      );
+
+      // Switch to thread B while thread A's dispatch is still in flight.
+      await mounted.router.navigate({
+        to: "/$environmentId/$threadId",
+        params: {
+          environmentId: LOCAL_ENVIRONMENT_ID,
+          threadId: secondThreadId,
+        },
+      });
+      await waitForURL(
+        mounted.router,
+        (path) => path === serverThreadPath(secondThreadId),
+        "Route should switch to thread B.",
+      );
+
+      // Sending in thread B must not be blocked by thread A's in-flight send.
+      useComposerDraftStore.getState().setPrompt(secondThreadRef, "Prompt for B");
+      await vi.waitFor(
+        async () => {
+          const editor = await waitForComposerEditor();
+          expect(editor.textContent).toContain("Prompt for B");
+        },
+        { timeout: 8_000, interval: 16 },
+      );
+      (await waitForSendButton()).click();
+      await vi.waitFor(
+        () => {
+          expect(turnStartRequestsFor(secondThreadId)).toHaveLength(1);
+        },
+        { timeout: 8_000, interval: 16 },
+      );
+
+      // Start typing a new draft in B, then let thread A's send fail.
+      useComposerDraftStore.getState().setPrompt(secondThreadRef, "Keep typing in B");
+      await vi.waitFor(
+        async () => {
+          const editor = await waitForComposerEditor();
+          expect(editor.textContent).toContain("Keep typing in B");
+        },
+        { timeout: 8_000, interval: 16 },
+      );
+
+      releaseThreadAFailure();
+
+      await vi.waitFor(
+        () => {
+          expect(useComposerDraftStore.getState().draftsByThreadKey[THREAD_KEY]?.prompt).toBe(
+            "Prompt for A",
+          );
+        },
+        { timeout: 8_000, interval: 16 },
+      );
+      await waitForLayout();
+
+      // Thread A's restored draft must not include thread B's text, and thread B's
+      // composer and stored draft must stay untouched.
+      expect(useComposerDraftStore.getState().draftsByThreadKey[THREAD_KEY]?.prompt).toBe(
+        "Prompt for A",
+      );
+      expect(useComposerDraftStore.getState().draftsByThreadKey[secondThreadKey]?.prompt).toBe(
+        "Keep typing in B",
+      );
+      expect((await waitForComposerEditor()).textContent).toContain("Keep typing in B");
     } finally {
       await mounted.cleanup();
     }

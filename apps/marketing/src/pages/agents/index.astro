@@ -74,7 +74,7 @@ const structuredData = [
       {
         COMPARISONS.map((comparison, index) => (
           <>
-            {index > 0 && " and "}
+            {index > 0 && (index === COMPARISONS.length - 1 ? " and " : ", ")}
             <a href={comparisonPath(comparison)}>{comparison.name}</a>
           </>
         ))

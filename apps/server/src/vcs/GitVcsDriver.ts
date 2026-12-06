@@ -68,6 +68,7 @@ import {
 } from "@threadlines/contracts";
 import { CHECKPOINT_REFS_PREFIX, LEGACY_CHECKPOINT_REFS_PREFIX } from "./checkpointRefs.ts";
 import type { GitConfigSnapshot } from "./gitConfigSnapshot.ts";
+import { makeGitFastRefs } from "./gitFastRefs.ts";
 import * as GitVcsDriverCore from "./GitVcsDriverCore.ts";
 import { mergeRegionEditsIntoCurrent, parseUnifiedDiffRegions } from "./LineRegionMerge.ts";
 import { makeScratchIndexes } from "./scratchIndex.ts";
@@ -80,6 +81,9 @@ import * as VcsProcess from "./VcsProcess.ts";
  * add that was cut short.
  */
 export const GIT_ADDING_LOCK_REASON = "initializing";
+
+/** Prefix of Git worktree lock reasons placed on standby pool checkouts. */
+export const STANDBY_WORKTREE_LOCK_PREFIX = "threadlines-standby:";
 
 export interface ExecuteGitInput {
   readonly operation: string;
@@ -167,6 +171,16 @@ export interface GitRemoteStatusDetails {
 export interface GitWorktreeBaseRef {
   readonly refName: string;
   readonly isRemote: boolean;
+}
+
+/** `GitWorktreeBaseRef` paired with its resolved commit SHA when available. */
+export interface GitWorktreeBaseCommitRef extends GitWorktreeBaseRef {
+  readonly commitSha: string | null;
+}
+
+export interface GitListWorktreeStatusesInput extends VcsListWorktreesInput {
+  /** Canonical real paths to omit (e.g. active standby checkouts owned by this server). */
+  readonly excludeRealPaths?: ReadonlySet<string>;
 }
 
 export interface GitRemoteStatusOptions {
@@ -368,6 +382,15 @@ export interface GitVcsDriverShape {
   readonly readConfigSnapshot: (cwd: string) => Effect.Effect<GitConfigSnapshot, GitCommandError>;
   readonly listRefs: (input: VcsListRefsInput) => Effect.Effect<VcsListRefsResult, GitCommandError>;
   /**
+   * True when `refs/heads/<branchName>` exists as an exact, non-symbolic local
+   * branch (matching `listRefs`'s local-branch predicate without enumerating
+   * every ref or triggering a background remote fetch).
+   */
+  readonly branchExists: (input: {
+    readonly cwd: string;
+    readonly branchName: string;
+  }) => Effect.Effect<boolean, GitCommandError>;
+  /**
    * Enumerate the repository's checkouts. Returns an empty list when `cwd` is
    * not a git repository rather than failing, so best-effort callers do not
    * need their own guard.
@@ -376,13 +399,21 @@ export interface GitVcsDriverShape {
     readonly cwd: string;
   }) => Effect.Effect<ReadonlyArray<GitWorktreeEntry>, GitCommandError>;
   /**
+   * Look up a single worktree checked out on `branchName`, or `null` when none
+   * matches (including non-repository cwds).
+   */
+  readonly findWorktreeByBranch: (input: {
+    readonly cwd: string;
+    readonly branchName: string;
+  }) => Effect.Effect<GitWorktreeEntry | null, GitCommandError>;
+  /**
    * The same enumeration plus the state a cleanup decision needs: uncommitted
    * changes and commits the default branch cannot reach. One extra pair of git
    * calls per checkout, run sequentially -- a repository has a handful of
    * checkouts, not thousands.
    */
   readonly listWorktreeStatuses: (
-    input: VcsListWorktreesInput,
+    input: GitListWorktreeStatusesInput,
   ) => Effect.Effect<VcsListWorktreesResult, GitCommandError>;
   readonly commitGraph: (
     input: VcsCommitGraphInput,
@@ -430,7 +461,24 @@ export interface GitVcsDriverShape {
   readonly resolveFreshWorktreeBase: (input: {
     readonly cwd: string;
     readonly branch: string;
+    readonly consumePrefetch?: boolean;
   }) => Effect.Effect<GitWorktreeBaseRef, GitCommandError>;
+  /**
+   * Same as `resolveFreshWorktreeBase`, also returning the resolved commit SHA
+   * without an extra git call when the base ref was already read.
+   */
+  readonly resolveFreshWorktreeBaseCommit?: (input: {
+    readonly cwd: string;
+    readonly branch: string;
+    readonly consumePrefetch?: boolean;
+  }) => Effect.Effect<GitWorktreeBaseCommitRef, GitCommandError>;
+  /** Resolve an arbitrary git ref to its full commit SHA, or `null` if invalid/missing. */
+  readonly resolveCommitSha?: (input: {
+    readonly cwd: string;
+    readonly ref: string;
+  }) => Effect.Effect<string | null, GitCommandError>;
+  /** Drop cached `listRefs` entries for `cwd` after out-of-band branch creation. */
+  readonly invalidateListRefsCache?: (cwd: string) => Effect.Effect<void>;
   /**
    * Best-effort background `git fetch` for the upstream of `branch` so an
    * upcoming `resolveFreshWorktreeBase` skips the network round-trip while
@@ -790,6 +838,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
   const path = yield* Path.Path;
   const vcsProcess = yield* VcsProcess.VcsProcess;
   const scratchIndexes = yield* makeScratchIndexes;
+  const fastRefs = yield* makeGitFastRefs;
   const capabilities = {
     kind: "git" as const,
     supportsWorktrees: true,
@@ -1035,20 +1084,30 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
     }).pipe(Effect.asVoid);
 
   const resolveHeadCommit = (cwd: string) =>
-    execute({
-      operation: "GitVcsDriver.checkpoints.resolveHeadCommit",
-      cwd,
-      args: ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
-      allowNonZeroExit: true,
-    }).pipe(
-      Effect.map((result) => {
-        if (result.exitCode !== 0) {
-          return null;
-        }
-        const commit = result.stdout.trim();
-        return commit.length > 0 ? commit : null;
-      }),
-    );
+    Effect.gen(function* () {
+      const fast = yield* fastRefs.resolveHeadCommitFast(cwd);
+      if (fast !== undefined) {
+        return fast.headCommit;
+      }
+      const result = yield* execute({
+        operation: "GitVcsDriver.checkpoints.resolveHeadCommit",
+        cwd,
+        args: ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+        allowNonZeroExit: true,
+      });
+      if (result.exitCode !== 0) {
+        return null;
+      }
+      const commit = result.stdout.trim();
+      if (commit.length === 0) {
+        return null;
+      }
+      const dirs = yield* fastRefs.resolveGitDirsFast(cwd);
+      if (dirs !== null) {
+        fastRefs.rememberKnownCommit(dirs.gitCommonDir, commit);
+      }
+      return commit;
+    });
 
   const hasHeadCommit = (cwd: string) =>
     execute({
@@ -1353,7 +1412,8 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
       return Effect.void;
     }
     attemptedLegacyCheckpointMigrations.add(cwd);
-    return migrateLegacyCheckpointRefs(cwd).pipe(
+    return fastRefs.hasNoLegacyT3CheckpointsFast(cwd).pipe(
+      Effect.flatMap((noLegacy) => (noLegacy ? Effect.void : migrateLegacyCheckpointRefs(cwd))),
       Effect.catch((error) =>
         Effect.logWarning("legacy checkpoint ref migration failed; will retry on restart", {
           cwd,
@@ -1411,7 +1471,15 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
         if (result.exitCode === 0) {
           const lines = result.stdout.split("\n").map((line) => line.replace(/\r$/, ""));
           const [toplevel, gitDir, gitCommonDir] = lines.slice(0, 3);
-          if (toplevel && gitDir && gitCommonDir) {
+          if (
+            toplevel &&
+            gitDir &&
+            gitCommonDir &&
+            !toplevel.startsWith("--") &&
+            nodePath.isAbsolute(toplevel) &&
+            nodePath.isAbsolute(gitDir) &&
+            nodePath.isAbsolute(gitCommonDir)
+          ) {
             const place = nodePath.relative(gitCommonDir, gitDir).replaceAll("\\", "/");
             return Effect.succeed({
               toplevel,
@@ -1435,6 +1503,86 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
       }),
     );
 
+  const HEX_OID_PATTERN = /^[0-9a-f]{40,64}$/i;
+
+  const resolveHeadAndCheckoutDirs = (cwd: string) =>
+    Effect.gen(function* () {
+      const fastHead = yield* fastRefs.resolveHeadCommitFast(cwd);
+      if (fastHead !== undefined) {
+        const knownTree = yield* fastRefs.resolveKnownCommitTreeFast(
+          fastHead.dirs,
+          fastHead.headCommit,
+        );
+        if (knownTree !== undefined) {
+          return {
+            head: { headCommit: fastHead.headCommit, headTree: knownTree } as const,
+            dirs: {
+              toplevel: fastHead.dirs.toplevel,
+              gitDir: fastHead.dirs.gitDir,
+              gitCommonDir: fastHead.dirs.gitCommonDir,
+              showPrefix: "",
+              checkoutId: fastHead.dirs.checkoutId,
+            } satisfies ResolvedCheckoutDirs,
+          };
+        }
+      }
+      const result = yield* execute({
+        operation: "GitVcsDriver.checkpoints.resolveHeadAndCheckoutDirs",
+        cwd,
+        args: [
+          "rev-parse",
+          "--path-format=absolute",
+          "--show-toplevel",
+          "--git-dir",
+          "--git-common-dir",
+          "--show-prefix",
+          "HEAD^{commit}",
+          "HEAD^{tree}",
+        ],
+        allowNonZeroExit: true,
+      });
+      if (result.exitCode === 0) {
+        const lines = result.stdout.split("\n").map((line) => line.replace(/\r$/, ""));
+        const [toplevel, gitDir, gitCommonDir, showPrefix, headCommit, headTree] = lines;
+        if (
+          lines.length >= 6 &&
+          toplevel &&
+          gitDir &&
+          gitCommonDir &&
+          headCommit &&
+          headTree &&
+          !toplevel.startsWith("--") &&
+          nodePath.isAbsolute(toplevel) &&
+          nodePath.isAbsolute(gitDir) &&
+          nodePath.isAbsolute(gitCommonDir) &&
+          HEX_OID_PATTERN.test(headCommit) &&
+          HEX_OID_PATTERN.test(headTree)
+        ) {
+          fastRefs.rememberCommitTree(gitCommonDir, headCommit, headTree);
+          const place = nodePath.relative(gitCommonDir, gitDir).replaceAll("\\", "/");
+          return {
+            head: { headCommit, headTree } as const,
+            dirs: {
+              toplevel,
+              gitDir,
+              gitCommonDir,
+              showPrefix: showPrefix ?? "",
+              checkoutId: place.length === 0 ? "." : place,
+            } satisfies ResolvedCheckoutDirs,
+          };
+        }
+      }
+      // Fallback for unborn repositories (no HEAD yet) or git older than 2.31.
+      const [head, dirs] = yield* Effect.all(
+        [resolveHeadCommitAndTree(cwd), resolveCheckoutDirs(cwd)],
+        { concurrency: 2 },
+      );
+      if (dirs.gitCommonDir && head.headCommit && head.headTree) {
+        fastRefs.rememberCommitTree(dirs.gitCommonDir, head.headCommit, head.headTree);
+      }
+      return { head, dirs };
+    });
+
   const stageCheckpointCommit = Effect.fn("GitVcsDriver.checkpoints.stageCheckpoint")(
     function* (input: { readonly cwd: string; readonly checkpointRef: CheckpointRef }) {
       const operation = "GitVcsDriver.checkpoints.stageCheckpoint";
@@ -1445,12 +1593,9 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
         GIT_COMMITTER_NAME: "Threadlines",
         GIT_COMMITTER_EMAIL: "threadlines@users.noreply.github.com",
       };
-      // Read HEAD commit + tree OID and checkout dirs together in one parallel wave
+      // Read HEAD commit + tree OID and checkout dirs in one `rev-parse` call
       // so scratchIndex skips its own `rev-parse` and caches `ls-tree` by tree OID.
-      const [head, dirs] = yield* Effect.all(
-        [resolveHeadCommitAndTree(input.cwd), resolveCheckoutDirs(input.cwd)],
-        { concurrency: 2 },
-      );
+      const { head, dirs } = yield* resolveHeadAndCheckoutDirs(input.cwd);
       const headCommit = head.headCommit;
       const precomputedDirs =
         dirs.toplevel !== undefined && dirs.gitDir !== undefined && dirs.gitCommonDir !== undefined
@@ -1463,14 +1608,44 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
             }
           : undefined;
 
+      const commitTree = (treeOid: string, env: NodeJS.ProcessEnv) =>
+        Effect.gen(function* () {
+          const message = checkpointCommitMessage(input.checkpointRef, headCommit, dirs.checkoutId);
+          const commitTreeResult = yield* execute({
+            operation,
+            cwd: input.cwd,
+            args: ["commit-tree", treeOid, "-m", message],
+            env,
+          });
+          const commitOid = commitTreeResult.stdout.trim();
+          if (commitOid.length === 0) {
+            return yield* new VcsProcessExitError({
+              operation,
+              command: "git commit-tree",
+              cwd: input.cwd,
+              exitCode: 0,
+              detail: "git commit-tree returned an empty commit oid.",
+            });
+          }
+          if (dirs.gitCommonDir) {
+            fastRefs.rememberKnownCommit(dirs.gitCommonDir, commitOid);
+          }
+          return {
+            commitOid,
+            headCommit: head.headCommit,
+          } satisfies VcsDriver.VcsStagedCheckpoint;
+        });
+
       return yield* scratchIndexes.withScratchIndex({
         cwd: input.cwd,
         purpose: "checkpoint",
         tree: headCommit,
+        treeIsHead: headCommit !== null,
         env: commitEnv,
         git: (args, env, options) => execute({ operation, cwd: input.cwd, args, env, ...options }),
         stageCheckout: true,
         ...(precomputedDirs !== undefined ? { precomputedDirs } : {}),
+        onCleanTree: commitTree,
         use: (env) =>
           Effect.gen(function* () {
             const writeTreeResult = yield* execute({
@@ -1489,32 +1664,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
                 detail: "git write-tree returned an empty tree oid.",
               });
             }
-
-            const message = checkpointCommitMessage(
-              input.checkpointRef,
-              headCommit,
-              dirs.checkoutId,
-            );
-            const commitTreeResult = yield* execute({
-              operation,
-              cwd: input.cwd,
-              args: ["commit-tree", treeOid, "-m", message],
-              env,
-            });
-            const commitOid = commitTreeResult.stdout.trim();
-            if (commitOid.length === 0) {
-              return yield* new VcsProcessExitError({
-                operation,
-                command: "git commit-tree",
-                cwd: input.cwd,
-                exitCode: 0,
-                detail: "git commit-tree returned an empty commit oid.",
-              });
-            }
-            return {
-              commitOid,
-              headCommit: head.headCommit,
-            } satisfies VcsDriver.VcsStagedCheckpoint;
+            return yield* commitTree(treeOid, env);
           }),
       });
     },
@@ -1561,9 +1711,45 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
 
     publishCheckpointRefs: publishCheckpointCommitRefs,
 
+    warmScratchIndex: Effect.fn("GitVcsDriver.checkpoints.warmScratchIndex")(function* (input) {
+      const operation = "GitVcsDriver.checkpoints.warmScratchIndex";
+      const { head, dirs } = yield* resolveHeadAndCheckoutDirs(input.cwd);
+      if (head.headCommit === null || head.headTree === null) {
+        return;
+      }
+      const precomputedDirs =
+        dirs.toplevel !== undefined && dirs.gitDir !== undefined && dirs.gitCommonDir !== undefined
+          ? {
+              toplevel: dirs.toplevel,
+              gitDir: dirs.gitDir,
+              gitCommonDir: dirs.gitCommonDir,
+              showPrefix: dirs.showPrefix ?? "",
+              treeId: head.headTree,
+            }
+          : undefined;
+      yield* scratchIndexes.warmScratchIndex({
+        cwd: input.cwd,
+        tree: head.headCommit,
+        treeIsHead: true,
+        git: (args, env, options) => execute({ operation, cwd: input.cwd, args, env, ...options }),
+        ...(precomputedDirs !== undefined ? { precomputedDirs } : {}),
+      });
+    }),
+
     hasCheckpointRef: Effect.fn("GitVcsDriver.checkpoints.hasCheckpointRef")(function* (input) {
       yield* ensureLegacyCheckpointRefsMigrated(input.cwd);
-      return (yield* resolveCheckpointCommit(input.cwd, input.checkpointRef)) !== null;
+      const fast = yield* fastRefs.hasCheckpointRefsFast(input.cwd, [input.checkpointRef]);
+      if (fast !== undefined) {
+        return fast.get(input.checkpointRef) === true;
+      }
+      const commitOid = yield* resolveCheckpointCommit(input.cwd, input.checkpointRef);
+      if (commitOid !== null) {
+        const dirs = yield* fastRefs.resolveGitDirsFast(input.cwd);
+        if (dirs !== null) {
+          fastRefs.rememberKnownCommit(dirs.gitCommonDir, commitOid);
+        }
+      }
+      return commitOid !== null;
     }),
 
     hasCheckpointRefs: Effect.fn("GitVcsDriver.checkpoints.hasCheckpointRefs")(function* (input) {
@@ -1576,21 +1762,33 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
       if (uniqueRefs.length === 0) {
         return result;
       }
+      const fast = yield* fastRefs.hasCheckpointRefsFast(input.cwd, uniqueRefs);
+      if (fast !== undefined) {
+        return fast;
+      }
       const listed = yield* execute({
         operation: "GitVcsDriver.checkpoints.hasCheckpointRefs",
         cwd: input.cwd,
-        args: ["for-each-ref", "--format=%(refname) %(objecttype) %(*objecttype)", ...uniqueRefs],
+        args: [
+          "for-each-ref",
+          "--format=%(refname) %(objecttype) %(*objecttype) %(objectname)",
+          ...uniqueRefs,
+        ],
       });
+      const dirs = yield* fastRefs.resolveGitDirsFast(input.cwd);
       const wanted = new Set<string>(uniqueRefs);
       for (const line of listed.stdout.split(/\r?\n/u)) {
         if (!line) continue;
-        const [refName, objectType, peeledType] = line.split(" ");
+        const [refName, objectType, peeledType, objectName] = line.split(" ");
         if (
           refName &&
           wanted.has(refName) &&
           (objectType === "commit" || peeledType === "commit")
         ) {
           result.set(refName as CheckpointRef, true);
+          if (dirs !== null && objectType === "commit" && objectName) {
+            fastRefs.rememberKnownCommit(dirs.gitCommonDir, objectName);
+          }
         }
       }
       return result;

@@ -3,7 +3,7 @@ import type * as EffectAcpSchema from "effect-acp/schema";
 import { describe, expect, it } from "vite-plus/test";
 
 import { applyAcpModelSelection } from "./AcpProviderRuntime.ts";
-import { CURSOR_ACP_DESCRIPTOR } from "./CursorAcpSupport.ts";
+import { TEST_ACP_DESCRIPTOR as CURSOR_ACP_DESCRIPTOR } from "./TestAcpDescriptor.test-helper.ts";
 import { FX_ACP_DESCRIPTOR } from "./FxAcpSupport.ts";
 
 type RecordedCall =

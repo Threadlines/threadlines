@@ -465,10 +465,14 @@ function makeProviderServiceLayer() {
     Layer.provide(SqlitePersistenceMemory),
   );
   const directoryLayer = ProviderSessionDirectoryLive.pipe(Layer.provide(runtimeRepositoryLayer));
-  // The project's brief every session starts with; tests change it.
-  const project = { brief: undefined as string | undefined };
+  // The project's brief and General Chat membership; tests change them.
+  const project = {
+    brief: undefined as string | undefined,
+    generalChatThreads: new Set<string>(),
+  };
   const projectInstructionsLayer = Layer.succeed(ProjectInstructions, {
     forSession: () => Effect.sync(() => project.brief),
+    isGeneralChat: (sessionKey) => Effect.sync(() => project.generalChatThreads.has(sessionKey)),
   });
 
   const layer = it.layer(
@@ -1682,6 +1686,299 @@ it.effect(
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.effect(
+  "ProviderServiceLive shares the 2-slot early/standby cap, respects blocked checkouts, and filters poolOnly standbys",
+  () =>
+    Effect.gen(function* () {
+      const codex = makeFakeCodexAdapter();
+      const codexWarmUps: Array<{ readonly threadId: ThreadId; readonly poolOnly?: boolean }> = [];
+      const codexDiscards: Array<ThreadId | "pool"> = [];
+      const pooledFx = makeFakeCodexAdapter();
+      const fxWarmUps: Array<{
+        readonly threadId: ThreadId;
+        readonly poolOnly?: boolean;
+        readonly projectInstructions?: string;
+      }> = [];
+      const fxDiscards: Array<ThreadId | "pool"> = [];
+      const fxDriver = ProviderDriverKind.make("fx");
+      const fxInstanceId = ProviderInstanceId.make("fx");
+      const registry = makeAdapterRegistryMock({
+        [ProviderDriverKind.make("codex")]: {
+          ...codex.adapter,
+          standbyPoolScope: "thread" as const,
+          warmUpStandby: (input) =>
+            Effect.sync(() => {
+              codexWarmUps.push({
+                threadId: input.threadId,
+                ...(input.poolOnly ? { poolOnly: true } : {}),
+              });
+            }),
+          discardStandby: (key) =>
+            Effect.sync(() => {
+              codexDiscards.push(key);
+            }),
+        },
+        [fxDriver]: {
+          ...pooledFx.adapter,
+          provider: fxDriver,
+          capabilities: { ...pooledFx.adapter.capabilities, earlySessionStart: "unsupported" },
+          standbyPoolScope: "process" as const,
+          warmUpStandby: (input) =>
+            Effect.sync(() => {
+              fxWarmUps.push({
+                threadId: input.threadId,
+                ...(input.poolOnly ? { poolOnly: true } : {}),
+                ...(input.projectInstructions !== undefined
+                  ? { projectInstructions: input.projectInstructions }
+                  : {}),
+              });
+            }),
+          discardStandby: (key) =>
+            Effect.sync(() => {
+              fxDiscards.push(key);
+            }),
+        },
+      });
+      const runtimeRepositoryLayer = ProviderSessionRuntimeRepositoryLive.pipe(
+        Layer.provide(SqlitePersistenceMemory),
+      );
+      const directoryLayer = ProviderSessionDirectoryLive.pipe(
+        Layer.provide(runtimeRepositoryLayer),
+      );
+      const layer = makeProviderServiceWithScrubber().pipe(
+        Layer.provide(ThreadSessionAdmissionPermissive),
+        Layer.provide(Layer.succeed(ProviderAdapterRegistry, registry)),
+        Layer.provide(directoryLayer),
+        Layer.provide(defaultServerSettingsLayer),
+        Layer.provide(
+          Layer.succeed(AnalyticsService, {
+            record: () => Effect.void,
+            flush: Effect.void,
+          }),
+        ),
+        Layer.provide(Layer.succeed(ProviderEventLoggers, NoOpProviderEventLoggers)),
+      );
+
+      yield* Effect.gen(function* () {
+        const provider = yield* ProviderService;
+        const t1 = asThreadId("thread-budget-1");
+        const t2 = asThreadId("thread-budget-2");
+        const t3 = asThreadId("thread-budget-3");
+
+        // poolOnly skips thread-scoped Codex without burning a budget slot, and runs on pooled fx.
+        yield* provider.warmUpStandby!(t1, {
+          threadId: t1,
+          providerInstanceId: codexInstanceId,
+          cwd: "/tmp/budget-a",
+          runtimeMode: "full-access",
+          poolOnly: true,
+        });
+        assert.equal(codexWarmUps.length, 0);
+
+        yield* provider.warmUpStandby!(t1, {
+          threadId: t1,
+          providerInstanceId: fxInstanceId,
+          cwd: "/tmp/budget-a",
+          runtimeMode: "full-access",
+          poolOnly: true,
+        });
+        assert.equal(fxWarmUps.length, 1);
+        assert.equal(fxWarmUps[0]?.poolOnly, true);
+        assert.isUndefined(fxWarmUps[0]?.projectInstructions);
+
+        // Starting 1 early session + renewing it keeps the sibling fx standby alive.
+        assert.equal(
+          yield* provider.startEarlySession(t1, {
+            threadId: t1,
+            provider: ProviderDriverKind.make("codex"),
+            providerInstanceId: codexInstanceId,
+            cwd: "/tmp/budget-a",
+            runtimeMode: "full-access",
+          }),
+          "started",
+        );
+        yield* advanceTestClock(10);
+        assert.equal(
+          yield* provider.startEarlySession(t1, {
+            threadId: t1,
+            provider: ProviderDriverKind.make("codex"),
+            providerInstanceId: codexInstanceId,
+            cwd: "/tmp/budget-a",
+            runtimeMode: "full-access",
+          }),
+          "renewed",
+        );
+        assert.deepEqual(fxDiscards, []);
+
+        // Starting a 2nd waiting early session evicts the oldest idle standby (fx pool) to stay <= 2.
+        assert.equal(
+          yield* provider.startEarlySession(t2, {
+            threadId: t2,
+            provider: ProviderDriverKind.make("codex"),
+            providerInstanceId: codexInstanceId,
+            cwd: "/tmp/budget-b",
+            runtimeMode: "full-access",
+          }),
+          "started",
+        );
+        assert.deepEqual(fxDiscards, ["pool"]);
+        yield* advanceTestClock(10);
+        assert.equal(
+          (codex.startSession.mock.calls[0]?.[0] as { readonly speculativeEarlyStart?: boolean })
+            ?.speculativeEarlyStart,
+          true,
+        );
+
+        // With 2 waiting early sessions already occupying the shared cap, new standby is skipped.
+        yield* provider.warmUpStandby!(t3, {
+          threadId: t3,
+          providerInstanceId: codexInstanceId,
+          cwd: "/tmp/budget-c",
+          runtimeMode: "full-access",
+        });
+        assert.equal(codexWarmUps.length, 0);
+
+        // An early session that emits unsolicited work blocks that checkout for future standbys too.
+        yield* advanceTestClock(10);
+        codex.emit({
+          type: "turn.started",
+          eventId: EventId.make("evt-unsolicited-early"),
+          provider: ProviderDriverKind.make("codex"),
+          createdAt: new Date().toISOString(),
+          threadId: t1,
+          payload: {},
+        });
+        yield* advanceTestClock(10);
+        yield* provider.warmUpStandby!(t3, {
+          threadId: t3,
+          providerInstanceId: codexInstanceId,
+          cwd: "/tmp/budget-a",
+          runtimeMode: "full-access",
+        });
+        assert.equal(codexWarmUps.length, 0);
+        assert.equal(codexDiscards.length, 0);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "ProviderServiceLive discardStandbysForCwd keeps claimant thread standby, evicts others awaiting interrupt, and releases cwd caches on full retire",
+  () =>
+    Effect.gen(function* () {
+      const codex = makeFakeCodexAdapter();
+      const codexDiscards: Array<{
+        readonly key: ThreadId | "pool";
+        readonly awaitInterrupt?: boolean;
+      }> = [];
+      const releasedCwds: Array<string> = [];
+      const fx = makeFakeCodexAdapter();
+      const fxDiscards: Array<ThreadId | "pool"> = [];
+      const fxDriver = ProviderDriverKind.make("fx");
+      const fxInstanceId = ProviderInstanceId.make("fx");
+
+      const registry = makeAdapterRegistryMock({
+        [ProviderDriverKind.make("codex")]: {
+          ...codex.adapter,
+          standbyPoolScope: "thread" as const,
+          warmUpStandby: () => Effect.void,
+          discardStandby: (key, options) =>
+            Effect.sync(() => {
+              codexDiscards.push({
+                key,
+                ...(options?.awaitInterrupt !== undefined
+                  ? { awaitInterrupt: options.awaitInterrupt }
+                  : {}),
+              });
+            }),
+          releaseCwdCache: (cwd) =>
+            Effect.sync(() => {
+              releasedCwds.push(cwd);
+            }),
+        },
+        [fxDriver]: {
+          ...fx.adapter,
+          provider: fxDriver,
+          standbyPoolScope: "process" as const,
+          warmUpStandby: () => Effect.void,
+          discardStandby: (key) =>
+            Effect.sync(() => {
+              fxDiscards.push(key);
+            }),
+        },
+      });
+      const runtimeRepositoryLayer = ProviderSessionRuntimeRepositoryLive.pipe(
+        Layer.provide(SqlitePersistenceMemory),
+      );
+      const directoryLayer = ProviderSessionDirectoryLive.pipe(
+        Layer.provide(runtimeRepositoryLayer),
+      );
+      const layer = makeProviderServiceWithScrubber().pipe(
+        Layer.provide(ThreadSessionAdmissionPermissive),
+        Layer.provide(Layer.succeed(ProviderAdapterRegistry, registry)),
+        Layer.provide(directoryLayer),
+        Layer.provide(defaultServerSettingsLayer),
+        Layer.provide(
+          Layer.succeed(AnalyticsService, {
+            record: () => Effect.void,
+            flush: Effect.void,
+          }),
+        ),
+        Layer.provide(Layer.succeed(ProviderEventLoggers, NoOpProviderEventLoggers)),
+      );
+
+      yield* Effect.gen(function* () {
+        const provider = yield* ProviderService;
+        const draftA = asThreadId("draft-standby-a");
+        const draftB = asThreadId("draft-standby-b");
+        const standbyDir = fs.mkdtempSync(path.join(os.tmpdir(), "t3-standby-cwd-"));
+        try {
+          yield* provider.warmUpStandby!(draftA, {
+            threadId: draftA,
+            providerInstanceId: codexInstanceId,
+            cwd: standbyDir,
+            runtimeMode: "full-access",
+          });
+          yield* provider.warmUpStandby!(draftA, {
+            threadId: draftA,
+            providerInstanceId: fxInstanceId,
+            cwd: standbyDir,
+            runtimeMode: "full-access",
+          });
+
+          // Claiming as draftA keeps draftA's thread-scoped Codex standby and does not release cwd cache.
+          yield* provider.discardStandbysForCwd!(standbyDir, { keepThreadId: draftA });
+          assert.deepEqual(codexDiscards, []);
+          assert.deepEqual(fxDiscards, []);
+          assert.deepEqual(releasedCwds, []);
+
+          // Claiming as draftB evicts draftA's thread-scoped standby with awaitInterrupt: true,
+          // leaves process-pooled fx alone, and keeps cwd caches alive for the claimed folder.
+          yield* provider.discardStandbysForCwd!(standbyDir, { keepThreadId: draftB });
+          assert.deepEqual(codexDiscards, [{ key: draftA, awaitInterrupt: true }]);
+          assert.deepEqual(fxDiscards, []);
+          assert.deepEqual(releasedCwds, []);
+
+          // Full retire (no keepThreadId) releases per-cwd caches across adapters while keeping process-pooled fx.
+          yield* provider.warmUpStandby!(draftB, {
+            threadId: draftB,
+            providerInstanceId: codexInstanceId,
+            cwd: standbyDir,
+            runtimeMode: "full-access",
+          });
+          yield* provider.discardStandbysForCwd!(standbyDir);
+          assert.deepEqual(codexDiscards, [
+            { key: draftA, awaitInterrupt: true },
+            { key: draftB, awaitInterrupt: true },
+          ]);
+          assert.deepEqual(fxDiscards, []);
+          assert.deepEqual(releasedCwds, [standbyDir]);
+        } finally {
+          fs.rmSync(standbyDir, { recursive: true, force: true });
+        }
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect("ProviderServiceLive keeps persisted resumable sessions on startup", () =>
   Effect.gen(function* () {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "t3-provider-service-"));
@@ -2798,6 +3095,135 @@ routing.layer("ProviderServiceLive routing", (it) => {
     }),
   );
 
+  it.effect(
+    "stopIdleSession validates generation, expectNoLiveSession, maxUpdatedAt, beforeStop/afterStop, and stops idle Codex sessions after providerRefs turn completion",
+    () =>
+      Effect.gen(function* () {
+        const provider = yield* ProviderService;
+        const threadId = asThreadId("thread-stop-idle-conditional");
+        routing.claude.stopSession.mockClear();
+        routing.codex.stopSession.mockClear();
+
+        const session = yield* provider.startSession(threadId, {
+          provider: ProviderDriverKind.make("claudeAgent"),
+          providerInstanceId: claudeAgentInstanceId,
+          threadId,
+          cwd: "/tmp/project-stop-idle",
+          runtimeMode: "full-access",
+        });
+
+        let beforeStopCalls = 0;
+        let afterStopCalls = 0;
+
+        // Mismatched updatedAt, expectNoLiveSession, and older maxUpdatedAt abort without running callbacks.
+        const staleAttempt = yield* provider.stopIdleSession!({
+          threadId,
+          expectedCreatedAt: session.createdAt,
+          expectedUpdatedAt: "2020-01-01T00:00:00.000Z",
+          requireLiveSession: true,
+          beforeStop: () =>
+            Effect.sync(() => {
+              beforeStopCalls += 1;
+            }),
+          afterStop: () =>
+            Effect.sync(() => {
+              afterStopCalls += 1;
+            }),
+        });
+        assert.equal(staleAttempt, false);
+
+        const unexpectedLiveAttempt = yield* provider.stopIdleSession!({
+          threadId,
+          expectNoLiveSession: true,
+          beforeStop: () =>
+            Effect.sync(() => {
+              beforeStopCalls += 1;
+            }),
+        });
+        assert.equal(unexpectedLiveAttempt, false);
+
+        const tooFreshAttempt = yield* provider.stopIdleSession!({
+          threadId,
+          maxUpdatedAt: "2020-01-01T00:00:00.000Z",
+          beforeStop: () =>
+            Effect.sync(() => {
+              beforeStopCalls += 1;
+            }),
+        });
+        assert.equal(tooFreshAttempt, false);
+        assert.equal(beforeStopCalls, 0);
+        assert.equal(afterStopCalls, 0);
+        assert.equal(routing.claude.stopSession.mock.calls.length, 0);
+
+        // Matching idle session runs beforeStop, stops cleanly, then runs afterStop.
+        const stopped = yield* provider.stopIdleSession!({
+          threadId,
+          expectedCreatedAt: session.createdAt,
+          expectedUpdatedAt: session.updatedAt,
+          requireLiveSession: true,
+          requireResumable: true,
+          beforeStop: () =>
+            Effect.sync(() => {
+              beforeStopCalls += 1;
+            }),
+          afterStop: () =>
+            Effect.sync(() => {
+              afterStopCalls += 1;
+            }),
+        });
+        assert.equal(stopped, true);
+        assert.equal(beforeStopCalls, 1);
+        assert.equal(afterStopCalls, 1);
+        assert.equal(routing.claude.stopSession.mock.calls.length, 1);
+
+        // Once stopped, requireLiveSession returns false.
+        const alreadyStopped = yield* provider.stopIdleSession!({
+          threadId,
+          requireLiveSession: true,
+        });
+        assert.equal(alreadyStopped, false);
+
+        // Regression: a normal Codex turn whose turn.completed carries providerRefs.providerThreadId
+        // must NOT remain pinned against idle stopping once ready.
+        const codexThreadId = asThreadId("thread-stop-idle-codex-completed");
+        const codexSession = yield* provider.startSession(codexThreadId, {
+          provider: ProviderDriverKind.make("codex"),
+          providerInstanceId: codexInstanceId,
+          threadId: codexThreadId,
+          cwd: "/tmp/project-stop-idle-codex",
+          runtimeMode: "full-access",
+        });
+        const turn = yield* provider.sendTurn({
+          threadId: codexThreadId,
+          input: "hello codex",
+          attachments: [],
+        });
+        routing.codex.emit({
+          type: "turn.completed",
+          eventId: asEventId("evt-codex-completed-provider-refs"),
+          provider: ProviderDriverKind.make("codex"),
+          createdAt: codexSession.updatedAt,
+          threadId: codexThreadId,
+          turnId: turn.turnId,
+          providerRefs: {
+            providerThreadId: "codex-native-thread-1",
+          },
+          payload: { state: "completed" },
+        });
+        yield* advanceTestClock(50);
+
+        const codexStopped = yield* provider.stopIdleSession!({
+          threadId: codexThreadId,
+          expectedCreatedAt: codexSession.createdAt,
+          expectedUpdatedAt: codexSession.updatedAt,
+          requireLiveSession: true,
+          requireResumable: true,
+        });
+        assert.equal(codexStopped, true);
+        assert.equal(routing.codex.stopSession.mock.calls.length, 1);
+      }),
+  );
+
   it.effect("dies when an active session conflicts with its persisted binding", () =>
     Effect.gen(function* () {
       const provider = yield* ProviderService;
@@ -3289,6 +3715,35 @@ routing.layer("ProviderServiceLive routing", (it) => {
         assert.equal(narrowed?.commandRequests, undefined);
         assert.equal(narrowed?.deviceTools, undefined);
       }),
+  );
+
+  it.effect("strips persisted deviceTools when recovering a General Chat binding", () =>
+    Effect.gen(function* () {
+      const provider = yield* ProviderService;
+      const threadId = asThreadId("thread-general-chat-device-recovery");
+      yield* provider.startSession(threadId, {
+        provider: ProviderDriverKind.make("codex"),
+        providerInstanceId: codexInstanceId,
+        threadId,
+        cwd: "/tmp/general-chat",
+        runtimeMode: "full-access",
+        deviceTools: true,
+      });
+      yield* routing.codex.stopAll();
+      routing.codex.startSession.mockClear();
+
+      // Simulate a pre-fix General Chat binding that persisted `deviceTools: true`.
+      routing.project.generalChatThreads.add(threadId);
+      try {
+        yield* provider.sendTurn({ threadId, input: "resume-general-chat", attachments: [] });
+        const recovered = routing.codex.startSession.mock.calls[0]?.[0] as
+          | { readonly deviceTools?: boolean }
+          | undefined;
+        assert.equal(recovered?.deviceTools, undefined);
+      } finally {
+        routing.project.generalChatThreads.delete(threadId);
+      }
+    }),
   );
 
   it.effect(

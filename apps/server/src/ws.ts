@@ -68,6 +68,7 @@ import {
   SwarmRequestError,
   WS_METHODS,
   WsCoreRpcGroup,
+  WsPullRequestsRpcGroup,
   WsProviderExtensionsRpcGroup,
   WsOutsideAgentsRpcGroup,
   WsRpcGroup,
@@ -126,8 +127,10 @@ import {
   observeRpcStream,
   observeRpcStreamEffect,
 } from "./observability/RpcInstrumentation.ts";
-import { LocalServers } from "./preview/LocalServers.ts";
+import { LocalServers, resolveLocalServerScanContext } from "./preview/LocalServers.ts";
+import { PreviewAutomationExecutionError } from "@threadlines/contracts";
 import { PreviewAutomationBroker } from "./preview/PreviewAutomationBroker.ts";
+import { mapPreviewRemoteCommand } from "./preview/previewRemoteCommand.ts";
 import { PreviewTunnel } from "./preview/PreviewTunnel.ts";
 import { DeviceChannels } from "./device/DeviceChannels.ts";
 import { DeviceService } from "./device/DeviceService.ts";
@@ -136,6 +139,7 @@ import { PullRequestService } from "./pullRequest/PullRequestService.ts";
 import { PullRequestObservations } from "./pullRequest/PullRequestObservations.ts";
 import { ProviderRegistry } from "./provider/Services/ProviderRegistry.ts";
 import { ProviderService } from "./provider/Services/ProviderService.ts";
+import { ProviderSessionReaper } from "./provider/Services/ProviderSessionReaper.ts";
 import { readCodexInlineVisualization } from "./provider/CodexInlineVisualization.ts";
 import { resolveCodexHomeLayout } from "./provider/Drivers/CodexHomeLayout.ts";
 import { deriveProviderInstanceConfigMap } from "./provider/Layers/ProviderInstanceRegistryHydration.ts";
@@ -188,6 +192,7 @@ import { ensureCheckoutHandoffSafe, ensureWorktreeRemovable } from "./vcs/Worktr
 import { VcsProvisioningService } from "./vcs/VcsProvisioningService.ts";
 import { GitAuthRemediationService } from "./git/GitAuthRemediationService.ts";
 import { GitWorkflowService } from "./git/GitWorkflowService.ts";
+import { StandbyWorktreePool } from "./vcs/StandbyWorktreePool.ts";
 import { RepositoryIdentityResolver } from "./project/Services/RepositoryIdentityResolver.ts";
 import { PushAlerts } from "./pushAlerts/PushAlerts.ts";
 import { AssistantAlerts } from "./assistants/AssistantAlerts.ts";
@@ -257,6 +262,7 @@ import { isInternalClientSession } from "./auth/utils.ts";
 const decodeCodexSettings = Schema.decodeUnknownEffect(CodexSettings);
 const isOrchestrationDispatchCommandError = Schema.is(OrchestrationDispatchCommandError);
 const isWorkspacePathOutsideRootError = Schema.is(WorkspacePathOutsideRootError);
+const isPreviewAutomationExecutionError = Schema.is(PreviewAutomationExecutionError);
 
 const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
 
@@ -297,6 +303,13 @@ export function isThreadDetailEvent(event: OrchestrationEvent): event is Extract
       | "thread.realtime-start-requested"
       | "thread.realtime-stop-requested"
       | "thread.realtime-state-set"
+      | "thread.participant-added"
+      | "thread.participant-updated"
+      | "thread.participant-removed"
+      | "thread.side-turn-started"
+      | "thread.side-turn-interrupt-requested"
+      | "thread.side-turn-running"
+      | "thread.side-turn-settled"
       | "thread.agent-request-submitted"
       | "thread.agent-request-updated"
       | "thread.agent-request-settled"
@@ -327,6 +340,16 @@ export function isThreadDetailEvent(event: OrchestrationEvent): event is Extract
   }
 > {
   return (
+    // Room roster and live side answers ride on the detail snapshot too: one
+    // read before a room change and delivered after it would undo that change
+    // unless the event follows the snapshot on the detail stream and on resume.
+    event.type === "thread.participant-added" ||
+    event.type === "thread.participant-updated" ||
+    event.type === "thread.participant-removed" ||
+    event.type === "thread.side-turn-started" ||
+    event.type === "thread.side-turn-interrupt-requested" ||
+    event.type === "thread.side-turn-running" ||
+    event.type === "thread.side-turn-settled" ||
     // Agent requests live only on the thread's detail, never on its shell,
     // so their events have to come this way for an open thread to see them.
     event.type === "thread.agent-request-submitted" ||
@@ -1370,6 +1393,91 @@ const ProviderExtensionsRpcLayer = WsProviderExtensionsRpcGroup.toLayer(
   }),
 );
 
+const PullRequestsRpcLayer = WsPullRequestsRpcGroup.toLayer(
+  Effect.gen(function* () {
+    const pullRequests = yield* PullRequestService;
+    const pullRequestObservations = yield* PullRequestObservations;
+    return WsPullRequestsRpcGroup.of({
+      [WS_METHODS.pullRequestsList]: (input) =>
+        observeRpcEffect(WS_METHODS.pullRequestsList, pullRequests.list(input), {
+          "rpc.aggregate": "pullRequests",
+        }),
+      [WS_METHODS.pullRequestsLookup]: (input) =>
+        observeRpcEffect(WS_METHODS.pullRequestsLookup, pullRequests.lookup(input), {
+          "rpc.aggregate": "pullRequests",
+        }),
+      [WS_METHODS.pullRequestsSubscribeObservations]: (_input) =>
+        observeRpcStreamEffect(
+          WS_METHODS.pullRequestsSubscribeObservations,
+          Effect.succeed(pullRequestObservations.stream),
+          { "rpc.aggregate": "pullRequests" },
+        ),
+      [WS_METHODS.pullRequestsDetail]: (input) =>
+        observeRpcEffect(WS_METHODS.pullRequestsDetail, pullRequests.detail(input), {
+          "rpc.aggregate": "pullRequests",
+        }),
+      [WS_METHODS.pullRequestsActivity]: (input) =>
+        observeRpcEffect(WS_METHODS.pullRequestsActivity, pullRequests.activity(input), {
+          "rpc.aggregate": "pullRequests",
+        }),
+      [WS_METHODS.pullRequestsDiff]: (input) =>
+        observeRpcEffect(WS_METHODS.pullRequestsDiff, pullRequests.diff(input), {
+          "rpc.aggregate": "pullRequests",
+        }),
+      [WS_METHODS.pullRequestsSetFileViewed]: (input) =>
+        observeRpcEffect(WS_METHODS.pullRequestsSetFileViewed, pullRequests.setFileViewed(input), {
+          "rpc.aggregate": "pullRequests",
+        }),
+      [WS_METHODS.pullRequestsComment]: (input) =>
+        observeRpcEffect(WS_METHODS.pullRequestsComment, pullRequests.comment(input), {
+          "rpc.aggregate": "pullRequests",
+        }),
+      [WS_METHODS.pullRequestsRunAction]: (input) =>
+        observeRpcEffect(WS_METHODS.pullRequestsRunAction, pullRequests.runAction(input), {
+          "rpc.aggregate": "pullRequests",
+        }),
+      [WS_METHODS.pullRequestsSubmitReview]: (input) =>
+        observeRpcEffect(WS_METHODS.pullRequestsSubmitReview, pullRequests.submitReview(input), {
+          "rpc.aggregate": "pullRequests",
+        }),
+      [WS_METHODS.pullRequestsReplyToThread]: (input) =>
+        observeRpcEffect(WS_METHODS.pullRequestsReplyToThread, pullRequests.replyToThread(input), {
+          "rpc.aggregate": "pullRequests",
+        }),
+      [WS_METHODS.pullRequestsSetThreadResolution]: (input) =>
+        observeRpcEffect(
+          WS_METHODS.pullRequestsSetThreadResolution,
+          pullRequests.setThreadResolution(input),
+          { "rpc.aggregate": "pullRequests" },
+        ),
+      [WS_METHODS.pullRequestsSetReaction]: (input) =>
+        observeRpcEffect(WS_METHODS.pullRequestsSetReaction, pullRequests.setReaction(input), {
+          "rpc.aggregate": "pullRequests",
+        }),
+      [WS_METHODS.pullRequestsUpdate]: (input) =>
+        observeRpcEffect(WS_METHODS.pullRequestsUpdate, pullRequests.update(input), {
+          "rpc.aggregate": "pullRequests",
+        }),
+      [WS_METHODS.pullRequestsUpdateComment]: (input) =>
+        observeRpcEffect(WS_METHODS.pullRequestsUpdateComment, pullRequests.updateComment(input), {
+          "rpc.aggregate": "pullRequests",
+        }),
+      [WS_METHODS.pullRequestsReviewerCandidates]: (input) =>
+        observeRpcEffect(
+          WS_METHODS.pullRequestsReviewerCandidates,
+          pullRequests.reviewerCandidates(input),
+          { "rpc.aggregate": "pullRequests" },
+        ),
+      [WS_METHODS.pullRequestsRequestReviewers]: (input) =>
+        observeRpcEffect(
+          WS_METHODS.pullRequestsRequestReviewers,
+          pullRequests.requestReviewers(input),
+          { "rpc.aggregate": "pullRequests" },
+        ),
+    });
+  }),
+);
+
 /** Every RPC the WebSocket serves, for one connection. */
 const makeWsRpcLayer = (
   currentSession: {
@@ -1394,6 +1502,7 @@ const makeWsRpcLayer = (
     makeDeviceRpcLayer(viewerId),
     LinkedThreadsRpcLayer,
     SwarmRpcLayer,
+    PullRequestsRpcLayer,
   );
 
 const makeCoreRpcLayer = (
@@ -1443,9 +1552,9 @@ const makeCoreRpcLayer = (
       const keybindings = yield* Keybindings;
       const externalLauncher = yield* ExternalLauncher.ExternalLauncher;
       const gitWorkflow = yield* GitWorkflowService;
+      const standbyWorktreePool = yield* Effect.serviceOption(StandbyWorktreePool);
       const gitAuthRemediation = yield* GitAuthRemediationService;
       const pullRequests = yield* PullRequestService;
-      const pullRequestObservations = yield* PullRequestObservations;
       const vcsProvisioning = yield* VcsProvisioningService;
       const previewAutomationBroker = yield* PreviewAutomationBroker;
       const previewTunnel = yield* PreviewTunnel;
@@ -1459,6 +1568,13 @@ const makeCoreRpcLayer = (
       const providerCommandReactor = yield* ProviderCommandReactor;
       const providerRegistry = yield* ProviderRegistry;
       const providerService = yield* ProviderService;
+      const providerSessionReaper = Option.getOrUndefined(
+        yield* Effect.serviceOption(ProviderSessionReaper),
+      );
+      const noteThreadFocused = (threadId: ThreadId) =>
+        providerSessionReaper?.noteThreadFocused !== undefined
+          ? providerSessionReaper.noteThreadFocused(threadId).pipe(Effect.ignore)
+          : Effect.void;
       const providerMaintenanceRunner = yield* ProviderMaintenanceRunner.ProviderMaintenanceRunner;
       const config = yield* ServerConfig;
       const fileSystem = yield* FileSystem.FileSystem;
@@ -1946,7 +2062,18 @@ const makeCoreRpcLayer = (
         [ORCHESTRATION_WS_METHODS.warmUpTurn]: (input) =>
           observeRpcEffect(
             ORCHESTRATION_WS_METHODS.warmUpTurn,
-            providerCommandReactor.warmUp(input),
+            noteThreadFocused(input.threadId).pipe(
+              Effect.andThen(providerCommandReactor.warmUp(input)),
+            ),
+            { "rpc.aggregate": "orchestration" },
+          ),
+        // Zero-session standby hint on empty composer focus.
+        [ORCHESTRATION_WS_METHODS.warmUpStandby]: (input) =>
+          observeRpcEffect(
+            ORCHESTRATION_WS_METHODS.warmUpStandby,
+            noteThreadFocused(input.threadId).pipe(
+              Effect.andThen(providerCommandReactor.warmUpStandby(input)),
+            ),
             { "rpc.aggregate": "orchestration" },
           ),
         [ORCHESTRATION_WS_METHODS.dispatchCommand]: (command) =>
@@ -2981,6 +3108,12 @@ const makeCoreRpcLayer = (
           observeRpcEffect(WS_METHODS.pagesRead, agentPages.read(input), {
             "rpc.aggregate": "pages",
           }),
+        [WS_METHODS.pagesReportViewerTheme]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.pagesReportViewerTheme,
+            agentPages.reportViewerTheme(viewerId, input),
+            { "rpc.aggregate": "pages" },
+          ),
         [WS_METHODS.commandRunsStart]: (input) =>
           observeRpcEffect(WS_METHODS.commandRunsStart, commandRuns.start(input), {
             "rpc.aggregate": "commandRuns",
@@ -3107,6 +3240,63 @@ const makeCoreRpcLayer = (
             { "rpc.aggregate": "preview" },
           ),
         [WS_METHODS.previewAutomationActive]: (input) => previewAutomationBroker.active(input),
+        [WS_METHODS.previewRemoteStatus]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.previewRemoteStatus,
+            Effect.gen(function* () {
+              const threadOption = yield* projectionSnapshotQuery
+                .getThreadShellById(input.threadId)
+                .pipe(Effect.orElseSucceed(() => Option.none()));
+              if (Option.isNone(threadOption)) {
+                return { connected: false };
+              }
+              const connected = yield* previewAutomationBroker.hasRemoteHost(input.threadId);
+              return { connected };
+            }),
+            { "rpc.aggregate": "preview" },
+          ),
+        [WS_METHODS.previewRemoteCommand]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.previewRemoteCommand,
+            Effect.gen(function* () {
+              const mapped = yield* Effect.try({
+                try: () => mapPreviewRemoteCommand(input.command),
+                catch: (cause) =>
+                  isPreviewAutomationExecutionError(cause)
+                    ? cause
+                    : new PreviewAutomationExecutionError({
+                        operation: input.command._tag,
+                        detail: cause instanceof Error ? cause.message : String(cause),
+                      }),
+              });
+              const threadOption = yield* projectionSnapshotQuery
+                .getThreadShellById(input.threadId)
+                .pipe(
+                  Effect.mapError(
+                    () =>
+                      new PreviewAutomationExecutionError({
+                        operation: mapped.operation,
+                        detail: "Could not look up thread.",
+                      }),
+                  ),
+                );
+              if (Option.isNone(threadOption)) {
+                return yield* new PreviewAutomationExecutionError({
+                  operation: mapped.operation,
+                  detail: "Thread not found.",
+                });
+              }
+              return yield* previewAutomationBroker.invoke({
+                threadId: input.threadId,
+                agentId: `remote-viewer:${currentSessionId}`,
+                agentLabel: "Remote",
+                operation: mapped.operation,
+                input: mapped.input,
+                requiredFeature: "remotePreview",
+              });
+            }),
+            { "rpc.aggregate": "preview" },
+          ),
         [WS_METHODS.previewTunnelOpen]: (input) =>
           // Scoped to the subscription: the client letting go, or its socket
           // dropping, closes the connection on this machine too.
@@ -3119,10 +3309,24 @@ const makeCoreRpcLayer = (
         // load: left out of the RPC metrics and traces they would drown.
         [WS_METHODS.previewTunnelWrite]: (input) => previewTunnel.write(currentSessionId, input),
         [WS_METHODS.previewTunnelCredit]: (input) => previewTunnel.credit(currentSessionId, input),
-        [WS_METHODS.previewLocalServers]: () =>
-          observeRpcEffect(WS_METHODS.previewLocalServers, localServers.scan(), {
-            "rpc.aggregate": "preview",
-          }),
+        [WS_METHODS.previewLocalServers]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.previewLocalServers,
+            Effect.gen(function* () {
+              const context =
+                input.threadId === undefined
+                  ? undefined
+                  : yield* resolveLocalServerScanContext({
+                      threadId: input.threadId,
+                      snapshots: Option.some(projectionSnapshotQuery),
+                      terminalManager: Option.some(terminalManager),
+                    });
+              return yield* localServers.scan(context);
+            }),
+            {
+              "rpc.aggregate": "preview",
+            },
+          ),
         [WS_METHODS.subscribeVcsStatus]: (input) =>
           observeRpcStream(
             WS_METHODS.subscribeVcsStatus,
@@ -3305,92 +3509,6 @@ const makeCoreRpcLayer = (
             gitAuthRemediation.apply(input).pipe(Effect.tap(() => refreshGitStatus(input.cwd))),
             { "rpc.aggregate": "git" },
           ),
-        [WS_METHODS.pullRequestsList]: (input) =>
-          observeRpcEffect(WS_METHODS.pullRequestsList, pullRequests.list(input), {
-            "rpc.aggregate": "pullRequests",
-          }),
-        [WS_METHODS.pullRequestsLookup]: (input) =>
-          observeRpcEffect(WS_METHODS.pullRequestsLookup, pullRequests.lookup(input), {
-            "rpc.aggregate": "pullRequests",
-          }),
-        [WS_METHODS.pullRequestsSubscribeObservations]: (_input) =>
-          observeRpcStreamEffect(
-            WS_METHODS.pullRequestsSubscribeObservations,
-            Effect.succeed(pullRequestObservations.stream),
-            { "rpc.aggregate": "pullRequests" },
-          ),
-        [WS_METHODS.pullRequestsDetail]: (input) =>
-          observeRpcEffect(WS_METHODS.pullRequestsDetail, pullRequests.detail(input), {
-            "rpc.aggregate": "pullRequests",
-          }),
-        [WS_METHODS.pullRequestsActivity]: (input) =>
-          observeRpcEffect(WS_METHODS.pullRequestsActivity, pullRequests.activity(input), {
-            "rpc.aggregate": "pullRequests",
-          }),
-        [WS_METHODS.pullRequestsDiff]: (input) =>
-          observeRpcEffect(WS_METHODS.pullRequestsDiff, pullRequests.diff(input), {
-            "rpc.aggregate": "pullRequests",
-          }),
-        [WS_METHODS.pullRequestsSetFileViewed]: (input) =>
-          observeRpcEffect(
-            WS_METHODS.pullRequestsSetFileViewed,
-            pullRequests.setFileViewed(input),
-            { "rpc.aggregate": "pullRequests" },
-          ),
-        [WS_METHODS.pullRequestsComment]: (input) =>
-          observeRpcEffect(WS_METHODS.pullRequestsComment, pullRequests.comment(input), {
-            "rpc.aggregate": "pullRequests",
-          }),
-        [WS_METHODS.pullRequestsRunAction]: (input) =>
-          observeRpcEffect(WS_METHODS.pullRequestsRunAction, pullRequests.runAction(input), {
-            "rpc.aggregate": "pullRequests",
-          }),
-        [WS_METHODS.pullRequestsSubmitReview]: (input) =>
-          observeRpcEffect(WS_METHODS.pullRequestsSubmitReview, pullRequests.submitReview(input), {
-            "rpc.aggregate": "pullRequests",
-          }),
-        [WS_METHODS.pullRequestsReplyToThread]: (input) =>
-          observeRpcEffect(
-            WS_METHODS.pullRequestsReplyToThread,
-            pullRequests.replyToThread(input),
-            {
-              "rpc.aggregate": "pullRequests",
-            },
-          ),
-        [WS_METHODS.pullRequestsSetThreadResolution]: (input) =>
-          observeRpcEffect(
-            WS_METHODS.pullRequestsSetThreadResolution,
-            pullRequests.setThreadResolution(input),
-            { "rpc.aggregate": "pullRequests" },
-          ),
-        [WS_METHODS.pullRequestsSetReaction]: (input) =>
-          observeRpcEffect(WS_METHODS.pullRequestsSetReaction, pullRequests.setReaction(input), {
-            "rpc.aggregate": "pullRequests",
-          }),
-        [WS_METHODS.pullRequestsUpdate]: (input) =>
-          observeRpcEffect(WS_METHODS.pullRequestsUpdate, pullRequests.update(input), {
-            "rpc.aggregate": "pullRequests",
-          }),
-        [WS_METHODS.pullRequestsUpdateComment]: (input) =>
-          observeRpcEffect(
-            WS_METHODS.pullRequestsUpdateComment,
-            pullRequests.updateComment(input),
-            {
-              "rpc.aggregate": "pullRequests",
-            },
-          ),
-        [WS_METHODS.pullRequestsReviewerCandidates]: (input) =>
-          observeRpcEffect(
-            WS_METHODS.pullRequestsReviewerCandidates,
-            pullRequests.reviewerCandidates(input),
-            { "rpc.aggregate": "pullRequests" },
-          ),
-        [WS_METHODS.pullRequestsRequestReviewers]: (input) =>
-          observeRpcEffect(
-            WS_METHODS.pullRequestsRequestReviewers,
-            pullRequests.requestReviewers(input),
-            { "rpc.aggregate": "pullRequests" },
-          ),
         [WS_METHODS.vcsListRefs]: (input) =>
           observeRpcEffect(WS_METHODS.vcsListRefs, gitWorkflow.listRefs(input), {
             "rpc.aggregate": "vcs",
@@ -3449,9 +3567,22 @@ const makeCoreRpcLayer = (
             { "rpc.aggregate": "vcs" },
           ),
         [WS_METHODS.vcsListWorktrees]: (input) =>
-          observeRpcEffect(WS_METHODS.vcsListWorktrees, gitWorkflow.listWorktreeStatuses(input), {
-            "rpc.aggregate": "vcs",
-          }),
+          observeRpcEffect(
+            WS_METHODS.vcsListWorktrees,
+            Effect.gen(function* () {
+              const excludeRealPaths = Option.isSome(standbyWorktreePool)
+                ? yield* standbyWorktreePool.value.activeStandbyPaths()
+                : undefined;
+              return yield* gitWorkflow.listWorktreeStatuses(
+                excludeRealPaths !== undefined && excludeRealPaths.size > 0
+                  ? { ...input, excludeRealPaths }
+                  : input,
+              );
+            }),
+            {
+              "rpc.aggregate": "vcs",
+            },
+          ),
         [WS_METHODS.vcsRemoveWorktree]: (input) =>
           observeRpcEffect(
             WS_METHODS.vcsRemoveWorktree,
@@ -4151,6 +4282,7 @@ export const websocketRpcRouteLayer = Layer.unwrap(
     const threadBootstrap = yield* ThreadBootstrap;
     const terminalManager = yield* TerminalManager;
     const pushAlerts = yield* PushAlerts;
+    const agentPages = yield* AgentPages;
     const deviceChannels = yield* DeviceChannels;
     const orchestrationEngine = yield* OrchestrationEngineService;
     const projectionSnapshotQuery = yield* ProjectionSnapshotQuery;
@@ -4400,6 +4532,7 @@ export const websocketRpcRouteLayer = Layer.unwrap(
               .pipe(
                 Effect.andThen(terminalManager.releaseViewer(viewerId)),
                 Effect.andThen(pushAlerts.releaseViewer(viewerId)),
+                Effect.andThen(agentPages.releaseViewer(viewerId)),
                 Effect.andThen(deviceChannels.releaseConnection(viewerId)),
               ),
         );

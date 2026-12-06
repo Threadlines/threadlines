@@ -1,0 +1,886 @@
+import { realpathSync } from "node:fs";
+import * as NodeFs from "node:fs/promises";
+import * as NodePath from "node:path";
+
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { GitCommandError, ProjectId, ThreadId } from "@threadlines/contracts";
+import { assert, describe, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Scope from "effect/Scope";
+import * as TestClock from "effect/testing/TestClock";
+
+import { ServerConfig } from "../config.ts";
+import {
+  ProjectionSnapshotQuery,
+  type ProjectionSnapshotQueryShape,
+} from "../orchestration/Services/ProjectionSnapshotQuery.ts";
+import { StandbyWorktreeRepositoryLive } from "../persistence/Layers/StandbyWorktrees.ts";
+import { runMigrations } from "../persistence/Migrations.ts";
+import * as NodeSqliteClient from "../persistence/NodeSqliteClient.ts";
+import { StandbyWorktreeRepository } from "../persistence/Services/StandbyWorktrees.ts";
+import {
+  ProviderService,
+  type ProviderServiceShape,
+} from "../provider/Services/ProviderService.ts";
+import * as GitVcsDriver from "./GitVcsDriver.ts";
+import { makeStandbyWorktreePool, type StandbyWorktreePoolOptions } from "./StandbyWorktreePool.ts";
+
+/**
+ * Whether a path git listed is this checkout. The test server's home sits in
+ * the temp folder, which macOS reaches through /var -> /private/var, so a
+ * lease path and git's path can name one folder two ways.
+ */
+const isSameFolder = (listedPath: string, leasePath: string): boolean => {
+  const real = (target: string) => {
+    try {
+      return realpathSync(target);
+    } catch {
+      return target;
+    }
+  };
+  return real(listedPath) === real(leasePath);
+};
+
+const makeTmpDir = (prefix = "standby-pool-test-") =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    // The real path: macOS's temp folder sits behind the /var -> /private/var
+    // link, and git reports worktree paths with links resolved.
+    const directory = yield* fileSystem.realPath(yield* fileSystem.makeTempDirectory({ prefix }));
+    yield* Effect.addFinalizer(() =>
+      fileSystem.remove(directory, { recursive: true, force: true }).pipe(Effect.ignore),
+    );
+    return directory;
+  });
+
+const runGit = (driver: GitVcsDriver.GitVcsDriverShape, cwd: string, args: ReadonlyArray<string>) =>
+  driver
+    .execute({
+      operation: "StandbyWorktreePool.test.git",
+      cwd,
+      args,
+      timeoutMs: 10_000,
+    })
+    .pipe(Effect.map((result) => result.stdout.trim()));
+
+const initRepoWithCommit = (driver: GitVcsDriver.GitVcsDriverShape, repoDir: string) =>
+  Effect.gen(function* () {
+    yield* runGit(driver, repoDir, ["init", "-b", "main"]);
+    yield* runGit(driver, repoDir, ["config", "user.email", "test@example.com"]);
+    yield* runGit(driver, repoDir, ["config", "user.name", "Test User"]);
+    yield* Effect.promise(() =>
+      NodeFs.writeFile(NodePath.join(repoDir, "README.md"), "hello\n", "utf8"),
+    );
+    yield* Effect.promise(() =>
+      NodeFs.writeFile(NodePath.join(repoDir, ".gitignore"), ".env\n", "utf8"),
+    );
+    yield* runGit(driver, repoDir, ["add", "."]);
+    yield* runGit(driver, repoDir, ["commit", "-m", "initial"]);
+    const headSha = yield* runGit(driver, repoDir, ["rev-parse", "HEAD"]);
+    return { branch: "main", headSha };
+  });
+
+const makeHarness = (options?: {
+  readonly poolOptions?: StandbyWorktreePoolOptions;
+  readonly activePaths?: () => ReadonlyArray<string>;
+}) =>
+  Effect.gen(function* () {
+    const serverConfigLayer = ServerConfig.layerTest(process.cwd(), {
+      prefix: "t3-standby-pool-test-",
+    });
+    const discardCalls: Array<{ readonly cwd: string; readonly keepThreadId?: ThreadId }> = [];
+    const snapshotsStub = {
+      isThreadWorkspacePathInUse: (target: string) =>
+        Effect.sync(() => (options?.activePaths?.() ?? []).includes(target)),
+      listActiveThreadWorkspacePaths: () => Effect.sync(() => options?.activePaths?.() ?? []),
+    } as unknown as ProjectionSnapshotQueryShape;
+
+    const providerStub = {
+      discardStandbysForCwd: (cwd: string, opts?: { readonly keepThreadId?: ThreadId }) =>
+        Effect.sync(() => {
+          discardCalls.push({
+            cwd,
+            ...(opts?.keepThreadId ? { keepThreadId: opts.keepThreadId } : {}),
+          });
+        }),
+    } as unknown as ProviderServiceShape;
+
+    const baseLayer = Layer.mergeAll(
+      GitVcsDriver.layer.pipe(Layer.provideMerge(serverConfigLayer)),
+      StandbyWorktreeRepositoryLive.pipe(Layer.provideMerge(NodeSqliteClient.layerMemory())),
+      Layer.succeed(ProjectionSnapshotQuery, snapshotsStub),
+      Layer.succeed(ProviderService, providerStub),
+    ).pipe(Layer.provideMerge(NodeServices.layer));
+
+    const env = yield* Layer.build(baseLayer);
+    yield* runMigrations().pipe(Effect.provide(env));
+
+    const driver = yield* GitVcsDriver.GitVcsDriver.pipe(Effect.provide(env));
+    const repository = yield* StandbyWorktreeRepository.pipe(Effect.provide(env));
+    const poolScope = yield* Scope.make();
+    const pool = yield* makeStandbyWorktreePool(options?.poolOptions).pipe(
+      Effect.provide(env),
+      Scope.provide(poolScope),
+    );
+    yield* Effect.addFinalizer(() => Scope.close(poolScope, Exit.void).pipe(Effect.ignore));
+
+    return { env, driver, repository, pool, poolScope, discardCalls };
+  });
+
+describe("StandbyWorktreePool", () => {
+  it.effect(
+    "creates a locked detached standby, hides it from Cleanup and other servers' Pickup, and claims it cleanly without upstream tracking",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness();
+        const repoDir = yield* makeTmpDir("standby-repo-");
+        const { branch, headSha } = yield* initRepoWithCommit(harness.driver, repoDir);
+
+        const lease = yield* harness.pool.ensureStandby({
+          projectId: ProjectId.make("proj-1"),
+          repoRoot: repoDir,
+          baseBranch: branch,
+          baseCommitSha: headSha,
+        });
+        assert.isNotNull(lease);
+
+        // Persisted in SQLite ledger with exact lock reason and hidden from active paths.
+        const rows = yield* harness.repository.listAll();
+        assert.equal(rows.length, 1);
+        assert.equal(rows[0]!.state, "ready");
+        assert.isTrue(rows[0]!.lockReason.startsWith(GitVcsDriver.STANDBY_WORKTREE_LOCK_PREFIX));
+
+        const activePaths = yield* harness.pool.activeStandbyPaths();
+        assert.equal(activePaths.size, 1);
+
+        // Worktree Cleanup omits this server's active standby when passed excludeRealPaths.
+        const cleanupListed = yield* harness.driver.listWorktreeStatuses({
+          cwd: repoDir,
+          excludeRealPaths: activePaths,
+        });
+        assert.equal(
+          cleanupListed.worktrees.some((wt) => isSameFolder(wt.path, lease!.path)),
+          false,
+        );
+
+        // A second server calling scope: "elsewhere" (Worktree Pickup) skips threadlines-standby locked checkouts.
+        const otherServerConfig = ServerConfig.layerTest(process.cwd(), {
+          prefix: "t3-other-server-",
+        });
+        const otherServerDriverLayer = GitVcsDriver.layer.pipe(
+          Layer.provide(otherServerConfig),
+          Layer.provide(NodeServices.layer),
+        );
+        const otherServerPickup = yield* GitVcsDriver.GitVcsDriver.pipe(
+          Effect.flatMap((otherDriver) =>
+            otherDriver.listWorktreeStatuses({ cwd: repoDir, scope: "elsewhere" }),
+          ),
+          Effect.provide(otherServerDriverLayer),
+        );
+        assert.equal(
+          otherServerPickup.worktrees.some((wt) => isSameFolder(wt.path, lease!.path)),
+          false,
+        );
+
+        // Claim switches to new branch with --no-track, unlocks, and deletes the ledger row.
+        const claimed = yield* harness.pool.claim({
+          repoRoot: repoDir,
+          baseBranch: branch,
+          expectedBaseCommitSha: headSha,
+          newBranch: "threadlines/first-send-abc",
+          claimantThreadId: ThreadId.make("thread-1"),
+        });
+        assert.isNotNull(claimed);
+        assert.equal(claimed!.path, lease!.path);
+        assert.equal(claimed!.branch, "threadlines/first-send-abc");
+        assert.equal((yield* harness.repository.listAll()).length, 0);
+
+        const symHead = yield* runGit(harness.driver, claimed!.path, ["symbolic-ref", "HEAD"]);
+        assert.equal(symHead, "refs/heads/threadlines/first-send-abc");
+        const claimedHeadSha = yield* runGit(harness.driver, claimed!.path, ["rev-parse", "HEAD"]);
+        assert.equal(claimedHeadSha, headSha);
+
+        const upstream = yield* runGit(harness.driver, claimed!.path, [
+          "rev-parse",
+          "--abbrev-ref",
+          "--symbolic-full-name",
+          "@{upstream}",
+        ]).pipe(Effect.catch(() => Effect.succeed("none")));
+        assert.equal(upstream, "none");
+
+        // Clean up the claimed worktree.
+        yield* harness.driver.removeWorktree({ cwd: repoDir, path: claimed!.path, force: true });
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "never resets in place when base advances: claim falls back and retires stale standby asynchronously",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness();
+        const repoDir = yield* makeTmpDir("standby-stale-");
+        const { branch, headSha: shaA } = yield* initRepoWithCommit(harness.driver, repoDir);
+
+        const leaseA = yield* harness.pool.ensureStandby({
+          repoRoot: repoDir,
+          baseBranch: branch,
+          baseCommitSha: shaA,
+        });
+        assert.isNotNull(leaseA);
+
+        // Advance main to commit B.
+        yield* Effect.promise(() =>
+          NodeFs.writeFile(NodePath.join(repoDir, "b.txt"), "commit B\n", "utf8"),
+        );
+        yield* runGit(harness.driver, repoDir, ["add", "."]);
+        yield* runGit(harness.driver, repoDir, ["commit", "-m", "commit B"]);
+        const shaB = yield* runGit(harness.driver, repoDir, ["rev-parse", "HEAD"]);
+
+        // Claim for shaB returns null immediately so Send falls back to fresh `worktree add`.
+        const claimB = yield* harness.pool.claim({
+          repoRoot: repoDir,
+          baseBranch: branch,
+          expectedBaseCommitSha: shaB,
+          newBranch: "threadlines/from-b",
+          claimantThreadId: ThreadId.make("thread-b"),
+        });
+        assert.isNull(claimB);
+
+        // ensureStandby for shaB creates a brand-new folder path at shaB.
+        const leaseB = yield* harness.pool.ensureStandby({
+          repoRoot: repoDir,
+          baseBranch: branch,
+          baseCommitSha: shaB,
+        });
+        assert.isNotNull(leaseB);
+        assert.notEqual(leaseB!.path, leaseA!.path);
+        assert.equal(leaseB!.baseCommitSha, shaB);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "disowns and preserves user work (dirty file, ignored file, --assume-unchanged, --skip-worktree, detached commit) instead of deleting",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness();
+        const repoDir = yield* makeTmpDir("standby-safety-");
+        const { branch, headSha } = yield* initRepoWithCommit(harness.driver, repoDir);
+
+        const cases: Array<{
+          readonly name: string;
+          readonly mutate: (wtPath: string) => Effect.Effect<void, GitCommandError>;
+          readonly assertPreserved: (wtPath: string) => Effect.Effect<void, GitCommandError>;
+        }> = [
+          {
+            name: "dirty tracked file",
+            mutate: (wt) =>
+              Effect.promise(() =>
+                NodeFs.writeFile(NodePath.join(wt, "README.md"), "user edit\n", "utf8"),
+              ),
+            assertPreserved: (wt) =>
+              Effect.promise(() => NodeFs.readFile(NodePath.join(wt, "README.md"), "utf8")).pipe(
+                Effect.map((text) => assert.equal(text, "user edit\n")),
+              ),
+          },
+          {
+            name: "gitignored file",
+            mutate: (wt) =>
+              Effect.promise(() =>
+                NodeFs.writeFile(NodePath.join(wt, ".env"), "SECRET=123\n", "utf8"),
+              ),
+            assertPreserved: (wt) =>
+              Effect.promise(() => NodeFs.readFile(NodePath.join(wt, ".env"), "utf8")).pipe(
+                Effect.map((text) => assert.equal(text, "SECRET=123\n")),
+              ),
+          },
+          {
+            name: "--assume-unchanged tracked edit",
+            mutate: (wt) =>
+              Effect.gen(function* () {
+                yield* runGit(harness.driver, wt, [
+                  "update-index",
+                  "--assume-unchanged",
+                  "README.md",
+                ]);
+                yield* Effect.promise(() =>
+                  NodeFs.writeFile(NodePath.join(wt, "README.md"), "hidden edit\n", "utf8"),
+                );
+              }),
+            assertPreserved: (wt) =>
+              Effect.promise(() => NodeFs.readFile(NodePath.join(wt, "README.md"), "utf8")).pipe(
+                Effect.map((text) => assert.equal(text, "hidden edit\n")),
+              ),
+          },
+          {
+            name: "--skip-worktree tracked edit",
+            mutate: (wt) =>
+              Effect.gen(function* () {
+                yield* runGit(harness.driver, wt, ["update-index", "--skip-worktree", "README.md"]);
+                yield* Effect.promise(() =>
+                  NodeFs.writeFile(NodePath.join(wt, "README.md"), "skip-wt edit\n", "utf8"),
+                );
+              }),
+            assertPreserved: (wt) =>
+              Effect.promise(() => NodeFs.readFile(NodePath.join(wt, "README.md"), "utf8")).pipe(
+                Effect.map((text) => assert.equal(text, "skip-wt edit\n")),
+              ),
+          },
+          {
+            name: "detached user commit (clean status)",
+            mutate: (wt) =>
+              Effect.gen(function* () {
+                yield* Effect.promise(() =>
+                  NodeFs.writeFile(NodePath.join(wt, "README.md"), "committed work\n", "utf8"),
+                );
+                yield* runGit(harness.driver, wt, ["add", "README.md"]);
+                yield* runGit(harness.driver, wt, ["commit", "-m", "detached work"]);
+              }),
+            assertPreserved: (wt) =>
+              Effect.gen(function* () {
+                const msg = yield* runGit(harness.driver, wt, ["log", "-1", "--format=%s"]);
+                assert.equal(msg, "detached work");
+              }),
+          },
+        ];
+
+        for (const testCase of cases) {
+          const lease = yield* harness.pool.ensureStandby({
+            repoRoot: repoDir,
+            baseBranch: branch,
+            baseCommitSha: headSha,
+          });
+          assert.isNotNull(lease, `expected lease for ${testCase.name}`);
+
+          yield* testCase.mutate(lease!.path);
+          yield* harness.pool.retireRepo(repoDir);
+
+          // Folder and user edits MUST survive retirement, unlocked for Cleanup!
+          yield* testCase.assertPreserved(lease!.path);
+          const listed = yield* harness.driver.listWorktreeStatuses({ cwd: repoDir });
+          const entry = listed.worktrees.find((wt) => isSameFolder(wt.path, lease!.path));
+          assert.isDefined(
+            entry,
+            `expected disowned entry visible in Cleanup for ${testCase.name}`,
+          );
+          assert.isNull(entry?.lockReason, `expected unlocked entry for ${testCase.name}`);
+
+          // Clean up manually after asserting preservation.
+          yield* harness.driver.removeWorktree({ cwd: repoDir, path: lease!.path, force: true });
+        }
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "refuses to touch or unlock a standby referenced via a symlink alias by an active thread",
+    () =>
+      Effect.gen(function* () {
+        if (process.platform === "win32") return;
+        let activeThreadPaths: Array<string> = [];
+        const harness = yield* makeHarness({
+          activePaths: () => activeThreadPaths,
+        });
+        const repoDir = yield* makeTmpDir("standby-symlink-");
+        const linkParent = yield* makeTmpDir("standby-link-parent-");
+        const { branch, headSha } = yield* initRepoWithCommit(harness.driver, repoDir);
+
+        const lease = yield* harness.pool.ensureStandby({
+          repoRoot: repoDir,
+          baseBranch: branch,
+          baseCommitSha: headSha,
+        });
+        assert.isNotNull(lease);
+
+        const aliasPath = NodePath.join(linkParent, "thread-alias");
+        yield* Effect.promise(() => NodeFs.symlink(lease!.path, aliasPath, "dir"));
+        activeThreadPaths = [aliasPath];
+
+        yield* harness.pool.retireRepo(repoDir);
+
+        // Folder must remain intact AND stay locked (untouched).
+        const exists = yield* Effect.promise(() =>
+          NodeFs.stat(lease!.path).then(
+            () => true,
+            () => false,
+          ),
+        );
+        assert.isTrue(exists);
+        const listed = yield* harness.driver.listWorktreeStatuses({ cwd: repoDir });
+        const entry = listed.worktrees.find((wt) => isSameFolder(wt.path, lease!.path));
+        assert.isDefined(entry?.lockReason);
+
+        // Clean up after verifying.
+        yield* harness.driver.removeWorktree({
+          cwd: repoDir,
+          path: lease!.path,
+          force: true,
+          unlock: true,
+        });
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "skips repos with post-checkout hooks, active smudge/process filters, submodule.recurse, sparseCheckout, or >maxTrackedFiles, while allowing global filter config unused by .gitattributes",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness({ poolOptions: { maxTrackedFiles: 3 } });
+
+        // 1. Repo with post-checkout hook -> skipped, hook NEVER executes.
+        const hookRepo = yield* makeTmpDir("standby-hook-");
+        const { branch: hookBranch, headSha: hookSha } = yield* initRepoWithCommit(
+          harness.driver,
+          hookRepo,
+        );
+        const markerFile = NodePath.join(hookRepo, "hook-ran.txt");
+        const hookPath = NodePath.join(hookRepo, ".git", "hooks", "post-checkout");
+        yield* Effect.promise(() =>
+          NodeFs.writeFile(hookPath, `#!/bin/sh\necho ran > "${markerFile}"\n`, { mode: 0o755 }),
+        );
+        assert.isNull(
+          yield* harness.pool.ensureStandby({
+            repoRoot: hookRepo,
+            baseBranch: hookBranch,
+            baseCommitSha: hookSha,
+          }),
+        );
+        const hookRan = yield* Effect.promise(() =>
+          NodeFs.access(markerFile).then(
+            () => true,
+            () => false,
+          ),
+        );
+        assert.isFalse(hookRan);
+
+        // 2. Repo with configured smudge filter NOT referenced in .gitattributes -> ALLOWED!
+        const filterRepo = yield* makeTmpDir("standby-filter-");
+        const { branch: filterBranch, headSha: filterSha1 } = yield* initRepoWithCommit(
+          harness.driver,
+          filterRepo,
+        );
+        yield* runGit(harness.driver, filterRepo, ["config", "filter.myfilter.smudge", "cat"]);
+        const allowedLease = yield* harness.pool.ensureStandby({
+          repoRoot: filterRepo,
+          baseBranch: filterBranch,
+          baseCommitSha: filterSha1,
+        });
+        assert.isNotNull(allowedLease);
+        yield* harness.pool.retireRepo(filterRepo);
+
+        // 3. Same repo once `.gitattributes` commits `*.bin filter=myfilter` -> SKIPPED!
+        yield* Effect.promise(() =>
+          NodeFs.writeFile(NodePath.join(filterRepo, ".gitattributes"), "*.bin filter=myfilter\n"),
+        );
+        yield* runGit(harness.driver, filterRepo, ["add", ".gitattributes"]);
+        yield* runGit(harness.driver, filterRepo, ["commit", "-m", "enable filter"]);
+        const filterSha2 = yield* runGit(harness.driver, filterRepo, ["rev-parse", "HEAD"]);
+        assert.isNull(
+          yield* harness.pool.ensureStandby({
+            repoRoot: filterRepo,
+            baseBranch: filterBranch,
+            baseCommitSha: filterSha2,
+          }),
+        );
+
+        // 4. Repo with submodule.recurse=true -> SKIPPED!
+        const subRepo = yield* makeTmpDir("standby-sub-");
+        const { branch: subBranch, headSha: subSha } = yield* initRepoWithCommit(
+          harness.driver,
+          subRepo,
+        );
+        yield* runGit(harness.driver, subRepo, ["config", "submodule.recurse", "true"]);
+        assert.isNull(
+          yield* harness.pool.ensureStandby({
+            repoRoot: subRepo,
+            baseBranch: subBranch,
+            baseCommitSha: subSha,
+          }),
+        );
+
+        // 5. Repo exceeding maxTrackedFiles (3) -> SKIPPED!
+        const bigRepo = yield* makeTmpDir("standby-big-");
+        yield* initRepoWithCommit(harness.driver, bigRepo);
+        for (let i = 0; i < 4; i += 1) {
+          yield* Effect.promise(() =>
+            NodeFs.writeFile(NodePath.join(bigRepo, `f${i}.txt`), `${i}\n`),
+          );
+        }
+        yield* runGit(harness.driver, bigRepo, ["add", "."]);
+        yield* runGit(harness.driver, bigRepo, ["commit", "-m", "more files"]);
+        const bigSha = yield* runGit(harness.driver, bigRepo, ["rev-parse", "HEAD"]);
+        assert.isNull(
+          yield* harness.pool.ensureStandby({
+            repoRoot: bigRepo,
+            baseBranch: "main",
+            baseCommitSha: bigSha,
+          }),
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "interrupts warm-up fibers and discards provider standbys on retire and cross-draft claim",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness();
+        const repoDir = yield* makeTmpDir("standby-warmup-");
+        const { branch, headSha } = yield* initRepoWithCommit(harness.driver, repoDir);
+
+        const lease = yield* harness.pool.ensureStandby({
+          repoRoot: repoDir,
+          baseBranch: branch,
+          baseCommitSha: headSha,
+        });
+        assert.isNotNull(lease);
+
+        const draftA = ThreadId.make("draft-a");
+        const draftB = ThreadId.make("draft-b");
+        const draftAStarted = yield* Deferred.make<void>();
+        const draftAInterrupted = yield* Deferred.make<void>();
+
+        yield* harness.pool.runWarmUpForStandby({
+          entryId: lease!.entryId,
+          draftThreadId: draftA,
+          kind: "provider",
+          run: Deferred.succeed(draftAStarted, undefined).pipe(
+            Effect.andThen(Effect.never),
+            Effect.onInterrupt(() =>
+              Deferred.succeed(draftAInterrupted, undefined).pipe(Effect.ignore),
+            ),
+          ),
+        });
+        yield* Deferred.await(draftAStarted);
+
+        // Draft B claims the standby: Draft A's provider fiber is interrupted and
+        // ProviderService.discardStandbysForCwd is called with keepThreadId = draftB.
+        const claimed = yield* harness.pool.claim({
+          repoRoot: repoDir,
+          baseBranch: branch,
+          expectedBaseCommitSha: headSha,
+          newBranch: "threadlines/draft-b",
+          claimantThreadId: draftB,
+        });
+        assert.isNotNull(claimed);
+        yield* Deferred.await(draftAInterrupted);
+        assert.equal(harness.discardCalls.length, 1);
+        assert.equal(harness.discardCalls[0]!.cwd, lease!.path);
+        assert.equal(harness.discardCalls[0]!.keepThreadId, draftB);
+
+        yield* harness.driver.removeWorktree({ cwd: repoDir, path: claimed!.path, force: true });
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "startup recovery cleans up dead-boot clean standbys, preserves dirty ones, and leaves already-claimed checkouts untouched",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness({ poolOptions: { ownerBootId: "boot-1" } });
+        const repoDir = yield* makeTmpDir("standby-recovery-");
+        const { branch, headSha } = yield* initRepoWithCommit(harness.driver, repoDir);
+
+        // 1. Clean standby left by dead boot-1.
+        const cleanLease = yield* harness.pool.ensureStandby({
+          repoRoot: repoDir,
+          baseBranch: branch,
+          baseCommitSha: headSha,
+        });
+        assert.isNotNull(cleanLease);
+
+        // 2. Simulate a crashed boot-2 row whose claim ALREADY switched git before crashing.
+        const claimedPath = NodePath.join(yield* makeTmpDir("standby-claimed-"), "claimed-wt");
+        yield* runGit(harness.driver, repoDir, [
+          "worktree",
+          "add",
+          "--no-track",
+          "-b",
+          "threadlines/crashed-after-switch",
+          claimedPath,
+          headSha,
+        ]);
+        yield* harness.repository.insert({
+          entryId: "claimed-row-1",
+          repoRoot: repoDir,
+          projectId: null,
+          worktreePath: claimedPath,
+          expectedEntryName: "claimed-wt",
+          baseBranch: branch,
+          baseCommitSha: headSha,
+          lockReason: "threadlines-standby:deadbeef:claimed-row-1",
+          ownerBootId: "boot-1",
+          dirIdentity: null,
+          indexSha256: null,
+          state: "claiming",
+          claimedByBranch: "threadlines/crashed-after-switch",
+          folderExistedBeforeCreate: false,
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        });
+
+        // Boot a new pool instance ("boot-2") against the same DB and run recoverOrphans.
+        const pool2Scope = yield* Scope.make();
+        const pool2 = yield* makeStandbyWorktreePool({ ownerBootId: "boot-2" }).pipe(
+          Effect.provide(harness.env),
+          Scope.provide(pool2Scope),
+        );
+        yield* pool2.recoverOrphans();
+        yield* Scope.close(pool2Scope, Exit.void);
+
+        // Clean standby was removed; already-claimed checkout survived untouched; DB empty.
+        assert.equal((yield* harness.repository.listAll()).length, 0);
+        assert.isFalse(
+          yield* Effect.promise(() =>
+            NodeFs.stat(cleanLease!.path).then(
+              () => true,
+              () => false,
+            ),
+          ),
+        );
+        assert.isTrue(
+          yield* Effect.promise(() =>
+            NodeFs.stat(claimedPath).then(
+              () => true,
+              () => false,
+            ),
+          ),
+        );
+
+        yield* harness.driver.removeWorktree({ cwd: repoDir, path: claimedPath, force: true });
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "preserves user files in an initializing creating row, skips live-PID rows from another server, protects subdirectory effective_cwd threads, and skips relative core.hooksPath hooks committed only in target SHA",
+    () =>
+      Effect.gen(function* () {
+        // 1. Subdirectory effective_cwd protects the enclosing standby checkout.
+        let activeThreadPaths: Array<string> = [];
+        const harness = yield* makeHarness({
+          poolOptions: { ownerPid: process.pid, ownerBootId: "server-a" },
+          activePaths: () => activeThreadPaths,
+        });
+        const repoDir = yield* makeTmpDir("standby-astra-fixes-");
+        const { branch, headSha } = yield* initRepoWithCommit(harness.driver, repoDir);
+        const subdirLease = yield* harness.pool.ensureStandby({
+          repoRoot: repoDir,
+          baseBranch: branch,
+          baseCommitSha: headSha,
+        });
+        assert.isNotNull(subdirLease);
+        const subDir = NodePath.join(subdirLease!.path, "packages", "sub");
+        activeThreadPaths = [subDir];
+
+        // 2. A second server process sharing the same DB skips server A's live-PID row.
+        const poolBScope = yield* Scope.make();
+        const poolB = yield* makeStandbyWorktreePool({
+          ownerPid: process.pid,
+          ownerBootId: "server-b",
+        }).pipe(Effect.provide(harness.env), Scope.provide(poolBScope));
+        yield* poolB.recoverOrphans();
+        assert.equal((yield* harness.repository.listAll()).length, 1);
+
+        // Retiring on server A refuses to touch the standby because a thread works in its subdirectory.
+        yield* harness.pool.retireRepo(repoDir);
+        assert.isTrue(
+          yield* Effect.promise(() =>
+            NodeFs.stat(subdirLease!.path).then(
+              () => true,
+              () => false,
+            ),
+          ),
+        );
+        activeThreadPaths = [];
+        yield* harness.driver.removeWorktree({
+          cwd: repoDir,
+          path: subdirLease!.path,
+          force: true,
+          unlock: true,
+        });
+
+        // 3. Crashed `creating` row locked `initializing` with a user-added file must NEVER be force-deleted.
+        const initPath = NodePath.join(yield* makeTmpDir("standby-init-dirty-"), "init-wt");
+        yield* runGit(harness.driver, repoDir, [
+          "worktree",
+          "add",
+          "--detach",
+          "--lock",
+          "--reason",
+          GitVcsDriver.GIT_ADDING_LOCK_REASON,
+          initPath,
+          headSha,
+        ]);
+        yield* Effect.promise(() =>
+          NodeFs.writeFile(NodePath.join(initPath, "precious.txt"), "do not delete\n", "utf8"),
+        );
+        yield* harness.repository.insert({
+          entryId: "init-row-dirty",
+          repoRoot: repoDir,
+          projectId: null,
+          worktreePath: initPath,
+          expectedEntryName: "init-wt",
+          baseBranch: branch,
+          baseCommitSha: headSha,
+          lockReason: "threadlines-standby:deadbeef:init-row-dirty",
+          ownerBootId: "dead-boot-99",
+          dirIdentity: null,
+          indexSha256: null,
+          state: "creating",
+          claimedByBranch: null,
+          folderExistedBeforeCreate: false,
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        });
+        yield* poolB.recoverOrphans();
+        assert.equal(
+          yield* Effect.promise(() =>
+            NodeFs.readFile(NodePath.join(initPath, "precious.txt"), "utf8"),
+          ),
+          "do not delete\n",
+        );
+        yield* harness.driver.removeWorktree({
+          cwd: repoDir,
+          path: initPath,
+          force: true,
+          unlock: true,
+        });
+        yield* Scope.close(poolBScope, Exit.void);
+
+        // 4. Relative core.hooksPath where post-checkout exists ONLY in target commit, not source checkout.
+        const hookRepo = yield* makeTmpDir("standby-rel-hook-");
+        const { headSha: baseSha } = yield* initRepoWithCommit(harness.driver, hookRepo);
+        const markerFile = NodePath.join(hookRepo, "target-hook-ran.txt");
+        yield* runGit(harness.driver, hookRepo, ["checkout", "-b", "with-hook"]);
+        yield* Effect.promise(() =>
+          NodeFs.mkdir(NodePath.join(hookRepo, ".githooks"), { recursive: true }),
+        );
+        yield* Effect.promise(() =>
+          NodeFs.writeFile(
+            NodePath.join(hookRepo, ".githooks", "post-checkout"),
+            `#!/bin/sh\necho ran > "${markerFile}"\n`,
+            { mode: 0o755 },
+          ),
+        );
+        yield* runGit(harness.driver, hookRepo, ["add", ".githooks/post-checkout"]);
+        yield* runGit(harness.driver, hookRepo, ["commit", "-m", "add post-checkout hook"]);
+        const hookTargetSha = yield* runGit(harness.driver, hookRepo, ["rev-parse", "HEAD"]);
+        // Switch source checkout back to baseSha (where .githooks/post-checkout does NOT exist on disk)
+        // and configure relative core.hooksPath = .githooks.
+        yield* runGit(harness.driver, hookRepo, ["checkout", "main"]);
+        assert.equal(yield* runGit(harness.driver, hookRepo, ["rev-parse", "HEAD"]), baseSha);
+        yield* runGit(harness.driver, hookRepo, ["config", "core.hooksPath", ".githooks"]);
+
+        const leaseWithTargetHook = yield* harness.pool.ensureStandby({
+          repoRoot: hookRepo,
+          baseBranch: "with-hook",
+          baseCommitSha: hookTargetSha,
+        });
+        assert.isNull(leaseWithTargetHook);
+        const markerExists = yield* Effect.promise(() =>
+          NodeFs.access(markerFile).then(
+            () => true,
+            () => false,
+          ),
+        );
+        assert.isFalse(markerExists);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "evicts idle standbys on TTL expiry and retires remaining standbys on scope close",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness({ poolOptions: { idleMs: 1_000 } });
+        const repoDir = yield* makeTmpDir("standby-idle-");
+        const { branch, headSha } = yield* initRepoWithCommit(harness.driver, repoDir);
+
+        const lease = yield* harness.pool.ensureStandby({
+          repoRoot: repoDir,
+          baseBranch: branch,
+          baseCommitSha: headSha,
+        });
+        assert.isNotNull(lease);
+
+        // Advance test clock past idleMs -> standby is retired and deleted cleanly.
+        yield* TestClock.adjust(Duration.millis(1_500));
+        for (let attempt = 0; attempt < 50; attempt += 1) {
+          if ((yield* harness.repository.listAll()).length === 0) break;
+          yield* Effect.yieldNow;
+          yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 20)));
+        }
+        assert.equal((yield* harness.repository.listAll()).length, 0);
+        assert.isFalse(
+          yield* Effect.promise(() =>
+            NodeFs.stat(lease!.path).then(
+              () => true,
+              () => false,
+            ),
+          ),
+        );
+
+        // Re-create a standby, then close poolScope -> graceful shutdown deletes it cleanly.
+        const lease2 = yield* harness.pool.ensureStandby({
+          repoRoot: repoDir,
+          baseBranch: branch,
+          baseCommitSha: headSha,
+        });
+        assert.isNotNull(lease2);
+        yield* Scope.close(harness.poolScope, Exit.void);
+        assert.equal((yield* harness.repository.listAll()).length, 0);
+        assert.isFalse(
+          yield* Effect.promise(() =>
+            NodeFs.stat(lease2!.path).then(
+              () => true,
+              () => false,
+            ),
+          ),
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("skips standby creation and claiming when .worktreeinclude is present", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness();
+      const repoDir = yield* makeTmpDir("standby-worktreeinclude-");
+      const { branch, headSha } = yield* initRepoWithCommit(harness.driver, repoDir);
+
+      // Warm a standby before .worktreeinclude exists.
+      const lease = yield* harness.pool.ensureStandby({
+        repoRoot: repoDir,
+        baseBranch: branch,
+        baseCommitSha: headSha,
+      });
+      assert.isNotNull(lease);
+
+      // Adding .worktreeinclude causes claim to fall back to gitWorkflow.createWorktree.
+      yield* Effect.promise(() =>
+        NodeFs.writeFile(NodePath.join(repoDir, ".worktreeinclude"), ".env.local\n", "utf8"),
+      );
+      const claimed = yield* harness.pool.claim({
+        repoRoot: repoDir,
+        baseBranch: branch,
+        expectedBaseCommitSha: headSha,
+        newBranch: "threadlines/with-include",
+        claimantThreadId: ThreadId.make("thread-include"),
+      });
+      assert.isNull(claimed);
+
+      // And fresh standby creation is skipped for a repo with .worktreeinclude.
+      const repoDir2 = yield* makeTmpDir("standby-worktreeinclude-2-");
+      const { branch: branch2, headSha: headSha2 } = yield* initRepoWithCommit(
+        harness.driver,
+        repoDir2,
+      );
+      yield* Effect.promise(() =>
+        NodeFs.writeFile(NodePath.join(repoDir2, ".worktreeinclude"), ".env\n", "utf8"),
+      );
+      const lease2 = yield* harness.pool.ensureStandby({
+        repoRoot: repoDir2,
+        baseBranch: branch2,
+        baseCommitSha: headSha2,
+      });
+      assert.isNull(lease2);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+});

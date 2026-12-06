@@ -817,14 +817,16 @@ function assistantSegmentMessageId(baseKey: string, segmentIndex: number): Messa
 }
 
 function activityStreamBaseKey(event: ProviderRuntimeEvent): string {
+  const lane =
+    event.sideTurnId !== undefined ? `side:${event.sideTurnId}` : (event.turnId ?? "thread");
   if (event.type !== "content.delta") {
-    return `${event.threadId}:${event.turnId ?? "thread"}:${event.itemId ?? event.eventId}`;
+    return `${event.threadId}:${lane}:${event.itemId ?? event.eventId}`;
   }
 
   const streamIndex = event.payload.summaryIndex ?? event.payload.contentIndex ?? 0;
   return [
     event.threadId,
-    event.turnId ?? "thread",
+    lane,
     event.itemId ?? event.eventId,
     event.payload.streamKind,
     streamIndex,
@@ -943,13 +945,25 @@ const make = Effect.gen(function* () {
    * so a piece that reopens it can't complete the key; the oldest entries go
    * past a cap.
    */
-  const heldAssistantText = new Map<string, HeldText>();
+  type HeldAssistantTextEntry = {
+    readonly threadId: ThreadId;
+    readonly messageId: MessageId;
+    readonly state: HeldText;
+    readonly sideTurnId: SideTurnId | undefined;
+    readonly participantId: ThreadParticipantId | null;
+  };
+  const heldAssistantText = new Map<string, HeldAssistantTextEntry>();
   const HELD_ASSISTANT_TEXT_CAP = 2_000;
-  const heldKey = (threadId: ThreadId, messageId: MessageId) => `${threadId}\u0000${messageId}`;
-  const setHeldAssistantText = (key: string, state: HeldText | undefined) => {
+  const heldKey = (
+    threadId: ThreadId,
+    messageId: MessageId,
+    sideTurnId: SideTurnId | undefined,
+    participantId: ThreadParticipantId | null,
+  ) => `${threadId}\u0000${sideTurnId ?? ""}\u0000${participantId ?? ""}\u0000${messageId}`;
+  const setHeldAssistantText = (key: string, entry: HeldAssistantTextEntry | undefined) => {
     heldAssistantText.delete(key);
-    if (state === undefined) return;
-    heldAssistantText.set(key, state);
+    if (entry === undefined) return;
+    heldAssistantText.set(key, entry);
     if (heldAssistantText.size > HELD_ASSISTANT_TEXT_CAP) {
       const oldest = heldAssistantText.keys().next().value;
       if (oldest !== undefined) heldAssistantText.delete(oldest);
@@ -1645,9 +1659,22 @@ const make = Effect.gen(function* () {
     commandTag: string;
   }) =>
     Effect.gen(function* () {
-      const key = heldKey(input.threadId, input.messageId);
-      const held = secretScrubber.holdPiece(heldAssistantText.get(key), input.delta);
-      setHeldAssistantText(key, held.state);
+      const participantId = input.event.participantId ?? null;
+      const key = heldKey(input.threadId, input.messageId, input.event.sideTurnId, participantId);
+      const previous = heldAssistantText.get(key);
+      const held = secretScrubber.holdPiece(previous?.state, input.delta);
+      setHeldAssistantText(
+        key,
+        held.state === undefined
+          ? undefined
+          : {
+              threadId: input.threadId,
+              messageId: input.messageId,
+              state: held.state,
+              sideTurnId: input.event.sideTurnId,
+              participantId,
+            },
+      );
       yield* noticeHiddenSecrets(input.event, input.threadId, held.names);
       if (held.out.length === 0) return;
       yield* sendAssistantDelta({ ...input, delta: held.out });
@@ -1663,14 +1690,27 @@ const make = Effect.gen(function* () {
     commandTag: string;
   }) =>
     Effect.gen(function* () {
-      const key = heldKey(input.threadId, input.messageId);
-      const held = heldAssistantText.get(key);
+      const participantId = input.event.participantId ?? null;
+      const key = heldKey(input.threadId, input.messageId, input.event.sideTurnId, participantId);
+      const entry = heldAssistantText.get(key);
+      const released = secretScrubber.afterRelease(entry?.state);
       // Released into this message; what it held stays as already-sent text.
-      setHeldAssistantText(key, secretScrubber.afterRelease(held));
-      if (held === undefined || held.held.length === 0) return false;
+      setHeldAssistantText(
+        key,
+        released === undefined
+          ? undefined
+          : {
+              threadId: input.threadId,
+              messageId: input.messageId,
+              state: released,
+              sideTurnId: input.event.sideTurnId,
+              participantId,
+            },
+      );
+      if (entry === undefined || entry.state.held.length === 0) return false;
       yield* sendAssistantDelta({
         ...input,
-        delta: held.held,
+        delta: entry.state.held,
         commandTag: `${input.commandTag}-held`,
       });
       return true;
@@ -1703,7 +1743,14 @@ const make = Effect.gen(function* () {
       ? dispatch
       : dispatch.pipe(
           Effect.asVoid,
-          Effect.catch(() => clearAssistantMessageState(input.threadId, input.messageId)),
+          Effect.catch(() =>
+            clearAssistantMessageState(
+              input.threadId,
+              input.messageId,
+              input.event.sideTurnId,
+              input.event.participantId ?? null,
+            ),
+          ),
         );
   };
 
@@ -2187,7 +2234,13 @@ const make = Effect.gen(function* () {
       if (event.type === "item.completed" && event.itemId !== undefined) {
         // A copy: the release below deletes from the map.
         for (const [streamKey, last] of Array.from(heldActivityStreams)) {
-          if (last.threadId !== event.threadId || last.itemId !== event.itemId) continue;
+          if (
+            last.threadId !== event.threadId ||
+            last.itemId !== event.itemId ||
+            last.sideTurnId !== event.sideTurnId
+          ) {
+            continue;
+          }
           heldActivityStreams.delete(streamKey);
           const tail = {
             ...last,
@@ -2215,12 +2268,22 @@ const make = Effect.gen(function* () {
       return scrubbed.map((entry) => entry.activity);
     });
 
-  const clearAssistantMessageState = (threadId: ThreadId, messageId: MessageId) =>
+  const clearAssistantMessageState = (
+    threadId: ThreadId,
+    messageId: MessageId,
+    sideTurnId: SideTurnId | undefined,
+    participantId: ThreadParticipantId | null,
+  ) =>
     Effect.sync(() => {
       // Nothing held is sent from here; what was held counts as sent text, so
       // a piece that reopens the message still can't complete a key.
-      const key = heldKey(threadId, messageId);
-      setHeldAssistantText(key, secretScrubber.afterRelease(heldAssistantText.get(key)));
+      const key = heldKey(threadId, messageId, sideTurnId, participantId);
+      const entry = heldAssistantText.get(key);
+      const released = secretScrubber.afterRelease(entry?.state);
+      setHeldAssistantText(
+        key,
+        entry === undefined || released === undefined ? undefined : { ...entry, state: released },
+      );
     }).pipe(
       Effect.andThen(clearPendingStreamingAssistantMessage(messageId)),
       Effect.andThen(clearStreamingMarkdownState(messageId)),
@@ -2301,7 +2364,16 @@ const make = Effect.gen(function* () {
       const text = usesFallback ? input.fallbackText! : bufferedText;
       // The fallback is the message's whole text: what the message held of
       // earlier pieces is in it already, so it is not sent twice.
-      if (usesFallback) heldAssistantText.delete(heldKey(input.threadId, input.messageId));
+      if (usesFallback) {
+        heldAssistantText.delete(
+          heldKey(
+            input.threadId,
+            input.messageId,
+            input.event.sideTurnId,
+            input.event.participantId ?? null,
+          ),
+        );
+      }
       const hasRenderableText = hasRenderableAssistantText(text);
 
       if (hasRenderableText) {
@@ -2337,7 +2409,12 @@ const make = Effect.gen(function* () {
           createdAt: input.createdAt,
         });
       }
-      yield* clearAssistantMessageState(input.threadId, input.messageId);
+      yield* clearAssistantMessageState(
+        input.threadId,
+        input.messageId,
+        input.event.sideTurnId,
+        input.event.participantId ?? null,
+      );
     });
 
   const finalizeActiveAssistantSegmentForTurn = (input: {
@@ -2469,7 +2546,10 @@ const make = Effect.gen(function* () {
       yield* clearBufferedProposedPlan(input.threadId, input.planId);
     });
 
-  const clearTurnStateForSession = (threadId: ThreadId) =>
+  const clearTurnStateForSession = (
+    threadId: ThreadId,
+    participantId: ThreadParticipantId | null,
+  ) =>
     Effect.gen(function* () {
       const fileChangeEvidenceKeys = getMatchingThreadKeys(
         turnFileChangeEvidenceKeysByThread,
@@ -2500,7 +2580,8 @@ const make = Effect.gen(function* () {
             if (Option.isSome(messageIds)) {
               yield* Effect.forEach(
                 messageIds.value,
-                (messageId) => clearAssistantMessageState(threadId, messageId),
+                (messageId) =>
+                  clearAssistantMessageState(threadId, messageId, undefined, participantId),
                 { concurrency: 1 },
               ).pipe(Effect.asVoid);
             }
@@ -2662,7 +2743,12 @@ const make = Effect.gen(function* () {
     // late output is dropped, never written over the answer.
     if (liveSideTurn(thread, sideTurnId) === undefined) {
       sideAnswersWithText.delete(sideTurnId);
-      yield* clearAssistantMessageState(thread.id, sideAnswerMessageId(sideTurnId));
+      yield* clearAssistantMessageState(
+        thread.id,
+        sideAnswerMessageId(sideTurnId),
+        sideTurnId,
+        event.participantId ?? null,
+      );
       return;
     }
     const messageId = sideAnswerMessageId(sideTurnId);
@@ -2740,7 +2826,12 @@ const make = Effect.gen(function* () {
         createdAt: now,
         commandTag: "side-answer-flush",
       });
-      yield* clearAssistantMessageState(thread.id, messageId);
+      yield* clearAssistantMessageState(
+        thread.id,
+        messageId,
+        sideTurnId,
+        event.participantId ?? null,
+      );
       yield* (
         orchestrationEngine
           .dispatch({
@@ -3495,7 +3586,7 @@ const make = Effect.gen(function* () {
       // drop). Handle before the slot, active-session, and archive guards so
       // non-slot room agents, switched providers, and archived threads never
       // leave saved check-backs looking live.
-      if (event.type === "session.exited") {
+      if (event.type === "session.exited" && event.sideTurnId === undefined) {
         const exitThread =
           thread ??
           Option.getOrUndefined(
@@ -4698,21 +4789,29 @@ const make = Effect.gen(function* () {
         }
       }
 
-      if (event.type === "session.exited") {
+      if (event.type === "session.exited" && event.sideTurnId === undefined) {
         // Held tails go into their messages before the session's state is cleared.
-        const prefix = `${thread.id}\u0000`;
+        const exitParticipantId = event.participantId ?? null;
         // A copy: a release re-inserts its entry, which a live iteration would visit again.
-        for (const key of Array.from(heldAssistantText.keys())) {
-          if (!key.startsWith(prefix)) continue;
+        for (const entry of Array.from(heldAssistantText.values())) {
+          // Side answers run in separate runtimes and flush on their own exit;
+          // a main session exiting must not flush another lane or agent's held tail.
+          if (
+            entry.threadId !== thread.id ||
+            entry.sideTurnId !== undefined ||
+            entry.participantId !== exitParticipantId
+          ) {
+            continue;
+          }
           yield* releaseHeldAssistantText({
             event,
             threadId: thread.id,
-            messageId: MessageId.make(key.slice(prefix.length)),
+            messageId: entry.messageId,
             createdAt: now,
             commandTag: "session-exit",
           });
         }
-        yield* clearTurnStateForSession(thread.id);
+        yield* clearTurnStateForSession(thread.id, exitParticipantId);
         // A runtime that exits mid-turn takes the turn with it, and may never
         // end it: its end goes to the child's parent here, before the next
         // event can start a new session (docs/design/agent-autonomy-no-limits.md,

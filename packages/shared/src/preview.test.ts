@@ -5,6 +5,7 @@ import {
   isBrowserCertificateTrusted,
   isBrowserHostAllowed,
   isBrowserHostApproved,
+  isLoopbackHost,
   isPrivateNetworkHost,
   resolveBrowserSiteAccess,
   withBrowserApproval,
@@ -22,6 +23,8 @@ describe("isPrivateNetworkHost", () => {
     for (const host of [
       "localhost",
       "LOCALHOST",
+      "localhost.",
+      "app.localhost",
       "127.0.0.1",
       "127.1.2.3",
       // Dev servers print their listen address; browsers take it to mean here.
@@ -37,6 +40,9 @@ describe("isPrivateNetworkHost", () => {
       "laptop.tail1234.ts.net",
       "::1",
       "[::1]",
+      "0::1",
+      "::ffff:127.0.0.1",
+      "[::ffff:7f00:1]",
       "fe80::1",
       "fd12:3456::1",
     ]) {
@@ -44,11 +50,12 @@ describe("isPrivateNetworkHost", () => {
     }
   });
 
-  it("treats everything else as public, including near misses", () => {
+  it("treats everything else as public, including near misses and cloud metadata", () => {
     for (const host of [
       "",
       "example.com",
       "127.0.0.1.example.com",
+      "0.1.2.3",
       "9.255.255.255",
       "11.0.0.1",
       // Just outside RFC 1918: 172.15 and 172.32 are public space.
@@ -59,8 +66,15 @@ describe("isPrivateNetworkHost", () => {
       "100.63.255.255",
       "100.128.0.1",
       "169.253.1.1",
+      // Cloud instance metadata endpoints must never be auto-approved.
+      "169.254.169.254",
+      "169.254.170.2",
+      "fd00:ec2::254",
+      "fd00:0ec2:0:0:0:0:0:0254",
+      "::ffff:169.254.169.254",
+      "::ffff:a9fe:a9fe",
       "notlocal",
-      "example.localhost",
+      "localhost.example.com",
       "2606:4700::1111",
       // fe7f and fec0 sit either side of link-local; fb and fe00 either side of ULA.
       "fe7f::1",
@@ -72,6 +86,38 @@ describe("isPrivateNetworkHost", () => {
       "10.0.0",
     ]) {
       expect(isPrivateNetworkHost(host), `${host} should be public`).toBe(false);
+    }
+  });
+});
+
+describe("isLoopbackHost", () => {
+  it("matches only loopback addresses and *.localhost", () => {
+    for (const host of [
+      "localhost",
+      "app.localhost",
+      "LOCALHOST.",
+      "127.0.0.1",
+      "127.5.6.7",
+      "0.0.0.0",
+      "::1",
+      "[::1]",
+      "0::1",
+      "::ffff:127.0.0.1",
+      "[::ffff:7f00:1]",
+      "0:0:0:0:0:ffff:7f00:0001",
+    ]) {
+      expect(isLoopbackHost(host), `${host} should be loopback`).toBe(true);
+    }
+    for (const host of [
+      "192.168.1.20",
+      "100.64.0.1",
+      "169.254.169.254",
+      "my-mac.local",
+      "box.tail1234.ts.net",
+      "example.com",
+      "0.1.2.3",
+    ]) {
+      expect(isLoopbackHost(host), `${host} should not be loopback`).toBe(false);
     }
   });
 });

@@ -63,17 +63,40 @@ it.layer(NodeServices.layer)("ClaudeHome", (it) => {
       }),
     );
 
+    it.effect("disables Claude's terminal-title model call unless explicitly configured", () =>
+      Effect.gen(function* () {
+        const defaulted = yield* makeClaudeEnvironment({ homePath: "", accountFolder: "" }, {});
+        expect(defaulted.CLAUDE_CODE_DISABLE_TERMINAL_TITLE).toBe("1");
+
+        const overridden = yield* makeClaudeEnvironment(
+          { homePath: "", accountFolder: "" },
+          { CLAUDE_CODE_DISABLE_TERMINAL_TITLE: "0" },
+        );
+        expect(overridden.CLAUDE_CODE_DISABLE_TERMINAL_TITLE).toBe("0");
+      }),
+    );
+
     it.effect("lifts the background-command ceiling unless explicitly configured", () =>
       Effect.gen(function* () {
         const defaulted = yield* makeClaudeEnvironment({ homePath: "", accountFolder: "" }, {});
         expect(defaulted.BASH_MAX_TIMEOUT_MS).toBe("2147483647");
+        expect(defaulted.BASH_DEFAULT_BACKGROUND_TIMEOUT_MS).toBe("2147483647");
+        // Foreground commands keep Claude's own default.
         expect(defaulted.BASH_DEFAULT_TIMEOUT_MS).toBeUndefined();
 
+        // A lower ceiling the user set holds the background default too.
         const overridden = yield* makeClaudeEnvironment(
           { homePath: "", accountFolder: "" },
           { BASH_MAX_TIMEOUT_MS: "600000" },
         );
         expect(overridden.BASH_MAX_TIMEOUT_MS).toBe("600000");
+        expect(overridden.BASH_DEFAULT_BACKGROUND_TIMEOUT_MS).toBe("600000");
+
+        const ownDefault = yield* makeClaudeEnvironment(
+          { homePath: "", accountFolder: "" },
+          { BASH_DEFAULT_BACKGROUND_TIMEOUT_MS: "3600000" },
+        );
+        expect(ownDefault.BASH_DEFAULT_BACKGROUND_TIMEOUT_MS).toBe("3600000");
       }),
     );
 

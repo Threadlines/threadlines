@@ -1,4 +1,9 @@
-import type { DesktopPreviewPickedElement, ThreadId } from "@threadlines/contracts";
+import type {
+  DesktopPreviewContainerStep,
+  DesktopPreviewFrameworkHint,
+  DesktopPreviewPickedElement,
+  ThreadId,
+} from "@threadlines/contracts";
 
 import { appendBlockToPrompt } from "./fileSelectionContext";
 
@@ -19,6 +24,11 @@ export interface PickedElementStyleChange {
   to: string;
 }
 
+export interface PickedElementComputedStyle {
+  property: string;
+  value: string;
+}
+
 export interface PickedElementContext {
   /** Why this element matters, in the user's words. Optional: a bare element
    *  is still worth attaching, it just says less. */
@@ -36,6 +46,12 @@ export interface PickedElementContext {
   /** Ties elements attached in one act to the note they share, so they show
    *  as one chip and serialize as one block. Absent on a lone pick. */
   groupId?: string;
+  className?: string;
+  testId?: string;
+  computedStyles?: ReadonlyArray<PickedElementComputedStyle>;
+  framework?: DesktopPreviewFrameworkHint;
+  frameUrl?: string;
+  containerPath?: ReadonlyArray<DesktopPreviewContainerStep>;
 }
 
 export interface PickedElementContextDraft extends PickedElementContext {
@@ -48,6 +64,22 @@ export function pickedElementFromPreview(
   element: DesktopPreviewPickedElement,
   groupId?: string,
 ): PickedElementContext {
+  const className = element.className?.trim();
+  const testId = element.testId?.trim();
+  const frameUrl = element.frameUrl?.trim();
+  const computedStyles = element.computedStyles?.map((entry) => ({ ...entry }));
+  const containerPath = element.containerPath?.map((step) => ({ ...step }));
+  const framework =
+    element.framework === undefined || element.framework === null
+      ? undefined
+      : {
+          name: element.framework.name,
+          component: element.framework.component,
+          ...(element.framework.source === undefined || element.framework.source === null
+            ? {}
+            : { source: element.framework.source }),
+          provenance: element.framework.provenance,
+        };
   return {
     // The key is present only when set: persisted drafts must not carry an
     // explicit undefined through the schema.
@@ -62,6 +94,12 @@ export function pickedElementFromPreview(
     width: element.rect.width,
     height: element.rect.height,
     url: element.url,
+    ...(className === undefined || className === "" ? {} : { className }),
+    ...(testId === undefined || testId === "" ? {} : { testId }),
+    ...(computedStyles === undefined || computedStyles.length === 0 ? {} : { computedStyles }),
+    ...(framework === undefined ? {} : { framework }),
+    ...(frameUrl === undefined || frameUrl === "" ? {} : { frameUrl }),
+    ...(containerPath === undefined || containerPath.length === 0 ? {} : { containerPath }),
   };
 }
 
@@ -93,9 +131,63 @@ export function normalizePickedElementContextDraft(
  * re-pick that says something new is a new statement about the element,
  * and silently dropping it would lose what the user said.
  */
+function formatContainerPath(path: ReadonlyArray<DesktopPreviewContainerStep>): string {
+  return path.map((step) => `${step.kind}:${step.selector}`).join(" >> ");
+}
+
+function parseContainerPath(value: string): DesktopPreviewContainerStep[] {
+  return value
+    .split(" >> ")
+    .map((entry) => /^(frame|shadow):(.+)$/.exec(entry.trim()))
+    .filter((match): match is RegExpExecArray => match !== null)
+    .map((match) => ({
+      kind: match[1] as "frame" | "shadow",
+      selector: match[2]!.trim(),
+    }));
+}
+
+function formatComputedStyles(styles: ReadonlyArray<PickedElementComputedStyle>): string {
+  return styles.map((entry) => `${entry.property}: ${entry.value}`).join("; ");
+}
+
+function parseComputedStyles(value: string): PickedElementComputedStyle[] {
+  return value
+    .split("; ")
+    .map((entry) => /^([^:]+): (.+)$/.exec(entry.trim()))
+    .filter((match): match is RegExpExecArray => match !== null)
+    .map((match) => ({ property: match[1]!.trim(), value: match[2]!.trim() }));
+}
+
+function formatFrameworkHint(hint: DesktopPreviewFrameworkHint): string {
+  const source =
+    hint.source !== undefined && hint.source !== null && hint.source !== ""
+      ? ` (${hint.source})`
+      : "";
+  return `${hint.name} ${hint.component}${source} [${hint.provenance}]`;
+}
+
+function parseFrameworkHint(value: string): DesktopPreviewFrameworkHint | undefined {
+  const match = /^(react|vue|svelte)\s+(.+?)(?:\s+\(([^)]+)\))?\s+\[dev-metadata\]$/.exec(
+    value.trim(),
+  );
+  if (match === null) return undefined;
+  return {
+    name: match[1] as "react" | "vue" | "svelte",
+    component: match[2]!.trim(),
+    ...(match[3] === undefined ? {} : { source: match[3].trim() }),
+    provenance: "dev-metadata",
+  };
+}
+
 export function pickedElementContextDedupKey(context: PickedElementContext): string {
+  const container =
+    context.containerPath !== undefined && context.containerPath.length > 0
+      ? formatContainerPath(context.containerPath)
+      : "";
   return [
     context.url,
+    context.frameUrl ?? "",
+    container,
     context.selector,
     context.groupId ?? "",
     context.note ?? "",
@@ -184,8 +276,20 @@ export function formatPickedElementContextBlock(context: PickedElementContext): 
     `tag: ${context.tagName}`,
     ...(context.role === null ? [] : [`role: ${context.role}`]),
     ...(context.name === null ? [] : [`name: ${context.name}`]),
+    ...(context.testId === undefined ? [] : [`testid: ${context.testId}`]),
+    ...(context.className === undefined ? [] : [`class: ${context.className}`]),
+    ...(context.framework === undefined
+      ? []
+      : [`component: ${formatFrameworkHint(context.framework)}`]),
+    ...(context.containerPath === undefined || context.containerPath.length === 0
+      ? []
+      : [`container: ${formatContainerPath(context.containerPath)}`]),
     `selector: ${context.selector}`,
+    ...(context.frameUrl === undefined ? [] : [`frame: ${context.frameUrl}`]),
     ...(context.text === null || context.text === context.name ? [] : [`text: ${context.text}`]),
+    ...(context.computedStyles === undefined || context.computedStyles.length === 0
+      ? []
+      : [`styles: ${formatComputedStyles(context.computedStyles)}`]),
     `size: ${context.width}x${context.height}`,
     `url: ${context.url}`,
     // Labelled as proposed so the agent changes the source rather than
@@ -214,8 +318,20 @@ export function formatPickedElementGroupBlock(
       `element: ${context.tagName}`,
       ...(context.role === null ? [] : [`role: ${context.role}`]),
       ...(context.name === null ? [] : [`name: ${context.name}`]),
+      ...(context.testId === undefined ? [] : [`testid: ${context.testId}`]),
+      ...(context.className === undefined ? [] : [`class: ${context.className}`]),
+      ...(context.framework === undefined
+        ? []
+        : [`component: ${formatFrameworkHint(context.framework)}`]),
+      ...(context.containerPath === undefined || context.containerPath.length === 0
+        ? []
+        : [`container: ${formatContainerPath(context.containerPath)}`]),
       `selector: ${context.selector}`,
+      ...(context.frameUrl === undefined ? [] : [`frame: ${context.frameUrl}`]),
       ...(context.text === null || context.text === context.name ? [] : [`text: ${context.text}`]),
+      ...(context.computedStyles === undefined || context.computedStyles.length === 0
+        ? []
+        : [`styles: ${formatComputedStyles(context.computedStyles)}`]),
       `size: ${context.width}x${context.height}`,
       ...(context.styleChanges.length === 0
         ? []
@@ -268,8 +384,14 @@ const SELECTED_ELEMENT_BLOCK_KEYS = [
   "tag",
   "role",
   "name",
+  "testid",
+  "class",
+  "component",
+  "container",
   "selector",
+  "frame",
   "text",
+  "styles",
   "size",
   "url",
   "proposed styles",
@@ -320,6 +442,12 @@ export function parsePickedElementContextBlock(block: string): PickedElementCont
     return null;
   }
   const size = /^(\d+)x(\d+)$/.exec(fields.get("size")?.trim() ?? "");
+  const className = fields.get("class")?.trim();
+  const testId = fields.get("testid")?.trim();
+  const frameUrl = fields.get("frame")?.trim();
+  const framework = parseFrameworkHint(fields.get("component") ?? "");
+  const containerPath = parseContainerPath(fields.get("container") ?? "");
+  const computedStyles = parseComputedStyles(fields.get("styles") ?? "");
   return {
     note: fields.get("note") ?? null,
     styleChanges: parseStyleChanges(fields.get("proposed styles") ?? ""),
@@ -331,6 +459,12 @@ export function parsePickedElementContextBlock(block: string): PickedElementCont
     width: size === null ? 0 : Number(size[1]),
     height: size === null ? 0 : Number(size[2]),
     url: fields.get("url") ?? "",
+    ...(className === undefined || className === "" ? {} : { className }),
+    ...(testId === undefined || testId === "" ? {} : { testId }),
+    ...(frameUrl === undefined || frameUrl === "" ? {} : { frameUrl }),
+    ...(framework === undefined ? {} : { framework }),
+    ...(containerPath.length === 0 ? {} : { containerPath }),
+    ...(computedStyles.length === 0 ? {} : { computedStyles }),
   };
 }
 
@@ -341,8 +475,14 @@ const SELECTED_ELEMENTS_GROUP_BLOCK_KEYS = [
   "element",
   "role",
   "name",
+  "testid",
+  "class",
+  "component",
+  "container",
   "selector",
+  "frame",
   "text",
+  "styles",
   "size",
   "proposed styles",
 ] as const;
@@ -388,6 +528,12 @@ export function parsePickedElementGroupBlock(block: string): PickedElementContex
       return [];
     }
     const size = /^(\d+)x(\d+)$/.exec(member.get("size")?.trim() ?? "");
+    const className = member.get("class")?.trim();
+    const testId = member.get("testid")?.trim();
+    const frameUrl = member.get("frame")?.trim();
+    const framework = parseFrameworkHint(member.get("component") ?? "");
+    const containerPath = parseContainerPath(member.get("container") ?? "");
+    const computedStyles = parseComputedStyles(member.get("styles") ?? "");
     return [
       {
         groupId,
@@ -401,6 +547,12 @@ export function parsePickedElementGroupBlock(block: string): PickedElementContex
         width: size === null ? 0 : Number(size[1]),
         height: size === null ? 0 : Number(size[2]),
         url,
+        ...(className === undefined || className === "" ? {} : { className }),
+        ...(testId === undefined || testId === "" ? {} : { testId }),
+        ...(frameUrl === undefined || frameUrl === "" ? {} : { frameUrl }),
+        ...(framework === undefined ? {} : { framework }),
+        ...(containerPath.length === 0 ? {} : { containerPath }),
+        ...(computedStyles.length === 0 ? {} : { computedStyles }),
       },
     ];
   });

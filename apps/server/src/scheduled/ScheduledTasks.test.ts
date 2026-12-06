@@ -7,6 +7,8 @@ import {
   CommandId,
   EnvironmentId,
   MessageId,
+  ProviderDriverKind,
+  ProviderInstanceId,
   ScheduledTaskId,
   type ServerProvider,
   ThreadId,
@@ -1332,6 +1334,55 @@ it.layer(NodeServices.layer)("ScheduledTasks", (it) => {
       yield* service.remove({ id: ScheduledTaskId.make(task.id), archiveRunThreads: false });
       assert.deepEqual((yield* service.snapshot).tasks, []);
     }),
+  );
+
+  it.effect(
+    "rejects unavailable retired Grok providers at save and fails existing tasks before creating a child thread",
+    () =>
+      Effect.gen(function* () {
+        const computer = yield* makeComputer;
+        yield* setClock("2026-10-20T08:00:00.000Z");
+        const grokId = ProviderInstanceId.make("grok");
+        const liveGrok = {
+          ...PROVIDER,
+          instanceId: grokId,
+          driver: ProviderDriverKind.make("grok"),
+          models: [{ slug: "grok-4", name: "Grok 4", isCustom: false }],
+        } as unknown as ServerProvider;
+        const unavailableGrok = {
+          ...liveGrok,
+          availability: "unavailable",
+          unavailableReason: "Grok CLI has been retired.",
+          status: "error",
+        } as unknown as ServerProvider;
+
+        // Creating a task against an unavailable retired Grok shadow is rejected.
+        const retiredService = yield* computer.boot({ providers: [PROVIDER, unavailableGrok] });
+        const createFailure = yield* retiredService
+          .create(draft({ modelSelection: { instanceId: grokId, model: "grok-4" } }))
+          .pipe(Effect.flip);
+        assert.include(createFailure.message, "isn't set up on this computer");
+
+        // A task saved before retirement fails cleanly on tick without spawning a child thread.
+        const beforeRetirement = yield* computer.boot({ providers: [PROVIDER, liveGrok] });
+        const existingTask = yield* beforeRetirement.create(
+          draft({ modelSelection: { instanceId: grokId, model: "grok-4" } }),
+        );
+        const afterRetirement = yield* computer.boot({ providers: [PROVIDER] });
+        yield* setClock("2026-10-20T09:00:10.000Z");
+        yield* afterRetirement.tick;
+        yield* eventually(
+          computer.runs(existingTask.id).pipe(Effect.map((rows) => rows[0]?.status === "failed")),
+          "the run failed",
+        );
+
+        const runs = yield* computer.runs(existingTask.id);
+        assert.equal(runs.length, 1);
+        assert.equal(runs[0]?.status, "failed");
+        assert.equal(runs[0]?.threadId, null);
+        const expectedThreadId = scheduledRunThreadId(existingTask.id, "2026-10-20T09:00:00.000Z");
+        assert.equal(yield* computer.thread(expectedThreadId), undefined);
+      }),
   );
 });
 

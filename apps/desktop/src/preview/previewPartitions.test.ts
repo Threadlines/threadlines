@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  isEphemeralPreviewPartition,
   isPreviewPartition,
   isSharedPreviewPartition,
   LEGACY_PREVIEW_PARTITION,
+  previewEphemeralPartition,
   previewProfilePartition,
   previewSharedPartition,
 } from "./previewPartitions.ts";
@@ -42,10 +44,17 @@ describe("previewSharedPartition", () => {
 });
 
 describe("isPreviewPartition", () => {
-  it("accepts the legacy shared partition, per-project and shared partitions", () => {
+  it("accepts the legacy shared partition, per-project, shared, and ephemeral partitions", () => {
     expect(isPreviewPartition(LEGACY_PREVIEW_PARTITION)).toBe(true);
     expect(isPreviewPartition(`persist:threadlines-preview-${"a".repeat(32)}`)).toBe(true);
     expect(isPreviewPartition(`persist:threadlines-preview-shared-${"a".repeat(32)}`)).toBe(true);
+    const ephemeral = previewEphemeralPartition();
+    expect(ephemeral.startsWith("threadlines-preview-ephemeral-")).toBe(true);
+    expect(isEphemeralPreviewPartition(ephemeral)).toBe(true);
+    expect(isPreviewPartition(ephemeral)).toBe(true);
+    expect(
+      isEphemeralPreviewPartition(`persist:threadlines-preview-ephemeral-${"a".repeat(32)}`),
+    ).toBe(false);
   });
 
   it("refuses every other session", () => {

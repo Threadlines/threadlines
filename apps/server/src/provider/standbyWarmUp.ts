@@ -42,10 +42,14 @@ interface InFlightStandby {
   cancelled: boolean;
 }
 
+export interface StandbyDiscardOptions {
+  readonly awaitInterrupt?: boolean;
+}
+
 export interface StandbyRegistry<A> {
   /**
-   * Pre-warms or renews a standby for `sessionKey` + `fingerprint` in the
-   * background. Never throws to callers.
+   * Pre-warms or renews a thread-scoped standby for `sessionKey` +
+   * `fingerprint` in the background. Never throws to callers.
    */
   readonly warmUp: <E, R>(
     sessionKey: string,
@@ -54,19 +58,48 @@ export interface StandbyRegistry<A> {
   ) => Effect.Effect<void, never, R>;
 
   /**
-   * Adopts a ready (or waits on a matching in-flight) standby for `sessionKey`
-   * + `fingerprint`. Transfers ownership of `scope` to the caller on hit;
-   * closes any mismatched standby for `sessionKey` and returns `undefined`.
+   * Pre-warms or renews a transferable pool standby keyed by `poolKey` in the
+   * background, sharing the same `maxEntries` and `idleMs` budget as
+   * thread-scoped standbys. Never throws to callers.
+   */
+  readonly warmUpPool: <E, R>(
+    poolKey: string,
+    build: (scope: Scope.Closeable) => Effect.Effect<A, E, R>,
+  ) => Effect.Effect<void, never, R>;
+
+  /**
+   * Adopts a ready (or waits on a matching in-flight) thread-scoped standby
+   * for `sessionKey` + `fingerprint`. When none matches and `poolKey` is
+   * provided, falls back to adopting a ready or in-flight pool standby for
+   * `poolKey`. Transfers ownership of `scope` to the caller on hit; closes any
+   * mismatched thread-scoped standby for `sessionKey` and returns `undefined`.
    */
   readonly take: (
     sessionKey: string,
     fingerprint: string,
+    poolKey?: string,
+    onAdopt?: (scope: Scope.Closeable) => void,
   ) => Effect.Effect<StandbyHandle<A> | undefined>;
 
-  /** Closes and removes any ready or in-flight standby for `sessionKey`. */
-  readonly discard: (sessionKey: string) => Effect.Effect<void>;
+  /** Closes and removes any ready or in-flight thread-scoped standby for `sessionKey`. */
+  readonly discard: (sessionKey: string, options?: StandbyDiscardOptions) => Effect.Effect<void>;
 
-  /** Closes all ready and in-flight standbys. */
+  /** Closes and removes any ready or in-flight pool standby for `poolKey`. */
+  readonly discardPool: (poolKey: string, options?: StandbyDiscardOptions) => Effect.Effect<void>;
+
+  /** Closes and removes all ready and in-flight pool standbys. */
+  readonly discardAllPools: Effect.Effect<void>;
+
+  /** Closes and removes all ready and in-flight pool standbys, awaiting in-flight interruption. */
+  readonly discardAllPoolsAwaiting: Effect.Effect<void>;
+
+  /** Closes and removes ready and in-flight pool standbys whose `poolKey` matches `predicate`. */
+  readonly discardPoolsMatching: (
+    predicate: (poolKey: string) => boolean,
+    options?: StandbyDiscardOptions,
+  ) => Effect.Effect<void>;
+
+  /** Closes all ready and in-flight standbys (thread-scoped and pooled). */
   readonly closeAll: Effect.Effect<void>;
 }
 
@@ -81,6 +114,8 @@ export const makeStandbyRegistry = <A>(options?: {
 
     const ready = new Map<string, ReadyStandby<A>>();
     const inFlight = new Map<string, InFlightStandby>();
+    const threadSlotKey = (sessionKey: string) => `t:${sessionKey}`;
+    const poolSlotKey = (poolKey: string) => `p:${poolKey}`;
 
     const closeReady = (entry: ReadyStandby<A>): Effect.Effect<void> =>
       Fiber.interrupt(entry.idleFiber).pipe(
@@ -127,18 +162,63 @@ export const makeStandbyRegistry = <A>(options?: {
       );
     };
 
-    const discard: StandbyRegistry<A>["discard"] = (sessionKey) =>
+    const discardSlot = (slotKey: string, options?: StandbyDiscardOptions) =>
       Effect.gen(function* () {
-        const pending = inFlight.get(sessionKey);
+        const pending = inFlight.get(slotKey);
         if (pending !== undefined) {
-          inFlight.delete(sessionKey);
-          yield* cancelPending(pending, false);
+          inFlight.delete(slotKey);
+          yield* cancelPending(pending, options?.awaitInterrupt === true);
         }
-        const existing = ready.get(sessionKey);
+        const existing = ready.get(slotKey);
         if (existing !== undefined) {
-          ready.delete(sessionKey);
+          ready.delete(slotKey);
           yield* closeReady(existing);
         }
+      });
+
+    const discard: StandbyRegistry<A>["discard"] = (sessionKey, options) =>
+      discardSlot(threadSlotKey(sessionKey), options);
+
+    const discardPool: StandbyRegistry<A>["discardPool"] = (poolKey, options) =>
+      discardSlot(poolSlotKey(poolKey), options);
+
+    const discardAllPoolsWithOptions = (options?: StandbyDiscardOptions): Effect.Effect<void> =>
+      Effect.gen(function* () {
+        const poolKeys = new Set<string>();
+        for (const key of inFlight.keys()) {
+          if (key.startsWith("p:")) poolKeys.add(key);
+        }
+        for (const key of ready.keys()) {
+          if (key.startsWith("p:")) poolKeys.add(key);
+        }
+        yield* Effect.forEach(Array.from(poolKeys), (slotKey) => discardSlot(slotKey, options), {
+          concurrency: "unbounded",
+          discard: true,
+        });
+      });
+
+    const discardAllPools: Effect.Effect<void> = discardAllPoolsWithOptions();
+    const discardAllPoolsAwaiting: Effect.Effect<void> = discardAllPoolsWithOptions({
+      awaitInterrupt: true,
+    });
+
+    const discardPoolsMatching: StandbyRegistry<A>["discardPoolsMatching"] = (predicate, options) =>
+      Effect.gen(function* () {
+        const matchingSlots = new Set<string>();
+        for (const key of inFlight.keys()) {
+          if (key.startsWith("p:") && predicate(key.slice(2))) matchingSlots.add(key);
+        }
+        for (const key of ready.keys()) {
+          if (key.startsWith("p:") && predicate(key.slice(2))) matchingSlots.add(key);
+        }
+        yield* Effect.forEach(
+          Array.from(matchingSlots),
+          (slotKey) => discardSlot(slotKey, options),
+          {
+            concurrency: "unbounded",
+            discard: true,
+          },
+        );
       });
 
     const closeAll: Effect.Effect<void> = Effect.gen(function* () {
@@ -172,9 +252,13 @@ export const makeStandbyRegistry = <A>(options?: {
       return true;
     });
 
-    const warmUp: StandbyRegistry<A>["warmUp"] = (sessionKey, fingerprint, build) =>
+    const warmUpSlot = <E, R>(
+      slotKey: string,
+      fingerprint: string,
+      build: (scope: Scope.Closeable) => Effect.Effect<A, E, R>,
+    ): Effect.Effect<void, never, R> =>
       Effect.gen(function* () {
-        const existingReady = ready.get(sessionKey);
+        const existingReady = ready.get(slotKey);
         if (
           existingReady !== undefined &&
           !existingReady.taken &&
@@ -184,27 +268,27 @@ export const makeStandbyRegistry = <A>(options?: {
           // concurrent `take` can never have its adopted scope put back under an idle timer.
           const oldIdleFiber = existingReady.idleFiber;
           yield* Fiber.interrupt(oldIdleFiber).pipe(Effect.ignore);
-          if (existingReady.taken || ready.get(sessionKey) !== existingReady) {
+          if (existingReady.taken || ready.get(slotKey) !== existingReady) {
             return;
           }
-          const nextIdleFiber = yield* scheduleIdleEviction(sessionKey, existingReady.scope);
-          if (existingReady.taken || ready.get(sessionKey) !== existingReady) {
+          const nextIdleFiber = yield* scheduleIdleEviction(slotKey, existingReady.scope);
+          if (existingReady.taken || ready.get(slotKey) !== existingReady) {
             yield* Fiber.interrupt(nextIdleFiber).pipe(Effect.ignore);
             return;
           }
           existingReady.idleFiber = nextIdleFiber;
-          ready.delete(sessionKey);
-          ready.set(sessionKey, existingReady);
+          ready.delete(slotKey);
+          ready.set(slotKey, existingReady);
           return;
         }
 
-        const existingPending = inFlight.get(sessionKey);
+        const existingPending = inFlight.get(slotKey);
         if (existingPending !== undefined && existingPending.fingerprint === fingerprint) {
           return;
         }
 
         if (existingReady !== undefined || existingPending !== undefined) {
-          yield* discard(sessionKey);
+          yield* discardSlot(slotKey);
         }
 
         const hasSlot = yield* evictOldestIfFull;
@@ -221,19 +305,19 @@ export const makeStandbyRegistry = <A>(options?: {
           fiber: undefined,
           cancelled: false,
         };
-        inFlight.set(sessionKey, pending);
+        inFlight.set(slotKey, pending);
 
         pending.fiber = yield* build(standbyScope).pipe(
           Effect.onExit((exit) =>
             Effect.gen(function* () {
               if (Exit.isSuccess(exit)) {
-                if (pending.cancelled || inFlight.get(sessionKey) !== pending) {
+                if (pending.cancelled || inFlight.get(slotKey) !== pending) {
                   yield* Scope.close(standbyScope, Exit.void).pipe(Effect.ignore);
                   return;
                 }
-                inFlight.delete(sessionKey);
-                const idleFiber = yield* scheduleIdleEviction(sessionKey, standbyScope);
-                ready.set(sessionKey, {
+                inFlight.delete(slotKey);
+                const idleFiber = yield* scheduleIdleEviction(slotKey, standbyScope);
+                ready.set(slotKey, {
                   fingerprint,
                   value: exit.value,
                   scope: standbyScope,
@@ -243,16 +327,16 @@ export const makeStandbyRegistry = <A>(options?: {
                 return;
               }
               // Typed failure, defect (Die), or interruption: always close scope.
-              if (inFlight.get(sessionKey) === pending) {
-                inFlight.delete(sessionKey);
+              if (inFlight.get(slotKey) === pending) {
+                inFlight.delete(slotKey);
               }
               yield* Scope.close(standbyScope, Exit.void).pipe(Effect.ignore);
             }),
           ),
           Effect.ensuring(
             Effect.suspend(() => {
-              if (inFlight.get(sessionKey) === pending) {
-                inFlight.delete(sessionKey);
+              if (inFlight.get(slotKey) === pending) {
+                inFlight.delete(slotKey);
               }
               return Deferred.succeed(done, undefined).pipe(Effect.ignore);
             }),
@@ -262,35 +346,72 @@ export const makeStandbyRegistry = <A>(options?: {
         );
       });
 
-    const take: StandbyRegistry<A>["take"] = (sessionKey, fingerprint) =>
-      Effect.gen(function* () {
-        const pending = inFlight.get(sessionKey);
-        if (pending !== undefined) {
-          if (pending.fingerprint === fingerprint) {
-            yield* Deferred.await(pending.done);
-          } else {
-            inFlight.delete(sessionKey);
-            yield* cancelPending(pending, false);
+    const warmUp: StandbyRegistry<A>["warmUp"] = (sessionKey, fingerprint, build) =>
+      warmUpSlot(threadSlotKey(sessionKey), fingerprint, build);
+
+    const warmUpPool: StandbyRegistry<A>["warmUpPool"] = (poolKey, build) =>
+      warmUpSlot(poolSlotKey(poolKey), poolKey, build);
+
+    const takeSlot = (
+      slotKey: string,
+      fingerprint: string,
+      cancelOnMismatch: boolean,
+      onAdopt?: (scope: Scope.Closeable) => void,
+    ): Effect.Effect<StandbyHandle<A> | undefined> =>
+      Effect.uninterruptibleMask((restore) =>
+        Effect.gen(function* () {
+          const pending = inFlight.get(slotKey);
+          if (pending !== undefined) {
+            if (pending.fingerprint === fingerprint) {
+              yield* restore(Deferred.await(pending.done));
+            } else if (cancelOnMismatch) {
+              inFlight.delete(slotKey);
+              yield* cancelPending(pending, false);
+            }
           }
+          const entry = ready.get(slotKey);
+          if (entry === undefined) {
+            return undefined;
+          }
+          if (entry.fingerprint !== fingerprint) {
+            if (!cancelOnMismatch) {
+              return undefined;
+            }
+            entry.taken = true;
+            ready.delete(slotKey);
+            yield* Fiber.interrupt(entry.idleFiber).pipe(Effect.ignore);
+            yield* Scope.close(entry.scope, Exit.void).pipe(Effect.ignore);
+            return undefined;
+          }
+          entry.taken = true;
+          ready.delete(slotKey);
+          // Hand scope ownership to the caller's finalizer inside the same
+          // uninterruptible mask before interrupting the idle timer or exiting
+          // the mask so cancellation can never strand the adopted process.
+          onAdopt?.(entry.scope);
+          yield* Fiber.interrupt(entry.idleFiber).pipe(Effect.ignore);
+          return { value: entry.value, scope: entry.scope };
+        }),
+      );
+
+    const take: StandbyRegistry<A>["take"] = (sessionKey, fingerprint, poolKey, onAdopt) =>
+      Effect.gen(function* () {
+        const threadHit = yield* takeSlot(threadSlotKey(sessionKey), fingerprint, true, onAdopt);
+        if (threadHit !== undefined || poolKey === undefined) {
+          return threadHit;
         }
-        const entry = ready.get(sessionKey);
-        if (entry === undefined) {
-          return undefined;
-        }
-        entry.taken = true;
-        ready.delete(sessionKey);
-        yield* Fiber.interrupt(entry.idleFiber).pipe(Effect.ignore);
-        if (entry.fingerprint !== fingerprint) {
-          yield* Scope.close(entry.scope, Exit.void).pipe(Effect.ignore);
-          return undefined;
-        }
-        return { value: entry.value, scope: entry.scope };
+        return yield* takeSlot(poolSlotKey(poolKey), poolKey, false, onAdopt);
       });
 
     return {
       warmUp,
+      warmUpPool,
       take,
       discard,
+      discardPool,
+      discardAllPools,
+      discardAllPoolsAwaiting,
+      discardPoolsMatching,
       closeAll,
     } satisfies StandbyRegistry<A>;
   });

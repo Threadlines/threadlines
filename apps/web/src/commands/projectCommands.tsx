@@ -139,27 +139,29 @@ export function useProjectCommands(): void {
 
   const newThreadInItems = useMemo<ReadonlyArray<CommandListItem>>(
     () =>
-      projects.map((project) => ({
-        id: scopedProjectKey(scopeProjectRef(project.environmentId, project.id)),
-        title: project.name,
-        description: project.cwd,
-        keywords: [project.cwd],
-        group: "Projects",
-        icon: (
-          <ProjectFavicon
-            environmentId={project.environmentId}
-            cwd={project.cwd}
-            name={project.name}
-            className={ITEM_ICON_CLASS}
-          />
-        ),
-        run: async () => {
-          await startNewThreadInProjectFromContext(
-            contextRef.current,
-            scopeProjectRef(project.environmentId, project.id),
-          );
-        },
-      })),
+      projects
+        .filter((project) => project.kind !== "general-chat")
+        .map((project) => ({
+          id: scopedProjectKey(scopeProjectRef(project.environmentId, project.id)),
+          title: project.name,
+          description: project.cwd,
+          keywords: [project.cwd],
+          group: "Projects",
+          icon: (
+            <ProjectFavicon
+              environmentId={project.environmentId}
+              cwd={project.cwd}
+              name={project.name}
+              className={ITEM_ICON_CLASS}
+            />
+          ),
+          run: async () => {
+            await startNewThreadInProjectFromContext(
+              contextRef.current,
+              scopeProjectRef(project.environmentId, project.id),
+            );
+          },
+        })),
     [projects],
   );
 
@@ -266,7 +268,10 @@ export function useProjectCommands(): void {
         keywords: [currentProject.name],
         run: () => navigate(projectBriefLocation(currentProject)),
       },
-    "chat.newIn": hasProjects && { items: newThreadInItems, placeholder: "Search..." },
+    "chat.newIn": newThreadInItems.length > 0 && {
+      items: newThreadInItems,
+      placeholder: "Search...",
+    },
     "project.new": {
       opensDialog: true,
       run: async () => {

@@ -72,7 +72,7 @@ export function comparisonPath(comparison: Pick<Comparison, "slug">): string {
 }
 
 const THREADLINES_AGENTS: ComparisonCell = {
-  text: "Codex, Claude Code and seven more, plus community agents",
+  text: "Codex, Claude Code and six more, plus community agents",
 };
 
 const THREADLINES_DESKTOP: ComparisonCell = { mark: "yes", text: "macOS, Windows, Linux" };
@@ -349,7 +349,7 @@ export const COMPARISONS: readonly Comparison[] = [
       heading: "Jules is winding down",
       text: "On October 29, 2026, Google said it's winding down Jules as part of its work to unify its agentic coding efforts. Google says what it learned from Jules is shaping products including Google Antigravity.",
       timeline: [
-        { date: "Nov 11", text: "Last day to finish sessions. Jules is read-only after that." },
+        { date: "Nov 11", text: "Last day to finish sessions. Jules became read-only after that." },
         { date: "Dec 31", text: "Jules winds down." },
       ],
       label: "Winding down Dec 31",
@@ -363,13 +363,13 @@ export const COMPARISONS: readonly Comparison[] = [
         icon: "download",
         label: "Availability",
         threadlines: { mark: "yes", text: "Free download" },
-        other: { mark: "partial", text: "Read-only after Nov 11, ends Dec 31" },
+        other: { mark: "partial", text: "Read-only since Nov 11, ends Dec 31" },
       },
       {
         icon: "cloud",
         label: "Cloud agents",
         threadlines: { mark: "no", text: "Agents run on your computers" },
-        other: { mark: "yes", text: "Each task in a fresh cloud machine" },
+        other: { mark: "partial", text: "Ran tasks in cloud machines (read-only since Nov 11)" },
       },
       {
         icon: "monitor",
@@ -417,13 +417,16 @@ export const COMPARISONS: readonly Comparison[] = [
         icon: "clock",
         label: "Scheduled and event tasks",
         threadlines: THREADLINES_TASKS,
-        other: { mark: "yes", text: "Schedules, plus tasks from labeled GitHub issues" },
+        other: { mark: "partial", text: "Schedules and labeled GitHub issues (ended Nov 11)" },
       },
       {
         icon: "pullRequest",
         label: "Pull requests and CI",
         threadlines: { mark: "yes", text: "Beside the thread, with fix and merge switches" },
-        other: { mark: "yes", text: "Opens pull requests and fixes failing CI" },
+        other: {
+          mark: "partial",
+          text: "Opened pull requests and fixed CI (read-only since Nov 11)",
+        },
       },
     ],
     pickThreadlines: [
@@ -433,8 +436,7 @@ export const COMPARISONS: readonly Comparison[] = [
       "Your code isn't on GitHub.",
     ],
     pickOther: [
-      "You're wrapping up sessions already in Jules, before it turns read-only on November 11.",
-      "You need a task to keep running in the cloud with your laptop closed, before November 11.",
+      "You still need to read or export past sessions before Jules winds down on December 31.",
     ],
     switching: {
       heading: "Coming from Jules",
@@ -471,7 +473,7 @@ export const COMPARISONS: readonly Comparison[] = [
       {
         question: "When does Jules shut down?",
         answer:
-          "Google says you can finish sessions until November 11, 2026. After that Jules is read-only, and it winds down on December 31, 2026.",
+          "Google ended active sessions on November 11, 2026. Jules is read-only until it winds down on December 31, 2026.",
       },
       {
         question: "How do I export my Jules data?",
@@ -489,7 +491,7 @@ export const COMPARISONS: readonly Comparison[] = [
           "No. Agents run on your own computers, so the computer has to be on with Threadlines running. A scheduled task missed in the last 7 days gets one catch-up run when it's back.",
       },
     ],
-    checkedOn: "2026-11-04",
+    checkedOn: "2026-12-06",
     sources: [
       { label: "Google's notice", url: "https://jules.google/docs/changelog/2026-10-29/" },
       { label: "Jules FAQ", url: "https://jules.google/docs/faq/" },
@@ -544,7 +546,7 @@ export const COMPARISONS: readonly Comparison[] = [
         label: "Agents",
         threadlines: THREADLINES_AGENTS,
         other: {
-          text: "The same nine, plus ACP registry agents",
+          text: "Nine built-in, plus ACP registry agents",
         },
       },
       {
@@ -618,7 +620,7 @@ export const COMPARISONS: readonly Comparison[] = [
       "You want native phone apps or a hosted web app.",
       "Your code lives on Forgejo or Gitea.",
       "You want usage limits pooled across accounts.",
-      "You'd rather use the bigger project, with about 31,000 stars.",
+      "You'd rather use the bigger project, with about 90,000 stars.",
     ],
     faq: [
       {
@@ -747,7 +749,7 @@ export const COMPARISONS: readonly Comparison[] = [
     pickThreadlines: [
       "You want Codex and Claude Code in the same thread.",
       "You want an open-source app.",
-      "You also use OpenCode, Cursor, Grok, Pi or another agent.",
+      "You also use OpenCode, Grok Build, Pi or another agent.",
       "You want tasks that start from a GitHub issue or a webhook on your own computer.",
     ],
     pickOther: [
@@ -873,7 +875,7 @@ export const COMPARISONS: readonly Comparison[] = [
       "You want Codex to check Claude's work in the same thread.",
       "You want an open-source app.",
       "You run Linux beyond Ubuntu and Debian, like Fedora or Arch.",
-      "You also use OpenCode, Cursor, Grok, Pi or another agent.",
+      "You also use OpenCode, Grok Build, Pi or another agent.",
     ],
     pickOther: [
       "You want sessions to keep going in the cloud with your computer off.",

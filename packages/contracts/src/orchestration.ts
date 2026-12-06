@@ -66,6 +66,7 @@ export const ORCHESTRATION_WS_METHODS = {
   subscribeShell: "orchestration.subscribeShell",
   subscribeThread: "orchestration.subscribeThread",
   warmUpTurn: "orchestration.warmUpTurn",
+  warmUpStandby: "orchestration.warmUpStandby",
 } as const;
 
 export const ProviderApprovalPolicy = Schema.Literals([
@@ -1729,6 +1730,17 @@ export class AgentPageReadError extends Schema.TaggedError<AgentPageReadError>()
 ) {}
 
 /**
+ * Reports the active client's resolved canvas theme for a thread so
+ * `preview_page` renders in the light/dark mode and palette the reader sees.
+ */
+export const AgentPageViewerThemeInput = Schema.Struct({
+  threadId: Schema.NullOr(ThreadId),
+  appearance: Schema.Literals(["light", "dark"]),
+  variables: Schema.Record(Schema.String, Schema.String),
+});
+export type AgentPageViewerThemeInput = typeof AgentPageViewerThemeInput.Type;
+
+/**
  * Suggested shell commands (docs/terminal-command-runs.md). The shell family a
  * command is written for: POSIX shells (zsh, bash, sh) or PowerShell.
  */
@@ -3193,6 +3205,12 @@ export const OrchestrationRoomContextCursor = Schema.Struct({
   throughSequence: NonNegativeInt,
   /** Messages delivered while still streaming, owed again with final text. */
   partialMessageIds: Schema.Array(MessageId),
+  /**
+   * Messages at or before `throughSequence` that were not yet eligible when
+   * this cursor was recorded (still queued or streaming without text yet), so
+   * they are delivered once eligible instead of permanently skipped.
+   */
+  pendingMessageIds: Schema.optional(Schema.Array(MessageId)),
 });
 export type OrchestrationRoomContextCursor = typeof OrchestrationRoomContextCursor.Type;
 

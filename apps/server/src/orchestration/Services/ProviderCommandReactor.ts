@@ -40,6 +40,13 @@ export interface ProviderCommandReactorShape {
   readonly warmUp: (input: OrchestrationWarmUpTurnInput) => Effect.Effect<void>;
 
   /**
+   * The user focused an empty composer (or opened a new thread): warm only
+   * zero-session-artifact standby processes/servers and the git scratch index,
+   * never starting a full provider session. Only queues the work; never fails.
+   */
+  readonly warmUpStandby: (input: OrchestrationWarmUpTurnInput) => Effect.Effect<void>;
+
+  /**
    * Continues, or notes as stopped, each turn the previous server process was
    * running when it stopped (`thread.restart.continue`). Run once at startup,
    * after every reactor has started listening. Never fails.

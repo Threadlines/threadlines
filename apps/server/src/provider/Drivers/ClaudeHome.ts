@@ -158,6 +158,14 @@ const CLAUDE_SUBAGENT_LIMIT_ENVS = [
 const CLAUDE_RESUME_INTERRUPTED_TURN_ENV = "CLAUDE_CODE_RESUME_INTERRUPTED_TURN";
 
 /**
+ * Claude Code fires an extra background model call on the session's active
+ * model (and on throwaway `-p` text-generation runs) to name the terminal
+ * window title. Threadlines runs Claude headlessly and names threads itself,
+ * so this turns off the terminal-title call unless the user sets it.
+ */
+const CLAUDE_DISABLE_TERMINAL_TITLE_ENV = "CLAUDE_CODE_DISABLE_TERMINAL_TITLE";
+
+/**
  * Claude stops a background command at its `timeout` in sessions it counts as
  * unattended, and every Agent SDK session counts (the terminal, its desktop
  * app and VS Code are exempt). The default stays at 30 minutes; this raises
@@ -167,6 +175,15 @@ const CLAUDE_RESUME_INTERRUPTED_TURN_ENV = "CLAUDE_CODE_RESUME_INTERRUPTED_TURN"
  */
 const CLAUDE_BASH_MAX_TIMEOUT_ENV = "BASH_MAX_TIMEOUT_MS";
 const CLAUDE_BASH_MAX_TIMEOUT_MS = String(2 ** 31 - 1);
+
+/**
+ * The default for a background command that names no timeout (Claude Code
+ * 2.1.336 and later; older versions ignore it). Set to the ceiling, so a dev
+ * server or watcher Claude starts in the background runs until it stops or
+ * the session ends, instead of being cut off at 30 minutes. Foreground
+ * commands keep Claude's own default.
+ */
+const CLAUDE_BASH_DEFAULT_BACKGROUND_TIMEOUT_ENV = "BASH_DEFAULT_BACKGROUND_TIMEOUT_MS";
 
 export type ClaudeEnvironmentConfig = ClaudeFolderConfig &
   Partial<Pick<ClaudeSettings, (typeof CLAUDE_SUBAGENT_LIMIT_ENVS)[number][0]>>;
@@ -206,8 +223,16 @@ export const makeClaudeEnvironment = Effect.fn("makeClaudeEnvironment")(function
   if (environment[CLAUDE_RESUME_INTERRUPTED_TURN_ENV] === undefined) {
     environment[CLAUDE_RESUME_INTERRUPTED_TURN_ENV] = "0";
   }
+  if (readEnvVar(environment, CLAUDE_DISABLE_TERMINAL_TITLE_ENV) === undefined) {
+    environment[CLAUDE_DISABLE_TERMINAL_TITLE_ENV] = "1";
+  }
   if (environment[CLAUDE_BASH_MAX_TIMEOUT_ENV] === undefined) {
     environment[CLAUDE_BASH_MAX_TIMEOUT_ENV] = CLAUDE_BASH_MAX_TIMEOUT_MS;
+  }
+  // Never past the ceiling: a ceiling the user set lower holds the default too.
+  if (environment[CLAUDE_BASH_DEFAULT_BACKGROUND_TIMEOUT_ENV] === undefined) {
+    environment[CLAUDE_BASH_DEFAULT_BACKGROUND_TIMEOUT_ENV] =
+      environment[CLAUDE_BASH_MAX_TIMEOUT_ENV];
   }
   for (const [settingKey, envName] of CLAUDE_SUBAGENT_LIMIT_ENVS) {
     const limit = normalizeClaudeSubagentLimit(config[settingKey]);

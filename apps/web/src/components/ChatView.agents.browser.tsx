@@ -12,6 +12,7 @@ import {
   type PreviewAutomationRequest,
   type PreviewAutomationResponse,
   type ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
   type OrchestrationEvent,
   type OrchestrationSecretRequest,
@@ -33,8 +34,10 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { render } from "vitest-browser-react";
 
 import { updateSettings } from "../hooks/useSettings";
+import { useAgentsPanelStore } from "../agentsPanelStore";
 import { useComposerDraftStore } from "../composerDraftStore";
 import { useRoomRecipientStore } from "../rooms";
+import { composerAcceptsImages } from "./chat/composerImageSupport";
 import {
   makeBrowserTab,
   registerPreviewWebview,
@@ -62,7 +65,12 @@ import {
   NOW_ISO,
   wsRequests,
   DEFAULT_VIEWPORT,
+  WIDE_FOOTER_VIEWPORT,
   PHONE_VIEWPORT,
+  CLAUDE_TEST_PROVIDER,
+  waitForComposerEditor,
+  waitForComposerMenuItem,
+  waitForThreadDetailSubscription,
   markThreadDoneInTest,
   isoAt,
   createMockEnvironmentApi,
@@ -3283,5 +3291,441 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
         await mounted.cleanup();
       }
     });
+  });
+
+  it("updates the open @ mention menu when a room agent joins or leaves", async () => {
+    const existingId = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee" as ThreadParticipantId;
+    const joinedId = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff" as ThreadParticipantId;
+    const base = createSnapshotForTargetUser({
+      targetMessageId: "msg-user-mention-live" as MessageId,
+      targetText: "room mention live test",
+    });
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      configureFixture: withCodexModels,
+      snapshot: {
+        ...base,
+        threads: base.threads.map((thread) =>
+          thread.id === THREAD_ID
+            ? {
+                ...thread,
+                participants: [
+                  {
+                    id: existingId,
+                    handle: "Astra",
+                    modelSelection: {
+                      instanceId: ProviderInstanceId.make("codex"),
+                      model: "gpt-6-astra",
+                    },
+                    joinedAt: NOW_ISO,
+                    leftAt: null,
+                  },
+                ],
+              }
+            : thread,
+        ),
+      },
+    });
+    let liveSequence = 0;
+    const sendLive = <T extends OrchestrationEvent["type"]>(
+      type: T,
+      payload: Extract<OrchestrationEvent, { type: T }>["payload"],
+    ) => {
+      liveSequence += 1;
+      rpcHarness.emitStreamValue(ORCHESTRATION_WS_METHODS.subscribeThread, {
+        kind: "event",
+        event: {
+          sequence: fixture.snapshot.snapshotSequence + liveSequence,
+          eventId: EventId.make(`evt-mention-live-${liveSequence}`),
+          aggregateKind: "thread",
+          aggregateId: THREAD_ID,
+          occurredAt: NOW_ISO,
+          commandId: null,
+          causationEventId: null,
+          correlationId: null,
+          metadata: {},
+          type,
+          payload,
+        },
+      });
+    };
+
+    try {
+      await waitForThreadDetailSubscription(THREAD_ID);
+      await waitForComposerEditor();
+      await page.getByTestId("composer-editor").fill("@");
+      await waitForComposerMenuItem(`agent:${existingId}`);
+
+      sendLive("thread.participant-added", {
+        threadId: THREAD_ID,
+        participant: {
+          id: joinedId,
+          handle: "Sol",
+          modelSelection: {
+            instanceId: ProviderInstanceId.make("codex"),
+            model: "gpt-5.6-sol",
+          },
+          joinedAt: NOW_ISO,
+          leftAt: null,
+        },
+        updatedAt: NOW_ISO,
+      });
+      await waitForComposerMenuItem(`agent:${joinedId}`);
+
+      sendLive("thread.participant-removed", {
+        threadId: THREAD_ID,
+        participantId: existingId,
+        updatedAt: NOW_ISO,
+      });
+      await vi.waitFor(
+        () => {
+          expect(
+            document.querySelector(`[data-composer-item-id="agent:${existingId}"]`),
+          ).toBeNull();
+          expect(
+            document.querySelector(`[data-composer-item-id="agent:${joinedId}"]`),
+          ).not.toBeNull();
+        },
+        { timeout: 8_000, interval: 16 },
+      );
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("uses the addressed room agent's capabilities for Build/Plan, image support, and ultracode", async () => {
+    const claudeId = "cccccccc-dddd-4eee-8fff-111111111111" as ThreadParticipantId;
+    const base = createSnapshotForTargetUser({
+      targetMessageId: "msg-user-room-caps" as MessageId,
+      targetText: "room capabilities test",
+    });
+    const mounted = await mountChatView({
+      viewport: WIDE_FOOTER_VIEWPORT,
+      configureFixture: (nextFixture) => {
+        nextFixture.serverConfig = {
+          ...nextFixture.serverConfig,
+          providers: [
+            {
+              ...nextFixture.serverConfig.providers[0]!,
+              showInteractionModeToggle: true,
+              models: [
+                {
+                  slug: "gpt-5-codex",
+                  name: "gpt-5-codex",
+                  isCustom: false,
+                  capabilities: createModelCapabilities({
+                    optionDescriptors: [],
+                    inputModalities: ["text", "image"],
+                  }),
+                },
+              ],
+            },
+            {
+              ...CLAUDE_TEST_PROVIDER,
+              driver: ProviderDriverKind.make("claudeAgent"),
+              showInteractionModeToggle: false,
+              models: [
+                {
+                  slug: "claude-opus-5-5",
+                  name: "Opus 5.5",
+                  isCustom: false,
+                  capabilities: createModelCapabilities({
+                    optionDescriptors: [],
+                    inputModalities: ["text"],
+                  }),
+                },
+              ],
+            },
+          ],
+        };
+      },
+      snapshot: {
+        ...base,
+        threads: base.threads.map((thread) =>
+          thread.id === THREAD_ID
+            ? {
+                ...thread,
+                participants: [
+                  {
+                    id: claudeId,
+                    handle: "Opus",
+                    modelSelection: {
+                      instanceId: ProviderInstanceId.make("claudeAgent"),
+                      model: "claude-opus-5-5",
+                    },
+                    joinedAt: NOW_ISO,
+                    leftAt: null,
+                  },
+                ],
+              }
+            : thread,
+        ),
+      },
+    });
+    const chosenBefore = useRoomRecipientStore.getState().chosen;
+
+    try {
+      useRoomRecipientStore.getState().choose(THREAD_REF, null);
+      const footer = await waitForElement(
+        findVisibleComposerFooter,
+        "Unable to find composer footer.",
+      );
+      await waitForComposerEditor();
+      await page.getByTestId("composer-editor").fill("run ultracode on this");
+
+      // Addressing the primary Codex agent: Build/Plan shown, images supported, no Claude ultracode highlight.
+      await vi.waitFor(
+        () => {
+          expect(footer.querySelector("[data-chat-composer-mode]")).not.toBeNull();
+          expect(composerAcceptsImages(THREAD_KEY)).toBe(true);
+          expect(document.querySelector("[data-composer-workflow-keyword]")).toBeNull();
+        },
+        { timeout: 8_000, interval: 16 },
+      );
+
+      // Addressing the added Claude agent: Build/Plan hidden, images disabled, ultracode highlighted.
+      useRoomRecipientStore.getState().choose(THREAD_REF, claudeId);
+      await vi.waitFor(
+        () => {
+          expect(footer.querySelector("[data-chat-composer-mode]")).toBeNull();
+          expect(composerAcceptsImages(THREAD_KEY)).toBe(false);
+          expect(
+            document.querySelector('[data-composer-workflow-keyword="workflow"]'),
+          ).not.toBeNull();
+        },
+        { timeout: 8_000, interval: 16 },
+      );
+    } finally {
+      useRoomRecipientStore.setState({ chosen: chosenBefore });
+      await mounted.cleanup();
+    }
+  });
+
+  it("does not starve background-run detection while streaming deltas arrive faster than 250ms", async () => {
+    const turnId = "turn-streaming-bg-detect" as TurnId;
+    const assistantId = MessageId.make("msg-assistant-streaming-bg");
+    const base = createSnapshotForTargetUser({
+      targetMessageId: "msg-user-streaming-bg" as MessageId,
+      targetText: "start the dev server",
+    });
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      resolveRpc: (body) =>
+        body._tag === WS_METHODS.serverResolveBackgroundRuns
+          ? Effect.succeed({
+              runs: [
+                {
+                  id: "detected:4173",
+                  pid: 4242,
+                  port: 4173,
+                  elapsed: "00:05",
+                  canStop: true,
+                  command: "vite --port 4173",
+                  detail: "localhost:4173",
+                  statusLabel: "Running",
+                  urls: ["http://127.0.0.1:4173"],
+                },
+              ],
+            })
+          : undefined,
+      snapshot: {
+        ...base,
+        threads: base.threads.map((thread) =>
+          thread.id === THREAD_ID
+            ? {
+                ...thread,
+                messages: [
+                  ...thread.messages,
+                  {
+                    id: assistantId,
+                    role: "assistant" as const,
+                    text: "Dev server listening on http://127.0.0.1:4173\n",
+                    turnId,
+                    streaming: true,
+                    createdAt: isoAt(120),
+                    updatedAt: isoAt(120),
+                  },
+                ],
+                latestTurn: {
+                  turnId,
+                  state: "running" as const,
+                  requestedAt: isoAt(119),
+                  startedAt: isoAt(120),
+                  completedAt: null,
+                  assistantMessageId: assistantId,
+                },
+              }
+            : thread,
+        ),
+      },
+    });
+    let liveSequence = 0;
+    const sendLiveDelta = (delta: string) => {
+      liveSequence += 1;
+      rpcHarness.emitStreamValue(ORCHESTRATION_WS_METHODS.subscribeThread, {
+        kind: "event",
+        event: {
+          sequence: fixture.snapshot.snapshotSequence + liveSequence,
+          eventId: EventId.make(`evt-bg-stream-${liveSequence}`),
+          aggregateKind: "thread",
+          aggregateId: THREAD_ID,
+          occurredAt: isoAt(120 + liveSequence),
+          commandId: null,
+          causationEventId: null,
+          correlationId: null,
+          metadata: {},
+          type: "thread.message-sent",
+          payload: {
+            threadId: THREAD_ID,
+            messageId: assistantId,
+            role: "assistant",
+            text: delta,
+            turnId,
+            streaming: true,
+            createdAt: isoAt(120),
+            updatedAt: isoAt(120 + liveSequence),
+          },
+        },
+      });
+    };
+
+    try {
+      await waitForElement(
+        () => document.querySelector<HTMLElement>(`[data-message-id="${assistantId}"]`),
+        "Unable to find streaming assistant message.",
+      );
+      // Emit streaming deltas every 75ms for 600ms (faster than the 250ms initial delay).
+      for (let tick = 1; tick <= 8; tick += 1) {
+        await new Promise((resolve) => window.setTimeout(resolve, 75));
+        sendLiveDelta(`Streaming progress chunk ${tick}.\n`);
+      }
+
+      const resolveCalls = wsRequests.filter(
+        (request) => request._tag === WS_METHODS.serverResolveBackgroundRuns,
+      );
+      expect(resolveCalls.length).toBeGreaterThanOrEqual(1);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("does not republish AgentsPanelSource on streaming text deltas in a room", async () => {
+    const turnId = "turn-quiet-agents-panel" as TurnId;
+    const assistantId = MessageId.make("msg-assistant-quiet-agents-panel");
+    const astraId = "dddddddd-eeee-4fff-8111-222222222222" as ThreadParticipantId;
+    const base = createSnapshotForTargetUser({
+      targetMessageId: "msg-user-quiet-agents-panel" as MessageId,
+      targetText: "stream without waking route",
+    });
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      configureFixture: withCodexModels,
+      snapshot: {
+        ...base,
+        threads: base.threads.map((thread) =>
+          thread.id === THREAD_ID
+            ? {
+                ...thread,
+                participants: [
+                  {
+                    id: astraId,
+                    handle: "Astra",
+                    modelSelection: {
+                      instanceId: ProviderInstanceId.make("codex"),
+                      model: "gpt-6-astra",
+                    },
+                    joinedAt: NOW_ISO,
+                    leftAt: null,
+                  },
+                ],
+                messages: [
+                  ...thread.messages,
+                  {
+                    id: assistantId,
+                    role: "assistant" as const,
+                    text: "Starting reply.\n",
+                    turnId,
+                    streaming: true,
+                    createdAt: isoAt(120),
+                    updatedAt: isoAt(120),
+                  },
+                ],
+                latestTurn: {
+                  turnId,
+                  state: "running" as const,
+                  requestedAt: isoAt(119),
+                  startedAt: isoAt(120),
+                  completedAt: null,
+                  assistantMessageId: assistantId,
+                },
+              }
+            : thread,
+        ),
+      },
+    });
+
+    try {
+      await waitForThreadDetailSubscription(THREAD_ID);
+      await waitForElement(
+        () => document.querySelector<HTMLElement>(`[data-message-id="${assistantId}"]`),
+        "Unable to find streaming assistant message.",
+      );
+      await vi.waitFor(
+        () => expect(useAgentsPanelStore.getState().source?.threadId).toBe(THREAD_ID),
+        { timeout: 8_000, interval: 16 },
+      );
+
+      let sourceUpdates = 0;
+      const unsubscribe = useAgentsPanelStore.subscribe((state, prev) => {
+        if (state.source !== prev.source) {
+          sourceUpdates += 1;
+        }
+      });
+
+      try {
+        for (let tick = 1; tick <= 10; tick += 1) {
+          rpcHarness.emitStreamValue(ORCHESTRATION_WS_METHODS.subscribeThread, {
+            kind: "event",
+            event: {
+              sequence: fixture.snapshot.snapshotSequence + tick,
+              eventId: EventId.make(`evt-quiet-stream-${tick}`),
+              aggregateKind: "thread",
+              aggregateId: THREAD_ID,
+              occurredAt: isoAt(120 + tick),
+              commandId: null,
+              causationEventId: null,
+              correlationId: null,
+              metadata: {},
+              type: "thread.message-sent",
+              payload: {
+                threadId: THREAD_ID,
+                messageId: assistantId,
+                role: "assistant",
+                text: `Streaming delta ${tick}.\n`,
+                turnId,
+                streaming: true,
+                createdAt: isoAt(120),
+                updatedAt: isoAt(120 + tick),
+              },
+            },
+          });
+          await new Promise((resolve) => window.setTimeout(resolve, 25));
+        }
+        await vi.waitFor(
+          () => {
+            expect(
+              document.querySelector(`[data-message-id="${assistantId}"]`)?.textContent,
+            ).toContain("Streaming delta 10.");
+          },
+          { timeout: 8_000, interval: 16 },
+        );
+      } finally {
+        unsubscribe();
+      }
+
+      expect(sourceUpdates).toBe(0);
+    } finally {
+      await mounted.cleanup();
+    }
   });
 });

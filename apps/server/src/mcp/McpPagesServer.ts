@@ -198,17 +198,24 @@ const registerPageTools = Effect.fn("McpPagesServer.registerPageTools")(function
               return textResult(outcome.detail, true, { ...outcome });
             }
             const { png, ...facts } = outcome.preview;
+            const errorCount = facts.consoleMessages.filter(
+              (entry) => entry.level === "error",
+            ).length;
+            const errorNote =
+              errorCount > 0
+                ? `\nWarning: ${errorCount} console error${errorCount === 1 ? "" : "s"} occurred while rendering; fix before calling show_page.`
+                : "";
             const console =
               facts.consoleMessages.length === 0
                 ? "No console output."
                 : facts.consoleMessages.map((entry) => `[${entry.level}] ${entry.text}`).join("\n");
             return new McpSchema.CallToolResult({
               isError: false,
-              structuredContent: { ...facts },
+              structuredContent: { ...facts, previewId: outcome.previewId },
               content: [
                 {
                   type: "text",
-                  text: `Preview at ${facts.width}px wide: the page needs ${facts.contentHeight}px of height (screenshot shows the top ${facts.capturedHeight}px).\n${console}`,
+                  text: `Preview at ${facts.width}px wide: the page needs ${facts.contentHeight}px of height (screenshot shows the top ${facts.capturedHeight}px). previewId: ${outcome.previewId} (pass as previewId to show_page to publish these exact bytes).${errorNote}\n${console}`,
                 },
                 {
                   type: "image",

@@ -908,10 +908,12 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             client.model.list({ location: { directory } }, { signal }),
           ).pipe(
             Effect.map((result) =>
-              (result.data ?? []).map((model): ModelInfo => ({
-                ref: { providerID: model.providerID, id: model.id },
-                contextLimit: model.limit?.input ?? model.limit?.context,
-              })),
+              (result.data ?? [])
+                .filter((model) => model.type === undefined || model.type === "chat")
+                .map((model): ModelInfo => ({
+                  ref: { providerID: model.providerID, id: model.id },
+                  contextLimit: model.limit?.input ?? model.limit?.context,
+                })),
             ),
           ),
         );
@@ -2587,6 +2589,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
     const MAX_PENDING_UNMATCHED_EVENTS = 512;
     const resyncsInFlightByGeneration = new Map<number, number>();
     const pendingUnmatchedByGeneration = new Map<number, Array<OpenCodeEvent>>();
+    const goneGenerations = new Set<number>();
 
     const dispatchRoutedEvent = (
       generation: number,
@@ -3000,6 +3003,11 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             return;
           case "ServerGone": {
             const failure = signal.unexpected ? signal.detail : undefined;
+            goneGenerations.add(signal.generation);
+            if (goneGenerations.size > 64) {
+              const oldest = goneGenerations.values().next().value;
+              if (oldest !== undefined) goneGenerations.delete(oldest);
+            }
             resyncsInFlightByGeneration.delete(signal.generation);
             pendingUnmatchedByGeneration.delete(signal.generation);
             // Cancel any in-flight reconnect HTTP work immediately, then queue
@@ -3092,6 +3100,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
                 invalidateDirectoryOrAll(agentCache, event.location?.directory);
                 return;
               case "model.updated":
+              case "models-dev.refreshed":
                 invalidateDirectoryOrAll(modelCache, event.location?.directory);
                 yield* notifyCatalogChanged();
                 return;
@@ -3117,6 +3126,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
               case "skill.updated":
                 yield* notifyCatalogChanged();
                 return;
+              case "plugin.updated":
               case "config.updated": {
                 const directory = event.location?.directory;
                 mcpCacheVersion += 1;
@@ -3525,9 +3535,6 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
                       cause: error,
                     }),
                 ),
-                Effect.tap((server) =>
-                  server.streamReady.pipe(Effect.timeout(Duration.seconds(15)), Effect.ignore),
-                ),
               ),
               // The page tools, with their image folder (OpenCode refuses side runtimes).
               agentPageAssetsDir:
@@ -3850,17 +3857,41 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
               ).pipe(Effect.mapError(toRequestError("session.switchModel")));
             }
           });
-          // Fetch subagent children in parallel with post-create setup instead
-          // of sequentially after `Effect.all`.
-          const [, , contextLimit, , loadedCommands, resumedChildren] = yield* Effect.all(
+          // Wait for the server's event stream in parallel with post-create
+          // setup so SSE subscription does not delay `session.create`, while
+          // aborting immediately if the server exits before ready. Display-only
+          // metadata (`contextLimitFor` and `publishSessionCommands`) runs in
+          // the background so cold-directory HTTP catalogs never block the
+          // first turn; `/command` dispatch awaits `loadCommands` on demand.
+          const waitForStreamReady = Effect.raceFirst(
+            active.streamReady.pipe(
+              Effect.timeout(Duration.seconds(15)),
+              Effect.ignore,
+              Effect.as("ready" as const),
+            ),
+            active.server.exited.pipe(Effect.as("exited" as const)),
+          ).pipe(
+            Effect.flatMap((outcome) =>
+              outcome === "exited" || goneGenerations.has(active.generation)
+                ? Effect.fail(
+                    new ProviderAdapterProcessError({
+                      provider: PROVIDER,
+                      threadId: input.threadId,
+                      detail: "OpenCode server exited before the session finished starting.",
+                    }),
+                  )
+                : Effect.void,
+            ),
+          );
+          const [, , , , resumedChildren] = yield* Effect.all(
             [
+              waitForStreamReady,
               !active.server.external && credential !== undefined
                 ? registerToolServers(ctx, credential).pipe(
                     Effect.mapError(toRequestError("mcp.add")),
                   )
                 : Effect.void,
               sessionSetup,
-              contextLimitFor(ctx, ctx.model),
               runOpenCode("instructions.put", (signal) =>
                 client.experimental.session.instructions.entry.put(
                   {
@@ -3871,9 +3902,6 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
                   { signal },
                 ),
               ).pipe(Effect.mapError(toRequestError("instructions.put"))),
-              options.onSessionCommands
-                ? loadCommands(client, directory, active.generation)
-                : Effect.succeed(undefined),
               resumed
                 ? runOpenCode("session.list", (signal) =>
                     client.session.list({ parentID: rootSessionId!, limit: 100 }, { signal }),
@@ -3885,7 +3913,35 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             ],
             { concurrency: "unbounded" },
           );
-          ctx.contextLimit = contextLimit;
+          if (goneGenerations.has(active.generation)) {
+            return yield* new ProviderAdapterProcessError({
+              provider: PROVIDER,
+              threadId: input.threadId,
+              detail: "OpenCode server exited before the session finished starting.",
+            });
+          }
+          const initialModel = ctx.model;
+          const cachedLimit = cachedContextLimit(directory, active.generation, initialModel);
+          if (cachedLimit.hit) {
+            ctx.contextLimit = cachedLimit.value;
+          } else if (initialModel !== undefined) {
+            yield* contextLimitFor(ctx, initialModel).pipe(
+              Effect.tap((limit) =>
+                Effect.sync(() => {
+                  if (
+                    !ctx.stopped &&
+                    ctx.model?.providerID === initialModel.providerID &&
+                    ctx.model?.id === initialModel.id &&
+                    ctx.model?.variant === initialModel.variant
+                  ) {
+                    ctx.contextLimit = limit;
+                  }
+                }),
+              ),
+              Effect.ignore,
+              Effect.forkIn(scope),
+            );
+          }
           if (ctx.model && !ctx.session.model) {
             ctx.session = { ...ctx.session, model: openCodeModelSlug(ctx.model) };
           }
@@ -3910,14 +3966,8 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
           sessions.set(input.threadId, ctx);
           ranHere.add(input.threadId);
           owners.set(rootSessionId, ctx);
-          if (
-            options.onSessionCommands &&
-            loadedCommands !== undefined &&
-            loadedCommands.version === commandCacheVersion
-          ) {
-            yield* options
-              .onSessionCommands(input.threadId, loadedCommands.commands)
-              .pipe(Effect.ignore);
+          if (options.onSessionCommands) {
+            yield* publishSessionCommands(ctx).pipe(Effect.forkIn(scope));
           }
           yield* Queue.take(ctx.eventQueue).pipe(
             Effect.flatMap((item) => processSessionItem(ctx, item)),
@@ -5448,6 +5498,18 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
         );
       }).pipe(Effect.ignoreCause({ log: false }));
 
+    const releaseCwdCache: NonNullable<OpenCodeAdapterShape["releaseCwdCache"]> = (cwd) =>
+      Effect.gen(function* () {
+        const trimmed = cwd.trim();
+        if (!trimmed) return;
+        const real = yield* fileSystem.realPath(trimmed).pipe(Effect.orElseSucceed(() => trimmed));
+        for (const dir of real === trimmed ? [real] : [real, trimmed]) {
+          agentCache.delete(dir);
+          modelCache.delete(dir);
+          commandCache.delete(dir);
+        }
+      }).pipe(Effect.ignoreCause({ log: false }));
+
     return {
       provider: PROVIDER,
       capabilities: {
@@ -5461,6 +5523,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
       },
       startSession,
       warmUpStandby,
+      releaseCwdCache,
       defersContextAttachments: true,
       sendTurn,
       steerTurn,

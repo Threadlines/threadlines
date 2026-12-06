@@ -15,6 +15,8 @@ import { placeById, type PlaceId } from "@threadlines/shared/appPlaces";
 import { agentInvitesMode } from "@threadlines/shared/serverSettings";
 import * as Equal from "effect/Equal";
 
+import { isRetiredProviderDriver } from "../../retiredProviders";
+
 export const ARCHIVED_THREAD_DELETE_AGE_OPTIONS = [30, 90, 180, 365] as const;
 export type ArchivedThreadDeleteAgeDays = (typeof ARCHIVED_THREAD_DELETE_AGE_OPTIONS)[number];
 
@@ -251,6 +253,27 @@ export function deriveProviderSettingsRows(input: {
     }
   }
 
+  return rows;
+}
+
+/**
+ * Explicit `providerInstances` entries belonging to retired drivers (such as
+ * legacy Grok CLI accounts or explicit `providerInstances.grok` overrides).
+ * Never synthesizes rows from `settings.providers.grok`.
+ */
+export function deriveRetiredProviderSettingsRows(
+  settings: ProviderSettingsState,
+): ReadonlyArray<ProviderSettingsRow> {
+  const rows: ProviderSettingsRow[] = [];
+  for (const [rawId, instance] of Object.entries(settings.providerInstances ?? {})) {
+    if (!isRetiredProviderDriver(instance.driver)) continue;
+    rows.push({
+      instanceId: rawId as ProviderInstanceId,
+      instance,
+      driver: instance.driver,
+      isDefault: false,
+    });
+  }
   return rows;
 }
 

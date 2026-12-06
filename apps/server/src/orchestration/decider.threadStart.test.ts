@@ -269,4 +269,71 @@ describe("decider thread.start", () => {
       }),
     ).toBe("This thread already started.");
   });
+
+  it("preserves the outgoing retired Grok instance in starting session when session is null so handoff carries recap", async () => {
+    const grokInstance = ProviderInstanceId.make("grok");
+    const grokBuildInstance = ProviderInstanceId.make("cursor");
+    const created = await run(emptyModel, {
+      ...createThread,
+      type: "thread.create",
+      commandId: CommandId.make("create-grok-thread"),
+      threadId: THREAD,
+      modelSelection: { instanceId: grokInstance, model: "grok-4" },
+      branch: null,
+      worktreePath: null,
+    });
+    const historicalThread = created.model.threads.find((entry) => entry.id === THREAD)!;
+    const historicalModel: OrchestrationReadModel = {
+      ...created.model,
+      threads: created.model.threads.map((entry) =>
+        entry.id === THREAD
+          ? {
+              ...historicalThread,
+              session: null,
+              messages: [
+                {
+                  id: MessageId.make("old-user"),
+                  role: "user",
+                  text: "Old Grok question",
+                  turnId: null,
+                  streaming: false,
+                  createdAt: at(2),
+                  updatedAt: at(2),
+                },
+                {
+                  id: MessageId.make("old-assistant"),
+                  role: "assistant",
+                  text: "Old Grok answer",
+                  turnId: null,
+                  streaming: false,
+                  createdAt: at(3),
+                  updatedAt: at(3),
+                },
+              ],
+            }
+          : entry,
+      ),
+    };
+
+    const handedOff = await run(
+      historicalModel,
+      firstTurn({
+        commandId: CommandId.make("handoff-to-grok-build"),
+        modelSelection: { instanceId: grokBuildInstance, model: "auto" },
+      }),
+    );
+
+    const sessionSetEvent = handedOff.events.find(
+      (event) => event.type === "thread.session-set",
+    ) as Extract<OrchestrationEvent, { type: "thread.session-set" }> | undefined;
+    expect(sessionSetEvent).toBeDefined();
+    expect(sessionSetEvent?.payload.session.providerInstanceId).toBe(grokInstance);
+    const turnStartEvent = handedOff.events.find(
+      (event) => event.type === "thread.turn-start-requested",
+    ) as Extract<OrchestrationEvent, { type: "thread.turn-start-requested" }> | undefined;
+    expect(turnStartEvent?.payload.modelSelection).toEqual({
+      instanceId: grokBuildInstance,
+      model: "auto",
+    });
+  });
 });

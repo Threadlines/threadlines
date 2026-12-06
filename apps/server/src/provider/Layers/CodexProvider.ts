@@ -684,7 +684,7 @@ function appendCustomCodexModels(
   return customEntries.length === 0 ? models : [...models, ...customEntries];
 }
 
-function parseCodexSkillsListResponse(
+export function parseCodexSkillsListResponse(
   response: CodexSchema.V2SkillsListResponse,
   cwd: string,
 ): ReadonlyArray<ServerProviderSkill> {
@@ -961,9 +961,11 @@ const readCodexGatewayConfig = (
 
 /**
  * The model list with the model Codex's config names, as the default. On a
- * gateway Codex still lists OpenAI's models and marks one of them default,
- * which the gateway may not serve; the config's model is the one known to
- * work there. Added when the list lacks it, shown when the list hides it,
+ * gateway Codex lists the gateway's own catalog when the gateway serves one at
+ * `/models` (Codex 0.174 and later), and otherwise OpenAI's models, marking
+ * one of them default though the gateway may not serve it. Either way the
+ * config's model is the one known to work there. Added when the list lacks
+ * it, shown when the list hides it,
  * and no longer a custom model when the user had added it by hand.
  */
 export function withCodexConfigModel(

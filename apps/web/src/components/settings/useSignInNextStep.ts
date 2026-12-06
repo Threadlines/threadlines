@@ -5,30 +5,21 @@ import {
   antigravityNextStep,
   readAntigravitySignInSetup,
 } from "@threadlines/shared/antigravitySignIn";
-import {
-  ANTIGRAVITY_DRIVER_KIND,
-  GROK_DRIVER_KIND,
-} from "@threadlines/shared/providerAuthCommands";
+import { ANTIGRAVITY_DRIVER_KIND } from "@threadlines/shared/providerAuthCommands";
 import { useMemo } from "react";
 
 import { useSettings } from "../../hooks/useSettings";
 import { useServerProviders } from "../../rpc/serverState";
-import {
-  grokAuthMethodInfo,
-  grokNextStep,
-  type GrokNextStep,
-  readGrokSignInSetup,
-} from "./grokSignIn.logic";
 import { deriveMaintainedProviderRows } from "./providerEnablement";
 
 /**
  * The next sign-in step of an agent whose sign-in follows a method picked on
- * its Account tab (Antigravity, Grok): run its sign-in or check (`run`), or
+ * its Account tab (Antigravity): run its sign-in or check (`run`), or
  * open the Account tab when only a field there can fix it (`settings`).
  * `hint` says what that field wants, where there is room to say it.
  */
 export interface SignInNextStep {
-  readonly kind: (AntigravityNextStep | GrokNextStep)["kind"];
+  readonly kind: AntigravityNextStep["kind"];
   readonly label: string;
   readonly hint?: string | undefined;
 }
@@ -51,15 +42,13 @@ export function signInNextStep(input: {
         setup: readAntigravitySignInSetup(input.instance),
         ...(input.snapshot ? { snapshot: input.snapshot } : {}),
       });
-    case GROK_DRIVER_KIND:
-      return grokNextStep(readGrokSignInSetup(input.instance));
     default:
       return null;
   }
 }
 
 /**
- * The method's name when it isn't the agent's default ("xAI API key"), for
+ * The method's name when it isn't the agent's default ("Gemini API key"), for
  * rows that say what an agent needs. `null`: the driver's own `needs`.
  */
 export function signInMethodNeeds(
@@ -72,10 +61,6 @@ export function signInMethodNeeds(
       return setup.method === "oauth-personal"
         ? null
         : antigravityAuthMethodInfo(setup.method).name;
-    }
-    case GROK_DRIVER_KIND: {
-      const setup = readGrokSignInSetup(instance);
-      return setup.method === "subscription" ? null : grokAuthMethodInfo(setup.method).name;
     }
     default:
       return null;

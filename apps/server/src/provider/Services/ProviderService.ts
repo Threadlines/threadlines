@@ -120,11 +120,27 @@ export interface ProviderServiceShape {
   /**
    * Best-effort zero-session-artifact standby pre-warming (process/server
    * initialization or metadata prefetch before `session/new` / `thread/start`)
-   * for brand-new drafts or drivers without fresh `earlySessionStart`.
+   * for brand-new drafts, composer focus, project defaults, or drivers without
+   * fresh `earlySessionStart`.
    */
   readonly warmUpStandby?: (
     threadId: ThreadId,
-    input: ProviderSessionStartInput & { readonly providerInstanceId: ProviderInstanceId },
+    input: ProviderSessionStartInput & {
+      readonly providerInstanceId: ProviderInstanceId;
+      readonly poolOnly?: boolean;
+      /** Project root to check against checkout-level speculative warm-up blocks. */
+      readonly projectCwd?: string;
+    },
+  ) => Effect.Effect<void>;
+
+  /**
+   * Evicts standby runtimes (and optionally releases per-directory caches and
+   * watchers) bound to `cwd`. Used when retiring a standby worktree or handing
+   * it off to a different draft thread.
+   */
+  readonly discardStandbysForCwd?: (
+    cwd: string,
+    options?: { readonly keepThreadId?: ThreadId },
   ) => Effect.Effect<void>;
 
   /**
@@ -365,6 +381,24 @@ export interface ProviderServiceShape {
   readonly stopSession: (
     input: ProviderStopSessionInput,
   ) => Effect.Effect<void, ProviderServiceError>;
+
+  /**
+   * Stop a provider session only if it is still idle and matches the evaluated
+   * runtime generation under the session's lifecycle gate. Returns false when
+   * new work, a replacement runtime, or protected background work won the race.
+   */
+  readonly stopIdleSession?: (input: {
+    readonly threadId: ThreadId;
+    readonly expectedCreatedAt?: string;
+    readonly expectedUpdatedAt?: string;
+    readonly expectNoLiveSession?: boolean;
+    readonly maxUpdatedAt?: string;
+    readonly allowPendingBackgroundTasks?: boolean;
+    readonly requireLiveSession?: boolean;
+    readonly requireResumable?: boolean;
+    readonly beforeStop?: () => Effect.Effect<void>;
+    readonly afterStop?: () => Effect.Effect<void>;
+  }) => Effect.Effect<boolean, ProviderServiceError>;
 
   /**
    * List active provider sessions.

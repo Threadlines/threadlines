@@ -5,6 +5,7 @@ import KitHeading from "../../components/kit/KitHeading.astro";
 import Icon from "../../components/Icon.astro";
 import ThreadlinesGlyph from "../../components/ThreadlinesGlyph.astro";
 import Layout from "../../layouts/Layout.astro";
+import { agentPath, AGENTS, type AgentSlug } from "../../lib/agents";
 import {
   comparisonPath,
   COMPARISONS,
@@ -29,6 +30,15 @@ interface Props {
 const { comparison } = Astro.props;
 const canonicalPath = comparisonPath(comparison);
 const others = COMPARISONS.filter((other) => other.slug !== comparison.slug);
+const RELATED_AGENT_SLUGS: Partial<Record<string, readonly AgentSlug[]>> = {
+  conductor: ["claude-code", "codex", "opencode", "grok"],
+  jules: ["antigravity", "claude-code", "codex"],
+  "codex-app": ["codex", "claude-code"],
+  "claude-code-desktop": ["claude-code", "codex"],
+};
+const relatedAgents = (RELATED_AGENT_SLUGS[comparison.slug] ?? [])
+  .map((slug) => AGENTS.find((agent) => agent.slug === slug))
+  .filter((agent) => agent !== undefined);
 const checkedOn = new Intl.DateTimeFormat("en-US", {
   month: "long",
   day: "numeric",
@@ -296,11 +306,26 @@ const structuredData = [
         and we'll fix it.
       </p>
       <p class="k-small">
-        See every <a href="/agents">agent Threadlines runs</a>
         {
-          others.map((other) => (
+          relatedAgents.length > 0 && (
             <>
-              {", or "}
+              See how Threadlines runs{" "}
+              {relatedAgents.map((agent, index) => (
+                <>
+                  {index > 0 && (index === relatedAgents.length - 1 ? " and " : ", ")}
+                  <a href={agentPath(agent)}>{agent.name}</a>
+                </>
+              ))}
+              {", or browse "}
+            </>
+          )
+        }
+        {relatedAgents.length === 0 ? "See " : ""}every{" "}
+        <a href="/agents">agent Threadlines runs</a>. Also compare{" "}
+        {
+          others.map((other, index) => (
+            <>
+              {index > 0 && (index === others.length - 1 ? " or " : ", ")}
               <a href={comparisonPath(other)}>Threadlines vs {other.name}</a>
             </>
           ))

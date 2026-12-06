@@ -119,12 +119,19 @@ export function seenThroughOf(
 ): OrchestrationThread["messages"][number]["id"] | undefined {
   const moved = thread.messages.filter((message) => movedIds.has(message.id));
   const cursor = thread.roomContext?.[roomAgentKey(participantId)];
-  const seen =
-    cursor !== undefined
-      ? moved.findLast((message) => (message.eventSequence ?? 0) <= cursor.throughSequence)
-      : moved.findLast(
-          (message) =>
-            message.role === "assistant" && (message.participantId ?? null) === participantId,
-        );
+  if (cursor === undefined) {
+    return moved.findLast(
+      (message) =>
+        message.role === "assistant" && (message.participantId ?? null) === participantId,
+    )?.id;
+  }
+  const unseenIds = new Set<string>([
+    ...(cursor.partialMessageIds ?? []),
+    ...(cursor.pendingMessageIds ?? []),
+  ]);
+  const firstUnseenIndex = moved.findIndex(
+    (message) => (message.eventSequence ?? 0) > cursor.throughSequence || unseenIds.has(message.id),
+  );
+  const seen = firstUnseenIndex === -1 ? moved.at(-1) : moved[firstUnseenIndex - 1];
   return seen?.id;
 }

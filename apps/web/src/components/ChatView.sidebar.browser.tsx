@@ -1778,6 +1778,33 @@ describe("ChatView (full app): sidebar", () => {
       await expect
         .element(page.getByTestId(`done-started-by-${childThreadId}`))
         .toHaveAccessibleName("Started by Review the release");
+
+      // Opening it from Wrapped leaves it there: it had left the family
+      // before it was opened, so it is not pulled back under the parent.
+      await page.getByTestId(`done-row-${childThreadId}`).click();
+      await vi.waitFor(
+        () =>
+          expect(mounted.router.state.location.pathname.endsWith(`/${childThreadId}`)).toBe(true),
+        { timeout: 4_000, interval: 16 },
+      );
+      await expect.element(page.getByTestId(`done-row-${childThreadId}`)).toBeInTheDocument();
+      await expect.element(page.getByTestId(`child-row-${childThreadId}`)).not.toBeInTheDocument();
+      await expect
+        .element(page.getByTestId(`thread-family-${parentThreadId}`))
+        .not.toBeInTheDocument();
+
+      // Reopened while open, it rejoins the family, and wrapping it again
+      // while still reading it leaves it there.
+      await page.getByTestId(`done-row-${childThreadId}`).hover();
+      await page.getByTestId(`done-reopen-${childThreadId}`).click();
+      await expect.element(page.getByTestId(`child-row-${childThreadId}`)).toBeInTheDocument();
+      markThreadDoneInTest(
+        scopedThreadKey(scopeThreadRef(LOCAL_ENVIRONMENT_ID, childThreadId)),
+        new Date().toISOString(),
+      );
+      await expect.element(page.getByTestId(`child-reopen-${childThreadId}`)).toBeInTheDocument();
+      await expect.element(page.getByTestId(`child-row-${childThreadId}`)).toBeInTheDocument();
+      await expect.element(page.getByTestId(`done-row-${childThreadId}`)).not.toBeInTheDocument();
     } finally {
       await mounted.cleanup();
     }

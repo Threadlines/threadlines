@@ -145,6 +145,11 @@ export interface AcpSessionRuntimeOptions {
    * contain this id the call is skipped rather than failed.
    */
   readonly authMethodId?: string;
+  /**
+   * Skip upfront `authenticate` after `initialize` and call it once on demand
+   * if a session request returns `auth_required` (`-32000`), then retry.
+   */
+  readonly lazyAuthenticate?: boolean;
   /** Limit for that `authenticate`; past it the start fails as `auth_required`. */
   readonly authenticateTimeoutMs?: number;
   /**
@@ -272,6 +277,20 @@ export interface AcpSessionRuntimeStartResult {
   readonly resumeFailure?: string;
 }
 
+export interface AcpSessionRuntimeStartOverrides {
+  readonly cwd?: string;
+  readonly mcpServers?: ReadonlyArray<EffectAcpSchema.McpServer>;
+  readonly resolveSessionSetup?: AcpSessionRuntimeOptions["resolveSessionSetup"];
+  readonly resumeSessionId?: string;
+  readonly resumePolicy?: "fallback" | "required";
+  readonly forkSession?: AcpSessionRuntimeOptions["forkSession"];
+  readonly standardForkSession?: AcpSessionRuntimeOptions["standardForkSession"];
+  readonly onInitialized?: AcpSessionRuntimeOptions["onInitialized"];
+  readonly requestLogger?: AcpSessionRuntimeOptions["requestLogger"];
+  readonly protocolLogging?: AcpSessionRuntimeOptions["protocolLogging"];
+  readonly reportRevisedToolCalls?: AcpSessionRuntimeOptions["reportRevisedToolCalls"];
+}
+
 export interface AcpSessionRuntimeShape {
   /**
    * The agent's process, for proof it is gone after a stop
@@ -311,7 +330,9 @@ export interface AcpSessionRuntimeShape {
     EffectAcpSchema.InitializeResponse,
     EffectAcpErrors.AcpError
   >;
-  readonly start: () => Effect.Effect<AcpSessionRuntimeStartResult, EffectAcpErrors.AcpError>;
+  readonly start: (
+    overrides?: AcpSessionRuntimeStartOverrides,
+  ) => Effect.Effect<AcpSessionRuntimeStartResult, EffectAcpErrors.AcpError>;
   readonly getEvents: () => Stream.Stream<AcpSessionRuntimeEvent, never>;
   /**
    * Resolves once every event queued so far has been consumed by the
@@ -538,8 +559,11 @@ const makeAcpSessionRuntime = (
       return legacy.length === 0 ? listed : [...listed, ...legacy];
     });
 
+    let currentRequestLogger = options.requestLogger;
+    let currentProtocolLogger = options.protocolLogging?.logger;
+    let currentReportRevisedToolCalls = options.reportRevisedToolCalls;
     const logRequest = (event: AcpSessionRequestLogEvent) =>
-      options.requestLogger ? options.requestLogger(event) : Effect.void;
+      currentRequestLogger ? currentRequestLogger(event) : Effect.void;
     // Set once a stderr line ended the process; requests then fail with it
     // rather than with the bare "process exited" the transport reports.
     const fatalRef = yield* Ref.make<string | undefined>(undefined);
@@ -591,6 +615,18 @@ const makeAcpSessionRuntime = (
           ),
         ),
       );
+
+    type AuthenticateState =
+      | { readonly _tag: "NotAuthenticated" }
+      | {
+          readonly _tag: "Authenticating";
+          readonly deferred: Deferred.Deferred<boolean, EffectAcpErrors.AcpError>;
+        }
+      | { readonly _tag: "Authenticated" }
+      | { readonly _tag: "Failed" };
+    const authenticateStateRef = yield* Ref.make<AuthenticateState>({
+      _tag: "NotAuthenticated",
+    });
 
     const spawnEnv = options.spawn.env
       ? options.spawn.inheritEnv === false
@@ -660,7 +696,12 @@ const makeAcpSessionRuntime = (
         ...(options.protocolLogging?.logOutgoing !== undefined
           ? { logOutgoing: options.protocolLogging.logOutgoing }
           : {}),
-        ...(options.protocolLogging?.logger ? { logger: options.protocolLogging.logger } : {}),
+        ...(options.protocolLogging
+          ? {
+              logger: (event: EffectAcpProtocol.AcpProtocolLogEvent) =>
+                currentProtocolLogger ? currentProtocolLogger(event) : Effect.void,
+            }
+          : {}),
         ...(options.onStderrLine || options.stderrFailure
           ? {
               onStderrLine: (line: string) =>
@@ -696,7 +737,7 @@ const makeAcpSessionRuntime = (
     >(undefined);
     // A resumed session restarts segment numbering at 0 in this process, so
     // its items would collide with the ones persisted by the previous run.
-    const itemIdScope = options.resumeSessionId ? `:r${Date.now().toString(36)}` : "";
+    let currentItemIdScope = options.resumeSessionId ? `:r${Date.now().toString(36)}` : "";
     yield* acp.handleSessionUpdate((received) =>
       Effect.gen(function* () {
         const notification = options.normalizeSessionUpdate?.(received) ?? received;
@@ -723,7 +764,7 @@ const makeAcpSessionRuntime = (
           assistantSegmentRef,
           promptsInFlightRef,
           liveOutsidePromptRef,
-          itemIdScope,
+          itemIdScope: currentItemIdScope,
           params: notification,
           // A descriptor classifies a tool call by what the agent sent, not
           // by the bounded copy (bounding can drop a field that matters).
@@ -731,8 +772,8 @@ const makeAcpSessionRuntime = (
           ...(nativeControls ? { configOptionsRef } : {}),
           ...(options.normalizeToolCall ? { normalizeToolCall: options.normalizeToolCall } : {}),
           ...(options.trackSilentToolCalls ? { trackSilentToolCalls: true } : {}),
-          ...(options.reportRevisedToolCalls !== undefined
-            ? { reportRevisedToolCalls: options.reportRevisedToolCalls }
+          ...(currentReportRevisedToolCalls !== undefined
+            ? { reportRevisedToolCalls: currentReportRevisedToolCalls }
             : {}),
           ...(options.cancellationNotice !== undefined
             ? { cancellationNotice: options.cancellationNotice }
@@ -856,6 +897,101 @@ const makeAcpSessionRuntime = (
         current ? { ...current, currentModeId: modeId } : current,
       );
 
+    const authenticateOnce = (
+      initializeResult: EffectAcpSchema.InitializeResponse,
+    ): Effect.Effect<boolean, EffectAcpErrors.AcpError> =>
+      Effect.gen(function* () {
+        if (!shouldAuthenticate(options.authMethodId, initializeResult.authMethods)) {
+          return false;
+        }
+        const methodId = options.authMethodId;
+        const deferred = yield* Deferred.make<boolean, EffectAcpErrors.AcpError>();
+        const action = yield* Ref.modify(authenticateStateRef, (state) => {
+          switch (state._tag) {
+            case "Authenticated":
+              return [Effect.succeed(true), state] as const;
+            case "Failed":
+              return [Effect.succeed(false), state] as const;
+            case "Authenticating":
+              return [Deferred.await(state.deferred), state] as const;
+            case "NotAuthenticated": {
+              const authenticatePayload = {
+                methodId,
+              } satisfies EffectAcpSchema.AuthenticateRequest;
+              const authenticate = runLoggedRequest(
+                "authenticate",
+                authenticatePayload,
+                acp.agent.authenticate(authenticatePayload),
+              );
+              const bounded =
+                options.authenticateTimeoutMs === undefined
+                  ? authenticate
+                  : authenticate.pipe(
+                      Effect.timeoutOrElse({
+                        duration: options.authenticateTimeoutMs,
+                        orElse: () => Effect.fail(EffectAcpErrors.AcpRequestError.authRequired()),
+                      }),
+                    );
+              return [
+                bounded.pipe(
+                  Effect.tap(() =>
+                    Ref.set(authenticateStateRef, { _tag: "Authenticated" }).pipe(
+                      Effect.andThen(Deferred.succeed(deferred, true)),
+                    ),
+                  ),
+                  Effect.as(true),
+                  Effect.onError((cause) =>
+                    Ref.set(
+                      authenticateStateRef,
+                      Cause.hasInterruptsOnly(cause)
+                        ? { _tag: "NotAuthenticated" }
+                        : { _tag: "Failed" },
+                    ).pipe(Effect.andThen(Deferred.failCause(deferred, cause))),
+                  ),
+                ),
+                { _tag: "Authenticating", deferred } as const,
+              ] as const;
+            }
+          }
+        });
+        return yield* action;
+      });
+
+    const withLazyAuthenticate = <A>(
+      effect: Effect.Effect<A, EffectAcpErrors.AcpError>,
+      hooks?: { readonly onAuthenticateAttempt?: () => void },
+    ): Effect.Effect<A, EffectAcpErrors.AcpError> =>
+      options.lazyAuthenticate !== true
+        ? effect
+        : Effect.gen(function* () {
+            const wasAuthenticatedBefore =
+              (yield* Ref.get(authenticateStateRef))._tag === "Authenticated";
+            return yield* effect.pipe(
+              Effect.catchIf(
+                (error): error is EffectAcpErrors.AcpRequestError =>
+                  !wasAuthenticatedBefore &&
+                  error._tag === "AcpRequestError" &&
+                  error.code === -32000,
+                (error) =>
+                  Effect.gen(function* () {
+                    if (childExited || (yield* Ref.get(fatalRef)) !== undefined) {
+                      return yield* Effect.fail(error);
+                    }
+                    const initializeResult = yield* Ref.get(initializeResultRef);
+                    if (initializeResult === undefined) {
+                      return yield* Effect.fail(error);
+                    }
+                    hooks?.onAuthenticateAttempt?.();
+                    const didAuthenticate = yield* authenticateOnce(initializeResult);
+                    if (!didAuthenticate) {
+                      return yield* Effect.fail(error);
+                    }
+                    return yield* effect;
+                  }),
+              ),
+            );
+          });
+
     /** A change of a legacy stand-in option, sent the way that field is set. */
     const setLegacyControl = (
       sessionId: string,
@@ -865,15 +1001,19 @@ const makeAcpSessionRuntime = (
       Effect.gen(function* () {
         if (configId === LEGACY_MODE_OPTION_ID) {
           const payload = { sessionId, modeId: value };
-          yield* runLoggedRequest(
-            "session/set_mode",
-            payload,
-            acp.raw.request("session/set_mode", payload),
+          yield* withLazyAuthenticate(
+            runLoggedRequest(
+              "session/set_mode",
+              payload,
+              acp.raw.request("session/set_mode", payload),
+            ),
           );
           yield* updateCurrentModeId(value);
         } else {
           const payload = { sessionId, modelId: value };
-          yield* runLoggedRequest("session/set_model", payload, acp.agent.setSessionModel(payload));
+          yield* withLazyAuthenticate(
+            runLoggedRequest("session/set_model", payload, acp.agent.setSessionModel(payload)),
+          );
           yield* Ref.update(legacyModelStateRef, (current) =>
             current ? { ...current, currentModelId: value } : current,
           );
@@ -912,10 +1052,12 @@ const makeAcpSessionRuntime = (
                       configId,
                       value: String(value),
                     } satisfies EffectAcpSchema.SetSessionConfigOptionRequest);
-              return runLoggedRequest(
-                "session/set_config_option",
-                requestPayload,
-                acp.agent.setSessionConfigOption(requestPayload),
+              return withLazyAuthenticate(
+                runLoggedRequest(
+                  "session/set_config_option",
+                  requestPayload,
+                  acp.agent.setSessionConfigOption(requestPayload),
+                ),
               ).pipe(
                 Effect.tap((response) => updateConfigOptionsAfterSet(response, configId, value)),
                 Effect.flatMap((response) =>
@@ -992,24 +1134,8 @@ const makeAcpSessionRuntime = (
         return yield* Effect.fail(EffectAcpErrors.AcpRequestError.methodNotFound("session/fork"));
       }
 
-      if (shouldAuthenticate(options.authMethodId, initializeResult.authMethods)) {
-        const authenticatePayload = {
-          methodId: options.authMethodId,
-        } satisfies EffectAcpSchema.AuthenticateRequest;
-
-        const authenticate = runLoggedRequest(
-          "authenticate",
-          authenticatePayload,
-          acp.agent.authenticate(authenticatePayload),
-        );
-        yield* options.authenticateTimeoutMs === undefined
-          ? authenticate
-          : authenticate.pipe(
-              Effect.timeoutOrElse({
-                duration: options.authenticateTimeoutMs,
-                orElse: () => Effect.fail(EffectAcpErrors.AcpRequestError.authRequired()),
-              }),
-            );
+      if (options.lazyAuthenticate !== true) {
+        yield* authenticateOnce(initializeResult);
       }
 
       return initializeResult;
@@ -1047,173 +1173,240 @@ const makeAcpSessionRuntime = (
       return yield* effect;
     });
 
-    const startOnce = Effect.gen(function* () {
-      const initializeResult = yield* initializeOnly;
+    const startOnce = (overrides?: AcpSessionRuntimeStartOverrides) =>
+      Effect.gen(function* () {
+        if (overrides !== undefined) {
+          if (overrides.requestLogger !== undefined) {
+            currentRequestLogger = overrides.requestLogger;
+          }
+          if (overrides.protocolLogging !== undefined) {
+            currentProtocolLogger = overrides.protocolLogging.logger;
+          }
+          if (overrides.reportRevisedToolCalls !== undefined) {
+            currentReportRevisedToolCalls = overrides.reportRevisedToolCalls;
+          }
+        }
+        const effectiveCwd = overrides?.cwd ?? options.cwd;
+        const effectiveMcpServers = overrides?.mcpServers ?? options.mcpServers ?? [];
+        const effectiveResolveSessionSetup =
+          overrides?.resolveSessionSetup ?? options.resolveSessionSetup;
+        const effectiveResumeSessionId =
+          overrides !== undefined ? overrides.resumeSessionId : options.resumeSessionId;
+        const effectiveResumePolicy = overrides?.resumePolicy ?? options.resumePolicy;
+        const effectiveForkSession =
+          overrides !== undefined ? overrides.forkSession : options.forkSession;
+        const effectiveStandardForkSession =
+          overrides !== undefined ? overrides.standardForkSession : options.standardForkSession;
+        const effectiveOnInitialized = overrides?.onInitialized ?? options.onInitialized;
 
-      const mcpServers = supportedMcpServers(
-        options.mcpServers ?? [],
-        initializeResult.agentCapabilities?.mcpCapabilities,
-        options.assumeHttpMcp === true,
-      );
-      const attachedMcpServerNames = mcpServers.map((server) => server.name);
-      const supportsAdditionalDirectories =
-        initializeResult.agentCapabilities?.sessionCapabilities?.additionalDirectories !==
-          undefined &&
-        initializeResult.agentCapabilities?.sessionCapabilities?.additionalDirectories !== null;
-      const sessionSetup = options.resolveSessionSetup?.({
-        initializeResult,
-        attachedMcpServerNames: new Set(attachedMcpServerNames),
-        supportsAdditionalDirectories,
-      });
-      const sessionMeta =
-        sessionSetup?.meta !== undefined && Object.keys(sessionSetup.meta).length > 0
-          ? { ...sessionSetup.meta }
-          : undefined;
-      const additionalDirectories =
-        supportsAdditionalDirectories &&
-        sessionSetup?.additionalDirectories !== undefined &&
-        sessionSetup.additionalDirectories.length > 0
-          ? [...new Set(sessionSetup.additionalDirectories.filter((dir) => dir.trim().length > 0))]
-          : undefined;
-      const systemPromptApplied =
-        sessionSetup?.systemPromptApplied === true && sessionMeta !== undefined;
-      const sessionExtraFields = {
-        ...(sessionMeta !== undefined ? { _meta: sessionMeta } : {}),
-        ...(additionalDirectories !== undefined && additionalDirectories.length > 0
-          ? { additionalDirectories }
-          : {}),
-      };
+        const initializeResult = yield* initializeOnly;
+        // Re-notify adopting callers and re-check `session/fork` support even
+        // when `initializeOnly` returned a cached result from standby warm-up.
+        effectiveOnInitialized?.(initializeResult);
+        const canStandardFork =
+          initializeResult.agentCapabilities?.sessionCapabilities?.fork !== undefined &&
+          initializeResult.agentCapabilities?.sessionCapabilities?.fork !== null;
+        if (effectiveStandardForkSession !== undefined && !canStandardFork) {
+          return yield* Effect.fail(EffectAcpErrors.AcpRequestError.methodNotFound("session/fork"));
+        }
 
-      let sessionId: string;
-      let sessionSetupResult:
-        | EffectAcpSchema.LoadSessionResponse
-        | EffectAcpSchema.NewSessionResponse
-        | EffectAcpSchema.ResumeSessionResponse
-        | EffectAcpSchema.ForkSessionResponse;
-      let resumeFailure: string | undefined;
-      if (options.standardForkSession !== undefined) {
-        const forkPayload = {
-          sessionId: options.standardForkSession.sessionId,
-          ...(options.standardForkSession.cursorId !== undefined
-            ? { cursorId: options.standardForkSession.cursorId }
-            : {}),
-          cwd: options.cwd,
-          mcpServers,
-          ...sessionExtraFields,
-        } satisfies EffectAcpSchema.ForkSessionRequest;
-        const forked = yield* runLoggedRequest(
-          "session/fork",
-          forkPayload,
-          acp.agent.forkSession(forkPayload),
+        const mcpServers = supportedMcpServers(
+          effectiveMcpServers,
+          initializeResult.agentCapabilities?.mcpCapabilities,
+          options.assumeHttpMcp === true,
         );
-        sessionId = forked.sessionId;
-        sessionSetupResult = forked;
-      } else {
-        const forkedSessionId = options.forkSession
-          ? yield* options.forkSession((method, payload) =>
-              runLoggedRequest(method, payload, acp.raw.request(method, payload)),
-            )
-          : undefined;
-        const reopenSessionId = forkedSessionId ?? options.resumeSessionId;
-        if (reopenSessionId) {
-          const reopenPayload = {
-            sessionId: reopenSessionId,
-            cwd: options.cwd,
+        const attachedMcpServerNames = mcpServers.map((server) => server.name);
+        const supportsAdditionalDirectories =
+          initializeResult.agentCapabilities?.sessionCapabilities?.additionalDirectories !==
+            undefined &&
+          initializeResult.agentCapabilities?.sessionCapabilities?.additionalDirectories !== null;
+        const sessionSetup = effectiveResolveSessionSetup?.({
+          initializeResult,
+          attachedMcpServerNames: new Set(attachedMcpServerNames),
+          supportsAdditionalDirectories,
+        });
+        const sessionMeta =
+          sessionSetup?.meta !== undefined && Object.keys(sessionSetup.meta).length > 0
+            ? { ...sessionSetup.meta }
+            : undefined;
+        const additionalDirectories =
+          supportsAdditionalDirectories &&
+          sessionSetup?.additionalDirectories !== undefined &&
+          sessionSetup.additionalDirectories.length > 0
+            ? [
+                ...new Set(
+                  sessionSetup.additionalDirectories.filter((dir) => dir.trim().length > 0),
+                ),
+              ]
+            : undefined;
+        const systemPromptApplied =
+          sessionSetup?.systemPromptApplied === true && sessionMeta !== undefined;
+        const sessionExtraFields = {
+          ...(sessionMeta !== undefined ? { _meta: sessionMeta } : {}),
+          ...(additionalDirectories !== undefined && additionalDirectories.length > 0
+            ? { additionalDirectories }
+            : {}),
+        };
+
+        let sessionId: string;
+        let sessionSetupResult:
+          | EffectAcpSchema.LoadSessionResponse
+          | EffectAcpSchema.NewSessionResponse
+          | EffectAcpSchema.ResumeSessionResponse
+          | EffectAcpSchema.ForkSessionResponse;
+        let resumeFailure: string | undefined;
+        if (effectiveStandardForkSession !== undefined) {
+          const forkPayload = {
+            sessionId: effectiveStandardForkSession.sessionId,
+            ...(effectiveStandardForkSession.cursorId !== undefined
+              ? { cursorId: effectiveStandardForkSession.cursorId }
+              : {}),
+            cwd: effectiveCwd,
             mcpServers,
             ...sessionExtraFields,
-          } satisfies EffectAcpSchema.LoadSessionRequest & EffectAcpSchema.ResumeSessionRequest;
-          // `session/resume` reopens without replaying the conversation, which
-          // `session/load` streams back update by update; prefer it when offered.
-          const canResume =
-            initializeResult.agentCapabilities?.sessionCapabilities?.resume !== undefined &&
-            initializeResult.agentCapabilities?.sessionCapabilities?.resume !== null;
-          const resumed = yield* (
-            canResume
-              ? runLoggedRequest(
-                  "session/resume",
-                  reopenPayload,
-                  acp.agent.resumeSession(reopenPayload),
-                )
-              : runLoggedRequest(
-                  "session/load",
-                  reopenPayload,
-                  acp.agent.loadSession(reopenPayload),
-                )
-          ).pipe(Effect.exit);
-          if (Exit.isSuccess(resumed)) {
-            sessionId = reopenSessionId;
-            sessionSetupResult = resumed.value;
-          } else if (forkedSessionId !== undefined || options.resumePolicy === "required") {
-            return yield* Effect.failCause(resumed.cause);
+          } satisfies EffectAcpSchema.ForkSessionRequest;
+          const forked = yield* withLazyAuthenticate(
+            runLoggedRequest("session/fork", forkPayload, acp.agent.forkSession(forkPayload)),
+          );
+          sessionId = forked.sessionId;
+          sessionSetupResult = forked;
+        } else {
+          const forkedSessionId = effectiveForkSession
+            ? yield* effectiveForkSession((method, payload) =>
+                withLazyAuthenticate(
+                  runLoggedRequest(method, payload, acp.raw.request(method, payload)),
+                ),
+              )
+            : undefined;
+          const reopenSessionId = forkedSessionId ?? effectiveResumeSessionId;
+          if (reopenSessionId) {
+            // Set resumed identity and item-id scope BEFORE `session/load` or
+            // `session/resume` so replayed updates filter foreign sessions and
+            // new replies never collide with persisted item IDs from earlier runs.
+            if (currentItemIdScope.length === 0) {
+              currentItemIdScope = `:r${Date.now().toString(36)}`;
+            }
+            yield* Ref.set(ownSessionIdRef, reopenSessionId);
+            const reopenPayload = {
+              sessionId: reopenSessionId,
+              cwd: effectiveCwd,
+              mcpServers,
+              ...sessionExtraFields,
+            } satisfies EffectAcpSchema.LoadSessionRequest & EffectAcpSchema.ResumeSessionRequest;
+            // `session/resume` reopens without replaying the conversation, which
+            // `session/load` streams back update by update; prefer it when offered.
+            const canResume =
+              initializeResult.agentCapabilities?.sessionCapabilities?.resume !== undefined &&
+              initializeResult.agentCapabilities?.sessionCapabilities?.resume !== null;
+            let resumeAuthAttempted = false;
+            const resumed = yield* withLazyAuthenticate(
+              canResume
+                ? runLoggedRequest(
+                    "session/resume",
+                    reopenPayload,
+                    acp.agent.resumeSession(reopenPayload),
+                  )
+                : runLoggedRequest(
+                    "session/load",
+                    reopenPayload,
+                    acp.agent.loadSession(reopenPayload),
+                  ),
+              {
+                onAuthenticateAttempt: () => {
+                  resumeAuthAttempted = true;
+                },
+              },
+            ).pipe(Effect.exit);
+            const authStateAfterResume = yield* Ref.get(authenticateStateRef);
+            const resumedAuthFailure =
+              options.lazyAuthenticate === true &&
+              Exit.isFailure(resumed) &&
+              ((Schema.is(EffectAcpErrors.AcpRequestError)(Cause.squash(resumed.cause)) &&
+                (Cause.squash(resumed.cause) as EffectAcpErrors.AcpRequestError).code === -32000) ||
+                (resumeAuthAttempted && authStateAfterResume._tag !== "Authenticated"));
+            if (Exit.isSuccess(resumed)) {
+              sessionId = reopenSessionId;
+              sessionSetupResult = resumed.value;
+            } else if (
+              forkedSessionId !== undefined ||
+              effectiveResumePolicy === "required" ||
+              resumedAuthFailure
+            ) {
+              return yield* Effect.failCause(resumed.cause);
+            } else {
+              const failure = Cause.squash(resumed.cause);
+              resumeFailure =
+                failure instanceof Error && failure.message ? failure.message : "unknown error";
+              // The replacement session's id is unknown until it answers; its
+              // early updates (its controls) must not be dropped as a stranger's.
+              yield* Ref.set(ownSessionIdRef, undefined);
+              const createPayload = {
+                cwd: effectiveCwd,
+                mcpServers,
+                ...sessionExtraFields,
+              } satisfies EffectAcpSchema.NewSessionRequest;
+              const created = yield* withLazyAuthenticate(
+                runLoggedRequest(
+                  "session/new",
+                  createPayload,
+                  acp.agent.createSession(createPayload),
+                ),
+              );
+              sessionId = created.sessionId;
+              sessionSetupResult = created;
+            }
           } else {
-            const failure = Cause.squash(resumed.cause);
-            resumeFailure =
-              failure instanceof Error && failure.message ? failure.message : "unknown error";
-            // The replacement session's id is unknown until it answers; its
-            // early updates (its controls) must not be dropped as a stranger's.
-            yield* Ref.set(ownSessionIdRef, undefined);
             const createPayload = {
-              cwd: options.cwd,
+              cwd: effectiveCwd,
               mcpServers,
               ...sessionExtraFields,
             } satisfies EffectAcpSchema.NewSessionRequest;
-            const created = yield* runLoggedRequest(
-              "session/new",
-              createPayload,
-              acp.agent.createSession(createPayload),
+            const created = yield* withLazyAuthenticate(
+              runLoggedRequest(
+                "session/new",
+                createPayload,
+                acp.agent.createSession(createPayload),
+              ),
             );
             sessionId = created.sessionId;
             sessionSetupResult = created;
           }
-        } else {
-          const createPayload = {
-            cwd: options.cwd,
-            mcpServers,
-            ...sessionExtraFields,
-          } satisfies EffectAcpSchema.NewSessionRequest;
-          const created = yield* runLoggedRequest(
-            "session/new",
-            createPayload,
-            acp.agent.createSession(createPayload),
-          );
-          sessionId = created.sessionId;
-          sessionSetupResult = created;
         }
-      }
 
-      yield* Ref.set(modeStateRef, parseSessionModeState(sessionSetupResult));
-      // Native controls: an agent may send its options as a notification
-      // while the session opens and answer without any (`session/load`);
-      // an answer that lists none must not wipe those.
-      const setupListsOptions =
-        sessionSetupResult.configOptions !== undefined && sessionSetupResult.configOptions !== null;
-      if (!nativeControls || setupListsOptions) {
-        yield* Ref.set(configOptionsRef, sessionConfigOptionsFromSetup(sessionSetupResult));
-      }
-      if (nativeControls) {
-        yield* Ref.set(
-          legacyModelStateRef,
-          "models" in sessionSetupResult ? (sessionSetupResult.models ?? undefined) : undefined,
-        );
-      }
+        yield* Ref.set(modeStateRef, parseSessionModeState(sessionSetupResult));
+        // Native controls: an agent may send its options as a notification
+        // while the session opens and answer without any (`session/load`);
+        // an answer that lists none must not wipe those.
+        const setupListsOptions =
+          sessionSetupResult.configOptions !== undefined &&
+          sessionSetupResult.configOptions !== null;
+        if (!nativeControls || setupListsOptions) {
+          yield* Ref.set(configOptionsRef, sessionConfigOptionsFromSetup(sessionSetupResult));
+        }
+        if (nativeControls) {
+          yield* Ref.set(
+            legacyModelStateRef,
+            "models" in sessionSetupResult ? (sessionSetupResult.models ?? undefined) : undefined,
+          );
+        }
 
-      yield* Ref.set(ownSessionIdRef, sessionId);
-      yield* Ref.set(contextWindowRef, options.contextUsage?.windowTokens?.(sessionSetupResult));
-      if (options.liveOutsidePrompt) yield* Ref.set(liveOutsidePromptRef, true);
-      const nextState = {
-        sessionId,
-        initializeResult,
-        sessionSetupResult,
-        modelConfigId: extractModelConfigId(sessionSetupResult),
-        attachedMcpServerNames,
-        ...(systemPromptApplied ? { systemPromptApplied: true } : {}),
-        ...(additionalDirectories !== undefined && additionalDirectories.length > 0
-          ? { additionalDirectoriesApplied: additionalDirectories }
-          : {}),
-        ...(resumeFailure !== undefined ? { resumeFailure } : {}),
-      } satisfies AcpStartedState;
-      return nextState;
-    });
+        yield* Ref.set(ownSessionIdRef, sessionId);
+        yield* Ref.set(contextWindowRef, options.contextUsage?.windowTokens?.(sessionSetupResult));
+        if (options.liveOutsidePrompt) yield* Ref.set(liveOutsidePromptRef, true);
+        const nextState = {
+          sessionId,
+          initializeResult,
+          sessionSetupResult,
+          modelConfigId: extractModelConfigId(sessionSetupResult),
+          attachedMcpServerNames,
+          ...(systemPromptApplied ? { systemPromptApplied: true } : {}),
+          ...(additionalDirectories !== undefined && additionalDirectories.length > 0
+            ? { additionalDirectoriesApplied: additionalDirectories }
+            : {}),
+          ...(resumeFailure !== undefined ? { resumeFailure } : {}),
+        } satisfies AcpStartedState;
+        return nextState;
+      });
 
     // A session the agent can close is closed before the process ends, so
     // the agent stops what it runs for it (Grok's background shells live in
@@ -1234,37 +1427,38 @@ const makeAcpSessionRuntime = (
       }),
     );
 
-    const start = Effect.gen(function* () {
-      const deferred = yield* Deferred.make<
-        AcpSessionRuntimeStartResult,
-        EffectAcpErrors.AcpError
-      >();
-      const effect = yield* Ref.modify(startStateRef, (state) => {
-        switch (state._tag) {
-          case "Started":
-            return [Effect.succeed(state.result), state] as const;
-          case "Starting":
-            return [Deferred.await(state.deferred), state] as const;
-          case "NotStarted":
-            return [
-              startOnce.pipe(
-                Effect.tap((result) =>
-                  Ref.set(startStateRef, { _tag: "Started", result }).pipe(
-                    Effect.andThen(Deferred.succeed(deferred, result)),
+    const start = (overrides?: AcpSessionRuntimeStartOverrides) =>
+      Effect.gen(function* () {
+        const deferred = yield* Deferred.make<
+          AcpSessionRuntimeStartResult,
+          EffectAcpErrors.AcpError
+        >();
+        const effect = yield* Ref.modify(startStateRef, (state) => {
+          switch (state._tag) {
+            case "Started":
+              return [Effect.succeed(state.result), state] as const;
+            case "Starting":
+              return [Deferred.await(state.deferred), state] as const;
+            case "NotStarted":
+              return [
+                startOnce(overrides).pipe(
+                  Effect.tap((result) =>
+                    Ref.set(startStateRef, { _tag: "Started", result }).pipe(
+                      Effect.andThen(Deferred.succeed(deferred, result)),
+                    ),
+                  ),
+                  Effect.onError((cause) =>
+                    Deferred.failCause(deferred, cause).pipe(
+                      Effect.andThen(Ref.set(startStateRef, { _tag: "NotStarted" })),
+                    ),
                   ),
                 ),
-                Effect.onError((cause) =>
-                  Deferred.failCause(deferred, cause).pipe(
-                    Effect.andThen(Ref.set(startStateRef, { _tag: "NotStarted" })),
-                  ),
-                ),
-              ),
-              { _tag: "Starting", deferred } satisfies AcpStartState,
-            ] as const;
-        }
+                { _tag: "Starting", deferred } satisfies AcpStartState,
+              ] as const;
+          }
+        });
+        return yield* effect;
       });
-      return yield* effect;
-    });
 
     return {
       handleRequestPermission: acp.handleRequestPermission,
@@ -1286,7 +1480,7 @@ const makeAcpSessionRuntime = (
       getToolCall: (toolCallId) =>
         Ref.get(toolCallsRef).pipe(Effect.map((calls) => calls.get(toolCallId))),
       initializeOnly: () => initializeOnly,
-      start: () => start,
+      start,
       getEvents: () => Stream.fromQueue(eventQueue),
       flushEvents: (holdUntil) =>
         Effect.gen(function* () {
@@ -1330,7 +1524,7 @@ const makeAcpSessionRuntime = (
                 return [{ itemId: current.activeItemId, opened: false }, current] as const;
               }
               const itemId = assistantItemId(
-                `${started.sessionId}${itemIdScope}`,
+                `${started.sessionId}${currentItemIdScope}`,
                 current.nextSegmentIndex,
               );
               return [
@@ -1355,10 +1549,12 @@ const makeAcpSessionRuntime = (
               yield* closeActiveAssistantSegment({ queue: eventQueue, assistantSegmentRef });
               const boundariesBefore = yield* Ref.get(agentTurnBoundariesRef);
               yield* Ref.update(promptsInFlightRef, (count) => count + 1);
-              const response = yield* runLoggedRequest(
-                "session/prompt",
-                requestPayload,
-                acp.agent.prompt(requestPayload),
+              const response = yield* withLazyAuthenticate(
+                runLoggedRequest(
+                  "session/prompt",
+                  requestPayload,
+                  acp.agent.prompt(requestPayload),
+                ),
               ).pipe(Effect.ensuring(Ref.update(promptsInFlightRef, (count) => count - 1)));
               // A turn the agent began before this answer already ended the
               // prompt's reply; the reply streaming now is that turn's. A

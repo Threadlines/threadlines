@@ -1,5 +1,8 @@
 import type { DeviceSummary, EnvironmentId, ThreadId } from "@threadlines/contracts";
-import { threadDeviceSessions } from "@threadlines/client-runtime/deviceState";
+import {
+  activeAgentDeviceStatus,
+  threadDeviceSessions,
+} from "@threadlines/client-runtime/deviceState";
 import { GripVerticalIcon, PanelRightIcon, XIcon } from "lucide-react";
 import {
   type PointerEvent,
@@ -94,6 +97,15 @@ export function DeviceFloatingWindow(props: {
     if (gone) dockDeviceFloat(threadKey);
   }, [gone, threadKey]);
 
+  const agentStatus = state ? activeAgentDeviceStatus(state, threadId) : null;
+  const agentActivityLabel =
+    agentStatus !== null &&
+    agentStatus.phase === "running" &&
+    device !== undefined &&
+    agentStatus.deviceId === device.id
+      ? agentStatus.label
+      : null;
+
   return (
     <>
       <span ref={measureColumn} hidden />
@@ -105,6 +117,7 @@ export function DeviceFloatingWindow(props: {
               threadKey={threadKey}
               device={device}
               name={views.names[device.id] ?? device.name}
+              agentActivityLabel={agentActivityLabel}
               position={float.position}
               width={float.width}
               column={column}
@@ -140,6 +153,7 @@ function FloatingDevice(props: {
   readonly threadKey: string;
   readonly device: DeviceSummary;
   readonly name: string;
+  readonly agentActivityLabel: string | null;
   readonly position: { readonly x: number; readonly y: number } | null;
   readonly width: number | null;
   readonly column: HTMLElement;
@@ -250,6 +264,14 @@ function FloatingDevice(props: {
         {...gestureHandlers}
       >
         <GripVerticalIcon aria-hidden="true" className="size-3 shrink-0 text-muted-foreground" />
+        {props.agentActivityLabel !== null ? (
+          <span
+            role="status"
+            aria-label={`Agent ${props.agentActivityLabel}`}
+            data-testid="device-float-agent-indicator"
+            className="size-1.5 shrink-0 rounded-full bg-primary-readable"
+          />
+        ) : null}
         <p className="min-w-0 flex-1 truncate text-xs font-medium">{props.name}</p>
         <Button
           size="icon-xs"

@@ -76,6 +76,8 @@ import { ContinueAtResetSweeperLive } from "./orchestration/Layers/ContinueAtRes
 import { PullRequestAutomationWatcherLive } from "./orchestration/Layers/PullRequestAutomationWatcher.ts";
 import { ThreadPullRequestLinkerLive } from "./orchestration/Layers/ThreadPullRequestLinker.ts";
 import { ThreadBootstrapLive } from "./orchestration/Layers/ThreadBootstrap.ts";
+import { StandbyWorktreeRepositoryLive } from "./persistence/Layers/StandbyWorktrees.ts";
+import { StandbyWorktreePoolLive } from "./vcs/StandbyWorktreePool.ts";
 import { CheckpointDiffQueryLive } from "./checkpointing/Layers/CheckpointDiffQuery.ts";
 import { ProjectMediaLive } from "./media/ProjectMedia.ts";
 import { CheckpointRevertLive } from "./checkpointing/Layers/CheckpointRevert.ts";
@@ -109,6 +111,7 @@ import * as McpRoomServer from "./mcp/McpRoomServer.ts";
 import * as McpPagesServer from "./mcp/McpPagesServer.ts";
 import * as McpCommandsServer from "./mcp/McpCommandsServer.ts";
 import * as McpDeviceServer from "./mcp/McpDeviceServer.ts";
+import { mcpElicitationRouteLayer } from "./mcp/McpElicitationBroker.ts";
 import * as DeviceChannels from "./device/DeviceChannels.ts";
 import * as DeviceService from "./device/DeviceService.ts";
 import * as DeviceThreadReactor from "./device/DeviceThreadReactor.ts";
@@ -672,14 +675,22 @@ const ProviderRuntimeLayerLive = Layer.mergeAll(
   ContinueAtResetSweeperLive.pipe(Layer.provide(SystemWakeLayerLive)),
 ).pipe(Layer.provideMerge(ProviderLayerLive), Layer.provideMerge(OrchestrationLayerLive));
 
+const StandbyWorktreeLayerLive = StandbyWorktreePoolLive.pipe(
+  Layer.provide(StandbyWorktreeRepositoryLive),
+);
+
+const CoreBootstrapAndCheckpointLayerLive = Layer.mergeAll(
+  CheckpointingLayerLive,
+  ThreadBootstrapLive,
+  ThreadCpuUsage.layer,
+).pipe(Layer.provideMerge(StandbyWorktreeLayerLive));
+
 const RuntimeCoreDependenciesLive = ReactorLayerLive.pipe(
   // Core Services. ThreadBootstrap sets threads up: the reactor starts child
   // threads with it, and the WebSocket routes run first-send bootstraps
   // through the same instance. CPU by thread (Settings > Diagnostics) needs
   // the providers' and the terminals' processes, so it sits above both.
-  Layer.provideMerge(
-    Layer.mergeAll(CheckpointingLayerLive, ThreadBootstrapLive, ThreadCpuUsage.layer),
-  ),
+  Layer.provideMerge(CoreBootstrapAndCheckpointLayerLive),
   Layer.provideMerge(
     Layer.mergeAll(SourceControlProviderRegistryLayerLive, PullRequestServiceLayerLive),
   ),
@@ -905,6 +916,7 @@ export const makeRoutesLayer = Layer.mergeAll(
   McpPagesServer.layer,
   McpCommandsServer.layer,
   McpDeviceServer.layer,
+  mcpElicitationRouteLayer,
   // Outside agents' tools (docs/design/outside-agents.md).
   McpConnectServer.layer,
   // The same tools for assistants, over the relay (docs/design/assistants.md).
@@ -986,6 +998,9 @@ export const makeServerLayer = Layer.unwrap(
             path: config.serverRuntimeStatePath,
             state,
           });
+          // Surviving `agent-device` launchers learn the actual bound loopback port
+          // (including ephemeral ports) so they keep reporting live activity after restart.
+          yield* (yield* DeviceService.DeviceService).bindActivityPort(address.port);
         }),
         () => clearPersistedServerRuntimeState(config.serverRuntimeStatePath),
       ),

@@ -79,6 +79,7 @@
  */
 import { appendFileSync, closeSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
@@ -414,6 +415,30 @@ const program = Effect.gen(function* () {
           status: "failed",
         });
         yield* say(sessionId, "Asked.");
+        yield* modelCallEnds(sessionId);
+        return { stopReason: "end_turn" as const };
+      }
+      if (scenario === "plan-file-result") {
+        const plan = join(profileDir ?? "", "antigravity-acp", "brain", sessionId, "plan.md");
+        const reportedPath = process.platform === "win32" ? pathToFileURL(plan).pathname : plan;
+        const text = "# Amber Finch\n\nSort pear, apple and mango.";
+        yield* update(sessionId, {
+          sessionUpdate: "tool_call",
+          toolCallId: "call_plan",
+          title: "Write plan.md",
+          kind: "edit",
+          status: "in_progress",
+          rawInput: { Path: plan, Content: text },
+          locations: [{ path: plan }],
+        });
+        yield* update(sessionId, {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "call_plan",
+          status: "completed",
+          content: [{ type: "diff", path: reportedPath, newText: text }],
+          locations: [{ path: reportedPath }],
+        });
+        yield* say(sessionId, "Ready for review.");
         yield* modelCallEnds(sessionId);
         return { stopReason: "end_turn" as const };
       }

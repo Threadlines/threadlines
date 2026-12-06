@@ -11,12 +11,50 @@
  * all. Serving HTML is the line that separates them.
  */
 
+import { isLoopbackHost } from "@threadlines/shared/preview";
 import { get, type IncomingMessage } from "node:http";
 
 const PROBE_TIMEOUT_MS = 800;
 /** Enough for <head>; a title after this is not worth holding a socket open for. */
 const MAX_TITLE_BYTES = 16_000;
 const MAX_REDIRECTS = 2;
+
+interface SameServerRedirectTarget {
+  readonly path: string;
+  readonly hostHeader: string;
+}
+
+function formatHostHeader(host: string, port: number): string {
+  const hostPart = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+  return port === 80 ? hostPart : `${hostPart}:${port}`;
+}
+
+function resolveSameServerRedirect(
+  location: string,
+  port: number,
+  currentPath: string,
+  bindHost: string,
+  currentHostHeader: string | undefined,
+): SameServerRedirectTarget | null {
+  try {
+    const baseHost = currentHostHeader ?? formatHostHeader(bindHost, port);
+    const base = new URL(currentPath, `http://${baseHost}`);
+    const resolved = new URL(location, base);
+    if (resolved.protocol !== "http:") {
+      return null;
+    }
+    const targetPort = resolved.port === "" ? 80 : Number.parseInt(resolved.port, 10);
+    if (targetPort !== port || !isLoopbackHost(resolved.hostname)) {
+      return null;
+    }
+    return {
+      path: `${resolved.pathname}${resolved.search}`,
+      hostHeader: resolved.host,
+    };
+  } catch {
+    return null;
+  }
+}
 
 /**
  * A page's title, for labelling. Titles are far more useful than process names:
@@ -50,6 +88,8 @@ export function probeHttpServer(
   port: number,
   host: string,
   redirectsLeft = MAX_REDIRECTS,
+  path = "/",
+  hostHeader?: string,
 ): Promise<HttpProbeResult | null> {
   return new Promise((resolve) => {
     let settled = false;
@@ -61,23 +101,31 @@ export function probeHttpServer(
     };
 
     const request = get(
-      { host, port, path: "/", timeout: PROBE_TIMEOUT_MS },
+      {
+        host,
+        port,
+        path,
+        timeout: PROBE_TIMEOUT_MS,
+        ...(hostHeader === undefined ? {} : { headers: { host: hostHeader } }),
+      },
       (response: IncomingMessage) => {
         const status = response.statusCode ?? 0;
         const location = response.headers.location;
         if (status >= 300 && status < 400 && location !== undefined && redirectsLeft > 0) {
           // A dev server redirecting to its app shell is still a web server;
-          // the page that matters is the one it points at.
+          // follow relative and same-server redirects to read the destination.
           response.resume();
-          const target = /^https?:\/\//i.test(location) ? null : location;
+          const target = resolveSameServerRedirect(location, port, path, host, hostHeader);
           if (target === null) {
             finish(null);
             return;
           }
-          void probeHttpServer(port, host, redirectsLeft - 1).then(finish);
+          void probeHttpServer(port, host, redirectsLeft - 1, target.path, target.hostHeader).then(
+            finish,
+          );
           return;
         }
-        if (status >= 400 || !isHtmlContentType(response.headers["content-type"])) {
+        if (status >= 300 || !isHtmlContentType(response.headers["content-type"])) {
           response.resume();
           finish(null);
           return;

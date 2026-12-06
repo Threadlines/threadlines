@@ -81,11 +81,13 @@ import { useCheckoutRecovery } from "../hooks/useCheckoutRecovery";
 import { fetchNewWorktreeBaseBranch } from "../hooks/useNewWorktreeBaseBranch";
 import { buildCheckoutMissingNotice } from "./chat/checkoutMissingNotice";
 import { openAddProject } from "./addProject/addProjectStore";
-import { usePrimaryEnvironmentId } from "../environments/primary";
+import { usePrimaryEnvironmentDescriptor, usePrimaryEnvironmentId } from "../environments/primary";
 import { readEnvironmentApi, useEnvironmentApiAvailable } from "../environmentApi";
 import { cancelCheckBack } from "./chat/cancelCheckBack";
 import { getPickerModelName } from "./chat/providerIconUtils";
 import { workflowRunsAsShown } from "./chat/workflowRunView";
+import { awaitingInvite } from "@threadlines/shared/roomAgentRequests";
+import { hasAgentRecords } from "@threadlines/shared/threadParticipants";
 import {
   buildOwnAgentLabels,
   buildRoomAgentLabels,
@@ -98,9 +100,19 @@ import {
   resolveRoomRecipient,
   resolveRoomSend,
   roomAgentKey,
+  roomTurnOwners,
   useRoomAgentNames,
   useRoomRecipientStore,
 } from "../rooms";
+import {
+  isRetiredLegacyGrokThread,
+  isUnavailableOrRetiredInstanceId,
+  resolveRetiredGrokHandoffOptions,
+} from "../retiredProviders";
+import {
+  buildRetiredGrokLockedNotice,
+  buildRetiredGrokUnlockedNotice,
+} from "./chat/retiredGrokNotice";
 import { resolveFollowUpDelivery, useFollowUpDeliveryStore } from "../followUpDeliveryStore";
 import { ELECTRON_HEADER_HEIGHT_CLASS } from "../desktopChrome";
 import { useDevicesSupported } from "./device/deviceState";
@@ -172,7 +184,11 @@ import { readLeadProjectName } from "../leadChat";
 import { threadHasNewsForUser } from "./Sidebar.logic";
 import { readThreadScroll } from "../threadScrollMemory";
 import { FamilyTabs, useFamilyTabsShown } from "./chat/FamilyTabs";
-import { createProjectSelectorByRef, createThreadSelectorByRef } from "../storeSelectors";
+import {
+  createProjectSelectorByRef,
+  createThreadCheckoutSelectorByRef,
+  createThreadSelectorByRef,
+} from "../storeSelectors";
 import { useUiStateStore } from "../uiStateStore";
 import {
   buildPlanImplementationThreadTitle,
@@ -186,6 +202,7 @@ import {
   type ChatMessage,
   type ProposedPlan,
   type ChatAttachment,
+  type Thread,
 } from "../types";
 import { useTheme } from "../hooks/useTheme";
 import { useTurnDiffSummaries } from "../hooks/useTurnDiffSummaries";
@@ -211,6 +228,7 @@ import { getModelSelectionBooleanOptionValue } from "@threadlines/shared/model";
 import type { WorkflowRunActions, WorkflowRunViewTab } from "./chat/WorkflowRunCard";
 import { summarizeLiveAgents } from "./chat/agentsPanel.logic";
 import { BranchToolbar } from "./BranchToolbar";
+import { GeneralChatRunsOn } from "./chat/GeneralChatRunsOn";
 import { resolveShortcutCommand, shortcutLabelForCommand } from "../keybindings";
 import { ChevronDownIcon } from "lucide-react";
 import { ComposerFollowUpQueue } from "./chat/ComposerFollowUpQueue";
@@ -570,6 +588,86 @@ const EMPTY_PROVIDER_SKILLS: ServerProvider["skills"] = [];
 const EMPTY_PENDING_USER_INPUT_ANSWERS: Record<string, PendingUserInputDraftAnswer> = {};
 const EMPTY_PENDING_USER_INPUTS: PendingUserInput[] = [];
 const EMPTY_SUBAGENT_ITEMS: ReadonlyArray<SubagentProgressItem> = [];
+const EMPTY_DETECTED_BACKGROUND_RUNS: ThreadBackgroundRunItem[] = [];
+const EMPTY_COMPOSER_NOTICES: ReadonlyArray<ComposerNotice> = [];
+
+function sameBackgroundRunMap(
+  left: ReadonlyMap<string, ThreadBackgroundRunItem>,
+  right: ReadonlyMap<string, ThreadBackgroundRunItem>,
+): boolean {
+  if (left === right) return true;
+  if (left.size !== right.size) return false;
+  for (const [key, leftRun] of left) {
+    const rightRun = right.get(key);
+    if (!rightRun || JSON.stringify(leftRun) !== JSON.stringify(rightRun)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function sameRoomTurnOwners(
+  keptMessages: ReadonlyArray<ChatMessage>,
+  nextMessages: ReadonlyArray<ChatMessage>,
+): boolean {
+  if (keptMessages === nextMessages) return true;
+  if (keptMessages.length === nextMessages.length) {
+    let allSameOwner = true;
+    for (let index = 0; index < nextMessages.length; index += 1) {
+      const kept = keptMessages[index]!;
+      const next = nextMessages[index]!;
+      if (kept === next) continue;
+      if (
+        kept.role !== next.role ||
+        kept.turnId !== next.turnId ||
+        (kept.participantId ?? null) !== (next.participantId ?? null)
+      ) {
+        allSameOwner = false;
+        break;
+      }
+    }
+    if (allSameOwner) return true;
+  }
+  const keptOwners = roomTurnOwners(keptMessages);
+  const nextOwners = roomTurnOwners(nextMessages);
+  if (keptOwners.size !== nextOwners.size) return false;
+  for (const [turnId, owner] of nextOwners) {
+    if (keptOwners.get(turnId) !== owner) return false;
+  }
+  return true;
+}
+
+/**
+ * Keeps ChatComposer's `activeThread` reference stable across streaming text
+ * deltas: every non-message field (besides `updatedAt`) must match, plus any
+ * awaiting invite message and room turn-owner map.
+ */
+function sameComposerThread(kept: Thread | undefined, next: Thread | undefined): boolean {
+  if (kept === next) return true;
+  if (!kept || !next) return false;
+  const keptRecord = kept as unknown as Record<string, unknown>;
+  const nextRecord = next as unknown as Record<string, unknown>;
+  const keptKeys = Object.keys(keptRecord);
+  const nextKeys = Object.keys(nextRecord);
+  if (keptKeys.length !== nextKeys.length) return false;
+  for (const key of nextKeys) {
+    if (key === "messages" || key === "updatedAt") continue;
+    if (!Object.is(keptRecord[key], nextRecord[key])) return false;
+  }
+  const invite = next.agentRequests ? awaitingInvite(next.agentRequests) : undefined;
+  if (invite !== undefined) {
+    const keptInviteMessage = kept.messages.find((entry) => entry.id === invite.requestMessageId);
+    const nextInviteMessage = next.messages.find((entry) => entry.id === invite.requestMessageId);
+    if (keptInviteMessage !== nextInviteMessage) return false;
+  }
+  if (
+    hasAgentRecords({ participants: next.participants ?? [] }) &&
+    !sameRoomTurnOwners(kept.messages, next.messages)
+  ) {
+    return false;
+  }
+  return true;
+}
 /** A provider-tracked run as the run list renders it. The provider never gives
  *  us a pid or a terminal for one, so stopping it goes through the agent when
  *  its driver can stop the task, else the command and URL hints — which is
@@ -745,6 +843,7 @@ const DEFAULT_CONTINUE_IN_PROJECT_INSTRUCTION =
   "Continue this conversation in the project. Use the carried context for background and apply it to this repository.";
 
 type ForkThreadDialogState = {
+  readonly threadRef: ScopedThreadRef;
   readonly sourceMessageId: MessageId;
   readonly sourceMessageRole: ChatMessage["role"];
   readonly sourceMessageText: string;
@@ -894,6 +993,7 @@ function ForkThreadDialog(props: {
   );
 }
 interface RevertThreadDialogState {
+  readonly threadRef: ScopedThreadRef;
   readonly turnCount: number;
   readonly revertedMessageText: string | undefined;
   readonly view: RevertConfirmView;
@@ -1035,7 +1135,9 @@ const PersistentThreadTerminalDrawer = memo(function PersistentThreadTerminalDra
   ...props
 }: PersistentThreadTerminalDrawerProps) {
   const { threadRef } = props;
-  const serverThread = useStore(useMemo(() => createThreadSelectorByRef(threadRef), [threadRef]));
+  const serverThread = useStore(
+    useMemo(() => createThreadCheckoutSelectorByRef(threadRef), [threadRef]),
+  );
   const draftThread = useComposerDraftStore((store) => store.getDraftThreadByRef(threadRef));
   const projectRef = serverThread
     ? scopeProjectRef(serverThread.environmentId, serverThread.projectId)
@@ -1261,7 +1363,10 @@ export default function ChatView(props: ChatViewProps) {
     Record<string, string | null>
   >({});
   const [isConnecting, _setIsConnecting] = useState(false);
-  const [isRevertingCheckpoint, setIsRevertingCheckpoint] = useState(false);
+  const [revertingCheckpointThreadKeys, setRevertingCheckpointThreadKeys] = useState<
+    ReadonlySet<string>
+  >(() => new Set());
+  const revertingCheckpointThreadKeysRef = useRef<Set<string>>(new Set());
   const [contextCompactDispatchingThreadId, setContextCompactDispatchingThreadId] =
     useState<ThreadId | null>(null);
   const [turnRetryDispatchingThreadId, setTurnRetryDispatchingThreadId] = useState<ThreadId | null>(
@@ -1304,9 +1409,19 @@ export default function ChatView(props: ChatViewProps) {
   );
   const legendListRef = useRef<LegendListRef | null>(null);
   const isAtEndRef = useRef(true);
-  const sendInFlightRef = useRef(false);
+  // Scoped per thread key so an in-flight send on one thread never blocks
+  // sending in another thread while ChatView stays mounted across switches.
+  const sendInFlightKeysRef = useRef(new Set<string>());
+  const isSendInFlight = useCallback((key: string) => sendInFlightKeysRef.current.has(key), []);
+  const beginSendInFlight = useCallback((key: string) => {
+    sendInFlightKeysRef.current.add(key);
+  }, []);
+  const endSendInFlight = useCallback((key: string) => {
+    sendInFlightKeysRef.current.delete(key);
+  }, []);
   const terminalOpenByThreadRef = useRef<Record<string, boolean>>({});
   const timelineStickFrameIdsRef = useRef<number[]>([]);
+  const timelineReaderScrollEpochRef = useRef(0);
   const layoutStickThreadIdRef = useRef<ThreadId | null>(null);
   const programmaticStickToBottomSuppressUntilRef = useRef(0);
 
@@ -1456,8 +1571,25 @@ export default function ChatView(props: ChatViewProps) {
     [activeThreadEnvironmentId, activeThreadId],
   );
   const activeThreadKey = activeThreadRef ? scopedThreadKey(activeThreadRef) : null;
+  const isRevertingCheckpoint =
+    activeThreadKey !== null && revertingCheckpointThreadKeys.has(activeThreadKey);
   // Lets async work started on one thread tell whether the user is still on it.
   const activeThreadKeyRef = useRef(activeThreadKey);
+  // Increments on every thread or draft switch so async callbacks started on an
+  // earlier visit to thread A still bail out if the user switches A -> B -> A.
+  const threadVisitStateRef = useRef<{ key: string; seq: number }>({
+    key: "",
+    seq: 0,
+  });
+  useLayoutEffect(() => {
+    const nextKey = `${activeThreadKey ?? ""}\0${activeComposerDraftTargetKey}`;
+    if (threadVisitStateRef.current.key !== nextKey) {
+      threadVisitStateRef.current = {
+        key: nextKey,
+        seq: threadVisitStateRef.current.seq + 1,
+      };
+    }
+  }, [activeThreadKey, activeComposerDraftTargetKey]);
   useEffect(() => {
     setWorkflowKeywordSuppressed(false);
   }, [activeThreadKey]);
@@ -1541,9 +1673,18 @@ export default function ChatView(props: ChatViewProps) {
    * out of the prompt you are still writing.
    */
   const appendPickedElementToComposer = useCallback(
-    (element: DesktopPreviewPickedElement, groupId: string | null) => {
+    (
+      element: DesktopPreviewPickedElement,
+      groupId: string | null,
+      originThreadKey?: string,
+      options?: { readonly focus?: boolean },
+    ) => {
+      if (originThreadKey !== undefined && activeThreadKeyRef.current !== originThreadKey) {
+        return;
+      }
       composerRef.current?.addPickedElementContext(
         pickedElementFromPreview(element, groupId ?? undefined),
+        options,
       );
     },
     [composerRef],
@@ -1552,7 +1693,10 @@ export default function ChatView(props: ChatViewProps) {
   // The preview's reported errors travel as a small text attachment: a chip
   // like any other file, rather than a wall of pasted text.
   const appendPageErrorsToComposer = useCallback(
-    (attachment: { name: string; text: string }) => {
+    (attachment: { name: string; text: string }, originThreadKey?: string) => {
+      if (originThreadKey !== undefined && activeThreadKeyRef.current !== originThreadKey) {
+        return;
+      }
       composerRef.current?.addTextFileAttachment(attachment);
     },
     [composerRef],
@@ -1756,10 +1900,15 @@ export default function ChatView(props: ChatViewProps) {
   const projectGroupingSettings = useSettings(selectProjectGroupingSettings);
   const logicalProjectEnvironments = useMemo(() => {
     if (!activeProject) return [];
+    // Each computer's General Chats is its own project; a general chat can
+    // run on any of them.
     const logicalKey = deriveLogicalProjectKeyFromSettings(activeProject, projectGroupingSettings);
-    const memberProjects = allProjects.filter(
-      (p) => deriveLogicalProjectKeyFromSettings(p, projectGroupingSettings) === logicalKey,
-    );
+    const memberProjects =
+      activeProject.kind === "general-chat"
+        ? allProjects.filter((p) => p.kind === "general-chat")
+        : allProjects.filter(
+            (p) => deriveLogicalProjectKeyFromSettings(p, projectGroupingSettings) === logicalKey,
+          );
     const seen = new Set<string>();
     const envs: Array<{
       environmentId: EnvironmentId;
@@ -1801,6 +1950,13 @@ export default function ChatView(props: ChatViewProps) {
     savedEnvironmentRuntimeById,
   ]);
   const hasMultipleEnvironments = logicalProjectEnvironments.length > 1;
+  // A general chat names its computer when there is a choice, or when it is
+  // on a computer other than this one. With one computer there's nothing to say.
+  const showGeneralChatRunsOn =
+    hasMultipleEnvironments ||
+    (primaryEnvironmentId !== null &&
+      activeProject !== undefined &&
+      activeProject.environmentId !== primaryEnvironmentId);
 
   const openPullRequestDialog = useCallback(
     (reference?: string) => {
@@ -1899,7 +2055,10 @@ export default function ChatView(props: ChatViewProps) {
       ...(draftRoom.agentRole !== undefined ? { agentRole: draftRoom.agentRole } : {}),
     };
   }, [computerProviders, draftRoom, roomsEnabled]);
-  const versionMismatch = resolveServerConfigVersionMismatch(serverConfig);
+  const versionMismatch = useMemo(
+    () => resolveServerConfigVersionMismatch(serverConfig),
+    [serverConfig],
+  );
   const versionMismatchDismissKey =
     versionMismatch && activeThread
       ? buildVersionMismatchDismissalKey(activeThread.environmentId, versionMismatch)
@@ -1914,28 +2073,34 @@ export default function ChatView(props: ChatViewProps) {
     versionMismatch !== null && versionMismatchDismissKey !== null && !versionMismatchDismissed;
   const hasMultipleRegisteredEnvironments = Object.keys(savedEnvironmentRegistry).length > 0;
   const versionMismatchServerLabel = useMemo(() => {
-    if (!hasMultipleRegisteredEnvironments || !activeThread) {
+    if (!hasMultipleRegisteredEnvironments || !activeThreadEnvironmentId) {
       return "server";
     }
 
-    const isPrimary = activeThread.environmentId === primaryEnvironmentId;
-    const savedRecord = savedEnvironmentRegistry[activeThread.environmentId];
-    const runtimeState = savedEnvironmentRuntimeById[activeThread.environmentId];
+    const isPrimary = activeThreadEnvironmentId === primaryEnvironmentId;
+    const savedRecord = savedEnvironmentRegistry[activeThreadEnvironmentId];
+    const runtimeState = savedEnvironmentRuntimeById[activeThreadEnvironmentId];
     return `${resolveEnvironmentOptionLabel({
       isPrimary,
-      environmentId: activeThread.environmentId,
+      environmentId: activeThreadEnvironmentId,
       runtimeLabel: runtimeState?.descriptor?.label ?? serverConfig?.environment.label ?? null,
       savedLabel: savedRecord?.label ?? null,
     })} server`;
   }, [
-    activeThread,
+    activeThreadEnvironmentId,
     hasMultipleRegisteredEnvironments,
     primaryEnvironmentId,
     savedEnvironmentRegistry,
     savedEnvironmentRuntimeById,
     serverConfig?.environment.label,
   ]);
-  const infrastructureComposerNotices = useMemo<ComposerNotice[]>(() => {
+  const infrastructureComposerNotices = useMemo<ReadonlyArray<ComposerNotice>>(() => {
+    if (
+      !activeEnvironmentUnavailableState &&
+      !(showVersionMismatchBanner && versionMismatch && versionMismatchDismissKey)
+    ) {
+      return EMPTY_COMPOSER_NOTICES;
+    }
     const items: ComposerNotice[] = [];
     if (activeEnvironmentUnavailableState) {
       const isConnecting = activeEnvironmentUnavailableState.connectionState === "connecting";
@@ -2002,14 +2167,28 @@ export default function ChatView(props: ChatViewProps) {
     () => deriveDisplayProviderInstanceEntries(providerStatuses),
     [providerStatuses],
   );
+  const activeThreadModelSelectionForLabels = activeThread?.modelSelection;
+  const activeThreadParticipantsForLabels = activeThread?.participants;
+  const activeThreadAgentRoleForLabels = activeThread?.agentRole;
   const roomAgentLabels = useMemo(
     () =>
-      activeThread
-        ? buildRoomAgentLabels(activeThread, providerInstanceEntries, (model, entry) =>
-            getPickerModelName(model, entry.driverKind),
+      activeThreadModelSelectionForLabels
+        ? buildRoomAgentLabels(
+            {
+              modelSelection: activeThreadModelSelectionForLabels,
+              participants: activeThreadParticipantsForLabels,
+              agentRole: activeThreadAgentRoleForLabels,
+            },
+            providerInstanceEntries,
+            (model, entry) => getPickerModelName(model, entry.driverKind),
           )
         : null,
-    [activeThread, providerInstanceEntries],
+    [
+      activeThreadAgentRoleForLabels,
+      activeThreadModelSelectionForLabels,
+      activeThreadParticipantsForLabels,
+      providerInstanceEntries,
+    ],
   );
   const roomAgentNames = useRoomAgentNames(roomAgentLabels);
   // Names each agent on a message the way the message recorded it. Kept across
@@ -2078,13 +2257,21 @@ export default function ChatView(props: ChatViewProps) {
   const chosenRoomRecipientId = useRoomRecipientStore((state) =>
     activeThreadRefKey !== null ? state.chosen[activeThreadRefKey] : undefined,
   );
+  const isUnavailableRoomInstanceId = useCallback(
+    (instanceId: ProviderInstanceId) =>
+      isUnavailableOrRetiredInstanceId(instanceId, providerInstanceEntries),
+    [providerInstanceEntries],
+  );
   // In a room, a new `/goal` targets the agent the user is addressing; an
   // existing goal's bar and actions always follow the agent that owns that goal
   // (so switching the model picker or addressing another room agent never hides
   // or misroutes an active goal).
   const addressedGoalParticipantId =
     roomsEnabled && activeThread !== undefined && isRoom(activeThread)
-      ? resolveRoomRecipient(activeThread, chosenRoomRecipientId)
+      ? resolveRoomRecipient(activeThread, chosenRoomRecipientId, {
+          isUnavailableInstanceId: isUnavailableRoomInstanceId,
+          ownModelSelection: selectedProviderSelection,
+        })
       : null;
   const addressedGoalEntry =
     addressedGoalParticipantId === null
@@ -2896,6 +3083,10 @@ export default function ChatView(props: ChatViewProps) {
     () => mergeTurnStepHistory(workLogEntries, turnStepHistory),
     [turnStepHistory, workLogEntries],
   );
+  const shownWorkflowRuns = useMemo(
+    () => workflowRunsAsShown(activeThread?.workflowRuns ?? EMPTY_WORKFLOW_RUNS),
+    [activeThread?.workflowRuns],
+  );
   const timelineEntries = useMemo(
     () =>
       deriveThreadTimelineEntries(
@@ -2908,13 +3099,13 @@ export default function ChatView(props: ChatViewProps) {
         subagentActivityState.liveEntries,
         activeThread?.pages ?? EMPTY_AGENT_PAGES,
         activeThread?.commandRequests ?? EMPTY_COMMAND_REQUESTS,
-        workflowRunsAsShown(activeThread?.workflowRuns ?? EMPTY_WORKFLOW_RUNS),
+        shownWorkflowRuns,
         movedInEntries,
       ),
     [
       activeThread?.commandRequests,
       activeThread?.pages,
-      activeThread?.workflowRuns,
+      shownWorkflowRuns,
       activeThread?.proposedPlans,
       forkContextEntries,
       movedInEntries,
@@ -2953,6 +3144,38 @@ export default function ChatView(props: ChatViewProps) {
     () => (threadMoveLockText === null ? null : { reason: threadMoveLockText }),
     [threadMoveLockText],
   );
+  const isRetiredGrokThread = useMemo(
+    () =>
+      isServerThread &&
+      isRetiredLegacyGrokThread({
+        thread: activeThread,
+        providers: providerStatuses,
+        roomsEnabled,
+      }),
+    [activeThread, isServerThread, providerStatuses, roomsEnabled],
+  );
+  const [retiredGrokHandoffTargetByThreadKey, setRetiredGrokHandoffTargetByThreadKey] = useState<
+    Readonly<Record<string, ProviderInstanceId>>
+  >({});
+  const retiredGrokHandoffTarget =
+    isRetiredGrokThread && routeThreadKey
+      ? (retiredGrokHandoffTargetByThreadKey[routeThreadKey] ?? null)
+      : null;
+  const isRetiredGrokThreadLocked = isRetiredGrokThread && retiredGrokHandoffTarget === null;
+  const retiredGrokComposerLock = useMemo(
+    () =>
+      isRetiredGrokThreadLocked
+        ? {
+            reason: "This thread is read-only. Pick an option above to continue.",
+          }
+        : null,
+    [isRetiredGrokThreadLocked],
+  );
+  const composerThreadLock = threadMoveComposerLock ?? retiredGrokComposerLock;
+  const retiredGrokHandoffOptions = useMemo(
+    () => resolveRetiredGrokHandoffOptions(providerInstanceEntries),
+    [providerInstanceEntries],
+  );
   // A move waiting for the thread to be free (Part 3b): the box still takes
   // typing and answers, but nothing that starts new work goes.
   const pendingMoveSendBlockText = activeThread?.pendingMove
@@ -2973,7 +3196,10 @@ export default function ChatView(props: ChatViewProps) {
         timelineEntries,
         turnDiffSummaryByAssistantMessageId,
         inferredCheckpointTurnCountByTurnId,
-        threadHasRoomHistory || agentRequestsInFlight || threadMoveLocked,
+        threadHasRoomHistory ||
+          agentRequestsInFlight ||
+          threadMoveLocked ||
+          isRetiredGrokThreadLocked,
       ),
     [
       inferredCheckpointTurnCountByTurnId,
@@ -2982,6 +3208,7 @@ export default function ChatView(props: ChatViewProps) {
       threadHasRoomHistory,
       agentRequestsInFlight,
       threadMoveLocked,
+      isRetiredGrokThreadLocked,
       derivationThreadKey,
     ],
   );
@@ -3210,15 +3437,34 @@ export default function ChatView(props: ChatViewProps) {
   // Set when a send was held back because the selected provider instance is
   // already known to be unusable. Cleared by dismissing the notice, by a clean
   // recheck, and by any later send that preflights clean.
-  const [providerSendPreflight, setProviderSendPreflight] =
-    useState<ProviderSendPreflightPrompt | null>(null);
+  const [providerSendPreflightState, setProviderSendPreflightState] = useState<{
+    readonly threadKey: string | null;
+    readonly targetKey: string;
+    readonly prompt: ProviderSendPreflightPrompt;
+  } | null>(null);
+  const providerSendPreflight =
+    providerSendPreflightState !== null &&
+    providerSendPreflightState.threadKey === activeThreadKey &&
+    providerSendPreflightState.targetKey === activeComposerDraftTargetKey
+      ? providerSendPreflightState.prompt
+      : null;
   const [providerSendPreflightRecheckFailed, setProviderSendPreflightRecheckFailed] =
     useState(false);
   const [isRecheckingProviderSendPreflight, setIsRecheckingProviderSendPreflight] = useState(false);
+  const preflightRecheckEpochRef = useRef(0);
+  const clearProviderSendPreflight = useCallback(() => {
+    preflightRecheckEpochRef.current += 1;
+    setProviderSendPreflightState(null);
+    setProviderSendPreflightRecheckFailed(false);
+    setIsRecheckingProviderSendPreflight(false);
+    heldSendRef.current = null;
+  }, []);
   // How the held message was sent (Cmd/Ctrl+Enter), for when "I've signed in"
   // sends it, and what the send menu said then. With two ways to send, a menu
   // changed since then already says the way that message was going.
   const heldSendRef = useRef<{
+    readonly threadKey: string | null;
+    readonly targetKey: string;
     readonly options: ComposerSendOptions | undefined;
     readonly menuChoice: string;
   } | null>(null);
@@ -3246,12 +3492,16 @@ export default function ChatView(props: ChatViewProps) {
       }
     },
   });
+  const lastPreflightRouteRef = useRef<string | null>(null);
   useEffect(() => {
-    // The notice belongs to the send it interrupted, so it must not follow the
-    // user into another thread.
-    setProviderSendPreflight(null);
-    setProviderSendPreflightRecheckFailed(false);
-  }, [activeThreadKey]);
+    const nextKey = `${activeThreadKey ?? ""}\0${activeComposerDraftTargetKey}`;
+    if (lastPreflightRouteRef.current !== null && lastPreflightRouteRef.current !== nextKey) {
+      // The notice belongs to the send it interrupted, so it must not follow the
+      // user into another thread.
+      clearProviderSendPreflight();
+    }
+    lastPreflightRouteRef.current = nextKey;
+  }, [activeComposerDraftTargetKey, activeThreadKey, clearProviderSendPreflight]);
   const providerStatusNoticeVisible = shouldShowProviderStatusNotice(activeProviderStatus, {
     activeTurnInProgress,
   });
@@ -3264,6 +3514,7 @@ export default function ChatView(props: ChatViewProps) {
   const threadErrorNoticeVisible = shouldShowThreadErrorNotice({
     threadError: activeThread?.error,
     hasInlineProviderAuthError,
+    signInPromptMessage: providerAuthReconnectPrompt?.message,
   });
   const activeProjectCwd = activeProject?.cwd ?? null;
   const activeThreadWorktreePath = activeThread?.worktreePath ?? null;
@@ -3319,6 +3570,7 @@ export default function ChatView(props: ChatViewProps) {
   const [mcpAuthReconnectStatusByKey, setMcpAuthReconnectStatusByKey] = useState<
     Record<string, McpAuthReconnectStatus>
   >({});
+  const inFlightMcpAuthKeysRef = useRef<Set<string>>(new Set());
   const activeMcpAuthReconnectStatusByServerName = useMemo(() => {
     const statuses = new Map<string, McpAuthReconnectStatus>();
     if (!activeMcpAuthProviderInstanceId) {
@@ -3363,15 +3615,23 @@ export default function ChatView(props: ChatViewProps) {
   const splitChatFraction = useBrowserPanelStore((store) => store.splitChatFraction);
   const setSplitChatFraction = useBrowserPanelStore((store) => store.setSplitChatFraction);
   const browserExpanded = useBrowserPanelStore((store) => store.expanded);
-  // The preview is a Chromium webview, which only the desktop app can host: a
-  // web build has no browser to toggle, so it gets no button and no panel.
+  const primaryEnvironmentDescriptor = usePrimaryEnvironmentDescriptor();
+  const activeEnvironmentDescriptor =
+    primaryEnvironmentDescriptor?.environmentId === routeThreadRef.environmentId
+      ? primaryEnvironmentDescriptor
+      : (activeEnvRuntimeState?.descriptor ?? null);
+  // Desktop hosts the local Chromium webview; web and phone clients connect to
+  // the thread's desktop browser remotely when the server supports it.
   // General chats have no project and therefore no dev server to look at.
-  const browserAvailable = isElectron && !isGeneralChatThread;
+  const remoteBrowserAvailable =
+    !isElectron && activeEnvironmentDescriptor?.capabilities.browserRemotePreview === true;
+  const browserAvailable = (isElectron || remoteBrowserAvailable) && !isGeneralChatThread;
   const browserOpen = browserAvailable && browserPanelState.open;
   // Find in chat opens for a saved chat whose column is on screen, on any
   // screen but a phone's (a small touch screen); narrow desktop windows keep it.
   const isPhoneLayout = useIsMobile() && isCoarsePointer;
-  const canFindInChat = isServerThread && !(browserOpen && browserExpanded) && !isPhoneLayout;
+  const browserFullWidth = browserExpanded || isPhoneLayout;
+  const canFindInChat = isServerThread && !(browserOpen && browserFullWidth) && !isPhoneLayout;
   useEffect(() => {
     useChatFindStore.getState().setAvailable(canFindInChat);
   }, [canFindInChat]);
@@ -3444,9 +3704,10 @@ export default function ChatView(props: ChatViewProps) {
    * launcher; the strip state itself lives in the shared tab store, which the
    * route reads back on the next render.
    */
+  const hasActiveThread = activeThread !== undefined;
   const navigateToRightPanelTab = useCallback(
     (tab: RightPanelTab | null, diffTarget?: RightPanelDiffTarget | null) => {
-      if (!activeThread) {
+      if (!hasActiveThread) {
         return;
       }
       const nextSearch = (previous: Record<string, unknown>) =>
@@ -3470,18 +3731,18 @@ export default function ChatView(props: ChatViewProps) {
         search: nextSearch,
       });
     },
-    [activeThread, draftId, environmentId, navigate, routeKind, threadId],
+    [draftId, environmentId, hasActiveThread, navigate, routeKind, threadId],
   );
 
   const openRightPanelTab = useCallback(
     (tab: RightPanelTab, diffTarget?: RightPanelDiffTarget | null) => {
-      if (!activeThread || !rightPanelAvailableTabs.includes(tab)) {
+      if (!hasActiveThread || !rightPanelAvailableTabs.includes(tab)) {
         return;
       }
       focusRightPanelTab(rightPanelStateKey, tab);
       navigateToRightPanelTab(tab, diffTarget);
     },
-    [activeThread, navigateToRightPanelTab, rightPanelAvailableTabs, rightPanelStateKey],
+    [hasActiveThread, navigateToRightPanelTab, rightPanelAvailableTabs, rightPanelStateKey],
   );
 
   /**
@@ -3535,9 +3796,18 @@ export default function ChatView(props: ChatViewProps) {
         projectRef: scopeProjectRef(target.environmentId, target.projectId),
       });
       // The move drops the draft's agents: they were the old computer's.
-      void applyMovedDraftDefaults(draftId, target.environmentId);
+      void applyMovedDraftDefaults(draftId, target.environmentId, {
+        generalChat: isGeneralChatThread,
+      });
     },
-    [draftId, envLocked, isSendBusy, logicalProjectEnvironments, setDraftThreadContext],
+    [
+      draftId,
+      envLocked,
+      isGeneralChatThread,
+      isSendBusy,
+      logicalProjectEnvironments,
+      setDraftThreadContext,
+    ],
   );
 
   // A new thread can also go to a computer that hasn't got the project yet:
@@ -3583,12 +3853,17 @@ export default function ChatView(props: ChatViewProps) {
     null;
   const hasReachedSplitLimit =
     (activeTerminalGroup?.terminalIds.length ?? 0) >= MAX_TERMINALS_PER_GROUP;
+  const serverThreadIdForError = serverThread?.id ?? null;
+  const serverThreadEnvironmentIdForError = serverThread?.environmentId ?? null;
   const setThreadError = useCallback(
     (targetThreadId: ThreadId | null, error: string | null) => {
       if (!targetThreadId) return;
       const nextError = sanitizeThreadErrorMessage(error);
       const isCurrentServerThread = shouldWriteThreadErrorToCurrentServerThread({
-        serverThread,
+        serverThread:
+          serverThreadIdForError !== null && serverThreadEnvironmentIdForError !== null
+            ? { id: serverThreadIdForError, environmentId: serverThreadEnvironmentIdForError }
+            : null,
         routeThreadRef,
         targetThreadId,
       });
@@ -3607,7 +3882,13 @@ export default function ChatView(props: ChatViewProps) {
         };
       });
     },
-    [draftId, routeThreadRef, serverThread, setStoreThreadError],
+    [
+      draftId,
+      routeThreadRef,
+      serverThreadEnvironmentIdForError,
+      serverThreadIdForError,
+      setStoreThreadError,
+    ],
   );
 
   const focusComposer = useCallback(() => {
@@ -3862,7 +4143,7 @@ export default function ChatView(props: ChatViewProps) {
   // Each live agent row's Stop, keyed by the call that launched the agent: a
   // `codex exec` run's process, or the agent's own task when its driver can
   // stop one task at a time.
-  const promotedSubagentRuns = useMemo(() => {
+  const promotedSubagentRunsNow = useMemo(() => {
     const runs = new Map<string, ThreadBackgroundRunItem>(
       [...providerBackgroundSnapshot.promotedSubagentRuns].map(([spawnCallId, run]) => [
         spawnCallId,
@@ -3898,7 +4179,12 @@ export default function ChatView(props: ChatViewProps) {
       });
     }
     return runs;
-  }, [providerBackgroundSnapshot, subagentProgress?.items]);
+  }, [
+    providerBackgroundSnapshot.promotedSubagentRuns,
+    providerBackgroundSnapshot.stoppableSubagentTasks,
+    subagentProgress?.items,
+  ]);
+  const promotedSubagentRuns = useKept(promotedSubagentRunsNow, sameBackgroundRunMap);
   const backgroundRunDetectionUrls = useMemo(
     () => [...providerBackgroundSnapshot.detectionSeeds.urls].sort(),
     [providerBackgroundSnapshot],
@@ -3924,18 +4210,55 @@ export default function ChatView(props: ChatViewProps) {
     [backgroundRunDetectionPids, stoppedBackgroundRunPidSet],
   );
   const [detectedBackgroundRuns, setDetectedBackgroundRuns] = useState<ThreadBackgroundRunItem[]>(
-    [],
+    () => EMPTY_DETECTED_BACKGROUND_RUNS,
   );
   const backgroundRunResolutionTailRef = useRef<Promise<void>>(Promise.resolve());
-
-  useEffect(() => {
+  const backgroundRunTurnRefreshKey = `${activeThread?.latestTurn?.turnId ?? ""}:${activeThread?.latestTurn?.state ?? ""}:${activeThread?.latestTurn?.completedAt ?? ""}`;
+  const providerBackgroundRunRefreshKey = useMemo(
+    () => providerBackgroundSnapshot.runs.map((run) => `${run.id}:${run.statusLabel}`).join(","),
+    [providerBackgroundSnapshot.runs],
+  );
+  const backgroundRunDetectionKey = useMemo(() => {
     if (
       !activeThreadId ||
       (backgroundRunDetectionUrls.length === 0 &&
         unresolvedBackgroundRunDetectionPids.length === 0 &&
         backgroundRunCommandHints.length === 0)
     ) {
-      setDetectedBackgroundRuns([]);
+      return "";
+    }
+    return JSON.stringify([
+      activeThreadId,
+      backgroundRunTurnRefreshKey,
+      providerBackgroundRunRefreshKey,
+      backgroundRunDetectionUrls,
+      unresolvedBackgroundRunDetectionPids,
+      backgroundRunCommandHints,
+    ]);
+  }, [
+    activeThreadId,
+    backgroundRunCommandHints,
+    backgroundRunDetectionUrls,
+    backgroundRunTurnRefreshKey,
+    providerBackgroundRunRefreshKey,
+    unresolvedBackgroundRunDetectionPids,
+  ]);
+  const backgroundRunDetectionSeedsRef = useRef({
+    urls: backgroundRunDetectionUrls,
+    pids: unresolvedBackgroundRunDetectionPids,
+    commandHints: backgroundRunCommandHints,
+  });
+  backgroundRunDetectionSeedsRef.current = {
+    urls: backgroundRunDetectionUrls,
+    pids: unresolvedBackgroundRunDetectionPids,
+    commandHints: backgroundRunCommandHints,
+  };
+
+  useEffect(() => {
+    if (backgroundRunDetectionKey.length === 0) {
+      setDetectedBackgroundRuns((current) =>
+        current.length === 0 ? current : EMPTY_DETECTED_BACKGROUND_RUNS,
+      );
       return;
     }
 
@@ -3943,10 +4266,13 @@ export default function ChatView(props: ChatViewProps) {
     try {
       localApi = ensureLocalApi();
     } catch {
-      setDetectedBackgroundRuns([]);
+      setDetectedBackgroundRuns((current) =>
+        current.length === 0 ? current : EMPTY_DETECTED_BACKGROUND_RUNS,
+      );
       return;
     }
 
+    const { urls, pids, commandHints } = backgroundRunDetectionSeedsRef.current;
     let cancelled = false;
     const retryTimers: number[] = [];
     function scheduleRetry(attemptIndex: number) {
@@ -3968,21 +4294,19 @@ export default function ChatView(props: ChatViewProps) {
         if (cancelled) return;
         try {
           const result = await localApi.server.resolveBackgroundRuns({
-            urls: backgroundRunDetectionUrls,
-            pids: unresolvedBackgroundRunDetectionPids,
-            commandHints: backgroundRunCommandHints,
+            urls,
+            pids,
+            commandHints,
           });
           if (cancelled) return;
           const resolvedAtMs = Date.now();
-          setDetectedBackgroundRuns(
-            result.runs.map((run) => {
-              const providerRun = matchDetectedProviderRun({
-                command: run.command,
-                urls: run.urls,
-                pid: run.pid,
-                providerBackgroundRuns: providerBackgroundSnapshot.runs,
-              });
-              return {
+          if (result.runs.length === 0) {
+            setDetectedBackgroundRuns((current) =>
+              current.length === 0 ? current : EMPTY_DETECTED_BACKGROUND_RUNS,
+            );
+          } else {
+            setDetectedBackgroundRuns(
+              result.runs.map((run) => ({
                 id: run.id,
                 source: "detected",
                 terminalId: null,
@@ -3991,37 +4315,33 @@ export default function ChatView(props: ChatViewProps) {
                 elapsed: run.elapsed ?? null,
                 startedAt: processStartedAt(run.elapsed, resolvedAtMs),
                 canStop: run.canStop,
-                label:
-                  providerRun?.label ??
-                  deriveDetectedBackgroundRunLabel({
-                    command: run.command,
-                    port: run.port,
-                    providerBackgroundRuns: [],
-                  }),
+                label: deriveDetectedBackgroundRunLabel({
+                  command: run.command,
+                  port: run.port,
+                  providerBackgroundRuns: [],
+                }),
                 command: run.command,
                 detail: run.detail,
                 cwd: null,
                 statusLabel: run.statusLabel,
                 urls: run.urls,
                 pids: [run.pid],
-                outputFile: providerRun?.outputFile ?? null,
-              };
-            }),
-          );
+                outputFile: null,
+              })),
+            );
+          }
           const detectedUrlSet = new Set(result.runs.flatMap((run) => run.urls));
           const detectedPidSet = new Set(result.runs.map((run) => run.pid));
-          const hasUndetectedUrl = backgroundRunDetectionUrls.some(
-            (url) => !detectedUrlSet.has(url),
-          );
-          const hasUndetectedPid = unresolvedBackgroundRunDetectionPids.some(
-            (pid) => !detectedPidSet.has(pid),
-          );
+          const hasUndetectedUrl = urls.some((url) => !detectedUrlSet.has(url));
+          const hasUndetectedPid = pids.some((pid) => !detectedPidSet.has(pid));
           if ((result.runs.length === 0 || hasUndetectedUrl || hasUndetectedPid) && !cancelled) {
             scheduleRetry(attemptIndex + 1);
           }
         } catch {
           if (cancelled) return;
-          setDetectedBackgroundRuns([]);
+          setDetectedBackgroundRuns((current) =>
+            current.length === 0 ? current : EMPTY_DETECTED_BACKGROUND_RUNS,
+          );
           scheduleRetry(attemptIndex + 1);
         }
       });
@@ -4036,13 +4356,29 @@ export default function ChatView(props: ChatViewProps) {
         window.clearTimeout(timer);
       }
     };
-  }, [
-    activeThreadId,
-    backgroundRunCommandHints,
-    backgroundRunDetectionUrls,
-    providerBackgroundSnapshot.runs,
-    unresolvedBackgroundRunDetectionPids,
-  ]);
+  }, [backgroundRunDetectionKey]);
+
+  const enrichedDetectedBackgroundRuns = useMemo(() => {
+    if (detectedBackgroundRuns.length === 0 || providerBackgroundSnapshot.runs.length === 0) {
+      return detectedBackgroundRuns;
+    }
+    return detectedBackgroundRuns.map((run) => {
+      const providerRun = matchDetectedProviderRun({
+        command: run.command ?? "",
+        urls: run.urls,
+        pid: run.pid ?? null,
+        providerBackgroundRuns: providerBackgroundSnapshot.runs,
+      });
+      if (!providerRun) {
+        return run;
+      }
+      return {
+        ...run,
+        label: providerRun.label,
+        outputFile: providerRun.outputFile ?? null,
+      };
+    });
+  }, [detectedBackgroundRuns, providerBackgroundSnapshot.runs]);
 
   const backgroundRuns = useMemo(() => {
     const terminalNumbers = terminalTabNumbers(terminalState.terminalIds, activeTerminalTabs);
@@ -4084,16 +4420,16 @@ export default function ChatView(props: ChatViewProps) {
     const unresolvedProviderRuns = filterUnresolvedProviderBackgroundRuns({
       providerBackgroundRuns,
       detectedBackgroundRuns: [
-        ...detectedBackgroundRuns,
+        ...enrichedDetectedBackgroundRuns,
         ...stoppedBackgroundRunPids.map((pid) => ({ urls: [], pids: [pid] })),
       ],
     });
 
-    return [...terminalRuns, ...detectedBackgroundRuns, ...unresolvedProviderRuns];
+    return [...terminalRuns, ...enrichedDetectedBackgroundRuns, ...unresolvedProviderRuns];
   }, [
     activeProject?.cwd,
     activeTerminalTabs,
-    detectedBackgroundRuns,
+    enrichedDetectedBackgroundRuns,
     gitCwd,
     providerBackgroundRuns,
     stoppedBackgroundRunPids,
@@ -4351,12 +4687,12 @@ export default function ChatView(props: ChatViewProps) {
         : null,
       hydrated: threadDetailHydrated,
       threadCwd: gitCwd,
-      workflowRuns: workflowRunsAsShown(activeThread?.workflowRuns ?? EMPTY_WORKFLOW_RUNS),
+      workflowRuns: shownWorkflowRuns,
       onStopBackgroundRun: stopBackgroundRun,
       onStopWorkflowRun: stopWorkflowRun,
     });
   }, [
-    activeThread?.workflowRuns,
+    shownWorkflowRuns,
     stopWorkflowRun,
     activeLatestTurn,
     activeProviderDriver,
@@ -4549,6 +4885,10 @@ export default function ChatView(props: ChatViewProps) {
           ? activeProviderInstanceId
           : defaultInstanceIdForDriver(action.provider));
       const statusKey = mcpAuthReconnectStateKey(providerInstanceId, action.serverName);
+      if (inFlightMcpAuthKeysRef.current.has(statusKey)) {
+        return;
+      }
+      inFlightMcpAuthKeysRef.current.add(statusKey);
       let fallbackCommand = action.terminalCommand;
 
       setMcpAuthReconnectStatusByKey((current) => ({
@@ -4642,6 +4982,8 @@ export default function ChatView(props: ChatViewProps) {
             reason: `${message}\n\nFallback: ${fallbackCommand}`,
           }),
         );
+      } finally {
+        inFlightMcpAuthKeysRef.current.delete(statusKey);
       }
     },
     [
@@ -4925,9 +5267,16 @@ export default function ChatView(props: ChatViewProps) {
     timelineStickFrameIdsRef.current = [];
   }, []);
 
+  const handleTimelineReaderScrollInput = useCallback(() => {
+    timelineReaderScrollEpochRef.current += 1;
+    programmaticStickToBottomSuppressUntilRef.current = 0;
+    clearTimelineStickFrames();
+  }, [clearTimelineStickFrames]);
+
   const requestTimelineStickToBottom = useCallback(
     async (animated = false) => {
       clearTimelineStickFrames();
+      const requestEpoch = timelineReaderScrollEpochRef.current;
       programmaticStickToBottomSuppressUntilRef.current =
         window.performance.now() + PROGRAMMATIC_STICK_TO_BOTTOM_SUPPRESS_MS;
       const stickToBottom = (nextAnimated: boolean) => {
@@ -4939,6 +5288,10 @@ export default function ChatView(props: ChatViewProps) {
       };
       const scheduleSettlingFrame = (remainingFrames: number): void => {
         const frameId = window.requestAnimationFrame(() => {
+          if (timelineReaderScrollEpochRef.current !== requestEpoch) {
+            timelineStickFrameIdsRef.current = [];
+            return;
+          }
           void stickToBottom(false);
           if (remainingFrames > 1) {
             scheduleSettlingFrame(remainingFrames - 1);
@@ -4951,7 +5304,7 @@ export default function ChatView(props: ChatViewProps) {
 
       setStickToBottomRequestKey((current) => current + 1);
       await stickToBottom(animated);
-      if (!animated) {
+      if (!animated && timelineReaderScrollEpochRef.current === requestEpoch) {
         scheduleSettlingFrame(LAYOUT_STICK_TO_BOTTOM_FRAME_COUNT);
       }
     },
@@ -5024,8 +5377,12 @@ export default function ChatView(props: ChatViewProps) {
       return;
     }
 
+    const effectEpoch = timelineReaderScrollEpochRef.current;
     const frameIds: number[] = [];
     const stickToBottom = () => {
+      if (timelineReaderScrollEpochRef.current !== effectEpoch) {
+        return;
+      }
       isAtEndRef.current = true;
       showScrollDebouncer.current.cancel();
       setShowScrollToBottom(false);
@@ -5033,6 +5390,9 @@ export default function ChatView(props: ChatViewProps) {
     };
     const scheduleFrame = (remainingFrames: number) => {
       const frameId = window.requestAnimationFrame(() => {
+        if (timelineReaderScrollEpochRef.current !== effectEpoch) {
+          return;
+        }
         stickToBottom();
         if (remainingFrames > 1) {
           scheduleFrame(remainingFrames - 1);
@@ -5058,10 +5418,6 @@ export default function ChatView(props: ChatViewProps) {
     terminalState.terminalOpen,
     threadErrorNoticeVisible,
   ]);
-
-  useEffect(() => {
-    setIsRevertingCheckpoint(false);
-  }, [activeThread?.id]);
 
   // Pristine drafts (the home surface) open without stealing focus; the
   // composer takes focus once a conversation exists or via an explicit action.
@@ -5117,7 +5473,11 @@ export default function ChatView(props: ChatViewProps) {
   useEffect(() => {
     closeExpandedImagePreview();
     setPreviewedFile(null);
-  }, [draftId, threadId]);
+    setRevertDialogState(null);
+    setForkDialogState(null);
+    setPendingModelHandoff(null);
+    setPullRequestDialogState(null);
+  }, [draftId, environmentId, threadId]);
 
   const closePreviewedFile = useCallback(() => {
     setPreviewedFile(null);
@@ -5402,23 +5762,37 @@ export default function ChatView(props: ChatViewProps) {
       const api = readEnvironmentApi(environmentId);
       if (!api || !activeThread || isRevertingCheckpoint) return;
 
+      const targetThreadRef = scopeThreadRef(activeThread.environmentId, activeThread.id);
+      const targetThreadKey = scopedThreadKey(targetThreadRef);
+      const visitSeq = threadVisitStateRef.current.seq;
+
       if (activeEnvironmentUnavailable && activeEnvironmentUnavailableLabel) {
         setThreadError(
-          activeThread.id,
+          targetThreadRef.threadId,
           `Reconnect ${activeEnvironmentUnavailableLabel} before reverting checkpoints.`,
         );
         return;
       }
       if (phase === "running" || isSendBusy || isConnecting) {
-        setThreadError(activeThread.id, "Interrupt the current turn before reverting checkpoints.");
+        setThreadError(
+          targetThreadRef.threadId,
+          "Interrupt the current turn before reverting checkpoints.",
+        );
         return;
       }
       // Preview the revert so the confirmation states exactly what will
       // happen; fall back to generic copy if the preview cannot be computed.
       const plan = await api.orchestration
-        .getRevertPlan({ threadId: activeThread.id, turnCount })
+        .getRevertPlan({ threadId: targetThreadRef.threadId, turnCount })
         .catch(() => null);
+      if (
+        activeThreadKeyRef.current !== targetThreadKey ||
+        threadVisitStateRef.current.seq !== visitSeq
+      ) {
+        return;
+      }
       setRevertDialogState({
+        threadRef: targetThreadRef,
         turnCount,
         revertedMessageText,
         view: buildRevertConfirmView({
@@ -5442,42 +5816,54 @@ export default function ChatView(props: ChatViewProps) {
   );
 
   const confirmRevertThread = useCallback(async () => {
-    const api = readEnvironmentApi(environmentId);
     const state = revertDialogState;
-    if (!api || !activeThread || !state || isRevertingCheckpoint) return;
+    if (!state) return;
+    const targetThreadRef = state.threadRef;
+    const targetThreadKey = scopedThreadKey(targetThreadRef);
+    if (activeThreadKeyRef.current !== targetThreadKey) {
+      setRevertDialogState((current) => (current === state ? null : current));
+      return;
+    }
+    const api = readEnvironmentApi(targetThreadRef.environmentId);
+    if (!api || revertingCheckpointThreadKeysRef.current.has(targetThreadKey)) return;
 
-    setIsRevertingCheckpoint(true);
-    setThreadError(activeThread.id, null);
+    revertingCheckpointThreadKeysRef.current.add(targetThreadKey);
+    setRevertingCheckpointThreadKeys((current) => {
+      if (current.has(targetThreadKey)) return current;
+      const next = new Set(current);
+      next.add(targetThreadKey);
+      return next;
+    });
+    setThreadError(targetThreadRef.threadId, null);
     try {
       await api.orchestration.dispatchCommand({
         type: "thread.checkpoint.revert",
         commandId: newCommandId(),
-        threadId: activeThread.id,
+        threadId: targetThreadRef.threadId,
         turnCount: state.turnCount,
         createdAt: new Date().toISOString(),
       });
       // Restore the reverted-away message for editing so rewinding a thread
       // never loses the prompt the user wants to iterate on.
       if (state.revertedMessageText !== undefined) {
-        prefillComposerDraftPrompt(composerDraftTarget, state.revertedMessageText);
+        prefillComposerDraftPrompt(targetThreadRef, state.revertedMessageText);
       }
     } catch (err) {
       setThreadError(
-        activeThread.id,
+        targetThreadRef.threadId,
         err instanceof Error ? err.message : "Failed to revert thread state.",
       );
+    } finally {
+      revertingCheckpointThreadKeysRef.current.delete(targetThreadKey);
+      setRevertingCheckpointThreadKeys((current) => {
+        if (!current.has(targetThreadKey)) return current;
+        const next = new Set(current);
+        next.delete(targetThreadKey);
+        return next;
+      });
+      setRevertDialogState((current) => (current === state ? null : current));
     }
-    setIsRevertingCheckpoint(false);
-    setRevertDialogState(null);
-  }, [
-    activeThread,
-    composerDraftTarget,
-    environmentId,
-    isRevertingCheckpoint,
-    prefillComposerDraftPrompt,
-    revertDialogState,
-    setThreadError,
-  ]);
+  }, [prefillComposerDraftPrompt, revertDialogState, setThreadError]);
 
   /**
    * Declines the approvals waiting in this thread for a message the user typed
@@ -5588,6 +5974,12 @@ export default function ChatView(props: ChatViewProps) {
       isServerThread &&
       activeThreadKey !== null &&
       activeSteerTurnId !== null;
+    const sendTargetKey = activeComposerDraftTargetKey;
+    const sendThreadKey = activeThreadKey;
+    const sendGuardKey = sendThreadKey ?? sendTargetKey;
+    const isStillOnSendComposer = () =>
+      activeComposerDraftTargetKeyRef.current === sendTargetKey ||
+      (sendThreadKey !== null && activeThreadKeyRef.current === sendThreadKey);
     if (
       !api ||
       !activeThread ||
@@ -5595,7 +5987,8 @@ export default function ChatView(props: ChatViewProps) {
       isConnecting ||
       activeEnvironmentUnavailable ||
       activeThread.move ||
-      sendInFlightRef.current ||
+      isRetiredGrokThreadLocked ||
+      isSendInFlight(sendGuardKey) ||
       isGoalSettingUpThread(scopedThreadKey(scopeThreadRef(environmentId, activeThread.id)))
     )
       return;
@@ -5614,7 +6007,6 @@ export default function ChatView(props: ChatViewProps) {
     }
     if (replyingInChatTo === null && pendingUserInputs.some(isBlockingUserInput)) return;
 
-    const sendTargetKey = activeComposerDraftTargetKey;
     const preSendDraft = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
     const needsPreSendHydration =
       hasPendingStashRestore(sendTargetKey) ||
@@ -5623,14 +6015,14 @@ export default function ChatView(props: ChatViewProps) {
     if (needsPreSendHydration) {
       // Hold the send guard across the wait so a rapid second Enter press
       // cannot start a duplicate send while IndexedDB blobs finish loading.
-      sendInFlightRef.current = true;
+      beginSendInFlight(sendGuardKey);
       try {
         await waitForPendingStashRestore(sendTargetKey);
         await ensureDraftAttachmentsHydrated(composerDraftTarget, { retryFailed: true });
       } finally {
-        sendInFlightRef.current = false;
+        endSendInFlight(sendGuardKey);
       }
-      if (activeComposerDraftTargetKeyRef.current !== sendTargetKey) {
+      if (!isStillOnSendComposer()) {
         return;
       }
     }
@@ -5735,25 +6127,39 @@ export default function ChatView(props: ChatViewProps) {
       // returns, and then the reply comes back to the box (sentChatRepliesRef).
       const replyCommandId = newCommandId();
       sentChatRepliesRef.current.set(replyCommandId, { text: trimmed, failed: false });
-      sendInFlightRef.current = true;
-      const sent = await onRespondToUserInput(replyingInChatTo.requestId, response.answers, {
-        unanswered: response.unanswered,
-        reply: { text: trimmed },
-        commandId: replyCommandId,
-      });
-      sendInFlightRef.current = false;
+      beginSendInFlight(sendGuardKey);
+      let sent = false;
+      try {
+        sent = await onRespondToUserInput(replyingInChatTo.requestId, response.answers, {
+          unanswered: response.unanswered,
+          reply: { text: trimmed },
+          commandId: replyCommandId,
+        });
+      } finally {
+        endSendInFlight(sendGuardKey);
+      }
       const refusedMeanwhile = sentChatRepliesRef.current.get(replyCommandId)?.failed === true;
       if (!sent || refusedMeanwhile) {
         // Refused (closed meanwhile, or the server said no): the draft stays.
         sentChatRepliesRef.current.delete(replyCommandId);
         return;
       }
-      setReplyInChat(null);
+      setReplyInChat((current) =>
+        current?.requestId === replyingInChatTo.requestId ? null : current,
+      );
       // Only the text that went: anything typed while it was on its way stays.
-      if (promptRef.current === promptForSend) {
-        promptRef.current = "";
-        clearComposerDraftContent(composerDraftTarget);
-        composerRef.current?.resetCursorState();
+      const stillOnSendComposer = isStillOnSendComposer();
+      const currentPrompt = stillOnSendComposer
+        ? promptRef.current
+        : (useComposerDraftStore.getState().getComposerDraft(composerDraftTarget)?.prompt ?? "");
+      if (currentPrompt === promptForSend) {
+        // Only text was sent as the chat reply; keep any attachment or context
+        // added meanwhile intact.
+        setComposerDraftPrompt(composerDraftTarget, "");
+        if (stillOnSendComposer) {
+          promptRef.current = "";
+          composerRef.current?.resetCursorState();
+        }
       }
       return;
     }
@@ -5778,10 +6184,13 @@ export default function ChatView(props: ChatViewProps) {
         enabled: roomsEnabled,
         thread: activeThread,
         threadRef: scopeThreadRef(environmentId, activeThread.id),
+        isUnavailableInstanceId: isUnavailableRoomInstanceId,
+        ownModelSelection: ctxSelectedModelSelection,
       }).recipient?.id ?? null;
     const declineBeforeSend = async (approvals: ReadonlyArray<PendingApproval>) => {
       const recipientAtSend = roomRecipientNow();
       if (!(await declineApprovalsBeforeSend(api, activeThread.id, approvals))) return false;
+      if (!isStillOnSendComposer()) return false;
       const draftNow = composerRef.current?.getSendContext();
       return (
         roomRecipientNow() === recipientAtSend &&
@@ -5795,17 +6204,28 @@ export default function ChatView(props: ChatViewProps) {
         sameItems(draftNow.drawingContexts, composerDrawingContexts)
       );
     };
-    if (showPlanFollowUpPrompt && activeProposedPlan) {
+    // An empty composer with the plan follow-up banner open accepts and
+    // implements the plan. Any typed feedback, attachment, or context stays in
+    // plan mode and goes through the full send pipeline below so attachments,
+    // preflight checks, and failure recovery all work the same way.
+    if (
+      showPlanFollowUpPrompt &&
+      activeProposedPlan &&
+      !hasSendableContent &&
+      expiredTerminalContextCount === 0
+    ) {
       // While an approval waits, an empty box implements nothing: Enter there
       // is not the go-ahead for the plan.
-      if (pendingApprovals.length > 0 && trimmed.length === 0) return;
-      // In a room, plan feedback for another agent carries the plan with it,
-      // so it can not wait in the queue while the agent holding the thread
+      if (pendingApprovals.length > 0) return;
+      // In a room, implementing a plan for another agent carries the plan with
+      // it, so it can not wait in the queue while the agent holding the thread
       // is still waiting on background work. It stays in the box instead.
       const planRoomSend = resolveRoomSend({
         enabled: roomsEnabled,
         thread: activeThread,
         threadRef: scopeThreadRef(environmentId, activeThread.id),
+        isUnavailableInstanceId: isUnavailableRoomInstanceId,
+        ownModelSelection: ctxSelectedModelSelection,
       });
       if (
         planRoomSend.active &&
@@ -5821,34 +6241,14 @@ export default function ChatView(props: ChatViewProps) {
         );
         return;
       }
-      if (pendingApprovals.length > 0) {
-        sendInFlightRef.current = true;
-        const declined = await declineBeforeSend(pendingApprovals);
-        sendInFlightRef.current = false;
-        if (!declined) return;
-      }
       const followUp = resolvePlanFollowUpSubmission({
         draftText: trimmed,
         planMarkdown: activeProposedPlan.planMarkdown,
+        hasNonTextContent: false,
       });
-      promptRef.current = "";
-      clearComposerDraftContent(composerDraftTarget);
-      composerRef.current?.resetCursorState();
-      // Feedback on the plan is the user's own words; the implement prompt
-      // (an empty draft) is the agent's plan, never theirs.
-      const planComposer =
-        followUp.interactionMode === "plan"
-          ? composerForTypedMessage({
-              typedText: trimmed,
-              sentText: followUp.text,
-              plain: workflowKeywordSuppressed,
-            })
-          : undefined;
-      setWorkflowKeywordSuppressed(false);
       await onSubmitPlanFollowUp({
         text: followUp.text,
         interactionMode: followUp.interactionMode,
-        ...(planComposer ? { composer: planComposer } : {}),
       });
       return;
     }
@@ -5856,7 +6256,9 @@ export default function ChatView(props: ChatViewProps) {
       composerAttachments.length === 0 &&
       sendableComposerTerminalContexts.length === 0 &&
       sendableTranscriptHighlightContexts.length === 0 &&
-      composerFileSelectionContexts.length === 0
+      composerFileSelectionContexts.length === 0 &&
+      composerPickedElementContexts.length === 0 &&
+      composerDrawingContexts.length === 0
         ? parseStandaloneComposerSlashCommand(trimmed)
         : null;
     if (standaloneSlashCommand) {
@@ -5873,7 +6275,9 @@ export default function ChatView(props: ChatViewProps) {
       composerAttachments.length === 0 &&
       sendableComposerTerminalContexts.length === 0 &&
       sendableTranscriptHighlightContexts.length === 0 &&
-      composerFileSelectionContexts.length === 0
+      composerFileSelectionContexts.length === 0 &&
+      composerPickedElementContexts.length === 0 &&
+      composerDrawingContexts.length === 0
         ? parseComposerGoalCommand(trimmed)
         : null;
     const goalCommand =
@@ -5893,7 +6297,7 @@ export default function ChatView(props: ChatViewProps) {
         const goalThreadKey = scopedThreadKey(scopeThreadRef(environmentId, activeThread.id));
         if (
           (!isServerThread || goalNeedsWorktree) &&
-          (isSendBusy || sendInFlightRef.current || isGoalSettingUpThread(goalThreadKey))
+          (isSendBusy || isSendInFlight(goalThreadKey) || isGoalSettingUpThread(goalThreadKey))
         ) {
           toastManager.add(
             stackedThreadToast({
@@ -5944,6 +6348,8 @@ export default function ChatView(props: ChatViewProps) {
       enabled: roomsEnabled,
       thread: activeThread,
       threadRef: roomThreadRef,
+      isUnavailableInstanceId: isUnavailableRoomInstanceId,
+      ownModelSelection: ctxSelectedModelSelection,
     });
     const roomsActive = roomSend.active;
     const roomRecipient = roomSend.recipient;
@@ -6001,11 +6407,23 @@ export default function ChatView(props: ChatViewProps) {
       providers: providerStatusesRef.current,
     });
     if (preflight) {
-      heldSendRef.current = { options, menuChoice: readSendMenuChoice() };
-      setProviderSendPreflight(preflight);
+      preflightRecheckEpochRef.current += 1;
+      setIsRecheckingProviderSendPreflight(false);
+      setProviderSendPreflightRecheckFailed(false);
+      heldSendRef.current = {
+        threadKey: sendThreadKey,
+        targetKey: sendTargetKey,
+        options,
+        menuChoice: readSendMenuChoice(),
+      };
+      setProviderSendPreflightState({
+        threadKey: sendThreadKey,
+        targetKey: sendTargetKey,
+        prompt: preflight,
+      });
       return;
     }
-    setProviderSendPreflight(null);
+    clearProviderSendPreflight();
     if (!activeProject) return;
     // An agent answers one side question at a time, up to three answer at
     // once, a side question is text only, and an agent answering on the side
@@ -6094,12 +6512,21 @@ export default function ChatView(props: ChatViewProps) {
     // leaves no unhandled failure behind.
     worktreeBaseLookup?.catch(() => undefined);
 
-    sendInFlightRef.current = true;
+    beginSendInFlight(sendGuardKey);
     // Sending again by hand retires an older failure's Retry.
     forgetFailedSend(scopedThreadKey(scopeThreadRef(environmentId, threadIdForSend)));
-    if (approvalDeclines.length > 0 && !(await declineBeforeSend(approvalDeclines))) {
-      sendInFlightRef.current = false;
-      return;
+    if (approvalDeclines.length > 0) {
+      let declined = false;
+      try {
+        declined = await declineBeforeSend(approvalDeclines);
+      } catch (err) {
+        endSendInFlight(sendGuardKey);
+        throw err;
+      }
+      if (!declined) {
+        endSendInFlight(sendGuardKey);
+        return;
+      }
     }
     const threadCreateModelSelection = createModelSelection(
       ctxSelectedModelSelection.instanceId,
@@ -6280,23 +6707,13 @@ export default function ChatView(props: ChatViewProps) {
         revokeUserMessagePreviewUrls(message);
       }
     };
-    await showOutgoingMessage(optimisticMessage);
-    if (expiredTerminalContextCount > 0) {
-      const toastCopy = buildExpiredTerminalContextToastCopy(
-        expiredTerminalContextCount,
-        "omitted",
-      );
-      toastManager.add(
-        stackedThreadToast({
-          type: "warning",
-          title: toastCopy.title,
-          description: toastCopy.description,
-        }),
-      );
-    }
-    promptRef.current = "";
+    // Clear the submitted draft synchronously before awaiting the timeline
+    // scroll so typing or attaching during that frame is never erased.
     clearComposerDraftContent(composerDraftTarget);
-    composerRef.current?.resetCursorState();
+    if (isStillOnSendComposer()) {
+      promptRef.current = "";
+      composerRef.current?.resetCursorState();
+    }
 
     let dispatchSucceeded = false;
     // Exactly what went out, and what follows once the server takes it, for
@@ -6314,7 +6731,21 @@ export default function ChatView(props: ChatViewProps) {
       dispatchSucceeded = true;
       await onAccepted();
     };
-    await (async () => {
+    const sendRun = (async () => {
+      await showOutgoingMessage(optimisticMessage);
+      if (expiredTerminalContextCount > 0) {
+        const toastCopy = buildExpiredTerminalContextToastCopy(
+          expiredTerminalContextCount,
+          "omitted",
+        );
+        toastManager.add(
+          stackedThreadToast({
+            type: "warning",
+            title: toastCopy.title,
+            description: toastCopy.description,
+          }),
+        );
+      }
       let firstComposerImageName: string | null = null;
       if (composerAttachmentsSnapshot.length > 0) {
         const firstComposerImage = composerAttachmentsSnapshot[0];
@@ -6501,15 +6932,36 @@ export default function ChatView(props: ChatViewProps) {
       }
       // Retry can only resend a message the composer got back, as it came back.
       let retryContents: string | null = null;
+      const stillOnSendComposer = isStillOnSendComposer();
+      const draftStore = useComposerDraftStore.getState();
+      const storedTargetDraft = draftStore.getComposerDraft(composerDraftTarget);
+      const currentPrompt = stillOnSendComposer
+        ? promptRef.current
+        : (storedTargetDraft?.prompt ?? "");
+      const currentAttachments = stillOnSendComposer
+        ? composerAttachmentsRef.current
+        : (storedTargetDraft?.attachments ?? []);
+      const currentTerminalContexts = stillOnSendComposer
+        ? composerTerminalContextsRef.current
+        : (storedTargetDraft?.terminalContexts ?? []);
+      const currentTranscriptHighlightContexts = stillOnSendComposer
+        ? composerTranscriptHighlightContextsRef.current
+        : (storedTargetDraft?.transcriptHighlightContexts ?? []);
+      const currentFileSelectionContexts = stillOnSendComposer
+        ? composerFileSelectionContextsRef.current
+        : (storedTargetDraft?.fileSelectionContexts ?? []);
+      const currentPickedElementContexts = stillOnSendComposer
+        ? composerPickedElementContextsRef.current
+        : (storedTargetDraft?.pickedElementContexts ?? []);
+      const currentDrawingContexts = storedTargetDraft?.drawingContexts ?? [];
       const composerEmpty =
-        promptRef.current.length === 0 &&
-        composerAttachmentsRef.current.length === 0 &&
-        composerTerminalContextsRef.current.length === 0 &&
-        composerTranscriptHighlightContextsRef.current.length === 0 &&
-        composerFileSelectionContextsRef.current.length === 0 &&
-        composerPickedElementContextsRef.current.length === 0 &&
-        (useComposerDraftStore.getState().getComposerDraft(composerDraftTarget)?.drawingContexts
-          .length ?? 0) === 0;
+        currentPrompt.length === 0 &&
+        currentAttachments.length === 0 &&
+        currentTerminalContexts.length === 0 &&
+        currentTranscriptHighlightContexts.length === 0 &&
+        currentFileSelectionContexts.length === 0 &&
+        currentPickedElementContexts.length === 0 &&
+        currentDrawingContexts.length === 0;
       // A send that failed before anything went out (a new worktree's branch
       // not found, an attachment that can't be read) never reached the
       // server: it leaves the chat whatever the user wrote meanwhile, and
@@ -6517,37 +6969,20 @@ export default function ChatView(props: ChatViewProps) {
       // have arrived, so it comes back only to an empty box.
       if (!dispatchSucceeded && (composerEmpty || dispatchedSend === null)) {
         takeBackOutgoingMessage(optimisticMessage);
-        const writtenSince = promptRef.current;
         const restoredPrompt =
-          writtenSince.length > 0 ? `${promptForSend}\n\n${writtenSince}` : promptForSend;
-        promptRef.current = restoredPrompt;
+          currentPrompt.length > 0 ? `${promptForSend}\n\n${currentPrompt}` : promptForSend;
         const retryComposerAttachments = composerAttachmentsSnapshot.map(
           cloneComposerAttachmentForRetry,
         );
-        composerAttachmentsRef.current = [
-          ...composerAttachmentsRef.current,
-          ...retryComposerAttachments,
-        ];
-        const terminalContexts = [
-          ...composerTerminalContextsSnapshot,
-          ...composerTerminalContextsRef.current,
-        ];
+        const terminalContexts = [...composerTerminalContextsSnapshot, ...currentTerminalContexts];
         const transcriptHighlightContexts = [
           ...composerTranscriptHighlightContextsSnapshot,
-          ...composerTranscriptHighlightContextsRef.current,
+          ...currentTranscriptHighlightContexts,
         ];
         const pickedElementContexts = [
           ...composerPickedElementContextsSnapshot,
-          ...composerPickedElementContextsRef.current,
+          ...currentPickedElementContexts,
         ];
-        composerTerminalContextsRef.current = terminalContexts;
-        composerTranscriptHighlightContextsRef.current = transcriptHighlightContexts;
-        // Added after what is there, as the store adds them below.
-        composerFileSelectionContextsRef.current = [
-          ...composerFileSelectionContextsRef.current,
-          ...composerFileSelectionContextsSnapshot,
-        ];
-        composerPickedElementContextsRef.current = pickedElementContexts;
         setComposerDraftPrompt(composerDraftTarget, restoredPrompt);
         addComposerDraftAttachments(composerDraftTarget, retryComposerAttachments);
         setComposerDraftTerminalContexts(composerDraftTarget, terminalContexts);
@@ -6558,22 +6993,33 @@ export default function ChatView(props: ChatViewProps) {
         for (const context of composerFileSelectionContextsSnapshot) {
           addComposerDraftFileSelectionContext(composerDraftTarget, context);
         }
-        const draftStore = useComposerDraftStore.getState();
         draftStore.setPickedElementContexts(composerDraftTarget, pickedElementContexts);
         draftStore.setDrawingContexts(composerDraftTarget, [
           ...composerDrawingContextsSnapshot,
-          ...(draftStore.getComposerDraft(composerDraftTarget)?.drawingContexts ?? []),
+          ...currentDrawingContexts,
         ]);
+        if (stillOnSendComposer) {
+          promptRef.current = restoredPrompt;
+          composerAttachmentsRef.current = [...currentAttachments, ...retryComposerAttachments];
+          composerTerminalContextsRef.current = terminalContexts;
+          composerTranscriptHighlightContextsRef.current = transcriptHighlightContexts;
+          // Added after what is there, as the store adds them below.
+          composerFileSelectionContextsRef.current = [
+            ...currentFileSelectionContexts,
+            ...composerFileSelectionContextsSnapshot,
+          ];
+          composerPickedElementContextsRef.current = pickedElementContexts;
+          composerRef.current?.resetCursorState({
+            cursor: collapseExpandedComposerCursor(restoredPrompt, promptForSend.length),
+            prompt: restoredPrompt,
+            detectTrigger: true,
+          });
+        }
         if (composerEmpty) {
           retryContents = composerContentsKey(
             useComposerDraftStore.getState().getComposerDraft(composerDraftTarget),
           );
         }
-        composerRef.current?.resetCursorState({
-          cursor: collapseExpandedComposerCursor(restoredPrompt, promptForSend.length),
-          prompt: restoredPrompt,
-          detectTrigger: true,
-        });
       }
       // Resolved on click: a draft that has since become a real thread opens
       // as that thread.
@@ -6668,7 +7114,11 @@ export default function ChatView(props: ChatViewProps) {
       };
       showSendFailure(err);
     });
-    sendInFlightRef.current = false;
+    try {
+      await sendRun;
+    } finally {
+      endSendInFlight(sendGuardKey);
+    }
   };
 
   /**
@@ -6683,30 +7133,54 @@ export default function ChatView(props: ChatViewProps) {
     if (!prompt || isRecheckingProviderSendPreflight) {
       return;
     }
+    const threadKeyAtStart = activeThreadKey;
+    const targetKeyAtStart = activeComposerDraftTargetKey;
+    const visitSeqAtStart = threadVisitStateRef.current.seq;
+    const recheckEpochAtStart = preflightRecheckEpochRef.current;
+    const isStillCurrentRecheck = () =>
+      threadVisitStateRef.current.seq === visitSeqAtStart &&
+      preflightRecheckEpochRef.current === recheckEpochAtStart &&
+      activeThreadKeyRef.current === threadKeyAtStart &&
+      activeComposerDraftTargetKeyRef.current === targetKeyAtStart;
     setIsRecheckingProviderSendPreflight(true);
     try {
       const payload = await refreshProviderStatus({
         environmentId: threadComputerEnvironmentId,
         instanceId: prompt.instanceId,
       });
+      if (!isStillCurrentRecheck()) {
+        return;
+      }
       providerStatusesRef.current = payload.providers;
       const stillUnusable = deriveProviderSendPreflight({
         instanceId: prompt.instanceId,
         providers: payload.providers,
       });
       if (stillUnusable) {
-        setProviderSendPreflight(stillUnusable);
+        setProviderSendPreflightState({
+          threadKey: threadKeyAtStart,
+          targetKey: targetKeyAtStart,
+          prompt: stillUnusable,
+        });
         setProviderSendPreflightRecheckFailed(true);
         return;
       }
-      setProviderSendPreflight(null);
-      setProviderSendPreflightRecheckFailed(false);
       const held = heldSendRef.current;
-      await onSend(undefined, held?.menuChoice === readSendMenuChoice() ? held.options : undefined);
+      clearProviderSendPreflight();
+      const heldMatches =
+        held !== null &&
+        held.threadKey === threadKeyAtStart &&
+        held.targetKey === targetKeyAtStart &&
+        held.menuChoice === readSendMenuChoice();
+      await onSend(undefined, heldMatches ? held.options : undefined);
     } catch {
-      setProviderSendPreflightRecheckFailed(true);
+      if (isStillCurrentRecheck()) {
+        setProviderSendPreflightRecheckFailed(true);
+      }
     } finally {
-      setIsRecheckingProviderSendPreflight(false);
+      if (isStillCurrentRecheck()) {
+        setIsRecheckingProviderSendPreflight(false);
+      }
     }
   };
   confirmProviderSignedInRef.current = () => {
@@ -6865,7 +7339,7 @@ export default function ChatView(props: ChatViewProps) {
 
   const onInterrupt = async () => {
     const api = readEnvironmentApi(environmentId);
-    if (!api || !activeThread) return;
+    if (!api || !activeThread || isRetiredGrokThreadLocked) return;
     const threadId = activeThread.id;
     const turnId = activeThread.session?.activeTurnId ?? activeThread.latestTurn?.turnId ?? null;
     if (interruptInFlightTurnByThreadRef.current.get(threadId) === turnId) {
@@ -6900,7 +7374,7 @@ export default function ChatView(props: ChatViewProps) {
    * the agent can't be asked to stop them (a usage limit, an error).
    */
   const stopBackgroundWork = async () => {
-    if (!activeThread) return;
+    if (!activeThread || isRetiredGrokThreadLocked) return;
     const threadId = activeThread.id;
     if (backgroundWorkStopInFlightRef.current.has(threadId)) return;
     backgroundWorkStopInFlightRef.current.add(threadId);
@@ -7057,7 +7531,7 @@ export default function ChatView(props: ChatViewProps) {
       const goalSetsThreadUp = !isServerThread || goalNeedsWorktree;
       if (
         goalSetsThreadUp &&
-        (isSendBusy || sendInFlightRef.current || isGoalSettingUpThread(goalThreadKey))
+        (isSendBusy || isSendInFlight(goalThreadKey) || isGoalSettingUpThread(goalThreadKey))
       ) {
         return;
       }
@@ -7337,6 +7811,8 @@ export default function ChatView(props: ChatViewProps) {
     "thread.goal.clear": effectiveThreadGoal !== null &&
       isServerThread && {
         run: () => {
+          const threadKeyAtStart = activeThreadKey;
+          const visitSeqAtStart = threadVisitStateRef.current.seq;
           void (async () => {
             if (effectiveThreadGoal.status !== "complete") {
               const localApi = readLocalApi();
@@ -7344,7 +7820,11 @@ export default function ChatView(props: ChatViewProps) {
                 const confirmed = await localApi.dialogs.confirm(
                   `Clear goal "${effectiveThreadGoal.objective}"?`,
                 );
-                if (!confirmed) {
+                if (
+                  !confirmed ||
+                  activeThreadKeyRef.current !== threadKeyAtStart ||
+                  threadVisitStateRef.current.seq !== visitSeqAtStart
+                ) {
                   return;
                 }
               }
@@ -7794,13 +8274,11 @@ export default function ChatView(props: ChatViewProps) {
             signIn: composerSignInView,
             offerSetup: noAgentReady,
             onConfirmSignedIn: () => confirmProviderSignedInRef.current(),
-            onDismiss: () => {
-              setProviderSendPreflight(null);
-              setProviderSendPreflightRecheckFailed(false);
-            },
+            onDismiss: clearProviderSendPreflight,
           })
         : null,
     [
+      clearProviderSendPreflight,
       composerSignInView,
       isRecheckingProviderSendPreflight,
       noAgentReady,
@@ -8178,13 +8656,20 @@ export default function ChatView(props: ChatViewProps) {
       composer?: MessageComposer;
     }) => {
       const api = readEnvironmentApi(environmentId);
+      const threadRefForSend = activeThread
+        ? scopeThreadRef(activeThread.environmentId, activeThread.id)
+        : null;
+      const threadKeyForSend = threadRefForSend ? scopedThreadKey(threadRefForSend) : null;
       if (
         !api ||
         !activeThread ||
+        !threadRefForSend ||
+        !threadKeyForSend ||
         !isServerThread ||
+        isRetiredGrokThreadLocked ||
         isSendBusy ||
         isConnecting ||
-        sendInFlightRef.current
+        isSendInFlight(threadKeyForSend)
       ) {
         return;
       }
@@ -8205,7 +8690,9 @@ export default function ChatView(props: ChatViewProps) {
       const roomSend = resolveRoomSend({
         enabled: roomsEnabled,
         thread: activeThread,
-        threadRef: scopeThreadRef(activeThread.environmentId, activeThread.id),
+        threadRef: threadRefForSend,
+        isUnavailableInstanceId: isUnavailableRoomInstanceId,
+        ownModelSelection: ctxSelectedModelSelection,
       });
       const roomRecipientId = roomSend.recipient?.id ?? null;
 
@@ -8214,12 +8701,9 @@ export default function ChatView(props: ChatViewProps) {
       const messageCreatedAt = new Date().toISOString();
       const outgoingMessageText = formatOutgoingPrompt(trimmed);
 
-      sendInFlightRef.current = true;
+      beginSendInFlight(threadKeyForSend);
       const sendId = beginLocalDispatch();
       setThreadError(threadIdForSend, null);
-
-      // Scroll to the current end *before* adding the optimistic message.
-      await requestTimelineStickToBottom(false);
 
       const optimisticMessage: ChatMessage = {
         id: messageIdForSend,
@@ -8229,10 +8713,13 @@ export default function ChatView(props: ChatViewProps) {
         createdAt: messageCreatedAt,
         streaming: false,
       };
-      const threadRefForSend = scopeThreadRef(activeThread.environmentId, threadIdForSend);
-      addOptimisticThreadMessage(threadRefForSend, optimisticMessage);
-
       try {
+        // Scroll to the current end *before* adding the optimistic message.
+        if (activeThreadKeyRef.current === threadKeyForSend) {
+          await requestTimelineStickToBottom(false);
+        }
+        addOptimisticThreadMessage(threadRefForSend, optimisticMessage);
+
         await persistThreadSettingsForNextTurn({
           threadId: threadIdForSend,
           createdAt: messageCreatedAt,
@@ -8242,10 +8729,7 @@ export default function ChatView(props: ChatViewProps) {
 
         // Keep the mode toggle and plan-follow-up banner in sync immediately
         // while the same-thread implementation turn is starting.
-        setComposerDraftInteractionMode(
-          scopeThreadRef(activeThread.environmentId, threadIdForSend),
-          nextInteractionMode,
-        );
+        setComposerDraftInteractionMode(threadRefForSend, nextInteractionMode);
 
         await api.orchestration.dispatchCommand({
           type: "thread.turn.start",
@@ -8289,7 +8773,6 @@ export default function ChatView(props: ChatViewProps) {
             modelSelection: ctxSelectedModelSelection,
           });
         }
-        sendInFlightRef.current = false;
       } catch (err) {
         removeOptimisticThreadMessages(threadRefForSend, new Set([messageIdForSend]));
         revokeUserMessagePreviewUrls(optimisticMessage);
@@ -8297,8 +8780,9 @@ export default function ChatView(props: ChatViewProps) {
           threadIdForSend,
           err instanceof Error ? err.message : "Failed to send plan follow-up.",
         );
-        sendInFlightRef.current = false;
         resetLocalDispatch(sendId);
+      } finally {
+        endSendInFlight(threadKeyForSend);
       }
     },
     [
@@ -8306,9 +8790,14 @@ export default function ChatView(props: ChatViewProps) {
       activeProposedPlan,
       addOptimisticThreadMessage,
       beginLocalDispatch,
+      beginSendInFlight,
+      endSendInFlight,
       isConnecting,
+      isRetiredGrokThreadLocked,
       isSendBusy,
+      isSendInFlight,
       isServerThread,
+      isUnavailableRoomInstanceId,
       markLocalDispatchAccepted,
       persistThreadSettingsForNextTurn,
       resetLocalDispatch,
@@ -8360,12 +8849,22 @@ export default function ChatView(props: ChatViewProps) {
   );
 
   const resolveInitialForkModelSelection = useCallback((): ModelSelection => {
+    if (isRetiredGrokThread && retiredGrokHandoffOptions.preferredEntry) {
+      const preferred = retiredGrokHandoffOptions.preferredEntry;
+      const resolved = buildForkModelSelection(
+        preferred.instanceId,
+        preferred.models[0]?.slug ?? DEFAULT_MODEL,
+      );
+      if (resolved) {
+        return resolved;
+      }
+    }
     const sendCtx = composerRef.current?.getSendContext();
-    if (sendCtx) {
+    if (sendCtx && !isUnavailableRoomInstanceId(sendCtx.selectedModelSelection.instanceId)) {
       return sendCtx.selectedModelSelection;
     }
     const persistedSelection = activeThread?.modelSelection ?? null;
-    if (persistedSelection) {
+    if (persistedSelection && !isUnavailableRoomInstanceId(persistedSelection.instanceId)) {
       const resolved = buildForkModelSelection(
         persistedSelection.instanceId,
         persistedSelection.model,
@@ -8376,6 +8875,7 @@ export default function ChatView(props: ChatViewProps) {
       }
     }
     const fallbackEntry =
+      retiredGrokHandoffOptions.preferredEntry ??
       providerInstanceEntries.find((entry) => entry.enabled && entry.isAvailable) ??
       providerInstanceEntries[0];
     if (fallbackEntry) {
@@ -8388,18 +8888,31 @@ export default function ChatView(props: ChatViewProps) {
       }
     }
     return createModelSelection(defaultInstanceIdForDriver(CODEX_PROVIDER_DRIVER), DEFAULT_MODEL);
-  }, [activeThread?.modelSelection, buildForkModelSelection, providerInstanceEntries]);
+  }, [
+    activeThread?.modelSelection,
+    buildForkModelSelection,
+    isRetiredGrokThread,
+    isUnavailableRoomInstanceId,
+    providerInstanceEntries,
+    retiredGrokHandoffOptions.preferredEntry,
+  ]);
 
   const onContinueMessageInNewThread = useCallback(
     (messageId: MessageId) => {
+      const sourceThreadRef = activeThread
+        ? scopeThreadRef(activeThread.environmentId, activeThread.id)
+        : null;
+      const sourceThreadKey = sourceThreadRef ? scopedThreadKey(sourceThreadRef) : null;
       if (
         !activeThread ||
+        !sourceThreadRef ||
+        !sourceThreadKey ||
         !isServerThread ||
         isWorking ||
         isSendBusy ||
         isConnecting ||
         activeEnvironmentUnavailable ||
-        sendInFlightRef.current
+        isSendInFlight(sourceThreadKey)
       ) {
         return;
       }
@@ -8417,6 +8930,7 @@ export default function ChatView(props: ChatViewProps) {
         displayedUserMessage?.visibleText ?? DEFAULT_FORK_THREAD_INSTRUCTION;
 
       setForkDialogState({
+        threadRef: sourceThreadRef,
         sourceMessageId: selectedMessage.id,
         sourceMessageRole: selectedMessage.role,
         sourceMessageText: buildForkSourceExcerpt(selectedMessage),
@@ -8435,6 +8949,7 @@ export default function ChatView(props: ChatViewProps) {
       activeThread,
       isConnecting,
       isSendBusy,
+      isSendInFlight,
       isServerThread,
       isWorking,
       resolveInitialForkModelSelection,
@@ -8443,14 +8958,20 @@ export default function ChatView(props: ChatViewProps) {
 
   const onContinueInProject = useCallback(
     (event: React.MouseEvent<HTMLButtonElement>) => {
+      const sourceThreadRef = activeThread
+        ? scopeThreadRef(activeThread.environmentId, activeThread.id)
+        : null;
+      const sourceThreadKey = sourceThreadRef ? scopedThreadKey(sourceThreadRef) : null;
       if (
         !activeThread ||
+        !sourceThreadRef ||
+        !sourceThreadKey ||
         !isServerThread ||
         activeTurnInProgress ||
         isSendBusy ||
         isConnecting ||
         activeEnvironmentUnavailable ||
-        sendInFlightRef.current
+        isSendInFlight(sourceThreadKey)
       ) {
         return;
       }
@@ -8458,11 +8979,19 @@ export default function ChatView(props: ChatViewProps) {
       if (!lastMessage) {
         return;
       }
+      const visitSeqAtStart = threadVisitStateRef.current.seq;
       const openForkForTarget = (targetProject: {
         readonly id: ProjectId;
         readonly name: string;
       }) => {
+        if (
+          activeThreadKeyRef.current !== sourceThreadKey ||
+          threadVisitStateRef.current.seq !== visitSeqAtStart
+        ) {
+          return;
+        }
         setForkDialogState({
+          threadRef: sourceThreadRef,
           sourceMessageId: lastMessage.id,
           sourceMessageRole: forkSourceRole(lastMessage),
           sourceMessageText: buildForkSourceExcerpt(lastMessage),
@@ -8545,6 +9074,7 @@ export default function ChatView(props: ChatViewProps) {
       activeTurnInProgress,
       isConnecting,
       isSendBusy,
+      isSendInFlight,
       isServerThread,
       resolveInitialForkModelSelection,
     ],
@@ -8571,16 +9101,94 @@ export default function ChatView(props: ChatViewProps) {
     thread: activeThread,
     computerLabel: activeThreadComputerLabel,
   });
+  const onBeginRetiredGrokHandoff = useCallback(
+    (entry: ProviderInstanceEntry) => {
+      if (!activeThread || !routeThreadKey) return;
+      const threadRef = scopeThreadRef(activeThread.environmentId, activeThread.id);
+      const resolvedModel =
+        resolveAppModelSelectionForInstance(entry.instanceId, settings, providerStatuses, null) ??
+        entry.models[0]?.slug ??
+        DEFAULT_MODEL;
+      setComposerDraftModelSelection(
+        threadRef,
+        createModelSelection(entry.instanceId, resolvedModel),
+      );
+      useRoomRecipientStore.getState().choose(threadRef, null);
+      setRetiredGrokHandoffTargetByThreadKey((prev) => ({
+        ...prev,
+        [routeThreadKey]: entry.instanceId,
+      }));
+      scheduleComposerFocus();
+    },
+    [
+      activeThread,
+      providerStatuses,
+      routeThreadKey,
+      scheduleComposerFocus,
+      setComposerDraftModelSelection,
+      settings,
+    ],
+  );
+  const onKeepRetiredGrokReadOnly = useCallback(() => {
+    if (!routeThreadKey) return;
+    setRetiredGrokHandoffTargetByThreadKey((prev) => {
+      if (!(routeThreadKey in prev)) return prev;
+      const { [routeThreadKey]: _removed, ...rest } = prev;
+      return rest;
+    });
+  }, [routeThreadKey]);
+  const retiredGrokNotice = useMemo(
+    () =>
+      isRetiredGrokThreadLocked
+        ? buildRetiredGrokLockedNotice({
+            options: retiredGrokHandoffOptions,
+            canContinueInNewThread: (activeThread?.messages.length ?? 0) > 0,
+            providerSettingsShown:
+              threadComputerEnvironmentId === null ||
+              isAppBackendEnvironment(threadComputerEnvironmentId),
+            onContinueInPlace: onBeginRetiredGrokHandoff,
+            onContinueInNewThread: continueHereAsNewThread,
+          })
+        : isRetiredGrokThread && retiredGrokHandoffTarget !== null
+          ? buildRetiredGrokUnlockedNotice({
+              targetLabel: selectedProviderEntry?.displayName ?? "your selected agent",
+              onKeepReadOnly: onKeepRetiredGrokReadOnly,
+            })
+          : null,
+    [
+      activeThread?.messages.length,
+      continueHereAsNewThread,
+      isRetiredGrokThread,
+      isRetiredGrokThreadLocked,
+      onBeginRetiredGrokHandoff,
+      onKeepRetiredGrokReadOnly,
+      retiredGrokHandoffOptions,
+      retiredGrokHandoffTarget,
+      selectedProviderEntry?.displayName,
+      threadComputerEnvironmentId,
+    ],
+  );
   const dockedComposerNotices = useMemo(
     () =>
       threadMoveNotice
         ? [threadMoveNotice]
-        : pendingMoveNotice === null
-          ? composerNotices
-          : replyingInChatTo !== null
-            ? [...composerNotices, pendingMoveNotice]
-            : [pendingMoveNotice, ...composerNotices],
-    [composerNotices, pendingMoveNotice, replyingInChatTo, threadMoveNotice],
+        : retiredGrokNotice && isRetiredGrokThreadLocked
+          ? [retiredGrokNotice]
+          : pendingMoveNotice === null
+            ? retiredGrokNotice
+              ? [retiredGrokNotice, ...composerNotices]
+              : composerNotices
+            : replyingInChatTo !== null
+              ? [...composerNotices, pendingMoveNotice]
+              : [pendingMoveNotice, ...composerNotices],
+    [
+      composerNotices,
+      isRetiredGrokThreadLocked,
+      pendingMoveNotice,
+      replyingInChatTo,
+      retiredGrokNotice,
+      threadMoveNotice,
+    ],
   );
 
   const updateForkDialogInstruction = useCallback((instruction: string) => {
@@ -8600,9 +9208,15 @@ export default function ChatView(props: ChatViewProps) {
 
   const confirmForkThread = useCallback(async () => {
     const state = forkDialogState;
-    const api = readEnvironmentApi(environmentId);
+    if (!state) return;
+    const sourceThreadRef = state.threadRef;
+    const sourceThreadKey = scopedThreadKey(sourceThreadRef);
+    if (activeThreadKeyRef.current !== sourceThreadKey) {
+      setForkDialogState((current) => (current === state ? null : current));
+      return;
+    }
+    const api = readEnvironmentApi(sourceThreadRef.environmentId);
     if (
-      !state ||
       !api ||
       !activeThread ||
       !isServerThread ||
@@ -8610,7 +9224,7 @@ export default function ChatView(props: ChatViewProps) {
       isSendBusy ||
       isConnecting ||
       activeEnvironmentUnavailable ||
-      sendInFlightRef.current
+      isSendInFlight(sourceThreadKey)
     ) {
       return;
     }
@@ -8627,11 +9241,11 @@ export default function ChatView(props: ChatViewProps) {
     const createdAt = new Date().toISOString();
     const nextThreadId = newThreadId();
 
-    sendInFlightRef.current = true;
+    beginSendInFlight(sourceThreadKey);
     const sendId = beginLocalDispatch();
     setForkDialogState(null);
     const finish = () => {
-      sendInFlightRef.current = false;
+      endSendInFlight(sourceThreadKey);
       resetLocalDispatch(sendId);
     };
 
@@ -8640,7 +9254,7 @@ export default function ChatView(props: ChatViewProps) {
         type: "thread.fork",
         commandId: newCommandId(),
         threadId: nextThreadId,
-        sourceThreadId: activeThread.id,
+        sourceThreadId: sourceThreadRef.threadId,
         sourceMessageId: state.sourceMessageId,
         ...(state.targetProject ? { targetProjectId: state.targetProject.projectId } : {}),
         message: {
@@ -8665,13 +9279,15 @@ export default function ChatView(props: ChatViewProps) {
         createdAt,
       })
       .then(() => {
-        return waitForStartedServerThread(scopeThreadRef(activeThread.environmentId, nextThreadId));
+        return waitForStartedServerThread(
+          scopeThreadRef(sourceThreadRef.environmentId, nextThreadId),
+        );
       })
       .then(() => {
         return navigate({
           to: "/$environmentId/$threadId",
           params: {
-            environmentId: activeThread.environmentId,
+            environmentId: sourceThreadRef.environmentId,
             threadId: nextThreadId,
           },
         });
@@ -8696,11 +9312,13 @@ export default function ChatView(props: ChatViewProps) {
     activeEnvironmentUnavailable,
     activeThread,
     beginLocalDispatch,
-    environmentId,
+    beginSendInFlight,
+    endSendInFlight,
     forkDialogState,
     interactionMode,
     isConnecting,
     isSendBusy,
+    isSendInFlight,
     isServerThread,
     navigate,
     phase,
@@ -8710,16 +9328,22 @@ export default function ChatView(props: ChatViewProps) {
 
   const onImplementPlanInNewThread = useCallback(async () => {
     const api = readEnvironmentApi(environmentId);
+    const sourceThreadRef = activeThread
+      ? scopeThreadRef(activeThread.environmentId, activeThread.id)
+      : null;
+    const sourceThreadKey = sourceThreadRef ? scopedThreadKey(sourceThreadRef) : null;
     if (
       !api ||
       !activeThread ||
+      !sourceThreadRef ||
+      !sourceThreadKey ||
       !activeProject ||
       !activeProposedPlan ||
       !isServerThread ||
       isSendBusy ||
       isConnecting ||
       activeEnvironmentUnavailable ||
-      sendInFlightRef.current
+      isSendInFlight(sourceThreadKey)
     ) {
       return;
     }
@@ -8729,6 +9353,15 @@ export default function ChatView(props: ChatViewProps) {
       return;
     }
     const { selectedModelSelection: ctxSelectedModelSelection } = sendCtx;
+    // Match same-thread plan implementation: in a room, carry on with the
+    // addressed agent (which defaults to the agent that wrote the plan).
+    const roomSend = resolveRoomSend({
+      enabled: roomsEnabled,
+      thread: activeThread,
+      threadRef: sourceThreadRef,
+      isUnavailableInstanceId: isUnavailableRoomInstanceId,
+      ownModelSelection: ctxSelectedModelSelection,
+    });
 
     const createdAt = new Date().toISOString();
     const nextThreadId = newThreadId();
@@ -8736,7 +9369,8 @@ export default function ChatView(props: ChatViewProps) {
     const implementationPrompt = buildPlanImplementationPrompt(planMarkdown);
     const outgoingImplementationPrompt = formatOutgoingPrompt(implementationPrompt);
     const nextThreadTitle = truncate(buildPlanImplementationThreadTitle(planMarkdown));
-    const nextThreadModelSelection: ModelSelection = ctxSelectedModelSelection;
+    const nextThreadModelSelection: ModelSelection =
+      roomSend.modelSelection ?? ctxSelectedModelSelection;
     // The plan's agent carries on; the computer's default agents join it.
     const startingAgents = serverConfig
       ? buildNewThreadParticipants({
@@ -8746,10 +9380,10 @@ export default function ChatView(props: ChatViewProps) {
         })
       : [];
 
-    sendInFlightRef.current = true;
+    beginSendInFlight(sourceThreadKey);
     const sendId = beginLocalDispatch();
     const finish = () => {
-      sendInFlightRef.current = false;
+      endSendInFlight(sourceThreadKey);
       resetLocalDispatch(sendId);
     };
 
@@ -8766,7 +9400,7 @@ export default function ChatView(props: ChatViewProps) {
           text: outgoingImplementationPrompt,
           attachments: [],
         },
-        modelSelection: ctxSelectedModelSelection,
+        modelSelection: nextThreadModelSelection,
         titleSeed: nextThreadTitle,
         runtimeMode,
         interactionMode: "default",
@@ -8794,13 +9428,15 @@ export default function ChatView(props: ChatViewProps) {
         createdAt,
       })
       .then(() => {
-        return waitForStartedServerThread(scopeThreadRef(activeThread.environmentId, nextThreadId));
+        return waitForStartedServerThread(
+          scopeThreadRef(sourceThreadRef.environmentId, nextThreadId),
+        );
       })
       .then(() => {
         return navigate({
           to: "/$environmentId/$threadId",
           params: {
-            environmentId: activeThread.environmentId,
+            environmentId: sourceThreadRef.environmentId,
             threadId: nextThreadId,
           },
         });
@@ -8820,13 +9456,18 @@ export default function ChatView(props: ChatViewProps) {
     activeThreadBranch,
     activeThread,
     beginLocalDispatch,
+    beginSendInFlight,
+    endSendInFlight,
     activeEnvironmentUnavailable,
     isConnecting,
     isSendBusy,
+    isSendInFlight,
     isServerThread,
+    isUnavailableRoomInstanceId,
     navigate,
     providerInstanceEntries,
     resetLocalDispatch,
+    roomsEnabled,
     runtimeMode,
     environmentId,
     serverConfig,
@@ -8864,6 +9505,7 @@ export default function ChatView(props: ChatViewProps) {
 
   const canImplementProposedPlan =
     isServerThread &&
+    !isRetiredGrokThreadLocked &&
     !isSendBusy &&
     !isConnecting &&
     !activeEnvironmentUnavailable &&
@@ -8957,7 +9599,11 @@ export default function ChatView(props: ChatViewProps) {
       // deliberate, lossy handoff (the new instance gets a recap + the working
       // tree, not the outgoing model's full state): confirm once unless the
       // user has opted out.
-      if (classification === "confirm-handoff" && !suppressCrossProviderWarning) {
+      if (
+        classification === "confirm-handoff" &&
+        !suppressCrossProviderWarning &&
+        !(isRetiredGrokThread && !isRetiredGrokThreadLocked)
+      ) {
         // Name both sides the way the model picker does.
         const pickerLabel = (id: ProviderInstanceId | undefined) =>
           providerInstanceEntries.find((candidate) => candidate.instanceId === id)?.displayName;
@@ -8986,6 +9632,8 @@ export default function ChatView(props: ChatViewProps) {
     },
     [
       activeThread,
+      isRetiredGrokThread,
+      isRetiredGrokThreadLocked,
       lockedProvider,
       providerInstanceEntries,
       providerStatuses,
@@ -9362,6 +10010,56 @@ export default function ChatView(props: ChatViewProps) {
     ],
   );
 
+  const composerThread = useKept(activeThread, sameComposerThread);
+  const composerDraftWarmUp = useMemo(
+    () =>
+      !serverThread && isLocalDraftThread && activeProject !== undefined
+        ? {
+            projectId: activeProject.id,
+            ...(sendEnvMode === "worktree" &&
+            !composerThread?.worktreePath &&
+            composerThread?.branch
+              ? { worktreeBaseBranch: composerThread.branch }
+              : {}),
+          }
+        : undefined,
+    [
+      activeProject,
+      composerThread?.branch,
+      composerThread?.worktreePath,
+      isLocalDraftThread,
+      sendEnvMode,
+      serverThread,
+    ],
+  );
+  const handleTerminalFindRequestHandled = useCallback(() => {
+    setTerminalFindRequested(false);
+  }, []);
+  const handleBrowserScreenshot = useCallback(
+    (
+      shot: Parameters<ChatComposerHandle["addScreenshotAttachment"]>[0],
+      originThreadKey?: string,
+    ) => {
+      if (originThreadKey !== undefined && activeThreadKeyRef.current !== originThreadKey) {
+        return false;
+      }
+      return composerRef.current?.addScreenshotAttachment(shot) ?? false;
+    },
+    [composerRef],
+  );
+  const handleBrowserDrawing = useCallback(
+    (drawing: Parameters<ChatComposerHandle["addDrawingContext"]>[0], originThreadKey?: string) => {
+      if (originThreadKey !== undefined && activeThreadKeyRef.current !== originThreadKey) {
+        return;
+      }
+      composerRef.current?.addDrawingContext(drawing);
+    },
+    [composerRef],
+  );
+  const handleBrowserRevealHandled = useCallback(() => {
+    setPendingElementReveal(null);
+  }, []);
+
   // Empty state: no active thread
   if (!activeThread) {
     return <NoActiveThreadState />;
@@ -9439,14 +10137,14 @@ export default function ChatView(props: ChatViewProps) {
             variant, see useDraftHero) the timeline shrinks to the question, the
             composer rises to the middle and the column scrolls as one. */}
         {/* The expanded browser covers the chat; what it shows stops polling. */}
-        <SurfaceShownContext value={!(browserOpen && browserExpanded)}>
+        <SurfaceShownContext value={!(browserOpen && browserFullWidth)}>
           <div
             ref={setChatColumnElement}
             data-chat-column=""
             data-find-region="chat"
             className={cn(
               "flex min-h-0 min-w-0 flex-col draft-hero:overflow-y-auto draft-hero:overscroll-y-contain",
-              browserOpen && browserExpanded && "hidden",
+              browserOpen && browserFullWidth && "hidden",
             )}
             style={browserOpen ? { flex: `${splitChatFraction} 1 0%` } : { flex: "1 1 0%" }}
           >
@@ -9517,6 +10215,7 @@ export default function ChatView(props: ChatViewProps) {
                   mcpAuthReconnectStatusByServerName={activeMcpAuthReconnectStatusByServerName}
                   onRunMcpAuthReconnect={runMcpAuthReconnect}
                   onIsAtEndChange={onIsAtEndChange}
+                  onReaderScrollInput={handleTimelineReaderScrollInput}
                   scrollMemory={timelineScrollMemory}
                   onVisibleTurnIdsChange={handleVisibleTurnIdsChange}
                   searchTarget={timelineSearchTarget}
@@ -9575,28 +10274,17 @@ export default function ChatView(props: ChatViewProps) {
                     routeThreadRef={routeThreadRef}
                     draftId={draftId}
                     activeThreadId={activeThreadId}
-                    activeThreadEnvironmentId={activeThread?.environmentId}
-                    activeThread={activeThread}
+                    activeThreadEnvironmentId={composerThread?.environmentId}
+                    activeThread={composerThread}
                     isLocalDraftThread={isLocalDraftThread}
                     serverThreadExists={serverThread !== undefined}
-                    draftWarmUp={
-                      !serverThread && isLocalDraftThread && activeProject !== undefined
-                        ? {
-                            projectId: activeProject.id,
-                            ...(sendEnvMode === "worktree" &&
-                            !activeThread?.worktreePath &&
-                            activeThread?.branch
-                              ? { worktreeBaseBranch: activeThread.branch }
-                              : {}),
-                          }
-                        : undefined
-                    }
+                    draftWarmUp={composerDraftWarmUp}
                     phase={phase}
                     isConnecting={isConnecting}
                     isSendBusy={isSendBusy}
                     isPreparingWorktree={isPreparingWorktree}
                     environmentUnavailable={activeEnvironmentUnavailableState}
-                    threadLocked={threadMoveComposerLock}
+                    threadLocked={composerThreadLock}
                     sendBlocked={pendingMoveSendBlock}
                     activePendingApproval={activePendingApproval}
                     pendingApprovals={pendingApprovals}
@@ -9732,7 +10420,16 @@ export default function ChatView(props: ChatViewProps) {
                   </AlertDialog>
                 </div>
               </div>
-              {isGitRepo && (
+              {isGeneralChatThread && showGeneralChatRunsOn ? (
+                <GeneralChatRunsOn
+                  environmentId={activeThread.environmentId}
+                  availableEnvironments={logicalProjectEnvironments}
+                  isDraft={!isServerThread}
+                  envLocked={envLocked || placementBusy}
+                  onEnvironmentChange={onEnvironmentChange}
+                />
+              ) : null}
+              {isGitRepo && !isGeneralChatThread && (
                 <BranchToolbar
                   environmentId={activeThread.environmentId}
                   threadId={activeThread.id}
@@ -9806,23 +10503,24 @@ export default function ChatView(props: ChatViewProps) {
         {/* end chat column */}
         {browserOpen && routeThreadRef !== null ? (
           <Suspense fallback={null}>
-            {browserExpanded ? null : (
+            {browserFullWidth ? null : (
               <LazyBrowserSplitHandle
                 chatFraction={splitChatFraction}
                 onChange={setSplitChatFraction}
               />
             )}
             <LazyBrowserPanel
+              key={scopedThreadKey(routeThreadRef)}
               threadRef={routeThreadRef}
               projectId={activeThread?.projectId ?? null}
-              flexGrow={browserExpanded ? 1 : 1 - splitChatFraction}
+              flexGrow={browserFullWidth ? 1 : 1 - splitChatFraction}
               onClose={handleCloseBrowser}
               onPickElement={appendPickedElementToComposer}
-              onScreenshot={(shot) => composerRef.current?.addScreenshotAttachment(shot) ?? false}
-              onDrawing={(drawing) => composerRef.current?.addDrawingContext(drawing)}
+              onScreenshot={handleBrowserScreenshot}
+              onDrawing={handleBrowserDrawing}
               onAttachPageErrors={appendPageErrorsToComposer}
               pendingReveal={pendingElementReveal}
-              onRevealHandled={() => setPendingElementReveal(null)}
+              onRevealHandled={handleBrowserRevealHandled}
             />
           </Suspense>
         ) : null}
@@ -9836,7 +10534,7 @@ export default function ChatView(props: ChatViewProps) {
           visible={mountedThreadKey === activeThreadKey && terminalState.terminalOpen}
           focusRequestId={mountedThreadKey === activeThreadKey ? terminalFocusRequestId : 0}
           findRequested={mountedThreadKey === activeThreadKey && terminalFindRequested}
-          onFindRequestHandled={() => setTerminalFindRequested(false)}
+          onFindRequestHandled={handleTerminalFindRequestHandled}
           splitShortcutLabel={splitTerminalShortcutLabel ?? undefined}
           newShortcutLabel={newTerminalShortcutLabel ?? undefined}
           closeShortcutLabel={closeTerminalShortcutLabel ?? undefined}

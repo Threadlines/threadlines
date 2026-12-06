@@ -7,7 +7,12 @@ import * as Effect from "effect/Effect";
 import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
 
 import { canMakeSymlinks } from "../testUtils/symlinks.ts";
-import { ensurePageAssetsDir, inlinePageImages, readPublishedPage } from "./PageStore.ts";
+import {
+  ensurePageAssetsDir,
+  inlinePageImages,
+  readPageAssetFile,
+  readPublishedPage,
+} from "./PageStore.ts";
 
 // A 1x1 PNG.
 const PNG = Buffer.from(
@@ -120,6 +125,63 @@ describe("readPublishedPage", () => {
       const linked = path.join(tmp, "linked.html");
       fs.symlinkSync(secret, linked);
       expect((await read(linked))._tag).toBe("Failure");
+    }
+  });
+});
+
+describe("readPageAssetFile", () => {
+  let tmp: string;
+  let assetsRoot: string;
+
+  beforeEach(async () => {
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), "tl-page-asset-"));
+    assetsRoot = await Effect.runPromise(ensurePageAssetsDir("thread-assets", tmp));
+  });
+  afterEach(() => {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const read = (file: string) =>
+    Effect.runPromise(Effect.result(readPageAssetFile({ assetsRoot, path: file })));
+
+  it("reads .html and .md files confined to the thread's assets folder", async () => {
+    const htmlFile = path.join(assetsRoot, "demo.html");
+    const mdFile = path.join(assetsRoot, "notes.md");
+    fs.writeFileSync(htmlFile, "<div>interactive</div>");
+    fs.writeFileSync(mdFile, "# Summary");
+    expect((await read(htmlFile))._tag === "Success" && (await read(htmlFile))).toMatchObject({
+      success: { kind: "html", content: "<div>interactive</div>" },
+    });
+    expect((await read(mdFile))._tag === "Success" && (await read(mdFile))).toMatchObject({
+      success: { kind: "markdown", content: "# Summary" },
+    });
+  });
+
+  it("refuses files outside the assets folder, wrong extensions, empty files, and links", async () => {
+    const outside = path.join(tmp, "escape.html");
+    fs.writeFileSync(outside, "<p>outside</p>");
+    const outsideResult = await read(outside);
+    expect(outsideResult._tag).toBe("Failure");
+    if (outsideResult._tag === "Failure") {
+      expect(outsideResult.failure.message).toContain("outside the page assets folder");
+    }
+
+    const txt = path.join(assetsRoot, "secret.txt");
+    fs.writeFileSync(txt, "not html");
+    expect((await read(txt))._tag).toBe("Failure");
+
+    const empty = path.join(assetsRoot, "empty.html");
+    fs.writeFileSync(empty, "   \n");
+    expect((await read(empty))._tag).toBe("Failure");
+
+    const hardlink = path.join(assetsRoot, "hard.html");
+    fs.linkSync(outside, hardlink);
+    expect((await read(hardlink))._tag).toBe("Failure");
+
+    if (canMakeSymlinks) {
+      const symlink = path.join(assetsRoot, "link.html");
+      fs.symlinkSync(outside, symlink);
+      expect((await read(symlink))._tag).toBe("Failure");
     }
   });
 });

@@ -1,3 +1,6 @@
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+
 import { assert, it } from "@effect/vitest";
 
 import { evaluateRequiredChecks } from "./verify-release-ci.ts";
@@ -139,4 +142,72 @@ it("a newer queued run with null timestamps is waited on even when an older run 
 
   assert.deepEqual(evaluation.failures, []);
   assert.equal(evaluation.pending.length, 1);
+});
+
+it("keeps deployment, service-worker, Linux runner pin, and CLAUDE.md shim invariants intact", () => {
+  const repoFile = (relativePath: string) =>
+    readFileSync(fileURLToPath(new URL(`../${relativePath}`, import.meta.url)), "utf8");
+
+  // Vercel SPA fallback must exclude /assets/ so missing hashed assets return 404, not HTML.
+  const vercel = JSON.parse(repoFile("vercel.json")) as {
+    rewrites?: ReadonlyArray<{ source: string; destination: string }>;
+  };
+  assert.isTrue(
+    vercel.rewrites?.some((rule) => rule.source.includes("(?!assets/)")) ?? false,
+    "vercel.json SPA rewrite must exclude /assets/",
+  );
+
+  // Push service worker must never intercept fetch requests (would cache stale app bundles).
+  const pushSw = repoFile("apps/web/public/push-sw.js");
+  assert.notMatch(pushSw, /addEventListener\(\s*["']fetch["']/);
+
+  // Linux desktop build jobs must stay pinned off ubuntu-latest so glibc floor stays predictable.
+  for (const workflow of [".github/workflows/release.yml", ".github/workflows/desktop-smoke.yml"]) {
+    let currentJob = "";
+    let foundLinuxJob = false;
+    for (const line of repoFile(workflow).split("\n")) {
+      const jobMatch = /^  ([a-zA-Z0-9_-]+):/.exec(line);
+      if (jobMatch?.[1]) currentJob = jobMatch[1];
+      const runsOnMatch = /^\s+runs-on:\s*(\S+)/.exec(line);
+      if (runsOnMatch?.[1] && /linux/i.test(currentJob)) {
+        foundLinuxJob = true;
+        assert.notEqual(
+          runsOnMatch[1],
+          "ubuntu-latest",
+          `${workflow} job "${currentJob}" must pin a specific Ubuntu version, not ubuntu-latest`,
+        );
+      }
+    }
+    assert.isTrue(foundLinuxJob, `${workflow} should define a Linux build job`);
+  }
+
+  // Relay worker must keep Cloudflare invocation_logs off (prevents logging hook MAC URLs)
+  // and workers_dev on (computers and phones connect via the worker's own address).
+  const wranglerRaw = repoFile("apps/relay-worker/wrangler.jsonc");
+  const wrangler = JSON.parse(
+    wranglerRaw.replace(/^\s*\/\/.*$/gm, "").replace(/,(\s*[}\]])/g, "$1"),
+  ) as {
+    workers_dev?: boolean;
+    observability?: { logs?: { invocation_logs?: boolean } };
+  };
+  assert.equal(wrangler.observability?.logs?.invocation_logs, false);
+  assert.equal(wrangler.workers_dev, true);
+
+  // Claude Code loader shim stays pointed at AGENTS.md, and kept agent docs stay within byte budgets.
+  assert.equal(repoFile("CLAUDE.md").trim(), "@AGENTS.md");
+  assert.isAtMost(
+    Buffer.byteLength(repoFile("AGENTS.md"), "utf8"),
+    2_048,
+    "Keep root AGENTS.md under 2 KB; move enforceable rules into lints, types, or tests",
+  );
+  assert.isAtMost(
+    Buffer.byteLength(repoFile("docs/design/design-language.md"), "utf8"),
+    8_192,
+    "Keep docs/design/design-language.md under 8 KB; keep only visual taste rules lints cannot enforce",
+  );
+  assert.isAtMost(
+    Buffer.byteLength(repoFile("docs/design/polish-checklist.md"), "utf8"),
+    4_096,
+    "Keep docs/design/polish-checklist.md under 4 KB",
+  );
 });

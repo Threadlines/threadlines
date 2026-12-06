@@ -152,7 +152,8 @@ import Migration0124 from "./Migrations/124_ChildAccessAndStopColumns.ts";
 import Migration0125 from "./Migrations/125_ThemeShowcaseUpdateBaseSha.ts";
 import Migration0126 from "./Migrations/126_DropRedundantIndexes.ts";
 import Migration0127 from "./Migrations/127_ProjectionRoomMainParticipant.ts";
-import Migration0128 from "./Migrations/128_PullRequestViewedFiles.ts";
+import Migration0128 from "./Migrations/128_StandbyWorktrees.ts";
+import Migration0129 from "./Migrations/129_PullRequestViewedFiles.ts";
 
 /**
  * Migration loader with all migrations defined inline.
@@ -292,7 +293,8 @@ export const migrationEntries = [
   [125, "ThemeShowcaseUpdateBaseSha", Migration0125],
   [126, "DropRedundantIndexes", Migration0126],
   [127, "ProjectionRoomMainParticipant", Migration0127],
-  [128, "PullRequestViewedFiles", Migration0128],
+  [128, "StandbyWorktrees", Migration0128],
+  [129, "PullRequestViewedFiles", Migration0129],
 ] as const;
 
 /** Highest id in the full registry, so the "n of total" count is the real total. */

@@ -45,8 +45,10 @@ export function NoActiveThreadState() {
     selectSidebarThreadsAcrossEnvironments(state).some((thread) => thread.archivedAt === null),
   );
   const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const generalChatsProject = useStore((state) =>
+    selectGeneralChatsProjectAcrossEnvironments(state, primaryEnvironmentId),
+  );
 
-  const generalChatsProject = useStore(selectGeneralChatsProjectAcrossEnvironments);
   const generalChatsRef = useMemo(
     () =>
       resolveGeneralChatsProjectRef({

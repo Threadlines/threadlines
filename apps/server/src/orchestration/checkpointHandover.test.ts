@@ -133,4 +133,219 @@ describe("checkpointHandover", () => {
     );
     expect(afterClear).toBeNull();
   });
+
+  it("coordinates single-flight pre-turn claims across concurrent callers, interruption, and clearPreTurn invalidation", async () => {
+    const thread = "thread-preturn-single-flight";
+    const key = "cmd-sf:msg-sf:t1";
+    const order: string[] = [];
+
+    // Interruption of an active claimant releases the claim so waiters never hang.
+    await run(
+      Effect.gen(function* () {
+        const entered = yield* Deferred.make<void>();
+        const owner = yield* checkpointHandover
+          .withPreTurnClaim(thread, key, (claim) =>
+            Effect.gen(function* () {
+              expect(claim.claimed).toBe(true);
+              yield* Deferred.succeed(entered, undefined);
+              return yield* Effect.never;
+            }),
+          )
+          .pipe(Effect.forkChild);
+
+        yield* Deferred.await(entered);
+
+        const waiter = yield* checkpointHandover
+          .withPreTurnClaim(thread, key, (claim) =>
+            Effect.gen(function* () {
+              expect(claim.claimed).toBe(false);
+              if (claim.claimed) return;
+              const outcome = yield* claim.waitForInFlight;
+              order.push(`waiter-resumed:${outcome}`);
+            }),
+          )
+          .pipe(Effect.forkChild);
+
+        yield* Effect.sleep(Duration.millis(15));
+        expect(order).toEqual([]);
+
+        order.push("owner-interrupted");
+        yield* Fiber.interrupt(owner);
+        yield* Fiber.join(waiter);
+      }),
+    );
+    expect(order).toEqual(["owner-interrupted", "waiter-resumed:interrupted"]);
+
+    // clearPreTurn invalidates an active claim so a late owner will not repopulate latest.
+    await run(
+      Effect.gen(function* () {
+        const entered = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        let invalidatedAfterClear = false;
+        const owner = yield* checkpointHandover
+          .withPreTurnClaim(thread, key, (claim) =>
+            Effect.gen(function* () {
+              expect(claim.claimed).toBe(true);
+              if (!claim.claimed) return;
+              yield* Deferred.succeed(entered, undefined);
+              yield* Deferred.await(release);
+              invalidatedAfterClear = claim.isInvalidated();
+            }),
+          )
+          .pipe(Effect.forkChild);
+
+        yield* Deferred.await(entered);
+        yield* checkpointHandover.clearPreTurn(thread);
+        yield* Deferred.succeed(release, undefined);
+        yield* Fiber.join(owner);
+        expect(invalidatedAfterClear).toBe(true);
+      }),
+    );
+
+    // Once latest matches this unconsumed requestKey, duplicate events skip immediately.
+    await run(
+      checkpointHandover.withPreTurnClaim(thread, key, (claim) =>
+        Effect.gen(function* () {
+          expect(claim.claimed).toBe(true);
+          yield* checkpointHandover.withPreTurnLock(thread, (gate) =>
+            Effect.sync(() => {
+              gate.setLatest({
+                cwd: "/repo",
+                turnCount: 1,
+                requestKey: key,
+                checkpointRef:
+                  "refs/threadlines/checkpoints/thread-preturn-single-flight/pre/turn/1",
+                headCommit: "abc123",
+                sentToProvider: false,
+                consumedByTurnId: null,
+              });
+            }),
+          );
+        }),
+      ),
+    );
+    const duplicateClaimed = await run(
+      checkpointHandover.withPreTurnClaim(thread, key, (claim) => Effect.succeed(claim.claimed)),
+    );
+    expect(duplicateClaimed).toBe(false);
+    await run(checkpointHandover.clearPreTurn(thread));
+  });
+
+  it("propagates failed pre-turn claim outcomes to concurrent waiters and later duplicates without blocking new request keys", async () => {
+    const thread = "thread-preturn-failure-propagation";
+    const keyFailedThrow = "cmd-fail-1:msg-fail-1:t1";
+    const keyFailedMarked = "cmd-fail-2:msg-fail-2:t2";
+    const keyNext = "cmd-next:msg-next:t3";
+
+    // Non-interrupt error fails the claim, wakes concurrent waiters with "failed",
+    // and suppresses duplicate retries for the same requestKey.
+    const waiterOutcome = await run(
+      Effect.gen(function* () {
+        const entered = yield* Deferred.make<void>();
+        const waiterEntered = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const owner = yield* checkpointHandover
+          .withPreTurnClaim(thread, keyFailedThrow, (claim) =>
+            Effect.gen(function* () {
+              expect(claim.claimed).toBe(true);
+              yield* Deferred.succeed(entered, undefined);
+              yield* Deferred.await(release);
+              return yield* Effect.fail("git-timeout" as const);
+            }),
+          )
+          .pipe(Effect.result, Effect.forkChild);
+
+        yield* Deferred.await(entered);
+
+        const waiter = yield* checkpointHandover
+          .withPreTurnClaim(thread, keyFailedThrow, (claim) =>
+            Effect.gen(function* () {
+              expect(claim.claimed).toBe(false);
+              if (claim.claimed) return "claimed" as const;
+              yield* Deferred.succeed(waiterEntered, undefined);
+              return yield* claim.waitForInFlight;
+            }),
+          )
+          .pipe(Effect.forkChild);
+
+        yield* Deferred.await(waiterEntered);
+        yield* Deferred.succeed(release, undefined);
+        yield* Fiber.join(owner);
+        return yield* Fiber.join(waiter);
+      }),
+    );
+    expect(waiterOutcome).toBe("failed");
+
+    const duplicateAfterFailure = await run(
+      checkpointHandover.withPreTurnClaim(thread, keyFailedThrow, (claim) =>
+        claim.claimed ? Effect.succeed("claimed" as const) : claim.waitForInFlight,
+      ),
+    );
+    expect(duplicateAfterFailure).toBe("failed");
+
+    // Calling markFailed() inside a handled claim also prevents duplicate retries.
+    await run(
+      checkpointHandover.withPreTurnClaim(thread, keyFailedMarked, (claim) =>
+        Effect.sync(() => {
+          expect(claim.claimed).toBe(true);
+          if (claim.claimed) claim.markFailed();
+        }),
+      ),
+    );
+    const duplicateAfterMarkFailed = await run(
+      checkpointHandover.withPreTurnClaim(thread, keyFailedMarked, (claim) =>
+        claim.claimed ? Effect.succeed("claimed" as const) : claim.waitForInFlight,
+      ),
+    );
+    expect(duplicateAfterMarkFailed).toBe("failed");
+
+    // A waiter whose fallback recapture fails can also call markFailed() to suppress retries.
+    const keyWaiterFailed = "cmd-waiter-fail:msg-waiter-fail:t2b";
+    await run(
+      Effect.gen(function* () {
+        const entered = yield* Deferred.make<void>();
+        const waiterEntered = yield* Deferred.make<void>();
+        const owner = yield* checkpointHandover
+          .withPreTurnClaim(thread, keyWaiterFailed, (claim) =>
+            Effect.gen(function* () {
+              expect(claim.claimed).toBe(true);
+              yield* Deferred.succeed(entered, undefined);
+              return yield* Effect.never;
+            }),
+          )
+          .pipe(Effect.forkChild);
+
+        yield* Deferred.await(entered);
+        const waiter = yield* checkpointHandover
+          .withPreTurnClaim(thread, keyWaiterFailed, (claim) =>
+            Effect.gen(function* () {
+              expect(claim.claimed).toBe(false);
+              if (claim.claimed) return;
+              yield* Deferred.succeed(waiterEntered, undefined);
+              expect(yield* claim.waitForInFlight).toBe("interrupted");
+              claim.markFailed();
+            }),
+          )
+          .pipe(Effect.forkChild);
+
+        yield* Deferred.await(waiterEntered);
+        yield* Fiber.interrupt(owner);
+        yield* Fiber.join(waiter);
+      }),
+    );
+    const duplicateAfterWaiterFailed = await run(
+      checkpointHandover.withPreTurnClaim(thread, keyWaiterFailed, (claim) =>
+        claim.claimed ? Effect.succeed("claimed" as const) : claim.waitForInFlight,
+      ),
+    );
+    expect(duplicateAfterWaiterFailed).toBe("failed");
+
+    // A new turn-start request key still claims normally.
+    const freshKeyClaimed = await run(
+      checkpointHandover.withPreTurnClaim(thread, keyNext, (claim) =>
+        Effect.succeed(claim.claimed),
+      ),
+    );
+    expect(freshKeyClaimed).toBe(true);
+  });
 });

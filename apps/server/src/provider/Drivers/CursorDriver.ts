@@ -1,14 +1,498 @@
 /**
- * CursorDriver — `ProviderDriver` for the Cursor Agent (`cursor-agent acp`) runtime.
+ * CursorDriver — native `ProviderDriver` backed by `@cursor/sdk` running in an
+ * on-demand managed Node worker.
  *
- * Everything Cursor-specific lives in `acp/CursorAcpSupport.ts`; this is the
- * generic ACP driver applied to that descriptor.
+ * Replaces the legacy `cursor-agent acp` integration. Each instance owns its
+ * own long-lived worker process, credential file (`FileCredentialStore`), and
+ * local agent store (`JsonlLocalAgentStore`), so multiple accounts stay fully
+ * isolated and `~/.cursor/cli-config.json` is never mutated.
  *
  * @module provider/Drivers/CursorDriver
  */
-import { CURSOR_ACP_DESCRIPTOR } from "../acp/CursorAcpSupport.ts";
-import { makeAcpProviderDriver, type AcpProviderDriverEnv } from "../acp/AcpProviderDriver.ts";
+import {
+  CursorSettings,
+  defaultInstanceIdForDriver,
+  ProviderDriverKind,
+  type ServerProvider,
+  type ServerProviderAuth,
+  type ServerProviderModel,
+} from "@threadlines/contracts";
+import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
+import { HttpClient } from "effect/http";
 
-export type CursorDriverEnv = AcpProviderDriverEnv;
+import { ServerConfig } from "../../config.ts";
+import { makeCursorSdkTextGeneration } from "../../textGeneration/CursorSdkTextGeneration.ts";
+import { makeCursorSdkAuthFlows } from "../cursorSdk/CursorSdkAuth.ts";
+import { mapCursorSdkModelsToServerModels } from "../cursorSdk/CursorSdkModels.ts";
+import { cursorSdkToolsDir } from "../cursorSdk/CursorSdkPaths.ts";
+import type { CursorSdkModelListItem } from "../cursorSdk/CursorSdkProtocol.ts";
+import {
+  CURSOR_SDK_PACKAGE_NAME,
+  CURSOR_SDK_PINNED_VERSION,
+  CURSOR_SDK_UPDATE_LOCK,
+  cursorSdkManagedRuntime,
+  isCursorSdkPlatformSupported,
+} from "../cursorSdk/CursorSdkRuntime.ts";
+import { makeCursorSdkWorkerClient } from "../cursorSdk/CursorSdkWorkerClient.ts";
+import { makeCursorSdkAdapter } from "../Layers/CursorSdkAdapter.ts";
+import { ProviderDriverError } from "../Errors.ts";
+import { ProviderEventLoggers } from "../Layers/ProviderEventLoggers.ts";
+import { makeManagedServerProvider } from "../makeManagedServerProvider.ts";
+import {
+  defaultProviderContinuationIdentity,
+  type ProviderDriver,
+  type ProviderInstance,
+} from "../ProviderDriver.ts";
+import { mergeProviderInstanceEnvironment, readEnvVar } from "../ProviderInstanceEnvironment.ts";
+import {
+  enrichProviderSnapshotWithVersionAdvisory,
+  type ProviderMaintenanceCapabilities,
+  type ProviderMaintenanceCommandAction,
+  resolveLatestProviderVersion,
+} from "../providerMaintenance.ts";
+import {
+  buildServerProvider,
+  type ServerProviderDraft,
+  type ServerProviderPresentation,
+} from "../providerSnapshot.ts";
 
-export const CursorDriver = makeAcpProviderDriver(CURSOR_ACP_DESCRIPTOR);
+export const CURSOR_DRIVER_KIND = ProviderDriverKind.make("cursor");
+
+const decodeCursorSettings = Schema.decodeSync(CursorSettings);
+const SNAPSHOT_REFRESH_INTERVAL = Duration.minutes(5);
+const PROBE_TIMEOUT = Duration.seconds(20);
+
+export type CursorDriverEnv =
+  | FileSystem.FileSystem
+  | HttpClient.HttpClient
+  | Path.Path
+  | ProviderEventLoggers
+  | ServerConfig;
+
+const PRESENTATION: ServerProviderPresentation = {
+  displayName: "Grok Build",
+  showInteractionModeToggle: true,
+  supportedRuntimeModes: ["auto", "full-access"],
+};
+
+const NO_MAINTENANCE: ProviderMaintenanceCapabilities = {
+  provider: CURSOR_DRIVER_KIND,
+  packageName: CURSOR_SDK_PACKAGE_NAME,
+  update: null,
+  install: null,
+  manualUpdateCommand: null,
+  advisoryMessage: null,
+};
+
+function parseTeamId(raw: string | undefined): number | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed || !/^\d+$/u.test(trimmed)) return undefined;
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+const withInstanceIdentity =
+  (input: {
+    readonly instanceId: ProviderInstance["instanceId"];
+    readonly displayName: string | undefined;
+    readonly accentColor: string | undefined;
+    readonly continuationGroupKey: string;
+  }) =>
+  (snapshot: ServerProviderDraft): ServerProvider => ({
+    ...snapshot,
+    instanceId: input.instanceId,
+    driver: CURSOR_DRIVER_KIND,
+    ...(input.displayName ? { displayName: input.displayName } : {}),
+    ...(input.accentColor ? { accentColor: input.accentColor } : {}),
+    continuation: { groupKey: input.continuationGroupKey },
+  });
+
+export const CursorDriver: ProviderDriver<CursorSettings, CursorDriverEnv> = {
+  driverKind: CURSOR_DRIVER_KIND,
+  metadata: {
+    displayName: PRESENTATION.displayName,
+    supportsMultipleInstances: true,
+  },
+  configSchema: CursorSettings,
+  defaultConfig: (): CursorSettings => decodeCursorSettings({}),
+  create: ({ instanceId, displayName, accentColor, environment, enabled, config }) =>
+    Effect.gen(function* () {
+      const serverConfig = yield* ServerConfig;
+      const httpClient = yield* HttpClient.HttpClient;
+      const eventLoggers = yield* ProviderEventLoggers;
+
+      const continuationIdentity = defaultProviderContinuationIdentity({
+        driverKind: CURSOR_DRIVER_KIND,
+        instanceId,
+      });
+      const stampIdentity = withInstanceIdentity({
+        instanceId,
+        displayName,
+        accentColor,
+        continuationGroupKey: continuationIdentity.continuationKey,
+      });
+
+      const settings = { ...config, enabled } satisfies CursorSettings;
+      const isDefaultInstance = instanceId === defaultInstanceIdForDriver(CURSOR_DRIVER_KIND);
+      const mergedEnvironment = mergeProviderInstanceEnvironment(environment);
+      const explicitInstanceEnv = mergeProviderInstanceEnvironment(environment, {});
+      const instanceEnvApiKey =
+        readEnvVar(explicitInstanceEnv, "GROK_BUILD_API_KEY")?.trim() ||
+        readEnvVar(explicitInstanceEnv, "CURSOR_API_KEY")?.trim() ||
+        undefined;
+
+      const runtime = cursorSdkManagedRuntime(serverConfig.stateDir);
+      const teamId = parseTeamId(settings.teamId);
+
+      const worker = yield* makeCursorSdkWorkerClient({
+        stateDir: serverConfig.stateDir,
+        instanceId: String(instanceId),
+        isDefaultInstance,
+        apiEndpoint: settings.apiEndpoint.trim(),
+        ...(teamId !== undefined ? { teamId } : {}),
+        environment: mergedEnvironment,
+        ...(instanceEnvApiKey !== undefined ? { instanceEnvApiKey } : {}),
+        runtime,
+      });
+
+      let liveCatalog: ReadonlyArray<CursorSdkModelListItem> = [];
+      let liveServerModels: ReadonlyArray<ServerProviderModel> = [];
+
+      const managedAction = (
+        verb: "Install" | "Update" | "Reinstall",
+      ): ProviderMaintenanceCommandAction | null =>
+        runtime
+          ? {
+              command: `${verb} Grok Build SDK (Threadlines installs @cursor/sdk from npm)`,
+              executable: "threadlines",
+              args: [],
+              lockKey: CURSOR_SDK_UPDATE_LOCK,
+              run: Effect.gen(function* () {
+                const targetVersion =
+                  verb === "Update"
+                    ? ((yield* resolveLatestProviderVersion(NO_MAINTENANCE)) ??
+                      CURSOR_SDK_PINNED_VERSION)
+                    : CURSOR_SDK_PINNED_VERSION;
+                const installedVersion = yield* runtime
+                  .install(targetVersion)
+                  .pipe(Effect.mapError((error) => ({ message: error.message })));
+                // Restart any live worker so it acquires the newly activated version.
+                yield* worker.restart;
+                return { output: `Grok Build SDK ${installedVersion} is installed.` };
+              }).pipe(Effect.provideService(HttpClient.HttpClient, httpClient)),
+            }
+          : null;
+
+      let maintenance: ProviderMaintenanceCapabilities = {
+        ...NO_MAINTENANCE,
+        install: managedAction("Install"),
+        update: managedAction("Update"),
+        ...(managedAction("Reinstall") ? { repair: managedAction("Reinstall")! } : {}),
+      };
+
+      const adapter = yield* makeCursorSdkAdapter({
+        instanceId,
+        settings,
+        worker,
+        catalog: () => liveCatalog,
+        ...(eventLoggers.native ? { nativeEventLogger: eventLoggers.native } : {}),
+      });
+
+      const textGeneration = yield* makeCursorSdkTextGeneration({
+        label: PRESENTATION.displayName,
+        worker,
+        catalog: () => liveCatalog,
+      });
+
+      const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
+
+      const detectDisabledSdk = Effect.gen(function* () {
+        const installedVersion = runtime ? yield* runtime.installed : undefined;
+        return installedVersion !== undefined
+          ? ({ status: "found", path: cursorSdkToolsDir(serverConfig.stateDir) } as const)
+          : ({ status: "notFound" } as const);
+      });
+
+      const initialSnapshot = (current: CursorSettings): Effect.Effect<ServerProvider> =>
+        Effect.gen(function* () {
+          const checkedAt = yield* nowIso;
+          if (!current.enabled) {
+            const detection = yield* detectDisabledSdk;
+            return stampIdentity(
+              buildServerProvider({
+                presentation: PRESENTATION,
+                enabled: false,
+                checkedAt,
+                models: [],
+                skills: [],
+                detection,
+                probe: {
+                  installed: detection.status === "found",
+                  version: null,
+                  status: "warning",
+                  auth: { status: "unknown" },
+                  message: "Grok Build is disabled in Settings.",
+                },
+              }),
+            );
+          }
+          const installedVersion = runtime ? yield* runtime.installed : undefined;
+          return stampIdentity(
+            buildServerProvider({
+              presentation: PRESENTATION,
+              enabled: true,
+              checkedAt,
+              models: [],
+              skills: [],
+              probe: {
+                installed: installedVersion !== undefined,
+                version: installedVersion ?? null,
+                status: "warning",
+                statusReason: "provider_probe_pending",
+                auth: { status: "unknown" },
+                message: "Checking Grok Build status…",
+              },
+            }),
+          );
+        });
+
+      const checkProvider = Effect.gen(function* () {
+        const checkedAt = yield* nowIso;
+        if (!settings.enabled) {
+          const detection = yield* detectDisabledSdk;
+          return stampIdentity(
+            buildServerProvider({
+              presentation: PRESENTATION,
+              enabled: false,
+              checkedAt,
+              models: [],
+              skills: [],
+              detection,
+              probe: {
+                installed: detection.status === "found",
+                version: null,
+                status: "warning",
+                auth: { status: "unknown" },
+                message: "Grok Build is disabled in Settings.",
+              },
+            }),
+          );
+        }
+
+        if (!runtime || !isCursorSdkPlatformSupported()) {
+          maintenance = NO_MAINTENANCE;
+          return stampIdentity(
+            buildServerProvider({
+              presentation: PRESENTATION,
+              enabled: true,
+              checkedAt,
+              models: [],
+              skills: [],
+              probe: {
+                installed: false,
+                version: null,
+                status: "error",
+                auth: { status: "unknown" },
+                message: `Grok Build SDK is not available on this platform (${process.platform}/${process.arch}).`,
+              },
+            }),
+          );
+        }
+
+        const installedVersion = yield* runtime.installed;
+        if (!installedVersion) {
+          maintenance = {
+            ...NO_MAINTENANCE,
+            install: managedAction("Install"),
+          };
+          return stampIdentity(
+            buildServerProvider({
+              presentation: PRESENTATION,
+              enabled: true,
+              checkedAt,
+              models: [],
+              skills: [],
+              probe: {
+                installed: false,
+                version: null,
+                status: "error",
+                auth: { status: "unknown" },
+                message: "Grok Build SDK is not installed. Click Install to set it up.",
+              },
+            }),
+          );
+        }
+
+        maintenance = {
+          ...NO_MAINTENANCE,
+          update: managedAction("Update"),
+          ...(managedAction("Reinstall") ? { repair: managedAction("Reinstall")! } : {}),
+        };
+
+        const authResult = yield* worker
+          .request("auth.status", { fetchIdentity: true }, { timeout: PROBE_TIMEOUT })
+          .pipe(Effect.result);
+
+        if (authResult._tag === "Failure") {
+          return stampIdentity(
+            buildServerProvider({
+              presentation: PRESENTATION,
+              enabled: true,
+              checkedAt,
+              models: liveServerModels,
+              skills: [],
+              probe: {
+                installed: true,
+                version: installedVersion,
+                status: "error",
+                runnable: false,
+                auth: { status: "unknown" },
+                message: authResult.failure.message,
+              },
+            }),
+          );
+        }
+
+        const authStatus = authResult.success;
+        if (!authStatus.authenticated) {
+          liveCatalog = [];
+          liveServerModels = [];
+          return stampIdentity(
+            buildServerProvider({
+              presentation: PRESENTATION,
+              enabled: true,
+              checkedAt,
+              models: [],
+              skills: [],
+              probe: {
+                installed: true,
+                version: installedVersion,
+                status: "error",
+                auth: { status: "unauthenticated" },
+                message: "Not signed in. Click Sign in to connect your account.",
+              },
+            }),
+          );
+        }
+
+        const modelsResult = yield* worker
+          .request("models.list", {}, { timeout: PROBE_TIMEOUT })
+          .pipe(Effect.result);
+
+        if (modelsResult._tag === "Success") {
+          liveCatalog = modelsResult.success.models;
+          liveServerModels = mapCursorSdkModelsToServerModels(liveCatalog);
+        }
+
+        const auth: ServerProviderAuth = {
+          status: "authenticated",
+          ...(authStatus.source === "instanceEnv" || authStatus.source === "processEnv"
+            ? { type: "apiKey" as const, label: "API key" }
+            : {
+                type: "oauth" as const,
+                ...(authStatus.email ? { label: authStatus.email } : {}),
+              }),
+        };
+
+        const customModels: ReadonlyArray<ServerProviderModel> = settings.customModels
+          .map((raw) => raw.trim())
+          .filter(
+            (slug) =>
+              slug.length > 0 && !liveServerModels.some((existing) => existing.slug === slug),
+          )
+          .map((slug) => ({
+            slug,
+            name: slug,
+            isCustom: true,
+            capabilities: { inputModalities: ["text", "image"] as const },
+          }));
+
+        return stampIdentity(
+          buildServerProvider({
+            presentation: PRESENTATION,
+            enabled: true,
+            checkedAt,
+            models: [...liveServerModels, ...customModels],
+            skills: [],
+            probe: {
+              installed: true,
+              version: installedVersion,
+              status:
+                modelsResult._tag === "Success" || liveServerModels.length > 0
+                  ? "ready"
+                  : "warning",
+              auth,
+              ...(modelsResult._tag === "Failure"
+                ? {
+                    message: `Signed in, but could not refresh models: ${modelsResult.failure.message}`,
+                  }
+                : {}),
+            },
+          }),
+        );
+      });
+
+      const snapshot = yield* makeManagedServerProvider({
+        maintenanceCapabilities: maintenance,
+        getSettings: Effect.succeed(settings),
+        streamSettings: Stream.empty,
+        haveSettingsChanged: () => false,
+        initialSnapshot,
+        checkProvider,
+        refreshInterval: SNAPSHOT_REFRESH_INTERVAL,
+        shouldScheduleRefresh: (current) => current.enabled,
+        enrichSnapshot: ({ snapshot: currentSnapshot, updateSnapshot }) =>
+          Effect.gen(function* () {
+            const enriched = yield* enrichProviderSnapshotWithVersionAdvisory(
+              currentSnapshot,
+              maintenance,
+            ).pipe(Effect.provideService(HttpClient.HttpClient, httpClient));
+            if (enriched.versionAdvisory !== currentSnapshot.versionAdvisory) {
+              yield* updateSnapshot((latest) => ({
+                ...latest,
+                ...(enriched.versionAdvisory !== undefined
+                  ? { versionAdvisory: enriched.versionAdvisory }
+                  : {}),
+              }));
+            }
+          }),
+      }).pipe(
+        Effect.mapError(
+          (cause) =>
+            new ProviderDriverError({
+              driver: CURSOR_DRIVER_KIND,
+              instanceId,
+              detail: cause.message,
+              cause,
+            }),
+        ),
+      );
+
+      const authFlows = makeCursorSdkAuthFlows({
+        label: PRESENTATION.displayName,
+        settings,
+        environment,
+        worker,
+        onAuthChanged: snapshot.refresh.pipe(Effect.asVoid, Effect.ignore),
+      });
+
+      return {
+        instanceId,
+        driverKind: CURSOR_DRIVER_KIND,
+        continuationIdentity,
+        displayName,
+        ...(accentColor ? { accentColor } : {}),
+        enabled,
+        snapshot,
+        adapter,
+        textGeneration,
+        authFlows,
+      } satisfies ProviderInstance;
+    }),
+};

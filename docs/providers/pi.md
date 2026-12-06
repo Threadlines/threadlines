@@ -63,13 +63,13 @@ go through them. Pi loads a project's own extensions only if you trusted that pr
 Streaming replies and thinking, commands with their output, file edits with line counts,
 approvals, questions from Pi extensions, steering a running turn, Stop, plan mode, revert (Pi
 forgets reverted turns too), forking from any turn, compaction and context usage, Pi's skills and
-prompt templates in the composer, the browser panel and room tools, images, chat titles and commit
+prompt templates in the composer, goals, the browser panel and room tools, images, chat titles and commit
 messages, and Pi's spending on the Usage page.
 
 ## Known Limits
 
 - No extra accounts: Pi keeps one folder of settings and sign-ins per computer.
-- No side answers in rooms, reviews, goals or voice.
+- No side answers in rooms, reviews or voice.
 - A turn Pi starts by itself (from an extension) can't be reverted exactly. Threadlines trims its
   own history and says Pi still remembers.
 - Pi's terminal-only commands (`/model`, `/login`, `/tree` and the like) don't run from the

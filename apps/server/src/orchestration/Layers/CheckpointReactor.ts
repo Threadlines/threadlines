@@ -459,19 +459,18 @@ const make = Effect.gen(function* () {
     /** The room agent whose runtime event triggered the capture. */
     readonly owner?: ThreadParticipantId | null;
   }): Effect.fn.Return<string | undefined> {
-    const fromSession = yield* resolveSessionRuntimeForThread(input.threadId, input.owner);
     const fromThread = resolveThreadWorkspaceCwd({
       thread: input.thread,
       projects: input.projects,
     });
 
     const cwd = input.preferSessionRuntime
-      ? (Option.match(fromSession, {
+      ? (Option.match(yield* resolveSessionRuntimeForThread(input.threadId, input.owner), {
           onNone: () => undefined,
           onSome: (runtime) => runtime.cwd,
         }) ?? fromThread)
       : (fromThread ??
-        Option.match(fromSession, {
+        Option.match(yield* resolveSessionRuntimeForThread(input.threadId, input.owner), {
           onNone: () => undefined,
           onSome: (runtime) => runtime.cwd,
         }));
@@ -640,10 +639,13 @@ const make = Effect.gen(function* () {
       // reflects files created or deleted during this turn.
       yield* workspaceEntries.invalidate(input.cwd);
 
-      const summaryFromCheckpointRef = preTurnCountCheckpointExists
-        ? preTurnCountCheckpointRef
-        : preTurnCheckpointExists
-          ? preTurnCheckpointRef
+      // Prefer `pre/<turnId>` when present: `turn.started` only writes it when
+      // `pre/turn/<N+1>` was missing or stale (for example after an earlier
+      // failed attempt or failed publish), so it is strictly fresher for this turn.
+      const summaryFromCheckpointRef = preTurnCheckpointExists
+        ? preTurnCheckpointRef
+        : preTurnCountCheckpointExists
+          ? preTurnCountCheckpointRef
           : fromCheckpointRef;
       const hasConcurrentSession = yield* hasConcurrentSessionInWorkspace({
         threadId: input.threadId,
@@ -1030,13 +1032,31 @@ const make = Effect.gen(function* () {
       ...(input.preTurnRef !== undefined ? [input.preTurnRef] : []),
     ];
     if (checkpointRef === undefined) {
-      return;
+      return undefined;
     }
-    yield* checkpointStore.captureCheckpoint({
-      cwd: input.cwd,
-      checkpointRef,
-      alsoCheckpointRefs,
-    });
+    let capturedHeadCommit: string | null | undefined;
+    if (
+      checkpointStore.stageCheckpoint !== undefined &&
+      checkpointStore.publishCheckpointRefs !== undefined
+    ) {
+      const staged = yield* checkpointStore.stageCheckpoint({
+        cwd: input.cwd,
+        checkpointRef,
+      });
+      yield* checkpointStore.publishCheckpointRefs({
+        cwd: input.cwd,
+        commitOid: staged.commitOid,
+        checkpointRef,
+        alsoCheckpointRefs,
+      });
+      capturedHeadCommit = staged.headCommit;
+    } else {
+      yield* checkpointStore.captureCheckpoint({
+        cwd: input.cwd,
+        checkpointRef,
+        alsoCheckpointRefs,
+      });
+    }
     if (!input.baselineExists) {
       yield* receiptBus.publish({
         type: "checkpoint.baseline.captured",
@@ -1046,6 +1066,7 @@ const make = Effect.gen(function* () {
         createdAt: input.createdAt,
       });
     }
+    return capturedHeadCommit;
   });
 
   const ensurePreTurnBaselineFromTurnStart = Effect.fn("ensurePreTurnBaselineFromTurnStart")(
@@ -1093,7 +1114,7 @@ const make = Effect.gen(function* () {
             baselineExists &&
             latest !== null &&
             latest.sentToProvider &&
-            latest.consumedByTurnId === null &&
+            (latest.consumedByTurnId === null || latest.consumedByTurnId === turnId) &&
             latest.cwd === checkpointCwd &&
             latest.turnCount === currentTurnCount + 1
           ) {
@@ -1166,86 +1187,168 @@ const make = Effect.gen(function* () {
     }
 
     const threadId = event.payload.threadId;
-    const thread = yield* resolveThreadDetail(threadId);
-    if (!thread) {
-      return;
-    }
-
-    const projects = yield* resolveThreadProjects(thread.projectId);
-    const checkpointCwd = yield* resolveCheckpointCwd({
-      threadId,
-      thread,
-      projects,
-      preferSessionRuntime: false,
-    });
-    if (!checkpointCwd) {
-      return;
-    }
-
-    const currentTurnCount = thread.checkpoints.reduce(
-      (maxTurnCount, checkpoint) => Math.max(maxTurnCount, checkpoint.checkpointTurnCount),
-      0,
-    );
-    const nextTurnCount = currentTurnCount + 1;
-    const baselineCheckpointRef = checkpointRefForThreadTurn(threadId, currentTurnCount);
-    const preTurnCountCheckpointRef = checkpointPreTurnRefForThreadTurnCount(
-      threadId,
-      nextTurnCount,
-    );
     const requestKey = `${event.commandId ?? ""}:${event.payload.messageId}:${event.payload.createdAt}`;
-    // A snapshot left by an earlier request that never became a turn (the
-    // provider failed to start) would stretch this turn's diff back to that
-    // attempt, claiming everything that changed in the checkout since. Each
-    // new request retakes it, unless a turn is running: a queued follow-up
-    // must not move that turn's baseline. A request that arrives with its own
-    // new user message was covered when the message landed; Retry reuses an
-    // old message, so it retakes on the request itself.
-    const turnInFlight = thread.latestTurn?.state === "running";
-    const retakesSnapshot =
-      !turnInFlight &&
-      (event.type === "thread.message-sent" ||
-        thread.messages.find((message) => message.id === event.payload.messageId)?.createdAt !==
-          event.payload.createdAt);
 
-    yield* checkpointHandover.withPreTurnLock(threadId, (preTurn) =>
+    yield* checkpointHandover.withPreTurnClaim(threadId, requestKey, (claim) =>
       Effect.gen(function* () {
-        const baselineExists = yield* checkpointStore.hasCheckpointRef({
-          cwd: checkpointCwd,
-          checkpointRef: baselineCheckpointRef,
-        });
-        const preTurnCountCheckpointExists = yield* checkpointStore.hasCheckpointRef({
-          cwd: checkpointCwd,
-          checkpointRef: preTurnCountCheckpointRef,
-        });
-        const latest = preTurn.getLatest();
-        const alreadyCapturedForRequest =
-          latest !== null &&
-          latest.consumedByTurnId === null &&
-          latest.cwd === checkpointCwd &&
-          latest.turnCount === nextTurnCount &&
-          latest.requestKey === requestKey &&
-          preTurnCountCheckpointExists;
-        const shouldCapturePreTurn =
-          !alreadyCapturedForRequest && (!preTurnCountCheckpointExists || retakesSnapshot);
-        yield* captureBaselineWith({
-          cwd: checkpointCwd,
-          threadId,
-          turnCount: currentTurnCount,
-          baselineRef: baselineCheckpointRef,
-          baselineExists,
-          preTurnRef: shouldCapturePreTurn ? preTurnCountCheckpointRef : undefined,
-          createdAt: event.occurredAt,
-        });
-        if (shouldCapturePreTurn) {
-          preTurn.setLatest({
-            cwd: checkpointCwd,
-            turnCount: nextTurnCount,
-            requestKey,
-            checkpointRef: preTurnCountCheckpointRef,
-            sentToProvider: false,
-            consumedByTurnId: null,
-          });
+        if (!claim.claimed) {
+          return;
         }
+        let checkpointCwd: string | undefined;
+        let currentTurnCount: number;
+        let turnInFlight: boolean;
+        let retakesSnapshot: boolean;
+        if (event.type === "thread.message-sent") {
+          const [shellOption, checkpointContextOption] = yield* Effect.all(
+            [
+              projectionSnapshotQuery.getThreadShellById(threadId),
+              projectionSnapshotQuery.getThreadCheckpointContext(threadId),
+            ],
+            { concurrency: "unbounded" },
+          );
+          const shell = Option.getOrUndefined(shellOption);
+          const checkpointContext = Option.getOrUndefined(checkpointContextOption);
+          if (!shell || !checkpointContext) {
+            return;
+          }
+          checkpointCwd = yield* resolveCheckpointCwd({
+            threadId,
+            thread: {
+              projectId: checkpointContext.projectId,
+              worktreePath: checkpointContext.worktreePath,
+            },
+            projects: [
+              { id: checkpointContext.projectId, workspaceRoot: checkpointContext.workspaceRoot },
+            ],
+            preferSessionRuntime: false,
+          });
+          if (!checkpointCwd) {
+            return;
+          }
+          currentTurnCount = checkpointContext.checkpoints.reduce(
+            (maxTurnCount, checkpoint) => Math.max(maxTurnCount, checkpoint.checkpointTurnCount),
+            0,
+          );
+          turnInFlight = shell.latestTurn?.state === "running";
+          retakesSnapshot = !turnInFlight;
+        } else {
+          const thread = yield* resolveThreadDetail(threadId);
+          if (!thread) {
+            return;
+          }
+
+          const projects = yield* resolveThreadProjects(thread.projectId);
+          checkpointCwd = yield* resolveCheckpointCwd({
+            threadId,
+            thread,
+            projects,
+            preferSessionRuntime: false,
+          });
+          if (!checkpointCwd) {
+            return;
+          }
+
+          currentTurnCount = thread.checkpoints.reduce(
+            (maxTurnCount, checkpoint) => Math.max(maxTurnCount, checkpoint.checkpointTurnCount),
+            0,
+          );
+          // A snapshot left by an earlier request that never became a turn (the
+          // provider failed to start) would stretch this turn's diff back to that
+          // attempt, claiming everything that changed in the checkout since. Each
+          // new request retakes it, unless a turn is running: a queued follow-up
+          // must not move that turn's baseline. A request that arrives with its own
+          // new user message was covered when the message landed; Retry reuses an
+          // old message, so it retakes on the request itself.
+          turnInFlight = thread.latestTurn?.state === "running";
+          retakesSnapshot =
+            !turnInFlight &&
+            thread.messages.find((message) => message.id === event.payload.messageId)?.createdAt !==
+              event.payload.createdAt;
+        }
+
+        const nextTurnCount = currentTurnCount + 1;
+        const baselineCheckpointRef = checkpointRefForThreadTurn(threadId, currentTurnCount);
+        const preTurnCountCheckpointRef = checkpointPreTurnRefForThreadTurnCount(
+          threadId,
+          nextTurnCount,
+        );
+
+        yield* checkpointHandover.withPreTurnLock(threadId, (preTurn) =>
+          Effect.gen(function* () {
+            if (claim.isInvalidated()) {
+              return;
+            }
+            const [existingRefs, headCommitBefore] = yield* Effect.all(
+              [
+                checkpointStore.hasCheckpointRefs !== undefined
+                  ? checkpointStore.hasCheckpointRefs({
+                      cwd: checkpointCwd,
+                      checkpointRefs: [baselineCheckpointRef, preTurnCountCheckpointRef],
+                    })
+                  : Effect.all(
+                      [baselineCheckpointRef, preTurnCountCheckpointRef].map((checkpointRef) =>
+                        checkpointStore
+                          .hasCheckpointRef({ cwd: checkpointCwd, checkpointRef })
+                          .pipe(Effect.map((exists) => [checkpointRef, exists] as const)),
+                      ),
+                      { concurrency: "unbounded" },
+                    ).pipe(Effect.map((entries) => new Map(entries))),
+                checkpointStore.resolveHeadCommit !== undefined
+                  ? checkpointStore.resolveHeadCommit(checkpointCwd)
+                  : Effect.succeed<string | null | undefined>(undefined),
+              ],
+              { concurrency: "unbounded" },
+            );
+            const baselineExists = existingRefs.get(baselineCheckpointRef) === true;
+            const preTurnCountCheckpointExists =
+              existingRefs.get(preTurnCountCheckpointRef) === true;
+            const latest = preTurn.getLatest();
+            const headMatches =
+              latest === null ||
+              latest.headCommit === undefined ||
+              headCommitBefore === undefined ||
+              latest.headCommit === headCommitBefore;
+            const alreadyCapturedForRequest =
+              latest !== null &&
+              latest.consumedByTurnId === null &&
+              latest.cwd === checkpointCwd &&
+              latest.turnCount === nextTurnCount &&
+              latest.requestKey === requestKey &&
+              preTurnCountCheckpointExists &&
+              headMatches;
+            const shouldCapturePreTurn =
+              !alreadyCapturedForRequest && (!preTurnCountCheckpointExists || retakesSnapshot);
+            const capturedHeadCommit = yield* captureBaselineWith({
+              cwd: checkpointCwd,
+              threadId,
+              turnCount: currentTurnCount,
+              baselineRef: baselineCheckpointRef,
+              baselineExists,
+              preTurnRef: shouldCapturePreTurn ? preTurnCountCheckpointRef : undefined,
+              createdAt: event.occurredAt,
+            });
+            if (shouldCapturePreTurn && !claim.isInvalidated()) {
+              const recordedHeadCommit =
+                capturedHeadCommit !== undefined
+                  ? capturedHeadCommit
+                  : checkpointStore.resolveHeadCommit !== undefined &&
+                      headCommitBefore !== undefined
+                    ? (yield* checkpointStore.resolveHeadCommit(checkpointCwd)) === headCommitBefore
+                      ? headCommitBefore
+                      : undefined
+                    : undefined;
+              preTurn.setLatest({
+                cwd: checkpointCwd,
+                turnCount: nextTurnCount,
+                requestKey,
+                checkpointRef: preTurnCountCheckpointRef,
+                ...(recordedHeadCommit !== undefined ? { headCommit: recordedHeadCommit } : {}),
+                sentToProvider: false,
+                consumedByTurnId: null,
+              });
+            }
+          }),
+        );
       }),
     );
   });

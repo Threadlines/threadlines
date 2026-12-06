@@ -1,5 +1,9 @@
 import { assert, describe, it } from "@effect/vitest";
-import { PREVIEW_TUNNEL_WINDOW_BYTES, type PreviewTunnelEvent } from "@threadlines/contracts";
+import {
+  PREVIEW_TUNNEL_WINDOW_BYTES,
+  type PreviewTunnelError,
+  type PreviewTunnelEvent,
+} from "@threadlines/contracts";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Stream from "effect/Stream";
@@ -416,6 +420,66 @@ describe("PreviewTunnel", () => {
           .pipe(Effect.flip);
         assert.strictEqual(failed.reason, "broken");
         assert.strictEqual(received, "");
+      }),
+    ),
+  );
+
+  it.live("drains 64 queued out-of-order writes when nextSeq arrives", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        let received = "";
+        const done = Promise.withResolvers<void>();
+        const { port } = yield* listen((socket) => {
+          socket.on("data", (chunk) => {
+            received += chunk.toString("utf8");
+          });
+          socket.on("end", () => done.resolve());
+        });
+        const tunnels = yield* makePreviewTunnel({ ownPort: -1 });
+        const events = yield* tunnels.open(sessionId, { tunnelId: "t9", host: "127.0.0.1", port });
+        const next = yield* pullEvents(events);
+        assert.strictEqual((yield* next)._tag, "opened");
+
+        const queued: Array<Fiber.Fiber<void, PreviewTunnelError>> = [];
+        for (let seq = 1; seq <= 64; seq += 1) {
+          queued.push(
+            yield* tunnels
+              .write(sessionId, {
+                tunnelId: "t9",
+                seq,
+                data: Buffer.from(`${seq},`).toString("base64"),
+                ...(seq === 64 ? { end: true } : {}),
+              })
+              .pipe(Effect.forkChild),
+          );
+        }
+        yield* Effect.yieldNow;
+
+        yield* tunnels.write(sessionId, {
+          tunnelId: "t9",
+          seq: 0,
+          data: Buffer.from("0,").toString("base64"),
+        });
+        for (const fiber of queued) {
+          yield* Fiber.join(fiber);
+        }
+        yield* Effect.promise(() => done.promise);
+        assert.isTrue(received.startsWith("0,1,2,"));
+        assert.isTrue(received.endsWith(",64,"));
+      }),
+    ),
+  );
+
+  it.live("refuses well-known non-web local service ports", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const tunnels = yield* makePreviewTunnel({ ownPort: -1 });
+        for (const port of [22, 5432, 6379, 27017]) {
+          const failure = yield* tunnels
+            .open(sessionId, { tunnelId: `svc-${port}`, host: "127.0.0.1", port })
+            .pipe(Effect.flip);
+          assert.strictEqual(failure.reason, "notLoopback");
+        }
       }),
     ),
   );

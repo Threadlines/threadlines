@@ -31,11 +31,13 @@ describe("agentJoins", () => {
 
   it("joins each agent at the release named by its version, and the rest at the roots", () => {
     const { joins, roots } = agentJoins(
-      [agent("codex"), agent("cursor", "0.5.0"), agent("fx", "0.5.0"), agent("grok", "0.7.0")],
+      [agent("codex"), agent("fx", "0.5.0"), agent("opencode", "0.6.0"), agent("grok", "0.7.0")],
       ["0.7.0", "0.6.0", "0.5.0", "0.2.4"],
     );
-    expect([...joins.keys()]).toEqual(["0.5.0", "0.7.0"]);
-    expect(joins.get("0.5.0")!.map((a) => a.slug)).toEqual(["cursor", "fx"]);
+    expect([...joins.keys()]).toEqual(["0.5.0", "0.6.0", "0.7.0"]);
+    expect(joins.get("0.5.0")!.map((a) => a.slug)).toEqual(["fx"]);
+    expect(joins.get("0.6.0")!.map((a) => a.slug)).toEqual(["opencode"]);
+    expect(joins.get("0.7.0")!.map((a) => a.slug)).toEqual(["grok"]);
     expect(roots.map((a) => a.slug)).toEqual(["codex"]);
   });
 

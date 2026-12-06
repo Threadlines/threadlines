@@ -594,8 +594,9 @@ export const CursorSettings = makeProviderSettingsSchema(
     binaryPath: makeBinaryPathSetting("cursor-agent", CURSOR_RETIRED_BINARY_NAMES).pipe(
       Schema.annotateKey({
         title: "Binary path",
-        description: "Path to the Cursor agent binary.",
+        description: "Legacy CLI binary path (unused by the native Grok Build SDK driver).",
         providerSettingsForm: {
+          hidden: true,
           placeholder: "cursor-agent",
           clearWhenEmpty: "omit",
           retiredValues: CURSOR_RETIRED_BINARY_NAMES,
@@ -606,9 +607,20 @@ export const CursorSettings = makeProviderSettingsSchema(
       Schema.withDecodingDefault(Effect.succeed("")),
       Schema.annotateKey({
         title: "API endpoint",
-        description: "Override the Cursor API endpoint for this instance.",
+        description: "Override the Grok Build API endpoint for this instance.",
         providerSettingsForm: {
           placeholder: "https://...",
+          clearWhenEmpty: "omit",
+        },
+      }),
+    ),
+    teamId: TrimmedString.pipe(
+      Schema.withDecodingDefault(Effect.succeed("")),
+      Schema.annotateKey({
+        title: "Team ID",
+        description: "Optional numeric team ID for multi-team Grok Build accounts.",
+        providerSettingsForm: {
+          placeholder: "12345",
           clearWhenEmpty: "omit",
         },
       }),
@@ -619,7 +631,7 @@ export const CursorSettings = makeProviderSettingsSchema(
     ),
   },
   {
-    order: ["binaryPath", "apiEndpoint"],
+    order: ["apiEndpoint", "teamId"],
   },
 );
 export type CursorSettings = typeof CursorSettings.Type;
@@ -1335,6 +1347,7 @@ const CursorSettingsPatch = Schema.Struct({
   enabled: Schema.optionalKey(Schema.Boolean),
   binaryPath: Schema.optionalKey(TrimmedString),
   apiEndpoint: Schema.optionalKey(TrimmedString),
+  teamId: Schema.optionalKey(TrimmedString),
   customModels: Schema.optionalKey(Schema.Array(Schema.String)),
 });
 

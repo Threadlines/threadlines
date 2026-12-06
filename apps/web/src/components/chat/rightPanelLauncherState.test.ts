@@ -353,5 +353,11 @@ describe("the Device row", () => {
       description: "A simulator or emulator to tap and type on.",
       empty: false,
     });
+    expect(
+      buildRightPanelLauncherStates({
+        ...base,
+        device: { openCount: 1, runningCount: 1, activeLabel: "tapping" },
+      }).device,
+    ).toEqual({ description: "Agent tapping.", empty: false });
   });
 });

@@ -43,6 +43,7 @@ import type * as Scope from "effect/Scope";
 import type { ChildProcessSpawner } from "effect/process";
 import type * as EffectAcpErrors from "effect-acp/errors";
 import type * as EffectAcpSchema from "effect-acp/schema";
+import type { McpElicitationBridgeConfig } from "./acpMcpElicitationProxy.ts";
 
 import type { ProviderSetThreadGoalInput } from "../Services/ProviderAdapter.ts";
 import type {
@@ -76,6 +77,12 @@ export interface AcpProviderProbeOutcome extends ProviderProbeResult {
    * status check.
    */
   readonly models?: ReadonlyArray<ServerProviderModel>;
+  /**
+   * Ignore any reusable in-memory discovery cache on this check and re-run
+   * ACP model discovery. Used when an agent's own on-disk catalog was
+   * invalidated (e.g. a model's option list changed) and needs a fresh probe.
+   */
+  readonly bypassCatalogCache?: boolean;
   /**
    * Goal capabilities detected by the probe (explicit `null` overrides a
    * descriptor's default `threadGoals.capabilities` when an older CLI does not
@@ -135,11 +142,15 @@ export interface AcpPromptPlanMode {
   /**
    * Whether this tool call writes the plan file of the session `sessionId`
    * (the session asking; `undefined` when that isn't this one, and then
-   * nothing is). Such writes are approved without asking (they never touch
-   * the workspace) and are not shown as tool calls: the plan card stands for
-   * them.
+   * nothing is). Use "approval" for permission requests. A provider can
+   * report a different representation of the path after an edit completes;
+   * "display" identifies those results for the proposal card.
    */
-  readonly isPlanFile: (toolCall: AcpToolCallState, sessionId: string | undefined) => boolean;
+  readonly isPlanFile: (
+    toolCall: AcpToolCallState,
+    sessionId: string | undefined,
+    purpose: "approval" | "display",
+  ) => boolean;
   /** The plan's markdown, when this plan-file write carries it. */
   readonly planMarkdown: (toolCall: AcpToolCallState) => string | undefined;
 }
@@ -569,6 +580,12 @@ export interface AcpLaunch {
    * session so the provider can suppress duplicate config-file loading.
    */
   readonly preloadedMcpServerNames?: ReadonlySet<string>;
+  /**
+   * Threadlines' session-scoped loopback MCP elicitation endpoint and bearer
+   * credential so providers whose ACP bridge drops MCP elicitations can route
+   * them directly into the thread's composer UI.
+   */
+  readonly mcpElicitationBridge?: McpElicitationBridgeConfig;
 }
 
 /** What a descriptor's `sideRuntime` hook is handed. */
@@ -613,6 +630,21 @@ export interface AcpDetectionInput<Settings extends AcpProviderSettings> {
 export interface AcpModelOptions {
   readonly slug: string;
   readonly configOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption>;
+}
+
+export interface AcpSessionConfigOptionsContext {
+  /**
+   * True when the options came from a resumed or forked session rather than a
+   * fresh `session/new`. Their `currentValue` reflects that conversation's
+   * saved selection, not the provider's default for new sessions.
+   */
+  readonly preserveDefaults?: boolean;
+  /**
+   * True when the active model in `configOptions` is not the agent's own
+   * fresh-session default (for example after `setModel` switched to a
+   * non-default model on a fresh session, or on a resumed/forked session).
+   */
+  readonly preserveDefaultModel?: boolean;
 }
 
 export interface AcpProviderDescriptor<Settings extends AcpProviderSettings> {
@@ -862,6 +894,7 @@ export interface AcpProviderDescriptor<Settings extends AcpProviderSettings> {
     readonly settings: Settings;
     readonly cwd: string;
     readonly environment: NodeJS.ProcessEnv | undefined;
+    readonly mcpElicitationBridge?: McpElicitationBridgeConfig | undefined;
   }) => Effect.Effect<ReadonlyArray<EffectAcpSchema.McpServer>, never>;
   /**
    * Called after an ephemeral probe, sign-in verification, or text-generation
@@ -937,10 +970,11 @@ export interface AcpProviderDescriptor<Settings extends AcpProviderSettings> {
    * settings can act before a denied tool call would stop them.
    */
   readonly isolateTextGeneration?: boolean;
-  /** Called with each session's catalog options, e.g. to cache the model list. */
+  /** Called with each session's initial catalog options, e.g. to cache the model list. */
   readonly onSessionConfigOptions?: (
     settings: Settings,
     configOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption>,
+    context?: AcpSessionConfigOptionsContext,
   ) => Effect.Effect<void>;
   /**
    * Whether a bare `binaryPath` should be resolved to an absolute host path
@@ -962,14 +996,39 @@ export interface AcpProviderDescriptor<Settings extends AcpProviderSettings> {
   readonly reachesHostLoopback?: (platform: NodeJS.Platform) => boolean;
   /** Auth method to call after `initialize`; omit for agents that log in outside ACP. */
   readonly authMethodId?: string;
+  /**
+   * Skip upfront `authenticate` after `initialize` and invoke it only if a
+   * session request fails with `auth_required` (`-32000`). Ignored when a
+   * sign-in flow passes an explicit `authMethodId`.
+   */
+  readonly lazyAuthenticate?: boolean;
   /** See `ProviderAdapterCapabilities.earlySessionStart`. */
   readonly earlySessionStart?: "supported" | "resume-only" | "unsupported";
   /**
-   * Allow spawning and initializing a thread-scoped standby ACP process before
-   * `session/new` while the user types in a brand-new draft. Leave unset for
-   * untested community agents.
+   * Allow spawning and initializing a standby ACP process before `session/new`
+   * while the user focuses the composer or types. Leave unset for untested
+   * community agents.
    */
   readonly standbyWarmUp?: boolean;
+  /**
+   * Scope at which a standby process pre-warmed before `session/new` may be
+   * shared and adopted:
+   * - `"thread"` (default): strictly bound to one thread and its exact launch
+   *   and credential inputs (e.g. Antigravity, whose spawn embeds MCP config).
+   * - `"cwd"`: transferable across threads in the same working directory
+   *   (e.g. Cursor, which reads workspace rules from its spawn directory).
+   * - `"process"`: transferable across threads and working directories when
+   *   the binary path is cwd-independent (e.g. fx and Grok, which read
+   *   workspace rules and shell cwd from `session/new.cwd`).
+   */
+  readonly standbyPoolScope?: "thread" | "cwd" | "process";
+  /**
+   * Defer startup `applyRequestedSessionConfiguration` (model and mode writes)
+   * during a speculative early start until `sendTurn`, for agents whose config
+   * writes persist to user-wide CLI settings on disk (Cursor's
+   * `~/.cursor/cli-config.json`).
+   */
+  readonly deferEarlyStartConfig?: boolean;
   /**
    * The same, read at each launch: for agents whose method is only known
    * once a sign-in has completed. Wins over `authMethodId`.

@@ -38,7 +38,7 @@ describe("share images", () => {
     const claude = AGENTS.find((agent) => agent.slug === "claude-code")!;
     const card = agentShareCard(claude);
     expect(card.headline).toBe(claude.headline);
-    expect(card.line).toBe("Free, open-source desktop app for nine agents.");
+    expect(card.line).toBe("Free, open-source desktop app for eight agents.");
     expect(shareImage(card).path).toMatch(/^\/og\/claude-code\.png\?v=\d+$/);
     expect(shareImage(SHARE_CARDS[0]!).path).toMatch(/^\/og\.png\?v=\d+$/);
   });

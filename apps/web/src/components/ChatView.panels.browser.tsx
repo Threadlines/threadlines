@@ -11,6 +11,7 @@ import { MAX_THREAD_ACTIVITIES } from "@threadlines/shared/threadLimits";
 import { page, userEvent } from "vite-plus/test/browser";
 import { describe, expect, it, vi } from "vite-plus/test";
 
+import { scopedThreadKey, scopeThreadRef } from "@threadlines/client-runtime";
 import { useComposerDraftStore, DraftId } from "../composerDraftStore";
 import { nextFrames } from "../lib/frameProbe.browser-harness";
 import { isMacPlatform } from "../lib/utils";
@@ -25,6 +26,7 @@ import {
   THREAD_REF,
   PROJECT_DRAFT_KEY,
   NOW_ISO,
+  fixture,
   wsRequests,
   DEFAULT_VIEWPORT,
   WIDE_FOOTER_VIEWPORT,
@@ -39,7 +41,10 @@ import {
   setDraftThreadWithoutWorktree,
   waitForLayout,
   waitForElement,
+  waitForButtonByText,
+  waitForURL,
   waitForServerConfigToApply,
+  serverThreadPath,
   addThreadToSnapshot,
   markThreadDoneInTest,
   setSidebarThreadWork,
@@ -1288,6 +1293,221 @@ describe("ChatView (full app): right panel and header actions", () => {
             (request as { type?: string }).type === "thread.checkpoint.revert",
         ),
       ).toBe(false);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("drops an in-flight revert preview, closes open dialogs on switch, and scopes confirmed revert restore to thread A", async () => {
+    const secondThreadId = "thread-revert-target-b" as ThreadId;
+    const secondThreadRef = scopeThreadRef(LOCAL_ENVIRONMENT_ID, secondThreadId);
+    const secondThreadKey = scopedThreadKey(secondThreadRef);
+    const snapshot = addThreadToSnapshot(createSnapshotForRevertPreview(), secondThreadId);
+
+    let resolveRevertPlan!: (value: unknown) => void;
+    const revertPlanPromise = new Promise<unknown>((resolve) => {
+      resolveRevertPlan = resolve;
+    });
+    let resolveRevertDispatch!: (value: unknown) => void;
+    const revertDispatchPromise = new Promise<unknown>((resolve) => {
+      resolveRevertDispatch = resolve;
+    });
+    let planRequests = 0;
+
+    const revertPlanPayload = {
+      threadId: THREAD_ID,
+      turnCount: 0,
+      currentTurnCount: 1,
+      mode: "selective",
+      revertPaths: ["TODO.md"],
+      revertFileCount: 1,
+      conflicts: [],
+      conflictCount: 0,
+      unattributedPathCount: 0,
+      hasProviderSession: true,
+    };
+
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot,
+      resolveRpc: (body) => {
+        if (body._tag === ORCHESTRATION_WS_METHODS.getRevertPlan) {
+          planRequests += 1;
+          if (planRequests === 1) {
+            return revertPlanPromise;
+          }
+          return revertPlanPayload;
+        }
+        if (
+          body._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+          body.type === "thread.checkpoint.revert"
+        ) {
+          return revertDispatchPromise;
+        }
+        return undefined;
+      },
+    });
+
+    const isRevertDialogOpen = () =>
+      Array.from(document.querySelectorAll('[role="alertdialog"], [role="dialog"]')).some(
+        (element) => element.textContent?.includes("Revert this thread back to its start?"),
+      );
+
+    try {
+      const revertButton = await waitForElement(
+        () =>
+          document.querySelector<HTMLButtonElement>('button[aria-label="Revert to this message"]'),
+        "Revert affordance should render on thread A.",
+      );
+      revertButton.click();
+
+      await vi.waitFor(
+        () => {
+          expect(planRequests).toBe(1);
+        },
+        { timeout: 8_000, interval: 16 },
+      );
+
+      // Switch A -> B -> A before thread A's first revert preview returns.
+      await mounted.router.navigate({
+        to: "/$environmentId/$threadId",
+        params: {
+          environmentId: LOCAL_ENVIRONMENT_ID,
+          threadId: secondThreadId,
+        },
+      });
+      await waitForURL(
+        mounted.router,
+        (path) => path === serverThreadPath(secondThreadId),
+        "Route should switch to thread B.",
+      );
+      await mounted.router.navigate({
+        to: "/$environmentId/$threadId",
+        params: {
+          environmentId: LOCAL_ENVIRONMENT_ID,
+          threadId: THREAD_ID,
+        },
+      });
+      await waitForURL(
+        mounted.router,
+        (path) => path === serverThreadPath(THREAD_ID),
+        "Route should switch back to thread A.",
+      );
+
+      // Even after returning to thread A, the stale preview from the earlier visit must not open.
+      resolveRevertPlan(revertPlanPayload);
+      await waitForLayout();
+      expect(isRevertDialogOpen()).toBe(false);
+
+      // Open the dialog on thread A, then switch to thread B: the open dialog must close.
+      const revertButtonAgain = await waitForElement(
+        () =>
+          document.querySelector<HTMLButtonElement>('button[aria-label="Revert to this message"]'),
+        "Revert affordance should render after returning to thread A.",
+      );
+      revertButtonAgain.click();
+
+      await waitForElement(
+        () =>
+          Array.from(document.querySelectorAll('[role="alertdialog"], [role="dialog"]')).find(
+            (element) => element.textContent?.includes("Revert this thread back to its start?"),
+          ) ?? null,
+        "Revert dialog should open on thread A.",
+      );
+
+      await mounted.router.navigate({
+        to: "/$environmentId/$threadId",
+        params: {
+          environmentId: LOCAL_ENVIRONMENT_ID,
+          threadId: secondThreadId,
+        },
+      });
+      await waitForURL(
+        mounted.router,
+        (path) => path === serverThreadPath(secondThreadId),
+        "Route should switch to thread B.",
+      );
+
+      await vi.waitFor(
+        () => {
+          expect(isRevertDialogOpen()).toBe(false);
+        },
+        { timeout: 8_000, interval: 16 },
+      );
+
+      // Return to thread A, confirm revert, then switch to thread B while revert is in flight:
+      // thread B's composer must stay untouched while thread A receives its restored prompt.
+      await mounted.router.navigate({
+        to: "/$environmentId/$threadId",
+        params: {
+          environmentId: LOCAL_ENVIRONMENT_ID,
+          threadId: THREAD_ID,
+        },
+      });
+      await waitForURL(
+        mounted.router,
+        (path) => path === serverThreadPath(THREAD_ID),
+        "Route should return to thread A.",
+      );
+      (
+        await waitForElement(
+          () =>
+            document.querySelector<HTMLButtonElement>(
+              'button[aria-label="Revert to this message"]',
+            ),
+          "Revert affordance should render on thread A.",
+        )
+      ).click();
+      const confirmButton = await waitForButtonByText("Revert");
+      confirmButton.click();
+
+      await vi.waitFor(
+        () => {
+          expect(
+            wsRequests.filter(
+              (request) =>
+                request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+                (request as { type?: string }).type === "thread.checkpoint.revert",
+            ),
+          ).toHaveLength(1);
+        },
+        { timeout: 8_000, interval: 16 },
+      );
+
+      await mounted.router.navigate({
+        to: "/$environmentId/$threadId",
+        params: {
+          environmentId: LOCAL_ENVIRONMENT_ID,
+          threadId: secondThreadId,
+        },
+      });
+      await waitForURL(
+        mounted.router,
+        (path) => path === serverThreadPath(secondThreadId),
+        "Route should switch to thread B during in-flight revert.",
+      );
+      useComposerDraftStore.getState().setPrompt(secondThreadRef, "Draft in B");
+
+      resolveRevertDispatch({ sequence: fixture.snapshot.snapshotSequence + 1 });
+      await vi.waitFor(
+        () => {
+          expect(useComposerDraftStore.getState().draftsByThreadKey[THREAD_KEY]?.prompt).toBe(
+            "show changed files",
+          );
+        },
+        { timeout: 8_000, interval: 16 },
+      );
+
+      expect(useComposerDraftStore.getState().draftsByThreadKey[secondThreadKey]?.prompt).toBe(
+        "Draft in B",
+      );
+      const revertCommands = wsRequests.filter(
+        (request) =>
+          request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+          (request as { type?: string }).type === "thread.checkpoint.revert",
+      ) as Array<{ threadId?: string }>;
+      expect(revertCommands).toHaveLength(1);
+      expect(revertCommands[0]?.threadId).toBe(THREAD_ID);
     } finally {
       await mounted.cleanup();
     }

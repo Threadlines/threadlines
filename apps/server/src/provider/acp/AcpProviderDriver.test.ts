@@ -5,6 +5,7 @@ import path from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
+import * as EffectAcpErrors from "effect-acp/errors";
 import { HttpClient } from "effect/http";
 import { ChildProcessSpawner } from "effect/process";
 import {
@@ -21,7 +22,7 @@ import {
   makeAcpProviderMaintenanceResolver,
   resolveAcpBinaryPath,
 } from "./AcpProviderDriver.ts";
-import { CURSOR_ACP_DESCRIPTOR } from "./CursorAcpSupport.ts";
+import { TEST_ACP_DESCRIPTOR as CURSOR_ACP_DESCRIPTOR } from "./TestAcpDescriptor.test-helper.ts";
 import { FX_ACP_DESCRIPTOR } from "./FxAcpSupport.ts";
 
 describe("groupSessionCommands", () => {
@@ -265,7 +266,7 @@ describe("checkAcpProviderStatus while turned off", () => {
     const cursor = await run(
       checkAcpProviderStatus(
         CURSOR_ACP_DESCRIPTOR,
-        { enabled: false, binaryPath: "agent", apiEndpoint: "", customModels: [] },
+        { enabled: false, binaryPath: "agent", apiEndpoint: "", teamId: "", customModels: [] },
         env,
       ),
     );
@@ -319,25 +320,7 @@ describe.skipIf(process.platform === "win32")(
         ),
       );
 
-    it("says so for Cursor and fx, and does not open a session to list models", async () => {
-      const cursorAgent = brokenAgent("cursor-agent");
-      const cursor = await run(
-        checkAcpProviderStatus(
-          CURSOR_ACP_DESCRIPTOR,
-          { enabled: true, binaryPath: cursorAgent.file, apiEndpoint: "", customModels: [] },
-          { PATH: process.env.PATH },
-        ),
-      );
-      expect(cursor).toMatchObject({
-        installed: true,
-        runnable: false,
-        status: "error",
-        message: "Cursor Agent CLI is installed but cannot start. Cannot find module './core.js'",
-      });
-      // `about`, then `--version` to tell a CLI that cannot start from a failed check; no `acp`.
-      expect(cursorAgent.calls().some((call) => call.includes("acp"))).toBe(false);
-      expect(cursorAgent.calls().at(-1)).toBe("--version");
-
+    it("reports broken binaries and does not open a session to list models", async () => {
       const fxAgent = brokenAgent("fx");
       const fx = await run(
         checkAcpProviderStatus(
@@ -349,9 +332,62 @@ describe.skipIf(process.platform === "win32")(
       expect(fx).toMatchObject({
         installed: true,
         runnable: false,
+        status: "error",
         message: "fx is installed but cannot start. Cannot find module './core.js'",
       });
       expect(fxAgent.calls()).toEqual(["--version"]);
+    });
+
+    it("bypasses the reusable in-memory catalog cache when probe sets bypassCatalogCache", async () => {
+      const cache = makeAcpCatalogCache();
+      const staleModels = [
+        {
+          slug: "gemini-4-neon",
+          name: "Gemini 4 Neon",
+          isCustom: false,
+          capabilities: { optionDescriptors: [] },
+        },
+      ];
+      cache.remember(
+        "1.5.25\u0000authenticated\u0000oauth-personal\u0000\u0000",
+        staleModels,
+        Date.now(),
+        {
+          capabilitiesProbed: true,
+        },
+      );
+
+      const descriptor = {
+        ...FX_ACP_DESCRIPTOR,
+        probe: () =>
+          Effect.succeed({
+            installed: true,
+            version: "1.5.25",
+            status: "ready" as const,
+            auth: { status: "authenticated" as const, type: "oauth-personal" },
+            bypassCatalogCache: true,
+          }),
+        spawn: () =>
+          Effect.fail(
+            new EffectAcpErrors.AcpSpawnError({
+              command: "fx",
+              cause: "forced discovery attempt",
+            }),
+          ),
+      };
+
+      const snapshot = await run(
+        checkAcpProviderStatus(
+          descriptor,
+          { enabled: true, binaryPath: "fx", customModels: [] },
+          { PATH: process.env.PATH },
+          process.platform,
+          { cache, reuse: true },
+        ),
+      );
+      // Reusing the cache would have returned `staleModels` without running discovery.
+      expect(snapshot.models).toEqual([]);
+      expect(snapshot.message).toContain("discovery failed");
     });
   },
 );
@@ -395,7 +431,13 @@ describe("enrichAcpSnapshot", () => {
     await Effect.runPromise(
       enrichAcpSnapshot({
         descriptor: { ...CURSOR_ACP_DESCRIPTOR, modelCapabilitiesVaryByModel: false },
-        settings: { enabled: true, binaryPath: "agent", apiEndpoint: "", customModels: [] },
+        settings: {
+          enabled: true,
+          binaryPath: "agent",
+          apiEndpoint: "",
+          teamId: "",
+          customModels: [],
+        },
         snapshot: initial,
         maintenanceCapabilities: {
           ...CURSOR_ACP_DESCRIPTOR.maintenance,

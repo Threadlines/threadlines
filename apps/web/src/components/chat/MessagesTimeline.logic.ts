@@ -2621,12 +2621,26 @@ export function shouldCollapseUserMessage(text: string): boolean {
 // closely enough; the list measures each row once it draws it.
 const TEXT_LINE_PX = 23;
 const TEXT_CHAR_PX = 6.5;
+const CODE_CHAR_PX = 7.2;
+const CODE_BLOCK_HORIZONTAL_CHROME_PX = 55;
+const CODE_BLOCK_VERTICAL_CHROME_PX = 28;
+const CODE_BLOCK_MARGIN_PX = 10;
+const PARAGRAPH_GAP_PX = 11;
+const LIST_INDENT_PX = 22;
+const LIST_ITEM_GAP_PX = 4;
+const BLOCKQUOTE_INDENT_PX = 16;
 const STEP_LINE_PX = 20;
+const AUTHOR_LINE_PX = 20;
 
 const rowHeightEstimates = new WeakMap<
   MessagesTimelineRow,
-  { readonly width: number; readonly height: number }
+  { readonly width: number; readonly hasAuthorLine: boolean; readonly height: number }
 >();
+
+export interface TimelineRowHeightEstimateOptions {
+  /** True when the row renders an AgentAuthorLine header above its content. */
+  readonly hasAuthorLine?: boolean;
+}
 
 /** The moved-here boundary (MovedInTimelineRow): an 18px line and the row's 16px bottom padding. */
 const MOVED_IN_ROW_ESTIMATED_PX = 34;
@@ -2649,34 +2663,53 @@ export function movedInBroughtLine(brought: ReadonlyArray<string>): string | nul
 const AGENT_PAGE_PANEL_PX = { sides: 28, chrome: 50 } as const;
 
 /** The guessed height of `row` in a timeline `width` pixels wide. */
-export function estimateTimelineRowHeight(row: MessagesTimelineRow, width: number): number {
+export function estimateTimelineRowHeight(
+  row: MessagesTimelineRow,
+  width: number,
+  options?: TimelineRowHeightEstimateOptions,
+): number {
+  const hasAuthorLine =
+    options?.hasAuthorLine ??
+    (row.kind === "message" &&
+      row.message.role === "assistant" &&
+      row.message.sideTurnId !== undefined);
   const cached = rowHeightEstimates.get(row);
-  if (cached?.width === width) {
+  if (cached?.width === width && cached.hasAuthorLine === hasAuthorLine) {
     return cached.height;
   }
-  const content = estimateRowContentHeight(row, width);
+  const content = estimateRowContentHeight(row, width, hasAuthorLine);
   // A row that draws nothing drops its padding too.
   const height = content > 0 && row.padTop ? content + 8 : content;
-  rowHeightEstimates.set(row, { width, height });
+  rowHeightEstimates.set(row, { width, hasAuthorLine, height });
   return height;
 }
 
-function estimateRowContentHeight(row: MessagesTimelineRow, width: number): number {
+function estimateRowContentHeight(
+  row: MessagesTimelineRow,
+  width: number,
+  hasAuthorLine: boolean,
+): number {
   // The list's side padding, then the rows' 56rem column and its own padding.
   const column = Math.min(width - (width < 640 ? 24 : 40), 896) - 16;
+  // Every TimelineRowContent reserves pl-5 (20px) for the agent lane, or pl-10
+  // (40px) when nested under a side answer.
+  const laneWidth = row.agentLine?.nested ? 40 : 20;
+  const contentWidth = Math.max(120, column - laneWidth);
   switch (row.kind) {
     case "message": {
       if (row.message.role === "assistant") {
         const hasChangedFiles =
           !row.assistantTurnInProgress && (row.assistantTurnDiffSummary?.files.length ?? 0) > 0;
+        const authorLineHeight = hasAuthorLine
+          ? AUTHOR_LINE_PX + (row.sideReplyTo !== undefined && contentWidth < 380 ? 16 : 0)
+          : 0;
         return (
           8 +
-          // A side answer's author line, and its link back when posted below.
-          (row.message.sideTurnId !== undefined ? 20 : 0) +
-          estimateTextLines(row.message.text, column - 8) * TEXT_LINE_PX +
+          authorLineHeight +
+          estimateMarkdownHeight(row.message.text, Math.max(100, contentWidth - 8)) +
           (row.turnSummary ? 38 : 0) +
           // The turn's changes, a card whose header wraps on a phone.
-          (hasChangedFiles ? (column < 430 ? 110 : 88) : 0)
+          (hasChangedFiles ? (contentWidth < 430 ? 110 : 88) : 0)
         );
       }
       if (
@@ -2691,18 +2724,26 @@ function estimateRowContentHeight(row: MessagesTimelineRow, width: number): numb
         // while it shows folded.
         return foldsAgentMessage(row.message.text)
           ? 28 + TEXT_LINE_PX
-          : 28 + estimateTextLines(row.message.text, column - 24) * TEXT_LINE_PX;
+          : 28 + estimateMarkdownHeight(row.message.text, Math.max(100, contentWidth - 24));
       }
       if (row.message.role === "user") {
         const text = deriveDisplayedUserMessageState(row.message.text).visibleText;
         const images = row.message.attachments?.some((attachment) => attachment.type === "image")
           ? 228
           : 0;
+        const files = row.message.attachments?.some((attachment) => attachment.type === "file")
+          ? 36
+          : 0;
         if (shouldCollapseUserMessage(text)) {
-          return 252 + images;
+          return 252 + images + files;
         }
-        // The bubble takes 80% of the column, less its padding.
-        return 78 + estimateTextLines(text, column * 0.8 - 34) * TEXT_LINE_PX + images;
+        // The bubble takes 80% of the content box, less its padding.
+        return (
+          78 +
+          estimateTextLines(text, Math.max(80, contentWidth * 0.8 - 34)) * TEXT_LINE_PX +
+          images +
+          files
+        );
       }
       return 0;
     }
@@ -2729,7 +2770,7 @@ function estimateRowContentHeight(row: MessagesTimelineRow, width: number): numb
       const lines = row.folded
         ? 1
         : Math.min(steps, OPEN_TAIL_LINES) + (steps > OPEN_TAIL_LINES || thoughts > 0 ? 1 : 0);
-      return 10 + STEP_LINE_PX * lines;
+      return 10 + (hasAuthorLine ? AUTHOR_LINE_PX : 0) + STEP_LINE_PX * lines;
     }
     case "working":
       return row.thought || row.command ? 46 : 30;
@@ -2750,7 +2791,7 @@ function estimateRowContentHeight(row: MessagesTimelineRow, width: number): numb
       return 90;
     case "moved-in": {
       // Under the rule, inside its 48px side padding, in the line's smaller type.
-      const lineWidth = (column - 48) * (12 / 13);
+      const lineWidth = Math.max(80, (contentWidth - 48) * (12 / 13));
       const brought = movedInBroughtLine(row.movedIn.brought);
       const lines =
         (brought === null ? 0 : estimateTextLines(brought, lineWidth)) +
@@ -2760,11 +2801,16 @@ function estimateRowContentHeight(row: MessagesTimelineRow, width: number): numb
     case "proposed-plan":
       return 240;
     case "page":
-      // Its panel and title line, then the page at the height measured for
-      // the frame's width: the column less the agent's lane and the panel.
+      if (row.page.kind === "html") {
+        // Borderless HTML sits straight on the canvas with an 8px gutter each side
+        // compensated by -mx-2, plus a 1-line note only when updated or shared.
+        const captionPx = row.updated || row.page.shareUrl !== undefined ? 22 : 0;
+        return captionPx + agentPageFrameHeight(row.page, Math.max(80, contentWidth + 16));
+      }
+      // Markdown and theme rows keep their quiet panel and title line.
       return (
         AGENT_PAGE_PANEL_PX.chrome +
-        agentPageFrameHeight(row.page, column - 20 - AGENT_PAGE_PANEL_PX.sides)
+        agentPageFrameHeight(row.page, Math.max(80, contentWidth - AGENT_PAGE_PANEL_PX.sides))
       );
     case "command-request":
       // Header, reason, the command's lines, the folder line and the buttons.
@@ -2772,6 +2818,190 @@ function estimateRowContentHeight(row: MessagesTimelineRow, width: number): numb
     case "side-status":
       return 30;
   }
+}
+
+const FENCE_RE = /^\s*(`{3,}|~{3,})/;
+const TABLE_DELIMITER_RE = /^\s*\|?[\s:-]+\|[\s|:-]*$/;
+const TABLE_ROW_RE = /^\s*\|/;
+const LIST_ITEM_RE = /^\s*(?:[-*+]|\d+[.)])\s+/;
+const HEADING_RE = /^\s*#{1,6}\s+/;
+const BLOCKQUOTE_RE = /^\s*>\s?/;
+const MARKDOWN_LINK_RE = /!?\[([^\]]*)\]\(([^)]*)\)/g;
+
+/**
+ * Rendered character count of a markdown prose line, stripping link targets
+ * (such as long file:// URLs that draw as short filename chips) and bold/strike
+ * markers so narrow phone viewports do not over-estimate paragraph wraps.
+ */
+function visibleMarkdownLineLength(line: string): number {
+  const withoutLinks = line.replace(MARKDOWN_LINK_RE, (_match, label: string, url: string) =>
+    url.startsWith("file:") ? `${label}   ` : label,
+  );
+  const withoutEmphasis = withoutLinks.replace(/\*\*|__|~~/g, "");
+  return withoutEmphasis.length;
+}
+
+/**
+ * Estimated rendered height in px of assistant markdown text in a box `widthPx`
+ * wide. Accounts for fenced code blocks (narrower wrapped inner width, padding
+ * chrome, no fence lines), soft-wrapped CommonMark paragraphs, list indentation,
+ * table dividers, collapsed blank lines, and hidden markdown link URLs.
+ */
+function estimateMarkdownHeight(text: string, widthPx: number): number {
+  if (text.length === 0) {
+    return 0;
+  }
+  const proseCharsPerLine = Math.max(1, widthPx / TEXT_CHAR_PX - 3);
+  const listCharsPerLine = Math.max(1, Math.max(80, widthPx - LIST_INDENT_PX) / TEXT_CHAR_PX - 3);
+  const quoteCharsPerLine = Math.max(
+    1,
+    Math.max(80, widthPx - BLOCKQUOTE_INDENT_PX) / TEXT_CHAR_PX - 3,
+  );
+  const codeCharsPerLine = Math.max(
+    1,
+    Math.max(60, widthPx - CODE_BLOCK_HORIZONTAL_CHROME_PX) / CODE_CHAR_PX,
+  );
+
+  let height = 0;
+  let hasContent = false;
+  let pendingGapPx = 0;
+  let previousWasListItem = false;
+  let proseBufferLength = 0;
+  let fenceChar: "`" | "~" | null = null;
+  let fenceLength = 0;
+
+  const flushProseBuffer = () => {
+    if (proseBufferLength <= 0) {
+      return;
+    }
+    height += Math.max(1, Math.ceil(proseBufferLength / proseCharsPerLine)) * TEXT_LINE_PX;
+    proseBufferLength = 0;
+    hasContent = true;
+  };
+
+  for (const rawLine of text.split("\n")) {
+    const fenceMatch = FENCE_RE.exec(rawLine);
+    if (fenceChar !== null) {
+      if (
+        fenceMatch !== null &&
+        fenceMatch[1]![0] === fenceChar &&
+        fenceMatch[1]!.length >= fenceLength &&
+        rawLine.slice(fenceMatch[0].length).trim().length === 0
+      ) {
+        fenceChar = null;
+        fenceLength = 0;
+        pendingGapPx = Math.max(pendingGapPx, CODE_BLOCK_MARGIN_PX);
+      } else {
+        const wrappedLines =
+          rawLine.length === 0 ? 1 : Math.ceil(rawLine.length / codeCharsPerLine);
+        height += wrappedLines * TEXT_LINE_PX;
+      }
+      continue;
+    }
+
+    if (fenceMatch !== null) {
+      flushProseBuffer();
+      if (hasContent) {
+        height += Math.max(pendingGapPx, CODE_BLOCK_MARGIN_PX);
+      }
+      pendingGapPx = 0;
+      hasContent = true;
+      previousWasListItem = false;
+      fenceChar = fenceMatch[1]![0] as "`" | "~";
+      fenceLength = fenceMatch[1]!.length;
+      height += CODE_BLOCK_VERTICAL_CHROME_PX;
+      continue;
+    }
+
+    if (rawLine.trim().length === 0) {
+      flushProseBuffer();
+      if (hasContent) {
+        pendingGapPx = Math.max(pendingGapPx, PARAGRAPH_GAP_PX);
+      }
+      previousWasListItem = false;
+      continue;
+    }
+
+    if (TABLE_DELIMITER_RE.test(rawLine)) {
+      flushProseBuffer();
+      continue;
+    }
+
+    const listMatch = LIST_ITEM_RE.exec(rawLine);
+    if (listMatch !== null) {
+      flushProseBuffer();
+      if (pendingGapPx > 0) {
+        height += pendingGapPx;
+        pendingGapPx = 0;
+      }
+      if (previousWasListItem) {
+        height += LIST_ITEM_GAP_PX;
+      }
+      const visibleLength = visibleMarkdownLineLength(rawLine.slice(listMatch[0].length));
+      height += Math.max(1, Math.ceil(visibleLength / listCharsPerLine)) * TEXT_LINE_PX;
+      previousWasListItem = true;
+      hasContent = true;
+      continue;
+    }
+
+    const headingMatch = HEADING_RE.exec(rawLine);
+    if (headingMatch !== null) {
+      flushProseBuffer();
+      previousWasListItem = false;
+      if (pendingGapPx > 0) {
+        height += pendingGapPx;
+        pendingGapPx = 0;
+      }
+      const visibleLength = visibleMarkdownLineLength(rawLine.slice(headingMatch[0].length));
+      height += Math.max(1, Math.ceil(visibleLength / proseCharsPerLine)) * TEXT_LINE_PX;
+      hasContent = true;
+      continue;
+    }
+
+    const quoteMatch = BLOCKQUOTE_RE.exec(rawLine);
+    if (quoteMatch !== null) {
+      flushProseBuffer();
+      previousWasListItem = false;
+      if (pendingGapPx > 0) {
+        height += pendingGapPx;
+        pendingGapPx = 0;
+      }
+      const visibleLength = visibleMarkdownLineLength(rawLine.slice(quoteMatch[0].length));
+      height += Math.max(1, Math.ceil(visibleLength / quoteCharsPerLine)) * TEXT_LINE_PX;
+      hasContent = true;
+      continue;
+    }
+
+    if (TABLE_ROW_RE.test(rawLine)) {
+      flushProseBuffer();
+      previousWasListItem = false;
+      if (pendingGapPx > 0) {
+        height += pendingGapPx;
+        pendingGapPx = 0;
+      }
+      const visibleLength = visibleMarkdownLineLength(rawLine);
+      height += Math.max(1, Math.ceil(visibleLength / proseCharsPerLine)) * TEXT_LINE_PX;
+      hasContent = true;
+      continue;
+    }
+
+    previousWasListItem = false;
+    if (pendingGapPx > 0) {
+      height += pendingGapPx;
+      pendingGapPx = 0;
+    }
+    const hardBreak = rawLine.endsWith("  ") || rawLine.endsWith("\\");
+    const visibleLength = visibleMarkdownLineLength(rawLine.trim());
+    if (visibleLength > 0) {
+      proseBufferLength += (proseBufferLength > 0 ? 1 : 0) + visibleLength;
+    }
+    if (hardBreak) {
+      flushProseBuffer();
+    }
+  }
+
+  flushProseBuffer();
+  return height;
 }
 
 /** Rendered lines of `text` in a box `widthPx` wide, a blank line counting

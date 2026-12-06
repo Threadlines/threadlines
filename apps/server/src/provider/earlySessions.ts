@@ -214,6 +214,19 @@ export const makeEarlySessionLedger = <Held>() => {
       blocked.add(blockKey(instanceId, cwd));
     },
 
+    /** Whether speculative starts are blocked for this instance in this checkout. */
+    isBlocked: (instanceId: string, cwd: string | undefined): boolean =>
+      blocked.has(blockKey(instanceId, cwd)),
+
+    /** Number of waiting early sessions currently occupying server-wide slots. */
+    waitingCount: (): number => {
+      let count = 0;
+      for (const entry of entries.values()) {
+        if (waiting(entry)) count += 1;
+      }
+      return count;
+    },
+
     /** Started sessions nobody has used, with no sign of typing for the idle time. */
     expired: (nowMs: number): ReadonlyArray<ExpiredEarlySession> => {
       const result: Array<ExpiredEarlySession> = [];

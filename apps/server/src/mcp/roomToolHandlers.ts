@@ -1312,14 +1312,13 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
           ? target.modelSelection
           : { ...target.modelSelection, options: [reasoning] };
       const alreadyHere = room.entries.find(
-        (entry) =>
-          entry.present &&
-          entry.participantId !== null &&
-          sameModel(entry.modelSelection, target.modelSelection),
+        (entry) => entry.present && sameModel(entry.modelSelection, target.modelSelection),
       );
       if (alreadyHere !== undefined) {
         return refused(
-          `${alreadyHere.name} is already in this thread. Ask it with room_review.`,
+          alreadyHere.participantId === scope.participantId
+            ? `${alreadyHere.name} is already in this thread.`
+            : `${alreadyHere.name} is already in this thread. Ask it with room_review.`,
         ) satisfies RoomInviteResult;
       }
       const callerTurnId = room.thread.session?.activeTurnId ?? null;

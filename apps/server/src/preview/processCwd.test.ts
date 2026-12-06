@@ -1,0 +1,90 @@
+import { describe, expect, it } from "vite-plus/test";
+
+import { findWindowsDeviceToolProcessIdsFromJson } from "./deviceToolPorts.ts";
+import { parseLsofCwds, rankLocalServers } from "./processCwd.ts";
+
+describe("parseLsofCwds", () => {
+  it("parses cwd entries per pid and ignores non-cwd descriptors", () => {
+    const output = [
+      "p101",
+      "fcwd",
+      "n/Users/dev/repo-worktree-a/apps/web",
+      "f3",
+      "n/tmp/should-ignore",
+      "p202",
+      "fcwd",
+      "n/Users/dev/repo",
+    ].join("\n");
+
+    expect(parseLsofCwds(output)).toEqual(
+      new Map([
+        [101, "/Users/dev/repo-worktree-a/apps/web"],
+        [202, "/Users/dev/repo"],
+      ]),
+    );
+  });
+});
+
+describe("rankLocalServers", () => {
+  it("ranks current thread servers first, sibling worktrees second, and other servers last", () => {
+    const servers = [
+      { port: 3000, processName: "node", pid: 1, title: "Unrelated" },
+      { port: 4000, processName: "vite", pid: 2, title: "Main Checkout" },
+      { port: 5173, processName: "vite", pid: 3, title: "Current Worktree" },
+      { port: 5174, processName: "node", pid: 4, title: "Terminal Child" },
+    ];
+    const cwds = new Map([
+      [1, "/Users/dev/other-project"],
+      [2, "/Users/dev/repo/apps/web"],
+      [3, "/Users/dev/repo/.worktrees/feature-x/apps/web"],
+    ]);
+
+    const ranked = rankLocalServers(
+      servers,
+      {
+        threadCwd: "/Users/dev/repo/.worktrees/feature-x",
+        threadBranch: "feat/x",
+        threadTerminalPids: new Set([4]),
+        projectWorktrees: [
+          { path: "/Users/dev/repo", branch: "main" },
+          { path: "/Users/dev/repo/.worktrees/feature-x", branch: "feat/x" },
+        ],
+      },
+      cwds,
+    );
+
+    expect(ranked.map((s) => ({ port: s.port, match: s.match, branch: s.branch }))).toEqual([
+      { port: 5173, match: "thread", branch: "feat/x" },
+      { port: 5174, match: "thread", branch: "feat/x" },
+      { port: 4000, match: "worktree", branch: "main" },
+      { port: 3000, match: "other", branch: undefined },
+    ]);
+  });
+});
+
+describe("findWindowsDeviceToolProcessIdsFromJson", () => {
+  it("matches device tools with Windows paths and includes their descendants", () => {
+    const json = JSON.stringify([
+      {
+        ProcessId: 100,
+        ParentProcessId: 10,
+        CommandLine:
+          'node.exe "C:\\Program Files\\Threadlines\\expo-device-hub\\dist\\server\\cli.mjs"',
+      },
+      {
+        ProcessId: 101,
+        ParentProcessId: 100,
+        CommandLine: "qemu-system-x86_64.exe -avd Pixel_8",
+      },
+      {
+        ProcessId: 200,
+        ParentProcessId: 10,
+        CommandLine: "node.exe vite --port 5173",
+      },
+    ]);
+
+    expect([...findWindowsDeviceToolProcessIdsFromJson(json)].sort((a, b) => a - b)).toEqual([
+      100, 101,
+    ]);
+  });
+});

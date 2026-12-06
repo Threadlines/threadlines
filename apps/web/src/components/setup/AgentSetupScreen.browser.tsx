@@ -234,7 +234,7 @@ describe("AgentSetupScreen", () => {
       .element(page.getByRole("checkbox", { name: /^Codex: / }))
       .toHaveAttribute("aria-checked", "true");
     await expect
-      .element(page.getByRole("checkbox", { name: /^Cursor: On this Mac/ }))
+      .element(page.getByRole("checkbox", { name: /^Grok Build: On this Mac/ }))
       .toHaveAttribute("aria-checked", "true");
     await expect
       .element(page.getByRole("checkbox", { name: /^Claude: Not installed/ }))

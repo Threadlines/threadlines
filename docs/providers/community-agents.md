@@ -80,8 +80,8 @@ or Auto runs as Supervised.
 - With every agent: chats, tool calls shown as they happen, stopping a turn,
   permission requests, the model and mode the agent offers.
 - Depends on the agent: resuming a thread after a restart, images and file
-  attachments, plans, the browser panel, room tools and agent pages
-  (docs/agent-pages.md). Pages need an agent that can reach Threadlines'
+  attachments, plans, the browser panel, room tools and agent pages. Pages
+  need an agent that can reach Threadlines'
   tools; it learns the folder for a page's images from the error when it uses
   one elsewhere, since Threadlines cannot give it instructions.
 - Not available: usage meters and the Usage page (ACP doesn't say whether an
@@ -94,7 +94,7 @@ or Auto runs as Supervised.
 
 Under the Threadlines data folder (`~/.threadlines/userdata` by default):
 
-- `tools/acp/<id>/`: one folder per agent, with its installed versions and
+- `tools/acp/<hash>/`: one hashed folder per agent, with its installed versions and
   the record of what you confirmed.
 - `tools/node/`: the Node.js used for npm agents.
 - `caches/acp-registry/`: the last copy of the registry's list.

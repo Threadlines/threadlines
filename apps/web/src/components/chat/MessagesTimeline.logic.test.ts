@@ -6,6 +6,7 @@ import {
   computeStableMessagesTimelineRows,
   NO_STABLE_TIMELINE_ROWS,
   deriveMessagesTimelineRows,
+  estimateTimelineRowHeight,
   resolveAssistantMessageCopyState,
 } from "./MessagesTimeline.logic";
 
@@ -2397,5 +2398,138 @@ describe("tracker spawn-id fallback for turnless groups", () => {
     if (workRow?.kind !== "work") return;
     expect(workRow.trackerTurnIds).toEqual(["33333333-3333-4333-8333-333333333333"]);
     expect(workRow.trackerAgentSpawnIds).toEqual([]);
+  });
+});
+
+describe("estimateTimelineRowHeight", () => {
+  const makeMessageRow = (
+    message: Partial<ChatMessage> & Pick<ChatMessage, "id" | "role" | "text">,
+  ) => {
+    const fullMessage: ChatMessage = {
+      streaming: false,
+      createdAt: "2026-08-15T00:00:00.000Z",
+      ...message,
+    };
+    const [row] = deriveMessagesTimelineRows({
+      timelineEntries: [
+        {
+          id: fullMessage.id,
+          kind: "message",
+          createdAt: fullMessage.createdAt,
+          message: fullMessage,
+        },
+      ],
+      isWorking: false,
+      activeTurnStartedAt: null,
+      turnDiffSummaryByAssistantMessageId: new Map(),
+      revertTurnCountByUserMessageId: new Map(),
+    });
+    if (!row || row.kind !== "message") {
+      throw new Error("Expected a message row");
+    }
+    return row;
+  };
+
+  it("keeps empty streaming assistant messages at minimal height when no author line renders", () => {
+    const row = makeMessageRow({
+      id: "streaming-empty" as ChatMessage["id"],
+      role: "assistant",
+      text: "",
+      streaming: true,
+    });
+    // 8 base + 8 padTop on the opening row (no turnSummary while streaming).
+    expect(estimateTimelineRowHeight(row, 390, { hasAuthorLine: false })).toBe(16);
+    expect(estimateTimelineRowHeight(row, 390, { hasAuthorLine: true })).toBe(36);
+  });
+
+  it("does not inflate mobile estimates for long file:// markdown link targets", () => {
+    const plain = makeMessageRow({
+      id: "plain" as ChatMessage["id"],
+      role: "assistant",
+      text: "Updated MessagesTimeline.tsx and ChatView.tsx to stabilize scrolling.",
+    });
+    const linked = makeMessageRow({
+      id: "linked" as ChatMessage["id"],
+      role: "assistant",
+      text: "Updated [MessagesTimeline.tsx](file:///Users/will/.threadlines/worktrees/badcode/923926ba998ed3e8/apps/web/src/components/chat/MessagesTimeline.tsx#L120-L180) and [ChatView.tsx](file:///Users/will/.threadlines/worktrees/badcode/923926ba998ed3e8/apps/web/src/components/ChatView.tsx#L40-L95) to stabilize scrolling.",
+    });
+    const plainHeight = estimateTimelineRowHeight(plain, 390, { hasAuthorLine: false });
+    const linkedHeight = estimateTimelineRowHeight(linked, 390, { hasAuthorLine: false });
+    expect(linkedHeight - plainHeight).toBeLessThanOrEqual(23);
+  });
+
+  it("estimates wrapped fenced code blocks on mobile without counting fence lines", () => {
+    const shortCode = makeMessageRow({
+      id: "short-code" as ChatMessage["id"],
+      role: "assistant",
+      text: "```ts\nconst a = 1;\nconst b = 2;\n```",
+    });
+    const longCode = makeMessageRow({
+      id: "long-code" as ChatMessage["id"],
+      role: "assistant",
+      text: [
+        "```ts",
+        "const longExpression = computeSomethingVeryLongOnMobileViewport(firstValue, secondValue);",
+        "```",
+      ].join("\n"),
+    });
+    // 8 base + 28 pre chrome + 2 lines * 23 + 38 turnSummary + 8 padTop = 128px
+    expect(estimateTimelineRowHeight(shortCode, 390, { hasAuthorLine: false })).toBe(128);
+    // Long code line wraps inside narrower pre width on 390px viewport.
+    expect(estimateTimelineRowHeight(longCode, 390, { hasAuthorLine: false })).toBeGreaterThan(
+      estimateTimelineRowHeight(shortCode, 390, { hasAuthorLine: false }),
+    );
+  });
+
+  it("ignores markdown table divider rows and accounts for user file attachment chips", () => {
+    const table = makeMessageRow({
+      id: "table" as ChatMessage["id"],
+      role: "assistant",
+      text: "| Name | Value |\n| --- | --- |\n| scroll | smooth |",
+    });
+    // 8 base + 2 rendered rows (header + 1 data row) * 23 + 38 turnSummary + 8 padTop = 100px
+    expect(estimateTimelineRowHeight(table, 390, { hasAuthorLine: false })).toBe(100);
+
+    const withoutFiles = makeMessageRow({
+      id: "user-no-files" as ChatMessage["id"],
+      role: "user",
+      text: "Check this",
+    });
+    const withFiles = makeMessageRow({
+      id: "user-with-files" as ChatMessage["id"],
+      role: "user",
+      text: "Check this",
+      attachments: [
+        {
+          type: "file",
+          kind: "text",
+          id: "file-1",
+          name: "report.md",
+          mimeType: "text/markdown",
+          sizeBytes: 1024,
+        },
+      ],
+    });
+    expect(
+      estimateTimelineRowHeight(withFiles, 390) - estimateTimelineRowHeight(withoutFiles, 390),
+    ).toBe(36);
+  });
+
+  it("folds soft-wrapped markdown prose lines into a single paragraph", () => {
+    const singleLine = makeMessageRow({
+      id: "soft-single" as ChatMessage["id"],
+      role: "assistant",
+      text: "one two three four",
+      streaming: true,
+    });
+    const softWrapped = makeMessageRow({
+      id: "soft-wrapped" as ChatMessage["id"],
+      role: "assistant",
+      text: "one\ntwo\nthree\nfour",
+      streaming: true,
+    });
+    expect(estimateTimelineRowHeight(softWrapped, 390, { hasAuthorLine: false })).toBe(
+      estimateTimelineRowHeight(singleLine, 390, { hasAuthorLine: false }),
+    );
   });
 });

@@ -131,6 +131,7 @@ const siteStructuredData = {
           </a>
           <nav class="nav-right" aria-label="Main">
             <a class="nav-link nav-hide-narrow" href="/agents">Agents</a>
+            <a class="nav-link nav-hide" href="/compare">Compare</a>
             <a class="nav-link nav-hide" href="/changelog">Changelog</a>
             <a
               class="nav-link nav-gh"
@@ -276,18 +277,13 @@ const siteStructuredData = {
       sync();
     </script>
     <script>
-      import { track } from "@vercel/analytics";
-
+      import { trackLinkArrival } from "../lib/analytics";
       import { linkSource, withoutLinkSource } from "../lib/linkSource";
 
       const here = new URL(location.href);
       const source = linkSource(here);
       if (source) {
-        // The analytics component sets up this queue too; this covers running first.
-        window.va ??= (event, properties) => {
-          (window.vaq ??= []).push([event, properties]);
-        };
-        track("Arrived from link", { source, page: here.pathname });
+        trackLinkArrival(source, here.pathname);
         history.replaceState(history.state, "", withoutLinkSource(here));
       }
     </script>
@@ -642,6 +638,19 @@ const siteStructuredData = {
   .scheme input:focus-visible + span {
     outline: 2px solid var(--accent);
     outline-offset: 1px;
+  }
+
+  @media (max-width: 860px) {
+    .nav-right {
+      gap: 20px;
+    }
+  }
+
+  /* Narrow tablets and split screens: Compare and Changelog stay in the footer so Download never clips. */
+  @media (max-width: 780px) {
+    .nav-hide {
+      display: none;
+    }
   }
 
   @media (max-width: 640px) {

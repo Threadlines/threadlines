@@ -85,7 +85,26 @@ export const makeProjectInstructions = Effect.gen(function* () {
       ),
     );
 
-  return { forSession } satisfies ProjectInstructionsShape;
+  const isGeneralChat: NonNullable<ProjectInstructionsShape["isGeneralChat"]> = (sessionKey) =>
+    Effect.gen(function* () {
+      const target = parseSessionKey(sessionKey);
+      const thread = Option.getOrUndefined(yield* threads.getById({ threadId: target.threadId }));
+      if (thread === undefined) return false;
+      if (thread.projectId === GENERAL_CHATS_PROJECT_ID) return true;
+      const project = Option.getOrUndefined(
+        yield* projects.getById({ projectId: thread.projectId }),
+      );
+      return project?.kind === "general-chat";
+    }).pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("general-chat check failed; withholding device tools", {
+          sessionKey,
+          cause: Cause.pretty(cause),
+        }).pipe(Effect.as(true)),
+      ),
+    );
+
+  return { forSession, isGeneralChat } satisfies ProjectInstructionsShape;
 });
 
 export const ProjectInstructionsLive = Layer.effect(ProjectInstructions, makeProjectInstructions);

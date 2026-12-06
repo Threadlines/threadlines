@@ -88,6 +88,12 @@ export const ProviderSession = Schema.Struct({
    * as arrived only on this (docs/design/fleet.md, Part 3d).
    */
   resumed: Schema.optional(Schema.Boolean),
+  /**
+   * The provider warned that transcript persistence is disabled for this
+   * session, so stopping the process would lose model context even though a
+   * cursor exists.
+   */
+  sessionPersistenceDisabled: Schema.optional(Schema.Boolean),
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
   lastError: Schema.optional(TrimmedNonEmptyString),

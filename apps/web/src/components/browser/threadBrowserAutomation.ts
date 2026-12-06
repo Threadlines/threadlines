@@ -256,12 +256,16 @@ export function resolveThreadBrowserTarget(
   // so every action until then is refused rather than landing on whatever tab
   // is in front: a page the agent has never seen.
   const pinLost = previousPin !== null && !browserState.tabs.some((tab) => tab.id === previousPin);
+  const agentMeta = {
+    agentId: request.agentId,
+    ...(request.agentLabel === undefined ? {} : { label: request.agentLabel }),
+  };
   if (
     pinLost &&
     requestedTabId === null &&
     !OPERATIONS_WITHOUT_A_PINNED_TAB.has(request.operation)
   ) {
-    store.setAgentTab(threadRef, null);
+    store.setAgentTab(threadRef, null, agentMeta);
     throw new Error(
       previousPin === MOVED_PIN
         ? "The browser moved to the computer the user is using now, and the pages you had open stayed on the other one. Open what you need with browser_open_tab, or call browser_tabs to see what is open here and browser_select_tab to choose one."
@@ -275,7 +279,7 @@ export function resolveThreadBrowserTarget(
   if (tabId !== "" && (!pinLost || requestedTabId !== null)) {
     agentTabPins.set(key, tabId);
   }
-  store.setAgentTab(threadRef, tabId === "" ? null : tabId);
+  store.setAgentTab(threadRef, tabId === "" ? null : tabId, agentMeta);
   const webview = tabId === "" ? null : getPreviewWebview(threadRef, tabId);
   // The page the agent is about to act on, read before it does: a click that
   // takes the tab somewhere else is often only reported after it has.
@@ -456,7 +460,7 @@ export function resolveThreadBrowserTarget(
       }
     },
     onAgentActivity: (activity) =>
-      useBrowserPanelStore.getState().setAgentActivity(threadRef, activity),
+      useBrowserPanelStore.getState().setAgentActivity(threadRef, activity, agentMeta),
     onUserTakeover: () => useBrowserPanelStore.getState().markBrowserUserControlled(threadRef),
     windowsOpenedByPage: () =>
       signInPopupsOf(webview === null ? null : attachedWebContentsId(webview)),
@@ -490,7 +494,7 @@ export function resolveThreadBrowserTarget(
             background: input.background,
           });
           agentTabPins.set(key, openedId);
-          panel.setAgentTab(threadRef, openedId);
+          panel.setAgentTab(threadRef, openedId, agentMeta);
           await ensureSiteAllowed(host, normalized, openedId, signal);
           await waitForTab(openedId);
           await loadInTab(openedId, normalized, signal);
@@ -502,7 +506,7 @@ export function resolveThreadBrowserTarget(
         background: input.background,
       });
       agentTabPins.set(key, openedId);
-      panel.setAgentTab(threadRef, openedId);
+      panel.setAgentTab(threadRef, openedId, agentMeta);
       const opened = await waitForTab(openedId);
       if (normalized !== null && (await refusedForCertificate(openedId, normalized))) {
         throw new Error(certificateRefusal(normalized, "ERR_CERT_AUTHORITY_INVALID"));
@@ -521,7 +525,8 @@ export function resolveThreadBrowserTarget(
         throw new Error("You can only close a browser tab opened by this agent.");
       }
       if (agentTabPins.get(key) === closingTabId) agentTabPins.delete(key);
-      if (tabId === closingTabId) useBrowserPanelStore.getState().setAgentTab(threadRef, null);
+      if (tabId === closingTabId)
+        useBrowserPanelStore.getState().setAgentTab(threadRef, null, agentMeta);
       return { id: closingTab.id, title: closingTab.title ?? "", url: closingTab.url ?? "" };
     },
     selectTab: async (input) => {
@@ -536,7 +541,7 @@ export function resolveThreadBrowserTarget(
       }
       agentTabPins.set(key, chosen.id);
       const panel = useBrowserPanelStore.getState();
-      panel.setAgentTab(threadRef, chosen.id);
+      panel.setAgentTab(threadRef, chosen.id, agentMeta);
       if (input.background !== true) panel.selectTab(threadRef, chosen.id);
       reviveEvictedPage(threadRef, chosen.id);
       return waitForTab(chosen.id);
@@ -574,6 +579,16 @@ export function resolveThreadBrowserTarget(
     },
     setViewport: (viewport) => {
       if (tabId !== "") useBrowserPanelStore.getState().setTabViewport(threadRef, tabId, viewport);
+    },
+    authorizeUrl: async (url, signal) => {
+      const normalized = normalizePreviewUrl(url);
+      if (normalized === null) {
+        throw new Error(`${JSON.stringify(url)} is not a URL this browser can open.`);
+      }
+      if (tabId === "") {
+        throw new Error("The browser panel has no tab to navigate.");
+      }
+      await ensureSiteAllowed(new URL(normalized).hostname, normalized, tabId, signal);
     },
     // The address belongs to the element, so this is the one operation the
     // main process cannot do on the agent's behalf.

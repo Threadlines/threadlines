@@ -472,7 +472,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
     ) : null;
 
   if (showPlanFollowUpPrompt) {
-    if (promptHasText) {
+    if (promptHasText || hasSendableContent) {
       return (
         <Button
           type="submit"

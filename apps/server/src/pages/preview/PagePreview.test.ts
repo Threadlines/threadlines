@@ -167,12 +167,13 @@ describe.runIf(REAL_BROWSER)("PagePreview in the real browser", () => {
           theme: agentPageTheme(AGENT_PAGE_FALLBACK_THEMES.dark, AGENT_PAGE_MEASURE_FONTS),
         });
         const preview = yield* pagePreview.preview({ document, width: 400 });
-        expect(preview.contentHeight).toBe(240);
+        // 240px box plus the 8px top and bottom HTML gutter.
+        expect(preview.contentHeight).toBe(256);
         expect(preview.consoleMessages).not.toContainEqual({ level: "log", text: "reached" });
         const heights = yield* pagePreview.measure({ document, widths: [320, 880] });
         expect(Option.getOrUndefined(heights)).toEqual([
-          [320, 240],
-          [880, 240],
+          [320, 256],
+          [880, 256],
         ]);
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
     REAL_BROWSER_TIMEOUT,

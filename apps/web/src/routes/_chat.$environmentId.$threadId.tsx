@@ -1,5 +1,10 @@
 import { usePullRequestRecords } from "../environments/pullRequests/pullRequestRecordsStore";
 import { scopedThreadKey, scopeProjectRef, scopeThreadRef } from "@threadlines/client-runtime";
+import {
+  activeAgentDeviceStatus,
+  hasLiveAgentDeviceWork,
+  threadDeviceSessions,
+} from "@threadlines/client-runtime/deviceState";
 import type { PullRequestRef, ScopedThreadRef } from "@threadlines/contracts";
 import { resolveThreadWorkingCwd } from "@threadlines/shared/threadCwd";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -31,15 +36,26 @@ import {
 } from "../components/chat/ThreadPullRequestLinkContext";
 import { ChatRightPanel } from "../components/ChatRightPanel";
 import {
-  onAgentOpenedDevice,
+  type AgentDeviceReveal,
+  consumePendingAgentDeviceReveal,
+  hasHandledDeviceRevealForTurn,
+  isAgentDeviceRevealStillActive,
+  markDeviceRevealHandledForTurn,
+  onAgentDeviceReveal,
+  peekPendingAgentDeviceReveal,
+  readDeviceState,
   selectThreadDevice,
   useDevicesSupported,
   useDeviceState,
 } from "../components/device/deviceState";
-import { dockDeviceFloat, useDeviceFloat } from "../components/device/deviceViewStore";
+import {
+  dockDeviceFloat,
+  readDeviceFloat,
+  useDeviceFloat,
+} from "../components/device/deviceViewStore";
 import { useAgentsPanelSource } from "../agentsPanelStore";
 import { preloadDiffPanel, schedulePreloadDiffPanel } from "../diffPanelPreload";
-import { useMediaQuery } from "../hooks/useMediaQuery";
+import { useIsMobile, useMediaQuery } from "../hooks/useMediaQuery";
 import { useSettings } from "../hooks/useSettings";
 import { useUiStateStore } from "../uiStateStore";
 import {
@@ -668,24 +684,94 @@ function ChatThreadRouteView() {
   const mediaOpen = activeTab === "media";
   const threadsOpen = activeTab === "threads";
   const deviceOpen = activeTab === "device";
-  // An agent opening a device brings the Device tab up on it for whoever is
-  // watching the thread (docs/design/devices.md). The device state is
-  // followed while a thread whose computer has devices is on screen.
+  const deviceOpenRef = useRef(deviceOpen);
+  useEffect(() => {
+    deviceOpenRef.current = deviceOpen;
+  }, [deviceOpen]);
+  const isPhoneLayout = useIsMobile();
+  // An agent booting, opening, or driving a device brings the Device tab up for
+  // whoever is watching the thread (or when they switch back to it). Device state
+  // is followed globally by DeviceSync and here while the thread is on screen.
   const deviceTabAvailable = availableTabs.includes("device");
   const deviceState = useDeviceState(threadRef?.environmentId ?? null, deviceTabAvailable);
-  useEffect(() => {
-    if (!threadRef || !deviceTabAvailable || currentThreadKey === null) return;
-    return onAgentOpenedDevice((environmentId, session) => {
-      if (environmentId !== threadRef.environmentId || session.threadId !== threadRef.threadId) {
+  // Shared once-per-turn reveal key across boot, session, and activity: stays stable
+  // while the turn runs and after it settles, and advances when a new turn starts.
+  const deviceRevealTurnKey = serverThread?.activeTurnId ?? serverThread?.latestTurnId ?? "idle";
+  const applyAgentDeviceReveal = useCallback(
+    (reveal: AgentDeviceReveal) => {
+      if (!threadRef || !deviceTabAvailable || currentThreadKey === null) return;
+      if (
+        reveal.environmentId !== threadRef.environmentId ||
+        reveal.threadId !== threadRef.threadId
+      ) {
         return;
       }
-      selectThreadDevice(currentThreadKey, session.deviceId);
+      const latestState = readDeviceState(threadRef.environmentId);
+      if (!latestState || !isAgentDeviceRevealStillActive(latestState, reveal)) {
+        consumePendingAgentDeviceReveal(currentThreadKey);
+        return;
+      }
       // On phone/narrow viewports the right panel is a sheet covering the chat, so don't cover it.
-      if (shouldUseDiffSheet) return;
+      // Preselect the device without consuming the pending reveal or spending the turn's auto-open,
+      // so widening the window while the device is still active opens the inline Device tab.
+      if (shouldUseDiffSheet) {
+        selectThreadDevice(currentThreadKey, reveal.deviceId, {
+          recordOrder: reveal.kind !== "booting",
+        });
+        return;
+      }
+      consumePendingAgentDeviceReveal(currentThreadKey);
+      // Match DeviceFloatingWindow's effective visibility (floats are hidden on phone layouts).
+      const currentFloat = isPhoneLayout ? null : readDeviceFloat(currentThreadKey);
+      const floatingThisDevice =
+        currentFloat !== null &&
+        currentFloat.deviceId === reveal.deviceId &&
+        threadDeviceSessions(latestState, threadRef.threadId).some(
+          (session) => session.deviceId === currentFloat.deviceId,
+        );
+      if (floatingThisDevice) {
+        markDeviceRevealHandledForTurn(currentThreadKey, deviceRevealTurnKey);
+        return;
+      }
+      if (hasHandledDeviceRevealForTurn(currentThreadKey, deviceRevealTurnKey)) {
+        // Respect closing or switching tabs during the same turn; only follow another device
+        // when the user is already watching the Device tab.
+        if (deviceOpenRef.current) {
+          selectThreadDevice(currentThreadKey, reveal.deviceId, {
+            recordOrder: reveal.kind !== "booting",
+          });
+        }
+        return;
+      }
+      markDeviceRevealHandledForTurn(currentThreadKey, deviceRevealTurnKey);
+      selectThreadDevice(currentThreadKey, reveal.deviceId, {
+        recordOrder: reveal.kind !== "booting",
+      });
       focusRightPanelTab(currentThreadKey, "device");
       navigateToTab("device");
-    });
-  }, [currentThreadKey, deviceTabAvailable, navigateToTab, shouldUseDiffSheet, threadRef]);
+    },
+    [
+      currentThreadKey,
+      deviceRevealTurnKey,
+      deviceTabAvailable,
+      isPhoneLayout,
+      navigateToTab,
+      shouldUseDiffSheet,
+      threadRef,
+    ],
+  );
+  useEffect(() => {
+    if (!threadRef || !deviceTabAvailable || currentThreadKey === null) return;
+    return onAgentDeviceReveal(applyAgentDeviceReveal);
+  }, [applyAgentDeviceReveal, currentThreadKey, deviceTabAvailable, threadRef]);
+  const deviceStateLoaded = deviceState !== null;
+  useEffect(() => {
+    if (!threadRef || !deviceTabAvailable || currentThreadKey === null || !deviceStateLoaded) {
+      return;
+    }
+    const pending = peekPendingAgentDeviceReveal(currentThreadKey);
+    if (pending !== null) applyAgentDeviceReveal(pending);
+  }, [applyAgentDeviceReveal, currentThreadKey, deviceStateLoaded, deviceTabAvailable, threadRef]);
   // A device floating over the chat (docs/design/devices.md). "Open in right
   // panel" docks it on its chip in the Device tab, the way an agent opens one.
   const deviceFloat = useDeviceFloat(currentThreadKey);
@@ -705,10 +791,17 @@ function ChatThreadRouteView() {
     agentsPanelSource && agentsPanelSource.threadId === threadRef?.threadId
       ? agentsPanelSource
       : null;
-  const liveTabs = useMemo<ReadonlyArray<RightPanelTab>>(
-    () => (agentsSource && hasRunningAgentActivity(agentsSource) ? ["agents"] : []),
-    [agentsSource],
-  );
+  const deviceLive =
+    deviceTabAvailable &&
+    deviceState !== null &&
+    threadRef !== null &&
+    hasLiveAgentDeviceWork(deviceState, threadRef.threadId);
+  const liveTabs = useMemo<ReadonlyArray<RightPanelTab>>(() => {
+    const live: RightPanelTab[] = [];
+    if (agentsSource && hasRunningAgentActivity(agentsSource)) live.push("agents");
+    if (deviceLive) live.push("device");
+    return live;
+  }, [agentsSource, deviceLive]);
   // A fresh delegation surfaces the Agents tab: in the background (live node
   // only) when the user is mid-something on another tab, and focused when the
   // sidebar had nothing better to show and the "Agents panel" setting lets the
@@ -779,7 +872,9 @@ function ChatThreadRouteView() {
             ? 0
             : null
         : null;
-    return { openCount, runningCount };
+    const agentStatus = activeAgentDeviceStatus(deviceState, threadRef.threadId);
+    const activeLabel = agentStatus?.phase === "running" ? agentStatus.label : null;
+    return { openCount, runningCount, activeLabel };
   }, [deviceState, deviceTabAvailable, threadRef]);
   // What the launcher's rows say. Only assembled while the launcher is the
   // thing on screen, since that is the only place it is read.

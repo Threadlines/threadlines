@@ -62,7 +62,11 @@ export function createEnvironmentApi(rpcClient: WsRpcClient): EnvironmentApi {
         rpcClient.previewLoopback.open(input, listener, { onComplete: onClosed }),
       write: (input) => rpcClient.previewLoopback.write(input),
       credit: (input) => rpcClient.previewLoopback.credit(input),
-      localServers: () => rpcClient.previewLoopback.localServers(),
+      localServers: (input) => rpcClient.previewLoopback.localServers(input),
+    },
+    previewRemote: {
+      status: (input) => rpcClient.previewRemote.status(input),
+      command: (input) => rpcClient.previewRemote.command(input),
     },
     settings: {
       update: rpcClient.server.updateSettings,
@@ -121,6 +125,7 @@ export function createEnvironmentApi(rpcClient: WsRpcClient): EnvironmentApi {
     },
     pages: {
       read: rpcClient.pages.read,
+      reportViewerTheme: rpcClient.pages.reportViewerTheme,
     },
     commandRuns: {
       start: rpcClient.commandRuns.start,
@@ -202,6 +207,7 @@ export function createEnvironmentApi(rpcClient: WsRpcClient): EnvironmentApi {
     orchestration: {
       dispatchCommand: rpcClient.orchestration.dispatchCommand,
       warmUpTurn: rpcClient.orchestration.warmUpTurn,
+      warmUpStandby: rpcClient.orchestration.warmUpStandby,
       getTurnDiff: rpcClient.orchestration.getTurnDiff,
       getFullThreadDiff: rpcClient.orchestration.getFullThreadDiff,
       getTurnFile: rpcClient.orchestration.getTurnFile,

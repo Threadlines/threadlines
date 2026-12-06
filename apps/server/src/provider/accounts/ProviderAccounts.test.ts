@@ -18,7 +18,6 @@ import { ProviderAuthSessions } from "../auth/ProviderAuthSessions.ts";
 import { deriveProviderInstanceConfigMap } from "../Layers/ProviderInstanceRegistryHydration.ts";
 import type { ProviderInstance } from "../ProviderDriver.ts";
 import { ProviderInstanceRegistry } from "../Services/ProviderInstanceRegistry.ts";
-import { grokApiKeyHome } from "../grok/GrokAccountFolder.ts";
 import { canMakeSymlinks } from "../../testUtils/symlinks.ts";
 import {
   allocateAccountInstanceId,
@@ -320,33 +319,43 @@ it.layer(NodeServices.layer)("ProviderAccounts", (it) => {
   });
 
   it.effect(
-    "cleans up Grok's API-key overlay folder and unlinks mcp_credentials.json on remove",
+    "rejects adding new Grok accounts while cleaning up legacy retired Grok entries safely",
     () => {
       const spawned: SpawnedCommand[] = [];
       return Effect.gen(function* () {
         const accounts = yield* ProviderAccounts;
+        const settings = yield* ServerSettingsService;
         const config = yield* ServerConfig;
         const fileSystem = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
 
-        const { instanceId } = yield* accounts.add({
-          driver: ProviderDriverKind.make("grok"),
-          displayName: "Work",
-        });
-        const managedFolder = path.join(config.stateDir, "accounts", instanceId);
-        const apiKeyFolder = grokApiKeyHome(config.stateDir, instanceId);
-        yield* fileSystem.makeDirectory(apiKeyFolder, { recursive: true });
-        yield* fileSystem.writeFileString(path.join(apiKeyFolder, "marker"), "x");
-
-        // Threadlines' Grok API-key overlay tree cannot be claimed as another account's folder.
-        const rejected = yield* accounts
+        const addRejected = yield* accounts
           .add({
-            driver: ProviderDriverKind.make("codex"),
-            displayName: "Overlap",
-            folder: apiKeyFolder,
+            driver: ProviderDriverKind.make("grok"),
+            displayName: "Work",
           })
           .pipe(Effect.flip);
-        expect(rejected.reason).toBe("invalidFolder");
+        expect(addRejected.reason).toBe("unsupportedDriver");
+
+        const extraId = ProviderInstanceId.make("grok_work_a1b2c3");
+        const defaultGrokId = ProviderInstanceId.make("grok");
+        const managedFolder = path.join(config.stateDir, "accounts", extraId);
+        const extraApiKeyFolder = path.join(config.stateDir, "grok", "api-key", extraId);
+        const defaultApiKeyFolder = path.join(config.stateDir, "grok", "api-key", defaultGrokId);
+        const userGrokFolder = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "tl-user-grok-home-",
+        });
+        yield* fileSystem.writeFileString(path.join(userGrokFolder, "config.toml"), "keep = true");
+
+        yield* fileSystem.makeDirectory(managedFolder, { recursive: true });
+        yield* fileSystem.writeFileString(
+          path.join(managedFolder, ".threadlines-account"),
+          JSON.stringify({ instanceId: extraId, driver: "grok" }),
+        );
+        yield* fileSystem.makeDirectory(extraApiKeyFolder, { recursive: true });
+        yield* fileSystem.writeFileString(path.join(extraApiKeyFolder, "marker"), "x");
+        yield* fileSystem.makeDirectory(defaultApiKeyFolder, { recursive: true });
+        yield* fileSystem.writeFileString(path.join(defaultApiKeyFolder, "marker"), "y");
 
         const sharedCreds = path.join(config.stateDir, "shared-mcp-creds.json");
         if (canMakeSymlinks) {
@@ -354,14 +363,52 @@ it.layer(NodeServices.layer)("ProviderAccounts", (it) => {
           yield* fileSystem.symlink(sharedCreds, path.join(managedFolder, "mcp_credentials.json"));
         }
 
-        yield* accounts.remove({ instanceId });
+        // Seed both an explicit extra retired Grok account and an explicit default-id retired Grok entry.
+        yield* settings.updateSettings({
+          providerInstances: {
+            [extraId]: {
+              driver: ProviderDriverKind.make("grok"),
+              displayName: "Grok Work",
+              config: { enabled: true, accountFolder: managedFolder },
+            },
+            [defaultGrokId]: {
+              driver: ProviderDriverKind.make("grok"),
+              displayName: "Grok Legacy",
+              config: { enabled: true, accountFolder: userGrokFolder },
+            },
+          },
+        });
 
+        // Threadlines' legacy Grok API-key overlay tree cannot be claimed as another account's folder.
+        const rejected = yield* accounts
+          .add({
+            driver: ProviderDriverKind.make("codex"),
+            displayName: "Overlap",
+            folder: extraApiKeyFolder,
+          })
+          .pipe(Effect.flip);
+        expect(rejected.reason).toBe("invalidFolder");
+
+        // Removing the retired extra account deletes only Threadlines-owned folders and never spawns `grok`.
+        yield* accounts.remove({ instanceId: extraId });
+        expect(spawned).toEqual([]);
         expect(yield* fileSystem.exists(managedFolder)).toBe(false);
-        expect(yield* fileSystem.exists(apiKeyFolder)).toBe(false);
+        expect(yield* fileSystem.exists(extraApiKeyFolder)).toBe(false);
+        expect((yield* settings.getSettings).providerInstances[extraId]).toBeUndefined();
         if (canMakeSymlinks) {
           expect(yield* fileSystem.readFileString(sharedCreds)).toBe('{"token":"keep"}');
         }
-      }).pipe(Effect.provide(makeLayer(spawned)));
+
+        // Removing an explicit retired entry with id `"grok"` removes the settings entry and owned
+        // API-key overlay folder without spawning `grok` or touching the user's own Grok folder.
+        yield* accounts.remove({ instanceId: defaultGrokId });
+        expect(spawned).toEqual([]);
+        expect(yield* fileSystem.exists(defaultApiKeyFolder)).toBe(false);
+        expect(yield* fileSystem.readFileString(path.join(userGrokFolder, "config.toml"))).toBe(
+          "keep = true",
+        );
+        expect((yield* settings.getSettings).providerInstances[defaultGrokId]).toBeUndefined();
+      }).pipe(Effect.scoped, Effect.provide(makeLayer(spawned)));
     },
   );
 });

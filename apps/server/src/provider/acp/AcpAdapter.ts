@@ -32,6 +32,7 @@ import {
 import { mcpElicitationPrompt, mcpElicitationResponse } from "../mcpElicitation.ts";
 import { withFailureCategory } from "../providerFailureCategory.ts";
 import { makeAgentProcessLedger } from "../agentProcessLedger.ts";
+import { holdLaunchGate, type LaunchGate } from "../managedRuntime/LaunchGate.ts";
 import { makeStandbyRegistry } from "../standbyWarmUp.ts";
 import {
   PROJECT_BRIEF_CLEARED_NOTE,
@@ -98,6 +99,8 @@ import {
   DEFERRED_TOOL_HELP_NAME,
 } from "../../mcp/deferredToolDispatch.ts";
 import { buildGuideInstructions } from "../../mcp/guideTools.ts";
+import { mcpElicitationBroker, mcpElicitationEndpointUrl } from "../../mcp/McpElicitationBroker.ts";
+import { attachElicitationBridgeToStdioServer } from "./acpMcpElicitationProxy.ts";
 import { mcpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
 import {
   ROOM_MCP_SERVER_NAME,
@@ -165,6 +168,7 @@ import {
   defaultResolveAcpModelId,
   makeAcpProviderRuntime,
 } from "./AcpProviderRuntime.ts";
+import { selectConfigOptionCurrentValue } from "./AcpProviderModels.ts";
 import {
   type AcpPermissionRequest,
   type AcpToolCallReport,
@@ -174,6 +178,7 @@ import {
   type AcpToolCallState,
   acpTurnUsageTotals,
   describePermissionRequest,
+  findModelConfigOption,
   mergeToolCallState,
   toolCallSubstance,
   parsePermissionRequest,
@@ -190,7 +195,8 @@ import {
   stepTurnMachine,
   workPending,
 } from "./AcpTurnMachine.ts";
-import { type AcpSessionRuntimeShape } from "./AcpSessionRuntime.ts";
+import { type AcpSessionRuntimeOptions, type AcpSessionRuntimeShape } from "./AcpSessionRuntime.ts";
+import { windowsPathFromUrlPathname } from "./acpWindowsPaths.ts";
 
 const encodeUnknownJsonStringExit = Schema.encodeUnknownExit(Schema.fromJsonString(Schema.Unknown));
 
@@ -404,6 +410,12 @@ export interface AcpAdapterOptions<Settings extends AcpProviderSettings> {
       readonly messages: ReadonlyArray<PromptSuggestionMessage>;
     }) => Effect.Effect<string | undefined>;
   };
+  /**
+   * Optional gate held by every running session and standby process of this
+   * adapter. Closing it stops new sessions and standby warm-ups while an
+   * instance-level auth or workspace switch runs.
+   */
+  readonly launchGate?: LaunchGate;
   /** Tests only: holds the turn machine's driver up at its seams (`AcpTurnMachineSeam`). */
   readonly turnMachineSeams?: (seam: AcpTurnMachineSeam) => Effect.Effect<void>;
 }
@@ -488,6 +500,10 @@ interface AcpSessionContext {
   readonly sessionApprovalGrants: Set<string>;
   /** Interaction mode of the active prompt (`plan` disables client-side session approval auto-grants). */
   activeInteractionMode: ProviderInteractionMode | undefined;
+  /** True between a speculative early start and the first user sendTurn; suppresses auto-approvals. */
+  awaitingFirstTurn: boolean;
+  /** Model options from `startSession` deferred until the first user turn (`deferEarlyStartConfig`). */
+  deferredStartModelOptions: ReadonlyArray<ProviderOptionSelection> | undefined;
   /** Last default turn mode sent via `descriptor.sessionModeForTurn` (skips repeat no-op RPCs). */
   lastDefaultTurnModeId: string | undefined;
   /** What the agent's `initialize` answer says it reads in a prompt. */
@@ -921,6 +937,8 @@ export function resolveRequestedAcpModeId(input: {
  * per-file +/- for paths inside the session's workspace. Only an edit that
  * completed counts; a denied or failed one changed nothing. A relative path
  * is the agent's, so it resolves against the session cwd (`cwdRoots[0]`).
+ * On Windows a path given as a file URL's pathname (`/C:/...`) is read as
+ * the native path it names.
  */
 export function acpDiffFileChanges(
   toolCall: AcpToolCallState,
@@ -938,8 +956,9 @@ export function acpDiffFileChanges(
   if (!Array.isArray(content)) return [];
   return content.flatMap((entry: unknown) => {
     if (!isRecord(entry) || entry.type !== "diff") return [];
-    const { path: filePath, oldText, newText } = entry;
-    if (typeof filePath !== "string" || typeof newText !== "string") return [];
+    const { path: reportedPath, oldText, newText } = entry;
+    if (typeof reportedPath !== "string" || typeof newText !== "string") return [];
+    const filePath = pathApi.sep === "\\" ? windowsPathFromUrlPathname(reportedPath) : reportedPath;
     const sessionCwd = cwdRoots[0];
     const absolute =
       pathApi.isAbsolute(filePath) || sessionCwd === undefined
@@ -1022,16 +1041,78 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
     let supportsStandardFork: boolean | undefined = undefined;
     /** Each agent process it started, until proven gone (confirmThreadStopped). */
     const processes = yield* makeAgentProcessLedger();
+    const configuredStandbyPoolScope =
+      descriptor.standbyWarmUp === true
+        ? descriptor.resolveSessionMcpServers !== undefined
+          ? ("thread" as const)
+          : (descriptor.standbyPoolScope ?? ("thread" as const))
+        : undefined;
     /**
-     * Thread-scoped, launch-fingerprint-keyed standby ACP runtimes (spawned +
-     * initialized before `session/new`, zero session files created on disk).
+     * Standby ACP runtimes (spawned + initialized before `session/new`, zero
+     * session files created on disk). Thread-scoped descriptors bind each
+     * standby to one thread and launch fingerprint; `"cwd"` and `"process"`
+     * descriptors pool at most one clean warm process per provider instance.
      */
-    const standbyRuntimes = yield* makeStandbyRegistry<{
-      readonly acp: AcpSessionRuntimeShape;
-      readonly credential: { readonly token: string; readonly generation: number } | undefined;
-      readonly revisedCheckRef: { current: (toolCallId: string) => boolean };
-      readonly pageAssetsRef: { current: string | undefined };
-    }>();
+    const standbyRuntimes = yield* makeStandbyRegistry<
+      | {
+          readonly pooled: false;
+          readonly acp: AcpSessionRuntimeShape;
+          readonly credential: { readonly token: string; readonly generation: number } | undefined;
+          readonly revisedCheckRef: { current: (toolCallId: string) => boolean };
+          readonly pageAssetsRef: { current: string | undefined };
+        }
+      | {
+          readonly pooled: true;
+          readonly acp: AcpSessionRuntimeShape;
+        }
+    >(
+      configuredStandbyPoolScope === "process" || configuredStandbyPoolScope === "cwd"
+        ? { maxEntries: 1 }
+        : undefined,
+    );
+    let poolWarmedByThreadId: ThreadId | undefined;
+    const isRelativeBinaryPath = (command: string): boolean => {
+      const trimmed = command.trim();
+      return trimmed.length > 0 && !path.isAbsolute(trimmed) && /[\\/]/u.test(trimmed);
+    };
+    const resolveStandbyPoolInfo = (params: {
+      readonly effectiveSettings: Settings;
+      readonly runtimeMode: RuntimeMode;
+      readonly cwd: string | undefined;
+      readonly realCwd: string | undefined;
+      readonly extensionsGeneration: number;
+    }): { readonly poolKey: string; readonly spawnCwd: string } | undefined => {
+      if (configuredStandbyPoolScope !== "process" && configuredStandbyPoolScope !== "cwd") {
+        return undefined;
+      }
+      const probeCwd = params.cwd ?? serverConfig.cwd;
+      const planned = descriptor.spawn(params.effectiveSettings, probeCwd, options?.environment, {
+        runtimeMode: params.runtimeMode,
+      });
+      const isEffectSpawn = Effect.isEffect(planned);
+      const binaryToCheck = isEffectSpawn ? params.effectiveSettings.binaryPath : planned.command;
+      const effectiveScope =
+        configuredStandbyPoolScope === "process" && isRelativeBinaryPath(binaryToCheck)
+          ? ("cwd" as const)
+          : configuredStandbyPoolScope;
+      if (effectiveScope === "cwd" && params.cwd === undefined) {
+        return undefined;
+      }
+      // Process-pooled standbys stay transferable across worktrees and must not
+      // hold an OS directory handle on an ephemeral standby checkout.
+      const spawnCwd = effectiveScope === "cwd" ? params.cwd! : serverConfig.cwd;
+      const keyCwd = effectiveScope === "cwd" ? (params.realCwd ?? spawnCwd) : undefined;
+      const poolKey = JSON.stringify({
+        scope: effectiveScope,
+        ...(isEffectSpawn
+          ? { runtimeMode: params.runtimeMode }
+          : { command: planned.command, args: planned.args }),
+        ...(keyCwd !== undefined ? { cwd: keyCwd } : {}),
+        settings: params.effectiveSettings,
+        extensionsGeneration: params.extensionsGeneration,
+      });
+      return { poolKey, spawnCwd };
+    };
     /**
      * Each agent session's turn history by its id, kept after the session
      * stops: a fork of it finds its boundary here.
@@ -1789,66 +1870,79 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
       Effect.gen(function* () {
         if (ctx.stopped) return;
         ctx.stopped = true;
-        yield* dropSuggestion(ctx);
-        yield* settlePendingApprovalsAsCancelled(ctx.pendingApprovals);
-        yield* settlePendingUserInputsAsEmptyAnswers(ctx.pendingUserInputs);
-        // The agent's process takes its subagents with it.
-        if (ctx.subagentRoster !== undefined) yield* ctx.subagentRoster.end;
-        if (ctx.promptFiber) {
-          yield* Fiber.interrupt(ctx.promptFiber);
-        }
-        // On the turn machine the stop is an event: the reader gets to it
-        // after everything already queued (an answer and its usage, a turn's
-        // end), and only then is it stopped.
-        const machine = ctx.machine;
-        if (machine?.senderFiber !== undefined) {
-          yield* Fiber.interrupt(machine.senderFiber);
-        }
-        const drained =
-          machine === undefined || ctx.notificationFiber === undefined
-            ? false
-            : yield* Effect.gen(function* () {
-                const done = yield* Deferred.make<void>();
-                yield* ctx.acp.inOrder(
-                  applyTurnEvent(ctx, { type: "sessionStopping" }).pipe(
-                    Effect.andThen(Deferred.succeed(done, undefined)),
-                    Effect.asVoid,
-                  ),
-                );
-                return Option.isSome(
-                  yield* Deferred.await(done).pipe(Effect.timeoutOption(ACP_STOP_DRAIN_LIMIT)),
-                );
-              });
-        if (ctx.notificationFiber) {
-          yield* Fiber.interrupt(ctx.notificationFiber);
-        }
-        if (machine !== undefined) {
-          // A reader that never got there: the stop is stepped here instead.
-          if (!drained) yield* applyTurnEvent(ctx, { type: "sessionStopping" });
-          for (const [id, caller] of machine.callers) {
-            machine.callers.delete(id);
-            yield* Deferred.succeed(caller.reply, { rejected: "no-active-turn" });
-            if (caller.prompt.delivered !== undefined) {
-              yield* Deferred.succeed(caller.prompt.delivered, false);
+        yield* Effect.gen(function* () {
+          yield* dropSuggestion(ctx);
+          yield* settlePendingApprovalsAsCancelled(ctx.pendingApprovals);
+          yield* settlePendingUserInputsAsEmptyAnswers(ctx.pendingUserInputs);
+          // The agent's process takes its subagents with it.
+          if (ctx.subagentRoster !== undefined) yield* ctx.subagentRoster.end;
+          if (ctx.promptFiber) {
+            yield* Fiber.interrupt(ctx.promptFiber);
+          }
+          // On the turn machine the stop is an event: the reader gets to it
+          // after everything already queued (an answer and its usage, a turn's
+          // end), and only then is it stopped.
+          const machine = ctx.machine;
+          if (machine?.senderFiber !== undefined) {
+            yield* Fiber.interrupt(machine.senderFiber);
+          }
+          const drained =
+            machine === undefined || ctx.notificationFiber === undefined
+              ? false
+              : yield* Effect.gen(function* () {
+                  const done = yield* Deferred.make<void>();
+                  yield* ctx.acp.inOrder(
+                    applyTurnEvent(ctx, { type: "sessionStopping" }).pipe(
+                      Effect.andThen(Deferred.succeed(done, undefined)),
+                      Effect.asVoid,
+                    ),
+                  );
+                  return Option.isSome(
+                    yield* Deferred.await(done).pipe(Effect.timeoutOption(ACP_STOP_DRAIN_LIMIT)),
+                  );
+                });
+          if (ctx.notificationFiber) {
+            yield* Fiber.interrupt(ctx.notificationFiber);
+          }
+          if (machine !== undefined) {
+            // A reader that never got there: the stop is stepped here instead.
+            if (!drained) yield* applyTurnEvent(ctx, { type: "sessionStopping" });
+            for (const [id, caller] of machine.callers) {
+              machine.callers.delete(id);
+              yield* Deferred.succeed(caller.reply, { rejected: "no-active-turn" });
+              if (caller.prompt.delivered !== undefined) {
+                yield* Deferred.succeed(caller.prompt.delivered, false);
+              }
+            }
+            // Nothing more goes out: a prompt not yet written never will be.
+            for (const sent of machine.prompts.values()) {
+              if (sent.delivered !== undefined) yield* Deferred.succeed(sent.delivered, false);
             }
           }
-          // Nothing more goes out: a prompt not yet written never will be.
-          for (const sent of machine.prompts.values()) {
-            if (sent.delivered !== undefined) yield* Deferred.succeed(sent.delivered, false);
-          }
-        }
 
-        yield* seam({ point: "processTeardown" });
-        yield* Effect.ignore(Scope.close(ctx.scope, Exit.void));
-        sessions.delete(ctx.threadId);
-        yield* Deferred.succeed(ctx.closed, undefined);
-        yield* offerRuntimeEvent({
-          type: "session.exited",
-          ...(yield* makeEventStamp()),
-          provider: PROVIDER,
-          threadId: ctx.threadId,
-          payload: { exitKind, ...exit },
-        });
+          yield* seam({ point: "processTeardown" });
+          yield* Effect.ignore(Scope.close(ctx.scope, Exit.void));
+          sessions.delete(ctx.threadId);
+          yield* Deferred.succeed(ctx.closed, undefined);
+          yield* offerRuntimeEvent({
+            type: "session.exited",
+            ...(yield* makeEventStamp()),
+            provider: PROVIDER,
+            threadId: ctx.threadId,
+            payload: { exitKind, ...exit },
+          });
+        }).pipe(
+          // Once `ctx.stopped` is set, interrupting teardown (for example cancelling a
+          // workspace switch) must still close the scope so the child process and any
+          // LaunchGate hold are never stranded.
+          Effect.ensuring(
+            Effect.gen(function* () {
+              yield* Effect.ignore(Scope.close(ctx.scope, Exit.void));
+              sessions.delete(ctx.threadId);
+              yield* Deferred.succeed(ctx.closed, undefined);
+            }),
+          ),
+        );
       });
 
     /**
@@ -1882,6 +1976,9 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             readonly options?: ReadonlyArray<ProviderOptionSelection> | null | undefined;
           }
         | undefined;
+      readonly onModelOptionsReady?: (
+        configOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption>,
+      ) => void;
     }): Effect.Effect<void, ProviderAdapterError> =>
       Effect.gen(function* () {
         if (input.modelSelection) {
@@ -1892,6 +1989,9 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             selections: input.modelSelection.options,
             mapError: ({ cause }) =>
               mapAcpToAdapterError(PROVIDER, input.threadId, "session/set_config_option", cause),
+            ...(input.onModelOptionsReady !== undefined
+              ? { onModelOptionsReady: input.onModelOptionsReady }
+              : {}),
           });
         }
 
@@ -2206,7 +2306,18 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           const preloadedMcpServerNames = new Set(
             preloadedUserMcpServers.map((server) => server.name),
           );
+          const poolInfo =
+            lockdown === undefined
+              ? resolveStandbyPoolInfo({
+                  effectiveSettings,
+                  runtimeMode: input.runtimeMode,
+                  cwd,
+                  realCwd,
+                  extensionsGeneration: startedExtensionsGeneration,
+                })
+              : undefined;
           const standbyFingerprint =
+            poolInfo === undefined &&
             descriptor.standbyWarmUp === true &&
             lockdown === undefined &&
             resumeSessionId === undefined &&
@@ -2232,9 +2343,29 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                   ),
                 })
               : undefined;
+          // Register the cleanup finalizer before adopting a standby so
+          // interruption between `take` and session registration never strands
+          // an adopted standby process.
+          let ownedScope: Scope.Closeable | undefined;
+          let sessionScopeTransferred = false;
+          yield* Effect.addFinalizer(() =>
+            sessionScopeTransferred || ownedScope === undefined
+              ? Effect.void
+              : Scope.close(ownedScope, Exit.void),
+          );
           const rawAdoptedStandby =
-            standbyFingerprint !== undefined
-              ? yield* standbyRuntimes.take(input.threadId, standbyFingerprint)
+            standbyFingerprint !== undefined || poolInfo !== undefined
+              ? yield* standbyRuntimes.take(
+                  input.threadId,
+                  standbyFingerprint ?? "",
+                  poolInfo?.poolKey,
+                  (scope) => {
+                    ownedScope = scope;
+                    if (poolInfo !== undefined) {
+                      poolWarmedByThreadId = undefined;
+                    }
+                  },
+                )
               : yield* standbyRuntimes.discard(input.threadId).pipe(Effect.as(undefined));
           const adoptedStandby =
             rawAdoptedStandby !== undefined &&
@@ -2245,20 +2376,52 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               : rawAdoptedStandby !== undefined
                 ? yield* Scope.close(rawAdoptedStandby.scope, Exit.void).pipe(
                     Effect.ignore,
+                    Effect.tap(() =>
+                      Effect.sync(() => {
+                        ownedScope = undefined;
+                      }),
+                    ),
                     Effect.as(undefined),
                   )
                 : undefined;
 
           const sessionScope = adoptedStandby
             ? adoptedStandby.scope
-            : yield* Scope.make("sequential");
-          let sessionScopeTransferred = false;
-          yield* Effect.addFinalizer(() =>
-            sessionScopeTransferred ? Effect.void : Scope.close(sessionScope, Exit.void),
-          );
+            : yield* Effect.uninterruptible(
+                Scope.make("sequential").pipe(
+                  Effect.tap((scope) =>
+                    Effect.sync(() => {
+                      ownedScope = scope;
+                    }),
+                  ),
+                ),
+              );
+          if (options?.launchGate !== undefined) {
+            const gateClosedError = () =>
+              new ProviderAdapterProcessError({
+                provider: PROVIDER,
+                threadId: input.threadId,
+                detail: `${descriptor.presentation.displayName} is busy updating its sign-in or workspace. Try again in a moment.`,
+              });
+            if (adoptedStandby !== undefined) {
+              // The adopted standby's scope already holds the gate; reject if the
+              // gate closed before adoption completed (the finalizer above releases it).
+              if (options.launchGate.busy) {
+                return yield* gateClosedError();
+              }
+            } else {
+              yield* holdLaunchGate(options.launchGate, gateClosedError).pipe(
+                Effect.provideService(Scope.Scope, sessionScope),
+              );
+            }
+          }
+          const adoptedThreadStandby =
+            adoptedStandby !== undefined && !adoptedStandby.value.pooled
+              ? adoptedStandby.value
+              : undefined;
 
-          const credential = adoptedStandby
-            ? adoptedStandby.value.credential
+          const credential = adoptedThreadStandby
+            ? adoptedThreadStandby.credential
             : reachesHost && (lockdown === undefined || roomGrant.attach)
               ? yield* mcpSessionRegistry.credentialFor({
                   sessionKey: input.threadId,
@@ -2275,7 +2438,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                     : {}),
                 })
               : undefined;
-          if (!adoptedStandby && credential !== undefined) {
+          if (!adoptedThreadStandby && credential !== undefined) {
             yield* Scope.addFinalizer(
               sessionScope,
               mcpSessionRegistry.revoke(input.threadId, credential.generation),
@@ -2284,6 +2447,13 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           const authorization = [
             { name: "Authorization", value: `Bearer ${credential?.token ?? ""}` },
           ];
+          const mcpElicitationBridge =
+            credential !== undefined && lockdown === undefined
+              ? {
+                  url: mcpElicitationEndpointUrl(serverConfig.port),
+                  authorization: `Bearer ${credential.token}`,
+                }
+              : undefined;
           const mcpServers: Array<EffectAcpSchema.McpServer> =
             credential === undefined
               ? []
@@ -2339,9 +2509,15 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                       ]
                     : []),
                 ];
+          const bridgedPreloadedUserMcpServers =
+            mcpElicitationBridge !== undefined
+              ? preloadedUserMcpServers.map((server) =>
+                  attachElicitationBridgeToStdioServer(server, mcpElicitationBridge),
+                )
+              : preloadedUserMcpServers;
           const sessionMcpServers: ReadonlyArray<EffectAcpSchema.McpServer> =
-            preloadedUserMcpServers.length > 0
-              ? [...mcpServers, ...preloadedUserMcpServers]
+            bridgedPreloadedUserMcpServers.length > 0
+              ? [...mcpServers, ...bridgedPreloadedUserMcpServers]
               : mcpServers;
 
           // A side runtime's process is the descriptor's locked-down one; what
@@ -2376,11 +2552,102 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               : undefined;
           const runtimeDescriptor =
             side === undefined ? descriptor : { ...descriptor, spawn: () => side.spawn };
-          if (adoptedStandby) {
-            adoptedStandby.value.revisedCheckRef.current = (toolCallId) =>
+          if (adoptedThreadStandby) {
+            adoptedThreadStandby.revisedCheckRef.current = (toolCallId) =>
               openApprovals.has(toolCallId) || pendingPermissionToolCalls.has(toolCallId);
-            adoptedStandby.value.pageAssetsRef.current = pageAssets;
+            adoptedThreadStandby.pageAssetsRef.current = pageAssets;
           }
+          const onInitialized =
+            lockdown === undefined
+              ? (initializeResult: EffectAcpSchema.InitializeResponse) => {
+                  supportsStandardFork =
+                    initializeResult.agentCapabilities?.sessionCapabilities?.fork !== undefined &&
+                    initializeResult.agentCapabilities?.sessionCapabilities?.fork !== null;
+                }
+              : undefined;
+          const resolveSessionSetup: NonNullable<
+            AcpSessionRuntimeOptions["resolveSessionSetup"]
+          > = ({ initializeResult, attachedMcpServerNames, supportsAdditionalDirectories }) => {
+            const browserAttached =
+              lockdown === undefined &&
+              credential !== undefined &&
+              attachedMcpServerNames.has(BROWSER_MCP_SERVER_NAME);
+            const pagesAttached =
+              lockdown === undefined &&
+              credential !== undefined &&
+              attachedMcpServerNames.has(PAGES_MCP_SERVER_NAME);
+            const commandsAttached =
+              lockdown === undefined &&
+              credential !== undefined &&
+              attachedMcpServerNames.has(COMMANDS_MCP_SERVER_NAME);
+            const deviceAttached =
+              lockdown === undefined &&
+              credential !== undefined &&
+              attachedMcpServerNames.has(DEVICE_MCP_SERVER_NAME);
+            const roomAttached =
+              credential !== undefined && attachedMcpServerNames.has(ROOM_MCP_SERVER_NAME);
+            const additionalDirectories =
+              supportsAdditionalDirectories &&
+              pagesAttached &&
+              pageAssets !== undefined &&
+              sessionPageAssetsDir !== undefined &&
+              pageAssets !== cwd &&
+              pageAssets !== realCwd &&
+              sessionPageAssetsDir !== sessionCwd
+                ? [sessionPageAssetsDir]
+                : undefined;
+            const systemPromptAppend = descriptor.systemPromptAppend;
+            if (systemPromptAppend === undefined) {
+              return {
+                ...(additionalDirectories ? { additionalDirectories } : {}),
+                systemPromptApplied: false,
+              };
+            }
+            const sessionProjectInstructions =
+              lockdown !== undefined
+                ? undefined
+                : roomAttached
+                  ? input.projectInstructions
+                  : withoutProjectNoteWriteInstruction(input.projectInstructions);
+            const legacyProjectBriefHash =
+              resumeSessionId !== undefined && !isFork ? resumed?.projectBriefHash : undefined;
+            const appendText = buildAcpSystemPromptAppend({
+              lockdown: lockdown !== undefined,
+              ...(systemPromptAppend.previewPanelProvider !== undefined
+                ? { previewPanelProvider: systemPromptAppend.previewPanelProvider }
+                : {}),
+              ...(systemPromptAppend.mcpToolPrefix !== undefined
+                ? { mcpToolPrefix: systemPromptAppend.mcpToolPrefix }
+                : {}),
+              browserAttached,
+              ...(pagesAttached && sessionPageAssetsDir !== undefined
+                ? { pageAssetsDir: sessionPageAssetsDir }
+                : {}),
+              commandRequests: commandsAttached,
+              deviceTools: deviceAttached,
+              scheduleTools:
+                lockdown === undefined &&
+                roomAttached &&
+                roomToolsRequested &&
+                input.scheduleTools === true,
+              guide: lockdown === undefined && roomAttached,
+              ...(roomGrant.guideOnly ? { roomGuideOnly: true } : {}),
+              ...(descriptor.compactDeferredMcpTools === true && lockdown === undefined
+                ? { compactDeferredTools: true }
+                : {}),
+              managedWorktree: runsInManagedWorktree,
+              ...(sessionProjectInstructions !== undefined
+                ? { projectInstructions: sessionProjectInstructions }
+                : {}),
+              ...(legacyProjectBriefHash !== undefined ? { legacyProjectBriefHash } : {}),
+            });
+            const meta = systemPromptAppend.buildSessionMeta(initializeResult, appendText);
+            return {
+              ...(meta !== undefined ? { meta } : {}),
+              ...(additionalDirectories ? { additionalDirectories } : {}),
+              systemPromptApplied: meta !== undefined,
+            };
+          };
           const acp = adoptedStandby
             ? adoptedStandby.value.acp
             : yield* makeAcpProviderRuntime(runtimeDescriptor, {
@@ -2400,106 +2667,12 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                             : {}),
                         }
                       : {}),
-                ...(lockdown === undefined
-                  ? {
-                      onInitialized: (initializeResult) => {
-                        supportsStandardFork =
-                          initializeResult.agentCapabilities?.sessionCapabilities?.fork !==
-                            undefined &&
-                          initializeResult.agentCapabilities?.sessionCapabilities?.fork !== null;
-                      },
-                    }
-                  : {}),
+                ...(onInitialized !== undefined ? { onInitialized } : {}),
                 clientInfo: THREADLINES_ACP_CLIENT_INFO,
                 mcpServers: sessionMcpServers,
                 ...(preloadedMcpServerNames.size > 0 ? { preloadedMcpServerNames } : {}),
-                resolveSessionSetup: ({
-                  initializeResult,
-                  attachedMcpServerNames,
-                  supportsAdditionalDirectories,
-                }) => {
-                  const browserAttached =
-                    lockdown === undefined &&
-                    credential !== undefined &&
-                    attachedMcpServerNames.has(BROWSER_MCP_SERVER_NAME);
-                  const pagesAttached =
-                    lockdown === undefined &&
-                    credential !== undefined &&
-                    attachedMcpServerNames.has(PAGES_MCP_SERVER_NAME);
-                  const commandsAttached =
-                    lockdown === undefined &&
-                    credential !== undefined &&
-                    attachedMcpServerNames.has(COMMANDS_MCP_SERVER_NAME);
-                  const deviceAttached =
-                    lockdown === undefined &&
-                    credential !== undefined &&
-                    attachedMcpServerNames.has(DEVICE_MCP_SERVER_NAME);
-                  const roomAttached =
-                    credential !== undefined && attachedMcpServerNames.has(ROOM_MCP_SERVER_NAME);
-                  const additionalDirectories =
-                    supportsAdditionalDirectories &&
-                    pagesAttached &&
-                    pageAssets !== undefined &&
-                    sessionPageAssetsDir !== undefined &&
-                    pageAssets !== cwd &&
-                    pageAssets !== realCwd &&
-                    sessionPageAssetsDir !== sessionCwd
-                      ? [sessionPageAssetsDir]
-                      : undefined;
-                  const systemPromptAppend = descriptor.systemPromptAppend;
-                  if (systemPromptAppend === undefined) {
-                    return {
-                      ...(additionalDirectories ? { additionalDirectories } : {}),
-                      systemPromptApplied: false,
-                    };
-                  }
-                  const sessionProjectInstructions =
-                    lockdown !== undefined
-                      ? undefined
-                      : roomAttached
-                        ? input.projectInstructions
-                        : withoutProjectNoteWriteInstruction(input.projectInstructions);
-                  const legacyProjectBriefHash =
-                    resumeSessionId !== undefined && !isFork
-                      ? resumed?.projectBriefHash
-                      : undefined;
-                  const appendText = buildAcpSystemPromptAppend({
-                    lockdown: lockdown !== undefined,
-                    ...(systemPromptAppend.previewPanelProvider !== undefined
-                      ? { previewPanelProvider: systemPromptAppend.previewPanelProvider }
-                      : {}),
-                    ...(systemPromptAppend.mcpToolPrefix !== undefined
-                      ? { mcpToolPrefix: systemPromptAppend.mcpToolPrefix }
-                      : {}),
-                    browserAttached,
-                    ...(pagesAttached && sessionPageAssetsDir !== undefined
-                      ? { pageAssetsDir: sessionPageAssetsDir }
-                      : {}),
-                    commandRequests: commandsAttached,
-                    deviceTools: deviceAttached,
-                    scheduleTools:
-                      lockdown === undefined &&
-                      roomAttached &&
-                      roomToolsRequested &&
-                      input.scheduleTools === true,
-                    guide: lockdown === undefined && roomAttached,
-                    ...(roomGrant.guideOnly ? { roomGuideOnly: true } : {}),
-                    ...(descriptor.compactDeferredMcpTools === true && lockdown === undefined
-                      ? { compactDeferredTools: true }
-                      : {}),
-                    managedWorktree: runsInManagedWorktree,
-                    ...(sessionProjectInstructions !== undefined
-                      ? { projectInstructions: sessionProjectInstructions }
-                      : {}),
-                    ...(legacyProjectBriefHash !== undefined ? { legacyProjectBriefHash } : {}),
-                  });
-                  const meta = systemPromptAppend.buildSessionMeta(initializeResult, appendText);
-                  return {
-                    ...(meta !== undefined ? { meta } : {}),
-                    ...(additionalDirectories ? { additionalDirectories } : {}),
-                    systemPromptApplied: meta !== undefined,
-                  };
-                },
+                ...(mcpElicitationBridge !== undefined ? { mcpElicitationBridge } : {}),
+                resolveSessionSetup,
                 runtimeMode: input.runtimeMode,
                 ...(descriptor.agentTurns || descriptor.turnMachine
                   ? { liveOutsidePrompt: true }
@@ -2521,7 +2694,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                     }),
                 ),
               );
-          if (!adoptedStandby && acp.process !== undefined) {
+          if (!adoptedThreadStandby && acp.process !== undefined) {
             yield* processes.track(input.threadId, acp.process);
           }
 
@@ -2582,12 +2755,18 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               const requestId = ApprovalRequestId.make(crypto.randomUUID());
               const runtimeRequestId = RuntimeRequestId.make(requestId);
               const answers = yield* Deferred.make<ProviderUserInputAnswers>();
+              let shownEmitted = false;
+              let shownTurnId: TurnId | undefined;
+              let interrupted = false;
               pendingUserInputs.set(requestId, {
                 answers,
                 ...(request.elicitation ? { elicitation: request.elicitation } : {}),
               });
               const shown = yield* showRequest((turnId) =>
                 Effect.gen(function* () {
+                  if (interrupted) return;
+                  shownEmitted = true;
+                  shownTurnId = turnId;
                   yield* offerRuntimeEvent({
                     type: "user-input.requested",
                     ...(yield* makeEventStamp()),
@@ -2612,6 +2791,22 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                 }),
               );
               const resolved = yield* Deferred.await(answers).pipe(
+                Effect.onInterrupt(() => {
+                  interrupted = true;
+                  return shownEmitted
+                    ? Effect.gen(function* () {
+                        yield* offerRuntimeEvent({
+                          type: "user-input.resolved",
+                          ...(yield* makeEventStamp()),
+                          provider: PROVIDER,
+                          threadId: input.threadId,
+                          turnId: shownTurnId,
+                          requestId: runtimeRequestId,
+                          payload: { answers: {} },
+                        });
+                      })
+                    : Effect.void;
+                }),
                 Effect.ensuring(
                   Effect.suspend(() => {
                     pendingUserInputs.delete(requestId);
@@ -2631,6 +2826,51 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               });
               return resolved;
             });
+
+          if (credential !== undefined && lockdown === undefined) {
+            yield* mcpElicitationBroker.register(
+              input.threadId,
+              credential.generation,
+              (brokerRequest) =>
+                Effect.gen(function* () {
+                  yield* logNative(input.threadId, "mcp/elicitation/create", brokerRequest);
+                  const elicitation = mcpElicitationPrompt({
+                    serverName: brokerRequest.serverName,
+                    message: brokerRequest.message,
+                    ...(brokerRequest.mode !== undefined ? { mode: brokerRequest.mode } : {}),
+                    ...(brokerRequest.url !== undefined ? { url: brokerRequest.url } : {}),
+                    ...(brokerRequest.requestedSchema !== undefined
+                      ? { requestedSchema: brokerRequest.requestedSchema }
+                      : {}),
+                  });
+                  if (!elicitation) {
+                    return { action: "decline" as const };
+                  }
+                  const answers = yield* requestUserInput({
+                    method: "elicitation/create",
+                    payload: brokerRequest,
+                    questions: [],
+                    elicitation,
+                  });
+                  const response = yield* Effect.try(() =>
+                    mcpElicitationResponse(elicitation, answers),
+                  ).pipe(
+                    Effect.orElseSucceed(() => ({ action: "cancel" as const, content: null })),
+                  );
+                  if (response.action !== "accept") {
+                    return { action: response.action };
+                  }
+                  return {
+                    action: "accept" as const,
+                    ...(response.content !== null ? { content: response.content } : {}),
+                  };
+                }),
+            );
+            yield* Scope.addFinalizer(
+              sessionScope,
+              mcpElicitationBroker.unregister(input.threadId, credential.generation),
+            );
+          }
 
           const extensionContext: AcpExtensionContext = {
             threadId: input.threadId,
@@ -2935,6 +3175,11 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               yield* descriptor.extensions.register(extensionContext);
             }
             yield* acp.handleRequestPermission((params) => {
+              // Capture speculative-start status synchronously when the request
+              // arrives so a concurrent Send cannot retroactively auto-approve
+              // an unsolicited request received before the first prompt.
+              const receivedBeforeFirstTurn =
+                ctx !== undefined ? ctx.awaitingFirstTurn : input.speculativeEarlyStart === true;
               const permissionToolCallId = params.toolCall.toolCallId;
               pendingPermissionToolCalls.set(
                 permissionToolCallId,
@@ -2986,6 +3231,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                     // Only this session's own plan: a request from another
                     // session (a subagent's) never writes it unasked.
                     ownSession ? ctx.acpSessionId : undefined,
+                    "approval",
                   ) === true;
                 if (planFileWrite && permissionRequest.toolCall) {
                   const planMarkdown = descriptor.planMode?.planMarkdown(
@@ -3030,11 +3276,14 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                 // Full access answers each request once: an "always" option
                 // would leave a standing rule behind in the agent's own store.
                 // A request with no "once" to give goes to the user instead.
+                // Any request received while a speculative early session was
+                // waiting for the first dispatched prompt is never auto-approved.
                 if (
-                  input.runtimeMode === "full-access" ||
-                  planFileWrite ||
-                  preapprovedThreadlinesMcpCall ||
-                  sessionGranted
+                  !receivedBeforeFirstTurn &&
+                  (input.runtimeMode === "full-access" ||
+                    planFileWrite ||
+                    preapprovedThreadlinesMcpCall ||
+                    sessionGranted)
                 ) {
                   const once = acpPermissionOptionId("accept", offered);
                   if (once !== undefined) return selected(once);
@@ -3219,7 +3468,30 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                 ),
               );
             });
-            const startedSession = yield* acp.start();
+            const startedSession =
+              adoptedStandby?.value.pooled === true
+                ? yield* acp.start({
+                    cwd: sessionCwd,
+                    mcpServers: sessionMcpServers,
+                    resolveSessionSetup,
+                    ...(standardForkSession !== undefined
+                      ? { standardForkSession }
+                      : forkSession !== undefined
+                        ? { forkSession }
+                        : resumeSessionId !== undefined
+                          ? {
+                              resumeSessionId,
+                              ...(input.resumePolicy !== undefined
+                                ? { resumePolicy: input.resumePolicy }
+                                : {}),
+                            }
+                          : {}),
+                    ...(onInitialized !== undefined ? { onInitialized } : {}),
+                    ...acpNativeLoggers,
+                    reportRevisedToolCalls: (toolCallId) =>
+                      openApprovals.has(toolCallId) || pendingPermissionToolCalls.has(toolCallId),
+                  })
+                : yield* acp.start();
             // Up, but not trusted yet: the descriptor checks the agent really
             // came up locked down before anything is sent to it.
             if (side !== undefined) yield* side.verifyStarted;
@@ -3241,14 +3513,32 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             );
           }
 
-          yield* applyRequestedSessionConfiguration({
-            runtime: acp,
-            threadId: input.threadId,
-            runtimeMode: input.runtimeMode,
-            interactionMode: input.interactionMode,
-            lockedDown: lockdown !== undefined,
-            modelSelection: boundModelSelection,
-          });
+          // Capture the session's pre-reasoning options: start with the initial
+          // setup options, and if `setModel` switches to another model on this
+          // session, take the post-switch options right before any reasoning
+          // level write so catalog caching sees the selected model's fresh
+          // options without recording this thread's chosen reasoning level.
+          const initialSessionConfigOptions = yield* acp.getConfigOptions;
+          let catalogConfigOptions = initialSessionConfigOptions;
+          const initialModelValue = selectConfigOptionCurrentValue(
+            findModelConfigOption(initialSessionConfigOptions),
+          );
+
+          const deferEarlyStartConfig =
+            input.speculativeEarlyStart === true && descriptor.deferEarlyStartConfig === true;
+          if (!deferEarlyStartConfig) {
+            yield* applyRequestedSessionConfiguration({
+              runtime: acp,
+              threadId: input.threadId,
+              runtimeMode: input.runtimeMode,
+              interactionMode: input.interactionMode,
+              lockedDown: lockdown !== undefined,
+              modelSelection: boundModelSelection,
+              onModelOptionsReady: (refreshed) => {
+                catalogConfigOptions = refreshed;
+              },
+            });
+          }
 
           const resumeFailure =
             started.resumeFailure ??
@@ -3385,6 +3675,10 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             preapprovedMcpServers,
             sessionApprovalGrants: new Set(),
             activeInteractionMode: undefined,
+            awaitingFirstTurn: input.speculativeEarlyStart === true,
+            deferredStartModelOptions: deferEarlyStartConfig
+              ? boundModelSelection?.options
+              : undefined,
             lastDefaultTurnModeId: initialDefaultTurnModeId,
             promptCapabilities: started.initializeResult.agentCapabilities?.promptCapabilities,
             subagentRoster:
@@ -3656,14 +3950,25 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                     yield* closeReasoning(ctx);
                     yield* logNative(ctx.threadId, "session/update", event.rawPayload);
                     // The plan card stands for the agent's plan-file writes.
-                    if (descriptor.planMode?.isPlanFile(event.toolCall, ctx.acpSessionId)) {
-                      const planMarkdown = descriptor.planMode.planMarkdown(event.toolCall);
+                    const isPlanWrite =
+                      descriptor.planMode?.isPlanFile(
+                        event.toolCall,
+                        ctx.acpSessionId,
+                        "display",
+                      ) === true;
+                    if (isPlanWrite) {
+                      const planMarkdown = descriptor.planMode?.planMarkdown(event.toolCall);
                       if (planMarkdown !== undefined) ctx.planMarkdown = planMarkdown;
-                      return;
+                      // An initial update without a diff may already have opened a tool item.
+                      // Let its completion close the same item in the timeline.
+                      if (!ctx.toolCallTurns.has(event.toolCall.toolCallId)) return;
                     }
-                    const changes = descriptor.diffEvidence
-                      ? acpDiffFileChanges(event.toolCall, ctx.cwdRoots, path)
-                      : [];
+                    // The plan is never one of the thread's changed files, even
+                    // when the agent's profile sits inside the workspace.
+                    const changes =
+                      descriptor.diffEvidence && !isPlanWrite
+                        ? acpDiffFileChanges(event.toolCall, ctx.cwdRoots, path)
+                        : [];
                     const toolCallId = event.toolCall.toolCallId;
                     const turnId = yield* turnForOutput(ctx, toolCallId);
                     if (ctx.machine !== undefined) yield* trackMachineWork(ctx, event.toolCall);
@@ -3804,11 +4109,19 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           }
           if (descriptor.onSessionConfigOptions) {
             const onSessionConfigOptions = descriptor.onSessionConfigOptions;
-            const configOptions = yield* acp.getConfigOptions;
-            yield* onSessionConfigOptions(effectiveSettings, configOptions).pipe(
-              Effect.ignore,
-              Effect.forkIn(sessionScope),
+            const reopenedExistingSession =
+              (resumeSessionId !== undefined || isFork) && resumeFailure === undefined;
+            const catalogModelValue = selectConfigOptionCurrentValue(
+              findModelConfigOption(catalogConfigOptions),
             );
+            const switchedModel =
+              initialModelValue !== undefined &&
+              catalogModelValue !== undefined &&
+              catalogModelValue !== initialModelValue;
+            yield* onSessionConfigOptions(effectiveSettings, catalogConfigOptions, {
+              preserveDefaults: reopenedExistingSession,
+              preserveDefaultModel: reopenedExistingSession || switchedModel,
+            }).pipe(Effect.ignore, Effect.forkIn(sessionScope));
           }
 
           return session;
@@ -4224,6 +4537,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                       ),
                     );
             if (ctx.stopped) return;
+            ctx.awaitingFirstTurn = false;
             const promptMeta = descriptor.promptMeta?.(sent.turnId);
             yield* ctx.acp.promptInOrder(
               prompt,
@@ -4944,8 +5258,12 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
         const turnModelSelection =
           input.modelSelection?.instanceId === boundInstanceId ? input.modelSelection : undefined;
         const model = turnModelSelection?.model ?? ctx.session.model;
+        const effectiveModelOptions =
+          turnModelSelection !== undefined
+            ? turnModelSelection.options
+            : ctx.deferredStartModelOptions;
         const resolvedModel = resolveModelId(model, {
-          selections: turnModelSelection?.options,
+          selections: effectiveModelOptions,
           configOptions: yield* ctx.acp.getConfigOptions,
         });
 
@@ -5023,8 +5341,9 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             interactionMode: input.interactionMode,
             lockedDown,
             modelSelection:
-              model === undefined ? undefined : { model, options: turnModelSelection?.options },
+              model === undefined ? undefined : { model, options: effectiveModelOptions },
           });
+          ctx.deferredStartModelOptions = undefined;
           const turnModeId = lockedDown
             ? undefined
             : descriptor.sessionModeForTurn?.(input.interactionMode);
@@ -5196,6 +5515,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
         });
 
         const runPrompt = Effect.gen(function* () {
+          ctx.awaitingFirstTurn = false;
           const promptMeta = descriptor.promptMeta?.(turnId);
           const exit = yield* Effect.exit(
             ctx.acp.prompt({
@@ -5593,6 +5913,13 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
       withThreadLock(
         threadId,
         standbyRuntimes.discard(threadId).pipe(
+          Effect.andThen(
+            Effect.suspend(() => {
+              if (poolWarmedByThreadId !== threadId) return Effect.void;
+              poolWarmedByThreadId = undefined;
+              return standbyRuntimes.discardAllPools;
+            }),
+          ),
           Effect.andThen(requireSession(threadId)),
           Effect.flatMap((ctx) => stopSessionInternal(ctx)),
         ),
@@ -6015,29 +6342,82 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
     );
 
     /**
-     * Thread-scoped, launch-fingerprint-keyed standby warm-up for ACP drivers
-     * that opt in (`descriptor.standbyWarmUp === true`): spawns the child
-     * process and finishes `initialize` (+ `authenticate`) BEFORE `session/new`
-     * so no provider conversation is created on disk if the draft is abandoned.
+     * Standby warm-up for ACP drivers that opt in (`descriptor.standbyWarmUp`):
+     * spawns the child process and finishes `initialize` (+ `authenticate`)
+     * BEFORE `session/new` so no provider conversation is created on disk if
+     * the draft is abandoned. Descriptors with `standbyPoolScope: "process"` or
+     * `"cwd"` pool one clean, credential-free process that any matching thread
+     * (fresh, resumed, or forked) can adopt.
      */
     const warmUpStandby: NonNullable<AcpAdapterShape["warmUpStandby"]> = (input) =>
       Effect.gen(function* () {
         if (descriptor.standbyWarmUp !== true) return;
-        if (
-          input.lockdown !== undefined ||
-          input.resumeCursor !== undefined ||
-          input.forkFrom !== undefined ||
-          !input.cwd?.trim()
-        ) {
-          return;
-        }
-        if (sessions.has(input.threadId)) return;
-        const cwd = path.resolve(input.cwd.trim());
-        const realCwd = yield* fileSystem.realPath(cwd).pipe(Effect.orElseSucceed(() => cwd));
+        if (options?.launchGate?.busy) return;
+        if (input.lockdown !== undefined) return;
+        if (input.poolOnly !== true && sessions.has(input.threadId)) return;
+        const rawCwd = input.cwd?.trim();
+        const cwd = rawCwd ? path.resolve(rawCwd) : undefined;
+        const realCwd =
+          cwd !== undefined
+            ? yield* fileSystem.realPath(cwd).pipe(Effect.orElseSucceed(() => cwd))
+            : undefined;
         const startedExtensionsGeneration = extensionsGeneration;
         const effectiveSettings = options?.resolveSettings
           ? yield* options.resolveSettings
           : settings;
+        const poolInfo = resolveStandbyPoolInfo({
+          effectiveSettings,
+          runtimeMode: input.runtimeMode,
+          cwd,
+          realCwd,
+          extensionsGeneration: startedExtensionsGeneration,
+        });
+        if (poolInfo !== undefined) {
+          poolWarmedByThreadId = input.poolOnly === true ? undefined : input.threadId;
+          yield* standbyRuntimes.warmUpPool(poolInfo.poolKey, (standbyScope) =>
+            Effect.gen(function* () {
+              if (options?.launchGate !== undefined) {
+                yield* holdLaunchGate(
+                  options.launchGate,
+                  () =>
+                    new ProviderAdapterProcessError({
+                      provider: PROVIDER,
+                      threadId: input.threadId,
+                      detail: `${descriptor.presentation.displayName} is busy updating its sign-in or workspace.`,
+                    }),
+                ).pipe(Effect.provideService(Scope.Scope, standbyScope));
+              }
+              const acp = yield* makeAcpProviderRuntime(descriptor, {
+                settings: effectiveSettings,
+                ...(options?.environment ? { environment: options.environment } : {}),
+                childProcessSpawner,
+                cwd: poolInfo.spawnCwd,
+                lazyAuthenticate: false,
+                clientInfo: THREADLINES_ACP_CLIENT_INFO,
+                runtimeMode: input.runtimeMode,
+                ...(descriptor.agentTurns || descriptor.turnMachine
+                  ? { liveOutsidePrompt: true }
+                  : {}),
+                ...(descriptor.turnMachine ? { trackSilentToolCalls: true } : {}),
+                ...(nativeEventLogger
+                  ? { protocolLogging: { logIncoming: true, logOutgoing: true } }
+                  : {}),
+              }).pipe(Effect.provideService(Scope.Scope, standbyScope));
+              yield* acp.initializeOnly();
+              return { pooled: true as const, acp };
+            }),
+          );
+          return;
+        }
+        if (
+          input.poolOnly === true ||
+          input.resumeCursor !== undefined ||
+          input.forkFrom !== undefined ||
+          cwd === undefined ||
+          realCwd === undefined
+        ) {
+          return;
+        }
         const reachesHost = descriptor.reachesHostLoopback?.(process.platform) !== false;
         const roomToolsRequested = input.roomTools === true;
         const roomGrant = roomEndpointGrant(input, undefined);
@@ -6101,6 +6481,17 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
         });
         yield* standbyRuntimes.warmUp(input.threadId, fingerprint, (standbyScope) =>
           Effect.gen(function* () {
+            if (options?.launchGate !== undefined) {
+              yield* holdLaunchGate(
+                options.launchGate,
+                () =>
+                  new ProviderAdapterProcessError({
+                    provider: PROVIDER,
+                    threadId: input.threadId,
+                    detail: `${descriptor.presentation.displayName} is busy updating its sign-in or workspace.`,
+                  }),
+              ).pipe(Effect.provideService(Scope.Scope, standbyScope));
+            }
             const credential = reachesHost
               ? yield* mcpSessionRegistry.credentialFor({
                   sessionKey: input.threadId,
@@ -6125,6 +6516,13 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             const authorization = [
               { name: "Authorization", value: `Bearer ${credential?.token ?? ""}` },
             ];
+            const mcpElicitationBridge =
+              credential !== undefined
+                ? {
+                    url: mcpElicitationEndpointUrl(serverConfig.port),
+                    authorization: `Bearer ${credential.token}`,
+                  }
+                : undefined;
             const mcpServers: Array<EffectAcpSchema.McpServer> =
               credential === undefined
                 ? []
@@ -6176,9 +6574,15 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                         ]
                       : []),
                   ];
+            const bridgedPreloadedUserMcpServers =
+              mcpElicitationBridge !== undefined
+                ? preloadedUserMcpServers.map((server) =>
+                    attachElicitationBridgeToStdioServer(server, mcpElicitationBridge),
+                  )
+                : preloadedUserMcpServers;
             const sessionMcpServers: ReadonlyArray<EffectAcpSchema.McpServer> =
-              preloadedUserMcpServers.length > 0
-                ? [...mcpServers, ...preloadedUserMcpServers]
+              bridgedPreloadedUserMcpServers.length > 0
+                ? [...mcpServers, ...bridgedPreloadedUserMcpServers]
                 : mcpServers;
             const revisedCheckRef = { current: (_toolCallId: string) => false };
             const pageAssetsRef = { current: undefined as string | undefined };
@@ -6187,6 +6591,9 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               ...(options?.environment ? { environment: options.environment } : {}),
               childProcessSpawner,
               cwd,
+              // Standby runs in the background while typing, so authenticate
+              // eagerly to warm auth/TLS state before `session/new` runs on Send.
+              lazyAuthenticate: false,
               onInitialized: (initializeResult) => {
                 supportsStandardFork =
                   initializeResult.agentCapabilities?.sessionCapabilities?.fork !== undefined &&
@@ -6195,6 +6602,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               clientInfo: THREADLINES_ACP_CLIENT_INFO,
               mcpServers: sessionMcpServers,
               ...(preloadedMcpServerNames.size > 0 ? { preloadedMcpServerNames } : {}),
+              ...(mcpElicitationBridge !== undefined ? { mcpElicitationBridge } : {}),
               resolveSessionSetup: ({
                 initializeResult,
                 attachedMcpServerNames,
@@ -6281,8 +6689,50 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               yield* processes.track(input.threadId, acp.process);
             }
             yield* acp.initializeOnly();
-            return { acp, credential, revisedCheckRef, pageAssetsRef };
+            return { pooled: false as const, acp, credential, revisedCheckRef, pageAssetsRef };
           }),
+        );
+      }).pipe(Effect.ignoreCause({ log: false }));
+
+    const discardStandby: NonNullable<AcpAdapterShape["discardStandby"]> = (key, options) =>
+      key === "pool"
+        ? Effect.sync(() => {
+            poolWarmedByThreadId = undefined;
+          }).pipe(
+            Effect.andThen(
+              options?.awaitInterrupt === true
+                ? standbyRuntimes.discardAllPoolsAwaiting
+                : standbyRuntimes.discardAllPools,
+            ),
+          )
+        : standbyRuntimes.discard(key, options);
+
+    const releaseCwdCache: NonNullable<AcpAdapterShape["releaseCwdCache"]> = (cwd) =>
+      Effect.gen(function* () {
+        const trimmed = cwd.trim();
+        if (!trimmed) return;
+        const resolved = path.resolve(trimmed);
+        const real = yield* fileSystem
+          .realPath(resolved)
+          .pipe(Effect.orElseSucceed(() => resolved));
+        const targets = new Set(
+          [trimmed, resolved, real].map((value) =>
+            process.platform === "win32" ? value.toLowerCase() : value,
+          ),
+        );
+        yield* standbyRuntimes.discardPoolsMatching(
+          (poolKey) => {
+            try {
+              const parsed = JSON.parse(poolKey) as { readonly cwd?: unknown };
+              if (typeof parsed.cwd !== "string" || parsed.cwd.length === 0) return false;
+              const candidate =
+                process.platform === "win32" ? parsed.cwd.toLowerCase() : parsed.cwd;
+              return targets.has(candidate);
+            } catch {
+              return false;
+            }
+          },
+          { awaitInterrupt: true },
         );
       }).pipe(Effect.ignoreCause({ log: false }));
 
@@ -6315,7 +6765,16 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           : {}),
       },
       startSession,
-      ...(descriptor.standbyWarmUp === true ? { warmUpStandby } : {}),
+      ...(descriptor.standbyWarmUp === true
+        ? {
+            warmUpStandby,
+            discardStandby,
+            releaseCwdCache,
+            ...(configuredStandbyPoolScope !== undefined
+              ? { standbyPoolScope: configuredStandbyPoolScope }
+              : {}),
+          }
+        : {}),
       defersContextAttachments: true,
       sendTurn,
       ...(steerTurn ? { steerTurn } : {}),

@@ -1,0 +1,1802 @@
+/**
+ * CursorSdkAdapter — native `ProviderAdapterShape` backed by `@cursor/sdk`
+ * running inside the instance's shared long-lived managed Node worker.
+ *
+ * Highlights:
+ * - Zero CLI binary dependency: all turns, resumes, steers, compactions, and
+ *   rollbacks run through the instance's warm `CursorSdkWorkerClient`.
+ * - Strict cursor versioning: legacy `cursor-agent acp` resume cursors are
+ *   never passed to `Agent.resume`; they fail under `resumePolicy: "required"`
+ *   or fall back with `resumeFailed: true` so `ProviderService` marks
+ *   `historyOwed` and carries the conversation recap forward automatically.
+ * - Workspace executor pre-warming: `warmUpStandby` pre-warms the shared
+ *   workspace executor (`prewarmLocalWorkspace`) with stable `hostMcpBridgeUrls`
+ *   while per-session Bearer MCP credentials ride on `SendOptions.mcpServers`,
+ *   yielding sub-millisecond executor hits for every new thread in a warmed repo.
+ *
+ * @module provider/Layers/CursorSdkAdapter
+ */
+// @effect-diagnostics nodeBuiltinImport:off - reads image attachments as base64 for SDK prompt blocks
+import * as NodeFS from "node:fs/promises";
+import * as NodePath from "node:path";
+
+import {
+  type ChatAttachment,
+  type CursorSettings,
+  EventId,
+  ProviderDriverKind,
+  type ProviderFailureCategory,
+  type ProviderInstanceId,
+  type ProviderRuntimeEvent,
+  type ProviderSession,
+  RuntimeItemId,
+  type RuntimeMode,
+  RuntimeTaskId,
+  type ThreadId,
+  TurnId,
+} from "@threadlines/contracts";
+import {
+  MANAGED_WORKTREE_INSTRUCTION,
+  renderThreadContextSeed,
+  withContextSeedPreamble,
+} from "@threadlines/shared/contextSeed";
+import { parseSessionKey } from "@threadlines/shared/threadParticipants";
+import { randomUUIDv4 } from "@threadlines/shared/uuid";
+import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as FileSystem from "effect/FileSystem";
+import * as PubSub from "effect/PubSub";
+import * as Scope from "effect/Scope";
+import * as Semaphore from "effect/Semaphore";
+import * as Stream from "effect/Stream";
+
+import { resolveAttachmentPath } from "../../attachmentStore.ts";
+import { ServerConfig } from "../../config.ts";
+import {
+  BROWSER_MCP_SERVER_NAME,
+  mcpCommandsEndpointUrl,
+  mcpDeviceEndpointUrl,
+  mcpEndpointUrl,
+  mcpPagesEndpointUrl,
+  mcpRoomEndpointUrl,
+} from "../../mcp/McpHttpServer.ts";
+import {
+  buildCommandRequestInstructions,
+  COMMANDS_MCP_SERVER_NAME,
+} from "../../mcp/commandTools.ts";
+import { DEVICE_MCP_SERVER_NAME } from "../../mcp/deviceTools.ts";
+import { buildGuideInstructions } from "../../mcp/guideTools.ts";
+import { mcpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
+import { buildAgentPageInstructions, PAGES_MCP_SERVER_NAME } from "../../mcp/pageTools.ts";
+import { ROOM_MCP_SERVER_NAME, roomEndpointGrant } from "../../mcp/roomToolAccess.ts";
+import { buildScheduleInstructions } from "../../mcp/scheduleTools.ts";
+import { ensurePageAssetsDir } from "../../pages/PageStore.ts";
+import { isLinkedWorktreeCheckout } from "../../vcs/CheckoutPresence.ts";
+import { buildDeviceInstructions } from "../deviceInstructions.ts";
+import {
+  type ProviderAdapterError,
+  ProviderAdapterRequestError,
+  ProviderAdapterSessionNotFoundError,
+  ProviderAdapterValidationError,
+  steerRejectedError,
+} from "../Errors.ts";
+import { buildFileAttachmentNote } from "../fileAttachmentPrompt.ts";
+import { FILE_LINK_INSTRUCTIONS } from "../fileLinkInstructions.ts";
+import { buildPreviewPanelInstructions } from "../previewPanelInstructions.ts";
+import { withFailureCategory } from "../providerFailureCategory.ts";
+import type {
+  ProviderAdapterCapabilities,
+  ProviderAdapterShape,
+} from "../Services/ProviderAdapter.ts";
+import {
+  type CursorSdkTurnRunEntry,
+  isLegacyNonSdkResumeCursor,
+  makeCursorSdkResumeCursor,
+  parseCursorSdkResumeCursor,
+} from "../cursorSdk/CursorSdkCursor.ts";
+import { resolveCursorSdkModelSelection } from "../cursorSdk/CursorSdkModels.ts";
+import { cursorSdkInstancePaths } from "../cursorSdk/CursorSdkPaths.ts";
+import type {
+  CursorSdkImageInput,
+  CursorSdkMcpServerConfig,
+  CursorSdkModelListItem,
+  CursorSdkTokenUsage,
+  CursorSdkWireError,
+  CursorSdkWorkerEvent,
+} from "../cursorSdk/CursorSdkProtocol.ts";
+import {
+  buildCursorSdkToolData,
+  type CursorSdkToolIdentity,
+  extractCursorSdkPlanMarkdown,
+  extractCursorSdkTodos,
+  identifyCursorSdkToolCall,
+  isCursorSdkToolCallError,
+} from "../cursorSdk/CursorSdkToolItems.ts";
+import type {
+  CursorSdkWorkerClientShape,
+  CursorSdkWorkerError,
+} from "../cursorSdk/CursorSdkWorkerClient.ts";
+import type { EventNdjsonLogger } from "./EventNdjsonLogger.ts";
+
+const PROVIDER = ProviderDriverKind.make("cursor");
+const START_TIMEOUT = Duration.seconds(60);
+const SEND_TIMEOUT = Duration.seconds(60);
+const CONTROL_TIMEOUT = Duration.seconds(30);
+const PREWARM_TIMEOUT = Duration.seconds(25);
+const MAX_IMAGE_ATTACHMENT_BYTES = 20 * 1024 * 1024;
+
+export interface CursorSdkAdapterOptions {
+  readonly instanceId: ProviderInstanceId;
+  readonly settings: CursorSettings;
+  readonly worker: CursorSdkWorkerClientShape;
+  readonly catalog: () => ReadonlyArray<CursorSdkModelListItem>;
+  readonly nativeEventLogger?: EventNdjsonLogger | undefined;
+}
+
+interface ToolTracker {
+  readonly itemId: RuntimeItemId;
+  readonly callId: string;
+  readonly identity: CursorSdkToolIdentity;
+  streamedOutput: string;
+  taskId?: RuntimeTaskId;
+  completed: boolean;
+}
+
+interface ActiveRunState {
+  readonly turnId: TurnId;
+  readonly runId: string;
+  readonly modelSlug: string;
+  readonly isPlanMode: boolean;
+  readonly isCompaction: boolean;
+  readonly done: Deferred.Deferred<void>;
+  assistantItemId: RuntimeItemId | undefined;
+  reasoningItemId: RuntimeItemId | undefined;
+  assistantText: string;
+  reasoningText: string;
+  stopRequested: boolean;
+  readonly tools: Map<string, ToolTracker>;
+}
+
+interface SessionState {
+  readonly threadId: ThreadId;
+  readonly scope: Scope.Closeable;
+  readonly lifecycle: Semaphore.Semaphore;
+  readonly directory: string;
+  readonly runtimeMode: RuntimeMode;
+  readonly autoReview: boolean;
+  readonly sandboxEnabled: boolean;
+  readonly mcpToken: string;
+  readonly roomEndpoint: boolean;
+  readonly agentPageAssetsDir: string | undefined;
+  readonly commandRequests: boolean;
+  readonly deviceTools: boolean;
+  readonly instructionsPrefix: string;
+  readonly hostMcpBridgeUrls: ReadonlyArray<string>;
+  agentId: string;
+  planMode: boolean;
+  session: ProviderSession;
+  turns: Array<CursorSdkTurnRunEntry>;
+  readonly initialContextSeed: string | undefined;
+  pendingContextSeed: string | undefined;
+  instructionsDelivered: boolean;
+  hasCompletedAnySend: boolean;
+  activeRun: ActiveRunState | undefined;
+  readonly pendingRunEvents: Array<
+    Extract<
+      CursorSdkWorkerEvent,
+      { readonly type: "run.delta" | "run.sdk_message" | "run.completed" }
+    >
+  >;
+  stopped: boolean;
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+function runtimeModeToSdkFlags(mode: RuntimeMode): {
+  readonly autoReview: boolean;
+  readonly sandboxEnabled: boolean;
+} {
+  if (mode === "full-access") {
+    return { autoReview: false, sandboxEnabled: false };
+  }
+  return {
+    autoReview: true,
+    sandboxEnabled: process.platform !== "win32",
+  };
+}
+
+function classifyWireErrorCategory(
+  error: CursorSdkWireError | undefined,
+): ProviderFailureCategory | undefined {
+  if (!error) return undefined;
+  const name = error.name.toLowerCase();
+  const code = error.code?.toLowerCase() ?? "";
+  if (name.includes("authentication") || error.status === 401) return "auth";
+  if (name.includes("ratelimit") || error.status === 429) return "rate_limit";
+  if (name.includes("runlimitreached") || code === "run_limit_reached") return "execution_limit";
+  if (name.includes("network") || error.status === 503 || error.status === 504) return "network";
+  if (name.includes("configuration") || error.status === 400 || error.status === 404) {
+    return "validation";
+  }
+  if (error.status !== undefined && error.status >= 500) return "server_error";
+  return undefined;
+}
+
+function toAdapterRequestError(method: string) {
+  return (error: CursorSdkWorkerError): ProviderAdapterRequestError =>
+    new ProviderAdapterRequestError({
+      provider: PROVIDER,
+      method,
+      detail: error.message,
+      ...(error.code !== undefined ? { code: error.code } : {}),
+      cause: error,
+    });
+}
+
+function parseTokenUsageRecord(raw: unknown): CursorSdkTokenUsage | undefined {
+  if (!isRecord(raw)) return undefined;
+  const inputTokens = typeof raw.inputTokens === "number" ? raw.inputTokens : undefined;
+  const outputTokens = typeof raw.outputTokens === "number" ? raw.outputTokens : undefined;
+  const cacheReadTokens = typeof raw.cacheReadTokens === "number" ? raw.cacheReadTokens : 0;
+  const cacheWriteTokens = typeof raw.cacheWriteTokens === "number" ? raw.cacheWriteTokens : 0;
+  if (inputTokens === undefined || outputTokens === undefined) return undefined;
+  const totalTokens =
+    typeof raw.totalTokens === "number" ? raw.totalTokens : inputTokens + outputTokens;
+  const reasoningTokens = typeof raw.reasoningTokens === "number" ? raw.reasoningTokens : undefined;
+  return {
+    inputTokens,
+    outputTokens,
+    cacheReadTokens,
+    cacheWriteTokens,
+    totalTokens,
+    ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
+  };
+}
+
+export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* (
+  options: CursorSdkAdapterOptions,
+): Effect.fn.Return<
+  ProviderAdapterShape<ProviderAdapterError>,
+  never,
+  ServerConfig | FileSystem.FileSystem | Scope.Scope
+> {
+  const serverConfig = yield* ServerConfig;
+  const fileSystem = yield* FileSystem.FileSystem;
+  const parentScope = yield* Scope.Scope;
+  const runtimeEventPubSub = yield* Effect.acquireRelease(
+    PubSub.unbounded<ProviderRuntimeEvent>(),
+    PubSub.shutdown,
+  );
+  const sessions = new Map<ThreadId, SessionState>();
+  const instancePaths = cursorSdkInstancePaths(serverConfig.stateDir, String(options.instanceId));
+
+  const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
+
+  const stableHostMcpBridgeUrls = (): ReadonlyArray<string> => [
+    mcpEndpointUrl(serverConfig.port),
+    mcpRoomEndpointUrl(serverConfig.port),
+    mcpPagesEndpointUrl(serverConfig.port),
+    mcpCommandsEndpointUrl(serverConfig.port),
+    mcpDeviceEndpointUrl(serverConfig.port),
+  ];
+
+  const buildSessionMcpServers = (
+    ctx: SessionState,
+  ): Readonly<Record<string, CursorSdkMcpServerConfig>> => {
+    const authHeader = { Authorization: `Bearer ${ctx.mcpToken}` };
+    const servers: Record<string, CursorSdkMcpServerConfig> = {
+      [BROWSER_MCP_SERVER_NAME]: {
+        type: "http",
+        url: mcpEndpointUrl(serverConfig.port),
+        headers: authHeader,
+      },
+    };
+    if (ctx.roomEndpoint) {
+      servers[ROOM_MCP_SERVER_NAME] = {
+        type: "http",
+        url: mcpRoomEndpointUrl(serverConfig.port),
+        headers: authHeader,
+      };
+    }
+    if (ctx.agentPageAssetsDir !== undefined) {
+      servers[PAGES_MCP_SERVER_NAME] = {
+        type: "http",
+        url: mcpPagesEndpointUrl(serverConfig.port),
+        headers: authHeader,
+      };
+    }
+    if (ctx.commandRequests) {
+      servers[COMMANDS_MCP_SERVER_NAME] = {
+        type: "http",
+        url: mcpCommandsEndpointUrl(serverConfig.port),
+        headers: authHeader,
+      };
+    }
+    if (ctx.deviceTools) {
+      servers[DEVICE_MCP_SERVER_NAME] = {
+        type: "http",
+        url: mcpDeviceEndpointUrl(serverConfig.port),
+        headers: authHeader,
+      };
+    }
+    return servers;
+  };
+
+  const emit = (event: ProviderRuntimeEvent) => PubSub.publish(runtimeEventPubSub, event);
+
+  const eventBase = (ctx: SessionState, turnId: TurnId | undefined) =>
+    Effect.gen(function* () {
+      const id = EventId.make(yield* randomUUIDv4);
+      const createdAt = yield* nowIso;
+      return {
+        eventId: id,
+        provider: PROVIDER,
+        threadId: ctx.threadId,
+        createdAt,
+        ...(turnId !== undefined ? { turnId } : {}),
+        providerRefs: {
+          providerThreadId: ctx.agentId,
+        },
+      };
+    });
+
+  const logNativeEvent = (
+    threadId: ThreadId,
+    method: string,
+    payload: unknown,
+    streamFragment: boolean,
+  ) => {
+    const logger = options.nativeEventLogger;
+    if (!logger || (streamFragment && logger.keepsStreamFragments === false)) {
+      return Effect.void;
+    }
+    return Effect.flatMap(nowIso, (observedAt) =>
+      logger.write(
+        {
+          observedAt,
+          event: { provider: PROVIDER, method, payload },
+        },
+        threadId,
+        { streamFragment },
+      ),
+    ).pipe(Effect.ignore);
+  };
+
+  const closeAssistantItems = (ctx: SessionState, run: ActiveRunState, failed: boolean) =>
+    Effect.gen(function* () {
+      const base = yield* eventBase(ctx, run.turnId);
+      if (run.reasoningItemId) {
+        const reasoningItemId = run.reasoningItemId;
+        run.reasoningItemId = undefined;
+        yield* emit({
+          type: "item.completed",
+          ...base,
+          itemId: reasoningItemId,
+          payload: {
+            itemType: "reasoning",
+            status: "completed",
+            title: "Thinking",
+            ...(run.reasoningText.trim() ? { data: { summary: run.reasoningText.trim() } } : {}),
+          },
+        });
+      }
+      if (run.assistantItemId) {
+        const assistantItemId = run.assistantItemId;
+        run.assistantItemId = undefined;
+        const trimmed = run.assistantText.trim();
+        yield* emit({
+          type: "item.completed",
+          ...base,
+          itemId: assistantItemId,
+          payload: {
+            itemType: "assistant_message",
+            status: failed && !trimmed ? "failed" : "completed",
+            ...(trimmed ? { data: { text: run.assistantText } } : {}),
+          },
+        });
+      }
+    });
+
+  const emitTokenUsage = (ctx: SessionState, turnId: TurnId, usage: CursorSdkTokenUsage) =>
+    Effect.gen(function* () {
+      const usedTokens = Math.max(0, Math.round(usage.inputTokens));
+      const totalProcessedTokens = Math.max(
+        usedTokens,
+        Math.round(usage.totalTokens ?? usage.inputTokens + usage.outputTokens),
+      );
+      yield* emit({
+        type: "thread.token-usage.updated",
+        ...(yield* eventBase(ctx, turnId)),
+        payload: {
+          usage: {
+            usedTokens,
+            totalProcessedTokens,
+            inputTokens: Math.max(0, Math.round(usage.inputTokens)),
+            cachedInputTokens: Math.max(0, Math.round(usage.cacheReadTokens)),
+            outputTokens: Math.max(0, Math.round(usage.outputTokens)),
+            ...(usage.reasoningTokens !== undefined
+              ? { reasoningOutputTokens: Math.max(0, Math.round(usage.reasoningTokens)) }
+              : {}),
+            lastUsedTokens: usedTokens,
+            lastInputTokens: Math.max(0, Math.round(usage.inputTokens)),
+            lastCachedInputTokens: Math.max(0, Math.round(usage.cacheReadTokens)),
+            lastOutputTokens: Math.max(0, Math.round(usage.outputTokens)),
+            ...(usage.reasoningTokens !== undefined
+              ? { lastReasoningOutputTokens: Math.max(0, Math.round(usage.reasoningTokens)) }
+              : {}),
+            compactsAutomatically: true,
+          },
+        },
+      });
+    });
+
+  const handleDeltaUpdate = (
+    ctx: SessionState,
+    run: ActiveRunState,
+    update: Readonly<Record<string, unknown>>,
+  ): Effect.Effect<void> =>
+    Effect.gen(function* () {
+      const updateType = typeof update.type === "string" ? update.type : "";
+      const isFragment =
+        updateType === "text-delta" ||
+        updateType === "thinking-delta" ||
+        updateType === "shell-tool-call-delta" ||
+        updateType === "partial-tool-call";
+      yield* logNativeEvent(ctx.threadId, `delta:${updateType}`, update, isFragment);
+
+      switch (updateType) {
+        case "text-delta": {
+          const delta = typeof update.text === "string" ? update.text : "";
+          if (!delta) return;
+          if (!run.assistantItemId) {
+            const itemId = RuntimeItemId.make(yield* randomUUIDv4);
+            run.assistantItemId = itemId;
+            yield* emit({
+              type: "item.started",
+              ...(yield* eventBase(ctx, run.turnId)),
+              itemId,
+              payload: { itemType: "assistant_message", status: "inProgress" },
+            });
+          }
+          run.assistantText += delta;
+          yield* emit({
+            type: "content.delta",
+            ...(yield* eventBase(ctx, run.turnId)),
+            itemId: run.assistantItemId,
+            payload: { streamKind: "assistant_text", delta },
+          });
+          return;
+        }
+
+        case "thinking-delta": {
+          const delta = typeof update.text === "string" ? update.text : "";
+          if (!delta) return;
+          if (!run.reasoningItemId) {
+            const itemId = RuntimeItemId.make(yield* randomUUIDv4);
+            run.reasoningItemId = itemId;
+            yield* emit({
+              type: "item.started",
+              ...(yield* eventBase(ctx, run.turnId)),
+              itemId,
+              payload: { itemType: "reasoning", status: "inProgress", title: "Thinking" },
+            });
+          }
+          run.reasoningText += delta;
+          yield* emit({
+            type: "content.delta",
+            ...(yield* eventBase(ctx, run.turnId)),
+            itemId: run.reasoningItemId,
+            payload: { streamKind: "reasoning_text", delta },
+          });
+          return;
+        }
+
+        case "thinking-completed": {
+          if (!run.reasoningItemId) return;
+          const reasoningItemId = run.reasoningItemId;
+          run.reasoningItemId = undefined;
+          yield* emit({
+            type: "item.completed",
+            ...(yield* eventBase(ctx, run.turnId)),
+            itemId: reasoningItemId,
+            payload: {
+              itemType: "reasoning",
+              status: "completed",
+              title: "Thinking",
+              ...(run.reasoningText.trim() ? { data: { summary: run.reasoningText.trim() } } : {}),
+            },
+          });
+          return;
+        }
+
+        case "tool-call-started":
+        case "partial-tool-call": {
+          const callId = typeof update.callId === "string" ? update.callId : "";
+          const toolCall = update.toolCall;
+          if (!callId || !toolCall) return;
+          const identity = identifyCursorSdkToolCall(toolCall);
+          const existing = run.tools.get(callId);
+          const data = buildCursorSdkToolData({
+            identity,
+            toolCall,
+            directory: ctx.directory,
+          });
+          if (!existing) {
+            const itemId = RuntimeItemId.make(callId);
+            const tracker: ToolTracker = {
+              itemId,
+              callId,
+              identity,
+              streamedOutput: "",
+              completed: false,
+            };
+            run.tools.set(callId, tracker);
+            yield* emit({
+              type: "item.started",
+              ...(yield* eventBase(ctx, run.turnId)),
+              itemId,
+              payload: {
+                itemType: identity.itemType,
+                status: "inProgress",
+                title: identity.title,
+                ...(identity.detail ? { detail: identity.detail } : {}),
+                data,
+              },
+            });
+            if (identity.sdkType === "task") {
+              const taskId = RuntimeTaskId.make(callId);
+              tracker.taskId = taskId;
+              const subagentType =
+                typeof data.subagentType === "string" ? data.subagentType : undefined;
+              const description =
+                typeof data.description === "string" ? data.description : identity.detail;
+              yield* emit({
+                type: "task.started",
+                ...(yield* eventBase(ctx, run.turnId)),
+                payload: {
+                  taskId,
+                  taskType: "subagent",
+                  toolUseId: callId,
+                  ...(description ? { description } : {}),
+                  ...(subagentType ? { subagentType } : {}),
+                },
+              });
+            }
+          } else if (updateType === "partial-tool-call" && !existing.completed) {
+            yield* emit({
+              type: "item.updated",
+              ...(yield* eventBase(ctx, run.turnId)),
+              itemId: existing.itemId,
+              payload: {
+                itemType: identity.itemType,
+                status: "inProgress",
+                title: identity.title,
+                ...(identity.detail ? { detail: identity.detail } : {}),
+                data,
+              },
+            });
+          }
+          return;
+        }
+
+        case "shell-tool-call-delta": {
+          const callId = typeof update.callId === "string" ? update.callId : "";
+          const content = typeof update.content === "string" ? update.content : "";
+          if (!callId || !content) return;
+          const tracker = run.tools.get(callId);
+          if (!tracker) return;
+          tracker.streamedOutput += content;
+          yield* emit({
+            type: "content.delta",
+            ...(yield* eventBase(ctx, run.turnId)),
+            itemId: tracker.itemId,
+            payload: { streamKind: "command_output", delta: content },
+          });
+          return;
+        }
+
+        case "tool-call-delta": {
+          const callId = typeof update.callId === "string" ? update.callId : "";
+          const tracker = run.tools.get(callId);
+          const taskUpdate = isRecord(update.taskUpdate) ? update.taskUpdate : undefined;
+          if (!tracker?.taskId || !taskUpdate) return;
+          if (taskUpdate.type === "tool-call-started" && isRecord(taskUpdate.toolCall)) {
+            const nestedIdentity = identifyCursorSdkToolCall(taskUpdate.toolCall);
+            yield* emit({
+              type: "task.progress",
+              ...(yield* eventBase(ctx, run.turnId)),
+              payload: {
+                taskId: tracker.taskId,
+                toolUseId: callId,
+                description: nestedIdentity.detail
+                  ? `${nestedIdentity.title}: ${nestedIdentity.detail}`
+                  : nestedIdentity.title,
+                lastToolName: nestedIdentity.title,
+              },
+            });
+          }
+          return;
+        }
+
+        case "tool-call-completed": {
+          const callId = typeof update.callId === "string" ? update.callId : "";
+          const toolCall = update.toolCall;
+          if (!callId || !toolCall) return;
+          const identity = identifyCursorSdkToolCall(toolCall);
+          const tracker = run.tools.get(callId);
+          const itemId = tracker?.itemId ?? RuntimeItemId.make(callId);
+          const failed = isCursorSdkToolCallError(toolCall);
+          const data = buildCursorSdkToolData({
+            identity,
+            toolCall,
+            directory: ctx.directory,
+            ...(tracker?.streamedOutput ? { streamedOutput: tracker.streamedOutput } : {}),
+          });
+          if (tracker) tracker.completed = true;
+
+          // Surface `updateTodos` and `createPlan` directly into Threadlines' plan surfaces.
+          const todos = extractCursorSdkTodos(toolCall);
+          if (todos && todos.length > 0) {
+            yield* emit({
+              type: "turn.plan.updated",
+              ...(yield* eventBase(ctx, run.turnId)),
+              payload: { plan: [...todos] },
+            });
+          }
+          const planMarkdown = extractCursorSdkPlanMarkdown(toolCall);
+          if (planMarkdown) {
+            yield* emit({
+              type: "turn.proposed.completed",
+              ...(yield* eventBase(ctx, run.turnId)),
+              payload: { planMarkdown },
+            });
+          }
+
+          yield* emit({
+            type: "item.completed",
+            ...(yield* eventBase(ctx, run.turnId)),
+            itemId,
+            payload: {
+              itemType: identity.itemType,
+              status: failed ? "failed" : "completed",
+              title: identity.title,
+              ...(identity.detail ? { detail: identity.detail } : {}),
+              data,
+            },
+          });
+
+          if (tracker?.taskId) {
+            yield* emit({
+              type: "task.completed",
+              ...(yield* eventBase(ctx, run.turnId)),
+              payload: {
+                taskId: tracker.taskId,
+                taskType: "subagent",
+                toolUseId: callId,
+                status: failed ? "failed" : "completed",
+              },
+            });
+          }
+          return;
+        }
+
+        case "model-call-completed": {
+          const usage = parseTokenUsageRecord(update.usage);
+          if (usage) {
+            yield* emitTokenUsage(ctx, run.turnId, usage);
+          }
+          return;
+        }
+
+        case "turn-ended": {
+          const usage = parseTokenUsageRecord(update.usage);
+          if (usage) {
+            yield* emitTokenUsage(ctx, run.turnId, usage);
+          }
+          return;
+        }
+
+        case "summary-started": {
+          yield* emit({
+            type: "turn.status.updated",
+            ...(yield* eventBase(ctx, run.turnId)),
+            payload: { statusMessage: "Compacting conversation context…" },
+          });
+          return;
+        }
+
+        case "summary-completed": {
+          yield* emit({
+            type: "thread.state.changed",
+            ...(yield* eventBase(ctx, run.turnId)),
+            payload: { state: "compacted" },
+          });
+          return;
+        }
+
+        default:
+          return;
+      }
+    });
+
+  const handleRunCompleted = (
+    ctx: SessionState,
+    event: Extract<CursorSdkWorkerEvent, { readonly type: "run.completed" }>,
+  ) =>
+    Effect.gen(function* () {
+      const run = ctx.activeRun;
+      if (!run || run.runId !== event.runId) return;
+      ctx.activeRun = undefined;
+
+      const wasInterrupted = run.stopRequested || event.status === "cancelled";
+      const failed = !wasInterrupted && event.status === "error";
+
+      if (run.isCompaction) {
+        const compactionItemId = run.assistantItemId ?? RuntimeItemId.make(yield* randomUUIDv4);
+        yield* emit({
+          type: "item.completed",
+          ...(yield* eventBase(ctx, run.turnId)),
+          itemId: compactionItemId,
+          payload: {
+            itemType: "context_compaction",
+            status: failed ? "failed" : "completed",
+            title: "Context compacted",
+            ...(event.result?.trim() ? { detail: event.result.trim() } : {}),
+          },
+        });
+      } else {
+        // If the SDK returned final text that wasn't already streamed via text-delta, emit it now.
+        if (
+          event.status === "finished" &&
+          event.result &&
+          event.result.trim().length > 0 &&
+          run.assistantText.trim().length === 0
+        ) {
+          const itemId = RuntimeItemId.make(yield* randomUUIDv4);
+          run.assistantItemId = itemId;
+          run.assistantText = event.result;
+          yield* emit({
+            type: "item.started",
+            ...(yield* eventBase(ctx, run.turnId)),
+            itemId,
+            payload: { itemType: "assistant_message", status: "inProgress" },
+          });
+          yield* emit({
+            type: "content.delta",
+            ...(yield* eventBase(ctx, run.turnId)),
+            itemId,
+            payload: { streamKind: "assistant_text", delta: event.result },
+          });
+        }
+        yield* closeAssistantItems(ctx, run, failed);
+      }
+
+      if (event.usage) {
+        yield* emitTokenUsage(ctx, run.turnId, event.usage);
+      }
+
+      ctx.session = {
+        ...ctx.session,
+        status: "ready",
+        activeTurnId: undefined,
+        resumeCursor: makeCursorSdkResumeCursor({
+          agentId: ctx.agentId,
+          stateRoot: instancePaths.sessionsDir,
+          turns: ctx.turns,
+        }),
+        updatedAt: yield* nowIso,
+      };
+
+      const failureCategory = failed ? classifyWireErrorCategory(event.error) : undefined;
+      const errorMessage = failed
+        ? event.error?.message?.trim() || "Grok Build run failed."
+        : undefined;
+
+      yield* emit({
+        type: "turn.completed",
+        ...(yield* eventBase(ctx, run.turnId)),
+        payload: {
+          state: wasInterrupted ? "interrupted" : failed ? "failed" : "completed",
+          ...(event.usage ? { usage: event.usage } : {}),
+          ...(errorMessage ? { errorMessage } : {}),
+          ...withFailureCategory(failureCategory),
+        },
+      });
+      yield* Deferred.succeed(run.done, undefined);
+    });
+
+  const dispatchRunEvent = (
+    ctx: SessionState,
+    event: Extract<
+      CursorSdkWorkerEvent,
+      { readonly type: "run.delta" | "run.sdk_message" | "run.completed" }
+    >,
+  ) =>
+    Effect.gen(function* () {
+      if (ctx.stopped) return;
+      const run = ctx.activeRun;
+      if (!run) {
+        if (ctx.pendingRunEvents.length < 512) {
+          ctx.pendingRunEvents.push(event);
+        }
+        return;
+      }
+      if (run.runId !== event.runId) return;
+
+      if (event.type === "run.delta") {
+        yield* handleDeltaUpdate(ctx, run, event.update);
+        return;
+      }
+      if (event.type === "run.sdk_message") {
+        if (event.message.type === "usage") {
+          const usage = parseTokenUsageRecord(event.message.usage);
+          if (usage) yield* emitTokenUsage(ctx, run.turnId, usage);
+        }
+        return;
+      }
+      yield* handleRunCompleted(ctx, event);
+    });
+
+  const drainPendingRunEvents = (ctx: SessionState) =>
+    Effect.gen(function* () {
+      if (ctx.pendingRunEvents.length === 0) return;
+      const queued = ctx.pendingRunEvents.splice(0, ctx.pendingRunEvents.length);
+      for (const ev of queued) {
+        yield* dispatchRunEvent(ctx, ev);
+      }
+    });
+
+  // Subscribe to all events from the shared worker and dispatch by sessionKey.
+  const workerSub = yield* options.worker.subscribeEvents;
+  yield* Stream.fromSubscription(workerSub).pipe(
+    Stream.runForEach((event) =>
+      Effect.gen(function* () {
+        if (event.type === "worker.exited") {
+          for (const ctx of Array.from(sessions.values())) {
+            const run = ctx.activeRun;
+            if (run) {
+              ctx.activeRun = undefined;
+              const wasInterrupted = run.stopRequested;
+              yield* closeAssistantItems(ctx, run, !wasInterrupted);
+              yield* emit({
+                type: "turn.completed",
+                ...(yield* eventBase(ctx, run.turnId)),
+                payload: wasInterrupted
+                  ? { state: "interrupted" }
+                  : {
+                      state: "failed",
+                      errorMessage: event.detail,
+                    },
+              });
+              yield* Deferred.succeed(run.done, undefined);
+            }
+            ctx.stopped = true;
+            sessions.delete(ctx.threadId);
+            yield* emit({
+              type: "session.exited",
+              ...(yield* eventBase(ctx, undefined)),
+              payload: { exitKind: "error", reason: event.detail },
+            });
+            yield* Scope.close(ctx.scope, Exit.void).pipe(Effect.ignore);
+          }
+          return;
+        }
+
+        if (event.type === "auth.login.url") return;
+
+        const ctx = sessions.get(event.sessionKey as ThreadId);
+        if (!ctx || ctx.stopped) return;
+
+        if (event.type === "run.connection_state") {
+          const statusMessage =
+            event.state === "reconnecting"
+              ? `Connection interrupted · reconnecting (attempt ${event.attempt ?? 1})…`
+              : "Reconnected";
+          yield* emit({
+            type: "turn.status.updated",
+            ...(yield* eventBase(ctx, ctx.activeRun?.turnId)),
+            payload: { statusMessage },
+          });
+          return;
+        }
+
+        if (
+          event.type === "run.delta" ||
+          event.type === "run.sdk_message" ||
+          event.type === "run.completed"
+        ) {
+          yield* dispatchRunEvent(ctx, event);
+        }
+      }).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("CursorSdkAdapter event handler failed", { cause }),
+        ),
+      ),
+    ),
+    Effect.forkScoped,
+  );
+
+  const requireSession = (
+    threadId: ThreadId,
+  ): Effect.Effect<SessionState, ProviderAdapterSessionNotFoundError> => {
+    const ctx = sessions.get(threadId);
+    return ctx && !ctx.stopped
+      ? Effect.succeed(ctx)
+      : Effect.fail(new ProviderAdapterSessionNotFoundError({ provider: PROVIDER, threadId }));
+  };
+
+  const stopSessionContext = (ctx: SessionState, reason: string | undefined) =>
+    Effect.gen(function* () {
+      if (ctx.stopped) return;
+      ctx.stopped = true;
+      sessions.delete(ctx.threadId);
+
+      const activeRun = ctx.activeRun;
+      if (activeRun) {
+        activeRun.stopRequested = true;
+      }
+
+      // Clean up unused speculative early agents from the local JSONL store so
+      // abandoned drafts leave zero session files on disk.
+      const deleteFromStore = !ctx.hasCompletedAnySend && ctx.turns.length === 0;
+      yield* options.worker
+        .request(
+          "agent.close",
+          { sessionKey: String(ctx.threadId), deleteFromStore },
+          { timeout: CONTROL_TIMEOUT },
+        )
+        .pipe(Effect.ignore);
+
+      if (activeRun && ctx.activeRun === activeRun) {
+        ctx.activeRun = undefined;
+        yield* closeAssistantItems(ctx, activeRun, false);
+        yield* emit({
+          type: "turn.completed",
+          ...(yield* eventBase(ctx, activeRun.turnId)),
+          payload: { state: "interrupted" },
+        });
+        yield* Deferred.succeed(activeRun.done, undefined);
+      }
+
+      yield* emit({
+        type: "session.exited",
+        ...(yield* eventBase(ctx, undefined)),
+        payload: reason ? { exitKind: "error", reason } : { exitKind: "graceful" },
+      });
+      yield* Scope.close(ctx.scope, Exit.void).pipe(Effect.ignore);
+    });
+
+  yield* Scope.addFinalizer(
+    parentScope,
+    Effect.suspend(() =>
+      Effect.forEach(Array.from(sessions.values()), (ctx) => stopSessionContext(ctx, undefined), {
+        discard: true,
+      }),
+    ),
+  );
+
+  const encodeAttachmentsForSdk = (
+    attachments: ReadonlyArray<ChatAttachment> | undefined,
+  ): Effect.Effect<{
+    readonly images: ReadonlyArray<CursorSdkImageInput>;
+    readonly fileNotes: ReadonlyArray<string>;
+  }> =>
+    Effect.gen(function* () {
+      if (!attachments || attachments.length === 0) {
+        return { images: [], fileNotes: [] };
+      }
+      const images: Array<CursorSdkImageInput> = [];
+      const fileNotes: Array<string> = [];
+
+      for (const attachment of attachments) {
+        const attachmentPath = resolveAttachmentPath({
+          attachmentsDir: serverConfig.attachmentsDir,
+          attachment,
+        });
+        if (!attachmentPath) continue;
+
+        if (attachment.type === "image") {
+          const bytes = yield* Effect.tryPromise(() => NodeFS.readFile(attachmentPath)).pipe(
+            Effect.orElseSucceed(() => undefined),
+          );
+          if (bytes && bytes.byteLength <= MAX_IMAGE_ATTACHMENT_BYTES) {
+            images.push({
+              data: bytes.toString("base64"),
+              mimeType: attachment.mimeType || "image/png",
+            });
+            continue;
+          }
+        }
+        fileNotes.push(buildFileAttachmentNote(attachment, attachmentPath));
+      }
+
+      return { images, fileNotes };
+    });
+
+  const buildInstructionsPrefix = (input: {
+    readonly agentPageAssetsDir: string | undefined;
+    readonly commandRequests: boolean;
+    readonly deviceTools: boolean;
+    readonly scheduleTools: boolean;
+    readonly roomEndpoint: boolean;
+    readonly managedWorktree: boolean;
+    readonly projectInstructions: string | undefined;
+  }): string => {
+    const sections = [
+      buildPreviewPanelInstructions("cursor", `mcp__${BROWSER_MCP_SERVER_NAME}__`),
+      ...(input.agentPageAssetsDir !== undefined
+        ? [buildAgentPageInstructions({ assetsDir: input.agentPageAssetsDir })]
+        : []),
+      ...(input.commandRequests
+        ? [buildCommandRequestInstructions({ toolPrefix: `mcp__${COMMANDS_MCP_SERVER_NAME}__` })]
+        : []),
+      ...(input.deviceTools ? [buildDeviceInstructions(`mcp__${DEVICE_MCP_SERVER_NAME}__`)] : []),
+      ...(input.scheduleTools
+        ? [buildScheduleInstructions({ toolPrefix: `mcp__${ROOM_MCP_SERVER_NAME}__` })]
+        : []),
+      ...(input.roomEndpoint
+        ? [buildGuideInstructions({ toolPrefix: `mcp__${ROOM_MCP_SERVER_NAME}__` })]
+        : []),
+      FILE_LINK_INSTRUCTIONS,
+      ...(input.managedWorktree ? [MANAGED_WORKTREE_INSTRUCTION] : []),
+      ...(input.projectInstructions?.trim() ? [input.projectInstructions.trim()] : []),
+    ];
+    return sections.filter((section) => section.trim().length > 0).join("\n\n");
+  };
+
+  const capabilities: ProviderAdapterCapabilities = {
+    sessionModelSwitch: "in-session",
+    manualContextCompaction: "supported",
+    activeTurnSteering: "supported",
+    managedThreadGoals: true,
+    conversationRollback: "native",
+    earlySessionStart: "supported",
+  };
+
+  const releaseCwdCache: NonNullable<
+    ProviderAdapterShape<ProviderAdapterError>["releaseCwdCache"]
+  > = (cwd) =>
+    Effect.gen(function* () {
+      const trimmed = cwd.trim();
+      if (!trimmed) return;
+      if (!(yield* options.worker.isRunning)) return;
+      const real = yield* fileSystem.realPath(trimmed).pipe(Effect.orElseSucceed(() => trimmed));
+      const targets = real === trimmed ? [real] : [real, trimmed];
+      yield* Effect.forEach(
+        targets,
+        (target) =>
+          options.worker
+            .request("workspace.release", { cwd: target }, { timeout: PREWARM_TIMEOUT })
+            .pipe(Effect.ignore),
+        { concurrency: "unbounded", discard: true },
+      );
+    }).pipe(Effect.ignoreCause({ log: false }));
+
+  const warmUpStandby: NonNullable<ProviderAdapterShape<ProviderAdapterError>["warmUpStandby"]> = (
+    input,
+  ) =>
+    Effect.gen(function* () {
+      if (!options.settings.enabled) return;
+      const flags = runtimeModeToSdkFlags(input.runtimeMode ?? "auto");
+      const bridgeUrls = stableHostMcpBridgeUrls();
+      if (!input.cwd?.trim()) {
+        // Provider-level hint (`poolOnly: true` without cwd): just ensure the worker is booted.
+        yield* options.worker.request("ping", {}, { timeout: PREWARM_TIMEOUT }).pipe(Effect.ignore);
+        return;
+      }
+      const directory = yield* fileSystem
+        .realPath(input.cwd.trim())
+        .pipe(Effect.orElseSucceed(() => input.cwd!.trim()));
+      yield* options.worker
+        .request(
+          "workspace.prewarm",
+          {
+            cwd: directory,
+            autoReview: flags.autoReview,
+            sandboxEnabled: flags.sandboxEnabled,
+            hostMcpBridgeUrls: bridgeUrls,
+          },
+          { timeout: PREWARM_TIMEOUT },
+        )
+        .pipe(Effect.ignore);
+    });
+
+  const startSession: ProviderAdapterShape<ProviderAdapterError>["startSession"] = (input) =>
+    Effect.gen(function* () {
+      if (input.provider !== undefined && input.provider !== PROVIDER) {
+        return yield* new ProviderAdapterValidationError({
+          provider: PROVIDER,
+          operation: "startSession",
+          issue: `Expected provider '${PROVIDER}' but received '${input.provider}'.`,
+        });
+      }
+      if (input.lockdown !== undefined) {
+        return yield* new ProviderAdapterValidationError({
+          provider: PROVIDER,
+          operation: "startSession",
+          issue: "Side answers are not enabled for Cursor SDK sessions yet.",
+        });
+      }
+      if (!input.cwd?.trim()) {
+        return yield* new ProviderAdapterValidationError({
+          provider: PROVIDER,
+          operation: "startSession",
+          issue: "cwd is required and must be non-empty.",
+        });
+      }
+      if (!options.settings.enabled) {
+        return yield* new ProviderAdapterValidationError({
+          provider: PROVIDER,
+          operation: "startSession",
+          issue: "Cursor is disabled in Settings.",
+        });
+      }
+
+      // Never run a speculative early start on an un-migrated legacy ACP cursor:
+      // wait for a real Send so `resumeFailed -> historyOwed` runs cleanly with the turn.
+      const legacyNonSdkCursor = isLegacyNonSdkResumeCursor(input.resumeCursor);
+      if (input.speculativeEarlyStart === true && legacyNonSdkCursor) {
+        return yield* new ProviderAdapterRequestError({
+          provider: PROVIDER,
+          method: "session/start",
+          detail: "Skipping early session start for legacy non-SDK resume cursor.",
+        });
+      }
+      if (input.resumePolicy === "required" && legacyNonSdkCursor) {
+        return yield* new ProviderAdapterRequestError({
+          provider: PROVIDER,
+          method: "session/start",
+          detail: "Cannot resume a legacy Cursor Agent ACP session with the Cursor SDK.",
+        });
+      }
+
+      const existing = sessions.get(input.threadId);
+      if (existing) {
+        yield* existing.lifecycle.withPermit(stopSessionContext(existing, undefined));
+      }
+
+      const directory = yield* fileSystem.realPath(input.cwd.trim()).pipe(
+        Effect.mapError(
+          (cause) =>
+            new ProviderAdapterValidationError({
+              provider: PROVIDER,
+              operation: "startSession",
+              issue: `Working directory not found: ${input.cwd}`,
+              cause,
+            }),
+        ),
+      );
+
+      const scope = yield* Scope.make("sequential");
+      const lifecycle = yield* Semaphore.make(1);
+
+      return yield* Effect.gen(function* () {
+        const roomTools = input.roomTools === true;
+        const roomGrant = roomEndpointGrant(input, undefined);
+        const commandRequests = input.commandRequests === true;
+        const deviceTools = input.deviceTools === true;
+        const [agentPageAssetsDir, managedWorktree] = yield* Effect.all(
+          [
+            input.agentPages === true
+              ? ensurePageAssetsDir(parseSessionKey(input.threadId).threadId).pipe(
+                  Effect.map((dir): string | undefined => dir),
+                  Effect.orElseSucceed(() => undefined),
+                )
+              : Effect.succeed<string | undefined>(undefined),
+            isLinkedWorktreeCheckout(directory).pipe(
+              Effect.provideService(FileSystem.FileSystem, fileSystem),
+            ),
+          ],
+          { concurrency: "unbounded" },
+        );
+
+        const credential = yield* mcpSessionRegistry.credentialFor({
+          sessionKey: input.threadId,
+          browser: true,
+          room: roomGrant.attach,
+          pages: agentPageAssetsDir !== undefined,
+          commands: commandRequests,
+          device: deviceTools,
+          scheduledRun: input.scheduledRunTools === true,
+          guideOnly: roomGrant.guideOnly,
+        });
+        yield* Scope.addFinalizer(
+          scope,
+          mcpSessionRegistry.revoke(input.threadId, credential.generation),
+        );
+
+        const model = resolveCursorSdkModelSelection(input.modelSelection, options.catalog());
+        const runtimeMode = input.runtimeMode;
+        const flags = runtimeModeToSdkFlags(runtimeMode);
+        const planMode = input.interactionMode === "plan";
+        const hostMcpBridgeUrls = stableHostMcpBridgeUrls();
+
+        const parsedCursor = parseCursorSdkResumeCursor(input.resumeCursor);
+        let agentId: string;
+        let resumed = false;
+        let resumeFailed = legacyNonSdkCursor;
+        let turns: Array<CursorSdkTurnRunEntry> = [];
+
+        if (parsedCursor && parsedCursor.stateRoot === instancePaths.sessionsDir) {
+          const resumeResult = yield* options.worker
+            .request(
+              "agent.resume",
+              {
+                sessionKey: String(input.threadId),
+                agentId: parsedCursor.agentId,
+                cwd: directory,
+                model,
+                mode: planMode ? "plan" : "agent",
+                autoReview: flags.autoReview,
+                sandboxEnabled: flags.sandboxEnabled,
+                hostMcpBridgeUrls,
+              },
+              { timeout: START_TIMEOUT },
+            )
+            .pipe(Effect.mapError(toAdapterRequestError("agent.resume")));
+
+          if (resumeResult.resumed && resumeResult.agentId) {
+            agentId = resumeResult.agentId;
+            resumed = true;
+            turns = [...(parsedCursor.turns ?? [])];
+          } else {
+            if (input.resumePolicy === "required") {
+              return yield* new ProviderAdapterRequestError({
+                provider: PROVIDER,
+                method: "session/start",
+                detail: `Saved Cursor SDK session '${parsedCursor.agentId}' was not found on disk.`,
+              });
+            }
+            resumeFailed = true;
+            const created = yield* options.worker
+              .request(
+                "agent.create",
+                {
+                  sessionKey: String(input.threadId),
+                  cwd: directory,
+                  model,
+                  mode: planMode ? "plan" : "agent",
+                  autoReview: flags.autoReview,
+                  sandboxEnabled: flags.sandboxEnabled,
+                  hostMcpBridgeUrls,
+                },
+                { timeout: START_TIMEOUT },
+              )
+              .pipe(Effect.mapError(toAdapterRequestError("agent.create")));
+            agentId = created.agentId;
+          }
+        } else {
+          if (parsedCursor && parsedCursor.stateRoot !== instancePaths.sessionsDir) {
+            if (input.resumePolicy === "required") {
+              return yield* new ProviderAdapterRequestError({
+                provider: PROVIDER,
+                method: "session/start",
+                detail: "Saved Cursor SDK session belongs to a different instance store.",
+              });
+            }
+            resumeFailed = true;
+          }
+          const created = yield* options.worker
+            .request(
+              "agent.create",
+              {
+                sessionKey: String(input.threadId),
+                cwd: directory,
+                model,
+                mode: planMode ? "plan" : "agent",
+                autoReview: flags.autoReview,
+                sandboxEnabled: flags.sandboxEnabled,
+                hostMcpBridgeUrls,
+              },
+              { timeout: START_TIMEOUT },
+            )
+            .pipe(Effect.mapError(toAdapterRequestError("agent.create")));
+          agentId = created.agentId;
+        }
+
+        const now = yield* nowIso;
+        const resumeCursor = makeCursorSdkResumeCursor({
+          agentId,
+          stateRoot: instancePaths.sessionsDir,
+          turns,
+        });
+        const session: ProviderSession = {
+          provider: PROVIDER,
+          providerInstanceId: options.instanceId,
+          status: "ready",
+          runtimeMode,
+          cwd: directory,
+          model: model.id,
+          threadId: input.threadId,
+          providerThreadId: agentId,
+          resumeCursor,
+          ...(roomTools ? { roomTools: true } : {}),
+          ...(resumed ? { resumed: true } : {}),
+          ...(resumeFailed ? { resumeFailed: true } : {}),
+          createdAt: now,
+          updatedAt: now,
+        };
+
+        const instructionsPrefix = buildInstructionsPrefix({
+          agentPageAssetsDir,
+          commandRequests,
+          deviceTools,
+          scheduleTools: roomTools && input.scheduleTools === true,
+          roomEndpoint: roomGrant.attach,
+          managedWorktree,
+          projectInstructions: input.projectInstructions,
+        });
+
+        const initialContextSeed = input.contextSeed
+          ? renderThreadContextSeed(input.contextSeed)
+          : undefined;
+
+        const ctx: SessionState = {
+          threadId: input.threadId,
+          scope,
+          lifecycle,
+          directory,
+          runtimeMode,
+          autoReview: flags.autoReview,
+          sandboxEnabled: flags.sandboxEnabled,
+          mcpToken: credential.token,
+          roomEndpoint: roomGrant.attach,
+          agentPageAssetsDir,
+          commandRequests,
+          deviceTools,
+          instructionsPrefix,
+          hostMcpBridgeUrls,
+          agentId,
+          planMode,
+          session,
+          turns,
+          initialContextSeed,
+          pendingContextSeed: initialContextSeed,
+          instructionsDelivered: resumed,
+          hasCompletedAnySend: resumed,
+          activeRun: undefined,
+          pendingRunEvents: [],
+          stopped: false,
+        };
+
+        sessions.set(input.threadId, ctx);
+        yield* emit({
+          type: "session.started",
+          ...(yield* eventBase(ctx, undefined)),
+          payload: { resume: resumeCursor },
+        });
+        yield* emit({
+          type: "thread.started",
+          ...(yield* eventBase(ctx, undefined)),
+          payload: { providerThreadId: agentId },
+        });
+
+        return session;
+      }).pipe(Effect.tapError(() => Scope.close(scope, Exit.void).pipe(Effect.ignore)));
+    });
+
+  const sendTurn: ProviderAdapterShape<ProviderAdapterError>["sendTurn"] = (input) =>
+    Effect.gen(function* () {
+      const ctx = yield* requireSession(input.threadId);
+      return yield* ctx.lifecycle.withPermit(
+        Effect.gen(function* () {
+          if (ctx.stopped) {
+            return yield* new ProviderAdapterSessionNotFoundError({
+              provider: PROVIDER,
+              threadId: input.threadId,
+            });
+          }
+          if (ctx.activeRun) {
+            return yield* new ProviderAdapterRequestError({
+              provider: PROVIDER,
+              method: "turn/send",
+              detail: "A turn is already active on this session.",
+            });
+          }
+
+          const { images, fileNotes } = yield* encodeAttachmentsForSdk(input.attachments);
+          const promptParts: Array<string> = [];
+          const sendingInstructions =
+            !ctx.instructionsDelivered && ctx.instructionsPrefix.length > 0;
+          const sendingSeed = ctx.pendingContextSeed;
+          if (sendingInstructions) {
+            promptParts.push(
+              `<threadlines_instructions>\n${ctx.instructionsPrefix}\n</threadlines_instructions>`,
+            );
+          }
+          if (sendingSeed) {
+            promptParts.push(withContextSeedPreamble(sendingSeed, ""));
+          }
+          if (input.input?.trim()) {
+            promptParts.push(input.input);
+          }
+          if (fileNotes.length > 0) {
+            promptParts.push(fileNotes.join("\n\n"));
+          }
+          const text = promptParts.join("\n\n").trim() || "Continue.";
+
+          const model = input.modelSelection
+            ? resolveCursorSdkModelSelection(input.modelSelection, options.catalog())
+            : undefined;
+          const nextPlanMode =
+            input.interactionMode !== undefined ? input.interactionMode === "plan" : ctx.planMode;
+          ctx.planMode = nextPlanMode;
+
+          const turnId = TurnId.make(yield* randomUUIDv4);
+          const done = yield* Deferred.make<void>();
+          const modelSlug = model?.id ?? ctx.session.model ?? "default";
+
+          const sendResult = yield* options.worker
+            .request(
+              "agent.send",
+              {
+                sessionKey: String(ctx.threadId),
+                text,
+                ...(images.length > 0 ? { images } : {}),
+                ...(model ? { model } : {}),
+                mode: nextPlanMode ? "plan" : "agent",
+                mcpServers: buildSessionMcpServers(ctx),
+              },
+              { timeout: SEND_TIMEOUT },
+            )
+            .pipe(Effect.mapError(toAdapterRequestError("agent.send")));
+
+          // Mark instructions and context seed delivered ONLY after agent.send accepted them.
+          if (sendingInstructions) ctx.instructionsDelivered = true;
+          if (sendingSeed !== undefined) ctx.pendingContextSeed = undefined;
+          ctx.hasCompletedAnySend = true;
+          ctx.turns.push({
+            turnId: String(turnId),
+            runId: sendResult.runId,
+            ...(input.messageId !== undefined ? { userMessageId: String(input.messageId) } : {}),
+          });
+
+          const activeRun: ActiveRunState = {
+            turnId,
+            runId: sendResult.runId,
+            modelSlug,
+            isPlanMode: nextPlanMode,
+            isCompaction: false,
+            done,
+            assistantItemId: undefined,
+            reasoningItemId: undefined,
+            assistantText: "",
+            reasoningText: "",
+            stopRequested: false,
+            tools: new Map(),
+          };
+          ctx.activeRun = activeRun;
+
+          const resumeCursor = makeCursorSdkResumeCursor({
+            agentId: ctx.agentId,
+            stateRoot: instancePaths.sessionsDir,
+            turns: ctx.turns,
+          });
+          ctx.session = {
+            ...ctx.session,
+            status: "running",
+            model: modelSlug,
+            activeTurnId: turnId,
+            resumeCursor,
+            updatedAt: yield* nowIso,
+          };
+
+          yield* emit({
+            type: "turn.started",
+            ...(yield* eventBase(ctx, turnId)),
+            payload: { model: modelSlug },
+          });
+          yield* drainPendingRunEvents(ctx);
+
+          return {
+            threadId: ctx.threadId,
+            turnId,
+            resumeCursor,
+          };
+        }),
+      );
+    });
+
+  const steerTurn: NonNullable<ProviderAdapterShape<ProviderAdapterError>["steerTurn"]> = (input) =>
+    Effect.gen(function* () {
+      const ctx = yield* requireSession(input.threadId);
+      const activeRun = ctx.activeRun;
+      if (!activeRun) {
+        return yield* steerRejectedError(PROVIDER, "Grok Build", "no-active-turn");
+      }
+      const text = input.input?.trim() ?? "";
+      if (!text) {
+        return yield* steerRejectedError(PROVIDER, "Grok Build", "no-active-turn");
+      }
+      const result = yield* options.worker
+        .request(
+          "agent.steer",
+          { sessionKey: String(ctx.threadId), text },
+          { timeout: CONTROL_TIMEOUT },
+        )
+        .pipe(Effect.mapError(toAdapterRequestError("agent.steer")));
+
+      if (result.outcome === "revert_to_followup") {
+        return yield* steerRejectedError(PROVIDER, "Grok Build", "turn-finishing");
+      }
+
+      return {
+        threadId: ctx.threadId,
+        turnId: activeRun.turnId,
+      };
+    });
+
+  const interruptTurn: ProviderAdapterShape<ProviderAdapterError>["interruptTurn"] = (threadId) =>
+    Effect.gen(function* () {
+      const ctx = yield* requireSession(threadId);
+      const activeRun = ctx.activeRun;
+      if (!activeRun) return;
+      activeRun.stopRequested = true;
+      yield* options.worker
+        .request("agent.cancel", { sessionKey: String(ctx.threadId) }, { timeout: CONTROL_TIMEOUT })
+        .pipe(Effect.mapError(toAdapterRequestError("agent.cancel")));
+    });
+
+  const compactContext: NonNullable<
+    ProviderAdapterShape<ProviderAdapterError>["compactContext"]
+  > = (threadId) =>
+    Effect.gen(function* () {
+      const ctx = yield* requireSession(threadId);
+      yield* ctx.lifecycle.withPermit(
+        Effect.gen(function* () {
+          if (ctx.activeRun) {
+            return yield* new ProviderAdapterRequestError({
+              provider: PROVIDER,
+              method: "agent.summarize",
+              detail: "Cannot compact context while a turn is running.",
+            });
+          }
+          const turnId = TurnId.make(yield* randomUUIDv4);
+          const done = yield* Deferred.make<void>();
+          const result = yield* options.worker
+            .request(
+              "agent.summarize",
+              { sessionKey: String(ctx.threadId) },
+              { timeout: SEND_TIMEOUT },
+            )
+            .pipe(Effect.mapError(toAdapterRequestError("agent.summarize")));
+          const compactionItemId = RuntimeItemId.make(yield* randomUUIDv4);
+          ctx.activeRun = {
+            turnId,
+            runId: result.runId,
+            modelSlug: ctx.session.model ?? "default",
+            isPlanMode: false,
+            isCompaction: true,
+            done,
+            assistantItemId: compactionItemId,
+            reasoningItemId: undefined,
+            assistantText: "",
+            reasoningText: "",
+            stopRequested: false,
+            tools: new Map(),
+          };
+          yield* emit({
+            type: "turn.started",
+            ...(yield* eventBase(ctx, turnId)),
+            payload: {},
+          });
+          yield* emit({
+            type: "item.started",
+            ...(yield* eventBase(ctx, turnId)),
+            itemId: compactionItemId,
+            payload: {
+              itemType: "context_compaction",
+              status: "inProgress",
+              title: "Compacting context",
+            },
+          });
+          yield* drainPendingRunEvents(ctx);
+          yield* Deferred.await(done).pipe(Effect.timeoutOption(Duration.minutes(2)));
+        }),
+      );
+    });
+
+  const rollbackThread: ProviderAdapterShape<ProviderAdapterError>["rollbackThread"] = (
+    threadId,
+    numTurns,
+    rollbackOptions,
+  ) =>
+    Effect.gen(function* () {
+      const ctx = yield* requireSession(threadId);
+      return yield* ctx.lifecycle.withPermit(
+        Effect.gen(function* () {
+          if (numTurns <= 0) {
+            return {
+              threadId,
+              turns: ctx.turns.map((entry) => ({ id: TurnId.make(entry.turnId), items: [] })),
+            };
+          }
+
+          let targetIndex = -1;
+          if (rollbackOptions?.targetUserMessageId !== undefined) {
+            const targetMsg = String(rollbackOptions.targetUserMessageId);
+            targetIndex = ctx.turns.findIndex((entry) => entry.userMessageId === targetMsg);
+          }
+          if (targetIndex < 0 && ctx.turns.length >= numTurns) {
+            targetIndex = ctx.turns.length - numTurns;
+          }
+
+          const targetEntry = targetIndex >= 0 ? ctx.turns[targetIndex] : undefined;
+          if (!targetEntry) {
+            return {
+              threadId,
+              turns: ctx.turns.map((entry) => ({ id: TurnId.make(entry.turnId), items: [] })),
+              conversationRolledBack: false,
+            };
+          }
+
+          const rewindResult = yield* options.worker
+            .request(
+              "agent.rewind",
+              {
+                sessionKey: String(ctx.threadId),
+                agentId: ctx.agentId,
+                targetRunId: targetEntry.runId,
+              },
+              { timeout: CONTROL_TIMEOUT },
+            )
+            .pipe(Effect.mapError(toAdapterRequestError("agent.rewind")));
+
+          if (!rewindResult.rolledBack) {
+            return {
+              threadId,
+              turns: ctx.turns.map((entry) => ({ id: TurnId.make(entry.turnId), items: [] })),
+              conversationRolledBack: false,
+            };
+          }
+
+          ctx.turns = ctx.turns.slice(0, targetIndex);
+          if (rewindResult.clearedAll) {
+            ctx.instructionsDelivered = false;
+            ctx.hasCompletedAnySend = false;
+            ctx.pendingContextSeed = ctx.initialContextSeed;
+          }
+          // Re-resume the agent handle inside the worker so the next send sees the rewound checkpoint.
+          const model = resolveCursorSdkModelSelection(
+            ctx.session.model ? { model: ctx.session.model } : undefined,
+            options.catalog(),
+          );
+          yield* options.worker
+            .request(
+              "agent.resume",
+              {
+                sessionKey: String(ctx.threadId),
+                agentId: ctx.agentId,
+                cwd: ctx.directory,
+                model,
+                mode: ctx.planMode ? "plan" : "agent",
+                autoReview: ctx.autoReview,
+                sandboxEnabled: ctx.sandboxEnabled,
+                hostMcpBridgeUrls: ctx.hostMcpBridgeUrls,
+              },
+              { timeout: START_TIMEOUT },
+            )
+            .pipe(Effect.mapError(toAdapterRequestError("agent.resume")));
+
+          const resumeCursor = makeCursorSdkResumeCursor({
+            agentId: ctx.agentId,
+            stateRoot: instancePaths.sessionsDir,
+            turns: ctx.turns,
+          });
+          ctx.session = {
+            ...ctx.session,
+            resumeCursor,
+            updatedAt: yield* nowIso,
+          };
+
+          return {
+            threadId,
+            turns: ctx.turns.map((entry) => ({ id: TurnId.make(entry.turnId), items: [] })),
+            conversationRolledBack: true,
+          };
+        }),
+      );
+    });
+
+  const readThread: ProviderAdapterShape<ProviderAdapterError>["readThread"] = (threadId) =>
+    Effect.map(requireSession(threadId), (ctx) => ({
+      threadId,
+      turns: ctx.turns.map((entry) => ({ id: TurnId.make(entry.turnId), items: [] })),
+    }));
+
+  const stopSession: ProviderAdapterShape<ProviderAdapterError>["stopSession"] = (threadId) =>
+    Effect.gen(function* () {
+      const ctx = sessions.get(threadId);
+      if (!ctx) return;
+      yield* ctx.lifecycle.withPermit(stopSessionContext(ctx, undefined));
+    });
+
+  const stopAll: ProviderAdapterShape<ProviderAdapterError>["stopAll"] = () =>
+    Effect.forEach(
+      [...sessions.values()],
+      (ctx) => ctx.lifecycle.withPermit(stopSessionContext(ctx, undefined)),
+      {
+        discard: true,
+      },
+    );
+
+  const respondToRequest: ProviderAdapterShape<ProviderAdapterError>["respondToRequest"] = () =>
+    Effect.fail(
+      new ProviderAdapterRequestError({
+        provider: PROVIDER,
+        method: "request/respond",
+        detail: "Cursor SDK sessions do not emit interactive tool approval requests.",
+      }),
+    );
+
+  const respondToUserInput: ProviderAdapterShape<ProviderAdapterError>["respondToUserInput"] = () =>
+    Effect.fail(
+      new ProviderAdapterRequestError({
+        provider: PROVIDER,
+        method: "userInput/respond",
+        detail: "Cursor SDK sessions do not emit interactive user-input requests.",
+      }),
+    );
+
+  const deleteStoredSession: NonNullable<
+    ProviderAdapterShape<ProviderAdapterError>["deleteStoredSession"]
+  > = ({ resumeCursor, protectedCursors }) =>
+    Effect.gen(function* () {
+      const parsed = parseCursorSdkResumeCursor(resumeCursor);
+      if (!parsed || parsed.stateRoot !== instancePaths.sessionsDir) return;
+      const protectedIds = new Set<string>();
+      for (const cursor of protectedCursors) {
+        const p = parseCursorSdkResumeCursor(cursor);
+        if (p) protectedIds.add(p.agentId);
+      }
+      if (protectedIds.has(parsed.agentId)) return;
+      for (const ctx of sessions.values()) {
+        if (!ctx.stopped && ctx.agentId === parsed.agentId) return;
+      }
+      const agentDir = NodePath.join(instancePaths.sessionsDir, encodeURIComponent(parsed.agentId));
+      yield* Effect.tryPromise(() => NodeFS.rm(agentDir, { recursive: true, force: true })).pipe(
+        Effect.ignore,
+      );
+    });
+
+  const listProcesses: NonNullable<
+    ProviderAdapterShape<ProviderAdapterError>["listProcesses"]
+  > = () =>
+    options.worker.pid.pipe(
+      Effect.map((pid) => (pid !== undefined ? [{ kind: "shared" as const, pid }] : [])),
+    );
+
+  return {
+    provider: PROVIDER,
+    capabilities,
+    startSession,
+    warmUpStandby,
+    releaseCwdCache,
+    standbyPoolScope: "cwd",
+    sendTurn,
+    steerTurn,
+    interruptTurn,
+    compactContext,
+    respondToRequest,
+    respondToUserInput,
+    stopSession,
+    deleteStoredSession,
+    listProcesses,
+    listSessions: () => Effect.sync(() => [...sessions.values()].map((ctx) => ctx.session)),
+    hasSession: (threadId) =>
+      Effect.sync(() => {
+        const ctx = sessions.get(threadId);
+        return ctx !== undefined && !ctx.stopped;
+      }),
+    readThread,
+    rollbackThread,
+    stopAll,
+    get streamEvents() {
+      return Stream.fromPubSub(runtimeEventPubSub);
+    },
+  };
+});

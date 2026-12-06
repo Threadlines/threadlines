@@ -156,6 +156,7 @@ import {
 } from "./ProviderSuggestionsSection";
 import { addAccountMenuLabel, isThreadlinesAccountFolder } from "./providerAccounts.logic";
 import { formatProviderInstanceName } from "../../providerInstances";
+import { isRetiredProviderDriver } from "../../retiredProviders";
 import { getDriverOption } from "./providerDriverMeta";
 import { ProviderGroupHeading } from "./ProviderGroupHeading";
 import { communityAgentErrorText } from "./communityAgents";
@@ -180,6 +181,7 @@ import {
   buildProviderInstanceUpdatePatch,
   buildRestoreDefaultsConfirmationMessage,
   compareArchivedThreadsNewestFirst,
+  deriveRetiredProviderSettingsRows,
   formatArchivedThreadDeleteAgeLabel,
   formatAutoArchiveCandidateSummary,
   formatAutoArchiveDaysLabel,
@@ -1729,6 +1731,7 @@ export function ProviderSettingsPanel({
   }, []);
 
   const rows = useMemo(() => deriveMaintainedProviderRows(settings), [settings]);
+  const retiredRows = useMemo(() => deriveRetiredProviderSettingsRows(settings), [settings]);
   // A row that was just switched stays in its group until the pointer or
   // focus leaves the list, so it never jumps away from under the pointer.
   const [heldRowsState, setHeldRows] = useState<HeldProviderRows>(() => new Map());
@@ -2018,6 +2021,7 @@ export function ProviderSettingsPanel({
 
   const renderRow = (row: ProviderSettingsRow) => {
     const isCommunityAgent = row.driver === ACP_REGISTRY_DRIVER_KIND;
+    const isRetiredDriver = isRetiredProviderDriver(row.driver);
     const driverOption = getDriverOption(row.driver);
     const liveProvider = serverProviders.find(
       (candidate) => candidate.instanceId === row.instanceId,
@@ -2073,21 +2077,21 @@ export function ProviderSettingsPanel({
         onUpdate={(next) => updateProviderInstance(row, next)}
         onSaveInstance={(next) => updateSettingsAndPersist(providerInstancePatch(row, next))}
         onEnabledChange={(enabled, options) => setProviderInstanceEnabled(row, enabled, options)}
-        // A community agent is removed by the server (its files go too),
-        // never just dropped from settings.
+        // A community agent or retired driver entry is removed by the server
+        // (its owned files go too), never just dropped from settings.
         onDelete={
-          row.isDefault || isCommunityAgent
+          row.isDefault || isCommunityAgent || isRetiredDriver
             ? undefined
             : () => deleteProviderInstance(row.instanceId)
         }
         onRemoveAccount={
           isCommunityAgent
             ? () => setCommunityAgentToRemove(row)
-            : !row.isDefault && supportsProviderAccounts(String(row.driver))
+            : isRetiredDriver || (!row.isDefault && supportsProviderAccounts(String(row.driver)))
               ? () => setAccountToRemove(row)
               : undefined
         }
-        removeLabel={isCommunityAgent ? "Remove" : undefined}
+        removeLabel={isCommunityAgent || isRetiredDriver ? "Remove" : undefined}
         remoteComputerName={agentsRunHere ? undefined : agentComputerName}
         addAccount={addAccountControlsFor(row)}
         autoSignIn={autoSignInIds.has(row.instanceId)}
@@ -2267,6 +2271,16 @@ export function ProviderSettingsPanel({
                 ...notInUseRows.map(renderRow),
               ]
             : []),
+          ...(retiredRows.length > 0
+            ? [
+                <ProviderGroupHeading
+                  key="heading:retired"
+                  label="Retired"
+                  count={retiredRows.length}
+                />,
+                ...retiredRows.map(renderRow),
+              ]
+            : []),
         ]}
       </div>
 
@@ -2351,10 +2365,11 @@ function RemoveAccountDialogBody(props: {
   readonly removing: boolean;
   readonly onConfirm: () => void;
 }) {
+  const retired = isRetiredProviderDriver(props.row.driver);
   const name = formatProviderInstanceName({
-    agentName: props.agentName,
+    agentName: retired ? "Grok" : props.agentName,
     displayName: props.row.instance.displayName,
-    isDefault: false,
+    isDefault: String(props.row.instanceId) === String(props.row.driver),
   });
   const ownedFolder = isThreadlinesAccountFolder({
     instanceId: String(props.row.instanceId),
@@ -2366,9 +2381,13 @@ function RemoveAccountDialogBody(props: {
       <AlertDialogHeader>
         <AlertDialogTitle>Remove {name}?</AlertDialogTitle>
         <AlertDialogDescription>
-          {ownedFolder
-            ? `Threadlines signs this account out and deletes its private folder. Its chats stay, and can continue on another ${props.agentName} account.`
-            : "Threadlines stops using this account. Your folder and the sign-in in it are left as they are."}
+          {retired
+            ? ownedFolder
+              ? "Threadlines removes this retired Grok entry and deletes the private folder it made for it. Existing Grok threads keep their history, and ~/.grok is left untouched."
+              : "Threadlines removes this retired Grok entry from settings. Existing Grok threads keep their history, and ~/.grok is left untouched."
+            : ownedFolder
+              ? `Threadlines signs this account out and deletes its private folder. Its chats stay, and can continue on another ${props.agentName} account.`
+              : "Threadlines stops using this account. Your folder and the sign-in in it are left as they are."}
         </AlertDialogDescription>
       </AlertDialogHeader>
       <AlertDialogFooter>
@@ -2376,7 +2395,7 @@ function RemoveAccountDialogBody(props: {
           Cancel
         </AlertDialogClose>
         <Button variant="destructive" disabled={props.removing} onClick={props.onConfirm}>
-          {props.removing ? "Removing…" : "Remove account"}
+          {props.removing ? "Removing…" : retired ? "Remove" : "Remove account"}
         </Button>
       </AlertDialogFooter>
     </>

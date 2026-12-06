@@ -29,7 +29,7 @@ import { parsePullRequestReference } from "../pullRequestReference";
 import { getSourceControlPresentation } from "../sourceControlPresentation";
 import { getVcsRefBadge } from "../worktreeCleanup";
 import { useStore } from "../store";
-import { createProjectSelectorByRef, createThreadSelectorByRef } from "../storeSelectors";
+import { createProjectSelectorByRef, createThreadCheckoutSelectorByRef } from "../storeSelectors";
 import { useNewWorktreeBaseBranch } from "../hooks/useNewWorktreeBaseBranch";
 import { useThreadCheckoutSelection } from "../hooks/useThreadCheckoutSelection";
 import { useWorktreesMadeElsewhere } from "../hooks/useWorktreePickup";
@@ -143,7 +143,10 @@ export function BranchToolbarBranchSelector({
     () => scopeThreadRef(environmentId, threadId),
     [environmentId, threadId],
   );
-  const serverThreadSelector = useMemo(() => createThreadSelectorByRef(threadRef), [threadRef]);
+  const serverThreadSelector = useMemo(
+    () => createThreadCheckoutSelectorByRef(threadRef),
+    [threadRef],
+  );
   const serverThread = useStore(serverThreadSelector);
   const serverSession = serverThread?.session ?? null;
   const draftThread = useComposerDraftStore((store) =>

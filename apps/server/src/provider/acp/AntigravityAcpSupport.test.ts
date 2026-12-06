@@ -2,13 +2,24 @@
 import * as NodeFS from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 
-import { RUNTIME_MODES } from "@threadlines/contracts";
+import { ProviderInstanceId, RUNTIME_MODES } from "@threadlines/contracts";
 import * as Effect from "effect/Effect";
 import { describe, expect, it } from "vite-plus/test";
 import type * as EffectAcpSchema from "effect-acp/schema";
 
-import { antigravityEnvironment } from "../antigravity/AntigravityProfile.ts";
+import {
+  mcpRemoteServerUrlHash,
+  resolveAntigravityMcpOAuthTarget,
+  saveAntigravityMcpServer,
+} from "../antigravity/AntigravityExtensions.ts";
+import {
+  antigravityEnvironment,
+  readAntigravityCatalog,
+  writeAntigravityCatalog,
+} from "../antigravity/AntigravityProfile.ts";
+import { antigravityCredentialFingerprint } from "../antigravity/AntigravitySignInMethod.ts";
 import { removeAntigravitySessionFiles } from "../antigravity/AntigravitySessionLog.ts";
 import { supportedMcpServers } from "./AcpSessionRuntime.ts";
 import {
@@ -375,6 +386,209 @@ describe("Antigravity reasoning levels", () => {
     ]);
     expect(models[1]?.capabilities?.optionDescriptors).toEqual([]);
   });
+
+  it("keeps cached default reasoning levels when a resumed session reports a user-chosen level", () => {
+    const probed = {
+      choices: [
+        { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+        { value: "claude-opus-5-5", name: "Claude Opus 5.5" },
+      ],
+      currentValue: "gemini-4-neon",
+      thoughtLevels: {
+        "gemini-4-neon": {
+          configId: "thought_level",
+          name: "Thinking Level",
+          currentValue: "high",
+          options: [
+            { value: "low", name: "Low" },
+            { value: "medium", name: "Medium" },
+            { value: "high", name: "High" },
+            { value: "xhigh", name: "Extra" },
+          ],
+        },
+        "claude-opus-5-5": {
+          configId: "thought_level",
+          name: "Thinking Level",
+          currentValue: "medium",
+          options: [
+            { value: "low", name: "Low" },
+            { value: "medium", name: "Medium" },
+            { value: "high", name: "High" },
+          ],
+        },
+      },
+      probed: true,
+    };
+
+    const resumedOptions = (
+      activeModel: string,
+      activeThought: string,
+      thoughtValues: ReadonlyArray<string>,
+    ): ReadonlyArray<EffectAcpSchema.SessionConfigOption> => [
+      {
+        id: "model",
+        name: "Model",
+        category: "model",
+        type: "select",
+        currentValue: activeModel,
+        options: probed.choices,
+      },
+      thought(activeThought, thoughtValues),
+    ];
+
+    // Resuming a Neon conversation that ran at xhigh must keep "high" as the default.
+    const afterNeonResume = nextAntigravityCatalog(
+      probed,
+      resumedOptions("gemini-4-neon", "xhigh", ["low", "medium", "high", "xhigh"]),
+      { preserveDefaults: true },
+    );
+    expect(afterNeonResume?.currentValue).toBe("gemini-4-neon");
+    expect(afterNeonResume?.thoughtLevels?.["gemini-4-neon"]?.currentValue).toBe("high");
+    expect(afterNeonResume?.probed).toBe(true);
+
+    // Resuming an Opus conversation that ran at high keeps both Neon's top-level default
+    // and Opus's "medium" default intact.
+    const afterOpusResume = nextAntigravityCatalog(
+      probed,
+      resumedOptions("claude-opus-5-5", "high", ["low", "medium", "high"]),
+      { preserveDefaults: true },
+    );
+    expect(afterOpusResume?.currentValue).toBe("gemini-4-neon");
+    expect(afterOpusResume?.thoughtLevels?.["claude-opus-5-5"]?.currentValue).toBe("medium");
+    expect(afterOpusResume?.probed).toBe(true);
+
+    // If a resumed session sees changed options (even when the old default is still
+    // offered, e.g. Opus gained xhigh and may now default to high), drop that model's
+    // entry and clear `probed` so the next check probes its fresh default cleanly.
+    const afterAddedOption = nextAntigravityCatalog(
+      probed,
+      resumedOptions("claude-opus-5-5", "high", ["low", "medium", "high", "xhigh"]),
+      { preserveDefaults: true },
+    );
+    expect(afterAddedOption?.thoughtLevels?.["claude-opus-5-5"]).toBeUndefined();
+    expect(afterAddedOption?.probed).toBeUndefined();
+
+    // Fresh session switched to Opus updates Opus's newly gained options and fresh
+    // default while preserving Neon as the top-level default model.
+    const afterFreshModelSwitch = nextAntigravityCatalog(
+      probed,
+      resumedOptions("claude-opus-5-5", "high", ["low", "medium", "high", "xhigh"]),
+      { preserveDefaults: false, preserveDefaultModel: true },
+    );
+    expect(afterFreshModelSwitch?.currentValue).toBe("gemini-4-neon");
+    expect(afterFreshModelSwitch?.thoughtLevels?.["claude-opus-5-5"]?.currentValue).toBe("high");
+    expect(
+      afterFreshModelSwitch?.thoughtLevels?.["claude-opus-5-5"]?.options.map((o) => o.value),
+    ).toEqual(["low", "medium", "high", "xhigh"]);
+    expect(afterFreshModelSwitch?.probed).toBe(true);
+
+    // If a resumed session drops the previously cached default option, clear `probed`
+    // and drop that model's entry so the next check re-probes cleanly.
+    const afterDroppedDefault = nextAntigravityCatalog(
+      probed,
+      resumedOptions("gemini-4-neon", "xhigh", ["low", "xhigh"]),
+      { preserveDefaults: true },
+    );
+    expect(afterDroppedDefault?.thoughtLevels?.["gemini-4-neon"]).toBeUndefined();
+    expect(afterDroppedDefault?.probed).toBeUndefined();
+
+    // Without a previous catalog, a resumed session must not seed its saved level as default.
+    const withoutPrevious = nextAntigravityCatalog(
+      undefined,
+      resumedOptions("gemini-4-neon", "xhigh", ["low", "medium", "high", "xhigh"]),
+      { preserveDefaults: true },
+    );
+    expect(withoutPrevious?.currentValue).toBeUndefined();
+    expect(withoutPrevious?.thoughtLevels).toBeUndefined();
+    expect(withoutPrevious?.probed).toBeUndefined();
+  });
+
+  it("keeps on-disk catalog defaults intact when descriptor onSessionConfigOptions runs on a resumed session", async () => {
+    const root = await NodeFS.mkdtemp(path.join(os.tmpdir(), "agy-on-session-opts-"));
+    try {
+      const profileDir = path.join(root, "profile");
+      const tempRoot = path.join(root, "tmp");
+      const fakeBinary = path.join(root, "agy");
+      await NodeFS.writeFile(fakeBinary, "#!/bin/sh\n", "utf8");
+      const stat = await NodeFS.stat(fakeBinary);
+      const tag = `custom:${path.resolve(fakeBinary)}:${stat.size}:${Math.trunc(stat.mtimeMs)}`;
+      const signIn = { method: "oauth-personal" as const, project: "", location: "", key: "" };
+      const fingerprint = antigravityCredentialFingerprint(signIn);
+      const choices = [
+        { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+        { value: "claude-opus-5-5", name: "Claude Opus 5.5" },
+      ];
+      await Effect.runPromise(
+        writeAntigravityCatalog(profileDir, {
+          choices,
+          currentValue: "gemini-4-neon",
+          thoughtLevels: {
+            "gemini-4-neon": {
+              configId: "thought_level",
+              name: "Thinking Level",
+              currentValue: "high",
+              options: [
+                { value: "low", name: "Low" },
+                { value: "medium", name: "Medium" },
+                { value: "high", name: "High" },
+                { value: "xhigh", name: "Extra" },
+              ],
+            },
+            "claude-opus-5-5": {
+              configId: "thought_level",
+              name: "Thinking Level",
+              currentValue: "medium",
+              options: [
+                { value: "low", name: "Low" },
+                { value: "medium", name: "Medium" },
+                { value: "high", name: "High" },
+              ],
+            },
+          },
+          probed: true,
+          fingerprint,
+          agentVersion: tag,
+        }),
+      );
+
+      const descriptor = makeAntigravityDescriptor({
+        paths: { profileDir, tempRoot },
+        runtime: undefined,
+        releases: undefined,
+        signIn,
+      });
+      const settings = { ...descriptor.defaultSettings(), binaryPath: fakeBinary };
+      await Effect.runPromise(
+        descriptor.onSessionConfigOptions!(
+          settings,
+          [
+            {
+              id: "model",
+              name: "Model",
+              category: "model",
+              type: "select",
+              currentValue: "gemini-4-neon",
+              options: choices,
+            },
+            thought("xhigh", ["low", "medium", "high", "xhigh"]),
+          ],
+          { preserveDefaults: true },
+        ),
+      );
+
+      const saved = await Effect.runPromise(
+        readAntigravityCatalog(profileDir, {
+          fingerprint,
+          isGoogleAccount: true,
+          agentVersion: tag,
+        }),
+      );
+      expect(saved?.thoughtLevels?.["gemini-4-neon"]?.currentValue).toBe("high");
+      expect(saved?.probed).toBe(true);
+    } finally {
+      await NodeFS.rm(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("parseAntigravitySignInUrl", () => {
@@ -420,6 +634,69 @@ describe("isAntigravityPlanFileEdit", () => {
     expect(isAntigravityPlanFileEdit(edit(`${brain}/s1/link/../plan.md`), brain, "s1")).toBe(false);
     expect(isAntigravityPlanFileEdit(edit(`${brain}/s1/./plan.md`), brain, "s1")).toBe(false);
     expect(isAntigravityPlanFileEdit(edit(`${brain}/s2/plan.md`), brain, "s1")).toBe(false);
+  });
+
+  // Windows path rules on any computer, so CI (Linux) checks them too.
+  it("uses a drive URL pathname only to display a completed plan edit", () => {
+    const brain = "C:\\Profile With Spaces\\brain";
+    const target = path.win32.join(brain, "s1", "plan.md");
+    const encoded = pathToFileURL(target, { windows: true }).pathname;
+    const completed = (pathname: string, inputPath: string = target) => ({
+      ...edit(pathname),
+      status: "completed" as const,
+      data: { ...edit(pathname).data, rawInput: { Path: inputPath } },
+    });
+    const check = (
+      update: Parameters<typeof isAntigravityPlanFileEdit>[0],
+      purpose: "approval" | "display",
+      sessionId = "s1",
+    ) => isAntigravityPlanFileEdit(update, brain, sessionId, purpose, "win32");
+    // As the agent sends it, with spaces encoded or not, and the drive letter in either case.
+    for (const pathname of [encoded, decodeURI(encoded), encoded.replace("/C:/", "/c:/")]) {
+      const update = completed(pathname);
+      expect(check(update, "display")).toBe(true);
+      // Never for approval: a permission request names the native path.
+      expect(check(update, "approval")).toBe(false);
+      expect(check({ ...update, status: "failed" }, "display")).toBe(false);
+      expect(check(update, "display", "s2")).toBe(false);
+      expect(check(completed(pathname, path.win32.join(brain, "s2", "plan.md")), "display")).toBe(
+        false,
+      );
+    }
+    // The native path still passes for approval, exactly as written.
+    expect(check(completed(target), "approval")).toBe(true);
+    // An encoded `..` is still a dot step.
+    expect(
+      check(completed(encoded.replace("/s1/plan.md", "/s1/link/%2e%2e/plan.md")), "display"),
+    ).toBe(false);
+    // An encoded slash never joins two names into a folder step.
+    const slashBrain = "C:\\profile\\brain";
+    const slashCheck = (pathname: string) =>
+      isAntigravityPlanFileEdit(
+        { ...edit(pathname), status: "completed" as const },
+        slashBrain,
+        "s1",
+        "display",
+        "win32",
+      );
+    expect(slashCheck("/C:/profile/brain%2Fs1/plan.md")).toBe(false);
+    expect(slashCheck("/C:/profile/brain/s1/plan.md")).toBe(true);
+    // A real folder named with `%20` matches as written.
+    const percentBrain = "C:\\Profile%20Name\\brain";
+    expect(
+      isAntigravityPlanFileEdit(
+        { ...edit("/C:/Profile%20Name/brain/s1/plan.md"), status: "completed" as const },
+        percentBrain,
+        "s1",
+        "display",
+        "win32",
+      ),
+    ).toBe(true);
+    // Another session's plan, spelled as a URL pathname, is not this one.
+    const otherPlan = pathToFileURL(path.win32.join(brain, "s2", "plan.md"), {
+      windows: true,
+    }).pathname;
+    expect(check(completed(otherPlan), "display")).toBe(false);
   });
 });
 
@@ -775,5 +1052,119 @@ describe("Antigravity audit improvements", () => {
         now: t1,
       }),
     ).toBeNull();
+  });
+
+  it("disables unauthenticated mcp-remote servers in launched session overlays until authorized", async () => {
+    const root = await NodeFS.mkdtemp(path.join(os.tmpdir(), "agy-oauth-launch-"));
+    try {
+      const profileDir = path.join(root, "profile");
+      const tempRoot = path.join(root, "tmp");
+      const cwd = path.join(root, "repo");
+      const fakeBin = path.join(root, "fake-agy");
+      await NodeFS.mkdir(profileDir, { recursive: true });
+      await NodeFS.mkdir(cwd, { recursive: true });
+      await NodeFS.writeFile(fakeBin, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+
+      const editedUrl =
+        "https://mcp.supabase.com/mcp?project_ref=abc123&skip_elicitations=apply_migration";
+      await saveAntigravityMcpServer({
+        profileDir,
+        request: {
+          providerInstanceId: ProviderInstanceId.make("antigravity"),
+          name: "supabase-staging",
+          mode: "oauth",
+          url: editedUrl,
+        },
+      });
+      const oauthTarget = await resolveAntigravityMcpOAuthTarget({
+        profileDir,
+        serverName: "supabase-staging",
+      });
+
+      const descriptor = makeAntigravityDescriptor({
+        paths: { profileDir, tempRoot },
+        runtime: undefined,
+        releases: undefined,
+        signIn: { method: "oauth-personal", project: "", location: "", key: "" },
+      });
+
+      const settings = {
+        enabled: true,
+        binaryPath: fakeBin,
+        authMethod: "oauth-personal" as const,
+        gcpProject: "",
+        gcpLocation: "",
+        customModels: [] as ReadonlyArray<string>,
+      };
+
+      const readSpawnedMcpConfig = (bridge?: {
+        readonly url: string;
+        readonly authorization: string;
+      }) =>
+        Effect.runPromise(
+          Effect.scoped(
+            Effect.gen(function* () {
+              const spawned = descriptor.spawn(
+                settings,
+                cwd,
+                process.env,
+                bridge ? { mcpElicitationBridge: bridge } : undefined,
+              );
+              const spec = Effect.isEffect(spawned) ? yield* spawned : spawned;
+              const geminiHome = spec.env?.GEMINI_HOME;
+              expect(geminiHome).toBeTruthy();
+              expect(geminiHome).not.toBe(profileDir);
+              const raw = yield* Effect.promise(() =>
+                NodeFS.readFile(path.join(geminiHome!, "config", "mcp_config.json"), "utf8"),
+              );
+              return JSON.parse(raw) as {
+                mcpServers: Record<
+                  string,
+                  {
+                    command?: string;
+                    args?: Array<string>;
+                    disabled?: boolean;
+                    env?: Record<string, string>;
+                  }
+                >;
+              };
+            }),
+          ),
+        );
+
+      // Before Authorize finishes: launched session uses an ephemeral overlay with
+      // `supabase-staging` disabled so startup cannot pop an unsolicited OAuth tab.
+      const beforeAuthOverlayConfig = await readSpawnedMcpConfig();
+      expect(beforeAuthOverlayConfig.mcpServers["supabase-staging"]?.disabled).toBe(true);
+
+      // Once Authorize writes the cached tokens for the edited URL, the next launched
+      // session enables the server from a pinned overlay snapshot wrapped with the
+      // elicitation proxy and preserving the shared cache dir.
+      const tokenDir = path.join(oauthTarget.authDir, "mcp-remote-v1");
+      await NodeFS.mkdir(tokenDir, { recursive: true });
+      await NodeFS.writeFile(
+        path.join(tokenDir, `${mcpRemoteServerUrlHash(editedUrl)}_tokens.json`),
+        JSON.stringify({ access_token: "fresh-token" }),
+      );
+
+      const afterAuthOverlayConfig = await readSpawnedMcpConfig({
+        url: "http://127.0.0.1:3773/mcp/elicitation",
+        authorization: "Bearer session-tok-123",
+      });
+      const supabaseEntry = afterAuthOverlayConfig.mcpServers["supabase-staging"];
+      expect(supabaseEntry?.disabled).toBe(false);
+      expect(supabaseEntry?.command).toBe(process.execPath);
+      expect(supabaseEntry?.env?.MCP_REMOTE_CONFIG_DIR).toBeUndefined();
+      expect(JSON.parse(supabaseEntry?.env?.THREADLINES_MCP_UPSTREAM_ENV ?? "{}")).toMatchObject({
+        MCP_REMOTE_CONFIG_DIR: oauthTarget.authDir,
+      });
+      expect(supabaseEntry?.env?.THREADLINES_MCP_ELICITATION_URL).toBe(
+        "http://127.0.0.1:3773/mcp/elicitation",
+      );
+      expect(supabaseEntry?.env?.THREADLINES_MCP_ELICITATION_AUTH).toBe("Bearer session-tok-123");
+      expect(supabaseEntry?.env?.THREADLINES_MCP_SERVER_NAME).toBe("supabase-staging");
+    } finally {
+      await NodeFS.rm(root, { recursive: true, force: true });
+    }
   });
 });

@@ -54,7 +54,9 @@ import { ServerConfig } from "../../config.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import { GitWorkflowService } from "../../git/GitWorkflowService.ts";
 import { ProjectSetupScriptRunner } from "../../project/Services/ProjectSetupScriptRunner.ts";
+import { ProviderService } from "../../provider/Services/ProviderService.ts";
 import { GIT_ADDING_LOCK_REASON } from "../../vcs/GitVcsDriver.ts";
+import { StandbyWorktreePool } from "../../vcs/StandbyWorktreePool.ts";
 import { VcsStatusBroadcaster } from "../../vcs/VcsStatusBroadcaster.ts";
 import { resolveActiveWorktreesDir } from "../../vcs/worktreeRoots.ts";
 import {
@@ -223,20 +225,38 @@ interface PlacedWorktree {
 const make = Effect.gen(function* () {
   const { worktreesDir } = yield* ServerConfig;
   const serverSettings = yield* Effect.serviceOption(ServerSettingsService);
-  const readActiveWorktreesDir = () =>
+  const readWorktreePreferences = () =>
     Option.match(serverSettings, {
-      onNone: () => Effect.succeed(worktreesDir),
+      onNone: () =>
+        Effect.succeed({
+          activeWorktreesDir: worktreesDir,
+          usesCustomDirectory: false,
+          usesSubmodules: false,
+        }),
       onSome: (service) =>
         service.readStored.pipe(
-          Effect.map((settings) =>
-            resolveActiveWorktreesDir(worktreesDir, settings.worktreesDirectory),
+          Effect.map((settings) => ({
+            activeWorktreesDir: resolveActiveWorktreesDir(
+              worktreesDir,
+              settings.worktreesDirectory,
+            ),
+            usesCustomDirectory: settings.worktreesDirectory.trim().length > 0,
+            usesSubmodules: settings.worktreeSubmodules !== "none",
+          })),
+          Effect.catch(() =>
+            Effect.succeed({
+              activeWorktreesDir: worktreesDir,
+              usesCustomDirectory: false,
+              usesSubmodules: false,
+            }),
           ),
-          Effect.catch(() => Effect.succeed(worktreesDir)),
         ),
     });
   const orchestrationEngine = yield* OrchestrationEngineService;
   const projectionSnapshotQuery = yield* ProjectionSnapshotQuery;
   const gitWorkflow = yield* GitWorkflowService;
+  const standbyWorktreePool = yield* Effect.serviceOption(StandbyWorktreePool);
+  const providerService = yield* Effect.serviceOption(ProviderService);
   const vcsStatusBroadcaster = yield* VcsStatusBroadcaster;
   const projectSetupScriptRunner = yield* ProjectSetupScriptRunner;
   const bootstrapTurnStartRuns = yield* BootstrapTurnStartRuns;
@@ -274,13 +294,17 @@ const make = Effect.gen(function* () {
    * its own, never the usual one: a cut-off git may still be running there
    * and clean that folder up when it fails.
    */
-  const ensureWorktree = (worktree: NonNullable<SetupPlan["worktree"]>) =>
+  const ensureWorktree = (
+    worktree: NonNullable<SetupPlan["worktree"]>,
+    claimantThreadId: ThreadId,
+  ) =>
     Effect.gen(function* () {
       const cwd = worktree.projectCwd;
-      const existing = (yield* gitWorkflow.listWorktrees({ cwd })).find(
-        (entry) => entry.branch === worktree.branch,
-      );
-      if (existing !== undefined) {
+      const existing = yield* gitWorkflow.findWorktreeByBranch({
+        cwd,
+        branchName: worktree.branch,
+      });
+      if (existing !== null) {
         if (existing.lockReason === undefined) {
           return {
             path: existing.path,
@@ -303,35 +327,86 @@ const make = Effect.gen(function* () {
           saveSnapshot: false,
         });
       }
-      const refs = yield* gitWorkflow.listRefs({ cwd, query: worktree.branch, refresh: true });
-      const branchExists = refs.refs.some(
-        (ref) => ref.name === worktree.branch && ref.isRemote !== true,
-      );
-      const activeWorktreesDir = yield* readActiveWorktreesDir();
-      const created = branchExists
-        ? yield* gitWorkflow.createWorktree({
-            cwd,
-            refName: worktree.branch,
-            path: `${join(activeWorktreesDir, basename(cwd), worktreeFolderNameForBranch(worktree.branch))}-${crypto.randomUUID().slice(0, 4)}`,
-          })
-        : yield* gitWorkflow.createWorktree({
-            cwd,
-            refName:
-              worktree.base.kind === "ref"
-                ? worktree.base.ref
-                : (yield* gitWorkflow.resolveFreshWorktreeBase({
-                    cwd,
-                    branch: worktree.base.branch,
-                  })).refName,
-            newRefName: worktree.branch,
-            path: null,
-          });
+      const worktreePrefs = yield* readWorktreePreferences();
+      const branchExists = yield* gitWorkflow.branchExists({
+        cwd,
+        branchName: worktree.branch,
+      });
+      if (branchExists) {
+        const created = yield* gitWorkflow.createWorktree({
+          cwd,
+          refName: worktree.branch,
+          path: `${join(worktreePrefs.activeWorktreesDir, basename(cwd), worktreeFolderNameForBranch(worktree.branch))}-${crypto.randomUUID().slice(0, 4)}`,
+        });
+        yield* refreshGitStatus(created.worktree.path);
+        return {
+          path: created.worktree.path,
+          branch: created.worktree.refName,
+          madeWorktree: true,
+          madeBranch: false,
+        } satisfies PlacedWorktree;
+      }
+
+      const canClaimStandby =
+        Option.isSome(standbyWorktreePool) &&
+        !worktreePrefs.usesCustomDirectory &&
+        !worktreePrefs.usesSubmodules;
+
+      const resolvedBase =
+        worktree.base.kind === "ref"
+          ? {
+              refName: worktree.base.ref,
+              commitSha:
+                canClaimStandby && gitWorkflow.resolveCommitSha !== undefined
+                  ? yield* gitWorkflow
+                      .resolveCommitSha({ cwd, ref: worktree.base.ref })
+                      .pipe(Effect.orElseSucceed(() => null))
+                  : null,
+            }
+          : canClaimStandby && gitWorkflow.resolveFreshWorktreeBaseCommit !== undefined
+            ? yield* gitWorkflow.resolveFreshWorktreeBaseCommit({
+                cwd,
+                branch: worktree.base.branch,
+              })
+            : {
+                ...(yield* gitWorkflow.resolveFreshWorktreeBase({
+                  cwd,
+                  branch: worktree.base.branch,
+                })),
+                commitSha: null,
+              };
+
+      if (canClaimStandby && resolvedBase.commitSha !== null) {
+        const claimed = yield* standbyWorktreePool.value.claim({
+          repoRoot: cwd,
+          ...(worktree.base.kind === "fresh" ? { baseBranch: worktree.base.branch } : {}),
+          expectedBaseCommitSha: resolvedBase.commitSha,
+          newBranch: worktree.branch,
+          claimantThreadId,
+        });
+        if (claimed !== null) {
+          yield* refreshGitStatus(claimed.path);
+          return {
+            path: claimed.path,
+            branch: claimed.branch,
+            madeWorktree: true,
+            madeBranch: true,
+          } satisfies PlacedWorktree;
+        }
+      }
+
+      const created = yield* gitWorkflow.createWorktree({
+        cwd,
+        refName: resolvedBase.refName,
+        newRefName: worktree.branch,
+        path: null,
+      });
       yield* refreshGitStatus(created.worktree.path);
       return {
         path: created.worktree.path,
         branch: created.worktree.refName,
         madeWorktree: true,
-        madeBranch: !branchExists,
+        madeBranch: true,
       } satisfies PlacedWorktree;
     });
 
@@ -373,6 +448,14 @@ const make = Effect.gen(function* () {
     Effect.gen(function* () {
       if (!placed.madeWorktree) {
         return;
+      }
+      // Release any pre-warmed provider processes or cwd caches bound to this
+      // checkout before deleting it (critical on Windows and prevents stale cache leaks).
+      if (
+        Option.isSome(providerService) &&
+        providerService.value.discardStandbysForCwd !== undefined
+      ) {
+        yield* providerService.value.discardStandbysForCwd(placed.path).pipe(Effect.ignore);
       }
       yield* gitWorkflow.removeWorktree({
         cwd: projectCwd,
@@ -530,7 +613,9 @@ const make = Effect.gen(function* () {
       const placed =
         plan.worktree === undefined || (existing?.worktreePath ?? null) !== null
           ? undefined
-          : yield* ensureWorktree(plan.worktree).pipe(Effect.mapError(failedAt("worktree")));
+          : yield* ensureWorktree(plan.worktree, plan.threadId).pipe(
+              Effect.mapError(failedAt("worktree")),
+            );
 
       const lent =
         plan.lentWorktree === undefined || existing !== undefined || plan.create === undefined

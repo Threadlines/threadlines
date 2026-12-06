@@ -34,7 +34,7 @@ import { spawn as spawnChild } from "node:child_process";
 import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { isAbsolute, join, normalize, resolve as resolvePath } from "node:path";
+import { join, posix, resolve as resolvePath, win32 } from "node:path";
 import { createInterface } from "node:readline";
 
 import {
@@ -55,6 +55,7 @@ import {
 import { compareSemverVersions } from "@threadlines/shared/semver";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import { withUsualCommandLookup } from "@threadlines/shared/windowsCommandLookup";
 import * as EffectAcpErrors from "effect-acp/errors";
 import type * as EffectAcpSchema from "effect-acp/schema";
@@ -81,6 +82,7 @@ import {
 } from "../antigravity/AntigravityToolCalls.ts";
 import { antigravityTurnBehavior } from "../antigravity/AntigravityTurns.ts";
 import {
+  ANTIGRAVITY_CATALOG_VERSION,
   acquireAntigravityTempDir,
   recordAntigravityAgent,
   antigravityEnvironment,
@@ -91,6 +93,7 @@ import {
   prepareAntigravityProfile,
   readAntigravityAgentRefusal,
   readAntigravityCatalog,
+  stripAntigravityAmbientEnv,
   writeAntigravityAgentRefusal,
   writeAntigravityCatalog,
 } from "../antigravity/AntigravityProfile.ts";
@@ -98,8 +101,17 @@ import {
   antigravitySupportsHomeAgentsSkills,
   makeAntigravitySkillsLister,
 } from "../antigravity/AntigravitySkills.ts";
-import { resolveAntigravityPreloadMcpServers } from "../antigravity/AntigravityExtensions.ts";
+import {
+  resolveAntigravityPreloadMcpServers,
+  resolveAntigravitySessionMcpRemotePolicy,
+} from "../antigravity/AntigravityExtensions.ts";
 import { materializeAntigravityProjectOverlay } from "../antigravity/AntigravityProjectOverrides.ts";
+import {
+  isStdioMcpServer,
+  wrapAntigravityMcpConfigEntryWithElicitationProxy,
+  wrapStdioMcpServerWithElicitationProxy,
+} from "./acpMcpElicitationProxy.ts";
+import { windowsPathReadingsFromUrlPathname } from "./acpWindowsPaths.ts";
 import { antigravityUserHome } from "../antigravity/AntigravityUserConfig.ts";
 import { holdLaunchGate, type LaunchGate } from "../managedRuntime/LaunchGate.ts";
 import {
@@ -654,31 +666,123 @@ export function antigravityModelsFromCatalog(
   );
 }
 
+function sameAntigravityChoices(
+  left: ReadonlyArray<AntigravityModelChoice>,
+  right: ReadonlyArray<AntigravityModelChoice>,
+): boolean {
+  return (
+    left.length === right.length &&
+    left.every((entry, index) => {
+      const other = right[index];
+      return other !== undefined && entry.value === other.value && entry.name === other.name;
+    })
+  );
+}
+
+function sameAntigravityOptionValues(
+  left: ReadonlyArray<AntigravityModelChoice>,
+  right: ReadonlyArray<AntigravityModelChoice>,
+): boolean {
+  if (left.length !== right.length) return false;
+  const rightValues = new Set(right.map((entry) => entry.value));
+  return rightValues.size === left.length && left.every((entry) => rightValues.has(entry.value));
+}
+
+function sameAntigravityThoughtLevels(
+  left: AntigravityCatalogCache["thoughtLevels"],
+  right: AntigravityCatalogCache["thoughtLevels"],
+): boolean {
+  const leftEntries = Object.entries(left ?? {});
+  const rightRecord = right ?? {};
+  if (leftEntries.length !== Object.keys(rightRecord).length) return false;
+  return leftEntries.every(([model, levels]) => {
+    if (!(model in rightRecord)) return false;
+    const other = rightRecord[model];
+    if (levels === null || other === null || other === undefined) return levels === other;
+    return (
+      levels.configId === other.configId &&
+      levels.name === other.name &&
+      levels.currentValue === other.currentValue &&
+      sameAntigravityChoices(levels.options, other.options)
+    );
+  });
+}
+
+function sameAntigravityCatalog(
+  left: AntigravityCatalogCache,
+  right: AntigravityCatalogCache,
+): boolean {
+  return (
+    left.currentValue === right.currentValue &&
+    left.probed === right.probed &&
+    left.fingerprint === right.fingerprint &&
+    left.agentVersion === right.agentVersion &&
+    left.catalogVersion === right.catalogVersion &&
+    sameAntigravityChoices(left.choices, right.choices) &&
+    sameAntigravityThoughtLevels(left.thoughtLevels, right.thoughtLevels)
+  );
+}
+
 /**
  * The saved list after a session reported `configOptions`: its models, and
  * the reasoning levels of the one selected, kept with what earlier sessions
- * saw of the others.
+ * saw of the others. When `preserveDefaults` is set (resumed or forked
+ * sessions), existing defaults stay put so a conversation's saved level never
+ * replaces the model's fresh-session default.
  */
 export function nextAntigravityCatalog(
   previous: AntigravityCatalogCache | undefined,
   configOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption>,
-): Pick<AntigravityCatalogCache, "choices" | "currentValue" | "thoughtLevels"> | undefined {
+  options?: { readonly preserveDefaults?: boolean; readonly preserveDefaultModel?: boolean },
+):
+  | Pick<AntigravityCatalogCache, "choices" | "currentValue" | "thoughtLevels" | "probed">
+  | undefined {
   const choices: ReadonlyArray<AntigravityModelChoice> = modelChoices(configOptions);
   if (choices.length === 0) return undefined;
-  const currentValue = selectConfigOptionCurrentValue(findModelConfigOption(configOptions));
+  const preserveDefaults = options?.preserveDefaults === true;
+  const preserveDefaultModel = preserveDefaults || options?.preserveDefaultModel === true;
+  const reportedModel = selectConfigOptionCurrentValue(findModelConfigOption(configOptions));
   const listed = new Set(choices.map((choice) => choice.value));
   const thoughtLevels: Record<string, AntigravityThoughtLevels | null> = {};
   for (const [model, levels] of Object.entries(previous?.thoughtLevels ?? {})) {
     if (listed.has(model)) thoughtLevels[model] = levels;
   }
   const current = antigravityThoughtLevels(configOptions);
-  // A model whose levels aren't an option of their own (older agents) records nothing.
-  if (currentValue && (current || Object.keys(thoughtLevels).length > 0)) {
-    thoughtLevels[currentValue] = current ?? null;
+  if (preserveDefaults) {
+    if (reportedModel && reportedModel in thoughtLevels) {
+      const existing = thoughtLevels[reportedModel];
+      if (!current) {
+        thoughtLevels[reportedModel] = null;
+      } else if (
+        existing !== null &&
+        existing !== undefined &&
+        existing.currentValue !== undefined &&
+        sameAntigravityOptionValues(existing.options, current.options)
+      ) {
+        thoughtLevels[reportedModel] = {
+          ...current,
+          currentValue: existing.currentValue,
+        };
+      } else {
+        // The model gained thought levels or its offered values changed: drop
+        // the entry so the next status check probes its fresh default cleanly.
+        delete thoughtLevels[reportedModel];
+      }
+    }
+  } else if (reportedModel && (current || Object.keys(thoughtLevels).length > 0)) {
+    // A model whose levels aren't an option of their own (older agents) records nothing.
+    thoughtLevels[reportedModel] = current ?? null;
   }
+  const currentValue = preserveDefaultModel
+    ? previous?.currentValue && listed.has(previous.currentValue)
+      ? previous.currentValue
+      : undefined
+    : reportedModel;
   const previousListed = new Set((previous?.choices ?? []).map((choice) => choice.value));
   const probed =
-    previous?.probed === true && choices.every((choice) => previousListed.has(choice.value));
+    previous?.probed === true &&
+    choices.every((choice) => previousListed.has(choice.value)) &&
+    choices.every((choice) => choice.value in thoughtLevels);
   return {
     choices,
     ...(currentValue ? { currentValue } : {}),
@@ -1102,15 +1206,18 @@ const PLAN_SESSION_ID = /^[\w-]{1,128}$/u;
  * Whether a tool call is this session writing its own plan, and nothing
  * else: an edit whose every change is a diff of exactly
  * `brain/<sessionId>/plan.md` (where `/plan` writes it), naming no other
- * path and no command. Such a write is approved without asking and shows as
- * the plan card, so a call that runs anything, touches any other file, or
- * writes another session's plan never passes. Paths are compared as given,
- * never trimmed.
+ * path and no command. Permission requests (`"approval"`) require the native
+ * path, exactly. A completed result shown as the plan card (`"display"`) may
+ * also name it on Windows by its URL pathname (`/C:/...`), and in any letter
+ * case, as Windows paths are. Paths are never trimmed. `platform` picks the
+ * path rules, so tests can check Windows anywhere.
  */
 export function isAntigravityPlanFileEdit(
   toolCall: AcpToolCallState,
   brain: string,
   sessionId: string | undefined,
+  purpose: "approval" | "display" = "approval",
+  platform: NodeJS.Platform = process.platform,
 ): boolean {
   if (sessionId === undefined || !PLAN_SESSION_ID.test(sessionId)) return false;
   if (toolCall.kind !== "edit" || toolCall.command !== undefined) return false;
@@ -1122,14 +1229,28 @@ export function isAntigravityPlanFileEdit(
   ) {
     return false;
   }
-  const planPath = join(brain, sessionId, "plan.md");
+  const pathApi = platform === "win32" ? win32 : posix;
+  const planPath = pathApi.join(brain, sessionId, "plan.md");
+  // On Windows the agent reports a finished edit's diff and locations as URL
+  // pathnames (/C:/...). That spelling only ever identifies the plan card.
+  const forDisplayOnWindows =
+    purpose === "display" && toolCall.status === "completed" && platform === "win32";
   // A path with `.` or `..` steps is never the plan: through a link inside
   // the session's folder, `link/../plan.md` reads as this plan and opens
-  // another file.
-  const isPlanPath = (path: string) =>
-    isAbsolute(path) &&
-    !path.split(/[\\/]/u).some((step) => step === "." || step === "..") &&
-    normalize(path) === planPath;
+  // another file. Checked before and after decoding (`%2e%2e` is `..`).
+  const hasDotStep = (path: string) =>
+    path.split(/[\\/]/u).some((step) => step === "." || step === "..");
+  const isPlanPath = (path: string) => {
+    if (hasDotStep(path)) return false;
+    const readings = forDisplayOnWindows ? windowsPathReadingsFromUrlPathname(path) : [path];
+    return readings.some((native) => {
+      if (!pathApi.isAbsolute(native) || hasDotStep(native)) return false;
+      const normalized = pathApi.normalize(native);
+      return forDisplayOnWindows
+        ? normalized.toLowerCase() === planPath.toLowerCase()
+        : normalized === planPath;
+    });
+  };
   // Every change is a diff, and every path the call names (diffs,
   // locations, its target) is the plan file.
   const diffsOnly =
@@ -1142,7 +1263,13 @@ export function isAntigravityPlanFileEdit(
         (entry as { type?: unknown }).type === "diff",
     );
   const paths = toolCallPaths(toolCall.data);
-  return diffsOnly && paths.length > 0 && paths.every(isPlanPath);
+  const inputPath = (rawInput as { Path?: unknown } | null)?.Path;
+  return (
+    diffsOnly &&
+    paths.length > 0 &&
+    paths.every(isPlanPath) &&
+    (inputPath === undefined || (typeof inputPath === "string" && isPlanPath(inputPath)))
+  );
 }
 
 // ── Install check ────────────────────────────────────────────────────
@@ -1380,6 +1507,10 @@ export function makeAntigravityDescriptor(
 
   const readCatalog = (agentVersion: string | undefined) =>
     readAntigravityCatalog(paths.profileDir, { fingerprint, isGoogleAccount, agentVersion });
+  // Serializes read-modify-write updates to `threadlines-models.json` across
+  // concurrent session starts and discovery probes so an earlier read cannot
+  // clobber a newer invalidation or probed catalog.
+  const catalogWriteLock = Semaphore.makeUnsafe(1);
 
   const spawnFailure = (cause: unknown) =>
     new EffectAcpErrors.AcpSpawnError({ command: "agy acp", cause });
@@ -1446,6 +1577,26 @@ export function makeAntigravityDescriptor(
           ],
           { concurrency: 2 },
         );
+        const sessionEnv = antigravityEnvironment({
+          base: environment ?? process.env,
+          profileDir: paths.profileDir,
+          tempDir,
+          platform,
+          credentials: antigravityCredentialEnvironment(signIn, environment ?? process.env),
+        });
+        const mcpRemotePolicy = yield* Effect.tryPromise({
+          try: () =>
+            resolveAntigravitySessionMcpRemotePolicy({
+              profileDir: paths.profileDir,
+              cwd,
+              runtimeEnv: sessionEnv,
+            }),
+          catch: spawnFailure,
+        });
+        const disableMcpServers = new Set<string>([
+          ...(launch?.preloadedMcpServerNames ?? []),
+          ...mcpRemotePolicy.unauthenticatedServerNames,
+        ]);
         const effectiveProfileDir = yield* Effect.tryPromise({
           try: () =>
             materializeAntigravityProjectOverlay({
@@ -1454,23 +1605,34 @@ export function makeAntigravityDescriptor(
               targetDir: join(tempDir, "gemini-home"),
               userHome,
               platform,
-              ...(launch?.preloadedMcpServerNames && launch.preloadedMcpServerNames.size > 0
-                ? { disableMcpServers: launch.preloadedMcpServerNames }
+              ...(disableMcpServers.size > 0 ? { disableMcpServers } : {}),
+              ...(Object.keys(mcpRemotePolicy.mcpServerEnvOverrides).length > 0
+                ? { mcpServerEnvOverrides: mcpRemotePolicy.mcpServerEnvOverrides }
                 : {}),
+              ...(mcpRemotePolicy.baseMcpConfigDoc !== null
+                ? { baseMcpConfigSnapshot: mcpRemotePolicy.baseMcpConfigDoc }
+                : {}),
+              ...(mcpRemotePolicy.hasEnabledMcpRemoteServers ||
+              mcpRemotePolicy.hasEnabledStdioMcpServers
+                ? { forceMcpConfigOverlay: true }
+                : {}),
+              transformMcpServerEntry: (serverName, entry) =>
+                wrapAntigravityMcpConfigEntryWithElicitationProxy({
+                  serverName,
+                  entry,
+                  bridge: launch?.mcpElicitationBridge,
+                  runtimeEnv: sessionEnv,
+                  platform,
+                }),
             }),
           catch: spawnFailure,
         });
+        sessionEnv.GEMINI_HOME = effectiveProfileDir;
         return {
           command: executable,
           args: [...antigravityLaunchArgs(effectiveProfileDir)],
           cwd,
-          env: antigravityEnvironment({
-            base: environment ?? process.env,
-            profileDir: effectiveProfileDir,
-            tempDir,
-            platform,
-            credentials: antigravityCredentialEnvironment(signIn, environment ?? process.env),
-          }),
+          env: sessionEnv,
           inheritEnv: false,
           shell: false,
           onSpawned: (pid: number) => recordAntigravityAgent(tempDir, pid),
@@ -1502,19 +1664,31 @@ export function makeAntigravityDescriptor(
     // `session/resume` / `session/load` while omitting `mcpCapabilities.http`
     // in `initialize` (google-antigravity/antigravity-cli#1604).
     assumeHttpMcp: true,
-    resolveSessionMcpServers: ({ cwd, environment }) =>
-      Effect.tryPromise({
+    resolveSessionMcpServers: ({ cwd, environment, mcpElicitationBridge }) => {
+      const sanitizedEnv = stripAntigravityAmbientEnv(environment ?? process.env);
+      return Effect.tryPromise({
         try: () =>
           resolveAntigravityPreloadMcpServers({
             profileDir: paths.profileDir,
             cwd,
-            runtimeEnv: environment,
+            runtimeEnv: sanitizedEnv,
           }),
         catch: () => undefined,
       }).pipe(
-        Effect.map((result) => result.servers),
+        Effect.map((result) =>
+          result.servers.map((server) =>
+            isStdioMcpServer(server)
+              ? wrapStdioMcpServerWithElicitationProxy(server, {
+                  bridge: mcpElicitationBridge,
+                  runtimeEnv: sanitizedEnv,
+                  platform,
+                })
+              : server,
+          ),
+        ),
         Effect.catch(() => Effect.succeed([])),
-      ),
+      );
+    },
     // `agy acp` treats `session/close` as `ForceStopCascadeTree`, which injects
     // a permanent cancellation notice and kills parked swarm workers. Explicit
     // Stop and revert already send `session/cancel`.
@@ -1544,8 +1718,8 @@ export function makeAntigravityDescriptor(
     ),
     planMode: {
       promptPrefix: "/plan ",
-      isPlanFile: (toolCall, sessionId) =>
-        isAntigravityPlanFileEdit(toolCall, brainDir(paths.profileDir), sessionId),
+      isPlanFile: (toolCall, sessionId, purpose) =>
+        isAntigravityPlanFileEdit(toolCall, brainDir(paths.profileDir), sessionId, purpose),
       planMarkdown: (toolCall) => {
         const content = toolCall.data.content;
         if (!Array.isArray(content)) return undefined;
@@ -1576,17 +1750,25 @@ export function makeAntigravityDescriptor(
     standbyWarmUp: true,
     diffEvidence: true,
     isolateTextGeneration: true,
-    onSessionConfigOptions: (settings, configOptions) =>
+    onSessionConfigOptions: (settings, configOptions, context) =>
       Effect.gen(function* () {
         if (usage) yield* usage.refresh;
         const agentVersion = yield* agentTag(settings);
-        const next = nextAntigravityCatalog(yield* readCatalog(agentVersion), configOptions);
-        if (!next) return;
-        yield* writeAntigravityCatalog(paths.profileDir, {
-          ...next,
-          fingerprint,
-          ...(agentVersion ? { agentVersion } : {}),
-        });
+        yield* catalogWriteLock.withPermits(1)(
+          Effect.gen(function* () {
+            const previous = yield* readCatalog(agentVersion);
+            const next = nextAntigravityCatalog(previous, configOptions, context);
+            if (!next) return;
+            const candidate: AntigravityCatalogCache = {
+              ...next,
+              fingerprint,
+              ...(agentVersion ? { agentVersion } : {}),
+              catalogVersion: ANTIGRAVITY_CATALOG_VERSION,
+            };
+            if (previous !== undefined && sameAntigravityCatalog(previous, candidate)) return;
+            yield* writeAntigravityCatalog(paths.profileDir, candidate);
+          }),
+        );
       }),
     ...(usage ? { reconcileSnapshot: (_previous, next) => usage.reconcile(next) } : {}),
     notInstalledMessage: NOT_INSTALLED_MESSAGE,
@@ -1691,7 +1873,7 @@ export function makeAntigravityDescriptor(
           ...latest,
           ...(catalog && isAntigravityCatalogComplete(catalog)
             ? { models: antigravityModelsFromCatalog(catalog) }
-            : {}),
+            : { bypassCatalogCache: true }),
         } satisfies AcpProviderProbeOutcome;
         return usage ? withAntigravityUsage(outcome, yield* usage.status) : outcome;
       }),
@@ -1721,14 +1903,16 @@ export function makeAntigravityDescriptor(
         if (!probed) return undefined;
         const init = yield* acp.getInitializeResult;
         const agentVersion = lastAgentTag ?? init?.agentInfo?.version?.trim() ?? undefined;
-        yield* writeAntigravityCatalog(paths.profileDir, {
-          choices: probed.choices,
-          ...(probed.currentValue ? { currentValue: probed.currentValue } : {}),
-          thoughtLevels: probed.thoughtLevels,
-          probed: true,
-          fingerprint,
-          ...(agentVersion ? { agentVersion } : {}),
-        });
+        yield* catalogWriteLock.withPermits(1)(
+          writeAntigravityCatalog(paths.profileDir, {
+            choices: probed.choices,
+            ...(probed.currentValue ? { currentValue: probed.currentValue } : {}),
+            thoughtLevels: probed.thoughtLevels,
+            probed: true,
+            fingerprint,
+            ...(agentVersion ? { agentVersion } : {}),
+          }),
+        );
         return probed.modelOptions;
       }),
     // Older agents name the level in the model: fold those. Newer agents are

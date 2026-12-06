@@ -92,10 +92,12 @@ export function setServerConfigSnapshot(config: ServerConfig): void {
   resolveServerConfig(config);
   emitProvidersUpdated({ providers: config.providers });
   emitServerConfigUpdated(toServerConfigUpdatedPayload(config), "snapshot");
-  observeServerSourceControlAuthRevision(
-    config.environment.environmentId,
-    config.sourceControlAuthRevision,
-  );
+  if (config.environment?.environmentId) {
+    observeServerSourceControlAuthRevision(
+      config.environment.environmentId,
+      config.sourceControlAuthRevision,
+    );
+  }
 }
 
 export function applyServerConfigEvent(event: ServerConfigStreamEvent): void {

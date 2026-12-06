@@ -56,6 +56,7 @@ export const runtimeModeConfig: Record<RuntimeMode, RuntimeModePresentation> = {
     descriptionByDriver: {
       claudeAgent: "No routine prompts; a classifier blocks risky actions.",
       codex: "Runs in the workspace; a reviewer agent rules on escalations.",
+      cursor: "Smart Auto reviews risky actions; runs in a sandbox on Mac and Linux.",
     },
     icon: ShieldCheckIcon,
   },

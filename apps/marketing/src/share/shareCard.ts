@@ -1,5 +1,5 @@
 /**
- * Draws a share image's artboard (ShareCard.astro): the nine threads fanning
+ * Draws a share image's artboard (ShareCard.astro): the agent threads fanning
  * from the logos through the twist into the window's ring, drawn as the hero
  * draws them (scripts/threads/draw.ts) at the card's scale, each with its
  * pulse held still somewhere along its run. Fits the headline, puts the

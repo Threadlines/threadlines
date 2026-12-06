@@ -12,7 +12,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
-const CODEX_PROTOCOL_VERSION = "0.172.0";
+const CODEX_PROTOCOL_VERSION = "0.174.0";
 const UPSTREAM_REF = `rust-v${CODEX_PROTOCOL_VERSION}`;
 const CODEX_SCHEMA_BINARY_ENV = "THREADLINES_CODEX_SCHEMA_BINARY";
 /**
@@ -476,6 +476,41 @@ function closeUnspecifiedObjects(value: Schema.Json): Schema.Json {
     : next;
 }
 
+/** Keys a `oneOf` branch may hold when it only says which keys a reply has. */
+const REQUIRED_ONLY_BRANCH_KEYS = new Set(["required", "title", "description"]);
+
+/**
+ * Codex writes some unions twice: `anyOf` holds the real shapes, and a sibling
+ * `oneOf` only repeats which key each shape requires (a dynamic tool reply
+ * carries `contentItems`, `structuredContent` or `errorMessage`). Effect 4.1's
+ * generator refuses to intersect the two. The `anyOf` shapes already require
+ * those keys, so the `oneOf` adds nothing a decoder needs and is dropped.
+ */
+function dropRequiredOnlyOneOf(value: Schema.Json): Schema.Json {
+  if (Array.isArray(value)) {
+    return value.map(dropRequiredOnlyOneOf);
+  }
+  if (!isJsonObject(value)) {
+    return value;
+  }
+
+  const next = mapSubschemas(value, dropRequiredOnlyOneOf);
+  const branches = next.oneOf;
+  if (
+    !Array.isArray(next.anyOf) ||
+    !Array.isArray(branches) ||
+    !branches.every(
+      (branch) =>
+        isJsonObject(branch) &&
+        Object.keys(branch).every((key) => REQUIRED_ONLY_BRANCH_KEYS.has(key)),
+    )
+  ) {
+    return next;
+  }
+  const { oneOf: _oneOf, ...rest } = next;
+  return rest;
+}
+
 /**
  * Codex writes some objects as shared properties plus alternatives, such as an
  * image content item that has `type` and `detail` and then either `image_url`
@@ -883,7 +918,9 @@ const generateFiles = Effect.fn("generateFiles")(function* () {
   }
 
   for (const [name, schema] of Object.entries(aggregateSchemas)) {
-    aggregateSchemas[name] = closeUnspecifiedObjects(distributeObjectAlternatives(schema));
+    aggregateSchemas[name] = closeUnspecifiedObjects(
+      distributeObjectAlternatives(dropRequiredOnlyOneOf(schema)),
+    );
   }
 
   const generator = makeJsonSchemaGenerator();

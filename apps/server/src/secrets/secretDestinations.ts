@@ -14,7 +14,6 @@
 import { constants as FsConstants } from "node:fs";
 import * as Crypto from "node:crypto";
 import * as NodeFs from "node:fs/promises";
-import * as NodeOs from "node:os";
 import * as NodePath from "node:path";
 
 import type { OrchestrationSecretRequest, ThreadId } from "@threadlines/contracts";
@@ -26,6 +25,8 @@ import {
 } from "@threadlines/shared/secretRequests";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
+
+import { restrictWindowsFolderToCurrentUser } from "./ownerOnlyFolder.ts";
 
 /** Runs git in a folder: its exit code and output, or null when git couldn't run. */
 export type RunGit = (
@@ -399,19 +400,10 @@ export function makeSecretDestinations(options: SecretDestinationsOptions) {
         );
         return;
       }
-      const user = NodeOs.userInfo().username;
-      const acl = yield* tryPromise(async () => {
-        const { execFile } = await import("node:child_process");
-        return new Promise<number | null>((resolve) => {
-          execFile(
-            "icacls",
-            [folder, "/inheritance:r", "/grant:r", `${user}:(OI)(CI)F`],
-            { windowsHide: true, timeout: 10_000 },
-            (error) => resolve(error === null ? 0 : 1),
-          );
-        });
-      }).pipe(Effect.orElseSucceed(() => 1));
-      if (acl !== 0) {
+      const restricted = yield* tryPromise(() => restrictWindowsFolderToCurrentUser(folder)).pipe(
+        Effect.orElseSucceed(() => false),
+      );
+      if (!restricted) {
         return yield* fail(
           "Threadlines couldn't make a private folder for keys on this computer, so it can't keep one for commands. Ask for an env file instead.",
         );

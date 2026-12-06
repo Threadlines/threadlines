@@ -9,7 +9,6 @@ import {
   OpenCodeSettings,
   PiSettings,
   AntigravitySettings,
-  GrokSettings,
   ProviderDriverKind,
 } from "@threadlines/contracts";
 import type * as Schema from "effect/Schema";
@@ -19,7 +18,6 @@ import {
   ClaudeAI,
   CursorIcon,
   FxIcon,
-  GrokIcon,
   type Icon,
   MuseIcon,
   OpenAI,
@@ -75,10 +73,10 @@ export const PROVIDER_CLIENT_DEFINITIONS: readonly ProviderClientDefinition[] = 
   },
   {
     value: ProviderDriverKind.make("cursor"),
-    label: "Cursor",
+    label: "Grok Build",
     icon: CursorIcon,
     settingsSchema: CursorSettings,
-    needs: "Cursor account, free plan works",
+    needs: "Grok Build account, free plan works",
   },
   {
     value: ProviderDriverKind.make("opencode"),
@@ -100,13 +98,6 @@ export const PROVIDER_CLIENT_DEFINITIONS: readonly ProviderClientDefinition[] = 
     icon: MuseIcon,
     settingsSchema: MuseSettings,
     needs: "Meta account with a Muse plan",
-  },
-  {
-    value: ProviderDriverKind.make("grok"),
-    label: "Grok",
-    icon: GrokIcon,
-    settingsSchema: GrokSettings,
-    needs: "X Subscription or xAI API key",
   },
   {
     value: ProviderDriverKind.make("pi"),

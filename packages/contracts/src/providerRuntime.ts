@@ -40,6 +40,7 @@ const RuntimeEventRawSource = Schema.Union([
   Schema.Literal("muse.msp.request"),
   Schema.Literal("pi.rpc.event"),
   Schema.Literal("pi.rpc.extension_ui"),
+  Schema.Literal("cursor.sdk.event"),
   Schema.Literal("acp.jsonrpc"),
   Schema.TemplateLiteral(["acp.", Schema.String, ".extension"]),
 ]);

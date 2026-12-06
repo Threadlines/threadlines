@@ -330,7 +330,9 @@ describe("provider update launch notification logic", () => {
       oneClickProviders: [],
     });
 
-    expect(view.description).toBe("Codex v1.1.0 and Cursor v1.1.0 can be updated from Settings.");
+    expect(view.description).toBe(
+      "Codex v1.1.0 and Grok Build v1.1.0 can be updated from Settings.",
+    );
   });
 });
 

@@ -1,6 +1,6 @@
 /**
  * The threads' shapes (docs/design/design-language.md, "Marketing site"):
- * curves, the gathered curtains in the hero, the twist where the nine threads
+ * curves, the gathered curtains in the hero, the twist where the agent threads
  * cross over each other, and the ribbons each thread is painted as. Pure: every
  * function takes measured boxes and returns points, so it can be tested.
  */
@@ -171,7 +171,7 @@ export function stretch(
 // The twist: the left curtain's threads and the right curtain's arrive as two
 // flat bands, cross over each other twice (left in front, then right), and run
 // into the ring on the window's edge like thread through the eye of a needle.
-// Nine separate lines the whole way.
+// Separate lines the whole way.
 
 export interface TwistSpec {
   /** The ring's centre x, over the thread's name in the window. */
@@ -208,11 +208,12 @@ export function twistSpec(input: {
 }): TwistSpec {
   const { phone } = input;
   const k = input.scale ?? 1;
+  const count = input.count ?? 8;
   return {
     x: input.x,
     ringY: input.ringY,
-    nLeft: input.nLeft ?? 5,
-    count: input.count ?? 9,
+    nLeft: input.nLeft ?? Math.ceil(count / 2),
+    count,
     bandPitch: (phone ? 3.1 : 3.7) * k,
     amplitude: (phone ? 9.5 : 13.5) * k,
     height: (phone ? 78 : 98) * k,
@@ -292,7 +293,7 @@ export function frontRuns(spec: TwistSpec, j: number): Pt[][] {
 }
 
 // ---------------------------------------------------------------------------
-// The hero: nine threads fall from the logos, gather either side of the
+// The hero: agent threads fall from the logos, gather either side of the
 // headline like curtains, and run into the twist.
 
 export interface HeroBoxes {
@@ -343,7 +344,7 @@ export function heroDrawing(
   const { phone, split } = opts;
   const { chips, h1, sub, cta, window: w } = boxes;
   const count = chips.length;
-  const nLeft = opts.nLeft ?? 5;
+  const nLeft = opts.nLeft ?? Math.ceil(count / 2);
   const g = phone ? 4.4 : 12;
   const pad = phone ? 10 : 40;
   const yD = cta.b + (phone ? 10 : 6);
@@ -460,7 +461,7 @@ export function fanDrawing(input: {
     x: input.ringX,
     ringY: input.ringY,
     phone: input.phone,
-    nLeft: input.nLeft ?? 5,
+    nLeft: input.nLeft ?? Math.ceil(input.chips.length / 2),
     count: input.chips.length,
     scale: k,
   });

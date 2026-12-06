@@ -36,6 +36,14 @@ describe("composerForTypedMessage", () => {
     expect(send("fix this", "fix this\n<terminal>ULTRACODE=1</terminal>")).toBe("plain");
     expect(send("fix this", "fix this")).toBe("typed");
   });
+
+  it("sends a message with no words the user wrote as plain", () => {
+    const send = (typedText: string, sentText: string) =>
+      composerForTypedMessage({ typedText, sentText, plain: false });
+    // An attachment sent with an empty box goes out with a stand-in prompt.
+    expect(send("", "Please look at the attached files.")).toBe("plain");
+    expect(send("  \n", "<terminal_context>\nyes\n</terminal_context>")).toBe("plain");
+  });
 });
 
 describe("formatWorkflowProgress", () => {
@@ -122,6 +130,25 @@ describe("applyWorkflowRunPatch", () => {
       doneAgents: 1,
       totalAgents: 3,
     });
+  });
+
+  it("keeps the known end time when an end arrives without one", () => {
+    // Lost at a restart at t2; closed by the resumed process much later.
+    let runs = applyWorkflowRunPatch([], launch, "t0");
+    runs = applyWorkflowRunPatch(
+      runs,
+      { taskId: "task-1", status: "lost", endedAt: "t2", statusReason: "server-restarted" },
+      "t2",
+    );
+    runs = applyWorkflowRunPatch(runs, { taskId: "task-1", status: "stopped" }, "t9");
+    expect(runs[0]?.status).toBe("stopped");
+    expect(runs[0]?.endedAt).toBe("t2");
+
+    // A run that never got an end time takes the update's.
+    let open = applyWorkflowRunPatch([], launch, "t0");
+    open = applyWorkflowRunPatch(open, { taskId: "task-1", status: "stopped" }, "t9");
+    expect(open[0]?.status).toBe("stopped");
+    expect(open[0]?.endedAt).toBe("t9");
   });
 
   it("keeps an ended run ended when a late progress frame arrives", () => {

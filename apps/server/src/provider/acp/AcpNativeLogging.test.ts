@@ -110,6 +110,11 @@ describe("redactAcpLogCredentials", () => {
             ],
             env: [
               { name: "MCP_REMOTE_CONFIG_DIR", value: "/profile/mcp-remote-auth" },
+              {
+                name: "THREADLINES_MCP_ELICITATION_URL",
+                value: "http://127.0.0.1:3773/mcp/elicitation",
+              },
+              { name: "THREADLINES_MCP_ELICITATION_AUTH", value: "Bearer elicit_secret_tok" },
               { name: "DB_PASSWORD", value: "p@ssword123" },
             ],
           },
@@ -144,6 +149,11 @@ describe("redactAcpLogCredentials", () => {
       ],
       env: [
         { name: "MCP_REMOTE_CONFIG_DIR", value: "/profile/mcp-remote-auth" },
+        {
+          name: "THREADLINES_MCP_ELICITATION_URL",
+          value: "http://127.0.0.1:3773/mcp/elicitation",
+        },
+        { name: "THREADLINES_MCP_ELICITATION_AUTH", value: "[redacted]" },
         { name: "DB_PASSWORD", value: "[redacted]" },
       ],
     });
@@ -157,11 +167,13 @@ describe("redactAcpLogCredentials", () => {
       "oauth_hdr_secret",
       "/tmp/secret-headers.json",
       "top-secret",
+      "elicit_secret_tok",
       "p@ssword123",
     ]) {
       expect(redactedRaw).not.toContain(secret);
     }
     expect(redactedRaw).toContain("/profile/mcp-remote-auth");
+    expect(redactedRaw).toContain("http://127.0.0.1:3773/mcp/elicitation");
     expect(redactedRaw).toContain("X-API-Key");
   });
 });

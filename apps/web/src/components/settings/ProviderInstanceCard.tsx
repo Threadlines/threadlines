@@ -14,7 +14,6 @@ import { Link } from "@tanstack/react-router";
 import {
   type AntigravityAuthMethod,
   ACP_REGISTRY_DRIVER_KIND,
-  type GrokAuthMethod,
   isProviderDriverKind,
   PROVIDER_DISPLAY_NAMES,
   ProviderDriverKind,
@@ -36,14 +35,12 @@ import {
   browserSignInLabel,
   buildClaudeAuthLoginCommand,
   buildCodexLoginCommand,
-  buildCursorLoginCommand,
   buildFxLoginCommand,
   buildMuseLoginCommand,
   buildOpenCodeLoginCommand,
   buildPiLoginCommand,
   CLAUDE_CREDENTIAL_OVERRIDE_ENV_NAMES,
   CLAUDE_LONG_LIVED_OAUTH_TOKEN_ENV,
-  GROK_DRIVER_KIND,
 } from "@threadlines/shared/providerAuthCommands";
 
 import { ProviderApiKeyBillingSwitch } from "./ProviderApiKeyBilling";
@@ -77,9 +74,8 @@ import { DraftInput } from "../ui/draft-input";
 import { Switch } from "../ui/switch";
 import { Tooltip, TooltipPopup, TooltipTrigger, TooltipWrapper } from "../ui/tooltip";
 import { AntigravitySignInMethods } from "./AntigravitySignInMethods";
-import { GrokSignInMethods } from "./GrokSignInMethods";
-import { GROK_API_KEY_ENV_NAME, readGrokSignInSetup } from "./grokSignIn.logic";
 import { ProviderConnectFlow } from "./ProviderConnectFlow";
+import { isRetiredProviderDriver } from "../../retiredProviders";
 import type { DriverOption } from "./providerDriverMeta";
 import {
   deriveProviderSettingsFields,
@@ -665,20 +661,6 @@ const ANTIGRAVITY_FLOW_COPY: Record<AntigravityAuthMethod, SignInFlowCopy> = {
   },
 };
 
-/** How the Account tab words Grok's sign-in or key check, per method. */
-const GROK_FLOW_COPY: Record<GrokAuthMethod, SignInFlowCopy> = {
-  subscription: {
-    description: "Signs in with your xAI account.",
-    runningHint: "Approve the sign-in on Grok's page in your browser.",
-    again: "Sign in again",
-  },
-  "api-key": {
-    description: "Asks xAI whether it accepts the key.",
-    runningHint: "Checking the key with xAI…",
-    again: "Check again",
-  },
-};
-
 /** The sign-in wording of an agent with a method choice; `null` for the rest. */
 function signInFlowCopy(
   driverKind: ProviderDriverKind | null,
@@ -687,8 +669,6 @@ function signInFlowCopy(
   switch (driverKind) {
     case ANTIGRAVITY_DRIVER_KIND:
       return ANTIGRAVITY_FLOW_COPY[readAntigravitySignInSetup(instance).method];
-    case GROK_DRIVER_KIND:
-      return GROK_FLOW_COPY[readGrokSignInSetup(instance).method];
     default:
       return null;
   }
@@ -696,9 +676,7 @@ function signInFlowCopy(
 
 /**
  * The Sign out a browser sign-in offers, in its own words, or `null` where
- * there is none: Antigravity's key methods, and Grok outside an extra
- * account (`~/.grok` holds the terminal's sign-in too, so Threadlines never
- * signs it out) or on an API key.
+ * there is none (for example, Antigravity's key methods).
  */
 function browserSignOutCopy(
   driverKind: ProviderDriverKind | null,
@@ -712,15 +690,11 @@ function browserSignOutCopy(
             description: "Ends this Google sign-in for Antigravity on this computer.",
           }
         : null;
-    case GROK_DRIVER_KIND: {
-      const setup = readGrokSignInSetup(instance);
-      return setup.ownFolder && setup.method === "subscription"
-        ? {
-            command: "Sign out of Grok",
-            description: "Ends this Grok sign-in for this account's folder.",
-          }
-        : null;
-    }
+    case CURSOR_DRIVER_KIND:
+      return {
+        command: "Sign out of Grok Build",
+        description: "Ends this Grok Build sign-in on this computer.",
+      };
     default:
       return null;
   }
@@ -792,13 +766,6 @@ function ProviderAccountSignInSection(props: {
       <div className="grid gap-4">
         {props.onSaveInstance && props.driverKind === ANTIGRAVITY_DRIVER_KIND ? (
           <AntigravitySignInMethods
-            instanceId={props.instanceId}
-            instance={props.instance}
-            idPrefix={props.idPrefix}
-            onSave={props.onSaveInstance}
-          />
-        ) : props.onSaveInstance && props.driverKind === GROK_DRIVER_KIND ? (
-          <GrokSignInMethods
             instanceId={props.instanceId}
             instance={props.instance}
             idPrefix={props.idPrefix}
@@ -1520,11 +1487,6 @@ export function ProviderInstanceCard({
         accountFolder: readProviderConfigString(instance.config, "accountFolder"),
       });
     }
-    if (driverKind === CURSOR_DRIVER_KIND) {
-      return buildCursorLoginCommand({
-        binaryPath: readProviderConfigString(instance.config, "binaryPath"),
-      });
-    }
     if (driverKind === FX_DRIVER_KIND) {
       return buildFxLoginCommand({
         binaryPath: readProviderConfigString(instance.config, "binaryPath"),
@@ -1576,9 +1538,7 @@ export function ProviderInstanceCard({
         ? new Set<string>([CLAUDE_LONG_LIVED_OAUTH_TOKEN_ENV])
         : driverKind === ANTIGRAVITY_DRIVER_KIND
           ? new Set<string>(ANTIGRAVITY_KEY_ENV_NAMES)
-          : driverKind === GROK_DRIVER_KIND
-            ? new Set<string>([GROK_API_KEY_ENV_NAME])
-            : undefined,
+          : undefined,
     [driverKind],
   );
 
@@ -1920,6 +1880,29 @@ export function ProviderInstanceCard({
   const activeDetailsSection = availableDetailsSections.includes(detailsSection)
     ? detailsSection
     : (availableDetailsSections[0] ?? "configuration");
+
+  if (isRetiredProviderDriver(instance.driver)) {
+    return (
+      <AgentRow
+        data-testid="provider-instance-row"
+        data-provider-instance-id={String(instanceId)}
+        data-agent-status="retired"
+        icon={iconNode}
+        name={displayName}
+        label="Retired"
+        status="Grok CLI has been retired and replaced by Grok Build. Existing threads stay read-only."
+        tone="none"
+        dimmed
+        actions={
+          onRemoveAccount ? (
+            <Button size="xs" variant="destructive-outline" onClick={onRemoveAccount}>
+              {removeLabel ?? "Remove"}
+            </Button>
+          ) : null
+        }
+      />
+    );
+  }
 
   return (
     <AgentRow

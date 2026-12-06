@@ -26,5 +26,7 @@ export function resolveGeneralChatsProjectRef(input: {
     return scopeProjectRef(input.generalChatsProject.environmentId, input.generalChatsProject.id);
   }
 
-  return scopeGeneralChatsProjectRef(input.activeEnvironmentId ?? input.primaryEnvironmentId);
+  // This computer's own server first: on desktop the active computer is unset
+  // until that server's welcome arrives.
+  return scopeGeneralChatsProjectRef(input.primaryEnvironmentId ?? input.activeEnvironmentId);
 }

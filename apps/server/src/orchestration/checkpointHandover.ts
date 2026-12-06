@@ -18,10 +18,12 @@
  * In memory: captures and provider turns do not outlive the process, so a
  * turn this process never saw has nothing in flight and is closed at once.
  */
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 import * as Semaphore from "effect/Semaphore";
 
@@ -40,9 +42,27 @@ export interface LatestPreTurnCapture {
   readonly turnCount: number;
   readonly requestKey: string;
   readonly checkpointRef: string;
+  /** HEAD commit oid when captured (null for unborn repo; undefined if unavailable). */
+  readonly headCommit?: string | null | undefined;
   sentToProvider: boolean;
   consumedByTurnId: string | null;
 }
+
+export type PreTurnClaimOutcome = "succeeded" | "failed" | "interrupted";
+
+export type PreTurnClaimHandle =
+  | {
+      readonly claimed: true;
+      readonly isInvalidated: () => boolean;
+      /** Marks this claim's capture as failed so waiting or duplicate callers do not retry it. */
+      readonly markFailed: () => void;
+    }
+  | {
+      readonly claimed: false;
+      readonly waitForInFlight: Effect.Effect<PreTurnClaimOutcome>;
+      /** Marks this request key as failed after a fallback recapture fails so duplicate callers do not retry it. */
+      readonly markFailed: () => void;
+    };
 
 export interface PreTurnCaptureGate {
   readonly getLatest: () => LatestPreTurnCapture | null;
@@ -50,10 +70,20 @@ export interface PreTurnCaptureGate {
   readonly clearLatest: () => void;
 }
 
+interface InFlightPreTurnClaim {
+  readonly done: Deferred.Deferred<PreTurnClaimOutcome>;
+  invalidated: boolean;
+  failed: boolean;
+}
+
 interface ThreadGate {
   readonly lock: Semaphore.Semaphore;
   readonly preTurnLock: Semaphore.Semaphore;
   latestPreTurn: LatestPreTurnCapture | null;
+  /** Active single-flight pre-turn captures keyed by requestKey. */
+  readonly inFlightPreTurn: Map<string, InFlightPreTurnClaim>;
+  /** Request keys whose pre-turn capture already failed, so duplicate events do not retry. */
+  readonly failedPreTurn: Set<string>;
   /** Turns owing their final capture, each with what finishing it resolves. */
   readonly pending: Map<string, Deferred.Deferred<void>>;
   /** Turns whose final capture is done, so a late registration owes nothing. */
@@ -64,23 +94,26 @@ interface ThreadGate {
 const MAX_TURNS_PER_THREAD = 64;
 const gates = new Map<string, ThreadGate>();
 
-const gateFor = (threadId: string) =>
-  Effect.gen(function* () {
-    const existing = gates.get(threadId);
-    if (existing !== undefined) {
-      return existing;
-    }
-    const created: ThreadGate = {
-      lock: yield* Semaphore.make(1),
-      preTurnLock: yield* Semaphore.make(1),
-      latestPreTurn: null,
-      pending: new Map(),
-      finished: new Set(),
-      closed: new Set(),
-    };
-    gates.set(threadId, created);
-    return created;
-  });
+const getOrCreateGate = (threadId: string): ThreadGate => {
+  const existing = gates.get(threadId);
+  if (existing !== undefined) {
+    return existing;
+  }
+  const created: ThreadGate = {
+    lock: Semaphore.makeUnsafe(1),
+    preTurnLock: Semaphore.makeUnsafe(1),
+    latestPreTurn: null,
+    inFlightPreTurn: new Map(),
+    failedPreTurn: new Set(),
+    pending: new Map(),
+    finished: new Set(),
+    closed: new Set(),
+  };
+  gates.set(threadId, created);
+  return created;
+};
+
+const gateFor = (threadId: string) => Effect.sync(() => getOrCreateGate(threadId));
 
 const remember = <T>(entries: Map<string, T> | Set<string>) => {
   if (entries.size > MAX_TURNS_PER_THREAD) {
@@ -167,6 +200,103 @@ export const checkpointHandover = {
     }),
 
   /**
+   * Bracketed single-flight claim for a turn start's pre-turn capture across
+   * CheckpointReactor and ProviderCommandReactor. Lookup, insertion, and
+   * release are atomic and interrupt-safe via `Effect.acquireUseRelease`, so
+   * only one reactor owns `(threadId, requestKey)` and interruption can never
+   * leave a waiter blocked forever.
+   */
+  withPreTurnClaim: <A, E, R>(
+    threadId: string,
+    requestKey: string,
+    run: (claim: PreTurnClaimHandle) => Effect.Effect<A, E, R>,
+  ): Effect.Effect<A, E, R> =>
+    Effect.acquireUseRelease(
+      Effect.sync(() => {
+        const gate = getOrCreateGate(threadId);
+        const markWaiterFailed = () => {
+          gate.failedPreTurn.add(requestKey);
+          remember(gate.failedPreTurn);
+        };
+        const existingInFlight = gate.inFlightPreTurn.get(requestKey);
+        if (existingInFlight !== undefined) {
+          return {
+            claimed: false as const,
+            waitForInFlight: Deferred.await(existingInFlight.done),
+            markFailed: markWaiterFailed,
+          };
+        }
+        if (gate.failedPreTurn.has(requestKey)) {
+          return {
+            claimed: false as const,
+            waitForInFlight: Effect.succeed<PreTurnClaimOutcome>("failed"),
+            markFailed: markWaiterFailed,
+          };
+        }
+        if (
+          gate.latestPreTurn !== null &&
+          gate.latestPreTurn.requestKey === requestKey &&
+          gate.latestPreTurn.consumedByTurnId === null
+        ) {
+          return {
+            claimed: false as const,
+            waitForInFlight: Effect.succeed<PreTurnClaimOutcome>("succeeded"),
+            markFailed: markWaiterFailed,
+          };
+        }
+        const entry: InFlightPreTurnClaim = {
+          done: Deferred.makeUnsafe<PreTurnClaimOutcome>(),
+          invalidated: false,
+          failed: false,
+        };
+        gate.inFlightPreTurn.set(requestKey, entry);
+        return {
+          claimed: true as const,
+          gate,
+          entry,
+          isInvalidated: () => entry.invalidated,
+          markFailed: () => {
+            entry.failed = true;
+          },
+        };
+      }),
+      (acquired) =>
+        run(
+          acquired.claimed
+            ? {
+                claimed: true,
+                isInvalidated: acquired.isInvalidated,
+                markFailed: acquired.markFailed,
+              }
+            : {
+                claimed: false,
+                waitForInFlight: acquired.waitForInFlight,
+                markFailed: acquired.markFailed,
+              },
+        ),
+      (acquired, exit) =>
+        acquired.claimed
+          ? Effect.suspend(() => {
+              if (acquired.gate.inFlightPreTurn.get(requestKey) === acquired.entry) {
+                acquired.gate.inFlightPreTurn.delete(requestKey);
+              }
+              const outcome: PreTurnClaimOutcome = acquired.entry.failed
+                ? "failed"
+                : Exit.isFailure(exit)
+                  ? Cause.hasInterruptsOnly(exit.cause)
+                    ? "interrupted"
+                    : "failed"
+                  : "succeeded";
+              if (outcome === "failed") {
+                acquired.gate.failedPreTurn.add(requestKey);
+                remember(acquired.gate.failedPreTurn);
+              }
+              return Deferred.succeed(acquired.entry.done, outcome).pipe(Effect.asVoid);
+            })
+          : Effect.void,
+    ),
+
+  /**
    * Serializes pre-turn baseline captures for one thread across
    * ProviderCommandReactor and CheckpointReactor so the same turn start is
    * captured once instead of three times.
@@ -215,6 +345,9 @@ export const checkpointHandover = {
       yield* gate.preTurnLock.withPermits(1)(
         Effect.sync(() => {
           gate.latestPreTurn = null;
+          for (const entry of gate.inFlightPreTurn.values()) {
+            entry.invalidated = true;
+          }
         }),
       );
     }),

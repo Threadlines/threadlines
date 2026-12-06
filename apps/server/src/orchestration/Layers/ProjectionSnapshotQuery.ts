@@ -464,6 +464,9 @@ const WorkspacePathLookupInput = Schema.Struct({
 const WorkspacePathInUseRowSchema = Schema.Struct({
   inUse: Schema.Number,
 });
+const ActiveWorkspacePathRowSchema = Schema.Struct({
+  workspacePath: Schema.String,
+});
 const ProjectionThreadIngestionRowSchema = Schema.Struct({
   threadId: ThreadId,
   sideTurns: Schema.optional(Schema.NullOr(ProjectionSideTurnsJson)),
@@ -4131,6 +4134,21 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
       `,
   });
 
+  const listActiveThreadWorkspacePathRows = SqlSchema.findAll({
+    Request: Schema.Void,
+    Result: ActiveWorkspacePathRowSchema,
+    execute: () =>
+      sql`
+        SELECT DISTINCT worktree_path AS "workspacePath"
+        FROM projection_threads
+        WHERE deleted_at IS NULL AND worktree_path IS NOT NULL
+        UNION
+        SELECT DISTINCT effective_cwd AS "workspacePath"
+        FROM projection_threads
+        WHERE deleted_at IS NULL AND effective_cwd IS NOT NULL
+      `,
+  });
+
   const getThreadShellById: ProjectionSnapshotQueryShape["getThreadShellById"] = (threadId) =>
     Effect.gen(function* () {
       const [threadRow, latestTurnRow, sessionRow, diffStatRow] = yield* Effect.all([
@@ -4257,6 +4275,19 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         toPersistenceSqlOrDecodeError(
           "ProjectionSnapshotQuery.isThreadWorkspacePathInUse:query",
           "ProjectionSnapshotQuery.isThreadWorkspacePathInUse:decodeRow",
+        ),
+      ),
+    );
+
+  const listActiveThreadWorkspacePaths: NonNullable<
+    ProjectionSnapshotQueryShape["listActiveThreadWorkspacePaths"]
+  > = () =>
+    listActiveThreadWorkspacePathRows(undefined).pipe(
+      Effect.map((rows) => rows.map((row) => row.workspacePath)),
+      Effect.mapError(
+        toPersistenceSqlOrDecodeError(
+          "ProjectionSnapshotQuery.listActiveThreadWorkspacePaths:query",
+          "ProjectionSnapshotQuery.listActiveThreadWorkspacePaths:decodeRows",
         ),
       ),
     );
@@ -4524,6 +4555,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
     listThreadsWithMove,
     listThreadIdsNeedingStartupReconciliation,
     isThreadWorkspacePathInUse,
+    listActiveThreadWorkspacePaths,
     getThreadDetailById,
     getTurnActivities,
     getThreadMessage,

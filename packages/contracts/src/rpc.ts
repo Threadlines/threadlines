@@ -3,6 +3,7 @@ import * as Rpc from "effect/rpc/Rpc";
 import * as RpcGroup from "effect/rpc/RpcGroup";
 
 import { ExternalLauncherError, LaunchEditorInput } from "./editor.ts";
+import { ThreadId } from "./baseSchemas.ts";
 import { AuthAccessStreamEvent } from "./auth.ts";
 import {
   OutsideAgentApproveInput,
@@ -186,8 +187,12 @@ import {
   PreviewAutomationProgressSchema,
   PreviewAutomationClaimSchema,
   PreviewAutomationClientHostSchema,
+  PreviewAutomationErrorSchema,
   PreviewAutomationResponseSchema,
   PreviewAutomationActivitySchema,
+  PreviewRemoteCommandInputSchema,
+  PreviewRemoteStatusInputSchema,
+  PreviewRemoteStatusResultSchema,
 } from "./previewAutomation.ts";
 import {
   PreviewLocalServerSchema,
@@ -352,6 +357,7 @@ import {
   CodexInlineVisualizationReadResult,
   AgentPageReadError,
   AgentPageReadInput,
+  AgentPageViewerThemeInput,
   CommandRunError,
   CommandRunSendOutputInput,
   CommandRunSendOutputResult,
@@ -619,6 +625,7 @@ export const WS_METHODS = {
 
   // Agent page methods
   pagesRead: "pages.read",
+  pagesReportViewerTheme: "pages.reportViewerTheme",
 
   // Suggested commands run from the chat (docs/terminal-command-runs.md)
   commandRunsStart: "commandRuns.start",
@@ -813,6 +820,8 @@ export const WS_METHODS = {
   previewAutomationConnectClient: "previewAutomationConnectClient",
   previewAutomationClaim: "previewAutomationClaim",
   previewAutomationActive: "previewAutomationActive",
+  previewRemoteStatus: "previewRemoteStatus",
+  previewRemoteCommand: "previewRemoteCommand",
   previewTunnelOpen: "previewTunnelOpen",
   previewTunnelWrite: "previewTunnelWrite",
   previewTunnelCredit: "previewTunnelCredit",
@@ -1583,6 +1592,11 @@ export const WsPagesReadRpc = Rpc.make(WS_METHODS.pagesRead, {
   error: AgentPageReadError,
 });
 
+export const WsPagesReportViewerThemeRpc = Rpc.make(WS_METHODS.pagesReportViewerTheme, {
+  payload: AgentPageViewerThemeInput,
+  success: Schema.Void,
+});
+
 export const WsCommandRunsStartRpc = Rpc.make(WS_METHODS.commandRunsStart, {
   payload: CommandRunStartInput,
   // Undefined from servers that predate tab reuse, and for starts without it.
@@ -1658,6 +1672,19 @@ export const WsPreviewAutomationActiveRpc = Rpc.make(WS_METHODS.previewAutomatio
   success: Schema.Void,
 });
 
+/** Whether a desktop browser host is currently connected to serve a thread remotely. */
+export const WsPreviewRemoteStatusRpc = Rpc.make(WS_METHODS.previewRemoteStatus, {
+  payload: PreviewRemoteStatusInputSchema,
+  success: PreviewRemoteStatusResultSchema,
+});
+
+/** Executes a closed-schema interactive browser command from a remote web/phone client. */
+export const WsPreviewRemoteCommandRpc = Rpc.make(WS_METHODS.previewRemoteCommand, {
+  payload: PreviewRemoteCommandInputSchema,
+  success: Schema.Unknown,
+  error: PreviewAutomationErrorSchema,
+});
+
 /**
  * One TCP connection to the server machine's loopback, for a browser page on
  * another computer. Open while subscribed: unsubscribing, or the socket
@@ -1685,7 +1712,9 @@ export const WsPreviewTunnelCreditRpc = Rpc.make(WS_METHODS.previewTunnelCredit,
 
 /** Web servers listening on the environment's machine, for the browser's blank tab. */
 export const WsPreviewLocalServersRpc = Rpc.make(WS_METHODS.previewLocalServers, {
-  payload: Schema.Struct({}),
+  payload: Schema.Struct({
+    threadId: Schema.optionalKey(ThreadId),
+  }),
   success: Schema.Array(PreviewLocalServerSchema),
 });
 
@@ -2093,6 +2122,11 @@ export const WsOrchestrationDispatchCommandRpc = Rpc.make(
 );
 
 export const WsOrchestrationWarmUpTurnRpc = Rpc.make(ORCHESTRATION_WS_METHODS.warmUpTurn, {
+  payload: OrchestrationWarmUpTurnInput,
+  success: Schema.Void,
+});
+
+export const WsOrchestrationWarmUpStandbyRpc = Rpc.make(ORCHESTRATION_WS_METHODS.warmUpStandby, {
   payload: OrchestrationWarmUpTurnInput,
   success: Schema.Void,
 });
@@ -3189,6 +3223,7 @@ export const WsCoreRpcGroup = RpcGroup.make(
   WsAttachmentsReadRpc,
   WsVisualizationsReadRpc,
   WsPagesReadRpc,
+  WsPagesReportViewerThemeRpc,
   WsCommandRunsStartRpc,
   WsCommandRunsSendOutputRpc,
   WsShellOpenInEditorRpc,
@@ -3199,6 +3234,8 @@ export const WsCoreRpcGroup = RpcGroup.make(
   WsPreviewAutomationConnectClientRpc,
   WsPreviewAutomationClaimRpc,
   WsPreviewAutomationActiveRpc,
+  WsPreviewRemoteStatusRpc,
+  WsPreviewRemoteCommandRpc,
   WsPreviewTunnelOpenRpc,
   WsPreviewTunnelWriteRpc,
   WsPreviewTunnelCreditRpc,
@@ -3221,23 +3258,6 @@ export const WsCoreRpcGroup = RpcGroup.make(
   WsGitPreparePullRequestThreadRpc,
   WsGitAuthRemediationPlanRpc,
   WsGitApplyAuthRemediationRpc,
-  WsPullRequestsListRpc,
-  WsPullRequestsLookupRpc,
-  WsPullRequestsSubscribeObservationsRpc,
-  WsPullRequestsDetailRpc,
-  WsPullRequestsActivityRpc,
-  WsPullRequestsDiffRpc,
-  WsPullRequestsSetFileViewedRpc,
-  WsPullRequestsCommentRpc,
-  WsPullRequestsRunActionRpc,
-  WsPullRequestsSubmitReviewRpc,
-  WsPullRequestsReplyToThreadRpc,
-  WsPullRequestsSetThreadResolutionRpc,
-  WsPullRequestsSetReactionRpc,
-  WsPullRequestsUpdateRpc,
-  WsPullRequestsUpdateCommentRpc,
-  WsPullRequestsReviewerCandidatesRpc,
-  WsPullRequestsRequestReviewersRpc,
   WsVcsListRefsRpc,
   WsVcsCommitGraphRpc,
   WsVcsCommitDetailsRpc,
@@ -3341,6 +3361,7 @@ export const WsCoreRpcGroup = RpcGroup.make(
   WsProjectSetupsSubscribeRpc,
   WsOrchestrationDispatchCommandRpc,
   WsOrchestrationWarmUpTurnRpc,
+  WsOrchestrationWarmUpStandbyRpc,
   WsOrchestrationGetTurnDiffRpc,
   WsOrchestrationGetFullThreadDiffRpc,
   WsOrchestrationGetTurnFileRpc,
@@ -3504,6 +3525,31 @@ export const WsSwarmRpcGroup = RpcGroup.make(
   WsServerReadSwarmMemberTranscriptRpc,
 );
 
+/**
+ * Pull request reads, observations, and review actions. Split into its own
+ * group merged into WsRpcGroup so WsCoreRpcGroup stays below TypeScript's cap
+ * on type work per statement.
+ */
+export const WsPullRequestsRpcGroup = RpcGroup.make(
+  WsPullRequestsListRpc,
+  WsPullRequestsLookupRpc,
+  WsPullRequestsSubscribeObservationsRpc,
+  WsPullRequestsDetailRpc,
+  WsPullRequestsActivityRpc,
+  WsPullRequestsDiffRpc,
+  WsPullRequestsSetFileViewedRpc,
+  WsPullRequestsCommentRpc,
+  WsPullRequestsRunActionRpc,
+  WsPullRequestsSubmitReviewRpc,
+  WsPullRequestsReplyToThreadRpc,
+  WsPullRequestsSetThreadResolutionRpc,
+  WsPullRequestsSetReactionRpc,
+  WsPullRequestsUpdateRpc,
+  WsPullRequestsUpdateCommentRpc,
+  WsPullRequestsReviewerCandidatesRpc,
+  WsPullRequestsRequestReviewersRpc,
+);
+
 export const WsRpcGroup = WsCoreRpcGroup.merge(
   WsProviderExtensionsRpcGroup,
   WsOutsideAgentsRpcGroup,
@@ -3514,4 +3560,5 @@ export const WsRpcGroup = WsCoreRpcGroup.merge(
   WsDeviceRpcGroup,
   WsLinkedThreadsRpcGroup,
   WsSwarmRpcGroup,
+  WsPullRequestsRpcGroup,
 );

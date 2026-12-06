@@ -162,6 +162,7 @@ const DEFAULT_RUN_PAGE = 50;
 const NATIVE_TOOL_DRIVERS: ReadonlySet<string> = new Set([
   "claudeAgent",
   "codex",
+  "cursor",
   "opencode",
   "muse",
   "pi",
@@ -737,7 +738,14 @@ const make = Effect.gen(function* () {
         return yield* taskError("General Chats has no repository to make a worktree in.");
       }
       const all = yield* providers.getProviders;
-      if (!all.some((provider) => provider.instanceId === task.modelSelection.instanceId)) {
+      const matchedProvider = all.find(
+        (provider) => provider.instanceId === task.modelSelection.instanceId,
+      );
+      if (
+        !matchedProvider ||
+        !matchedProvider.enabled ||
+        matchedProvider.availability === "unavailable"
+      ) {
         return yield* taskError("That agent isn't set up on this computer.");
       }
       if (task.target.kind === "thread") {
@@ -1641,6 +1649,20 @@ const make = Effect.gen(function* () {
         });
       }
       const workspace = launch.workspace ?? ({ kind: "project_folder" } as const);
+      const liveProviders = yield* providers.getProviders;
+      const launchProvider = liveProviders.find(
+        (provider) => provider.instanceId === launch.modelSelection.instanceId,
+      );
+      if (
+        !launchProvider ||
+        !launchProvider.enabled ||
+        launchProvider.availability === "unavailable"
+      ) {
+        return yield* failLaunch(
+          row,
+          "That agent is no longer available on this computer. Edit the task to pick another agent.",
+        );
+      }
       const threadId = scheduledRunThreadId(row.taskId, row.slotUtc);
       const messageId = scheduledRunMessageId(row.taskId, row.slotUtc);
       yield* repo.updateRun({
@@ -1754,6 +1776,25 @@ const make = Effect.gen(function* () {
         return yield* failLaunch(row, "The thread it continues is in another project.");
       }
       const messageId = scheduledRunMessageId(row.taskId, row.slotUtc);
+      const alreadySent =
+        thread.messages.some((message) => message.id === messageId) ||
+        (thread.queuedFollowUps ?? []).some((queued) => queued.messageId === messageId);
+      if (!alreadySent) {
+        const liveProviders = yield* providers.getProviders;
+        const launchProvider = liveProviders.find(
+          (provider) => provider.instanceId === launch.modelSelection.instanceId,
+        );
+        if (
+          !launchProvider ||
+          !launchProvider.enabled ||
+          launchProvider.availability === "unavailable"
+        ) {
+          return yield* failLaunch(
+            row,
+            "That agent is no longer available on this computer. Edit the task to pick another agent.",
+          );
+        }
+      }
       if (!(yield* stillLaunching(row, "submit"))) return;
       yield* repo.updateRun({
         taskId: row.taskId,
@@ -1764,9 +1805,6 @@ const make = Effect.gen(function* () {
         now: yield* nowIso,
       });
       yield* refreshWorkingThreads;
-      const alreadySent =
-        thread.messages.some((message) => message.id === messageId) ||
-        (thread.queuedFollowUps ?? []).some((queued) => queued.messageId === messageId);
       if (!alreadySent) {
         // In a room, the agent that set the task up, never handed to another.
         if (agentLeft(thread, launch.target)) {

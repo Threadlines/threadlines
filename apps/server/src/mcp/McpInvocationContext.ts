@@ -1,4 +1,4 @@
-import type { ThreadId } from "@threadlines/contracts";
+import type { ThreadId, ThreadParticipantId } from "@threadlines/contracts";
 import * as Context from "effect/Context";
 
 import type { OutsideToolLimit } from "./outsideToolLimit.ts";
@@ -16,6 +16,8 @@ export class McpInvocationContext extends Context.Service<
   {
     readonly threadId: ThreadId;
     readonly agentId: string;
+    /** The calling room participant, or null/undefined for the thread's own agent. */
+    readonly participantId?: ThreadParticipantId | null | undefined;
     /** Read per call: outside work turns the browser off for the agent (outsideToolLimit.ts). */
     readonly outsideLimit?: OutsideToolLimit | undefined;
   }

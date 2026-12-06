@@ -11,10 +11,12 @@
  * literal, and users type capitals.
  */
 
-/** `[::1]` and `::1` are the same host; so are `EXAMPLE.com` and `example.com`. */
+/** `[::1]`, `::1`, and `EXAMPLE.com.` are normalised to the same bare host. */
 function normalizeHostname(hostname: string): string {
   const trimmed = hostname.trim().toLowerCase();
-  return trimmed.startsWith("[") && trimmed.endsWith("]") ? trimmed.slice(1, -1) : trimmed;
+  const unbracketed =
+    trimmed.startsWith("[") && trimmed.endsWith("]") ? trimmed.slice(1, -1) : trimmed;
+  return unbracketed.endsWith(".") ? unbracketed.slice(0, -1) : unbracketed;
 }
 
 function parseIpv4Octets(hostname: string): readonly [number, number, number, number] | null {
@@ -36,16 +38,160 @@ function parseIpv4Octets(hostname: string): readonly [number, number, number, nu
   return [octets[0]!, octets[1]!, octets[2]!, octets[3]!];
 }
 
+type Ipv6Hextets = readonly [number, number, number, number, number, number, number, number];
+
+function parseIpv6Segment(segment: string, allowIpv4Tail: boolean): number[] | null {
+  if (segment === "") {
+    return [];
+  }
+  const tokens = segment.split(":");
+  const words: number[] = [];
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index]!;
+    if (allowIpv4Tail && index === tokens.length - 1 && token.includes(".")) {
+      const octets = parseIpv4Octets(token);
+      if (octets === null) {
+        return null;
+      }
+      words.push((octets[0] << 8) | octets[1], (octets[2] << 8) | octets[3]);
+      continue;
+    }
+    if (!/^[0-9a-f]{1,4}$/.test(token)) {
+      return null;
+    }
+    words.push(Number.parseInt(token, 16));
+  }
+  return words;
+}
+
 /**
- * The leading 16 bits of an IPv6 literal, which is all the ranges below need.
- *
- * Null for anything that is not plainly an IPv6 address written out, including
- * the `::`-compressed forms that start with the separator: those cannot be in
- * fe80::/10 or fc00::/7 anyway, since both ranges have a non-zero first hextet.
+ * Expands any valid IPv6 literal (compressed, full, or IPv4-embedded) into its
+ * canonical 8 16-bit hextets so classification never depends on spelling.
  */
-function firstIpv6Hextet(hostname: string): number | null {
-  const head = hostname.split(":")[0] ?? "";
-  return /^[0-9a-f]{1,4}$/.test(head) ? Number.parseInt(head, 16) : null;
+function parseIpv6Hextets(host: string): Ipv6Hextets | null {
+  if (!host.includes(":")) {
+    return null;
+  }
+  if (host.includes("::")) {
+    const parts = host.split("::");
+    if (parts.length !== 2) {
+      return null;
+    }
+    const left = parseIpv6Segment(parts[0]!, false);
+    const right = parseIpv6Segment(parts[1]!, true);
+    if (left === null || right === null) {
+      return null;
+    }
+    const missing = 8 - (left.length + right.length);
+    if (missing < 1) {
+      return null;
+    }
+    return [...left, ...new Array<number>(missing).fill(0), ...right] as unknown as Ipv6Hextets;
+  }
+  const words = parseIpv6Segment(host, true);
+  if (words === null || words.length !== 8) {
+    return null;
+  }
+  return words as unknown as Ipv6Hextets;
+}
+
+function mappedIpv4Octets(hextets: Ipv6Hextets): readonly [number, number, number, number] | null {
+  if (
+    hextets[0] === 0 &&
+    hextets[1] === 0 &&
+    hextets[2] === 0 &&
+    hextets[3] === 0 &&
+    hextets[4] === 0 &&
+    hextets[5] === 0xffff
+  ) {
+    return [hextets[6] >>> 8, hextets[6] & 0xff, hextets[7] >>> 8, hextets[7] & 0xff];
+  }
+  return null;
+}
+
+function isIpv6LoopbackHextets(hextets: Ipv6Hextets): boolean {
+  if (
+    hextets[0] === 0 &&
+    hextets[1] === 0 &&
+    hextets[2] === 0 &&
+    hextets[3] === 0 &&
+    hextets[4] === 0 &&
+    hextets[5] === 0 &&
+    hextets[6] === 0 &&
+    hextets[7] === 1
+  ) {
+    return true;
+  }
+  const mapped = mappedIpv4Octets(hextets);
+  return mapped !== null && mapped[0] === 127;
+}
+
+function isCloudMetadataIpv4(octets: readonly [number, number, number, number]): boolean {
+  const [first, second, third, fourth] = octets;
+  return (
+    first === 169 &&
+    second === 254 &&
+    ((third === 169 && fourth === 254) || (third === 170 && fourth === 2))
+  );
+}
+
+/**
+ * Cloud instance metadata addresses reachable on link-local or ULA ranges in
+ * hosted VMs. Never treated as auto-approved local dev targets.
+ */
+function isCloudMetadataIpv6(hextets: Ipv6Hextets): boolean {
+  if (
+    hextets[0] === 0xfd00 &&
+    hextets[1] === 0x0ec2 &&
+    hextets[2] === 0 &&
+    hextets[3] === 0 &&
+    hextets[4] === 0 &&
+    hextets[5] === 0 &&
+    hextets[6] === 0 &&
+    hextets[7] === 0x0254
+  ) {
+    return true;
+  }
+  const mapped = mappedIpv4Octets(hextets);
+  return mapped !== null && isCloudMetadataIpv4(mapped);
+}
+
+function isPrivateIpv4Octets(octets: readonly [number, number, number, number]): boolean {
+  if (isCloudMetadataIpv4(octets)) {
+    return false;
+  }
+  const [first, second] = octets;
+  if (first === 10) return true; // RFC 1918
+  if (first === 172 && second >= 16 && second <= 31) return true; // RFC 1918
+  if (first === 192 && second === 168) return true; // RFC 1918
+  if (first === 100 && second >= 64 && second <= 127) return true; // CGNAT / Tailscale
+  if (first === 169 && second === 254) return true; // link-local (excluding IMDS above)
+  return false;
+}
+
+/**
+ * Whether a host names this machine's loopback interface (including RFC 6761
+ * `*.localhost` names and `0.0.0.0`, which dev servers print as their listen
+ * address). Narrower than `isPrivateNetworkHost`: excludes LAN, CGNAT, and
+ * tailnet peers.
+ */
+export function isLoopbackHost(hostname: string): boolean {
+  const host = normalizeHostname(hostname);
+  if (host === "") {
+    return false;
+  }
+  if (host === "localhost" || host.endsWith(".localhost")) {
+    return true;
+  }
+  const octets = parseIpv4Octets(host);
+  if (octets !== null) {
+    const [first, second, third, fourth] = octets;
+    if (first === 127) return true;
+    if (first === 0 && second === 0 && third === 0 && fourth === 0) return true;
+    return false;
+  }
+  const hextets = parseIpv6Hextets(host);
+  return hextets !== null && isIpv6LoopbackHextets(hextets);
 }
 
 /**
@@ -64,7 +210,7 @@ export function isPrivateNetworkHost(hostname: string): boolean {
   if (host === "") {
     return false;
   }
-  if (host === "localhost") {
+  if (isLoopbackHost(host)) {
     return true;
   }
   // mDNS names and tailnet names are LAN identity, not the public internet.
@@ -74,32 +220,20 @@ export function isPrivateNetworkHost(hostname: string): boolean {
 
   const octets = parseIpv4Octets(host);
   if (octets !== null) {
-    const [first, second] = octets;
-    // "This host": dev servers print 0.0.0.0 as their address and browsers
-    // resolve it to the local machine, so it can never name a public site.
-    if (first === 0) return true;
-    if (first === 127) return true; // loopback
-    if (first === 10) return true; // RFC 1918
-    if (first === 172 && second >= 16 && second <= 31) return true; // RFC 1918
-    if (first === 192 && second === 168) return true; // RFC 1918
-    if (first === 100 && second >= 64 && second <= 127) return true; // CGNAT
-    if (first === 169 && second === 254) return true; // link-local
-    return false;
+    return isPrivateIpv4Octets(octets);
   }
 
-  if (!host.includes(":")) {
+  const hextets = parseIpv6Hextets(host);
+  if (hextets === null || isCloudMetadataIpv6(hextets)) {
     return false;
   }
-  // Loopback, written either way round.
-  if (host === "::1" || host === "0:0:0:0:0:0:0:1") {
-    return true;
+  const mapped = mappedIpv4Octets(hextets);
+  if (mapped !== null) {
+    return isPrivateIpv4Octets(mapped);
   }
-  const hextet = firstIpv6Hextet(host);
-  if (hextet === null) {
-    return false;
-  }
-  if (hextet >= 0xfe80 && hextet <= 0xfebf) return true; // link-local
-  if (hextet >= 0xfc00 && hextet <= 0xfdff) return true; // unique local
+  const first = hextets[0];
+  if (first >= 0xfe80 && first <= 0xfebf) return true; // link-local
+  if (first >= 0xfc00 && first <= 0xfdff) return true; // unique local
   return false;
 }
 

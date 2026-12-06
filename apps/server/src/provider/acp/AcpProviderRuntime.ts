@@ -22,6 +22,7 @@ import type {
   AcpProviderDescriptor,
   AcpProviderSettings,
 } from "./AcpProviderDescriptor.ts";
+import type { McpElicitationBridgeConfig } from "./acpMcpElicitationProxy.ts";
 import {
   ACP_DEFAULT_MODEL_SLUG,
   acpModelOptionMappingFor,
@@ -44,6 +45,7 @@ export interface AcpProviderRuntimeInput<Settings extends AcpProviderSettings> e
   | "clientCapabilities"
   | "contextUsage"
   | "initializeMeta"
+  | "lazyAuthenticate"
   | "sessionControls"
   | "spawn"
   | "stderrFailure"
@@ -59,10 +61,14 @@ export interface AcpProviderRuntimeInput<Settings extends AcpProviderSettings> e
   readonly onSignInUrl?: (url: string) => Effect.Effect<void>;
   /** Overrides the descriptor's `authMethodId` (a sign-in flow names its method). */
   readonly authMethodId?: string;
+  /** Overrides `descriptor.lazyAuthenticate` (e.g. standby warm-up authenticates eagerly in the background). */
+  readonly lazyAuthenticate?: boolean;
   /** The thread's runtime mode, for a chat session's process. */
   readonly runtimeMode?: RuntimeMode;
   /** User MCP server names attached synchronously over ACP so the provider can disable duplicates in config files. */
   readonly preloadedMcpServerNames?: ReadonlySet<string>;
+  /** Session-scoped loopback MCP elicitation bridge configuration. */
+  readonly mcpElicitationBridge?: McpElicitationBridgeConfig;
 }
 
 /** What a runtime that meets a sign-in prompt fails with. */
@@ -80,18 +86,23 @@ export const makeAcpProviderRuntime = <Settings extends AcpProviderSettings>(
       environment,
       onSignInUrl,
       authMethodId,
+      lazyAuthenticate,
       onStderrLine,
       runtimeMode,
       preloadedMcpServerNames,
+      mcpElicitationBridge,
       ...runtimeOptions
     } = input;
     const launch =
-      runtimeMode || (preloadedMcpServerNames && preloadedMcpServerNames.size > 0)
+      runtimeMode ||
+      (preloadedMcpServerNames && preloadedMcpServerNames.size > 0) ||
+      mcpElicitationBridge !== undefined
         ? {
             ...(runtimeMode ? { runtimeMode } : {}),
             ...(preloadedMcpServerNames && preloadedMcpServerNames.size > 0
               ? { preloadedMcpServerNames }
               : {}),
+            ...(mcpElicitationBridge !== undefined ? { mcpElicitationBridge } : {}),
           }
         : undefined;
     const planned = descriptor.spawn(settings, input.cwd, environment, launch);
@@ -108,6 +119,11 @@ export const makeAcpProviderRuntime = <Settings extends AcpProviderSettings>(
         // A sign-in flow names its method and waits for the user as long as it takes.
         ...(authMethodId === undefined && descriptor.authenticateTimeoutMs !== undefined
           ? { authenticateTimeoutMs: descriptor.authenticateTimeoutMs }
+          : {}),
+        ...(authMethodId === undefined &&
+        (lazyAuthenticate ??
+          (descriptor.lazyAuthenticate === true && descriptor.turnMachine === undefined))
+          ? { lazyAuthenticate: true }
           : {}),
         ...(descriptor.sessionControls ? { sessionControls: descriptor.sessionControls } : {}),
         ...(onStderrLine || (onSignInUrl && signInUrlFromStderr)
@@ -187,6 +203,14 @@ export function applyAcpModelSelection<E>(input: {
   readonly model: string | null | undefined;
   readonly selections: ReadonlyArray<ProviderOptionSelection> | null | undefined;
   readonly mapError: (context: AcpModelSelectionErrorContext) => E;
+  /**
+   * Called with the session's `configOptions` after `setModel` and before
+   * trailing option writes (such as reasoning level), when no leading option
+   * write has mutated the session yet.
+   */
+  readonly onModelOptionsReady?: (
+    configOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption>,
+  ) => void;
 }): Effect.Effect<void, E> {
   const mapping = acpModelOptionMappingFor(input.descriptor);
   const resolveModelId = input.descriptor.resolveModelId ?? defaultResolveAcpModelId;
@@ -256,6 +280,9 @@ export function applyAcpModelSelection<E>(input: {
     }
 
     const refreshedOptions = yield* input.runtime.getConfigOptions;
+    if (leadingUpdates.length === 0) {
+      input.onModelOptionsReady?.(refreshedOptions);
+    }
     const trailingUpdates = mapping
       .configUpdatesFromSelections(refreshedOptions, input.selections)
       .filter((update) => !leadingUpdates.some((applied) => applied.configId === update.configId));

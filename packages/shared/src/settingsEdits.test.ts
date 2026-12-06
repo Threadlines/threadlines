@@ -70,6 +70,14 @@ describe("agents' settings changes", () => {
     }
   });
 
+  it("never lets agents turn off confirmation prompts", () => {
+    const confirmationPlaces = APP_PLACES.filter((place) => /(^|\.)confirm[A-Z]/.test(place.id));
+    expect(confirmationPlaces.length).toBeGreaterThan(0);
+    for (const place of confirmationPlaces) {
+      expect("edit" in place, place.id).toBe(false);
+    }
+  });
+
   it("writes only its own settings, and reads back every value it writes", () => {
     for (const { id, place } of editable) {
       const edit = place.edit;

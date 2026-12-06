@@ -264,4 +264,31 @@ describe("makeTextGenerationFromRegistry", () => {
       }
     }),
   );
+
+  it.effect(
+    "falls back to backupModelSelection when the primary instance is retired or missing",
+    () =>
+      Effect.gen(function* () {
+        const backupId = ProviderInstanceId.make("claudeAgent");
+        const tg = makeTextGenerationFromRegistry(
+          makeStubRegistry([
+            makeStubInstance(backupId, {
+              generateCommitMessage: () => Effect.die("unexpected"),
+              generatePrContent: () => Effect.die("unexpected"),
+              generateBranchName: () => Effect.succeed({ branch: "feat/fallback-branch" }),
+              generateThreadTitle: () => Effect.die("unexpected"),
+            }),
+          ]),
+        );
+
+        const result = yield* tg.generateBranchName({
+          cwd: process.cwd(),
+          message: "Migrate to Grok Build",
+          modelSelection: createModelSelection(ProviderInstanceId.make("grok"), "grok-4"),
+          backupModelSelection: createModelSelection(backupId, "claude-haiku-4-5"),
+        });
+
+        expect(result).toEqual({ branch: "feat/fallback-branch" });
+      }),
+  );
 });

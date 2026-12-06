@@ -100,7 +100,7 @@ describe("antigravity process environment", () => {
     // versions by what they take for SSH.
     assert.equal(value.AGY_CLI_FORCE_FILE_TOKEN_STORAGE, "1");
     assert.equal(value.SSH_CONNECTION, "127.0.0.1 0 127.0.0.1 0");
-    assert.equal(value.AGY_CLI_DISABLE_AUTO_UPDATE, "1");
+    assert.equal(value.AGY_CLI_DISABLE_AUTO_UPDATE, "true");
     assert.equal(value.GEMINI_HOME, "/state/profile");
   });
 
@@ -346,6 +346,33 @@ describe("readAntigravityCatalog", () => {
       // A list saved before versions were recorded came from an older agent.
       yield* Effect.promise(() =>
         fs.writeFile(join(dir, "threadlines-models.json"), JSON.stringify({ choices })),
+      );
+      assert.isUndefined(yield* readAntigravityCatalog(dir, sign));
+
+      // A list saved before catalogVersion was bumped is dropped so one clean
+      // probe replaces any poisoned per-model default thought_level.
+      yield* Effect.promise(() =>
+        fs.writeFile(
+          join(dir, "threadlines-models.json"),
+          JSON.stringify({
+            choices,
+            currentValue: "gemini-4-neon",
+            thoughtLevels: {
+              "gemini-4-neon": {
+                configId: "thought_level",
+                name: "Thinking Level",
+                options: [
+                  { value: "high", name: "High" },
+                  { value: "xhigh", name: "Extra" },
+                ],
+                currentValue: "xhigh",
+              },
+            },
+            probed: true,
+            fingerprint: "fp-a",
+            agentVersion: "1.5.2",
+          }),
+        ),
       );
       assert.isUndefined(yield* readAntigravityCatalog(dir, sign));
       yield* Effect.promise(() => fs.rm(dir, { recursive: true, force: true }));

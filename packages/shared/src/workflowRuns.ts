@@ -40,7 +40,10 @@ const WORKFLOW_KEYWORD = /\bultracode\b/iu;
  * How words a user sends from a composer go out (MessageComposer): typed, so
  * Claude may act on "ultracode", unless the user chose plain text or the word
  * is only in what came along with their words (a terminal's output, a quoted
- * transcript) and never in what they wrote.
+ * transcript) and never in what they wrote. A send with no words of theirs
+ * (an attachment with an empty box goes out with a stand-in prompt, a fork
+ * with a generated instruction) is plain: Claude's auto mode reads a typed
+ * message as the person's own answer, and none of that text is.
  */
 export function composerForTypedMessage(input: {
   /** What the user wrote. */
@@ -49,6 +52,7 @@ export function composerForTypedMessage(input: {
   readonly sentText: string;
   readonly plain: boolean;
 }): MessageComposer {
+  if (input.typedText.trim().length === 0) return "plain";
   if (containsWorkflowKeyword(input.typedText)) return input.plain ? "plain" : "typed";
   return containsWorkflowKeyword(input.sentText) ? "plain" : "typed";
 }
@@ -185,7 +189,14 @@ export function mergeWorkflowRunPatch(
       : (patch.statusReason ?? run.statusReason),
     hiddenScript: patch.hiddenScript ?? run.hiddenScript,
     startedAt: run.startedAt,
-    endedAt: patch.endedAt ?? (statusChanged && status === "running" ? null : run.endedAt),
+    endedAt:
+      patch.endedAt ??
+      (statusChanged && status === "running"
+        ? null
+        : // An end that names no time (a run closed after a restart, which
+          // may have stopped long before) keeps the time already known, and
+          // only a run that never had one takes this update's.
+          (run.endedAt ?? (status === "running" ? null : updatedAt))),
     totalTokens: patch.totalTokens ?? run.totalTokens,
     totalToolCalls: patch.totalToolCalls ?? run.totalToolCalls,
     transcriptDir: patch.transcriptDir ?? run.transcriptDir,
