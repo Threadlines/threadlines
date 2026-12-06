@@ -40,7 +40,9 @@ const attachHost = Effect.fn(function* (
   broker: PreviewAutomationBrokerService,
   options?: {
     readonly threadId?: ThreadId;
-    readonly operations?: ReadonlyArray<"click" | "snapshot" | "waitFor" | "screenshot">;
+    readonly operations?: ReadonlyArray<
+      "click" | "snapshot" | "waitFor" | "screenshot" | "resize" | "upload"
+    >;
     readonly features?: ReadonlyArray<PreviewAutomationHostFeature>;
   },
 ) {
@@ -72,12 +74,15 @@ const attachClient = Effect.fn(function* (
   hostId: string,
   machineLocal: boolean,
   features: ReadonlyArray<PreviewAutomationHostFeature> = ["cancel"],
+  operations: ReadonlyArray<
+    "click" | "snapshot" | "waitFor" | "screenshot" | "resize" | "upload"
+  > = ["click", "snapshot"],
 ) {
   const scope = yield* Scope.make();
   const messages = yield* broker
     .connectClient({
       hostId,
-      operations: ["click", "snapshot"],
+      operations,
       features,
       machineLocal,
     })
@@ -728,6 +733,66 @@ describe("PreviewAutomationBroker", () => {
         assert.isTrue(secondAttempt.moved);
         yield* broker.respond({ requestId: secondAttempt.requestId, result: { ok: true } });
         yield* Fiber.join(retry);
+      }),
+    ),
+  );
+
+  it.effect(
+    "refuses extended arguments on snapshot, screenshot, and resize when host lacks extendedAutomation",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const broker = yield* make;
+          yield* attachHost(broker, {
+            operations: ["snapshot", "screenshot", "resize"],
+            features: ["cancel"],
+          });
+
+          const scopedSnap = yield* broker
+            .invoke({ threadId, agentId, operation: "snapshot", input: { selector: "main" } })
+            .pipe(failureOf);
+          assert.strictEqual(scopedSnap._tag, "PreviewAutomationUnsupportedError");
+
+          const fullShot = yield* broker
+            .invoke({ threadId, agentId, operation: "screenshot", input: { fullPage: true } })
+            .pipe(failureOf);
+          assert.strictEqual(fullShot._tag, "PreviewAutomationUnsupportedError");
+
+          const mobileResize = yield* broker
+            .invoke({
+              threadId,
+              agentId,
+              operation: "resize",
+              input: { width: 390, height: 844, mobile: true },
+            })
+            .pipe(failureOf);
+          assert.strictEqual(mobileResize._tag, "PreviewAutomationUnsupportedError");
+        }),
+      ),
+  );
+
+  it.effect("refuses browser_upload when the browser runs on a remote computer", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const broker = yield* make;
+        yield* attachClient(
+          broker,
+          "windows-remote",
+          false,
+          ["cancel", "extendedAutomation"],
+          ["upload"],
+        );
+
+        const failure = yield* broker
+          .invoke({
+            threadId,
+            agentId,
+            operation: "upload",
+            input: { target: { selector: "input[type=file]" }, files: ["/tmp/demo.png"] },
+          })
+          .pipe(failureOf);
+        assert.strictEqual(failure._tag, "PreviewAutomationExecutionError");
+        assert.include(failure.message, "same computer");
       }),
     ),
   );

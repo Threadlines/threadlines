@@ -14,18 +14,25 @@
 import {
   PreviewAutomationActionStatusSchema,
   PreviewAutomationCloseTabInputSchema,
+  PreviewAutomationConsoleInputSchema,
+  PreviewAutomationConsoleResultSchema,
   PreviewAutomationDialogInputSchema,
   PreviewAutomationEmptyInputSchema,
   PreviewAutomationErrorSchema,
   PreviewAutomationEvaluateInputSchema,
   PreviewAutomationEvaluateResultSchema,
+  PreviewAutomationHistoryInputSchema,
   PreviewAutomationNavigateInputSchema,
+  PreviewAutomationNetworkInputSchema,
+  PreviewAutomationNetworkResultSchema,
   PreviewAutomationOpenTabInputSchema,
   PreviewAutomationPressInputSchema,
   PreviewAutomationResizeInputSchema,
   PreviewAutomationScreenshotSchema,
   PreviewAutomationSelectTabInputSchema,
+  PreviewAutomationServersResultSchema,
   PreviewAutomationSetAppearanceInputSchema,
+  PreviewAutomationSnapshotInputSchema,
   PreviewAutomationSnapshotSchema,
   PreviewAutomationStatusSchema,
   PreviewAutomationTabsSchema,
@@ -82,6 +89,21 @@ const BrowserWaitForParameters = Schema.Struct({
   urlContains: Schema.optionalKey(Schema.String),
   timeoutMs: Schema.optionalKey(Schema.Finite),
 });
+const BrowserScreenshotParameters = Schema.Struct({
+  ...BrowserTabField,
+  fullPage: Schema.optionalKey(Schema.Boolean),
+  target: Schema.optionalKey(BrowserTargetParameter),
+});
+const BrowserSelectParameters = Schema.Struct({
+  ...BrowserTabField,
+  target: BrowserTargetParameter,
+  values: Schema.Array(Schema.String),
+});
+const BrowserUploadParameters = Schema.Struct({
+  ...BrowserTabField,
+  target: BrowserTargetParameter,
+  files: Schema.Array(Schema.String),
+});
 
 /** Everything here reaches out of the machine and into a live page. */
 const pageTool = <T extends Tool.Any>(tool: T): T => tool.annotate(Tool.OpenWorld, true) as T;
@@ -95,8 +117,8 @@ const changesThePage = <T extends Tool.Any>(tool: T): T =>
 export const BrowserSnapshotTool = readsOnly(
   Tool.make("browser_snapshot", {
     description:
-      "Read the open page as an accessibility tree with `[ref=eN]` (iframes nested, e.g. `f2e7`), plus URL, title, console output, and failed requests. Call before acting; prefer `ref`, or use a Playwright `locator` when a ref isn't enough.",
-    parameters: PreviewAutomationEmptyInputSchema,
+      "Read the open page (or a subtree via `selector`/`ref`, bounded by `maxChars`) as an aria tree with `[ref=eN]` (iframes nested, e.g. `f2e7`), plus URL, title, console output, and failed requests. Call before acting; prefer `ref` or `locator`.",
+    parameters: PreviewAutomationSnapshotInputSchema,
     success: PreviewAutomationSnapshotSchema,
     failure: PreviewAutomationErrorSchema,
   }).annotate(Tool.Title, "Read the page"),
@@ -105,8 +127,8 @@ export const BrowserSnapshotTool = readsOnly(
 export const BrowserScreenshotTool = readsOnly(
   Tool.make("browser_screenshot", {
     description:
-      "Capture what the browser panel looks like visually (layout, spacing, color). Use browser_snapshot instead to act on elements or read console errors.",
-    parameters: PreviewAutomationEmptyInputSchema,
+      "Capture what the browser panel looks like visually (viewport, `fullPage: true`, or cropped to `target`). Use browser_snapshot instead to act on elements or read console errors.",
+    parameters: BrowserScreenshotParameters,
     success: PreviewAutomationScreenshotSchema,
     failure: PreviewAutomationErrorSchema,
   }).annotate(Tool.Title, "Look at the page"),
@@ -277,7 +299,7 @@ export const BrowserResizeTool = loadedOnDemand(
   changesThePage(
     Tool.make("browser_resize", {
       description:
-        "Set CSS viewport size to inspect responsive layouts (panel scales to fit). Pass null for both to refill the panel.",
+        "Set CSS viewport size (and optional `mobile: true` for touch emulation). Pass null for both to refill the panel.",
       parameters: PreviewAutomationResizeInputSchema,
       success: PreviewAutomationStatusSchema,
       failure: PreviewAutomationErrorSchema,
@@ -315,6 +337,74 @@ export const BrowserDialogTool = loadedOnDemand(
   ),
 );
 
+export const BrowserHistoryTool = loadedOnDemand(
+  changesThePage(
+    Tool.make("browser_history", {
+      description: "Go `back`, `forward`, or `reload` (with optional `ignoreCache: true`).",
+      parameters: PreviewAutomationHistoryInputSchema,
+      success: PreviewAutomationStatusSchema,
+      failure: PreviewAutomationErrorSchema,
+    }).annotate(Tool.Title, "Navigate history"),
+  ),
+);
+
+export const BrowserSelectTool = loadedOnDemand(
+  changesThePage(
+    Tool.make("browser_select", {
+      description: "Select option `values` (by value or visible label) on a `<select>` element.",
+      parameters: BrowserSelectParameters,
+      success: PreviewAutomationActionStatusSchema,
+      failure: PreviewAutomationErrorSchema,
+    }).annotate(Tool.Title, "Select option"),
+  ),
+);
+
+export const BrowserUploadTool = loadedOnDemand(
+  changesThePage(
+    Tool.make("browser_upload", {
+      description:
+        'Attach local `files` (from this workspace or thread page assets) to an `<input type="file">`.',
+      parameters: BrowserUploadParameters,
+      success: PreviewAutomationActionStatusSchema,
+      failure: PreviewAutomationErrorSchema,
+    }).annotate(Tool.Title, "Upload files"),
+  ),
+);
+
+export const BrowserConsoleTool = loadedOnDemand(
+  readsOnly(
+    Tool.make("browser_console", {
+      description: "Read console messages for a tab (filter by `level`, optional `limit`/`clear`).",
+      parameters: PreviewAutomationConsoleInputSchema,
+      success: PreviewAutomationConsoleResultSchema,
+      failure: PreviewAutomationErrorSchema,
+    }).annotate(Tool.Title, "Read console"),
+  ),
+);
+
+export const BrowserNetworkTool = loadedOnDemand(
+  readsOnly(
+    Tool.make("browser_network", {
+      description:
+        "Read recent network requests (`filter`, `failedOnly`, `limit`), toggle opt-in body buffering (`captureBodies`), or read one local/same-origin text body (`requestId` + `includeBody: true`).",
+      parameters: PreviewAutomationNetworkInputSchema,
+      success: PreviewAutomationNetworkResultSchema,
+      failure: PreviewAutomationErrorSchema,
+    }).annotate(Tool.Title, "Inspect network"),
+  ),
+);
+
+export const BrowserServersTool = loadedOnDemand(
+  readsOnly(
+    Tool.make("browser_servers", {
+      description:
+        "List running local HTTP dev servers on this machine, ranked with this thread's worktree first (URL, port, title, branch, match).",
+      success: PreviewAutomationServersResultSchema,
+      failure: PreviewAutomationErrorSchema,
+    }).annotate(Tool.Title, "List local servers"),
+  ),
+);
+
 /**
  * Everything except the screenshot.
  *
@@ -330,10 +420,13 @@ export const BrowserStandardToolkit = Toolkit.make(
   BrowserCloseTabTool,
   BrowserSelectTabTool,
   BrowserNavigateTool,
+  BrowserHistoryTool,
   BrowserClickTool,
   BrowserMoveTool,
   BrowserDragTool,
   BrowserTypeTool,
+  BrowserSelectTool,
+  BrowserUploadTool,
   BrowserPressTool,
   BrowserScrollTool,
   BrowserWaitForTool,
@@ -341,6 +434,9 @@ export const BrowserStandardToolkit = Toolkit.make(
   BrowserResizeTool,
   BrowserSetAppearanceTool,
   BrowserDialogTool,
+  BrowserConsoleTool,
+  BrowserNetworkTool,
+  BrowserServersTool,
 );
 
 /** On its own, so it can answer with an image instead of a description of one. */

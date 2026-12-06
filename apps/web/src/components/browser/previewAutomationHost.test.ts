@@ -3,6 +3,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   createPreviewAutomationHandler as createHandler,
+  supportedPreviewAutomationFeatures,
   supportedPreviewAutomationOperations,
   type AgentActivity,
 } from "./previewAutomationHost";
@@ -852,5 +853,407 @@ describe("createPreviewAutomationHandler", () => {
       "load:http://localhost:3000/test",
       "nav:false",
     ]);
+  });
+
+  it("gates extended operations and features on both server capability and desktop bridge", () => {
+    const fullBridge = {
+      previewSetDialogResponse: () => Promise.resolve(),
+      previewHistoryInfo: () => Promise.resolve({ backUrl: null, forwardUrl: null }),
+      previewHistoryNavigate: () => Promise.resolve(),
+      previewSelect: () => Promise.resolve(),
+      previewUpload: () => Promise.resolve(),
+      previewDiagnostics: () =>
+        Promise.resolve({ attached: true, capturingBodies: false, console: [], requests: [] }),
+    };
+
+    expect(
+      supportedPreviewAutomationOperations({
+        browserExtendedAutomation: false,
+        bridge: fullBridge,
+      }),
+    ).not.toContain("history");
+    expect(
+      supportedPreviewAutomationOperations({
+        browserExtendedAutomation: true,
+        bridge: {},
+      }),
+    ).not.toContain("network");
+
+    const remoteOps = supportedPreviewAutomationOperations({
+      browserDialogs: true,
+      browserExtendedAutomation: true,
+      machineLocal: false,
+      bridge: fullBridge,
+    });
+    expect(remoteOps).toEqual(
+      expect.arrayContaining(["dialog", "history", "select", "console", "network"]),
+    );
+    expect(remoteOps).not.toContain("upload");
+
+    const localOps = supportedPreviewAutomationOperations({
+      browserDialogs: true,
+      browserExtendedAutomation: true,
+      machineLocal: true,
+      bridge: fullBridge,
+    });
+    expect(localOps).toContain("upload");
+
+    expect(
+      supportedPreviewAutomationFeatures({
+        browserExtendedAutomation: true,
+        bridge: fullBridge,
+      }),
+    ).toContain("extendedAutomation");
+    expect(
+      supportedPreviewAutomationFeatures({
+        browserExtendedAutomation: false,
+        bridge: fullBridge,
+      }),
+    ).not.toContain("extendedAutomation");
+  });
+
+  it("checks site approval and expectedUrl before navigating history back/forward", async () => {
+    const events: string[] = [];
+    let backUrl: string | null = "https://example.com/settings";
+    const handle = createPreviewAutomationHandler(
+      {
+        previewStatus: async () => ({
+          webContentsId: 42,
+          url: "http://localhost:3000",
+          title: "App",
+          loading: false,
+          attached: true,
+          controlEpoch: 0,
+          console: [],
+          networkFailures: [],
+        }),
+        previewHistoryInfo: async () => ({ backUrl, forwardUrl: null }),
+        previewHistoryNavigate: async (input: { action: string; expectedUrl?: string }) => {
+          events.push(`go:${input.action}:${input.expectedUrl ?? ""}`);
+        },
+        previewSetNavigationScope: async (input: { active: boolean }) => {
+          events.push(`scope:${input.active}`);
+        },
+      } as unknown as DesktopBridge,
+      () => ({
+        tabId: "tab-1",
+        webContentsId: 42,
+        navigate: () => Promise.resolve(),
+        authorizeUrl: async (url) => {
+          events.push(`auth:${url}`);
+        },
+        viewport: () => ({ width: 800, height: 600 }),
+        setViewport: () => {},
+        onAgentPoint: () => {},
+        tabs: () => [],
+        selectTab: () => {},
+        onAgentActivity: () => {},
+      }),
+    );
+
+    const res = await handle(request("history", { action: "back" }));
+    expect(res.error).toBeUndefined();
+    expect(events).toEqual([
+      "auth:https://example.com/settings",
+      "scope:true",
+      "go:back:https://example.com/settings",
+      "scope:false",
+    ]);
+
+    // When no back entry exists, refuse immediately.
+    backUrl = null;
+    const missing = await handle(request("history", { action: "back" }));
+    expect(missing.error).toContain("no previous page");
+  });
+
+  it("re-authorizes if history shifts while waiting for user approval", async () => {
+    let calls = 0;
+    const authorized: string[] = [];
+    const navigated: string[] = [];
+    const handle = createPreviewAutomationHandler(
+      {
+        previewStatus: async () => ({
+          webContentsId: 42,
+          url: "http://localhost:3000",
+          title: "App",
+          loading: false,
+          attached: true,
+          controlEpoch: 0,
+          console: [],
+          networkFailures: [],
+        }),
+        previewHistoryInfo: async () => {
+          calls += 1;
+          return {
+            backUrl: calls === 1 ? "https://first.example" : "https://second.example",
+            forwardUrl: null,
+          };
+        },
+        previewHistoryNavigate: async (input: { expectedUrl?: string }) => {
+          navigated.push(input.expectedUrl ?? "");
+        },
+      } as unknown as DesktopBridge,
+      () => ({
+        tabId: "tab-1",
+        webContentsId: 42,
+        navigate: () => Promise.resolve(),
+        authorizeUrl: async (url) => {
+          authorized.push(url);
+        },
+        viewport: () => ({ width: 800, height: 600 }),
+        setViewport: () => {},
+        onAgentPoint: () => {},
+        tabs: () => [],
+        selectTab: () => {},
+        onAgentActivity: () => {},
+      }),
+    );
+
+    const res = await handle(request("history", { action: "back" }));
+    expect(res.error).toBeUndefined();
+    expect(authorized).toEqual(["https://first.example", "https://second.example"]);
+    expect(navigated).toEqual(["https://second.example"]);
+  });
+
+  it("refuses upload requests on non-machineLocal hosts before calling the desktop bridge", async () => {
+    let called = false;
+    const handle = createPreviewAutomationHandler(
+      {
+        previewStatus: async () => ({
+          webContentsId: 42,
+          url: "http://localhost:3000",
+          title: "App",
+          loading: false,
+          attached: true,
+          controlEpoch: 0,
+          console: [],
+          networkFailures: [],
+        }),
+        previewUpload: async () => {
+          called = true;
+        },
+      } as unknown as DesktopBridge,
+      () => ({
+        tabId: "tab-1",
+        webContentsId: 42,
+        navigate: () => Promise.resolve(),
+        viewport: () => ({ width: 800, height: 600 }),
+        setViewport: () => {},
+        onAgentPoint: () => {},
+        tabs: () => [],
+        selectTab: () => {},
+        onAgentActivity: () => {},
+      }),
+      undefined,
+      { allowUpload: false },
+    );
+
+    const response = await handle(
+      request("upload", { target: { selector: "input[type=file]" }, files: ["/etc/hosts"] }),
+    );
+    expect(response.error).toContain("same computer");
+    expect(called).toBe(false);
+  });
+
+  it("budgets the full UTF-8 snapshot JSON envelope (including unread dialogs) under the broker limit", async () => {
+    const hugeLines = Array.from({ length: 25_000 }, (_, i) => `- row ${i} 😀 payload`).join("\n");
+    const dialogs = Array.from({ length: 30 }, (_, i) => ({
+      seq: i + 1,
+      type: "alert" as const,
+      message: `dialog-${i}-${"m".repeat(1900)}`,
+      accepted: true,
+    }));
+    const handle = handlerFor({
+      previewSnapshot: async () => ({
+        webContentsId: 42,
+        url: "http://localhost:3000",
+        title: "Huge",
+        loading: false,
+        attached: true,
+        controlEpoch: 0,
+        page: hugeLines,
+        console: Array.from({ length: 50 }, (_, i) => ({
+          level: "error",
+          text: `err-${i}-${"a".repeat(1500)}`,
+          at: "2026-01-01T00:00:00.000Z",
+        })),
+        networkFailures: [],
+        dialogs,
+      }),
+    });
+
+    const response = await handle(request("snapshot", { selector: "main" }));
+    expect(response.error).toBeUndefined();
+    const result = response.result as {
+      page: string;
+      truncated?: boolean;
+      console: unknown[];
+      dialogs?: unknown[];
+    };
+    expect(result.truncated).toBe(true);
+    expect(result.console.length).toBeLessThanOrEqual(30);
+    expect(result.dialogs).toHaveLength(30);
+    const bytes = new TextEncoder().encode(JSON.stringify(result)).byteLength;
+    expect(bytes).toBeLessThanOrEqual(490_000);
+  });
+
+  it("forwards mobile viewport, screenshot crop metadata, select, upload, console, and network", async () => {
+    const seen: Record<string, unknown> = {};
+    let storedViewport: {
+      width: number | null;
+      height: number | null;
+      mobile?: boolean | undefined;
+    } | null = null;
+    const handle = createPreviewAutomationHandler(
+      {
+        previewStatus: async () => ({
+          webContentsId: 42,
+          url: "http://localhost:3000",
+          title: "App",
+          loading: false,
+          attached: true,
+          controlEpoch: 1,
+          console: [],
+          networkFailures: [],
+        }),
+        previewSetViewport: async (input: unknown) => {
+          seen.viewport = input;
+        },
+        previewScreenshot: async (input: unknown) => {
+          seen.screenshot = input;
+          return {
+            dataUrl: "data:image/png;base64,iVBO",
+            width: 200,
+            height: 100,
+            originX: 40,
+            originY: 80,
+            coordinateSpace: "viewport" as const,
+          };
+        },
+        previewSelect: async (input: unknown) => {
+          seen.select = input;
+        },
+        previewUpload: async (input: unknown) => {
+          seen.upload = input;
+        },
+        previewDiagnostics: async () => ({
+          attached: true,
+          capturingBodies: true,
+          console: [
+            { level: "info", text: "boot", at: "2026-01-01T00:00:00Z" },
+            { level: "error", text: "boom", at: "2026-01-01T00:00:01Z" },
+          ],
+          requests: [
+            {
+              requestId: "req-1",
+              method: "GET",
+              url: "http://localhost:3000/api/ok",
+              resourceType: "Fetch",
+              status: 200,
+              statusText: "OK",
+              mimeType: "application/json",
+              durationMs: 12,
+              encodedBytes: 24,
+              errorText: null,
+              at: "2026-01-01T00:00:00Z",
+              bodyAvailable: true,
+            },
+            {
+              requestId: "req-2",
+              method: "POST",
+              url: "http://localhost:3000/api/fail",
+              resourceType: "Fetch",
+              status: 500,
+              statusText: "Server Error",
+              mimeType: "application/json",
+              durationMs: 30,
+              encodedBytes: 50,
+              errorText: null,
+              at: "2026-01-01T00:00:01Z",
+              bodyAvailable: true,
+            },
+          ],
+        }),
+        previewDiagnosticsControl: async (input: unknown) => {
+          seen.control = input;
+        },
+        previewNetworkBody: async (input: unknown) => {
+          seen.body = input;
+          return {
+            ok: true as const,
+            body: '{"error":"bad"}',
+            truncated: false,
+            mimeType: "application/json",
+            bytes: 15,
+          };
+        },
+      } as unknown as DesktopBridge,
+      () => ({
+        tabId: "tab-1",
+        webContentsId: 42,
+        navigate: () => Promise.resolve(),
+        viewport: () => ({ width: 390, height: 844 }),
+        setViewport: (vp) => {
+          storedViewport = vp;
+        },
+        onAgentPoint: () => {},
+        tabs: () => [],
+        selectTab: () => {},
+        onAgentActivity: () => {},
+      }),
+    );
+
+    const resizeRes = await handle(request("resize", { width: 390, height: 844, mobile: true }));
+    expect(resizeRes.error).toBeUndefined();
+    expect(seen.viewport).toEqual({ webContentsId: 42, width: 390, height: 844, mobile: true });
+    expect(storedViewport).toEqual({ width: 390, height: 844, mobile: true });
+
+    const shotRes = await handle(request("screenshot", { target: { selector: ".card" } }));
+    expect(shotRes.result).toMatchObject({
+      width: 200,
+      height: 100,
+      originX: 40,
+      originY: 80,
+      coordinateSpace: "viewport",
+    });
+
+    const selectRes = await handle(
+      request("select", { target: { selector: "select" }, values: ["us"] }),
+    );
+    expect(selectRes.error).toBeUndefined();
+    expect(seen.select).toMatchObject({ webContentsId: 42, values: ["us"], controlEpoch: 1 });
+
+    const uploadRes = await handle(
+      request("upload", { target: { selector: "input[type=file]" }, files: ["/repo/a.txt"] }),
+    );
+    expect(uploadRes.error).toBeUndefined();
+    expect(seen.upload).toMatchObject({
+      webContentsId: 42,
+      files: ["/repo/a.txt"],
+      controlEpoch: 1,
+    });
+
+    const consoleRes = await handle(request("console", { level: "error", clear: true }));
+    expect(consoleRes.result).toEqual({
+      tabId: "tab-1",
+      total: 1,
+      entries: [{ level: "error", text: "boom", at: "2026-01-01T00:00:01Z" }],
+    });
+    expect(seen.control).toEqual({ webContentsId: 42, action: "clear-console" });
+
+    const netRes = await handle(
+      request("network", {
+        failedOnly: true,
+        requestId: "req-2",
+        includeBody: true,
+        captureBodies: true,
+      }),
+    );
+    expect(netRes.result).toMatchObject({
+      tabId: "tab-1",
+      capturingBodies: true,
+      total: 1,
+      selectedBody: { body: '{"error":"bad"}', truncated: false, bytes: 15 },
+    });
   });
 });

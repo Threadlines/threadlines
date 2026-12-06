@@ -291,7 +291,13 @@ import type {
   OrchestrationSubscribeThreadInput,
   OrchestrationThreadStreamItem,
 } from "./orchestration.ts";
-import { EnvironmentId, IsoDateTime, ProjectId, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import {
+  EnvironmentId,
+  IsoDateTime,
+  ProjectId,
+  ThreadId,
+  TrimmedNonEmptyString,
+} from "./baseSchemas.ts";
 import { AuthBearerBootstrapResult, AuthSessionState, AuthWebSocketTokenResult } from "./auth.ts";
 import { AdvertisedEndpoint } from "./remoteAccess.ts";
 import { EditorId } from "./editor.ts";
@@ -1068,9 +1074,24 @@ export const DesktopPreviewPointSchema = Schema.Struct({
 });
 export type DesktopPreviewPoint = typeof DesktopPreviewPointSchema.Type;
 
+export const DesktopPreviewContainerStepSchema = Schema.Struct({
+  kind: Schema.Literals(["frame", "shadow"]),
+  selector: Schema.String,
+});
+export type DesktopPreviewContainerStep = typeof DesktopPreviewContainerStepSchema.Type;
+
+export const DesktopPreviewFrameworkHintSchema = Schema.Struct({
+  name: Schema.Literals(["react", "vue", "svelte"]),
+  component: Schema.String,
+  source: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  provenance: Schema.Literal("dev-metadata"),
+});
+export type DesktopPreviewFrameworkHint = typeof DesktopPreviewFrameworkHintSchema.Type;
+
 export const DesktopPreviewRevealInputSchema = Schema.Struct({
   webContentsId: Schema.Number,
   selector: Schema.String,
+  containerPath: Schema.optionalKey(Schema.Array(DesktopPreviewContainerStepSchema)),
 });
 export type DesktopPreviewRevealInput = typeof DesktopPreviewRevealInputSchema.Type;
 
@@ -1171,8 +1192,102 @@ export const DesktopPreviewViewportInputSchema = Schema.Struct({
   /** null clears the override and lets the page size itself to the element. */
   width: Schema.NullOr(Schema.Number),
   height: Schema.NullOr(Schema.Number),
+  /** True enables mobile viewport metrics and touch emulation. */
+  mobile: Schema.optionalKey(Schema.Boolean),
 });
 export type DesktopPreviewViewportInput = typeof DesktopPreviewViewportInputSchema.Type;
+
+export const DesktopPreviewSnapshotInputSchema = Schema.Struct({
+  webContentsId: Schema.Number,
+  selector: Schema.optionalKey(Schema.String),
+  ref: Schema.optionalKey(Schema.String),
+  maxChars: Schema.optionalKey(Schema.Number),
+});
+export type DesktopPreviewSnapshotInput = typeof DesktopPreviewSnapshotInputSchema.Type;
+
+export const DesktopPreviewHistoryInfoSchema = Schema.Struct({
+  backUrl: Schema.NullOr(Schema.String),
+  forwardUrl: Schema.NullOr(Schema.String),
+});
+export type DesktopPreviewHistoryInfo = typeof DesktopPreviewHistoryInfoSchema.Type;
+
+export const DesktopPreviewHistoryNavigateInputSchema = Schema.Struct({
+  webContentsId: Schema.Number,
+  action: Schema.Literals(["back", "forward", "reload"]),
+  /** Expected destination URL for back/forward to prevent TOCTOU approval races. */
+  expectedUrl: Schema.optionalKey(Schema.String),
+  ignoreCache: Schema.optionalKey(Schema.Boolean),
+});
+export type DesktopPreviewHistoryNavigateInput =
+  typeof DesktopPreviewHistoryNavigateInputSchema.Type;
+
+export const DesktopPreviewSelectInputSchema = Schema.Struct({
+  webContentsId: Schema.Number,
+  target: PreviewAutomationTargetSchema,
+  values: Schema.Array(Schema.String),
+  controlEpoch: Schema.optionalKey(Schema.Number),
+});
+export type DesktopPreviewSelectInput = typeof DesktopPreviewSelectInputSchema.Type;
+
+export const DesktopPreviewUploadInputSchema = Schema.Struct({
+  webContentsId: Schema.Number,
+  target: PreviewAutomationTargetSchema,
+  files: Schema.Array(Schema.String),
+  controlEpoch: Schema.optionalKey(Schema.Number),
+});
+export type DesktopPreviewUploadInput = typeof DesktopPreviewUploadInputSchema.Type;
+
+export const DesktopPreviewNetworkRequestSchema = Schema.Struct({
+  requestId: Schema.String,
+  method: Schema.String,
+  url: Schema.String,
+  resourceType: Schema.String,
+  status: Schema.NullOr(Schema.Number),
+  statusText: Schema.NullOr(Schema.String),
+  mimeType: Schema.NullOr(Schema.String),
+  durationMs: Schema.NullOr(Schema.Number),
+  encodedBytes: Schema.NullOr(Schema.Number),
+  errorText: Schema.NullOr(Schema.String),
+  at: Schema.String,
+  bodyAvailable: Schema.Boolean,
+});
+export type DesktopPreviewNetworkRequest = typeof DesktopPreviewNetworkRequestSchema.Type;
+
+export const DesktopPreviewDiagnosticsSchema = Schema.Struct({
+  attached: Schema.Boolean,
+  capturingBodies: Schema.Boolean,
+  console: Schema.Array(DesktopPreviewConsoleEntrySchema),
+  requests: Schema.Array(DesktopPreviewNetworkRequestSchema),
+});
+export type DesktopPreviewDiagnostics = typeof DesktopPreviewDiagnosticsSchema.Type;
+
+export const DesktopPreviewDiagnosticsControlInputSchema = Schema.Struct({
+  webContentsId: Schema.Number,
+  action: Schema.Literals(["clear", "clear-console", "enable-bodies", "disable-bodies"]),
+});
+export type DesktopPreviewDiagnosticsControlInput =
+  typeof DesktopPreviewDiagnosticsControlInputSchema.Type;
+
+export const DesktopPreviewNetworkBodyInputSchema = Schema.Struct({
+  webContentsId: Schema.Number,
+  requestId: Schema.String,
+});
+export type DesktopPreviewNetworkBodyInput = typeof DesktopPreviewNetworkBodyInputSchema.Type;
+
+export const DesktopPreviewNetworkBodyResultSchema = Schema.Union([
+  Schema.Struct({
+    ok: Schema.Literal(true),
+    body: Schema.String,
+    truncated: Schema.Boolean,
+    mimeType: Schema.NullOr(Schema.String),
+    bytes: Schema.Number,
+  }),
+  Schema.Struct({
+    ok: Schema.Literal(false),
+    reason: Schema.String,
+  }),
+]);
+export type DesktopPreviewNetworkBodyResult = typeof DesktopPreviewNetworkBodyResultSchema.Type;
 
 export const DesktopPreviewColorSchemeInputSchema = Schema.Struct({
   webContentsId: Schema.Number,
@@ -1244,17 +1359,26 @@ export const DesktopPreviewScreenshotInputSchema = Schema.Struct({
    * loses pixels instead when it is too big.
    */
   jpeg: Schema.optionalKey(Schema.Boolean),
+  /** Capture the full scrollable page via bounded capturePage scroll stitching. */
+  fullPage: Schema.optionalKey(Schema.Boolean),
+  /** Crop the screenshot to one target element scrolled into view. */
+  target: Schema.optionalKey(PreviewAutomationTargetSchema),
 });
 export type DesktopPreviewScreenshotInput = typeof DesktopPreviewScreenshotInputSchema.Type;
 
 export const DesktopPreviewScreenshotSchema = Schema.Struct({
   /** PNG, or JPEG for an agent's picture that would not fit as PNG. */
   dataUrl: Schema.String,
-  /** The page's size in CSS pixels. */
+  /** The captured region's size in CSS pixels. */
   width: Schema.Number,
   height: Schema.Number,
   /** Image pixels per CSS pixel, set only when an agent's picture was shrunk to fit. */
   scale: Schema.optionalKey(Schema.Number),
+  /** Top-left CSS pixel origin of a cropped screenshot inside `coordinateSpace`. */
+  originX: Schema.optionalKey(Schema.Number),
+  originY: Schema.optionalKey(Schema.Number),
+  /** Whether image coordinates map to the current viewport or the full scrollable document. */
+  coordinateSpace: Schema.optionalKey(Schema.Literals(["viewport", "document"])),
 });
 export type DesktopPreviewScreenshot = typeof DesktopPreviewScreenshotSchema.Type;
 
@@ -1341,6 +1465,14 @@ export const DesktopPreviewPickedElementSchema = Schema.Struct({
     height: Schema.Number,
   }),
   url: Schema.String,
+  className: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  testId: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  computedStyles: Schema.optionalKey(
+    Schema.Array(Schema.Struct({ property: Schema.String, value: Schema.String })),
+  ),
+  framework: Schema.optionalKey(Schema.NullOr(DesktopPreviewFrameworkHintSchema)),
+  frameUrl: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  containerPath: Schema.optionalKey(Schema.Array(DesktopPreviewContainerStepSchema)),
 });
 export type DesktopPreviewPickedElement = typeof DesktopPreviewPickedElementSchema.Type;
 
@@ -1362,6 +1494,7 @@ export const DesktopPreviewSnapshotSchema = Schema.Struct({
   ...DesktopPreviewStatusSchema.fields,
   /** The page as an aria tree: roles, names, text and a ref on everything. */
   page: Schema.String,
+  truncated: Schema.optionalKey(Schema.Boolean),
 });
 export type DesktopPreviewSnapshot = typeof DesktopPreviewSnapshotSchema.Type;
 
@@ -1679,7 +1812,16 @@ export interface DesktopBridge {
   previewDetach?: (input: DesktopPreviewTarget) => Promise<void>;
   previewStatus?: (input: DesktopPreviewTarget) => Promise<DesktopPreviewStatus>;
   previewEvaluate?: (input: DesktopPreviewEvaluateInput) => Promise<unknown>;
-  previewSnapshot?: (input: DesktopPreviewTarget) => Promise<DesktopPreviewSnapshot>;
+  previewSnapshot?: (input: DesktopPreviewSnapshotInput) => Promise<DesktopPreviewSnapshot>;
+  previewHistoryInfo?: (input: DesktopPreviewTarget) => Promise<DesktopPreviewHistoryInfo>;
+  previewHistoryNavigate?: (input: DesktopPreviewHistoryNavigateInput) => Promise<void>;
+  previewSelect?: (input: DesktopPreviewSelectInput) => Promise<void>;
+  previewUpload?: (input: DesktopPreviewUploadInput) => Promise<void>;
+  previewDiagnostics?: (input: DesktopPreviewTarget) => Promise<DesktopPreviewDiagnostics>;
+  previewDiagnosticsControl?: (input: DesktopPreviewDiagnosticsControlInput) => Promise<void>;
+  previewNetworkBody?: (
+    input: DesktopPreviewNetworkBodyInput,
+  ) => Promise<DesktopPreviewNetworkBodyResult>;
   /** Resolve with the point the input landed on, so the UI can show it. */
   previewClick?: (input: DesktopPreviewClickInput) => Promise<DesktopPreviewPoint>;
   previewMove?: (input: DesktopPreviewMoveInput) => Promise<DesktopPreviewPoint>;
@@ -2104,8 +2246,10 @@ export interface EnvironmentApi {
     ) => () => void;
     write: (input: PreviewTunnelWrite) => Promise<void>;
     credit: (input: PreviewTunnelCredit) => Promise<void>;
-    /** Web servers listening on the environment's machine. */
-    localServers: () => Promise<readonly PreviewLocalServer[]>;
+    /** Web servers listening on the environment's machine, optionally ranked for one thread. */
+    localServers: (input?: {
+      readonly threadId?: ThreadId;
+    }) => Promise<readonly PreviewLocalServer[]>;
   };
   terminal: {
     open: (input: typeof TerminalOpenInput.Encoded) => Promise<TerminalSessionSnapshot>;

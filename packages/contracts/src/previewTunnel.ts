@@ -105,6 +105,9 @@ export class PreviewTunnelError extends Schema.TaggedError<PreviewTunnelError>()
   }
 }
 
+export const PreviewLocalServerMatchSchema = Schema.Literals(["thread", "worktree", "other"]);
+export type PreviewLocalServerMatch = typeof PreviewLocalServerMatchSchema.Type;
+
 /** A server listening on the environment's machine, offered as a destination. */
 export const PreviewLocalServerSchema = Schema.Struct({
   port: Schema.Number,
@@ -112,5 +115,11 @@ export const PreviewLocalServerSchema = Schema.Struct({
   pid: Schema.Number,
   /** The served page's title, which identifies a server better than "node". */
   title: Schema.NullOr(Schema.String),
+  /** Working directory of the listening process, when readable. */
+  cwd: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  /** Git branch of the matched thread or project worktree, when known. */
+  branch: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  /** How this server relates to the requesting thread's worktree. */
+  match: Schema.optionalKey(PreviewLocalServerMatchSchema),
 });
 export type PreviewLocalServer = typeof PreviewLocalServerSchema.Type;

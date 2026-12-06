@@ -229,9 +229,21 @@ export function PickedElementContextChip({
         align="start"
       >
         <p className="truncate text-xs font-medium text-foreground">{descriptor}</p>
-        <p className="mb-1.5 truncate font-mono text-[10px] text-muted-foreground/70">
+        <p className="mb-1 truncate font-mono text-[10px] text-muted-foreground">
           {context.selector}
         </p>
+        {context.framework === undefined && context.testId === undefined ? null : (
+          <p className="mb-1.5 truncate font-mono text-[10px] text-muted-foreground">
+            {[
+              context.framework === undefined
+                ? null
+                : `${context.framework.component}${context.framework.source ? ` · ${context.framework.source}` : ""}`,
+              context.testId === undefined ? null : `testid=${context.testId}`,
+            ]
+              .filter((part): part is string => part !== null)
+              .join(" · ")}
+          </p>
+        )}
         {context.styleChanges.length === 0 ? null : (
           <ul
             className="mb-1.5 flex flex-col gap-0.5"

@@ -182,6 +182,17 @@ contextBridge.exposeInMainWorld("desktopBridge", {
   previewStatus: (input) => ipcRenderer.invoke(IpcChannels.PREVIEW_STATUS_CHANNEL, input),
   previewEvaluate: (input) => ipcRenderer.invoke(IpcChannels.PREVIEW_EVALUATE_CHANNEL, input),
   previewSnapshot: (input) => ipcRenderer.invoke(IpcChannels.PREVIEW_SNAPSHOT_CHANNEL, input),
+  previewHistoryInfo: (input) =>
+    ipcRenderer.invoke(IpcChannels.PREVIEW_HISTORY_INFO_CHANNEL, input),
+  previewHistoryNavigate: (input) =>
+    ipcRenderer.invoke(IpcChannels.PREVIEW_HISTORY_NAVIGATE_CHANNEL, input),
+  previewSelect: (input) => ipcRenderer.invoke(IpcChannels.PREVIEW_SELECT_CHANNEL, input),
+  previewUpload: (input) => ipcRenderer.invoke(IpcChannels.PREVIEW_UPLOAD_CHANNEL, input),
+  previewDiagnostics: (input) => ipcRenderer.invoke(IpcChannels.PREVIEW_DIAGNOSTICS_CHANNEL, input),
+  previewDiagnosticsControl: (input) =>
+    ipcRenderer.invoke(IpcChannels.PREVIEW_DIAGNOSTICS_CONTROL_CHANNEL, input),
+  previewNetworkBody: (input) =>
+    ipcRenderer.invoke(IpcChannels.PREVIEW_NETWORK_BODY_CHANNEL, input),
   previewClick: (input) => ipcRenderer.invoke(IpcChannels.PREVIEW_CLICK_CHANNEL, input),
   previewMove: (input) => ipcRenderer.invoke(IpcChannels.PREVIEW_MOVE_CHANNEL, input),
   previewDrag: (input) => ipcRenderer.invoke(IpcChannels.PREVIEW_DRAG_CHANNEL, input),

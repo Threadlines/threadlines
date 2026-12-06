@@ -282,6 +282,116 @@ export function buildPickOverlayScript(
   // One box per highlighted element, kept in a pool: element mode uses one,
   // a region uses as many as it caught, and reusing them keeps the drag from
   // churning nodes on every frame.
+  const docOffset = (doc) => {
+    let dx = 0;
+    let dy = 0;
+    let win = doc && doc.defaultView;
+    let guard = 0;
+    while (win && win !== window && guard < 12) {
+      guard += 1;
+      let frameEl = null;
+      try {
+        frameEl = win.frameElement;
+      } catch {
+        break;
+      }
+      if (!frameEl) break;
+      const frameRect = frameEl.getBoundingClientRect();
+      dx += frameRect.left;
+      dy += frameRect.top;
+      win = frameEl.ownerDocument && frameEl.ownerDocument.defaultView;
+    }
+    return { dx, dy };
+  };
+
+  const topViewportRect = (element) => {
+    const raw = element.getBoundingClientRect();
+    const { dx, dy } = docOffset(element.ownerDocument);
+    return {
+      left: raw.left + dx,
+      top: raw.top + dy,
+      right: raw.right + dx,
+      bottom: raw.bottom + dy,
+      width: raw.width,
+      height: raw.height,
+    };
+  };
+
+  const eventTopPoint = (event) => {
+    const doc =
+      event.target && event.target.ownerDocument
+        ? event.target.ownerDocument
+        : event.view && event.view.document
+          ? event.view.document
+          : document;
+    const { dx, dy } = docOffset(doc);
+    return { x: event.clientX + dx, y: event.clientY + dy, doc };
+  };
+
+  const deepElementFromPoint = (startDoc, localX, localY) => {
+    let currentDoc = startDoc || document;
+    let x = localX;
+    let y = localY;
+    let node = null;
+    for (let depth = 0; depth < 12; depth += 1) {
+      if (!currentDoc || typeof currentDoc.elementFromPoint !== "function") break;
+      const hit = currentDoc.elementFromPoint(x, y);
+      if (!hit || hit === host) return depth === 0 ? null : node;
+      node = hit;
+      // Pierce open shadow roots iteratively.
+      let shadowGuard = 0;
+      while (node && node.shadowRoot && shadowGuard < 12) {
+        shadowGuard += 1;
+        const inner = node.shadowRoot.elementFromPoint
+          ? node.shadowRoot.elementFromPoint(x, y)
+          : null;
+        if (!inner || inner === node) break;
+        node = inner;
+      }
+      // Pierce reachable same-origin iframes; cross-origin frames stay on the iframe element.
+      if (node && (node.localName === "iframe" || node.localName === "frame")) {
+        let childDoc = null;
+        try {
+          childDoc = node.contentDocument;
+        } catch {
+          childDoc = null;
+        }
+        if (childDoc && childDoc !== currentDoc) {
+          const rect = node.getBoundingClientRect();
+          x -= rect.left;
+          y -= rect.top;
+          currentDoc = childDoc;
+          continue;
+        }
+      }
+      break;
+    }
+    return node;
+  };
+
+  const deepContains = (ancestor, node) => {
+    let cur = node;
+    for (let guard = 0; cur && guard < 32; guard += 1) {
+      if (cur === ancestor) return true;
+      if (cur.parentNode) {
+        cur = cur.parentNode;
+        continue;
+      }
+      if (cur.host) {
+        cur = cur.host;
+        continue;
+      }
+      let frameEl = null;
+      try {
+        frameEl = cur.defaultView ? cur.defaultView.frameElement : null;
+      } catch {
+        frameEl = null;
+      }
+      cur = frameEl;
+    }
+    return false;
+  };
+
   const boxes = [];
   const paintBoxes = (elements) => {
     while (boxes.length < elements.length) {
@@ -296,7 +406,7 @@ export function buildPickOverlayScript(
         box.hidden = true;
         return;
       }
-      const rect = element.getBoundingClientRect();
+      const rect = topViewportRect(element);
       box.hidden = false;
       box.style.left = rect.left + "px";
       box.style.top = rect.top + "px";
@@ -322,7 +432,7 @@ export function buildPickOverlayScript(
 
   const paint = (element) => {
     paintBoxes([element]);
-    const rect = element.getBoundingClientRect();
+    const rect = topViewportRect(element);
     tag.hidden = false;
     tagName.textContent = describe(element);
     tagDim.hidden = false;
@@ -339,7 +449,8 @@ export function buildPickOverlayScript(
   let current = null;
 
   const onMove = (event) => {
-    const element = document.elementFromPoint(event.clientX, event.clientY);
+    const doc = event.view && event.view.document ? event.view.document : document;
+    const element = deepElementFromPoint(doc, event.clientX, event.clientY);
     if (!element || element === host) {
       hide();
       return;
@@ -365,16 +476,17 @@ export function buildPickOverlayScript(
       hideCandidate();
       return;
     }
-    const element = document.elementFromPoint(event.clientX, event.clientY);
+    const doc = event.view && event.view.document ? event.view.document : document;
+    const element = deepElementFromPoint(doc, event.clientX, event.clientY);
     if (
       !element ||
       element === host ||
-      chosen.some((candidate) => candidate === element || candidate.contains(element))
+      chosen.some((candidate) => candidate === element || deepContains(candidate, element))
     ) {
       hideCandidate();
       return;
     }
-    const rect = element.getBoundingClientRect();
+    const rect = topViewportRect(element);
     candidateBox.hidden = false;
     candidateBox.style.left = rect.left + "px";
     candidateBox.style.top = rect.top + "px";
@@ -434,7 +546,7 @@ export function buildPickOverlayScript(
 
   /** The box the note field hangs off: the element, or the whole selection. */
   const anchorRect = () => {
-    const rects = chosen.map((element) => element.getBoundingClientRect());
+    const rects = chosen.map((element) => topViewportRect(element));
     return {
       left: Math.min(...rects.map((rect) => rect.left)),
       right: Math.max(...rects.map((rect) => rect.right)),
@@ -693,7 +805,8 @@ export function buildPickOverlayScript(
         }
       };
 
-      const computed = getComputedStyle(target);
+      const targetView = (target.ownerDocument && target.ownerDocument.defaultView) || window;
+      const computed = targetView.getComputedStyle(target);
       const originals = {};
       const recordTweak = (property, from, to) => {
         if (from === to) {
@@ -832,7 +945,7 @@ export function buildPickOverlayScript(
       hide();
       hideCandidate();
       if (!REGION_MODE) {
-        document.addEventListener("mousemove", onMove, true);
+        setHoverListening(true);
       }
     };
     discardNote = discard;
@@ -891,7 +1004,8 @@ export function buildPickOverlayScript(
       settlingDrag = false;
       return;
     }
-    const element = document.elementFromPoint(event.clientX, event.clientY);
+    const doc = event.view && event.view.document ? event.view.document : document;
+    const element = deepElementFromPoint(doc, event.clientX, event.clientY);
     if (!element || element === host) {
       return;
     }
@@ -901,7 +1015,7 @@ export function buildPickOverlayScript(
       // inside something already chosen takes that thing back out. Emptying
       // the selection this way is the same as backing out of the note.
       const existing = chosen.findIndex(
-        (candidate) => candidate === element || candidate.contains(element),
+        (candidate) => candidate === element || deepContains(candidate, element),
       );
       if (existing >= 0) {
         chosen = chosen.filter((candidate, index) => index !== existing);
@@ -923,7 +1037,7 @@ export function buildPickOverlayScript(
     chosen = [element];
     paint(element);
     // Stop following the pointer: the highlight now belongs to the choice.
-    document.removeEventListener("mousemove", onMove, true);
+    setHoverListening(false);
     showNoteInput();
   };
 
@@ -962,9 +1076,17 @@ export function buildPickOverlayScript(
     ) {
       return rect;
     }
-    const range = document.createRange();
+    const ownerDoc = element.ownerDocument || document;
+    const range = ownerDoc.createRange();
     range.selectNodeContents(element);
-    const ink = range.getBoundingClientRect();
+    const rawInk = range.getBoundingClientRect();
+    const { dx, dy } = docOffset(ownerDoc);
+    const ink = {
+      left: rawInk.left + dx,
+      top: rawInk.top + dy,
+      right: rawInk.right + dx,
+      bottom: rawInk.bottom + dy,
+    };
     const left = Math.max(rect.left, ink.left);
     const top = Math.max(rect.top, ink.top);
     const right = Math.min(rect.right, ink.right);
@@ -979,33 +1101,50 @@ export function buildPickOverlayScript(
 
   const collectCandidates = () => {
     const found = [];
-    if (!document.body) return found;
-    for (const element of document.body.querySelectorAll("*")) {
-      if (host.contains(element) || element === host) continue;
-      const tagName = element.tagName;
-      if (tagName === "SCRIPT" || tagName === "STYLE" || tagName === "BR" ||
-          tagName === "NOSCRIPT" || tagName === "TEMPLATE") {
-        continue;
+    const visitRoot = (container, depth) => {
+      if (!container || depth > 6) return;
+      for (const element of container.querySelectorAll("*")) {
+        if (element === host || deepContains(host, element)) continue;
+        const tagName = element.tagName;
+        if (
+          tagName === "SCRIPT" ||
+          tagName === "STYLE" ||
+          tagName === "BR" ||
+          tagName === "NOSCRIPT" ||
+          tagName === "TEMPLATE"
+        ) {
+          continue;
+        }
+        const rect = topViewportRect(element);
+        const area = rect.width * rect.height;
+        if (area >= MIN_AREA && !(rect.bottom < 0 || rect.top > innerHeight || rect.right < 0 || rect.left > innerWidth)) {
+          const view = (element.ownerDocument && element.ownerDocument.defaultView) || window;
+          const style = view.getComputedStyle(element);
+          if (style.visibility !== "hidden" && style.display !== "none" && style.opacity !== "0") {
+            const matched = candidateRect(element, rect, style);
+            if ((matched.right - matched.left) * (matched.bottom - matched.top) >= MIN_AREA) {
+              found.push({ element, rect: matched });
+            }
+          }
+        }
+        if (element.shadowRoot) {
+          visitRoot(element.shadowRoot, depth + 1);
+        }
+        if (tagName === "IFRAME" || tagName === "FRAME") {
+          let childDoc = null;
+          try {
+            childDoc = element.contentDocument;
+          } catch {
+            childDoc = null;
+          }
+          if (childDoc && childDoc.body) {
+            visitRoot(childDoc.body, depth + 1);
+          }
+        }
       }
-      const rect = element.getBoundingClientRect();
-      const area = rect.width * rect.height;
-      if (area < MIN_AREA) continue;
-      // Off-screen boxes cannot be inside a rectangle drawn on screen, and
-      // skipping them here keeps the per-frame work to what is visible.
-      if (rect.bottom < 0 || rect.top > innerHeight || rect.right < 0 || rect.left > innerWidth) {
-        continue;
-      }
-      const style = getComputedStyle(element);
-      if (style.visibility === "hidden" || style.display === "none" || style.opacity === "0") {
-        continue;
-      }
-      const matched = candidateRect(element, rect, style);
-      // The sliver rule again, now on what is actually visible: an element
-      // whose ink is a hairline is not something to talk about either.
-      if ((matched.right - matched.left) * (matched.bottom - matched.top) < MIN_AREA) {
-        continue;
-      }
-      found.push({ element, rect: matched });
+    };
+    if (document.body) {
+      visitRoot(document.body, 0);
     }
     return found;
   };
@@ -1020,7 +1159,7 @@ export function buildPickOverlayScript(
     // the card and each of its forty descendants, which is what the agent
     // would otherwise be handed.
     return covered
-      .filter((element) => !covered.some((other) => other !== element && other.contains(element)))
+      .filter((element) => !covered.some((other) => other !== element && deepContains(other, element)))
       .slice(0, MAX_ELEMENTS);
   };
 
@@ -1050,7 +1189,8 @@ export function buildPickOverlayScript(
     if (event.composedPath().includes(host)) return;
     swallow(event);
     if (chosen.length > 0) return;
-    origin = { x: event.clientX, y: event.clientY };
+    const pt = eventTopPoint(event);
+    origin = { x: pt.x, y: pt.y };
     candidates = collectCandidates();
   };
 
@@ -1058,11 +1198,12 @@ export function buildPickOverlayScript(
     if (event.composedPath().includes(host)) return;
     swallow(event);
     if (origin === null) return;
+    const pt = eventTopPoint(event);
     bandRect = {
-      left: Math.min(origin.x, event.clientX),
-      right: Math.max(origin.x, event.clientX),
-      top: Math.min(origin.y, event.clientY),
-      bottom: Math.max(origin.y, event.clientY),
+      left: Math.min(origin.x, pt.x),
+      right: Math.max(origin.x, pt.x),
+      top: Math.min(origin.y, pt.y),
+      bottom: Math.max(origin.y, pt.y),
     };
     // One paint per frame: mousemove fires far faster than the screen updates
     // and each paint re-tests every candidate.
@@ -1123,38 +1264,117 @@ export function buildPickOverlayScript(
     }
   };
 
+  const attachedDocs = [];
+  const childCursorStyles = [];
+  let hoverListening = !REGION_MODE;
+
+  const setHoverListening = (enabled) => {
+    if (hoverListening === enabled) return;
+    hoverListening = enabled;
+    for (const doc of attachedDocs) {
+      try {
+        if (enabled) {
+          doc.addEventListener("mousemove", onMove, true);
+        } else {
+          doc.removeEventListener("mousemove", onMove, true);
+        }
+      } catch {
+        // Detached child document.
+      }
+    }
+  };
+
+  const attachDocument = (doc, depth) => {
+    if (!doc || depth > 6 || attachedDocs.includes(doc)) return;
+    attachedDocs.push(doc);
+    if (doc !== document && doc.documentElement) {
+      try {
+        const childStyle = doc.createElement("style");
+        childStyle.id = OVERLAY_ID + "-cursor";
+        childStyle.textContent = cursorStyle.textContent;
+        doc.documentElement.appendChild(childStyle);
+        childCursorStyles.push(childStyle);
+      } catch {
+        // Ignore CSP or read-only child document failures.
+      }
+    }
+    doc.addEventListener("mousemove", onCandidateMove, true);
+    if (REGION_MODE) {
+      doc.addEventListener("mousedown", onRegionDown, true);
+      doc.addEventListener("mousemove", onRegionMove, true);
+      doc.addEventListener("mouseup", onRegionUp, true);
+    } else if (hoverListening) {
+      doc.addEventListener("mousemove", onMove, true);
+    }
+    doc.addEventListener("click", onClick, true);
+    doc.addEventListener("keydown", onKeyDown, true);
+    const view = doc.defaultView;
+    if (view) {
+      view.addEventListener("scroll", onScroll, true);
+      if (view === window) {
+        view.addEventListener("resize", onScroll, true);
+      }
+    }
+    const scanFrames = (container) => {
+      if (!container) return;
+      for (const node of container.querySelectorAll("*")) {
+        if (node === host) continue;
+        if (node.localName === "iframe" || node.localName === "frame") {
+          try {
+            if (node.contentDocument) {
+              attachDocument(node.contentDocument, depth + 1);
+            }
+          } catch {
+            // Cross-origin frame.
+          }
+        }
+        if (node.shadowRoot) {
+          scanFrames(node.shadowRoot);
+        }
+      }
+    };
+    scanFrames(doc);
+  };
+
   function dispose() {
     if (onPageHide !== null) {
       window.removeEventListener("pagehide", onPageHide);
       onPageHide = null;
     }
     cursorStyle.remove();
-    document.removeEventListener("mousemove", onMove, true);
-    document.removeEventListener("mousemove", onCandidateMove, true);
-    document.removeEventListener("mousedown", onRegionDown, true);
-    document.removeEventListener("mousemove", onRegionMove, true);
-    document.removeEventListener("mouseup", onRegionUp, true);
-    document.removeEventListener("click", onClick, true);
-    document.removeEventListener("keydown", onKeyDown, true);
-    window.removeEventListener("scroll", onScroll, true);
-    window.removeEventListener("resize", onScroll, true);
+    for (const style of childCursorStyles) {
+      try {
+        style.remove();
+      } catch {
+        // Detached child document.
+      }
+    }
+    childCursorStyles.length = 0;
+    for (const doc of attachedDocs) {
+      try {
+        doc.removeEventListener("mousemove", onMove, true);
+        doc.removeEventListener("mousemove", onCandidateMove, true);
+        doc.removeEventListener("mousedown", onRegionDown, true);
+        doc.removeEventListener("mousemove", onRegionMove, true);
+        doc.removeEventListener("mouseup", onRegionUp, true);
+        doc.removeEventListener("click", onClick, true);
+        doc.removeEventListener("keydown", onKeyDown, true);
+        const view = doc.defaultView;
+        if (view) {
+          view.removeEventListener("scroll", onScroll, true);
+          view.removeEventListener("resize", onScroll, true);
+        }
+      } catch {
+        // Detached child document.
+      }
+    }
+    attachedDocs.length = 0;
     host.remove();
   }
   host.__threadlinesDispose = dispose;
 
   // Ahead of the region handlers, which swallow every move they see.
-  document.addEventListener("mousemove", onCandidateMove, true);
-  if (REGION_MODE) {
-    document.addEventListener("mousedown", onRegionDown, true);
-    document.addEventListener("mousemove", onRegionMove, true);
-    document.addEventListener("mouseup", onRegionUp, true);
-  } else {
-    document.addEventListener("mousemove", onMove, true);
-  }
-  document.addEventListener("click", onClick, true);
-  document.addEventListener("keydown", onKeyDown, true);
-  window.addEventListener("scroll", onScroll, true);
-  window.addEventListener("resize", onScroll, true);
+  attachDocument(document, 0);
 })();
 `;
 }

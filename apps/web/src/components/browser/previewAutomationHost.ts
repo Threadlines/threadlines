@@ -59,23 +59,79 @@ export const PREVIEW_AUTOMATION_HOST_OPERATIONS = [
 
 /**
  * Operations advertised to one environment's broker. Newer operations (such as
- * `dialog`) are included only when both the server capability and the desktop
- * bridge support them, so connecting to an older server never fails schema
- * validation during host registration.
+ * `dialog` and the extended automation set) are included only when both the
+ * server capability and the desktop bridge support them, so connecting to an
+ * older server never fails schema validation during host registration.
  */
 export function supportedPreviewAutomationOperations(input: {
   readonly browserDialogs?: boolean | undefined;
-  readonly bridge?: Pick<DesktopBridge, "previewSetDialogResponse"> | undefined;
+  readonly browserExtendedAutomation?: boolean | undefined;
+  /** True only when the browser runs on the same computer as the server/workspace. */
+  readonly machineLocal?: boolean | undefined;
+  readonly bridge?:
+    | Partial<
+        Pick<
+          DesktopBridge,
+          | "previewSetDialogResponse"
+          | "previewHistoryInfo"
+          | "previewHistoryNavigate"
+          | "previewSelect"
+          | "previewUpload"
+          | "previewDiagnostics"
+        >
+      >
+    | undefined;
 }): ReadonlyArray<PreviewAutomationOperation> {
-  return input.browserDialogs === true && input.bridge?.previewSetDialogResponse !== undefined
-    ? [...PREVIEW_AUTOMATION_HOST_OPERATIONS, "dialog"]
-    : PREVIEW_AUTOMATION_HOST_OPERATIONS;
+  const operations: PreviewAutomationOperation[] = [...PREVIEW_AUTOMATION_HOST_OPERATIONS];
+  if (input.browserDialogs === true && input.bridge?.previewSetDialogResponse !== undefined) {
+    operations.push("dialog");
+  }
+  if (input.browserExtendedAutomation === true) {
+    if (
+      input.bridge?.previewHistoryInfo !== undefined &&
+      input.bridge?.previewHistoryNavigate !== undefined
+    ) {
+      operations.push("history");
+    }
+    if (input.bridge?.previewSelect !== undefined) {
+      operations.push("select");
+    }
+    if (input.machineLocal === true && input.bridge?.previewUpload !== undefined) {
+      operations.push("upload");
+    }
+    if (input.bridge?.previewDiagnostics !== undefined) {
+      operations.push("console");
+      operations.push("network");
+    }
+  }
+  return operations;
 }
 
 /** Protocol features this build understands; see the contract for each. */
 export const PREVIEW_AUTOMATION_HOST_FEATURES = [
   "cancel",
 ] as const satisfies ReadonlyArray<PreviewAutomationHostFeature>;
+
+export function supportedPreviewAutomationFeatures(input: {
+  readonly loopbackTunnel?: boolean | undefined;
+  readonly browserExtendedAutomation?: boolean | undefined;
+  readonly bridge?:
+    | Partial<Pick<DesktopBridge, "previewHistoryInfo" | "previewDiagnostics">>
+    | undefined;
+}): ReadonlyArray<PreviewAutomationHostFeature> {
+  const features: PreviewAutomationHostFeature[] = [...PREVIEW_AUTOMATION_HOST_FEATURES];
+  if (input.loopbackTunnel === true) {
+    features.push("loopbackTunnel");
+  }
+  if (
+    input.browserExtendedAutomation === true &&
+    input.bridge?.previewHistoryInfo !== undefined &&
+    input.bridge?.previewDiagnostics !== undefined
+  ) {
+    features.push("extendedAutomation");
+  }
+  return features;
+}
 
 /**
  * The server stopped waiting for this request. Thrown inside the handler to
@@ -134,6 +190,12 @@ export interface PreviewAutomationHostTarget {
    * Everything else is a CDP command and goes over the bridge.
    */
   readonly navigate: (url: string, signal?: AbortSignal) => Promise<void>;
+  /**
+   * Checks project site access for a URL (prompting the user if needed) without
+   * loading it yet. Used by history back/forward so an agent cannot bypass site
+   * approvals via browser history.
+   */
+  readonly authorizeUrl?: ((url: string, signal?: AbortSignal) => Promise<void>) | undefined;
   /** How big the page is right now, in its own CSS pixels: the size it was
    *  given, or the panel's when it fills it. The panel is the only one that
    *  knows: the main process cannot see the element and this module should not
@@ -145,7 +207,11 @@ export interface PreviewAutomationHostTarget {
    * toolbar shows the size. The guest is told separately, by this module, so
    * the answer read straight afterwards does not race a render.
    */
-  readonly setViewport: (viewport: { width: number | null; height: number | null }) => void;
+  readonly setViewport: (viewport: {
+    width: number | null;
+    height: number | null;
+    mobile?: boolean | undefined;
+  }) => void;
   /** Where the agent just acted, so the panel can show it happening. */
   readonly onAgentPoint: (point: {
     x: number;
@@ -236,10 +302,13 @@ const ACTIVITY_VERBS: Record<PreviewAutomationOperation, string> = {
   selectTab: "switched to",
   snapshot: "read the page",
   navigate: "went to",
+  history: "navigated",
   click: "clicked",
   move: "moved to",
   drag: "dragged",
   type: "typed into",
+  select: "selected",
+  upload: "attached files to",
   press: "pressed",
   scroll: "scrolled",
   evaluate: "ran script on",
@@ -248,14 +317,19 @@ const ACTIVITY_VERBS: Record<PreviewAutomationOperation, string> = {
   resize: "resized",
   setAppearance: "restyled",
   dialog: "set dialog response on",
+  console: "read console on",
+  network: "checked network on",
 };
 
 const CONTROLLED_OPERATIONS: ReadonlySet<PreviewAutomationOperation> = new Set([
   "navigate",
+  "history",
   "click",
   "move",
   "drag",
   "type",
+  "select",
+  "upload",
   "press",
   "scroll",
   "evaluate",
@@ -270,6 +344,26 @@ function describeSubject(operation: PreviewAutomationOperation, input: unknown):
   const value = (input ?? {}) as Record<string, unknown>;
   if (operation === "navigate") {
     return typeof value.url === "string" ? value.url : null;
+  }
+  if (operation === "history") {
+    return typeof value.action === "string" ? value.action : null;
+  }
+  if (operation === "snapshot") {
+    if (typeof value.selector === "string") return value.selector;
+    if (typeof value.ref === "string") return value.ref;
+    return null;
+  }
+  if (operation === "screenshot") {
+    if (value.fullPage === true) return "full page";
+    return nameTarget(value.target);
+  }
+  if (operation === "console") {
+    return typeof value.level === "string" && value.level !== "all" ? value.level : null;
+  }
+  if (operation === "network") {
+    if (typeof value.filter === "string" && value.filter.trim() !== "") return value.filter;
+    if (typeof value.requestId === "string") return value.requestId;
+    return null;
   }
   if (operation === "press") {
     return typeof value.key === "string" ? value.key : null;
@@ -345,7 +439,10 @@ export function createPreviewAutomationHandler(
   resolveTarget: (request: PreviewAutomationRequest) => PreviewAutomationHostTarget,
   /** Makes a page exist before the target is read; see `prepare` on the hook. */
   prepare?: (request: PreviewAutomationRequest) => Promise<void>,
-  options?: { readonly reportDialogs?: boolean | undefined },
+  options?: {
+    readonly reportDialogs?: boolean | undefined;
+    readonly allowUpload?: boolean | undefined;
+  },
 ): (
   request: PreviewAutomationRequest,
   signal?: AbortSignal,
@@ -468,6 +565,7 @@ export function createPreviewAutomationHandler(
           signal,
           before?.controlEpoch,
           captureDialogs,
+          options?.allowUpload !== false,
         )
           .then(
             (value) => ({ ok: true as const, value }),
@@ -515,6 +613,7 @@ export function createPreviewAutomationHandler(
           options?.reportDialogs !== false && dialogGuestId >= 0
             ? takeUnreadDialogs(dialogGuestId, dialogEvents)
             : undefined;
+        let finalValue: unknown = outcome.value;
         if (
           unreadDialogs !== undefined &&
           request.operation !== "screenshot" &&
@@ -523,9 +622,23 @@ export function createPreviewAutomationHandler(
           typeof outcome.value === "object" &&
           outcome.value !== null
         ) {
-          return { ...(outcome.value as Record<string, unknown>), dialogs: unreadDialogs };
+          finalValue = { ...(outcome.value as Record<string, unknown>), dialogs: unreadDialogs };
         }
-        return outcome.value;
+        // Budget snapshot payloads AFTER unread dialogs are attached so the final
+        // serialized JSON envelope stays under the 512 KB broker limit and never
+        // drops unread dialogs on rejection.
+        if (
+          request.operation === "snapshot" &&
+          typeof finalValue === "object" &&
+          finalValue !== null &&
+          typeof (finalValue as { page?: unknown }).page === "string"
+        ) {
+          return boundSnapshotPayload(
+            finalValue as { page: string; truncated?: boolean },
+            SNAPSHOT_RESULT_BUDGET_BYTES,
+          );
+        }
+        return finalValue;
       });
       // The key is omitted rather than set to undefined: an operation with
       // nothing to report should send nothing, not a hole.
@@ -561,6 +674,7 @@ async function dispatch(
     guestId: number,
     events: ReadonlyArray<DesktopPreviewDialogEvent> | undefined,
   ) => void,
+  allowUpload: boolean,
 ): Promise<unknown> {
   const input = (request.input ?? {}) as Record<string, never>;
   const sinceEpoch = controlEpoch === undefined ? {} : { controlEpoch };
@@ -621,16 +735,36 @@ async function dispatch(
     case "status":
       return toStatus(target.tabId ?? "", await readStatus(), target.viewport());
     case "snapshot": {
-      const snapshot = await call(bridge.previewSnapshot, {});
+      const snapshotInput = input as {
+        selector?: unknown;
+        ref?: unknown;
+        maxChars?: unknown;
+      };
+      const snapshot = await call(bridge.previewSnapshot, {
+        ...(typeof snapshotInput.selector === "string" ? { selector: snapshotInput.selector } : {}),
+        ...(typeof snapshotInput.ref === "string" ? { ref: snapshotInput.ref } : {}),
+        ...(typeof snapshotInput.maxChars === "number" && Number.isFinite(snapshotInput.maxChars)
+          ? { maxChars: snapshotInput.maxChars }
+          : {}),
+      });
       if (webContentsId !== null) captureDialogs(webContentsId, snapshot.dialogs);
       return {
         ...toStatus(target.tabId ?? "", snapshot, target.viewport()),
         page: snapshot.page,
-        console: snapshot.console.map((entry) => ({ level: entry.level, text: entry.text })),
-        networkFailures: snapshot.networkFailures.map((failure) => ({
-          url: failure.url,
-          detail: failure.errorText ?? `HTTP ${failure.status ?? "error"}`,
+        ...(snapshot.truncated === true ? { truncated: true } : {}),
+        console: snapshot.console.slice(-MAX_SNAPSHOT_CONSOLE_ENTRIES).map((entry) => ({
+          level: entry.level,
+          text: trimText(entry.text, MAX_SNAPSHOT_ENTRY_CHARS),
         })),
+        networkFailures: snapshot.networkFailures
+          .slice(-MAX_SNAPSHOT_NETWORK_FAILURES)
+          .map((failure) => ({
+            url: trimText(failure.url, MAX_SNAPSHOT_URL_CHARS),
+            detail: trimText(
+              failure.errorText ?? `HTTP ${failure.status ?? "error"}`,
+              MAX_SNAPSHOT_URL_CHARS,
+            ),
+          })),
       };
     }
     case "navigate": {
@@ -639,6 +773,68 @@ async function dispatch(
       }
       try {
         await target.navigate(String((input as { url?: unknown }).url ?? ""), signal);
+      } finally {
+        if (webContentsId !== null) {
+          await bridge
+            .previewSetNavigationScope?.({ webContentsId, active: false })
+            .catch(() => {});
+        }
+      }
+      return toStatus(target.tabId ?? "", await readStatus(), target.viewport());
+    }
+    case "history": {
+      const historyInput = input as { action?: unknown; ignoreCache?: unknown };
+      const action = historyInput.action;
+      if (action !== "back" && action !== "forward" && action !== "reload") {
+        throw new Error(`Unsupported history action: ${String(action)}.`);
+      }
+      let expectedUrl: string | undefined;
+      if (action === "back" || action === "forward") {
+        const readDestination = async () => {
+          const info = await call(bridge.previewHistoryInfo, {});
+          const url = action === "back" ? info.backUrl : info.forwardUrl;
+          if (url === null) {
+            throw new Error(
+              action === "back"
+                ? "There is no previous page in this tab's history."
+                : "There is no next page in this tab's history.",
+            );
+          }
+          return url;
+        };
+        expectedUrl = await readDestination();
+        if (target.authorizeUrl !== undefined) {
+          let approvedUrl = expectedUrl;
+          let matched = false;
+          for (let attempt = 0; attempt < 2; attempt += 1) {
+            await target.authorizeUrl(approvedUrl, signal);
+            throwIfCancelled(signal);
+            const refreshed = await readDestination();
+            if (refreshed === approvedUrl) {
+              expectedUrl = refreshed;
+              matched = true;
+              break;
+            }
+            approvedUrl = refreshed;
+          }
+          if (!matched) {
+            throw new Error(
+              "The tab's history changed while waiting for site approval. Check browser_status and try again.",
+            );
+          }
+        }
+      }
+      if (webContentsId !== null) {
+        await bridge.previewSetNavigationScope?.({ webContentsId, active: true }).catch(() => {});
+      }
+      try {
+        await call(bridge.previewHistoryNavigate, {
+          action,
+          ...(expectedUrl === undefined ? {} : { expectedUrl }),
+          ...(action === "reload" && typeof historyInput.ignoreCache === "boolean"
+            ? { ignoreCache: historyInput.ignoreCache }
+            : {}),
+        });
       } finally {
         if (webContentsId !== null) {
           await bridge
@@ -735,6 +931,17 @@ async function dispatch(
         withKeyboard(() => call(bridge.previewPress, { ...input, ...sinceEpoch })),
       );
       return actionStatus();
+    case "select":
+      await withAgentInputTurn(() => call(bridge.previewSelect, { ...input, ...sinceEpoch }));
+      return actionStatus();
+    case "upload":
+      if (!allowUpload) {
+        throw new Error(
+          "File uploads are only allowed when the browser runs on the same computer as the workspace.",
+        );
+      }
+      await withAgentInputTurn(() => call(bridge.previewUpload, { ...input, ...sinceEpoch }));
+      return actionStatus();
     case "scroll":
       await call(bridge.previewScroll, input);
       return toStatus(target.tabId ?? "", await readStatus(), target.viewport());
@@ -746,10 +953,13 @@ async function dispatch(
       // perfectly good answer and used to fail validation *after* running.
       return { result: await call(bridge.previewEvaluate, input) };
     case "screenshot": {
+      const shotInput = input as { fullPage?: unknown; target?: unknown };
       // Sized for the model: the page's own CSS pixels, small enough to carry.
       const shot = await call(bridge.previewScreenshot, {
         forAgent: true,
         ...(target.screenshotsMayBeJpeg === true ? { jpeg: true } : {}),
+        ...(shotInput.fullPage === true ? { fullPage: true } : {}),
+        ...(shotInput.target === undefined ? {} : { target: shotInput.target }),
       });
       // Base64 without the data-url header: the tool hands this to the model as
       // an image block, which wants the bytes rather than a URL. The header
@@ -762,14 +972,21 @@ async function dispatch(
         height: shot.height,
         ...(mimeType === null ? {} : { mimeType }),
         ...(shot.scale === undefined ? {} : { scale: shot.scale }),
+        ...(shot.originX === undefined ? {} : { originX: shot.originX }),
+        ...(shot.originY === undefined ? {} : { originY: shot.originY }),
+        ...(shot.coordinateSpace === undefined ? {} : { coordinateSpace: shot.coordinateSpace }),
       };
     }
     case "resize": {
       await call(bridge.previewSetViewport, input);
       // Recorded on the tab only once the guest has taken it, so a frame never
       // shows a size the page was not given.
-      const size = input as { width?: number | null; height?: number | null };
-      target.setViewport({ width: size.width ?? null, height: size.height ?? null });
+      const size = input as { width?: number | null; height?: number | null; mobile?: unknown };
+      target.setViewport({
+        width: size.width ?? null,
+        height: size.height ?? null,
+        ...(typeof size.mobile === "boolean" ? { mobile: size.mobile } : {}),
+      });
       return toStatus(target.tabId ?? "", await readStatus(), target.viewport());
     }
     case "setAppearance":
@@ -778,7 +995,205 @@ async function dispatch(
     case "dialog":
       await call(bridge.previewSetDialogResponse, input);
       return toStatus(target.tabId ?? "", await readStatus(), target.viewport());
+    case "console": {
+      const consoleInput = input as { level?: unknown; limit?: unknown; clear?: unknown };
+      const diag = await call(bridge.previewDiagnostics, {});
+      const level = typeof consoleInput.level === "string" ? consoleInput.level : "all";
+      const filtered =
+        level === "all"
+          ? diag.console
+          : diag.console.filter((entry) => matchesConsoleLevel(entry.level, level));
+      const limit = clampDiagnosticLimit(consoleInput.limit, 50, 250);
+      const entries = fitTrailingEntriesToBudget(
+        filtered.slice(-limit),
+        DIAGNOSTIC_RESULT_BUDGET_BYTES,
+      );
+      if (consoleInput.clear === true && bridge.previewDiagnosticsControl !== undefined) {
+        await call(bridge.previewDiagnosticsControl, { action: "clear-console" });
+      }
+      return {
+        tabId: target.tabId ?? "",
+        total: filtered.length,
+        entries,
+      };
+    }
+    case "network": {
+      const netInput = input as {
+        filter?: unknown;
+        failedOnly?: unknown;
+        limit?: unknown;
+        requestId?: unknown;
+        includeBody?: unknown;
+        captureBodies?: unknown;
+      };
+      if (
+        typeof netInput.captureBodies === "boolean" &&
+        bridge.previewDiagnosticsControl !== undefined
+      ) {
+        await call(bridge.previewDiagnosticsControl, {
+          action: netInput.captureBodies ? "enable-bodies" : "disable-bodies",
+        });
+      }
+      const diag = await call(bridge.previewDiagnostics, {});
+      const filterText =
+        typeof netInput.filter === "string" ? netInput.filter.trim().toLowerCase() : "";
+      const requestIdFilter =
+        typeof netInput.requestId === "string" && netInput.requestId !== ""
+          ? netInput.requestId
+          : null;
+      const failedOnly = netInput.failedOnly === true;
+      const filtered = diag.requests.filter((entry) => {
+        if (requestIdFilter !== null && entry.requestId !== requestIdFilter) return false;
+        if (
+          failedOnly &&
+          entry.errorText === null &&
+          (entry.status === null || entry.status < 400)
+        ) {
+          return false;
+        }
+        if (filterText !== "") {
+          const hay = `${entry.method} ${entry.url} ${entry.resourceType}`.toLowerCase();
+          if (!hay.includes(filterText)) return false;
+        }
+        return true;
+      });
+      const limit = clampDiagnosticLimit(netInput.limit, 50, 200);
+      const requests = fitTrailingEntriesToBudget(
+        filtered.slice(-limit),
+        DIAGNOSTIC_RESULT_BUDGET_BYTES,
+      );
+      let bodyPatch: {
+        selectedBody?: {
+          body: string;
+          truncated: boolean;
+          mimeType: string | null;
+          bytes: number;
+        } | null;
+        bodyRefusal?: string;
+      } = {};
+      if (netInput.includeBody === true && requestIdFilter !== null) {
+        const bodyResult = await call(bridge.previewNetworkBody, { requestId: requestIdFilter });
+        if (bodyResult.ok) {
+          bodyPatch = {
+            selectedBody: {
+              body: bodyResult.body,
+              truncated: bodyResult.truncated,
+              mimeType: bodyResult.mimeType,
+              bytes: bodyResult.bytes,
+            },
+          };
+        } else {
+          bodyPatch = {
+            selectedBody: null,
+            bodyRefusal: bodyResult.reason,
+          };
+        }
+      }
+      return {
+        tabId: target.tabId ?? "",
+        capturingBodies: diag.capturingBodies,
+        total: filtered.length,
+        requests,
+        ...bodyPatch,
+      };
+    }
   }
+}
+
+/** Budget below the 512 KB broker limit, enforced on the complete serialized snapshot (including dialogs). */
+const SNAPSHOT_RESULT_BUDGET_BYTES = 490_000;
+const DIAGNOSTIC_RESULT_BUDGET_BYTES = 420_000;
+const MAX_SNAPSHOT_CONSOLE_ENTRIES = 30;
+const MAX_SNAPSHOT_NETWORK_FAILURES = 20;
+const MAX_SNAPSHOT_ENTRY_CHARS = 1_000;
+const MAX_SNAPSHOT_URL_CHARS = 500;
+const utf8Encoder = new TextEncoder();
+
+function utf8ByteLength(text: string): number {
+  return utf8Encoder.encode(text).byteLength;
+}
+
+function trimText(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  let end = maxChars;
+  if (end > 0 && text.charCodeAt(end - 1) >= 0xd800 && text.charCodeAt(end - 1) <= 0xdbff) {
+    end -= 1;
+  }
+  return `${text.slice(0, end)}…`;
+}
+
+function clampDiagnosticLimit(value: unknown, fallback: number, max: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  return Math.max(1, Math.min(max, Math.floor(value)));
+}
+
+function matchesConsoleLevel(entryLevel: string, filterLevel: string): boolean {
+  const normalized = entryLevel.toLowerCase();
+  if (filterLevel === "warn") {
+    return normalized === "warn" || normalized === "warning";
+  }
+  return normalized === filterLevel;
+}
+
+function fitTrailingEntriesToBudget<T>(entries: ReadonlyArray<T>, maxBytes: number): T[] {
+  if (entries.length === 0) return [];
+  if (utf8ByteLength(JSON.stringify(entries)) <= maxBytes) return [...entries];
+  const kept: T[] = [];
+  let usedBytes = 2; // []
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const item = entries[i]!;
+    const itemBytes = utf8ByteLength(JSON.stringify(item)) + (kept.length > 0 ? 1 : 0);
+    if (usedBytes + itemBytes > maxBytes) break;
+    kept.push(item);
+    usedBytes += itemBytes;
+  }
+  kept.reverse();
+  return kept;
+}
+
+function sliceUtf16Clean(text: string, maxLength: number): string {
+  if (maxLength <= 0) return "";
+  let end = Math.min(text.length, maxLength);
+  if (end > 0 && text.charCodeAt(end - 1) >= 0xd800 && text.charCodeAt(end - 1) <= 0xdbff) {
+    end -= 1;
+  }
+  const sliced = text.slice(0, end);
+  const lastNewline = sliced.lastIndexOf("\n");
+  if (lastNewline >= Math.floor(end * 0.85)) {
+    return sliced.slice(0, lastNewline);
+  }
+  return sliced;
+}
+
+function boundSnapshotPayload<T extends { page: string; truncated?: boolean }>(
+  payload: T,
+  maxBytes: number = SNAPSHOT_RESULT_BUDGET_BYTES,
+): T {
+  if (utf8ByteLength(JSON.stringify(payload)) <= maxBytes) {
+    return payload;
+  }
+  const suffix = "\n# ... snapshot truncated to fit response size limit";
+  let low = 0;
+  let high = payload.page.length;
+  let best = "";
+  while (low <= high) {
+    const mid = Math.floor((low + high) / 2);
+    const candidatePage = `${sliceUtf16Clean(payload.page, mid)}${suffix}`;
+    const candidateBytes = utf8ByteLength(
+      JSON.stringify({ ...payload, page: candidatePage, truncated: true }),
+    );
+    if (candidateBytes <= maxBytes) {
+      best = candidatePage;
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return {
+    ...payload,
+    page: best,
+    truncated: true,
+  };
 }
 
 /** The image type a data-url header (`data:image/jpeg;base64`) names, if it is one we send. */
@@ -860,6 +1275,8 @@ export function connectEnvironmentBrowserHost(input: {
   readonly loopbackTunnel?: boolean;
   /** Whether the server supports the `dialog` operation and `dialogs` responses. */
   readonly browserDialogs?: boolean;
+  /** Whether the server supports extended browser operations and feature negotiation. */
+  readonly browserExtendedAutomation?: boolean;
   readonly resolveTarget: (
     threadRef: ScopedThreadRef,
     request: PreviewAutomationRequest,
@@ -896,7 +1313,10 @@ export function connectEnvironmentBrowserHost(input: {
       bridge,
       (request) => input.resolveTarget(threadRefOf(request, fallbackThreadId), request),
       (request) => input.prepare(threadRefOf(request, fallbackThreadId), request),
-      { reportDialogs: input.browserDialogs === true },
+      {
+        reportDialogs: input.browserDialogs === true,
+        allowUpload: input.machineLocal === true,
+      },
     );
     return (message: PreviewAutomationHostMessage) => {
       if ("_tag" in message) {
@@ -951,6 +1371,18 @@ export function connectEnvironmentBrowserHost(input: {
 
   const operations = supportedPreviewAutomationOperations({
     browserDialogs: input.browserDialogs,
+    browserExtendedAutomation: input.browserExtendedAutomation,
+    machineLocal: input.machineLocal,
+    bridge,
+  });
+  const clientFeatures = supportedPreviewAutomationFeatures({
+    loopbackTunnel: input.loopbackTunnel,
+    browserExtendedAutomation: input.browserExtendedAutomation,
+    bridge,
+  });
+  const perThreadFeatures = supportedPreviewAutomationFeatures({
+    loopbackTunnel: false,
+    browserExtendedAutomation: input.browserExtendedAutomation,
     bridge,
   });
 
@@ -959,10 +1391,7 @@ export function connectEnvironmentBrowserHost(input: {
       {
         hostId,
         operations,
-        features:
-          input.loopbackTunnel === true
-            ? [...PREVIEW_AUTOMATION_HOST_FEATURES, "loopbackTunnel"]
-            : PREVIEW_AUTOMATION_HOST_FEATURES,
+        features: clientFeatures,
         machineLocal: input.machineLocal,
       },
       listen(null),
@@ -994,7 +1423,7 @@ export function connectEnvironmentBrowserHost(input: {
                 threadId,
                 hostId: `${threadId}:${Math.random().toString(36).slice(2)}`,
                 operations,
-                features: PREVIEW_AUTOMATION_HOST_FEATURES,
+                features: perThreadFeatures,
               },
               listen(threadId),
             ),

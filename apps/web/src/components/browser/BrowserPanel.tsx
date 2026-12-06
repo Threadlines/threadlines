@@ -13,6 +13,7 @@ import type {
   PreviewLocalServer,
   ProjectId,
   ScopedThreadRef,
+  ThreadId,
 } from "@threadlines/contracts";
 import {
   ArrowLeftIcon,
@@ -32,6 +33,7 @@ import {
   PlusIcon,
   RadioTowerIcon,
   RotateCwIcon,
+  TerminalSquareIcon,
   XIcon,
 } from "lucide-react";
 import {
@@ -77,6 +79,7 @@ import {
   type BrowserViewport,
 } from "./pageSizes";
 import { PageSizeLabel } from "./PageSizeLabel";
+import { BrowserDiagnosticsDrawer, type DiagnosticsDrawerTab } from "./BrowserDiagnosticsDrawer";
 import { BrowserFindBar } from "./BrowserFindBar";
 import { BrowserPageErrorsButton } from "./BrowserPageErrors";
 import { distillPageErrors, type PageErrorItem } from "./pageErrors";
@@ -928,6 +931,18 @@ export function BrowserPanel({
   // CDP attachment; a light status call every few seconds is what turns it
   // into a visible badge rather than something only the agent ever reads.
   const [pageErrors, setPageErrors] = useState<PageErrorItem[]>([]);
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
+  const [diagnosticsTab, setDiagnosticsTab] = useState<DiagnosticsDrawerTab>("console");
+  const getActiveWebContentsId = useCallback(() => {
+    const webview = webviewFor(activeTabId);
+    return webview === null ? null : callWhenReady(() => webview.getWebContentsId());
+  }, [activeTabId, webviewFor]);
+  const openActiveDevTools = useCallback(() => {
+    const id = getActiveWebContentsId();
+    if (id !== null) {
+      void window.desktopBridge?.previewOpenDevTools?.({ webContentsId: id });
+    }
+  }, [getActiveWebContentsId]);
   useEffect(() => {
     setPageErrors([]);
     if (!isElectron || activeTabId === "") {
@@ -1012,6 +1027,9 @@ export function BrowserPanel({
       const found = await window.desktopBridge?.previewRevealElement?.({
         webContentsId,
         selector: pendingReveal.selector,
+        ...(pendingReveal.containerPath === undefined || pendingReveal.containerPath.length === 0
+          ? {}
+          : { containerPath: pendingReveal.containerPath }),
       });
       if (cancelled) return;
       setRevealMissing(found === true ? null : pendingReveal.id);
@@ -1305,12 +1323,42 @@ export function BrowserPanel({
         <BrowserPageErrorsButton
           url={activeUrl}
           items={pageErrors}
+          onOpenDiagnostics={() => {
+            setDiagnosticsTab("console");
+            setDiagnosticsOpen(true);
+          }}
           onAttach={
             onAttachPageErrors === undefined
               ? undefined
               : (attachment) => onAttachPageErrors(attachment, threadKey)
           }
         />
+        {isElectron ? (
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <button
+                  type="button"
+                  aria-label={diagnosticsOpen ? "Hide diagnostics" : "Show diagnostics"}
+                  aria-pressed={diagnosticsOpen}
+                  data-testid="browser-toggle-diagnostics"
+                  className={cn(
+                    "inline-flex size-6 shrink-0 items-center justify-center rounded-md transition-colors",
+                    diagnosticsOpen
+                      ? "bg-accent text-foreground"
+                      : "text-muted-foreground/70 hover:bg-accent hover:text-foreground",
+                  )}
+                  onClick={() => setDiagnosticsOpen((open) => !open)}
+                />
+              }
+            >
+              <TerminalSquareIcon className="size-3.5" />
+            </TooltipTrigger>
+            <TooltipPopup side="bottom">
+              {diagnosticsOpen ? "Hide diagnostics" : "Console & network"}
+            </TooltipPopup>
+          </Tooltip>
+        ) : null}
         <NavButton
           label={captureConfirmed ? "Screenshot attached" : "Capture screenshot"}
           onClick={captureScreenshot}
@@ -1352,6 +1400,12 @@ export function BrowserPanel({
             </MenuItem>
             <MenuItem data-testid="browser-toggle-device-bar" onClick={toggleDeviceToolbar}>
               {deviceToolbarOpen ? "Hide device toolbar" : "Show device toolbar"}
+            </MenuItem>
+            <MenuItem
+              data-testid="browser-menu-diagnostics"
+              onClick={() => setDiagnosticsOpen((open) => !open)}
+            >
+              {diagnosticsOpen ? "Hide diagnostics" : "Show diagnostics"}
             </MenuItem>
             <MenuSeparator />
             <MenuRadioGroup
@@ -1448,17 +1502,7 @@ export function BrowserPanel({
             >
               Copy address
             </MenuItem>
-            <MenuItem
-              data-testid="browser-open-devtools"
-              onClick={() => {
-                const webview = webviewFor(activeTabId);
-                const id =
-                  webview === null ? null : callWhenReady(() => webview.getWebContentsId());
-                if (id !== null) {
-                  void window.desktopBridge?.previewOpenDevTools?.({ webContentsId: id });
-                }
-              }}
-            >
+            <MenuItem data-testid="browser-open-devtools" onClick={openActiveDevTools}>
               Open developer tools
             </MenuItem>
             <MenuSeparator />
@@ -1593,6 +1637,7 @@ export function BrowserPanel({
                 <div className="pointer-events-auto absolute inset-0 z-10 overflow-auto bg-background px-3">
                   <LocalServerPicker
                     environmentId={threadRef.environmentId}
+                    threadId={threadRef.threadId}
                     onSelect={(port) => openAddress(activeTab.id, `http://localhost:${port}`)}
                   />
                 </div>
@@ -1607,6 +1652,22 @@ export function BrowserPanel({
           )
         )}
       </div>
+      {isElectron && diagnosticsOpen ? (
+        <BrowserDiagnosticsDrawer
+          key={`${activeTabId}:${activeTabUrl ?? ""}`}
+          getWebContentsId={getActiveWebContentsId}
+          pageUrl={activeUrl}
+          tab={diagnosticsTab}
+          onTabChange={setDiagnosticsTab}
+          onAttach={
+            onAttachPageErrors === undefined
+              ? undefined
+              : (attachment) => onAttachPageErrors(attachment, threadKey)
+          }
+          onOpenDevTools={openActiveDevTools}
+          onClose={() => setDiagnosticsOpen(false)}
+        />
+      ) : null}
     </section>
   );
 }
@@ -2059,9 +2120,11 @@ function NavButton({
  */
 function LocalServerPicker({
   environmentId,
+  threadId,
   onSelect,
 }: {
   environmentId: EnvironmentId;
+  threadId: ThreadId;
   onSelect: (port: number) => void;
 }) {
   const [servers, setServers] = useState<ReadonlyArray<PreviewLocalServer>>([]);
@@ -2071,10 +2134,13 @@ function LocalServerPicker({
     let cancelled = false;
     const scan = () => {
       // An older server cannot say; its blank tab just shows nothing listening.
-      const capable =
-        readEnvironmentDescriptor(environmentId)?.capabilities.browserLoopbackTunnel === true;
+      const descriptor = readEnvironmentDescriptor(environmentId);
+      const capable = descriptor?.capabilities.browserLoopbackTunnel === true;
+      const supportsThreadRanking = descriptor?.capabilities.browserExtendedAutomation === true;
       const found = capable
-        ? readEnvironmentApi(environmentId)?.previewLoopback.localServers()
+        ? readEnvironmentApi(environmentId)?.previewLoopback.localServers(
+            supportsThreadRanking ? { threadId } : undefined,
+          )
         : Promise.resolve([]);
       void found
         ?.then((list) => {
@@ -2093,7 +2159,7 @@ function LocalServerPicker({
       cancelled = true;
       window.clearInterval(interval);
     };
-  }, [environmentId]);
+  }, [environmentId, threadId]);
 
   return (
     <div className="mx-auto w-full max-w-md py-8">
@@ -2107,26 +2173,50 @@ function LocalServerPicker({
         </p>
       ) : (
         <div className="flex flex-col border-t border-border/60">
-          {servers.map((server) => (
-            <button
-              key={server.port}
-              type="button"
-              data-testid={`local-server-${server.port}`}
-              className="flex items-center gap-3 rounded-md border-b border-border/60 px-2 py-2.5 text-left hover:bg-accent"
-              onClick={() => onSelect(server.port)}
-            >
-              <span className="min-w-0 flex-1">
-                <span className="block truncate text-sm text-foreground">
-                  {server.title ??
-                    (server.processName === "" ? "Unknown server" : server.processName)}
+          {servers.map((server) => {
+            const matchBadge =
+              server.match === "thread"
+                ? server.branch
+                  ? `This thread · ${server.branch}`
+                  : "This thread"
+                : server.match === "worktree" && server.branch
+                  ? server.branch
+                  : null;
+            return (
+              <button
+                key={server.port}
+                type="button"
+                data-testid={`local-server-${server.port}`}
+                className="flex items-center gap-3 rounded-md border-b border-border/60 px-2 py-2.5 text-left hover:bg-accent"
+                onClick={() => onSelect(server.port)}
+              >
+                <span className="min-w-0 flex-1">
+                  <span className="flex items-center gap-2">
+                    <span className="truncate text-sm text-foreground">
+                      {server.title ??
+                        (server.processName === "" ? "Unknown server" : server.processName)}
+                    </span>
+                    {matchBadge !== null ? (
+                      <span
+                        className={cn(
+                          "shrink-0 truncate rounded-sm border px-1.5 py-0.5 text-[10px] leading-none",
+                          server.match === "thread"
+                            ? "border-primary/30 bg-primary/10 text-primary"
+                            : "border-border/70 bg-muted/50 text-muted-foreground",
+                        )}
+                      >
+                        {matchBadge}
+                      </span>
+                    ) : null}
+                  </span>
+                  <span className="block truncate font-mono text-[11px] text-muted-foreground/70">
+                    localhost:{server.port}
+                  </span>
                 </span>
-                <span className="block truncate font-mono text-[11px] text-muted-foreground/70">
-                  localhost:{server.port}
-                </span>
-              </span>
-              <span className="size-1.5 shrink-0 rounded-full bg-success" />
-            </button>
-          ))}
+                <span className="size-1.5 shrink-0 rounded-full bg-success" />
+              </button>
+            );
+          })}
         </div>
       )}
       <p className="px-2 pt-3 text-xs text-muted-foreground/60">
@@ -2254,7 +2344,13 @@ function DeviceToolbar({
         value={viewport.width}
         onCommit={(width) =>
           onViewportChange(
-            width === null ? RESPONSIVE_VIEWPORT : { width, height: viewport.height ?? 800 },
+            width === null
+              ? RESPONSIVE_VIEWPORT
+              : {
+                  width,
+                  height: viewport.height ?? 800,
+                  ...(viewport.mobile === undefined ? {} : { mobile: viewport.mobile }),
+                },
           )
         }
       />
@@ -2264,7 +2360,13 @@ function DeviceToolbar({
         value={viewport.height}
         onCommit={(height) =>
           onViewportChange(
-            height === null ? RESPONSIVE_VIEWPORT : { width: viewport.width ?? 1280, height },
+            height === null
+              ? RESPONSIVE_VIEWPORT
+              : {
+                  width: viewport.width ?? 1280,
+                  height,
+                  ...(viewport.mobile === undefined ? {} : { mobile: viewport.mobile }),
+                },
           )
         }
       />
@@ -2275,7 +2377,13 @@ function DeviceToolbar({
         data-testid="browser-device-rotate"
         disabled={viewport.width === null}
         className="hidden size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground/70 hover:bg-accent hover:text-foreground disabled:pointer-events-none disabled:opacity-40 @xs/browser:inline-flex"
-        onClick={() => onViewportChange({ width: viewport.height, height: viewport.width })}
+        onClick={() =>
+          onViewportChange({
+            width: viewport.height,
+            height: viewport.width,
+            ...(viewport.mobile === undefined ? {} : { mobile: viewport.mobile }),
+          })
+        }
       >
         <RotateDeviceIcon className="size-3.5" />
       </button>

@@ -47,14 +47,19 @@ describe("buildPickOverlayScript", () => {
     expect(DRAW_OVERLAY_TEARDOWN_SCRIPT).toContain("__threadlinesDrawnElements");
   });
 
-  it("parses the reveal script without using innerHTML", () => {
-    const script = buildRevealElementScript("#save-btn");
+  it("parses the reveal script without using innerHTML and walks container paths", () => {
+    const script = buildRevealElementScript("#save-btn", [
+      { kind: "frame", selector: "iframe#demo" },
+      { kind: "shadow", selector: "my-card" },
+    ]);
     expect(() => new Function(script)).not.toThrow();
     expect(script).not.toContain(".innerHTML");
+    expect(script).toContain("iframe#demo");
+    expect(script).toContain("my-card");
     expect(() => new Function(REVEAL_TEARDOWN_SCRIPT)).not.toThrow();
   });
 
-  it("expands shorthand inline styles, enforces note/element caps, and uses data-prop", () => {
+  it("expands shorthand inline styles, pierces shadow roots and iframes, enforces note/element caps, and uses data-prop", () => {
     const script = buildPickOverlayScript("dark", "element", "tok");
     expect(script).toContain("control.dataset.prop");
     expect(script).not.toContain("control.parentElement.querySelector");
@@ -64,6 +69,9 @@ describe("buildPickOverlayScript", () => {
     expect(script).toContain("border-top-left-radius");
     expect(script).toContain("input.maxLength = MAX_NOTE_LENGTH");
     expect(script).toContain("chosen.length < MAX_PICK");
+    expect(script).toContain("deepElementFromPoint");
+    expect(script).toContain("attachDocument");
+    expect(script).toContain("topViewportRect");
   });
 
   it("arms the pointer handlers each mode needs and no others", () => {

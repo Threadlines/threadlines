@@ -2,10 +2,16 @@ import {
   DesktopPreviewAttachInputSchema,
   DesktopPreviewClickInputSchema,
   DesktopPreviewColorSchemeInputSchema,
+  DesktopPreviewDiagnosticsControlInputSchema,
+  DesktopPreviewDiagnosticsSchema,
+  DesktopPreviewHistoryInfoSchema,
+  DesktopPreviewHistoryNavigateInputSchema,
   DesktopPreviewLifecycleInputSchema,
   DesktopPreviewMemorySchema,
   DesktopPreviewDragInputSchema,
   DesktopPreviewDragResultSchema,
+  DesktopPreviewNetworkBodyInputSchema,
+  DesktopPreviewNetworkBodyResultSchema,
   DesktopPreviewViewportInputSchema,
   DesktopPreviewEvaluateInputSchema,
   DesktopPreviewMoveInputSchema,
@@ -17,10 +23,13 @@ import {
   DesktopPreviewProfileSchema,
   DesktopPreviewScreenshotInputSchema,
   DesktopPreviewScreenshotSchema,
+  DesktopPreviewSelectInputSchema,
   DesktopPreviewSetDialogResponseInputSchema,
   DesktopPreviewSetVisibilityInputSchema,
+  DesktopPreviewSnapshotInputSchema,
   DesktopPreviewSnapshotSchema,
   DesktopPreviewTypeInputSchema,
+  DesktopPreviewUploadInputSchema,
   DesktopPreviewStatusSchema,
   DesktopPreviewPickedElementSchema,
   DesktopPreviewAnnotateInputSchema,
@@ -93,11 +102,81 @@ export const previewEvaluate = makeIpcMethod({
 
 export const previewSnapshot = makeIpcMethod({
   channel: IpcChannels.PREVIEW_SNAPSHOT_CHANNEL,
-  payload: DesktopPreviewTargetSchema,
+  payload: DesktopPreviewSnapshotInputSchema,
   result: DesktopPreviewSnapshotSchema,
   handler: Effect.fn("desktop.ipc.preview.snapshot")(function* (input) {
     const automation = yield* PreviewAutomation.PreviewAutomation;
-    return yield* automation.snapshot(input.webContentsId);
+    return yield* automation.snapshot(input);
+  }),
+});
+
+export const previewHistoryInfo = makeIpcMethod({
+  channel: IpcChannels.PREVIEW_HISTORY_INFO_CHANNEL,
+  payload: DesktopPreviewTargetSchema,
+  result: DesktopPreviewHistoryInfoSchema,
+  handler: Effect.fn("desktop.ipc.preview.historyInfo")(function* (input) {
+    const automation = yield* PreviewAutomation.PreviewAutomation;
+    return yield* automation.historyInfo(input.webContentsId);
+  }),
+});
+
+export const previewHistoryNavigate = makeIpcMethod({
+  channel: IpcChannels.PREVIEW_HISTORY_NAVIGATE_CHANNEL,
+  payload: DesktopPreviewHistoryNavigateInputSchema,
+  result: Schema.Void,
+  handler: Effect.fn("desktop.ipc.preview.historyNavigate")(function* (input) {
+    const automation = yield* PreviewAutomation.PreviewAutomation;
+    yield* automation.historyNavigate(input);
+  }),
+});
+
+export const previewSelect = makeIpcMethod({
+  channel: IpcChannels.PREVIEW_SELECT_CHANNEL,
+  payload: DesktopPreviewSelectInputSchema,
+  result: Schema.Void,
+  handler: Effect.fn("desktop.ipc.preview.select")(function* (input) {
+    const automation = yield* PreviewAutomation.PreviewAutomation;
+    yield* automation.select(input);
+  }),
+});
+
+export const previewUpload = makeIpcMethod({
+  channel: IpcChannels.PREVIEW_UPLOAD_CHANNEL,
+  payload: DesktopPreviewUploadInputSchema,
+  result: Schema.Void,
+  handler: Effect.fn("desktop.ipc.preview.upload")(function* (input) {
+    const automation = yield* PreviewAutomation.PreviewAutomation;
+    yield* automation.upload(input);
+  }),
+});
+
+export const previewDiagnostics = makeIpcMethod({
+  channel: IpcChannels.PREVIEW_DIAGNOSTICS_CHANNEL,
+  payload: DesktopPreviewTargetSchema,
+  result: DesktopPreviewDiagnosticsSchema,
+  handler: Effect.fn("desktop.ipc.preview.diagnostics")(function* (input) {
+    const automation = yield* PreviewAutomation.PreviewAutomation;
+    return yield* automation.diagnostics(input.webContentsId);
+  }),
+});
+
+export const previewDiagnosticsControl = makeIpcMethod({
+  channel: IpcChannels.PREVIEW_DIAGNOSTICS_CONTROL_CHANNEL,
+  payload: DesktopPreviewDiagnosticsControlInputSchema,
+  result: Schema.Void,
+  handler: Effect.fn("desktop.ipc.preview.diagnosticsControl")(function* (input) {
+    const automation = yield* PreviewAutomation.PreviewAutomation;
+    yield* automation.diagnosticsControl(input);
+  }),
+});
+
+export const previewNetworkBody = makeIpcMethod({
+  channel: IpcChannels.PREVIEW_NETWORK_BODY_CHANNEL,
+  payload: DesktopPreviewNetworkBodyInputSchema,
+  result: DesktopPreviewNetworkBodyResultSchema,
+  handler: Effect.fn("desktop.ipc.preview.networkBody")(function* (input) {
+    const automation = yield* PreviewAutomation.PreviewAutomation;
+    return yield* automation.networkBody(input);
   }),
 });
 
@@ -307,7 +386,11 @@ export const previewRevealElement = makeIpcMethod({
   result: Schema.Boolean,
   handler: Effect.fn("desktop.ipc.preview.revealElement")(function* (input) {
     const automation = yield* PreviewAutomation.PreviewAutomation;
-    return yield* automation.revealElement(input.webContentsId, input.selector);
+    return yield* automation.revealElement(
+      input.webContentsId,
+      input.selector,
+      input.containerPath,
+    );
   }),
 });
 
@@ -405,6 +488,7 @@ export const previewSetViewport = makeIpcMethod({
     yield* automation.setViewport(input.webContentsId, {
       width: input.width,
       height: input.height,
+      mobile: input.mobile,
     });
   }),
 });

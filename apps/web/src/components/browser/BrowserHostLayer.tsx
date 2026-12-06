@@ -180,6 +180,8 @@ interface ConnectedEnvironment {
   readonly loopbackTunnel: boolean;
   /** Whether the server supports the `dialog` operation and `dialogs` responses. */
   readonly browserDialogs: boolean;
+  /** Whether the server supports extended browser operations and feature negotiation. */
+  readonly browserExtendedAutomation: boolean;
 }
 
 /** This device's server and every connected saved computer, with what each can do. */
@@ -197,6 +199,7 @@ function useConnectedEnvironments(): ReadonlyArray<ConnectedEnvironment> {
         presence: primary.capabilities.browserLoopbackTunnel === true,
         loopbackTunnel: false,
         browserDialogs: primary.capabilities.browserDialogs === true,
+        browserExtendedAutomation: primary.capabilities.browserExtendedAutomation === true,
       });
     }
     for (const [environmentId, runtime] of Object.entries(saved)) {
@@ -210,6 +213,8 @@ function useConnectedEnvironments(): ReadonlyArray<ConnectedEnvironment> {
         presence: tunnels,
         loopbackTunnel: tunnels && runtime.route !== "relay",
         browserDialogs: runtime.descriptor.capabilities.browserDialogs === true,
+        browserExtendedAutomation:
+          runtime.descriptor.capabilities.browserExtendedAutomation === true,
       });
     }
     return environments;
@@ -228,6 +233,7 @@ function EnvironmentBrowserHost({
   presence,
   loopbackTunnel,
   browserDialogs,
+  browserExtendedAutomation,
 }: ConnectedEnvironment) {
   // Connected is not yet callable: a saved computer reads as connected from
   // the moment its socket opens, before its connection is registered.
@@ -243,6 +249,7 @@ function EnvironmentBrowserHost({
       clientHosts,
       loopbackTunnel,
       browserDialogs,
+      browserExtendedAutomation,
       resolveTarget: resolveThreadBrowserTarget,
       prepare: prepareThreadBrowser,
       onReconnect: () => {
@@ -290,6 +297,7 @@ function EnvironmentBrowserHost({
     };
   }, [
     browserDialogs,
+    browserExtendedAutomation,
     callable,
     clientHosts,
     environmentId,

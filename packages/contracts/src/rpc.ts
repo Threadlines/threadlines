@@ -3,6 +3,7 @@ import * as Rpc from "effect/rpc/Rpc";
 import * as RpcGroup from "effect/rpc/RpcGroup";
 
 import { ExternalLauncherError, LaunchEditorInput } from "./editor.ts";
+import { ThreadId } from "./baseSchemas.ts";
 import { AuthAccessStreamEvent } from "./auth.ts";
 import {
   OutsideAgentApproveInput,
@@ -1626,7 +1627,9 @@ export const WsPreviewTunnelCreditRpc = Rpc.make(WS_METHODS.previewTunnelCredit,
 
 /** Web servers listening on the environment's machine, for the browser's blank tab. */
 export const WsPreviewLocalServersRpc = Rpc.make(WS_METHODS.previewLocalServers, {
-  payload: Schema.Struct({}),
+  payload: Schema.Struct({
+    threadId: Schema.optionalKey(ThreadId),
+  }),
   success: Schema.Array(PreviewLocalServerSchema),
 });
 

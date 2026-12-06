@@ -126,7 +126,7 @@ import {
   observeRpcStream,
   observeRpcStreamEffect,
 } from "./observability/RpcInstrumentation.ts";
-import { LocalServers } from "./preview/LocalServers.ts";
+import { LocalServers, resolveLocalServerScanContext } from "./preview/LocalServers.ts";
 import { PreviewAutomationBroker } from "./preview/PreviewAutomationBroker.ts";
 import { PreviewTunnel } from "./preview/PreviewTunnel.ts";
 import { DeviceChannels } from "./device/DeviceChannels.ts";
@@ -3079,10 +3079,24 @@ const makeCoreRpcLayer = (
         // load: left out of the RPC metrics and traces they would drown.
         [WS_METHODS.previewTunnelWrite]: (input) => previewTunnel.write(currentSessionId, input),
         [WS_METHODS.previewTunnelCredit]: (input) => previewTunnel.credit(currentSessionId, input),
-        [WS_METHODS.previewLocalServers]: () =>
-          observeRpcEffect(WS_METHODS.previewLocalServers, localServers.scan(), {
-            "rpc.aggregate": "preview",
-          }),
+        [WS_METHODS.previewLocalServers]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.previewLocalServers,
+            Effect.gen(function* () {
+              const context =
+                input.threadId === undefined
+                  ? undefined
+                  : yield* resolveLocalServerScanContext({
+                      threadId: input.threadId,
+                      snapshots: Option.some(projectionSnapshotQuery),
+                      terminalManager: Option.some(terminalManager),
+                    });
+              return yield* localServers.scan(context);
+            }),
+            {
+              "rpc.aggregate": "preview",
+            },
+          ),
         [WS_METHODS.subscribeVcsStatus]: (input) =>
           observeRpcStream(
             WS_METHODS.subscribeVcsStatus,

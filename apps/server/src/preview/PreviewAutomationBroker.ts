@@ -104,6 +104,31 @@ export function previewAutomationDeadlineMs(
   );
 }
 
+/**
+ * Extended arguments added to existing operations (`snapshot`, `screenshot`,
+ * `resize`) require the connected desktop host to advertise `extendedAutomation`
+ * so an older host never silently ignores scoping/cropping/mobile flags.
+ */
+function requiresExtendedAutomation(
+  operation: PreviewAutomationOperation,
+  input: unknown,
+): boolean {
+  if (typeof input !== "object" || input === null) return false;
+  const record = input as Record<string, unknown>;
+  if (operation === "snapshot") {
+    return (
+      record.selector !== undefined || record.ref !== undefined || record.maxChars !== undefined
+    );
+  }
+  if (operation === "screenshot") {
+    return record.fullPage === true || record.target !== undefined;
+  }
+  if (operation === "resize") {
+    return record.mobile !== undefined;
+  }
+  return false;
+}
+
 export interface PreviewAutomationInvokeInput {
   readonly threadId: ThreadId;
   readonly agentId: string;
@@ -563,6 +588,26 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
     if (!connection.operations.has(input.operation)) {
       return yield* Effect.fail(
         new PreviewAutomationUnsupportedError({ operation: input.operation }),
+      );
+    }
+    if (
+      requiresExtendedAutomation(input.operation, input.input) &&
+      !connection.features.has("extendedAutomation")
+    ) {
+      return yield* Effect.fail(
+        new PreviewAutomationUnsupportedError({ operation: input.operation }),
+      );
+    }
+    if (
+      input.operation === "upload" &&
+      !("machineLocal" in connection && connection.machineLocal === true)
+    ) {
+      return yield* Effect.fail(
+        new PreviewAutomationExecutionError({
+          operation: "upload",
+          detail:
+            "File upload is only available when the Threadlines desktop browser runs on the same computer as this workspace.",
+        }),
       );
     }
 

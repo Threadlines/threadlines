@@ -17,10 +17,12 @@ export function BrowserPageErrorsButton({
   url,
   items,
   onAttach,
+  onOpenDiagnostics,
 }: {
   url: string | null;
   items: ReadonlyArray<PageErrorItem>;
   onAttach?: ((attachment: { name: string; text: string }) => void) | undefined;
+  onOpenDiagnostics?: (() => void) | undefined;
 }) {
   const [open, setOpen] = useState(false);
   const count = items.length;
@@ -67,20 +69,36 @@ export function BrowserPageErrorsButton({
             </li>
           ))}
         </ul>
-        {onAttach === undefined ? null : (
-          <div className="mt-1.5 flex">
-            <Button
-              type="button"
-              size="sm"
-              className="ms-auto"
-              data-testid="browser-page-errors-attach"
-              onClick={() => {
-                onAttach(pageErrorsAttachment(url, items));
-                setOpen(false);
-              }}
-            >
-              Attach to message
-            </Button>
+        {onAttach === undefined && onOpenDiagnostics === undefined ? null : (
+          <div className="mt-1.5 flex items-center gap-1.5">
+            {onOpenDiagnostics === undefined ? null : (
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                data-testid="browser-page-errors-open-diagnostics"
+                onClick={() => {
+                  onOpenDiagnostics();
+                  setOpen(false);
+                }}
+              >
+                Inspect
+              </Button>
+            )}
+            {onAttach === undefined ? null : (
+              <Button
+                type="button"
+                size="sm"
+                className="ms-auto"
+                data-testid="browser-page-errors-attach"
+                onClick={() => {
+                  onAttach(pageErrorsAttachment(url, items));
+                  setOpen(false);
+                }}
+              >
+                Attach to message
+              </Button>
+            )}
           </div>
         )}
       </PopoverPopup>

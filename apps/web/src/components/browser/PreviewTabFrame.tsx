@@ -189,9 +189,10 @@ export function PreviewTabFrame({
         webContentsId: id,
         width: viewport.width,
         height: viewport.height,
+        ...(viewport.mobile === undefined ? {} : { mobile: viewport.mobile }),
       });
     }
-  }, [viewport.width, viewport.height]);
+  }, [viewport.width, viewport.height, viewport.mobile]);
 
   useEffect(() => {
     const webview = elementRef.current;
@@ -236,12 +237,13 @@ export function PreviewTabFrame({
         });
         // A tab that starts at a set size -- new tabs can, and restored ones
         // do -- had it set before there was a guest to take it.
-        const { width, height } = viewportRef.current;
+        const { width, height, mobile } = viewportRef.current;
         if (width !== null && height !== null) {
           void window.desktopBridge?.previewSetViewport?.({
             webContentsId: attachedId,
             width,
             height,
+            ...(mobile === undefined ? {} : { mobile }),
           });
         }
         if ((modeRef.current === "visible") !== visibleAtAttach) {

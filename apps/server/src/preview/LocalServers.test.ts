@@ -82,4 +82,49 @@ describe("LocalServers", () => {
       assert.strictEqual(probeCalls, 3);
     }),
   );
+
+  it.effect(
+    "excludes own device tool ports, fails closed when device scan fails, and ranks by worktree",
+    () =>
+      Effect.gen(function* () {
+        const failingScan = yield* makeLocalServers({
+          ownPort: 3773,
+          readSockets: async () => lsofOutput([{ pid: 101, command: "vite", port: 5173 }]),
+          findDevicePids: async () => null,
+          probe: async () => ({ title: "Should Not Probe" }),
+        });
+        assert.deepStrictEqual(yield* failingScan.scan(), []);
+
+        const servers = yield* makeLocalServers({
+          ownPort: 3773,
+          readSockets: async () =>
+            lsofOutput([
+              { pid: 101, command: "hub", port: 4444 },
+              { pid: 102, command: "node", port: 3000 },
+              { pid: 103, command: "vite", port: 5173 },
+            ]),
+          findDevicePids: async () => new Set(),
+          getOwnDevicePorts: () => new Set([4444]),
+          readCwds: async () =>
+            new Map([
+              [102, "/Users/dev/other"],
+              [103, "/Users/dev/repo/.wt/feat"],
+            ]),
+          probe: async (port) => ({ title: `App ${port}` }),
+        });
+
+        const found = yield* servers.scan({
+          threadCwd: "/Users/dev/repo/.wt/feat",
+          threadBranch: "feat/browser",
+          projectWorktrees: [{ path: "/Users/dev/repo", branch: "main" }],
+        });
+        assert.deepStrictEqual(
+          found.map((entry) => ({ port: entry.port, match: entry.match, branch: entry.branch })),
+          [
+            { port: 5173, match: "thread", branch: "feat/browser" },
+            { port: 3000, match: "other", branch: undefined },
+          ],
+        );
+      }),
+  );
 });

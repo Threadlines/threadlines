@@ -336,4 +336,181 @@ describe("BrowserPanel desktop controls and annotation teardown", () => {
       screen.unmount();
     }
   });
+
+  it("opens the diagnostics drawer, filters console/network, previews a body, and attaches to the thread", async () => {
+    const tab = { ...makeBrowserTab(), url: "http://localhost:5173/dashboard" };
+    let capturingBodies = false;
+    let attached = true;
+    const controls: string[] = [];
+    const onAttachPageErrors = vi.fn();
+
+    window.desktopBridge = {
+      setTheme: () => Promise.resolve(),
+      previewProfilePartition: () =>
+        Promise.resolve({
+          partition: `persist:threadlines-preview-${"a".repeat(32)}`,
+          scope: `persist:threadlines-preview-${"a".repeat(32)}`,
+        }),
+      previewDiagnostics: vi.fn(async () => ({
+        attached,
+        capturingBodies,
+        console: [
+          { level: "info", text: "App mounted", at: "2026-01-01T10:00:00.000Z" },
+          { level: "error", text: "TypeError: cannot read foo", at: "2026-01-01T10:00:01.000Z" },
+        ],
+        requests: [
+          {
+            requestId: "req-1",
+            method: "GET",
+            url: "http://localhost:5173/api/health",
+            resourceType: "Fetch",
+            status: 200,
+            statusText: "OK",
+            mimeType: "application/json",
+            durationMs: 14,
+            encodedBytes: 120,
+            errorText: null,
+            at: "2026-01-01T10:00:00.000Z",
+            bodyAvailable: false,
+          },
+          {
+            requestId: "req-2",
+            method: "POST",
+            url: "http://localhost:5173/api/orders",
+            resourceType: "Fetch",
+            status: 500,
+            statusText: "Internal Server Error",
+            mimeType: "application/json",
+            durationMs: 42,
+            encodedBytes: 256,
+            errorText: null,
+            at: "2026-01-01T10:00:01.000Z",
+            bodyAvailable: true,
+          },
+        ],
+      })),
+      previewDiagnosticsControl: vi.fn(async (input: { action: string }) => {
+        controls.push(input.action);
+        if (input.action === "enable-bodies") capturingBodies = true;
+        if (input.action === "disable-bodies") capturingBodies = false;
+      }),
+      previewNetworkBody: vi.fn(async () => ({
+        ok: true as const,
+        body: '{"message":"Database timeout"}',
+        truncated: false,
+        mimeType: "application/json",
+        bytes: 30,
+      })),
+    } as unknown as NonNullable<typeof window.desktopBridge>;
+
+    useBrowserPanelStore.setState({
+      browserStateByThreadKey: {
+        [scopedThreadKey(THREAD)]: { open: true, tabs: [tab], activeTabId: tab.id },
+      },
+    });
+    registerPreviewWebview(THREAD, tab.id, fakeWebviewHandle(88));
+
+    const screen = await render(
+      <BrowserPanel
+        threadRef={THREAD}
+        projectId={PROJECT}
+        flexGrow={1}
+        onClose={() => {}}
+        onAttachPageErrors={onAttachPageErrors}
+      />,
+    );
+    try {
+      document
+        .querySelector<HTMLButtonElement>('[data-testid="browser-toggle-diagnostics"]')!
+        .click();
+      await vi.waitFor(() =>
+        expect(document.querySelector('[data-testid="browser-diagnostics-drawer"]')).not.toBeNull(),
+      );
+      await vi.waitFor(() =>
+        expect(document.body.textContent).toContain("TypeError: cannot read foo"),
+      );
+
+      // Filter Console to Errors only and attach the single error entry.
+      document
+        .querySelector<HTMLButtonElement>('[data-testid="browser-diagnostics-errors-only"]')!
+        .click();
+      await vi.waitFor(() => expect(document.body.textContent).not.toContain("App mounted"));
+      document
+        .querySelector<HTMLButtonElement>('[data-testid="browser-diagnostics-attach-console-1"]')!
+        .click();
+      expect(onAttachPageErrors).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: "console-error.txt",
+          text: expect.stringContaining("TypeError: cannot read foo"),
+        }),
+        scopedThreadKey(THREAD),
+      );
+
+      // Switch to Network, toggle Bodies capture, expand failed request, preview body, and attach.
+      document
+        .querySelector<HTMLButtonElement>('[data-testid="browser-diagnostics-tab-network"]')!
+        .click();
+      await vi.waitFor(() =>
+        expect(
+          document.querySelector('[data-testid="browser-diagnostics-request-req-2"]'),
+        ).not.toBeNull(),
+      );
+      document
+        .querySelector<HTMLButtonElement>('[data-testid="browser-diagnostics-capture-bodies"]')!
+        .click();
+      await vi.waitFor(() => expect(controls).toContain("enable-bodies"));
+
+      document
+        .querySelector<HTMLButtonElement>('[data-testid="browser-diagnostics-request-req-2"]')!
+        .click();
+      await vi.waitFor(() =>
+        expect(
+          document.querySelector('[data-testid="browser-diagnostics-preview-body-req-2"]'),
+        ).not.toBeNull(),
+      );
+      document
+        .querySelector<HTMLButtonElement>('[data-testid="browser-diagnostics-preview-body-req-2"]')!
+        .click();
+      await vi.waitFor(() =>
+        expect(
+          document.querySelector('[data-testid="browser-diagnostics-body-req-2"]')?.textContent,
+        ).toContain("Database timeout"),
+      );
+
+      document
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="browser-diagnostics-attach-network-req-2"]',
+        )!
+        .click();
+      expect(onAttachPageErrors).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          name: "network-req-2.txt",
+          text: expect.stringContaining("Database timeout"),
+        }),
+        scopedThreadKey(THREAD),
+      );
+
+      // Verify DevTools-open notice appears when detached.
+      attached = false;
+      document
+        .querySelector<HTMLButtonElement>('[data-testid="browser-diagnostics-clear"]')!
+        .click();
+      await vi.waitFor(() =>
+        expect(
+          document.querySelector('[data-testid="browser-diagnostics-detached-notice"]'),
+        ).not.toBeNull(),
+      );
+
+      // Close drawer cleanly.
+      document
+        .querySelector<HTMLButtonElement>('[data-testid="browser-diagnostics-close"]')!
+        .click();
+      await vi.waitFor(() =>
+        expect(document.querySelector('[data-testid="browser-diagnostics-drawer"]')).toBeNull(),
+      );
+    } finally {
+      registerPreviewWebview(THREAD, tab.id, null);
+      screen.unmount();
+    }
+  });
 });

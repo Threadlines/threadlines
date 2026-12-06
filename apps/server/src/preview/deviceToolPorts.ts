@@ -19,7 +19,12 @@
 import { listProcessTreesAsync } from "@threadlines/shared/processTree";
 import { execFile } from "node:child_process";
 
-import { parseListenerPortNumbers, readListeningSockets } from "./parseListeningPorts.ts";
+import {
+  parseListenerPortNumbers,
+  parseWindowsNetstatPortNumbers,
+  readListeningSockets,
+  readWindowsListeningSockets,
+} from "./parseListeningPorts.ts";
 
 const SCAN_TIMEOUT_MS = 5_000;
 
@@ -69,13 +74,96 @@ function matchingProcessIds(): Promise<number[] | null> {
   });
 }
 
+const DEVICE_TOOL_COMMAND_REGEX = new RegExp(DEVICE_TOOL_COMMAND_PATTERN, "i");
+
+/**
+ * Parses PowerShell `Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,CommandLine | ConvertTo-Json -Compress`
+ * output and returns every matching device tool process and its descendants.
+ */
+export function findWindowsDeviceToolProcessIdsFromJson(json: string): ReadonlySet<number> {
+  const trimmed = json.trim();
+  if (trimmed === "") return new Set();
+  const parsed = JSON.parse(trimmed) as unknown;
+  const rows = Array.isArray(parsed) ? parsed : [parsed];
+  const childrenByParent = new Map<number, number[]>();
+  const roots: number[] = [];
+
+  for (const row of rows) {
+    if (typeof row !== "object" || row === null) continue;
+    const record = row as {
+      ProcessId?: unknown;
+      ParentProcessId?: unknown;
+      CommandLine?: unknown;
+    };
+    const pid = typeof record.ProcessId === "number" ? record.ProcessId : Number(record.ProcessId);
+    const ppid =
+      typeof record.ParentProcessId === "number"
+        ? record.ParentProcessId
+        : Number(record.ParentProcessId);
+    if (!Number.isInteger(pid) || pid <= 0) continue;
+    if (Number.isInteger(ppid) && ppid >= 0) {
+      const siblings = childrenByParent.get(ppid);
+      if (siblings) siblings.push(pid);
+      else childrenByParent.set(ppid, [pid]);
+    }
+    if (typeof record.CommandLine === "string") {
+      // Normalize backslashes so POSIX patterns match Windows command lines too.
+      const normalized = record.CommandLine.replaceAll("\\", "/");
+      if (DEVICE_TOOL_COMMAND_REGEX.test(normalized)) {
+        roots.push(pid);
+      }
+    }
+  }
+
+  const matched = new Set<number>();
+  const queue = [...roots];
+  for (const pid of queue) {
+    if (matched.has(pid)) continue;
+    matched.add(pid);
+    for (const child of childrenByParent.get(pid) ?? []) {
+      if (!matched.has(child)) queue.push(child);
+    }
+  }
+  return matched;
+}
+
+function findWindowsDeviceToolProcessIds(): Promise<ReadonlySet<number> | null> {
+  return new Promise((resolve) => {
+    execFile(
+      "powershell.exe",
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,CommandLine | ConvertTo-Json -Compress",
+      ],
+      {
+        encoding: "utf8",
+        timeout: SCAN_TIMEOUT_MS,
+        maxBuffer: 16 * 1024 * 1024,
+        windowsHide: true,
+      },
+      (error, stdout) => {
+        if (error !== null) {
+          resolve(null);
+          return;
+        }
+        try {
+          resolve(findWindowsDeviceToolProcessIdsFromJson(stdout));
+        } catch {
+          resolve(null);
+        }
+      },
+    );
+  });
+}
+
 /**
  * Every process that belongs to a device tool: the matches and all their
- * descendants. Null when that can't be known. Empty on Windows, where this
- * check does not run.
+ * descendants. Null when that can't be known.
  */
 export async function findDeviceToolProcessIds(): Promise<ReadonlySet<number> | null> {
-  if (process.platform === "win32") return new Set();
+  if (process.platform === "win32") return findWindowsDeviceToolProcessIds();
   const roots = await matchingProcessIds();
   if (roots === null) return null;
   if (roots.length === 0) return new Set();
@@ -88,6 +176,10 @@ async function scanDeviceToolPorts(): Promise<ReadonlySet<number> | null> {
   const pids = await findDeviceToolProcessIds();
   if (pids === null) return null;
   if (pids.size === 0) return new Set();
+  if (process.platform === "win32") {
+    const output = await readWindowsListeningSockets();
+    return output === null ? null : new Set(parseWindowsNetstatPortNumbers(output, pids));
+  }
   const output = await readListeningSockets({ pids: [...pids] });
   return output === null ? null : new Set(parseListenerPortNumbers(output));
 }
@@ -143,6 +235,11 @@ export function setOwnDeviceToolPort(
 ): void {
   if (port !== null) ownToolPorts.set(tool, port);
   else if (onlyIf === undefined || ownToolPorts.get(tool) === onlyIf) ownToolPorts.delete(tool);
+}
+
+/** Ports recorded directly by this server's own device host. */
+export function getOwnDeviceToolPorts(): ReadonlySet<number> {
+  return new Set(ownToolPorts.values());
 }
 
 const scanOnce = freshScans(scanDeviceToolPorts);

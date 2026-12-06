@@ -40,10 +40,13 @@ export const PreviewAutomationOperationSchema = Schema.Literals([
   "selectTab",
   "snapshot",
   "navigate",
+  "history",
   "click",
   "move",
   "drag",
   "type",
+  "select",
+  "upload",
   "press",
   "scroll",
   "evaluate",
@@ -52,6 +55,8 @@ export const PreviewAutomationOperationSchema = Schema.Literals([
   "resize",
   "setAppearance",
   "dialog",
+  "console",
+  "network",
 ]);
 export type PreviewAutomationOperation = typeof PreviewAutomationOperationSchema.Type;
 
@@ -63,10 +68,13 @@ export const PREVIEW_AUTOMATION_OPERATIONS = [
   "selectTab",
   "snapshot",
   "navigate",
+  "history",
   "click",
   "move",
   "drag",
   "type",
+  "select",
+  "upload",
   "press",
   "scroll",
   "evaluate",
@@ -75,6 +83,8 @@ export const PREVIEW_AUTOMATION_OPERATIONS = [
   "resize",
   "setAppearance",
   "dialog",
+  "console",
+  "network",
 ] as const satisfies ReadonlyArray<PreviewAutomationOperation>;
 
 /**
@@ -189,6 +199,9 @@ export class PreviewAutomationResultTooLargeError extends Schema.TaggedError<Pre
     if (this.operation === "screenshot") {
       return `The screenshot came to ${this.bytes} bytes, over the ${this.limitBytes} byte limit. Make the page smaller with browser_resize and take it again, or read the page with browser_snapshot instead.`;
     }
+    if (this.operation === "snapshot") {
+      return `snapshot returned ${this.bytes} bytes, over the ${this.limitBytes} byte limit. Narrow the snapshot with selector, ref, or maxChars.`;
+    }
     return `${this.operation} returned ${this.bytes} bytes, over the ${this.limitBytes} byte limit. Narrow the request.`;
   }
 }
@@ -216,7 +229,11 @@ export type PreviewAutomationError = typeof PreviewAutomationErrorSchema.Type;
  *   can run there even though it is another computer. Only sent to servers
  *   advertising `browserLoopbackTunnel`; older ones would refuse the word.
  */
-export const PreviewAutomationHostFeatureSchema = Schema.Literals(["cancel", "loopbackTunnel"]);
+export const PreviewAutomationHostFeatureSchema = Schema.Literals([
+  "cancel",
+  "loopbackTunnel",
+  "extendedAutomation",
+]);
 export type PreviewAutomationHostFeature = typeof PreviewAutomationHostFeatureSchema.Type;
 
 /**
@@ -495,6 +512,8 @@ export const PreviewAutomationResizeInputSchema = Schema.Struct({
   /** null for both means fill the panel and reflow with it. */
   width: Schema.NullOr(Schema.Finite),
   height: Schema.NullOr(Schema.Finite),
+  /** True enables mobile viewport metrics and touch emulation. */
+  mobile: Schema.optionalKey(Schema.Boolean),
 });
 
 export const PreviewAutomationSetAppearanceInputSchema = Schema.Struct({
@@ -531,6 +550,73 @@ export const PreviewAutomationDialogInputSchema = Schema.Struct({
 export type PreviewAutomationDialogInput = typeof PreviewAutomationDialogInputSchema.Type;
 
 export const PreviewAutomationEmptyInputSchema = PreviewAutomationTabTargetInputSchema;
+
+export const PreviewAutomationSnapshotInputSchema = Schema.Struct({
+  ...PreviewAutomationTabTargetFields,
+  /** Optional CSS selector to scope the aria snapshot to a subtree. */
+  selector: Schema.optionalKey(Schema.String),
+  /** Optional ref (e.g. `e7` or `f2e7`) from an earlier snapshot to scope to a subtree. */
+  ref: Schema.optionalKey(Schema.String),
+  /** Optional maximum characters for the returned aria tree. */
+  maxChars: Schema.optionalKey(Schema.Finite),
+});
+export type PreviewAutomationSnapshotInput = typeof PreviewAutomationSnapshotInputSchema.Type;
+
+export const PreviewAutomationScreenshotInputSchema = Schema.Struct({
+  ...PreviewAutomationTabTargetFields,
+  /** Capture the full scrollable document (bounded height) instead of only the viewport. */
+  fullPage: Schema.optionalKey(Schema.Boolean),
+  /** Crop the screenshot to one target element scrolled into view. */
+  target: Schema.optionalKey(PreviewAutomationTargetSchema),
+});
+export type PreviewAutomationScreenshotInput = typeof PreviewAutomationScreenshotInputSchema.Type;
+
+export const PreviewAutomationHistoryInputSchema = Schema.Struct({
+  ...PreviewAutomationTabTargetFields,
+  action: Schema.Literals(["back", "forward", "reload"]),
+  /** Skip HTTP cache when action is "reload". */
+  ignoreCache: Schema.optionalKey(Schema.Boolean),
+});
+export type PreviewAutomationHistoryInput = typeof PreviewAutomationHistoryInputSchema.Type;
+
+export const PreviewAutomationSelectInputSchema = Schema.Struct({
+  ...PreviewAutomationTabTargetFields,
+  target: PreviewAutomationTargetSchema,
+  /** Option values or visible labels to select on a <select> element. */
+  values: Schema.Array(Schema.String),
+});
+export type PreviewAutomationSelectInput = typeof PreviewAutomationSelectInputSchema.Type;
+
+export const PreviewAutomationUploadInputSchema = Schema.Struct({
+  ...PreviewAutomationTabTargetFields,
+  target: PreviewAutomationTargetSchema,
+  /** Local file paths inside the thread checkout or this thread's page assets folder. */
+  files: Schema.Array(Schema.String),
+});
+export type PreviewAutomationUploadInput = typeof PreviewAutomationUploadInputSchema.Type;
+
+export const PreviewAutomationConsoleInputSchema = Schema.Struct({
+  ...PreviewAutomationTabTargetFields,
+  level: Schema.optionalKey(Schema.Literals(["all", "error", "warn", "info", "log"])),
+  limit: Schema.optionalKey(Schema.Finite),
+  clear: Schema.optionalKey(Schema.Boolean),
+});
+export type PreviewAutomationConsoleInput = typeof PreviewAutomationConsoleInputSchema.Type;
+
+export const PreviewAutomationNetworkInputSchema = Schema.Struct({
+  ...PreviewAutomationTabTargetFields,
+  /** Substring filter matched against request URL or method. */
+  filter: Schema.optionalKey(Schema.String),
+  failedOnly: Schema.optionalKey(Schema.Boolean),
+  limit: Schema.optionalKey(Schema.Finite),
+  /** Fetch details (and opt-in body when includeBody is true) for one requestId. */
+  requestId: Schema.optionalKey(Schema.String),
+  /** Read response body for `requestId` (only for loopback/private or same-origin text responses). */
+  includeBody: Schema.optionalKey(Schema.Boolean),
+  /** Enable or disable bounded response body buffering for future requests on this tab. */
+  captureBodies: Schema.optionalKey(Schema.Boolean),
+});
+export type PreviewAutomationNetworkInput = typeof PreviewAutomationNetworkInputSchema.Type;
 
 // --- Operation results ------------------------------------------------------
 
@@ -589,16 +675,67 @@ export const PreviewAutomationSnapshotSchema = Schema.Struct({
    * half of what it means and a flat list throws that away.
    */
   page: Schema.String,
+  /** True when the aria tree was trimmed to stay within budget. */
+  truncated: Schema.optionalKey(Schema.Boolean),
   /** What the page has complained about since it loaded. Usually the answer. */
   console: Schema.Array(Schema.Struct({ level: Schema.String, text: Schema.String })),
   networkFailures: Schema.Array(Schema.Struct({ url: Schema.String, detail: Schema.String })),
 });
 export type PreviewAutomationSnapshot = typeof PreviewAutomationSnapshotSchema.Type;
 
+export const PreviewAutomationConsoleResultSchema = Schema.Struct({
+  tabId: Schema.String,
+  total: Schema.Finite,
+  entries: Schema.Array(
+    Schema.Struct({
+      level: Schema.String,
+      text: Schema.String,
+      at: Schema.String,
+    }),
+  ),
+  dialogs: Schema.optionalKey(Schema.Array(PreviewAutomationDialogEventSchema)),
+});
+export type PreviewAutomationConsoleResult = typeof PreviewAutomationConsoleResultSchema.Type;
+
+export const PreviewAutomationNetworkRequestSchema = Schema.Struct({
+  requestId: Schema.String,
+  method: Schema.String,
+  url: Schema.String,
+  resourceType: Schema.String,
+  status: Schema.NullOr(Schema.Finite),
+  statusText: Schema.NullOr(Schema.String),
+  mimeType: Schema.NullOr(Schema.String),
+  durationMs: Schema.NullOr(Schema.Finite),
+  encodedBytes: Schema.NullOr(Schema.Finite),
+  errorText: Schema.NullOr(Schema.String),
+  at: Schema.String,
+  bodyAvailable: Schema.Boolean,
+});
+export type PreviewAutomationNetworkRequest = typeof PreviewAutomationNetworkRequestSchema.Type;
+
+export const PreviewAutomationNetworkBodySchema = Schema.Struct({
+  body: Schema.String,
+  truncated: Schema.Boolean,
+  mimeType: Schema.NullOr(Schema.String),
+  bytes: Schema.Finite,
+});
+export type PreviewAutomationNetworkBody = typeof PreviewAutomationNetworkBodySchema.Type;
+
+export const PreviewAutomationNetworkResultSchema = Schema.Struct({
+  tabId: Schema.String,
+  capturingBodies: Schema.Boolean,
+  total: Schema.Finite,
+  requests: Schema.Array(PreviewAutomationNetworkRequestSchema),
+  selectedBody: Schema.optionalKey(Schema.NullOr(PreviewAutomationNetworkBodySchema)),
+  bodyRefusal: Schema.optionalKey(Schema.String),
+  dialogs: Schema.optionalKey(Schema.Array(PreviewAutomationDialogEventSchema)),
+});
+export type PreviewAutomationNetworkResult = typeof PreviewAutomationNetworkResultSchema.Type;
+
 export const PreviewAutomationScreenshotSchema = Schema.Struct({
   /** Base64 image, so it can go back as an image block the model actually sees. */
   data: Schema.String,
-  /** The page's size in CSS pixels. */
+  /** The captured region's size in CSS pixels. */
   width: Schema.Finite,
   height: Schema.Finite,
   /** What `data` is. Absent from older clients, which only send PNG. */
@@ -609,5 +746,24 @@ export const PreviewAutomationScreenshotSchema = Schema.Struct({
    * the picture is at the page's own scale, or an older client did not say.
    */
   scale: Schema.optionalKey(Schema.Finite),
+  /** Top-left CSS pixel origin of a cropped screenshot inside `coordinateSpace`. */
+  originX: Schema.optionalKey(Schema.Finite),
+  originY: Schema.optionalKey(Schema.Finite),
+  /** Whether image coordinates map to the current viewport or the full scrollable document. */
+  coordinateSpace: Schema.optionalKey(Schema.Literals(["viewport", "document"])),
 });
 export type PreviewAutomationScreenshot = typeof PreviewAutomationScreenshotSchema.Type;
+
+export const PreviewAutomationServersResultSchema = Schema.Struct({
+  servers: Schema.Array(
+    Schema.Struct({
+      url: Schema.String,
+      port: Schema.Finite,
+      title: Schema.NullOr(Schema.String),
+      processName: Schema.String,
+      branch: Schema.optionalKey(Schema.NullOr(Schema.String)),
+      match: Schema.optionalKey(Schema.Literals(["thread", "worktree", "other"])),
+    }),
+  ),
+});
+export type PreviewAutomationServersResult = typeof PreviewAutomationServersResultSchema.Type;

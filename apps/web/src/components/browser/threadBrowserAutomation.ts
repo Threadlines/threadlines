@@ -575,6 +575,16 @@ export function resolveThreadBrowserTarget(
     setViewport: (viewport) => {
       if (tabId !== "") useBrowserPanelStore.getState().setTabViewport(threadRef, tabId, viewport);
     },
+    authorizeUrl: async (url, signal) => {
+      const normalized = normalizePreviewUrl(url);
+      if (normalized === null) {
+        throw new Error(`${JSON.stringify(url)} is not a URL this browser can open.`);
+      }
+      if (tabId === "") {
+        throw new Error("The browser panel has no tab to navigate.");
+      }
+      await ensureSiteAllowed(new URL(normalized).hostname, normalized, tabId, signal);
+    },
     // The address belongs to the element, so this is the one operation the
     // main process cannot do on the agent's behalf.
     navigate: async (url, signal) => {
