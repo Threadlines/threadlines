@@ -201,7 +201,8 @@ export function buildFindScript(target: NamedTarget): string {
     const clickable =
       Number(right.element.matches(clickableSelector)) -
       Number(left.element.matches(clickableSelector));
-    return clickable !== 0 ? clickable : depth(left.element) - depth(right.element);
+    // Deepest element first so an inner span/div wins over <body> or wrappers.
+    return clickable !== 0 ? clickable : depth(right.element) - depth(left.element);
   };
   const exact = candidates.filter((candidate) => candidate.text === wanted).sort(rank);
   if (exact.length > 0) {

@@ -40,6 +40,7 @@ import {
   hasLifecycleWork,
   notePageHidden,
   notePageShown,
+  notePageUserEdit,
   runBrowserLifecycleCheck,
 } from "./browserLifecycle";
 import { serveLoopbackTunnels } from "./loopbackTunnels";
@@ -483,6 +484,9 @@ export function useBrowserPageWatchers(): void {
       const page = attachedPages().find((entry) => entry.webContentsId === control.webContentsId);
       if (page !== undefined) {
         useBrowserPanelStore.getState().markBrowserUserControlled(page.threadRef);
+        if (control.input === "keyboard") {
+          notePageUserEdit(page.threadRef, page.tabId);
+        }
       }
     });
   }, []);
@@ -636,8 +640,10 @@ export function LiveThreadBrowserView({ browser }: { browser: LiveThreadBrowserR
         left: "anchor(left)",
         width: "anchor-size(width)",
         height: "anchor-size(height)",
-        // Over the app, under toasts (z-45) and menus and dialogs (z-50).
-        zIndex: 40,
+        // Over the normal workspace (z-0..z-30), strictly under floating
+        // workspace overlays like the overlay sidebar and selection popover
+        // (z-40), toasts (z-45), and menus and dialogs (z-50).
+        zIndex: 35,
       }
     : {
         // Nothing here is meant to be seen, only kept running at the size it
@@ -656,7 +662,11 @@ export function LiveThreadBrowserView({ browser }: { browser: LiveThreadBrowserR
       };
 
   return (
-    <div style={containerStyle} data-testid={`browser-live-${threadKey}`}>
+    <div
+      style={containerStyle}
+      data-testid={`browser-live-${threadKey}`}
+      data-find-region={shown ? "browser" : undefined}
+    >
       {browserState.tabs.map((tab) => {
         const page = pageStates[tab.id] ?? { drawn: false, evicted: false };
         if (page.evicted && tab.id !== visibleTabId) return null;

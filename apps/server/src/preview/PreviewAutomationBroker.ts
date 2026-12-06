@@ -622,6 +622,23 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
         ),
       ),
     );
+    let responded = false;
+    const restoreMovedIfUndelivered = () => {
+      if (
+        moved &&
+        !responded &&
+        hosts.get(input.threadId) !== connection &&
+        holders.get(input.threadId)?.hostId === connection.hostId
+      ) {
+        const set = movedAgents.get(input.threadId) ?? new Set<string>();
+        set.add(input.agentId);
+        movedAgents.set(input.threadId, set);
+      }
+    };
+    const sendCancelIfStillPending = () =>
+      pending.has(requestId) && connection.features.has("cancel")
+        ? Queue.offer(connection.queue, { _tag: "cancel", requestId }).pipe(Effect.asVoid)
+        : Effect.void;
     const result = yield* Queue.offer(connection.queue, {
       requestId,
       threadId: input.threadId,
@@ -630,7 +647,31 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
       input: input.input as PreviewAutomationRequest["input"],
       ...(moved ? { moved: true as const } : {}),
     }).pipe(
-      Effect.andThen(Effect.raceFirst(Deferred.await(deferred), timedOut)),
+      Effect.andThen(
+        Effect.raceFirst(
+          Deferred.await(deferred).pipe(
+            Effect.tap(() =>
+              Effect.sync(() => {
+                responded = true;
+              }),
+            ),
+          ),
+          timedOut,
+        ),
+      ),
+      // If the caller is interrupted (for example, the user hit Stop), tell a
+      // cancel-capable desktop host to drop the queued action or approval bar.
+      Effect.onInterrupt(() =>
+        Effect.suspend(() => {
+          restoreMovedIfUndelivered();
+          return sendCancelIfStillPending();
+        }),
+      ),
+      Effect.onError(() =>
+        Effect.sync(() => {
+          restoreMovedIfUndelivered();
+        }),
+      ),
       // Whatever settled it, this request is over. Left behind, its entry would
       // catch a late response meant for nobody and hold the deferred forever.
       Effect.ensuring(Effect.sync(() => pending.delete(requestId))),

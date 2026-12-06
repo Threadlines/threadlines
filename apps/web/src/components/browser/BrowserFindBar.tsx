@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 
+import { callWhenReady } from "../../browserPanelStore";
 import { FindBar } from "../FindBar";
 
 import type { PreviewWebview } from "./PreviewTabFrame";
@@ -48,7 +49,7 @@ export function BrowserFindBar({
     webview.addEventListener("found-in-page", onFound);
     return () => {
       webview.removeEventListener("found-in-page", onFound);
-      webview.stopFindInPage("clearSelection");
+      callWhenReady(() => webview.stopFindInPage("clearSelection"));
     };
   }, [webview]);
 
@@ -62,15 +63,15 @@ export function BrowserFindBar({
     if (text === "") {
       requestIdRef.current = null;
       setTally(null);
-      webview.stopFindInPage("clearSelection");
+      callWhenReady(() => webview.stopFindInPage("clearSelection"));
       return;
     }
     // Cleared before each refined query: a find continues from wherever the
     // previous request anchored, so without this, typing more letters hunts
     // onward from the last jump instead of taking the first match from the
     // top -- which is the one being asked about.
-    webview.stopFindInPage("clearSelection");
-    requestIdRef.current = webview.findInPage(text);
+    callWhenReady(() => webview.stopFindInPage("clearSelection"));
+    requestIdRef.current = callWhenReady(() => webview.findInPage(text));
   };
 
   const step = (forward: boolean) => {
@@ -86,11 +87,13 @@ export function BrowserFindBar({
       tally.matches > 0 &&
       (forward ? tally.active >= tally.matches : tally.active <= 1);
     if (wrapping) {
-      webview.stopFindInPage("clearSelection");
-      requestIdRef.current = webview.findInPage(query, { forward });
+      callWhenReady(() => webview.stopFindInPage("clearSelection"));
+      requestIdRef.current = callWhenReady(() => webview.findInPage(query, { forward }));
       return;
     }
-    requestIdRef.current = webview.findInPage(query, { forward, findNext: true });
+    requestIdRef.current = callWhenReady(() =>
+      webview.findInPage(query, { forward, findNext: true }),
+    );
   };
 
   return (

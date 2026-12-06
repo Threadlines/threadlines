@@ -112,6 +112,7 @@ import {
   DRAW_OVERLAY_BINDING,
   DRAW_OVERLAY_STASH,
   DRAW_OVERLAY_TEARDOWN_SCRIPT,
+  MAX_DRAW_ELEMENTS,
 } from "./drawOverlayScript.ts";
 import * as PreviewScopes from "./PreviewScopes.ts";
 import type { SignInPopupCertificateRefusal } from "./signInPopups.ts";
@@ -123,6 +124,8 @@ import {
 } from "./textReceiverScript.ts";
 import {
   buildPickOverlayScript,
+  MAX_ANNOTATION_NOTE_CHARS,
+  MAX_PICK_ELEMENTS,
   PICK_OVERLAY_BINDING,
   PICK_OVERLAY_STASH,
   PICK_OVERLAY_TEARDOWN_SCRIPT,
@@ -269,6 +272,8 @@ interface AttachedTab {
   expectedAgentInputs: Array<{ kind: "mouseDown" | "mouseWheel"; expiresAt: number }>;
   /** Until when the user's keys are kept out of the page; see `agentKeys`. */
   holdUserKeysUntil: number;
+  /** Identifies which `agentKeys` loan owns `holdUserKeysUntil` so release is scoped. */
+  holdUserKeysToken: number;
   /** Reference count of active element-description calls holding `Accessibility.enable` open. */
   accessibilityUsers: number;
   /** Frame id -> its own CDP session, for frames in other processes; see `routePoint`. */
@@ -585,6 +590,15 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
   /** Whoever is waiting for a drawing to be attached, so turning the mode off
    *  can release them. */
   const drawWaiters = new Map<number, () => void>();
+  /** Per-tab binding token authenticating drawing overlay replies. */
+  const drawTokens = new Map<number, string>();
+  /** Monotonic generation per tab so stale setAnnotationMode calls cannot overwrite newer ones. */
+  const drawGenerations = new Map<number, number>();
+  /** Incremented whenever a drawing wait is cancelled (mode null/idle or crash) so in-flight awaitDrawing calls bail out. */
+  const drawWaitGenerations = new Map<number, number>();
+  /** Current annotation mode per tab; awaitDrawing only waits while "draw" or "erase" is active. */
+  const drawActiveModes = new Map<number, DesktopPreviewAnnotationMode>();
+  let nextKeyboardLoanToken = 0;
   const navigationGuards = new Map<number, NavigationGuard>();
   const popupCertificateHandlers = new Map<number, SignInPopupCertificateRefusal>();
 
@@ -985,6 +999,7 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
   ) =>
     Effect.suspend(() => {
       const startedAt = Date.now();
+      const loanToken = ++nextKeyboardLoanToken;
       const holdUserKeys = () => {
         const tab = attached.get(webContentsId);
         // Not for a page the user has taken over: these keys will be refused,
@@ -995,7 +1010,14 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
         ) {
           return;
         }
+        tab.holdUserKeysToken = loanToken;
         tab.holdUserKeysUntil = startedAt + PREVIEW_AGENT_KEYBOARD_HOLD_MS;
+      };
+      const releaseUserKeys = () => {
+        const tab = attached.get(webContentsId);
+        if (tab !== undefined && tab.holdUserKeysToken === loanToken) {
+          tab.holdUserKeysUntil = 0;
+        }
       };
       // On arrival, before anything that waits: the focus is right behind.
       holdUserKeys();
@@ -1031,6 +1053,7 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
             return yield* keys(send, { contents, refusal });
           }),
         ),
+        Effect.ensuring(Effect.sync(releaseUserKeys)),
       );
     });
 
@@ -1922,6 +1945,9 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
   const attachDebugger = Effect.fn("PreviewAutomation.attachDebugger")(function* (
     webContentsId: number,
   ) {
+    // Verify the guest exists before creating a per-id lock entry so destroyed
+    // ids cannot leak semaphores.
+    yield* resolve(webContentsId);
     return yield* attachLockOf(webContentsId).withPermits(1)(
       Effect.gen(function* () {
         const contents = yield* resolve(webContentsId);
@@ -1946,6 +1972,7 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
           controlEpoch: 0,
           expectedAgentInputs: [],
           holdUserKeysUntil: 0,
+          holdUserKeysToken: 0,
           accessibilityUsers: 0,
           frameSessions: new Map(),
           sessionOwners: new Map(),
@@ -1955,13 +1982,16 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
           dispose: () => {},
         };
 
+        let attachedHere = false;
         if (!contents.debugger.isAttached()) {
           yield* Effect.try({
             try: () => contents.debugger.attach("1.3"),
             catch: (cause) =>
               new PreviewCommandError({ webContentsId, method: "debugger.attach", cause }),
           });
+          attachedHere = true;
         }
+        let committed = false;
         // First, ahead of everything that only the agent needs, and before this
         // waits on anything: the page's first request must already carry the name
         // its site gets (`previewIdentity.ts`).
@@ -2215,46 +2245,66 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
         };
         attached.set(webContentsId, tab);
 
-        // Best effort. Without it, frames in other processes and workers are not
-        // told the browser's name separately, and input meant for such a frame
-        // lands as it did before, on the frame's element.
-        yield* sendCommand(contents, "Target.setAutoAttach", CHILD_TARGET_AUTO_ATTACH).pipe(
-          Effect.ignore,
+        return yield* Effect.gen(function* () {
+          // Best effort. Without it, frames in other processes and workers are not
+          // told the browser's name separately, and input meant for such a frame
+          // lands as it did before, on the frame's element.
+          yield* sendCommand(contents, "Target.setAutoAttach", CHILD_TARGET_AUTO_ATTACH).pipe(
+            Effect.ignore,
+          );
+
+          yield* sendCommand(contents, "Page.enable");
+          tab.pageDomainEnabled = true;
+          ensureUnloadListener(contents);
+          const dialogState = dialogStateOf(webContentsId);
+          // Reset stale CDP script ids from any prior attachment on this guest.
+          dialogState.newDocumentScriptId = undefined;
+          dialogState.childNewDocumentScriptIds.clear();
+          yield* sendCommand(contents, "Runtime.addBinding", {
+            name: PREVIEW_DIALOG_BINDING,
+          }).pipe(Effect.ignore);
+          yield* syncDialogInterceptor(contents, dialogState, {
+            armed: dialogState.navigationArmed ? dialogState.armed : null,
+            updateNewDocument: true,
+          }).pipe(Effect.ignore);
+          // We only record request URLs and failures and never call
+          // `Network.getResponseBody`, so tell Chromium not to buffer response bodies.
+          yield* sendCommand(contents, "Network.enable", {
+            maxTotalBufferSize: 0,
+            maxResourceBufferSize: 0,
+          });
+          yield* sendCommand(contents, "Log.enable");
+          // The guest believes it is focused even while the user's caret is
+          // elsewhere in the embedding window. Agent input pulls focus onto the
+          // <webview> and the web client hands it straight back (browserFocusGuard);
+          // without this, that hand-back would fire blur into the page and close
+          // the menus and dropdowns the agent just opened. Not for a page set to
+          // run in the background: see `setLifecycle`.
+          const lifecycleState = lifecycles.get(webContentsId)?.state ?? "active";
+          yield* sendCommand(contents, "Emulation.setFocusEmulationEnabled", {
+            enabled: runsInFull(lifecycleState),
+          }).pipe(Effect.ignore);
+
+          committed = true;
+          return buildStatus(webContentsId, contents);
+        }).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              if (committed) return;
+              tab.dispose();
+              if (attached.get(webContentsId) === tab) {
+                attached.delete(webContentsId);
+              }
+              if (attachedHere && !contents.isDestroyed() && contents.debugger.isAttached()) {
+                try {
+                  contents.debugger.detach();
+                } catch {
+                  // Already detached or destroyed.
+                }
+              }
+            }),
+          ),
         );
-
-        yield* sendCommand(contents, "Page.enable");
-        tab.pageDomainEnabled = true;
-        ensureUnloadListener(contents);
-        const dialogState = dialogStateOf(webContentsId);
-        // Reset stale CDP script ids from any prior attachment on this guest.
-        dialogState.newDocumentScriptId = undefined;
-        dialogState.childNewDocumentScriptIds.clear();
-        yield* sendCommand(contents, "Runtime.addBinding", {
-          name: PREVIEW_DIALOG_BINDING,
-        }).pipe(Effect.ignore);
-        yield* syncDialogInterceptor(contents, dialogState, {
-          armed: dialogState.navigationArmed ? dialogState.armed : null,
-          updateNewDocument: true,
-        }).pipe(Effect.ignore);
-        // We only record request URLs and failures and never call
-        // `Network.getResponseBody`, so tell Chromium not to buffer response bodies.
-        yield* sendCommand(contents, "Network.enable", {
-          maxTotalBufferSize: 0,
-          maxResourceBufferSize: 0,
-        });
-        yield* sendCommand(contents, "Log.enable");
-        // The guest believes it is focused even while the user's caret is
-        // elsewhere in the embedding window. Agent input pulls focus onto the
-        // <webview> and the web client hands it straight back (browserFocusGuard);
-        // without this, that hand-back would fire blur into the page and close
-        // the menus and dropdowns the agent just opened. Not for a page set to
-        // run in the background: see `setLifecycle`.
-        const lifecycleState = lifecycles.get(webContentsId)?.state ?? "active";
-        yield* sendCommand(contents, "Emulation.setFocusEmulationEnabled", {
-          enabled: runsInFull(lifecycleState),
-        }).pipe(Effect.ignore);
-
-        return buildStatus(webContentsId, contents);
       }),
     );
   });
@@ -2660,10 +2710,27 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
   const trackDestruction = (webContentsId: number, contents: WebContents) => {
     if (trackedDestruction.has(contents)) return;
     trackedDestruction.add(contents);
+    const onRenderGone = () => {
+      pendingPicks.get(webContentsId)?.supersede();
+      drawGenerations.set(webContentsId, (drawGenerations.get(webContentsId) ?? 0) + 1);
+      drawWaitGenerations.set(webContentsId, (drawWaitGenerations.get(webContentsId) ?? 0) + 1);
+      drawActiveModes.delete(webContentsId);
+      drawWaiters.get(webContentsId)?.();
+      drawTokens.delete(webContentsId);
+      attached.get(webContentsId)?.dispose();
+      attached.delete(webContentsId);
+    };
+    contents.on("render-process-gone", onRenderGone);
     contents.once("destroyed", () => {
+      contents.off("render-process-gone", onRenderGone);
       pendingPicks.get(webContentsId)?.supersede();
       drawWaiters.get(webContentsId)?.();
+      drawTokens.delete(webContentsId);
+      drawGenerations.delete(webContentsId);
+      drawWaitGenerations.delete(webContentsId);
+      drawActiveModes.delete(webContentsId);
       frameNumbering.delete(webContentsId);
+      attached.get(webContentsId)?.dispose();
       attached.delete(webContentsId);
       attachLocks.delete(webContentsId);
       lifecycles.delete(webContentsId);
@@ -3053,7 +3120,9 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
       recordScopeAccess(contents, access);
     }),
     status: Effect.fn("PreviewAutomation.status")(function* (webContentsId: number) {
-      const contents = yield* resolveAttached(webContentsId);
+      // Passive read: polling status from the UI must not force debugger
+      // reattachment while DevTools is open or wake a background/frozen tab.
+      const contents = yield* resolve(webContentsId);
       return buildStatus(webContentsId, contents);
     }),
     snapshot: Effect.fn("PreviewAutomation.snapshot")(function* (webContentsId: number) {
@@ -3111,42 +3180,41 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
       mode: DesktopPreviewPickMode,
     ) {
       const contents = yield* resolveAttached(webContentsId);
-      let supersede = () => {};
-      const token = { supersede: () => supersede() };
-      pendingPicks.get(webContentsId)?.supersede();
-      pendingPicks.set(webContentsId, token);
+      const pickToken = randomBytes(16).toString("hex");
+      const clampPickCount = (value: unknown): number | null =>
+        typeof value === "number" && Number.isInteger(value) && value >= 0
+          ? Math.min(value, MAX_PICK_ELEMENTS)
+          : null;
 
-      yield* sendCommand(contents, "DOM.enable", {});
-      // The binding is how the injected overlay reports back. Adding it twice
-      // is harmless, and it must exist before the script that calls it runs.
-      // It lasts as long as the document, which is as long as the overlay.
-      yield* sendCommand(contents, "Runtime.addBinding", {
-        name: PICK_OVERLAY_BINDING,
-      }).pipe(Effect.ignore);
-
-      yield* sendCommand(contents, "Runtime.evaluate", {
-        expression: buildPickOverlayScript(colorScheme, mode),
-      });
-
-      // The wait is a loop rather than one promise, because the overlay now
-      // speaks twice: once when elements are chosen -- so they can be described
-      // while they still exist -- and once when the note is settled. Between
-      // the two the page is free to die (a dev server reloading it, most
-      // often), and the early description is what lets the annotation survive
-      // that. No timeout: writing a note takes as long as it takes, and an
-      // armed pick is settled by escape, by another tool, or by the page
-      // itself navigating away before anything was chosen.
       type PickEvent =
         | { readonly kind: "chosen"; readonly count: number }
         | { readonly kind: "final"; readonly result: PickResult | null };
       const eventQueue: PickEvent[] = [];
       let closed = false;
+      let superseded = false;
+      let listenersAttached = false;
+      let overlayInstalled = false;
       let notifyWaiter: (() => void) | null = null;
       const push = (event: PickEvent) => {
         if (closed) return;
         eventQueue.push(event);
         notifyWaiter?.();
       };
+
+      // Wire supersede synchronously before any async CDP setup so cancelling
+      // or replacing this pick mid-setup cannot leave an orphan overlay or waiter.
+      const token = {
+        supersede: () => {
+          superseded = true;
+          if (pendingPicks.get(webContentsId) === token) {
+            pendingPicks.delete(webContentsId);
+          }
+          push({ kind: "final", result: null });
+        },
+      };
+      pendingPicks.get(webContentsId)?.supersede();
+      pendingPicks.set(webContentsId, token);
+
       const onMessage = (_event: unknown, method: string, params: Record<string, unknown>) => {
         if (method === "Page.frameNavigated") {
           const frame = params.frame as { parentId?: string } | undefined;
@@ -3164,181 +3232,330 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
         }
         try {
           const payload = JSON.parse(String(params.payload ?? "{}")) as {
-            chosen?: number;
-            count?: number;
-            note?: string | null;
-            styleChanges?: ReadonlyArray<{ property: string; from: string; to: string }>;
-            cancelled?: boolean;
+            token?: unknown;
+            chosen?: unknown;
+            count?: unknown;
+            note?: unknown;
+            styleChanges?: unknown;
+            cancelled?: unknown;
           };
-          if (typeof payload.chosen === "number") {
-            push({ kind: "chosen", count: payload.chosen });
+          if (payload.token !== pickToken) {
             return;
           }
+          const chosenCount = clampPickCount(payload.chosen);
+          if (chosenCount !== null) {
+            push({ kind: "chosen", count: chosenCount });
+            return;
+          }
+          const finalCount = clampPickCount(payload.count);
+          const note =
+            typeof payload.note === "string"
+              ? payload.note.slice(0, MAX_ANNOTATION_NOTE_CHARS)
+              : null;
+          const styleChanges = Array.isArray(payload.styleChanges)
+            ? payload.styleChanges
+                .filter(
+                  (entry): entry is { property: string; from: string; to: string } =>
+                    typeof entry === "object" &&
+                    entry !== null &&
+                    typeof (entry as { property?: unknown }).property === "string" &&
+                    typeof (entry as { from?: unknown }).from === "string" &&
+                    typeof (entry as { to?: unknown }).to === "string",
+                )
+                .slice(0, 20)
+            : [];
           push({
             kind: "final",
             result:
-              payload.cancelled === true || payload.count === undefined || payload.count < 1
+              payload.cancelled === true || finalCount === null || finalCount < 1
                 ? null
                 : {
-                    count: payload.count,
-                    note: payload.note ?? null,
-                    styleChanges: payload.styleChanges ?? [],
+                    count: finalCount,
+                    note,
+                    styleChanges,
                   },
           });
         } catch {
-          push({ kind: "final", result: null });
+          // Ignore malformed unauthenticated binding calls from the guest page.
+          return;
         }
       };
-      contents.debugger.on("message", onMessage);
-      // Reaching for another tool settles this one, rather than leaving it
-      // waiting on a binding that will never be called.
-      supersede = () => {
-        pendingPicks.delete(webContentsId);
-        push({ kind: "final", result: null });
-      };
-      const nextEvent = () =>
-        new Promise<PickEvent>((resolve) => {
-          const take = () => {
-            const event = eventQueue.shift();
-            if (event === undefined) {
-              notifyWaiter = take;
-              return;
-            }
-            notifyWaiter = null;
-            resolve(event);
-          };
-          take();
+      const onClosed = () => push({ kind: "final", result: null });
+
+      return yield* Effect.gen(function* () {
+        yield* sendCommand(contents, "DOM.enable", {});
+        // The binding is how the injected overlay reports back. Adding it twice
+        // is harmless, and it must exist before the script that calls it runs.
+        // It lasts as long as the document, which is as long as the overlay.
+        yield* sendCommand(contents, "Runtime.addBinding", {
+          name: PICK_OVERLAY_BINDING,
+        }).pipe(Effect.ignore);
+
+        if (superseded) {
+          return [] as DesktopPreviewPickedElement[];
+        }
+
+        // Attach listeners before installing the overlay so early events
+        // cannot be missed.
+        contents.debugger.on("message", onMessage);
+        contents.debugger.on("detach", onClosed);
+        contents.on("render-process-gone", onClosed);
+        listenersAttached = true;
+        overlayInstalled = true;
+
+        yield* sendCommand(contents, "Runtime.evaluate", {
+          expression: buildPickOverlayScript(colorScheme, mode, pickToken),
         });
 
-      let earlyDescribed: DesktopPreviewPickedElement[] = [];
-      let picked: PickResult | null = null;
-      for (;;) {
-        const event = yield* Effect.promise(() => nextEvent());
-        if (event.kind === "chosen") {
-          earlyDescribed = yield* describeStashed(contents, PICK_OVERLAY_STASH, event.count).pipe(
-            Effect.orElseSucceed(() => []),
-          );
-          continue;
+        if (superseded) {
+          return [] as DesktopPreviewPickedElement[];
         }
-        picked = event.result;
-        break;
-      }
-      closed = true;
-      contents.debugger.off("message", onMessage);
 
-      // A superseded pick owns nothing on the page any more: its overlay was
-      // replaced, and tearing down would take its replacement with it.
-      const current = pendingPicks.get(webContentsId) === token;
-      if (current) {
-        pendingPicks.delete(webContentsId);
-      }
-
-      // Described before the teardown runs, because the teardown is what drops
-      // the overlay's handles on the elements it chose.
-      const described: DesktopPreviewPickedElement[] = [];
-      if (current && picked !== null) {
-        let elements = yield* describeStashed(contents, PICK_OVERLAY_STASH, picked.count).pipe(
-          Effect.orElseSucceed((): DesktopPreviewPickedElement[] => []),
-        );
-        // Fewer than were chosen means the document died with the stash --
-        // the note arrived from pagehide -- and the descriptions taken at
-        // choose time are the ones that still know the elements.
-        if (elements.length < picked.count && earlyDescribed.length > elements.length) {
-          elements = earlyDescribed;
-        }
-        for (const element of elements) {
-          described.push({
-            ...element,
-            note: picked.note,
-            // Attached to the element they were made on. A region shares one
-            // note but tweaks only ever apply to a lone element, so this is
-            // never spread across a set.
-            styleChanges: picked.styleChanges,
+        const nextEvent = () =>
+          new Promise<PickEvent>((resolve) => {
+            const take = () => {
+              const event = eventQueue.shift();
+              if (event === undefined) {
+                notifyWaiter = take;
+                return;
+              }
+              notifyWaiter = null;
+              resolve(event);
+            };
+            take();
           });
+
+        // The wait is a loop rather than one promise, because the overlay
+        // speaks twice: once when elements are chosen -- so they can be
+        // described while they still exist -- and once when the note is
+        // settled. Between the two the page is free to die (a dev server
+        // reloading it, most often), and the early description is what lets the
+        // annotation survive that.
+        let earlyDescribed: DesktopPreviewPickedElement[] = [];
+        let picked: PickResult | null = null;
+        for (;;) {
+          const event = yield* Effect.promise(() => nextEvent());
+          if (event.kind === "chosen") {
+            earlyDescribed = yield* describeStashed(contents, PICK_OVERLAY_STASH, event.count).pipe(
+              Effect.orElseSucceed(() => []),
+            );
+            continue;
+          }
+          picked = event.result;
+          break;
         }
-      }
 
-      if (current) {
-        yield* sendCommand(contents, "Runtime.evaluate", {
-          expression: PICK_OVERLAY_TEARDOWN_SCRIPT,
-        }).pipe(Effect.ignore);
-      }
-
-      return described;
+        // Described before the ensuring block runs teardown, because teardown
+        // drops the overlay's handles on the elements it chose.
+        const described: DesktopPreviewPickedElement[] = [];
+        const current = !superseded && pendingPicks.get(webContentsId) === token;
+        if (current && picked !== null) {
+          let elements = yield* describeStashed(contents, PICK_OVERLAY_STASH, picked.count).pipe(
+            Effect.orElseSucceed((): DesktopPreviewPickedElement[] => []),
+          );
+          // Fewer than were chosen means the document died with the stash --
+          // the note arrived from pagehide -- and the descriptions taken at
+          // choose time are the ones that still know the elements.
+          if (elements.length < picked.count && earlyDescribed.length > elements.length) {
+            elements = earlyDescribed;
+          }
+          for (const element of elements) {
+            described.push({
+              ...element,
+              note: picked.note,
+              // Attached to the element they were made on. A region shares one
+              // note but tweaks only ever apply to a lone element, so this is
+              // never spread across a set.
+              styleChanges: picked.styleChanges,
+            });
+          }
+        }
+        return described;
+      }).pipe(
+        Effect.ensuring(
+          Effect.gen(function* () {
+            closed = true;
+            if (listenersAttached && !contents.isDestroyed()) {
+              contents.debugger.off("message", onMessage);
+              contents.debugger.off("detach", onClosed);
+              contents.off("render-process-gone", onClosed);
+            }
+            const active = pendingPicks.get(webContentsId);
+            if (active === token) {
+              pendingPicks.delete(webContentsId);
+            }
+            // Tear down when we still own the pick OR when cancelPick cleared
+            // the slot while our setup was in flight. Never tear down when a
+            // newer pick replaced us in pendingPicks.
+            if (
+              overlayInstalled &&
+              (active === token || active === undefined) &&
+              !contents.isDestroyed()
+            ) {
+              yield* sendCommand(contents, "Runtime.evaluate", {
+                expression: PICK_OVERLAY_TEARDOWN_SCRIPT,
+              }).pipe(Effect.ignore);
+            }
+          }),
+        ),
+      );
     }),
     awaitDrawing: Effect.fn("PreviewAutomation.awaitDrawing")(function* (webContentsId: number) {
+      const expectedToken = drawTokens.get(webContentsId);
+      const startWaitGen = drawWaitGenerations.get(webContentsId) ?? 0;
+      const isInkModeActive = () => {
+        const activeMode = drawActiveModes.get(webContentsId);
+        return activeMode === "draw" || activeMode === "erase";
+      };
+      if (expectedToken === undefined || expectedToken === "" || !isInkModeActive()) {
+        return null;
+      }
       const contents = yield* resolveAttached(webContentsId);
       yield* sendCommand(contents, "DOM.enable", {});
       yield* sendCommand(contents, "Runtime.addBinding", {
         name: DRAW_OVERLAY_BINDING,
       }).pipe(Effect.ignore);
 
-      const attached = yield* Effect.tryPromise({
+      if (
+        drawTokens.get(webContentsId) !== expectedToken ||
+        (drawWaitGenerations.get(webContentsId) ?? 0) !== startWaitGen ||
+        !isInkModeActive()
+      ) {
+        return null;
+      }
+
+      // Settle any previous waiter before installing ours so it never leaks.
+      drawWaiters.get(webContentsId)?.();
+
+      let finishWaiter: (() => void) | null = null;
+      const attachedResult = yield* Effect.tryPromise({
         try: () =>
           new Promise<{ note: string | null; count: number } | null>((settle) => {
             let done = false;
+            const cleanup = () => {
+              if (!contents.isDestroyed()) {
+                contents.debugger.off("message", onMessage);
+                contents.debugger.off("detach", onClosed);
+                contents.off("render-process-gone", onClosed);
+              }
+              if (finishWaiter !== null && drawWaiters.get(webContentsId) === finishWaiter) {
+                drawWaiters.delete(webContentsId);
+              }
+            };
             const finish = (value: { note: string | null; count: number } | null) => {
               if (done) return;
               done = true;
-              contents.debugger.off("message", onMessage);
+              cleanup();
               settle(value);
             };
+            const onClosed = () => finish(null);
             const onMessage = (
               _event: unknown,
               method: string,
               params: Record<string, unknown>,
             ) => {
+              if (method === "Page.frameNavigated") {
+                const frame = params.frame as { parentId?: string } | undefined;
+                if (frame?.parentId === undefined) {
+                  finish(null);
+                }
+                return;
+              }
               if (method !== "Runtime.bindingCalled" || params.name !== DRAW_OVERLAY_BINDING) {
                 return;
               }
               try {
                 const payload = JSON.parse(String(params.payload ?? "{}")) as {
-                  note?: string | null;
-                  count?: number;
-                  cancelled?: boolean;
+                  token?: unknown;
+                  note?: unknown;
+                  count?: unknown;
+                  cancelled?: unknown;
                 };
-                finish(
-                  payload.cancelled === true
-                    ? null
-                    : { note: payload.note ?? null, count: payload.count ?? 0 },
-                );
+                if (payload.token !== expectedToken) {
+                  return;
+                }
+                const count =
+                  typeof payload.count === "number" &&
+                  Number.isInteger(payload.count) &&
+                  payload.count >= 0
+                    ? Math.min(payload.count, MAX_DRAW_ELEMENTS)
+                    : 0;
+                const note =
+                  typeof payload.note === "string"
+                    ? payload.note.slice(0, MAX_ANNOTATION_NOTE_CHARS)
+                    : null;
+                finish(payload.cancelled === true ? null : { note, count });
               } catch {
-                finish(null);
+                // Ignore malformed unauthenticated binding calls from the guest page.
+                return;
               }
             };
             contents.debugger.on("message", onMessage);
+            contents.debugger.on("detach", onClosed);
+            contents.on("render-process-gone", onClosed);
             // No timeout: unlike a pick, drawing is not a question waiting on an
             // answer. The mode stays armed until the user puts the pen down,
             // and turning it off is what cancels this.
-            drawWaiters.set(webContentsId, () => finish(null));
+            finishWaiter = () => finish(null);
+            drawWaiters.set(webContentsId, finishWaiter);
           }),
         catch: (cause) =>
           new PreviewCommandError({ webContentsId, method: "Runtime.bindingCalled", cause }),
-      });
-      drawWaiters.delete(webContentsId);
-      if (attached === null) {
+      }).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            if (finishWaiter !== null && drawWaiters.get(webContentsId) === finishWaiter) {
+              finishWaiter();
+            }
+          }),
+        ),
+      );
+      if (attachedResult === null) {
         return null;
       }
 
       // Described while the ink is still up, because the caller photographs the
       // page next and the strokes have to be in the picture.
-      const elements = yield* describeStashed(contents, DRAW_OVERLAY_STASH, attached.count);
+      const elements = yield* describeStashed(contents, DRAW_OVERLAY_STASH, attachedResult.count);
       return {
-        note: attached.note,
-        elements: elements.map((element) => ({ ...element, note: attached.note })),
+        note: attachedResult.note,
+        elements: elements.map((element) => ({ ...element, note: attachedResult.note })),
       } satisfies DesktopPreviewDrawing;
     }),
     setAnnotationMode: Effect.fn("PreviewAutomation.setAnnotationMode")(function* (
       webContentsId: number,
       mode: DesktopPreviewAnnotationMode | null,
     ) {
-      const contents = yield* resolveAttached(webContentsId);
+      const gen = (drawGenerations.get(webContentsId) ?? 0) + 1;
+      drawGenerations.set(webContentsId, gen);
       if (mode === null || mode === "idle") {
         // Clearing the marks is how a drawing is abandoned and parking them is
         // how it is set aside; either way whoever is waiting on one has to stop
         // waiting rather than outlive the pen. Coming back to it starts a new
         // wait, and the ink is still there to attach.
+        drawWaitGenerations.set(webContentsId, (drawWaitGenerations.get(webContentsId) ?? 0) + 1);
         drawWaiters.get(webContentsId)?.();
+      }
+      let reuseExisting = false;
+      let drawToken = "";
+      if (mode === null) {
+        drawActiveModes.delete(webContentsId);
+        drawTokens.delete(webContentsId);
+      } else {
+        drawActiveModes.set(webContentsId, mode);
+        const existingToken = drawTokens.get(webContentsId);
+        if (existingToken !== undefined) {
+          reuseExisting = true;
+          drawToken = existingToken;
+        } else {
+          drawToken = randomBytes(16).toString("hex");
+          drawTokens.set(webContentsId, drawToken);
+        }
+      }
+
+      const contents = yield* resolveAttached(webContentsId);
+      if (drawGenerations.get(webContentsId) !== gen) {
+        return;
       }
       if (mode !== null) {
         // A binding lasts only as long as its document. Whoever is waiting on
@@ -3347,11 +3564,17 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
         yield* sendCommand(contents, "Runtime.addBinding", {
           name: DRAW_OVERLAY_BINDING,
         }).pipe(Effect.ignore);
+        if (drawGenerations.get(webContentsId) !== gen) {
+          return;
+        }
       }
       // Nothing is read back, so this is a plain evaluation rather than the
       // binding round trip picking needs.
       yield* sendCommand(contents, "Runtime.evaluate", {
-        expression: mode === null ? DRAW_OVERLAY_TEARDOWN_SCRIPT : buildDrawOverlayScript(mode),
+        expression:
+          mode === null
+            ? DRAW_OVERLAY_TEARDOWN_SCRIPT
+            : buildDrawOverlayScript(mode, drawToken, { reuseExisting }),
       });
     }),
     revealElement: Effect.fn("PreviewAutomation.revealElement")(function* (
@@ -3378,6 +3601,7 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
       visible: boolean,
     ) {
       const contents = yield* resolve(webContentsId);
+      trackDestruction(webContentsId, contents);
       const state = dialogStateOf(webContentsId);
       if (state.visible === visible) return;
       state.visible = visible;
@@ -3480,7 +3704,7 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
       });
     }),
     openDevTools: Effect.fn("PreviewAutomation.openDevTools")(function* (webContentsId: number) {
-      const contents = yield* resolveAttached(webContentsId);
+      const contents = yield* resolve(webContentsId);
       // Undocked: the guest is a small pane inside our layout, and devtools
       // docked into it would leave almost nothing of the page visible.
       yield* Effect.sync(() => {
@@ -3565,37 +3789,40 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
       const point = yield* targetPoint(contents, input.target);
       const route = yield* routePoint(contents, point);
       const at = route.at;
-      const clickCount = input.doubleClick === true ? 2 : 1;
+      const totalClicks = input.doubleClick === true ? 2 : 1;
       return yield* withAgentDialogScope(
         contents,
         route.sessionId,
         Effect.gen(function* () {
-          yield* ensureControlEpochUnchanged(
-            contents,
-            input.controlEpoch,
-            "Input.dispatchMouseEvent",
-          );
-          expectAgentInput(contents.id, "mouseDown");
           // Real input events rather than element.click(): hover, focus and blur
           // fire as they would for a person, and a handler that checks isTrusted
-          // behaves the same way too.
-          yield* sendCommand(
-            contents,
-            "Input.dispatchMouseEvent",
-            { type: "mousePressed", x: at.x, y: at.y, button: "left", clickCount },
-            { sessionId: route.sessionId },
-          );
-          yield* ensureControlEpochUnchanged(
-            contents,
-            input.controlEpoch,
-            "Input.dispatchMouseEvent",
-          );
-          yield* sendCommand(
-            contents,
-            "Input.dispatchMouseEvent",
-            { type: "mouseReleased", x: at.x, y: at.y, button: "left", clickCount },
-            { sessionId: route.sessionId },
-          );
+          // behaves the same way too. A double-click dispatches clickCount 1
+          // followed by clickCount 2 so dblclick listeners fire reliably.
+          for (let clickCount = 1; clickCount <= totalClicks; clickCount += 1) {
+            yield* ensureControlEpochUnchanged(
+              contents,
+              input.controlEpoch,
+              "Input.dispatchMouseEvent",
+            );
+            expectAgentInput(contents.id, "mouseDown");
+            yield* sendCommand(
+              contents,
+              "Input.dispatchMouseEvent",
+              { type: "mousePressed", x: at.x, y: at.y, button: "left", clickCount },
+              { sessionId: route.sessionId },
+            );
+            yield* ensureControlEpochUnchanged(
+              contents,
+              input.controlEpoch,
+              "Input.dispatchMouseEvent",
+            );
+            yield* sendCommand(
+              contents,
+              "Input.dispatchMouseEvent",
+              { type: "mouseReleased", x: at.x, y: at.y, button: "left", clickCount },
+              { sessionId: route.sessionId },
+            );
+          }
           return point;
         }),
         { recordTargetSession: true },
@@ -3714,7 +3941,15 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
               yield* send("Input.dispatchKeyEvent", { type: "keyDown", ...chord });
               yield* send("Input.dispatchKeyEvent", { type: "keyUp", ...chord });
             }
-            yield* send("Input.insertText", { text: input.text });
+            if (input.text === "" && input.clear === true) {
+              // `Input.insertText({ text: "" })` is a no-op over selected text;
+              // Backspace removes the selection cleanly.
+              const backspace = toCdpKeyDefinition("Backspace");
+              yield* send("Input.dispatchKeyEvent", { type: "keyDown", ...backspace });
+              yield* send("Input.dispatchKeyEvent", { type: "keyUp", ...backspace });
+            } else {
+              yield* send("Input.insertText", { text: input.text });
+            }
             if (input.submit === true) {
               const enter = toCdpKeyDefinition("Enter");
               yield* send("Input.dispatchKeyEvent", { type: "keyDown", ...enter });

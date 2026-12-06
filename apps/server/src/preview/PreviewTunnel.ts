@@ -38,6 +38,11 @@ import * as Net from "node:net";
 import { ServerConfig } from "../config.ts";
 import { currentDeviceToolPorts } from "./deviceToolPorts.ts";
 
+/**
+ * Well-known non-web local service ports that a browser preview tunnel has no
+ * business connecting to (SSH, Docker daemon, and common local databases).
+ */
+const BLOCKED_LOCAL_SERVICE_PORTS = new Set([22, 2375, 2376, 3306, 5432, 6379, 27017]);
 /** Tunnels one session may hold open at once; a busy page uses a few dozen. */
 export const PREVIEW_TUNNEL_MAX_PER_SESSION = 256;
 /** How long a connection may take to open before the page is told it can't. */
@@ -291,12 +296,18 @@ const makeTunnels = (options: { readonly ownPort: number }): PreviewTunnelShape 
         detail: `${input.host} is not this computer, so the browser cannot reach it through Threadlines.`,
       });
     }
-    // Threadlines' own port: a page has no business with it, and a page
-    // reaching it from loopback must not look like this machine to it.
+    // Threadlines' own port and non-web local infrastructure services: a
+    // browser preview has no reason to open raw sockets to them.
     if (input.port === options.ownPort) {
       return yield* new PreviewTunnelError({
         reason: "notLoopback",
         detail: `Port ${input.port} is Threadlines itself, which the browser does not open.`,
+      });
+    }
+    if (BLOCKED_LOCAL_SERVICE_PORTS.has(input.port)) {
+      return yield* new PreviewTunnelError({
+        reason: "notLoopback",
+        detail: `Port ${input.port} belongs to a non-web local service and can't be previewed.`,
       });
     }
     const key = keyOf(sessionId, input.tunnelId);
@@ -433,8 +444,7 @@ const makeTunnels = (options: { readonly ownPort: number }): PreviewTunnelShape 
     if (
       input.seq < tunnel.nextSeq ||
       tunnel.waiting.has(input.seq) ||
-      tunnel.waiting.size >= MAX_WRITES_OUT_OF_ORDER ||
-      (input.data !== undefined && input.data.length > MAX_WRITE_BASE64_LENGTH)
+      (input.seq !== tunnel.nextSeq && tunnel.waiting.size >= MAX_WRITES_OUT_OF_ORDER)
     ) {
       const error = new PreviewTunnelError({
         reason: "limit",
@@ -444,11 +454,20 @@ const makeTunnels = (options: { readonly ownPort: number }): PreviewTunnelShape 
       tunnel.socket.destroy();
       return yield* error;
     }
+    if (input.data !== undefined && input.data.length > MAX_WRITE_BASE64_LENGTH) {
+      const error = new PreviewTunnelError({
+        reason: "limit",
+        detail: "The tunnel chunk exceeded the maximum size.",
+      });
+      settleWaiting(tunnel, error);
+      tunnel.socket.destroy();
+      return yield* error;
+    }
     const data = input.data === undefined ? undefined : Buffer.from(input.data, "base64");
     if ((data?.length ?? 0) > PREVIEW_TUNNEL_CHUNK_BYTES) {
       const error = new PreviewTunnelError({
         reason: "limit",
-        detail: "The tunnel's writes arrived out of all order.",
+        detail: "The tunnel chunk exceeded the maximum size.",
       });
       settleWaiting(tunnel, error);
       tunnel.socket.destroy();

@@ -980,6 +980,8 @@ export type DesktopPreviewBrowserCommand =
   | "find"
   | "address"
   | "reload"
+  | "hard-reload"
+  | "close-tab"
   | "zoom-in"
   | "zoom-out"
   | "zoom-reset";

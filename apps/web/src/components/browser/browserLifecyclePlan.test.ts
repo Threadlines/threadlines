@@ -79,4 +79,27 @@ describe("planBrowserLifecycle", () => {
     ];
     expect(planBrowserLifecycle(heavy, NOW).evict).toEqual(["a"]);
   });
+
+  it("freezes but never evicts background pages with unsaved edits or unfinished annotations", () => {
+    const limits = { ...LIFECYCLE_LIMITS, maxBackgroundPages: 1, memoryBudgetKb: 100_000 };
+    const plan = planBrowserLifecycle(
+      [
+        page("draft-form", {
+          preserveState: true,
+          lastShownAt: NOW - 60 * 60_000,
+          memoryKb: 500_000,
+        }),
+        page("clean-old", {
+          preserveState: false,
+          lastShownAt: NOW - 30 * 60_000,
+          memoryKb: 500_000,
+        }),
+      ],
+      NOW,
+      limits,
+    );
+
+    expect(plan.freeze).toEqual(["draft-form"]);
+    expect(plan.evict).toEqual(["clean-old"]);
+  });
 });

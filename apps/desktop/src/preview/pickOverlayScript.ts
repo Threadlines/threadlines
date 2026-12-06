@@ -84,6 +84,10 @@ export const PICK_OVERLAY_TEARDOWN_SCRIPT = `
  * covered is what the gesture means.
  */
 const REGION_COVERAGE = 0.8;
+/** Hard ceiling on elements a single pick can return, bounding CDP work. */
+export const MAX_PICK_ELEMENTS = 32;
+/** Maximum note length accepted by the annotation UI and verified on desktop. */
+export const MAX_ANNOTATION_NOTE_CHARS = 4_000;
 /** A sloppy drag across a long page should not attach eighty chips. */
 const REGION_MAX_ELEMENTS = 12;
 /** Below this a box is a hairline or a spacer, not something to talk about. */
@@ -92,15 +96,20 @@ const REGION_MIN_AREA = 64;
 export function buildPickOverlayScript(
   colorScheme: "light" | "dark",
   mode: "element" | "region",
+  token: string = "",
 ): string {
   return `
 (() => {
   const OVERLAY_ID = ${JSON.stringify(OVERLAY_ID)};
   const BINDING = ${JSON.stringify(PICK_OVERLAY_BINDING)};
   const STASH = ${JSON.stringify(PICK_OVERLAY_STASH)};
+  const TOKEN = ${JSON.stringify(token)};
+  const SVG_NS = "http://www.w3.org/2000/svg";
   const REGION_MODE = ${mode === "region"};
   const COVERAGE = ${REGION_COVERAGE};
   const MAX_ELEMENTS = ${REGION_MAX_ELEMENTS};
+  const MAX_PICK = ${MAX_PICK_ELEMENTS};
+  const MAX_NOTE_LENGTH = ${MAX_ANNOTATION_NOTE_CHARS};
   const MIN_AREA = ${REGION_MIN_AREA};
 
   // The selection rule itself, inlined from regionSelection.ts so the page runs
@@ -133,8 +142,8 @@ export function buildPickOverlayScript(
   host.style.cssText =
     "position:fixed;inset:0;pointer-events:none;z-index:2147483647;";
   const root = host.attachShadow({ mode: "open" });
-  root.innerHTML =
-    "<style>" +
+  const styleEl = document.createElement("style");
+  styleEl.textContent =
     ":host{all:initial}" +
     // Outline, not border. The box is placed at the element's own rect, and a
     // border would be drawn outside that rect on the right and bottom while
@@ -247,11 +256,22 @@ export function buildPickOverlayScript(
     ".reset{padding:2px 6px;border-radius:3px;cursor:pointer;" +
     "background:none;border:1px solid rgba(255,255,255,0.16);color:rgba(232,230,225,0.7);" +
     "font:400 10px ui-sans-serif,system-ui,sans-serif}" +
-    ".reset:hover{color:#e8e6e1;background:rgba(255,255,255,0.06)}" +
-    "</style>" +
-    "<div class='band' hidden></div><div class='tag' hidden></div>";
-  const band = root.querySelector(".band");
-  const tag = root.querySelector(".tag");
+    ".reset:hover{color:#e8e6e1;background:rgba(255,255,255,0.06)}";
+  const band = document.createElement("div");
+  band.className = "band";
+  band.hidden = true;
+  const tag = document.createElement("div");
+  tag.className = "tag";
+  tag.hidden = true;
+  const tagName = document.createElement("span");
+  tagName.className = "name";
+  const tagDim = document.createElement("span");
+  tagDim.className = "dim";
+  tag.appendChild(tagName);
+  tag.appendChild(tagDim);
+  root.appendChild(styleEl);
+  root.appendChild(band);
+  root.appendChild(tag);
   // Outside the pool below, which belongs to the selection itself.
   const candidateBox = document.createElement("div");
   candidateBox.className = "box candidate";
@@ -304,10 +324,9 @@ export function buildPickOverlayScript(
     paintBoxes([element]);
     const rect = element.getBoundingClientRect();
     tag.hidden = false;
-    tag.innerHTML = "<span class='name'></span><span class='dim'></span>";
-    tag.querySelector(".name").textContent = describe(element);
-    tag.querySelector(".dim").textContent =
-      Math.round(rect.width) + "×" + Math.round(rect.height);
+    tagName.textContent = describe(element);
+    tagDim.hidden = false;
+    tagDim.textContent = Math.round(rect.width) + "×" + Math.round(rect.height);
     placeTag(rect);
   };
 
@@ -396,16 +415,21 @@ export function buildPickOverlayScript(
   ];
 
   const attach = (note, styleChanges) => {
-    window[STASH] = chosen;
+    window[STASH] = chosen.slice(0, MAX_PICK);
     dispose();
     window[BINDING](
-      JSON.stringify({ count: chosen.length, note: note === "" ? null : note, styleChanges }),
+      JSON.stringify({
+        token: TOKEN,
+        count: window[STASH].length,
+        note: note === "" ? null : note,
+        styleChanges,
+      }),
     );
   };
 
   const cancel = () => {
     dispose();
-    window[BINDING](JSON.stringify({ cancelled: true }));
+    window[BINDING](JSON.stringify({ token: TOKEN, cancelled: true }));
   };
 
   /** The box the note field hangs off: the element, or the whole selection. */
@@ -428,8 +452,12 @@ export function buildPickOverlayScript(
       return;
     }
     tag.hidden = false;
-    tag.innerHTML = "<span class='name'></span>";
-    tag.querySelector(".name").textContent = chosen.length + " elements";
+    tagName.textContent =
+      chosen.length >= MAX_PICK
+        ? chosen.length + " elements (max " + MAX_PICK + ")"
+        : chosen.length + " elements";
+    tagDim.hidden = true;
+    tagDim.textContent = "";
     placeTag(anchorRect());
   };
 
@@ -444,31 +472,97 @@ export function buildPickOverlayScript(
 
     const field = document.createElement("div");
     field.className = "note";
-    field.innerHTML =
-      "<div class='row'>" +
-      "<button type='button' class='toggle' title='Style options'>" +
-      "<svg width='13' height='13' viewBox='0 0 24 24' fill='none' stroke='currentColor' " +
-      "stroke-width='2' stroke-linecap='round'><path d='M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0'/>" +
-      "<circle cx='16' cy='6' r='2'/><circle cx='10' cy='12' r='2'/><circle cx='18' cy='18' r='2'/></svg>" +
-      "</button>" +
-      "<textarea class='input' rows='1'></textarea>" +
-      "</div>" +
-      "<div class='panel' hidden></div>" +
-      "<div class='foot'>" +
-      "<button type='button' class='reset' hidden>reset</button>" +
-      "<button type='button' class='act cancel'>Cancel<span class='key'>esc</span></button>" +
-      // The return glyph as drawn strokes rather than a font character: at
-      // chip size the text glyph renders hairline-thin and ragged.
-      "<button type='button' class='act attach'>Attach<span class='key'>" +
-      "<svg width='9' height='9' viewBox='0 0 24 24' fill='none' stroke='currentColor' " +
-      "stroke-width='3' stroke-linecap='round' stroke-linejoin='round'>" +
-      "<path d='M20 4v7a4 4 0 0 1-4 4H4'/><path d='m9 10-5 5 5 5'/></svg>" +
-      "</span></button></div>";
+
+    const topRow = document.createElement("div");
+    topRow.className = "row";
+
+    const toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.className = "toggle";
+    toggle.title = "Style options";
+    const slidersSvg = document.createElementNS(SVG_NS, "svg");
+    slidersSvg.setAttribute("width", "13");
+    slidersSvg.setAttribute("height", "13");
+    slidersSvg.setAttribute("viewBox", "0 0 24 24");
+    slidersSvg.setAttribute("fill", "none");
+    slidersSvg.setAttribute("stroke", "currentColor");
+    slidersSvg.setAttribute("stroke-width", "2");
+    slidersSvg.setAttribute("stroke-linecap", "round");
+    const slidersPath = document.createElementNS(SVG_NS, "path");
+    slidersPath.setAttribute("d", "M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0");
+    slidersSvg.appendChild(slidersPath);
+    for (const [cx, cy] of [["16", "6"], ["10", "12"], ["18", "18"]]) {
+      const circle = document.createElementNS(SVG_NS, "circle");
+      circle.setAttribute("cx", cx);
+      circle.setAttribute("cy", cy);
+      circle.setAttribute("r", "2");
+      slidersSvg.appendChild(circle);
+    }
+    toggle.appendChild(slidersSvg);
+
+    const input = document.createElement("textarea");
+    input.className = "input";
+    input.rows = 1;
+    input.maxLength = MAX_NOTE_LENGTH;
+    topRow.appendChild(toggle);
+    topRow.appendChild(input);
+
+    const panel = document.createElement("div");
+    panel.className = "panel";
+    panel.hidden = true;
+
+    const foot = document.createElement("div");
+    foot.className = "foot";
+    const resetButton = document.createElement("button");
+    resetButton.type = "button";
+    resetButton.className = "reset";
+    resetButton.hidden = true;
+    resetButton.textContent = "reset";
+
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.className = "act cancel";
+    cancelBtn.appendChild(document.createTextNode("Cancel"));
+    const cancelKey = document.createElement("span");
+    cancelKey.className = "key";
+    cancelKey.textContent = "esc";
+    cancelBtn.appendChild(cancelKey);
+
+    const attachBtn = document.createElement("button");
+    attachBtn.type = "button";
+    attachBtn.className = "act attach";
+    attachBtn.appendChild(document.createTextNode("Attach"));
+    const attachKey = document.createElement("span");
+    attachKey.className = "key";
+    // The return glyph as drawn strokes rather than a font character: at
+    // chip size the text glyph renders hairline-thin and ragged.
+    const retSvg = document.createElementNS(SVG_NS, "svg");
+    retSvg.setAttribute("width", "9");
+    retSvg.setAttribute("height", "9");
+    retSvg.setAttribute("viewBox", "0 0 24 24");
+    retSvg.setAttribute("fill", "none");
+    retSvg.setAttribute("stroke", "currentColor");
+    retSvg.setAttribute("stroke-width", "3");
+    retSvg.setAttribute("stroke-linecap", "round");
+    retSvg.setAttribute("stroke-linejoin", "round");
+    const retPath1 = document.createElementNS(SVG_NS, "path");
+    retPath1.setAttribute("d", "M20 4v7a4 4 0 0 1-4 4H4");
+    const retPath2 = document.createElementNS(SVG_NS, "path");
+    retPath2.setAttribute("d", "m9 10-5 5 5 5");
+    retSvg.appendChild(retPath1);
+    retSvg.appendChild(retPath2);
+    attachKey.appendChild(retSvg);
+    attachBtn.appendChild(attachKey);
+
+    foot.appendChild(resetButton);
+    foot.appendChild(cancelBtn);
+    foot.appendChild(attachBtn);
+
+    field.appendChild(topRow);
+    field.appendChild(panel);
+    field.appendChild(foot);
     root.appendChild(field);
-    const input = field.querySelector(".input");
-    const panel = field.querySelector(".panel");
-    const toggle = field.querySelector(".toggle");
-    const resetButton = field.querySelector(".reset");
+
     input.value = initialText === undefined ? "" : initialText;
     input.placeholder = placeholder;
     toggle.hidden = !styleable;
@@ -477,8 +571,8 @@ export function buildPickOverlayScript(
     // is free to reload out from under a half-written note (a dev server
     // rebuilding, most often), and a description taken at choose time is what
     // lets the annotation survive that.
-    window[STASH] = chosen;
-    window[BINDING](JSON.stringify({ chosen: chosen.length }));
+    window[STASH] = chosen.slice(0, MAX_PICK);
+    window[BINDING](JSON.stringify({ token: TOKEN, chosen: window[STASH].length }));
 
     // The page going away is not the user changing their mind: attach what
     // was typed. Removed in dispose, so a settled pick leaves nothing armed.
@@ -519,9 +613,51 @@ export function buildPickOverlayScript(
 
     if (styleable) {
       const target = chosen[0];
+      const hadStyleAttr = target.hasAttribute("style");
+      // Shorthand tweaks overwrite all of their longhands when set and clear
+      // all of them when removed; snapshot each longhand individually so
+      // partial inline styles (e.g. padding-left or border-left-color) survive
+      // Reset and Cancel intact.
+      const SHORTHAND_LONGHANDS = {
+        padding: ["padding-top", "padding-right", "padding-bottom", "padding-left"],
+        "border-radius": [
+          "border-top-left-radius",
+          "border-top-right-radius",
+          "border-bottom-right-radius",
+          "border-bottom-left-radius",
+        ],
+        "border-color": [
+          "border-top-color",
+          "border-right-color",
+          "border-bottom-color",
+          "border-left-color",
+        ],
+      };
+      // Snapshot each property's original inline value and priority before
+      // touching it so Cancel and Reset never strip app-authored inline styles.
+      const savedInline = new Map();
+      const saveInlineOnce = (key) => {
+        const props = SHORTHAND_LONGHANDS[key] || [key];
+        for (const prop of props) {
+          if (!savedInline.has(prop)) {
+            savedInline.set(prop, {
+              value: target.style.getPropertyValue(prop),
+              priority: target.style.getPropertyPriority(prop),
+            });
+          }
+        }
+      };
       revertTweaks = () => {
-        for (const tweak of TWEAKS) {
-          target.style.removeProperty(tweak.key);
+        for (const [key, prev] of savedInline.entries()) {
+          if (prev.value === "") {
+            target.style.removeProperty(key);
+          } else {
+            target.style.setProperty(key, prev.value, prev.priority);
+          }
+        }
+        savedInline.clear();
+        if (!hadStyleAttr && target.style.length === 0) {
+          target.removeAttribute("style");
         }
       };
 
@@ -581,6 +717,7 @@ export function buildPickOverlayScript(
 
         const control = document.createElement("input");
         control.className = tweak.kind === "colour" ? "colour" : "num";
+        control.dataset.prop = tweak.key;
         if (tweak.kind === "colour") {
           control.type = "color";
           control.value = toHex(original);
@@ -598,6 +735,7 @@ export function buildPickOverlayScript(
               : tweak.kind === "px"
                 ? control.value + "px"
                 : control.value;
+          saveInlineOnce(tweak.key);
           target.style.setProperty(tweak.key, next);
           recordTweak(tweak.key, tweak.kind === "colour" ? toHex(original) : original, next);
         });
@@ -655,12 +793,9 @@ export function buildPickOverlayScript(
       });
 
       resetButton.addEventListener("click", () => {
-        for (const tweak of TWEAKS) {
-          target.style.removeProperty(tweak.key);
-        }
+        revertTweaks();
         for (const control of panel.querySelectorAll("input")) {
-          const key = control.parentElement.querySelector(".prop-name").textContent;
-          const tweak = TWEAKS.find((entry) => entry.label === key);
+          const tweak = TWEAKS.find((entry) => entry.key === control.dataset.prop);
           if (!tweak) continue;
           const original = originals[tweak.key];
           control.value =
@@ -712,10 +847,10 @@ export function buildPickOverlayScript(
       showNoteInput(text);
     };
 
-    field.querySelector(".attach").addEventListener("click", () => {
+    attachBtn.addEventListener("click", () => {
       attach(input.value.trim(), [...tweaks.values()]);
     });
-    field.querySelector(".cancel").addEventListener("click", discard);
+    cancelBtn.addEventListener("click", discard);
     input.addEventListener("keydown", (event) => {
       event.stopPropagation();
       // Enter attaches; shift keeps the newline, as in the composer's editor.
@@ -768,10 +903,11 @@ export function buildPickOverlayScript(
       const existing = chosen.findIndex(
         (candidate) => candidate === element || candidate.contains(element),
       );
-      chosen =
-        existing >= 0
-          ? chosen.filter((candidate, index) => index !== existing)
-          : [...chosen, element];
+      if (existing >= 0) {
+        chosen = chosen.filter((candidate, index) => index !== existing);
+      } else if (chosen.length < MAX_PICK) {
+        chosen = [...chosen, element];
+      }
       // The pointer is now over something chosen, which shows its own box.
       hideCandidate();
       if (chosen.length === 0) {
@@ -843,6 +979,7 @@ export function buildPickOverlayScript(
 
   const collectCandidates = () => {
     const found = [];
+    if (!document.body) return found;
     for (const element of document.body.querySelectorAll("*")) {
       if (host.contains(element) || element === host) continue;
       const tagName = element.tagName;
@@ -899,10 +1036,9 @@ export function buildPickOverlayScript(
     const matched = matchRegion(bandRect);
     paintBoxes(matched);
     tag.hidden = false;
-    tag.innerHTML = "<span class='name'></span><span class='dim'></span>";
-    tag.querySelector(".name").textContent =
-      matched.length === 1 ? "1 element" : matched.length + " elements";
-    tag.querySelector(".dim").textContent =
+    tagName.textContent = matched.length === 1 ? "1 element" : matched.length + " elements";
+    tagDim.hidden = false;
+    tagDim.textContent =
       Math.round(bandRect.right - bandRect.left) + "×" + Math.round(bandRect.bottom - bandRect.top);
     placeTag(bandRect);
   };

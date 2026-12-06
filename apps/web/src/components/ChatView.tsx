@@ -1673,9 +1673,18 @@ export default function ChatView(props: ChatViewProps) {
    * out of the prompt you are still writing.
    */
   const appendPickedElementToComposer = useCallback(
-    (element: DesktopPreviewPickedElement, groupId: string | null) => {
+    (
+      element: DesktopPreviewPickedElement,
+      groupId: string | null,
+      originThreadKey?: string,
+      options?: { readonly focus?: boolean },
+    ) => {
+      if (originThreadKey !== undefined && activeThreadKeyRef.current !== originThreadKey) {
+        return;
+      }
       composerRef.current?.addPickedElementContext(
         pickedElementFromPreview(element, groupId ?? undefined),
+        options,
       );
     },
     [composerRef],
@@ -1684,7 +1693,10 @@ export default function ChatView(props: ChatViewProps) {
   // The preview's reported errors travel as a small text attachment: a chip
   // like any other file, rather than a wall of pasted text.
   const appendPageErrorsToComposer = useCallback(
-    (attachment: { name: string; text: string }) => {
+    (attachment: { name: string; text: string }, originThreadKey?: string) => {
+      if (originThreadKey !== undefined && activeThreadKeyRef.current !== originThreadKey) {
+        return;
+      }
       composerRef.current?.addTextFileAttachment(attachment);
     },
     [composerRef],
@@ -10015,13 +10027,24 @@ export default function ChatView(props: ChatViewProps) {
     setTerminalFindRequested(false);
   }, []);
   const handleBrowserScreenshot = useCallback(
-    (shot: Parameters<ChatComposerHandle["addScreenshotAttachment"]>[0]) =>
-      composerRef.current?.addScreenshotAttachment(shot) ?? false,
+    (
+      shot: Parameters<ChatComposerHandle["addScreenshotAttachment"]>[0],
+      originThreadKey?: string,
+    ) => {
+      if (originThreadKey !== undefined && activeThreadKeyRef.current !== originThreadKey) {
+        return false;
+      }
+      return composerRef.current?.addScreenshotAttachment(shot) ?? false;
+    },
     [composerRef],
   );
   const handleBrowserDrawing = useCallback(
-    (drawing: Parameters<ChatComposerHandle["addDrawingContext"]>[0]) =>
-      composerRef.current?.addDrawingContext(drawing),
+    (drawing: Parameters<ChatComposerHandle["addDrawingContext"]>[0], originThreadKey?: string) => {
+      if (originThreadKey !== undefined && activeThreadKeyRef.current !== originThreadKey) {
+        return;
+      }
+      composerRef.current?.addDrawingContext(drawing);
+    },
     [composerRef],
   );
   const handleBrowserRevealHandled = useCallback(() => {
@@ -10478,6 +10501,7 @@ export default function ChatView(props: ChatViewProps) {
               />
             )}
             <LazyBrowserPanel
+              key={scopedThreadKey(routeThreadRef)}
               threadRef={routeThreadRef}
               projectId={activeThread?.projectId ?? null}
               flexGrow={browserExpanded ? 1 : 1 - splitChatFraction}

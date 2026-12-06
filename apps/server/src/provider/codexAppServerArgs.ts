@@ -71,6 +71,13 @@ export const CODEX_BROWSER_TOKEN_ENV_VAR = "THREADLINES_MCP_BEARER_TOKEN";
 export const CODEX_ROOM_TOOL_TIMEOUT_SEC = Duration.toSeconds(ROOM_TOOL_CALL_TIMEOUT);
 
 /**
+ * How long Codex waits on one browser tool call (its own default is 60s).
+ * External-site navigation can wait up to 5 minutes for user approval after an
+ * initial broker window, and `browser_wait_for` can run up to 80 seconds.
+ */
+export const CODEX_BROWSER_TOOL_TIMEOUT_SEC = 360;
+
+/**
  * How long Codex waits on one device tool call (its own default is 60s).
  * A first `device_open` can install expo-device-hub / agent-device and cold-boot
  * a simulator or emulator (up to 3 min boot timeout).
@@ -134,7 +141,11 @@ export function codexAppServerArgs(servers?: {
   return [
     ...CODEX_APP_SERVER_ARGS,
     ...(servers?.browser !== undefined
-      ? httpMcpServerArgs(servers.browser.serverName, servers.browser.url)
+      ? [
+          ...httpMcpServerArgs(servers.browser.serverName, servers.browser.url),
+          "-c",
+          `mcp_servers.${servers.browser.serverName}.tool_timeout_sec=${CODEX_BROWSER_TOOL_TIMEOUT_SEC}`,
+        ]
       : []),
     ...(servers?.room !== undefined ? codexRoomServerArgs(servers.room) : []),
     ...(servers?.pages !== undefined ? codexPagesServerArgs(servers.pages) : []),

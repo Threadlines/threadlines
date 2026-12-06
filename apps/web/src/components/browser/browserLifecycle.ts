@@ -36,6 +36,34 @@ const activityByPage = new Map<string, PageActivity>();
 const lastShownAtByPage = new Map<string, number>();
 /** How the desktop is running each page. A page attaches active. */
 const runStateByPage = new Map<string, PageRunState>();
+/** Pages where the user typed since the last full navigation: protected from eviction. */
+const userEditedPages = new Set<string>();
+/** Pages with an active or parked annotation overlay: protected from eviction. */
+const annotatedPages = new Set<string>();
+
+/** Marks a page as having keyboard input from the user so eviction does not wipe form drafts. */
+export function notePageUserEdit(threadRef: ScopedThreadRef, tabId: string): void {
+  userEditedPages.add(livePageKey(threadRef, tabId));
+}
+
+/** Clears the user-edit marker once a full navigation replaces the document. */
+export function clearPageUserEdit(threadRef: ScopedThreadRef, tabId: string): void {
+  userEditedPages.delete(livePageKey(threadRef, tabId));
+}
+
+/** Marks whether a page holds an active or parked annotation overlay. */
+export function setPageHasAnnotation(
+  threadRef: ScopedThreadRef,
+  tabId: string,
+  active: boolean,
+): void {
+  const key = livePageKey(threadRef, tabId);
+  if (active) {
+    annotatedPages.add(key);
+  } else {
+    annotatedPages.delete(key);
+  }
+}
 
 function webContentsIdOf(threadRef: ScopedThreadRef, tabId: string): number | null {
   const webview = getPreviewWebview(threadRef, tabId);
@@ -170,13 +198,15 @@ export function notePageHidden(threadRef: ScopedThreadRef, tabId: string): void 
 /** Forgets a thread's pages once its browser has closed. */
 export function forgetThreadPages(threadRef: ScopedThreadRef): void {
   const prefix = `${scopedThreadKey(threadRef)}\n`;
-  for (const store of [activityByPage, lastShownAtByPage]) {
+  for (const store of [activityByPage, lastShownAtByPage, runStateByPage]) {
     for (const key of store.keys()) {
       if (key.startsWith(prefix)) store.delete(key);
     }
   }
-  for (const key of runStateByPage.keys()) {
-    if (key.startsWith(prefix)) runStateByPage.delete(key);
+  for (const store of [userEditedPages, annotatedPages]) {
+    for (const key of store) {
+      if (key.startsWith(prefix)) store.delete(key);
+    }
   }
 }
 
@@ -258,6 +288,7 @@ export async function runBrowserLifecycleCheck(now = Date.now()): Promise<void> 
         lastAgentAt: activity?.lastAgentAt ?? 0,
         lastShownAt: lastShownAtByPage.get(key) ?? now,
         memoryKb: webContentsId === null ? null : (shareByWebContents.get(webContentsId) ?? null),
+        preserveState: userEditedPages.has(key) || annotatedPages.has(key),
       });
       if (!lastShownAtByPage.has(key)) {
         // First seen now: its idle time counts from here, not from the epoch.
@@ -316,6 +347,7 @@ export async function runBrowserLifecycleCheck(now = Date.now()): Promise<void> 
   for (const key of plan.evict) {
     const page = byKey.get(key);
     if (page === undefined || !stillIdle(page)) continue;
+    if (userEditedPages.has(key) || annotatedPages.has(key)) continue;
     runStateByPage.delete(key);
     live.setPageState(page.threadRef, page.tabId, { evicted: true, drawn: false });
   }
@@ -352,4 +384,6 @@ export function resetBrowserLifecycleForTests(): void {
   activityByPage.clear();
   lastShownAtByPage.clear();
   runStateByPage.clear();
+  userEditedPages.clear();
+  annotatedPages.clear();
 }

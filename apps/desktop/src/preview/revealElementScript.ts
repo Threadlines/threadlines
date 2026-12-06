@@ -34,15 +34,19 @@ export function buildRevealElementScript(selector: string): string {
     return false;
   }
 
-  document.getElementById(OVERLAY_ID)?.remove();
+  const existing = document.getElementById(OVERLAY_ID);
+  if (existing) {
+    existing.__threadlinesDispose?.();
+    existing.remove();
+  }
 
   const host = document.createElement("div");
   host.id = OVERLAY_ID;
   host.style.cssText =
     "position:fixed;inset:0;pointer-events:none;z-index:2147483647;";
   const root = host.attachShadow({ mode: "open" });
-  root.innerHTML =
-    "<style>" +
+  const styleEl = document.createElement("style");
+  styleEl.textContent =
     ":host{all:initial}" +
     // Outline, not border. The box is placed at the element's own rect, and a
     // border would be drawn outside that rect on the right and bottom while
@@ -52,9 +56,11 @@ export function buildRevealElementScript(selector: string): string {
     ".box{position:fixed;outline:2px solid #4c8dff;border-radius:3px;" +
     "background:rgba(76,141,255,0.14);pointer-events:none;" +
     "transition:opacity 220ms ease-out;opacity:1}" +
-    ".fade{opacity:0}" +
-    "</style><div class='box'></div>";
-  const box = root.querySelector(".box");
+    ".fade{opacity:0}";
+  const box = document.createElement("div");
+  box.className = "box";
+  root.appendChild(styleEl);
+  root.appendChild(box);
   document.documentElement.appendChild(host);
 
   const place = () => {
@@ -75,10 +81,17 @@ export function buildRevealElementScript(selector: string): string {
 
   // Track the element through the scroll so the box does not lag behind it.
   const follow = setInterval(place, 60);
-  setTimeout(() => {
+  let fadeTimer = null;
+  let removeTimer = null;
+  host.__threadlinesDispose = () => {
+    clearInterval(follow);
+    if (fadeTimer !== null) clearTimeout(fadeTimer);
+    if (removeTimer !== null) clearTimeout(removeTimer);
+  };
+  fadeTimer = setTimeout(() => {
     clearInterval(follow);
     box.classList.add("fade");
-    setTimeout(() => host.remove(), 260);
+    removeTimer = setTimeout(() => host.remove(), 260);
   }, VISIBLE_MS);
 
   return true;
@@ -87,5 +100,11 @@ export function buildRevealElementScript(selector: string): string {
 }
 
 export const REVEAL_TEARDOWN_SCRIPT = `
-document.getElementById(${JSON.stringify(REVEAL_ID)})?.remove();
+(() => {
+  const existing = document.getElementById(${JSON.stringify(REVEAL_ID)});
+  if (existing) {
+    existing.__threadlinesDispose?.();
+    existing.remove();
+  }
+})();
 `;

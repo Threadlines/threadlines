@@ -115,6 +115,7 @@ import {
 } from "./browserApprovals";
 import { answerBrowserApproval, type BrowserApprovalDecision } from "./browserApprovalRequests";
 import { noteBrowserUserIntent } from "./browserFocusGuard";
+import { setPageHasAnnotation } from "./browserLifecycle";
 import { completeUrl } from "./urlCompletion";
 import { type AgentActivity } from "./previewAutomationHost";
 import { resolveAddressEntry } from "./addressEntry";
@@ -152,15 +153,24 @@ export function BrowserPanel({
   /** groupId ties the elements of one multi-element attach together; null on
    *  a lone pick. */
   onPickElement?:
-    | ((element: DesktopPreviewPickedElement, groupId: string | null) => void)
+    | ((
+        element: DesktopPreviewPickedElement,
+        groupId: string | null,
+        originThreadKey?: string,
+        options?: { readonly focus?: boolean },
+      ) => void)
     | undefined;
   /** Attaches a captured screenshot to the message being written. Returns
    *  whether it actually attached, so the panel confirms only what happened. */
-  onScreenshot?: ((input: { dataUrl: string; name: string }) => boolean) | undefined;
+  onScreenshot?:
+    | ((input: { dataUrl: string; name: string }, originThreadKey?: string) => boolean)
+    | undefined;
   /** Attaches a drawing made on the page: one chip carrying its picture. */
-  onDrawing?: ((context: DrawingContext) => void) | undefined;
+  onDrawing?: ((context: DrawingContext, originThreadKey?: string) => void) | undefined;
   /** Attaches the page's reported errors to the message as a text file. */
-  onAttachPageErrors?: ((attachment: { name: string; text: string }) => void) | undefined;
+  onAttachPageErrors?:
+    | ((attachment: { name: string; text: string }, originThreadKey?: string) => void)
+    | undefined;
   /** An element to show again, requested from a composer chip. */
   pendingReveal?: PickedElementContextDraft | null | undefined;
   onRevealHandled?: (() => void) | undefined;
@@ -512,9 +522,46 @@ export function BrowserPanel({
    * control up over nothing.
    */
   const [armedTool, setArmedTool] = useState<PageTool | null>(null);
-  // Read inside the pick round trip, which outlives the render that started it.
+  // Read inside the pick/draw round trips, which outlive the render that started them.
   const armedToolRef = useRef<PageTool | null>(null);
   const [selectedTool, setSelectedTool] = useState<PageTool>("element");
+  const mountedRef = useRef(true);
+  const toolSessionRef = useRef(0);
+  const activeOverlayRef = useRef<{
+    webContentsId: number;
+    tabId: string;
+    kind: "pick" | "ink" | "none";
+    hasParkedInk: boolean;
+  } | null>(null);
+  const threadKey = scopedThreadKey(threadRef);
+
+  const teardownActiveOverlay = useCallback(() => {
+    toolSessionRef.current += 1;
+    const current = activeOverlayRef.current;
+    activeOverlayRef.current = null;
+    armedToolRef.current = null;
+    if (current === null) {
+      return;
+    }
+    setPageHasAnnotation(threadRef, current.tabId, false);
+    if (current.kind === "pick") {
+      void window.desktopBridge?.previewCancelPick?.({ webContentsId: current.webContentsId });
+    }
+    if (current.kind === "ink" || current.hasParkedInk) {
+      void window.desktopBridge?.previewSetAnnotationMode?.({
+        webContentsId: current.webContentsId,
+        mode: null,
+      });
+    }
+  }, [threadRef]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      teardownActiveOverlay();
+    };
+  }, [teardownActiveOverlay]);
 
   const armTool = useCallback(
     async (requested: PageTool | null, options?: { readonly toggle?: boolean }) => {
@@ -522,7 +569,11 @@ export function BrowserPanel({
       if (webview === null || webview === undefined || !isElectron) {
         return;
       }
-      const webContentsId = webview.getWebContentsId();
+      const webContentsId = callWhenReady(() => webview.getWebContentsId());
+      if (webContentsId === null) {
+        return;
+      }
+      const tabIdAtStart = activeTabId;
       const previous = armedToolRef.current;
       // Pressing the lit control puts the tool away, which for ink is also how
       // you clear it: putting the pen down and being done are the same moment.
@@ -530,6 +581,8 @@ export function BrowserPanel({
       // a list means use this one, and having it turn the tool off because it
       // happened to already be on reads as the menu being broken.
       const next = options?.toggle !== false && previous === requested ? null : requested;
+      const stayingInInk = isInkTool(previous) && isInkTool(next);
+      const mySession = stayingInInk ? toolSessionRef.current : ++toolSessionRef.current;
 
       if (isInkTool(previous) && !isInkTool(next)) {
         // Parked, not binned. A drawing you have not attached yet is unsent
@@ -544,45 +597,134 @@ export function BrowserPanel({
         await window.desktopBridge?.previewCancelPick?.({ webContentsId });
       }
 
+      if (!mountedRef.current || toolSessionRef.current !== mySession) {
+        return;
+      }
+
+      const hadParkedInk =
+        (isInkTool(previous) && next !== null && !isInkTool(next)) ||
+        (activeOverlayRef.current?.tabId === tabIdAtStart &&
+          activeOverlayRef.current.hasParkedInk &&
+          !(isInkTool(previous) && next === null));
+
       armedToolRef.current = next;
       setArmedTool(next);
       if (next === null) {
+        if (hadParkedInk) {
+          activeOverlayRef.current = {
+            webContentsId,
+            tabId: tabIdAtStart,
+            kind: "none",
+            hasParkedInk: true,
+          };
+        } else {
+          activeOverlayRef.current = null;
+          setPageHasAnnotation(threadRef, tabIdAtStart, false);
+        }
         return;
       }
+
+      setPageHasAnnotation(threadRef, tabIdAtStart, true);
+      activeOverlayRef.current = {
+        webContentsId,
+        tabId: tabIdAtStart,
+        kind: isInkTool(next) ? "ink" : "pick",
+        hasParkedInk: isInkTool(next) ? false : hadParkedInk,
+      };
+
       if (isInkTool(next)) {
-        // Straight to the new mode when moving between the pen and the eraser:
-        // the eraser exists to fix the stroke you just drew, and clearing on
-        // the way there would leave nothing to fix.
-        await window.desktopBridge?.previewSetAnnotationMode?.({ webContentsId, mode: next });
-        // One wait covers a stretch with the pen, including trips to the
-        // eraser. Coming back after using another tool starts a fresh one,
-        // because parking the ink settled the last.
-        if (isInkTool(previous)) {
-          return;
+        try {
+          // Straight to the new mode when moving between the pen and the eraser:
+          // the eraser exists to fix the stroke you just drew, and clearing on
+          // the way there would leave nothing to fix.
+          await window.desktopBridge?.previewSetAnnotationMode?.({ webContentsId, mode: next });
+          if (!mountedRef.current || toolSessionRef.current !== mySession) {
+            return;
+          }
+          // One wait covers a stretch with the pen, including trips to the
+          // eraser. Coming back after using another tool starts a fresh one,
+          // because parking the ink settled the last.
+          if (stayingInInk) {
+            return;
+          }
+          for (;;) {
+            const drawing = await window.desktopBridge?.previewAwaitDrawing?.({ webContentsId });
+            if (!mountedRef.current || toolSessionRef.current !== mySession) {
+              return;
+            }
+            if (drawing === null || drawing === undefined) {
+              // User clicked Cancel or pressed Esc inside the drawing bar (or the
+              // page navigated/detached): clear the ink and disarm the toolbar.
+              await window.desktopBridge?.previewSetAnnotationMode?.({ webContentsId, mode: null });
+              if (mountedRef.current && toolSessionRef.current === mySession) {
+                activeOverlayRef.current = null;
+                setPageHasAnnotation(threadRef, tabIdAtStart, false);
+                armedToolRef.current = null;
+                setArmedTool(null);
+              }
+              return;
+            }
+            // Photographed before the marks come down, because the ink is half of
+            // what the drawing says.
+            let shot: { readonly dataUrl: string } | undefined;
+            try {
+              shot = await window.desktopBridge?.previewScreenshot?.({ webContentsId });
+            } catch {
+              shot = undefined;
+            }
+            if (!mountedRef.current || toolSessionRef.current !== mySession) {
+              return;
+            }
+            if (shot !== undefined && shot.dataUrl.slice(shot.dataUrl.indexOf(",") + 1) !== "") {
+              // One thing, because it was one act. The picture and whatever the
+              // closed strokes went round travel together behind a single chip
+              // rather than scattering across the composer.
+              onDrawing?.(
+                {
+                  note: drawing.note,
+                  imageDataUrl: shot.dataUrl,
+                  url: activeUrl ?? "",
+                  // An explicit arrow: map would pass the index into the optional
+                  // groupId parameter.
+                  elements: drawing.elements.map((element) => pickedElementFromPreview(element)),
+                },
+                threadKey,
+              );
+              await window.desktopBridge?.previewSetAnnotationMode?.({ webContentsId, mode: null });
+              if (mountedRef.current && toolSessionRef.current === mySession) {
+                activeOverlayRef.current = null;
+                setPageHasAnnotation(threadRef, tabIdAtStart, false);
+                armedToolRef.current = null;
+                setArmedTool(null);
+              }
+              return;
+            }
+            // Capture failed: keep the strokes and restore the attach bar so the
+            // user can retry without redrawing from scratch.
+            toastManager.add(
+              failureNotice({
+                title: "Couldn't attach the drawing",
+                reason: "The page did not produce an image. Try again.",
+              }),
+            );
+            const resumeMode = isInkTool(armedToolRef.current) ? armedToolRef.current : next;
+            await window.desktopBridge?.previewSetAnnotationMode?.({
+              webContentsId,
+              mode: resumeMode,
+            });
+            if (!mountedRef.current || toolSessionRef.current !== mySession) {
+              return;
+            }
+          }
+        } catch {
+          if (mountedRef.current && toolSessionRef.current === mySession) {
+            void window.desktopBridge?.previewSetAnnotationMode?.({ webContentsId, mode: null });
+            activeOverlayRef.current = null;
+            setPageHasAnnotation(threadRef, tabIdAtStart, false);
+            armedToolRef.current = null;
+            setArmedTool(null);
+          }
         }
-        const drawing = await window.desktopBridge?.previewAwaitDrawing?.({ webContentsId });
-        if (drawing === null || drawing === undefined) {
-          return;
-        }
-        // Photographed before the marks come down, because the ink is half of
-        // what the drawing says.
-        const shot = await window.desktopBridge?.previewScreenshot?.({ webContentsId });
-        if (shot !== undefined && shot.dataUrl.slice(shot.dataUrl.indexOf(",") + 1) !== "") {
-          // One thing, because it was one act. The picture and whatever the
-          // closed strokes went round travel together behind a single chip
-          // rather than scattering across the composer.
-          onDrawing?.({
-            note: drawing.note,
-            imageDataUrl: shot.dataUrl,
-            url: activeUrl ?? "",
-            // An explicit arrow: map would pass the index into the optional
-            // groupId parameter.
-            elements: drawing.elements.map((element) => pickedElementFromPreview(element)),
-          });
-        }
-        await window.desktopBridge?.previewSetAnnotationMode?.({ webContentsId, mode: null });
-        armedToolRef.current = null;
-        setArmedTool(null);
         return;
       }
       try {
@@ -597,13 +739,22 @@ export function BrowserPanel({
             colorScheme: guestColorScheme,
             mode: next,
           });
+          if (!mountedRef.current || toolSessionRef.current !== mySession) {
+            break;
+          }
+          const count = elements?.length ?? 0;
+          if (count === 0) {
+            break;
+          }
           // Several elements from one resolution are one annotation sharing
           // one note, and the id is what keeps them together downstream.
-          const groupId = (elements?.length ?? 0) > 1 ? crypto.randomUUID() : null;
+          const groupId = count > 1 ? crypto.randomUUID() : null;
+          // Keep focus in the page while annotating stays armed so continuous
+          // multi-element picking is not interrupted by composer refocus.
           for (const element of elements ?? []) {
-            onPickElement?.(element, groupId);
+            onPickElement?.(element, groupId, threadKey, { focus: false });
           }
-          if ((elements?.length ?? 0) === 0 || armedToolRef.current !== next) {
+          if (armedToolRef.current !== next) {
             break;
           }
         }
@@ -611,23 +762,46 @@ export function BrowserPanel({
         // Only if nothing else took the pointer while this was waiting: arming
         // another tool cancels this pick, and its resolution must not then
         // disarm the tool that replaced it.
-        if (armedToolRef.current === next) {
-          armedToolRef.current = null;
-          setArmedTool(null);
+        if (mountedRef.current && toolSessionRef.current === mySession) {
+          const parkedInk = activeOverlayRef.current?.hasParkedInk === true;
+          if (parkedInk) {
+            activeOverlayRef.current = {
+              webContentsId,
+              tabId: tabIdAtStart,
+              kind: "none",
+              hasParkedInk: true,
+            };
+          } else {
+            activeOverlayRef.current = null;
+            setPageHasAnnotation(threadRef, tabIdAtStart, false);
+          }
+          if (armedToolRef.current === next) {
+            armedToolRef.current = null;
+            setArmedTool(null);
+          }
         }
       }
     },
-    [activeTabId, activeUrl, guestColorScheme, onDrawing, onPickElement],
+    [
+      activeTabId,
+      activeUrl,
+      guestColorScheme,
+      onDrawing,
+      onPickElement,
+      threadKey,
+      threadRef,
+      webviewFor,
+    ],
   );
 
   // Everything these tools act on lives in the guest document, which a new
-  // address replaces. Switching tabs is the same story: the tool was armed on
-  // the other one.
+  // address replaces. Switching tabs is the same story: tear down any overlay
+  // left on the previous tab before clearing local state.
   const activeTabUrl = activeTab?.url ?? null;
   useEffect(() => {
-    armedToolRef.current = null;
+    teardownActiveOverlay();
     setArmedTool(null);
-  }, [activeTabUrl, activeTabId]);
+  }, [activeTabUrl, activeTabId, teardownActiveOverlay]);
 
   // The webview find-in-page is aimed at, fixed at open: the matches live in
   // one document, and the bar closes rather than silently retargeting when
@@ -667,6 +841,11 @@ export function BrowserPanel({
         event.preventDefault();
         openFindBar();
       } else if (key === "l") {
+        // Do not hijack Cmd/Ctrl+L when a modal dialog or terminal owns focus.
+        const active = document.activeElement;
+        if (active instanceof Element && active.closest('[role="dialog"], .xterm') !== null) {
+          return;
+        }
         event.preventDefault();
         addressRef.current?.focus();
         addressRef.current?.select();
@@ -707,6 +886,15 @@ export function BrowserPanel({
         }
         return;
       }
+      if (command === "close-tab") {
+        if (activeTabId !== "") {
+          closeTab(threadRef, activeTabId);
+          if (browserState.tabs.length <= 1) {
+            onClose();
+          }
+        }
+        return;
+      }
       const webview = webviewFor(activeTabId);
       if (webview === null) {
         return;
@@ -714,6 +902,8 @@ export function BrowserPanel({
       callWhenReady(() => {
         if (command === "reload") {
           webview.reload();
+        } else if (command === "hard-reload") {
+          webview.reloadIgnoringCache();
         } else if (command === "back" && webview.canGoBack()) {
           webview.goBack();
         } else if (command === "forward" && webview.canGoForward()) {
@@ -721,7 +911,17 @@ export function BrowserPanel({
         }
       });
     });
-  }, [activeTab, activeTabId, openFindBar, setTabZoom, threadRef, webviewFor]);
+  }, [
+    activeTab,
+    activeTabId,
+    browserState.tabs.length,
+    closeTab,
+    onClose,
+    openFindBar,
+    setTabZoom,
+    threadRef,
+    webviewFor,
+  ]);
 
   // Errors the page has reported since it last navigated, polled while the
   // panel is up. The collection lives in the desktop process alongside the
@@ -741,7 +941,11 @@ export function BrowserPanel({
         return;
       }
       try {
-        const next = await status({ webContentsId: webview.getWebContentsId() });
+        const webContentsId = callWhenReady(() => webview.getWebContentsId());
+        if (webContentsId === null) {
+          return;
+        }
+        const next = await status({ webContentsId });
         if (!cancelled) {
           setPageErrors(distillPageErrors(next));
         }
@@ -800,8 +1004,13 @@ export function BrowserPanel({
         onRevealHandled?.();
         return;
       }
+      const webContentsId = callWhenReady(() => webview.getWebContentsId());
+      if (webContentsId === null) {
+        onRevealHandled?.();
+        return;
+      }
       const found = await window.desktopBridge?.previewRevealElement?.({
-        webContentsId: webview.getWebContentsId(),
+        webContentsId,
         selector: pendingReveal.selector,
       });
       if (cancelled) return;
@@ -918,9 +1127,17 @@ export function BrowserPanel({
         }),
       );
     };
+    const webContentsId = callWhenReady(() => webview.getWebContentsId());
+    if (webContentsId === null) {
+      captureFailed();
+      return;
+    }
     void window.desktopBridge
-      ?.previewScreenshot?.({ webContentsId: webview.getWebContentsId() })
+      ?.previewScreenshot?.({ webContentsId })
       .then((shot) => {
+        if (!mountedRef.current) {
+          return;
+        }
         // A payload-less data URL is still a non-empty string, so the emptiness
         // check has to look past the header.
         if (shot.dataUrl.slice(shot.dataUrl.indexOf(",") + 1) === "") {
@@ -928,7 +1145,8 @@ export function BrowserPanel({
           return;
         }
         const attached =
-          onScreenshot?.({ dataUrl: shot.dataUrl, name: `${screenshotName()}.png` }) ?? false;
+          onScreenshot?.({ dataUrl: shot.dataUrl, name: `${screenshotName()}.png` }, threadKey) ??
+          false;
         // When the composer declines the image it explains itself (its own
         // toast or thread error), so the panel only confirms, never doubles up.
         if (attached) {
@@ -936,7 +1154,7 @@ export function BrowserPanel({
         }
       })
       .catch(captureFailed);
-  }, [activeTabId, confirmCapture, onScreenshot, screenshotName]);
+  }, [activeTabId, confirmCapture, onScreenshot, screenshotName, threadKey, webviewFor]);
 
   return (
     <section
@@ -1018,18 +1236,18 @@ export function BrowserPanel({
         <NavButton
           label="Back"
           disabled={!navState.canGoBack}
-          onClick={() => activeWebview()?.goBack()}
+          onClick={() => callWhenReady(() => activeWebview()?.goBack())}
         >
           <ArrowLeftIcon className="size-3.5" />
         </NavButton>
         <NavButton
           label="Forward"
           disabled={!navState.canGoForward}
-          onClick={() => activeWebview()?.goForward()}
+          onClick={() => callWhenReady(() => activeWebview()?.goForward())}
         >
           <ArrowRightIcon className="size-3.5" />
         </NavButton>
-        <NavButton label="Reload" onClick={() => activeWebview()?.reload()}>
+        <NavButton label="Reload" onClick={() => callWhenReady(() => activeWebview()?.reload())}>
           <RotateCwIcon className={cn("size-3.5", navState.loading && "animate-spin")} />
         </NavButton>
 
@@ -1084,7 +1302,15 @@ export function BrowserPanel({
             void armTool(tool, { toggle: false });
           }}
         />
-        <BrowserPageErrorsButton url={activeUrl} items={pageErrors} onAttach={onAttachPageErrors} />
+        <BrowserPageErrorsButton
+          url={activeUrl}
+          items={pageErrors}
+          onAttach={
+            onAttachPageErrors === undefined
+              ? undefined
+              : (attachment) => onAttachPageErrors(attachment, threadKey)
+          }
+        />
         <NavButton
           label={captureConfirmed ? "Screenshot attached" : "Capture screenshot"}
           onClick={captureScreenshot}

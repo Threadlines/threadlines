@@ -672,4 +672,63 @@ describe("PreviewAutomationBroker", () => {
       }),
     ),
   );
+
+  it.effect("sends cancel to a cancel-capable host when an in-flight call is interrupted", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const broker = yield* make;
+        const { nextMessage, nextRequest } = yield* attachHost(broker, { features: ["cancel"] });
+        const call = yield* broker
+          .invoke({ threadId, agentId, operation: "click", input: {} })
+          .pipe(Effect.forkChild);
+        const request = yield* nextRequest;
+
+        yield* Fiber.interrupt(call);
+        assert.deepStrictEqual(yield* nextMessage, {
+          _tag: "cancel",
+          requestId: request.requestId,
+        });
+      }),
+    ),
+  );
+
+  it.effect("keeps the moved flag when the first call on the new host fails before answering", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const broker = yield* make;
+        const mac = yield* attachClient(broker, "mac", true);
+        const windows = yield* attachClient(broker, "windows", false);
+
+        const firstCall = yield* broker
+          .invoke({ threadId, agentId, operation: "click", input: {} })
+          .pipe(Effect.forkChild);
+        const first = (yield* mac.nextMessage) as PreviewAutomationRequest;
+        yield* broker.respond({ requestId: first.requestId });
+        yield* Fiber.join(firstCall);
+
+        yield* broker.claim({ hostId: "windows", threadId });
+        assert.deepStrictEqual(yield* mac.nextMessage, { _tag: "release", threadId });
+
+        const interrupted = yield* broker
+          .invoke({ threadId, agentId, operation: "snapshot", input: {} })
+          .pipe(Effect.forkChild);
+        const movedAttempt = (yield* windows.nextMessage) as PreviewAutomationRequest;
+        assert.isTrue(movedAttempt.moved);
+
+        yield* Fiber.interrupt(interrupted);
+        assert.deepStrictEqual(yield* windows.nextMessage, {
+          _tag: "cancel",
+          requestId: movedAttempt.requestId,
+        });
+
+        const retry = yield* broker
+          .invoke({ threadId, agentId, operation: "snapshot", input: {} })
+          .pipe(Effect.forkChild);
+        const secondAttempt = (yield* windows.nextMessage) as PreviewAutomationRequest;
+        assert.isTrue(secondAttempt.moved);
+        yield* broker.respond({ requestId: secondAttempt.requestId, result: { ok: true } });
+        yield* Fiber.join(retry);
+      }),
+    ),
+  );
 });
