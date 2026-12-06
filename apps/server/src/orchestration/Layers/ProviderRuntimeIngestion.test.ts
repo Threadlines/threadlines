@@ -673,6 +673,144 @@ describe("ProviderRuntimeIngestion", () => {
       expect(JSON.stringify(settled)).not.toContain("ab12\\n\\ncd34");
     });
 
+    it("does not flush or misattribute a live side answer when the main session exits", async () => {
+      const secretScrubber = makeSecretScrubber();
+      secretScrubber.watch("TOKEN", "abcd1234");
+      const harness = await createHarness({ secretScrubber });
+      const threadId = asThreadId("thread-1");
+      const sideTurnId = SideTurnId.make("0d9e8f7a-6b5c-4d3e-8f1a-2b3c4d5e6f72");
+      const astraId = ThreadParticipantId.make("7a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2f");
+      const dispatch = (command: Parameters<typeof harness.engine.dispatch>[0]) =>
+        Effect.runPromise(harness.engine.dispatch(command));
+
+      await dispatch({
+        type: "thread.participant.add",
+        commandId: CommandId.make("cmd-main-exit-add-astra"),
+        threadId,
+        participant: {
+          id: astraId,
+          handle: "GPT-6 Astra",
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6-astra" },
+        },
+        createdAt: now,
+      });
+      await dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("cmd-main-exit-astra-working"),
+        threadId,
+        session: {
+          threadId,
+          status: "running",
+          providerName: "codex",
+          runtimeMode: "approval-required",
+          participantId: astraId,
+          activeTurnId: asTurnId("turn-astra-main"),
+          updatedAt: now,
+          lastError: null,
+        },
+        createdAt: now,
+      });
+      await dispatch({
+        type: "thread.side-turn.start",
+        commandId: CommandId.make("cmd-main-exit-side-ask"),
+        threadId,
+        sideTurnId,
+        participantId: null,
+        message: {
+          messageId: asMessageId("main-exit-side-question"),
+          role: "user",
+          text: "status?",
+        },
+        createdAt: now,
+      });
+      // Give the primary agent a live check-back too so we can also verify the
+      // side runtime's later exit does not mark the main session's check-back dormant.
+      await dispatch({
+        type: "thread.check-backs.set",
+        commandId: CommandId.make("cmd-main-exit-checkback"),
+        threadId,
+        participantId: null,
+        checkBacks: [
+          {
+            id: "cb-main-1",
+            participantId: null,
+            scheduledFor: now,
+            exact: false,
+            recurring: false,
+            description: "check build",
+            durable: true,
+          },
+        ],
+        createdAt: now,
+      });
+
+      const sideEvent = (id: string, event: Record<string, unknown>) =>
+        harness.emit({
+          eventId: asEventId(id),
+          provider: ProviderDriverKind.make("claudeAgent"),
+          threadId,
+          createdAt: now,
+          turnId: asTurnId("turn-side-isolated"),
+          sideTurnId,
+          ...event,
+        } as never);
+
+      // First piece of the side answer is held whole in `heldAssistantText`.
+      sideEvent("evt-side-held-1", {
+        type: "content.delta",
+        itemId: "side-item-1",
+        payload: { streamKind: "assistant_text", delta: "abc" },
+      });
+      await harness.drain();
+
+      // Main session (Astra) exits while the side answer is still live.
+      harness.emit({
+        eventId: asEventId("evt-main-session-exited"),
+        provider: ProviderDriverKind.make("codex"),
+        threadId,
+        participantId: astraId,
+        turnId: asTurnId("turn-astra-main"),
+        createdAt: now,
+        type: "session.exited",
+        payload: { exitKind: "graceful" },
+      } as never);
+      await harness.drain();
+
+      const midThread = (await harness.readModel()).threads.find((t) => t.id === threadId);
+      const prematureAnswer = midThread?.messages.find(
+        (message) => message.id === `side-answer:${sideTurnId}`,
+      );
+      expect(prematureAnswer).toBeUndefined();
+
+      // Side answer finishes with the second half of the watched key, then its side runtime exits.
+      sideEvent("evt-side-held-2", {
+        type: "content.delta",
+        itemId: "side-item-1",
+        payload: { streamKind: "assistant_text", delta: "d1234 done." },
+      });
+      sideEvent("evt-side-done", {
+        type: "turn.completed",
+        payload: { state: "completed" },
+      });
+      sideEvent("evt-side-runtime-exited", {
+        type: "session.exited",
+        payload: { exitKind: "graceful" },
+      });
+      await harness.drain();
+
+      const settled = await waitForThread(
+        harness.readModel,
+        (thread) => (thread.sideTurn ?? null) === null,
+      );
+      const answer = settled.messages.find((message) => message.id === `side-answer:${sideTurnId}`);
+      expect(answer).toBeDefined();
+      expect(answer?.sideTurnId).toBe(sideTurnId);
+      expect(answer?.participantId ?? null).toBeNull();
+      expect(answer?.text).toBe("[TOKEN hidden] done.");
+      expect(JSON.stringify(settled)).not.toContain("abcd1234");
+      expect(settled.checkBacks?.find((cb) => cb.id === "cb-main-1")?.dormant).toBeUndefined();
+    });
+
     it("holds command output before its buffer, so no snapshot holds the key", async () => {
       const secretScrubber = makeSecretScrubber();
       secretScrubber.watch("STRIPE_SECRET_KEY", KEY);

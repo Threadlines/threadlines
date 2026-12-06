@@ -3194,6 +3194,12 @@ export const OrchestrationRoomContextCursor = Schema.Struct({
   throughSequence: NonNegativeInt,
   /** Messages delivered while still streaming, owed again with final text. */
   partialMessageIds: Schema.Array(MessageId),
+  /**
+   * Messages at or before `throughSequence` that were not yet eligible when
+   * this cursor was recorded (still queued or streaming without text yet), so
+   * they are delivered once eligible instead of permanently skipped.
+   */
+  pendingMessageIds: Schema.optional(Schema.Array(MessageId)),
 });
 export type OrchestrationRoomContextCursor = typeof OrchestrationRoomContextCursor.Type;
 
