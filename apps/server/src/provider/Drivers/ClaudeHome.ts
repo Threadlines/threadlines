@@ -158,6 +158,14 @@ const CLAUDE_SUBAGENT_LIMIT_ENVS = [
 const CLAUDE_RESUME_INTERRUPTED_TURN_ENV = "CLAUDE_CODE_RESUME_INTERRUPTED_TURN";
 
 /**
+ * Claude Code fires an extra background model call on the session's active
+ * model (and on throwaway `-p` text-generation runs) to name the terminal
+ * window title. Threadlines runs Claude headlessly and names threads itself,
+ * so this turns off the terminal-title call unless the user sets it.
+ */
+const CLAUDE_DISABLE_TERMINAL_TITLE_ENV = "CLAUDE_CODE_DISABLE_TERMINAL_TITLE";
+
+/**
  * Claude stops a background command at its `timeout` in sessions it counts as
  * unattended, and every Agent SDK session counts (the terminal, its desktop
  * app and VS Code are exempt). The default stays at 30 minutes; this raises
@@ -214,6 +222,9 @@ export const makeClaudeEnvironment = Effect.fn("makeClaudeEnvironment")(function
   // their own. An explicit value in the base environment wins.
   if (environment[CLAUDE_RESUME_INTERRUPTED_TURN_ENV] === undefined) {
     environment[CLAUDE_RESUME_INTERRUPTED_TURN_ENV] = "0";
+  }
+  if (readEnvVar(environment, CLAUDE_DISABLE_TERMINAL_TITLE_ENV) === undefined) {
+    environment[CLAUDE_DISABLE_TERMINAL_TITLE_ENV] = "1";
   }
   if (environment[CLAUDE_BASH_MAX_TIMEOUT_ENV] === undefined) {
     environment[CLAUDE_BASH_MAX_TIMEOUT_ENV] = CLAUDE_BASH_MAX_TIMEOUT_MS;

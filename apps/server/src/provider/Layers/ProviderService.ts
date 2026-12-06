@@ -996,6 +996,28 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
     ThreadId,
     { readonly instanceId: ProviderInstanceId; turnId: TurnId | null }
   >();
+  /** Per-key count of turn/review/compact/rollback admissions in flight, so
+   *  conditional idle stops never race with work entering the session. */
+  const turnAdmissionsInFlight = new Map<ThreadId, number>();
+  const withTurnAdmissionInFlight = <A, E, R>(
+    threadId: ThreadId,
+    effect: Effect.Effect<A, E, R>,
+  ): Effect.Effect<A, E, R> =>
+    Effect.acquireUseRelease(
+      Effect.sync(() => {
+        turnAdmissionsInFlight.set(threadId, (turnAdmissionsInFlight.get(threadId) ?? 0) + 1);
+      }),
+      () => effect,
+      () =>
+        Effect.sync(() => {
+          const remaining = (turnAdmissionsInFlight.get(threadId) ?? 1) - 1;
+          if (remaining <= 0) {
+            turnAdmissionsInFlight.delete(threadId);
+          } else {
+            turnAdmissionsInFlight.set(threadId, remaining);
+          }
+        }),
+    );
   const managedLatestContextTokens = new Map<ThreadId, number>();
 
   const flushManagedGoalTurnTokens = (entry: ManagedGoalState) => {
@@ -2563,215 +2585,220 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
     });
     let metricProvider = "unknown";
     let metricModel = input.modelSelection?.model;
-    return yield* Effect.gen(function* () {
-      // Using an early session makes it the thread's.
-      yield* adoptEarlySession(input.threadId);
-      const sessionStartedEarly = earlySessions.takeFirstTurn(input.threadId);
-      const routed = yield* resolveRoutableSession({
-        threadId: input.threadId,
-        operation: "ProviderService.sendTurn",
-        allowRecovery: true,
-      });
-      metricProvider = routed.adapter.provider;
-      metricModel = input.modelSelection?.model;
-      yield* Effect.annotateCurrentSpan({
-        "provider.kind": routed.adapter.provider,
-        ...(input.modelSelection?.model ? { "provider.model": input.modelSelection.model } : {}),
-      });
-      const communityAgentId = yield* communityAgentIdOf(routed.instanceId);
-      const requestedAtMs =
-        input.requestedAt !== undefined ? Date.parse(input.requestedAt) : Number.NaN;
-      let latencySendId: number | undefined;
-      if (Number.isFinite(requestedAtMs)) {
-        const { handoffMs, sendId } = turnLatency.sending(input.threadId, {
-          requestedAtMs,
-          nowMs: yield* Clock.currentTimeMillis,
-          provider: routed.adapter.provider,
-          communityAgentId,
-          instanceId: routed.instanceId,
-          model: input.modelSelection?.model,
-          attachmentCount: input.attachments.length,
-          sessionStartedEarly,
-          ...(input.handoffSteps !== undefined ? { handoffSteps: input.handoffSteps } : {}),
-        });
-        latencySendId = sendId;
-        yield* Effect.annotateCurrentSpan({
-          "provider.turn.handoff_ms": handoffMs,
-          ...(input.handoffSteps !== undefined
-            ? {
-                "provider.turn.handoff_queue_ms": input.handoffSteps.queueMs,
-                "provider.turn.handoff_prepare_ms": input.handoffSteps.prepareMs,
-                "provider.turn.handoff_checkpoint_ms": input.handoffSteps.checkpointMs,
-                "provider.turn.handoff_checkpoint_failed":
-                  input.handoffSteps.checkpointFailed === true,
-              }
-            : {}),
-        });
-      }
-      const managedEntryBeforeSend = managedGoals.get(input.threadId);
-      const bindManagedGoalTurn =
-        managedEntryBeforeSend !== undefined &&
-        managedEntryBeforeSend.providerInstanceId === routed.instanceId &&
-        managedEntryBeforeSend.snapshot.status === "active" &&
-        managedEntryBeforeSend.pendingPromptKind !== "start";
-      const managedRevisionBeforeSend = managedEntryBeforeSend?.revision;
-      const previousPendingPromptKind = managedEntryBeforeSend?.pendingPromptKind ?? null;
-      const sendRunningEntry = { instanceId: routed.instanceId, turnId: null as TurnId | null };
-      managedTurnRunning.set(input.threadId, sendRunningEntry);
-      if (bindManagedGoalTurn) {
-        managedEntryBeforeSend.pendingPromptKind = null;
-        managedEntryBeforeSend.awaitingTurnStart = true;
-        managedEntryBeforeSend.boundTurnId = null;
-        managedEntryBeforeSend.replyTail = "";
-        managedEntryBeforeSend.turnLastTokensSum = 0;
-        managedEntryBeforeSend.turnPeakUsedTokens = 0;
-      }
-      const normalizedTurnInput =
-        routed.adapter.defersContextAttachments === true
-          ? input
-          : withMergedContextAttachments(input);
-      const turn = yield* routed.adapter
-        .sendTurn(
-          routed.adapter.sendsDeviceNote === true
-            ? normalizedTurnInput
-            : withDeviceNoteInFront(normalizedTurnInput),
-        )
-        .pipe(
-          Effect.onError(() =>
-            Effect.sync(() => {
-              if (managedTurnRunning.get(input.threadId) === sendRunningEntry) {
-                managedTurnRunning.delete(input.threadId);
-              }
-              const currentEntry = managedGoals.get(input.threadId);
-              if (
-                bindManagedGoalTurn &&
-                currentEntry !== undefined &&
-                currentEntry.revision === managedRevisionBeforeSend
-              ) {
-                currentEntry.awaitingTurnStart = false;
-                currentEntry.pendingPromptKind = previousPendingPromptKind;
-              }
-              if (latencySendId !== undefined) {
-                turnLatency.notSent(input.threadId, latencySendId);
-              }
-            }),
-          ),
-        );
-      if (managedTurnRunning.get(input.threadId) === sendRunningEntry) {
-        sendRunningEntry.turnId = turn.turnId;
-      }
-      if (bindManagedGoalTurn) {
-        const currentEntry = managedGoals.get(input.threadId);
-        // Only bind when turn.started/turn.completed did not already run ahead of sendTurn's return.
-        if (
-          currentEntry !== undefined &&
-          currentEntry.revision === managedRevisionBeforeSend &&
-          currentEntry.awaitingTurnStart
-        ) {
-          currentEntry.boundTurnId = turn.turnId;
-          currentEntry.awaitingTurnStart = false;
-        }
-      }
-      // The provider has the turn from here: what follows is bookkeeping. A
-      // failure in it is logged, never reported as a turn that didn't start
-      // (the reactor would then call a message the agent read unsent).
-      yield* Effect.gen(function* () {
-        if (latencySendId !== undefined) {
-          yield* recordTurnLatency(turnLatency.sent(input.threadId, latencySendId, turn.turnId));
-        }
-        yield* directory.upsert({
+    return yield* withTurnAdmissionInFlight(
+      input.threadId,
+      Effect.gen(function* () {
+        // Using an early session makes it the thread's.
+        yield* adoptEarlySession(input.threadId);
+        const sessionStartedEarly = earlySessions.takeFirstTurn(input.threadId);
+        const routed = yield* resolveRoutableSession({
           threadId: input.threadId,
-          provider: routed.adapter.provider,
-          providerInstanceId: routed.instanceId,
-          status: "running",
-          ...(turn.resumeCursor !== undefined ? { resumeCursor: turn.resumeCursor } : {}),
-          runtimePayload: {
-            ...(input.modelSelection !== undefined ? { modelSelection: input.modelSelection } : {}),
-            activeTurnId: turn.turnId,
-            lastRuntimeEvent: "provider.sendTurn",
-            lastRuntimeEventAt: yield* nowIso,
-          },
+          operation: "ProviderService.sendTurn",
+          allowRecovery: true,
         });
-        if (input.telemetryContext?.kind === "thread_fork") {
-          const sourceModelSelection = input.telemetryContext.sourceModelSelection;
-          // Model names and fork telemetry use the driver kind (and public
-          // community agent id), never a user-defined instance id slug.
-          const sourceInfo = sourceModelSelection
-            ? yield* registry.getInstanceInfo(sourceModelSelection.instanceId).pipe(
-                Effect.map((info) => ({
-                  provider: info.driverKind,
-                  communityAgentId: info.communityAgentId,
-                })),
-                Effect.orElseSucceed(() => undefined),
-              )
-            : undefined;
-          const sourceDriver = sourceInfo?.provider;
-          yield* analytics.record("thread.fork.created", {
-            ...analyticsAgentProperties({
-              provider: sourceDriver ?? "unknown",
-              communityAgentId: sourceInfo?.communityAgentId,
-              prefix: "source",
-            }),
-            ...analyticsAgentProperties({
-              provider: routed.adapter.provider,
-              communityAgentId,
-              prefix: "target",
-            }),
-            providerChanged:
-              sourceModelSelection !== undefined &&
-              sourceModelSelection.instanceId !==
-                (input.modelSelection?.instanceId ?? routed.instanceId),
-            modelChanged:
-              sourceModelSelection !== undefined &&
-              input.modelSelection !== undefined &&
-              sourceModelSelection.model !== input.modelSelection.model,
-            hasForkContext: true,
-            seedMode: input.telemetryContext.seedMode ?? "context-seed",
-            includedMessageCount: input.telemetryContext.includedMessageCount,
-            includedToolSummaryCount: input.telemetryContext.includedToolSummaryCount,
-            includedAttachmentCount: input.telemetryContext.includedAttachmentCount,
-            omittedAttachmentCount: input.telemetryContext.omittedAttachmentCount,
-            ...analyticsModelProperties({
-              model: sourceModelSelection?.model,
-              provider: sourceDriver,
-              prefix: "source",
-            }),
+        metricProvider = routed.adapter.provider;
+        metricModel = input.modelSelection?.model;
+        yield* Effect.annotateCurrentSpan({
+          "provider.kind": routed.adapter.provider,
+          ...(input.modelSelection?.model ? { "provider.model": input.modelSelection.model } : {}),
+        });
+        const communityAgentId = yield* communityAgentIdOf(routed.instanceId);
+        const requestedAtMs =
+          input.requestedAt !== undefined ? Date.parse(input.requestedAt) : Number.NaN;
+        let latencySendId: number | undefined;
+        if (Number.isFinite(requestedAtMs)) {
+          const { handoffMs, sendId } = turnLatency.sending(input.threadId, {
+            requestedAtMs,
+            nowMs: yield* Clock.currentTimeMillis,
+            provider: routed.adapter.provider,
+            communityAgentId,
+            instanceId: routed.instanceId,
+            model: input.modelSelection?.model,
+            attachmentCount: input.attachments.length,
+            sessionStartedEarly,
+            ...(input.handoffSteps !== undefined ? { handoffSteps: input.handoffSteps } : {}),
+          });
+          latencySendId = sendId;
+          yield* Effect.annotateCurrentSpan({
+            "provider.turn.handoff_ms": handoffMs,
+            ...(input.handoffSteps !== undefined
+              ? {
+                  "provider.turn.handoff_queue_ms": input.handoffSteps.queueMs,
+                  "provider.turn.handoff_prepare_ms": input.handoffSteps.prepareMs,
+                  "provider.turn.handoff_checkpoint_ms": input.handoffSteps.checkpointMs,
+                  "provider.turn.handoff_checkpoint_failed":
+                    input.handoffSteps.checkpointFailed === true,
+                }
+              : {}),
+          });
+        }
+        const managedEntryBeforeSend = managedGoals.get(input.threadId);
+        const bindManagedGoalTurn =
+          managedEntryBeforeSend !== undefined &&
+          managedEntryBeforeSend.providerInstanceId === routed.instanceId &&
+          managedEntryBeforeSend.snapshot.status === "active" &&
+          managedEntryBeforeSend.pendingPromptKind !== "start";
+        const managedRevisionBeforeSend = managedEntryBeforeSend?.revision;
+        const previousPendingPromptKind = managedEntryBeforeSend?.pendingPromptKind ?? null;
+        const sendRunningEntry = { instanceId: routed.instanceId, turnId: null as TurnId | null };
+        managedTurnRunning.set(input.threadId, sendRunningEntry);
+        if (bindManagedGoalTurn) {
+          managedEntryBeforeSend.pendingPromptKind = null;
+          managedEntryBeforeSend.awaitingTurnStart = true;
+          managedEntryBeforeSend.boundTurnId = null;
+          managedEntryBeforeSend.replyTail = "";
+          managedEntryBeforeSend.turnLastTokensSum = 0;
+          managedEntryBeforeSend.turnPeakUsedTokens = 0;
+        }
+        const normalizedTurnInput =
+          routed.adapter.defersContextAttachments === true
+            ? input
+            : withMergedContextAttachments(input);
+        const turn = yield* routed.adapter
+          .sendTurn(
+            routed.adapter.sendsDeviceNote === true
+              ? normalizedTurnInput
+              : withDeviceNoteInFront(normalizedTurnInput),
+          )
+          .pipe(
+            Effect.onError(() =>
+              Effect.sync(() => {
+                if (managedTurnRunning.get(input.threadId) === sendRunningEntry) {
+                  managedTurnRunning.delete(input.threadId);
+                }
+                const currentEntry = managedGoals.get(input.threadId);
+                if (
+                  bindManagedGoalTurn &&
+                  currentEntry !== undefined &&
+                  currentEntry.revision === managedRevisionBeforeSend
+                ) {
+                  currentEntry.awaitingTurnStart = false;
+                  currentEntry.pendingPromptKind = previousPendingPromptKind;
+                }
+                if (latencySendId !== undefined) {
+                  turnLatency.notSent(input.threadId, latencySendId);
+                }
+              }),
+            ),
+          );
+        if (managedTurnRunning.get(input.threadId) === sendRunningEntry) {
+          sendRunningEntry.turnId = turn.turnId;
+        }
+        if (bindManagedGoalTurn) {
+          const currentEntry = managedGoals.get(input.threadId);
+          // Only bind when turn.started/turn.completed did not already run ahead of sendTurn's return.
+          if (
+            currentEntry !== undefined &&
+            currentEntry.revision === managedRevisionBeforeSend &&
+            currentEntry.awaitingTurnStart
+          ) {
+            currentEntry.boundTurnId = turn.turnId;
+            currentEntry.awaitingTurnStart = false;
+          }
+        }
+        // The provider has the turn from here: what follows is bookkeeping. A
+        // failure in it is logged, never reported as a turn that didn't start
+        // (the reactor would then call a message the agent read unsent).
+        yield* Effect.gen(function* () {
+          if (latencySendId !== undefined) {
+            yield* recordTurnLatency(turnLatency.sent(input.threadId, latencySendId, turn.turnId));
+          }
+          yield* directory.upsert({
+            threadId: input.threadId,
+            provider: routed.adapter.provider,
+            providerInstanceId: routed.instanceId,
+            status: "running",
+            ...(turn.resumeCursor !== undefined ? { resumeCursor: turn.resumeCursor } : {}),
+            runtimePayload: {
+              ...(input.modelSelection !== undefined
+                ? { modelSelection: input.modelSelection }
+                : {}),
+              activeTurnId: turn.turnId,
+              lastRuntimeEvent: "provider.sendTurn",
+              lastRuntimeEventAt: yield* nowIso,
+            },
+          });
+          if (input.telemetryContext?.kind === "thread_fork") {
+            const sourceModelSelection = input.telemetryContext.sourceModelSelection;
+            // Model names and fork telemetry use the driver kind (and public
+            // community agent id), never a user-defined instance id slug.
+            const sourceInfo = sourceModelSelection
+              ? yield* registry.getInstanceInfo(sourceModelSelection.instanceId).pipe(
+                  Effect.map((info) => ({
+                    provider: info.driverKind,
+                    communityAgentId: info.communityAgentId,
+                  })),
+                  Effect.orElseSucceed(() => undefined),
+                )
+              : undefined;
+            const sourceDriver = sourceInfo?.provider;
+            yield* analytics.record("thread.fork.created", {
+              ...analyticsAgentProperties({
+                provider: sourceDriver ?? "unknown",
+                communityAgentId: sourceInfo?.communityAgentId,
+                prefix: "source",
+              }),
+              ...analyticsAgentProperties({
+                provider: routed.adapter.provider,
+                communityAgentId,
+                prefix: "target",
+              }),
+              providerChanged:
+                sourceModelSelection !== undefined &&
+                sourceModelSelection.instanceId !==
+                  (input.modelSelection?.instanceId ?? routed.instanceId),
+              modelChanged:
+                sourceModelSelection !== undefined &&
+                input.modelSelection !== undefined &&
+                sourceModelSelection.model !== input.modelSelection.model,
+              hasForkContext: true,
+              seedMode: input.telemetryContext.seedMode ?? "context-seed",
+              includedMessageCount: input.telemetryContext.includedMessageCount,
+              includedToolSummaryCount: input.telemetryContext.includedToolSummaryCount,
+              includedAttachmentCount: input.telemetryContext.includedAttachmentCount,
+              omittedAttachmentCount: input.telemetryContext.omittedAttachmentCount,
+              ...analyticsModelProperties({
+                model: sourceModelSelection?.model,
+                provider: sourceDriver,
+                prefix: "source",
+              }),
+              ...analyticsModelProperties({
+                model: input.modelSelection?.model,
+                provider: routed.adapter.provider,
+                prefix: "target",
+              }),
+            });
+          }
+          yield* analytics.record("provider.turn.sent", {
+            ...analyticsAgentProperties({ provider: routed.adapter.provider, communityAgentId }),
             ...analyticsModelProperties({
               model: input.modelSelection?.model,
               provider: routed.adapter.provider,
-              prefix: "target",
             }),
+            interactionMode: input.interactionMode,
+            attachmentCount: input.attachments.length,
+            hasInput: typeof input.input === "string" && input.input.trim().length > 0,
+            ...(input.origin !== undefined ? { origin: input.origin } : {}),
+            ...(input.lane !== undefined ? { lane: input.lane } : {}),
+            ...providerTurnClientAnalyticsProperties(input.clientDevice),
           });
-        }
-        yield* analytics.record("provider.turn.sent", {
-          ...analyticsAgentProperties({ provider: routed.adapter.provider, communityAgentId }),
-          ...analyticsModelProperties({
-            model: input.modelSelection?.model,
-            provider: routed.adapter.provider,
-          }),
-          interactionMode: input.interactionMode,
-          attachmentCount: input.attachments.length,
-          hasInput: typeof input.input === "string" && input.input.trim().length > 0,
-          ...(input.origin !== undefined ? { origin: input.origin } : {}),
-          ...(input.lane !== undefined ? { lane: input.lane } : {}),
-          ...providerTurnClientAnalyticsProperties(input.clientDevice),
-        });
-      }).pipe(
-        Effect.catchCause((cause) =>
-          Effect.logWarning("provider turn bookkeeping failed after the provider took the turn", {
-            threadId: input.threadId,
-            turnId: turn.turnId,
-            cause: Cause.pretty(cause),
-          }),
-        ),
-      );
-      // The message went to a conversation recovery opened without the
-      // thread's history: the caller owes it to the next message. This one
-      // stays sent; it was prepared for the runtime that had the history.
-      return "historyOwed" in routed && routed.historyOwed
-        ? { ...turn, historyOwed: true as const }
-        : turn;
-    }).pipe(
+        }).pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("provider turn bookkeeping failed after the provider took the turn", {
+              threadId: input.threadId,
+              turnId: turn.turnId,
+              cause: Cause.pretty(cause),
+            }),
+          ),
+        );
+        // The message went to a conversation recovery opened without the
+        // thread's history: the caller owes it to the next message. This one
+        // stays sent; it was prepared for the runtime that had the history.
+        return "historyOwed" in routed && routed.historyOwed
+          ? { ...turn, historyOwed: true as const }
+          : turn;
+      }),
+    ).pipe(
       withMetrics({
         counter: providerTurnsTotal,
         timer: providerTurnDuration,
@@ -2811,54 +2838,57 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
       "provider.attachment_count": input.attachments.length,
     });
     let metricProvider = "unknown";
-    return yield* Effect.gen(function* () {
-      // Using an early session makes it the thread's.
-      yield* adoptEarlySession(input.threadId);
-      const routed = yield* resolveRoutableSession({
-        threadId: input.threadId,
-        operation: "ProviderService.steerTurn",
-        allowRecovery: true,
-      });
-      metricProvider = routed.adapter.provider;
-      yield* Effect.annotateCurrentSpan({
-        "provider.kind": routed.adapter.provider,
-      });
-      if (
-        routed.adapter.capabilities.activeTurnSteering !== "supported" ||
-        routed.adapter.steerTurn === undefined
-      ) {
-        return yield* toValidationError(
-          "ProviderService.steerTurn",
-          `Provider '${routed.adapter.provider}' does not support active turn steering.`,
-        );
-      }
+    return yield* withTurnAdmissionInFlight(
+      input.threadId,
+      Effect.gen(function* () {
+        // Using an early session makes it the thread's.
+        yield* adoptEarlySession(input.threadId);
+        const routed = yield* resolveRoutableSession({
+          threadId: input.threadId,
+          operation: "ProviderService.steerTurn",
+          allowRecovery: true,
+        });
+        metricProvider = routed.adapter.provider;
+        yield* Effect.annotateCurrentSpan({
+          "provider.kind": routed.adapter.provider,
+        });
+        if (
+          routed.adapter.capabilities.activeTurnSteering !== "supported" ||
+          routed.adapter.steerTurn === undefined
+        ) {
+          return yield* toValidationError(
+            "ProviderService.steerTurn",
+            `Provider '${routed.adapter.provider}' does not support active turn steering.`,
+          );
+        }
 
-      const turn = yield* routed.adapter.steerTurn(
-        routed.adapter.sendsDeviceNote === true ? input : withDeviceNoteInFront(input),
-      );
-      yield* directory.upsert({
-        threadId: input.threadId,
-        provider: routed.adapter.provider,
-        providerInstanceId: routed.instanceId,
-        status: "running",
-        ...(turn.resumeCursor !== undefined ? { resumeCursor: turn.resumeCursor } : {}),
-        runtimePayload: {
-          activeTurnId: turn.turnId,
-          lastRuntimeEvent: "provider.steerTurn",
-          lastRuntimeEventAt: yield* nowIso,
-        },
-      });
-      yield* analytics.record("provider.turn.steered", {
-        ...analyticsAgentProperties({
+        const turn = yield* routed.adapter.steerTurn(
+          routed.adapter.sendsDeviceNote === true ? input : withDeviceNoteInFront(input),
+        );
+        yield* directory.upsert({
+          threadId: input.threadId,
           provider: routed.adapter.provider,
-          communityAgentId: yield* communityAgentIdOf(routed.instanceId),
-        }),
-        attachmentCount: input.attachments.length,
-        hasInput: typeof input.input === "string" && input.input.trim().length > 0,
-        ...providerTurnClientAnalyticsProperties(input.clientDevice),
-      });
-      return turn;
-    }).pipe(
+          providerInstanceId: routed.instanceId,
+          status: "running",
+          ...(turn.resumeCursor !== undefined ? { resumeCursor: turn.resumeCursor } : {}),
+          runtimePayload: {
+            activeTurnId: turn.turnId,
+            lastRuntimeEvent: "provider.steerTurn",
+            lastRuntimeEventAt: yield* nowIso,
+          },
+        });
+        yield* analytics.record("provider.turn.steered", {
+          ...analyticsAgentProperties({
+            provider: routed.adapter.provider,
+            communityAgentId: yield* communityAgentIdOf(routed.instanceId),
+          }),
+          attachmentCount: input.attachments.length,
+          hasInput: typeof input.input === "string" && input.input.trim().length > 0,
+          ...providerTurnClientAnalyticsProperties(input.clientDevice),
+        });
+        return turn;
+      }),
+    ).pipe(
       withMetrics({
         counter: providerTurnsTotal,
         timer: providerTurnDuration,
@@ -2910,56 +2940,59 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         }
         return startAdapterReview;
       });
-      const startReviewInRoutedSession = Effect.gen(function* () {
-        // Using an early session makes it the thread's.
-        yield* adoptEarlySession(input.threadId);
-        const routed = yield* resolveRoutableSession({
-          threadId: input.threadId,
-          operation: "ProviderService.startReview",
-          allowRecovery: true,
-        });
-        metricProvider = routed.adapter.provider;
-        yield* Effect.annotateCurrentSpan({
-          "provider.kind": routed.adapter.provider,
-        });
-        const startAdapterReview = yield* requireReviewStart(routed.adapter);
-        const activeSession = (yield* routed.adapter.listSessions()).find(
-          (session) => session.threadId === input.threadId,
-        );
-        if (
-          activeSession?.status === "connecting" ||
-          activeSession?.status === "running" ||
-          activeSession?.activeTurnId !== undefined
-        ) {
-          return yield* toValidationError(
-            "ProviderService.startReview",
-            `Cannot start a code review for thread '${input.threadId}' while another provider turn is starting or running.`,
+      const startReviewInRoutedSession = withTurnAdmissionInFlight(
+        input.threadId,
+        Effect.gen(function* () {
+          // Using an early session makes it the thread's.
+          yield* adoptEarlySession(input.threadId);
+          const routed = yield* resolveRoutableSession({
+            threadId: input.threadId,
+            operation: "ProviderService.startReview",
+            allowRecovery: true,
+          });
+          metricProvider = routed.adapter.provider;
+          yield* Effect.annotateCurrentSpan({
+            "provider.kind": routed.adapter.provider,
+          });
+          const startAdapterReview = yield* requireReviewStart(routed.adapter);
+          const activeSession = (yield* routed.adapter.listSessions()).find(
+            (session) => session.threadId === input.threadId,
           );
-        }
+          if (
+            activeSession?.status === "connecting" ||
+            activeSession?.status === "running" ||
+            activeSession?.activeTurnId !== undefined
+          ) {
+            return yield* toValidationError(
+              "ProviderService.startReview",
+              `Cannot start a code review for thread '${input.threadId}' while another provider turn is starting or running.`,
+            );
+          }
 
-        const turn = yield* startAdapterReview(input);
-        yield* directory.upsert({
-          threadId: input.threadId,
-          provider: routed.adapter.provider,
-          providerInstanceId: routed.instanceId,
-          status: "running",
-          ...(turn.resumeCursor !== undefined ? { resumeCursor: turn.resumeCursor } : {}),
-          runtimePayload: {
-            activeTurnId: turn.turnId,
-            lastRuntimeEvent: "provider.startReview",
-            lastRuntimeEventAt: yield* nowIso,
-          },
-        });
-        yield* analytics.record("provider.review.started", {
-          ...analyticsAgentProperties({
+          const turn = yield* startAdapterReview(input);
+          yield* directory.upsert({
+            threadId: input.threadId,
             provider: routed.adapter.provider,
-            communityAgentId: yield* communityAgentIdOf(routed.instanceId),
-          }),
-          targetType: input.target.type,
-          delivery: input.delivery,
-        });
-        return turn;
-      });
+            providerInstanceId: routed.instanceId,
+            status: "running",
+            ...(turn.resumeCursor !== undefined ? { resumeCursor: turn.resumeCursor } : {}),
+            runtimePayload: {
+              activeTurnId: turn.turnId,
+              lastRuntimeEvent: "provider.startReview",
+              lastRuntimeEventAt: yield* nowIso,
+            },
+          });
+          yield* analytics.record("provider.review.started", {
+            ...analyticsAgentProperties({
+              provider: routed.adapter.provider,
+              communityAgentId: yield* communityAgentIdOf(routed.instanceId),
+            }),
+            targetType: input.target.type,
+            delivery: input.delivery,
+          });
+          return turn;
+        }),
+      );
 
       return yield* startReviewInRoutedSession.pipe(
         Effect.catchIf(isMissingProviderBindingForReview, () =>
@@ -3314,90 +3347,93 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         payload: rawInput,
       });
       let metricProvider = "unknown";
-      return yield* Effect.gen(function* () {
-        // Using an early session makes it the thread's.
-        yield* adoptEarlySession(input.threadId);
-        const routed = yield* resolveRoutableSession({
-          threadId: input.threadId,
-          operation: "ProviderService.compactContext",
-          allowRecovery: true,
-        });
-        metricProvider = routed.adapter.provider;
-        yield* Effect.annotateCurrentSpan({
-          "provider.operation": "compact-context",
-          "provider.kind": routed.adapter.provider,
-          "provider.thread_id": input.threadId,
-        });
-        if (
-          routed.adapter.capabilities.manualContextCompaction !== "supported" ||
-          routed.adapter.compactContext === undefined
-        ) {
-          return yield* toValidationError(
-            "ProviderService.compactContext",
-            `Provider '${routed.adapter.provider}' does not support manual context compaction.`,
-          );
-        }
-
-        const createdAt = yield* nowIso;
-        yield* processRuntimeEvent(
-          {
-            instanceId: routed.instanceId,
-            provider: routed.adapter.provider,
-          },
-          {
-            eventId: EventId.make(crypto.randomUUID()),
-            provider: routed.adapter.provider,
-            providerInstanceId: routed.instanceId,
+      return yield* withTurnAdmissionInFlight(
+        input.threadId,
+        Effect.gen(function* () {
+          // Using an early session makes it the thread's.
+          yield* adoptEarlySession(input.threadId);
+          const routed = yield* resolveRoutableSession({
             threadId: input.threadId,
-            createdAt,
-            type: "session.state.changed",
-            payload: {
-              state: "waiting",
-              reason: "status:compacting",
-              detail: {
-                trigger: "manual",
+            operation: "ProviderService.compactContext",
+            allowRecovery: true,
+          });
+          metricProvider = routed.adapter.provider;
+          yield* Effect.annotateCurrentSpan({
+            "provider.operation": "compact-context",
+            "provider.kind": routed.adapter.provider,
+            "provider.thread_id": input.threadId,
+          });
+          if (
+            routed.adapter.capabilities.manualContextCompaction !== "supported" ||
+            routed.adapter.compactContext === undefined
+          ) {
+            return yield* toValidationError(
+              "ProviderService.compactContext",
+              `Provider '${routed.adapter.provider}' does not support manual context compaction.`,
+            );
+          }
+
+          const createdAt = yield* nowIso;
+          yield* processRuntimeEvent(
+            {
+              instanceId: routed.instanceId,
+              provider: routed.adapter.provider,
+            },
+            {
+              eventId: EventId.make(crypto.randomUUID()),
+              provider: routed.adapter.provider,
+              providerInstanceId: routed.instanceId,
+              threadId: input.threadId,
+              createdAt,
+              type: "session.state.changed",
+              payload: {
+                state: "waiting",
+                reason: "status:compacting",
+                detail: {
+                  trigger: "manual",
+                },
               },
             },
-          },
-        );
-        yield* routed.adapter.compactContext(routed.threadId).pipe(
-          Effect.catchCause((cause) =>
-            Effect.gen(function* () {
-              yield* processRuntimeEvent(
-                {
-                  instanceId: routed.instanceId,
-                  provider: routed.adapter.provider,
-                },
-                {
-                  eventId: EventId.make(crypto.randomUUID()),
-                  provider: routed.adapter.provider,
-                  providerInstanceId: routed.instanceId,
-                  threadId: input.threadId,
-                  createdAt: yield* nowIso,
-                  type: "item.completed",
-                  payload: {
-                    itemType: "context_compaction",
-                    status: "failed",
-                    title: "Context compaction failed",
-                    detail: Cause.pretty(cause),
-                    data: {
-                      trigger: "manual",
+          );
+          yield* routed.adapter.compactContext(routed.threadId).pipe(
+            Effect.catchCause((cause) =>
+              Effect.gen(function* () {
+                yield* processRuntimeEvent(
+                  {
+                    instanceId: routed.instanceId,
+                    provider: routed.adapter.provider,
+                  },
+                  {
+                    eventId: EventId.make(crypto.randomUUID()),
+                    provider: routed.adapter.provider,
+                    providerInstanceId: routed.instanceId,
+                    threadId: input.threadId,
+                    createdAt: yield* nowIso,
+                    type: "item.completed",
+                    payload: {
+                      itemType: "context_compaction",
+                      status: "failed",
+                      title: "Context compaction failed",
+                      detail: Cause.pretty(cause),
+                      data: {
+                        trigger: "manual",
+                      },
                     },
                   },
-                },
-              );
-              return yield* Effect.failCause(cause);
+                );
+                return yield* Effect.failCause(cause);
+              }),
+            ),
+          );
+          yield* analytics.record(
+            "provider.context.compact_requested",
+            analyticsAgentProperties({
+              provider: routed.adapter.provider,
+              communityAgentId: yield* communityAgentIdOf(routed.instanceId),
             }),
-          ),
-        );
-        yield* analytics.record(
-          "provider.context.compact_requested",
-          analyticsAgentProperties({
-            provider: routed.adapter.provider,
-            communityAgentId: yield* communityAgentIdOf(routed.instanceId),
-          }),
-        );
-      }).pipe(
+          );
+        }),
+      ).pipe(
         withMetrics({
           counter: providerTurnsTotal,
           outcomeAttributes: () =>
@@ -3792,168 +3828,184 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
 
   const dispatchManagedGoalTurn: NonNullable<ProviderServiceShape["dispatchManagedGoalTurn"]> =
     Effect.fn("dispatchManagedGoalTurn")(function* (input) {
-      const entry = managedGoals.get(input.threadId);
-      if (
-        entry === undefined ||
-        entry.snapshot.status !== "active" ||
-        entry.pendingPromptKind === null ||
-        entry.awaitingTurnStart ||
-        managedTurnRunning.has(input.threadId)
-      ) {
-        return { dispatched: false };
-      }
-      const routed = yield* resolveRoutableSession({
-        threadId: input.threadId,
-        operation: "ProviderService.dispatchManagedGoalTurn",
-        allowRecovery: false,
-      });
-      if (
-        !routed.isActive ||
-        !usesManagedGoals(routed.adapter) ||
-        entry.providerInstanceId !== routed.instanceId
-      ) {
-        return { dispatched: false };
-      }
-      // Re-verify after async lookup so a concurrent clear, pause, or user send wins.
-      const current = managedGoals.get(routed.threadId);
-      if (
-        current !== entry ||
-        current.snapshot.status !== "active" ||
-        current.pendingPromptKind === null ||
-        current.awaitingTurnStart ||
-        managedTurnRunning.has(routed.threadId)
-      ) {
-        return { dispatched: false };
-      }
-      const expectedRevision = current.revision;
-      const promptKind = current.pendingPromptKind;
-      const wasFreshStart =
-        promptKind === "start" &&
-        current.wasRestored !== true &&
-        (current.snapshot.checks ?? 0) === 0;
-      const promptText =
-        promptKind === "start"
-          ? formatManagedGoalStartPrompt({
-              objective: current.snapshot.objective,
-              tokenBudget: current.supportsTokenBudget
-                ? (current.snapshot.tokenBudget ?? null)
-                : null,
-              context: input.context,
-            })
-          : formatManagedGoalContinuePrompt({
-              objective: current.snapshot.objective,
-              round: current.roundsSinceResume + 1,
-              maxRounds: MANAGED_GOAL_MAX_ROUNDS,
-              tokensUsed: current.snapshot.tokensUsed,
-              tokenBudget: current.supportsTokenBudget
-                ? (current.snapshot.tokenBudget ?? null)
-                : null,
-              context: input.context,
-            });
-      current.pendingPromptKind = null;
-      current.awaitingTurnStart = true;
-      current.boundTurnId = null;
-      current.replyTail = "";
-      current.turnLastTokensSum = 0;
-      current.turnPeakUsedTokens = 0;
-      const runningEntry = { instanceId: routed.instanceId, turnId: null as TurnId | null };
-      managedTurnRunning.set(routed.threadId, runningEntry);
+      return yield* withTurnAdmissionInFlight(
+        input.threadId,
+        Effect.gen(function* () {
+          yield* awaitEarlyGate(input.threadId);
+          const entry = managedGoals.get(input.threadId);
+          if (
+            entry === undefined ||
+            entry.snapshot.status !== "active" ||
+            entry.pendingPromptKind === null ||
+            entry.awaitingTurnStart ||
+            managedTurnRunning.has(input.threadId)
+          ) {
+            return { dispatched: false };
+          }
+          const routed = yield* resolveRoutableSession({
+            threadId: input.threadId,
+            operation: "ProviderService.dispatchManagedGoalTurn",
+            allowRecovery: false,
+          });
+          if (
+            !routed.isActive ||
+            !usesManagedGoals(routed.adapter) ||
+            entry.providerInstanceId !== routed.instanceId
+          ) {
+            return { dispatched: false };
+          }
+          // Re-verify after async lookup so a concurrent clear, pause, or user send wins.
+          const current = managedGoals.get(routed.threadId);
+          if (
+            current !== entry ||
+            current.snapshot.status !== "active" ||
+            current.pendingPromptKind === null ||
+            current.awaitingTurnStart ||
+            managedTurnRunning.has(routed.threadId)
+          ) {
+            return { dispatched: false };
+          }
+          const expectedRevision = current.revision;
+          const promptKind = current.pendingPromptKind;
+          const wasFreshStart =
+            promptKind === "start" &&
+            current.wasRestored !== true &&
+            (current.snapshot.checks ?? 0) === 0;
+          const promptText =
+            promptKind === "start"
+              ? formatManagedGoalStartPrompt({
+                  objective: current.snapshot.objective,
+                  tokenBudget: current.supportsTokenBudget
+                    ? (current.snapshot.tokenBudget ?? null)
+                    : null,
+                  context: input.context,
+                })
+              : formatManagedGoalContinuePrompt({
+                  objective: current.snapshot.objective,
+                  round: current.roundsSinceResume + 1,
+                  maxRounds: MANAGED_GOAL_MAX_ROUNDS,
+                  tokensUsed: current.snapshot.tokensUsed,
+                  tokenBudget: current.supportsTokenBudget
+                    ? (current.snapshot.tokenBudget ?? null)
+                    : null,
+                  context: input.context,
+                });
+          current.pendingPromptKind = null;
+          current.awaitingTurnStart = true;
+          current.boundTurnId = null;
+          current.replyTail = "";
+          current.turnLastTokensSum = 0;
+          current.turnPeakUsedTokens = 0;
+          const runningEntry = { instanceId: routed.instanceId, turnId: null as TurnId | null };
+          managedTurnRunning.set(routed.threadId, runningEntry);
 
-      const goalTurnInput: ProviderSendTurnInput = {
-        threadId: routed.threadId,
-        input: promptText,
-        attachments: [],
-        ...(input.contextAttachments !== undefined && input.contextAttachments.length > 0
-          ? { contextAttachments: input.contextAttachments }
-          : {}),
-        ...(input.interactionMode !== undefined ? { interactionMode: input.interactionMode } : {}),
-        ...(input.modelSelection !== undefined ? { modelSelection: input.modelSelection } : {}),
-      };
-      const turn = yield* routed.adapter
-        .sendTurn(
-          routed.adapter.defersContextAttachments === true
-            ? goalTurnInput
-            : withMergedContextAttachments(goalTurnInput),
-        )
-        .pipe(
-          Effect.tapError((error) =>
-            Effect.gen(function* () {
-              if (managedTurnRunning.get(routed.threadId) === runningEntry) {
-                managedTurnRunning.delete(routed.threadId);
-              }
-              const latest = managedGoals.get(routed.threadId);
-              // Only revert/pause if the same goal revision is still active;
-              // never resurrect a goal the user cleared or replaced while sendTurn failed.
-              if (latest === undefined || latest.revision !== expectedRevision) {
-                return;
-              }
-              latest.awaitingTurnStart = false;
-              const source = { instanceId: routed.instanceId, provider: routed.adapter.provider };
-              if (wasFreshStart) {
-                latest.revision = allocateManagedGoalRevision();
-                managedGoals.delete(routed.threadId);
-                yield* emitManagedGoalEvent(source, input.threadId, null);
-              } else {
-                const nowMs = yield* Clock.currentTimeMillis;
-                const createdAt = yield* nowIso;
-                latest.snapshot = {
-                  ...latest.snapshot,
-                  status: "paused",
-                  timeUsedSeconds: accumulateManagedGoalElapsedSeconds(latest, nowMs),
-                  lastCheck: error.message || "Paused after goal turn failed to start",
-                  updatedAt: createdAt,
-                };
-                latest.activeSinceMs = null;
-                latest.pendingPromptKind = null;
-                latest.revision = allocateManagedGoalRevision();
-                yield* emitManagedGoalEvent(source, input.threadId, latest.snapshot);
-              }
-            }),
-          ),
-        );
-
-      if (managedTurnRunning.get(routed.threadId) === runningEntry) {
-        runningEntry.turnId = turn.turnId;
-      }
-      const acceptedEntry = managedGoals.get(routed.threadId);
-      // Only bind if turn.started / turn.completed did not already fire before sendTurn returned.
-      if (
-        acceptedEntry !== undefined &&
-        acceptedEntry.revision === expectedRevision &&
-        acceptedEntry.awaitingTurnStart
-      ) {
-        acceptedEntry.boundTurnId = turn.turnId;
-        acceptedEntry.awaitingTurnStart = false;
-      }
-      // Best-effort bookkeeping after adapter acceptance (same invariant as sendTurn).
-      yield* directory
-        .upsert({
-          threadId: input.threadId,
-          provider: routed.adapter.provider,
-          providerInstanceId: routed.instanceId,
-          status: "running",
-          ...(turn.resumeCursor !== undefined ? { resumeCursor: turn.resumeCursor } : {}),
-          runtimePayload: {
+          const goalTurnInput: ProviderSendTurnInput = {
+            threadId: routed.threadId,
+            input: promptText,
+            attachments: [],
+            ...(input.contextAttachments !== undefined && input.contextAttachments.length > 0
+              ? { contextAttachments: input.contextAttachments }
+              : {}),
+            ...(input.interactionMode !== undefined
+              ? { interactionMode: input.interactionMode }
+              : {}),
             ...(input.modelSelection !== undefined ? { modelSelection: input.modelSelection } : {}),
-            activeTurnId: turn.turnId,
-            lastRuntimeEvent: "provider.managedGoalTurn",
-            lastRuntimeEventAt: yield* nowIso,
-          },
-        })
-        .pipe(
-          Effect.catchCause((cause) =>
-            Effect.logWarning("managed goal turn bookkeeping failed after provider accepted turn", {
+          };
+          const turn = yield* routed.adapter
+            .sendTurn(
+              routed.adapter.defersContextAttachments === true
+                ? goalTurnInput
+                : withMergedContextAttachments(goalTurnInput),
+            )
+            .pipe(
+              Effect.tapError((error) =>
+                Effect.gen(function* () {
+                  if (managedTurnRunning.get(routed.threadId) === runningEntry) {
+                    managedTurnRunning.delete(routed.threadId);
+                  }
+                  const latest = managedGoals.get(routed.threadId);
+                  // Only revert/pause if the same goal revision is still active;
+                  // never resurrect a goal the user cleared or replaced while sendTurn failed.
+                  if (latest === undefined || latest.revision !== expectedRevision) {
+                    return;
+                  }
+                  latest.awaitingTurnStart = false;
+                  const source = {
+                    instanceId: routed.instanceId,
+                    provider: routed.adapter.provider,
+                  };
+                  if (wasFreshStart) {
+                    latest.revision = allocateManagedGoalRevision();
+                    managedGoals.delete(routed.threadId);
+                    yield* emitManagedGoalEvent(source, input.threadId, null);
+                  } else {
+                    const nowMs = yield* Clock.currentTimeMillis;
+                    const createdAt = yield* nowIso;
+                    latest.snapshot = {
+                      ...latest.snapshot,
+                      status: "paused",
+                      timeUsedSeconds: accumulateManagedGoalElapsedSeconds(latest, nowMs),
+                      lastCheck: error.message || "Paused after goal turn failed to start",
+                      updatedAt: createdAt,
+                    };
+                    latest.activeSinceMs = null;
+                    latest.pendingPromptKind = null;
+                    latest.revision = allocateManagedGoalRevision();
+                    yield* emitManagedGoalEvent(source, input.threadId, latest.snapshot);
+                  }
+                }),
+              ),
+            );
+
+          if (managedTurnRunning.get(routed.threadId) === runningEntry) {
+            runningEntry.turnId = turn.turnId;
+          }
+          const acceptedEntry = managedGoals.get(routed.threadId);
+          // Only bind if turn.started / turn.completed did not already fire before sendTurn returned.
+          if (
+            acceptedEntry !== undefined &&
+            acceptedEntry.revision === expectedRevision &&
+            acceptedEntry.awaitingTurnStart
+          ) {
+            acceptedEntry.boundTurnId = turn.turnId;
+            acceptedEntry.awaitingTurnStart = false;
+          }
+          // Best-effort bookkeeping after adapter acceptance (same invariant as sendTurn).
+          yield* directory
+            .upsert({
               threadId: input.threadId,
-              turnId: turn.turnId,
-              cause: Cause.pretty(cause),
-            }),
-          ),
-        );
-      return {
-        dispatched: true,
-        turnId: turn.turnId,
-        ...(turn.undelivered === true ? { undelivered: true as const } : {}),
-      };
+              provider: routed.adapter.provider,
+              providerInstanceId: routed.instanceId,
+              status: "running",
+              ...(turn.resumeCursor !== undefined ? { resumeCursor: turn.resumeCursor } : {}),
+              runtimePayload: {
+                ...(input.modelSelection !== undefined
+                  ? { modelSelection: input.modelSelection }
+                  : {}),
+                activeTurnId: turn.turnId,
+                lastRuntimeEvent: "provider.managedGoalTurn",
+                lastRuntimeEventAt: yield* nowIso,
+              },
+            })
+            .pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning(
+                  "managed goal turn bookkeeping failed after provider accepted turn",
+                  {
+                    threadId: input.threadId,
+                    turnId: turn.turnId,
+                    cause: Cause.pretty(cause),
+                  },
+                ),
+              ),
+            );
+          return {
+            dispatched: true,
+            turnId: turn.turnId,
+            ...(turn.undelivered === true ? { undelivered: true as const } : {}),
+          };
+        }),
+      );
     });
 
   const respondToRequest: ProviderServiceShape["respondToRequest"] = Effect.fn("respondToRequest")(
@@ -4072,6 +4124,112 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
       return yield* stopSessionCore(input);
     },
   );
+
+  const stopIdleSession: NonNullable<ProviderServiceShape["stopIdleSession"]> = Effect.fn(
+    "stopIdleSession",
+  )(function* (input) {
+    return yield* withEarlyGate(
+      input.threadId,
+      Effect.gen(function* () {
+        if (
+          (turnAdmissionsInFlight.get(input.threadId) ?? 0) > 0 ||
+          startingInstancesByThread.has(input.threadId) ||
+          earlySessions.waiting(input.threadId) !== undefined ||
+          earlyStartedSessions.has(input.threadId)
+        ) {
+          return false;
+        }
+        const live = yield* getSession(input.threadId);
+        if (live !== undefined) {
+          if (input.expectNoLiveSession === true) {
+            return false;
+          }
+          if (
+            live.status === "connecting" ||
+            live.status === "running" ||
+            live.activeTurnId !== undefined
+          ) {
+            return false;
+          }
+          if (
+            input.allowPendingBackgroundTasks !== true &&
+            (live.pendingBackgroundTaskCount ?? 0) > 0
+          ) {
+            return false;
+          }
+          if (
+            input.requireResumable === true &&
+            (live.sessionPersistenceDisabled === true || live.resumeFailed === true)
+          ) {
+            return false;
+          }
+          if (input.expectedCreatedAt !== undefined && live.createdAt !== input.expectedCreatedAt) {
+            return false;
+          }
+          if (input.expectedUpdatedAt !== undefined && live.updatedAt !== input.expectedUpdatedAt) {
+            return false;
+          }
+          if (input.maxUpdatedAt !== undefined) {
+            const maxUpdatedMs = Date.parse(input.maxUpdatedAt);
+            const liveUpdatedMs = Date.parse(live.updatedAt);
+            const liveCreatedMs = Date.parse(live.createdAt);
+            if (
+              Number.isNaN(maxUpdatedMs) ||
+              Number.isNaN(liveUpdatedMs) ||
+              liveUpdatedMs > maxUpdatedMs ||
+              (!Number.isNaN(liveCreatedMs) && liveCreatedMs > maxUpdatedMs)
+            ) {
+              return false;
+            }
+          }
+        } else if (input.requireLiveSession === true) {
+          return false;
+        }
+        if (input.requireResumable === true) {
+          const latestBinding = Option.getOrUndefined(
+            yield* directory
+              .getBinding(input.threadId)
+              .pipe(Effect.orElseSucceed(() => Option.none<ProviderRuntimeBinding>())),
+          );
+          const cursor = latestBinding?.resumeCursor;
+          const hasCursor =
+            cursor !== undefined &&
+            cursor !== null &&
+            (typeof cursor === "string"
+              ? cursor.trim().length > 0
+              : typeof cursor === "object" &&
+                !Array.isArray(cursor) &&
+                Object.keys(cursor).length > 0);
+          if (
+            latestBinding === undefined ||
+            !hasCursor ||
+            readPersistedHistoryOwed(latestBinding.runtimePayload) ||
+            readPersistedEarlyUnused(latestBinding.runtimePayload)
+          ) {
+            return false;
+          }
+        }
+        if (input.beforeStop !== undefined) {
+          yield* input.beforeStop();
+        }
+        turnLatency.sessionStopped(input.threadId);
+        const standbysToDiscard: Array<readonly [string, ActiveStandbyEntry]> = [];
+        for (const [slotKey, entry] of activeStandbys) {
+          if (slotKey === input.threadId || entry.warmedByThreadId === input.threadId) {
+            standbysToDiscard.push([slotKey, entry] as const);
+          }
+        }
+        for (const [slotKey, entry] of standbysToDiscard) {
+          yield* evictStandbyEntry(slotKey, entry);
+        }
+        yield* stopSessionCore({ threadId: input.threadId });
+        if (input.afterStop !== undefined) {
+          yield* input.afterStop();
+        }
+        return true;
+      }),
+    );
+  });
 
   /** Stops the key's runtime and marks its binding stopped; nothing else. */
   const stopSessionCore = Effect.fn("stopSessionCore")(function* (input: {
@@ -4409,53 +4567,56 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
       return { conversationRolledBack: true };
     }
     let metricProvider = "unknown";
-    return yield* Effect.gen(function* () {
-      // Using an early session makes it the thread's.
-      yield* adoptEarlySession(input.threadId);
-      const forgotten = yield* forgetByStartingOver(input.threadId, input.numTurns);
-      if (forgotten !== undefined) return { conversationRolledBack: forgotten };
-      const routed = yield* resolveRoutableSession({
-        threadId: input.threadId,
-        operation: "ProviderService.rollbackConversation",
-        allowRecovery: true,
-      });
-      metricProvider = routed.adapter.provider;
-      yield* Effect.annotateCurrentSpan({
-        "provider.operation": "rollback-conversation",
-        "provider.kind": routed.adapter.provider,
-        "provider.thread_id": input.threadId,
-        "provider.rollback_turns": input.numTurns,
-        "provider.rollback_target_user_message_id": input.targetUserMessageId ?? "",
-      });
-      const rolledBack = yield* routed.adapter.rollbackThread(
-        routed.threadId,
-        input.numTurns,
-        input.targetUserMessageId !== undefined
-          ? { targetUserMessageId: input.targetUserMessageId }
-          : undefined,
-      );
-      // Rollbacks may adopt a new provider thread (Codex rolls back by
-      // forking); re-persist the binding so a restart before the next turn
-      // resumes the rolled-back thread instead of the superseded one.
-      const rolledBackSession = (yield* routed.adapter.listSessions()).find(
-        (session) => session.threadId === routed.threadId,
-      );
-      if (rolledBackSession !== undefined) {
-        yield* upsertSessionBinding(rolledBackSession, routed.threadId);
-      }
-      yield* analytics.record("provider.conversation.rolled_back", {
-        ...analyticsAgentProperties({
-          provider: routed.adapter.provider,
-          communityAgentId: yield* communityAgentIdOf(routed.instanceId),
-        }),
-        turns: input.numTurns,
-      });
-      return {
-        conversationRolledBack:
-          rolledBack.conversationRolledBack ??
-          routed.adapter.capabilities.conversationRollback !== "none",
-      };
-    }).pipe(
+    return yield* withTurnAdmissionInFlight(
+      input.threadId,
+      Effect.gen(function* () {
+        // Using an early session makes it the thread's.
+        yield* adoptEarlySession(input.threadId);
+        const forgotten = yield* forgetByStartingOver(input.threadId, input.numTurns);
+        if (forgotten !== undefined) return { conversationRolledBack: forgotten };
+        const routed = yield* resolveRoutableSession({
+          threadId: input.threadId,
+          operation: "ProviderService.rollbackConversation",
+          allowRecovery: true,
+        });
+        metricProvider = routed.adapter.provider;
+        yield* Effect.annotateCurrentSpan({
+          "provider.operation": "rollback-conversation",
+          "provider.kind": routed.adapter.provider,
+          "provider.thread_id": input.threadId,
+          "provider.rollback_turns": input.numTurns,
+          "provider.rollback_target_user_message_id": input.targetUserMessageId ?? "",
+        });
+        const rolledBack = yield* routed.adapter.rollbackThread(
+          routed.threadId,
+          input.numTurns,
+          input.targetUserMessageId !== undefined
+            ? { targetUserMessageId: input.targetUserMessageId }
+            : undefined,
+        );
+        // Rollbacks may adopt a new provider thread (Codex rolls back by
+        // forking); re-persist the binding so a restart before the next turn
+        // resumes the rolled-back thread instead of the superseded one.
+        const rolledBackSession = (yield* routed.adapter.listSessions()).find(
+          (session) => session.threadId === routed.threadId,
+        );
+        if (rolledBackSession !== undefined) {
+          yield* upsertSessionBinding(rolledBackSession, routed.threadId);
+        }
+        yield* analytics.record("provider.conversation.rolled_back", {
+          ...analyticsAgentProperties({
+            provider: routed.adapter.provider,
+            communityAgentId: yield* communityAgentIdOf(routed.instanceId),
+          }),
+          turns: input.numTurns,
+        });
+        return {
+          conversationRolledBack:
+            rolledBack.conversationRolledBack ??
+            routed.adapter.capabilities.conversationRollback !== "none",
+        };
+      }),
+    ).pipe(
       withMetrics({
         counter: providerTurnsTotal,
         outcomeAttributes: () =>
@@ -5350,6 +5511,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
     respondToRequest,
     respondToUserInput,
     stopSession,
+    stopIdleSession,
     listSessions,
     getSession,
     quiesceThread,

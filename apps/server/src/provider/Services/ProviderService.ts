@@ -383,6 +383,24 @@ export interface ProviderServiceShape {
   ) => Effect.Effect<void, ProviderServiceError>;
 
   /**
+   * Stop a provider session only if it is still idle and matches the evaluated
+   * runtime generation under the session's lifecycle gate. Returns false when
+   * new work, a replacement runtime, or protected background work won the race.
+   */
+  readonly stopIdleSession?: (input: {
+    readonly threadId: ThreadId;
+    readonly expectedCreatedAt?: string;
+    readonly expectedUpdatedAt?: string;
+    readonly expectNoLiveSession?: boolean;
+    readonly maxUpdatedAt?: string;
+    readonly allowPendingBackgroundTasks?: boolean;
+    readonly requireLiveSession?: boolean;
+    readonly requireResumable?: boolean;
+    readonly beforeStop?: () => Effect.Effect<void>;
+    readonly afterStop?: () => Effect.Effect<void>;
+  }) => Effect.Effect<boolean, ProviderServiceError>;
+
+  /**
    * List active provider sessions.
    *
    * Aggregates runtime session lists from all registered adapters.

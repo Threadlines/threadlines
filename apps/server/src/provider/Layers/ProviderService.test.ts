@@ -3095,6 +3095,135 @@ routing.layer("ProviderServiceLive routing", (it) => {
     }),
   );
 
+  it.effect(
+    "stopIdleSession validates generation, expectNoLiveSession, maxUpdatedAt, beforeStop/afterStop, and stops idle Codex sessions after providerRefs turn completion",
+    () =>
+      Effect.gen(function* () {
+        const provider = yield* ProviderService;
+        const threadId = asThreadId("thread-stop-idle-conditional");
+        routing.claude.stopSession.mockClear();
+        routing.codex.stopSession.mockClear();
+
+        const session = yield* provider.startSession(threadId, {
+          provider: ProviderDriverKind.make("claudeAgent"),
+          providerInstanceId: claudeAgentInstanceId,
+          threadId,
+          cwd: "/tmp/project-stop-idle",
+          runtimeMode: "full-access",
+        });
+
+        let beforeStopCalls = 0;
+        let afterStopCalls = 0;
+
+        // Mismatched updatedAt, expectNoLiveSession, and older maxUpdatedAt abort without running callbacks.
+        const staleAttempt = yield* provider.stopIdleSession!({
+          threadId,
+          expectedCreatedAt: session.createdAt,
+          expectedUpdatedAt: "2020-01-01T00:00:00.000Z",
+          requireLiveSession: true,
+          beforeStop: () =>
+            Effect.sync(() => {
+              beforeStopCalls += 1;
+            }),
+          afterStop: () =>
+            Effect.sync(() => {
+              afterStopCalls += 1;
+            }),
+        });
+        assert.equal(staleAttempt, false);
+
+        const unexpectedLiveAttempt = yield* provider.stopIdleSession!({
+          threadId,
+          expectNoLiveSession: true,
+          beforeStop: () =>
+            Effect.sync(() => {
+              beforeStopCalls += 1;
+            }),
+        });
+        assert.equal(unexpectedLiveAttempt, false);
+
+        const tooFreshAttempt = yield* provider.stopIdleSession!({
+          threadId,
+          maxUpdatedAt: "2020-01-01T00:00:00.000Z",
+          beforeStop: () =>
+            Effect.sync(() => {
+              beforeStopCalls += 1;
+            }),
+        });
+        assert.equal(tooFreshAttempt, false);
+        assert.equal(beforeStopCalls, 0);
+        assert.equal(afterStopCalls, 0);
+        assert.equal(routing.claude.stopSession.mock.calls.length, 0);
+
+        // Matching idle session runs beforeStop, stops cleanly, then runs afterStop.
+        const stopped = yield* provider.stopIdleSession!({
+          threadId,
+          expectedCreatedAt: session.createdAt,
+          expectedUpdatedAt: session.updatedAt,
+          requireLiveSession: true,
+          requireResumable: true,
+          beforeStop: () =>
+            Effect.sync(() => {
+              beforeStopCalls += 1;
+            }),
+          afterStop: () =>
+            Effect.sync(() => {
+              afterStopCalls += 1;
+            }),
+        });
+        assert.equal(stopped, true);
+        assert.equal(beforeStopCalls, 1);
+        assert.equal(afterStopCalls, 1);
+        assert.equal(routing.claude.stopSession.mock.calls.length, 1);
+
+        // Once stopped, requireLiveSession returns false.
+        const alreadyStopped = yield* provider.stopIdleSession!({
+          threadId,
+          requireLiveSession: true,
+        });
+        assert.equal(alreadyStopped, false);
+
+        // Regression: a normal Codex turn whose turn.completed carries providerRefs.providerThreadId
+        // must NOT remain pinned against idle stopping once ready.
+        const codexThreadId = asThreadId("thread-stop-idle-codex-completed");
+        const codexSession = yield* provider.startSession(codexThreadId, {
+          provider: ProviderDriverKind.make("codex"),
+          providerInstanceId: codexInstanceId,
+          threadId: codexThreadId,
+          cwd: "/tmp/project-stop-idle-codex",
+          runtimeMode: "full-access",
+        });
+        const turn = yield* provider.sendTurn({
+          threadId: codexThreadId,
+          input: "hello codex",
+          attachments: [],
+        });
+        routing.codex.emit({
+          type: "turn.completed",
+          eventId: asEventId("evt-codex-completed-provider-refs"),
+          provider: ProviderDriverKind.make("codex"),
+          createdAt: codexSession.updatedAt,
+          threadId: codexThreadId,
+          turnId: turn.turnId,
+          providerRefs: {
+            providerThreadId: "codex-native-thread-1",
+          },
+          payload: { state: "completed" },
+        });
+        yield* advanceTestClock(50);
+
+        const codexStopped = yield* provider.stopIdleSession!({
+          threadId: codexThreadId,
+          expectedCreatedAt: codexSession.createdAt,
+          expectedUpdatedAt: codexSession.updatedAt,
+          requireLiveSession: true,
+          requireResumable: true,
+        });
+        assert.equal(codexStopped, true);
+        assert.equal(routing.codex.stopSession.mock.calls.length, 1);
+      }),
+  );
+
   it.effect("dies when an active session conflicts with its persisted binding", () =>
     Effect.gen(function* () {
       const provider = yield* ProviderService;
