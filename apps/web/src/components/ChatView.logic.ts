@@ -1151,22 +1151,22 @@ function compareActivitiesByOrder(
   return createdAtComparison === 0 ? left.id.localeCompare(right.id) : createdAtComparison;
 }
 
-export function deriveProviderBackgroundRuns(input: {
+interface ActivityBackgroundRunsCore {
+  readonly baseSnapshot: ProviderBackgroundRunsResult;
+  readonly knownUrls: ReadonlySet<string>;
+  readonly knownPids: ReadonlySet<number>;
+  readonly baseCommandHints: ReadonlyArray<string>;
+}
+
+function deriveActivityBackgroundRunsCore(input: {
   activities: ReadonlyArray<OrchestrationThreadActivity>;
-  messages: ReadonlyArray<ChatMessage>;
   pendingBackgroundTaskCount: number;
   activeSubagentCount?: number | undefined;
   activeCommandTurnId?: TurnId | null | undefined;
-  /** Tool calls the thread already tracks as subagents, live or in history. A
-   *  task launched by one of these is that agent, not a separate run. */
   subagentSpawnCallIds?: ReadonlySet<string> | undefined;
-  /** The session's list of tasks the agent waits on. It outlives the recent
-   *  activity window, so a quiet task whose start fell out keeps its row and
-   *  its Stop. */
   awaitedTasks?: ReadonlyArray<OrchestrationAwaitedBackgroundTask> | undefined;
-  /** The thread's workflow runs; a running one's task is shown by its card. */
   workflowRuns?: ReadonlyArray<Pick<OrchestrationWorkflowRun, "taskId" | "status">> | undefined;
-}): ProviderBackgroundRunsResult {
+}): ActivityBackgroundRunsCore {
   const activeRunsByTaskId = new Map<string, ProviderBackgroundRunState>();
   const activeCommandDetectionRunsByKey = new Map<string, ProviderBackgroundRunState>();
   const suppressedSubagentTaskIds = new Set<string>();
@@ -1532,11 +1532,6 @@ export function deriveProviderBackgroundRuns(input: {
     });
   }
 
-  // Mine the latest assistant message for localhost URLs and PIDs the provider
-  // runs did not already surface. These only seed server-side detection: a
-  // confirmed listener is promoted to a stoppable `detected` run elsewhere. We
-  // deliberately never render the mention itself, because an unverified
-  // localhost reference in prose is not a live background process.
   const seededRuns = [...runs, ...promotedSubagentRuns.values()];
   const knownUrls = new Set([
     ...seededRuns.flatMap((run) => run.urls),
@@ -1546,40 +1541,90 @@ export function deriveProviderBackgroundRuns(input: {
     ...seededRuns.flatMap((run) => run.pids),
     ...commandDetectionRuns.flatMap((run) => run.pids),
   ]);
-  const previewMessage = input.messages
-    .toReversed()
-    .find(
-      (message) =>
-        message.role === "assistant" &&
-        ((/\b(localhost|127\.0\.0\.1|\[::1\])\b/i.test(message.text) &&
-          /\b(started|running|preview|server|localhost)\b/i.test(message.text)) ||
-          extractBackgroundPidHints(message.text).length > 0),
-    );
-  const mentionedUrls = previewMessage
-    ? extractLocalPreviewUrls(previewMessage.text).filter((url) => !knownUrls.has(url))
-    : [];
-  const mentionedPids = previewMessage
-    ? extractBackgroundPidHints(previewMessage.text).filter((pid) => !knownPids.has(pid))
-    : [];
-  const mentionedCommandHints =
-    previewMessage && (mentionedUrls.length > 0 || mentionedPids.length > 0)
-      ? extractBackgroundCommandHints(previewMessage.text)
-      : [];
-
-  const detectionSeeds: BackgroundRunDetectionSeeds = {
-    urls: [...new Set([...knownUrls, ...mentionedUrls])],
-    pids: [...new Set([...knownPids, ...mentionedPids])],
-    commandHints: [
-      ...new Set([
-        ...seededRuns.flatMap((run) => run.commandHints),
-        ...commandDetectionRuns.flatMap((run) => run.commandHints),
-        ...(seededRuns.length > 0 ? commandActivityHints : []),
-        ...mentionedCommandHints,
-      ]),
-    ],
+  const baseCommandHints = [
+    ...new Set([
+      ...seededRuns.flatMap((run) => run.commandHints),
+      ...commandDetectionRuns.flatMap((run) => run.commandHints),
+      ...(seededRuns.length > 0 ? commandActivityHints : []),
+    ]),
+  ];
+  const baseSnapshot: ProviderBackgroundRunsResult = {
+    runs,
+    promotedSubagentRuns,
+    stoppableSubagentTasks,
+    detectionSeeds: {
+      urls: [...knownUrls],
+      pids: [...knownPids],
+      commandHints: baseCommandHints,
+    },
   };
+  return { baseSnapshot, knownUrls, knownPids, baseCommandHints };
+}
 
-  return { runs, promotedSubagentRuns, stoppableSubagentTasks, detectionSeeds };
+function applyMessageBackgroundRunSeeds(
+  core: ActivityBackgroundRunsCore,
+  messages: ReadonlyArray<ChatMessage>,
+): ProviderBackgroundRunsResult {
+  // Mine the latest assistant message for localhost URLs and PIDs the provider
+  // runs did not already surface. These only seed server-side detection: a
+  // confirmed listener is promoted to a stoppable `detected` run elsewhere. We
+  // deliberately never render the mention itself, because an unverified
+  // localhost reference in prose is not a live background process.
+  let previewMessage: ChatMessage | undefined;
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index]!;
+    if (
+      message.role === "assistant" &&
+      ((/\b(localhost|127\.0\.0\.1|\[::1\])\b/i.test(message.text) &&
+        /\b(started|running|preview|server|localhost)\b/i.test(message.text)) ||
+        extractBackgroundPidHints(message.text).length > 0)
+    ) {
+      previewMessage = message;
+      break;
+    }
+  }
+  if (!previewMessage) {
+    return core.baseSnapshot;
+  }
+  const mentionedUrls = extractLocalPreviewUrls(previewMessage.text).filter(
+    (url) => !core.knownUrls.has(url),
+  );
+  const mentionedPids = extractBackgroundPidHints(previewMessage.text).filter(
+    (pid) => !core.knownPids.has(pid),
+  );
+  if (mentionedUrls.length === 0 && mentionedPids.length === 0) {
+    return core.baseSnapshot;
+  }
+  const mentionedCommandHints = extractBackgroundCommandHints(previewMessage.text);
+  return {
+    runs: core.baseSnapshot.runs,
+    promotedSubagentRuns: core.baseSnapshot.promotedSubagentRuns,
+    stoppableSubagentTasks: core.baseSnapshot.stoppableSubagentTasks,
+    detectionSeeds: {
+      urls: [...new Set([...core.knownUrls, ...mentionedUrls])],
+      pids: [...new Set([...core.knownPids, ...mentionedPids])],
+      commandHints: [...new Set([...core.baseCommandHints, ...mentionedCommandHints])],
+    },
+  };
+}
+
+export function deriveProviderBackgroundRuns(input: {
+  activities: ReadonlyArray<OrchestrationThreadActivity>;
+  messages: ReadonlyArray<ChatMessage>;
+  pendingBackgroundTaskCount: number;
+  activeSubagentCount?: number | undefined;
+  activeCommandTurnId?: TurnId | null | undefined;
+  /** Tool calls the thread already tracks as subagents, live or in history. A
+   *  task launched by one of these is that agent, not a separate run. */
+  subagentSpawnCallIds?: ReadonlySet<string> | undefined;
+  /** The session's list of tasks the agent waits on. It outlives the recent
+   *  activity window, so a quiet task whose start fell out keeps its row and
+   *  its Stop. */
+  awaitedTasks?: ReadonlyArray<OrchestrationAwaitedBackgroundTask> | undefined;
+  /** The thread's workflow runs; a running one's task is shown by its card. */
+  workflowRuns?: ReadonlyArray<Pick<OrchestrationWorkflowRun, "taskId" | "status">> | undefined;
+}): ProviderBackgroundRunsResult {
+  return applyMessageBackgroundRunSeeds(deriveActivityBackgroundRunsCore(input), input.messages);
 }
 
 /** Claude's task types for a command and a workflow: never an agent. */
@@ -2794,10 +2839,9 @@ export const deriveSubagentSpawnCallIds = threadMemo(
   },
 );
 
-export const deriveThreadProviderBackgroundRuns = threadMemo(
+const deriveThreadActivityBackgroundRunsCore = threadMemo(
   (
     activities: ReadonlyArray<OrchestrationThreadActivity>,
-    messages: ReadonlyArray<ChatMessage>,
     pendingBackgroundTaskCount: number,
     activeSubagentCount: number,
     activeCommandTurnId: TurnId | null,
@@ -2805,9 +2849,8 @@ export const deriveThreadProviderBackgroundRuns = threadMemo(
     awaitedTasks: ReadonlyArray<OrchestrationAwaitedBackgroundTask> | undefined,
     workflowRuns: ReadonlyArray<OrchestrationWorkflowRun> | undefined,
   ) =>
-    deriveProviderBackgroundRuns({
+    deriveActivityBackgroundRunsCore({
       activities,
-      messages,
       pendingBackgroundTaskCount,
       activeSubagentCount,
       activeCommandTurnId,
@@ -2816,3 +2859,32 @@ export const deriveThreadProviderBackgroundRuns = threadMemo(
       workflowRuns,
     }),
 );
+
+const deriveThreadMessageBackgroundRunSeeds = threadMemo(
+  (core: ActivityBackgroundRunsCore, messages: ReadonlyArray<ChatMessage>) =>
+    applyMessageBackgroundRunSeeds(core, messages),
+);
+
+export function deriveThreadProviderBackgroundRuns(
+  threadKey: string,
+  activities: ReadonlyArray<OrchestrationThreadActivity>,
+  messages: ReadonlyArray<ChatMessage>,
+  pendingBackgroundTaskCount: number,
+  activeSubagentCount: number,
+  activeCommandTurnId: TurnId | null,
+  subagentSpawnCallIds: ReadonlySet<string>,
+  awaitedTasks: ReadonlyArray<OrchestrationAwaitedBackgroundTask> | undefined,
+  workflowRuns: ReadonlyArray<OrchestrationWorkflowRun> | undefined,
+): ProviderBackgroundRunsResult {
+  const core = deriveThreadActivityBackgroundRunsCore(
+    threadKey,
+    activities,
+    pendingBackgroundTaskCount,
+    activeSubagentCount,
+    activeCommandTurnId,
+    subagentSpawnCallIds,
+    awaitedTasks,
+    workflowRuns,
+  );
+  return deriveThreadMessageBackgroundRunSeeds(threadKey, core, messages);
+}

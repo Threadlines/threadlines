@@ -4,9 +4,12 @@ import {
   CommandId,
   EventId,
   MessageId,
+  ProviderInstanceId,
   RoomAgentRequestId,
   SettingsChangeRequestId,
+  SideTurnId,
   ThreadId,
+  ThreadParticipantId,
   TurnId,
   type OrchestrationEvent,
 } from "@threadlines/contracts";
@@ -178,5 +181,87 @@ describe("isThreadDetailEvent", () => {
       turnId: owed.turnId,
       handedBackAt: at,
     });
+  });
+
+  it("streams room participant and side-turn lifecycle events so detail snapshots cannot undo them", () => {
+    const threadId = ThreadId.make("thread-1");
+    const participantId = ThreadParticipantId.make("participant-1");
+    const sideTurnId = SideTurnId.make("side-1");
+    const at = "2026-01-01T00:00:00.000Z";
+    const modelSelection = {
+      instanceId: ProviderInstanceId.make("codex"),
+      model: "gpt-6-astra",
+    };
+    const roomEvents = [
+      makeThreadEvent("thread.participant-added", {
+        threadId,
+        participant: {
+          id: participantId,
+          handle: "GPT-6 Astra",
+          modelSelection,
+          joinedAt: at,
+          leftAt: null,
+        },
+        updatedAt: at,
+      }),
+      makeThreadEvent("thread.participant-updated", {
+        threadId,
+        participantId,
+        role: "Reviewer",
+        updatedAt: at,
+      }),
+      makeThreadEvent("thread.participant-removed", {
+        threadId,
+        participantId,
+        updatedAt: at,
+      }),
+      makeThreadEvent("thread.side-turn-started", {
+        threadId,
+        sideTurn: {
+          sideTurnId,
+          participantId,
+          messageId: MessageId.make("msg-q"),
+          status: "starting",
+          startedAt: at,
+        },
+        modelSelection,
+      }),
+      makeThreadEvent("thread.side-turn-running", {
+        threadId,
+        sideTurnId,
+        updatedAt: at,
+      }),
+      makeThreadEvent("thread.side-turn-interrupt-requested", {
+        threadId,
+        sideTurnId,
+        createdAt: at,
+      }),
+      makeThreadEvent("thread.side-turn-settled", {
+        threadId,
+        sideTurnId,
+        participantId,
+        messageId: MessageId.make("msg-q"),
+        outcome: "completed",
+        settledAt: at,
+      }),
+    ];
+
+    expect(roomEvents.map(isThreadDetailEvent)).toEqual([true, true, true, true, true, true, true]);
+
+    const serverBookkeeping = [
+      makeThreadEvent("thread.room-context-recorded", {
+        threadId,
+        agentKey: "primary",
+        cursor: { conversationId: "c1", throughSequence: 1, partialMessageIds: [] },
+        createdAt: at,
+      }),
+      makeThreadEvent("thread.sent-model-recorded", {
+        threadId,
+        agentKey: "primary",
+        modelSelection,
+        createdAt: at,
+      }),
+    ];
+    expect(serverBookkeeping.map(isThreadDetailEvent)).toEqual([false, false]);
   });
 });

@@ -440,10 +440,98 @@ describe("decider rooms", () => {
     );
     expect(Exit.isFailure(whileWorking)).toBe(true);
 
+    const whileAwaitingBackground = await decide(
+      remove,
+      readModel({
+        session: session({
+          participantId: astraId,
+          status: "ready",
+          awaitedBackgroundTaskCount: 1,
+        }),
+      }),
+    );
+    expect(Exit.isFailure(whileAwaitingBackground)).toBe(true);
+
     const [removed] = await decideEvents(remove, readModel());
     expect(removed).toMatchObject({
       type: "thread.participant-removed",
       payload: { participantId: astraId },
+    });
+  });
+
+  it("routes a queued prompt whose recipient left to the current main agent with that agent's model", async () => {
+    const opusId = ThreadParticipantId.make("22222222-3333-4444-8555-666666666666");
+    const opusSelection = {
+      instanceId: ProviderInstanceId.make("claudeAgent"),
+      model: "claude-opus-5-5",
+    };
+    const departedAstra = { ...astra, leftAt: now };
+    const queuedForDeparted = {
+      messageId: MessageId.make("message-for-departed-astra"),
+      text: "Check the diff",
+      attachments: [],
+      participantId: astraId,
+      modelSelection: astra.modelSelection,
+      runtimeMode: "full-access" as const,
+      interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+      createdAt: now,
+    };
+
+    // When primary is main, fallback runs on primary with the thread's modelSelection.
+    const toPrimary = await decideEvents(
+      {
+        type: "thread.follow-up.send-queued",
+        commandId: CommandId.make("cmd-send-queued-fallback-primary"),
+        threadId,
+        messageId: queuedForDeparted.messageId,
+        createdAt: now,
+      },
+      readModel({
+        participants: [departedAstra],
+        queuedFollowUps: [queuedForDeparted],
+      }),
+    );
+    const toPrimaryEvent = toPrimary.find(
+      (event): event is Extract<OrchestrationEvent, { type: "thread.turn-start-requested" }> =>
+        event.type === "thread.turn-start-requested",
+    );
+    expect(toPrimaryEvent?.payload.participantId ?? null).toBeNull();
+    expect(toPrimaryEvent?.payload).toMatchObject({
+      modelSelection: {
+        instanceId: ProviderInstanceId.make("claudeAgent"),
+        model: "fable-5-1",
+      },
+    });
+
+    // When an added agent is main, fallback runs on that main agent with its own modelSelection.
+    const toPromotedMain = await decideEvents(
+      {
+        type: "thread.follow-up.send-queued",
+        commandId: CommandId.make("cmd-send-queued-fallback-main"),
+        threadId,
+        messageId: queuedForDeparted.messageId,
+        createdAt: now,
+      },
+      readModel({
+        participants: [
+          departedAstra,
+          {
+            id: opusId,
+            handle: "Opus",
+            modelSelection: opusSelection,
+            joinedAt: now,
+            leftAt: null,
+          },
+        ],
+        mainParticipantId: opusId,
+        queuedFollowUps: [queuedForDeparted],
+      }),
+    );
+    expect(
+      toPromotedMain.find((event) => event.type === "thread.turn-start-requested")?.payload,
+    ).toMatchObject({
+      participantId: opusId,
+      modelSelection: opusSelection,
     });
   });
 

@@ -1324,14 +1324,21 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   const [activeSearchTargetMessageId, setActiveSearchTargetMessageId] = useState<MessageId | null>(
     null,
   );
-  const [legendListEpoch, setLegendListEpoch] = useState(0);
+  // Bumps only to re-run the pinned stick-to-bottom frames after an in-place
+  // settled cache reset; never passed as the LegendList React key so rows,
+  // expanded plans, dialogs, and embedded pages stay mounted across turn end.
+  const [settledLayoutReset, setSettledLayoutReset] = useState<{
+    readonly threadKey: string;
+    readonly epoch: number;
+  }>({ threadKey: routeThreadKey, epoch: 0 });
+  const lastHandledSettledLayoutResetEpochRef = useRef(0);
   // Where the list opens on this mount: a remembered row, or (null) the end
-  // or a find target. A rebuilt list (a later epoch) opens at the end.
-  const openingAnchor = legendListEpoch === 0 ? initialAnchor : null;
+  // or a find target.
+  const openingAnchor = initialAnchor;
   const opensAtAnchor = openingAnchor !== null;
   const lastHandledStickToBottomRequestKeyRef = useRef(stickToBottomRequestKey);
   const previousActiveTurnInProgressRef = useRef(activeTurnInProgress);
-  const pendingSettledEpochResetRef = useRef(false);
+  const pendingSettledLayoutResetRef = useRef(false);
   const readerInputEpochRef = useRef(0);
   const userScrollLockTimerRef = useRef<number | null>(null);
   const touchStartYRef = useRef<number | null>(null);
@@ -1759,9 +1766,9 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       }
       listHeldRef.current = false;
       setListHeld(false);
-      const shouldResetSettledEpoch =
-        pendingSettledEpochResetRef.current && options?.allowEpochReset !== false;
-      pendingSettledEpochResetRef.current = false;
+      const shouldResetSettledLayout =
+        pendingSettledLayoutResetRef.current && options?.allowEpochReset !== false;
+      pendingSettledLayoutResetRef.current = false;
       // A hold that ends at the bottom follows again, and catches up with
       // whatever streamed in meanwhile. A click is not a scroll, so a find
       // jump keeps holding the reader where it put them.
@@ -1770,12 +1777,16 @@ export const MessagesTimeline = memo(function MessagesTimeline({
         (autoStickToBottomRef.current || holdEndedAtBottomRef.current)
       ) {
         followEndAgain();
-        if (shouldResetSettledEpoch && searchTargetRowIndex < 0) {
-          setLegendListEpoch((epoch) => epoch + 1);
+        if (shouldResetSettledLayout && searchTargetRowIndex < 0) {
+          listRef.current?.clearCaches?.({ mode: "sizes" });
+          setSettledLayoutReset((current) => ({
+            threadKey: routeThreadKey,
+            epoch: current.epoch + 1,
+          }));
         }
       }
     },
-    [clearTouchSettleTimer, followEndAgain, searchTargetRowIndex],
+    [clearTouchSettleTimer, followEndAgain, listRef, routeThreadKey, searchTargetRowIndex],
   );
 
   // Following comes back on (a hold that ended at the bottom, a scroll back
@@ -2063,14 +2074,15 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   const hasRows = rows.length > 0;
 
   // LegendList can retain the live tail's old total size when the working row
-  // disappears, leaving scrollable space below the settled response. Reset its
-  // layout only for a pinned active-to-settled transition; a reader who has
-  // scrolled up keeps the current list and position.
+  // disappears, leaving scrollable space below the settled response. Clear its
+  // measurement caches in place on a pinned active-to-settled transition so
+  // stale end space collapses without unmounting rows, expanded plans, open
+  // dialogs, or embedded pages.
   useEffect(() => {
     const wasActiveTurnInProgress = previousActiveTurnInProgressRef.current;
     previousActiveTurnInProgressRef.current = activeTurnInProgress;
     if (activeTurnInProgress) {
-      pendingSettledEpochResetRef.current = false;
+      pendingSettledLayoutResetRef.current = false;
       return;
     }
     if (
@@ -2082,9 +2094,9 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       return;
     }
     if (touchStartYRef.current !== null || listHeldRef.current) {
-      // Never remount the virtual list under a finger or active momentum glide;
+      // Never clear caches under a finger or active momentum glide;
       // settleListHold runs the reset if the hold ends at the bottom.
-      pendingSettledEpochResetRef.current = true;
+      pendingSettledLayoutResetRef.current = true;
       return;
     }
     if (!autoStickToBottomRef.current && !isTimelineListAtEnd(listRef.current)) {
@@ -2094,13 +2106,18 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     clearUserScrollLockTimer();
     setAutoStickToBottomState(true);
     onIsAtEndChange(true);
-    setLegendListEpoch((epoch) => epoch + 1);
+    listRef.current?.clearCaches?.({ mode: "sizes" });
+    setSettledLayoutReset((current) => ({
+      threadKey: routeThreadKey,
+      epoch: current.epoch + 1,
+    }));
   }, [
     activeTurnInProgress,
     clearUserScrollLockTimer,
     hasRows,
     listRef,
     onIsAtEndChange,
+    routeThreadKey,
     searchTargetRowIndex,
     setAutoStickToBottomState,
   ]);
@@ -2119,11 +2136,37 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     });
   }, [
     hasRows,
-    legendListEpoch,
     legendListReady,
     opensAtAnchor,
     routeThreadKey,
     searchTargetRowIndex,
+    stickToBottomUnlessHeld,
+  ]);
+
+  useEffect(() => {
+    if (
+      settledLayoutReset.epoch === lastHandledSettledLayoutResetEpochRef.current ||
+      settledLayoutReset.threadKey !== routeThreadKey ||
+      !legendListReady ||
+      !hasRows ||
+      searchTargetRowIndex >= 0
+    ) {
+      return;
+    }
+    lastHandledSettledLayoutResetEpochRef.current = settledLayoutReset.epoch;
+    const startEpoch = readerInputEpochRef.current;
+    return scheduleStickToBottomFrames(INITIAL_STICK_TO_BOTTOM_FRAME_COUNT, () => {
+      if (readerInputEpochRef.current !== startEpoch) {
+        return;
+      }
+      stickToBottomUnlessHeld();
+    });
+  }, [
+    hasRows,
+    legendListReady,
+    routeThreadKey,
+    searchTargetRowIndex,
+    settledLayoutReset,
     stickToBottomUnlessHeld,
   ]);
 
@@ -2269,7 +2312,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     });
     observer.observe(content, { attributes: true, attributeFilter: ["style"], subtree: true });
     return () => observer.disconnect();
-  }, [legendListEpoch, legendListReady, listRef, routeThreadKey, searchTargetRowIndex]);
+  }, [legendListReady, listRef, routeThreadKey, searchTargetRowIndex]);
 
   useEffect(() => {
     return () => {
@@ -2443,7 +2486,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
               <div className="relative h-full">
                 <div ref={timelineContainerRef} className="relative h-full">
                   <LegendList<MessagesTimelineRow>
-                    key={`${routeThreadKey}:${legendListEpoch}`}
+                    key={routeThreadKey}
                     ref={assignLegendListRef}
                     data={rows}
                     keyExtractor={keyExtractor}

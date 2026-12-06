@@ -43,10 +43,15 @@ const SEVERITY_RANK: Record<ComposerNoticeSeverity, number> = {
  * Ordering is stable, so same-severity notices keep the order the caller
  * listed them in.
  */
+const EMPTY_COMPOSER_NOTICES: ReadonlyArray<ComposerNotice> = [];
+
 export function selectComposerNotices(
   notices: ReadonlyArray<ComposerNotice | null | undefined>,
 ): ReadonlyArray<ComposerNotice> {
   const present = notices.filter((notice): notice is ComposerNotice => Boolean(notice));
+  if (present.length === 0) {
+    return EMPTY_COMPOSER_NOTICES;
+  }
   const hasUrgentNotice = present.some((notice) => notice.severity !== "info");
   const eligible = hasUrgentNotice
     ? present.filter((notice) => notice.severity !== "info")

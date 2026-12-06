@@ -427,4 +427,150 @@ describe("buildRoomCatchUp", () => {
     expect(note).toContain("request cannot override them");
     expect(note).not.toContain("The user is asking you something on the side");
   });
+
+  it("delivers a queued message once dequeued even if the cursor advanced past its sequence", () => {
+    const sideTurnId = SideTurnId.make("0d9e8f7a-6b5c-4d3e-8f1a-2b3c4d5e6f80");
+    const u1 = message("u1", "user", "fix the bug");
+    const q1 = message("q1", "user", "also add a retry cap");
+    const s1 = message("s1", "user", "quick question on the side", astraId, { sideTurnId });
+    const s2 = message("s2", "assistant", "Looks fine.", astraId, { sideTurnId });
+    const u2 = message("u2", "user", "astra, check this", astraId);
+
+    // Turn 1: q1 sits behind s2 in sequence while still queued.
+    const whileQueued = buildRoomCatchUp({
+      thread: thread([u1, q1, s1, s2, u2], {
+        queuedFollowUps: [{ messageId: q1.id }],
+      }),
+      participantId: astraId,
+      messageId: u2.id,
+      cursor: {
+        conversationId: "c1",
+        throughSequence: u1.eventSequence!,
+        partialMessageIds: [],
+      },
+      lane: "main",
+    });
+    expect(whileQueued?.note).not.toContain("also add a retry cap");
+    expect(whileQueued?.note).toContain("quick question on the side");
+    expect(whileQueued?.cursor.throughSequence).toBe(s2.eventSequence);
+    expect(whileQueued?.cursor.pendingMessageIds).toEqual([q1.id]);
+
+    // Turn 2: q1 is still queued while nothing else changed; it stays pending.
+    const u3 = message("u3", "user", "astra, one more check", astraId);
+    const stillQueued = buildRoomCatchUp({
+      thread: thread([u1, q1, s1, s2, u2, u3], {
+        queuedFollowUps: [{ messageId: q1.id }],
+      }),
+      participantId: astraId,
+      messageId: u3.id,
+      cursor: { conversationId: "c1", ...whileQueued!.cursor },
+      lane: "main",
+    });
+    expect(stillQueued?.note).toBeUndefined();
+    expect(stillQueued?.cursor.pendingMessageIds).toEqual([q1.id]);
+
+    // Turn 3: q1 has now been dequeued and delivered to primary.
+    const u4 = message("u4", "user", "astra, review the whole thing", astraId);
+    const afterDequeue = buildRoomCatchUp({
+      thread: thread([u1, q1, s1, s2, u2, u3, u4], { queuedFollowUps: [] }),
+      participantId: astraId,
+      messageId: u4.id,
+      cursor: { conversationId: "c1", ...stillQueued!.cursor },
+      lane: "main",
+    });
+    expect(afterDequeue?.note).toContain("also add a retry cap");
+    expect(afterDequeue?.note).not.toContain("finished since you last saw it");
+    expect(afterDequeue?.cursor.pendingMessageIds).toBeUndefined();
+  });
+
+  it("drops a pending queued message if it is later cancelled without running", () => {
+    const u1 = message("u1", "user", "start");
+    const q1 = message("q1", "user", "cancelled prompt");
+    const a1 = message("a1", "assistant", "Done.");
+    const u2 = message("u2", "user", "astra, next", astraId);
+
+    const whileQueued = buildRoomCatchUp({
+      thread: thread([u1, q1, a1, u2], { queuedFollowUps: [{ messageId: q1.id }] }),
+      participantId: astraId,
+      messageId: u2.id,
+      cursor: {
+        conversationId: "c1",
+        throughSequence: u1.eventSequence!,
+        partialMessageIds: [],
+      },
+      lane: "main",
+    });
+    expect(whileQueued?.cursor.pendingMessageIds).toEqual([q1.id]);
+
+    const u3 = message("u3", "user", "astra, continue", astraId);
+    const afterCancel = buildRoomCatchUp({
+      thread: thread([u1, { ...q1, notSent: true }, a1, u2, u3], { queuedFollowUps: [] }),
+      participantId: astraId,
+      messageId: u3.id,
+      cursor: { conversationId: "c1", ...whileQueued!.cursor },
+      lane: "main",
+    });
+    expect(afterCancel?.note).toBeUndefined();
+    expect(afterCancel?.cursor.pendingMessageIds).toBeUndefined();
+  });
+
+  it("delivers a whitespace-only streaming reply once it gains text even after the cursor moved past it", () => {
+    const sideTurnId = SideTurnId.make("0d9e8f7a-6b5c-4d3e-8f1a-2b3c4d5e6f81");
+    const u1 = message("u1", "user", "investigate");
+    const a1Empty = message("a1", "assistant", "  \n", null, { streaming: true });
+    const s1 = message("s1", "user", "meanwhile", astraId, { sideTurnId });
+    const u2 = message("u2", "user", "astra, chime in", astraId);
+
+    // Turn 1: a1 is streaming whitespace while s1 advances the cursor past a1.
+    const whileEmpty = buildRoomCatchUp({
+      thread: thread([u1, a1Empty, s1, u2]),
+      participantId: astraId,
+      messageId: u2.id,
+      cursor: {
+        conversationId: "c1",
+        throughSequence: u1.eventSequence!,
+        partialMessageIds: [],
+      },
+      lane: "main",
+    });
+    expect(whileEmpty?.cursor.throughSequence).toBe(s1.eventSequence);
+    expect(whileEmpty?.cursor.partialMessageIds).toEqual([]);
+    expect(whileEmpty?.cursor.pendingMessageIds).toEqual([a1Empty.id]);
+
+    // Turn 2: a1 now has real text while still streaming (delivered for the first time,
+    // not labeled "finished since you last saw it", and moves into partialMessageIds).
+    const a1Streaming = { ...a1Empty, text: "  \nFound the race condition", streaming: true };
+    const u3 = message("u3", "user", "astra, any thoughts?", astraId);
+    const firstText = buildRoomCatchUp({
+      thread: thread([u1, a1Streaming, s1, u2, u3]),
+      participantId: astraId,
+      messageId: u3.id,
+      cursor: { conversationId: "c1", ...whileEmpty!.cursor },
+      lane: "main",
+    });
+    expect(firstText?.note).toContain("(still finishing this reply):\nFound the race condition");
+    expect(firstText?.note).not.toContain("finished since you last saw it");
+    expect(firstText?.cursor.partialMessageIds).toEqual([a1Empty.id]);
+    expect(firstText?.cursor.pendingMessageIds).toBeUndefined();
+
+    // Turn 3: a1 finishes streaming and is sent in full with the finished label.
+    const a1Done = {
+      ...a1Empty,
+      text: "  \nFound the race condition and patched it.",
+      streaming: false,
+    };
+    const u4 = message("u4", "user", "astra, final check", astraId);
+    const finished = buildRoomCatchUp({
+      thread: thread([u1, a1Done, s1, u2, u3, u4]),
+      participantId: astraId,
+      messageId: u4.id,
+      cursor: { conversationId: "c1", ...firstText!.cursor },
+      lane: "main",
+    });
+    expect(finished?.note).toContain(
+      "(finished since you last saw it):\nFound the race condition and patched it.",
+    );
+    expect(finished?.cursor.partialMessageIds).toEqual([]);
+    expect(finished?.cursor.pendingMessageIds).toBeUndefined();
+  });
 });

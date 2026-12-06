@@ -934,10 +934,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     ],
   );
   const selectedProvider: ProviderDriverKind = lockedProvider ?? providerSelection.driverKind;
-  // Claude runs a message holding "ultracode" as a workflow; the composer says
-  // so as it is typed (and offers to send it as plain text instead).
-  const workflowKeywordActive =
-    selectedProvider === CLAUDE_AGENT_PROVIDER && containsWorkflowKeyword(prompt);
   const threadGoal = optimisticGoal !== undefined ? optimisticGoal : (activeThread?.goal ?? null);
   const hasPendingCommandWait = activeThread ? hasWaitingCommandCard(activeThread) : false;
   // A goal Threadlines paused while the thread waits says what for, in the
@@ -996,32 +992,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       getProviderDisplayName(providerStatuses, selectedProvider),
     [providerStatuses, selectedProvider, selectedProviderStatus],
   );
-  const projectSkillsQuery = useQuery(
-    providerSkillsQueryOptions({
-      environmentId,
-      cwd: gitCwd,
-      providerInstanceId: selectedInstanceId,
-      enabled: selectedProvider === CODEX_AGENT_PROVIDER,
-    }),
-  );
-  const composerSkills = projectSkillsQuery.data ?? EMPTY_PROVIDER_SKILLS;
-  // `$skill` is Codex-native, so a draft carried to another provider sends its
-  // chips as literal words. Chips read this to warn; the list only counts as
-  // authoritative once Codex's skills have actually loaded.
-  const composerSkillAvailability = useMemo<ComposerSkillAvailability>(
-    () => ({
-      knownSkillNames: new Set(
-        composerSkills.filter((skill) => skill.enabled).map((skill) => skill.name),
-      ),
-      authoritative:
-        selectedProvider !== CODEX_AGENT_PROVIDER || projectSkillsQuery.data !== undefined,
-      staleReason:
-        selectedProvider === CODEX_AGENT_PROVIDER
-          ? "Skill not found in this workspace"
-          : "Not available with the selected provider",
-    }),
-    [composerSkills, projectSkillsQuery.data, selectedProvider],
-  );
   const {
     isConsumingRateLimitResetCredit,
     requestRateLimitResetCredit,
@@ -1032,20 +1002,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     () => selectedProviderEntry?.models ?? [],
     [selectedProviderEntry],
   );
-  const selectedModelSupportsImages = useMemo(
-    () =>
-      providerModelSupportsInputModality(
-        selectedProviderModels,
-        selectedModel,
-        selectedProvider,
-        "image",
-      ),
-    [selectedProvider, selectedProviderModels, selectedModel],
-  );
-  // A device recording asks before it attaches screenshots to this thread.
-  useEffect(() => {
-    publishComposerImageSupport(scopedThreadKey(routeThreadRef), selectedModelSupportsImages);
-  }, [routeThreadRef, selectedModelSupportsImages]);
 
   const composerProviderState = useMemo(
     () =>
@@ -1068,15 +1024,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
 
   const selectedPromptEffort = composerProviderState.promptEffort;
   const selectedModelOptionsForDispatch = composerProviderState.modelOptionsForDispatch;
-  const composerProviderControls = useMemo(
-    () => ({
-      showInteractionModeToggle: getProviderInteractionModeToggle(
-        providerStatuses,
-        selectedProvider,
-      ),
-    }),
-    [providerStatuses, selectedProvider],
-  );
   const selectedModelSelection = useMemo<ModelSelection>(
     () => createModelSelection(selectedInstanceId, selectedModel, selectedModelOptionsForDispatch),
     [selectedInstanceId, selectedModel, selectedModelOptionsForDispatch],
@@ -1188,8 +1135,82 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     [routeThreadRef, roomTurnId],
   );
   // An added agent keeps the model and reasoning it joined with; the model and
-  // reasoning controls belong to the thread's own agent.
+  // reasoning controls belong to the thread's own agent. Capabilities that
+  // apply to the outgoing message (images, Build/Plan, Codex `$` skills, and
+  // Claude's `ultracode` hint) follow the addressed agent in a room.
   const addressingRoomAgent = roomsShown && roomRecipientId !== null;
+  const addressedRoomAgent =
+    addressingRoomAgent && activeThread
+      ? (activeThread.participants ?? []).find((entry) => entry.id === roomRecipientId)
+      : undefined;
+  const addressedRoomAgentEntry = addressedRoomAgent
+    ? providerInstanceEntries.find(
+        (entry) => entry.instanceId === addressedRoomAgent.modelSelection.instanceId,
+      )
+    : undefined;
+  const targetProvider: ProviderDriverKind =
+    addressedRoomAgentEntry?.driverKind ?? selectedProvider;
+  const targetInstanceId: ProviderInstanceId =
+    addressedRoomAgentEntry?.instanceId ?? selectedInstanceId;
+  const targetProviderModels: ReadonlyArray<ServerProvider["models"][number]> =
+    addressedRoomAgentEntry?.models ?? selectedProviderModels;
+  const targetModel: string = addressedRoomAgent?.modelSelection.model ?? selectedModel;
+  // Claude runs a message holding "ultracode" as a workflow; the composer says
+  // so as it is typed (and offers to send it as plain text instead).
+  const workflowKeywordActive =
+    targetProvider === CLAUDE_AGENT_PROVIDER && containsWorkflowKeyword(prompt);
+  const projectSkillsQuery = useQuery(
+    providerSkillsQueryOptions({
+      environmentId,
+      cwd: gitCwd,
+      providerInstanceId: targetInstanceId,
+      enabled: targetProvider === CODEX_AGENT_PROVIDER,
+    }),
+  );
+  // Gate on Codex even when reading the query result: React Query still serves
+  // cached data for a disabled query when another query (such as Antigravity's
+  // slash-skills query) populates the same instance/workspace key.
+  const composerSkills =
+    targetProvider === CODEX_AGENT_PROVIDER
+      ? (projectSkillsQuery.data ?? EMPTY_PROVIDER_SKILLS)
+      : EMPTY_PROVIDER_SKILLS;
+  // `$skill` is Codex-native, so a draft carried to another provider sends its
+  // chips as literal words. Chips read this to warn; the list only counts as
+  // authoritative once Codex's skills have actually loaded.
+  const composerSkillAvailability = useMemo<ComposerSkillAvailability>(
+    () => ({
+      knownSkillNames: new Set(
+        composerSkills.filter((skill) => skill.enabled).map((skill) => skill.name),
+      ),
+      authoritative:
+        targetProvider !== CODEX_AGENT_PROVIDER || projectSkillsQuery.data !== undefined,
+      staleReason:
+        targetProvider === CODEX_AGENT_PROVIDER
+          ? "Skill not found in this workspace"
+          : "Not available with the selected provider",
+    }),
+    [composerSkills, projectSkillsQuery.data, targetProvider],
+  );
+  const selectedModelSupportsImages = useMemo(
+    () =>
+      providerModelSupportsInputModality(
+        targetProviderModels,
+        targetModel,
+        targetProvider,
+        "image",
+      ),
+    [targetProvider, targetProviderModels, targetModel],
+  );
+  // A device recording asks before it attaches screenshots to this thread.
+  useEffect(() => {
+    publishComposerImageSupport(scopedThreadKey(routeThreadRef), selectedModelSupportsImages);
+  }, [routeThreadRef, selectedModelSupportsImages]);
+  const composerProviderControls = useMemo(
+    () => ({
+      showInteractionModeToggle: getProviderInteractionModeToggle(providerStatuses, targetProvider),
+    }),
+    [providerStatuses, targetProvider],
+  );
   const roomWorkingId =
     activeThread?.session?.orchestrationStatus === "running" ||
     activeThread?.session?.orchestrationStatus === "starting"
@@ -1420,8 +1441,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       }),
     [goalSupported, sessionCommands, slashProjectSkillsQuery.data, slashProviderStatus],
   );
-  // Codex's `$` skills belong to the thread's own Codex, not an added agent.
-  const slashListCodexSkills = slashAgent.addedAgent ? EMPTY_PROVIDER_SKILLS : composerSkills;
+  // Codex's `$` skills follow the addressed agent (empty for non-Codex agents).
+  const slashListCodexSkills = composerSkills;
   const recognizedSlashCommands = useMemo(
     () => [
       "plan",
@@ -1601,7 +1622,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       const skillItems = [
         ...buildComposerSkillItems(
           searchProviderSkills(slashListCodexSkills, query),
-          selectedProvider,
+          targetProvider,
         ),
         ...buildComposerSkillItems(
           searchProviderSkills(providerSlashList.slashSkills, query),
@@ -1628,7 +1649,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     if (composerTrigger.kind === "skill") {
       return buildComposerSkillItems(
         searchProviderSkills(composerSkills, composerTrigger.query),
-        selectedProvider,
+        targetProvider,
       );
     }
     return [];
@@ -1637,9 +1658,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     composerTrigger,
     goalSupported,
     providerSlashList,
-    selectedProvider,
+    roomMentionAgents,
     slashListCodexSkills,
     slashProvider,
+    targetProvider,
     threadGoal,
     workspaceEntries,
   ]);
@@ -1712,7 +1734,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       return `running:${composerSendState.hasSendableContent}:${isSendBusy}:${isConnecting}`;
     }
     if (showPlanFollowUpPrompt) {
-      return prompt.trim().length > 0
+      return prompt.trim().length > 0 || composerSendState.hasSendableContent
         ? "plan:refine"
         : `plan:implement:${isWaitingOnBackgroundWork}`;
     }
@@ -1826,15 +1848,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const ownTraitsWorking = (hasActiveTurn && roomWorkingId == null) || ownWorkflowRunning;
   // An added agent keeps its own reasoning and the like. Picking them here
   // holds them until the next turn for that agent, which carries them.
-  const addressedRoomAgent =
-    addressingRoomAgent && activeThread
-      ? (activeThread.participants ?? []).find((entry) => entry.id === roomRecipientId)
-      : undefined;
-  const addressedRoomAgentEntry = addressedRoomAgent
-    ? providerInstanceEntries.find(
-        (entry) => entry.instanceId === addressedRoomAgent.modelSelection.instanceId,
-      )
-    : undefined;
   const pendingRoomAgentOptions = useRoomAgentOptions(routeThreadRef, roomRecipientId);
   const roomAgentTraitsProps =
     addressedRoomAgent && addressedRoomAgentEntry

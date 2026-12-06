@@ -813,7 +813,16 @@ describe("how far a room agent's own session got (Part 3f, (i))", () => {
     role,
     participantId,
   });
-  const thread = (roomContext?: Record<string, { throughSequence: number }>) =>
+  const thread = (
+    roomContext?: Record<
+      string,
+      {
+        throughSequence: number;
+        partialMessageIds?: ReadonlyArray<string>;
+        pendingMessageIds?: ReadonlyArray<string>;
+      }
+    >,
+  ) =>
     ({
       messages: [
         message("m1", 1, undefined, "user"),
@@ -829,6 +838,20 @@ describe("how far a room agent's own session got (Part 3f, (i))", () => {
     expect(seenThroughOf(thread({ [SOL]: { throughSequence: 1 } }), SOL as never, moved)).toBe(
       "m1",
     );
+    expect(
+      seenThroughOf(
+        thread({ [SOL]: { throughSequence: 4, pendingMessageIds: ["m3"] } }),
+        SOL as never,
+        moved,
+      ),
+    ).toBe("m2");
+    expect(
+      seenThroughOf(
+        thread({ [SOL]: { throughSequence: 4, partialMessageIds: ["m1"] } }),
+        SOL as never,
+        moved,
+      ),
+    ).toBeUndefined();
     expect(seenThroughOf(thread(), SOL as never, moved)).toBe("m2");
     expect(seenThroughOf(thread(), null, moved)).toBe("m3");
     expect(seenThroughOf(thread(), SOL as never, new Set(["m1"]))).toBeUndefined();
