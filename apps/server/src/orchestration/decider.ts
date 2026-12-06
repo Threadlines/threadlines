@@ -5695,6 +5695,43 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           detail: "Thread session has already moved to another provider or participant.",
         });
       }
+      const turnAlreadyMovedOn =
+        command.turnStartedBy !== undefined &&
+        "messageId" in command.turnStartedBy &&
+        command.turnStartedBy.turnId !== undefined &&
+        thread.session !== null &&
+        (thread.session.status === "stopped" ||
+          thread.session.status === "error" ||
+          thread.session.status === "interrupted" ||
+          (thread.session.status === "ready" &&
+            thread.session.activeTurnId === null &&
+            thread.latestTurn?.turnId === command.turnStartedBy.turnId) ||
+          (thread.session.activeTurnId !== null &&
+            thread.session.activeTurnId !== command.turnStartedBy.turnId) ||
+          (thread.latestTurn?.turnId === command.turnStartedBy.turnId &&
+            thread.latestTurn.state !== "running"));
+      if (command.keepCurrentSession === true || turnAlreadyMovedOn) {
+        if (thread.session === null) {
+          return [];
+        }
+        return {
+          ...withEventBase({
+            aggregateKind: "thread",
+            aggregateId: command.threadId,
+            occurredAt: command.createdAt,
+            commandId: command.commandId,
+            metadata: {},
+          }),
+          type: "thread.session-set",
+          payload: {
+            threadId: command.threadId,
+            ...(command.turnStartedBy !== undefined
+              ? { turnStartedBy: command.turnStartedBy }
+              : {}),
+            session: thread.session,
+          },
+        } as const;
+      }
       const project = yield* requireProject({
         readModel,
         command,

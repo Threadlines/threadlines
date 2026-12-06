@@ -1,7 +1,11 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import {
+  ApprovalRequestId,
+  CommandId,
   EnvironmentId,
   EventId,
+  MessageId,
   OrchestrationDispatchCommandError,
   type OrchestrationCommand,
   type OrchestrationEvent,
@@ -24,6 +28,7 @@ import {
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
 import * as Stream from "effect/Stream";
@@ -37,11 +42,24 @@ import {
 import { hasPendingSettingsChange } from "@threadlines/shared/settingsChangeState";
 
 import type { AssistantEvent, AssistantEventsShape } from "../assistants/AssistantEvents.ts";
+import { ServerConfig } from "../config.ts";
 import { OrchestrationCommandInvariantError } from "../orchestration/Errors.ts";
+import { OrchestrationLayerLive } from "../orchestration/runtimeLayer.ts";
+import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
 import { hasActionableProposedPlan } from "../orchestration/proposedPlans.ts";
+import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
+import type { ProjectionTurn } from "../persistence/Services/ProjectionTurns.ts";
+import { RepositoryIdentityResolverLive } from "../project/Layers/RepositoryIdentityResolver.ts";
+import { ProviderRegistry } from "../provider/Services/ProviderRegistry.ts";
 import type { PullRequestServiceShape } from "../pullRequest/PullRequestService.ts";
-import type { ThreadTurnStartCommand } from "../orchestration/Services/ThreadBootstrap.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
+import {
+  ThreadBootstrap,
+  type ThreadTurnStartCommand,
+} from "../orchestration/Services/ThreadBootstrap.ts";
+import { GitVcsDriver } from "../vcs/GitVcsDriver.ts";
 import { makeConnectLimits } from "./connectLimits.ts";
+import { makeConnectToolDeps } from "./connectToolDeps.ts";
 import {
   type ConnectToolDeps,
   type ConnectToolDoor,
@@ -49,8 +67,16 @@ import {
 } from "./connectToolHandlers.ts";
 import { ForwardedGrantCap } from "./forwardedCalls.ts";
 import { findComputer, OtherComputerUnreachable } from "./OtherComputers.ts";
-import type { OutsideAgentCaller, OutsideAgentLiveGrant } from "./OutsideAgentConnections.ts";
-import type { OutsideAgentRequestRow, OutsideAgentRequestsShape } from "./OutsideAgentRequests.ts";
+import {
+  type OutsideAgentCaller,
+  OutsideAgentConnections,
+  type OutsideAgentLiveGrant,
+} from "./OutsideAgentConnections.ts";
+import {
+  type OutsideAgentRequestRow,
+  OutsideAgentRequests,
+  type OutsideAgentRequestsShape,
+} from "./OutsideAgentRequests.ts";
 
 const AT = "2026-10-23T10:00:00.000Z";
 const APP = ProjectId.make("project-app");
@@ -240,6 +266,12 @@ const makeWorld = (
   options: {
     readonly grant?: Partial<OutsideAgentLiveGrant>;
     readonly threads?: ReadonlyArray<OrchestrationThread>;
+    /** Turns per thread id (projection_turns rows), for message-following waits. */
+    readonly turns?: ReadonlyMap<string, ReadonlyArray<ProjectionTurn>>;
+    /** Accepted command receipts, for restart-cut-off request replays. */
+    readonly acceptedCommands?: ReadonlySet<string>;
+    /** Persisted events per thread id, for command receipt recovery. */
+    readonly threadEvents?: ReadonlyMap<string, ReadonlyArray<OrchestrationEvent>>;
     /** The decider's typed refusal of every command of this type. */
     readonly refuse?: {
       readonly type: OrchestrationCommand["type"];
@@ -261,6 +293,8 @@ const makeWorld = (
     readonly otherComputers?: ConnectToolDeps["otherComputers"];
     /** What the door hides in text it shows (the assistants door: the home folder). */
     readonly scrubText?: (text: string) => string;
+    /** Whether mock `thread.user-input.respond` auto-publishes `user-input.resolved` (default true). */
+    readonly autoResolveAnswers?: boolean;
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -275,6 +309,7 @@ const makeWorld = (
     const threads = new Map<string, OrchestrationThread>(
       (options.threads ?? []).map((thread) => [thread.id, thread]),
     );
+    const turnsByThread = new Map<string, ReadonlyArray<ProjectionTurn>>(options.turns ?? []);
     const projects = [
       {
         ...project(APP, "app"),
@@ -318,9 +353,53 @@ const makeWorld = (
                 });
               }
               dispatched.push(command);
+              if (
+                command.type === "thread.user-input.respond" &&
+                options.autoResolveAnswers !== false
+              ) {
+                yield* PubSub.publish(events, {
+                  aggregateKind: "thread",
+                  aggregateId: command.threadId,
+                  sequence: dispatched.length,
+                  type: "thread.activity-appended",
+                  payload: {
+                    threadId: command.threadId,
+                    activity: {
+                      id: EventId.make(`resolved:${command.commandId}`),
+                      tone: "info",
+                      kind: "user-input.resolved",
+                      summary: "User input submitted",
+                      payload: { requestId: command.requestId, answers: command.answers },
+                      turnId: null,
+                      createdAt: command.createdAt,
+                    },
+                  },
+                } as unknown as OrchestrationEvent);
+              }
               return { sequence: dispatched.length };
             }),
-          getCommandReceipt: () => Effect.succeed(Option.none()),
+          getCommandReceipt: (commandId) =>
+            Effect.sync(() =>
+              options.acceptedCommands?.has(commandId)
+                ? Option.some({
+                    commandId,
+                    aggregateKind: "thread" as const,
+                    aggregateId: USER_THREAD,
+                    acceptedAt: AT,
+                    resultSequence: 1,
+                    status: "accepted" as const,
+                    error: null,
+                  })
+                : Option.none(),
+            ),
+          readThreadEvents: (input) =>
+            Effect.sync(() =>
+              (options.threadEvents?.get(input.threadId) ?? []).filter(
+                (event) =>
+                  event.sequence > input.fromSequenceExclusive &&
+                  event.sequence <= input.toSequenceInclusive,
+              ),
+            ),
         },
         bootstrap: {
           runTurnStart: (command) =>
@@ -378,6 +457,7 @@ const makeWorld = (
             const thread = threads.get(threadId);
             return thread?.archivedAt != null ? undefined : thread;
           }),
+        listTurns: (threadId) => Effect.sync(() => turnsByThread.get(threadId) ?? []),
         status: {
           subscribeEvents: Effect.map(PubSub.subscribe(events), Stream.fromSubscription),
           readShell: (threadId) =>
@@ -441,11 +521,17 @@ const makeWorld = (
           gateBeforeThread = where === "before_thread";
           return deferred;
         }),
-      update: (thread: OrchestrationThread) =>
+      update: (thread: OrchestrationThread, nextTurns?: ReadonlyArray<ProjectionTurn>) =>
         Effect.gen(function* () {
           threads.set(thread.id, thread);
+          if (nextTurns !== undefined) turnsByThread.set(thread.id, nextTurns);
           yield* touch(thread.id);
         }),
+      setTurns: (threadId: ThreadId, nextTurns: ReadonlyArray<ProjectionTurn>) =>
+        Effect.sync(() => {
+          turnsByThread.set(threadId, nextTurns);
+        }),
+      publishEvent: (event: OrchestrationEvent) => PubSub.publish(events, event),
     };
   });
 
@@ -1049,6 +1135,1923 @@ describe("thread_wait", () => {
         notSent: true,
       });
     }),
+  );
+
+  it.live("does not return an earlier turn's reply when a newly sent message's turn starts", () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("repro-1236");
+      const oldTurn = {
+        turnId: TurnId.make("turn-1"),
+        state: "completed" as const,
+        requestedAt: AT,
+        startedAt: AT,
+        completedAt: AT,
+        assistantMessageId: "reply-1" as never,
+      };
+      const turnRow = (
+        patch: Partial<ProjectionTurn> &
+          Pick<ProjectionTurn, "turnId" | "pendingMessageId" | "state">,
+      ): ProjectionTurn => ({
+        threadId,
+        sourceProposedPlanThreadId: null,
+        sourceProposedPlanId: null,
+        assistantMessageId: null,
+        requestedAt: AT,
+        startedAt: AT,
+        completedAt: null,
+        checkpointTurnCount: null,
+        checkpointRef: null,
+        checkpointStatus: null,
+        checkpointFiles: [],
+        checkpointThreadDiffStat: null,
+        checkpointCompletedAt: null,
+        ...patch,
+      });
+      const sentMessage = {
+        id: "msg-2" as never,
+        role: "user" as const,
+        text: "New prompt",
+        fromOutside: { connectionId: CONNECTION, name: "Claude Code" },
+        turnId: null,
+        streaming: false,
+        createdAt: AT,
+        updatedAt: AT,
+      };
+      const earlierReply = {
+        id: "reply-1" as never,
+        role: "assistant" as const,
+        text: "Earlier Dec 1 reply",
+        turnId: TurnId.make("turn-1"),
+        streaming: false,
+        createdAt: AT,
+        updatedAt: AT,
+      };
+      // Exact state right after thread.turn.start commits: session is starting,
+      // latestTurn still points at turn-1, and the new message is pending.
+      const starting = ownThread("repro-1236", {
+        session: {
+          ...running!,
+          threadId,
+          status: "starting",
+          activeTurnId: null,
+        },
+        latestTurn: oldTurn,
+        messages: [...ownThread("repro-1236").messages, earlierReply, sentMessage],
+      });
+      const completedTurn1 = turnRow({
+        turnId: TurnId.make("turn-1"),
+        pendingMessageId: MessageId.make("repro-1236-first"),
+        state: "completed",
+        completedAt: AT,
+      });
+      const world = yield* makeWorld({
+        threads: [starting],
+        turns: new Map([
+          [
+            threadId,
+            [
+              completedTurn1,
+              turnRow({
+                turnId: null,
+                pendingMessageId: MessageId.make("msg-2"),
+                state: "pending",
+              }),
+            ],
+          ],
+        ]),
+      });
+      const waiting = yield* world.handlers
+        .thread_wait(CALLER, { threadId, messageId: "msg-2", seconds: 5 })
+        .pipe(Effect.forkChild);
+      // Provider starts turn-2: latestTurn moves from turn-1 to turn-2 (running).
+      yield* Effect.sleep("20 millis");
+      yield* world.update(
+        {
+          ...starting,
+          session: {
+            ...running!,
+            threadId,
+            status: "running",
+            activeTurnId: TurnId.make("turn-2"),
+          },
+          latestTurn: {
+            turnId: TurnId.make("turn-2"),
+            state: "running",
+            requestedAt: AT,
+            startedAt: AT,
+            completedAt: null,
+            assistantMessageId: null,
+          },
+        },
+        [
+          completedTurn1,
+          turnRow({
+            turnId: TurnId.make("turn-2"),
+            pendingMessageId: MessageId.make("msg-2"),
+            state: "running",
+          }),
+        ],
+      );
+      // Leave enough time for coalesceLatestAggregateEvents to emit the running reading.
+      yield* Effect.sleep("200 millis");
+      expect(waiting.pollUnsafe()).toBeUndefined();
+      // Turn-2 completes with its own reply.
+      yield* world.update(
+        {
+          ...starting,
+          session: {
+            ...running!,
+            threadId,
+            status: "ready",
+            activeTurnId: null,
+          },
+          latestTurn: {
+            turnId: TurnId.make("turn-2"),
+            state: "completed",
+            requestedAt: AT,
+            startedAt: AT,
+            completedAt: AT,
+            assistantMessageId: "reply-2" as never,
+          },
+          messages: [
+            ...starting.messages,
+            {
+              id: "reply-2" as never,
+              role: "assistant",
+              text: "New Dec 3 reply",
+              turnId: TurnId.make("turn-2"),
+              streaming: false,
+              createdAt: AT,
+              updatedAt: AT,
+            },
+          ],
+        },
+        [
+          completedTurn1,
+          turnRow({
+            turnId: TurnId.make("turn-2"),
+            pendingMessageId: MessageId.make("msg-2"),
+            state: "completed",
+            completedAt: AT,
+          }),
+        ],
+      );
+      const result = yield* Fiber.join(waiting);
+      expect(result).toMatchObject({
+        outcome: "done",
+        thread: { status: "idle" },
+        reply: "New Dec 3 reply",
+        replyMessageId: "reply-2",
+      });
+    }),
+  );
+
+  it.effect(
+    "never returns an earlier turn's reply on timeout, empty followed turn, or taken-back message",
+    () =>
+      Effect.gen(function* () {
+        const threadId = ThreadId.make("no-stale-reply");
+        const oldTurn = {
+          turnId: TurnId.make("turn-1"),
+          state: "completed" as const,
+          requestedAt: AT,
+          startedAt: AT,
+          completedAt: AT,
+          assistantMessageId: "reply-1" as never,
+        };
+        const earlierReply = {
+          id: "reply-1" as never,
+          role: "assistant" as const,
+          text: "Old reply",
+          turnId: TurnId.make("turn-1"),
+          streaming: false,
+          createdAt: AT,
+          updatedAt: AT,
+        };
+        const msg2 = {
+          id: "msg-2" as never,
+          role: "user" as const,
+          text: "Prompt 2",
+          fromOutside: { connectionId: CONNECTION, name: "Claude Code" },
+          turnId: null,
+          streaming: false,
+          createdAt: AT,
+          updatedAt: AT,
+        };
+        const makeTurn = (
+          patch: Partial<ProjectionTurn> &
+            Pick<ProjectionTurn, "turnId" | "pendingMessageId" | "state">,
+        ): ProjectionTurn => ({
+          threadId,
+          sourceProposedPlanThreadId: null,
+          sourceProposedPlanId: null,
+          assistantMessageId: null,
+          requestedAt: AT,
+          startedAt: AT,
+          completedAt: null,
+          checkpointTurnCount: null,
+          checkpointRef: null,
+          checkpointStatus: null,
+          checkpointFiles: [],
+          checkpointThreadDiffStat: null,
+          checkpointCompletedAt: null,
+          ...patch,
+        });
+
+        // 1. Timeout while starting: still_working with null reply (never reply-1).
+        const starting = ownThread("no-stale-reply", {
+          session: { ...running!, threadId, status: "starting", activeTurnId: null },
+          latestTurn: oldTurn,
+          messages: [...ownThread("no-stale-reply").messages, earlierReply, msg2],
+        });
+        const startWorld = yield* makeWorld({
+          threads: [starting],
+          turns: new Map([
+            [
+              threadId,
+              [
+                makeTurn({
+                  turnId: TurnId.make("turn-1"),
+                  pendingMessageId: MessageId.make("no-stale-reply-first"),
+                  state: "completed",
+                  completedAt: AT,
+                }),
+                makeTurn({
+                  turnId: null,
+                  pendingMessageId: MessageId.make("msg-2"),
+                  state: "pending",
+                }),
+              ],
+            ],
+          ]),
+        });
+        const timedOutFiber = yield* startWorld.handlers
+          .thread_wait(CALLER, { threadId, messageId: "msg-2", seconds: 2 })
+          .pipe(Effect.forkChild);
+        yield* TestClock.adjust("2 seconds");
+        const timedOut = yield* Fiber.join(timedOutFiber);
+        expect(timedOut).toMatchObject({
+          outcome: "still_working",
+          reply: null,
+          replyMessageId: null,
+        });
+
+        // 2. Followed turn ends with no assistant text: done with null reply (never reply-1).
+        const emptyDoneWorld = yield* makeWorld({
+          threads: [
+            ownThread("no-stale-reply", {
+              session: { ...running!, threadId, status: "ready", activeTurnId: null },
+              latestTurn: { ...oldTurn, turnId: TurnId.make("turn-2"), assistantMessageId: null },
+              messages: [...ownThread("no-stale-reply").messages, earlierReply, msg2],
+            }),
+          ],
+          turns: new Map([
+            [
+              threadId,
+              [
+                makeTurn({
+                  turnId: TurnId.make("turn-1"),
+                  pendingMessageId: MessageId.make("no-stale-reply-first"),
+                  state: "completed",
+                  completedAt: AT,
+                }),
+                makeTurn({
+                  turnId: TurnId.make("turn-2"),
+                  pendingMessageId: MessageId.make("msg-2"),
+                  state: "completed",
+                  completedAt: AT,
+                }),
+              ],
+            ],
+          ]),
+        });
+        const emptyDone = yield* emptyDoneWorld.handlers.thread_wait(CALLER, {
+          threadId,
+          messageId: "msg-2",
+        });
+        expect(emptyDone).toMatchObject({
+          outcome: "done",
+          reply: null,
+          replyMessageId: null,
+        });
+
+        // 3. Taken-back message on a thread with an earlier reply omits reply fields.
+        const takenBackWorld = yield* makeWorld({
+          threads: [
+            ownThread("no-stale-reply", {
+              session: { ...running!, threadId, status: "ready", activeTurnId: null },
+              latestTurn: oldTurn,
+              messages: [
+                ...ownThread("no-stale-reply").messages,
+                earlierReply,
+                { ...msg2, notSent: true as const },
+              ],
+            }),
+          ],
+        });
+        const takenBack = yield* takenBackWorld.handlers.thread_wait(CALLER, {
+          threadId,
+          messageId: "msg-2",
+        });
+        expect(takenBack.outcome).toBe("taken_back");
+        expect(takenBack.reply).toBeUndefined();
+        expect(takenBack.replyMessageId).toBeUndefined();
+      }),
+  );
+
+  it.live(
+    "returns taken_back immediately when a queued message is removed during a running turn",
+    () =>
+      Effect.gen(function* () {
+        const threadId = ThreadId.make("queued-cancel");
+        const base = ownThread("queued-cancel", {
+          session: {
+            ...running!,
+            threadId,
+            status: "running",
+            activeTurnId: TurnId.make("turn-1"),
+          },
+          latestTurn: {
+            turnId: TurnId.make("turn-1"),
+            state: "running",
+            requestedAt: AT,
+            startedAt: AT,
+            completedAt: null,
+            assistantMessageId: null,
+          },
+          queuedFollowUps: [
+            {
+              messageId: MessageId.make("queued-msg"),
+              text: "Follow up",
+              attachments: [],
+              fromOutside: { connectionId: CONNECTION, name: "Claude Code" },
+              runtimeMode: "auto-accept-edits",
+              interactionMode: "default",
+              createdAt: AT,
+            },
+          ],
+        });
+        const world = yield* makeWorld({ threads: [base] });
+        const waiting = yield* world.handlers
+          .thread_wait(CALLER, { threadId, messageId: "queued-msg", seconds: 5 })
+          .pipe(Effect.forkChild);
+        yield* Effect.sleep("20 millis");
+        // Remove from queue while turn-1 is STILL running.
+        yield* world.update({ ...base, queuedFollowUps: [] });
+        const result = yield* Fiber.join(waiting);
+        expect(result.outcome).toBe("taken_back");
+        expect(result.reply).toBeUndefined();
+        expect(result.replyMessageId).toBeUndefined();
+      }),
+  );
+
+  it.effect(
+    "returns the followed message's own reply even after a later turn has already started or finished",
+    () =>
+      Effect.gen(function* () {
+        const threadId = ThreadId.make("later-turn");
+        const makeTurn = (
+          patch: Partial<ProjectionTurn> &
+            Pick<ProjectionTurn, "turnId" | "pendingMessageId" | "state">,
+        ): ProjectionTurn => ({
+          threadId,
+          sourceProposedPlanThreadId: null,
+          sourceProposedPlanId: null,
+          assistantMessageId: null,
+          requestedAt: AT,
+          startedAt: AT,
+          completedAt: null,
+          checkpointTurnCount: null,
+          checkpointRef: null,
+          checkpointStatus: null,
+          checkpointFiles: [],
+          checkpointThreadDiffStat: null,
+          checkpointCompletedAt: null,
+          ...patch,
+        });
+        const world = yield* makeWorld({
+          threads: [
+            ownThread("later-turn", {
+              session: {
+                ...running!,
+                threadId,
+                status: "running",
+                activeTurnId: TurnId.make("turn-3"),
+              },
+              latestTurn: {
+                turnId: TurnId.make("turn-3"),
+                state: "running",
+                requestedAt: "2026-10-23T10:03:00.000Z",
+                startedAt: "2026-10-23T10:03:00.000Z",
+                completedAt: null,
+                assistantMessageId: null,
+              },
+              messages: [
+                ...ownThread("later-turn").messages,
+                {
+                  id: "msg-2" as never,
+                  role: "user",
+                  text: "Second prompt",
+                  turnId: null,
+                  streaming: false,
+                  createdAt: "2026-10-23T10:01:00.000Z",
+                  updatedAt: "2026-10-23T10:01:00.000Z",
+                },
+                {
+                  id: "reply-2" as never,
+                  role: "assistant",
+                  text: "Second reply",
+                  turnId: TurnId.make("turn-2"),
+                  streaming: false,
+                  createdAt: "2026-10-23T10:02:00.000Z",
+                  updatedAt: "2026-10-23T10:02:00.000Z",
+                },
+                {
+                  id: "msg-3" as never,
+                  role: "user",
+                  text: "Third prompt",
+                  turnId: null,
+                  streaming: false,
+                  createdAt: "2026-10-23T10:03:00.000Z",
+                  updatedAt: "2026-10-23T10:03:00.000Z",
+                },
+                {
+                  id: "reply-3" as never,
+                  role: "assistant",
+                  text: "Third reply streaming",
+                  turnId: TurnId.make("turn-3"),
+                  streaming: true,
+                  createdAt: "2026-10-23T10:03:05.000Z",
+                  updatedAt: "2026-10-23T10:03:05.000Z",
+                },
+              ],
+            }),
+          ],
+          turns: new Map([
+            [
+              threadId,
+              [
+                makeTurn({
+                  turnId: TurnId.make("turn-2"),
+                  pendingMessageId: MessageId.make("msg-2"),
+                  state: "completed",
+                  requestedAt: "2026-10-23T10:01:00.000Z",
+                  completedAt: "2026-10-23T10:02:00.000Z",
+                }),
+                makeTurn({
+                  turnId: TurnId.make("turn-3"),
+                  pendingMessageId: MessageId.make("msg-3"),
+                  state: "running",
+                  requestedAt: "2026-10-23T10:03:00.000Z",
+                }),
+              ],
+            ],
+          ]),
+        });
+        const result = yield* world.handlers.thread_wait(CALLER, {
+          threadId,
+          messageId: "msg-2",
+          seconds: 5,
+        });
+        expect(result).toMatchObject({
+          outcome: "done",
+          reply: "Second reply",
+          replyMessageId: "reply-2",
+        });
+      }),
+  );
+
+  it.effect(
+    "ignores preceding-turn assistant text projected after a queued message and does not stop at room invites",
+    () =>
+      Effect.gen(function* () {
+        const threadId = ThreadId.make("reply-boundaries");
+        const turnRow = (
+          patch: Partial<ProjectionTurn> &
+            Pick<ProjectionTurn, "turnId" | "pendingMessageId" | "state">,
+        ): ProjectionTurn => ({
+          threadId,
+          sourceProposedPlanThreadId: null,
+          sourceProposedPlanId: null,
+          assistantMessageId: null,
+          requestedAt: AT,
+          startedAt: AT,
+          completedAt: null,
+          checkpointTurnCount: null,
+          checkpointRef: null,
+          checkpointStatus: null,
+          checkpointFiles: [],
+          checkpointThreadDiffStat: null,
+          checkpointCompletedAt: null,
+          ...patch,
+        });
+
+        // 1. Preceding turn A's final message is projected AFTER dequeued prompt B
+        // entered thread.messages: polling B before B binds (and if B finishes
+        // unbound with no text) must return null, never A's reply.
+        const lateTurnAThread = ownThread("reply-boundaries", {
+          session: { ...running!, threadId, status: "starting", activeTurnId: null },
+          latestTurn: {
+            turnId: TurnId.make("turn-1"),
+            state: "completed",
+            requestedAt: AT,
+            startedAt: AT,
+            completedAt: AT,
+            assistantMessageId: "reply-1-late" as never,
+          },
+          messages: [
+            ...ownThread("reply-boundaries").messages,
+            {
+              id: "msg-2" as never,
+              role: "user",
+              text: "Queued prompt B",
+              turnId: null,
+              streaming: false,
+              createdAt: "2026-10-23T10:01:00.000Z",
+              updatedAt: "2026-10-23T10:01:00.000Z",
+            },
+            {
+              id: "reply-1-late" as never,
+              role: "assistant",
+              text: "Preceding turn A final reply projected late",
+              turnId: TurnId.make("turn-1"),
+              streaming: false,
+              createdAt: "2026-10-23T10:01:01.000Z",
+              updatedAt: "2026-10-23T10:01:01.000Z",
+            },
+          ],
+        });
+        const lateWorld = yield* makeWorld({
+          threads: [lateTurnAThread],
+          turns: new Map([
+            [
+              threadId,
+              [
+                turnRow({
+                  turnId: TurnId.make("turn-1"),
+                  pendingMessageId: MessageId.make("reply-boundaries-first"),
+                  state: "completed",
+                  completedAt: AT,
+                }),
+                turnRow({
+                  turnId: null,
+                  pendingMessageId: MessageId.make("msg-2"),
+                  state: "pending",
+                  requestedAt: "2026-10-23T10:01:00.000Z",
+                }),
+              ],
+            ],
+          ]),
+        });
+        const polled = yield* lateWorld.handlers.thread_wait(CALLER, {
+          threadId,
+          messageId: "msg-2",
+          seconds: 0,
+        });
+        expect(polled).toMatchObject({
+          outcome: "still_working",
+          reply: null,
+          replyMessageId: null,
+        });
+
+        // Also when unbound B ends with no text of its own.
+        const unboundEmptyWorld = yield* makeWorld({
+          threads: [
+            {
+              ...lateTurnAThread,
+              session: { ...running!, threadId, status: "ready", activeTurnId: null },
+            },
+          ],
+          turns: new Map([
+            [
+              threadId,
+              [
+                turnRow({
+                  turnId: TurnId.make("turn-1"),
+                  pendingMessageId: MessageId.make("reply-boundaries-first"),
+                  state: "completed",
+                  completedAt: AT,
+                }),
+              ],
+            ],
+          ]),
+        });
+        const unboundDone = yield* unboundEmptyWorld.handlers.thread_wait(CALLER, {
+          threadId,
+          messageId: "msg-2",
+          seconds: 0,
+        });
+        expect(unboundDone).toMatchObject({
+          outcome: "done",
+          reply: null,
+          replyMessageId: null,
+        });
+
+        // 2. A room invite (role: "user", turnId: null, requestKind: "invite")
+        // between prompt B and its reply is a turn aside, not a later user turn.
+        const inviteWorld = yield* makeWorld({
+          threads: [
+            ownThread("reply-boundaries", {
+              session: { ...running!, threadId, status: "ready", activeTurnId: null },
+              messages: [
+                ...ownThread("reply-boundaries").messages,
+                {
+                  id: "msg-2" as never,
+                  role: "user",
+                  text: "Prompt with invite",
+                  turnId: null,
+                  streaming: false,
+                  createdAt: "2026-10-23T10:01:00.000Z",
+                  updatedAt: "2026-10-23T10:01:00.000Z",
+                },
+                {
+                  id: "invite-1" as never,
+                  role: "user",
+                  text: "Invited reviewer",
+                  requestKind: "invite",
+                  turnId: null,
+                  streaming: false,
+                  createdAt: "2026-10-23T10:01:01.000Z",
+                  updatedAt: "2026-10-23T10:01:01.000Z",
+                },
+                {
+                  id: "reply-after-invite" as never,
+                  role: "assistant",
+                  text: "Final reply after invite",
+                  turnId: TurnId.make("turn-2"),
+                  streaming: false,
+                  createdAt: "2026-10-23T10:01:02.000Z",
+                  updatedAt: "2026-10-23T10:01:02.000Z",
+                },
+              ],
+            }),
+          ],
+        });
+        const afterInvite = yield* inviteWorld.handlers.thread_wait(CALLER, {
+          threadId,
+          messageId: "msg-2",
+          seconds: 0,
+        });
+        expect(afterInvite).toMatchObject({
+          outcome: "done",
+          reply: "Final reply after invite",
+          replyMessageId: "reply-after-invite",
+        });
+
+        // A check-back turn that ran after an unbound prompt must not be
+        // returned as the prompt's reply in the transcript fallback.
+        const checkBackWorld = yield* makeWorld({
+          threads: [
+            ownThread("reply-boundaries", {
+              messages: [
+                ...ownThread("reply-boundaries").messages,
+                {
+                  id: "msg-unbound" as never,
+                  role: "user",
+                  text: "Silent prompt",
+                  turnId: null,
+                  streaming: false,
+                  createdAt: "2026-10-23T10:01:00.000Z",
+                  updatedAt: "2026-10-23T10:01:00.000Z",
+                },
+                {
+                  id: "reply-check-back" as never,
+                  role: "assistant",
+                  text: "Check-back status update",
+                  turnId: TurnId.make("turn-check-back"),
+                  streaming: false,
+                  createdAt: "2026-10-23T10:01:01.000Z",
+                  updatedAt: "2026-10-23T10:01:01.000Z",
+                },
+              ],
+              activities: [
+                {
+                  id: EventId.make("act-cb-fired"),
+                  tone: "info",
+                  kind: "check-back.fired",
+                  summary: "Checked back",
+                  payload: {},
+                  turnId: TurnId.make("turn-check-back"),
+                  createdAt: "2026-10-23T10:01:00.500Z",
+                },
+              ],
+            }),
+          ],
+        });
+        const afterCheckBack = yield* checkBackWorld.handlers.thread_wait(CALLER, {
+          threadId,
+          messageId: "msg-unbound",
+          seconds: 0,
+        });
+        expect(afterCheckBack).toMatchObject({
+          outcome: "done",
+          reply: null,
+          replyMessageId: null,
+        });
+      }),
+  );
+
+  it.effect(
+    "does not hang on a leftover pending start when the session has already failed or stopped",
+    () =>
+      Effect.gen(function* () {
+        const threadId = ThreadId.make("terminal-pending");
+        const world = yield* makeWorld({
+          threads: [
+            ownThread("terminal-pending", {
+              session: {
+                ...running!,
+                threadId,
+                status: "error",
+                activeTurnId: null,
+                lastError: "provider crashed",
+              },
+              messages: [
+                ...ownThread("terminal-pending").messages,
+                {
+                  id: "msg-failed" as never,
+                  role: "user",
+                  text: "Crashed prompt",
+                  turnId: null,
+                  streaming: false,
+                  createdAt: "2026-10-23T10:01:00.000Z",
+                  updatedAt: "2026-10-23T10:01:00.000Z",
+                },
+              ],
+            }),
+          ],
+          turns: new Map([
+            [
+              threadId,
+              [
+                {
+                  turnId: null,
+                  threadId,
+                  pendingMessageId: MessageId.make("msg-failed"),
+                  sourceProposedPlanThreadId: null,
+                  sourceProposedPlanId: null,
+                  assistantMessageId: null,
+                  state: "pending",
+                  requestedAt: "2026-10-23T10:01:00.000Z",
+                  startedAt: null,
+                  completedAt: null,
+                  checkpointTurnCount: null,
+                  checkpointRef: null,
+                  checkpointStatus: null,
+                  checkpointFiles: [],
+                  checkpointThreadDiffStat: null,
+                  checkpointCompletedAt: null,
+                },
+              ],
+            ],
+          ]),
+        });
+        const result = yield* world.handlers.thread_wait(CALLER, {
+          threadId,
+          messageId: "msg-failed",
+          seconds: 0,
+        });
+        expect(result).toMatchObject({
+          outcome: "done",
+          reply: null,
+          replyMessageId: null,
+        });
+      }),
+  );
+
+  it.effect(
+    "reports taken_back when a queued message is removed just before the wait deadline",
+    () =>
+      Effect.gen(function* () {
+        const threadId = ThreadId.make("cancel-near-timeout");
+        const base = ownThread("cancel-near-timeout", {
+          session: {
+            ...running!,
+            threadId,
+            status: "running",
+            activeTurnId: TurnId.make("turn-1"),
+          },
+          latestTurn: {
+            turnId: TurnId.make("turn-1"),
+            state: "running",
+            requestedAt: AT,
+            startedAt: AT,
+            completedAt: null,
+            assistantMessageId: null,
+          },
+          queuedFollowUps: [
+            {
+              messageId: MessageId.make("queued-msg"),
+              text: "Follow up",
+              attachments: [],
+              fromOutside: { connectionId: CONNECTION, name: "Claude Code" },
+              runtimeMode: "auto-accept-edits",
+              interactionMode: "default",
+              createdAt: AT,
+            },
+          ],
+        });
+        const world = yield* makeWorld({ threads: [base] });
+        const waiting = yield* world.handlers
+          .thread_wait(CALLER, { threadId, messageId: "queued-msg", seconds: 2 })
+          .pipe(Effect.forkChild);
+        yield* Effect.yieldNow;
+        // Mutate state without delivering a coalesced stream tick before timeout:
+        // simulates removal committing inside the 150 ms coalescing window.
+        world.threads.set(threadId, { ...base, queuedFollowUps: [] });
+        yield* TestClock.adjust("2 seconds");
+        const result = yield* Fiber.join(waiting);
+        expect(result.outcome).toBe("taken_back");
+        expect(result.reply).toBeUndefined();
+        expect(result.replyMessageId).toBeUndefined();
+      }),
+  );
+
+  it.live(
+    "follows direct and queued thread_send end-to-end through the real orchestration engine and projections",
+    () =>
+      Effect.gen(function* () {
+        const requests = makeRequests();
+        const grant: OutsideAgentLiveGrant = {
+          connectionId: CONNECTION,
+          name: "Claude Code",
+          access: "work",
+          maxRuntimeMode: "auto-accept-edits",
+          projectIds: [APP],
+        };
+        const layer = Layer.mergeAll(
+          OrchestrationLayerLive.pipe(
+            Layer.provide(RepositoryIdentityResolverLive),
+            Layer.provide(SqlitePersistenceMemory),
+            Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "connect-wait-" })),
+            Layer.provideMerge(NodeServices.layer),
+          ),
+          Layer.succeed(OutsideAgentConnections, {
+            authenticate: () => Effect.succeed(null),
+            grant: () => Effect.succeed(grant),
+          }),
+          Layer.succeed(ThreadBootstrap, {
+            runTurnStart: () => Effect.die("unused"),
+            startChild: () => Effect.die("unused"),
+          } as never),
+          Layer.succeed(ProviderRegistry, { getProviders: Effect.succeed(PROVIDERS) } as never),
+          Layer.succeed(GitVcsDriver, {} as never),
+          Layer.succeed(OutsideAgentRequests, requests.store),
+          ServerSettingsService.layerTest(),
+        );
+        yield* Effect.gen(function* () {
+          const engine = yield* OrchestrationEngineService;
+          const handlers = yield* makeConnectToolHandlers(yield* makeConnectToolDeps);
+          const threadId = ThreadId.make("real-thread");
+          const modelSelection = {
+            instanceId: ProviderInstanceId.make("codex"),
+            model: "gpt-6-astra",
+          };
+          const sessionOf = (
+            status: "starting" | "running" | "ready",
+            activeTurnId: TurnId | null,
+            updatedAt: string,
+          ) => ({
+            threadId,
+            status,
+            providerName: "codex" as const,
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            runtimeMode: "auto-accept-edits" as const,
+            activeTurnId,
+            lastError: null,
+            updatedAt,
+          });
+          // Seed project, thread, and an earlier completed turn-1 with reply-1.
+          yield* engine.dispatch({
+            type: "project.create",
+            commandId: CommandId.make("cmd-proj"),
+            projectId: APP,
+            title: "app",
+            workspaceRoot: "/repos/app",
+            createdAt: "2026-12-01T10:00:00.000Z",
+          });
+          yield* engine.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("cmd-thread"),
+            threadId,
+            projectId: APP,
+            title: "Real thread",
+            modelSelection,
+            runtimeMode: "auto-accept-edits",
+            interactionMode: "default",
+            branch: "main",
+            worktreePath: null,
+            outsideOrigin: { connectionId: CONNECTION, name: "Claude Code" },
+            createdAt: "2026-12-01T10:00:01.000Z",
+          });
+          yield* engine.dispatch({
+            type: "thread.turn.start",
+            commandId: CommandId.make("cmd-turn-1"),
+            threadId,
+            message: {
+              messageId: MessageId.make("msg-1"),
+              role: "user",
+              text: "Dec 1 prompt",
+              attachments: [],
+            },
+            runtimeMode: "auto-accept-edits",
+            interactionMode: "default",
+            createdAt: "2026-12-01T10:00:02.000Z",
+          });
+          yield* engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make("cmd-turn-1-accept"),
+            threadId,
+            session: sessionOf("running", TurnId.make("turn-1"), "2026-12-01T10:00:03.000Z"),
+            turnStartedBy: { messageId: MessageId.make("msg-1"), turnId: TurnId.make("turn-1") },
+            createdAt: "2026-12-01T10:00:03.000Z",
+          });
+          yield* engine.dispatch({
+            type: "thread.message.assistant.delta",
+            commandId: CommandId.make("cmd-reply-1-delta"),
+            threadId,
+            messageId: MessageId.make("reply-1"),
+            delta: "Earlier Dec 1 reply",
+            turnId: TurnId.make("turn-1"),
+            createdAt: "2026-12-01T10:00:04.000Z",
+          });
+          yield* engine.dispatch({
+            type: "thread.message.assistant.complete",
+            commandId: CommandId.make("cmd-reply-1-done"),
+            threadId,
+            messageId: MessageId.make("reply-1"),
+            turnId: TurnId.make("turn-1"),
+            completesTurn: false,
+            createdAt: "2026-12-01T10:00:05.000Z",
+          });
+          yield* engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make("cmd-turn-1-ready"),
+            threadId,
+            session: sessionOf("ready", null, "2026-12-01T10:00:06.000Z"),
+            createdAt: "2026-12-01T10:00:06.000Z",
+          });
+          yield* engine.dispatch({
+            type: "thread.turn.complete",
+            commandId: CommandId.make("cmd-turn-1-complete"),
+            threadId,
+            turnId: TurnId.make("turn-1"),
+            state: "completed",
+            completedAt: "2026-12-01T10:00:06.000Z",
+            createdAt: "2026-12-01T10:00:06.000Z",
+          });
+
+          // Part A: Direct send -> wait while starting -> provider turn.started ->
+          // markProviderTurnAccepted -> assistant reply-2 -> turn-2 completed.
+          const sent = yield* handlers.thread_send(CALLER, {
+            threadId,
+            message: "Dec 3 prompt",
+            requestId: "req-direct",
+          });
+          expect(sent.outcome).toBe("sent");
+          const msg2 = MessageId.make(sent.messageId!);
+          const waitDirect = yield* handlers
+            .thread_wait(CALLER, { threadId, messageId: msg2, seconds: 5 })
+            .pipe(Effect.forkChild);
+          yield* Effect.sleep("30 millis");
+          // Ingestion emits turn.started as provider:true before reactor binds messageId.
+          yield* engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make("cmd-turn-2-provider"),
+            threadId,
+            session: sessionOf("running", TurnId.make("turn-2"), "2026-12-03T10:00:01.000Z"),
+            turnStartedBy: { provider: true },
+            createdAt: "2026-12-03T10:00:01.000Z",
+          });
+          yield* Effect.sleep("160 millis");
+          expect(waitDirect.pollUnsafe()).toBeUndefined();
+          // Reactor binds msg2 -> turn-2.
+          yield* engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make("cmd-turn-2-accept"),
+            threadId,
+            session: sessionOf("running", TurnId.make("turn-2"), "2026-12-03T10:00:02.000Z"),
+            turnStartedBy: { messageId: msg2, turnId: TurnId.make("turn-2") },
+            createdAt: "2026-12-03T10:00:02.000Z",
+          });
+          yield* Effect.sleep("160 millis");
+          expect(waitDirect.pollUnsafe()).toBeUndefined();
+
+          // Part B: Queue a third message while turn-2 is still running.
+          const queued = yield* handlers.thread_send(CALLER, {
+            threadId,
+            message: "Queued prompt",
+            requestId: "req-queued",
+          });
+          expect(queued.outcome).toBe("queued");
+          const msg3 = MessageId.make(queued.messageId!);
+          const waitQueued = yield* handlers
+            .thread_wait(CALLER, { threadId, messageId: msg3, seconds: 5 })
+            .pipe(Effect.forkChild);
+
+          // Finish turn-2 with reply-2.
+          yield* engine.dispatch({
+            type: "thread.message.assistant.delta",
+            commandId: CommandId.make("cmd-reply-2-delta"),
+            threadId,
+            messageId: MessageId.make("reply-2"),
+            delta: "Dec 3 reply",
+            turnId: TurnId.make("turn-2"),
+            createdAt: "2026-12-03T10:00:03.000Z",
+          });
+          yield* engine.dispatch({
+            type: "thread.message.assistant.complete",
+            commandId: CommandId.make("cmd-reply-2-done"),
+            threadId,
+            messageId: MessageId.make("reply-2"),
+            turnId: TurnId.make("turn-2"),
+            completesTurn: false,
+            createdAt: "2026-12-03T10:00:04.000Z",
+          });
+          yield* engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make("cmd-turn-2-ready"),
+            threadId,
+            session: sessionOf("ready", null, "2026-12-03T10:00:05.000Z"),
+            createdAt: "2026-12-03T10:00:05.000Z",
+          });
+          yield* engine.dispatch({
+            type: "thread.turn.complete",
+            commandId: CommandId.make("cmd-turn-2-complete"),
+            threadId,
+            turnId: TurnId.make("turn-2"),
+            state: "completed",
+            completedAt: "2026-12-03T10:00:05.000Z",
+            createdAt: "2026-12-03T10:00:05.000Z",
+          });
+
+          const directResult = yield* Fiber.join(waitDirect);
+          expect(directResult).toMatchObject({
+            outcome: "done",
+            thread: { status: "idle" },
+            reply: "Dec 3 reply",
+            replyMessageId: "reply-2",
+          });
+
+          // Dequeue msg3: transitions through session.status === "starting" while
+          // latestTurn still points at turn-2, then starts and finishes turn-3.
+          yield* engine.dispatch({
+            type: "thread.follow-up.send-queued",
+            commandId: CommandId.make("cmd-dequeue-3"),
+            threadId,
+            messageId: msg3,
+            outsideOrigin: {
+              connectionId: CONNECTION,
+              name: "Claude Code",
+              access: "work",
+              maxRuntimeMode: "auto-accept-edits",
+            },
+            createdAt: "2026-12-03T10:00:06.000Z",
+          });
+          yield* Effect.sleep("160 millis");
+          expect(waitQueued.pollUnsafe()).toBeUndefined();
+          yield* engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make("cmd-turn-3-accept"),
+            threadId,
+            session: sessionOf("running", TurnId.make("turn-3"), "2026-12-03T10:00:07.000Z"),
+            turnStartedBy: { messageId: msg3, turnId: TurnId.make("turn-3") },
+            createdAt: "2026-12-03T10:00:07.000Z",
+          });
+          yield* Effect.sleep("160 millis");
+          expect(waitQueued.pollUnsafe()).toBeUndefined();
+          yield* engine.dispatch({
+            type: "thread.message.assistant.delta",
+            commandId: CommandId.make("cmd-reply-3-delta"),
+            threadId,
+            messageId: MessageId.make("reply-3"),
+            delta: "Queued reply",
+            turnId: TurnId.make("turn-3"),
+            createdAt: "2026-12-03T10:00:08.000Z",
+          });
+          yield* engine.dispatch({
+            type: "thread.message.assistant.complete",
+            commandId: CommandId.make("cmd-reply-3-done"),
+            threadId,
+            messageId: MessageId.make("reply-3"),
+            turnId: TurnId.make("turn-3"),
+            completesTurn: false,
+            createdAt: "2026-12-03T10:00:09.000Z",
+          });
+          yield* engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make("cmd-turn-3-ready"),
+            threadId,
+            session: sessionOf("ready", null, "2026-12-03T10:00:10.000Z"),
+            createdAt: "2026-12-03T10:00:10.000Z",
+          });
+          yield* engine.dispatch({
+            type: "thread.turn.complete",
+            commandId: CommandId.make("cmd-turn-3-complete"),
+            threadId,
+            turnId: TurnId.make("turn-3"),
+            state: "completed",
+            completedAt: "2026-12-03T10:00:10.000Z",
+            createdAt: "2026-12-03T10:00:10.000Z",
+          });
+
+          const queuedResult = yield* Fiber.join(waitQueued);
+          expect(queuedResult).toMatchObject({
+            outcome: "done",
+            thread: { status: "idle" },
+            reply: "Queued reply",
+            replyMessageId: "reply-3",
+          });
+
+          // Part C: Provider check-back finishes while msg4 is still pending;
+          // wait must NOT settle on the check-back, and must wait for turn-4.
+          const sent4 = yield* handlers.thread_send(CALLER, {
+            threadId,
+            message: "Prompt 4 behind check-back",
+            requestId: "req-checkback-before",
+          });
+          expect(sent4.outcome).toBe("sent");
+          const msg4 = MessageId.make(sent4.messageId!);
+          const wait4 = yield* handlers
+            .thread_wait(CALLER, { threadId, messageId: msg4, seconds: 5 })
+            .pipe(Effect.forkChild);
+          yield* Effect.sleep("20 millis");
+          // Check-back starts and completes while msg4's pendingStart is intact.
+          yield* engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make("cmd-cb-1-start"),
+            threadId,
+            session: sessionOf("running", TurnId.make("turn-cb-1"), "2026-12-03T10:01:00.000Z"),
+            turnStartedBy: { provider: true },
+            createdAt: "2026-12-03T10:01:00.000Z",
+          });
+          yield* engine.dispatch({
+            type: "thread.message.assistant.delta",
+            commandId: CommandId.make("cmd-cb-1-delta"),
+            threadId,
+            messageId: MessageId.make("reply-cb-1"),
+            delta: "Check-back reply",
+            turnId: TurnId.make("turn-cb-1"),
+            createdAt: "2026-12-03T10:01:01.000Z",
+          });
+          yield* engine.dispatch({
+            type: "thread.message.assistant.complete",
+            commandId: CommandId.make("cmd-cb-1-done"),
+            threadId,
+            messageId: MessageId.make("reply-cb-1"),
+            turnId: TurnId.make("turn-cb-1"),
+            completesTurn: false,
+            createdAt: "2026-12-03T10:01:01.000Z",
+          });
+          yield* engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make("cmd-cb-1-ready"),
+            threadId,
+            session: sessionOf("ready", null, "2026-12-03T10:01:02.000Z"),
+            createdAt: "2026-12-03T10:01:02.000Z",
+          });
+          yield* engine.dispatch({
+            type: "thread.turn.complete",
+            commandId: CommandId.make("cmd-cb-1-complete"),
+            threadId,
+            turnId: TurnId.make("turn-cb-1"),
+            state: "completed",
+            completedAt: "2026-12-03T10:01:02.000Z",
+            createdAt: "2026-12-03T10:01:02.000Z",
+          });
+          yield* Effect.sleep("180 millis");
+          // Must STILL be waiting: check-back ended, not msg4!
+          expect(wait4.pollUnsafe()).toBeUndefined();
+
+          // Now msg4 runs and finishes BEFORE markProviderTurnAccepted runs, AND a
+          // second check-back starts right after before keepCurrentSession binds msg4 -> turn-4.
+          yield* engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make("cmd-turn-4-provider"),
+            threadId,
+            session: sessionOf("running", TurnId.make("turn-4"), "2026-12-03T10:01:03.000Z"),
+            turnStartedBy: { provider: true },
+            createdAt: "2026-12-03T10:01:03.000Z",
+          });
+          yield* engine.dispatch({
+            type: "thread.message.assistant.delta",
+            commandId: CommandId.make("cmd-reply-4-delta"),
+            threadId,
+            messageId: MessageId.make("reply-4"),
+            delta: "Prompt 4 reply",
+            turnId: TurnId.make("turn-4"),
+            createdAt: "2026-12-03T10:01:04.000Z",
+          });
+          yield* engine.dispatch({
+            type: "thread.message.assistant.complete",
+            commandId: CommandId.make("cmd-reply-4-done"),
+            threadId,
+            messageId: MessageId.make("reply-4"),
+            turnId: TurnId.make("turn-4"),
+            completesTurn: false,
+            createdAt: "2026-12-03T10:01:04.000Z",
+          });
+          yield* engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make("cmd-turn-4-ready"),
+            threadId,
+            session: sessionOf("ready", null, "2026-12-03T10:01:05.000Z"),
+            createdAt: "2026-12-03T10:01:05.000Z",
+          });
+          yield* engine.dispatch({
+            type: "thread.turn.complete",
+            commandId: CommandId.make("cmd-turn-4-complete"),
+            threadId,
+            turnId: TurnId.make("turn-4"),
+            state: "completed",
+            completedAt: "2026-12-03T10:01:05.000Z",
+            createdAt: "2026-12-03T10:01:05.000Z",
+          });
+          // Second check-back starts before reactor's late markProviderTurnAccepted lands.
+          yield* engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make("cmd-cb-2-start"),
+            threadId,
+            session: sessionOf("running", TurnId.make("turn-cb-2"), "2026-12-03T10:01:06.000Z"),
+            turnStartedBy: { provider: true },
+            createdAt: "2026-12-03T10:01:06.000Z",
+          });
+          // Late acknowledgement binds msg4 -> turn-4 without touching turn-cb-2's live session.
+          yield* engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make("cmd-turn-4-bind"),
+            threadId,
+            session: sessionOf("running", TurnId.make("turn-cb-2"), "2026-12-03T10:01:07.000Z"),
+            keepCurrentSession: true,
+            turnStartedBy: { messageId: msg4, turnId: TurnId.make("turn-4") },
+            createdAt: "2026-12-03T10:01:07.000Z",
+          });
+          const result4 = yield* Fiber.join(wait4);
+          expect(result4).toMatchObject({
+            outcome: "done",
+            reply: "Prompt 4 reply",
+            replyMessageId: "reply-4",
+          });
+
+          // Part D: Restart cut-off replay of an accepted direct thread_send
+          // recovers its original messageId from the event store so a follow-up
+          // thread_wait targets the original turn instead of a later one.
+          const directKey = `${CONNECTION}\u0000req-direct`;
+          const directRow = requests.rows.get(directKey)!;
+          requests.rows.set(directKey, {
+            ...directRow,
+            state: "failed",
+            resultJson: null,
+          });
+          const replayed = yield* handlers.thread_send(CALLER, {
+            threadId,
+            message: "Dec 3 prompt",
+            requestId: "req-direct",
+          });
+          expect(replayed).toMatchObject({
+            outcome: "sent",
+            threadId,
+            messageId: msg2,
+          });
+          const waitedReplay = yield* handlers.thread_wait(CALLER, {
+            threadId,
+            messageId: replayed.messageId,
+            seconds: 5,
+          });
+          expect(waitedReplay).toMatchObject({
+            outcome: "done",
+            reply: "Dec 3 reply",
+            replyMessageId: "reply-2",
+          });
+
+          // Part E: Answering a blocking question waits until `user-input.resolved`
+          // lands so an immediate `thread_wait` sees `working` instead of
+          // `needs the user` for the question that was just answered.
+          yield* engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make("cmd-turn-5-running"),
+            threadId,
+            session: sessionOf("running", TurnId.make("turn-5"), "2026-12-03T10:02:00.000Z"),
+            createdAt: "2026-12-03T10:02:00.000Z",
+          });
+          yield* engine.dispatch({
+            type: "thread.activity.append",
+            commandId: CommandId.make("cmd-q5-ask"),
+            threadId,
+            activity: {
+              id: EventId.make("act-q5-ask"),
+              tone: "info",
+              kind: "user-input.requested",
+              summary: "Question",
+              payload: {
+                requestId: "req-q5",
+                isBlocking: true,
+                questions: [
+                  {
+                    id: "choice",
+                    header: "Choice",
+                    question: "Proceed?",
+                    options: [{ label: "Yes", description: "Continue" }],
+                  },
+                ],
+              },
+              turnId: TurnId.make("turn-5"),
+              createdAt: "2026-12-03T10:02:01.000Z",
+            },
+            createdAt: "2026-12-03T10:02:01.000Z",
+          });
+          const answering5 = yield* handlers
+            .thread_answer(CALLER, {
+              threadId,
+              waitingId: "req-q5",
+              answers: ["Yes"],
+              requestId: "req-ans-5",
+            })
+            .pipe(Effect.forkChild);
+          yield* Effect.sleep("25 millis");
+          // Reactor hasn't resolved req-q5 yet: thread_answer must still wait.
+          expect(answering5.pollUnsafe()).toBeUndefined();
+          yield* engine.dispatch({
+            type: "thread.activity.append",
+            commandId: CommandId.make("cmd-q5-resolved"),
+            threadId,
+            activity: {
+              id: EventId.make("act-q5-resolved"),
+              tone: "info",
+              kind: "user-input.resolved",
+              summary: "User input submitted",
+              payload: { requestId: "req-q5", answers: { choice: "Yes" } },
+              turnId: TurnId.make("turn-5"),
+              createdAt: "2026-12-03T10:02:02.000Z",
+            },
+            createdAt: "2026-12-03T10:02:02.000Z",
+          });
+          const answer5 = yield* Fiber.join(answering5);
+          expect(answer5).toMatchObject({ outcome: "answered", threadId });
+          expect(answer5.messageId).toBeUndefined();
+
+          // Immediate thread_wait must NOT see `needs the user` for req-q5.
+          const wait5 = yield* handlers
+            .thread_wait(CALLER, { threadId, seconds: 5 })
+            .pipe(Effect.forkChild);
+          yield* Effect.sleep("160 millis");
+          expect(wait5.pollUnsafe()).toBeUndefined();
+          yield* engine.dispatch({
+            type: "thread.message.assistant.delta",
+            commandId: CommandId.make("cmd-reply-5-delta"),
+            threadId,
+            messageId: MessageId.make("reply-5"),
+            delta: "Finished after answer",
+            turnId: TurnId.make("turn-5"),
+            createdAt: "2026-12-03T10:02:03.000Z",
+          });
+          yield* engine.dispatch({
+            type: "thread.message.assistant.complete",
+            commandId: CommandId.make("cmd-reply-5-done"),
+            threadId,
+            messageId: MessageId.make("reply-5"),
+            turnId: TurnId.make("turn-5"),
+            completesTurn: false,
+            createdAt: "2026-12-03T10:02:04.000Z",
+          });
+          yield* engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make("cmd-turn-5-ready"),
+            threadId,
+            session: sessionOf("ready", null, "2026-12-03T10:02:05.000Z"),
+            createdAt: "2026-12-03T10:02:05.000Z",
+          });
+          yield* engine.dispatch({
+            type: "thread.turn.complete",
+            commandId: CommandId.make("cmd-turn-5-complete"),
+            threadId,
+            turnId: TurnId.make("turn-5"),
+            state: "completed",
+            completedAt: "2026-12-03T10:02:05.000Z",
+            createdAt: "2026-12-03T10:02:05.000Z",
+          });
+          const waited5 = yield* Fiber.join(wait5);
+          expect(waited5).toMatchObject({
+            outcome: "done",
+            thread: { status: "idle" },
+            reply: "Finished after answer",
+            replyMessageId: "reply-5",
+          });
+
+          // Part F: Message-mode question while idle starts a new turn before
+          // `user-input.resolved`; `thread_answer` returns its `messageId` so
+          // `thread_wait` follows that exact new turn to completion.
+          yield* engine.dispatch({
+            type: "thread.activity.append",
+            commandId: CommandId.make("cmd-q6-ask"),
+            threadId,
+            activity: {
+              id: EventId.make("act-q6-ask"),
+              tone: "info",
+              kind: "user-input.requested",
+              summary: "Question",
+              payload: {
+                requestId: "req-q6",
+                responseMode: "message",
+                questions: [
+                  {
+                    id: "target",
+                    header: "Target",
+                    question: "Which target?",
+                    options: [{ label: "Prod", description: "Production" }],
+                  },
+                ],
+              },
+              turnId: TurnId.make("turn-5"),
+              createdAt: "2026-12-03T10:03:00.000Z",
+            },
+            createdAt: "2026-12-03T10:03:00.000Z",
+          });
+          const answering6 = yield* handlers
+            .thread_answer(CALLER, {
+              threadId,
+              waitingId: "req-q6",
+              answers: ["Prod"],
+              requestId: "req-ans-6",
+            })
+            .pipe(Effect.forkChild);
+          yield* Effect.sleep("25 millis");
+          expect(answering6.pollUnsafe()).toBeUndefined();
+          const answerMsg6 = MessageId.make("question-answer:req-q6");
+          yield* engine.dispatch({
+            type: "thread.turn.start",
+            commandId: CommandId.make("question-answer-start:req-q6"),
+            threadId,
+            message: {
+              messageId: answerMsg6,
+              role: "user",
+              text: "Which target?\nProd",
+              attachments: [],
+            },
+            runtimeMode: "auto-accept-edits",
+            interactionMode: "default",
+            fromOutside: {
+              connectionId: CONNECTION,
+              name: "Claude Code",
+              access: "work",
+              maxRuntimeMode: "auto-accept-edits",
+            },
+            answering: ApprovalRequestId.make("req-q6"),
+            createdAt: "2026-12-03T10:03:01.000Z",
+          });
+          yield* engine.dispatch({
+            type: "thread.activity.append",
+            commandId: CommandId.make("question-answer-resolved:req-q6"),
+            threadId,
+            activity: {
+              id: EventId.make("question-answer-resolved:req-q6"),
+              tone: "info",
+              kind: "user-input.resolved",
+              summary: "User input submitted",
+              payload: { requestId: "req-q6", answers: { target: "Prod" } },
+              turnId: TurnId.make("turn-5"),
+              createdAt: "2026-12-03T10:03:01.000Z",
+            },
+            createdAt: "2026-12-03T10:03:01.000Z",
+          });
+          const answer6 = yield* Fiber.join(answering6);
+          expect(answer6).toMatchObject({
+            outcome: "answered",
+            threadId,
+            messageId: answerMsg6,
+          });
+          const wait6 = yield* handlers
+            .thread_wait(CALLER, { threadId, messageId: answer6.messageId, seconds: 5 })
+            .pipe(Effect.forkChild);
+          yield* Effect.sleep("160 millis");
+          expect(wait6.pollUnsafe()).toBeUndefined();
+          yield* engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make("cmd-turn-6-accept"),
+            threadId,
+            session: sessionOf("running", TurnId.make("turn-6"), "2026-12-03T10:03:02.000Z"),
+            turnStartedBy: { messageId: answerMsg6, turnId: TurnId.make("turn-6") },
+            createdAt: "2026-12-03T10:03:02.000Z",
+          });
+          yield* engine.dispatch({
+            type: "thread.message.assistant.delta",
+            commandId: CommandId.make("cmd-reply-6-delta"),
+            threadId,
+            messageId: MessageId.make("reply-6"),
+            delta: "Deployed to Prod",
+            turnId: TurnId.make("turn-6"),
+            createdAt: "2026-12-03T10:03:03.000Z",
+          });
+          yield* engine.dispatch({
+            type: "thread.message.assistant.complete",
+            commandId: CommandId.make("cmd-reply-6-done"),
+            threadId,
+            messageId: MessageId.make("reply-6"),
+            turnId: TurnId.make("turn-6"),
+            completesTurn: false,
+            createdAt: "2026-12-03T10:03:04.000Z",
+          });
+          yield* engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make("cmd-turn-6-ready"),
+            threadId,
+            session: sessionOf("ready", null, "2026-12-03T10:03:05.000Z"),
+            createdAt: "2026-12-03T10:03:05.000Z",
+          });
+          yield* engine.dispatch({
+            type: "thread.turn.complete",
+            commandId: CommandId.make("cmd-turn-6-complete"),
+            threadId,
+            turnId: TurnId.make("turn-6"),
+            state: "completed",
+            completedAt: "2026-12-03T10:03:05.000Z",
+            createdAt: "2026-12-03T10:03:05.000Z",
+          });
+          const waited6 = yield* Fiber.join(wait6);
+          expect(waited6).toMatchObject({
+            outcome: "done",
+            thread: { status: "idle" },
+            reply: "Deployed to Prod",
+            replyMessageId: "reply-6",
+          });
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "surfaces reactor delivery failures, host-closed questions, and timeouts from thread_answer",
+    () =>
+      Effect.gen(function* () {
+        const questionThread = makeThread({
+          id: USER_THREAD,
+          activities: [
+            {
+              id: EventId.make("q-open"),
+              tone: "info",
+              kind: "user-input.requested",
+              summary: "Pick one",
+              payload: {
+                requestId: "req-live",
+                questions: [
+                  {
+                    id: "q1",
+                    header: "Choice",
+                    question: "Which?",
+                    options: [{ label: "A", description: "First" }],
+                  },
+                ],
+              },
+              turnId: null,
+              createdAt: AT,
+            },
+          ],
+        });
+        const world = yield* makeWorld({
+          grant: { access: "work" },
+          threads: [questionThread],
+          autoResolveAnswers: false,
+        });
+
+        const waitForDispatch = (count: number) =>
+          Effect.gen(function* () {
+            for (let attempt = 0; attempt < 100; attempt += 1) {
+              if (world.dispatched.length >= count) return world.dispatched[count - 1]!;
+              yield* Effect.yieldNow;
+            }
+            return yield* Effect.die(new Error(`Expected ${count} dispatched commands`));
+          });
+
+        // 1. Reactor ceiling/access refusal (`Answer from ... not sent`) -> not_allowed.
+        const refusedFiber = yield* world.handlers
+          .thread_answer(CALLER, {
+            threadId: USER_THREAD,
+            waitingId: "req-live",
+            answers: ["A"],
+            requestId: "ans-refused",
+          })
+          .pipe(Effect.forkChild);
+        const refusedCmd = (yield* waitForDispatch(1)).commandId;
+        yield* world.publishEvent({
+          aggregateKind: "thread",
+          aggregateId: USER_THREAD,
+          sequence: 10,
+          type: "thread.activity-appended",
+          payload: {
+            threadId: USER_THREAD,
+            activity: {
+              id: EventId.make("act-refused"),
+              tone: "error",
+              kind: "provider.user-input.respond.failed",
+              summary: "Answer from Claude Code not sent",
+              payload: {
+                requestId: "req-live",
+                commandId: refusedCmd,
+                detail: "Claude Code was removed in Threadlines.",
+              },
+              turnId: null,
+              createdAt: AT,
+            },
+          },
+        } as unknown as OrchestrationEvent);
+        expect(yield* Fiber.join(refusedFiber)).toMatchObject({
+          outcome: "not_allowed",
+          detail: "Claude Code was removed in Threadlines.",
+          threadId: USER_THREAD,
+        });
+
+        // 2. Stale provider request -> not_open.
+        const staleFiber = yield* world.handlers
+          .thread_answer(CALLER, {
+            threadId: USER_THREAD,
+            waitingId: "req-live",
+            answers: ["A"],
+            requestId: "ans-stale",
+          })
+          .pipe(Effect.forkChild);
+        const staleCmd = (yield* waitForDispatch(2)).commandId;
+        yield* world.publishEvent({
+          aggregateKind: "thread",
+          aggregateId: USER_THREAD,
+          sequence: 11,
+          type: "thread.activity-appended",
+          payload: {
+            threadId: USER_THREAD,
+            activity: {
+              id: EventId.make("act-stale"),
+              tone: "error",
+              kind: "provider.user-input.respond.failed",
+              summary: "Provider user input response failed",
+              payload: {
+                requestId: "req-live",
+                commandId: staleCmd,
+                detail: "Unknown pending user-input request: req-live",
+              },
+              turnId: null,
+              createdAt: AT,
+            },
+          },
+        } as unknown as OrchestrationEvent);
+        expect(yield* Fiber.join(staleFiber)).toMatchObject({
+          outcome: "not_open",
+          threadId: USER_THREAD,
+        });
+
+        // 3. Question closed by session stop before delivery -> not_open.
+        const closedFiber = yield* world.handlers
+          .thread_answer(CALLER, {
+            threadId: USER_THREAD,
+            waitingId: "req-live",
+            answers: ["A"],
+            requestId: "ans-closed",
+          })
+          .pipe(Effect.forkChild);
+        yield* waitForDispatch(3);
+        yield* world.publishEvent({
+          aggregateKind: "thread",
+          aggregateId: USER_THREAD,
+          sequence: 12,
+          type: "thread.activity-appended",
+          payload: {
+            threadId: USER_THREAD,
+            activity: {
+              id: EventId.make("act-expired"),
+              tone: "info",
+              kind: "user-input.resolved",
+              summary: "Expired",
+              payload: { requestId: "req-live", reason: "session-stopped" },
+              turnId: null,
+              createdAt: AT,
+            },
+          },
+        } as unknown as OrchestrationEvent);
+        expect(yield* Fiber.join(closedFiber)).toMatchObject({
+          outcome: "not_open",
+          threadId: USER_THREAD,
+        });
+
+        // 3b. Codex turn-completed expiry -> not_open.
+        const codexExpiredFiber = yield* world.handlers
+          .thread_answer(CALLER, {
+            threadId: USER_THREAD,
+            waitingId: "req-live",
+            answers: ["A"],
+            requestId: "ans-codex-expired",
+          })
+          .pipe(Effect.forkChild);
+        yield* waitForDispatch(4);
+        yield* world.publishEvent({
+          aggregateKind: "thread",
+          aggregateId: USER_THREAD,
+          sequence: 13,
+          type: "thread.activity-appended",
+          payload: {
+            threadId: USER_THREAD,
+            activity: {
+              id: EventId.make("act-codex-expired"),
+              tone: "info",
+              kind: "user-input.resolved",
+              summary: "Question closed",
+              payload: { requestId: "req-live", answers: {}, reason: "turn-completed" },
+              turnId: null,
+              createdAt: AT,
+            },
+          },
+        } as unknown as OrchestrationEvent);
+        expect(yield* Fiber.join(codexExpiredFiber)).toMatchObject({
+          outcome: "not_open",
+          threadId: USER_THREAD,
+        });
+
+        // 4. Timeout while the question is still open reports `failed` without
+        // caching `answered` (so `--wait` does not run and retry checks state).
+        const slowFiber = yield* world.handlers
+          .thread_answer(CALLER, {
+            threadId: USER_THREAD,
+            waitingId: "req-live",
+            answers: ["A"],
+            requestId: "ans-slow",
+          })
+          .pipe(Effect.forkChild);
+        yield* waitForDispatch(5);
+        yield* TestClock.adjust("10 seconds");
+        expect(yield* Fiber.join(slowFiber)).toMatchObject({
+          outcome: "failed",
+          detail: expect.stringContaining("Timed out"),
+          threadId: USER_THREAD,
+        });
+        expect(world.requests.rows.get(`${CONNECTION}\u0000ans-slow`)?.resultJson).toBeNull();
+      }),
+  );
+
+  it.effect(
+    "replays a thread_answer cut off by a restart as answered or failed, never started",
+    () =>
+      Effect.gen(function* () {
+        const acceptedCommand = CommandId.make("server:outside-answer:accepted");
+        const unsettledCommand = CommandId.make("server:outside-answer:unsettled");
+        const lostCommand = CommandId.make("server:outside-answer:lost");
+        const thread = makeThread({
+          id: USER_THREAD,
+          messages: [
+            {
+              id: MessageId.make("question-answer:req-q-1"),
+              role: "user",
+              text: "Which?\nA",
+              turnId: null,
+              streaming: false,
+              createdAt: AT,
+              updatedAt: AT,
+            },
+          ],
+          activities: [
+            {
+              id: EventId.make("q-1"),
+              tone: "info",
+              kind: "user-input.requested",
+              summary: "Pick one",
+              payload: {
+                requestId: "req-q-1",
+                questions: [
+                  {
+                    id: "q1",
+                    header: "Choice",
+                    question: "Which?",
+                    options: [{ label: "A", description: "First" }],
+                  },
+                ],
+              },
+              turnId: null,
+              createdAt: AT,
+            },
+            {
+              id: EventId.make("q-2"),
+              tone: "info",
+              kind: "user-input.requested",
+              summary: "Still open after restart",
+              payload: {
+                requestId: "req-q-2",
+                responseMode: "message",
+                questions: [
+                  {
+                    id: "q2",
+                    header: "Choice 2",
+                    question: "Which 2?",
+                    options: [{ label: "B", description: "Second" }],
+                  },
+                ],
+              },
+              turnId: null,
+              createdAt: AT,
+            },
+          ],
+        });
+        const world = yield* makeWorld({
+          grant: { access: "work" },
+          threads: [thread],
+          acceptedCommands: new Set([acceptedCommand, unsettledCommand]),
+          threadEvents: new Map([
+            [
+              USER_THREAD,
+              [
+                {
+                  sequence: 1,
+                  commandId: acceptedCommand,
+                  type: "thread.user-input-response-requested",
+                  payload: { threadId: USER_THREAD, requestId: ApprovalRequestId.make("req-q-1") },
+                } as unknown as OrchestrationEvent,
+                {
+                  sequence: 1,
+                  commandId: unsettledCommand,
+                  type: "thread.user-input-response-requested",
+                  payload: { threadId: USER_THREAD, requestId: ApprovalRequestId.make("req-q-2") },
+                } as unknown as OrchestrationEvent,
+              ],
+            ],
+          ]),
+        });
+        const first = yield* world.handlers.thread_answer(CALLER, {
+          threadId: USER_THREAD,
+          waitingId: "req-q-1",
+          answers: ["A"],
+          requestId: "ans-accepted",
+        });
+        expect(first.outcome).toBe("answered");
+        // Mark req-q-1 resolved on the thread while leaving req-q-2 open.
+        world.threads.set(USER_THREAD, {
+          ...thread,
+          activities: [
+            ...thread.activities,
+            {
+              id: EventId.make("q-1-resolved"),
+              tone: "info",
+              kind: "user-input.resolved",
+              summary: "User input submitted",
+              payload: { requestId: "req-q-1", answers: { q1: "A" } },
+              turnId: null,
+              createdAt: AT,
+            },
+          ],
+        });
+        // Simulate a restart cutting off an accepted+resolved answer, an
+        // accepted-but-undelivered answer (question still open), and a lost answer.
+        const acceptedKey = `${CONNECTION}\u0000ans-accepted`;
+        const existing = world.requests.rows.get(acceptedKey)!;
+        world.requests.rows.set(acceptedKey, {
+          ...existing,
+          commandId: acceptedCommand,
+          state: "failed",
+          resultJson: null,
+        });
+        world.requests.rows.set(`${CONNECTION}\u0000ans-unsettled`, {
+          ...existing,
+          requestId: "ans-unsettled",
+          commandId: unsettledCommand,
+          state: "failed",
+          resultJson: null,
+        });
+        world.requests.rows.set(`${CONNECTION}\u0000ans-lost`, {
+          ...existing,
+          requestId: "ans-lost",
+          commandId: lostCommand,
+          state: "failed",
+          resultJson: null,
+        });
+
+        const replayedAccepted = yield* world.handlers.thread_answer(CALLER, {
+          threadId: USER_THREAD,
+          waitingId: "req-q-1",
+          answers: ["A"],
+          requestId: "ans-accepted",
+        });
+        expect(replayedAccepted).toMatchObject({
+          outcome: "answered",
+          threadId: USER_THREAD,
+          messageId: "question-answer:req-q-1",
+        });
+
+        // A replay whose command committed before restart but whose question is
+        // still open must NOT report `answered`.
+        const replayedUnsettled = yield* world.handlers.thread_answer(CALLER, {
+          threadId: USER_THREAD,
+          waitingId: "req-q-1",
+          answers: ["A"],
+          requestId: "ans-unsettled",
+        });
+        expect(replayedUnsettled).toMatchObject({
+          outcome: "failed",
+          threadId: USER_THREAD,
+        });
+
+        const replayedLost = yield* world.handlers.thread_answer(CALLER, {
+          threadId: USER_THREAD,
+          waitingId: "req-q-1",
+          answers: ["A"],
+          requestId: "ans-lost",
+        });
+        expect(replayedLost).toMatchObject({ outcome: "failed", threadId: USER_THREAD });
+        expect(replayedLost.detail).toContain("answer");
+        expect(replayedLost.detail).not.toContain("set up");
+      }),
   );
 });
 

@@ -12,6 +12,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { mcpSessionRegistry } from "../mcp/McpSessionRegistry.ts";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
+import { ProjectionTurnRepository } from "../persistence/Services/ProjectionTurns.ts";
 import { ThreadBootstrap } from "../orchestration/Services/ThreadBootstrap.ts";
 import { ProviderRegistry } from "../provider/Services/ProviderRegistry.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
@@ -56,12 +57,16 @@ const stubs = Layer.mergeAll(
   Layer.succeed(OrchestrationEngineService, {
     dispatch: unused,
     getCommandReceipt: unused,
+    readThreadEvents: () => Effect.succeed([]),
     subscribeDomainEvents: Effect.succeed(Stream.empty),
   } as never),
   Layer.succeed(ProjectionSnapshotQuery, {
     getProjectCatalog: () => Effect.succeed({ snapshotSequence: 0, projects: [], updatedAt: "" }),
     listThreadShells: () => Effect.succeed([]),
     getThreadShellById: () => Effect.succeed(Option.none()),
+  } as never),
+  Layer.succeed(ProjectionTurnRepository, {
+    listByThreadId: () => Effect.succeed([]),
   } as never),
   Layer.succeed(ThreadBootstrap, { runTurnStart: unused, startChild: unused } as never),
   Layer.succeed(ProviderRegistry, { getProviders: Effect.succeed([]) } as never),

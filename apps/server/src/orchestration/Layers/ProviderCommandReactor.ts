@@ -1143,12 +1143,14 @@ const make = Effect.gen(function* () {
     readonly createdAt: string;
     /** For an update that marks a turn running: the message it was asked with. */
     readonly turnStartedBy?: TurnStartedBy;
+    readonly keepCurrentSession?: true;
   }) =>
     orchestrationEngine.dispatch({
       type: "thread.session.set",
       commandId: serverCommandId("provider-session-set"),
       threadId: input.threadId,
       ...(input.turnStartedBy !== undefined ? { turnStartedBy: input.turnStartedBy } : {}),
+      ...(input.keepCurrentSession === true ? { keepCurrentSession: true as const } : {}),
       // The stored error reaches the thread and phone alerts: no saved key in it.
       session:
         input.session.lastError === null || input.session.lastError === undefined
@@ -1338,29 +1340,36 @@ const make = Effect.gen(function* () {
     // ("Restart and turn binding", rule B).
     const turnStartedBy = { messageId: input.messageId, turnId: input.turnId };
 
-    // The turn already ended, or the session moved on: nothing is marked
-    // running, and the turn stays as it was recorded (a known limit: a turn
-    // that ends before its send is acknowledged keeps the provider's).
-    if (
+    // The turn already ended, or the session moved on: leave the live session
+    // untouched (`keepCurrentSession`), while still binding `turnStartedBy` so
+    // `projection_turns` links `messageId -> turnId` and clears the pending row.
+    const existingTurn = yield* projectionTurnRepository
+      .getByTurnId({ threadId: input.threadId, turnId: input.turnId })
+      .pipe(Effect.orElseSucceed(() => Option.none()));
+    const alreadyMovedOn =
+      (Option.isSome(existingTurn) && existingTurn.value.state !== "running") ||
       session.status === "stopped" ||
       session.status === "error" ||
       session.status === "interrupted" ||
+      (session.status === "ready" &&
+        session.activeTurnId === null &&
+        thread.latestTurn?.turnId === input.turnId) ||
       (session.activeTurnId !== null && session.activeTurnId !== input.turnId) ||
-      (thread.latestTurn?.turnId === input.turnId && thread.latestTurn.state !== "running")
-    ) {
-      return;
-    }
+      (thread.latestTurn?.turnId === input.turnId && thread.latestTurn.state !== "running");
 
     const updatedAt = yield* nowIso;
     yield* setThreadSession({
       threadId: input.threadId,
-      session: {
-        ...withoutLaunchMark(session),
-        status: "running",
-        activeTurnId: input.turnId,
-        lastError: null,
-        updatedAt,
-      },
+      session: alreadyMovedOn
+        ? session
+        : {
+            ...withoutLaunchMark(session),
+            status: "running",
+            activeTurnId: input.turnId,
+            lastError: null,
+            updatedAt,
+          },
+      ...(alreadyMovedOn ? { keepCurrentSession: true as const } : {}),
       createdAt: updatedAt,
       turnStartedBy,
     });
@@ -5015,14 +5024,18 @@ const make = Effect.gen(function* () {
           // stays sent, and the next one carries the history.
           Effect.tap((turn) => (turn.historyOwed === true ? historyOwedAfterSend : Effect.void)),
           Effect.tap((turn) =>
-            Effect.sync(() => providerTakenTurns.set(event.payload.threadId, turn.turnId)),
+            turn.undelivered === true && message.fromOutside !== undefined
+              ? Effect.void
+              : Effect.sync(() => providerTakenTurns.set(event.payload.threadId, turn.turnId)),
           ),
           Effect.flatMap((turn) =>
-            markProviderTurnAccepted({
-              threadId: event.payload.threadId,
-              turnId: turn.turnId,
-              messageId: event.payload.messageId,
-            }),
+            turn.undelivered === true && message.fromOutside !== undefined
+              ? markNotRun("failed")
+              : markProviderTurnAccepted({
+                  threadId: event.payload.threadId,
+                  turnId: turn.turnId,
+                  messageId: event.payload.messageId,
+                }),
           ),
           Effect.tap(() =>
             roomContext !== undefined && !contextDeferred
@@ -9151,6 +9164,9 @@ const make = Effect.gen(function* () {
         }
         const session = thread.session;
         if (!session) {
+          yield* projectionTurnRepository
+            .deletePendingTurnStartByThreadId({ threadId: thread.id })
+            .pipe(Effect.ignoreCause({ log: true }));
           continue;
         }
         // Background tasks lived in the previous process's runtimes, so none
@@ -9182,6 +9198,12 @@ const make = Effect.gen(function* () {
               createdAt: yield* nowIso,
             });
           }
+          // No in-flight sendTurn survives a restart: drop any orphaned pending
+          // start row left behind by a fast turn or an earlier server build so
+          // message-following waits and session warmers do not hang on it.
+          yield* projectionTurnRepository
+            .deletePendingTurnStartByThreadId({ threadId: thread.id })
+            .pipe(Effect.ignoreCause({ log: true }));
           continue;
         }
         const createdAt = yield* nowIso;
@@ -9287,12 +9309,15 @@ const make = Effect.gen(function* () {
               );
         // Not named yet when the process stopped (the send's acknowledgement
         // never came): the start still pending is the message it was for.
+        // Read unconditionally so an orphaned pending start cut off before it
+        // got a turn id is also cleared once recovery finishes.
+        const priorPendingStart = yield* projectionTurnRepository
+          .getPendingTurnStartByThreadId({ threadId })
+          .pipe(Effect.orElseSucceed(() => Option.none()));
         const pendingStart =
           turnRow === undefined || turnRow.pendingMessageId !== null
             ? Option.none()
-            : yield* projectionTurnRepository
-                .getPendingTurnStartByThreadId({ threadId })
-                .pipe(Effect.orElseSucceed(() => Option.none()));
+            : priorPendingStart;
         const turnMessageId =
           turnRow?.pendingMessageId ??
           (Option.isSome(pendingStart) ? pendingStart.value.messageId : null);
@@ -9321,6 +9346,19 @@ const make = Effect.gen(function* () {
               ),
             ),
           );
+        if (Option.isSome(priorPendingStart)) {
+          const remaining = yield* projectionTurnRepository
+            .getPendingTurnStartByThreadId({ threadId })
+            .pipe(Effect.orElseSucceed(() => Option.none()));
+          if (
+            Option.isSome(remaining) &&
+            remaining.value.messageId === priorPendingStart.value.messageId
+          ) {
+            yield* projectionTurnRepository
+              .deletePendingTurnStartByThreadId({ threadId })
+              .pipe(Effect.ignoreCause({ log: true }));
+          }
+        }
       }
     });
 

@@ -74,6 +74,8 @@ import {
 } from "../../provider/Errors.ts";
 import { OrchestrationEventStoreLive } from "../../persistence/Layers/OrchestrationEventStore.ts";
 import { OrchestrationCommandReceiptRepositoryLive } from "../../persistence/Layers/OrchestrationCommandReceipts.ts";
+import { ProjectionTurnRepositoryLive } from "../../persistence/Layers/ProjectionTurns.ts";
+import { ProjectionTurnRepository } from "../../persistence/Services/ProjectionTurns.ts";
 import { SqlitePersistenceMemory } from "../../persistence/Layers/Sqlite.ts";
 import {
   ProviderService,
@@ -782,6 +784,7 @@ describe("ProviderCommandReactor", () => {
         Layer.succeed(SecretScrubber, input?.secretScrubber ?? makeSecretScrubber()),
       ),
       Layer.provideMerge(ServerConfig.layerTest(process.cwd(), baseDir)),
+      Layer.provideMerge(ProjectionTurnRepositoryLive),
       Layer.provideMerge(SqlitePersistenceMemory),
       Layer.provideMerge(NodeServices.layer),
     );
@@ -812,6 +815,9 @@ describe("ProviderCommandReactor", () => {
         })
         .pipe(Effect.orDie, Effect.asVoid);
     const snapshotQuery = await runtime.runPromise(Effect.service(ProjectionSnapshotQuery));
+    const turnRepository = await managedRuntime.runPromise(
+      Effect.service(ProjectionTurnRepository),
+    );
     const reactor = await runtime.runPromise(Effect.service(ProviderCommandReactor));
     scope = await Effect.runPromise(Scope.make("sequential"));
     if (input?.beforeStart) {
@@ -855,6 +861,8 @@ describe("ProviderCommandReactor", () => {
       updateServerSettings: (patch: ServerSettingsPatch) =>
         Effect.runPromise(serverSettings.updateSettings(patch)),
       readModel: () => Effect.runPromise(snapshotQuery.getSnapshot()),
+      listTurns: (threadId: ThreadId) =>
+        Effect.runPromise(turnRepository.listByThreadId({ threadId })),
       warmUp: (warmUpInput: OrchestrationWarmUpTurnInput) =>
         Effect.runPromise(reactor.warmUp(warmUpInput)),
       warmUpStandby: (warmUpInput: OrchestrationWarmUpTurnInput) =>
@@ -7164,6 +7172,396 @@ describe("ProviderCommandReactor", () => {
         ?.messages.find((entry) => entry.id === asMessageId("outside-cut"));
     await waitFor(async () => (await message())?.notSent === true);
     expect(harness.sendTurn).not.toHaveBeenCalled();
+  });
+
+  it("marks an undelivered outside send as notSent instead of binding it to a turn", async () => {
+    const now = "2026-01-01T00:00:00.000Z";
+    const threadId = ThreadId.make("thread-1");
+    const messageId = asMessageId("outside-undelivered");
+    const harness = await createHarness();
+    harness.sendTurn.mockImplementationOnce(() =>
+      Effect.succeed({
+        threadId,
+        turnId: asTurnId("turn-undelivered"),
+        undelivered: true as const,
+      }),
+    );
+
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make("cmd-outside-undelivered"),
+        threadId,
+        message: {
+          messageId,
+          role: "user",
+          text: "Do not deliver",
+          attachments: [],
+        },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        fromOutside: {
+          connectionId: OutsideAgentConnectionId.make("connection-1"),
+          name: "Claude Code",
+          access: "work",
+          maxRuntimeMode: "approval-required",
+        },
+        createdAt: now,
+      }),
+    );
+
+    const readMessage = async () =>
+      (await harness.readModel()).threads
+        .find((entry) => entry.id === threadId)
+        ?.messages.find((entry) => entry.id === messageId);
+    await waitFor(async () => (await readMessage())?.notSent === true);
+    const turns = await harness.listTurns(threadId);
+    expect(turns.some((entry) => entry.pendingMessageId === messageId)).toBe(false);
+    expect(turns.some((entry) => entry.turnId === null)).toBe(false);
+  });
+
+  it("binds pendingMessageId even when a fast turn completes before sendTurn resolves", async () => {
+    const now = "2026-01-01T00:00:00.000Z";
+    const threadId = ThreadId.make("thread-1");
+    const messageId = asMessageId("fast-msg");
+    const turnId = asTurnId("turn-fast");
+    const harness = await createHarness();
+    harness.sendTurn.mockImplementationOnce(() =>
+      Effect.gen(function* () {
+        // Simulate provider runtime ingestion completing turn-fast before sendTurn resolves.
+        yield* harness.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.make("cmd-fast-started"),
+          threadId,
+          session: {
+            threadId,
+            status: "running",
+            providerName: "codex",
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            runtimeMode: "approval-required",
+            activeTurnId: turnId,
+            lastError: null,
+            updatedAt: now,
+          },
+          turnStartedBy: { provider: true },
+          createdAt: now,
+        });
+        yield* harness.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.make("cmd-fast-ready"),
+          threadId,
+          session: {
+            threadId,
+            status: "ready",
+            providerName: "codex",
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            runtimeMode: "approval-required",
+            activeTurnId: null,
+            lastError: null,
+            updatedAt: now,
+          },
+          createdAt: now,
+        });
+        yield* harness.engine.dispatch({
+          type: "thread.turn.complete",
+          commandId: CommandId.make("cmd-fast-complete"),
+          threadId,
+          turnId,
+          state: "completed",
+          completedAt: now,
+          createdAt: now,
+        });
+        return { threadId, turnId };
+      }).pipe(Effect.orDie),
+    );
+
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make("cmd-fast-start"),
+        threadId,
+        message: {
+          messageId,
+          role: "user",
+          text: "Fast prompt",
+          attachments: [],
+        },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        createdAt: now,
+      }),
+    );
+
+    await waitFor(async () => {
+      const turns = await harness.listTurns(threadId);
+      return turns.some(
+        (entry) =>
+          entry.turnId === turnId &&
+          entry.pendingMessageId === messageId &&
+          entry.state === "completed",
+      );
+    });
+    const turns = await harness.listTurns(threadId);
+    expect(turns.some((entry) => entry.turnId === null)).toBe(false);
+    const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+    expect(thread?.session?.status).toBe("ready");
+    expect(thread?.session?.activeTurnId).toBeNull();
+  });
+
+  it("does not revive a finished turn when a later check-back already finished before sendTurn resolves", async () => {
+    const now = "2026-01-01T00:00:00.000Z";
+    const later = "2026-01-01T00:00:01.000Z";
+    const threadId = ThreadId.make("thread-1");
+    const messageId = asMessageId("fast-msg-with-cb");
+    const turnA = asTurnId("turn-fast-a");
+    const turnB = asTurnId("turn-cb-b");
+    const harness = await createHarness();
+    harness.sendTurn.mockImplementationOnce(() =>
+      Effect.gen(function* () {
+        // Turn A starts and completes, then check-back B starts and completes
+        // before sendTurn(A) resolves.
+        for (const [id, at, suffix] of [
+          [turnA, now, "a"],
+          [turnB, later, "b"],
+        ] as const) {
+          yield* harness.engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make(`cmd-started-${suffix}`),
+            threadId,
+            session: {
+              threadId,
+              status: "running",
+              providerName: "codex",
+              providerInstanceId: ProviderInstanceId.make("codex"),
+              runtimeMode: "approval-required",
+              activeTurnId: id,
+              lastError: null,
+              updatedAt: at,
+            },
+            turnStartedBy: { provider: true },
+            createdAt: at,
+          });
+          yield* harness.engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make(`cmd-ready-${suffix}`),
+            threadId,
+            session: {
+              threadId,
+              status: "ready",
+              providerName: "codex",
+              providerInstanceId: ProviderInstanceId.make("codex"),
+              runtimeMode: "approval-required",
+              activeTurnId: null,
+              lastError: null,
+              updatedAt: at,
+            },
+            createdAt: at,
+          });
+          yield* harness.engine.dispatch({
+            type: "thread.turn.complete",
+            commandId: CommandId.make(`cmd-complete-${suffix}`),
+            threadId,
+            turnId: id,
+            state: "completed",
+            completedAt: at,
+            createdAt: at,
+          });
+        }
+        return { threadId, turnId: turnA };
+      }).pipe(Effect.orDie),
+    );
+
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make("cmd-fast-a-start"),
+        threadId,
+        message: {
+          messageId,
+          role: "user",
+          text: "Fast prompt before check-back",
+          attachments: [],
+        },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        createdAt: now,
+      }),
+    );
+
+    await waitFor(async () => {
+      const turns = await harness.listTurns(threadId);
+      return turns.some(
+        (entry) =>
+          entry.turnId === turnA &&
+          entry.pendingMessageId === messageId &&
+          entry.state === "completed",
+      );
+    });
+    const turns = await harness.listTurns(threadId);
+    expect(turns.some((entry) => entry.turnId === null)).toBe(false);
+    expect(turns.find((entry) => entry.turnId === turnB)?.pendingMessageId).toBeNull();
+    const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+    expect(thread?.session?.status).toBe("ready");
+    expect(thread?.session?.activeTurnId).toBeNull();
+  });
+
+  it("clears orphaned pending start rows on settled sessions during startup reconciliation", async () => {
+    const now = "2026-01-01T00:00:00.000Z";
+    const threadId = ThreadId.make("thread-orphan-pending");
+    const turnId = asTurnId("turn-settled-before-restart");
+    const harness = await createHarness({
+      beforeStart: (engine) =>
+        Effect.gen(function* () {
+          yield* engine.dispatch({
+            type: "project.create",
+            commandId: CommandId.make("cmd-orphan-project"),
+            projectId: asProjectId("project-orphan"),
+            title: "Orphan Project",
+            workspaceRoot: PROJECT_ROOT,
+            defaultModelSelection: null,
+            createdAt: now,
+          });
+          yield* engine.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("cmd-orphan-thread"),
+            threadId,
+            projectId: asProjectId("project-orphan"),
+            title: "Orphan Thread",
+            modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5-codex" },
+            interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+            runtimeMode: "approval-required",
+            branch: null,
+            worktreePath: null,
+            createdAt: now,
+          });
+          yield* engine.dispatch({
+            type: "thread.turn.start",
+            commandId: CommandId.make("cmd-orphan-start"),
+            threadId,
+            message: {
+              messageId: asMessageId("orphan-msg"),
+              role: "user",
+              text: "Sent before crash",
+              attachments: [],
+            },
+            interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+            runtimeMode: "approval-required",
+            createdAt: now,
+          });
+          yield* engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make("cmd-orphan-running"),
+            threadId,
+            session: {
+              threadId,
+              status: "running",
+              providerName: "codex",
+              providerInstanceId: ProviderInstanceId.make("codex"),
+              runtimeMode: "approval-required",
+              activeTurnId: turnId,
+              lastError: null,
+              updatedAt: now,
+            },
+            turnStartedBy: { provider: true },
+            createdAt: now,
+          });
+          yield* engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make("cmd-orphan-ready"),
+            threadId,
+            session: {
+              threadId,
+              status: "ready",
+              providerName: "codex",
+              providerInstanceId: ProviderInstanceId.make("codex"),
+              runtimeMode: "approval-required",
+              activeTurnId: null,
+              lastError: null,
+              updatedAt: now,
+            },
+            createdAt: now,
+          });
+          yield* engine.dispatch({
+            type: "thread.turn.complete",
+            commandId: CommandId.make("cmd-orphan-complete"),
+            threadId,
+            turnId,
+            state: "completed",
+            completedAt: now,
+            createdAt: now,
+          });
+        }),
+    });
+
+    const turns = await harness.listTurns(threadId);
+    expect(turns.some((entry) => entry.turnId === null)).toBe(false);
+    expect(turns.some((entry) => entry.turnId === turnId && entry.state === "completed")).toBe(
+      true,
+    );
+  });
+
+  it("keeps an interrupted turn row interrupted when sendTurn acknowledgement arrives mid-interrupt", async () => {
+    const now = "2026-01-01T00:00:00.000Z";
+    const threadId = ThreadId.make("thread-1");
+    const messageId = asMessageId("interrupted-msg");
+    const turnId = asTurnId("turn-mid-interrupt");
+    const harness = await createHarness();
+    harness.sendTurn.mockImplementationOnce(() =>
+      Effect.gen(function* () {
+        yield* harness.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.make("cmd-mid-int-started"),
+          threadId,
+          session: {
+            threadId,
+            status: "running",
+            providerName: "codex",
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            runtimeMode: "approval-required",
+            activeTurnId: turnId,
+            lastError: null,
+            updatedAt: now,
+          },
+          turnStartedBy: { provider: true },
+          createdAt: now,
+        });
+        yield* harness.engine.dispatch({
+          type: "thread.turn.interrupt",
+          commandId: CommandId.make("cmd-mid-int-stop"),
+          threadId,
+          turnId,
+          createdAt: now,
+        });
+        return { threadId, turnId };
+      }).pipe(Effect.orDie),
+    );
+
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make("cmd-mid-int-start"),
+        threadId,
+        message: {
+          messageId,
+          role: "user",
+          text: "Prompt interrupted before ack",
+          attachments: [],
+        },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        createdAt: now,
+      }),
+    );
+
+    await waitFor(async () => {
+      const turns = await harness.listTurns(threadId);
+      return turns.some((entry) => entry.turnId === turnId && entry.pendingMessageId === messageId);
+    });
+    const turns = await harness.listTurns(threadId);
+    const turn = turns.find((entry) => entry.turnId === turnId);
+    expect(turn?.state).toBe("interrupted");
+    expect(turn?.pendingMessageId).toBe(messageId);
+    expect(turns.some((entry) => entry.turnId === null)).toBe(false);
   });
 
   // A server restart mid-turn (crash, update, dev reload) leaves the session

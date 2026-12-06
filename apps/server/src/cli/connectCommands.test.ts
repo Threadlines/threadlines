@@ -39,6 +39,7 @@ import { ServerConfig } from "../config.ts";
 import { browserApiCorsLayer } from "../http.ts";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
+import { ProjectionTurnRepository } from "../persistence/Services/ProjectionTurns.ts";
 import { ThreadBootstrap } from "../orchestration/Services/ThreadBootstrap.ts";
 import {
   ConnectToolkit,
@@ -71,6 +72,8 @@ const TOKEN = "tlc1.connection.1.mac";
 /** What the stand-in answers; each test sets what it needs. */
 interface Script {
   start: OutsideThreadStartResult;
+  /** Result returned by `thread_answer`. */
+  answer: { readonly outcome: "answered"; readonly threadId: string; readonly messageId?: string };
   /** Answered in order; the last one again once they run out. */
   waits: ThreadWaitResult[];
   /** The token `/mcp/connect` takes; any other gets a 401. */
@@ -130,6 +133,7 @@ const started: OutsideThreadStartResult = {
 
 const defaultScript = (): Script => ({
   start: started,
+  answer: { outcome: "answered", threadId: "thread-1" },
   waits: [done()],
   token: TOKEN,
   forgetSessionAfterCalls: null,
@@ -232,10 +236,7 @@ const standIn = (script: Script, seen: Seen) => {
       outcome: "stopped" as const,
       threadId: "thread-1",
     })),
-    thread_answer: record("thread_answer", () => ({
-      outcome: "answered" as const,
-      threadId: "thread-1",
-    })),
+    thread_answer: record("thread_answer", () => script.answer),
   });
   const mcp = McpServer.toolkit(ConnectToolkit).pipe(
     Layer.provide(handlers),
@@ -335,6 +336,7 @@ const toolStubs = Layer.mergeAll(
   Layer.succeed(OrchestrationEngineService, {
     dispatch: unused,
     getCommandReceipt: unused,
+    readThreadEvents: () => Effect.succeed([]),
     subscribeDomainEvents: Effect.succeed(Stream.empty),
   } as never),
   Layer.succeed(ProjectionSnapshotQuery, {
@@ -354,6 +356,9 @@ const toolStubs = Layer.mergeAll(
       }),
     listThreadShells: () => Effect.succeed([]),
     getThreadShellById: () => Effect.succeed(Option.none()),
+  } as never),
+  Layer.succeed(ProjectionTurnRepository, {
+    listByThreadId: () => Effect.succeed([]),
   } as never),
   Layer.succeed(ThreadBootstrap, { runTurnStart: unused, startChild: unused } as never),
   Layer.succeed(ProviderRegistry, { getProviders: Effect.succeed([]) } as never),
@@ -841,6 +846,38 @@ describe("threadlines with another computer's address", () => {
         ]);
         assert.equal(insecure.code, EXIT.failed);
         assert.include(insecure.stderr, "https://");
+      }),
+    );
+  });
+
+  it.live("passes messageId from thread answer --wait to thread_wait when present", () => {
+    const script = {
+      ...defaultScript(),
+      answer: {
+        outcome: "answered" as const,
+        threadId: "thread-1",
+        messageId: "question-answer:req-q6",
+      },
+    };
+    const seen = newSeen();
+    return withStandIn(script, seen, (port) =>
+      Effect.gen(function* () {
+        const result = yield* run([
+          "thread",
+          "answer",
+          "thread-1",
+          "req-q6",
+          "Prod",
+          "--wait",
+          "--base-dir",
+          dataFolder(port, TOKEN),
+        ]);
+        assert.equal(result.code, EXIT.done);
+        const waitCall = seen.toolCalls.find((call) => call.name === "thread_wait");
+        assert.deepInclude(waitCall?.params as Record<string, unknown>, {
+          threadId: "thread-1",
+          messageId: "question-answer:req-q6",
+        });
       }),
     );
   });
