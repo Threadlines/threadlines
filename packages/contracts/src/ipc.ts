@@ -295,7 +295,10 @@ import { AuthBearerBootstrapResult, AuthSessionState, AuthWebSocketTokenResult }
 import { AdvertisedEndpoint } from "./remoteAccess.ts";
 import { EditorId } from "./editor.ts";
 import { ExecutionEnvironmentDescriptor } from "./environment.ts";
-import { PreviewAutomationTargetSchema } from "./previewAutomation.ts";
+import {
+  PreviewAutomationDialogTypeSchema,
+  PreviewAutomationTargetSchema,
+} from "./previewAutomation.ts";
 import type {
   ClientSettings,
   ClientSettingsPatch,
@@ -707,6 +710,46 @@ export const DesktopPreviewTargetSchema = Schema.Struct({
 });
 export type DesktopPreviewTarget = typeof DesktopPreviewTargetSchema.Type;
 
+export const DesktopPreviewAttachInputSchema = Schema.Struct({
+  webContentsId: Schema.Number,
+  /** Whether the guest is currently visible to the user on screen. Defaults to false. */
+  visible: Schema.optionalKey(Schema.Boolean),
+  /** True when the tab was opened by an agent, so initial page loads intercept dialogs. */
+  agentControlled: Schema.optionalKey(Schema.Boolean),
+});
+export type DesktopPreviewAttachInput = typeof DesktopPreviewAttachInputSchema.Type;
+
+export const DesktopPreviewSetVisibilityInputSchema = Schema.Struct({
+  webContentsId: Schema.Number,
+  visible: Schema.Boolean,
+});
+export type DesktopPreviewSetVisibilityInput = typeof DesktopPreviewSetVisibilityInputSchema.Type;
+
+export const DesktopPreviewSetDialogResponseInputSchema = Schema.Struct({
+  webContentsId: Schema.Number,
+  accept: Schema.Boolean,
+  promptText: Schema.optionalKey(Schema.String),
+});
+export type DesktopPreviewSetDialogResponseInput =
+  typeof DesktopPreviewSetDialogResponseInputSchema.Type;
+
+export const DesktopPreviewNavigationScopeInputSchema = Schema.Struct({
+  webContentsId: Schema.Number,
+  active: Schema.Boolean,
+});
+export type DesktopPreviewNavigationScopeInput =
+  typeof DesktopPreviewNavigationScopeInputSchema.Type;
+
+export const DesktopPreviewDialogEventSchema = Schema.Struct({
+  seq: Schema.Number,
+  type: PreviewAutomationDialogTypeSchema,
+  message: Schema.String,
+  defaultPrompt: Schema.optionalKey(Schema.String),
+  accepted: Schema.Boolean,
+  promptText: Schema.optionalKey(Schema.String),
+});
+export type DesktopPreviewDialogEvent = typeof DesktopPreviewDialogEventSchema.Type;
+
 /**
  * Which sites a preview guest may navigate itself to.
  *
@@ -1032,6 +1075,8 @@ export const DesktopPreviewClickInputSchema = Schema.Struct({
   webContentsId: Schema.Number,
   target: PreviewAutomationTargetSchema,
   doubleClick: Schema.optionalKey(Schema.Boolean),
+  /** The tab's controlEpoch when the action began; mouse release aborts if it moves. */
+  controlEpoch: Schema.optionalKey(Schema.Number),
 });
 export type DesktopPreviewClickInput = typeof DesktopPreviewClickInputSchema.Type;
 
@@ -1045,6 +1090,8 @@ export const DesktopPreviewDragInputSchema = Schema.Struct({
   webContentsId: Schema.Number,
   from: PreviewAutomationTargetSchema,
   to: PreviewAutomationTargetSchema,
+  /** The tab's controlEpoch when the action began; drag aborts if it moves. */
+  controlEpoch: Schema.optionalKey(Schema.Number),
 });
 export type DesktopPreviewDragInput = typeof DesktopPreviewDragInputSchema.Type;
 
@@ -1111,6 +1158,8 @@ export const DesktopPreviewStatusSchema = Schema.Struct({
   console: Schema.Array(DesktopPreviewConsoleEntrySchema),
   /** Requests that failed or returned >= 400 since the page last navigated. */
   networkFailures: Schema.Array(DesktopPreviewNetworkFailureSchema),
+  /** Recent intercepted JavaScript dialogs, oldest first, non-consuming. */
+  dialogs: Schema.optionalKey(Schema.Array(DesktopPreviewDialogEventSchema)),
 });
 export type DesktopPreviewStatus = typeof DesktopPreviewStatusSchema.Type;
 
@@ -1623,7 +1672,7 @@ export interface DesktopBridge {
   captureScreenshot?: (
     input: DesktopCaptureScreenshotInput,
   ) => Promise<DesktopCaptureScreenshotResult>;
-  previewAttach?: (input: DesktopPreviewTarget) => Promise<DesktopPreviewStatus>;
+  previewAttach?: (input: DesktopPreviewAttachInput) => Promise<DesktopPreviewStatus>;
   previewDetach?: (input: DesktopPreviewTarget) => Promise<void>;
   previewStatus?: (input: DesktopPreviewTarget) => Promise<DesktopPreviewStatus>;
   previewEvaluate?: (input: DesktopPreviewEvaluateInput) => Promise<unknown>;
@@ -1641,6 +1690,9 @@ export interface DesktopBridge {
   previewOpenDevTools?: (input: DesktopPreviewTarget) => Promise<void>;
   previewSetColorScheme?: (input: DesktopPreviewColorSchemeInput) => Promise<void>;
   previewSetLifecycle?: (input: DesktopPreviewLifecycleInput) => Promise<void>;
+  previewSetVisibility?: (input: DesktopPreviewSetVisibilityInput) => Promise<void>;
+  previewSetDialogResponse?: (input: DesktopPreviewSetDialogResponseInput) => Promise<void>;
+  previewSetNavigationScope?: (input: DesktopPreviewNavigationScopeInput) => Promise<void>;
   previewMemory?: () => Promise<DesktopPreviewMemory>;
   /** Resolves empty when picking is cancelled or times out. Region picks
    *  resolve many elements at once; element picks resolve at most one. */

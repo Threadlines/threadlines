@@ -104,6 +104,7 @@ export const BrowserToolkitHandlersLive = BrowserStandardToolkit.toLayer(
     browser_evaluate: forward("evaluate"),
     browser_resize: forward("resize"),
     browser_set_appearance: forward("setAppearance"),
+    browser_dialog: forward("dialog"),
   })),
 );
 

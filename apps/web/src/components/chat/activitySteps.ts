@@ -367,6 +367,7 @@ const READ_ONLY_TOOL_VERBS =
 const BROWSER_TOOL_PHRASES: Readonly<Record<string, Phrase>> = {
   browser_click: phrase("Clicked on the page", "Clicking on the page"),
   browser_close_tab: phrase("Closed a browser tab", "Closing a browser tab"),
+  browser_dialog: phrase("Set the browser dialog response", "Setting the browser dialog response"),
   browser_drag: phrase("Dragged on the page", "Dragging on the page"),
   browser_evaluate: phrase("Ran a script in the page", "Running a script in the page"),
   browser_move: phrase("Moved the pointer", "Moving the pointer"),

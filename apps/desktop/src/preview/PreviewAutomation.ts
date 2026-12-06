@@ -22,6 +22,7 @@ import type {
   DesktopPreviewPoint,
   DesktopPreviewPickMode,
   DesktopPreviewConsoleEntry,
+  DesktopPreviewDialogEvent,
   DesktopPreviewEvaluateInput,
   DesktopPreviewNetworkFailure,
   DesktopPreviewMoveInput,
@@ -30,6 +31,7 @@ import type {
   DesktopPreviewUserControl,
   DesktopPreviewPressInput,
   DesktopPreviewScrollInput,
+  DesktopPreviewSetDialogResponseInput,
   DesktopPreviewSnapshot,
   DesktopPreviewScreenshot,
   DesktopPreviewScreenshotInput,
@@ -51,6 +53,7 @@ import {
   withTrustedCertificate,
   type BrowserSiteAccess,
 } from "@threadlines/shared/preview";
+import { randomBytes } from "node:crypto";
 import {
   app,
   BrowserWindow,
@@ -72,6 +75,13 @@ import {
   fitScreenshot,
 } from "./screenshotFit.ts";
 import { toCdpKeyDefinition, toCdpModifierBitmask } from "./keyEvents.ts";
+import {
+  buildPreviewDialogScript,
+  MAX_PREVIEW_DIALOG_EVENTS,
+  parsePreviewDialogPayload,
+  PREVIEW_DIALOG_BINDING,
+  type ArmedPreviewDialogResponse,
+} from "./previewDialogScript.ts";
 import {
   buildAriaSnapshotScript,
   buildInjectedRuntimeScript,
@@ -347,6 +357,10 @@ export class PreviewAutomation extends Context.Service<
   {
     readonly attach: (
       webContentsId: number,
+      options?: {
+        readonly visible?: boolean | undefined;
+        readonly agentControlled?: boolean | undefined;
+      },
     ) => Effect.Effect<DesktopPreviewStatus, PreviewAutomationError>;
     /**
      * `attach` for a guest the panel has not asked about yet, so its first
@@ -446,6 +460,18 @@ export class PreviewAutomation extends Context.Service<
     readonly setLifecycle: (
       webContentsId: number,
       state: DesktopPreviewLifecycleState,
+    ) => Effect.Effect<void, PreviewAutomationError>;
+    readonly setVisibility: (
+      webContentsId: number,
+      visible: boolean,
+    ) => Effect.Effect<void, PreviewAutomationError>;
+    readonly refreshWindowVisibility: (window: BrowserWindow) => Effect.Effect<void>;
+    readonly setDialogResponse: (
+      input: DesktopPreviewSetDialogResponseInput,
+    ) => Effect.Effect<void, PreviewAutomationError>;
+    readonly setNavigationScope: (
+      webContentsId: number,
+      active: boolean,
     ) => Effect.Effect<void, PreviewAutomationError>;
     /** Memory held by every browser page's process; see `DesktopPreviewMemorySchema`. */
     readonly memory: Effect.Effect<DesktopPreviewMemory>;
@@ -1858,6 +1884,7 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
 
   const buildStatus = (webContentsId: number, contents: WebContents): DesktopPreviewStatus => {
     const tab = attached.get(webContentsId);
+    const dialogs = dialogStates.get(webContentsId)?.events;
     return {
       webContentsId,
       url: contents.getURL(),
@@ -1867,6 +1894,7 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
       controlEpoch: tab?.controlEpoch ?? 0,
       console: tab?.console ?? [],
       networkFailures: tab?.networkFailures ?? [],
+      ...(dialogs !== undefined && dialogs.length > 0 ? { dialogs: [...dialogs] } : {}),
     };
   };
 
@@ -1881,278 +1909,385 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
    * with "No target available" -- which reads as the whole browser being broken
    * rather than as one thing to redo.
    */
+  const attachLocks = new Map<number, Semaphore.Semaphore>();
+  const attachLockOf = (webContentsId: number): Semaphore.Semaphore => {
+    let lock = attachLocks.get(webContentsId);
+    if (lock === undefined) {
+      lock = Semaphore.makeUnsafe(1);
+      attachLocks.set(webContentsId, lock);
+    }
+    return lock;
+  };
+
   const attachDebugger = Effect.fn("PreviewAutomation.attachDebugger")(function* (
     webContentsId: number,
   ) {
-    const contents = yield* resolve(webContentsId);
-    const identity = browserIdentity(app);
-    if (attached.has(webContentsId) && contents.debugger.isAttached()) {
-      return buildStatus(webContentsId, contents);
-    }
-    // Set up once before, but not attached now: the old listeners belong to an
-    // attachment that no longer exists, and leaving them would double every
-    // console entry once a new one is made.
-    const stale = attached.get(webContentsId);
-    if (stale !== undefined) {
-      stale.dispose();
-      attached.delete(webContentsId);
-    }
-
-    const tab: AttachedTab = {
-      contents,
-      console: [],
-      networkFailures: [],
-      requestUrls: new Map(),
-      controlEpoch: 0,
-      expectedAgentInputs: [],
-      holdUserKeysUntil: 0,
-      accessibilityUsers: 0,
-      frameSessions: new Map(),
-      sessionOwners: new Map(),
-      framesByOrdinal: new Map(),
-      pageDomainEnabled: false,
-      mainFrameId: undefined,
-      dispose: () => {},
-    };
-
-    if (!contents.debugger.isAttached()) {
-      yield* Effect.try({
-        try: () => contents.debugger.attach("1.3"),
-        catch: (cause) =>
-          new PreviewCommandError({ webContentsId, method: "debugger.attach", cause }),
-      });
-    }
-    // First, ahead of everything that only the agent needs, and before this
-    // waits on anything: the page's first request must already carry the name
-    // its site gets (`previewIdentity.ts`).
-    const siteIdentity = followSiteIdentity(contents, identity);
-
-    const pushConsole = (entry: DesktopPreviewConsoleEntry) => {
-      if (isHostInjectedConsoleEntry(entry)) {
-        return;
-      }
-      tab.console.push(entry);
-      if (tab.console.length > MAX_CONSOLE_ENTRIES) tab.console.shift();
-    };
-
-    const consumeExpectedAgentInput = (kind: "mouseDown" | "mouseWheel") => {
-      const now = Date.now();
-      tab.expectedAgentInputs = tab.expectedAgentInputs.filter((entry) => entry.expiresAt > now);
-      const index = tab.expectedAgentInputs.findIndex((entry) => entry.kind === kind);
-      if (index < 0) return false;
-      tab.expectedAgentInputs.splice(index, 1);
-      return true;
-    };
-    // Only the user's keys come through here: the agent's are CDP key events,
-    // a kind Electron does not report.
-    const onBeforeInput = (event: { preventDefault: () => void }, input: { type?: string }) => {
-      // The page holds focus only so the agent's keys reach it; a key the user
-      // typed meanwhile was meant for wherever they were typing, and in the
-      // page it could fire a shortcut or land in the middle of the agent's text.
-      // Releases too: a page may act on the keyup of an Enter pressed elsewhere.
-      if (Date.now() < tab.holdUserKeysUntil) {
-        event.preventDefault();
-        return;
-      }
-      if (input.type !== "keyDown") return;
-      tab.controlEpoch += 1;
-      reportUserControl(contents, "keyboard");
-    };
-    const onBeforeMouse = (_event: unknown, input: { type?: string }) => {
-      const kind =
-        input.type === "mouseDown"
-          ? "mouseDown"
-          : input.type === "mouseWheel"
-            ? "mouseWheel"
-            : null;
-      if (kind !== null && !consumeExpectedAgentInput(kind)) {
-        // A press in the page is the user choosing it; their keys are for it.
-        if (kind === "mouseDown") tab.holdUserKeysUntil = 0;
-        tab.controlEpoch += 1;
-        reportUserControl(contents, kind === "mouseDown" ? "pointer" : "wheel");
-      }
-    };
-    contents.on("before-input-event", onBeforeInput);
-    contents.on("before-mouse-event", onBeforeMouse);
-
-    // The page's console, its uncaught errors and the browser's own complaints
-    // about it, from every frame, as Electron reports them. Never through the
-    // debugger's `Runtime.enable`: a page can tell when that is on, and
-    // sign-in bot checks look (GoDaddy's refused a hand-typed sign-in for that
-    // alone). Nothing in this file may turn it on; bindings and evaluation
-    // work without it.
-    const onConsole = (details: { level: string; message: string }) => {
-      pushConsole({ level: details.level, text: details.message, at: new Date().toISOString() });
-    };
-    contents.on("console-message", onConsole);
-
-    const onMessage = (
-      _event: unknown,
-      method: string,
-      params: Record<string, unknown>,
-      sessionId?: string,
-    ) => {
-      if (method === "Target.attachedToTarget") {
-        const info = params.targetInfo as { targetId?: unknown; type?: unknown } | undefined;
-        const childSession = params.sessionId;
-        if (typeof childSession !== "string") return;
-        // A frame in another process (another site's, or a sandboxed one) or a
-        // worker, with a CDP session of its own. Each names the browser for
-        // itself, and reports the frames and workers inside it in turn.
-        // Nothing else is enabled in them.
-        presentIdentityToChild(contents.debugger, siteIdentity.current(), childSession);
-        if (info?.type === "iframe" && typeof info.targetId === "string") {
-          // Agent input goes straight into a frame's session (`routePoint`).
-          // An iframe target's id is its frame's id, as DOM.describeNode names it.
-          tab.frameSessions.set(info.targetId, childSession);
+    return yield* attachLockOf(webContentsId).withPermits(1)(
+      Effect.gen(function* () {
+        const contents = yield* resolve(webContentsId);
+        const identity = browserIdentity(app);
+        if (attached.has(webContentsId) && contents.debugger.isAttached()) {
+          return buildStatus(webContentsId, contents);
         }
-        return;
-      }
-      if (method === "Target.detachedFromTarget") {
-        for (const [frameId, frameSession] of tab.frameSessions) {
-          if (frameSession === params.sessionId) tab.frameSessions.delete(frameId);
+        // Set up once before, but not attached now: the old listeners belong to an
+        // attachment that no longer exists, and leaving them would double every
+        // console entry once a new one is made.
+        const stale = attached.get(webContentsId);
+        if (stale !== undefined) {
+          stale.dispose();
+          attached.delete(webContentsId);
         }
-        if (typeof params.sessionId === "string") tab.sessionOwners.delete(params.sessionId);
-        return;
-      }
-      // A frame's own session reports nothing else this reads. The page's own
-      // messages come with an empty session id, not a missing one.
-      if (sessionId !== undefined && sessionId !== "") return;
-      if (method === "Network.requestWillBeSent") {
-        const requestId = String(params.requestId ?? "");
-        const request = params.request as { url?: string } | undefined;
-        if (requestId !== "" && request?.url !== undefined) {
-          tab.requestUrls.delete(requestId);
-          tab.requestUrls.set(requestId, request.url);
-          if (tab.requestUrls.size > MAX_TRACKED_REQUEST_URLS) {
-            const oldestKey = tab.requestUrls.keys().next().value;
-            if (oldestKey !== undefined) {
-              tab.requestUrls.delete(oldestKey);
-            }
+
+        const tab: AttachedTab = {
+          contents,
+          console: [],
+          networkFailures: [],
+          requestUrls: new Map(),
+          controlEpoch: 0,
+          expectedAgentInputs: [],
+          holdUserKeysUntil: 0,
+          accessibilityUsers: 0,
+          frameSessions: new Map(),
+          sessionOwners: new Map(),
+          framesByOrdinal: new Map(),
+          pageDomainEnabled: false,
+          mainFrameId: undefined,
+          dispose: () => {},
+        };
+
+        if (!contents.debugger.isAttached()) {
+          yield* Effect.try({
+            try: () => contents.debugger.attach("1.3"),
+            catch: (cause) =>
+              new PreviewCommandError({ webContentsId, method: "debugger.attach", cause }),
+          });
+        }
+        // First, ahead of everything that only the agent needs, and before this
+        // waits on anything: the page's first request must already carry the name
+        // its site gets (`previewIdentity.ts`).
+        const siteIdentity = followSiteIdentity(contents, identity);
+
+        const pushConsole = (entry: DesktopPreviewConsoleEntry) => {
+          if (isHostInjectedConsoleEntry(entry)) {
+            return;
           }
-        }
-        return;
-      }
-      if (method === "Network.loadingFinished") {
-        const requestId = String(params.requestId ?? "");
-        if (requestId !== "") {
-          tab.requestUrls.delete(requestId);
-        }
-        return;
-      }
-      if (method === "Network.loadingFailed") {
-        const requestId = String(params.requestId ?? "");
-        tab.networkFailures.push({
-          url: tab.requestUrls.get(requestId) ?? "",
-          status: null,
-          errorText: String(params.errorText ?? "request failed"),
-          at: new Date().toISOString(),
-        });
-        tab.requestUrls.delete(requestId);
-        if (tab.networkFailures.length > MAX_NETWORK_FAILURES) tab.networkFailures.shift();
-        return;
-      }
-      if (method === "Log.entryAdded") {
-        // Only what the page's console never carries: a resource that failed
-        // to load. The rest of this log (CSP violations, CORS refusals, mixed
-        // content) reaches `onConsole` too, and would be counted twice.
-        const entry = params.entry as
-          | { level?: string; text?: string; source?: string }
-          | undefined;
-        if (entry?.source !== "network") return;
-        pushConsole({
-          level: entry.level ?? "info",
-          text: entry.text ?? "",
-          at: new Date().toISOString(),
-        });
-        return;
-      }
-      if (method === "Network.responseReceived") {
-        const response = params.response as { url?: string; status?: number } | undefined;
-        if (response?.status !== undefined && response.status >= 400) {
-          tab.networkFailures.push({
-            url: response.url ?? "",
-            status: response.status,
-            errorText: null,
+          tab.console.push(entry);
+          if (tab.console.length > MAX_CONSOLE_ENTRIES) tab.console.shift();
+        };
+
+        const consumeExpectedAgentInput = (kind: "mouseDown" | "mouseWheel") => {
+          const now = Date.now();
+          tab.expectedAgentInputs = tab.expectedAgentInputs.filter(
+            (entry) => entry.expiresAt > now,
+          );
+          const index = tab.expectedAgentInputs.findIndex((entry) => entry.kind === kind);
+          if (index < 0) return false;
+          tab.expectedAgentInputs.splice(index, 1);
+          return true;
+        };
+        // Only the user's keys come through here: the agent's are CDP key events,
+        // a kind Electron does not report.
+        const onBeforeInput = (event: { preventDefault: () => void }, input: { type?: string }) => {
+          // The page holds focus only so the agent's keys reach it; a key the user
+          // typed meanwhile was meant for wherever they were typing, and in the
+          // page it could fire a shortcut or land in the middle of the agent's text.
+          // Releases too: a page may act on the keyup of an Enter pressed elsewhere.
+          if (Date.now() < tab.holdUserKeysUntil) {
+            event.preventDefault();
+            return;
+          }
+          if (input.type !== "keyDown") return;
+          tab.controlEpoch += 1;
+          onHumanControlOfDialogs(webContentsId, contents);
+          reportUserControl(contents, "keyboard");
+        };
+        const onBeforeMouse = (_event: unknown, input: { type?: string }) => {
+          const kind =
+            input.type === "mouseDown"
+              ? "mouseDown"
+              : input.type === "mouseWheel"
+                ? "mouseWheel"
+                : null;
+          if (kind !== null && !consumeExpectedAgentInput(kind)) {
+            // A press in the page is the user choosing it; their keys are for it.
+            if (kind === "mouseDown") tab.holdUserKeysUntil = 0;
+            tab.controlEpoch += 1;
+            onHumanControlOfDialogs(webContentsId, contents);
+            reportUserControl(contents, kind === "mouseDown" ? "pointer" : "wheel");
+          }
+        };
+        contents.on("before-input-event", onBeforeInput);
+        contents.on("before-mouse-event", onBeforeMouse);
+
+        // The page's console, its uncaught errors and the browser's own complaints
+        // about it, from every frame, as Electron reports them. Never through the
+        // debugger's `Runtime.enable`: a page can tell when that is on, and
+        // sign-in bot checks look (GoDaddy's refused a hand-typed sign-in for that
+        // alone). Nothing in this file may turn it on; bindings and evaluation
+        // work without it.
+        const onConsole = (details: { level: string; message: string }) => {
+          pushConsole({
+            level: details.level,
+            text: details.message,
             at: new Date().toISOString(),
           });
-          if (tab.networkFailures.length > MAX_NETWORK_FAILURES) tab.networkFailures.shift();
-        }
-        return;
-      }
-      if (method === "Page.frameNavigated") {
-        const frame = params.frame as { id?: string; parentId?: string } | undefined;
-        // Only the main frame: an iframe navigating is not a new page, and
-        // clearing on it would discard the diagnostics being asked about.
-        if (frame?.parentId === undefined) {
-          tab.mainFrameId = typeof frame?.id === "string" ? frame.id : undefined;
-          tab.console.length = 0;
-          tab.networkFailures.length = 0;
-          tab.requestUrls.clear();
-          // A new page's frames: refs into the old ones' stop resolving. The
-          // numbering runs on, so an old ref never matches a new frame.
-          tab.framesByOrdinal.clear();
-          frameNumbering.get(webContentsId)?.ordinals.clear();
-        }
-      }
-    };
+        };
+        contents.on("console-message", onConsole);
 
-    contents.debugger.on("message", onMessage);
-    trackDestruction(webContentsId, contents);
-    // Electron tells us when the attachment goes -- DevTools opening, the guest
-    // crashing, someone calling detach. Dropping the record here is what lets
-    // the next command notice and rebuild rather than fail.
-    const onDetach = () => {
-      attached.get(webContentsId)?.dispose();
-      attached.delete(webContentsId);
-    };
-    contents.debugger.on("detach", onDetach);
-    tab.dispose = () => {
-      siteIdentity.stop();
-      contents.debugger.off("message", onMessage);
-      contents.debugger.off("detach", onDetach);
-      contents.off("before-input-event", onBeforeInput);
-      contents.off("before-mouse-event", onBeforeMouse);
-      contents.off("console-message", onConsole);
-    };
-    attached.set(webContentsId, tab);
+        const onMessage = (
+          _event: unknown,
+          method: string,
+          params: Record<string, unknown>,
+          sessionId?: string,
+        ) => {
+          if (method === "Target.attachedToTarget") {
+            const info = params.targetInfo as { targetId?: unknown; type?: unknown } | undefined;
+            const childSession = params.sessionId;
+            if (typeof childSession !== "string") return;
+            // A frame in another process (another site's, or a sandboxed one) or a
+            // worker, with a CDP session of its own. Each names the browser for
+            // itself, and reports the frames and workers inside it in turn.
+            // Nothing else is enabled in them.
+            presentIdentityToChild(contents.debugger, siteIdentity.current(), childSession);
+            if (info?.type === "iframe" && typeof info.targetId === "string") {
+              // Agent input goes straight into a frame's session (`routePoint`).
+              // An iframe target's id is its frame's id, as DOM.describeNode names it.
+              tab.frameSessions.set(info.targetId, childSession);
+              installDialogInterceptorOnChild(contents, dialogStateOf(webContentsId), childSession);
+            }
+            return;
+          }
+          if (method === "Target.detachedFromTarget") {
+            for (const [frameId, frameSession] of tab.frameSessions) {
+              if (frameSession === params.sessionId) tab.frameSessions.delete(frameId);
+            }
+            if (typeof params.sessionId === "string") {
+              tab.sessionOwners.delete(params.sessionId);
+              const dialogState = dialogStates.get(webContentsId);
+              if (dialogState !== undefined) {
+                dialogState.childNewDocumentScriptIds.delete(params.sessionId);
+                if (dialogState.lastTargetSessionId === params.sessionId) {
+                  dialogState.lastTargetSessionId = undefined;
+                }
+              }
+            }
+            return;
+          }
+          if (method === "Runtime.bindingCalled" && params.name === PREVIEW_DIALOG_BINDING) {
+            const payload = parsePreviewDialogPayload(String(params.payload ?? ""));
+            if (payload !== null) {
+              const dialogState = dialogStateOf(webContentsId);
+              if (payload.consumedArmed) {
+                dialogState.armed = null;
+              }
+              recordDialogEvent(webContentsId, {
+                type: payload.type,
+                message: payload.message,
+                ...(payload.defaultPrompt === undefined
+                  ? {}
+                  : { defaultPrompt: payload.defaultPrompt }),
+                accepted: payload.accepted,
+                ...(payload.promptText === undefined ? {} : { promptText: payload.promptText }),
+              });
+            }
+            return;
+          }
+          // A frame's own session reports nothing else this reads. The page's own
+          // messages come with an empty session id, not a missing one.
+          if (sessionId !== undefined && sessionId !== "") return;
+          if (method === "Network.requestWillBeSent") {
+            const requestId = String(params.requestId ?? "");
+            const request = params.request as { url?: string } | undefined;
+            if (requestId !== "" && request?.url !== undefined) {
+              tab.requestUrls.delete(requestId);
+              tab.requestUrls.set(requestId, request.url);
+              if (tab.requestUrls.size > MAX_TRACKED_REQUEST_URLS) {
+                const oldestKey = tab.requestUrls.keys().next().value;
+                if (oldestKey !== undefined) {
+                  tab.requestUrls.delete(oldestKey);
+                }
+              }
+            }
+            return;
+          }
+          if (method === "Network.loadingFinished") {
+            const requestId = String(params.requestId ?? "");
+            if (requestId !== "") {
+              tab.requestUrls.delete(requestId);
+            }
+            return;
+          }
+          if (method === "Network.loadingFailed") {
+            const requestId = String(params.requestId ?? "");
+            tab.networkFailures.push({
+              url: tab.requestUrls.get(requestId) ?? "",
+              status: null,
+              errorText: String(params.errorText ?? "request failed"),
+              at: new Date().toISOString(),
+            });
+            tab.requestUrls.delete(requestId);
+            if (tab.networkFailures.length > MAX_NETWORK_FAILURES) tab.networkFailures.shift();
+            return;
+          }
+          if (method === "Log.entryAdded") {
+            // Only what the page's console never carries: a resource that failed
+            // to load. The rest of this log (CSP violations, CORS refusals, mixed
+            // content) reaches `onConsole` too, and would be counted twice.
+            const entry = params.entry as
+              | { level?: string; text?: string; source?: string }
+              | undefined;
+            if (entry?.source !== "network") return;
+            pushConsole({
+              level: entry.level ?? "info",
+              text: entry.text ?? "",
+              at: new Date().toISOString(),
+            });
+            return;
+          }
+          if (method === "Network.responseReceived") {
+            const response = params.response as { url?: string; status?: number } | undefined;
+            if (response?.status !== undefined && response.status >= 400) {
+              tab.networkFailures.push({
+                url: response.url ?? "",
+                status: response.status,
+                errorText: null,
+                at: new Date().toISOString(),
+              });
+              if (tab.networkFailures.length > MAX_NETWORK_FAILURES) tab.networkFailures.shift();
+            }
+            return;
+          }
+          if (method === "Page.frameNavigated") {
+            const frame = params.frame as { id?: string; parentId?: string } | undefined;
+            // Only the main frame: an iframe navigating is not a new page, and
+            // clearing on it would discard the diagnostics being asked about.
+            if (frame?.parentId === undefined) {
+              tab.mainFrameId = typeof frame?.id === "string" ? frame.id : undefined;
+              tab.console.length = 0;
+              tab.networkFailures.length = 0;
+              tab.requestUrls.clear();
+              const dialogState = dialogStates.get(webContentsId);
+              if (dialogState !== undefined) {
+                dialogState.lastTargetSessionId = undefined;
+                if (!dialogState.navigationArmed) {
+                  dialogState.armed = null;
+                }
+                // Without `Runtime.enable`, CDP bindings are per execution context,
+                // so re-attach the binding on each new document and flush any
+                // dialog events queued during inline load scripts.
+                const rebindSource = buildPreviewDialogScript({
+                  token: dialogState.token,
+                  intercept: shouldInterceptDialogs(contents, dialogState),
+                  armed: dialogState.navigationArmed ? dialogState.armed : null,
+                });
+                void contents.debugger
+                  .sendCommand("Runtime.addBinding", { name: PREVIEW_DIALOG_BINDING })
+                  .then(() =>
+                    contents.debugger.sendCommand("Runtime.evaluate", { expression: rebindSource }),
+                  )
+                  .catch(() => {});
+              }
+              // A new page's frames: refs into the old ones' stop resolving. The
+              // numbering runs on, so an old ref never matches a new frame.
+              tab.framesByOrdinal.clear();
+              frameNumbering.get(webContentsId)?.ordinals.clear();
+            }
+          }
+        };
 
-    // Best effort. Without it, frames in other processes and workers are not
-    // told the browser's name separately, and input meant for such a frame
-    // lands as it did before, on the frame's element.
-    yield* sendCommand(contents, "Target.setAutoAttach", CHILD_TARGET_AUTO_ATTACH).pipe(
-      Effect.ignore,
+        contents.debugger.on("message", onMessage);
+        trackDestruction(webContentsId, contents);
+        // Electron tells us when the attachment goes -- DevTools opening, the guest
+        // crashing, someone calling detach. Dropping the record here is what lets
+        // the next command notice and rebuild rather than fail.
+        const onDetach = () => {
+          attached.get(webContentsId)?.dispose();
+          attached.delete(webContentsId);
+        };
+        contents.debugger.on("detach", onDetach);
+        tab.dispose = () => {
+          siteIdentity.stop();
+          contents.debugger.off("message", onMessage);
+          contents.debugger.off("detach", onDetach);
+          contents.off("before-input-event", onBeforeInput);
+          contents.off("before-mouse-event", onBeforeMouse);
+          contents.off("console-message", onConsole);
+        };
+        attached.set(webContentsId, tab);
+
+        // Best effort. Without it, frames in other processes and workers are not
+        // told the browser's name separately, and input meant for such a frame
+        // lands as it did before, on the frame's element.
+        yield* sendCommand(contents, "Target.setAutoAttach", CHILD_TARGET_AUTO_ATTACH).pipe(
+          Effect.ignore,
+        );
+
+        yield* sendCommand(contents, "Page.enable");
+        tab.pageDomainEnabled = true;
+        ensureUnloadListener(contents);
+        const dialogState = dialogStateOf(webContentsId);
+        // Reset stale CDP script ids from any prior attachment on this guest.
+        dialogState.newDocumentScriptId = undefined;
+        dialogState.childNewDocumentScriptIds.clear();
+        yield* sendCommand(contents, "Runtime.addBinding", {
+          name: PREVIEW_DIALOG_BINDING,
+        }).pipe(Effect.ignore);
+        yield* syncDialogInterceptor(contents, dialogState, {
+          armed: dialogState.navigationArmed ? dialogState.armed : null,
+          updateNewDocument: true,
+        }).pipe(Effect.ignore);
+        // We only record request URLs and failures and never call
+        // `Network.getResponseBody`, so tell Chromium not to buffer response bodies.
+        yield* sendCommand(contents, "Network.enable", {
+          maxTotalBufferSize: 0,
+          maxResourceBufferSize: 0,
+        });
+        yield* sendCommand(contents, "Log.enable");
+        // The guest believes it is focused even while the user's caret is
+        // elsewhere in the embedding window. Agent input pulls focus onto the
+        // <webview> and the web client hands it straight back (browserFocusGuard);
+        // without this, that hand-back would fire blur into the page and close
+        // the menus and dropdowns the agent just opened. Not for a page set to
+        // run in the background: see `setLifecycle`.
+        const lifecycleState = lifecycles.get(webContentsId)?.state ?? "active";
+        yield* sendCommand(contents, "Emulation.setFocusEmulationEnabled", {
+          enabled: runsInFull(lifecycleState),
+        }).pipe(Effect.ignore);
+
+        return buildStatus(webContentsId, contents);
+      }),
     );
-
-    yield* sendCommand(contents, "Page.enable");
-    tab.pageDomainEnabled = true;
-    // We only record request URLs and failures and never call
-    // `Network.getResponseBody`, so tell Chromium not to buffer response bodies.
-    yield* sendCommand(contents, "Network.enable", {
-      maxTotalBufferSize: 0,
-      maxResourceBufferSize: 0,
-    });
-    yield* sendCommand(contents, "Log.enable");
-    // The guest believes it is focused even while the user's caret is
-    // elsewhere in the embedding window. Agent input pulls focus onto the
-    // <webview> and the web client hands it straight back (browserFocusGuard);
-    // without this, that hand-back would fire blur into the page and close
-    // the menus and dropdowns the agent just opened. Not for a page set to
-    // run in the background: see `setLifecycle`.
-    const lifecycleState = lifecycles.get(webContentsId)?.state ?? "active";
-    yield* sendCommand(contents, "Emulation.setFocusEmulationEnabled", {
-      enabled: runsInFull(lifecycleState),
-    }).pipe(Effect.ignore);
-
-    return buildStatus(webContentsId, contents);
   });
 
-  const attach = Effect.fn("PreviewAutomation.attach")(function* (webContentsId: number) {
+  const attach = Effect.fn("PreviewAutomation.attach")(function* (
+    webContentsId: number,
+    options?: {
+      readonly visible?: boolean | undefined;
+      readonly agentControlled?: boolean | undefined;
+    },
+  ) {
     const contents = yield* resolve(webContentsId);
     // Before anything else, and outside the debugger's lifecycle: a guest that
     // exists is a guest that can be sent somewhere by its own page.
     ensureNavigationGuard(contents);
-    return yield* attachDebugger(webContentsId);
+    const dialogState = dialogStateOf(webContentsId);
+    let dialogConfigChanged = false;
+    if (options?.visible !== undefined && dialogState.visible !== options.visible) {
+      dialogState.visible = options.visible;
+      dialogConfigChanged = true;
+    }
+    if (options?.agentControlled === true && !dialogState.agentControlled) {
+      dialogState.agentControlled = true;
+      dialogConfigChanged = true;
+    }
+    const status = yield* attachDebugger(webContentsId);
+    if (dialogConfigChanged) {
+      yield* syncDialogInterceptor(contents, dialogState, {
+        armed: dialogState.navigationArmed ? dialogState.armed : null,
+        updateNewDocument: true,
+      }).pipe(Effect.ignore);
+    }
+    return status;
   });
 
   /**
@@ -2190,6 +2325,335 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
   /** Names each frame-owner lookup's object group apart. */
   let frameOwnerLookups = 0;
 
+  interface GuestDialogState {
+    readonly token: string;
+    visible: boolean;
+    agentControlled: boolean;
+    armed: ArmedPreviewDialogResponse | null;
+    navigationArmed: boolean;
+    activeAgentActions: number;
+    lastTargetSessionId: string | undefined;
+    readonly events: DesktopPreviewDialogEvent[];
+    newDocumentScriptId: string | undefined;
+    readonly childNewDocumentScriptIds: Map<string, string>;
+    unloadListenerInstalled: boolean;
+  }
+
+  let nextDialogSeq = 0;
+  const dialogStates = new Map<number, GuestDialogState>();
+  const dialogStateOf = (webContentsId: number): GuestDialogState => {
+    let state = dialogStates.get(webContentsId);
+    if (state === undefined) {
+      state = {
+        token: randomBytes(16).toString("hex"),
+        visible: false,
+        agentControlled: false,
+        armed: null,
+        navigationArmed: false,
+        activeAgentActions: 0,
+        lastTargetSessionId: undefined,
+        events: [],
+        newDocumentScriptId: undefined,
+        childNewDocumentScriptIds: new Map(),
+        unloadListenerInstalled: false,
+      };
+      dialogStates.set(webContentsId, state);
+    }
+    return state;
+  };
+
+  const recordDialogEvent = (
+    webContentsId: number,
+    event: Omit<DesktopPreviewDialogEvent, "seq">,
+  ): void => {
+    const state = dialogStateOf(webContentsId);
+    nextDialogSeq += 1;
+    state.events.push({ seq: nextDialogSeq, ...event });
+    if (state.events.length > MAX_PREVIEW_DIALOG_EVENTS) {
+      state.events.shift();
+    }
+  };
+
+  const shouldInterceptDialogs = (contents: WebContents, state: GuestDialogState): boolean => {
+    if (!state.visible || state.agentControlled || state.navigationArmed || state.armed !== null) {
+      return true;
+    }
+    const ownerWindow = BrowserWindow.fromWebContents(contents.hostWebContents ?? contents);
+    if (ownerWindow !== null && (!ownerWindow.isVisible() || ownerWindow.isMinimized())) {
+      return true;
+    }
+    return false;
+  };
+
+  const replaceMainNewDocumentScript = (
+    contents: WebContents,
+    state: GuestDialogState,
+    armedForNewDoc: ArmedPreviewDialogResponse | null,
+  ): void => {
+    if (contents.isDestroyed() || !contents.debugger.isAttached()) return;
+    const prior = state.newDocumentScriptId;
+    state.newDocumentScriptId = undefined;
+    if (prior !== undefined) {
+      void contents.debugger
+        .sendCommand("Page.removeScriptToEvaluateOnNewDocument", { identifier: prior })
+        .catch(() => {});
+    }
+    const source = buildPreviewDialogScript({
+      token: state.token,
+      intercept: shouldInterceptDialogs(contents, state),
+      armed: armedForNewDoc,
+    });
+    void contents.debugger
+      .sendCommand("Page.addScriptToEvaluateOnNewDocument", { source })
+      .then((res) => {
+        const identifier = (res as { identifier?: unknown } | undefined)?.identifier;
+        if (typeof identifier === "string") {
+          state.newDocumentScriptId = identifier;
+        }
+      })
+      .catch(() => {});
+  };
+
+  const ensureUnloadListener = (contents: WebContents): void => {
+    const state = dialogStateOf(contents.id);
+    if (state.unloadListenerInstalled) return;
+    state.unloadListenerInstalled = true;
+    contents.on("will-prevent-unload", (event) => {
+      if ((state.navigationArmed || state.activeAgentActions > 0) && state.armed?.accept === true) {
+        state.armed = null;
+        // Strip the armed answer from the new-document script immediately so
+        // the destination document cannot spend the same one-shot approval.
+        replaceMainNewDocumentScript(contents, state, null);
+        event.preventDefault();
+        recordDialogEvent(contents.id, { type: "beforeunload", message: "", accepted: true });
+        return;
+      }
+      // Preserve the page's unload veto by default so unsaved edits are never
+      // silently discarded. Electron already resolves this without an OS popup.
+      recordDialogEvent(contents.id, { type: "beforeunload", message: "", accepted: false });
+    });
+  };
+
+  const installDialogInterceptorOnChild = (
+    contents: WebContents,
+    state: GuestDialogState,
+    childSession: string,
+  ): void => {
+    const source = buildPreviewDialogScript({
+      token: state.token,
+      intercept: shouldInterceptDialogs(contents, state),
+      armed: null,
+    });
+    void contents.debugger
+      .sendCommand("Runtime.addBinding", { name: PREVIEW_DIALOG_BINDING }, childSession)
+      .catch(() => {});
+    void contents.debugger
+      .sendCommand("Page.addScriptToEvaluateOnNewDocument", { source }, childSession)
+      .then((res) => {
+        const identifier = (res as { identifier?: unknown } | undefined)?.identifier;
+        if (typeof identifier === "string") {
+          state.childNewDocumentScriptIds.set(childSession, identifier);
+        }
+      })
+      .catch(() => {});
+    void contents.debugger
+      .sendCommand("Runtime.evaluate", { expression: source }, childSession)
+      .catch(() => {});
+  };
+
+  const syncDialogInterceptor = Effect.fn("PreviewAutomation.syncDialogInterceptor")(function* (
+    contents: WebContents,
+    state: GuestDialogState,
+    options?: {
+      readonly targetSessionId?: string | undefined;
+      readonly armed?: ArmedPreviewDialogResponse | null | undefined;
+      readonly updateNewDocument?: boolean | undefined;
+      readonly newDocumentArmed?: ArmedPreviewDialogResponse | null | undefined;
+    },
+  ) {
+    if (contents.isDestroyed() || !contents.debugger.isAttached()) return;
+    const intercept = shouldInterceptDialogs(contents, state);
+    const armed = options?.armed ?? null;
+    const targetSessionId = options?.targetSessionId;
+    const tab = attached.get(contents.id);
+
+    if (options?.updateNewDocument === true) {
+      if (state.newDocumentScriptId !== undefined) {
+        yield* sendCommand(contents, "Page.removeScriptToEvaluateOnNewDocument", {
+          identifier: state.newDocumentScriptId,
+        }).pipe(Effect.ignore);
+        state.newDocumentScriptId = undefined;
+      }
+      const newDocSource = buildPreviewDialogScript({
+        token: state.token,
+        intercept,
+        armed: options.newDocumentArmed ?? null,
+      });
+      const added = (yield* sendCommand(contents, "Page.addScriptToEvaluateOnNewDocument", {
+        source: newDocSource,
+      }).pipe(Effect.orElseSucceed(() => ({})))) as { identifier?: unknown };
+      if (typeof added.identifier === "string") {
+        state.newDocumentScriptId = added.identifier;
+      }
+      if (tab !== undefined) {
+        const childNewDocSource = buildPreviewDialogScript({
+          token: state.token,
+          intercept,
+          armed: null,
+        });
+        for (const childSession of tab.frameSessions.values()) {
+          const prior = state.childNewDocumentScriptIds.get(childSession);
+          if (prior !== undefined) {
+            yield* sendCommand(
+              contents,
+              "Page.removeScriptToEvaluateOnNewDocument",
+              { identifier: prior },
+              { sessionId: childSession },
+            ).pipe(Effect.ignore);
+            state.childNewDocumentScriptIds.delete(childSession);
+          }
+          const childAdded = (yield* sendCommand(
+            contents,
+            "Page.addScriptToEvaluateOnNewDocument",
+            { source: childNewDocSource },
+            { sessionId: childSession },
+          ).pipe(Effect.orElseSucceed(() => ({})))) as { identifier?: unknown };
+          if (typeof childAdded.identifier === "string") {
+            state.childNewDocumentScriptIds.set(childSession, childAdded.identifier);
+          }
+        }
+      }
+    }
+
+    const mainSource = buildPreviewDialogScript({
+      token: state.token,
+      intercept,
+      armed: targetSessionId === undefined ? armed : null,
+    });
+    // Without `Runtime.enable`, `Runtime.addBinding` binds only the current
+    // execution context, so re-adding it here ensures every newly navigated
+    // document gets a live binding and flushes any events queued during load.
+    yield* sendCommand(contents, "Runtime.addBinding", {
+      name: PREVIEW_DIALOG_BINDING,
+    }).pipe(Effect.ignore);
+    yield* sendCommand(contents, "Runtime.evaluate", { expression: mainSource }).pipe(
+      Effect.ignore,
+    );
+    if (tab !== undefined) {
+      for (const childSession of tab.frameSessions.values()) {
+        const childSource = buildPreviewDialogScript({
+          token: state.token,
+          intercept,
+          armed: targetSessionId === childSession ? armed : null,
+        });
+        yield* sendCommand(
+          contents,
+          "Runtime.addBinding",
+          { name: PREVIEW_DIALOG_BINDING },
+          { sessionId: childSession },
+        ).pipe(Effect.ignore);
+        yield* sendCommand(
+          contents,
+          "Runtime.evaluate",
+          { expression: childSource },
+          { sessionId: childSession },
+        ).pipe(Effect.ignore);
+      }
+    }
+  });
+
+  const onHumanControlOfDialogs = (webContentsId: number, contents: WebContents): void => {
+    const state = dialogStates.get(webContentsId);
+    if (state === undefined) return;
+    state.agentControlled = false;
+    state.armed = null;
+    state.navigationArmed = false;
+    state.lastTargetSessionId = undefined;
+    if (contents.isDestroyed() || !contents.debugger.isAttached()) return;
+    const intercept = shouldInterceptDialogs(contents, state);
+    const source = buildPreviewDialogScript({
+      token: state.token,
+      intercept,
+      armed: null,
+    });
+    void contents.debugger.sendCommand("Runtime.evaluate", { expression: source }).catch(() => {});
+    const tab = attached.get(webContentsId);
+    if (tab !== undefined) {
+      for (const childSession of tab.frameSessions.values()) {
+        void contents.debugger
+          .sendCommand("Runtime.evaluate", { expression: source }, childSession)
+          .catch(() => {});
+      }
+    }
+    replaceMainNewDocumentScript(contents, state, null);
+  };
+
+  const resolveActiveKeyboardSession = (
+    webContentsId: number,
+    state: GuestDialogState,
+  ): string | undefined => {
+    const candidate = state.lastTargetSessionId;
+    if (candidate === undefined) return undefined;
+    const tab = attached.get(webContentsId);
+    if (tab === undefined) return undefined;
+    for (const sessionId of tab.frameSessions.values()) {
+      if (sessionId === candidate) return candidate;
+    }
+    state.lastTargetSessionId = undefined;
+    return undefined;
+  };
+
+  const withAgentDialogScope = <A, E>(
+    contents: WebContents,
+    targetSessionId: string | undefined,
+    effect: Effect.Effect<A, E>,
+    options?: { readonly recordTargetSession?: boolean | undefined },
+  ): Effect.Effect<A, E> =>
+    Effect.gen(function* () {
+      const state = dialogStateOf(contents.id);
+      const wasAgentControlled = state.agentControlled;
+      state.agentControlled = true;
+      state.activeAgentActions += 1;
+      if (options?.recordTargetSession === true) {
+        state.lastTargetSessionId = targetSessionId;
+      }
+      const armedToUse = state.armed;
+      yield* syncDialogInterceptor(contents, state, {
+        targetSessionId,
+        armed: armedToUse,
+        updateNewDocument: !wasAgentControlled,
+      }).pipe(Effect.ignore);
+      return yield* effect.pipe(
+        Effect.ensuring(
+          Effect.gen(function* () {
+            state.activeAgentActions = Math.max(0, state.activeAgentActions - 1);
+            // Expire any unused armed response after the single next action so
+            // it cannot authorize an unrelated later navigation or click.
+            if (state.activeAgentActions === 0 && !state.navigationArmed) {
+              state.armed = null;
+            }
+            yield* syncDialogInterceptor(contents, state, {
+              targetSessionId,
+              armed: null,
+            }).pipe(Effect.ignore);
+          }),
+        ),
+      );
+    });
+
+  const ensureControlEpochUnchanged = (
+    contents: WebContents,
+    expectedEpoch: number | undefined,
+    method: string,
+  ): Effect.Effect<void, PreviewCommandError> => {
+    if (expectedEpoch === undefined) return Effect.void;
+    const currentEpoch = attached.get(contents.id)?.controlEpoch;
+    if (currentEpoch !== undefined && currentEpoch !== expectedEpoch) {
+      return failCommand(contents, method, "the user took control of this tab");
+    }
+    return Effect.void;
+  };
+
   const trackedDestruction = new WeakSet<WebContents>();
   // Registered once per guest (outside `tab.dispose`) so detaching the debugger
   // (e.g. opening DevTools) never drops cleanup for `frameNumbering` and `lifecycles`.
@@ -2201,7 +2665,9 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
       drawWaiters.get(webContentsId)?.();
       frameNumbering.delete(webContentsId);
       attached.delete(webContentsId);
+      attachLocks.delete(webContentsId);
       lifecycles.delete(webContentsId);
+      dialogStates.delete(webContentsId);
     });
   };
 
@@ -2907,6 +3373,81 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
       }).pipe(Effect.ignore);
     }),
     setLifecycle,
+    setVisibility: Effect.fn("PreviewAutomation.setVisibility")(function* (
+      webContentsId: number,
+      visible: boolean,
+    ) {
+      const contents = yield* resolve(webContentsId);
+      const state = dialogStateOf(webContentsId);
+      if (state.visible === visible) return;
+      state.visible = visible;
+      if (contents.debugger.isAttached()) {
+        yield* syncDialogInterceptor(contents, state, {
+          armed: state.navigationArmed ? state.armed : null,
+          updateNewDocument: true,
+        }).pipe(Effect.ignore);
+      }
+    }),
+    refreshWindowVisibility: Effect.fn("PreviewAutomation.refreshWindowVisibility")(function* (
+      window: BrowserWindow,
+    ) {
+      if (window.isDestroyed() || window.webContents.isDestroyed()) return;
+      const hostId = window.webContents.id;
+      for (const contents of webContents.getAllWebContents()) {
+        if (contents.isDestroyed() || contents.getType() !== "webview") continue;
+        if (contents.hostWebContents?.id !== hostId) continue;
+        const state = dialogStates.get(contents.id);
+        if (state === undefined || !contents.debugger.isAttached()) continue;
+        yield* syncDialogInterceptor(contents, state, {
+          armed: state.navigationArmed ? state.armed : null,
+          updateNewDocument: true,
+        }).pipe(Effect.ignore);
+      }
+    }),
+    setDialogResponse: Effect.fn("PreviewAutomation.setDialogResponse")(function* (
+      input: DesktopPreviewSetDialogResponseInput,
+    ) {
+      const contents = yield* resolveAttached(input.webContentsId);
+      const state = dialogStateOf(input.webContentsId);
+      const wasAgentControlled = state.agentControlled;
+      state.agentControlled = true;
+      state.armed = {
+        accept: input.accept,
+        ...(input.promptText === undefined ? {} : { promptText: input.promptText }),
+      };
+      // Keep the page's armed slot empty between actions so a human click
+      // cannot accidentally consume an armed answer; only ensure interception
+      // is active.
+      yield* syncDialogInterceptor(contents, state, {
+        armed: null,
+        updateNewDocument: !wasAgentControlled,
+      }).pipe(Effect.ignore);
+    }),
+    setNavigationScope: Effect.fn("PreviewAutomation.setNavigationScope")(function* (
+      webContentsId: number,
+      active: boolean,
+    ) {
+      const contents = yield* resolveAttached(webContentsId);
+      const state = dialogStateOf(webContentsId);
+      if (active) {
+        state.agentControlled = true;
+        state.navigationArmed = true;
+        yield* syncDialogInterceptor(contents, state, {
+          armed: state.armed,
+          updateNewDocument: true,
+          newDocumentArmed: state.armed,
+        }).pipe(Effect.ignore);
+      } else {
+        state.navigationArmed = false;
+        // Expire any unused armed answer after the navigation finishes.
+        state.armed = null;
+        yield* syncDialogInterceptor(contents, state, {
+          armed: null,
+          updateNewDocument: true,
+          newDocumentArmed: null,
+        }).pipe(Effect.ignore);
+      }
+    }),
     memory: Effect.sync(() => {
       // Every guest here is a browser page: the window refuses any other
       // webview at attach.
@@ -3025,36 +3566,59 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
       const route = yield* routePoint(contents, point);
       const at = route.at;
       const clickCount = input.doubleClick === true ? 2 : 1;
-      expectAgentInput(contents.id, "mouseDown");
-      // Real input events rather than element.click(): hover, focus and blur
-      // fire as they would for a person, and a handler that checks isTrusted
-      // behaves the same way too.
-      yield* sendCommand(
+      return yield* withAgentDialogScope(
         contents,
-        "Input.dispatchMouseEvent",
-        { type: "mousePressed", x: at.x, y: at.y, button: "left", clickCount },
-        { sessionId: route.sessionId },
+        route.sessionId,
+        Effect.gen(function* () {
+          yield* ensureControlEpochUnchanged(
+            contents,
+            input.controlEpoch,
+            "Input.dispatchMouseEvent",
+          );
+          expectAgentInput(contents.id, "mouseDown");
+          // Real input events rather than element.click(): hover, focus and blur
+          // fire as they would for a person, and a handler that checks isTrusted
+          // behaves the same way too.
+          yield* sendCommand(
+            contents,
+            "Input.dispatchMouseEvent",
+            { type: "mousePressed", x: at.x, y: at.y, button: "left", clickCount },
+            { sessionId: route.sessionId },
+          );
+          yield* ensureControlEpochUnchanged(
+            contents,
+            input.controlEpoch,
+            "Input.dispatchMouseEvent",
+          );
+          yield* sendCommand(
+            contents,
+            "Input.dispatchMouseEvent",
+            { type: "mouseReleased", x: at.x, y: at.y, button: "left", clickCount },
+            { sessionId: route.sessionId },
+          );
+          return point;
+        }),
+        { recordTargetSession: true },
       );
-      yield* sendCommand(
-        contents,
-        "Input.dispatchMouseEvent",
-        { type: "mouseReleased", x: at.x, y: at.y, button: "left", clickCount },
-        { sessionId: route.sessionId },
-      );
-      return point;
     }),
     move: Effect.fn("PreviewAutomation.move")(function* (input: DesktopPreviewMoveInput) {
       const contents = yield* resolveAttached(input.webContentsId);
       const point = yield* targetPoint(contents, input.target);
       const route = yield* routePoint(contents, point);
       const at = route.at;
-      yield* sendCommand(
+      return yield* withAgentDialogScope(
         contents,
-        "Input.dispatchMouseEvent",
-        { type: "mouseMoved", x: at.x, y: at.y },
-        { sessionId: route.sessionId },
+        route.sessionId,
+        Effect.gen(function* () {
+          yield* sendCommand(
+            contents,
+            "Input.dispatchMouseEvent",
+            { type: "mouseMoved", x: at.x, y: at.y },
+            { sessionId: route.sessionId },
+          );
+          return point;
+        }),
       );
-      return point;
     }),
     drag: Effect.fn("PreviewAutomation.drag")(function* (input: DesktopPreviewDragInput) {
       const contents = yield* resolveAttached(input.webContentsId);
@@ -3065,99 +3629,134 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
       const route = yield* routePoint(contents, from);
       const start = route.at;
       const end = route.toFrame(to);
-      expectAgentInput(contents.id, "mouseDown");
-      yield* sendCommand(
+      return yield* withAgentDialogScope(
         contents,
-        "Input.dispatchMouseEvent",
-        { type: "mousePressed", x: start.x, y: start.y, button: "left", clickCount: 1 },
-        { sessionId: route.sessionId },
+        route.sessionId,
+        Effect.gen(function* () {
+          yield* ensureControlEpochUnchanged(
+            contents,
+            input.controlEpoch,
+            "Input.dispatchMouseEvent",
+          );
+          expectAgentInput(contents.id, "mouseDown");
+          yield* sendCommand(
+            contents,
+            "Input.dispatchMouseEvent",
+            { type: "mousePressed", x: start.x, y: start.y, button: "left", clickCount: 1 },
+            { sessionId: route.sessionId },
+          );
+          for (let step = 1; step <= DRAG_MOVE_STEPS; step += 1) {
+            yield* ensureControlEpochUnchanged(
+              contents,
+              input.controlEpoch,
+              "Input.dispatchMouseEvent",
+            );
+            const progress = step / DRAG_MOVE_STEPS;
+            yield* sendCommand(
+              contents,
+              "Input.dispatchMouseEvent",
+              {
+                type: "mouseMoved",
+                x: start.x + (end.x - start.x) * progress,
+                y: start.y + (end.y - start.y) * progress,
+                button: "left",
+                buttons: 1,
+              },
+              { sessionId: route.sessionId },
+            );
+          }
+          yield* ensureControlEpochUnchanged(
+            contents,
+            input.controlEpoch,
+            "Input.dispatchMouseEvent",
+          );
+          yield* sendCommand(
+            contents,
+            "Input.dispatchMouseEvent",
+            { type: "mouseReleased", x: end.x, y: end.y, button: "left", clickCount: 1 },
+            { sessionId: route.sessionId },
+          );
+          return { from, to };
+        }),
       );
-      for (let step = 1; step <= DRAG_MOVE_STEPS; step += 1) {
-        const progress = step / DRAG_MOVE_STEPS;
-        yield* sendCommand(
-          contents,
-          "Input.dispatchMouseEvent",
-          {
-            type: "mouseMoved",
-            x: start.x + (end.x - start.x) * progress,
-            y: start.y + (end.y - start.y) * progress,
-            button: "left",
-            buttons: 1,
-          },
-          { sessionId: route.sessionId },
-        );
-      }
-      yield* sendCommand(
-        contents,
-        "Input.dispatchMouseEvent",
-        { type: "mouseReleased", x: end.x, y: end.y, button: "left", clickCount: 1 },
-        { sessionId: route.sessionId },
-      );
-      return { from, to };
     }),
     // Into whatever the page has focused: the renderer clicks the field first,
     // as its own step, so the page needs the keyboard only for the keys.
     type: Effect.fn("PreviewAutomation.type")(function* (input: DesktopPreviewTypeInput) {
       yield* agentKeys(input.webContentsId, input.controlEpoch, (send, { contents, refusal }) =>
-        Effect.gen(function* () {
-          // The click may have landed on something that takes no text: a
-          // button, a label, a layer over the field. Then nothing is sent,
-          // and the agent hears that nothing was typed. Sending "select all"
-          // regardless is what used to highlight the whole page.
-          let receiver = yield* findTextReceiver(contents);
-          if (receiver === "field" && input.clear === true) {
-            receiver = yield* clearTextReceiver(contents, refusal);
-          }
-          if (receiver === "none") {
-            return yield* failCommand(contents, "Input.insertText", NO_TEXT_FIELD);
-          }
-          if (receiver === "editContext" && input.clear === true) {
-            // The editor draws its own text and selects it on its own
-            // shortcut, so it gets the chord a person would press. No `text`:
-            // the chord must not also type an "a".
-            const chord = {
-              key: "a",
-              code: "KeyA",
-              windowsVirtualKeyCode: 65,
-              modifiers: toCdpModifierBitmask([process.platform === "darwin" ? "Meta" : "Control"]),
-            };
-            yield* send("Input.dispatchKeyEvent", { type: "keyDown", ...chord });
-            yield* send("Input.dispatchKeyEvent", { type: "keyUp", ...chord });
-          }
-          yield* send("Input.insertText", { text: input.text });
-          if (input.submit === true) {
-            const enter = toCdpKeyDefinition("Enter");
-            yield* send("Input.dispatchKeyEvent", { type: "keyDown", ...enter });
-            const { text: _text, ...releasedEnter } = enter;
-            yield* send("Input.dispatchKeyEvent", { type: "keyUp", ...releasedEnter });
-          }
-        }),
+        withAgentDialogScope(
+          contents,
+          resolveActiveKeyboardSession(contents.id, dialogStateOf(contents.id)),
+          Effect.gen(function* () {
+            // The click may have landed on something that takes no text: a
+            // button, a label, a layer over the field. Then nothing is sent,
+            // and the agent hears that nothing was typed. Sending "select all"
+            // regardless is what used to highlight the whole page.
+            let receiver = yield* findTextReceiver(contents);
+            if (receiver === "field" && input.clear === true) {
+              receiver = yield* clearTextReceiver(contents, refusal);
+            }
+            if (receiver === "none") {
+              return yield* failCommand(contents, "Input.insertText", NO_TEXT_FIELD);
+            }
+            if (receiver === "editContext" && input.clear === true) {
+              // The editor draws its own text and selects it on its own
+              // shortcut, so it gets the chord a person would press. No `text`:
+              // the chord must not also type an "a".
+              const chord = {
+                key: "a",
+                code: "KeyA",
+                windowsVirtualKeyCode: 65,
+                modifiers: toCdpModifierBitmask([
+                  process.platform === "darwin" ? "Meta" : "Control",
+                ]),
+              };
+              yield* send("Input.dispatchKeyEvent", { type: "keyDown", ...chord });
+              yield* send("Input.dispatchKeyEvent", { type: "keyUp", ...chord });
+            }
+            yield* send("Input.insertText", { text: input.text });
+            if (input.submit === true) {
+              const enter = toCdpKeyDefinition("Enter");
+              yield* send("Input.dispatchKeyEvent", { type: "keyDown", ...enter });
+              const { text: _text, ...releasedEnter } = enter;
+              yield* send("Input.dispatchKeyEvent", { type: "keyUp", ...releasedEnter });
+            }
+          }),
+        ),
       );
     }),
     press: Effect.fn("PreviewAutomation.press")(function* (input: DesktopPreviewPressInput) {
       const definition = toCdpKeyDefinition(input.key);
       const modifiers = toCdpModifierBitmask(input.modifiers);
-      yield* agentKeys(input.webContentsId, input.controlEpoch, (send) =>
-        Effect.gen(function* () {
-          yield* send("Input.dispatchKeyEvent", { type: "keyDown", ...definition, modifiers });
-          const { text: _text, ...releasedDefinition } = definition;
-          yield* send("Input.dispatchKeyEvent", {
-            type: "keyUp",
-            ...releasedDefinition,
-            modifiers,
-          });
-        }),
+      yield* agentKeys(input.webContentsId, input.controlEpoch, (send, { contents }) =>
+        withAgentDialogScope(
+          contents,
+          resolveActiveKeyboardSession(contents.id, dialogStateOf(contents.id)),
+          Effect.gen(function* () {
+            yield* send("Input.dispatchKeyEvent", { type: "keyDown", ...definition, modifiers });
+            const { text: _text, ...releasedDefinition } = definition;
+            yield* send("Input.dispatchKeyEvent", {
+              type: "keyUp",
+              ...releasedDefinition,
+              modifiers,
+            });
+          }),
+        ),
       );
     }),
     scroll: Effect.fn("PreviewAutomation.scroll")(function* (input: DesktopPreviewScrollInput) {
       const contents = yield* resolveAttached(input.webContentsId);
       if (input.target !== undefined) {
         const node = yield* resolveNode(contents, input.target);
-        yield* sendCommand(
+        yield* withAgentDialogScope(
           contents,
-          "DOM.scrollIntoViewIfNeeded",
-          { backendNodeId: node.backendNodeId },
-          { sessionId: node.sessionId },
+          node.sessionId,
+          sendCommand(
+            contents,
+            "DOM.scrollIntoViewIfNeeded",
+            { backendNodeId: node.backendNodeId },
+            { sessionId: node.sessionId },
+          ).pipe(Effect.asVoid),
         );
         return;
       }
@@ -3171,50 +3770,62 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
       };
       const route = yield* routePoint(contents, center);
       const at = route.at;
-      expectAgentInput(contents.id, "mouseWheel");
-      yield* sendCommand(
+      yield* withAgentDialogScope(
         contents,
-        "Input.dispatchMouseEvent",
-        {
-          type: "mouseWheel",
-          x: at.x,
-          y: at.y,
-          deltaX: input.deltaX ?? 0,
-          deltaY: input.deltaY ?? 0,
-        },
-        { sessionId: route.sessionId },
+        route.sessionId,
+        Effect.gen(function* () {
+          expectAgentInput(contents.id, "mouseWheel");
+          yield* sendCommand(
+            contents,
+            "Input.dispatchMouseEvent",
+            {
+              type: "mouseWheel",
+              x: at.x,
+              y: at.y,
+              deltaX: input.deltaX ?? 0,
+              deltaY: input.deltaY ?? 0,
+            },
+            { sessionId: route.sessionId },
+          );
+        }),
       );
     }),
     evaluate: Effect.fn("PreviewAutomation.evaluate")(function* (
       input: DesktopPreviewEvaluateInput,
     ) {
       const contents = yield* resolveAttached(input.webContentsId);
-      const result = (yield* sendCommand(
+      return yield* withAgentDialogScope(
         contents,
-        "Runtime.evaluate",
-        {
-          expression: input.expression,
-          returnByValue: true,
-          awaitPromise: true,
-        },
-        { timeout: AGENT_SCRIPT_TIMEOUT },
-      )) as {
-        result?: { value?: unknown };
-        exceptionDetails?: {
-          text?: string;
-          exception?: { description?: string; value?: unknown };
-        };
-      };
-      if (result.exceptionDetails !== undefined) {
-        const exception = result.exceptionDetails.exception;
-        const detail =
-          exception?.description ??
-          (exception?.value === undefined ? undefined : String(exception.value)) ??
-          result.exceptionDetails.text ??
-          "the expression threw an exception";
-        return yield* failCommand(contents, "Runtime.evaluate", detail);
-      }
-      return result.result?.value;
+        undefined,
+        Effect.gen(function* () {
+          const result = (yield* sendCommand(
+            contents,
+            "Runtime.evaluate",
+            {
+              expression: input.expression,
+              returnByValue: true,
+              awaitPromise: true,
+            },
+            { timeout: AGENT_SCRIPT_TIMEOUT },
+          )) as {
+            result?: { value?: unknown };
+            exceptionDetails?: {
+              text?: string;
+              exception?: { description?: string; value?: unknown };
+            };
+          };
+          if (result.exceptionDetails !== undefined) {
+            const exception = result.exceptionDetails.exception;
+            const detail =
+              exception?.description ??
+              (exception?.value === undefined ? undefined : String(exception.value)) ??
+              result.exceptionDetails.text ??
+              "the expression threw an exception";
+            return yield* failCommand(contents, "Runtime.evaluate", detail);
+          }
+          return result.result?.value;
+        }),
+      );
     }),
     waitFor: Effect.fn("PreviewAutomation.waitFor")(function* (input: DesktopPreviewWaitForInput) {
       const contents = yield* resolveAttached(input.webContentsId);

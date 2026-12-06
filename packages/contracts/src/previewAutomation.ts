@@ -51,6 +51,7 @@ export const PreviewAutomationOperationSchema = Schema.Literals([
   "screenshot",
   "resize",
   "setAppearance",
+  "dialog",
 ]);
 export type PreviewAutomationOperation = typeof PreviewAutomationOperationSchema.Type;
 
@@ -73,6 +74,7 @@ export const PREVIEW_AUTOMATION_OPERATIONS = [
   "screenshot",
   "resize",
   "setAppearance",
+  "dialog",
 ] as const satisfies ReadonlyArray<PreviewAutomationOperation>;
 
 /**
@@ -500,6 +502,34 @@ export const PreviewAutomationSetAppearanceInputSchema = Schema.Struct({
   colorScheme: Schema.Literals(["light", "dark"]),
 });
 
+export const PreviewAutomationDialogTypeSchema = Schema.Literals([
+  "alert",
+  "confirm",
+  "prompt",
+  "beforeunload",
+]);
+export type PreviewAutomationDialogType = typeof PreviewAutomationDialogTypeSchema.Type;
+
+export const PreviewAutomationDialogEventSchema = Schema.Struct({
+  type: PreviewAutomationDialogTypeSchema,
+  message: Schema.String,
+  defaultPrompt: Schema.optionalKey(Schema.String),
+  /** Whether the dialog was accepted (OK) or dismissed (Cancel). */
+  accepted: Schema.Boolean,
+  /** Text returned to the page when type is "prompt" and accepted is true. */
+  promptText: Schema.optionalKey(Schema.String),
+});
+export type PreviewAutomationDialogEvent = typeof PreviewAutomationDialogEventSchema.Type;
+
+export const PreviewAutomationDialogInputSchema = Schema.Struct({
+  ...PreviewAutomationTabTargetFields,
+  /** Whether to accept (OK) or dismiss (Cancel) the next confirm() or prompt() dialog. */
+  accept: Schema.Boolean,
+  /** Text returned when the next dialog is a prompt() and accept is true. */
+  promptText: Schema.optionalKey(Schema.String),
+});
+export type PreviewAutomationDialogInput = typeof PreviewAutomationDialogInputSchema.Type;
+
 export const PreviewAutomationEmptyInputSchema = PreviewAutomationTabTargetInputSchema;
 
 // --- Operation results ------------------------------------------------------
@@ -511,8 +541,20 @@ export const PreviewAutomationStatusSchema = Schema.Struct({
   loading: Schema.Boolean,
   width: Schema.Finite,
   height: Schema.Finite,
+  /**
+   * JavaScript dialogs (`alert`, `confirm`, `prompt`, `beforeunload`)
+   * intercepted on this tab since the previous tool response. Omitted when
+   * none fired.
+   */
+  dialogs: Schema.optionalKey(Schema.Array(PreviewAutomationDialogEventSchema)),
 });
 export type PreviewAutomationStatus = typeof PreviewAutomationStatusSchema.Type;
+
+export const PreviewAutomationEvaluateResultSchema = Schema.Struct({
+  result: Schema.Unknown,
+  dialogs: Schema.optionalKey(Schema.Array(PreviewAutomationDialogEventSchema)),
+});
+export type PreviewAutomationEvaluateResult = typeof PreviewAutomationEvaluateResultSchema.Type;
 
 /**
  * Where the page ended up after an action that can follow a link: a click, a

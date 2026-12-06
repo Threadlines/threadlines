@@ -27,6 +27,7 @@ export const THREADLINES_MCP_TOOL_INVENTORY = {
     "browser_evaluate",
     "browser_resize",
     "browser_set_appearance",
+    "browser_dialog",
   ],
   threadlines_room: [
     "room_agents",

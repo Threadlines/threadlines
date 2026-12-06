@@ -14,9 +14,11 @@
 import {
   PreviewAutomationActionStatusSchema,
   PreviewAutomationCloseTabInputSchema,
+  PreviewAutomationDialogInputSchema,
   PreviewAutomationEmptyInputSchema,
   PreviewAutomationErrorSchema,
   PreviewAutomationEvaluateInputSchema,
+  PreviewAutomationEvaluateResultSchema,
   PreviewAutomationNavigateInputSchema,
   PreviewAutomationOpenTabInputSchema,
   PreviewAutomationPressInputSchema,
@@ -182,7 +184,7 @@ export const BrowserNavigateTool = changesThePage(
 export const BrowserClickTool = changesThePage(
   Tool.make("browser_click", {
     description:
-      'Click an element and return updated page state. Prefer `ref` from browser_snapshot; `locator` takes a strict Playwright locator (e.g. `internal:role=button[name="Save"i]`), `selector` is CSS, `text` matches visible text (searches page then frames). Do not retry a succeeded destructive click. New tabs appear in `openedTabs` (use browser_select_tab); sign-in pop-ups appear in `openedWindows` (ask the user to complete them).',
+      'Click an element and return updated page state. Prefer `ref` from browser_snapshot; `locator` takes a strict Playwright locator (e.g. `internal:role=button[name="Save"i]`), `selector` is CSS, `text` matches visible text (searches page then frames). Do not retry a succeeded destructive click. New tabs appear in `openedTabs` (use browser_select_tab); sign-in pop-ups appear in `openedWindows` (ask the user to complete them). Intercepted `alert`/`confirm`/`prompt` dialogs appear in `dialogs` (call browser_dialog before retrying to accept a confirm or answer a prompt).',
     parameters: BrowserClickParameters,
     success: PreviewAutomationActionStatusSchema,
     failure: PreviewAutomationErrorSchema,
@@ -265,7 +267,7 @@ export const BrowserEvaluateTool = loadedOnDemand(
       description:
         "Evaluate JavaScript in the page and return `{result}` (JSON-serializable values).",
       parameters: PreviewAutomationEvaluateInputSchema,
-      success: Schema.Struct({ result: Schema.Unknown }),
+      success: PreviewAutomationEvaluateResultSchema,
       failure: PreviewAutomationErrorSchema,
     }).annotate(Tool.Title, "Run JavaScript"),
   ),
@@ -299,6 +301,20 @@ export const BrowserSetAppearanceTool = loadedOnDemand(
   ),
 );
 
+export const BrowserDialogTool = loadedOnDemand(
+  changesThePage(
+    Tool.make("browser_dialog", {
+      description:
+        "Set the one-shot answer (`accept`, and optional `promptText`) for the next `confirm()` or `prompt()` dialog (or `beforeunload` on navigation) triggered by your next browser action. Without this, confirm and prompt dialogs are dismissed automatically and reported in `dialogs`.",
+      parameters: PreviewAutomationDialogInputSchema,
+      success: PreviewAutomationStatusSchema,
+      failure: PreviewAutomationErrorSchema,
+    })
+      .annotate(Tool.Title, "Set next dialog response")
+      .annotate(Tool.Destructive, false),
+  ),
+);
+
 /**
  * Everything except the screenshot.
  *
@@ -324,6 +340,7 @@ export const BrowserStandardToolkit = Toolkit.make(
   BrowserEvaluateTool,
   BrowserResizeTool,
   BrowserSetAppearanceTool,
+  BrowserDialogTool,
 );
 
 /** On its own, so it can answer with an image instead of a description of one. */
