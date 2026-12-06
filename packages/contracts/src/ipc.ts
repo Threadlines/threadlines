@@ -29,6 +29,8 @@ import type {
   GitGenerateCommitMessageResult,
   GitGeneratePullRequestDraftInput,
   GitGeneratePullRequestDraftResult,
+  GitInspectForcePushInput,
+  GitInspectForcePushResult,
   GitPreparePullRequestDraftInput,
   GitPreparePullRequestDraftResult,
   GitPreparePullRequestThreadInput,
@@ -2288,6 +2290,7 @@ export interface EnvironmentApi {
     ) => () => void;
   };
   git: {
+    inspectForcePush: (input: GitInspectForcePushInput) => Promise<GitInspectForcePushResult>;
     generateCommitMessage: (
       input: GitGenerateCommitMessageInput,
     ) => Promise<GitGenerateCommitMessageResult>;

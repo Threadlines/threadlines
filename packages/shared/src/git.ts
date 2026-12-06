@@ -1,4 +1,6 @@
 import type {
+  GitCommitHookFailure,
+  GitPushNonFastForwardFailure,
   GitRemoteAuthFailure,
   NewWorktreeBaseSettings,
   VcsRef,
@@ -502,6 +504,172 @@ export function describeGitRemoteAuthFailure(failure: GitRemoteAuthFailure): str
     case "ssh_host_key_verification_failed":
       return `SSH host key verification failed for ${host}. Connect once from a terminal to trust the host, then retry.`;
   }
+}
+
+const FULL_COMMIT_SHA_PATTERN = /^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/u;
+
+/**
+ * Fallback stderr classifier for bypassable Git commit hooks (`pre-commit` and
+ * `commit-msg`) when Trace2 hook exit telemetry is unavailable. Never matches
+ * `prepare-commit-msg`, GPG signing errors, or generic commit failures.
+ */
+export function classifyGitCommitHookFailure(message: string): "pre-commit" | "commit-msg" | null {
+  const normalized = message.trim();
+  if (normalized.length === 0) {
+    return null;
+  }
+  const lower = normalized.toLowerCase();
+  if (
+    /\bhusky\s*-\s*commit-msg\s+(?:script|hook)\s+failed\b/u.test(lower) ||
+    /(?<![a-z0-9-])commit-msg\s+hook\s+(?:failed|exited|rejected)\b/u.test(lower) ||
+    /\.git\/hooks\/commit-msg\b/u.test(lower)
+  ) {
+    return "commit-msg";
+  }
+  if (
+    /\bhusky\s*-\s*pre-commit\s+(?:script|hook)\s+failed\b/u.test(lower) ||
+    /(?<![a-z0-9-])pre-commit\s+hook\s+(?:failed|exited|rejected)\b/u.test(lower) ||
+    /\.git\/hooks\/pre-commit\b/u.test(lower) ||
+    /\blefthook\b[\s\S]*(?<![a-z0-9-])pre-commit\b/u.test(lower)
+  ) {
+    return "pre-commit";
+  }
+  return null;
+}
+
+/**
+ * Reads structured commit-hook failure details attached by the server on
+ * `GitCommandError`. Returns null when absent so the UI never guesses
+ * checkout/hook metadata from unstructured error strings.
+ */
+export function gitCommitHookFailureFromError(error: unknown): GitCommitHookFailure | null {
+  if (typeof error !== "object" || error === null) {
+    return null;
+  }
+  const raw = (error as { commitHookFailed?: unknown }).commitHookFailed;
+  if (typeof raw !== "object" || raw === null) {
+    return null;
+  }
+  const candidate = raw as Record<string, unknown>;
+  const hookName =
+    candidate.hookName === null || typeof candidate.hookName === "string"
+      ? candidate.hookName
+      : undefined;
+  const branch =
+    candidate.branch === null || typeof candidate.branch === "string"
+      ? candidate.branch
+      : undefined;
+  if (hookName === undefined || branch === undefined) {
+    return null;
+  }
+  const headSha =
+    candidate.headSha === undefined ||
+    candidate.headSha === null ||
+    (typeof candidate.headSha === "string" && FULL_COMMIT_SHA_PATTERN.test(candidate.headSha))
+      ? (candidate.headSha as string | null | undefined)
+      : undefined;
+  const expectedTreeSha =
+    typeof candidate.expectedTreeSha === "string" &&
+    FULL_COMMIT_SHA_PATTERN.test(candidate.expectedTreeSha)
+      ? candidate.expectedTreeSha
+      : undefined;
+  const commitMessage =
+    typeof candidate.commitMessage === "string" && candidate.commitMessage.trim().length > 0
+      ? candidate.commitMessage
+      : undefined;
+  return {
+    hookName,
+    branch,
+    ...(headSha !== undefined ? { headSha } : {}),
+    ...(expectedTreeSha !== undefined ? { expectedTreeSha } : {}),
+    ...(commitMessage !== undefined ? { commitMessage } : {}),
+  };
+}
+
+/**
+ * Returns true when `git push` stderr reports a non-fast-forward / diverged
+ * remote tip rejection. Explicitly excludes authentication, permission,
+ * protected-branch, and server hook rejections so those are never treated as
+ * force-with-lease candidates.
+ */
+export function isGitPushNonFastForwardErrorMessage(message: string): boolean {
+  const normalized = message.trim();
+  if (normalized.length === 0) {
+    return false;
+  }
+  if (classifyGitRemoteAuthFailure(normalized) !== null) {
+    return false;
+  }
+  const lower = normalized.toLowerCase();
+  if (
+    lower.includes("remote rejected") ||
+    lower.includes("protected branch") ||
+    lower.includes("gh006") ||
+    lower.includes("gh013") ||
+    lower.includes("pre-receive hook declined") ||
+    lower.includes("hook declined") ||
+    lower.includes("permission denied") ||
+    lower.includes("denied to ") ||
+    lower.includes("authentication failed") ||
+    lower.includes("could not read username") ||
+    lower.includes("returned error: 403")
+  ) {
+    return false;
+  }
+  return (
+    /\[\s*rejected\s*\][^\n]*\((?:non-fast-forward|fetch first|stale info)\)/u.test(lower) ||
+    lower.includes("updates were rejected because the tip of your current branch is behind") ||
+    lower.includes("updates were rejected because the remote contains work that you do not have") ||
+    lower.includes("updates were rejected because a pushed branch tip is behind its remote")
+  );
+}
+
+/**
+ * Reads structured non-fast-forward push rejection details attached by the
+ * server on `GitCommandError`. Requires valid full commit SHAs and never
+ * guesses remote tips from error strings.
+ */
+export function gitPushNonFastForwardFailureFromError(
+  error: unknown,
+): GitPushNonFastForwardFailure | null {
+  if (typeof error !== "object" || error === null) {
+    return null;
+  }
+  const raw = (error as { pushRejected?: unknown }).pushRejected;
+  if (typeof raw !== "object" || raw === null) {
+    return null;
+  }
+  const candidate = raw as Record<string, unknown>;
+  if (
+    typeof candidate.branch !== "string" ||
+    candidate.branch.trim().length === 0 ||
+    typeof candidate.remoteName !== "string" ||
+    candidate.remoteName.trim().length === 0 ||
+    typeof candidate.remoteBranch !== "string" ||
+    candidate.remoteBranch.trim().length === 0 ||
+    typeof candidate.remoteRef !== "string" ||
+    !candidate.remoteRef.startsWith("refs/heads/") ||
+    typeof candidate.remoteDisplayRef !== "string" ||
+    candidate.remoteDisplayRef.trim().length === 0 ||
+    typeof candidate.pushEndpointHash !== "string" ||
+    !FULL_COMMIT_SHA_PATTERN.test(candidate.pushEndpointHash) ||
+    typeof candidate.remoteHeadSha !== "string" ||
+    !FULL_COMMIT_SHA_PATTERN.test(candidate.remoteHeadSha) ||
+    typeof candidate.localHeadSha !== "string" ||
+    !FULL_COMMIT_SHA_PATTERN.test(candidate.localHeadSha)
+  ) {
+    return null;
+  }
+  return {
+    branch: candidate.branch,
+    remoteName: candidate.remoteName,
+    remoteBranch: candidate.remoteBranch,
+    remoteRef: candidate.remoteRef,
+    remoteDisplayRef: candidate.remoteDisplayRef,
+    pushEndpointHash: candidate.pushEndpointHash,
+    remoteHeadSha: candidate.remoteHeadSha,
+    localHeadSha: candidate.localHeadSha,
+  };
 }
 
 export interface GitRemoteEndpoint {

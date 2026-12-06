@@ -12,6 +12,8 @@ import { ChildProcessSpawner } from "effect/process";
 import {
   type CheckpointRef,
   GitCommandError,
+  type GitForceWithLeaseInput,
+  type GitInspectForcePushResult,
   type VcsError,
   VcsProcessExitError,
   type VcsSwitchRefInput,
@@ -200,6 +202,12 @@ export interface GitCommitProgress {
   }) => Effect.Effect<void, never>;
 }
 
+export interface GitCommitExpectedCheckout {
+  readonly branch?: string | null;
+  readonly headSha?: string | null;
+  readonly treeSha?: string;
+}
+
 export interface GitCommitOptions {
   readonly timeoutMs?: number;
   readonly progress?: GitCommitProgress;
@@ -209,6 +217,17 @@ export interface GitCommitOptions {
    * unrelated staged files and partial hunks stay untouched.
    */
   readonly filePaths?: readonly string[];
+  /** Bypass `pre-commit` and `commit-msg` hooks (`git commit --no-verify`). */
+  readonly noVerify?: boolean;
+  /** Verified atomically inside the commit mutation permit immediately before `git commit`. */
+  readonly expectedCheckout?: GitCommitExpectedCheckout;
+  /** Receives the exact prepared index tree SHA (`git write-tree`) right before `git commit` runs. */
+  readonly onPreparedTree?: (treeSha: string) => void;
+}
+
+export interface GitPushOptions {
+  readonly remoteName?: string | null;
+  readonly forceWithLease?: GitForceWithLeaseInput;
 }
 
 export interface GitPushResult {
@@ -321,8 +340,15 @@ export interface GitVcsDriverShape {
   readonly pushCurrentBranch: (
     cwd: string,
     fallbackBranch: string | null,
-    options?: { readonly remoteName?: string | null },
+    options?: GitPushOptions,
   ) => Effect.Effect<GitPushResult, GitCommandError>;
+  /**
+   * Inspects whether the current non-default branch is eligible for a safe
+   * `--force-with-lease` push against the live push destination. Read-only.
+   */
+  readonly inspectForcePush: (
+    cwd: string,
+  ) => Effect.Effect<GitInspectForcePushResult, GitCommandError>;
   readonly readRangeContext: (
     cwd: string,
     baseRef: string,

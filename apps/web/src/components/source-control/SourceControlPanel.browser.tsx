@@ -286,6 +286,10 @@ function makeEnvironmentApi(
 ): EnvironmentApi {
   return {
     git: {
+      inspectForcePush: vi.fn(async () => ({
+        status: "ineligible" as const,
+        reason: "Branch is up to date.",
+      })),
       preparePullRequestDraft: vi.fn(async () => ({
         provider: {
           kind: "github" as const,
@@ -3950,6 +3954,370 @@ describe("SourceControlPanel commit graph", () => {
         );
       });
       expect(page.getByTestId("create-pr-dialog").query()).toBeNull();
+    } finally {
+      writePrimaryEnvironmentDescriptor(null);
+      await mounted.cleanup();
+    }
+  });
+
+  it("offers one-off commit without hooks and contextual hook-failure recovery when gitCommitNoVerify is advertised", async () => {
+    const headSha = "a".repeat(40);
+    const expectedTreeSha = "c".repeat(40);
+    writePrimaryEnvironmentDescriptor({
+      environmentId: ENVIRONMENT_ID,
+      label: "Local",
+      platform: { os: "darwin", arch: "arm64" },
+      serverVersion: "0.9.0",
+      capabilities: {
+        repositoryIdentity: true,
+        multiProviderReview: true,
+        gitCommitNoVerify: true,
+        gitPushForceWithLease: true,
+      },
+    });
+    gitActionMock.runStackedAction
+      .mockRejectedValueOnce(
+        Object.assign(new Error("pre-commit hook exited 1"), {
+          _tag: "GitCommandError",
+          commitHookFailed: {
+            hookName: "pre-commit",
+            branch: "feature/hooks",
+            headSha,
+            expectedTreeSha,
+            commitMessage: "feat: generated message",
+          },
+        }),
+      )
+      .mockResolvedValueOnce({
+        action: "commit",
+        branch: { status: "skipped_not_requested" },
+        commit: {
+          status: "created",
+          commitSha: "b".repeat(40),
+          subject: "feat: generated message",
+        },
+        push: { status: "skipped_not_requested" },
+        pr: { status: "skipped_not_requested" },
+        toast: {
+          title: "Committed",
+          description: "feat: generated message",
+          cta: { kind: "none" },
+        },
+      } satisfies GitRunStackedActionResult);
+
+    const status = makeStatus({
+      refName: "feature/hooks",
+      isDefaultRef: false,
+      hasWorkingTreeChanges: true,
+      workingTree: {
+        files: [{ path: "src/app.ts", insertions: 2, deletions: 0, worktreeStatus: "modified" }],
+        insertions: 2,
+        deletions: 0,
+      },
+    });
+    const mounted = await renderPanel({ status });
+
+    try {
+      await page.getByRole("button", { name: "Source control actions" }).click();
+      await expect.element(page.getByRole("menuitem", { name: "Review changes..." })).toBeVisible();
+      await expect
+        .element(page.getByRole("menuitem", { name: "Commit without hooks" }))
+        .toBeVisible();
+      await page.getByRole("menuitem", { name: "Commit all changes" }).click();
+
+      await expect
+        .element(page.getByRole("heading", { name: "Commit blocked by pre-commit hook" }))
+        .toBeVisible();
+      await page.getByRole("button", { name: "Commit without hooks" }).click();
+
+      await vi.waitFor(() => {
+        expect(gitActionMock.runStackedAction).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            action: "commit",
+            noVerify: true,
+            commitMessage: "feat: generated message",
+            expectedBranch: "feature/hooks",
+            expectedHeadSha: headSha,
+            expectedTreeSha,
+          }),
+          expect.anything(),
+        );
+      });
+    } finally {
+      writePrimaryEnvironmentDescriptor(null);
+      await mounted.cleanup();
+    }
+  });
+
+  it("opens force-with-lease confirmation from diverged menu inspect and from PR push rejection, closing PR dialog on recovery", async () => {
+    const localSha = "1".repeat(40);
+    const remoteSha = "2".repeat(40);
+    const pushEndpointHash = "e".repeat(64);
+    const rejectedTarget = {
+      branch: "feature/rebased",
+      remoteName: "origin",
+      remoteBranch: "feature/rebased",
+      remoteRef: "refs/heads/feature/rebased",
+      remoteDisplayRef: "origin/feature/rebased",
+      pushEndpointHash,
+      remoteHeadSha: remoteSha,
+      localHeadSha: localSha,
+    };
+    writePrimaryEnvironmentDescriptor({
+      environmentId: ENVIRONMENT_ID,
+      label: "Local",
+      platform: { os: "darwin", arch: "arm64" },
+      serverVersion: "0.9.0",
+      capabilities: {
+        repositoryIdentity: true,
+        pullRequestDraftPreview: true,
+        gitPushForceWithLease: true,
+      },
+    });
+    const inspectForcePush = vi.fn(async () => ({
+      status: "eligible" as const,
+      target: rejectedTarget,
+    }));
+    gitActionMock.runStackedAction.mockResolvedValueOnce({
+      action: "push",
+      branch: { status: "skipped_not_requested" },
+      commit: { status: "skipped_not_requested" },
+      push: {
+        status: "pushed",
+        branch: "feature/rebased",
+        upstreamBranch: "origin/feature/rebased",
+      },
+      pr: { status: "skipped_not_requested" },
+      toast: { title: "Pushed", description: "origin/feature/rebased", cta: { kind: "none" } },
+    } satisfies GitRunStackedActionResult);
+
+    const status = makeStatus({
+      refName: "feature/rebased",
+      isDefaultRef: false,
+      hasUpstream: true,
+      pushRef: "origin/feature/rebased",
+      aheadCount: 1,
+      behindCount: 1,
+      pushAheadCount: 1,
+      pushBehindCount: 1,
+    });
+    const mounted = await renderPanel({
+      status,
+      environmentApi: makeEnvironmentApi({
+        git: { inspectForcePush },
+      }),
+    });
+
+    try {
+      await page.getByRole("button", { name: "Source control actions" }).click();
+      await page.getByRole("menuitem", { name: "Force push with lease..." }).click();
+
+      await expect
+        .element(page.getByRole("heading", { name: "Remote branch has diverged" }))
+        .toBeVisible();
+      await expect.element(page.getByText("1111111")).toBeVisible();
+      await expect.element(page.getByText("2222222").first()).toBeVisible();
+
+      await page.getByRole("button", { name: "Force push with lease" }).click();
+      await vi.waitFor(() => {
+        expect(gitActionMock.runStackedAction).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            action: "push",
+            expectedBranch: "feature/rebased",
+            expectedHeadSha: localSha,
+            forceWithLease: {
+              remoteName: "origin",
+              remoteRef: "refs/heads/feature/rebased",
+              expectedPushEndpointHash: pushEndpointHash,
+              expectedRemoteSha: remoteSha,
+              expectedLocalSha: localSha,
+            },
+          }),
+          expect.anything(),
+        );
+      });
+    } finally {
+      writePrimaryEnvironmentDescriptor(null);
+      await mounted.cleanup();
+    }
+  });
+
+  it("recovers a non-fast-forward rejection from CreatePullRequestDialog and closes the PR form on success", async () => {
+    const localSha = "3".repeat(40);
+    const remoteSha = "4".repeat(40);
+    const pushEndpointHash = "d".repeat(64);
+    writePrimaryEnvironmentDescriptor({
+      environmentId: ENVIRONMENT_ID,
+      label: "Local",
+      platform: { os: "darwin", arch: "arm64" },
+      serverVersion: "0.9.0",
+      capabilities: {
+        repositoryIdentity: true,
+        pullRequestDraftPreview: true,
+        gitPushForceWithLease: true,
+      },
+    });
+    const preparePullRequestDraft = vi.fn(async () => ({
+      provider: { kind: "github" as const, name: "GitHub", baseUrl: "https://github.com" },
+      repository: "acme/widgets",
+      baseBranch: "main",
+      headBranch: "feature/pr-rebased",
+      headSelector: "feature/pr-rebased",
+      expectedBranch: "feature/pr-rebased",
+      expectedHeadSha: localSha,
+      needsPush: true,
+      existingPr: null,
+      defaultTitle: "Rebased PR title",
+      templates: [],
+      defaultTemplatePath: null,
+      followPrTemplates: true,
+    }));
+    gitActionMock.runStackedAction
+      .mockRejectedValueOnce(
+        Object.assign(new Error("non-fast-forward"), {
+          _tag: "GitCommandError",
+          pushRejected: {
+            branch: "feature/pr-rebased",
+            remoteName: "origin",
+            remoteBranch: "feature/pr-rebased",
+            remoteRef: "refs/heads/feature/pr-rebased",
+            remoteDisplayRef: "origin/feature/pr-rebased",
+            pushEndpointHash,
+            remoteHeadSha: remoteSha,
+            localHeadSha: localSha,
+          },
+        }),
+      )
+      .mockResolvedValueOnce({
+        action: "create_pr",
+        branch: { status: "skipped_not_requested" },
+        commit: { status: "skipped_not_requested" },
+        push: {
+          status: "pushed",
+          branch: "feature/pr-rebased",
+          upstreamBranch: "origin/feature/pr-rebased",
+        },
+        pr: {
+          status: "created",
+          number: 9,
+          title: "Rebased PR title",
+          url: "https://github.com/acme/widgets/pull/9",
+          baseBranch: "main",
+          headBranch: "feature/pr-rebased",
+        },
+        toast: {
+          title: "Created pull request #9",
+          description: "Rebased PR title",
+          cta: { kind: "none" },
+        },
+      } satisfies GitRunStackedActionResult);
+
+    const status = makeStatus({
+      refName: "feature/pr-rebased",
+      isDefaultRef: false,
+      aheadCount: 1,
+      aheadOfDefaultCount: 1,
+    });
+    const mounted = await renderPanel({
+      status,
+      environmentApi: makeEnvironmentApi({
+        git: { preparePullRequestDraft },
+      }),
+    });
+
+    try {
+      await page.getByRole("button", { name: "New PR" }).click();
+      await expect.element(page.getByTestId("create-pr-dialog")).toBeVisible();
+      await page.getByTestId("create-pr-submit").click();
+
+      await expect
+        .element(page.getByRole("heading", { name: "Remote branch has diverged" }))
+        .toBeVisible();
+      await page.getByRole("button", { name: "Force push & open PR" }).click();
+
+      await vi.waitFor(() => {
+        expect(gitActionMock.runStackedAction).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            action: "create_pr",
+            prTitle: "Generated PR title",
+            expectedBranch: "feature/pr-rebased",
+            expectedHeadSha: localSha,
+            forceWithLease: {
+              remoteName: "origin",
+              remoteRef: "refs/heads/feature/pr-rebased",
+              expectedPushEndpointHash: pushEndpointHash,
+              expectedRemoteSha: remoteSha,
+              expectedLocalSha: localSha,
+            },
+          }),
+          expect.anything(),
+        );
+      });
+      await vi.waitFor(() => {
+        expect(page.getByTestId("create-pr-dialog").query()).toBeNull();
+      });
+    } finally {
+      writePrimaryEnvironmentDescriptor(null);
+      await mounted.cleanup();
+    }
+  });
+
+  it("hides no-verify, force-with-lease, and multi-provider review labels on older servers", async () => {
+    writePrimaryEnvironmentDescriptor({
+      environmentId: ENVIRONMENT_ID,
+      label: "Local",
+      platform: { os: "darwin", arch: "arm64" },
+      serverVersion: "0.8.0",
+      capabilities: { repositoryIdentity: true },
+    });
+    const status = makeStatus({
+      refName: "feature/legacy",
+      isDefaultRef: false,
+      hasUpstream: true,
+      pushRef: "origin/feature/legacy",
+      aheadCount: 1,
+      behindCount: 1,
+      pushAheadCount: 1,
+      pushBehindCount: 1,
+    });
+    const mounted = await renderPanel({ status });
+
+    try {
+      await page.getByRole("button", { name: "Source control actions" }).click();
+      await expect
+        .element(page.getByRole("menuitem", { name: "Review changes with Codex..." }))
+        .toBeVisible();
+      expect(page.getByRole("menuitem", { name: "Commit without hooks" }).query()).toBeNull();
+      expect(page.getByRole("menuitem", { name: "Force push with lease..." }).query()).toBeNull();
+    } finally {
+      writePrimaryEnvironmentDescriptor(null);
+      await mounted.cleanup();
+    }
+  });
+
+  it("hides force push with lease on a behind-only non-default branch that has no local commits ahead", async () => {
+    writePrimaryEnvironmentDescriptor({
+      environmentId: ENVIRONMENT_ID,
+      label: "Local",
+      platform: { os: "darwin", arch: "arm64" },
+      serverVersion: "0.9.0",
+      capabilities: { repositoryIdentity: true, gitPushForceWithLease: true },
+    });
+    const status = makeStatus({
+      refName: "feature/behind-only",
+      isDefaultRef: false,
+      hasUpstream: true,
+      pushRef: "origin/feature/behind-only",
+      aheadCount: 0,
+      behindCount: 2,
+      pushAheadCount: 0,
+      pushBehindCount: 2,
+    });
+    const mounted = await renderPanel({ status });
+
+    try {
+      await page.getByRole("button", { name: "Source control actions" }).click();
+      expect(page.getByRole("menuitem", { name: "Force push with lease..." }).query()).toBeNull();
     } finally {
       writePrimaryEnvironmentDescriptor(null);
       await mounted.cleanup();

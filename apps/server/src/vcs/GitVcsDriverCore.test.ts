@@ -3117,3 +3117,52 @@ it.effect(
       assert.equal(yield* fileSystem.exists(mergeHeadPath), true);
     }).pipe(Effect.scoped, Effect.provide(TestLayer)),
 );
+
+it.effect(
+  "reports exact Trace2 hook exit codes even when a failing pre-commit hook prints nothing",
+  () =>
+    Effect.gen(function* () {
+      if (process.platform === "win32") {
+        return;
+      }
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const pathService = yield* Path.Path;
+      const cwd = yield* makeTmpDir("git-vcs-silent-hook-");
+      yield* initRepoWithCommit(cwd);
+
+      const hookPath = pathService.join(cwd, ".git", "hooks", "pre-commit");
+      yield* fileSystem.writeFileString(hookPath, "#!/bin/sh\nexit 1\n");
+      yield* fileSystem.chmod(hookPath, 0o755);
+
+      yield* writeTextFile(cwd, "changed.txt", "updated\n");
+      yield* git(cwd, ["add", "changed.txt"]);
+
+      const startedHooks: string[] = [];
+      const finishedHooks: Array<{ hookName: string; exitCode: number | null }> = [];
+      const commitError = yield* driver
+        .commit(cwd, "Should fail silently", "", {
+          progress: {
+            onHookStarted: (hookName) =>
+              Effect.sync(() => {
+                startedHooks.push(hookName);
+              }),
+            onHookFinished: ({ hookName, exitCode }) =>
+              Effect.sync(() => {
+                finishedHooks.push({ hookName, exitCode });
+              }),
+          },
+        })
+        .pipe(Effect.flip);
+
+      assert.equal(commitError._tag, "GitCommandError");
+      assert.deepStrictEqual(startedHooks, ["pre-commit"]);
+      assert.deepStrictEqual(finishedHooks, [{ hookName: "pre-commit", exitCode: 1 }]);
+
+      // Retrying with noVerify skips the hook and commits cleanly.
+      const committed = yield* driver.commit(cwd, "Bypass silent hook", "", {
+        noVerify: true,
+      });
+      assert.match(committed.commitSha, /^[0-9a-f]{40}$/u);
+    }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+);

@@ -2,6 +2,7 @@ import {
   type EnvironmentId,
   type GitActionProgressEvent,
   type GitAuthRemediationActionId,
+  type GitForceWithLeaseInput,
   type GitStackedAction,
   type ModelSelection,
   type ProviderReviewTarget,
@@ -99,6 +100,8 @@ export const gitMutationKeys = {
     ["git", "mutation", "unstage-changes", environmentId ?? null, cwd] as const,
   runStackedAction: (environmentId: EnvironmentId | null, cwd: string | null) =>
     ["git", "mutation", "run-stacked-action", environmentId ?? null, cwd] as const,
+  inspectForcePush: (environmentId: EnvironmentId | null, cwd: string | null) =>
+    ["git", "mutation", "inspect-force-push", environmentId ?? null, cwd] as const,
   generateCommitMessage: (environmentId: EnvironmentId | null, cwd: string | null) =>
     ["git", "mutation", "generate-commit-message", environmentId ?? null, cwd] as const,
   preparePullRequestDraft: (environmentId: EnvironmentId | null, cwd: string | null) =>
@@ -706,6 +709,9 @@ export function gitRunStackedActionMutationOptions(input: {
       prBaseBranch,
       expectedBranch,
       expectedHeadSha,
+      noVerify,
+      expectedTreeSha,
+      forceWithLease,
       onProgress,
     }: {
       actionId: string;
@@ -717,8 +723,11 @@ export function gitRunStackedActionMutationOptions(input: {
       prBody?: string;
       prDraft?: boolean;
       prBaseBranch?: string;
-      expectedBranch?: string;
-      expectedHeadSha?: string;
+      expectedBranch?: string | null;
+      expectedHeadSha?: string | null;
+      noVerify?: boolean;
+      expectedTreeSha?: string;
+      forceWithLease?: GitForceWithLeaseInput;
       onProgress?: (event: GitActionProgressEvent) => void;
     }) => {
       if (!input.cwd || !input.environmentId) throw new Error("Git action is unavailable.");
@@ -736,12 +745,32 @@ export function gitRunStackedActionMutationOptions(input: {
           ...(prBaseBranch !== undefined ? { prBaseBranch } : {}),
           ...(expectedBranch !== undefined ? { expectedBranch } : {}),
           ...(expectedHeadSha !== undefined ? { expectedHeadSha } : {}),
+          ...(noVerify ? { noVerify: true } : {}),
+          ...(expectedTreeSha !== undefined ? { expectedTreeSha } : {}),
+          ...(forceWithLease !== undefined ? { forceWithLease } : {}),
         },
         ...(onProgress ? [{ onProgress }] : []),
       );
     },
     onSettled: async () => {
       await invalidateGitBranchQueries(input.queryClient, input.environmentId, input.cwd);
+    },
+  });
+}
+
+export function gitInspectForcePushMutationOptions(input: {
+  environmentId: EnvironmentId | null;
+  cwd: string | null;
+}) {
+  return mutationOptions({
+    mutationKey: gitMutationKeys.inspectForcePush(input.environmentId, input.cwd),
+    mutationFn: async () => {
+      if (!input.cwd || !input.environmentId) {
+        throw new Error("Force-push inspection is unavailable.");
+      }
+      return ensureEnvironmentApi(input.environmentId).git.inspectForcePush({
+        cwd: input.cwd,
+      });
     },
   });
 }
@@ -819,6 +848,7 @@ export function gitStartProviderReviewMutationOptions() {
       modelSelection: ModelSelection;
       runtimeMode: RuntimeMode;
       bootstrap: ThreadBootstrapCreateThread;
+      allowPromptFallback?: boolean;
     }) => {
       return requireEnvironmentConnection(args.environmentId).client.server.startProviderReview({
         threadId: args.threadId,
@@ -828,6 +858,7 @@ export function gitStartProviderReviewMutationOptions() {
         bootstrap: args.bootstrap,
         target: args.target,
         delivery: "inline",
+        ...(args.allowPromptFallback ? { allowPromptFallback: true } : {}),
       });
     },
   });

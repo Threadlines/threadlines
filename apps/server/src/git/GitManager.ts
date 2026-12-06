@@ -14,6 +14,7 @@ import * as Option from "effect/Option";
 import * as Order from "effect/Order";
 import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
+import * as Schema from "effect/Schema";
 import {
   GitActionProgressEvent,
   GitActionProgressPhase,
@@ -22,6 +23,8 @@ import {
   GitGenerateCommitMessageResult,
   GitGeneratePullRequestDraftInput,
   GitGeneratePullRequestDraftResult,
+  GitInspectForcePushInput,
+  GitInspectForcePushResult,
   GitPreparePullRequestDraftInput,
   GitPreparePullRequestDraftResult,
   GitPreparePullRequestThreadInput,
@@ -39,6 +42,7 @@ import {
   type SourceControlWritingStyleSettings,
 } from "@threadlines/contracts";
 import {
+  classifyGitCommitHookFailure,
   detectSourceControlProviderFromGitRemoteUrl,
   parseRepositoryWebUrlFromRemoteUrl,
   mergeGitStatusParts,
@@ -124,6 +128,9 @@ export interface GitManagerShape {
     input: GitRunStackedActionInput,
     options?: GitRunStackedActionOptions,
   ) => Effect.Effect<GitRunStackedActionResult, GitManagerServiceError>;
+  readonly inspectForcePush: (
+    input: GitInspectForcePushInput,
+  ) => Effect.Effect<GitInspectForcePushResult, GitManagerServiceError>;
   readonly generateCommitMessage: (
     input: GitGenerateCommitMessageInput,
   ) => Effect.Effect<GitGenerateCommitMessageResult, GitManagerServiceError>;
@@ -1828,6 +1835,9 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
     };
   });
 
+  const isGitCommandError = Schema.is(GitCommandError);
+  const FULL_COMMIT_SHA_REGEX = /^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/u;
+
   const runCommitStep = Effect.fn("runCommitStep")(function* (
     textGenerationSelections: TextGenerationSelections,
     cwd: string,
@@ -1838,6 +1848,12 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
     filePaths?: readonly string[],
     progressReporter?: GitActionProgressReporter,
     actionId?: string,
+    noVerify?: boolean,
+    expectedCheckout?: {
+      readonly branch?: string | null;
+      readonly headSha?: string | null;
+      readonly treeSha?: string;
+    },
   ) {
     const emit = (event: GitActionProgressPayload) =>
       progressReporter && actionId
@@ -1873,6 +1889,7 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
     }
 
     const hasSelectedFilePaths = filePaths !== undefined && filePaths.length > 0;
+    const resolvedSuggestion = suggestion;
     const runWithPreparedIndex = Effect.gen(function* () {
       const preparedContext = hasSelectedFilePaths
         ? yield* gitCore.previewCommitContext(cwd, filePaths)
@@ -1887,22 +1904,38 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
         label: "Committing...",
       });
 
+      const hasReporter = Boolean(progressReporter && actionId);
       let currentHookName: string | null = null;
+      let failedBypassableHookName: "pre-commit" | "commit-msg" | null = null;
+      let preparedTreeSha: string | null = null;
+      // Always attach a hook finish monitor when hooks can run so Trace2
+      // identifies silent failing `pre-commit` / `commit-msg` hooks even
+      // without a progress subscriber.
       const commitProgress =
-        progressReporter && actionId
+        hasReporter || noVerify !== true
           ? {
-              onOutputLine: ({ stream, text }: { stream: "stdout" | "stderr"; text: string }) => {
-                const sanitized = sanitizeProgressText(text);
-                if (!sanitized) {
-                  return Effect.void;
-                }
-                return emit({
-                  kind: "hook_output",
-                  hookName: currentHookName,
-                  stream,
-                  text: sanitized,
-                });
-              },
+              ...(hasReporter
+                ? {
+                    onOutputLine: ({
+                      stream,
+                      text,
+                    }: {
+                      stream: "stdout" | "stderr";
+                      text: string;
+                    }) => {
+                      const sanitized = sanitizeProgressText(text);
+                      if (!sanitized) {
+                        return Effect.void;
+                      }
+                      return emit({
+                        kind: "hook_output",
+                        hookName: currentHookName,
+                        stream,
+                        text: sanitized,
+                      });
+                    },
+                  }
+                : {}),
               onHookStarted: (hookName: string) => {
                 currentHookName = hookName;
                 return emit({
@@ -1922,6 +1955,13 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
                 if (currentHookName === hookName) {
                   currentHookName = null;
                 }
+                if (
+                  exitCode !== null &&
+                  exitCode !== 0 &&
+                  (hookName === "pre-commit" || hookName === "commit-msg")
+                ) {
+                  failedBypassableHookName = hookName;
+                }
                 return emit({
                   kind: "hook_finished",
                   hookName,
@@ -1931,11 +1971,47 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
               },
             }
           : null;
-      const { commitSha } = yield* gitCore.commit(cwd, suggestion.subject, suggestion.body, {
-        timeoutMs: COMMIT_TIMEOUT_MS,
-        ...(hasSelectedFilePaths ? { filePaths } : {}),
-        ...(commitProgress ? { progress: commitProgress } : {}),
-      });
+      const { commitSha } = yield* gitCore
+        .commit(cwd, resolvedSuggestion.subject, resolvedSuggestion.body, {
+          timeoutMs: COMMIT_TIMEOUT_MS,
+          ...(hasSelectedFilePaths ? { filePaths } : {}),
+          ...(commitProgress ? { progress: commitProgress } : {}),
+          ...(noVerify === true ? { noVerify: true } : {}),
+          ...(expectedCheckout !== undefined ? { expectedCheckout } : {}),
+          onPreparedTree: (treeSha) => {
+            preparedTreeSha = treeSha;
+          },
+        })
+        .pipe(
+          Effect.catchIf(isGitCommandError, (error) =>
+            Effect.gen(function* () {
+              if (noVerify === true) {
+                return yield* error;
+              }
+              const hookName =
+                failedBypassableHookName ?? classifyGitCommitHookFailure(error.detail);
+              if (hookName === null) {
+                return yield* error;
+              }
+              const headSha = yield* readCurrentHeadSha(cwd);
+              return yield* new GitCommandError({
+                operation: error.operation,
+                command: error.command,
+                cwd: error.cwd,
+                detail: error.detail,
+                ...(error.remoteAuth !== undefined ? { remoteAuth: error.remoteAuth } : {}),
+                commitHookFailed: {
+                  hookName,
+                  branch,
+                  headSha: headSha !== null && FULL_COMMIT_SHA_REGEX.test(headSha) ? headSha : null,
+                  ...(preparedTreeSha !== null ? { expectedTreeSha: preparedTreeSha } : {}),
+                  commitMessage: resolvedSuggestion.commitMessage,
+                },
+                ...(error.cause !== undefined ? { cause: error.cause } : {}),
+              });
+            }),
+          ),
+        );
       if (currentHookName !== null) {
         yield* emit({
           kind: "hook_finished",
@@ -1948,7 +2024,7 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
       return {
         status: "created" as const,
         commitSha,
-        subject: suggestion.subject,
+        subject: resolvedSuggestion.subject,
       };
     });
 
@@ -2000,13 +2076,13 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
     readonly operation: string;
     readonly cwd: string;
     readonly actualBranch: string | null;
-    readonly expectedBranch?: string | undefined;
-    readonly expectedHeadSha?: string | undefined;
+    readonly expectedBranch?: string | null | undefined;
+    readonly expectedHeadSha?: string | null | undefined;
   }) {
     if (input.expectedBranch !== undefined && input.actualBranch !== input.expectedBranch) {
       return yield* gitManagerError(
         input.operation,
-        `Checkout switched from '${input.expectedBranch}' to '${input.actualBranch ?? "detached HEAD"}' while preparing the pull request. Review the updated branch before continuing.`,
+        `Checkout switched from '${input.expectedBranch ?? "detached HEAD"}' to '${input.actualBranch ?? "detached HEAD"}' while preparing this action. Review the updated branch before continuing.`,
       );
     }
     if (input.expectedHeadSha !== undefined) {
@@ -2014,7 +2090,7 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
       if (currentHeadSha !== input.expectedHeadSha) {
         return yield* gitManagerError(
           input.operation,
-          "HEAD changed while preparing the pull request. Review the updated commits before continuing.",
+          "HEAD changed while preparing this action. Review the updated commits before continuing.",
         );
       }
     }
@@ -2768,6 +2844,12 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
           expectedHeadSha: input.expectedHeadSha,
         });
         const wantsCommit = isCommitAction(input.action);
+        if (input.forceWithLease !== undefined && (wantsCommit || input.featureBranch === true)) {
+          return yield* gitManagerError(
+            "runStackedAction",
+            "Force-with-lease push is only allowed on push or pull request actions without creating a new commit or branch.",
+          );
+        }
         const initialStatusHasPushedTarget =
           initialStatus.pushRef !== undefined
             ? initialStatus.pushRef !== null
@@ -2780,6 +2862,7 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
           input.action === "commit_push_pr" ||
           (input.action === "create_pr" &&
             (Boolean(input.featureBranch) ||
+              input.forceWithLease !== undefined ||
               !initialStatusHasPushedTarget ||
               initialStatusPushAheadCount > 0));
         const wantsPr = input.action === "create_pr" || input.action === "commit_push_pr";
@@ -2856,6 +2939,20 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
             )
           : null;
 
+        const commitExpectedCheckout =
+          input.expectedBranch !== undefined ||
+          input.expectedHeadSha !== undefined ||
+          input.expectedTreeSha !== undefined
+            ? {
+                ...(branchStep.name !== undefined
+                  ? { branch: branchStep.name }
+                  : input.expectedBranch !== undefined
+                    ? { branch: input.expectedBranch }
+                    : {}),
+                ...(input.expectedHeadSha !== undefined ? { headSha: input.expectedHeadSha } : {}),
+                ...(input.expectedTreeSha !== undefined ? { treeSha: input.expectedTreeSha } : {}),
+              }
+            : undefined;
         const commit = commitAction
           ? yield* Ref.set(currentPhase, Option.some("commit")).pipe(
               Effect.flatMap(() =>
@@ -2869,18 +2966,24 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
                   input.filePaths,
                   options?.progressReporter,
                   progress.actionId,
+                  input.noVerify,
+                  commitExpectedCheckout,
                 ),
               ),
             )
           : { status: "skipped_not_requested" as const };
 
+        const effectiveExpectedHeadSha =
+          input.expectedHeadSha !== undefined
+            ? input.expectedHeadSha
+            : input.forceWithLease?.expectedLocalSha;
         const hasExpectedCheckoutGuard =
-          input.expectedBranch !== undefined || input.expectedHeadSha !== undefined;
+          input.expectedBranch !== undefined || effectiveExpectedHeadSha !== undefined;
         const expectedBranchAfterPrep = hasExpectedCheckoutGuard
           ? (branchStep.name ?? input.expectedBranch)
           : undefined;
         const expectedHeadShaAfterPrep =
-          !wantsCommit && hasExpectedCheckoutGuard ? input.expectedHeadSha : undefined;
+          !wantsCommit && hasExpectedCheckoutGuard ? effectiveExpectedHeadSha : undefined;
 
         const verifyActiveCheckoutBeforeStep = (operation: string) =>
           hasExpectedCheckoutGuard
@@ -2902,12 +3005,20 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
               .emit({
                 kind: "phase_started",
                 phase: "push",
-                label: "Pushing...",
+                label: input.forceWithLease ? "Force pushing with lease..." : "Pushing...",
               })
               .pipe(
                 Effect.tap(() => Ref.set(currentPhase, Option.some("push"))),
                 Effect.andThen(verifyActiveCheckoutBeforeStep("runStackedAction.push")),
-                Effect.flatMap(() => gitCore.pushCurrentBranch(input.cwd, currentBranch)),
+                Effect.flatMap(() =>
+                  gitCore.pushCurrentBranch(
+                    input.cwd,
+                    currentBranch,
+                    input.forceWithLease !== undefined
+                      ? { forceWithLease: input.forceWithLease }
+                      : undefined,
+                  ),
+                ),
               )
           : { status: "skipped_not_requested" as const };
 
@@ -2927,7 +3038,7 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
                     ...(input.prBody !== undefined ? { body: input.prBody } : {}),
                     ...(input.prDraft !== undefined ? { draft: input.prDraft } : {}),
                     ...(input.prBaseBranch !== undefined ? { baseBranch: input.prBaseBranch } : {}),
-                    ...(expectedBranchAfterPrep !== undefined
+                    ...(typeof expectedBranchAfterPrep === "string"
                       ? { expectedBranch: expectedBranchAfterPrep }
                       : {}),
                   }),
@@ -2983,6 +3094,7 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
     resolvePullRequest,
     preparePullRequestThread,
     runStackedAction,
+    inspectForcePush: (input) => gitCore.inspectForcePush(input.cwd),
     generateCommitMessage,
     preparePullRequestDraft,
     generatePullRequestDraft,

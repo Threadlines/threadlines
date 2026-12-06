@@ -221,6 +221,7 @@ export interface WsRpcClient {
       input: GitRunStackedActionInput,
       options?: GitRunStackedActionOptions,
     ) => Promise<GitRunStackedActionResult>;
+    readonly inspectForcePush: RpcUnaryMethod<typeof WS_METHODS.gitInspectForcePush>;
     readonly generateCommitMessage: (
       input: GitGenerateCommitMessageInput,
     ) => Promise<GitGenerateCommitMessageResult>;
@@ -983,6 +984,8 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
 
         throw new Error("Git action stream completed without a final result.");
       },
+      inspectForcePush: (input) =>
+        transport.request((client) => client[WS_METHODS.gitInspectForcePush](input)),
       generateCommitMessage: (input) =>
         transport.request((client) => client[WS_METHODS.gitGenerateCommitMessage](input)),
       preparePullRequestDraft: (input) =>

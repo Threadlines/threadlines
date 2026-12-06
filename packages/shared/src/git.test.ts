@@ -7,11 +7,15 @@ import {
   buildSshRemoteUrl,
   buildTemporaryWorktreeBranchName,
   buildWorkBranchName,
+  classifyGitCommitHookFailure,
   classifyGitRemoteAuthFailure,
   deriveRepositoryDirectoryName,
   parseGitRemoteEndpoint,
   formatGitErrorMessage,
+  gitCommitHookFailureFromError,
+  gitPushNonFastForwardFailureFromError,
   gitRemoteAuthFailureFromError,
+  isGitPushNonFastForwardErrorMessage,
   isGitRepositoryMetadataCorruptionErrorMessage,
   isTemporaryWorktreeBranch,
   convertGitRemoteUrl,
@@ -411,6 +415,121 @@ describe("gitRemoteAuthFailureFromError", () => {
       host: "github.com",
     });
     expect(gitRemoteAuthFailureFromError(new Error("Branch is behind upstream."))).toBeNull();
+  });
+});
+
+describe("commit hook and push rejection classifiers", () => {
+  it("classifies explicit pre-commit and commit-msg failures without matching prepare-commit-msg or GPG", () => {
+    expect(classifyGitCommitHookFailure("husky - pre-commit script failed (code 1)")).toBe(
+      "pre-commit",
+    );
+    expect(classifyGitCommitHookFailure("husky - commit-msg hook failed (add --no-verify)")).toBe(
+      "commit-msg",
+    );
+    expect(classifyGitCommitHookFailure(".git/hooks/pre-commit: line 2: lint: not found")).toBe(
+      "pre-commit",
+    );
+    expect(classifyGitCommitHookFailure("prepare-commit-msg hook failed")).toBeNull();
+    expect(classifyGitCommitHookFailure("error: gpg failed to sign the data")).toBeNull();
+    expect(classifyGitCommitHookFailure("nothing to commit, working tree clean")).toBeNull();
+  });
+
+  it("extracts structured commitHookFailed metadata only when present on the error", () => {
+    const sha = "a".repeat(40);
+    const treeSha = "d".repeat(40);
+    const structured = Object.assign(new Error("commit failed"), {
+      commitHookFailed: {
+        hookName: "pre-commit",
+        branch: "feature/x",
+        headSha: sha,
+        expectedTreeSha: treeSha,
+        commitMessage: "feat: add change",
+      },
+    });
+    expect(gitCommitHookFailureFromError(structured)).toEqual({
+      hookName: "pre-commit",
+      branch: "feature/x",
+      headSha: sha,
+      expectedTreeSha: treeSha,
+      commitMessage: "feat: add change",
+    });
+    expect(
+      gitCommitHookFailureFromError(new Error("husky - pre-commit script failed (code 1)")),
+    ).toBeNull();
+  });
+
+  it("classifies non-fast-forward push rejections while excluding auth and protected-branch failures", () => {
+    expect(
+      isGitPushNonFastForwardErrorMessage(
+        "! [rejected] HEAD -> feature/x (non-fast-forward)\nerror: failed to push some refs",
+      ),
+    ).toBe(true);
+    expect(
+      isGitPushNonFastForwardErrorMessage("! [rejected] HEAD -> feature/x (fetch first)"),
+    ).toBe(true);
+    expect(isGitPushNonFastForwardErrorMessage("! [rejected] HEAD -> feature/x (stale info)")).toBe(
+      true,
+    );
+    expect(
+      isGitPushNonFastForwardErrorMessage(
+        "remote: error: GH006: Protected branch update failed for refs/heads/main.\n! [remote rejected] HEAD -> main (protected branch hook declined)",
+      ),
+    ).toBe(false);
+    expect(
+      isGitPushNonFastForwardErrorMessage(
+        "! [remote rejected] HEAD -> feature/x (pre-receive hook declined)",
+      ),
+    ).toBe(false);
+    expect(
+      isGitPushNonFastForwardErrorMessage(
+        "remote: Permission to acme/repo.git denied to alice.\nfatal: unable to access 'https://github.com/acme/repo.git/': The requested URL returned error: 403",
+      ),
+    ).toBe(false);
+  });
+
+  it("extracts structured pushRejected only when full SHAs and refs/heads/ ref are valid", () => {
+    const pushEndpointHash = "e".repeat(64);
+    const remoteHeadSha = "b".repeat(40);
+    const localHeadSha = "c".repeat(40);
+    const valid = Object.assign(new Error("rejected"), {
+      pushRejected: {
+        branch: "feature/x",
+        remoteName: "origin",
+        remoteBranch: "feature/x",
+        remoteRef: "refs/heads/feature/x",
+        remoteDisplayRef: "origin/feature/x",
+        pushEndpointHash,
+        remoteHeadSha,
+        localHeadSha,
+      },
+    });
+    expect(gitPushNonFastForwardFailureFromError(valid)).toEqual({
+      branch: "feature/x",
+      remoteName: "origin",
+      remoteBranch: "feature/x",
+      remoteRef: "refs/heads/feature/x",
+      remoteDisplayRef: "origin/feature/x",
+      pushEndpointHash,
+      remoteHeadSha,
+      localHeadSha,
+    });
+    // Abbreviated SHAs must be rejected.
+    expect(
+      gitPushNonFastForwardFailureFromError(
+        Object.assign(new Error("rejected"), {
+          pushRejected: {
+            branch: "feature/x",
+            remoteName: "origin",
+            remoteBranch: "feature/x",
+            remoteRef: "refs/heads/feature/x",
+            remoteDisplayRef: "origin/feature/x",
+            pushEndpointHash,
+            remoteHeadSha: "bbbbbbb",
+            localHeadSha,
+          },
+        }),
+      ),
+    ).toBeNull();
   });
 });
 

@@ -3185,6 +3185,10 @@ const makeCoreRpcLayer = (
             ),
             { "rpc.aggregate": "vcs" },
           ),
+        [WS_METHODS.gitInspectForcePush]: (input) =>
+          observeRpcEffect(WS_METHODS.gitInspectForcePush, gitWorkflow.inspectForcePush(input), {
+            "rpc.aggregate": "git",
+          }),
         [WS_METHODS.gitGenerateCommitMessage]: (input) =>
           observeRpcEffect(
             WS_METHODS.gitGenerateCommitMessage,

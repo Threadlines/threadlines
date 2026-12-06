@@ -2,8 +2,12 @@ import {
   type ContextMenuItem,
   type EnvironmentId,
   type GitActionProgressEvent,
+  type GitForceWithLeaseInput,
+  type GitPushNonFastForwardFailure,
   type GitStackedAction,
   type ModelSelection,
+  PROVIDER_DISPLAY_NAMES,
+  ProviderDriverKind,
   type ProviderReviewTarget,
   type RuntimeMode,
   type ScopedThreadRef,
@@ -15,7 +19,11 @@ import {
   type VcsWorkingTreeFileChangeKind,
 } from "@threadlines/contracts";
 import { scopeProjectRef, scopeThreadRef } from "@threadlines/client-runtime";
-import { formatGitErrorMessage } from "@threadlines/shared/git";
+import {
+  formatGitErrorMessage,
+  gitCommitHookFailureFromError,
+  gitPushNonFastForwardFailureFromError,
+} from "@threadlines/shared/git";
 import { detectSourceControlProviderFromRemoteUrl } from "@threadlines/shared/sourceControl";
 import {
   useInfiniteQuery,
@@ -73,6 +81,7 @@ import { openInPreferredEditor } from "~/editorPreferences";
 import { openFileInActiveViewer } from "~/fileViewerStore";
 import { useEnvironmentApiAvailable } from "~/environmentApi";
 import { useConnectedComputerCapability } from "~/environments/computerCapabilities";
+import { usePrimaryEnvironmentId } from "~/environments/primary";
 import { openExternalUrl } from "~/lib/externalLinks";
 import {
   gitBranchSearchInfiniteQueryOptions,
@@ -89,6 +98,7 @@ import {
   gitDiscardChangesMutationOptions,
   gitGenerateCommitMessageMutationOptions,
   gitInitMutationOptions,
+  gitInspectForcePushMutationOptions,
   gitMergeRefMutationOptions,
   gitQueryKeys,
   gitRunStackedActionMutationOptions,
@@ -107,6 +117,8 @@ import {
 import { copyTextToClipboard } from "~/lib/clipboard";
 import { cn, newThreadId, randomUUID } from "~/lib/utils";
 import { useLocalStorage } from "~/hooks/useLocalStorage";
+import { useEnvironmentProviders } from "~/hooks/useEnvironmentProviders";
+import { useEnvironmentServerSetting } from "~/hooks/useEnvironmentServerSetting";
 import { useSettings } from "~/hooks/useSettings";
 import { useCheckoutRecovery } from "~/hooks/useCheckoutRecovery";
 import { useThreadCheckoutSelection } from "~/hooks/useThreadCheckoutSelection";
@@ -318,6 +330,32 @@ interface PendingProviderReview {
   readonly runtimeMode: RuntimeMode;
   readonly bootstrap: ProviderReviewThreadBootstrap;
 }
+
+interface PendingCommitHookRecovery {
+  readonly environmentId: EnvironmentId;
+  readonly cwd: string;
+  readonly action: "commit" | "commit_push" | "commit_push_pr";
+  readonly hookName: string | null;
+  readonly branch: string | null;
+  readonly headSha: string | null | undefined;
+  readonly expectedTreeSha: string | undefined;
+  readonly commitMessage: string | undefined;
+  readonly detail: string;
+}
+
+interface PendingForcePushRecovery {
+  readonly environmentId: EnvironmentId;
+  readonly cwd: string;
+  readonly retryAction: "push" | "create_pr";
+  readonly target: GitPushNonFastForwardFailure;
+  readonly prTitle?: string | undefined;
+  readonly prBody?: string | undefined;
+  readonly prDraft?: boolean | undefined;
+  readonly prBaseBranch?: string | undefined;
+  readonly closeCreatePrDialogOnSuccess?: boolean;
+}
+
+const CODEX_PROVIDER_DRIVER = ProviderDriverKind.make("codex");
 
 const WORKING_TREE_CHANGE_STATUS_CODES: Record<VcsWorkingTreeFileChangeKind, string> = {
   modified: "M",
@@ -2058,6 +2096,10 @@ export function SourceControlPanel({
   const [pendingProviderReview, setPendingProviderReview] = useState<PendingProviderReview | null>(
     null,
   );
+  const [pendingCommitHookRecovery, setPendingCommitHookRecovery] =
+    useState<PendingCommitHookRecovery | null>(null);
+  const [pendingForcePushRecovery, setPendingForcePushRecovery] =
+    useState<PendingForcePushRecovery | null>(null);
   const [createTagName, setCreateTagName] = useState("");
   const [changesPanelRatio, setChangesPanelRatio] = useLocalStorage(
     SOURCE_CONTROL_CHANGES_PANEL_RATIO_STORAGE_KEY,
@@ -2089,16 +2131,39 @@ export function SourceControlPanel({
   } | null>(null);
   const environmentId = target?.environmentId ?? null;
   const cwd = target?.cwd ?? null;
+  const latestTargetRef = useRef<{
+    readonly environmentId: EnvironmentId | null;
+    readonly cwd: string | null;
+  }>({ environmentId, cwd });
+  useLayoutEffect(() => {
+    latestTargetRef.current = { environmentId, cwd };
+  }, [cwd, environmentId]);
   const environmentApiAvailable = useEnvironmentApiAvailable(environmentId);
   const supportsPullRequestDraftPreview = useConnectedComputerCapability(
     environmentId,
     "pullRequestDraftPreview",
+  );
+  const supportsMultiProviderReview = useConnectedComputerCapability(
+    environmentId,
+    "multiProviderReview",
+  );
+  const supportsWorktreePickup = useConnectedComputerCapability(environmentId, "worktreePickup");
+  const supportsGitCommitNoVerify = useConnectedComputerCapability(
+    environmentId,
+    "gitCommitNoVerify",
+  );
+  const supportsGitPushForceWithLease = useConnectedComputerCapability(
+    environmentId,
+    "gitPushForceWithLease",
   );
 
   useEffect(() => {
     setStashDialogMode(null);
     setPendingDropStash(null);
     setCreatePrDialogState(null);
+    setPendingProviderReview(null);
+    setPendingCommitHookRecovery(null);
+    setPendingForcePushRecovery(null);
   }, [cwd, environmentId]);
   const activePanelThread = useStore(
     useMemo(() => createThreadCheckoutSelectorByRef(activeThreadRef), [activeThreadRef]),
@@ -2136,8 +2201,29 @@ export function SourceControlPanel({
   const reviewProject = useStore(
     useMemo(() => createProjectSelectorByRef(reviewProjectRef), [reviewProjectRef]),
   );
-  const reviewProviders = useServerProviders();
-  const reviewSettings = useSettings();
+  const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const primaryServerProviders = useServerProviders();
+  const getEnvironmentProviders = useEnvironmentProviders();
+  const reviewProviders = useMemo(() => {
+    if (environmentId === null || primaryEnvironmentId === null) {
+      return primaryServerProviders;
+    }
+    return getEnvironmentProviders(environmentId);
+  }, [environmentId, getEnvironmentProviders, primaryEnvironmentId, primaryServerProviders]);
+  const baseReviewSettings = useSettings();
+  const reviewEnvironmentProviderInstances = useEnvironmentServerSetting(
+    environmentId,
+    "providerInstances",
+  );
+  const reviewEnvironmentLegacyProviders = useEnvironmentServerSetting(environmentId, "providers");
+  const reviewSettings = useMemo(
+    () => ({
+      ...baseReviewSettings,
+      providerInstances: reviewEnvironmentProviderInstances,
+      providers: reviewEnvironmentLegacyProviders,
+    }),
+    [baseReviewSettings, reviewEnvironmentLegacyProviders, reviewEnvironmentProviderInstances],
+  );
   const providerReviewContext = useMemo(
     () =>
       resolveProviderReviewContext({
@@ -2147,14 +2233,22 @@ export function SourceControlPanel({
         project: reviewProject,
         providers: reviewProviders,
         settings: reviewSettings,
+        allowAllProviders: supportsMultiProviderReview,
+        allowExistingWorktreeOrigin: supportsWorktreePickup || supportsMultiProviderReview,
+        targetCwd: cwd,
+        projectCwd: target?.projectCwd ?? reviewProject?.cwd ?? null,
       }),
     [
+      cwd,
       reviewComposerDraft,
       reviewDraftSession,
       reviewProject,
       reviewProviders,
       reviewSettings,
       reviewThread,
+      supportsMultiProviderReview,
+      supportsWorktreePickup,
+      target?.projectCwd,
     ],
   );
   const providerReviewModelOptionsByInstance = useMemo(
@@ -2378,6 +2472,12 @@ export function SourceControlPanel({
       cwd,
     }),
   );
+  const inspectForcePushMutation = useMutation(
+    gitInspectForcePushMutationOptions({
+      environmentId,
+      cwd,
+    }),
+  );
   const providerReviewMutation = useMutation(gitStartProviderReviewMutationOptions());
   const initMutation = useMutation(
     gitInitMutationOptions({
@@ -2457,6 +2557,7 @@ export function SourceControlPanel({
   const isGitActionRunning =
     runningCheckoutGitActionCount > 0 ||
     actionMutation.isPending ||
+    inspectForcePushMutation.isPending ||
     initMutation.isPending ||
     createStashMutation.isPending ||
     applyStashMutation.isPending ||
@@ -2569,7 +2670,9 @@ export function SourceControlPanel({
         ? "Commit message generation in progress."
         : null;
   const reviewChangesDisabledReason = !activeThreadRef
-    ? "Open a thread to run a Codex review."
+    ? supportsMultiProviderReview
+      ? "Open a thread to run a code review."
+      : "Open a thread to run a Codex review."
     : !status?.isRepo
       ? "Repository unavailable."
       : changedFileCount === 0
@@ -2578,10 +2681,30 @@ export function SourceControlPanel({
           ? "Review already in progress."
           : null;
   const reviewCommitDisabledReason = !activeThreadRef
-    ? "Open a thread to run a Codex review."
+    ? supportsMultiProviderReview
+      ? "Open a thread to run a code review."
+      : "Open a thread to run a Codex review."
     : providerReviewMutation.isPending
       ? "Review already in progress."
       : null;
+  const effectivePushAheadCount = status?.pushAheadCount ?? status?.aheadCount ?? 0;
+  const effectivePushBehindCount = status?.pushBehindCount ?? status?.behindCount ?? 0;
+  // Only offer force-with-lease when the non-default branch has genuinely
+  // diverged (both ahead and behind); behind-only branches should fast-forward pull.
+  const canInspectForcePush = Boolean(
+    supportsGitPushForceWithLease &&
+    status?.isRepo &&
+    !status.isDefaultRef &&
+    status.refName !== null &&
+    (status.hasUpstream || status.hasPrimaryRemote) &&
+    effectivePushAheadCount > 0 &&
+    effectivePushBehindCount > 0,
+  );
+  const forcePushMenuDisabledReason = isGitActionRunning
+    ? "Git action in progress."
+    : status?.hasWorkingTreeChanges
+      ? "Commit or stash changes first."
+      : repositorySafetyReason;
   const primaryCommitPushDisabledReason = generateCommitMessageMutation.isPending
     ? "Commit message generation in progress."
     : commitAndPushDisabledReason;
@@ -2705,13 +2828,18 @@ export function SourceControlPanel({
       options?: {
         readonly skipDefaultBranchPrompt?: boolean;
         readonly featureBranch?: boolean;
+        readonly commitMessageOverride?: string;
+        readonly noVerify?: boolean;
+        readonly expectedTreeSha?: string;
+        readonly forceWithLease?: GitForceWithLeaseInput;
         readonly prTitle?: string;
         readonly prBody?: string;
         readonly prDraft?: boolean;
         readonly prBaseBranch?: string;
-        readonly expectedBranch?: string;
-        readonly expectedHeadSha?: string;
+        readonly expectedBranch?: string | null;
+        readonly expectedHeadSha?: string | null;
         readonly suppressFailureToast?: boolean;
+        readonly originatingCreatePr?: boolean;
       },
     ): Promise<{ readonly ok: true } | { readonly ok: false; readonly error: string }> => {
       if (!environmentId || !cwd || isParentRepositoryConfirmationRequired) {
@@ -2734,8 +2862,10 @@ export function SourceControlPanel({
         }
         return { ok: true };
       }
+      const originEnvironmentId = environmentId;
+      const originCwd = cwd;
       const actionId = randomUUID();
-      const trimmedMessage = commitMessage.trim();
+      const trimmedMessage = (options?.commitMessageOverride ?? commitMessage).trim();
       const isUnpublishedToPushRemote = !status?.hasUpstream || status?.pushRef === null;
       const progressStages = buildGitActionProgressStages({
         action,
@@ -2746,6 +2876,7 @@ export function SourceControlPanel({
         shouldPushBeforePr:
           action === "create_pr" &&
           (createFeatureBranch ||
+            options?.forceWithLease !== undefined ||
             isUnpublishedToPushRemote ||
             (status?.pushAheadCount ?? status?.aheadCount ?? 0) > 0),
       });
@@ -2753,7 +2884,7 @@ export function SourceControlPanel({
       const scopedToastData = threadToastData ? { ...threadToastData } : undefined;
       // Progress lives in the module store keyed by environment + cwd so it
       // survives this panel unmounting (diff viewer, route swaps) mid-action.
-      const progressTarget = { environmentId, cwd };
+      const progressTarget = { environmentId: originEnvironmentId, cwd: originCwd };
       startGitActionProgress(progressTarget, { actionId, initialTitle });
 
       const applyProgressEvent = (event: GitActionProgressEvent) => {
@@ -2777,6 +2908,13 @@ export function SourceControlPanel({
           ...((action === "commit" || action === "commit_push" || action === "commit_push_pr") &&
           trimmedMessage.length > 0
             ? { commitMessage: trimmedMessage }
+            : {}),
+          ...(options?.noVerify ? { noVerify: true } : {}),
+          ...(options?.expectedTreeSha !== undefined
+            ? { expectedTreeSha: options.expectedTreeSha }
+            : {}),
+          ...(options?.forceWithLease !== undefined
+            ? { forceWithLease: options.forceWithLease }
             : {}),
           ...(options?.prTitle !== undefined ? { prTitle: options.prTitle } : {}),
           ...(options?.prBody !== undefined ? { prBody: options.prBody } : {}),
@@ -2809,16 +2947,18 @@ export function SourceControlPanel({
             dismissAfterVisibleMs: 10_000,
           },
         });
-        void refreshGitStatus({ environmentId, cwd }, undefined, { force: true }).catch(
-          () => undefined,
-        );
+        void refreshGitStatus({ environmentId: originEnvironmentId, cwd: originCwd }, undefined, {
+          force: true,
+        }).catch(() => undefined);
         void queryClient.invalidateQueries({
-          queryKey: gitQueryKeys.commitGraphPrefix(environmentId, cwd),
+          queryKey: gitQueryKeys.commitGraphPrefix(originEnvironmentId, originCwd),
         });
         return { ok: true };
       } catch (error) {
         finishGitActionProgress(progressTarget, actionId);
-        void refreshGitStatus({ environmentId, cwd }, undefined, { force: true })
+        void refreshGitStatus({ environmentId: originEnvironmentId, cwd: originCwd }, undefined, {
+          force: true,
+        })
           .then((refreshed) => {
             if (createFeatureBranch && refreshed?.refName && refreshed.refName !== previousBranch) {
               syncActiveBranch(refreshed.refName);
@@ -2826,7 +2966,64 @@ export function SourceControlPanel({
           })
           .catch(() => undefined);
         const reason = toGitActionErrorMessage(error);
-        if (!options?.suppressFailureToast) {
+        const isCurrentTarget =
+          latestTargetRef.current.environmentId === originEnvironmentId &&
+          latestTargetRef.current.cwd === originCwd;
+        let openedRecoveryDialog = false;
+
+        if (
+          supportsGitCommitNoVerify &&
+          isCurrentTarget &&
+          !options?.noVerify &&
+          (action === "commit" || action === "commit_push" || action === "commit_push_pr")
+        ) {
+          const hookFailure = gitCommitHookFailureFromError(error);
+          if (hookFailure !== null) {
+            setPendingCommitHookRecovery({
+              environmentId: originEnvironmentId,
+              cwd: originCwd,
+              action,
+              hookName: hookFailure.hookName,
+              branch: hookFailure.branch,
+              headSha: hookFailure.headSha,
+              expectedTreeSha: hookFailure.expectedTreeSha,
+              commitMessage:
+                hookFailure.commitMessage ??
+                (trimmedMessage.length > 0 ? trimmedMessage : undefined),
+              detail: reason,
+            });
+            openedRecoveryDialog = true;
+          }
+        }
+
+        if (
+          !openedRecoveryDialog &&
+          supportsGitPushForceWithLease &&
+          isCurrentTarget &&
+          options?.forceWithLease === undefined
+        ) {
+          const pushRejected = gitPushNonFastForwardFailureFromError(error);
+          if (pushRejected !== null) {
+            const retryAction =
+              action === "create_pr" || action === "commit_push_pr" ? "create_pr" : "push";
+            setPendingForcePushRecovery({
+              environmentId: originEnvironmentId,
+              cwd: originCwd,
+              retryAction,
+              target: pushRejected,
+              ...(options?.prTitle !== undefined ? { prTitle: options.prTitle } : {}),
+              ...(options?.prBody !== undefined ? { prBody: options.prBody } : {}),
+              ...(options?.prDraft !== undefined ? { prDraft: options.prDraft } : {}),
+              ...(options?.prBaseBranch !== undefined
+                ? { prBaseBranch: options.prBaseBranch }
+                : {}),
+              ...(options?.originatingCreatePr ? { closeCreatePrDialogOnSuccess: true } : {}),
+            });
+            openedRecoveryDialog = true;
+          }
+        }
+
+        if (!options?.suppressFailureToast && !openedRecoveryDialog) {
           toastManager.add(
             failureNotice({
               title: "Couldn't finish the Git action",
@@ -2856,10 +3053,121 @@ export function SourceControlPanel({
       status?.pushAheadCount,
       status?.pushRef,
       status?.refName,
+      supportsGitCommitNoVerify,
+      supportsGitPushForceWithLease,
       target?.worktreePath,
       threadToastData,
     ],
   );
+
+  const handleInspectForcePush = useCallback(async () => {
+    if (!environmentId || !cwd || isParentRepositoryConfirmationRequired) {
+      return;
+    }
+    const originEnvironmentId = environmentId;
+    const originCwd = cwd;
+    try {
+      const result = await inspectForcePushMutation.mutateAsync();
+      if (
+        latestTargetRef.current.environmentId !== originEnvironmentId ||
+        latestTargetRef.current.cwd !== originCwd
+      ) {
+        return;
+      }
+      if (result.status === "eligible") {
+        setPendingForcePushRecovery({
+          environmentId: originEnvironmentId,
+          cwd: originCwd,
+          retryAction: "push",
+          target: result.target,
+        });
+        return;
+      }
+      toastManager.add(
+        stackedThreadToast({
+          type: "warning",
+          title: "Can't force-push this branch",
+          description: result.reason,
+          ...(threadToastData !== undefined ? { data: threadToastData } : {}),
+        }),
+      );
+    } catch (error) {
+      toastManager.add(
+        failureNotice({
+          title: "Couldn't inspect the remote branch",
+          reason: formatGitErrorMessage(error),
+          ...(threadToastData !== undefined ? { data: threadToastData } : {}),
+        }),
+      );
+    }
+  }, [
+    cwd,
+    environmentId,
+    inspectForcePushMutation,
+    isParentRepositoryConfirmationRequired,
+    threadToastData,
+  ]);
+
+  const confirmCommitWithoutHooks = useCallback(() => {
+    const pending = pendingCommitHookRecovery;
+    if (!pending) {
+      return;
+    }
+    setPendingCommitHookRecovery(null);
+    if (
+      latestTargetRef.current.environmentId !== pending.environmentId ||
+      latestTargetRef.current.cwd !== pending.cwd
+    ) {
+      return;
+    }
+    void runAction(pending.action, {
+      skipDefaultBranchPrompt: true,
+      featureBranch: false,
+      noVerify: true,
+      ...(pending.commitMessage !== undefined
+        ? { commitMessageOverride: pending.commitMessage }
+        : {}),
+      expectedBranch: pending.branch,
+      ...(pending.headSha !== undefined ? { expectedHeadSha: pending.headSha } : {}),
+      ...(pending.expectedTreeSha !== undefined
+        ? { expectedTreeSha: pending.expectedTreeSha }
+        : {}),
+    });
+  }, [pendingCommitHookRecovery, runAction]);
+
+  const confirmForcePushWithLease = useCallback(async () => {
+    const pending = pendingForcePushRecovery;
+    if (!pending) {
+      return;
+    }
+    setPendingForcePushRecovery(null);
+    if (
+      latestTargetRef.current.environmentId !== pending.environmentId ||
+      latestTargetRef.current.cwd !== pending.cwd
+    ) {
+      return;
+    }
+    const result = await runAction(pending.retryAction, {
+      skipDefaultBranchPrompt: true,
+      featureBranch: false,
+      forceWithLease: {
+        remoteName: pending.target.remoteName,
+        remoteRef: pending.target.remoteRef,
+        expectedPushEndpointHash: pending.target.pushEndpointHash,
+        expectedRemoteSha: pending.target.remoteHeadSha,
+        expectedLocalSha: pending.target.localHeadSha,
+      },
+      expectedBranch: pending.target.branch,
+      expectedHeadSha: pending.target.localHeadSha,
+      ...(pending.prTitle !== undefined ? { prTitle: pending.prTitle } : {}),
+      ...(pending.prBody !== undefined ? { prBody: pending.prBody } : {}),
+      ...(pending.prDraft !== undefined ? { prDraft: pending.prDraft } : {}),
+      ...(pending.prBaseBranch !== undefined ? { prBaseBranch: pending.prBaseBranch } : {}),
+    });
+    if (result.ok && pending.closeCreatePrDialogOnSuccess) {
+      setCreatePrDialogState(null);
+    }
+  }, [pendingForcePushRecovery, runAction]);
 
   const startCreatePullRequest = useCallback(() => {
     if (!environmentId || !cwd || isParentRepositoryConfirmationRequired) {
@@ -2895,6 +3203,7 @@ export function SourceControlPanel({
         ...(payload.expectedBranch ? { expectedBranch: payload.expectedBranch } : {}),
         ...(payload.expectedHeadSha ? { expectedHeadSha: payload.expectedHeadSha } : {}),
         suppressFailureToast: true,
+        originatingCreatePr: true,
       }),
     [runAction],
   );
@@ -3482,7 +3791,9 @@ export function SourceControlPanel({
         toastManager.add(
           stackedThreadToast({
             type: "warning",
-            title: "Can't start a Codex review here",
+            title: supportsMultiProviderReview
+              ? "Can't start a code review here"
+              : "Can't start a Codex review here",
             description: unavailableReason ?? "The source control target is unavailable.",
             ...(threadToastData !== undefined ? { data: threadToastData } : {}),
           }),
@@ -3513,6 +3824,7 @@ export function SourceControlPanel({
       providerReviewContext.modelSelection,
       providerReviewContext.runtimeMode,
       providerReviewContext.unavailableReason,
+      supportsMultiProviderReview,
       threadToastData,
     ],
   );
@@ -3522,6 +3834,20 @@ export function SourceControlPanel({
       return;
     }
 
+    const selectedEntry = providerReviewContext.providerInstanceEntries.find(
+      (entry) => entry.instanceId === pendingProviderReview.modelSelection.instanceId,
+    );
+    const selectedDriver = selectedEntry?.driverKind ?? CODEX_PROVIDER_DRIVER;
+    const selectedProviderLabel =
+      selectedEntry?.displayName ?? PROVIDER_DISPLAY_NAMES[selectedDriver] ?? "Code";
+    const effectiveRuntimeMode =
+      selectedDriver === CODEX_PROVIDER_DRIVER
+        ? pendingProviderReview.runtimeMode
+        : ("approval-required" as const);
+    const effectiveInteractionMode =
+      selectedDriver === CODEX_PROVIDER_DRIVER
+        ? pendingProviderReview.bootstrap.interactionMode
+        : ("default" as const);
     const reviewThreadId = newThreadId();
     const reviewThreadRef = scopeThreadRef(pendingProviderReview.environmentId, reviewThreadId);
     try {
@@ -3531,13 +3857,16 @@ export function SourceControlPanel({
         threadId: reviewThreadId,
         target: pendingProviderReview.target,
         modelSelection: pendingProviderReview.modelSelection,
-        runtimeMode: pendingProviderReview.runtimeMode,
+        runtimeMode: effectiveRuntimeMode,
         bootstrap: {
           ...pendingProviderReview.bootstrap,
           title: pendingProviderReview.threadTitle,
           modelSelection: pendingProviderReview.modelSelection,
+          runtimeMode: effectiveRuntimeMode,
+          interactionMode: effectiveInteractionMode,
           createdAt: new Date().toISOString(),
         },
+        allowPromptFallback: supportsMultiProviderReview,
       });
     } catch (error) {
       toastManager.add(
@@ -3554,7 +3883,7 @@ export function SourceControlPanel({
     toastManager.add(
       stackedThreadToast({
         type: "success",
-        title: "Codex review started in a new thread",
+        title: `${selectedProviderLabel} review started in a new thread`,
         description: pendingProviderReview.targetDescription,
         data: { threadRef: reviewThreadRef },
       }),
@@ -3563,7 +3892,14 @@ export function SourceControlPanel({
       to: "/$environmentId/$threadId",
       params: buildThreadRouteParams(reviewThreadRef),
     });
-  }, [navigate, pendingProviderReview, providerReviewMutation, threadToastData]);
+  }, [
+    navigate,
+    pendingProviderReview,
+    providerReviewContext.providerInstanceEntries,
+    providerReviewMutation,
+    supportsMultiProviderReview,
+    threadToastData,
+  ]);
 
   const handleProviderReviewDialogOpenChange = useCallback(
     (open: boolean) => {
@@ -3604,7 +3940,9 @@ export function SourceControlPanel({
             : []),
           {
             id: "review-commit",
-            label: "Review this commit with Codex...",
+            label: supportsMultiProviderReview
+              ? "Review this commit..."
+              : "Review this commit with Codex...",
             disabled: reviewCommitDisabledReason !== null,
           },
           {
@@ -3678,6 +4016,7 @@ export function SourceControlPanel({
       reviewCommitDisabledReason,
       status?.refName,
       startProviderReview,
+      supportsMultiProviderReview,
     ],
   );
 
@@ -4645,7 +4984,11 @@ export function SourceControlPanel({
                       }
                     >
                       <ListTreeIcon className="size-3.5" />
-                      <span>Review changes with Codex...</span>
+                      <span>
+                        {supportsMultiProviderReview
+                          ? "Review changes..."
+                          : "Review changes with Codex..."}
+                      </span>
                     </MenuItem>
                     <MenuItem
                       disabled={commitDisabledReason !== null}
@@ -4663,6 +5006,15 @@ export function SourceControlPanel({
                         {hasStagedChanges ? "Commit staged changes" : "Commit all changes"}
                       </span>
                     </MenuItem>
+                    {supportsGitCommitNoVerify ? (
+                      <MenuItem
+                        disabled={commitDisabledReason !== null}
+                        onClick={() => void runAction("commit", { noVerify: true })}
+                      >
+                        <GitCommitIcon className="size-3.5" />
+                        <span>Commit without hooks</span>
+                      </MenuItem>
+                    ) : null}
                     <MenuItem
                       disabled={commitAndPushDisabledReason !== null}
                       onClick={() => void runAction("commit_push")}
@@ -4677,6 +5029,15 @@ export function SourceControlPanel({
                       <UploadIcon className="size-3.5" />
                       <span>{shouldPublishBranch ? "Publish branch" : "Push only"}</span>
                     </MenuItem>
+                    {canInspectForcePush ? (
+                      <MenuItem
+                        disabled={forcePushMenuDisabledReason !== null}
+                        onClick={() => void handleInspectForcePush()}
+                      >
+                        <TriangleAlertIcon className="size-3.5" />
+                        <span>Force push with lease...</span>
+                      </MenuItem>
+                    ) : null}
                     <MenuSeparator />
                     <MenuItem
                       disabled={stashChangesDisabledReason !== null}
@@ -4926,6 +5287,7 @@ export function SourceControlPanel({
         }
         providerInstanceEntries={providerReviewContext.providerInstanceEntries}
         modelOptionsByInstance={providerReviewModelOptionsByInstance}
+        allowAllProviders={supportsMultiProviderReview}
         isPending={providerReviewMutation.isPending}
         onOpenChange={handleProviderReviewDialogOpenChange}
         onModelSelectionChange={handleProviderReviewModelSelectionChange}
@@ -5391,6 +5753,145 @@ export function SourceControlPanel({
         }}
         onOpenDiff={onOpenDiff}
       />
+      <AlertDialog
+        open={pendingCommitHookRecovery !== null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setPendingCommitHookRecovery(null);
+          }
+        }}
+      >
+        <AlertDialogPopup className="max-w-lg">
+          <AlertDialogHeader className="pb-4">
+            <AlertDialogTitle>
+              Commit blocked by{" "}
+              {pendingCommitHookRecovery?.hookName
+                ? `${pendingCommitHookRecovery.hookName} hook`
+                : "Git hook"}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              Fix the hook error and commit again, or skip Git hooks for this commit only.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          {pendingCommitHookRecovery?.detail ? (
+            <div className="px-6 pb-6">
+              <pre className="surface-group max-h-36 overflow-auto whitespace-pre-wrap break-words rounded-lg px-3 py-2 font-mono text-xs text-muted-foreground">
+                {pendingCommitHookRecovery.detail}
+              </pre>
+            </div>
+          ) : null}
+          <AlertDialogFooter>
+            <AlertDialogClose
+              render={
+                <Button
+                  data-alert-dialog-primary-action="true"
+                  variant="outline"
+                  size="sm"
+                  disabled={isGitActionRunning}
+                />
+              }
+            >
+              Cancel
+            </AlertDialogClose>
+            <Button
+              size="sm"
+              disabled={isGitActionRunning || pendingCommitHookRecovery === null}
+              onClick={confirmCommitWithoutHooks}
+            >
+              {pendingCommitHookRecovery?.action === "commit_push"
+                ? "Commit & push without hooks"
+                : pendingCommitHookRecovery?.action === "commit_push_pr"
+                  ? `Commit, push & open ${changeRequestLabel} without hooks`
+                  : "Commit without hooks"}
+            </Button>
+          </AlertDialogFooter>
+        </AlertDialogPopup>
+      </AlertDialog>
+      <AlertDialog
+        open={pendingForcePushRecovery !== null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setPendingForcePushRecovery(null);
+          }
+        }}
+      >
+        <AlertDialogPopup className="max-w-lg">
+          <AlertDialogHeader className="pb-4">
+            <AlertDialogTitle>Remote branch has diverged</AlertDialogTitle>
+            <AlertDialogDescription>
+              {pendingForcePushRecovery ? (
+                <>
+                  Force-pushing updates{" "}
+                  <span className="font-mono text-foreground">
+                    {pendingForcePushRecovery.target.remoteDisplayRef}
+                  </span>{" "}
+                  with your local history only if the remote tip still matches{" "}
+                  <span className="font-mono tabular-nums text-foreground">
+                    {pendingForcePushRecovery.target.remoteHeadSha.slice(0, 7)}
+                  </span>
+                  . If someone else pushed newer commits, Git will abort.
+                </>
+              ) : (
+                "Overwrite the diverged remote branch using --force-with-lease."
+              )}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          {pendingForcePushRecovery ? (
+            <div className="px-6 pb-6">
+              <dl className="surface-group space-y-1.5 rounded-lg px-3 py-2.5 text-xs">
+                <div className="flex items-center justify-between gap-4">
+                  <dt className="text-muted-foreground">Local branch</dt>
+                  <dd className="truncate font-mono text-foreground">
+                    {pendingForcePushRecovery.target.branch}
+                  </dd>
+                </div>
+                <div className="flex items-center justify-between gap-4">
+                  <dt className="text-muted-foreground">Remote target</dt>
+                  <dd className="truncate font-mono text-foreground">
+                    {pendingForcePushRecovery.target.remoteDisplayRef}
+                  </dd>
+                </div>
+                <div className="flex items-center justify-between gap-4">
+                  <dt className="text-muted-foreground">Local commit</dt>
+                  <dd className="font-mono tabular-nums text-foreground">
+                    {pendingForcePushRecovery.target.localHeadSha.slice(0, 7)}
+                  </dd>
+                </div>
+                <div className="flex items-center justify-between gap-4">
+                  <dt className="text-muted-foreground">Expected remote tip</dt>
+                  <dd className="font-mono tabular-nums text-foreground">
+                    {pendingForcePushRecovery.target.remoteHeadSha.slice(0, 7)}
+                  </dd>
+                </div>
+              </dl>
+            </div>
+          ) : null}
+          <AlertDialogFooter>
+            <AlertDialogClose
+              render={
+                <Button
+                  data-alert-dialog-primary-action="true"
+                  variant="outline"
+                  size="sm"
+                  disabled={isGitActionRunning}
+                />
+              }
+            >
+              Cancel
+            </AlertDialogClose>
+            <Button
+              variant="destructive"
+              size="sm"
+              disabled={isGitActionRunning || pendingForcePushRecovery === null}
+              onClick={() => void confirmForcePushWithLease()}
+            >
+              {pendingForcePushRecovery?.retryAction === "create_pr"
+                ? `Force push & open ${changeRequestLabel}`
+                : "Force push with lease"}
+            </Button>
+          </AlertDialogFooter>
+        </AlertDialogPopup>
+      </AlertDialog>
     </div>
   );
 }

@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 import * as Cache from "effect/Cache";
 import * as Clock from "effect/Clock";
@@ -24,6 +24,8 @@ import { hideWindowsConsole } from "@threadlines/shared/childProcess";
 
 import {
   GitCommandError,
+  type GitInspectForcePushResult,
+  type GitPushNonFastForwardFailure,
   type VcsCommitDetailsResult,
   type VcsCommitGraphResult,
   type VcsRef,
@@ -34,8 +36,10 @@ import {
 import {
   classifyGitRemoteAuthFailure,
   dedupeRemoteBranchesWithLocalMatches,
+  isGitPushNonFastForwardErrorMessage,
   isRefNamed,
   parseCommitWebUrlFromRemoteUrl,
+  stripGitRemoteCredentials,
   worktreeFolderNameForBranch,
 } from "@threadlines/shared/git";
 import { compactTraceAttributes } from "@threadlines/shared/observability";
@@ -932,12 +936,16 @@ const addCurrentSpanEvent = (name: string, attributes: Record<string, unknown>) 
   }).pipe(Effect.catch(() => Effect.void));
 
 function trace2ChildKey(record: Record<string, unknown>): string | null {
+  const sid = typeof record.sid === "string" && record.sid.trim().length > 0 ? record.sid : null;
   const childId = record.child_id;
   if (typeof childId === "number" || typeof childId === "string") {
-    return String(childId);
+    return sid !== null ? `${sid}:${String(childId)}` : String(childId);
   }
   const hookName = record.hook_name;
-  return typeof hookName === "string" && hookName.trim().length > 0 ? hookName.trim() : null;
+  if (typeof hookName === "string" && hookName.trim().length > 0) {
+    return sid !== null ? `${sid}:${hookName.trim()}` : hookName.trim();
+  }
+  return null;
 }
 
 const Trace2Record = Schema.Record(Schema.String, Schema.Unknown);
@@ -984,55 +992,65 @@ const createTrace2Monitor = Effect.fn("createTrace2Monitor")(function* (
       return;
     }
 
-    if (traceRecord.success.child_class !== "hook") {
+    const event = traceRecord.success.event;
+    if (event !== "child_start" && event !== "child_exit") {
       return;
     }
-
-    const event = traceRecord.success.event;
     const childKey = trace2ChildKey(traceRecord.success);
     if (childKey === null) {
       return;
     }
     const started = hookStartByChildKey.get(childKey);
+    const isHookClass = traceRecord.success.child_class === "hook";
     const hookNameFromEvent =
       typeof traceRecord.success.hook_name === "string" ? traceRecord.success.hook_name.trim() : "";
-    const hookName = hookNameFromEvent.length > 0 ? hookNameFromEvent : (started?.hookName ?? "");
+
+    if (event === "child_start") {
+      if (!isHookClass || hookNameFromEvent.length === 0) {
+        return;
+      }
+      const now = yield* DateTime.now;
+      hookStartByChildKey.set(childKey, {
+        hookName: hookNameFromEvent,
+        startedAtMs: DateTime.toEpochMillis(now),
+      });
+      yield* addCurrentSpanEvent("git.hook.started", {
+        hookName: hookNameFromEvent,
+      });
+      if (progress.onHookStarted) {
+        yield* progress.onHookStarted(hookNameFromEvent);
+      }
+      return;
+    }
+
+    // Real Git `child_exit` records omit `child_class` and `hook_name`, so
+    // match them back to the `child_start` record by Trace2 session + child ID.
+    if (started === undefined && !isHookClass) {
+      return;
+    }
+    const hookName = started?.hookName ?? hookNameFromEvent;
     if (hookName.length === 0) {
       return;
     }
-
-    if (event === "child_start") {
-      const now = yield* DateTime.now;
-      hookStartByChildKey.set(childKey, { hookName, startedAtMs: DateTime.toEpochMillis(now) });
-      yield* addCurrentSpanEvent("git.hook.started", {
+    hookStartByChildKey.delete(childKey);
+    // Real Git Trace2 uses `code` on `child_exit`; keep `exitCode` fallback for synthetic traces.
+    const rawCode = traceRecord.success.code ?? traceRecord.success.exitCode;
+    const exitCode = typeof rawCode === "number" && Number.isInteger(rawCode) ? rawCode : null;
+    const now = yield* DateTime.now;
+    const durationMs = started
+      ? Math.max(0, DateTime.toEpochMillis(now) - started.startedAtMs)
+      : null;
+    yield* addCurrentSpanEvent("git.hook.finished", {
+      hookName,
+      exitCode,
+      durationMs,
+    });
+    if (progress.onHookFinished) {
+      yield* progress.onHookFinished({
         hookName,
-      });
-      if (progress.onHookStarted) {
-        yield* progress.onHookStarted(hookName);
-      }
-      return;
-    }
-
-    if (event === "child_exit") {
-      hookStartByChildKey.delete(childKey);
-      const code = traceRecord.success.exitCode;
-      const exitCode = typeof code === "number" && Number.isInteger(code) ? code : null;
-      const now = yield* DateTime.now;
-      const durationMs = started
-        ? Math.max(0, DateTime.toEpochMillis(now) - started.startedAtMs)
-        : null;
-      yield* addCurrentSpanEvent("git.hook.finished", {
-        hookName: started?.hookName ?? hookName,
         exitCode,
         durationMs,
       });
-      if (progress.onHookFinished) {
-        yield* progress.onHookFinished({
-          hookName: started?.hookName ?? hookName,
-          exitCode,
-          durationMs,
-        });
-      }
     }
   });
 
@@ -3342,7 +3360,74 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     return yield* withGitMutationPermitForCwd(
       cwd,
       Effect.gen(function* () {
-        const args = ["commit", "-m", subject];
+        const verifyExpectedCommitCheckout = (indexEnv?: NodeJS.ProcessEnv) =>
+          Effect.gen(function* () {
+            const expected = options?.expectedCheckout;
+            if (expected?.branch !== undefined) {
+              const branchRes = yield* executeGit(
+                "GitVcsDriver.commit.verifyBranch",
+                cwd,
+                ["symbolic-ref", "--quiet", "--short", "HEAD"],
+                { allowNonZeroExit: true, timeoutMs: 5_000 },
+              );
+              const liveBranch = branchRes.exitCode === 0 ? branchRes.stdout.trim() || null : null;
+              if (liveBranch !== expected.branch) {
+                return yield* createGitCommandError(
+                  "GitVcsDriver.commit.verifyCheckout",
+                  cwd,
+                  ["commit"],
+                  `Checkout switched from '${expected.branch ?? "detached HEAD"}' to '${liveBranch ?? "detached HEAD"}' before committing. Review the updated branch before continuing.`,
+                );
+              }
+            }
+            if (expected?.headSha !== undefined) {
+              const headRes = yield* executeGit(
+                "GitVcsDriver.commit.verifyHead",
+                cwd,
+                ["rev-parse", "--verify", "--quiet", "HEAD"],
+                { allowNonZeroExit: true, timeoutMs: 5_000 },
+              );
+              const liveHeadSha = headRes.exitCode === 0 ? headRes.stdout.trim() || null : null;
+              if (liveHeadSha !== expected.headSha) {
+                return yield* createGitCommandError(
+                  "GitVcsDriver.commit.verifyCheckout",
+                  cwd,
+                  ["commit"],
+                  "HEAD changed before committing. Review the updated commits before continuing.",
+                );
+              }
+            }
+            if (options?.onPreparedTree !== undefined || expected?.treeSha !== undefined) {
+              const treeRes = yield* executeGit(
+                "GitVcsDriver.commit.writeTree",
+                cwd,
+                ["write-tree"],
+                {
+                  allowNonZeroExit: true,
+                  timeoutMs: 10_000,
+                  ...(indexEnv !== undefined ? { env: indexEnv } : {}),
+                },
+              );
+              const preparedTreeSha = treeRes.exitCode === 0 ? treeRes.stdout.trim() : "";
+              if (FULL_COMMIT_SHA_REGEX.test(preparedTreeSha)) {
+                options?.onPreparedTree?.(preparedTreeSha);
+              }
+              if (expected?.treeSha !== undefined && preparedTreeSha !== expected.treeSha) {
+                return yield* createGitCommandError(
+                  "GitVcsDriver.commit.verifyTree",
+                  cwd,
+                  ["commit"],
+                  "Staged or working tree changes changed since the commit hook failed. Run a regular commit so Git hooks can verify the updated changes.",
+                );
+              }
+            }
+          });
+
+        const args = ["commit"];
+        if (options?.noVerify === true) {
+          args.push("--no-verify");
+        }
+        args.push("-m", subject);
         const trimmedBody = body.trim();
         if (trimmedBody.length > 0) {
           args.push("-m", trimmedBody);
@@ -3378,6 +3463,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
                   ["--literal-pathspecs", "add", "-A", "--", ...selectedPaths],
                   { env: scratchEnv },
                 ).pipe(Effect.asVoid);
+                yield* verifyExpectedCommitCheckout(scratchEnv);
                 yield* executeGit("GitVcsDriver.commit.commit", cwd, args, {
                   env: scratchEnv,
                   ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
@@ -3428,6 +3514,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           return { commitSha };
         }
 
+        yield* verifyExpectedCommitCheckout();
         yield* executeGit("GitVcsDriver.commit.commit", cwd, args, {
           ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
           ...(progress ? { progress } : {}),
@@ -3441,6 +3528,437 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       }),
     );
   });
+
+  interface ResolvedPushTarget {
+    readonly remoteName: string;
+    readonly remoteBranch: string;
+    readonly remoteRef: string;
+    readonly remoteDisplayRef: string;
+    readonly setUpstream: boolean;
+    readonly mode: "requestedRemote" | "triangular" | "noUpstream" | "upstream";
+    readonly pushRef?: string | null;
+    readonly pushHeadSha?: string | null;
+  }
+
+  const FULL_COMMIT_SHA_REGEX = /^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/u;
+
+  const parseLsRemoteSymrefOutput = (
+    stdout: string,
+    remoteRef: string,
+  ): {
+    readonly advertisedDefaultBranch: string | null;
+    readonly remoteHeadSha: string | null;
+  } => {
+    let advertisedDefaultBranch: string | null = null;
+    let remoteHeadSha: string | null = null;
+    for (const rawLine of stdout.split(/\r?\n/u)) {
+      const line = rawLine.trim();
+      if (line.length === 0) {
+        continue;
+      }
+      const symrefMatch = /^ref:\s+refs\/heads\/(.+)\tHEAD$/u.exec(line);
+      if (symrefMatch?.[1]) {
+        advertisedDefaultBranch = symrefMatch[1].trim() || null;
+        continue;
+      }
+      const tabIndex = line.indexOf("\t");
+      if (tabIndex <= 0) {
+        continue;
+      }
+      const sha = line.slice(0, tabIndex).trim();
+      const ref = line.slice(tabIndex + 1).trim();
+      if (ref === remoteRef && FULL_COMMIT_SHA_REGEX.test(sha)) {
+        remoteHeadSha = sha;
+      }
+    }
+    return { advertisedDefaultBranch, remoteHeadSha };
+  };
+
+  const hashPushEndpoint = (pushUrl: string): string =>
+    createHash("sha256").update(pushUrl).digest("hex");
+
+  const scrubPushEndpointFromText = (text: string, pushUrl: string): string => {
+    const safeUrl = stripGitRemoteCredentials(pushUrl);
+    return safeUrl === pushUrl ? text : text.replaceAll(pushUrl, safeUrl);
+  };
+
+  /**
+   * Resolves the single push URL for `remoteName` (honoring `remote.<name>.pushurl`)
+   * and returns a SHA-256 fingerprint so confirmations pin the exact target
+   * repository without exposing embedded credentials.
+   */
+  const resolveSinglePushEndpoint = Effect.fn("resolveSinglePushEndpoint")(function* (
+    cwd: string,
+    remoteName: string,
+  ) {
+    const pushUrlResult = yield* executeGit(
+      "GitVcsDriver.resolveSinglePushEndpoint",
+      cwd,
+      ["remote", "get-url", "--push", "--all", "--", remoteName],
+      { allowNonZeroExit: true, timeoutMs: 5_000 },
+    ).pipe(Effect.catch(() => Effect.succeed(null)));
+    if (pushUrlResult === null || pushUrlResult.exitCode !== 0) {
+      return {
+        ok: false as const,
+        reason: `Could not resolve push URL for remote '${remoteName}'.`,
+      };
+    }
+    const pushUrls = pushUrlResult.stdout
+      .split(/\r?\n/u)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+    if (pushUrls.length === 0) {
+      return {
+        ok: false as const,
+        reason: `Remote '${remoteName}' has no push URL configured.`,
+      };
+    }
+    if (pushUrls.length > 1) {
+      return {
+        ok: false as const,
+        reason: `Remote '${remoteName}' has multiple push URLs configured; force-with-lease recovery requires a single push endpoint.`,
+      };
+    }
+    const pushUrl = pushUrls[0]!;
+    return {
+      ok: true as const,
+      pushUrl,
+      pushEndpointHash: hashPushEndpoint(pushUrl),
+    };
+  });
+
+  /**
+   * Probes an exact resolved `pushUrl` for both its advertised default branch
+   * (`HEAD` symref) and the live tip SHA of `remoteRef` in a single read-only
+   * `git ls-remote --symref` roundtrip. Never leaks `pushUrl` credentials on
+   * timeout or command failure.
+   */
+  const probeRemotePushEndpoint = Effect.fn("probeRemotePushEndpoint")(function* (
+    cwd: string,
+    remoteName: string,
+    pushUrl: string,
+    remoteRef: string,
+  ) {
+    const lsRemoteResult = yield* executeGit(
+      "GitVcsDriver.probeRemotePushEndpoint.lsRemote",
+      cwd,
+      ["ls-remote", "--symref", "--", pushUrl, "HEAD", remoteRef],
+      { allowNonZeroExit: true, timeoutMs: 10_000 },
+    ).pipe(Effect.catch(() => Effect.succeed(null)));
+    if (lsRemoteResult === null || lsRemoteResult.exitCode !== 0) {
+      return {
+        ok: false as const,
+        reason: `Could not inspect push destination '${remoteName}'.`,
+      };
+    }
+    const parsed = parseLsRemoteSymrefOutput(lsRemoteResult.stdout, remoteRef);
+    return {
+      ok: true as const,
+      advertisedDefaultBranch: parsed.advertisedDefaultBranch,
+      remoteHeadSha: parsed.remoteHeadSha,
+    };
+  });
+
+  const resolveEffectivePushTarget = Effect.fn("resolveEffectivePushTarget")(function* (input: {
+    readonly cwd: string;
+    readonly branch: string;
+    readonly details: GitVcsDriver.GitStatusDetails;
+    readonly reads: StatusReads;
+    readonly currentUpstream: {
+      readonly upstreamRef: string;
+      readonly remoteName: string;
+      readonly branchName: string;
+    } | null;
+    readonly requestedRemoteName: string | null;
+  }): Effect.fn.Return<ResolvedPushTarget | null, GitCommandError> {
+    if (input.requestedRemoteName) {
+      const publishBranch = yield* resolvePublishBranchName(input.cwd, input.branch);
+      // Do not overwrite an existing pull upstream on a different remote.
+      const shouldSetUpstream =
+        input.currentUpstream === null ||
+        input.currentUpstream.remoteName === input.requestedRemoteName;
+      return {
+        remoteName: input.requestedRemoteName,
+        remoteBranch: publishBranch,
+        remoteRef: `refs/heads/${publishBranch}`,
+        remoteDisplayRef: `${input.requestedRemoteName}/${publishBranch}`,
+        setUpstream: shouldSetUpstream,
+        mode: "requestedRemote",
+      };
+    }
+
+    const pushDestination = yield* resolveBranchPushDestination({
+      cwd: input.cwd,
+      branch: input.branch,
+      reads: input.reads,
+      upstream: input.currentUpstream,
+    });
+    if (pushDestination.hasDistinctPushRemote && pushDestination.remoteName) {
+      const targetBranch = pushDestination.branchName ?? input.branch;
+      return {
+        remoteName: pushDestination.remoteName,
+        remoteBranch: targetBranch,
+        remoteRef: `refs/heads/${targetBranch}`,
+        remoteDisplayRef: `${pushDestination.remoteName}/${targetBranch}`,
+        setUpstream: false,
+        mode: "triangular",
+        pushRef: pushDestination.pushRef,
+        pushHeadSha: pushDestination.pushHeadSha,
+      };
+    }
+
+    if (!input.details.hasUpstream) {
+      const publishRemoteName = yield* resolvePushRemoteName(input.cwd, input.branch);
+      if (!publishRemoteName) {
+        return null;
+      }
+      const publishBranch = yield* resolvePublishBranchName(input.cwd, input.branch);
+      return {
+        remoteName: publishRemoteName,
+        remoteBranch: publishBranch,
+        remoteRef: `refs/heads/${publishBranch}`,
+        remoteDisplayRef: `${publishRemoteName}/${publishBranch}`,
+        setUpstream: true,
+        mode: "noUpstream",
+      };
+    }
+
+    if (input.currentUpstream) {
+      return {
+        remoteName: input.currentUpstream.remoteName,
+        remoteBranch: input.currentUpstream.branchName,
+        remoteRef: `refs/heads/${input.currentUpstream.branchName}`,
+        remoteDisplayRef: input.currentUpstream.upstreamRef,
+        setUpstream: false,
+        mode: "upstream",
+      };
+    }
+
+    return null;
+  });
+
+  const evaluateForcePushTarget = Effect.fn("evaluateForcePushTarget")(function* (input: {
+    readonly cwd: string;
+    readonly branch: string;
+    readonly details: GitVcsDriver.GitStatusDetails;
+    readonly reads: StatusReads;
+    readonly target: ResolvedPushTarget;
+    readonly requireRemoteDivergence?: boolean;
+  }): Effect.fn.Return<
+    | { readonly eligible: true; readonly target: GitPushNonFastForwardFailure }
+    | { readonly eligible: false; readonly reason: string },
+    GitCommandError
+  > {
+    if (input.details.isDefaultBranch) {
+      return {
+        eligible: false,
+        reason: `Force-with-lease push is disabled on the default branch '${input.branch}'.`,
+      };
+    }
+    if (input.details.headSha === null || !FULL_COMMIT_SHA_REGEX.test(input.details.headSha)) {
+      return {
+        eligible: false,
+        reason: "Cannot force-push before the first commit.",
+      };
+    }
+    const localRemoteDefault = yield* input.reads
+      .defaultBranch(input.target.remoteName)
+      .pipe(Effect.catch(() => Effect.succeed(null)));
+    if (localRemoteDefault !== null && input.target.remoteBranch === localRemoteDefault) {
+      return {
+        eligible: false,
+        reason: `Force-with-lease push is disabled when pushing to default branch '${input.target.remoteDisplayRef}'.`,
+      };
+    }
+
+    const endpoint = yield* resolveSinglePushEndpoint(input.cwd, input.target.remoteName);
+    if (!endpoint.ok) {
+      return { eligible: false, reason: endpoint.reason };
+    }
+
+    const probe = yield* probeRemotePushEndpoint(
+      input.cwd,
+      input.target.remoteName,
+      endpoint.pushUrl,
+      input.target.remoteRef,
+    );
+    if (!probe.ok) {
+      return { eligible: false, reason: probe.reason };
+    }
+    if (probe.advertisedDefaultBranch === null) {
+      return {
+        eligible: false,
+        reason: `Could not verify the default branch on remote '${input.target.remoteName}'. Force-with-lease push is disabled when the remote default branch cannot be established.`,
+      };
+    }
+    if (probe.advertisedDefaultBranch === input.target.remoteBranch) {
+      return {
+        eligible: false,
+        reason: `Force-with-lease push is disabled when pushing to remote default branch '${input.target.remoteDisplayRef}'.`,
+      };
+    }
+    if (probe.remoteHeadSha === null) {
+      return {
+        eligible: false,
+        reason: `Remote branch '${input.target.remoteDisplayRef}' does not exist yet; use a regular push instead.`,
+      };
+    }
+    if (probe.remoteHeadSha === input.details.headSha) {
+      return {
+        eligible: false,
+        reason: `Remote branch '${input.target.remoteDisplayRef}' already matches HEAD.`,
+      };
+    }
+
+    // Check ancestry in both directions so behind-only branches (which should
+    // fast-forward pull instead of rewinding teammates' commits) and ahead-only
+    // branches (which can regular-push) are never offered force-with-lease.
+    const [localAncestorOfRemote, remoteAncestorOfLocal] = yield* Effect.all([
+      executeGit(
+        "GitVcsDriver.evaluateForcePushTarget.isLocalAncestorOfRemote",
+        input.cwd,
+        ["merge-base", "--is-ancestor", input.details.headSha, probe.remoteHeadSha],
+        { allowNonZeroExit: true, timeoutMs: 5_000 },
+      ).pipe(Effect.catch(() => Effect.succeed({ exitCode: 128, stdout: "", stderr: "" }))),
+      executeGit(
+        "GitVcsDriver.evaluateForcePushTarget.isRemoteAncestorOfLocal",
+        input.cwd,
+        ["merge-base", "--is-ancestor", probe.remoteHeadSha, input.details.headSha],
+        { allowNonZeroExit: true, timeoutMs: 5_000 },
+      ).pipe(Effect.catch(() => Effect.succeed({ exitCode: 128, stdout: "", stderr: "" }))),
+    ]);
+    if (localAncestorOfRemote.exitCode === 0) {
+      return {
+        eligible: false,
+        reason: `Local branch '${input.branch}' is behind '${input.target.remoteDisplayRef}' with no new local commits. Pull to fast-forward instead of force-pushing.`,
+      };
+    }
+    if (remoteAncestorOfLocal.exitCode === 0) {
+      return {
+        eligible: false,
+        reason: `Remote branch '${input.target.remoteDisplayRef}' can be updated with a regular fast-forward push.`,
+      };
+    }
+    const localHasAheadCommits = (input.details.pushAheadCount ?? input.details.aheadCount) > 0;
+    if (
+      input.requireRemoteDivergence === true &&
+      (localAncestorOfRemote.exitCode !== 1 || remoteAncestorOfLocal.exitCode !== 1)
+    ) {
+      return {
+        eligible: false,
+        reason: `Could not verify branch divergence against '${input.target.remoteDisplayRef}'. Fetch the remote branch and try again.`,
+      };
+    }
+    if (localAncestorOfRemote.exitCode !== 1 && !localHasAheadCommits) {
+      return {
+        eligible: false,
+        reason: `Local branch '${input.branch}' has no unpushed local commits ahead of '${input.target.remoteDisplayRef}'. Pull instead of force-pushing.`,
+      };
+    }
+
+    return {
+      eligible: true,
+      target: {
+        branch: input.branch,
+        remoteName: input.target.remoteName,
+        remoteBranch: input.target.remoteBranch,
+        remoteRef: input.target.remoteRef,
+        remoteDisplayRef: input.target.remoteDisplayRef,
+        pushEndpointHash: endpoint.pushEndpointHash,
+        remoteHeadSha: probe.remoteHeadSha,
+        localHeadSha: input.details.headSha,
+      },
+    };
+  });
+
+  const inspectForcePush: GitVcsDriver.GitVcsDriverShape["inspectForcePush"] = Effect.fn(
+    "inspectForcePush",
+  )(function* (cwd): Effect.fn.Return<GitInspectForcePushResult, GitCommandError> {
+    const details = yield* statusDetails(cwd);
+    if (!details.branch) {
+      return {
+        status: "ineligible",
+        reason: "Cannot force-push from detached HEAD.",
+      };
+    }
+    if (details.hasWorkingTreeChanges) {
+      return {
+        status: "ineligible",
+        reason: "Commit or stash local changes before force-pushing.",
+      };
+    }
+    const reads = yield* makeStatusReads(cwd);
+    const currentUpstream = yield* reads.upstream.pipe(Effect.catch(() => Effect.succeed(null)));
+    const target = yield* resolveEffectivePushTarget({
+      cwd,
+      branch: details.branch,
+      details,
+      reads,
+      currentUpstream,
+      requestedRemoteName: null,
+    });
+    if (!target) {
+      return {
+        status: "ineligible",
+        reason: "No push remote is configured for this branch.",
+      };
+    }
+    const evaluation = yield* evaluateForcePushTarget({
+      cwd,
+      branch: details.branch,
+      details,
+      reads,
+      target,
+      requireRemoteDivergence: true,
+    });
+    if (!evaluation.eligible) {
+      return {
+        status: "ineligible",
+        reason: evaluation.reason,
+      };
+    }
+    return {
+      status: "eligible",
+      target: evaluation.target,
+    };
+  });
+
+  const enrichPushNonFastForwardError = (input: {
+    readonly error: GitCommandError;
+    readonly cwd: string;
+    readonly branch: string;
+    readonly details: GitVcsDriver.GitStatusDetails;
+    readonly reads: StatusReads;
+    readonly target: ResolvedPushTarget | null;
+  }): Effect.Effect<never, GitCommandError> =>
+    Effect.gen(function* () {
+      if (
+        input.target === null ||
+        input.details.isDefaultBranch ||
+        !isGitPushNonFastForwardErrorMessage(input.error.detail)
+      ) {
+        return yield* input.error;
+      }
+      const evaluation = yield* evaluateForcePushTarget({
+        cwd: input.cwd,
+        branch: input.branch,
+        details: input.details,
+        reads: input.reads,
+        target: input.target,
+      }).pipe(Effect.catch(() => Effect.succeed({ eligible: false as const, reason: "" })));
+      if (!evaluation.eligible) {
+        return yield* input.error;
+      }
+      return yield* new GitCommandError({
+        operation: input.error.operation,
+        command: input.error.command,
+        cwd: input.error.cwd,
+        detail: input.error.detail,
+        ...(input.error.remoteAuth !== undefined ? { remoteAuth: input.error.remoteAuth } : {}),
+        pushRejected: evaluation.target,
+        ...(input.error.cause !== undefined ? { cause: input.error.cause } : {}),
+      });
+    });
 
   const pushCurrentBranch: GitVcsDriver.GitVcsDriverShape["pushCurrentBranch"] = Effect.fn(
     "pushCurrentBranch",
@@ -3458,59 +3976,226 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
 
     const reads = yield* makeStatusReads(cwd);
     const currentUpstream = yield* reads.upstream.pipe(Effect.catch(() => Effect.succeed(null)));
-
     const requestedRemoteName = options?.remoteName?.trim() || null;
-    if (requestedRemoteName) {
-      const publishBranch = yield* resolvePublishBranchName(cwd, branch);
-      // Do not overwrite an existing pull upstream on a different remote.
-      const shouldSetUpstream =
-        currentUpstream === null || currentUpstream.remoteName === requestedRemoteName;
-      yield* runGit("GitVcsDriver.pushCurrentBranch.pushWithRequestedRemote", cwd, [
+    const resolvedTarget = yield* resolveEffectivePushTarget({
+      cwd,
+      branch,
+      details,
+      reads,
+      currentUpstream,
+      requestedRemoteName,
+    });
+
+    if (options?.forceWithLease !== undefined) {
+      const lease = options.forceWithLease;
+      if (!resolvedTarget) {
+        return yield* createGitCommandError(
+          "GitVcsDriver.pushCurrentBranch.pushForceWithLease",
+          cwd,
+          ["push"],
+          "Cannot force-push because no remote push destination is configured for this branch.",
+        );
+      }
+      if (
+        resolvedTarget.remoteName !== lease.remoteName ||
+        resolvedTarget.remoteRef !== lease.remoteRef
+      ) {
+        return yield* createGitCommandError(
+          "GitVcsDriver.pushCurrentBranch.pushForceWithLease",
+          cwd,
+          ["push"],
+          `Push destination changed since confirmation (expected '${lease.remoteName}' -> '${lease.remoteRef}', resolved '${resolvedTarget.remoteDisplayRef}'). Confirm the updated target before force-pushing.`,
+        );
+      }
+      if (details.headSha === null || details.headSha !== lease.expectedLocalSha) {
+        return yield* createGitCommandError(
+          "GitVcsDriver.pushCurrentBranch.pushForceWithLease",
+          cwd,
+          ["push"],
+          "Local HEAD changed since force-push confirmation. Confirm the updated commits before force-pushing.",
+        );
+      }
+      if (details.isDefaultBranch) {
+        return yield* createGitCommandError(
+          "GitVcsDriver.pushCurrentBranch.pushForceWithLease",
+          cwd,
+          ["push"],
+          `Force-with-lease push is disabled on the default branch '${branch}'.`,
+        );
+      }
+      const localRemoteDefault = yield* reads
+        .defaultBranch(resolvedTarget.remoteName)
+        .pipe(Effect.catch(() => Effect.succeed(null)));
+      if (localRemoteDefault !== null && resolvedTarget.remoteBranch === localRemoteDefault) {
+        return yield* createGitCommandError(
+          "GitVcsDriver.pushCurrentBranch.pushForceWithLease",
+          cwd,
+          ["push"],
+          `Force-with-lease push is disabled when pushing to default branch '${resolvedTarget.remoteDisplayRef}'.`,
+        );
+      }
+      const endpoint = yield* resolveSinglePushEndpoint(cwd, resolvedTarget.remoteName);
+      if (!endpoint.ok) {
+        return yield* createGitCommandError(
+          "GitVcsDriver.pushCurrentBranch.pushForceWithLease",
+          cwd,
+          ["push"],
+          endpoint.reason,
+        );
+      }
+      if (endpoint.pushEndpointHash !== lease.expectedPushEndpointHash) {
+        return yield* createGitCommandError(
+          "GitVcsDriver.pushCurrentBranch.pushForceWithLease",
+          cwd,
+          ["push"],
+          `Push endpoint URL for remote '${resolvedTarget.remoteName}' changed since confirmation. Confirm the updated target before force-pushing.`,
+        );
+      }
+      const probe = yield* probeRemotePushEndpoint(
+        cwd,
+        resolvedTarget.remoteName,
+        endpoint.pushUrl,
+        resolvedTarget.remoteRef,
+      );
+      if (!probe.ok) {
+        return yield* createGitCommandError(
+          "GitVcsDriver.pushCurrentBranch.pushForceWithLease",
+          cwd,
+          ["push"],
+          probe.reason,
+        );
+      }
+      if (probe.advertisedDefaultBranch === null) {
+        return yield* createGitCommandError(
+          "GitVcsDriver.pushCurrentBranch.pushForceWithLease",
+          cwd,
+          ["push"],
+          `Could not verify the default branch on remote '${resolvedTarget.remoteName}'. Force-with-lease push is disabled when the remote default branch cannot be established.`,
+        );
+      }
+      if (probe.advertisedDefaultBranch === resolvedTarget.remoteBranch) {
+        return yield* createGitCommandError(
+          "GitVcsDriver.pushCurrentBranch.pushForceWithLease",
+          cwd,
+          ["push"],
+          `Force-with-lease push is disabled when pushing to remote default branch '${resolvedTarget.remoteDisplayRef}'.`,
+        );
+      }
+      if (details.headSha === lease.expectedRemoteSha) {
+        return {
+          status: "skipped_up_to_date" as const,
+          branch,
+          upstreamBranch: resolvedTarget.remoteDisplayRef,
+        };
+      }
+      // Push the exact confirmed commit SHA (never mutable `HEAD`) directly to
+      // the verified push endpoint URL (never re-resolving mutable remote
+      // config), scrubbing any embedded URL credentials if the push fails.
+      yield* runGit("GitVcsDriver.pushCurrentBranch.pushForceWithLease", cwd, [
         "push",
-        ...(shouldSetUpstream ? ["-u"] : []),
-        requestedRemoteName,
-        `HEAD:refs/heads/${publishBranch}`,
+        `--force-with-lease=${lease.remoteRef}:${lease.expectedRemoteSha}`,
+        "--",
+        endpoint.pushUrl,
+        `${lease.expectedLocalSha}:${lease.remoteRef}`,
+      ]).pipe(
+        Effect.mapError(
+          (error) =>
+            new GitCommandError({
+              operation: error.operation,
+              command: scrubPushEndpointFromText(error.command, endpoint.pushUrl),
+              cwd: error.cwd,
+              detail: scrubPushEndpointFromText(error.detail, endpoint.pushUrl),
+              ...(error.remoteAuth !== undefined ? { remoteAuth: error.remoteAuth } : {}),
+              ...(error.cause !== undefined ? { cause: error.cause } : {}),
+            }),
+        ),
+      );
+      // Update the local remote-tracking ref so status reflects the force-pushed
+      // tip immediately, and configure upstream explicitly when needed because
+      // `git push -u <url> <rawSha>:<ref>` cannot bind a local branch.
+      yield* executeGit(
+        "GitVcsDriver.pushCurrentBranch.pushForceWithLease.updateTrackingRef",
+        cwd,
+        [
+          "update-ref",
+          remoteTrackingRef(resolvedTarget.remoteName, resolvedTarget.remoteBranch),
+          lease.expectedLocalSha,
+        ],
+        { allowNonZeroExit: true, timeoutMs: 5_000 },
+      ).pipe(Effect.catch(() => Effect.void));
+      let configuredUpstream = false;
+      if (resolvedTarget.setUpstream) {
+        yield* setBranchUpstream({
+          cwd,
+          branch,
+          remoteName: resolvedTarget.remoteName,
+          remoteBranch: resolvedTarget.remoteBranch,
+        });
+        configuredUpstream = true;
+      }
+      return {
+        status: "pushed" as const,
+        branch,
+        upstreamBranch: resolvedTarget.remoteDisplayRef,
+        setUpstream: configuredUpstream,
+      };
+    }
+
+    const runPushWithEnrichment = (operation: string, args: ReadonlyArray<string>) =>
+      runGit(operation, cwd, args).pipe(
+        Effect.catch((error) =>
+          enrichPushNonFastForwardError({
+            error,
+            cwd,
+            branch,
+            details,
+            reads,
+            target: resolvedTarget,
+          }),
+        ),
+      );
+
+    if (resolvedTarget?.mode === "requestedRemote") {
+      yield* runPushWithEnrichment("GitVcsDriver.pushCurrentBranch.pushWithRequestedRemote", [
+        "push",
+        ...(resolvedTarget.setUpstream ? ["-u"] : []),
+        resolvedTarget.remoteName,
+        `HEAD:${resolvedTarget.remoteRef}`,
       ]);
       return {
         status: "pushed" as const,
         branch,
-        upstreamBranch: `${requestedRemoteName}/${publishBranch}`,
-        setUpstream: shouldSetUpstream,
+        upstreamBranch: resolvedTarget.remoteDisplayRef,
+        setUpstream: resolvedTarget.setUpstream,
       };
     }
 
-    const pushDestination = yield* resolveBranchPushDestination({
-      cwd,
-      branch,
-      reads,
-      upstream: currentUpstream,
-    });
-    if (pushDestination.hasDistinctPushRemote && pushDestination.remoteName) {
+    if (resolvedTarget?.mode === "triangular") {
       if (
-        pushDestination.pushRef !== null &&
-        pushDestination.pushHeadSha !== null &&
+        resolvedTarget.pushRef !== undefined &&
+        resolvedTarget.pushRef !== null &&
+        resolvedTarget.pushHeadSha !== undefined &&
+        resolvedTarget.pushHeadSha !== null &&
         details.headSha !== null &&
-        pushDestination.pushHeadSha === details.headSha
+        resolvedTarget.pushHeadSha === details.headSha
       ) {
         return {
           status: "skipped_up_to_date" as const,
           branch,
-          upstreamBranch: pushDestination.pushRef,
+          upstreamBranch: resolvedTarget.pushRef,
         };
       }
-      const targetRemote = pushDestination.remoteName;
-      const targetBranch = pushDestination.branchName ?? branch;
       // Triangular push (branch.<name>.pushRemote or remote.pushDefault): push
       // to the configured push remote without `-u` so the pull upstream stays intact.
-      yield* runGit("GitVcsDriver.pushCurrentBranch.pushTriangular", cwd, [
+      yield* runPushWithEnrichment("GitVcsDriver.pushCurrentBranch.pushTriangular", [
         "push",
-        targetRemote,
-        `HEAD:refs/heads/${targetBranch}`,
+        resolvedTarget.remoteName,
+        `HEAD:${resolvedTarget.remoteRef}`,
       ]);
       return {
         status: "pushed" as const,
         branch,
-        upstreamBranch: `${targetRemote}/${targetBranch}`,
+        upstreamBranch: resolvedTarget.remoteDisplayRef,
         setUpstream: false,
       };
     }
@@ -3552,8 +4237,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     }
 
     if (!details.hasUpstream) {
-      const publishRemoteName = yield* resolvePushRemoteName(cwd, branch);
-      if (!publishRemoteName) {
+      if (resolvedTarget?.mode !== "noUpstream") {
         return yield* createGitCommandError(
           "GitVcsDriver.pushCurrentBranch",
           cwd,
@@ -3561,36 +4245,35 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           "Cannot push because no git remote is configured for this repository.",
         );
       }
-      const publishBranch = yield* resolvePublishBranchName(cwd, branch);
-      yield* runGit("GitVcsDriver.pushCurrentBranch.pushWithUpstream", cwd, [
+      yield* runPushWithEnrichment("GitVcsDriver.pushCurrentBranch.pushWithUpstream", [
         "push",
         "-u",
-        publishRemoteName,
-        `HEAD:refs/heads/${publishBranch}`,
+        resolvedTarget.remoteName,
+        `HEAD:${resolvedTarget.remoteRef}`,
       ]);
       return {
         status: "pushed" as const,
         branch,
-        upstreamBranch: `${publishRemoteName}/${publishBranch}`,
+        upstreamBranch: resolvedTarget.remoteDisplayRef,
         setUpstream: true,
       };
     }
 
-    if (currentUpstream) {
-      yield* runGit("GitVcsDriver.pushCurrentBranch.pushUpstream", cwd, [
+    if (resolvedTarget?.mode === "upstream") {
+      yield* runPushWithEnrichment("GitVcsDriver.pushCurrentBranch.pushUpstream", [
         "push",
-        currentUpstream.remoteName,
-        `HEAD:refs/heads/${currentUpstream.branchName}`,
+        resolvedTarget.remoteName,
+        `HEAD:${resolvedTarget.remoteRef}`,
       ]);
       return {
         status: "pushed" as const,
         branch,
-        upstreamBranch: currentUpstream.upstreamRef,
+        upstreamBranch: resolvedTarget.remoteDisplayRef,
         setUpstream: false,
       };
     }
 
-    yield* runGit("GitVcsDriver.pushCurrentBranch.push", cwd, ["push"]);
+    yield* runPushWithEnrichment("GitVcsDriver.pushCurrentBranch.push", ["push"]);
     return {
       status: "pushed" as const,
       branch,
@@ -6510,6 +7193,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       withListRefsInvalidation(cwd, commit(cwd, subject, body, options)),
     pushCurrentBranch: (cwd, fallbackBranch, options) =>
       withListRefsInvalidation(cwd, pushCurrentBranch(cwd, fallbackBranch, options)),
+    inspectForcePush,
     pullCurrentBranch: (input) => withListRefsInvalidation(input.cwd, pullCurrentBranch(input)),
     listStashes,
     createStash,

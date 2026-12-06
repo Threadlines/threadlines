@@ -168,6 +168,7 @@ export function createEnvironmentApi(rpcClient: WsRpcClient): EnvironmentApi {
       init: rpcClient.vcs.init,
     },
     git: {
+      inspectForcePush: rpcClient.git.inspectForcePush,
       generateCommitMessage: rpcClient.git.generateCommitMessage,
       preparePullRequestDraft: rpcClient.git.preparePullRequestDraft,
       generatePullRequestDraft: rpcClient.git.generatePullRequestDraft,

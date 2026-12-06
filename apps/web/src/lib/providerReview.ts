@@ -10,6 +10,7 @@ import {
 } from "@threadlines/contracts";
 import type { UnifiedSettings } from "@threadlines/contracts/settings";
 import { createModelSelection } from "@threadlines/shared/model";
+import { areFilesystemPathsEqual } from "@threadlines/shared/path";
 
 import { type ComposerThreadDraftState, type DraftSessionState } from "../composerDraftStore";
 import { getComposerProviderState } from "../components/chat/composerProviderState";
@@ -59,19 +60,37 @@ export function resolveProviderReviewContext(input: {
   readonly project: Pick<Project, "defaultModelSelection"> | null | undefined;
   readonly providers: ReadonlyArray<ServerProvider>;
   readonly settings: UnifiedSettings;
+  /** True when the target server advertises `multiProviderReview` and accepts prompt-backed reviews. */
+  readonly allowAllProviders?: boolean;
+  /**
+   * True when the target server understands `worktreeOrigin: { kind: "existing" }`
+   * (`worktreePickup` or `multiProviderReview`). Older servers reject that value.
+   */
+  readonly allowExistingWorktreeOrigin?: boolean;
+  /** Resolved working directory shown in Source Control (including observed `effectiveCwd`). */
+  readonly targetCwd?: string | null;
+  /** Project workspace root for distinguishing main checkout from a reused worktree. */
+  readonly projectCwd?: string | null;
 }): ProviderReviewContext {
-  // A native review runs on the thread's own agent.
+  const allowAllProviders = input.allowAllProviders === true;
+  const allowExistingWorktreeOrigin = input.allowExistingWorktreeOrigin ?? allowAllProviders;
+  // A review runs on the thread's own agent.
   const session = ownAgentSession(input.thread);
-  const providerInstanceEntries = deriveProviderInstanceEntries(input.providers).filter(
-    (entry) => entry.driverKind === CODEX_DRIVER,
-  );
-  const selectableProviderEntries = providerInstanceEntries.filter(
+  const allProviderInstanceEntries = deriveProviderInstanceEntries(input.providers);
+  const providerInstanceEntries = allowAllProviders
+    ? allProviderInstanceEntries
+    : allProviderInstanceEntries.filter((entry) => entry.driverKind === CODEX_DRIVER);
+  const readyProviderEntries = providerInstanceEntries.filter(
     (entry) => entry.enabled && entry.installed && entry.isAvailable && entry.status === "ready",
   );
-  const sessionInstanceId =
-    session?.provider === CODEX_DRIVER
-      ? (session.providerInstanceId ?? defaultInstanceIdForDriver(CODEX_DRIVER))
-      : null;
+  const selectableProviderEntries = allowAllProviders
+    ? readyProviderEntries.filter((entry) => entry.models.length > 0)
+    : readyProviderEntries;
+  const sessionInstanceId = session
+    ? allowAllProviders || session.provider === CODEX_DRIVER
+      ? (session.providerInstanceId ?? defaultInstanceIdForDriver(session.provider))
+      : null
+    : null;
   const selectedInstanceIdCandidates = [
     input.composerDraft?.activeProvider,
     sessionInstanceId,
@@ -84,9 +103,13 @@ export function resolveProviderReviewContext(input: {
       .map((instanceId) =>
         selectableProviderEntries.find((entry) => entry.instanceId === instanceId),
       )
-      .find((entry) => entry !== undefined) ?? selectableProviderEntries[0];
-  const selectedInstanceId = providerEntry?.instanceId ?? defaultInstanceIdForDriver(CODEX_DRIVER);
-  const legacyInstanceId = ProviderInstanceId.make(CODEX_DRIVER);
+      .find((entry) => entry !== undefined) ??
+    selectableProviderEntries[0] ??
+    readyProviderEntries[0];
+  const resolvedDriverKind = providerEntry?.driverKind ?? CODEX_DRIVER;
+  const selectedInstanceId =
+    providerEntry?.instanceId ?? defaultInstanceIdForDriver(resolvedDriverKind);
+  const legacyInstanceId = ProviderInstanceId.make(resolvedDriverKind);
   const optionSource =
     input.composerDraft?.modelSelectionByProvider[selectedInstanceId] ??
     input.composerDraft?.modelSelectionByProvider[legacyInstanceId] ??
@@ -104,10 +127,11 @@ export function resolveProviderReviewContext(input: {
       optionSource?.model,
     ) ??
     optionSource?.model ??
-    DEFAULT_MODEL_BY_PROVIDER[CODEX_DRIVER] ??
+    DEFAULT_MODEL_BY_PROVIDER[resolvedDriverKind] ??
+    providerEntry?.models[0]?.slug ??
     "gpt-5.4";
   const selectedProviderState = getComposerProviderState({
-    provider: CODEX_DRIVER,
+    provider: resolvedDriverKind,
     model: selectedModel,
     models: providerEntry?.models ?? [],
     prompt: "",
@@ -118,19 +142,27 @@ export function resolveProviderReviewContext(input: {
     selectedModel,
     selectedProviderState.modelOptionsForDispatch,
   );
-  const runtimeMode =
+  const inheritedRuntimeMode =
     input.composerDraft?.runtimeMode ??
     input.draftSession?.runtimeMode ??
     input.thread?.runtimeMode ??
     "full-access";
-  const interactionMode =
+  // Non-Codex prompt-backed reviews always start supervised so a review turn
+  // never edits the checkout without approval.
+  const runtimeMode =
+    resolvedDriverKind === CODEX_DRIVER ? inheritedRuntimeMode : ("approval-required" as const);
+  const inheritedInteractionMode =
     input.composerDraft?.interactionMode ??
     input.draftSession?.interactionMode ??
     input.thread?.interactionMode ??
     "default";
+  // Prompt-backed reviews always run in default mode so a plan-mode source
+  // thread produces findings rather than a proposed plan.
+  const interactionMode =
+    resolvedDriverKind === CODEX_DRIVER ? inheritedInteractionMode : ("default" as const);
   const providerLabel =
     providerEntry?.displayName ??
-    PROVIDER_DISPLAY_NAMES[CODEX_DRIVER] ??
+    PROVIDER_DISPLAY_NAMES[resolvedDriverKind] ??
     String(selectedInstanceId);
 
   const unavailableReason = (() => {
@@ -141,10 +173,14 @@ export function resolveProviderReviewContext(input: {
       return "The current thread's project is unavailable.";
     }
     if (providerInstanceEntries.length === 0) {
-      return "No Codex provider is configured.";
+      return allowAllProviders
+        ? "No coding provider is configured."
+        : "No Codex provider is configured.";
     }
     if (!providerEntry) {
-      return "Codex is unavailable. Enable or install it before starting a review.";
+      return allowAllProviders
+        ? "No ready provider is available. Enable or sign in to a provider in Settings before starting a review."
+        : "Codex is unavailable. Enable or install it before starting a review.";
     }
     if (providerEntry.models.length === 0) {
       return `${providerLabel} has no available models.`;
@@ -153,7 +189,18 @@ export function resolveProviderReviewContext(input: {
   })();
 
   const threadContext = input.thread ?? input.draftSession;
-  const bootstrap =
+  const effectiveWorktreePath = (() => {
+    if (!threadContext) {
+      return null;
+    }
+    const targetCwd = input.targetCwd?.trim() || null;
+    const projectCwd = input.projectCwd?.trim() || null;
+    if (targetCwd !== null && projectCwd !== null) {
+      return areFilesystemPathsEqual(targetCwd, projectCwd) ? null : targetCwd;
+    }
+    return threadContext.worktreePath;
+  })();
+  const bootstrap: ProviderReviewThreadBootstrap | null =
     threadContext && input.project
       ? {
           projectId: threadContext.projectId,
@@ -161,7 +208,10 @@ export function resolveProviderReviewContext(input: {
           runtimeMode,
           interactionMode,
           branch: threadContext.branch,
-          worktreePath: threadContext.worktreePath,
+          worktreePath: effectiveWorktreePath,
+          ...(effectiveWorktreePath !== null && allowExistingWorktreeOrigin
+            ? { worktreeOrigin: { kind: "existing" as const } }
+            : {}),
         }
       : null;
 

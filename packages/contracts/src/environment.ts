@@ -143,6 +143,26 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    */
   pullRequestDraftPreview: Schema.optionalKey(Schema.Boolean),
   /**
+   * The server accepts `allowPromptFallback` on `provider.startReview` so any
+   * ready provider can run a read-only code review in a fresh thread (using
+   * native review when supported, or a supervised review turn otherwise).
+   * Older servers omit it and only allow Codex native reviews.
+   */
+  multiProviderReview: Schema.optionalKey(Schema.Boolean),
+  /**
+   * The server accepts one-off `noVerify: true` on `git.runStackedAction` and
+   * reports structured `commitHookFailed` details on `GitCommandError` when a
+   * bypassable commit hook blocks a commit. Older servers omit it.
+   */
+  gitCommitNoVerify: Schema.optionalKey(Schema.Boolean),
+  /**
+   * The server exposes `git.inspectForcePush`, accepts confirmed
+   * `forceWithLease` on `git.runStackedAction`, and reports structured
+   * `pushRejected` details on non-fast-forward rejections of non-default
+   * branches. Older servers omit it.
+   */
+  gitPushForceWithLease: Schema.optionalKey(Schema.Boolean),
+  /**
    * The server reads a checkout's remote status again on request, fetching
    * its upstream if older than asked (`vcs.refreshRemoteStatus`). Older
    * servers omit it; a new thread then shows whatever the last fetch saw.

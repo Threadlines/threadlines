@@ -1,5 +1,6 @@
 import {
   type ModelSelection,
+  PROVIDER_DISPLAY_NAMES,
   ProviderDriverKind,
   type ProviderInstanceId,
 } from "@threadlines/contracts";
@@ -32,6 +33,7 @@ export interface ProviderReviewDialogProps {
   readonly modelSelection: ModelSelection;
   readonly providerInstanceEntries: ReadonlyArray<ProviderInstanceEntry>;
   readonly modelOptionsByInstance: ReadonlyMap<ProviderInstanceId, ReadonlyArray<ModelEsque>>;
+  readonly allowAllProviders?: boolean;
   readonly isPending: boolean;
   readonly onOpenChange: (open: boolean) => void;
   readonly onModelSelectionChange: (selection: ModelSelection) => void;
@@ -44,6 +46,7 @@ export const ProviderReviewDialog = memo(function ProviderReviewDialog({
   modelSelection,
   providerInstanceEntries,
   modelOptionsByInstance,
+  allowAllProviders = false,
   isPending,
   onOpenChange,
   onModelSelectionChange,
@@ -53,9 +56,14 @@ export const ProviderReviewDialog = memo(function ProviderReviewDialog({
   const reasoningLabelId = useId();
   const activeProviderEntry =
     providerInstanceEntries.find((entry) => entry.instanceId === modelSelection.instanceId) ?? null;
+  const activeDriver = activeProviderEntry?.driverKind ?? CODEX_DRIVER;
+  const activeProviderLabel =
+    activeProviderEntry?.displayName ??
+    PROVIDER_DISPLAY_NAMES[activeDriver] ??
+    "the selected model";
   const supportsTraits = activeProviderEntry
     ? shouldRenderTraitsControls({
-        provider: CODEX_DRIVER,
+        provider: activeDriver,
         models: activeProviderEntry.models,
         model: modelSelection.model,
         modelOptions: modelSelection.options,
@@ -69,7 +77,7 @@ export const ProviderReviewDialog = memo(function ProviderReviewDialog({
     }
 
     const providerState = getComposerProviderState({
-      provider: CODEX_DRIVER,
+      provider: providerEntry.driverKind,
       model,
       models: providerEntry.models,
       prompt: "",
@@ -79,6 +87,12 @@ export const ProviderReviewDialog = memo(function ProviderReviewDialog({
       createModelSelection(instanceId, model, providerState.modelOptionsForDispatch),
     );
   };
+
+  const description = !allowAllProviders
+    ? "Threadlines will create a fresh Codex thread for this review. The current thread and its selected provider stay unchanged."
+    : activeDriver === CODEX_DRIVER
+      ? "Threadlines will create a fresh thread using Codex's built-in review mode. Your current thread stays unchanged."
+      : `Threadlines will create a fresh thread with ${activeProviderLabel} for a supervised read-only code review. Your current thread stays unchanged.`;
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -92,31 +106,28 @@ export const ProviderReviewDialog = memo(function ProviderReviewDialog({
         >
           <DialogHeader>
             <DialogTitle>Start review in a new thread</DialogTitle>
-            <DialogDescription>
-              Threadlines will create a fresh Codex thread for this review. The current thread and
-              its selected provider stay unchanged.
-            </DialogDescription>
+            <DialogDescription>{description}</DialogDescription>
           </DialogHeader>
           <DialogPanel className="space-y-5">
-            <div className="rounded-lg border bg-muted/40 px-3 py-2 text-sm">
+            <div className="surface-group rounded-lg px-3 py-2.5 text-sm">
               <div className="text-xs font-medium text-muted-foreground">Review target</div>
               <div className="mt-1 break-words text-foreground">{targetDescription}</div>
             </div>
 
             <div className="space-y-2" role="group" aria-labelledby={modelLabelId}>
               <div id={modelLabelId} className="text-sm font-medium">
-                Codex model
+                {allowAllProviders ? "Reviewer and model" : "Codex model"}
               </div>
               <ProviderModelPicker
                 activeInstanceId={modelSelection.instanceId}
                 model={modelSelection.model}
-                lockedProvider={CODEX_DRIVER}
+                lockedProvider={allowAllProviders ? null : CODEX_DRIVER}
                 instanceEntries={providerInstanceEntries}
                 modelOptionsByInstance={modelOptionsByInstance}
                 disabled={isPending}
                 side="bottom"
                 triggerVariant="outline"
-                triggerClassName="w-full max-w-none justify-start"
+                triggerClassName="w-full max-w-none sm:max-w-none justify-start text-foreground hover:text-foreground"
                 onInstanceModelChange={selectModel}
               />
             </div>
@@ -127,13 +138,13 @@ export const ProviderReviewDialog = memo(function ProviderReviewDialog({
               </div>
               {activeProviderEntry && supportsTraits ? (
                 <TraitsPicker
-                  provider={CODEX_DRIVER}
+                  provider={activeDriver}
                   instanceId={activeProviderEntry.instanceId}
                   models={activeProviderEntry.models}
                   model={modelSelection.model}
                   modelOptions={modelSelection.options}
                   triggerVariant="outline"
-                  triggerClassName="w-full max-w-none justify-start"
+                  triggerClassName="w-full max-w-none sm:max-w-none justify-start text-foreground hover:text-foreground"
                   onModelOptionsChange={(options) => {
                     onModelSelectionChange(
                       createModelSelection(

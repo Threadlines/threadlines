@@ -279,6 +279,8 @@ import {
   GitAuthRemediationPlanInput,
   GitGeneratePullRequestDraftInput,
   GitGeneratePullRequestDraftResult,
+  GitInspectForcePushInput,
+  GitInspectForcePushResult,
   GitPreparePullRequestDraftInput,
   GitPreparePullRequestDraftResult,
   GitPreparePullRequestThreadInput,
@@ -643,6 +645,7 @@ export const WS_METHODS = {
 
   // Git workflow methods
   gitRunStackedAction: "git.runStackedAction",
+  gitInspectForcePush: "git.inspectForcePush",
   gitGenerateCommitMessage: "git.generateCommitMessage",
   gitPreparePullRequestDraft: "git.preparePullRequestDraft",
   gitGeneratePullRequestDraft: "git.generatePullRequestDraft",
@@ -1692,6 +1695,13 @@ export const WsGitRunStackedActionRpc = Rpc.make(WS_METHODS.gitRunStackedAction,
   success: GitActionProgressEvent,
   error: GitManagerServiceError,
   stream: true,
+});
+
+/** Only on servers reporting the `gitPushForceWithLease` capability. */
+export const WsGitInspectForcePushRpc = Rpc.make(WS_METHODS.gitInspectForcePush, {
+  payload: GitInspectForcePushInput,
+  success: GitInspectForcePushResult,
+  error: GitManagerServiceError,
 });
 
 export const WsGitGenerateCommitMessageRpc = Rpc.make(WS_METHODS.gitGenerateCommitMessage, {
@@ -3122,6 +3132,7 @@ export const WsCoreRpcGroup = RpcGroup.make(
   WsVcsRefreshRemoteStatusRpc,
   WsVcsRefreshStatusRpc,
   WsGitRunStackedActionRpc,
+  WsGitInspectForcePushRpc,
   WsGitGenerateCommitMessageRpc,
   WsGitPreparePullRequestDraftRpc,
   WsGitGeneratePullRequestDraftRpc,

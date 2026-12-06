@@ -538,6 +538,7 @@ describe("PullRequestAutomationWatcher", () => {
       resolvePullRequest: () => Effect.die("unused"),
       preparePullRequestThread: () => Effect.die("unused"),
       runStackedAction: () => Effect.die("unused"),
+      inspectForcePush: () => Effect.die("unused"),
       generateCommitMessage: () => Effect.die("unused"),
       preparePullRequestDraft: () => Effect.die("unused"),
       generatePullRequestDraft: () => Effect.die("unused"),

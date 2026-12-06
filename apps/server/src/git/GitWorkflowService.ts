@@ -41,6 +41,8 @@ import {
   type GitGenerateCommitMessageResult,
   type GitGeneratePullRequestDraftInput,
   type GitGeneratePullRequestDraftResult,
+  type GitInspectForcePushInput,
+  type GitInspectForcePushResult,
   type GitManagerServiceError,
   type GitPreparePullRequestDraftInput,
   type GitPreparePullRequestDraftResult,
@@ -113,6 +115,9 @@ export interface GitWorkflowServiceShape {
     input: GitRunStackedActionInput,
     options?: GitRunStackedActionOptions,
   ) => Effect.Effect<GitRunStackedActionResult, GitManagerServiceError>;
+  readonly inspectForcePush: (
+    input: GitInspectForcePushInput,
+  ) => Effect.Effect<GitInspectForcePushResult, GitManagerServiceError>;
   readonly generateCommitMessage: (
     input: GitGenerateCommitMessageInput,
   ) => Effect.Effect<GitGenerateCommitMessageResult, GitManagerServiceError>;
@@ -479,6 +484,10 @@ export const make = Effect.fn("makeGitWorkflowService")(function* () {
     runStackedAction: (input, options) =>
       ensureGit("GitWorkflowService.runStackedAction", input.cwd).pipe(
         Effect.andThen(gitManager.runStackedAction(input, options)),
+      ),
+    inspectForcePush: (input) =>
+      ensureGit("GitWorkflowService.inspectForcePush", input.cwd).pipe(
+        Effect.andThen(gitManager.inspectForcePush(input)),
       ),
     generateCommitMessage: (input) =>
       ensureGit("GitWorkflowService.generateCommitMessage", input.cwd).pipe(

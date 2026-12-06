@@ -8,9 +8,10 @@ import { VcsDriverKind } from "./vcs.ts";
 const TrimmedNonEmptyStringSchema = TrimmedNonEmptyString;
 const GIT_LIST_BRANCHES_MAX_LIMIT = 200;
 const VcsCommitSha = TrimmedNonEmptyStringSchema.check(Schema.isPattern(/^[0-9a-fA-F]{7,64}$/));
-const VcsStashId = TrimmedNonEmptyStringSchema.check(
+export const GitFullCommitSha = TrimmedNonEmptyStringSchema.check(
   Schema.isPattern(/^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/),
 );
+const VcsStashId = GitFullCommitSha;
 
 // Domain Types
 
@@ -298,6 +299,71 @@ export const GitApplyAuthRemediationResult = Schema.Struct({
 });
 export type GitApplyAuthRemediationResult = typeof GitApplyAuthRemediationResult.Type;
 
+export const GitCommitHookFailure = Schema.Struct({
+  /** Bypassable Git commit hook that exited non-zero (`pre-commit` or `commit-msg`), when identified. */
+  hookName: Schema.NullOr(TrimmedNonEmptyStringSchema),
+  /** Checked-out branch when the commit failed, or `null` for detached HEAD. */
+  branch: Schema.NullOr(TrimmedNonEmptyStringSchema),
+  /** Checked-out HEAD SHA when the commit failed, or `null` before the first commit. */
+  headSha: Schema.optional(Schema.NullOr(GitFullCommitSha)),
+  /** Prepared Git index tree SHA that failed the hook; verified on `--no-verify` retry so new edits cannot bypass hooks. */
+  expectedTreeSha: Schema.optional(GitFullCommitSha),
+  /** Exact commit message (user-written or generated) so a one-off retry reuses it without regenerating. */
+  commitMessage: Schema.optional(TrimmedNonEmptyStringSchema.check(Schema.isMaxLength(10_000))),
+});
+export type GitCommitHookFailure = typeof GitCommitHookFailure.Type;
+
+export const GitPushNonFastForwardFailure = Schema.Struct({
+  /** Checked-out local branch being pushed. */
+  branch: TrimmedNonEmptyStringSchema,
+  /** Target remote name resolved for the push. */
+  remoteName: TrimmedNonEmptyStringSchema,
+  /** Target branch name on the remote. */
+  remoteBranch: TrimmedNonEmptyStringSchema,
+  /** Full remote ref name, e.g. `refs/heads/feature/x`. */
+  remoteRef: TrimmedNonEmptyStringSchema,
+  /** Human-readable remote branch label, e.g. `origin/feature/x`. */
+  remoteDisplayRef: TrimmedNonEmptyStringSchema,
+  /** SHA-256 fingerprint of the exact push URL inspected (never exposes embedded credentials). */
+  pushEndpointHash: GitFullCommitSha,
+  /** Live tip SHA on the actual push destination when inspected. */
+  remoteHeadSha: GitFullCommitSha,
+  /** Exact local commit SHA confirmed for pushing. */
+  localHeadSha: GitFullCommitSha,
+});
+export type GitPushNonFastForwardFailure = typeof GitPushNonFastForwardFailure.Type;
+
+export const GitForceWithLeaseInput = Schema.Struct({
+  /** Exact remote name confirmed by the user. */
+  remoteName: TrimmedNonEmptyStringSchema,
+  /** Exact remote ref confirmed by the user (`refs/heads/...`). */
+  remoteRef: TrimmedNonEmptyStringSchema,
+  /** SHA-256 fingerprint of the exact push URL confirmed by the user. */
+  expectedPushEndpointHash: GitFullCommitSha,
+  /** Exact remote tip SHA pinned by `--force-with-lease`. */
+  expectedRemoteSha: GitFullCommitSha,
+  /** Exact local commit SHA used as the source of the push refspec. */
+  expectedLocalSha: GitFullCommitSha,
+});
+export type GitForceWithLeaseInput = typeof GitForceWithLeaseInput.Type;
+
+export const GitInspectForcePushInput = Schema.Struct({
+  cwd: TrimmedNonEmptyStringSchema,
+});
+export type GitInspectForcePushInput = typeof GitInspectForcePushInput.Type;
+
+export const GitInspectForcePushResult = Schema.Union([
+  Schema.Struct({
+    status: Schema.Literal("eligible"),
+    target: GitPushNonFastForwardFailure,
+  }),
+  Schema.Struct({
+    status: Schema.Literal("ineligible"),
+    reason: TrimmedNonEmptyStringSchema,
+  }),
+]);
+export type GitInspectForcePushResult = typeof GitInspectForcePushResult.Type;
+
 export const GitRunStackedActionInput = Schema.Struct({
   actionId: TrimmedNonEmptyStringSchema,
   cwd: TrimmedNonEmptyStringSchema,
@@ -315,10 +381,16 @@ export const GitRunStackedActionInput = Schema.Struct({
   prDraft: Schema.optional(Schema.Boolean),
   /** Confirmed target base branch from the pre-submit preview dialog. */
   prBaseBranch: Schema.optional(TrimmedNonEmptyStringSchema),
-  /** Branch expected when submitting from a prepared preview; fails before push if checkout moved. */
-  expectedBranch: Schema.optional(TrimmedNonEmptyStringSchema),
-  /** HEAD SHA expected when submitting from a prepared preview; fails before push if checkout moved. */
-  expectedHeadSha: Schema.optional(VcsCommitSha),
+  /** Branch expected when submitting from a prepared preview or recovery dialog; `null` requires detached HEAD. */
+  expectedBranch: Schema.optional(Schema.NullOr(TrimmedNonEmptyStringSchema)),
+  /** HEAD SHA expected when submitting from a prepared preview or recovery dialog; `null` requires unborn HEAD. */
+  expectedHeadSha: Schema.optional(Schema.NullOr(VcsCommitSha)),
+  /** One-off bypass of `pre-commit` and `commit-msg` hooks (`git commit --no-verify`). */
+  noVerify: Schema.optional(Schema.Boolean),
+  /** Prepared index tree SHA expected when retrying a failed commit hook with `noVerify`. */
+  expectedTreeSha: Schema.optional(GitFullCommitSha),
+  /** Confirmed `--force-with-lease` target for non-default branch push recovery. */
+  forceWithLease: Schema.optional(GitForceWithLeaseInput),
 });
 export type GitRunStackedActionInput = typeof GitRunStackedActionInput.Type;
 
@@ -917,6 +989,8 @@ export class GitCommandError extends Schema.TaggedError<GitCommandError>()("GitC
   cwd: Schema.String,
   detail: Schema.String,
   remoteAuth: Schema.optional(GitRemoteAuthFailure),
+  commitHookFailed: Schema.optional(GitCommitHookFailure),
+  pushRejected: Schema.optional(GitPushNonFastForwardFailure),
   cause: Schema.optional(Schema.Defect()),
 }) {
   override get message(): string {

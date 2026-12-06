@@ -3,12 +3,15 @@ import {
   MessageId,
   ProviderStartReviewError,
   type ProviderStartReviewInput,
+  type ProviderStartReviewResult,
   type ProviderReviewTarget,
 } from "@threadlines/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as Option from "effect/Option";
+import { isTemporaryWorktreeBranch } from "@threadlines/shared/git";
+import { areFilesystemPathsEqual } from "@threadlines/shared/path";
 import {
   isRoomThread,
   roomAgentKey,
@@ -30,7 +33,8 @@ interface ProviderReviewCoordinatorServices {
     | "stopSession"
     | "earlyStartInFlight"
   >;
-  readonly projectionSnapshotQuery: Pick<ProjectionSnapshotQueryShape, "getThreadShellById">;
+  readonly projectionSnapshotQuery: Pick<ProjectionSnapshotQueryShape, "getThreadShellById"> &
+    Partial<Pick<ProjectionSnapshotQueryShape, "getProjectShellById">>;
   readonly orchestrationEngine: Pick<OrchestrationEngineShape, "dispatch">;
 }
 
@@ -46,6 +50,30 @@ export function formatProviderReviewRequest(target: ProviderReviewTarget): strin
     }
     case "custom":
       return target.instructions;
+  }
+}
+
+function quotePosixShellArg(value: string): string {
+  const sanitized = value.replace(/[\r\n\0]/gu, "");
+  return `'${sanitized.replaceAll("'", "'\\''")}'`;
+}
+
+export function formatProviderReviewPrompt(target: ProviderReviewTarget): string {
+  const guidance =
+    "Do not modify, format, or commit any files. Inspect the code using read-only commands and file reads, then report concrete bugs, regressions, edge cases, security issues, and missed requirements ranked most serious first. If the changes look solid, say so plainly.";
+  switch (target.type) {
+    case "uncommittedChanges":
+      return `Review all current uncommitted working tree changes in this checkout. Run \`git status\` to see staged, unstaged, and untracked files, inspect \`git diff HEAD\` (or \`git diff --cached\` and \`git diff\` if there are no commits yet), and read any relevant untracked files.\n\n${guidance}`;
+    case "baseBranch": {
+      const rangeArg = quotePosixShellArg(`${target.branch}...HEAD`);
+      return `Review the changes on the current branch relative to base branch ${quotePosixShellArg(target.branch)} (for example \`git diff ${rangeArg} --\`).\n\n${guidance}`;
+    }
+    case "commit": {
+      const titleSuffix = target.title ? ` (${target.title})` : "";
+      return `Review commit ${quotePosixShellArg(target.sha)}${titleSuffix} (for example \`git show ${quotePosixShellArg(target.sha)} --\`).\n\n${guidance}`;
+    }
+    case "custom":
+      return `${target.instructions}\n\n${guidance}`;
   }
 }
 
@@ -81,11 +109,27 @@ export function startProviderReviewForThread(
       services.providerService.getCapabilities(requestedInstanceId),
       services.providerService.getInstanceInfo(requestedInstanceId),
     ]);
-    if (reviewCapabilities.reviewStart !== "supported") {
+    const useNativeReview = reviewCapabilities.reviewStart === "supported";
+    if (!useNativeReview && input.allowPromptFallback !== true) {
       return yield* new ProviderStartReviewError({
         message: `Provider '${reviewInstance.driverKind}' does not support native code reviews. Start a thread with a Codex model to run this review.`,
       });
     }
+    if (!reviewInstance.enabled) {
+      return yield* new ProviderStartReviewError({
+        message: `Provider '${reviewInstance.displayName}' is disabled. Enable it in Settings before starting a review.`,
+      });
+    }
+
+    const loadProjectWorkspaceRoot = (
+      projectId: NonNullable<typeof input.bootstrap>["projectId"],
+    ) =>
+      services.projectionSnapshotQuery.getProjectShellById
+        ? services.projectionSnapshotQuery.getProjectShellById(projectId).pipe(
+            Effect.map((project) => Option.getOrUndefined(project)?.workspaceRoot),
+            Effect.catch(() => Effect.succeed(undefined)),
+          )
+        : Effect.succeed(undefined);
 
     if (threadShell === undefined) {
       const bootstrap = input.bootstrap;
@@ -102,11 +146,33 @@ export function startProviderReviewForThread(
             "A review can't start a thread another thread, computer, schedule or agent owns.",
         });
       }
+      const projectWorkspaceRoot = yield* loadProjectWorkspaceRoot(bootstrap.projectId);
+      const bootstrapWorktreePath =
+        input.cwd !== undefined && projectWorkspaceRoot !== undefined
+          ? areFilesystemPathsEqual(input.cwd, projectWorkspaceRoot)
+            ? null
+            : input.cwd
+          : bootstrap.worktreePath;
+      // A review thread inspects an existing checkout rather than creating a
+      // disposable worktree of its own, so mark reused worktrees as existing to
+      // prevent first-turn branch auto-renaming.
+      const { worktreeOrigin: requestedWorktreeOrigin, ...bootstrapWithoutOrigin } = bootstrap;
+      const bootstrapWorktreeOrigin =
+        bootstrapWorktreePath !== null
+          ? (requestedWorktreeOrigin ?? ({ kind: "existing" } as const))
+          : undefined;
       yield* services.orchestrationEngine.dispatch({
         type: "thread.create",
         commandId: CommandId.make(`server:provider-review:thread-create:${crypto.randomUUID()}`),
         threadId: input.threadId,
-        ...bootstrap,
+        ...bootstrapWithoutOrigin,
+        worktreePath: bootstrapWorktreePath,
+        ...(bootstrapWorktreeOrigin !== undefined
+          ? { worktreeOrigin: bootstrapWorktreeOrigin }
+          : {}),
+        ...(useNativeReview
+          ? {}
+          : { runtimeMode: "approval-required" as const, interactionMode: "default" as const }),
       });
       threadShell = yield* loadThreadShell();
     }
@@ -132,10 +198,103 @@ export function startProviderReviewForThread(
       });
     }
 
-    const effectiveModelSelection = requestedModelSelection ?? threadShell.modelSelection;
-    const effectiveRuntimeMode =
-      ownSession?.runtimeMode ?? input.runtimeMode ?? threadShell.runtimeMode;
+    // Keep an existing own session's provider instance authoritative so a
+    // mismatched pending selection never runs on the wrong instance.
+    const effectiveModelSelection =
+      ownSession !== null && requestedModelSelection?.instanceId !== requestedInstanceId
+        ? threadShell.modelSelection
+        : (requestedModelSelection ?? threadShell.modelSelection);
+    const effectiveRuntimeMode = useNativeReview
+      ? (ownSession?.runtimeMode ?? input.runtimeMode ?? threadShell.runtimeMode)
+      : ("approval-required" as const);
     const reviewRequestedAt = DateTime.formatIso(yield* DateTime.now);
+
+    if (!useNativeReview) {
+      if (input.cwd !== undefined) {
+        const projectWorkspaceRoot = yield* loadProjectWorkspaceRoot(threadShell.projectId);
+        const threadWorkspaceCwd = threadShell.worktreePath ?? projectWorkspaceRoot;
+        if (
+          threadWorkspaceCwd !== undefined &&
+          !areFilesystemPathsEqual(threadWorkspaceCwd, input.cwd)
+        ) {
+          return yield* new ProviderStartReviewError({
+            message:
+              "Cannot start a prompt-backed review for a different checkout than the thread's workspace.",
+          });
+        }
+      }
+
+      // `decider.ts` reads `runtimeMode` and `interactionMode` from the stored
+      // thread when executing `thread.turn.start`, so ensure existing threads
+      // are switched into supervised default mode before dispatching the turn.
+      if (threadShell.runtimeMode !== "approval-required") {
+        yield* services.orchestrationEngine.dispatch({
+          type: "thread.runtime-mode.set",
+          commandId: CommandId.make(`server:provider-review:runtime-mode:${crypto.randomUUID()}`),
+          threadId: input.threadId,
+          runtimeMode: "approval-required",
+          createdAt: reviewRequestedAt,
+        });
+      }
+      if (threadShell.interactionMode !== "default") {
+        yield* services.orchestrationEngine.dispatch({
+          type: "thread.interaction-mode.set",
+          commandId: CommandId.make(
+            `server:provider-review:interaction-mode:${crypto.randomUUID()}`,
+          ),
+          threadId: input.threadId,
+          interactionMode: "default",
+          createdAt: reviewRequestedAt,
+        });
+      }
+      // If an already-created empty thread owns a temporary worktree branch,
+      // mark it as an existing worktree before the first review turn so first-
+      // turn processing never renames the branch being reviewed.
+      if (
+        threadShell.latestTurn === null &&
+        threadShell.worktreePath !== null &&
+        (threadShell.worktreeOrigin ?? null) === null &&
+        threadShell.branch !== null &&
+        isTemporaryWorktreeBranch(threadShell.branch)
+      ) {
+        yield* services.orchestrationEngine.dispatch({
+          type: "thread.checkout.select",
+          commandId: CommandId.make(
+            `server:provider-review:worktree-origin:${crypto.randomUUID()}`,
+          ),
+          threadId: input.threadId,
+          branch: threadShell.branch,
+          worktreePath: threadShell.worktreePath,
+          existingWorktree: true,
+        });
+      }
+
+      yield* services.orchestrationEngine.dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make(`server:provider-review:turn-start:${crypto.randomUUID()}`),
+        threadId: input.threadId,
+        message: {
+          messageId: MessageId.make(`review-request:${crypto.randomUUID()}`),
+          role: "user",
+          text: formatProviderReviewPrompt(input.target),
+          attachments: [],
+        },
+        modelSelection: effectiveModelSelection,
+        participantId: null,
+        runtimeMode: effectiveRuntimeMode,
+        interactionMode: "default",
+        createdAt: reviewRequestedAt,
+      });
+
+      return {
+        threadId: input.threadId,
+        turnId: null,
+        reviewThreadId: input.threadId,
+        delivery: input.delivery ?? "inline",
+        mode: "prompt",
+      } satisfies ProviderStartReviewResult;
+    }
+
     const previousSession = ownSession;
     const reviewSessionBase = {
       threadId: input.threadId,
@@ -326,7 +485,10 @@ export function startProviderReviewForThread(
       });
     }
 
-    return review;
+    return {
+      ...review,
+      mode: "native" as const,
+    };
   }).pipe(
     Effect.mapError(
       (cause) =>
