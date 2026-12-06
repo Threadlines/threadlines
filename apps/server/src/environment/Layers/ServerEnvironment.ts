@@ -120,6 +120,7 @@ export const makeServerEnvironment = Effect.fn("makeServerEnvironment")(function
       signInAddressReplay: true,
       outsideAgents: true,
       pushAlerts: true,
+      pagePreviewTheme: true,
       phoneAlertControls: true,
       projectLead: true,
       childStartSelection: true,

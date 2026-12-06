@@ -13,8 +13,8 @@ import { makeGatedCodexSpawner } from "./codexGate.ts";
 import { EVAL_SERVER_SETTINGS } from "./runCase.ts";
 import { startEvalToolServer, type EvalToolServer } from "./toolServer.ts";
 
-/** Speaks MCP over HTTP to the room endpoint as an agent's runtime would. */
-async function mcpSession(port: number, token: string | null) {
+/** Speaks MCP over HTTP to an eval endpoint as an agent's runtime would. */
+async function mcpSession(port: number, token: string | null, path = "/mcp/room") {
   const headers: Record<string, string> = {
     "content-type": "application/json",
     accept: "application/json, text/event-stream",
@@ -22,7 +22,7 @@ async function mcpSession(port: number, token: string | null) {
   };
   let id = 0;
   const post = async (method: string, params: unknown) => {
-    const response = await fetch(`http://127.0.0.1:${port}/mcp/room`, {
+    const response = await fetch(`http://127.0.0.1:${port}${path}`, {
       method: "POST",
       headers,
       body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method, params }),
@@ -33,7 +33,11 @@ async function mcpSession(port: number, token: string | null) {
     return {
       status: response.status,
       body: (response.ok ? await response.json() : null) as {
-        readonly result: { readonly tools: ReadonlyArray<{ readonly name: string }> };
+        readonly result: {
+          readonly tools?: ReadonlyArray<{ readonly name: string }>;
+          readonly structuredContent?: Record<string, unknown>;
+          readonly isError?: boolean;
+        };
       } | null,
     };
   };
@@ -93,6 +97,47 @@ describe("eval tool server", () => {
       clientInfo: { name: "test", version: "0" },
     });
     assert.equal(answer.status, 401);
+  });
+
+  it("serves /mcp/pages with preview_page -> previewId -> show_page logging", async () => {
+    const credential = await Effect.runPromise(
+      mcpSessionRegistry.credentialFor({
+        sessionKey: ThreadId.make("thread-eval-pages-server"),
+        browser: false,
+        room: false,
+        pages: true,
+        commands: false,
+        scheduledRun: false,
+        guideOnly: false,
+      }),
+    );
+    const session = await mcpSession(server.port, credential.token, "/mcp/pages");
+    await session.post("initialize", {
+      protocolVersion: "2025-06-18",
+      capabilities: {},
+      clientInfo: { name: "test", version: "0" },
+    });
+    const listed = await session.post("tools/list", {});
+    const names = (listed.body?.result.tools ?? []).map((tool) => tool.name);
+    assert.include(names, "preview_page");
+    assert.include(names, "show_page");
+
+    const preview = await session.post("tools/call", {
+      name: "preview_page",
+      arguments: { html: "<div>Interactive pill</div>" },
+    });
+    assert.equal(preview.status, 200);
+    const previewId = preview.body?.result.structuredContent?.previewId;
+    assert.isString(previewId);
+
+    const shown = await session.post("tools/call", {
+      name: "show_page",
+      arguments: { title: "Pill demo", previewId },
+    });
+    assert.equal(shown.status, 200);
+    assert.equal(shown.body?.result.structuredContent?.outcome, "shown");
+    assert.equal(server.calls.at(-1)?.tool, "show_page");
+    assert.equal(server.calls.at(-1)?.outcome, "shown");
   });
 });
 

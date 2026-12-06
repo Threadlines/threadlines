@@ -156,6 +156,11 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   /** Takes phone alert registrations (`push.register`, `presence.setViewing`). */
   pushAlerts: Schema.optionalKey(Schema.Boolean),
   /**
+   * Accepts the active reader's resolved theme (`pages.reportViewerTheme`) so
+   * `preview_page` screenshots match the reader's light/dark mode and palette.
+   */
+  pagePreviewTheme: Schema.optionalKey(Schema.Boolean),
+  /**
    * Phone alerts stay quiet while a computer is in use
    * (`presence.noteActive`, `PushRegisterInput.quietAtComputer`) and a project
    * can mute them (`phoneAlertsMuted`). An older server keeps sending and would

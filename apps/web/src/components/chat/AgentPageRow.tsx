@@ -60,13 +60,50 @@ const setMinimized = (key: string, minimized: boolean) => {
   for (const listener of minimizedListeners) listener();
 };
 
+const MAX_MEASURED_CONTENT_HEIGHTS = 200;
+const MAX_WIDTHS_PER_PAGE_VERSION = 6;
+const widthBucket = (width: number) => Math.round(width / 4) * 4;
+// Last settled live heights per page version and width bucket, so remounting
+// a row after scrolling or switching threads opens at the matching width's real
+// height without desktop measurements leaking onto narrow mobile layouts.
+const measuredContentHeights = new Map<string, Map<number, number>>();
+
+function readMeasuredContentHeight(versionKey: string, width: number): number | undefined {
+  return measuredContentHeights.get(versionKey)?.get(widthBucket(width));
+}
+
+function rememberMeasuredContentHeight(versionKey: string, width: number, height: number): void {
+  const bucket = widthBucket(width);
+  let widths = measuredContentHeights.get(versionKey);
+  if (widths !== undefined) {
+    measuredContentHeights.delete(versionKey);
+  } else {
+    widths = new Map<number, number>();
+  }
+  widths.delete(bucket);
+  widths.set(bucket, height);
+  if (widths.size > MAX_WIDTHS_PER_PAGE_VERSION) {
+    const oldestWidth = widths.keys().next().value;
+    if (oldestWidth !== undefined) widths.delete(oldestWidth);
+  }
+  measuredContentHeights.set(versionKey, widths);
+  if (measuredContentHeights.size > MAX_MEASURED_CONTENT_HEIGHTS) {
+    const oldest = measuredContentHeights.keys().next().value;
+    if (oldest !== undefined) measuredContentHeights.delete(oldest);
+  }
+}
+
 /** The id of the timeline row for a page as one turn left it. */
 export const agentPageRowId = (page: Pick<OrchestrationAgentPage, "pageId" | "turnId">) =>
   `page:${page.pageId}:${page.turnId}`;
 
 /** From the panel's top to the middle of its title line, where an agent's line
- *  bends into a page that opens an answer (MessagesTimeline agentLineOffsets). */
+ *  bends into a paneled page (Markdown or theme) that opens an answer. */
 export const AGENT_PAGE_TITLE_MIDDLE_PX = 20;
+
+/** From a page row's top to where an agent's line bends into it. */
+export const agentPageHookMiddlePx = (page: Pick<OrchestrationAgentPage, "kind">): number =>
+  page.kind === "html" ? 14 : AGENT_PAGE_TITLE_MIDDLE_PX;
 
 // The row's actions are plain until the row is hovered, as row actions are.
 const ROW_ACTION_CLASS =
@@ -120,86 +157,121 @@ function FramedPageRow(props: Parameters<typeof AgentPageRow>[0]) {
     ...(share ? [`On ${share.host}`] : []),
   ].join(" · ");
 
+  const isCanvasHtml = page.kind === "html";
+  const borderless = isCanvasHtml && !minimized;
+
+  const actionButtons = (
+    <>
+      {share ? (
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <Button
+                size="icon-xs"
+                variant="ghost"
+                aria-label={`Open ${page.title} on ${share.host}`}
+                className={borderless ? undefined : ROW_ACTION_CLASS}
+                onClick={() => openExternalUrl(share.url)}
+              />
+            }
+          >
+            <ExternalLinkIcon className="size-3.5" />
+          </TooltipTrigger>
+          <TooltipPopup side="left">Open on {share.host}</TooltipPopup>
+        </Tooltip>
+      ) : null}
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <Button
+              size="icon-xs"
+              variant="ghost"
+              aria-label={`Open ${page.title} full size`}
+              className={borderless ? undefined : ROW_ACTION_CLASS}
+              onClick={() => setFullSize(true)}
+            />
+          }
+        >
+          <Maximize2Icon className="size-3.5" />
+        </TooltipTrigger>
+        <TooltipPopup side="left">Open full size</TooltipPopup>
+      </Tooltip>
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <Button
+              size="icon-xs"
+              variant="ghost"
+              aria-label={minimized ? `Show ${page.title}` : `Minimize ${page.title}`}
+              // A folded page keeps its way back in view.
+              className={borderless || minimized ? undefined : ROW_ACTION_CLASS}
+              onClick={() => setMinimized(key, !minimized)}
+            />
+          }
+        >
+          {minimized ? (
+            <ChevronDownIcon className="size-3.5" />
+          ) : (
+            <ChevronUpIcon className="size-3.5" />
+          )}
+        </TooltipTrigger>
+        <TooltipPopup side="left">{minimized ? "Show page" : "Minimize"}</TooltipPopup>
+      </Tooltip>
+    </>
+  );
+
   return (
     <div
-      className={cn("group/page min-w-0 surface-group px-3.5 pt-2", minimized ? "pb-2" : "pb-3.5")}
+      className={cn(
+        "group/page relative min-w-0",
+        borderless ? undefined : cn("surface-group px-3.5 pt-2", minimized ? "pb-2" : "pb-3.5"),
+      )}
       data-agent-page-row={page.pageId}
+      data-agent-page-surface={borderless ? "canvas" : "panel"}
     >
-      <div className="flex min-w-0 items-center gap-1">
-        <button
-          type="button"
-          className="group/title flex min-w-0 flex-1 items-center gap-2 text-left"
-          aria-expanded={!minimized}
-          onClick={() => setMinimized(key, !minimized)}
-        >
-          <PageGlyph
-            className="size-3.5 shrink-0 text-muted-foreground transition-colors duration-150 group-hover/title:text-foreground"
-            aria-hidden="true"
-          />
-          <span className="min-w-0 truncate text-[13.5px] leading-5 font-medium text-foreground">
-            {page.title}
-          </span>
+      {borderless ? (
+        <>
           {notes.length > 0 ? (
-            <span className="shrink-0 text-[12.5px] leading-5 text-muted-foreground">{notes}</span>
+            <div className="select-none pb-0.5 text-[12px] leading-5 text-muted-foreground">
+              {notes}
+            </div>
           ) : null}
-        </button>
-        {share ? (
-          <Tooltip>
-            <TooltipTrigger
-              render={
-                <Button
-                  size="icon-xs"
-                  variant="ghost"
-                  aria-label={`Open ${page.title} on ${share.host}`}
-                  className={ROW_ACTION_CLASS}
-                  onClick={() => openExternalUrl(share.url)}
-                />
-              }
+          <div className="relative">
+            <InlinePage key={version.versionId} version={version} page={page} borderless />
+            <div className="absolute end-2 top-2 z-10 flex items-center gap-0.5 rounded-md bg-background/90 p-0.5 shadow-sm ring-1 ring-border/70 backdrop-blur-xs opacity-0 transition-opacity duration-150 focus-within:opacity-100 group-hover/page:opacity-100 pointer-coarse:opacity-100">
+              {actionButtons}
+            </div>
+          </div>
+        </>
+      ) : (
+        <>
+          <div className="flex min-w-0 select-none items-center gap-1">
+            <button
+              type="button"
+              className="group/title flex min-w-0 flex-1 items-center gap-2 text-left"
+              aria-expanded={!minimized}
+              onClick={() => setMinimized(key, !minimized)}
             >
-              <ExternalLinkIcon className="size-3.5" />
-            </TooltipTrigger>
-            <TooltipPopup side="left">Open on {share.host}</TooltipPopup>
-          </Tooltip>
-        ) : null}
-        <Tooltip>
-          <TooltipTrigger
-            render={
-              <Button
-                size="icon-xs"
-                variant="ghost"
-                aria-label={`Open ${page.title} full size`}
-                className={ROW_ACTION_CLASS}
-                onClick={() => setFullSize(true)}
+              <PageGlyph
+                className="size-3.5 shrink-0 text-muted-foreground transition-colors duration-150 group-hover/title:text-foreground"
+                aria-hidden="true"
               />
-            }
-          >
-            <Maximize2Icon className="size-3.5" />
-          </TooltipTrigger>
-          <TooltipPopup side="left">Open full size</TooltipPopup>
-        </Tooltip>
-        <Tooltip>
-          <TooltipTrigger
-            render={
-              <Button
-                size="icon-xs"
-                variant="ghost"
-                aria-label={minimized ? `Show ${page.title}` : `Minimize ${page.title}`}
-                // A folded page keeps its way back in view.
-                className={minimized ? undefined : ROW_ACTION_CLASS}
-                onClick={() => setMinimized(key, !minimized)}
-              />
-            }
-          >
-            {minimized ? (
-              <ChevronDownIcon className="size-3.5" />
-            ) : (
-              <ChevronUpIcon className="size-3.5" />
-            )}
-          </TooltipTrigger>
-          <TooltipPopup side="left">{minimized ? "Show page" : "Minimize"}</TooltipPopup>
-        </Tooltip>
-      </div>
-      {minimized ? null : <InlinePage version={version} page={page} />}
+              <span className="min-w-0 truncate text-[13.5px] leading-5 font-medium text-foreground">
+                {page.title}
+              </span>
+              {notes.length > 0 ? (
+                <span className="shrink-0 text-[12.5px] leading-5 text-muted-foreground">
+                  {notes}
+                </span>
+              ) : null}
+            </button>
+            {actionButtons}
+          </div>
+          {minimized ? null : (
+            <InlinePage key={version.versionId} version={version} page={page} borderless={false} />
+          )}
+        </>
+      )}
       {fullSize ? (
         <FullSizePage
           version={version}
@@ -216,39 +288,57 @@ function FramedPageRow(props: Parameters<typeof AgentPageRow>[0]) {
 function InlinePage(props: {
   readonly version: Parameters<typeof AgentPageFrame>[0]["version"];
   readonly page: OrchestrationAgentPage;
+  readonly borderless: boolean;
 }) {
+  const versionKey = `${props.version.environmentId}\u0000${props.version.threadId}\u0000${props.version.pageId}\u0000${props.version.versionId}`;
   const boxRef = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(AGENT_PAGE_COLUMN_WIDTH);
-  // Read before first paint, so the reserved box is already the right size.
+  const widthRef = useRef(width);
+  const [contentHeight, setContentHeight] = useState<number | undefined>();
+  // Read before first paint, so the reserved box matches this exact width.
   useLayoutEffect(() => {
     const box = boxRef.current;
     if (!box) return;
-    setWidth(box.clientWidth);
+    const initialWidth = box.clientWidth;
+    widthRef.current = initialWidth;
+    setWidth(initialWidth);
+    setContentHeight(readMeasuredContentHeight(versionKey, initialWidth));
     const observer = new ResizeObserver(([entry]) => {
-      if (entry) setWidth(entry.contentRect.width);
+      if (!entry) return;
+      widthRef.current = entry.contentRect.width;
+      setWidth(entry.contentRect.width);
     });
     observer.observe(box);
     return () => observer.disconnect();
-  }, []);
-  const [contentHeight, setContentHeight] = useState<number>();
+  }, [versionKey]);
   const height = agentPageFrameHeight(props.page, width, contentHeight);
   const heightRef = useRef(height);
   useLayoutEffect(() => {
     heightRef.current = height;
   });
-  const onContentSize = useCallback(({ height: reported, loaded }: AgentPageContentSize) => {
-    // A page still loading can report less than it ends up needing, its
-    // pictures not in yet: it may grow the frame, but not shrink it until it
-    // has loaded, or the rows below would move up and straight back down.
-    setContentHeight(loaded ? reported : Math.max(reported, heightRef.current));
-  }, []);
+  const onContentSize = useCallback(
+    ({ height: reported, loaded }: AgentPageContentSize) => {
+      // A page still loading can report less than it ends up needing, its
+      // pictures not in yet: it may grow the frame, but not shrink it until it
+      // has loaded, or the rows below would move up and straight back down.
+      if (loaded) rememberMeasuredContentHeight(versionKey, widthRef.current, reported);
+      setContentHeight(loaded ? reported : Math.max(reported, heightRef.current));
+    },
+    [versionKey],
+  );
   return (
-    <div ref={boxRef} className="mt-1 w-full" style={{ height }}>
+    <div
+      ref={boxRef}
+      className={props.borderless ? "-mx-2 w-[calc(100%+16px)]" : "mt-1 w-full"}
+      style={{ height }}
+    >
       {/* A new version of the page is a new document: a fresh frame loads it. */}
       <AgentPageFrame
         key={props.version.versionId}
         version={props.version}
         title={props.page.title}
+        surface={props.borderless ? "canvas" : "panel"}
+        containScroll
         className="size-full"
         onContentSize={onContentSize}
       />
@@ -401,13 +491,20 @@ function FullSizePage(props: {
             showSource && loaded !== null && "hidden",
           )}
         >
-          {/* The page has no side padding of its own, so full size gives it a
-              gutter, painted in the page's own background: its panel's fill. */}
+          {/* HTML pages sit directly on the opaque thread canvas; Markdown keeps
+              its quiet panel fill. */}
           <AgentPageFrame
             key={props.version.versionId}
             version={props.version}
             title={props.page.title}
-            className="min-h-0 flex-1 surface-group-solid px-4 pt-3 pb-4"
+            surface={props.page.kind === "html" ? "canvas" : "panel"}
+            onUnhandledEscape={props.onClose}
+            className={cn(
+              "min-h-0 flex-1 px-4 pb-4",
+              props.page.kind === "html"
+                ? "bg-[var(--surface-solid)] pt-2"
+                : "surface-group-solid pt-3",
+            )}
             onLoaded={onLoaded}
             zoom={zoom}
           />

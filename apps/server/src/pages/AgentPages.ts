@@ -29,6 +29,7 @@ import {
   type AgentPageReadInput,
   type AgentPageReadResult,
   AgentPageVersionId,
+  type AgentPageViewerThemeInput,
   CommandId,
   type OrchestrationThread,
   type ThemeError,
@@ -47,14 +48,18 @@ import {
   AGENT_PAGE_MAX_TITLE_LENGTH,
   AGENT_PAGE_MEASURE_FONTS,
   AGENT_PAGE_MEASURE_WIDTHS,
+  AGENT_PAGE_THEME_TOKENS,
   type AgentPageHeights,
+  type AgentPageTheme,
   agentPageFrameHeight,
   agentPageShareLink,
   agentPageTheme,
   clampAgentPageHeight,
+  findViewportHeightUnit,
   threadHasTurn,
 } from "@threadlines/shared/agentPages";
 import { buildAgentPageDocument } from "@threadlines/shared/agentPageDocument";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -82,6 +87,7 @@ import {
   isPageFileId,
   pageAssetsDir,
   pageVersionPath,
+  readPageAssetFile,
   readPageVersion,
   readPublishedPage,
   readThemeFile,
@@ -92,11 +98,13 @@ import { SecretScrubber } from "../secrets/SecretScrubber.ts";
 import { PagePreview, type PagePreviewResult } from "./preview/PagePreview.ts";
 import { THEME_PAGE_HEIGHT, themePageContent, themePreviewText } from "./themePages.ts";
 
-/** What the agent asked to show. Exactly one of `html` and `markdown`. */
+/** What the agent asked to show. Exactly one of `html`, `markdown`, `path`, or `previewId`. */
 export interface ShowPageInput {
   readonly title: string;
   readonly html?: string | undefined;
   readonly markdown?: string | undefined;
+  readonly path?: string | undefined;
+  readonly previewId?: string | undefined;
   readonly height?: number | undefined;
   readonly pageId?: string | undefined;
   readonly icon?: string | undefined;
@@ -125,17 +133,22 @@ export interface AdoptPageInput {
   readonly icon?: string | undefined;
 }
 
-/** What the agent asked to preview. Exactly one of `html` and `markdown`, or `guide: true`. */
+/** What the agent asked to preview. Exactly one of `html`, `markdown`, or `path`, or `guide: true`. */
 export interface PreviewPageInput {
   readonly html?: string | undefined;
   readonly markdown?: string | undefined;
+  readonly path?: string | undefined;
   readonly width?: number | undefined;
   readonly appearance?: "light" | "dark" | undefined;
   readonly guide?: boolean | undefined;
 }
 
 export type PreviewPageOutcome =
-  | { readonly outcome: "previewed"; readonly preview: PagePreviewResult }
+  | {
+      readonly outcome: "previewed";
+      readonly previewId: string;
+      readonly preview: PagePreviewResult;
+    }
   | { readonly outcome: "guide"; readonly text: string }
   | { readonly outcome: "off" | "not_allowed" | "refused" | "failed"; readonly detail: string };
 
@@ -225,6 +238,13 @@ export interface AgentPagesShape {
   readonly pendingVersionIds: Effect.Effect<ReadonlySet<string>>;
   /** The folder an agent saves a thread's page images in. */
   readonly assetsDirOf: (threadId: ThreadId) => string | null;
+  /** Records one connected viewer's active thread and resolved canvas theme for previews. */
+  readonly reportViewerTheme: (
+    viewerId: string,
+    input: AgentPageViewerThemeInput,
+  ) => Effect.Effect<void>;
+  /** Drops a disconnected viewer's theme entry. */
+  readonly releaseViewer: (viewerId: string) => Effect.Effect<void>;
 }
 
 export class AgentPages extends Context.Service<AgentPages, AgentPagesShape>()(
@@ -241,26 +261,71 @@ const NOT_YOUR_TURN_DETAIL =
   "Pages show in the turn that published them, and you are not working on a turn of this thread right now. Show it during your next turn.";
 const TURN_ENDED_DETAIL =
   "The turn ended before the page could be shown, so it was not. Show it again in your next turn if it is still needed.";
-const ONE_PAGE_DETAIL = "Give the page as exactly one of html or markdown.";
+const ONE_PAGE_DETAIL = "Give the page as exactly one of html, markdown, or path.";
+const ONE_SHOW_PAGE_DETAIL = "Give the page as exactly one of html, markdown, path, or previewId.";
 const ONE_THEME_DETAIL = "Give the theme as exactly one of theme or path.";
 const THEME_SHOWN_MESSAGE =
   "Offered to the user above your reply, with Try it. Don't describe the theme again; reply with only what the row doesn't say.";
 const DEFAULT_HEIGHT = 480;
 const MIN_PREVIEW_WIDTH = 240;
 const MAX_PREVIEW_WIDTH = 1600;
+const MAX_PREVIEW_DRAFTS = 32;
+const PREVIEW_DRAFT_TTL_MS = 15 * 60_000;
+const MAX_VIEWER_THEMES = 128;
+const SAFE_HEX_COLOR = /^#[0-9a-f]{3,8}$/i;
+const ALLOWED_VIEWER_THEME_KEYS: ReadonlySet<string> = new Set(
+  Object.keys(AGENT_PAGE_THEME_TOKENS),
+);
 
-/** The page a show or preview call gave, or null unless it gave exactly one of html and markdown. */
-const pageOf = (input: {
+interface PreviewDraft {
+  readonly threadId: ThreadId;
+  readonly participantId: ThreadParticipantId | null;
+  readonly kind: "html" | "markdown";
+  readonly content: string;
+  readonly expiresAt: number;
+}
+
+interface ViewerThemeRecord {
+  readonly threadId: ThreadId | null;
+  readonly theme: AgentPageTheme;
+  readonly updatedAt: number;
+}
+
+const viewportHeightDetail = (found: string) =>
+  `The page uses a viewport height unit (${found}). The frame grows to fit the page, so a size that follows the viewport makes it grow again and again. Let content set the height, or use fixed pixel heights.`;
+
+const sanitizeViewerTheme = (input: AgentPageViewerThemeInput): AgentPageTheme => {
+  const fallback = AGENT_PAGE_FALLBACK_THEMES[input.appearance];
+  const variables: Record<string, string> = { ...fallback.variables };
+  for (const [key, value] of Object.entries(input.variables)) {
+    if (ALLOWED_VIEWER_THEME_KEYS.has(key) && SAFE_HEX_COLOR.test(value.trim())) {
+      variables[key] = value.trim();
+    }
+  }
+  return { appearance: input.appearance, variables };
+};
+
+/** The inline or file page source a call gave, or null unless exactly one was provided. */
+const inlineOrPathOf = (input: {
   readonly html?: string | undefined;
   readonly markdown?: string | undefined;
-}): { readonly content: string; readonly kind: AgentPageKind } | null => {
-  if (input.html !== undefined && input.markdown === undefined) {
-    return { content: input.html, kind: "html" };
+  readonly path?: string | undefined;
+}):
+  | { readonly source: "inline"; readonly content: string; readonly kind: "html" | "markdown" }
+  | { readonly source: "path"; readonly path: string }
+  | null => {
+  const path = input.path?.trim();
+  const hasPath = path !== undefined && path.length > 0;
+  const count =
+    (input.html !== undefined ? 1 : 0) + (input.markdown !== undefined ? 1 : 0) + (hasPath ? 1 : 0);
+  if (count !== 1) return null;
+  if (input.html !== undefined) {
+    return { source: "inline", content: input.html, kind: "html" };
   }
-  if (input.markdown !== undefined && input.html === undefined) {
-    return { content: input.markdown, kind: "markdown" };
+  if (input.markdown !== undefined) {
+    return { source: "inline", content: input.markdown, kind: "markdown" };
   }
-  return null;
+  return { source: "path", path: path! };
 };
 
 const decodeThemeManifest = Schema.decodeUnknownOption(ThemeManifest);
@@ -331,9 +396,81 @@ const make = Effect.gen(function* () {
   const secretScrubber = yield* SecretScrubber;
 
   const pending = new Set<string>();
+  const previewDrafts = new Map<string, PreviewDraft>();
+  const viewerThemes = new Map<string, ViewerThemeRecord>();
   // One publish at a time per page, so versions are numbered in the order
   // they are stored.
   const pageLocks = new Map<string, Semaphore.Semaphore>();
+
+  const dropExpiredPreviewDrafts = (now: number) => {
+    for (const [id, draft] of previewDrafts) {
+      if (draft.expiresAt <= now) previewDrafts.delete(id);
+    }
+  };
+
+  const evictPreviewDraftsForInsert = (now: number) => {
+    dropExpiredPreviewDrafts(now);
+    while (previewDrafts.size >= MAX_PREVIEW_DRAFTS) {
+      const oldest = previewDrafts.keys().next().value;
+      if (oldest === undefined) break;
+      previewDrafts.delete(oldest);
+    }
+  };
+
+  const resolveViewerPreviewTheme = (
+    threadId: ThreadId,
+    requestedAppearance: "light" | "dark" | undefined,
+  ): AgentPageTheme => {
+    let forThread: ViewerThemeRecord | undefined;
+    let latest: ViewerThemeRecord | undefined;
+    for (const record of viewerThemes.values()) {
+      if (latest === undefined || record.updatedAt > latest.updatedAt) latest = record;
+      if (
+        record.threadId === threadId &&
+        (forThread === undefined || record.updatedAt > forThread.updatedAt)
+      ) {
+        forThread = record;
+      }
+    }
+    const active = forThread ?? latest;
+    if (requestedAppearance !== undefined) {
+      return active?.theme.appearance === requestedAppearance
+        ? active.theme
+        : AGENT_PAGE_FALLBACK_THEMES[requestedAppearance];
+    }
+    return active?.theme ?? AGENT_PAGE_FALLBACK_THEMES.dark;
+  };
+
+  const preparePageSource = (
+    threadId: ThreadId,
+    source:
+      | { readonly source: "inline"; readonly content: string; readonly kind: "html" | "markdown" }
+      | { readonly source: "path"; readonly path: string },
+  ) =>
+    Effect.gen(function* () {
+      const assetsRoot = yield* ensurePageAssetsDir(threadId);
+      const raw =
+        source.source === "inline"
+          ? { kind: source.kind, content: source.content }
+          : yield* readPageAssetFile({ assetsRoot, path: source.path });
+      if (raw.kind === "html") {
+        const viewportUnit = findViewportHeightUnit(raw.content);
+        if (viewportUnit !== undefined) {
+          return { refused: viewportHeightDetail(viewportUnit) } as const;
+        }
+      }
+      const content = yield* inlinePageImages({
+        content: raw.content,
+        assetsRoot,
+        checkTextAsset: (text) => {
+          const [watched] = secretScrubber.contains([text]);
+          return watched === undefined
+            ? undefined
+            : `Your page contains ${watched}. Don't put a key on a page; name the file it is in instead.`;
+        },
+      });
+      return { kind: raw.kind, content } as const;
+    });
   const lockFor = (key: string) =>
     Effect.gen(function* () {
       const existing = pageLocks.get(key);
@@ -360,12 +497,42 @@ const make = Effect.gen(function* () {
     Effect.gen(function* () {
       if (!(yield* enabled)) return { outcome: "off" as const, detail: OFF_DETAIL };
       if (scope.side !== undefined) return { outcome: "not_allowed" as const, detail: SIDE_DETAIL };
-      const page = pageOf(input);
-      if (page === null) return { outcome: "refused" as const, detail: ONE_PAGE_DETAIL };
-      const { content, kind } = page;
+      const previewId = input.previewId?.trim();
+      const hasPreviewId = previewId !== undefined && previewId.length > 0;
+      const hasOtherSource =
+        input.html !== undefined ||
+        input.markdown !== undefined ||
+        (input.path !== undefined && input.path.trim().length > 0);
+      if (hasPreviewId && hasOtherSource) {
+        return { outcome: "refused" as const, detail: ONE_SHOW_PAGE_DETAIL };
+      }
+      const source = hasPreviewId ? null : inlineOrPathOf(input);
+      if (!hasPreviewId && source === null) {
+        return { outcome: "refused" as const, detail: ONE_SHOW_PAGE_DETAIL };
+      }
       const title = input.title.trim();
       if (title.length === 0) {
         return { outcome: "refused" as const, detail: "Give the page a short title." };
+      }
+
+      let preparedDraft: { readonly kind: "html" | "markdown"; readonly content: string } | null =
+        null;
+      if (hasPreviewId) {
+        const now = yield* Clock.currentTimeMillis;
+        dropExpiredPreviewDrafts(now);
+        const draft = previewDrafts.get(previewId);
+        if (
+          draft === undefined ||
+          draft.threadId !== scope.threadId ||
+          draft.participantId !== scope.participantId
+        ) {
+          return {
+            outcome: "refused" as const,
+            detail:
+              "That previewId is missing or expired for this thread. Call preview_page again, or pass html, markdown, or path.",
+          };
+        }
+        preparedDraft = { kind: draft.kind, content: draft.content };
       }
 
       // Latched now, before anything slow: the page belongs to this turn.
@@ -379,6 +546,11 @@ const make = Effect.gen(function* () {
       const target = pageIdFor(thread, input.pageId, "page");
       if ("refused" in target) return { outcome: "refused" as const, detail: target.refused };
       const { pageId } = target;
+
+      const prepared =
+        preparedDraft !== null ? preparedDraft : yield* preparePageSource(scope.threadId, source!);
+      if ("refused" in prepared) return { outcome: "refused" as const, detail: prepared.refused };
+
       const participantId = scope.participantId;
       const lock = yield* lockFor(`${scope.threadId}\u0000${pageId}`);
       return yield* lock.withPermits(1)(
@@ -388,11 +560,9 @@ const make = Effect.gen(function* () {
           thread,
           turnId,
           pageId,
-          kind,
+          kind: prepared.kind,
           title,
-          content: ensurePageAssetsDir(scope.threadId).pipe(
-            Effect.flatMap((assetsRoot) => inlinePageImages({ content, assetsRoot })),
-          ),
+          content: Effect.succeed(prepared.content),
           height: input.height,
           icon: input.icon,
           // Its own turn, still running, and still this agent's.
@@ -401,7 +571,11 @@ const make = Effect.gen(function* () {
             still.session?.activeTurnId === turnId,
         }),
       );
-    });
+    }).pipe(
+      Effect.catchTag("PageStoreError", (error) =>
+        Effect.succeed({ outcome: "refused" as const, detail: error.message }),
+      ),
+    );
 
   const publish = (args: {
     readonly threadId: ThreadId;
@@ -619,24 +793,43 @@ const make = Effect.gen(function* () {
       if (input.guide === true) {
         return { outcome: "guide" as const, text: AGENT_PAGE_AUTHORING_GUIDE };
       }
-      const page = pageOf(input);
-      if (page === null) return { outcome: "refused" as const, detail: ONE_PAGE_DETAIL };
+      const source = inlineOrPathOf(input);
+      if (source === null) return { outcome: "refused" as const, detail: ONE_PAGE_DETAIL };
       const width = Math.min(
         MAX_PREVIEW_WIDTH,
         Math.max(MIN_PREVIEW_WIDTH, Math.round(input.width ?? AGENT_PAGE_COLUMN_WIDTH)),
       );
-      const assetsRoot = yield* ensurePageAssetsDir(scope.threadId);
-      const prepared = yield* inlinePageImages({ content: page.content, assetsRoot });
+      const prepared = yield* preparePageSource(scope.threadId, source);
+      if ("refused" in prepared) return { outcome: "refused" as const, detail: prepared.refused };
+      const [watched] = secretScrubber.contains([prepared.content]);
+      if (watched !== undefined) {
+        return {
+          outcome: "refused" as const,
+          detail: `Your page contains ${watched}. Don't put a key on a page; name the file it is in instead.`,
+        };
+      }
+      const theme = resolveViewerPreviewTheme(scope.threadId, input.appearance);
       const document = buildAgentPageDocument({
-        content: prepared,
-        kind: page.kind,
-        theme: agentPageTheme(
-          AGENT_PAGE_FALLBACK_THEMES[input.appearance ?? "dark"],
-          AGENT_PAGE_MEASURE_FONTS,
-        ),
+        content: prepared.content,
+        kind: prepared.kind,
+        theme: agentPageTheme(theme, AGENT_PAGE_MEASURE_FONTS),
       });
       return yield* previews.preview({ document, width }).pipe(
-        Effect.map((result) => ({ outcome: "previewed" as const, preview: result })),
+        Effect.flatMap((result) =>
+          Effect.gen(function* () {
+            const now = yield* Clock.currentTimeMillis;
+            evictPreviewDraftsForInsert(now);
+            const previewId = randomUUID();
+            previewDrafts.set(previewId, {
+              threadId: scope.threadId,
+              participantId: scope.participantId,
+              kind: prepared.kind,
+              content: prepared.content,
+              expiresAt: now + PREVIEW_DRAFT_TTL_MS,
+            });
+            return { outcome: "previewed" as const, previewId, preview: result };
+          }),
+        ),
         Effect.catch((error) =>
           Effect.succeed({ outcome: "failed" as const, detail: error.message }),
         ),
@@ -885,6 +1078,27 @@ const make = Effect.gen(function* () {
       ),
     );
 
+  const reportViewerTheme: AgentPagesShape["reportViewerTheme"] = (viewerId, input) =>
+    Effect.gen(function* () {
+      const updatedAt = yield* Clock.currentTimeMillis;
+      viewerThemes.delete(viewerId);
+      while (viewerThemes.size >= MAX_VIEWER_THEMES) {
+        const oldest = viewerThemes.keys().next().value;
+        if (oldest === undefined) break;
+        viewerThemes.delete(oldest);
+      }
+      viewerThemes.set(viewerId, {
+        threadId: input.threadId,
+        theme: sanitizeViewerTheme(input),
+        updatedAt,
+      });
+    });
+
+  const releaseViewer: AgentPagesShape["releaseViewer"] = (viewerId) =>
+    Effect.sync(() => {
+      viewerThemes.delete(viewerId);
+    });
+
   return AgentPages.of({
     show,
     adopt,
@@ -895,6 +1109,8 @@ const make = Effect.gen(function* () {
     read,
     pendingVersionIds: Effect.sync(() => new Set(pending)),
     assetsDirOf: (threadId) => pageAssetsDir(threadId),
+    reportViewerTheme,
+    releaseViewer,
   });
 });
 

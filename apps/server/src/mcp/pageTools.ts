@@ -4,6 +4,7 @@
  */
 import {
   AGENT_PAGE_COLUMN_WIDTH,
+  AGENT_PAGE_INLINE_RULES,
   AGENT_PAGE_MAX_HEIGHT,
   AGENT_PAGE_MAX_TITLE_LENGTH,
   AGENT_PAGE_MIN_HEIGHT,
@@ -35,12 +36,16 @@ export const CLAUDE_PAGE_TOOL_IDS = [
   `mcp__${PAGES_MCP_SERVER_NAME}__${THEME_FIND_VSCODE_TOOL_NAME}`,
 ] as const;
 
-// The page itself: show_page and preview_page each take exactly one.
+// The page itself: show_page takes one of html, markdown, path, or previewId;
+// preview_page takes one of html, markdown, or path (or guide: true).
 const Html = Schema.String.annotate({
   description: "Self-contained HTML.",
 });
 const Markdown = Schema.String.annotate({
-  description: "GFM Markdown (give html or markdown, not both).",
+  description: "GFM Markdown.",
+});
+const PagePath = Schema.String.annotate({
+  description: "Absolute .html or .md path in the page assets folder.",
 });
 
 export const ShowPageParameters = Schema.Struct({
@@ -50,6 +55,13 @@ export const ShowPageParameters = Schema.Struct({
   ).annotate({ description: "Short page title." }),
   html: Schema.optionalKey(Html),
   markdown: Schema.optionalKey(Markdown),
+  path: Schema.optionalKey(PagePath),
+  previewId: Schema.optionalKey(
+    Schema.String.annotate({
+      description:
+        "previewId from preview_page to publish that exact preview without resending HTML.",
+    }),
+  ),
   height: Schema.optionalKey(
     Schema.Int.annotate({
       description: `Frame height (${AGENT_PAGE_MIN_HEIGHT}-${AGENT_PAGE_MAX_HEIGHT}px); omit to auto-fit.`,
@@ -78,6 +90,7 @@ export const ShowPageResult = Schema.Struct({
 export const PreviewPageParameters = Schema.Struct({
   html: Schema.optionalKey(Html),
   markdown: Schema.optionalKey(Markdown),
+  path: Schema.optionalKey(PagePath),
   width: Schema.optionalKey(
     Schema.Int.annotate({
       description: `Width 240-1600px (default ${AGENT_PAGE_COLUMN_WIDTH}; ~300 phone).`,
@@ -94,8 +107,7 @@ export const PreviewPageParameters = Schema.Struct({
 // Read-only in the MCP sense: a page shows in the caller's own thread and
 // touches no workspace, so plan mode and read-only sandboxes can use it.
 export const ShowPageTool = Tool.make(AGENT_PAGE_SHOW_TOOL_NAME, {
-  description:
-    "Show an HTML or Markdown page inline above your reply (chart, table, diagram, mockup, or doc). Call before replying and don't restate it. Check with preview_page first; call preview_page({ guide: true }) before HTML for CSS theme vars, CDNs, and layout rules (fluid, no outer card/padding/100vh, local images from page assets folder).",
+  description: `Show an HTML or Markdown page inline above your reply (chart, table, diagram, interactive mockup, or doc). Call before replying and don't restate it. Check with preview_page first, then pass its previewId (or path) to avoid resending HTML. ${AGENT_PAGE_INLINE_RULES} Call preview_page({ guide: true }) for the CDN allowlist and image rules.`,
   parameters: ShowPageParameters,
   success: ShowPageResult,
 })
@@ -107,7 +119,7 @@ export const ShowPageTool = Tool.make(AGENT_PAGE_SHOW_TOOL_NAME, {
 
 export const PreviewPageTool = Tool.make(AGENT_PAGE_PREVIEW_TOOL_NAME, {
   description:
-    "Render an HTML/Markdown page and return a PNG screenshot, contentHeight, and console output. Call preview_page({ guide: true }) for full CSS theme vars, CDN, layout, and image rules without rendering.",
+    "Render an HTML/Markdown page (inline or via path in the page assets folder) and return a PNG screenshot, contentHeight, console output, and a previewId to pass to show_page. Call preview_page({ guide: true }) for full CSS theme vars, CDN allowlist, layout, and image rules.",
   parameters: PreviewPageParameters,
   success: Schema.Struct({}),
 })
@@ -143,7 +155,7 @@ export function buildAgentPageInstructions(input: {
       ? `When the user wants Threadlines itself to look different (a theme: colors, fonts, live art behind the app), inspect and run \`${THEME_PREVIEW_TOOL_NAME}\`, \`${THEME_SHOW_TOOL_NAME}\`, or \`${THEME_FIND_VSCODE_TOOL_NAME}\` via \`${prefix}${DEFERRED_TOOL_HELP_NAME}\` and \`${prefix}${DEFERRED_TOOL_CALL_NAME}\`; theme files go in the same folder.`
       : `When the user wants Threadlines itself to look different (a theme: colors, fonts, live art behind the app), make it with \`${prefix}${THEME_PREVIEW_TOOL_NAME}\` and offer it with \`${prefix}${THEME_SHOW_TOOL_NAME}\`; theme files go in the same folder.`;
   return `<threadlines_pages>
-When a chart, table, diagram, image collage, UI mockup or written document would say more than prose, show it as a page with \`${prefix}${AGENT_PAGE_SHOW_TOOL_NAME}\` (check it first with \`${prefix}${AGENT_PAGE_PREVIEW_TOOL_NAME}\`); it appears in the chat above your reply. Do not write HTML files for the user to open instead.${input.rival !== undefined ? ` ${input.rival}` : ""} Local images for a page go in ${input.assetsDirListedAs ?? input.assetsDir}; reference them there by absolute path.
+When a chart, table, diagram, image collage, interactive UI mockup, or data comparison says more than prose, show it inline with \`${prefix}${AGENT_PAGE_SHOW_TOOL_NAME}\` (check it first with \`${prefix}${AGENT_PAGE_PREVIEW_TOOL_NAME}\`, then pass the returned \`previewId\` or file \`path\`). Do not write an HTML file for the user to open or start a local server for an inline visual. If the user asks for an image file to post or share elsewhere, save a PNG and share its path instead.${input.rival !== undefined ? ` ${input.rival}` : ""} Local images and saved page files for \`path\` go in ${input.assetsDirListedAs ?? input.assetsDir}; reference them by absolute path.
 ${themeLine}
 </threadlines_pages>`;
 }

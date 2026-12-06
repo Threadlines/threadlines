@@ -74,7 +74,7 @@ import {
   DEFAULT_SCROLL_END_TOLERANCE_PX,
   isScrollMetricsAtEnd,
 } from "../ChatView.logic";
-import { AGENT_PAGE_TITLE_MIDDLE_PX, AgentPageRow } from "./AgentPageRow";
+import { agentPageHookMiddlePx, AgentPageRow } from "./AgentPageRow";
 import { McpAppCard } from "./McpAppCard";
 import { isSecretAnswerMessage, SecretAnswerRow } from "./SecretAnswerRow";
 import {
@@ -2657,8 +2657,8 @@ function agentLineOffsets(row: TimelineRow): CSSProperties {
             ? // The block's middle, where its face sits.
               [0, 23]
             : row.kind === "page"
-              ? // The panel's padding, then its title line.
-                [0, AGENT_PAGE_TITLE_MIDDLE_PX]
+              ? // Borderless HTML starts near the top; paneled Markdown/theme align on their title.
+                [0, agentPageHookMiddlePx(row.page)]
               : row.kind === "command-request"
                 ? [0, commandRequestTitleMiddlePx(row.request)]
                 : [2, 10];

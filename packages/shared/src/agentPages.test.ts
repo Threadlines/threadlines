@@ -15,6 +15,8 @@ import {
   agentPageFrameHeight,
   agentPageShareLink,
   applyAgentPagePublication,
+  findViewportHeightUnit,
+  isAgentPageEscapeMessage,
   readAgentPageHeights,
   readAgentPageImageRequest,
   readAgentPageLinkRequest,
@@ -286,5 +288,60 @@ describe("applyAgentPagePublication", () => {
   it("ignores a publish older than the version already shown", () => {
     const pages = apply([], publication({ versionId: "v3", version: 3 }), 1);
     expect(apply(pages, publication({ versionId: "v2", version: 2 }), 2)).toBe(pages);
+  });
+});
+
+describe("findViewportHeightUnit", () => {
+  it("detects viewport-height CSS units in stylesheets, style attributes, and script style strings", () => {
+    expect(findViewportHeightUnit("<style>body { min-height: 100vh; }</style>")).toBe("100vh");
+    expect(findViewportHeightUnit("<style>.chart { height: 50dvh; }</style>")).toBe("50dvh");
+    expect(findViewportHeightUnit("<style>.hero { block-size: 80svb; }</style>")).toBe("80svb");
+    expect(findViewportHeightUnit('<div style="height: calc(100vmax - 20px)"></div>')).toBe(
+      "100vmax",
+    );
+    expect(
+      findViewportHeightUnit(
+        '<script>el.innerHTML = `<div style="height: 60lvh"></div>`;</script>',
+      ),
+    ).toBe("60lvh");
+    expect(
+      findViewportHeightUnit('<script>document.body.style.minHeight = "100vh";</script>'),
+    ).toBe("100vh");
+    expect(
+      findViewportHeightUnit('<script>el.style.setProperty("height", "45dvh");</script>'),
+    ).toBe("45dvh");
+    expect(findViewportHeightUnit('<div title="a > b" style="height: 100vh"></div>')).toBe("100vh");
+    expect(findViewportHeightUnit('<style title="a > b">body { height: 75vh; }</style>')).toBe(
+      "75vh",
+    );
+  });
+
+  it("ignores prose, HTML/CSS comments and strings, class identifiers, vw/vmin, and base64 image runs", () => {
+    expect(findViewportHeightUnit("<p>Never use 100vh on html or body.</p>")).toBeUndefined();
+    expect(
+      findViewportHeightUnit('<!-- <div style="height: 100vh"></div> --><p>ok</p>'),
+    ).toBeUndefined();
+    expect(findViewportHeightUnit('<div data-note=" style=100vh">ok</div>')).toBeUndefined();
+    expect(
+      findViewportHeightUnit(
+        '<style>/* 100vh */ .h-100vh::after { content: "100vh"; width: 50vw; height: 20vmin; }</style>',
+      ),
+    ).toBeUndefined();
+    expect(findViewportHeightUnit('<img src="data:image/png;base64,ABC1vhDEF">')).toBeUndefined();
+  });
+
+  it("scans pathological repeated attributes in linear time", () => {
+    expect(findViewportHeightUnit(`<div ${"=".repeat(50_000)}`)).toBeUndefined();
+    expect(findViewportHeightUnit(`<script ${"=".repeat(50_000)}`)).toBeUndefined();
+  });
+});
+
+describe("isAgentPageEscapeMessage", () => {
+  it("recognizes only the Escape bridge notification", () => {
+    expect(isAgentPageEscapeMessage({ jsonrpc: "2.0", method: "threadlines/escape" })).toBe(true);
+    expect(isAgentPageEscapeMessage({ jsonrpc: "2.0", method: "threadlines/page-left" })).toBe(
+      false,
+    );
+    expect(isAgentPageEscapeMessage(null)).toBe(false);
   });
 });

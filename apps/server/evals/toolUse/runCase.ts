@@ -155,12 +155,16 @@ export const runToolUseCase = (input: {
   readonly timeoutMs: number;
 }) =>
   Effect.gen(function* () {
+    const serverSettings = {
+      ...EVAL_SERVER_SETTINGS,
+      ...(input.testCase.enableAgentPages === true ? { enableAgentPages: true } : {}),
+    };
     const server = yield* Effect.acquireRelease(
       Effect.promise(() =>
         startEvalToolServer({
           ...(input.testCase.answers ? { answers: input.testCase.answers } : {}),
           runtimeMode: input.testCase.runtimeMode ?? "full-access",
-          serverSettings: EVAL_SERVER_SETTINGS,
+          serverSettings,
         }),
       ),
       (started) => Effect.promise(() => started.close()),
@@ -168,7 +172,7 @@ export const runToolUseCase = (input: {
     let blocked: string | null = null;
     const harness = yield* makeOrchestrationIntegrationHarness({
       provider: ProviderDriverKind.make(input.provider === "claude" ? "claudeAgent" : "codex"),
-      serverSettings: EVAL_SERVER_SETTINGS,
+      serverSettings,
       realAdapter: () =>
         evalAdapter(input.provider, server.port, (reason) => {
           blocked = reason;

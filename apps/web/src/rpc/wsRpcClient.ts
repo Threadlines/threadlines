@@ -155,6 +155,7 @@ export interface WsRpcClient {
   };
   readonly pages: {
     readonly read: RpcUnaryMethod<typeof WS_METHODS.pagesRead>;
+    readonly reportViewerTheme: RpcUnaryMethod<typeof WS_METHODS.pagesReportViewerTheme>;
   };
   readonly commandRuns: {
     readonly start: RpcUnaryMethod<typeof WS_METHODS.commandRunsStart>;
@@ -861,6 +862,8 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
         transport.requestWithReconnectRetry((client) => client[WS_METHODS.pagesRead](input), {
           label: WS_METHODS.pagesRead,
         }),
+      reportViewerTheme: (input) =>
+        transport.request((client) => client[WS_METHODS.pagesReportViewerTheme](input)),
     },
     // Not retried on reconnect: a start opens a terminal, a send sends a message.
     commandRuns: {

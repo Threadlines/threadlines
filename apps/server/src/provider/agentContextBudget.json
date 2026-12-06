@@ -1,5 +1,5 @@
 {
-  "claudeSystemAppendBytes": 7992,
+  "claudeSystemAppendBytes": 8162,
   "upFrontTools": [
     "app_guide",
     "ask_user_to_run",
@@ -16,7 +16,7 @@
     "secret_request",
     "show_page"
   ],
-  "upFrontToolDefinitionBytes": 8602,
+  "upFrontToolDefinitionBytes": 9277,
   "onDemandToolDefinitionBytes": 22490,
   "deviceToolDefinitionBytes": 1448
 }

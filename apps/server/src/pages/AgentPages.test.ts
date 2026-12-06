@@ -746,6 +746,212 @@ it.layer(NodeServices.layer)("AgentPages.showTheme", (it) => {
       );
     },
   );
+
+  it.effect(
+    "previews from a confined assets path and publishes the exact bytes via previewId",
+    () => {
+      const dispatched: Array<OrchestrationCommand> = [];
+      const previewed: Array<string> = [];
+      return Effect.gen(function* () {
+        const pages = yield* AgentPages;
+        const assetsDir = pages.assetsDirOf(THREAD);
+        assert.isNotNull(assetsDir);
+        NodeFs.mkdirSync(assetsDir!, { recursive: true });
+        const htmlPath = NodePath.join(assetsDir!, "widget.html");
+        NodeFs.writeFileSync(htmlPath, "<div id='widget'>Previewed v1</div>");
+        try {
+          const preview = yield* pages.preview(caller(), { path: htmlPath });
+          assert.strictEqual(preview.outcome, "previewed");
+          if (preview.outcome !== "previewed") return;
+          assert.isNotEmpty(preview.previewId);
+          assert.include(previewed[0] ?? "", "Previewed v1");
+
+          // Mutating the file afterward does not alter the bytes bound to previewId.
+          NodeFs.writeFileSync(htmlPath, "<div id='widget'>Mutated after preview</div>");
+
+          // Another agent in the room cannot redeem this caller's previewId.
+          const wrongCaller = yield* pages.show(caller({ participantId: OTHER }), {
+            title: "Stolen",
+            previewId: preview.previewId,
+          });
+          assert.strictEqual(wrongCaller.outcome, "refused");
+
+          const shown = yield* pages.show(caller(), {
+            title: "Widget",
+            previewId: preview.previewId,
+          });
+          assert.strictEqual(shown.outcome, "shown");
+          assert.strictEqual(dispatched.length, 1);
+
+          // Once the draft TTL passes, previewId is rejected cleanly.
+          yield* TestClock.adjust(Duration.minutes(16));
+          const expired = yield* pages.show(caller(), {
+            title: "Expired",
+            previewId: preview.previewId,
+          });
+          assert.strictEqual(expired.outcome, "refused");
+        } finally {
+          NodeFs.rmSync(htmlPath, { force: true });
+        }
+      }).pipe(
+        Effect.provide(
+          makeLayer({
+            thread: threadWith({ participantId: null, activeTurnId: TURN }),
+            dispatched,
+            previewed,
+          }),
+        ),
+      );
+    },
+  );
+
+  it.effect(
+    "rejects viewport-height CSS units on HTML in preview and show, while allowing 100vh in Markdown",
+    () => {
+      const dispatched: Array<OrchestrationCommand> = [];
+      return Effect.gen(function* () {
+        const pages = yield* AgentPages;
+        const badPreview = yield* pages.preview(caller(), {
+          html: "<style>.hero { min-height: 100vh; }</style><div>Hi</div>",
+        });
+        assert.strictEqual(badPreview.outcome, "refused");
+        if (badPreview.outcome === "refused") assert.include(badPreview.detail, "100vh");
+
+        const badShow = yield* pages.show(caller(), {
+          title: "Bad",
+          html: '<div style="height: 80dvh">Hi</div>',
+        });
+        assert.strictEqual(badShow.outcome, "refused");
+        if (badShow.outcome === "refused") assert.include(badShow.detail, "80dvh");
+
+        const okMarkdown = yield* pages.show(caller(), {
+          title: "CSS Notes",
+          markdown: "Avoid `min-height: 100vh` inside auto-sized iframes.",
+        });
+        assert.strictEqual(okMarkdown.outcome, "shown");
+      }).pipe(
+        Effect.provide(
+          makeLayer({
+            thread: threadWith({ participantId: null, activeTurnId: TURN }),
+            dispatched,
+          }),
+        ),
+      );
+    },
+  );
+
+  it.effect("refuses watched secrets during preview before rendering a screenshot", () => {
+    const dispatched: Array<OrchestrationCommand> = [];
+    const previewed: Array<string> = [];
+    const secretScrubber = makeSecretScrubber();
+    secretScrubber.watch("STRIPE_KEY", "sk-live-secret-token-value");
+    return Effect.gen(function* () {
+      const pages = yield* AgentPages;
+      const result = yield* pages.preview(caller(), {
+        html: "<p>Key: sk-live-secret-token-value</p>",
+      });
+      assert.strictEqual(result.outcome, "refused");
+      if (result.outcome === "refused") assert.include(result.detail, "STRIPE_KEY");
+      assert.strictEqual(previewed.length, 0);
+
+      // A local SVG asset holding a watched secret is refused before base64 encoding.
+      const assetsDir = pages.assetsDirOf(THREAD);
+      assert.isNotNull(assetsDir);
+      NodeFs.mkdirSync(assetsDir!, { recursive: true });
+      const svgPath = NodePath.join(assetsDir!, "diagram.svg");
+      NodeFs.writeFileSync(
+        svgPath,
+        '<svg xmlns="http://www.w3.org/2000/svg"><text>sk-live-secret-token-value</text></svg>',
+      );
+      try {
+        const svgPreview = yield* pages.preview(caller(), { html: `<img src="${svgPath}">` });
+        assert.strictEqual(svgPreview.outcome, "refused");
+        if (svgPreview.outcome === "refused") assert.include(svgPreview.detail, "STRIPE_KEY");
+        assert.strictEqual(previewed.length, 0);
+      } finally {
+        NodeFs.rmSync(svgPath, { force: true });
+      }
+    }).pipe(
+      Effect.provide(
+        makeLayer({
+          thread: threadWith({ participantId: null, activeTurnId: TURN }),
+          dispatched,
+          previewed,
+          secretScrubber,
+        }),
+      ),
+    );
+  });
+
+  it.effect("uses the active viewer's reported theme for preview unless overridden", () => {
+    const dispatched: Array<OrchestrationCommand> = [];
+    const previewed: Array<string> = [];
+    return Effect.gen(function* () {
+      const pages = yield* AgentPages;
+      yield* pages.reportViewerTheme("viewer-1", {
+        threadId: THREAD,
+        appearance: "light",
+        variables: {
+          "--background": "#f7f5f2",
+          "--foreground": "#1e1e1e",
+          "--unknown-key": "red;}</style>",
+        },
+      });
+
+      const matched = yield* pages.preview(caller(), { html: "<p>Theme check</p>" });
+      assert.strictEqual(matched.outcome, "previewed");
+      assert.include(previewed[0] ?? "", "color-scheme:light");
+      assert.include(previewed[0] ?? "", "--background:#f7f5f2");
+      assert.notInclude(previewed[0] ?? "", "--unknown-key");
+
+      // Explicit dark appearance override uses the dark fallback when viewer is light.
+      const overridden = yield* pages.preview(caller(), {
+        html: "<p>Dark override</p>",
+        appearance: "dark",
+      });
+      assert.strictEqual(overridden.outcome, "previewed");
+      assert.include(previewed[1] ?? "", "color-scheme:dark");
+
+      // Releasing the viewer falls back to default dark.
+      yield* pages.releaseViewer("viewer-1");
+      const afterDisconnect = yield* pages.preview(caller(), { html: "<p>Fallback</p>" });
+      assert.strictEqual(afterDisconnect.outcome, "previewed");
+      assert.include(previewed[2] ?? "", "color-scheme:dark");
+    }).pipe(
+      Effect.provide(
+        makeLayer({
+          thread: threadWith({ participantId: null, activeTurnId: TURN }),
+          dispatched,
+          previewed,
+        }),
+      ),
+    );
+  });
+
+  it.effect("redeems the oldest draft when the preview cache is exactly full (32 drafts)", () => {
+    const dispatched: Array<OrchestrationCommand> = [];
+    return Effect.gen(function* () {
+      const pages = yield* AgentPages;
+      let firstPreviewId = "";
+      for (let index = 0; index < 32; index += 1) {
+        const preview = yield* pages.preview(caller(), { html: `<p>Draft ${index}</p>` });
+        assert.strictEqual(preview.outcome, "previewed");
+        if (index === 0 && preview.outcome === "previewed") firstPreviewId = preview.previewId;
+      }
+      const shown = yield* pages.show(caller(), {
+        title: "First draft",
+        previewId: firstPreviewId,
+      });
+      assert.strictEqual(shown.outcome, "shown");
+    }).pipe(
+      Effect.provide(
+        makeLayer({
+          thread: threadWith({ participantId: null, activeTurnId: TURN }),
+          dispatched,
+        }),
+      ),
+    );
+  });
 });
 
 it.layer(NodeServices.layer)("themePreviewText", (it) => {

@@ -618,16 +618,26 @@ const launchBrowser = Effect.fnUntraced(function* (input: {
     ) {
       return;
     }
-    if (page.consoleMessages.length >= MAX_CONSOLE_MESSAGES) {
-      page.omittedConsoleMessages += 1;
-      return;
-    }
     const { text } = found.message;
-    page.consoleMessages.push({
+    const entry: ConsoleMessage = {
       level: found.message.level,
       text:
         text.length > MAX_CONSOLE_TEXT_CHARS ? `${text.slice(0, MAX_CONSOLE_TEXT_CHARS)}…` : text,
-    });
+    };
+    if (page.consoleMessages.length >= MAX_CONSOLE_MESSAGES) {
+      page.omittedConsoleMessages += 1;
+      // Preserve error diagnostics even after 20 ordinary log messages by
+      // evicting the oldest non-error entry.
+      if (entry.level === "error") {
+        const dropIndex = page.consoleMessages.findIndex((existing) => existing.level !== "error");
+        if (dropIndex !== -1) {
+          page.consoleMessages.splice(dropIndex, 1);
+          page.consoleMessages.push(entry);
+        }
+      }
+      return;
+    }
+    page.consoleMessages.push(entry);
   };
 
   const receive = (raw: string) => {

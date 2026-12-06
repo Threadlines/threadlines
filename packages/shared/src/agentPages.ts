@@ -270,7 +270,7 @@ export const AGENT_PAGE_THEME_TOKENS = {
   "--background": "--background",
   "--foreground": "--foreground",
   "--muted": "--muted",
-  "--muted-foreground": "--group-muted-foreground",
+  "--muted-foreground": "--muted-foreground",
   "--card": "--card",
   "--card-foreground": "--card-foreground",
   "--popover": "--popover",
@@ -324,14 +324,14 @@ export const AGENT_PAGE_MEASURE_FONTS: AgentPageFonts = {
 const SHARED_VARIABLES = { "--radius": "8px" } as const;
 
 /**
- * Hex approximations of the app's palettes, for hosts with no live tokens to
- * read. The background and secondary text are the page's panel's.
+ * Hex approximations of the app's thread canvas palettes, for hosts with no
+ * live tokens to read.
  */
 export const AGENT_PAGE_FALLBACK_THEMES: Record<AgentPageAppearance, AgentPageTheme> = {
   dark: {
     appearance: "dark",
     variables: {
-      "--background": "#262626",
+      "--background": "#1c1c1c",
       "--foreground": "#e8e8e8",
       "--muted": "#ffffff17",
       "--muted-foreground": "#ababab",
@@ -368,7 +368,7 @@ export const AGENT_PAGE_FALLBACK_THEMES: Record<AgentPageAppearance, AgentPageTh
   light: {
     appearance: "light",
     variables: {
-      "--background": "#f0f0f0",
+      "--background": "#f8f8f8",
       "--foreground": "#2a2a2a",
       "--muted": "#0000000a",
       "--muted-foreground": "#636363",
@@ -445,34 +445,164 @@ export function agentPageThemeRule(theme: AgentPageTheme): string {
 
 /** Which variables a page can style with, for the agent. */
 export const AGENT_PAGE_THEME_GUIDE = [
-  "Threadlines puts its theme on :root as CSS custom properties, and they follow the reader's light and dark mode live:",
-  "--background (identical to the panel around the page), --foreground, --muted, --muted-foreground, --card, --card-foreground,",
+  "Threadlines puts its theme on :root as CSS custom properties that follow the reader's light and dark mode live:",
+  "--background (the chat canvas for HTML pages, or the panel fill for Markdown), --foreground, --muted, --muted-foreground, --card, --card-foreground,",
   "--popover, --popover-foreground, --primary, --primary-foreground, --secondary, --secondary-foreground, --accent, --accent-foreground,",
   "--border, --input, --ring, --destructive, --destructive-foreground, --info, --info-foreground, --success, --success-foreground,",
   "--warning, --warning-foreground, --chart-1 … --chart-6 (categorical series for charts), --radius, --font-sans, --font-mono.",
-  "Colors are hex values, so chart libraries can use them directly. A base stylesheet sets html background, color and font from them and body margin to 0; your CSS overrides it.",
+  "Colors are hex values, so chart libraries can use them directly. A base stylesheet sets color and font from them and body margin to 0; your CSS overrides it.",
 ].join(" ");
 
 /** How a page should sit in a reply, for the agent. */
 export const AGENT_PAGE_LAYOUT_GUIDE = [
-  `The page sits in the reply column on a quiet grey panel that Threadlines draws around it, under its title: about ${AGENT_PAGE_COLUMN_WIDTH}px wide on desktop, about 300px on phones.`,
-  "Leave html, body and the outermost element without a background color, border, card or banner title: the panel is the page's frame, and the page paints its fill. This overrides any general style preference such as a black page background.",
-  "The title you give the page shows right above it, so do not repeat it as the page's first heading.",
-  "Use a fluid width with no horizontal padding on the outermost element.",
-  "Size columns and images fluidly too (percentages, fr, minmax(), max-width:100%), never a fixed pixel width: the reader can open the page full size, about 1200px wide, and a fluid page grows into it.",
+  `An HTML page sits directly on the reply background in the chat column with no outer card, border, or title bar: about ${AGENT_PAGE_COLUMN_WIDTH}px wide on desktop, about 300px on phones. Markdown pages sit in a quiet panel under their title.`,
+  "Leave html, body, and the outermost element without a background color, outer card, border, or side padding so the page blends into the thread. This overrides any general style preference such as a black page background.",
+  "Threadlines adds an overridable 8px html gutter on HTML pages so shadows and focus rings never clip. Include a compact heading inside an HTML page if it needs one; do not repeat the title in Markdown.",
+  "Size columns and images fluidly (percentages, fr, minmax(), max-width:100%), never a fixed pixel width: the reader can open the page full size, about 1200px wide, and a fluid page grows into it.",
   "The reader can click a picture to see it bigger, so save screenshots at full resolution and let the page scale them down.",
-  "The look is dense and flat: structure from type and spacing, quiet fills to group things, thin borders only where needed, no shadows except on things that float. Body text 13-14px, small headings, no hero sizes.",
-  "If a box needs its own background (a mock of a specific screen, a panel that must stand apart), give it at least 16px of padding and var(--radius) corners.",
+  "The look is dense and flat: structure from type and spacing, quiet fills to group things, thin borders only where needed, shadows only on floating controls. Body text 13-14px, small headings, no hero sizes.",
+  "If a box needs its own background (a mock of a specific screen, a demo stage that stands apart), give it at least 16px of padding and var(--radius) corners.",
   "Give charts fixed pixel heights rather than heights that scale with width.",
-  "Let content set the page's height. Never use 100vh or height:100% on html or body: the frame grows to fit the page, and viewport heights make it grow again and again.",
+  "Let content set the page's height. Viewport height units (vh, dvh, svh, lvh, vb, vmax) are rejected, and never use height:100% on html or body: the frame grows to fit the page.",
 ].join(" ");
 
 /** What a page can and cannot load, for the agent. */
 export const AGENT_PAGE_NETWORK_GUIDE = [
-  "Write one self-contained page with inline <style> and <script>.",
+  "Write one self-contained page with inline <style> and <script>. For large or edited pages, save the .html or .md file in this thread's page assets folder and pass its absolute path to preview_page and show_page, or pass the previewId returned by preview_page to show_page.",
   "Scripts, stylesheets and fonts load only from cdnjs.cloudflare.com, cdn.jsdelivr.net/npm/, unpkg.com, esm.sh, cdn.tailwindcss.com, code.jquery.com, fonts.googleapis.com, fonts.gstatic.com and fonts.bunny.net; everything else, including fetch() to other hosts, remote images, iframes and forms, is blocked and fails silently.",
   'Put data inline. For a picture, save the image file in this thread\'s page assets folder (named in your Threadlines instructions, and in the error when an image is anywhere else) and reference it by its absolute path (src="/abs/path.png", CSS url(/abs/path.png), Markdown ![](/abs/path.png) or a JS string); Threadlines inlines it when the page is published.',
 ].join(" ");
+
+/**
+ * Compact core rules placed directly in `show_page`'s description so agents
+ * avoid black backgrounds, missing theme tokens, and runaway viewport heights
+ * even before calling `preview_page({ guide: true })`.
+ */
+export const AGENT_PAGE_INLINE_RULES =
+  "HTML sits directly on the thread background (no outer card, background, border, or side padding; 8px html gutter is added). Use theme vars (--background, --foreground, --muted, --muted-foreground, --card, --border, --primary, --chart-1..6, --radius, --font-sans, --font-mono), never fixed dark backgrounds or vh/dvh/vmax units. Fluid widths (~832px desktop, ~300px phone).";
+
+// ---------------------------------------------------------------------------
+// HTML viewport-height unit check
+
+// Check stylesheets, style attributes, and scripts (which may write either); skip comments whole.
+// Linear scanners consume unclosed comments, tags, or quotes through EOF without backtracking.
+const HTML_COMMENT_END = /--!?>/g;
+const HTML_SCRIPT_CLOSE = /<\/script\s*>/gi;
+const HTML_STYLE_CLOSE = /<\/style\s*>/gi;
+const TAG_STYLE =
+  /\sstyle\s*=\s*(?:"([^"]*)(?:"|$)|'([^']*)(?:'|$)|([^\s>]*))|=\s*(?:"[^"]*(?:"|$)|'[^']*(?:'|$)|[^\s>]*)/gi;
+const SCRIPT_STYLE =
+  /<!--[\s\S]*?(?:-->|$)|<style(?=[\s/>])[^>]*(?:>|$)([\s\S]*?)(?:<\/style\s*>|$)|\sstyle\s*=\s*(?:"([^"]*)(?:"|$)|'([^']*)(?:'|$)|([^\s>]*))|\.\s*(?:cssText|height|minHeight|maxHeight|blockSize|minBlockSize|maxBlockSize)\s*=\s*(?:"([^"]*)(?:"|$)|'([^']*)(?:'|$)|`([^`]*)(?:`|$))|\.setProperty\s*\(\s*["'](?:height|min-height|max-height|block-size|min-block-size|max-block-size)["']\s*,\s*(?:"([^"]*)(?:"|$)|'([^']*)(?:'|$)|`([^`]*)(?:`|$))/gi;
+// vb and vmax follow the frame height too; vmin stays, as the frame width caps it.
+// Lookbehind skips base64 runs and class identifiers such as `.h-100vh`.
+const VIEWPORT_HEIGHT_UNIT =
+  /(?<![\w.+/\\-])[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?[sld]?v(?:h|b|max)(?![\w-])/i;
+// In CSS, skip escapes, unquoted url(), comments, and strings (such as `content:"100vh"`).
+const CSS_VIEWPORT_HEIGHT_UNIT = new RegExp(
+  String.raw`\\[\s\S]|url\((?!\s*["'])[^)]*\)?|\/\*[\s\S]*?(?:\*\/|$)|"(?:\\(?:\r\n|[\s\S])|[^"\\\r\n\f])*"?|'(?:\\(?:\r\n|[\s\S])|[^'\\\r\n\f])*'?|(${VIEWPORT_HEIGHT_UNIT.source})`,
+  "gi",
+);
+
+const isAsciiLetter = (code: number): boolean =>
+  (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+
+const isAsciiWhitespace = (code: number): boolean =>
+  code === 32 || code === 9 || code === 10 || code === 12 || code === 13;
+
+function findHtmlCommentEnd(html: string, commentStart: number): number {
+  if (html.startsWith("<!-->", commentStart)) return commentStart + 5;
+  if (html.startsWith("<!--->", commentStart)) return commentStart + 6;
+  HTML_COMMENT_END.lastIndex = commentStart + 4;
+  const match = HTML_COMMENT_END.exec(html);
+  return match ? match.index + match[0].length : html.length;
+}
+
+function findHtmlTagEnd(html: string, start: number): number {
+  let index = start;
+  while (index < html.length) {
+    const ch = html[index]!;
+    if (ch === ">") return index;
+    if (ch === "=") {
+      index += 1;
+      while (index < html.length && isAsciiWhitespace(html.charCodeAt(index))) index += 1;
+      const quote = html[index];
+      if (quote === '"' || quote === "'") {
+        const close = html.indexOf(quote, index + 1);
+        if (close === -1) return html.length;
+        index = close + 1;
+      }
+      continue;
+    }
+    index += 1;
+  }
+  return html.length;
+}
+
+const findViewportHeightInCss = (css: string): string | undefined => {
+  for (const [, found] of css.matchAll(CSS_VIEWPORT_HEIGHT_UNIT)) {
+    if (found !== undefined) return found;
+  }
+  return undefined;
+};
+
+const findViewportHeightInSource = (source: string, pattern: RegExp): string | undefined => {
+  for (const [, ...captures] of source.matchAll(pattern)) {
+    for (const css of captures) {
+      const found = css === undefined ? undefined : VIEWPORT_HEIGHT_UNIT.exec(css)?.[0];
+      if (found !== undefined) return found;
+    }
+  }
+  return undefined;
+};
+
+/**
+ * Returns the first viewport-height CSS length (`100vh`, `50dvh`, `100vmax`,
+ * etc.) found in an HTML page's stylesheets, inline style attributes, or
+ * script-authored style blocks, or undefined when none is present.
+ */
+export function findViewportHeightUnit(html: string): string | undefined {
+  let index = 0;
+  while (index < html.length) {
+    const lt = html.indexOf("<", index);
+    if (lt === -1) return undefined;
+    if (html.startsWith("<!--", lt)) {
+      index = findHtmlCommentEnd(html, lt);
+      continue;
+    }
+    if (lt + 1 >= html.length || !isAsciiLetter(html.charCodeAt(lt + 1))) {
+      index = lt + 1;
+      continue;
+    }
+    let nameEnd = lt + 2;
+    while (nameEnd < html.length) {
+      const code = html.charCodeAt(nameEnd);
+      if (isAsciiWhitespace(code) || code === 47 || code === 62) break;
+      nameEnd += 1;
+    }
+    const tagName = html.slice(lt + 1, nameEnd).toLowerCase();
+    const tagEnd = findHtmlTagEnd(html, nameEnd);
+    const tagAttrs = html.slice(nameEnd, tagEnd);
+    const inTag = findViewportHeightInSource(tagAttrs, TAG_STYLE);
+    if (inTag !== undefined) return inTag;
+    const bodyStart = tagEnd < html.length ? tagEnd + 1 : html.length;
+    if (tagName === "script" || tagName === "style") {
+      const closePattern = tagName === "script" ? HTML_SCRIPT_CLOSE : HTML_STYLE_CLOSE;
+      closePattern.lastIndex = bodyStart;
+      const closeMatch = closePattern.exec(html);
+      const bodyEnd = closeMatch ? closeMatch.index : html.length;
+      const body = html.slice(bodyStart, bodyEnd);
+      const found =
+        tagName === "script"
+          ? findViewportHeightInSource(body, SCRIPT_STYLE)
+          : findViewportHeightInCss(body);
+      if (found !== undefined) return found;
+      index = closeMatch ? closeMatch.index + closeMatch[0].length : html.length;
+      continue;
+    }
+    index = bodyStart;
+  }
+  return undefined;
+}
 
 /** Full authoring guide returned by `preview_page({ guide: true })`. */
 export const AGENT_PAGE_AUTHORING_GUIDE = [
@@ -498,6 +628,9 @@ export const SCROLL_EDGES_METHOD = "threadlines/scroll-edges";
 // or that the selection is gone, so the host can offer to copy it or add a
 // note on it as it does for the chat's own text.
 export const SELECTION_CHANGED_METHOD = "threadlines/selection-changed";
+// Threadlines' own: the reader pressed Escape in a full-size frame and the
+// page itself did not consume it, so the host can dismiss the dialog.
+export const PAGE_ESCAPE_METHOD = "threadlines/escape";
 
 /** The most selected text a page reports; the host's own selections are held to the same. */
 export const AGENT_PAGE_MAX_SELECTION_LENGTH = 8_000;
@@ -642,6 +775,13 @@ export function isAgentPageLeftMessage(data: unknown): boolean {
   if (typeof data !== "object" || data === null) return false;
   const { jsonrpc, method } = data as Record<string, unknown>;
   return jsonrpc === "2.0" && method === PAGE_LEFT_METHOD;
+}
+
+/** Whether `data` says the reader pressed an unhandled Escape inside the page. */
+export function isAgentPageEscapeMessage(data: unknown): boolean {
+  if (typeof data !== "object" || data === null) return false;
+  const { jsonrpc, method } = data as Record<string, unknown>;
+  return jsonrpc === "2.0" && method === PAGE_ESCAPE_METHOD;
 }
 
 /** The empty result a host sends back for a page's request. */

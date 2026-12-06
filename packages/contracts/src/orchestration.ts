@@ -1730,6 +1730,17 @@ export class AgentPageReadError extends Schema.TaggedError<AgentPageReadError>()
 ) {}
 
 /**
+ * Reports the active client's resolved canvas theme for a thread so
+ * `preview_page` renders in the light/dark mode and palette the reader sees.
+ */
+export const AgentPageViewerThemeInput = Schema.Struct({
+  threadId: Schema.NullOr(ThreadId),
+  appearance: Schema.Literals(["light", "dark"]),
+  variables: Schema.Record(Schema.String, Schema.String),
+});
+export type AgentPageViewerThemeInput = typeof AgentPageViewerThemeInput.Type;
+
+/**
  * Suggested shell commands (docs/terminal-command-runs.md). The shell family a
  * command is written for: POSIX shells (zsh, bash, sh) or PowerShell.
  */

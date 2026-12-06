@@ -6,6 +6,7 @@ import {
   type AgentPageTheme,
   agentPageResult,
   agentPageThemeMessage,
+  isAgentPageEscapeMessage,
   isAgentPageLeftMessage,
   readAgentPageContentSize,
   readAgentPageImageRequest,
@@ -18,6 +19,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { openExternalUrl } from "../../lib/externalLinks";
 import { cn } from "../../lib/utils";
 import {
+  type AgentPageSurface,
   type AgentPageVersionRef,
   cachedAgentPageContent,
   readAgentPageContent,
@@ -134,6 +136,12 @@ export function AgentPageFrame(props: {
   readonly title: string;
   readonly className?: string;
   readonly style?: React.CSSProperties;
+  /** Whether the frame sits straight on the thread canvas or inside a quiet panel. */
+  readonly surface?: AgentPageSurface;
+  /** Keep script-driven scrollIntoView inside the frame so inline pages never yank chat scroll. */
+  readonly containScroll?: boolean;
+  /** Called when the reader presses Escape inside the frame and the page does not consume it. */
+  readonly onUnhandledEscape?: () => void;
   /**
    * The page's own height as it reports it, CSS px, and whether it had
    * loaded. A page still loading a while after its last report counts as loaded.
@@ -144,8 +152,16 @@ export function AgentPageFrame(props: {
   /** Draws the page bigger or smaller, laid out at the frame's width over this. */
   readonly zoom?: number;
 }) {
-  const { version, title, onContentSize, onLoaded } = props;
-  const theme = useAgentPageTheme();
+  const {
+    version,
+    title,
+    surface = "canvas",
+    containScroll,
+    onUnhandledEscape,
+    onContentSize,
+    onLoaded,
+  } = props;
+  const theme = useAgentPageTheme(surface);
   // The document is built with the theme current when the page loads; later
   // changes reach the running page as a message, so it keeps its state.
   const [load, setLoad] = useState<LoadState>(() => {
@@ -189,9 +205,11 @@ export function AgentPageFrame(props: {
             content: load.page.content,
             kind: load.page.kind,
             theme: load.theme,
+            containScroll,
+            forwardEscape: onUnhandledEscape !== undefined,
           })
         : null,
-    [load],
+    [containScroll, load, onUnhandledEscape],
   );
 
   useEffect(() => {
@@ -229,6 +247,11 @@ export function AgentPageFrame(props: {
         setScrollEdges(edges);
         return;
       }
+      if (isAgentPageEscapeMessage(event.data)) {
+        // Escape does not grant transient user activation, so only check frame focus.
+        if (document.activeElement === frame) onUnhandledEscape?.();
+        return;
+      }
       // Only what the reader just clicked inside this page: the frame holds
       // focus and the app was just used. Best effort, as for focus: a page
       // that holds focus can still ask in the moments after the reader used
@@ -251,7 +274,7 @@ export function AgentPageFrame(props: {
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [onContentSize, title]);
+  }, [onContentSize, onUnhandledEscape, title]);
 
   useEffect(() => () => window.clearTimeout(loadingGraceRef.current), []);
 

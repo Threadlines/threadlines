@@ -337,6 +337,7 @@ import {
   CodexInlineVisualizationReadResult,
   AgentPageReadError,
   AgentPageReadInput,
+  AgentPageViewerThemeInput,
   CommandRunError,
   CommandRunSendOutputInput,
   CommandRunSendOutputResult,
@@ -597,6 +598,7 @@ export const WS_METHODS = {
 
   // Agent page methods
   pagesRead: "pages.read",
+  pagesReportViewerTheme: "pages.reportViewerTheme",
 
   // Suggested commands run from the chat (docs/terminal-command-runs.md)
   commandRunsStart: "commandRuns.start",
@@ -1515,6 +1517,11 @@ export const WsPagesReadRpc = Rpc.make(WS_METHODS.pagesRead, {
   payload: AgentPageReadInput,
   success: AgentPageReadResult,
   error: AgentPageReadError,
+});
+
+export const WsPagesReportViewerThemeRpc = Rpc.make(WS_METHODS.pagesReportViewerTheme, {
+  payload: AgentPageViewerThemeInput,
+  success: Schema.Void,
 });
 
 export const WsCommandRunsStartRpc = Rpc.make(WS_METHODS.commandRunsStart, {
@@ -3076,6 +3083,7 @@ export const WsCoreRpcGroup = RpcGroup.make(
   WsAttachmentsReadRpc,
   WsVisualizationsReadRpc,
   WsPagesReadRpc,
+  WsPagesReportViewerThemeRpc,
   WsCommandRunsStartRpc,
   WsCommandRunsSendOutputRpc,
   WsShellOpenInEditorRpc,
