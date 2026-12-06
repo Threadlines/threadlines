@@ -233,6 +233,7 @@ export const PreviewAutomationHostFeatureSchema = Schema.Literals([
   "cancel",
   "loopbackTunnel",
   "extendedAutomation",
+  "remotePreview",
 ]);
 export type PreviewAutomationHostFeature = typeof PreviewAutomationHostFeatureSchema.Type;
 
@@ -311,6 +312,8 @@ export const PreviewAutomationRequestSchema = Schema.Struct({
   threadId: Schema.optionalKey(ThreadId),
   /** Opaque identity minted with the provider runtime's browser credential. */
   agentId: Schema.String,
+  /** Optional short human-readable label for the calling agent in room threads. */
+  agentLabel: Schema.optionalKey(Schema.String),
   operation: PreviewAutomationOperationSchema,
   /** Shaped by the operation; the host validates it against the matching input schema. */
   input: Schema.Json,
@@ -767,3 +770,101 @@ export const PreviewAutomationServersResultSchema = Schema.Struct({
   ),
 });
 export type PreviewAutomationServersResult = typeof PreviewAutomationServersResultSchema.Type;
+
+// --- Remote / phone live browser preview (strict closed command set) --------
+
+export const PreviewRemoteStatusInputSchema = Schema.Struct({
+  threadId: ThreadId,
+});
+export type PreviewRemoteStatusInput = typeof PreviewRemoteStatusInputSchema.Type;
+
+export const PreviewRemoteStatusResultSchema = Schema.Struct({
+  connected: Schema.Boolean,
+});
+export type PreviewRemoteStatusResult = typeof PreviewRemoteStatusResultSchema.Type;
+
+/**
+ * Closed set of interactive browser operations permitted from remote web/phone
+ * viewers. Deliberately excludes `evaluate`, `upload`, `dialog`, raw selectors,
+ * and destructive diagnostic mutations.
+ */
+export const PreviewRemoteCommandActionSchema = Schema.Union([
+  Schema.TaggedStruct("tabs", {}),
+  Schema.TaggedStruct("openTab", {
+    url: Schema.optionalKey(Schema.String),
+    background: Schema.optionalKey(Schema.Boolean),
+  }),
+  Schema.TaggedStruct("closeTab", {
+    tabId: Schema.optionalKey(Schema.String),
+  }),
+  Schema.TaggedStruct("selectTab", {
+    tabId: Schema.optionalKey(Schema.String),
+    index: Schema.optionalKey(Schema.Finite),
+    background: Schema.optionalKey(Schema.Boolean),
+  }),
+  Schema.TaggedStruct("status", {
+    tabId: Schema.optionalKey(Schema.String),
+  }),
+  Schema.TaggedStruct("navigate", {
+    tabId: Schema.optionalKey(Schema.String),
+    url: Schema.String,
+  }),
+  Schema.TaggedStruct("history", {
+    tabId: Schema.optionalKey(Schema.String),
+    action: Schema.Literals(["back", "forward", "reload"]),
+    ignoreCache: Schema.optionalKey(Schema.Boolean),
+  }),
+  Schema.TaggedStruct("click", {
+    tabId: Schema.optionalKey(Schema.String),
+    x: Schema.Finite,
+    y: Schema.Finite,
+    doubleClick: Schema.optionalKey(Schema.Boolean),
+  }),
+  Schema.TaggedStruct("scroll", {
+    tabId: Schema.optionalKey(Schema.String),
+    deltaX: Schema.optionalKey(Schema.Finite),
+    deltaY: Schema.optionalKey(Schema.Finite),
+  }),
+  Schema.TaggedStruct("type", {
+    tabId: Schema.optionalKey(Schema.String),
+    x: Schema.Finite,
+    y: Schema.Finite,
+    text: Schema.String,
+    clear: Schema.optionalKey(Schema.Boolean),
+    submit: Schema.optionalKey(Schema.Boolean),
+  }),
+  Schema.TaggedStruct("press", {
+    tabId: Schema.optionalKey(Schema.String),
+    key: Schema.String,
+    modifiers: Schema.optionalKey(
+      Schema.Array(Schema.Literals(["Alt", "Control", "Meta", "Shift"])),
+    ),
+  }),
+  Schema.TaggedStruct("screenshot", {
+    tabId: Schema.optionalKey(Schema.String),
+  }),
+  Schema.TaggedStruct("resize", {
+    tabId: Schema.optionalKey(Schema.String),
+    width: Schema.NullOr(Schema.Finite),
+    height: Schema.NullOr(Schema.Finite),
+    mobile: Schema.optionalKey(Schema.Boolean),
+  }),
+  Schema.TaggedStruct("console", {
+    tabId: Schema.optionalKey(Schema.String),
+    level: Schema.optionalKey(Schema.Literals(["all", "error", "warn", "info", "log"])),
+    limit: Schema.optionalKey(Schema.Finite),
+  }),
+  Schema.TaggedStruct("network", {
+    tabId: Schema.optionalKey(Schema.String),
+    filter: Schema.optionalKey(Schema.String),
+    failedOnly: Schema.optionalKey(Schema.Boolean),
+    limit: Schema.optionalKey(Schema.Finite),
+  }),
+]);
+export type PreviewRemoteCommandAction = typeof PreviewRemoteCommandActionSchema.Type;
+
+export const PreviewRemoteCommandInputSchema = Schema.Struct({
+  threadId: ThreadId,
+  command: PreviewRemoteCommandActionSchema,
+});
+export type PreviewRemoteCommandInput = typeof PreviewRemoteCommandInputSchema.Type;

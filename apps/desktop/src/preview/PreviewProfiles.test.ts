@@ -10,6 +10,7 @@ import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as PreviewProfiles from "./PreviewProfiles.ts";
 import * as PreviewSession from "./PreviewSession.ts";
 import {
+  isEphemeralPreviewPartition,
   LEGACY_PREVIEW_PARTITION,
   previewProfilePartition,
   previewSharedPartition,
@@ -186,5 +187,36 @@ describe("PreviewProfiles", () => {
         ]);
       }),
     ),
+  );
+
+  it.effect(
+    "mints unique in-memory ephemeral partitions without writing to preview-profiles.json",
+    () =>
+      withTempDir((baseDir) =>
+        Effect.gen(function* () {
+          const session = makePreviewSession();
+          const projectScope = previewProfilePartition(environmentId, projectA);
+
+          yield* Effect.gen(function* () {
+            const profiles = yield* PreviewProfiles.PreviewProfiles;
+            const first = yield* profiles.profileFor({
+              environmentId,
+              projectId: projectA,
+              ephemeral: true,
+            });
+            const second = yield* profiles.profileFor({
+              environmentId,
+              projectId: projectA,
+              ephemeral: true,
+            });
+            assert.isTrue(isEphemeralPreviewPartition(first.partition));
+            assert.isTrue(isEphemeralPreviewPartition(second.partition));
+            assert.notEqual(first.partition, second.partition);
+            assert.equal(first.scope, projectScope);
+            assert.equal(second.scope, projectScope);
+            assert.deepEqual(yield* profiles.list, []);
+          }).pipe(Effect.provide(makeLayer(baseDir, session.layer)));
+        }),
+      ),
   );
 });

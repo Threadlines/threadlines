@@ -140,6 +140,11 @@ export interface WsRpcClient {
       input?: RpcInput<typeof WS_METHODS.previewLocalServers>,
     ) => ReturnType<RpcUnaryNoArgMethod<typeof WS_METHODS.previewLocalServers>>;
   };
+  /** Live remote browser preview over the authenticated environment WebSocket. */
+  readonly previewRemote: {
+    readonly status: RpcUnaryMethod<typeof WS_METHODS.previewRemoteStatus>;
+    readonly command: RpcUnaryMethod<typeof WS_METHODS.previewRemoteCommand>;
+  };
   readonly projects: {
     readonly searchEntries: RpcUnaryMethod<typeof WS_METHODS.projectsSearchEntries>;
     readonly writeFile: RpcUnaryMethod<typeof WS_METHODS.projectsWriteFile>;
@@ -833,6 +838,12 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
             input?.threadId === undefined ? {} : { threadId: input.threadId },
           ),
         ),
+    },
+    previewRemote: {
+      status: (input) =>
+        transport.request((client) => client[WS_METHODS.previewRemoteStatus](input)),
+      command: (input) =>
+        transport.request((client) => client[WS_METHODS.previewRemoteCommand](input)),
     },
     projects: {
       searchEntries: (input) =>

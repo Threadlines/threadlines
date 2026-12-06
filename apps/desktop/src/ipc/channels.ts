@@ -44,6 +44,14 @@ export const PREVIEW_CERTIFICATE_TRUSTED_CHANNEL = "desktop:preview-certificate-
 export const PREVIEW_AUTH_PROMPT_CHANNEL = "desktop:preview-auth-prompt";
 export const PREVIEW_AUTH_PROMPT_DISMISS_CHANNEL = "desktop:preview-auth-prompt-dismiss";
 export const PREVIEW_AUTH_PROMPT_RESOLVE_CHANNEL = "desktop:preview-auth-prompt-resolve";
+export const PREVIEW_PERMISSION_PROMPT_CHANNEL = "desktop:preview-permission-prompt";
+export const PREVIEW_PERMISSION_PROMPT_DISMISS_CHANNEL =
+  "desktop:preview-permission-prompt-dismiss";
+export const PREVIEW_PERMISSION_PROMPT_RESOLVE_CHANNEL =
+  "desktop:preview-permission-prompt-resolve";
+export const PREVIEW_IMPORT_COOKIES_CHANNEL = "desktop:preview-import-cookies";
+export const PREVIEW_START_FLOW_RECORDING_CHANNEL = "desktop:preview-start-flow-recording";
+export const PREVIEW_STOP_FLOW_RECORDING_CHANNEL = "desktop:preview-stop-flow-recording";
 export const PREVIEW_USER_CONTROL_CHANNEL = "desktop:preview-user-control";
 export const PREVIEW_BROWSER_COMMAND_CHANNEL = "desktop:preview-browser-command";
 export const PREVIEW_CLEAR_BROWSING_DATA_CHANNEL = "desktop:preview-clear-browsing-data";

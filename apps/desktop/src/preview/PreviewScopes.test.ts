@@ -2,7 +2,11 @@ import type * as Electron from "electron";
 import { describe, expect, it } from "vite-plus/test";
 
 import { makePreviewScopeRegistry } from "./PreviewScopes.ts";
-import { previewProfilePartition, previewSharedPartition } from "./previewPartitions.ts";
+import {
+  previewEphemeralPartition,
+  previewProfilePartition,
+  previewSharedPartition,
+} from "./previewPartitions.ts";
 
 const page = (type: "webview" | "window" = "webview") =>
   ({ getType: () => type }) as unknown as Electron.WebContents;
@@ -38,5 +42,23 @@ describe("makePreviewScopeRegistry", () => {
     const popup = page("window");
     registry.adopt(popup, first);
     expect(registry.scopeOf(popup)).toBe(projectA);
+  });
+
+  it("requires ephemeral partitions to be explicitly issued for a project scope", () => {
+    const registry = makePreviewScopeRegistry();
+    const ephemeral = previewEphemeralPartition("a".repeat(32));
+    const projectA = previewProfilePartition("environment-1", "project-a");
+    const projectB = previewProfilePartition("environment-1", "project-b");
+
+    // Unissued ephemeral partitions are refused.
+    expect(registry.expectGuest(ephemeral, projectA)).toBeNull();
+    expect(registry.expectGuest(ephemeral, undefined)).toBeNull();
+
+    registry.issue(ephemeral, projectA);
+    expect(registry.expectGuest(ephemeral, projectB)).toBeNull();
+    expect(registry.expectGuest(ephemeral, projectA)).toBe(projectA);
+    const guest = page();
+    registry.claim(guest);
+    expect(registry.scopeOf(guest)).toBe(projectA);
   });
 });

@@ -232,6 +232,9 @@ import type {
   PreviewAutomationClaim,
   PreviewAutomationClientHost,
   PreviewAutomationResponse,
+  PreviewRemoteCommandInput,
+  PreviewRemoteStatusInput,
+  PreviewRemoteStatusResult,
 } from "./previewAutomation.ts";
 import type {
   DeviceActionInput,
@@ -736,6 +739,8 @@ export const DesktopPreviewSetDialogResponseInputSchema = Schema.Struct({
   webContentsId: Schema.Number,
   accept: Schema.Boolean,
   promptText: Schema.optionalKey(Schema.String),
+  /** True clears any currently armed dialog response without arming a new one. */
+  clear: Schema.optionalKey(Schema.Boolean),
 });
 export type DesktopPreviewSetDialogResponseInput =
   typeof DesktopPreviewSetDialogResponseInputSchema.Type;
@@ -914,6 +919,59 @@ export const DesktopPreviewAuthPromptResolutionInputSchema = Schema.Struct({
 export type DesktopPreviewAuthPromptResolutionInput =
   typeof DesktopPreviewAuthPromptResolutionInputSchema.Type;
 
+export const DesktopPreviewPromptablePermissionSchema = Schema.Literals([
+  "media",
+  "geolocation",
+  "fullscreen",
+]);
+export type DesktopPreviewPromptablePermission =
+  typeof DesktopPreviewPromptablePermissionSchema.Type;
+
+/** A loopback-only permission request (camera/mic, location, fullscreen) awaiting user approval. */
+export const DesktopPreviewPermissionPromptRequestSchema = Schema.Struct({
+  requestId: Schema.String,
+  webContentsId: Schema.Number,
+  origin: Schema.String,
+  permission: DesktopPreviewPromptablePermissionSchema,
+  mediaTypes: Schema.optionalKey(Schema.Array(Schema.Literals(["audio", "video"]))),
+});
+export type DesktopPreviewPermissionPromptRequest =
+  typeof DesktopPreviewPermissionPromptRequestSchema.Type;
+
+export const DesktopPreviewPermissionPromptDismissSchema = Schema.Struct({
+  requestId: Schema.String,
+});
+export type DesktopPreviewPermissionPromptDismiss =
+  typeof DesktopPreviewPermissionPromptDismissSchema.Type;
+
+export const DesktopPreviewPermissionDecisionSchema = Schema.Literals([
+  "allow-once",
+  "allow-site",
+  "deny",
+]);
+export type DesktopPreviewPermissionDecision = typeof DesktopPreviewPermissionDecisionSchema.Type;
+
+export const DesktopPreviewPermissionPromptResolutionInputSchema = Schema.Struct({
+  requestId: Schema.String,
+  decision: DesktopPreviewPermissionDecisionSchema,
+});
+export type DesktopPreviewPermissionPromptResolutionInput =
+  typeof DesktopPreviewPermissionPromptResolutionInputSchema.Type;
+
+export const DesktopPreviewImportCookiesInputSchema = Schema.Struct({
+  partition: Schema.String,
+});
+export type DesktopPreviewImportCookiesInput = typeof DesktopPreviewImportCookiesInputSchema.Type;
+
+export const DesktopPreviewImportCookiesResultSchema = Schema.Struct({
+  cancelled: Schema.Boolean,
+  imported: Schema.Number,
+  skipped: Schema.Number,
+  failed: Schema.Number,
+  hosts: Schema.Array(Schema.String),
+});
+export type DesktopPreviewImportCookiesResult = typeof DesktopPreviewImportCookiesResultSchema.Type;
+
 /**
  * The in-app browser profile a project's tabs run in: the one its
  * environment's projects share, or the project's own (cookies, storage and
@@ -924,6 +982,8 @@ export const DesktopPreviewProfileInputSchema = Schema.Struct({
   projectId: ProjectId,
   /** Sign-ins are shared: the environment's shared profile rather than the project's own. */
   shared: Schema.optionalKey(Schema.Boolean),
+  /** Private in-memory session for one tab; never saved to disk or profile history. */
+  ephemeral: Schema.optionalKey(Schema.Boolean),
   /**
    * The environment runs on another computer whose server carries loopback
    * tunnels: the profile's `localhost` traffic goes there, so the agent's
@@ -1006,6 +1066,38 @@ export const DesktopPreviewNetworkFailureSchema = Schema.Struct({
   at: Schema.String,
 });
 export type DesktopPreviewNetworkFailure = typeof DesktopPreviewNetworkFailureSchema.Type;
+
+export const DesktopPreviewFlowEventKindSchema = Schema.Literals([
+  "click",
+  "input",
+  "submit",
+  "navigate",
+]);
+export type DesktopPreviewFlowEventKind = typeof DesktopPreviewFlowEventKindSchema.Type;
+
+export const DesktopPreviewFlowEventSchema = Schema.Struct({
+  atMs: Schema.Number,
+  kind: DesktopPreviewFlowEventKindSchema,
+  url: Schema.String,
+  selector: Schema.optionalKey(Schema.String),
+  role: Schema.optionalKey(Schema.String),
+  label: Schema.optionalKey(Schema.String),
+  text: Schema.optionalKey(Schema.String),
+  /** Redacted summary for inputs ("<N chars>", "[redacted]", "checked"); never raw secret input. */
+  valueSummary: Schema.optionalKey(Schema.String),
+});
+export type DesktopPreviewFlowEvent = typeof DesktopPreviewFlowEventSchema.Type;
+
+export const DesktopPreviewFlowRecordingResultSchema = Schema.Struct({
+  startedAt: Schema.String,
+  durationMs: Schema.Number,
+  initialUrl: Schema.String,
+  events: Schema.Array(DesktopPreviewFlowEventSchema),
+  consoleErrors: Schema.Array(DesktopPreviewConsoleEntrySchema),
+  networkFailures: Schema.Array(DesktopPreviewNetworkFailureSchema),
+  truncated: Schema.Boolean,
+});
+export type DesktopPreviewFlowRecordingResult = typeof DesktopPreviewFlowRecordingResultSchema.Type;
 
 /**
  * An element the agent can address, taken from the accessibility tree.
@@ -1882,6 +1974,28 @@ export interface DesktopBridge {
   ) => () => void;
   /** Answers or cancels a pending HTTP auth prompt. */
   resolvePreviewAuthPrompt?: (input: DesktopPreviewAuthPromptResolutionInput) => Promise<void>;
+  /** Fires when a loopback page requests a gated hardware or fullscreen permission. */
+  onPreviewPermissionPrompt?: (
+    listener: (request: DesktopPreviewPermissionPromptRequest) => void,
+  ) => () => void;
+  /** Fires when a pending permission prompt is cancelled because the page navigated or closed. */
+  onPreviewPermissionPromptDismiss?: (
+    listener: (event: DesktopPreviewPermissionPromptDismiss) => void,
+  ) => () => void;
+  /** Answers a pending loopback permission prompt. */
+  resolvePreviewPermissionPrompt?: (
+    input: DesktopPreviewPermissionPromptResolutionInput,
+  ) => Promise<void>;
+  /** Imports cookies from a user-selected JSON or Netscape cookies.txt export into a preview partition. */
+  previewImportCookies?: (
+    input: DesktopPreviewImportCookiesInput,
+  ) => Promise<DesktopPreviewImportCookiesResult>;
+  /** Starts passive isolated-world flow event recording on a preview tab. */
+  previewStartFlowRecording?: (input: DesktopPreviewTarget) => Promise<void>;
+  /** Stops flow recording on a preview tab and returns captured steps and errors. */
+  previewStopFlowRecording?: (
+    input: DesktopPreviewTarget,
+  ) => Promise<DesktopPreviewFlowRecordingResult>;
   /** Fires for genuine keyboard, pointer, or wheel input inside a guest page. */
   onPreviewUserControl?: (listener: (event: DesktopPreviewUserControl) => void) => () => void;
   /** Fires for browser gestures the renderer cannot see itself: the mouse's
@@ -2250,6 +2364,11 @@ export interface EnvironmentApi {
     localServers: (input?: {
       readonly threadId?: ThreadId;
     }) => Promise<readonly PreviewLocalServer[]>;
+  };
+  /** Live remote browser preview over the authenticated environment WebSocket. */
+  previewRemote?: {
+    status: (input: PreviewRemoteStatusInput) => Promise<PreviewRemoteStatusResult>;
+    command: (input: PreviewRemoteCommandInput) => Promise<unknown>;
   };
   terminal: {
     open: (input: typeof TerminalOpenInput.Encoded) => Promise<TerminalSessionSnapshot>;

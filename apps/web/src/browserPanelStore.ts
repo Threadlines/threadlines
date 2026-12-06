@@ -35,6 +35,10 @@ export interface BrowserTab {
   zoomFactor: number;
   /** The tab whose page opened this one, for a tab a page opened. */
   openerTabId?: string;
+  /** Private in-memory session tab: never persisted to localStorage or history. */
+  ephemeral?: boolean;
+  /** Shared in-memory session key for a private tab and child tabs it opens. */
+  ephemeralSessionId?: string;
 }
 
 export interface ThreadBrowserState {
@@ -317,9 +321,22 @@ export const PREVIEW_WEBVIEW_WAIT_MS = 5_000;
  * is closed, and when it opens the panel has to already know where the pointer
  * went and which tab is the agent's.
  */
+export interface ThreadBrowserPerAgentState {
+  readonly tabId: string | null;
+  readonly label?: string | undefined;
+  readonly activity: {
+    readonly phase: "running" | "done";
+    readonly verb: string;
+    readonly detail: string | null;
+    readonly sequence: number;
+  } | null;
+}
+
 export interface ThreadBrowserAgentState {
-  /** The tab the agent pinned itself to; null until it acts. */
+  /** The tab the most recent agent pinned itself to; null until it acts. */
   tabId: string | null;
+  /** Per-agent pin, label, and activity for multi-agent rooms. */
+  agentsById?: Readonly<Record<string, ThreadBrowserPerAgentState>>;
   /**
    * Where an agent last touched each tab's page; `sequence` says which action
    * it was. Kept by tab because a point is a place on one page: the agent
@@ -351,6 +368,7 @@ export interface ThreadBrowserAgentPoint {
 
 export const EMPTY_AGENT_STATE: ThreadBrowserAgentState = Object.freeze({
   tabId: null,
+  agentsById: Object.freeze({}),
   pointByTabId: Object.freeze({}),
   activity: null,
 });
@@ -431,7 +449,11 @@ interface BrowserPanelStoreState {
   setBrowserOpen: (threadRef: ScopedThreadRef, open: boolean) => void;
   openBrowserForAgent: (threadRef: ScopedThreadRef, agentId: string) => void;
   toggleBrowserOpen: (threadRef: ScopedThreadRef) => void;
-  openTab: (threadRef: ScopedThreadRef, activate?: boolean) => string;
+  openTab: (
+    threadRef: ScopedThreadRef,
+    activate?: boolean,
+    options?: { readonly ephemeral?: boolean | undefined },
+  ) => string;
   /**
    * A new tab that already knows where it is going.
    *
@@ -481,7 +503,11 @@ interface BrowserPanelStoreState {
   setTabZoom: (threadRef: ScopedThreadRef, tabId: string, zoomFactor: number) => void;
   toggleDeviceToolbar: () => void;
   setAppearance: (appearance: BrowserAppearance) => void;
-  setAgentTab: (threadRef: ScopedThreadRef, tabId: string | null) => void;
+  setAgentTab: (
+    threadRef: ScopedThreadRef,
+    tabId: string | null,
+    agent?: { readonly agentId: string; readonly label?: string | undefined },
+  ) => void;
   setAgentPoint: (
     threadRef: ScopedThreadRef,
     tabId: string,
@@ -496,6 +522,7 @@ interface BrowserPanelStoreState {
   setAgentActivity: (
     threadRef: ScopedThreadRef,
     activity: ThreadBrowserAgentState["activity"],
+    agent?: { readonly agentId: string; readonly label?: string | undefined },
   ) => void;
   /**
    * Adds a question to the thread's queue. A page that keeps trying the same
@@ -692,8 +719,12 @@ export const useBrowserPanelStore = create<BrowserPanelStoreState>()(
             ),
           };
         }),
-      openTab: (threadRef, activate = true) => {
-        const tab = makeBrowserTab();
+      openTab: (threadRef, activate = true, options) => {
+        const base = makeBrowserTab();
+        const tab: BrowserTab = {
+          ...base,
+          ...(options?.ephemeral === true ? { ephemeral: true, ephemeralSessionId: base.id } : {}),
+        };
         set((state) =>
           updateThread(state, threadRef, (current) => {
             return {
@@ -720,13 +751,30 @@ export const useBrowserPanelStore = create<BrowserPanelStoreState>()(
         return tab.id;
       },
       openTabFromPage: (threadRef, { openerTabId, url, activate }) => {
-        const tab: BrowserTab = {
-          ...makeBrowserTab(),
-          url,
-          ...(openerTabId === null ? {} : { openerTabId }),
-        };
+        let createdTabId = "";
         set((state) => {
           const key = scopedThreadKey(threadRef);
+          const existingThread = state.browserStateByThreadKey[key] ?? DEFAULT_THREAD_STATE;
+          const opener =
+            openerTabId === null
+              ? undefined
+              : existingThread.tabs.find((entry) => entry.id === openerTabId);
+          const ephemeral = opener?.ephemeral === true;
+          const ephemeralSessionId = ephemeral
+            ? (opener?.ephemeralSessionId ?? opener?.id)
+            : undefined;
+          const tab: BrowserTab = {
+            ...makeBrowserTab(),
+            url,
+            ...(openerTabId === null ? {} : { openerTabId }),
+            ...(ephemeral
+              ? {
+                  ephemeral: true,
+                  ...(ephemeralSessionId === undefined ? {} : { ephemeralSessionId }),
+                }
+              : {}),
+          };
+          createdTabId = tab.id;
           const owner =
             openerTabId === null
               ? undefined
@@ -750,10 +798,12 @@ export const useBrowserPanelStore = create<BrowserPanelStoreState>()(
               : updateOwnership(state, threadRef, (current) =>
                   assignAgentOwner(current, tab.id, owner),
                 )),
-            visitedUrls: rememberVisit(state.visitedUrls, url, Date.now()),
+            visitedUrls: ephemeral
+              ? state.visitedUrls
+              : rememberVisit(state.visitedUrls, url, Date.now()),
           };
         });
-        return tab.id;
+        return createdTabId;
       },
       closeTab: (threadRef, tabId) =>
         set((state) => ({
@@ -871,12 +921,20 @@ export const useBrowserPanelStore = create<BrowserPanelStoreState>()(
         ),
       visitedUrls: [],
       setTabUrl: (threadRef, tabId, url) =>
-        set((state) => ({
-          ...updateThread(state, threadRef, (current) => updateTab(current, tabId, { url })),
-          // Recorded here rather than on submit, so a redirect lands the address
-          // you end up at instead of the one you typed on the way.
-          visitedUrls: rememberVisit(state.visitedUrls, url, Date.now()),
-        })),
+        set((state) => {
+          const key = scopedThreadKey(threadRef);
+          const targetTab = (state.browserStateByThreadKey[key] ?? DEFAULT_THREAD_STATE).tabs.find(
+            (entry) => entry.id === tabId,
+          );
+          return {
+            ...updateThread(state, threadRef, (current) => updateTab(current, tabId, { url })),
+            // Never leak private (ephemeral) tab URLs into persistent autocomplete history.
+            visitedUrls:
+              targetTab?.ephemeral === true
+                ? state.visitedUrls
+                : rememberVisit(state.visitedUrls, url, Date.now()),
+          };
+        }),
       setTabTitle: (threadRef, tabId, title) =>
         set((state) =>
           updateThread(state, threadRef, (current) => updateTab(current, tabId, { title })),
@@ -897,8 +955,27 @@ export const useBrowserPanelStore = create<BrowserPanelStoreState>()(
         ),
       toggleDeviceToolbar: () => set((state) => ({ deviceToolbarOpen: !state.deviceToolbarOpen })),
       setAppearance: (appearance) => set(() => ({ appearance })),
-      setAgentTab: (threadRef, tabId) =>
-        set((state) => updateAgentState(state, threadRef, (current) => ({ ...current, tabId }))),
+      setAgentTab: (threadRef, tabId, agent) =>
+        set((state) =>
+          updateAgentState(state, threadRef, (current) => {
+            if (agent === undefined) {
+              return { ...current, tabId };
+            }
+            const existing = current.agentsById?.[agent.agentId];
+            return {
+              ...current,
+              tabId,
+              agentsById: {
+                ...current.agentsById,
+                [agent.agentId]: {
+                  tabId,
+                  label: agent.label ?? existing?.label,
+                  activity: existing?.activity ?? null,
+                },
+              },
+            };
+          }),
+        ),
       setAgentPoint: (threadRef, tabId, point) => {
         const next = { ...point, sequence: ++lastAgentPointSequence };
         set((state) =>
@@ -924,8 +1001,27 @@ export const useBrowserPanelStore = create<BrowserPanelStoreState>()(
           }),
         );
       },
-      setAgentActivity: (threadRef, activity) =>
-        set((state) => updateAgentState(state, threadRef, (current) => ({ ...current, activity }))),
+      setAgentActivity: (threadRef, activity, agent) =>
+        set((state) =>
+          updateAgentState(state, threadRef, (current) => {
+            if (agent === undefined) {
+              return { ...current, activity };
+            }
+            const existing = current.agentsById?.[agent.agentId];
+            return {
+              ...current,
+              activity,
+              agentsById: {
+                ...current.agentsById,
+                [agent.agentId]: {
+                  tabId: existing?.tabId ?? current.tabId,
+                  label: agent.label ?? existing?.label,
+                  activity,
+                },
+              },
+            };
+          }),
+        ),
       enqueueBrowserApproval: (threadRef, approval) =>
         set((state) => {
           const key = scopedThreadKey(threadRef);
@@ -973,7 +1069,23 @@ export const useBrowserPanelStore = create<BrowserPanelStoreState>()(
         resolveStorage(typeof window !== "undefined" ? window.localStorage : undefined),
       ),
       partialize: (state) => ({
-        browserStateByThreadKey: state.browserStateByThreadKey,
+        // Strip private (ephemeral) tabs before persisting so private URLs,
+        // titles, and favicons never touch localStorage.
+        browserStateByThreadKey: Object.fromEntries(
+          Object.entries(state.browserStateByThreadKey).map(([threadKey, threadState]) => {
+            const persistentTabs = threadState.tabs.filter((tab) => tab.ephemeral !== true);
+            if (persistentTabs.length === threadState.tabs.length) {
+              return [threadKey, threadState];
+            }
+            if (persistentTabs.length === 0) {
+              return [threadKey, { ...initialThreadState(), open: threadState.open }];
+            }
+            const activeTabId = persistentTabs.some((tab) => tab.id === threadState.activeTabId)
+              ? threadState.activeTabId
+              : persistentTabs[0]!.id;
+            return [threadKey, { ...threadState, tabs: persistentTabs, activeTabId }];
+          }),
+        ),
         splitChatFraction: state.splitChatFraction,
         deviceToolbarOpen: state.deviceToolbarOpen,
         appearance: state.appearance,

@@ -58,6 +58,11 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    */
   browserExtendedAutomation: Schema.optionalKey(Schema.Boolean),
   /**
+   * The server exposes `previewRemoteStatus` and `previewRemoteCommand` so web
+   * and phone clients can view and control a thread's desktop browser live.
+   */
+  browserRemotePreview: Schema.optionalKey(Schema.Boolean),
+  /**
    * The server carries a client's browser traffic for `localhost` to its own
    * loopback (`previewTunnel.ts`), lists the web servers on its machine, and
    * sends a thread's browser to the computer the user is using. Older servers

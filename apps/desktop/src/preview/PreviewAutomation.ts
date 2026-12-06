@@ -21,6 +21,8 @@ import type {
   DesktopPreviewClickInput,
   DesktopPreviewDragInput,
   DesktopPreviewDragResult,
+  DesktopPreviewFlowEvent,
+  DesktopPreviewFlowRecordingResult,
   DesktopPreviewFrameworkHint,
   DesktopPreviewHistoryInfo,
   DesktopPreviewHistoryNavigateInput,
@@ -149,6 +151,15 @@ import {
   isTextReceiver,
   type TextReceiver,
 } from "./textReceiverScript.ts";
+import {
+  buildFlowRecorderScript,
+  FLOW_RECORDER_BINDING,
+  FLOW_RECORDER_TEARDOWN_SCRIPT,
+  FLOW_RECORDER_WORLD_NAME,
+  MAX_FLOW_EVENTS,
+  parseFlowRecorderPayload,
+  toFlowEvent,
+} from "./flowRecorderScript.ts";
 import {
   buildPickOverlayScript,
   MAX_ANNOTATION_NOTE_CHARS,
@@ -589,6 +600,12 @@ export class PreviewAutomation extends Context.Service<
     readonly waitFor: (
       input: DesktopPreviewWaitForInput,
     ) => Effect.Effect<void, PreviewAutomationError>;
+    readonly startFlowRecording: (
+      webContentsId: number,
+    ) => Effect.Effect<void, PreviewAutomationError>;
+    readonly stopFlowRecording: (
+      webContentsId: number,
+    ) => Effect.Effect<DesktopPreviewFlowRecordingResult, PreviewAutomationError>;
   }
 >()("@threadlines/desktop/preview/PreviewAutomation") {}
 
@@ -991,7 +1008,7 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
   const resolve = (webContentsId: number) =>
     Effect.suspend(() => {
       const contents = webContents.fromId(webContentsId);
-      return contents === undefined || contents.isDestroyed()
+      return contents === undefined || contents.isDestroyed() || contents.getType() !== "webview"
         ? Effect.fail(new PreviewTargetMissingError({ webContentsId }))
         : Effect.succeed(contents);
     });
@@ -2336,11 +2353,20 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
           if (isHostInjectedConsoleEntry(entry)) {
             return;
           }
-          tab.console.push({
+          const bounded = {
             ...entry,
             text: boundConsoleText(entry.text),
-          });
+          };
+          tab.console.push(bounded);
           if (tab.console.length > MAX_CONSOLE_ENTRIES) tab.console.shift();
+          const flowState = flowRecordings.get(webContentsId);
+          if (
+            flowState !== undefined &&
+            (bounded.level === "error" || bounded.level === "warning") &&
+            flowState.consoleErrors.length < 50
+          ) {
+            flowState.consoleErrors.push(bounded);
+          }
         };
 
         const consumeExpectedAgentInput = (kind: "mouseDown" | "mouseWheel") => {
@@ -2442,6 +2468,10 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
               // An iframe target's id is its frame's id, as DOM.describeNode names it.
               tab.frameSessions.set(info.targetId, childSession);
               installDialogInterceptorOnChild(contents, dialogStateOf(webContentsId), childSession);
+              const flowState = flowRecordings.get(webContentsId);
+              if (flowState !== undefined) {
+                installFlowRecorderOnChild(contents, flowState, childSession);
+              }
             }
             return;
           }
@@ -2459,11 +2489,38 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
                 }
               }
               tab.sessionOwners.delete(detachedSession);
+              const flowState = flowRecordings.get(webContentsId);
+              if (flowState !== undefined) {
+                flowState.childNewDocumentScriptIds.delete(detachedSession);
+              }
               const dialogState = dialogStates.get(webContentsId);
               if (dialogState !== undefined) {
                 dialogState.childNewDocumentScriptIds.delete(detachedSession);
                 if (dialogState.lastTargetSessionId === detachedSession) {
                   dialogState.lastTargetSessionId = undefined;
+                }
+              }
+            }
+            return;
+          }
+          if (method === "Runtime.bindingCalled" && params.name === FLOW_RECORDER_BINDING) {
+            const flowState = flowRecordings.get(webContentsId);
+            if (flowState !== undefined) {
+              const parsed = parseFlowRecorderPayload(
+                String(params.payload ?? ""),
+                flowState.token,
+              );
+              if (parsed !== null) {
+                if (flowState.events.length < MAX_FLOW_EVENTS) {
+                  flowState.events.push(
+                    toFlowEvent(
+                      parsed,
+                      Date.now() - flowState.startedAtMs,
+                      sanitizeDiagnosticUrl(contents.getURL()),
+                    ),
+                  );
+                } else {
+                  flowState.truncated = true;
                 }
               }
             }
@@ -2588,13 +2645,18 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
               if (typeof response.mimeType === "string") record.mimeType = response.mimeType;
             }
             if (response?.status !== undefined && response.status >= 400) {
-              tab.networkFailures.push({
+              const failure: DesktopPreviewNetworkFailure = {
                 url: sanitizeDiagnosticUrl(response.url ?? tab.requestUrls.get(key) ?? ""),
                 status: response.status,
                 errorText: null,
                 at: new Date().toISOString(),
-              });
+              };
+              tab.networkFailures.push(failure);
               if (tab.networkFailures.length > MAX_NETWORK_FAILURES) tab.networkFailures.shift();
+              const flowState = flowRecordings.get(webContentsId);
+              if (flowState !== undefined && flowState.networkFailures.length < 50) {
+                flowState.networkFailures.push(failure);
+              }
             }
             return;
           }
@@ -2631,14 +2693,19 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
                 record.durationMs = Math.max(0, Math.round((ts - record.startedTimestamp) * 1000));
               }
             }
-            tab.networkFailures.push({
+            const failure: DesktopPreviewNetworkFailure = {
               url: record?.url ?? tab.requestUrls.get(key) ?? "",
               status: null,
               errorText,
               at: new Date().toISOString(),
-            });
+            };
+            tab.networkFailures.push(failure);
             tab.requestUrls.delete(key);
             if (tab.networkFailures.length > MAX_NETWORK_FAILURES) tab.networkFailures.shift();
+            const flowState = flowRecordings.get(webContentsId);
+            if (flowState !== undefined && flowState.networkFailures.length < 50) {
+              flowState.networkFailures.push(failure);
+            }
             return;
           }
           // Non-network page events apply only to the top session.
@@ -2716,6 +2783,17 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
                   .then(() =>
                     contents.debugger.sendCommand("Runtime.evaluate", { expression: rebindSource }),
                   )
+                  .catch(() => {});
+              }
+              const flowState = flowRecordings.get(webContentsId);
+              if (flowState !== undefined && typeof frame?.id === "string") {
+                const source = buildFlowRecorderScript(flowState.token);
+                void contents.debugger
+                  .sendCommand("Runtime.addBinding", {
+                    name: FLOW_RECORDER_BINDING,
+                    executionContextName: FLOW_RECORDER_WORLD_NAME,
+                  })
+                  .then(() => installFlowRecorderIntoFrameTree(contents, source))
                   .catch(() => {});
               }
               // A new page's frames: refs into the old ones' stop resolving. The
@@ -2892,6 +2970,155 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
 
   let nextDialogSeq = 0;
   const dialogStates = new Map<number, GuestDialogState>();
+
+  interface GuestFlowRecordingState {
+    readonly token: string;
+    readonly startedAtMs: number;
+    readonly startedAtIso: string;
+    readonly initialUrl: string;
+    newDocumentScriptId: string | undefined;
+    readonly childNewDocumentScriptIds: Map<string, string>;
+    readonly events: DesktopPreviewFlowEvent[];
+    readonly consoleErrors: DesktopPreviewConsoleEntry[];
+    readonly networkFailures: DesktopPreviewNetworkFailure[];
+    truncated: boolean;
+    readonly cleanupListeners: () => void;
+  }
+
+  const flowRecordings = new Map<number, GuestFlowRecordingState>();
+
+  interface CdpFrameTreeNode {
+    frame?: { id?: string };
+    childFrames?: ReadonlyArray<CdpFrameTreeNode>;
+  }
+
+  const collectFrameIds = (node: CdpFrameTreeNode | undefined, out: string[] = []): string[] => {
+    if (node === undefined) return out;
+    if (typeof node.frame?.id === "string") out.push(node.frame.id);
+    if (Array.isArray(node.childFrames)) {
+      for (const child of node.childFrames) {
+        collectFrameIds(child, out);
+      }
+    }
+    return out;
+  };
+
+  const evalFlowScriptInFrames = async (
+    contents: WebContents,
+    script: string,
+    sessionId?: string,
+  ): Promise<void> => {
+    if (contents.isDestroyed() || !contents.debugger.isAttached()) return;
+    const tree = (await contents.debugger
+      .sendCommand("Page.getFrameTree", {}, sessionId)
+      .catch(() => ({}))) as { frameTree?: CdpFrameTreeNode };
+    const frameIds = collectFrameIds(tree.frameTree);
+    for (const frameId of frameIds) {
+      const world = (await contents.debugger
+        .sendCommand(
+          "Page.createIsolatedWorld",
+          {
+            frameId,
+            worldName: FLOW_RECORDER_WORLD_NAME,
+            grantUniveralAccess: false,
+          },
+          sessionId,
+        )
+        .catch(() => ({}))) as { executionContextId?: unknown };
+      if (typeof world.executionContextId === "number") {
+        await contents.debugger
+          .sendCommand(
+            "Runtime.evaluate",
+            {
+              expression: script,
+              contextId: world.executionContextId,
+            },
+            sessionId,
+          )
+          .catch(() => {});
+      }
+    }
+  };
+
+  const installFlowRecorderIntoFrameTree = (
+    contents: WebContents,
+    source: string,
+    sessionId?: string,
+  ): Promise<void> => evalFlowScriptInFrames(contents, source, sessionId);
+
+  const installFlowRecorderOnChild = (
+    contents: WebContents,
+    state: GuestFlowRecordingState,
+    childSession: string,
+  ): void => {
+    const source = buildFlowRecorderScript(state.token);
+    void contents.debugger
+      .sendCommand(
+        "Runtime.addBinding",
+        { name: FLOW_RECORDER_BINDING, executionContextName: FLOW_RECORDER_WORLD_NAME },
+        childSession,
+      )
+      .catch(() => {});
+    void contents.debugger
+      .sendCommand(
+        "Page.addScriptToEvaluateOnNewDocument",
+        { source, worldName: FLOW_RECORDER_WORLD_NAME },
+        childSession,
+      )
+      .then((res) => {
+        const identifier = (res as { identifier?: unknown } | undefined)?.identifier;
+        if (typeof identifier === "string") {
+          state.childNewDocumentScriptIds.set(childSession, identifier);
+        }
+      })
+      .catch(() => {});
+    void installFlowRecorderIntoFrameTree(contents, source, childSession);
+  };
+
+  const teardownFlowRecording = (
+    webContentsId: number,
+    contents: WebContents | undefined,
+  ): void => {
+    const state = flowRecordings.get(webContentsId);
+    if (state === undefined) return;
+    flowRecordings.delete(webContentsId);
+    state.cleanupListeners();
+    if (contents !== undefined && !contents.isDestroyed() && contents.debugger.isAttached()) {
+      if (state.newDocumentScriptId !== undefined) {
+        void contents.debugger
+          .sendCommand("Page.removeScriptToEvaluateOnNewDocument", {
+            identifier: state.newDocumentScriptId,
+          })
+          .catch(() => {});
+      }
+      void evalFlowScriptInFrames(contents, FLOW_RECORDER_TEARDOWN_SCRIPT);
+      void contents.debugger
+        .sendCommand("Runtime.removeBinding", { name: FLOW_RECORDER_BINDING })
+        .catch(() => {});
+      const tab = attached.get(webContentsId);
+      const childSessions = new Set<string>([
+        ...state.childNewDocumentScriptIds.keys(),
+        ...(tab?.frameSessions.values() ?? []),
+      ]);
+      for (const childSession of childSessions) {
+        const childScriptId = state.childNewDocumentScriptIds.get(childSession);
+        if (childScriptId !== undefined) {
+          void contents.debugger
+            .sendCommand(
+              "Page.removeScriptToEvaluateOnNewDocument",
+              { identifier: childScriptId },
+              childSession,
+            )
+            .catch(() => {});
+        }
+        void evalFlowScriptInFrames(contents, FLOW_RECORDER_TEARDOWN_SCRIPT, childSession);
+        void contents.debugger
+          .sendCommand("Runtime.removeBinding", { name: FLOW_RECORDER_BINDING }, childSession)
+          .catch(() => {});
+      }
+      state.childNewDocumentScriptIds.clear();
+    }
+  };
   const dialogStateOf = (webContentsId: number): GuestDialogState => {
     let state = dialogStates.get(webContentsId);
     if (state === undefined) {
@@ -3548,6 +3775,7 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
     detach: (webContentsId: number) =>
       Effect.sync(() => {
         const tab = attached.get(webContentsId);
+        teardownFlowRecording(webContentsId, tab?.contents);
         if (tab === undefined) return;
         tab.dispose();
         attached.delete(webContentsId);
@@ -4615,6 +4843,14 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
     ) {
       const contents = yield* resolveAttached(input.webContentsId);
       const state = dialogStateOf(input.webContentsId);
+      if (input.clear === true) {
+        state.armed = null;
+        yield* syncDialogInterceptor(contents, state, {
+          armed: null,
+          updateNewDocument: false,
+        }).pipe(Effect.ignore);
+        return;
+      }
       const wasAgentControlled = state.agentControlled;
       state.agentControlled = true;
       state.armed = {
@@ -5329,6 +5565,114 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
         yield* Effect.sleep("150 millis");
       }
     }),
+    startFlowRecording: Effect.fn("PreviewAutomation.startFlowRecording")(function* (
+      webContentsId: number,
+    ) {
+      const contents = yield* resolveAttached(webContentsId);
+      teardownFlowRecording(webContentsId, contents);
+
+      const token = randomBytes(16).toString("hex");
+      const startedAtMs = Date.now();
+      const startedAtIso = new Date(startedAtMs).toISOString();
+      const initialUrl = sanitizeDiagnosticUrl(contents.getURL());
+
+      const recordNav = (_event: unknown, url: string) => {
+        const current = flowRecordings.get(webContentsId);
+        if (current === undefined) return;
+        if (current.events.length < MAX_FLOW_EVENTS) {
+          current.events.push({
+            atMs: Math.max(0, Date.now() - current.startedAtMs),
+            kind: "navigate",
+            url: sanitizeDiagnosticUrl(url),
+          });
+        } else {
+          current.truncated = true;
+        }
+      };
+      const onDestroyed = () => {
+        const current = flowRecordings.get(webContentsId);
+        if (current !== undefined) {
+          flowRecordings.delete(webContentsId);
+          current.cleanupListeners();
+        }
+      };
+      contents.on("did-navigate", recordNav);
+      contents.on("did-navigate-in-page", recordNav);
+      contents.once("destroyed", onDestroyed);
+
+      const state: GuestFlowRecordingState = {
+        token,
+        startedAtMs,
+        startedAtIso,
+        initialUrl,
+        newDocumentScriptId: undefined,
+        childNewDocumentScriptIds: new Map(),
+        events: [],
+        consoleErrors: [],
+        networkFailures: [],
+        truncated: false,
+        cleanupListeners: () => {
+          if (!contents.isDestroyed()) {
+            contents.off("did-navigate", recordNav);
+            contents.off("did-navigate-in-page", recordNav);
+            contents.off("destroyed", onDestroyed);
+          }
+        },
+      };
+      flowRecordings.set(webContentsId, state);
+
+      const source = buildFlowRecorderScript(token);
+      yield* Effect.gen(function* () {
+        yield* sendCommand(contents, "Runtime.addBinding", {
+          name: FLOW_RECORDER_BINDING,
+          executionContextName: FLOW_RECORDER_WORLD_NAME,
+        });
+        const added = (yield* sendCommand(contents, "Page.addScriptToEvaluateOnNewDocument", {
+          source,
+          worldName: FLOW_RECORDER_WORLD_NAME,
+        })) as { identifier?: unknown };
+        if (typeof added.identifier === "string") {
+          state.newDocumentScriptId = added.identifier;
+        }
+        // Immediately install into the currently loaded main document and all
+        // same-process child iframes, plus any out-of-process iframe sessions.
+        yield* Effect.promise(() => installFlowRecorderIntoFrameTree(contents, source));
+        const tab = attached.get(webContentsId);
+        if (tab !== undefined) {
+          for (const childSession of tab.frameSessions.values()) {
+            installFlowRecorderOnChild(contents, state, childSession);
+          }
+        }
+      }).pipe(
+        Effect.onError(() => Effect.sync(() => teardownFlowRecording(webContentsId, contents))),
+      );
+    }),
+    stopFlowRecording: (webContentsId: number) =>
+      Effect.sync(() => {
+        const state = flowRecordings.get(webContentsId);
+        if (state === undefined) {
+          return {
+            startedAt: new Date().toISOString(),
+            durationMs: 0,
+            initialUrl: "",
+            events: [],
+            consoleErrors: [],
+            networkFailures: [],
+            truncated: false,
+          };
+        }
+        const contents = webContents.fromId(webContentsId);
+        teardownFlowRecording(webContentsId, contents);
+        return {
+          startedAt: state.startedAtIso,
+          durationMs: Math.max(0, Date.now() - state.startedAtMs),
+          initialUrl: state.initialUrl,
+          events: [...state.events],
+          consoleErrors: [...state.consoleErrors],
+          networkFailures: [...state.networkFailures],
+          truncated: state.truncated,
+        };
+      }),
   });
 }).pipe(Effect.withSpan("PreviewAutomation.make"));
 

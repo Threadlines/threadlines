@@ -115,8 +115,11 @@ export const PREVIEW_AUTOMATION_HOST_FEATURES = [
 export function supportedPreviewAutomationFeatures(input: {
   readonly loopbackTunnel?: boolean | undefined;
   readonly browserExtendedAutomation?: boolean | undefined;
+  readonly browserRemotePreview?: boolean | undefined;
   readonly bridge?:
-    | Partial<Pick<DesktopBridge, "previewHistoryInfo" | "previewDiagnostics">>
+    | Partial<
+        Pick<DesktopBridge, "previewHistoryInfo" | "previewDiagnostics" | "previewImportCookies">
+      >
     | undefined;
 }): ReadonlyArray<PreviewAutomationHostFeature> {
   const features: PreviewAutomationHostFeature[] = [...PREVIEW_AUTOMATION_HOST_FEATURES];
@@ -129,6 +132,11 @@ export function supportedPreviewAutomationFeatures(input: {
     input.bridge?.previewDiagnostics !== undefined
   ) {
     features.push("extendedAutomation");
+  }
+  // Advertise remotePreview only when both server and Phase 3 desktop bridge
+  // support per-agent dialog clear/isolation so older desktops never collide.
+  if (input.browserRemotePreview === true && input.bridge?.previewImportCookies !== undefined) {
+    features.push("remotePreview");
   }
   return features;
 }
@@ -449,16 +457,49 @@ export function createPreviewAutomationHandler(
 ) => Promise<PreviewAutomationResponse | null> {
   let sequence = 0;
   const tabTails = new Map<number, Promise<void>>();
-  const lastDialogSeqByGuest = new Map<number, number>();
+  // Keyed by `${agentId}:${guestId}` so two room agents inspecting the same tab
+  // never steal each other's unread dialog notifications.
+  const lastDialogSeqByAgentGuest = new Map<string, number>();
+  // Tracks each agent's armed one-shot dialog answer per guest (along with the
+  // tab's controlEpoch when armed) so another room agent running in between
+  // cannot consume it and a human takeover invalidates any paused approval.
+  const armedDialogByAgentGuest = new Map<
+    string,
+    { accept: boolean; promptText?: string; controlEpoch: number | null }
+  >();
+  const desktopArmedOwnerByGuest = new Map<number, string>();
+  // Exact set of operations that enter desktop's dialog/navigation scope.
+  // Non-dialog-consuming operations like `waitFor` must NOT expire an armed answer.
+  const DIALOG_CONSUMING_OPERATIONS = new Set<PreviewAutomationOperation>([
+    "navigate",
+    "history",
+    "click",
+    "move",
+    "drag",
+    "type",
+    "select",
+    "upload",
+    "press",
+    "scroll",
+    "evaluate",
+  ]);
+  const dialogCursorKey = (agentId: string, guestId: number) => `${agentId}:${guestId}`;
   const takeUnreadDialogs = (
+    agentId: string,
     guestId: number,
     events: ReadonlyArray<DesktopPreviewDialogEvent> | undefined,
   ): ReadonlyArray<PreviewAutomationDialogEvent> | undefined => {
     if (events === undefined || events.length === 0) return undefined;
-    const lastSeq = lastDialogSeqByGuest.get(guestId) ?? 0;
+    const key = dialogCursorKey(agentId, guestId);
+    const lastSeq = lastDialogSeqByAgentGuest.get(key) ?? 0;
     const unread = events.filter((event) => event.seq > lastSeq);
     if (unread.length === 0) return undefined;
-    lastDialogSeqByGuest.set(guestId, unread[unread.length - 1]!.seq);
+    lastDialogSeqByAgentGuest.delete(key);
+    lastDialogSeqByAgentGuest.set(key, unread[unread.length - 1]!.seq);
+    if (lastDialogSeqByAgentGuest.size > 200) {
+      const oldest = lastDialogSeqByAgentGuest.keys().next().value;
+      if (oldest !== undefined) lastDialogSeqByAgentGuest.delete(oldest);
+    }
     return unread.map(({ seq: _seq, ...publicEvent }) => publicEvent);
   };
   const serialize = async <T>(
@@ -557,6 +598,45 @@ export function createPreviewAutomationHandler(
           dialogCapture.events = events;
           capturedDialogs = true;
         };
+        const guestId = target.webContentsId;
+        const usesArmedDialog =
+          guestId !== null && DIALOG_CONSUMING_OPERATIONS.has(request.operation);
+        if (usesArmedDialog && bridge.previewSetDialogResponse !== undefined) {
+          const ownKey = dialogCursorKey(request.agentId, guestId);
+          const ownArmed = armedDialogByAgentGuest.get(ownKey);
+          const desktopOwner = desktopArmedOwnerByGuest.get(guestId);
+          const currentEpoch = before?.controlEpoch ?? null;
+          if (ownArmed !== undefined) {
+            if (
+              ownArmed.controlEpoch !== null &&
+              currentEpoch !== null &&
+              ownArmed.controlEpoch !== currentEpoch
+            ) {
+              // Human input occurred since this agent armed its dialog answer:
+              // discard the stale approval rather than reinstalling it.
+              armedDialogByAgentGuest.delete(ownKey);
+              if (desktopOwner === request.agentId) {
+                desktopArmedOwnerByGuest.delete(guestId);
+              }
+            } else if (desktopOwner !== request.agentId) {
+              await bridge
+                .previewSetDialogResponse({
+                  webContentsId: guestId,
+                  accept: ownArmed.accept,
+                  ...(ownArmed.promptText === undefined ? {} : { promptText: ownArmed.promptText }),
+                })
+                .catch(() => {});
+              desktopArmedOwnerByGuest.set(guestId, request.agentId);
+            }
+          } else if (desktopOwner !== undefined && desktopOwner !== request.agentId) {
+            // Pause another room agent's armed answer so this agent's action
+            // cannot consume it; it will be re-armed before that agent acts.
+            await bridge
+              .previewSetDialogResponse({ webContentsId: guestId, accept: false, clear: true })
+              .catch(() => {});
+            desktopArmedOwnerByGuest.delete(guestId);
+          }
+        }
         const outcome = await dispatch(
           bridge,
           target,
@@ -575,6 +655,29 @@ export function createPreviewAutomationHandler(
             releaseFocus();
             endWork();
           });
+        if (guestId !== null) {
+          const ownKey = dialogCursorKey(request.agentId, guestId);
+          if (request.operation === "dialog" && outcome.ok) {
+            const dialogInput = (request.input ?? {}) as {
+              accept?: unknown;
+              promptText?: unknown;
+            };
+            armedDialogByAgentGuest.set(ownKey, {
+              accept: dialogInput.accept === true,
+              ...(typeof dialogInput.promptText === "string"
+                ? { promptText: dialogInput.promptText }
+                : {}),
+              controlEpoch: before?.controlEpoch ?? null,
+            });
+            desktopArmedOwnerByGuest.set(guestId, request.agentId);
+          } else if (usesArmedDialog) {
+            // One-shot armed response expires after the arming agent's next action.
+            armedDialogByAgentGuest.delete(ownKey);
+            if (desktopArmedOwnerByGuest.get(guestId) === request.agentId) {
+              desktopArmedOwnerByGuest.delete(guestId);
+            }
+          }
+        }
         const after =
           controlled && bridge.previewStatus !== undefined
             ? await bridge
@@ -611,7 +714,7 @@ export function createPreviewAutomationHandler(
               : undefined;
         const unreadDialogs =
           options?.reportDialogs !== false && dialogGuestId >= 0
-            ? takeUnreadDialogs(dialogGuestId, dialogEvents)
+            ? takeUnreadDialogs(request.agentId, dialogGuestId, dialogEvents)
             : undefined;
         let finalValue: unknown = outcome.value;
         if (
@@ -688,9 +791,11 @@ async function dispatch(
       // so this means the two drifted rather than that the user did anything.
       throw new Error(`This build cannot perform ${request.operation}.`);
     }
+    // Place host-resolved webContentsId LAST so untrusted or remote input
+    // objects can never override which guest tab an IPC call acts on.
     return (method as (arg: unknown) => Promise<T>)({
-      webContentsId: targetWebContentsId,
       ...(args as object),
+      webContentsId: targetWebContentsId,
     });
   };
   const call = <T>(method: ((...args: never[]) => Promise<T>) | undefined, args: unknown) => {
@@ -1277,6 +1382,8 @@ export function connectEnvironmentBrowserHost(input: {
   readonly browserDialogs?: boolean;
   /** Whether the server supports extended browser operations and feature negotiation. */
   readonly browserExtendedAutomation?: boolean;
+  /** Whether the server supports live remote/phone browser preview. */
+  readonly browserRemotePreview?: boolean;
   readonly resolveTarget: (
     threadRef: ScopedThreadRef,
     request: PreviewAutomationRequest,
@@ -1378,11 +1485,13 @@ export function connectEnvironmentBrowserHost(input: {
   const clientFeatures = supportedPreviewAutomationFeatures({
     loopbackTunnel: input.loopbackTunnel,
     browserExtendedAutomation: input.browserExtendedAutomation,
+    browserRemotePreview: input.browserRemotePreview,
     bridge,
   });
   const perThreadFeatures = supportedPreviewAutomationFeatures({
     loopbackTunnel: false,
     browserExtendedAutomation: input.browserExtendedAutomation,
+    browserRemotePreview: input.browserRemotePreview,
     bridge,
   });
 

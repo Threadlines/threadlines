@@ -132,9 +132,12 @@ function requiresExtendedAutomation(
 export interface PreviewAutomationInvokeInput {
   readonly threadId: ThreadId;
   readonly agentId: string;
+  readonly agentLabel?: string | undefined;
   readonly operation: PreviewAutomationOperation;
   readonly input: unknown;
   readonly timeoutMs?: number | undefined;
+  /** Optional host protocol feature that must be advertised by the target desktop host. */
+  readonly requiredFeature?: PreviewAutomationHostFeature | undefined;
 }
 
 export class PreviewAutomationBroker extends Context.Service<
@@ -177,6 +180,8 @@ export class PreviewAutomationBroker extends Context.Service<
     /** Whether a thread has a browser standing by, for callers that would
      *  rather not offer a tool that cannot work. */
     readonly hasHost: (threadId: ThreadId) => Effect.Effect<boolean>;
+    /** Whether a thread's browser host supports safe remote viewer control (per-agent dialog isolation). */
+    readonly hasRemoteHost: (threadId: ThreadId) => Effect.Effect<boolean>;
   }
 >()("@threadlines/server/preview/PreviewAutomationBroker") {}
 
@@ -598,6 +603,11 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
         new PreviewAutomationUnsupportedError({ operation: input.operation }),
       );
     }
+    if (input.requiredFeature !== undefined && !connection.features.has(input.requiredFeature)) {
+      return yield* Effect.fail(
+        new PreviewAutomationUnsupportedError({ operation: input.operation }),
+      );
+    }
     if (
       input.operation === "upload" &&
       !("machineLocal" in connection && connection.machineLocal === true)
@@ -688,6 +698,9 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
       requestId,
       threadId: input.threadId,
       agentId: input.agentId,
+      ...(input.agentLabel !== undefined && connection.features.has("extendedAutomation")
+        ? { agentLabel: input.agentLabel }
+        : {}),
       operation: input.operation,
       input: input.input as PreviewAutomationRequest["input"],
       ...(moved ? { moved: true as const } : {}),
@@ -756,6 +769,10 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
     progress,
     invoke,
     hasHost: (threadId: ThreadId) => Effect.sync(() => hosts.has(threadId) || clientHosts.size > 0),
+    hasRemoteHost: (threadId: ThreadId) =>
+      resolveHost(threadId).pipe(
+        Effect.map((connection) => connection?.features.has("remotePreview") === true),
+      ),
   };
   return service;
 });

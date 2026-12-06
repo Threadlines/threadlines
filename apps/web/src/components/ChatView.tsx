@@ -81,7 +81,7 @@ import { useCheckoutRecovery } from "../hooks/useCheckoutRecovery";
 import { fetchNewWorktreeBaseBranch } from "../hooks/useNewWorktreeBaseBranch";
 import { buildCheckoutMissingNotice } from "./chat/checkoutMissingNotice";
 import { openAddProject } from "./addProject/addProjectStore";
-import { usePrimaryEnvironmentId } from "../environments/primary";
+import { usePrimaryEnvironmentDescriptor, usePrimaryEnvironmentId } from "../environments/primary";
 import { readEnvironmentApi, useEnvironmentApiAvailable } from "../environmentApi";
 import { cancelCheckBack } from "./chat/cancelCheckBack";
 import { getPickerModelName } from "./chat/providerIconUtils";
@@ -3615,15 +3615,23 @@ export default function ChatView(props: ChatViewProps) {
   const splitChatFraction = useBrowserPanelStore((store) => store.splitChatFraction);
   const setSplitChatFraction = useBrowserPanelStore((store) => store.setSplitChatFraction);
   const browserExpanded = useBrowserPanelStore((store) => store.expanded);
-  // The preview is a Chromium webview, which only the desktop app can host: a
-  // web build has no browser to toggle, so it gets no button and no panel.
+  const primaryEnvironmentDescriptor = usePrimaryEnvironmentDescriptor();
+  const activeEnvironmentDescriptor =
+    primaryEnvironmentDescriptor?.environmentId === routeThreadRef.environmentId
+      ? primaryEnvironmentDescriptor
+      : (activeEnvRuntimeState?.descriptor ?? null);
+  // Desktop hosts the local Chromium webview; web and phone clients connect to
+  // the thread's desktop browser remotely when the server supports it.
   // General chats have no project and therefore no dev server to look at.
-  const browserAvailable = isElectron && !isGeneralChatThread;
+  const remoteBrowserAvailable =
+    !isElectron && activeEnvironmentDescriptor?.capabilities.browserRemotePreview === true;
+  const browserAvailable = (isElectron || remoteBrowserAvailable) && !isGeneralChatThread;
   const browserOpen = browserAvailable && browserPanelState.open;
   // Find in chat opens for a saved chat whose column is on screen, on any
   // screen but a phone's (a small touch screen); narrow desktop windows keep it.
   const isPhoneLayout = useIsMobile() && isCoarsePointer;
-  const canFindInChat = isServerThread && !(browserOpen && browserExpanded) && !isPhoneLayout;
+  const browserFullWidth = browserExpanded || isPhoneLayout;
+  const canFindInChat = isServerThread && !(browserOpen && browserFullWidth) && !isPhoneLayout;
   useEffect(() => {
     useChatFindStore.getState().setAvailable(canFindInChat);
   }, [canFindInChat]);
@@ -10128,14 +10136,14 @@ export default function ChatView(props: ChatViewProps) {
             variant, see useDraftHero) the timeline shrinks to the question, the
             composer rises to the middle and the column scrolls as one. */}
         {/* The expanded browser covers the chat; what it shows stops polling. */}
-        <SurfaceShownContext value={!(browserOpen && browserExpanded)}>
+        <SurfaceShownContext value={!(browserOpen && browserFullWidth)}>
           <div
             ref={setChatColumnElement}
             data-chat-column=""
             data-find-region="chat"
             className={cn(
               "flex min-h-0 min-w-0 flex-col draft-hero:overflow-y-auto draft-hero:overscroll-y-contain",
-              browserOpen && browserExpanded && "hidden",
+              browserOpen && browserFullWidth && "hidden",
             )}
             style={browserOpen ? { flex: `${splitChatFraction} 1 0%` } : { flex: "1 1 0%" }}
           >
@@ -10494,7 +10502,7 @@ export default function ChatView(props: ChatViewProps) {
         {/* end chat column */}
         {browserOpen && routeThreadRef !== null ? (
           <Suspense fallback={null}>
-            {browserExpanded ? null : (
+            {browserFullWidth ? null : (
               <LazyBrowserSplitHandle
                 chatFraction={splitChatFraction}
                 onChange={setSplitChatFraction}
@@ -10504,7 +10512,7 @@ export default function ChatView(props: ChatViewProps) {
               key={scopedThreadKey(routeThreadRef)}
               threadRef={routeThreadRef}
               projectId={activeThread?.projectId ?? null}
-              flexGrow={browserExpanded ? 1 : 1 - splitChatFraction}
+              flexGrow={browserFullWidth ? 1 : 1 - splitChatFraction}
               onClose={handleCloseBrowser}
               onPickElement={appendPickedElementToComposer}
               onScreenshot={handleBrowserScreenshot}

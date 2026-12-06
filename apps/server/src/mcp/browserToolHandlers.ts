@@ -225,12 +225,34 @@ const forwarder = Effect.gen(function* () {
       };
     });
 
+  const resolveAgentLabel = (
+    threadId: ThreadId,
+    participantId: string | null | undefined,
+  ): Effect.Effect<string | undefined> =>
+    Effect.gen(function* () {
+      if (Option.isNone(snapshots)) return undefined;
+      const thread = yield* snapshots.value.getThreadShellById(threadId).pipe(
+        Effect.map(Option.getOrUndefined),
+        Effect.orElseSucceed(() => undefined),
+      );
+      if (thread === undefined) return undefined;
+      if (participantId !== null && participantId !== undefined) {
+        const participant = thread.participants.find((entry) => entry.id === participantId);
+        if (participant?.handle) return participant.handle.slice(0, 48);
+      }
+      if (thread.participants.length > 0) {
+        return (thread.agentRole ?? thread.modelSelection.model).slice(0, 48);
+      }
+      return undefined;
+    });
+
   return {
     forward:
       (operation: PreviewAutomationOperation) =>
       (input: unknown): Effect.Effect<never, PreviewAutomationError> =>
         Effect.gen(function* () {
-          const { threadId, agentId, outsideLimit } = yield* requestService(McpInvocationContext);
+          const { threadId, agentId, participantId, outsideLimit } =
+            yield* requestService(McpInvocationContext);
           // Its sign-ins and private addresses aren't an outside connection's to use.
           if (outsideLimit !== undefined) {
             return yield* new PreviewAutomationExecutionError({
@@ -264,7 +286,14 @@ const forwarder = Effect.gen(function* () {
             }
             forwardedInput = { ...record, files: check.files };
           }
-          return yield* broker.invoke({ threadId, agentId, operation, input: forwardedInput });
+          const agentLabel = yield* resolveAgentLabel(threadId, participantId);
+          return yield* broker.invoke({
+            threadId,
+            agentId,
+            ...(agentLabel === undefined ? {} : { agentLabel }),
+            operation,
+            input: forwardedInput,
+          });
         }) as Effect.Effect<never, PreviewAutomationError>,
     listLocalServers,
   };

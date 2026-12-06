@@ -1256,4 +1256,170 @@ describe("createPreviewAutomationHandler", () => {
       selectedBody: { body: '{"error":"bad"}', truncated: false, bytes: 15 },
     });
   });
+
+  it("never lets request input override the authoritative guest webContentsId", async () => {
+    const seen: unknown[] = [];
+    const handle = handlerFor({
+      previewClick: (input) => {
+        seen.push(input);
+        return Promise.resolve({ x: 5, y: 6 });
+      },
+      previewStatus: () =>
+        Promise.resolve({ url: "http://x/", title: "X", loading: false, controlEpoch: 0 }) as never,
+    });
+
+    const response = await handle(
+      request("click", { target: { ref: "e1" }, webContentsId: 999_999 } as never),
+    );
+    expect(response.error).toBeUndefined();
+    expect(seen).toEqual([{ target: { ref: "e1" }, controlEpoch: 0, webContentsId: 42 }]);
+  });
+
+  it("isolates unread dialog cursors and armed dialog responses per agent on a shared tab", async () => {
+    const dialogCalls: Array<{
+      webContentsId: number;
+      accept: boolean;
+      promptText?: string;
+      clear?: boolean;
+    }> = [];
+    const dialogs: Array<{
+      seq: number;
+      type: "alert";
+      message: string;
+      accepted: boolean;
+    }> = [];
+    const handle = handlerFor({
+      previewSetDialogResponse: (input) => {
+        dialogCalls.push(input);
+        return Promise.resolve();
+      },
+      previewClick: () => Promise.resolve({ x: 1, y: 2 }),
+      previewStatus: () =>
+        Promise.resolve({
+          url: "http://x/",
+          title: "X",
+          loading: false,
+          controlEpoch: 0,
+          dialogs: [...dialogs],
+        }) as never,
+    });
+
+    // Agent A arms a prompt answer before any dialog fires.
+    const armA = await handle({
+      requestId: "r-arm-a",
+      agentId: "agent-a",
+      operation: "dialog",
+      input: { accept: true, promptText: "yes-from-a" },
+    });
+    expect(armA.error).toBeUndefined();
+    expect(dialogCalls).toEqual([{ webContentsId: 42, accept: true, promptText: "yes-from-a" }]);
+
+    // A dialog now appears on the shared tab.
+    dialogs.push({ seq: 1, type: "alert", message: "Saved", accepted: true });
+
+    // Agent B clicks the same tab: Agent A's armed response must be paused/cleared first,
+    // and Agent B sees dialog seq 1.
+    const clickB = await handle({
+      requestId: "r-click-b",
+      agentId: "agent-b",
+      operation: "click",
+      input: { target: { ref: "e1" } },
+    });
+    expect(clickB.error).toBeUndefined();
+    expect(clickB.result).toMatchObject({
+      dialogs: [{ type: "alert", message: "Saved", accepted: true }],
+    });
+    expect(dialogCalls[1]).toEqual({ webContentsId: 42, accept: false, clear: true });
+
+    // Agent A clicks next: Agent A's armed answer is re-armed before acting, AND Agent A
+    // still receives dialog seq 1 because Agent B did not consume Agent A's unread cursor.
+    const clickA = await handle({
+      requestId: "r-click-a",
+      agentId: "agent-a",
+      operation: "click",
+      input: { target: { ref: "e2" } },
+    });
+    expect(clickA.error).toBeUndefined();
+    expect(clickA.result).toMatchObject({
+      dialogs: [{ type: "alert", message: "Saved", accepted: true }],
+    });
+    expect(dialogCalls[2]).toEqual({
+      webContentsId: 42,
+      accept: true,
+      promptText: "yes-from-a",
+    });
+
+    // A subsequent action by Agent A does not repeat seq 1.
+    const clickA2 = await handle({
+      requestId: "r-click-a2",
+      agentId: "agent-a",
+      operation: "click",
+      input: { target: { ref: "e3" } },
+    });
+    expect(clickA2.error).toBeUndefined();
+    expect((clickA2.result as { dialogs?: unknown }).dialogs).toBeUndefined();
+  });
+
+  it("keeps armed dialog ownership across waitFor and discards paused approvals after user takeover", async () => {
+    const dialogCalls: Array<{
+      webContentsId: number;
+      accept: boolean;
+      promptText?: string;
+      clear?: boolean;
+    }> = [];
+    let controlEpoch = 1;
+    const handle = handlerFor({
+      previewSetDialogResponse: (input) => {
+        dialogCalls.push(input);
+        return Promise.resolve();
+      },
+      previewWaitFor: () => Promise.resolve(),
+      previewClick: () => Promise.resolve({ x: 1, y: 2 }),
+      previewStatus: () =>
+        Promise.resolve({
+          url: "http://x/",
+          title: "X",
+          loading: false,
+          controlEpoch,
+        }) as never,
+    });
+
+    // Agent A arms a prompt answer at controlEpoch=1, then calls waitFor.
+    await handle({
+      requestId: "r-arm",
+      agentId: "agent-a",
+      operation: "dialog",
+      input: { accept: true, promptText: "from-a" },
+    });
+    await handle({
+      requestId: "r-wait",
+      agentId: "agent-a",
+      operation: "waitFor",
+      input: { text: "Ready" },
+    });
+
+    // Agent B clicks: waitFor must NOT have cleared A's ownership, so B pauses A's armed dialog.
+    await handle({
+      requestId: "r-b-click",
+      agentId: "agent-b",
+      operation: "click",
+      input: { target: { ref: "e1" } },
+    });
+    expect(dialogCalls).toEqual([
+      { webContentsId: 42, accept: true, promptText: "from-a" },
+      { webContentsId: 42, accept: false, clear: true },
+    ]);
+
+    // Human interacts with the tab (bumping controlEpoch) before Agent A returns.
+    controlEpoch = 2;
+
+    // Agent A returns and clicks: its stale approval must NOT be reinstalled.
+    await handle({
+      requestId: "r-a-click",
+      agentId: "agent-a",
+      operation: "click",
+      input: { target: { ref: "e2" } },
+    });
+    expect(dialogCalls).toHaveLength(2);
+  });
 });

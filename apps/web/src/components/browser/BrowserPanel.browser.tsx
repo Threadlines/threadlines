@@ -1,6 +1,7 @@
 import { scopeThreadRef, scopedThreadKey } from "@threadlines/client-runtime";
 import {
   type DesktopPreviewBrowserCommand,
+  type DesktopPreviewPermissionPromptRequest,
   EnvironmentId,
   type ProjectId,
   ThreadId,
@@ -15,6 +16,10 @@ import {
   type PreviewWebviewHandle,
 } from "../../browserPanelStore";
 import { BrowserPanel } from "./BrowserPanel";
+import { useBrowserLiveStore } from "../../browserLiveStore";
+import { useBrowserPermissionStore } from "./browserPermissionStore";
+import { useActiveBrowserRecordingStore } from "./browserRecorder";
+import { useBrowserVisualDiffStore } from "./BrowserVisualDiff";
 
 // `isElectron` is read at module load time; this suite runs in desktop mode.
 vi.mock("../../env", async (importOriginal) => ({
@@ -49,6 +54,8 @@ function fakeWebviewHandle(
 describe("BrowserPanel desktop controls and annotation teardown", () => {
   afterEach(() => {
     useBrowserPanelStore.setState({ browserStateByThreadKey: {}, agentStateByThreadKey: {} });
+    useBrowserPermissionStore.getState().reset();
+    useActiveBrowserRecordingStore.setState({ byThreadKey: {} });
     Reflect.deleteProperty(window, "desktopBridge");
   });
 
@@ -509,6 +516,188 @@ describe("BrowserPanel desktop controls and annotation teardown", () => {
         expect(document.querySelector('[data-testid="browser-diagnostics-drawer"]')).toBeNull(),
       );
     } finally {
+      registerPreviewWebview(THREAD, tab.id, null);
+      screen.unmount();
+    }
+  });
+
+  it("pins before/after visual diff, shows named room agent badge, handles loopback permission prompts, and starts/discards flow recording", async () => {
+    const TINY_PNG =
+      "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    const tab = {
+      ...makeBrowserTab(),
+      url: "http://localhost:5173/app",
+      title: "App",
+      faviconUrl: TINY_PNG,
+    };
+    let emitPermission: ((req: DesktopPreviewPermissionPromptRequest) => void) | null = null;
+    const resolvePermission = vi.fn(() => Promise.resolve());
+    const startFlow = vi.fn(() => Promise.resolve());
+    const stopFlow = vi.fn(() =>
+      Promise.resolve({
+        startedAt: "2026-12-06T14:00:00.000Z",
+        durationMs: 1000,
+        initialUrl: "http://localhost:5173/app",
+        events: [],
+        consoleErrors: [],
+        networkFailures: [],
+        truncated: false,
+      }),
+    );
+    const onScreenshot = vi.fn(() => true);
+
+    window.desktopBridge = {
+      setTheme: () => Promise.resolve(),
+      previewProfilePartition: () =>
+        Promise.resolve({
+          partition: `persist:threadlines-preview-${"a".repeat(32)}`,
+          scope: `persist:threadlines-preview-${"a".repeat(32)}`,
+        }),
+      previewScreenshot: vi.fn(() =>
+        Promise.resolve({ dataUrl: TINY_PNG, width: 800, height: 600 }),
+      ),
+      onPreviewPermissionPrompt: (
+        listener: (req: DesktopPreviewPermissionPromptRequest) => void,
+      ) => {
+        emitPermission = listener;
+        return () => {
+          emitPermission = null;
+        };
+      },
+      onPreviewPermissionPromptDismiss: () => () => {},
+      resolvePreviewPermissionPrompt: resolvePermission,
+      previewStartFlowRecording: startFlow,
+      previewStopFlowRecording: stopFlow,
+    } as unknown as NonNullable<typeof window.desktopBridge>;
+
+    const overlayHost = document.createElement("div");
+    document.body.appendChild(overlayHost);
+    useBrowserLiveStore.getState().setOverlayElement(overlayHost);
+    useBrowserVisualDiffStore.setState({ pinnedByKey: {} });
+    useBrowserPanelStore.setState({
+      browserStateByThreadKey: {
+        [scopedThreadKey(THREAD)]: { open: true, tabs: [tab], activeTabId: tab.id },
+      },
+      browserOwnershipByThreadKey: {
+        [scopedThreadKey(THREAD)]: {
+          openedBy: "user",
+          userControlled: true,
+          agentOwnerByTabId: { [tab.id]: "agent-astra" },
+        },
+      },
+      agentStateByThreadKey: {
+        [scopedThreadKey(THREAD)]: {
+          tabId: tab.id,
+          pointByTabId: {},
+          activity: { phase: "running", verb: "clicked", detail: "Save", sequence: 1 },
+          agentsById: {
+            "agent-astra": {
+              tabId: tab.id,
+              label: "Astra",
+              activity: { phase: "running", verb: "clicked", detail: "Save", sequence: 1 },
+            },
+          },
+        },
+      },
+    });
+    registerPreviewWebview(THREAD, tab.id, fakeWebviewHandle(310));
+
+    const screen = await render(
+      <BrowserPanel
+        threadRef={THREAD}
+        projectId={PROJECT}
+        flexGrow={1}
+        onClose={() => {}}
+        onScreenshot={onScreenshot}
+      />,
+    );
+    try {
+      // Tab strip preserves site favicon AND renders the named room agent badge.
+      const tabEl = document.querySelector(`[data-testid="browser-tab-${tab.id}"]`)!;
+      expect(tabEl.querySelector("img")).not.toBeNull();
+      expect(
+        tabEl.querySelector(`[data-testid="browser-tab-agent-${tab.id}"]`)?.textContent,
+      ).toContain("Astra");
+      expect(document.querySelector('[data-testid="agent-activity-line"]')?.textContent).toContain(
+        "Astra",
+      );
+
+      // Loopback permission bar appears and resolves Allow for site.
+      await vi.waitFor(() => expect(emitPermission).not.toBeNull());
+      emitPermission!({
+        requestId: "perm-1",
+        webContentsId: 310,
+        origin: "http://localhost:5173",
+        permission: "media",
+        mediaTypes: ["audio", "video"],
+      });
+      await vi.waitFor(() =>
+        expect(document.querySelector('[data-testid="browser-permission-bar"]')).not.toBeNull(),
+      );
+      document
+        .querySelector<HTMLButtonElement>('[data-testid="browser-permission-allow-site"]')!
+        .click();
+      expect(resolvePermission).toHaveBeenCalledWith({
+        requestId: "perm-1",
+        decision: "allow-site",
+      });
+
+      // Pin before capture via overflow menu -> visual diff bar -> compare -> attach pair.
+      document.querySelector<HTMLButtonElement>('[data-testid="browser-overflow"]')!.click();
+      await vi.waitFor(() =>
+        expect(document.querySelector('[data-testid="browser-pin-before"]')).not.toBeNull(),
+      );
+      document.querySelector<HTMLElement>('[data-testid="browser-pin-before"]')!.click();
+      await vi.waitFor(() =>
+        expect(document.querySelector('[data-testid="browser-visual-diff-bar"]')).not.toBeNull(),
+      );
+      document
+        .querySelector<HTMLButtonElement>('[data-testid="browser-visual-diff-compare"]')!
+        .click();
+      await vi.waitFor(() =>
+        expect(
+          overlayHost.querySelector('[data-testid="browser-visual-diff-overlay"]'),
+        ).not.toBeNull(),
+      );
+      overlayHost
+        .querySelector<HTMLButtonElement>('[data-testid="browser-visual-diff-mode-split"]')!
+        .click();
+      overlayHost
+        .querySelector<HTMLButtonElement>('[data-testid="browser-visual-diff-overlay-attach"]')!
+        .click();
+      await vi.waitFor(() => expect(onScreenshot).toHaveBeenCalledTimes(2));
+      expect(onScreenshot).toHaveBeenNthCalledWith(
+        1,
+        expect.objectContaining({ name: "before-localhost-5173.png" }),
+        scopedThreadKey(THREAD),
+      );
+      expect(onScreenshot).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({ name: "after-localhost-5173.png" }),
+        scopedThreadKey(THREAD),
+      );
+
+      // Start and discard flow recording cleanly.
+      document.querySelector<HTMLButtonElement>('[data-testid="browser-overflow"]')!.click();
+      await vi.waitFor(() =>
+        expect(document.querySelector('[data-testid="browser-record-flow"]')).not.toBeNull(),
+      );
+      document.querySelector<HTMLElement>('[data-testid="browser-record-flow"]')!.click();
+      await vi.waitFor(() =>
+        expect(document.querySelector('[data-testid="browser-recording-bar"]')).not.toBeNull(),
+      );
+      expect(startFlow).toHaveBeenCalledWith({ webContentsId: 310 });
+      document
+        .querySelector<HTMLButtonElement>('[data-testid="browser-recording-discard"]')!
+        .click();
+      await vi.waitFor(() =>
+        expect(document.querySelector('[data-testid="browser-recording-bar"]')).toBeNull(),
+      );
+      expect(stopFlow).toHaveBeenCalledWith({ webContentsId: 310 });
+    } finally {
+      useBrowserLiveStore.getState().setOverlayElement(null);
+      useBrowserVisualDiffStore.setState({ pinnedByKey: {} });
+      overlayHost.remove();
       registerPreviewWebview(THREAD, tab.id, null);
       screen.unmount();
     }

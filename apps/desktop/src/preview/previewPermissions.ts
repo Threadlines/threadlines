@@ -22,6 +22,7 @@
  *   who has turned those off.
  */
 
+import type { DesktopPreviewPromptablePermission } from "@threadlines/contracts";
 import { isLoopbackHost, isPrivateNetworkHost } from "@threadlines/shared/preview";
 
 /**
@@ -52,18 +53,45 @@ export function isPreviewPermissionAllowed(
   }
 }
 
+/**
+ * Whether `permission` on `requestingUrl` may trigger an explicit user approval
+ * prompt in the browser panel. Restricted strictly to loopback origins on this
+ * machine and the hardware/fullscreen capabilities needed when developing local
+ * web apps.
+ */
+export function isLoopbackPromptablePermission(
+  permission: string,
+  requestingUrl: string | null | undefined,
+): permission is DesktopPreviewPromptablePermission {
+  if (permission !== "media" && permission !== "geolocation" && permission !== "fullscreen") {
+    return false;
+  }
+  return isOriginMatching(requestingUrl, isLoopbackHost);
+}
+
+/** Returns the normalized origin (`scheme://host[:port]`) for a URL, or null. */
+export function normalizedOriginOf(requestingUrl: string | null | undefined): string | null {
+  if (requestingUrl === null || requestingUrl === undefined || requestingUrl === "") {
+    return null;
+  }
+  try {
+    const origin = new URL(requestingUrl).origin;
+    return origin === "null" ? null : origin.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
 function isOriginMatching(
   requestingUrl: string | null | undefined,
   predicate: (hostname: string) => boolean,
 ): boolean {
-  if (requestingUrl === null || requestingUrl === undefined || requestingUrl === "") {
+  const origin = normalizedOriginOf(requestingUrl);
+  if (origin === null) {
     return false;
   }
   try {
-    // Through the origin rather than the hostname, so a `blob:` document is
-    // judged by the page that made it rather than by its own empty host.
-    const origin = new URL(requestingUrl).origin;
-    return origin !== "null" && predicate(new URL(origin).hostname);
+    return predicate(new URL(origin).hostname);
   } catch {
     return false;
   }

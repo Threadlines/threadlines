@@ -187,8 +187,12 @@ import {
   PreviewAutomationProgressSchema,
   PreviewAutomationClaimSchema,
   PreviewAutomationClientHostSchema,
+  PreviewAutomationErrorSchema,
   PreviewAutomationResponseSchema,
   PreviewAutomationActivitySchema,
+  PreviewRemoteCommandInputSchema,
+  PreviewRemoteStatusInputSchema,
+  PreviewRemoteStatusResultSchema,
 } from "./previewAutomation.ts";
 import {
   PreviewLocalServerSchema,
@@ -782,6 +786,8 @@ export const WS_METHODS = {
   previewAutomationConnectClient: "previewAutomationConnectClient",
   previewAutomationClaim: "previewAutomationClaim",
   previewAutomationActive: "previewAutomationActive",
+  previewRemoteStatus: "previewRemoteStatus",
+  previewRemoteCommand: "previewRemoteCommand",
   previewTunnelOpen: "previewTunnelOpen",
   previewTunnelWrite: "previewTunnelWrite",
   previewTunnelCredit: "previewTunnelCredit",
@@ -1598,6 +1604,19 @@ export const WsPreviewAutomationProgressRpc = Rpc.make(WS_METHODS.previewAutomat
 export const WsPreviewAutomationActiveRpc = Rpc.make(WS_METHODS.previewAutomationActive, {
   payload: PreviewAutomationActivitySchema,
   success: Schema.Void,
+});
+
+/** Whether a desktop browser host is currently connected to serve a thread remotely. */
+export const WsPreviewRemoteStatusRpc = Rpc.make(WS_METHODS.previewRemoteStatus, {
+  payload: PreviewRemoteStatusInputSchema,
+  success: PreviewRemoteStatusResultSchema,
+});
+
+/** Executes a closed-schema interactive browser command from a remote web/phone client. */
+export const WsPreviewRemoteCommandRpc = Rpc.make(WS_METHODS.previewRemoteCommand, {
+  payload: PreviewRemoteCommandInputSchema,
+  success: Schema.Unknown,
+  error: PreviewAutomationErrorSchema,
 });
 
 /**
@@ -3097,6 +3116,8 @@ export const WsCoreRpcGroup = RpcGroup.make(
   WsPreviewAutomationConnectClientRpc,
   WsPreviewAutomationClaimRpc,
   WsPreviewAutomationActiveRpc,
+  WsPreviewRemoteStatusRpc,
+  WsPreviewRemoteCommandRpc,
   WsPreviewTunnelOpenRpc,
   WsPreviewTunnelWriteRpc,
   WsPreviewTunnelCreditRpc,

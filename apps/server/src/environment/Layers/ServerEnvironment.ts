@@ -96,6 +96,7 @@ export const makeServerEnvironment = Effect.fn("makeServerEnvironment")(function
       browserScreenshotTypes: true,
       browserDialogs: true,
       browserExtendedAutomation: true,
+      browserRemotePreview: true,
       commandRuns: true,
       followsInsertedCommands: true,
       computerLinks: true,

@@ -232,6 +232,7 @@ const authenticate = Effect.gen(function* () {
       Effect.provideService(McpInvocationContext, {
         threadId: scope.threadId,
         agentId: scope.agentId,
+        participantId: scope.participantId,
         ...(outsideLimit !== null ? { outsideLimit } : {}),
       }),
       Effect.map(normalizeMcpHttpResponse),

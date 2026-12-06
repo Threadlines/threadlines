@@ -95,6 +95,10 @@ import {
   previewSetVisibility,
   previewMemory,
   previewResolveAuthPrompt,
+  previewResolvePermissionPrompt,
+  previewImportCookies,
+  previewStartFlowRecording,
+  previewStopFlowRecording,
   previewSetNavigationPolicy,
   previewSetViewport,
   previewSnapshot,
@@ -165,6 +169,10 @@ export const installDesktopIpcHandlers = Effect.gen(function* () {
   yield* ipc.handle(previewSetViewport);
   yield* ipc.handle(previewSetNavigationPolicy);
   yield* ipc.handle(previewResolveAuthPrompt);
+  yield* ipc.handle(previewResolvePermissionPrompt);
+  yield* ipc.handle(previewImportCookies);
+  yield* ipc.handle(previewStartFlowRecording);
+  yield* ipc.handle(previewStopFlowRecording);
   yield* ipc.handle(previewClearBrowsingData);
   yield* ipc.handle(previewClearCache);
   yield* ipc.handle(previewClearAllBrowsingData);

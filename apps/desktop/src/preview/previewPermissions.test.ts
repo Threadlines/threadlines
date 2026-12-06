@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { isPreviewPermissionAllowed } from "./previewPermissions.ts";
+import {
+  isLoopbackPromptablePermission,
+  isPreviewPermissionAllowed,
+} from "./previewPermissions.ts";
 
 describe("isPreviewPermissionAllowed", () => {
   it("lets any page write to the clipboard, so error overlays can copy", () => {
@@ -83,6 +86,43 @@ describe("isPreviewPermissionAllowed", () => {
   it("denies everything else, even to local pages", () => {
     for (const permission of ["media", "geolocation", "fullscreen", "clipboard-write", "midi"]) {
       expect(isPreviewPermissionAllowed(permission, "http://localhost:3000/"), permission).toBe(
+        false,
+      );
+    }
+  });
+});
+
+describe("isLoopbackPromptablePermission", () => {
+  it("allows prompting only for media, geolocation, and fullscreen on loopback origins", () => {
+    for (const permission of ["media", "geolocation", "fullscreen"]) {
+      for (const url of [
+        "http://localhost:3000/",
+        "http://app.localhost:5173/demo",
+        "http://127.0.0.1:8080/",
+        "http://[::1]:4000/",
+      ]) {
+        expect(isLoopbackPromptablePermission(permission, url), `${permission} @ ${url}`).toBe(
+          true,
+        );
+      }
+      for (const url of [
+        "http://192.168.1.20:3000/",
+        "http://100.64.0.1:3000/",
+        "http://169.254.169.254/",
+        "https://example.com/",
+        "about:blank",
+        "",
+        null,
+        undefined,
+      ]) {
+        expect(
+          isLoopbackPromptablePermission(permission, url),
+          `${permission} @ ${String(url)}`,
+        ).toBe(false);
+      }
+    }
+    for (const permission of ["midi", "usb", "serial", "hid", "notifications", "clipboard-read"]) {
+      expect(isLoopbackPromptablePermission(permission, "http://localhost:3000/"), permission).toBe(
         false,
       );
     }
