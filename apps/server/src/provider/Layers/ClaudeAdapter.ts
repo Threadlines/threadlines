@@ -11586,12 +11586,16 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
   const listSessions: ClaudeAdapterShape["listSessions"] = () =>
     Effect.sync(() =>
       Array.from(sessions.values(), (context) => {
+        const persistenceFlag = context.sessionPersistenceDisabledWarningEmitted
+          ? { sessionPersistenceDisabled: true as const }
+          : {};
         // Only snapshots say what is alive; edge counting can drift.
         if (!context.backgroundTaskSnapshotObserved) {
-          return { ...context.session };
+          return { ...context.session, ...persistenceFlag };
         }
         return {
           ...context.session,
+          ...persistenceFlag,
           pendingBackgroundTaskCount: context.backgroundTasks.filter(
             (task) => task.ambient !== true,
           ).length,

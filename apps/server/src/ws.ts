@@ -136,6 +136,7 @@ import { PullRequestService } from "./pullRequest/PullRequestService.ts";
 import { PullRequestObservations } from "./pullRequest/PullRequestObservations.ts";
 import { ProviderRegistry } from "./provider/Services/ProviderRegistry.ts";
 import { ProviderService } from "./provider/Services/ProviderService.ts";
+import { ProviderSessionReaper } from "./provider/Services/ProviderSessionReaper.ts";
 import { readCodexInlineVisualization } from "./provider/CodexInlineVisualization.ts";
 import { resolveCodexHomeLayout } from "./provider/Drivers/CodexHomeLayout.ts";
 import { deriveProviderInstanceConfigMap } from "./provider/Layers/ProviderInstanceRegistryHydration.ts";
@@ -1475,6 +1476,13 @@ const makeCoreRpcLayer = (
       const providerCommandReactor = yield* ProviderCommandReactor;
       const providerRegistry = yield* ProviderRegistry;
       const providerService = yield* ProviderService;
+      const providerSessionReaper = Option.getOrUndefined(
+        yield* Effect.serviceOption(ProviderSessionReaper),
+      );
+      const noteThreadFocused = (threadId: ThreadId) =>
+        providerSessionReaper?.noteThreadFocused !== undefined
+          ? providerSessionReaper.noteThreadFocused(threadId).pipe(Effect.ignore)
+          : Effect.void;
       const providerMaintenanceRunner = yield* ProviderMaintenanceRunner.ProviderMaintenanceRunner;
       const config = yield* ServerConfig;
       const fileSystem = yield* FileSystem.FileSystem;
@@ -1934,14 +1942,18 @@ const makeCoreRpcLayer = (
         [ORCHESTRATION_WS_METHODS.warmUpTurn]: (input) =>
           observeRpcEffect(
             ORCHESTRATION_WS_METHODS.warmUpTurn,
-            providerCommandReactor.warmUp(input),
+            noteThreadFocused(input.threadId).pipe(
+              Effect.andThen(providerCommandReactor.warmUp(input)),
+            ),
             { "rpc.aggregate": "orchestration" },
           ),
         // Zero-session standby hint on empty composer focus.
         [ORCHESTRATION_WS_METHODS.warmUpStandby]: (input) =>
           observeRpcEffect(
             ORCHESTRATION_WS_METHODS.warmUpStandby,
-            providerCommandReactor.warmUpStandby(input),
+            noteThreadFocused(input.threadId).pipe(
+              Effect.andThen(providerCommandReactor.warmUpStandby(input)),
+            ),
             { "rpc.aggregate": "orchestration" },
           ),
         [ORCHESTRATION_WS_METHODS.dispatchCommand]: (command) =>
