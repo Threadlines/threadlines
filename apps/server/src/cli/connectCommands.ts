@@ -863,7 +863,9 @@ const threadAnswerCommand = Command.make("answer", {
           ...requestIdFor(flags.requestId, target, flags),
         });
         yield* answer(flags, result, () => "Answered.");
-        if (flags.wait) yield* waitForThread(client, flags, flags.thread, flags.timeout);
+        if (flags.wait) {
+          yield* waitForThread(client, flags, flags.thread, flags.timeout, result.messageId);
+        }
       }),
     ),
   ),

@@ -26,9 +26,11 @@ import {
   EMPTY_AGENT_REQUEST_STATE,
   EMPTY_CHILD_REQUEST_STATE,
   type ChatAttachment,
+  type MessageId,
   type OrchestrationEvent,
   type OrchestrationSubagent,
   ThreadId,
+  type TurnId,
 } from "@threadlines/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -2372,9 +2374,11 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
       const startTakenBack =
         event.type === "thread.continue-at-reset-skipped"
           ? { threadId: event.payload.threadId, messageId: event.payload.messageId }
-          : event.type === "thread.follow-up-queued" && event.payload.followUp.putBack === true
-            ? { threadId: event.payload.threadId, messageId: event.payload.followUp.messageId }
-            : null;
+          : event.type === "thread.lead-pass-recorded" && event.payload.kind === "not-run"
+            ? { threadId: event.payload.threadId, messageId: event.payload.messageId }
+            : event.type === "thread.follow-up-queued" && event.payload.followUp.putBack === true
+              ? { threadId: event.payload.threadId, messageId: event.payload.followUp.messageId }
+              : null;
       if (startTakenBack !== null) {
         const { threadId } = startTakenBack;
         const pending = yield* projectionTurnRepository.getPendingTurnStartByThreadId({ threadId });
@@ -2397,6 +2401,73 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
         }
 
         case "thread.session-set": {
+          const startedBy = event.payload.turnStartedBy;
+          const namedStart = startedBy !== undefined && "messageId" in startedBy ? startedBy : null;
+          const bindNamedTurn = (targetTurnId: TurnId, messageId: MessageId) =>
+            Effect.gen(function* () {
+              const targetTurn = yield* projectionTurnRepository.getByTurnId({
+                threadId: event.payload.threadId,
+                turnId: targetTurnId,
+              });
+              const pending = Option.filter(
+                yield* projectionTurnRepository.getPendingTurnStartByThreadId({
+                  threadId: event.payload.threadId,
+                }),
+                (entry) => entry.messageId === messageId,
+              );
+              if (Option.isSome(targetTurn)) {
+                if (targetTurn.value.pendingMessageId === null) {
+                  yield* projectionTurnRepository.upsertByTurnId({
+                    ...targetTurn.value,
+                    pendingMessageId: messageId,
+                    sourceProposedPlanThreadId:
+                      targetTurn.value.sourceProposedPlanThreadId ??
+                      (Option.isSome(pending) ? pending.value.sourceProposedPlanThreadId : null),
+                    sourceProposedPlanId:
+                      targetTurn.value.sourceProposedPlanId ??
+                      (Option.isSome(pending) ? pending.value.sourceProposedPlanId : null),
+                  });
+                }
+              } else {
+                const status = event.payload.session.status;
+                const fallbackState =
+                  status === "error"
+                    ? "error"
+                    : status === "stopped" || status === "interrupted"
+                      ? "interrupted"
+                      : "completed";
+                yield* projectionTurnRepository.upsertByTurnId({
+                  turnId: targetTurnId,
+                  threadId: event.payload.threadId,
+                  pendingMessageId: messageId,
+                  sourceProposedPlanThreadId: Option.isSome(pending)
+                    ? pending.value.sourceProposedPlanThreadId
+                    : null,
+                  sourceProposedPlanId: Option.isSome(pending)
+                    ? pending.value.sourceProposedPlanId
+                    : null,
+                  assistantMessageId: null,
+                  state: fallbackState,
+                  requestedAt: Option.isSome(pending)
+                    ? pending.value.requestedAt
+                    : event.occurredAt,
+                  startedAt: Option.isSome(pending) ? pending.value.requestedAt : event.occurredAt,
+                  completedAt: event.occurredAt,
+                  checkpointTurnCount: null,
+                  checkpointRef: null,
+                  checkpointStatus: null,
+                  checkpointFiles: [],
+                  checkpointThreadDiffStat: null,
+                  checkpointCompletedAt: null,
+                });
+              }
+              if (Option.isSome(pending)) {
+                yield* projectionTurnRepository.deletePendingTurnStartByThreadId({
+                  threadId: event.payload.threadId,
+                });
+              }
+            });
+
           const turnId = event.payload.session.activeTurnId;
           if (turnId === null || event.payload.session.status !== "running") {
             // A terminal session cannot still own a running turn. Treat an
@@ -2428,6 +2499,21 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
                 }
               }
             }
+            if (namedStart !== null && namedStart.turnId !== undefined) {
+              yield* bindNamedTurn(namedStart.turnId, namedStart.messageId);
+            }
+            return;
+          }
+
+          // When `turnStartedBy` names a different turn than the currently running
+          // one (e.g. a fast turn already ended and a check-back or newer turn is
+          // now running), bind only the named turn and leave the active turn alone.
+          if (
+            namedStart !== null &&
+            namedStart.turnId !== undefined &&
+            namedStart.turnId !== turnId
+          ) {
+            yield* bindNamedTurn(namedStart.turnId, namedStart.messageId);
             return;
           }
 
@@ -2440,7 +2526,6 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
           // check-back, a background agent finishing) leaves the message
           // waiting for its own turn, and an update that names nothing (a
           // task count, a repeat) changes nothing.
-          const startedBy = event.payload.turnStartedBy;
           const pendingTurnStart = Option.filter(
             yield* projectionTurnRepository.getPendingTurnStartByThreadId({
               threadId: event.payload.threadId,
@@ -2452,7 +2537,9 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
           );
           if (Option.isSome(existingTurn)) {
             const nextState =
-              existingTurn.value.state === "completed" || existingTurn.value.state === "error"
+              existingTurn.value.state === "completed" ||
+              existingTurn.value.state === "error" ||
+              existingTurn.value.state === "interrupted"
                 ? existingTurn.value.state
                 : "running";
             yield* projectionTurnRepository.upsertByTurnId({

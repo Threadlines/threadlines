@@ -14,6 +14,7 @@ import { hostedAppOrigin, hostedThreadLink } from "../assistants/hostedAppLinks.
 import { ServerEnvironment } from "../environment/Services/ServerEnvironment.ts";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
 import { PullRequestService } from "../pullRequest/PullRequestService.ts";
+import { ProjectionTurnRepository } from "../persistence/Services/ProjectionTurns.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { ThreadBootstrap } from "../orchestration/Services/ThreadBootstrap.ts";
 import { ThreadSearch } from "../orchestration/Services/ThreadSearch.ts";
@@ -33,6 +34,7 @@ export const makeConnectToolDeps = Effect.gen(function* () {
   const engine = yield* OrchestrationEngineService;
   const bootstrap = yield* ThreadBootstrap;
   const snapshots = yield* ProjectionSnapshotQuery;
+  const turns = yield* ProjectionTurnRepository;
   const providers = yield* ProviderRegistry;
   const settings = yield* ServerSettingsService;
   const git = yield* GitVcsDriver;
@@ -69,6 +71,7 @@ export const makeConnectToolDeps = Effect.gen(function* () {
         .pipe(Effect.map(Option.getOrUndefined), Effect.orDie),
     readThread: (threadId) =>
       snapshots.getThreadDetailById(threadId).pipe(Effect.map(Option.getOrUndefined), Effect.orDie),
+    listTurns: (threadId) => turns.listByThreadId({ threadId }).pipe(Effect.orDie),
     status: {
       subscribeEvents: engine.subscribeDomainEvents,
       readShell: (threadId) =>

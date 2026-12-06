@@ -55,6 +55,8 @@ import {
   ORCHESTRATION_THREAD_SEARCH_MAX_PROJECTS,
   ORCHESTRATION_THREAD_SEARCH_MAX_QUERY_CHARS,
   type OrchestrationCommand,
+  type OrchestrationEvent,
+  type OrchestrationMessage,
   type OrchestrationProjectCatalogEntry,
   type OrchestrationProjectShell,
   type OrchestrationThread,
@@ -72,17 +74,21 @@ import {
   type ScheduledTaskRequest,
   type ServerProvider,
   ThreadId,
+  type TurnId,
   OrchestrationDispatchCommandError,
 } from "@threadlines/contracts";
 import {
   APPROVAL_ACTIVITY_KINDS,
   collectOpenPendingRequests,
+  extractPendingRequestId,
+  isStalePendingRequestFailureDetail,
   USER_INPUT_ACTIVITY_KINDS,
 } from "@threadlines/shared/pendingRequests";
 import { exceedsRuntimeMode, saferRuntimeMode } from "@threadlines/shared/runtimeMode";
 import { changeRequestRepositoryName } from "@threadlines/shared/sourceControl";
 import { truncate } from "@threadlines/shared/String";
 import { resolveThreadWorkingCwd } from "@threadlines/shared/threadCwd";
+import { isTurnAside } from "@threadlines/shared/transcriptRevert";
 import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -98,6 +104,7 @@ import {
   decodeEventCursor,
   encodeEventCursor,
 } from "../assistants/AssistantEvents.ts";
+import { questionAnswerMessageId } from "../orchestration/userInput.ts";
 import {
   childModelRefusal,
   providerModelReasoning,
@@ -132,6 +139,7 @@ import {
   modelLabel,
   READ_MESSAGE_NOT_FOUND,
   readThreadPage,
+  readThreadStatus,
   relatedThreadTitles,
   requestedAgent,
   summarizeThread,
@@ -143,6 +151,7 @@ import {
   type ThreadStatusReading,
   watchThreadStatus,
 } from "../threads/threadOperations.ts";
+import type { ProjectionTurn } from "../persistence/Services/ProjectionTurns.ts";
 import {
   type OutsideQuestionAnswer,
   outsideQuestionAnswers,
@@ -240,6 +249,12 @@ const INBOX_WAITING_THREADS = 50;
 const THREAD_CHANGES_FILES = 200;
 /** All of `thread_changes`' asking the host and git, well under the relay's 30 s. */
 const THREAD_CHANGES_DEADLINE = "6 seconds";
+/** How long `thread_answer` waits for the provider to resolve the question before returning. */
+const ANSWER_SETTLE_DEADLINE = Duration.seconds(10);
+const ANSWER_CLOSED_BEFORE_DELIVERY =
+  "That question closed before the answer reached the agent. thread_read shows what's waiting.";
+const ANSWER_SETTLE_TIMED_OUT =
+  "Timed out waiting for the agent to take the answer. Read the thread to see whether it took, or retry with the same requestId.";
 const RECORD_NOT_KEPT =
   "No assistant is connected to this computer, so it keeps no record of what finished or failed. needsYou is live.";
 /** Recorded events the user dealt with in Threadlines: opened the thread, marked it done or archived it. */
@@ -265,7 +280,10 @@ interface SettingUp {
 
 export interface ConnectToolDeps {
   readonly connections: Pick<OutsideAgentConnectionsShape, "grant">;
-  readonly engine: Pick<OrchestrationEngineShape, "dispatch" | "getCommandReceipt">;
+  readonly engine: Pick<
+    OrchestrationEngineShape,
+    "dispatch" | "getCommandReceipt" | "readThreadEvents"
+  >;
   readonly bootstrap: Pick<ThreadBootstrapShape, "runTurnStart">;
   /** The open projects, read without any thread (the project catalog). */
   readonly projects: Effect.Effect<ReadonlyArray<ConnectProject>>;
@@ -285,6 +303,8 @@ export interface ConnectToolDeps {
     projectId: ProjectId,
   ) => Effect.Effect<OrchestrationProjectShell | undefined>;
   readonly readThread: (threadId: ThreadId) => Effect.Effect<OrchestrationThread | undefined>;
+  /** Turns recorded for a thread (including any pending start), for message-following waits. */
+  readonly listTurns: (threadId: ThreadId) => Effect.Effect<ReadonlyArray<ProjectionTurn>>;
   /** How threads are doing, and where that comes from (ThreadStatusFeed). */
   readonly status: ThreadStatusFeed;
   readonly providers: Effect.Effect<ReadonlyArray<ServerProvider>>;
@@ -464,7 +484,7 @@ const newestReply = (
     (message) =>
       message.role === "assistant" &&
       message.text.trim().length > 0 &&
-      (turnId === null || message.turnId === turnId),
+      (turnId === null || (message.turnId === turnId && message.sideTurnId === undefined)),
   );
   if (reply === undefined) return { reply: null, replyMessageId: null };
   const clipped = clipMessageText(shownText(reply.text.trim()));
@@ -474,6 +494,96 @@ const newestReply = (
     ...(clipped.clipped ? { replyLength: clipped.length } : {}),
   };
 };
+
+/** Whether `message` started a later main turn in `thread` (not an aside, queued, or unsent). */
+const isLaterUserTurnMessage = (message: OrchestrationMessage, queuedIds: ReadonlySet<string>) =>
+  message.role === "user" &&
+  !isTurnAside(message) &&
+  message.notSent !== true &&
+  !queuedIds.has(message.id);
+
+/** Whether another main user turn appears in `thread.messages` after `messageId`. */
+const hasLaterUserTurn = (thread: OrchestrationThread, messageId: string): boolean => {
+  const startIndex = thread.messages.findIndex((message) => message.id === messageId);
+  if (startIndex === -1) return false;
+  const queuedIds = new Set((thread.queuedFollowUps ?? []).map((entry) => entry.messageId));
+  for (let index = startIndex + 1; index < thread.messages.length; index += 1) {
+    if (isLaterUserTurnMessage(thread.messages[index]!, queuedIds)) return true;
+  }
+  return false;
+};
+
+/**
+ * Fallback reply for a followed message when its turn row was not bound to
+ * `pendingMessageId`: only an assistant message strictly after `messageId`
+ * and before any later main user turn, excluding turns known to predate
+ * `messageId` (such as a preceding turn's final message projected just after
+ * a queued follow-up entered the transcript).
+ */
+const replyAfterMessage = (
+  thread: OrchestrationThread | undefined,
+  turns: ReadonlyArray<ProjectionTurn>,
+  messageId: string,
+  shownText: (text: string) => string,
+): Pick<ThreadWaitResult, "reply" | "replyMessageId" | "replyLength"> => {
+  if (thread === undefined) return { reply: null, replyMessageId: null };
+  const startIndex = thread.messages.findIndex((message) => message.id === messageId);
+  if (startIndex === -1) return { reply: null, replyMessageId: null };
+  const sentMessage = thread.messages[startIndex]!;
+  const earlierTurnIds = new Set<string>();
+  for (let index = 0; index < startIndex; index += 1) {
+    const turnId = thread.messages[index]?.turnId;
+    if (turnId != null) earlierTurnIds.add(turnId);
+  }
+  for (const turn of turns) {
+    if (turn.turnId === null) continue;
+    if (
+      (turn.pendingMessageId !== null && turn.pendingMessageId !== messageId) ||
+      (turn.pendingMessageId === null && turn.requestedAt < sentMessage.createdAt)
+    ) {
+      earlierTurnIds.add(turn.turnId);
+    }
+  }
+  for (const activity of thread.activities) {
+    if (activity.kind === "check-back.fired" && activity.turnId !== null) {
+      earlierTurnIds.add(activity.turnId);
+    }
+  }
+  const queuedIds = new Set((thread.queuedFollowUps ?? []).map((entry) => entry.messageId));
+  let reply: OrchestrationMessage | undefined;
+  for (let index = startIndex + 1; index < thread.messages.length; index += 1) {
+    const message = thread.messages[index]!;
+    if (isLaterUserTurnMessage(message, queuedIds)) break;
+    if (
+      message.role === "assistant" &&
+      message.sideTurnId === undefined &&
+      message.text.trim().length > 0 &&
+      (message.turnId === null || !earlierTurnIds.has(message.turnId))
+    ) {
+      reply = message;
+    }
+  }
+  if (reply === undefined) return { reply: null, replyMessageId: null };
+  const clipped = clipMessageText(shownText(reply.text.trim()));
+  return {
+    reply: clipped.text,
+    replyMessageId: reply.id,
+    ...(clipped.clipped ? { replyLength: clipped.length } : {}),
+  };
+};
+
+/** The newest concrete turn row started by `messageId`, if recorded. */
+const newestTurnFor = (
+  turns: ReadonlyArray<ProjectionTurn>,
+  messageId: string,
+): (ProjectionTurn & { readonly turnId: TurnId }) | undefined =>
+  turns
+    .filter(
+      (turn): turn is ProjectionTurn & { readonly turnId: TurnId } =>
+        turn.turnId !== null && turn.pendingMessageId === messageId,
+    )
+    .toSorted((left, right) => left.requestedAt.localeCompare(right.requestedAt))
+    .at(-1);
 
 /** What thread_wait says of a followed message that left the queue unsent. */
 const TAKEN_BACK =
@@ -505,6 +615,114 @@ const hasRunningTurn = (thread: OrchestrationThread) =>
     (thread.session.activeTurnId !== null ||
       thread.session.status === "running" ||
       thread.session.status === "starting"));
+
+type AnswerSettlementEvent =
+  | { readonly kind: "resolved"; readonly closedByHost: boolean }
+  | { readonly kind: "failed"; readonly summary: string; readonly detail: string }
+  | { readonly kind: "gone" };
+
+const answerSettlementFromActivity = (
+  activity: { readonly kind: string; readonly summary: string; readonly payload?: unknown },
+  waitingId: string | null,
+  commandId: string | null,
+): Exclude<AnswerSettlementEvent, { readonly kind: "gone" }> | null => {
+  if (activity.kind === USER_INPUT_ACTIVITY_KINDS.respondFailed) {
+    const payload =
+      typeof activity.payload === "object" && activity.payload !== null
+        ? (activity.payload as { commandId?: unknown; detail?: unknown })
+        : null;
+    const failedCommandId = typeof payload?.commandId === "string" ? payload.commandId : null;
+    const detail = typeof payload?.detail === "string" ? payload.detail : activity.summary;
+    if (
+      (commandId !== null && failedCommandId === commandId) ||
+      (waitingId !== null &&
+        extractPendingRequestId(activity.payload) === waitingId &&
+        isStalePendingRequestFailureDetail(detail))
+    ) {
+      return { kind: "failed", summary: activity.summary, detail };
+    }
+  }
+  if (
+    waitingId !== null &&
+    activity.kind === USER_INPUT_ACTIVITY_KINDS.resolved &&
+    extractPendingRequestId(activity.payload) === waitingId
+  ) {
+    const reason =
+      typeof activity.payload === "object" && activity.payload !== null
+        ? (activity.payload as { reason?: unknown }).reason
+        : undefined;
+    return {
+      kind: "resolved",
+      // Every provider and reactor omits `reason` when an answer is accepted;
+      // any non-empty `reason` (host expiry, turn interrupt, user message, or
+      // Codex turn-completed/resolved expiry) means the question closed without
+      // delivering this answer.
+      closedByHost: typeof reason === "string" && reason.trim().length > 0,
+    };
+  }
+  return null;
+};
+
+const answerSettlementFromEvent =
+  (threadId: ThreadId, waitingId: string, commandId: CommandId) =>
+  (event: OrchestrationEvent): AnswerSettlementEvent | null => {
+    if (event.aggregateKind !== "thread" || event.aggregateId !== threadId) {
+      return null;
+    }
+    if (event.type === "thread.deleted" || event.type === "thread.archived") {
+      return { kind: "gone" };
+    }
+    if (event.type !== "thread.activity-appended") {
+      return null;
+    }
+    return answerSettlementFromActivity(event.payload.activity, waitingId, commandId);
+  };
+
+const answerFailureResult = (
+  threadId: ThreadId,
+  summary: string,
+  detail: string,
+): OutsideThreadAnswerResult => {
+  if (isStalePendingRequestFailureDetail(detail)) {
+    return {
+      outcome: "not_open",
+      detail: "That question isn't open anymore. thread_read shows what's waiting.",
+      threadId,
+    };
+  }
+  if (summary.startsWith("Answer from ") && summary.endsWith(" not sent")) {
+    return { outcome: "not_allowed", detail, threadId };
+  }
+  return {
+    outcome: "failed",
+    detail: `It couldn't be answered: ${detail}`,
+    threadId,
+  };
+};
+
+const answerSettlementInThread = (
+  thread: OrchestrationThread | undefined,
+  waitingId: string | null,
+  commandId: string | null,
+): Exclude<AnswerSettlementEvent, { readonly kind: "gone" }> | null => {
+  if (thread === undefined) return null;
+  // Prefer an explicit failure recorded for this exact command over a later
+  // resolution of the same question (e.g. answered in the app after our failure).
+  if (commandId !== null) {
+    for (let index = thread.activities.length - 1; index >= 0; index -= 1) {
+      const activity = thread.activities[index]!;
+      if (activity.kind !== USER_INPUT_ACTIVITY_KINDS.respondFailed) continue;
+      const match = answerSettlementFromActivity(activity, null, commandId);
+      if (match !== null) return match;
+    }
+  }
+  if (waitingId === null) return null;
+  for (let index = thread.activities.length - 1; index >= 0; index -= 1) {
+    const match = answerSettlementFromActivity(thread.activities[index]!, waitingId, commandId);
+    if (match !== null) return match;
+  }
+  return null;
+};
 
 export const makeConnectToolHandlers = (
   deps: ConnectToolDeps,
@@ -989,59 +1207,179 @@ export const makeConnectToolHandlers = (
           }
           seconds = Math.max(0, seconds - ((yield* nowMillis) - startedAt) / 1000);
         }
-        // Following one message: it may have left the queue unsent already.
-        const followed = input.messageId?.trim();
-        const isFollowed = (queued: { readonly messageId: string }) =>
-          queued.messageId === followed;
-        if (followed !== undefined && followed.length > 0) {
-          const before = yield* deps.readThread(visible.shell.id);
-          if (before !== undefined && messageTakenBack(before, followed)) {
-            return { outcome: "taken_back", detail: TAKEN_BACK };
-          }
-        }
         // Done once it isn't working and none of the caller's messages still
         // waits in its queue to start the next turn. Following one message:
-        // done once that message's turn ended (its turn is the newest one
-        // when it leaves the queue), even if another turn starts right after.
+        // follow that message through queue -> pending start -> its concrete
+        // turn row (never latching the previous turn while the new turn is
+        // starting), and settle once that turn ends (or needs the user), or
+        // immediately as `taken_back` if the message never reached the agent.
+        const followed = input.messageId?.trim();
         const following = followed !== undefined && followed.length > 0;
-        let followedTurn: string | null = null;
-        const isDone = (reading: ThreadStatusReading) => {
-          const shell = reading.shell;
-          if (shell === undefined) return true;
+        type SettledWait =
+          | {
+              readonly kind: "done";
+              readonly reading: ThreadStatusReading;
+              readonly turnId: TurnId | null;
+            }
+          | {
+              readonly kind: "taken_back";
+              readonly reading: ThreadStatusReading;
+            };
+        type WaitEvaluation = { readonly kind: "waiting" } | SettledWait;
+
+        const evaluateFollowed = (
+          reading: ThreadStatusReading,
+          followedId: string,
+        ): Effect.Effect<WaitEvaluation> =>
+          Effect.gen(function* () {
+            const shell = reading.shell;
+            if (shell === undefined) {
+              return { kind: "done" as const, reading, turnId: null };
+            }
+            if ((shell.queuedFollowUps ?? []).some((queued) => queued.messageId === followedId)) {
+              return { kind: "waiting" as const };
+            }
+            const turns = yield* deps.listTurns(shell.id);
+            const turn = newestTurnFor(turns, followedId);
+            if (turn !== undefined) {
+              if (turn.state !== "running" && turn.state !== "pending") {
+                // Re-read status if `reading.shell` predates `turn` settling or
+                // if Stop marked `turn` interrupted before `activeTurnId` cleared.
+                const current =
+                  shell.session?.activeTurnId === turn.turnId ||
+                  shell.session?.status === "starting" ||
+                  (shell.latestTurn?.turnId === turn.turnId && shell.latestTurn.state === "running")
+                    ? yield* readThreadStatus(deps.status, shell.id)
+                    : reading;
+                if (current.shell === undefined) {
+                  return { kind: "done" as const, reading: current, turnId: turn.turnId };
+                }
+                if (
+                  current.shell.session?.activeTurnId === turn.turnId &&
+                  current.status?.word === "working"
+                ) {
+                  return { kind: "waiting" as const };
+                }
+                return { kind: "done" as const, reading: current, turnId: turn.turnId };
+              }
+              if (reading.status?.word === "working" && shell.latestTurn?.turnId === turn.turnId) {
+                return { kind: "waiting" as const };
+              }
+              // Re-read status so a stale `reading` from before `turn` became
+              // `latestTurn` cannot settle early while `turn` just started.
+              const current = yield* readThreadStatus(deps.status, shell.id);
+              if (current.shell === undefined) {
+                return { kind: "done" as const, reading: current, turnId: turn.turnId };
+              }
+              if (
+                current.status?.word === "working" &&
+                current.shell.latestTurn?.turnId === turn.turnId
+              ) {
+                return { kind: "waiting" as const };
+              }
+              return { kind: "done" as const, reading: current, turnId: turn.turnId };
+            }
+
+            // While `pendingStart` still holds `followedId`, the reactor has
+            // neither bound it to a concrete turn nor marked it `notSent`:
+            // keep waiting even if an unrelated provider-initiated turn (such
+            // as a check-back) finishes and leaves the session ready. Stop
+            // waiting if the session itself reached a terminal state.
+            const pendingStart = turns.some(
+              (entry) => entry.turnId === null && entry.pendingMessageId === followedId,
+            );
+            if (
+              pendingStart &&
+              shell.session?.status !== "error" &&
+              shell.session?.status !== "stopped" &&
+              shell.session?.status !== "interrupted"
+            ) {
+              return { kind: "waiting" as const };
+            }
+
+            const thread = yield* deps.readThread(shell.id);
+            if (thread === undefined) {
+              return { kind: "done" as const, reading, turnId: null };
+            }
+            if ((thread.queuedFollowUps ?? []).some((queued) => queued.messageId === followedId)) {
+              return { kind: "waiting" as const };
+            }
+            if (messageTakenBack(thread, followedId)) {
+              return { kind: "taken_back" as const, reading };
+            }
+            if (hasLaterUserTurn(thread, followedId)) {
+              return { kind: "done" as const, reading, turnId: null };
+            }
+            if (shell.session?.status === "starting" || reading.status?.word === "working") {
+              return { kind: "waiting" as const };
+            }
+            return { kind: "done" as const, reading, turnId: null };
+          });
+
+        const evaluate = (reading: ThreadStatusReading): Effect.Effect<WaitEvaluation> => {
           if (!following) {
-            return (
-              reading.status?.word !== "working" &&
-              outsideQueuedOf(shell, caller.connectionId).length === 0
+            const shell = reading.shell;
+            return Effect.succeed(
+              shell === undefined ||
+                (reading.status?.word !== "working" &&
+                  outsideQueuedOf(shell, caller.connectionId).length === 0)
+                ? { kind: "done" as const, reading, turnId: null }
+                : { kind: "waiting" as const },
             );
           }
-          if ((shell.queuedFollowUps ?? []).some(isFollowed)) return false;
-          followedTurn ??= shell.latestTurn?.turnId ?? null;
-          if (followedTurn !== null && shell.latestTurn?.turnId !== followedTurn) return true;
-          return reading.status?.word !== "working";
+          return evaluateFollowed(reading, followed);
         };
-        const settled = yield* watchThreadStatus(deps.status, visible.shell.id).pipe(
-          Stream.filter(isDone),
-          Stream.runHead,
-          Effect.timeoutOption(Duration.millis(seconds * 1000)),
-          Effect.map(Option.flatten),
-        );
+
+        const settled: Option.Option<SettledWait> =
+          seconds === 0
+            ? yield* readThreadStatus(deps.status, visible.shell.id).pipe(
+                Effect.flatMap(evaluate),
+                Effect.map((result) =>
+                  result.kind === "waiting" ? Option.none<SettledWait>() : Option.some(result),
+                ),
+              )
+            : yield* watchThreadStatus(deps.status, visible.shell.id).pipe(
+                Stream.mapEffect(evaluate),
+                Stream.filter((result): result is SettledWait => result.kind !== "waiting"),
+                Stream.runHead,
+                Effect.timeoutOption(Duration.millis(seconds * 1000)),
+                Effect.map(Option.flatten),
+              );
         // A Change can land while it waits: the thread must still be the caller's to see.
         const grant = yield* deps.connections.grant(caller.connectionId);
         const still = grant === null ? undefined : yield* visibleThread(grant, visible.shell.id);
         if (grant === null) return { outcome: "not_allowed", detail: REMOVED };
         if (still === undefined) return { outcome: "not_found", detail: THREAD_NOT_FOUND };
-        const shell = Option.isSome(settled) ? (settled.value.shell ?? still.shell) : still.shell;
+        const shell = Option.isSome(settled)
+          ? (settled.value.reading.shell ?? still.shell)
+          : still.shell;
         const waiting = Option.isSome(settled)
-          ? settled.value.scheduleAnswerWaiting
+          ? settled.value.reading.scheduleAnswerWaiting
           : (yield* deps.status.scheduleAnswerWaiting).has(shell.id);
         const providers = yield* deps.providers;
         const thread = yield* deps.readThread(shell.id);
+        const latestTurns = following ? yield* deps.listTurns(shell.id) : [];
+        const followedTurnId = following
+          ? Option.isSome(settled) && settled.value.kind === "done" && settled.value.turnId !== null
+            ? settled.value.turnId
+            : (newestTurnFor(latestTurns, followed)?.turnId ?? null)
+          : null;
+        // Check `messageTakenBack` even on timeout (`Option.isNone(settled)`) so a
+        // queue removal or `notSent` mark that landed inside the coalescing window
+        // just before the deadline reports `taken_back` instead of `still_working`.
         const takenBack =
-          Option.isSome(settled) &&
-          followed !== undefined &&
-          followed.length > 0 &&
-          thread !== undefined &&
-          messageTakenBack(thread, followed);
+          following &&
+          ((Option.isSome(settled) && settled.value.kind === "taken_back") ||
+            (followedTurnId === null &&
+              thread !== undefined &&
+              messageTakenBack(thread, followed)));
+        const reply = takenBack
+          ? {}
+          : following
+            ? followedTurnId !== null
+              ? newestReply(thread, shownText, followedTurnId)
+              : replyAfterMessage(thread, latestTurns, followed, shownText)
+            : newestReply(thread, shownText);
         return {
           outcome: takenBack ? "taken_back" : Option.isSome(settled) ? "done" : "still_working",
           ...(takenBack ? { detail: TAKEN_BACK } : {}),
@@ -1052,7 +1390,7 @@ export const makeConnectToolHandlers = (
             titleOf: () => undefined,
           }),
           ...(yield* waitingOnOf(shell, waiting, thread)),
-          ...newestReply(thread, shownText, following && !takenBack ? followedTurn : null),
+          ...reply,
           ...queuedOf(caller, thread),
         } satisfies ThreadWaitResult;
       });
@@ -1415,6 +1753,36 @@ export const makeConnectToolHandlers = (
     };
 
     /**
+     * When answering a message-mode question started or queued a new turn,
+     * return its deterministic message id so `thread_wait` can follow it.
+     * Native provider answers and steered follow-ups do not create a new turn
+     * row or queued item, so they return undefined.
+     */
+    const findAnswerTurnMessageId = (
+      threadId: ThreadId,
+      waitingId: string,
+    ): Effect.Effect<string | undefined> =>
+      Effect.gen(function* () {
+        const answerMessageId = questionAnswerMessageId(waitingId);
+        const [turns, shell, current] = yield* Effect.all([
+          deps.listTurns(threadId),
+          deps.status.readShell(threadId),
+          deps.readThread(threadId),
+        ]);
+        if (
+          turns.some((entry) => entry.pendingMessageId === answerMessageId) ||
+          (shell?.queuedFollowUps ?? []).some((queued) => queued.messageId === answerMessageId) ||
+          (current?.messages.some(
+            (message) => message.id === answerMessageId && message.turnId === null,
+          ) ??
+            false)
+        ) {
+          return answerMessageId;
+        }
+        return undefined;
+      });
+
+    /**
      * The answer an earlier call under the same request id stands for: its
      * own when it finished; when a restart cut it off, what it left. Only
      * while its thread is still in the connection's projects: one the user
@@ -1488,14 +1856,123 @@ export const makeConnectToolHandlers = (
               ...(row.threadId !== null ? { threadId: row.threadId } : {}),
             };
           }
-          return reached
-            ? { outcome: "sent" as const, detail: "Sent.", threadId: row.threadId ?? undefined }
-            : {
+          if (reached) {
+            const recoveredMessageId =
+              row.threadId === null || row.commandId === null || Option.isNone(receipt)
+                ? undefined
+                : yield* deps.engine
+                    .readThreadEvents({
+                      threadId: row.threadId,
+                      fromSequenceExclusive: Math.max(0, receipt.value.resultSequence - 100),
+                      toSequenceInclusive: receipt.value.resultSequence,
+                      limit: 100,
+                    })
+                    .pipe(
+                      Effect.map((events) => {
+                        const match = events.find(
+                          (event) =>
+                            event.commandId === row.commandId &&
+                            (event.type === "thread.turn-start-requested" ||
+                              event.type === "thread.message-sent"),
+                        );
+                        return match !== undefined &&
+                          (match.type === "thread.turn-start-requested" ||
+                            match.type === "thread.message-sent")
+                          ? match.payload.messageId
+                          : undefined;
+                      }),
+                      Effect.orElseSucceed(() => undefined),
+                    );
+            return {
+              outcome: "sent" as const,
+              detail: "Sent.",
+              threadId: row.threadId ?? undefined,
+              ...(recoveredMessageId !== undefined ? { messageId: recoveredMessageId } : {}),
+            };
+          }
+          return {
+            outcome: "failed" as const,
+            detail:
+              "Threadlines restarted while this message was being sent, and it may not have arrived. Read the thread, then send again with a new requestId.",
+            ...(row.threadId !== null ? { threadId: row.threadId } : {}),
+          };
+        }
+        if (row.tool === "thread_answer") {
+          if (!reached) {
+            return {
+              outcome: "failed" as const,
+              detail:
+                "Threadlines restarted while sending this answer, and it may not have arrived. Read the thread, then answer again with a new requestId.",
+              ...(row.threadId !== null ? { threadId: row.threadId } : {}),
+            };
+          }
+          const recoveredWaitingId =
+            row.threadId === null || row.commandId === null || Option.isNone(receipt)
+              ? null
+              : yield* deps.engine
+                  .readThreadEvents({
+                    threadId: row.threadId,
+                    fromSequenceExclusive: Math.max(0, receipt.value.resultSequence - 100),
+                    toSequenceInclusive: receipt.value.resultSequence,
+                    limit: 100,
+                  })
+                  .pipe(
+                    Effect.map((events) => {
+                      const match = events.find(
+                        (event) =>
+                          event.commandId === row.commandId &&
+                          event.type === "thread.user-input-response-requested",
+                      );
+                      return match !== undefined &&
+                        match.type === "thread.user-input-response-requested"
+                        ? match.payload.requestId
+                        : null;
+                    }),
+                    Effect.orElseSucceed(() => null),
+                  );
+          if (row.threadId !== null) {
+            const currentThread = yield* deps.readThread(row.threadId);
+            const settled = answerSettlementInThread(
+              currentThread,
+              recoveredWaitingId,
+              row.commandId,
+            );
+            if (settled?.kind === "failed") {
+              return answerFailureResult(row.threadId, settled.summary, settled.detail);
+            }
+            if (settled?.kind === "resolved" && settled.closedByHost) {
+              return {
+                outcome: "not_open" as const,
+                detail: ANSWER_CLOSED_BEFORE_DELIVERY,
+                threadId: row.threadId,
+              };
+            }
+            if (
+              settled === null &&
+              recoveredWaitingId !== null &&
+              currentThread !== undefined &&
+              collectOpenPendingRequests(currentThread.activities, USER_INPUT_ACTIVITY_KINDS).some(
+                (entry) => entry.requestId === recoveredWaitingId,
+              )
+            ) {
+              return {
                 outcome: "failed" as const,
                 detail:
-                  "Threadlines restarted while this message was being sent, and it may not have arrived. Read the thread, then send again with a new requestId.",
-                ...(row.threadId !== null ? { threadId: row.threadId } : {}),
+                  "This answer hasn't reached the agent yet (Threadlines restarted or timed out while delivering it). Read the thread, then answer again with a new requestId if it's still open.",
+                threadId: row.threadId,
               };
+            }
+          }
+          const recoveredMessageId =
+            row.threadId !== null && recoveredWaitingId !== null
+              ? yield* findAnswerTurnMessageId(row.threadId, recoveredWaitingId)
+              : undefined;
+          return {
+            outcome: "answered" as const,
+            detail: "Answered. The agent carries on; use thread_wait to follow it.",
+            ...(row.threadId !== null ? { threadId: row.threadId } : {}),
+            ...(recoveredMessageId !== undefined ? { messageId: recoveredMessageId } : {}),
+          };
         }
         if (reached && shell !== undefined) {
           return {
@@ -2488,36 +2965,104 @@ export const makeConnectToolHandlers = (
           createdAt,
         });
         if (refused !== null) return refused;
-        const answered = yield* deps.engine
-          .dispatch({
-            type: "thread.user-input.respond",
-            commandId,
-            threadId: thread.id,
-            requestId: ApprovalRequestId.make(input.waitingId),
-            answers: built.answers,
-            fromOutside: outsideOrigin(caller, grant),
-            createdAt,
-          })
-          .pipe(Effect.result);
-        if (answered._tag === "Success") {
-          return yield* remember(caller, requestId, {
-            outcome: "answered" as const,
-            detail: "Answered. The agent carries on; use thread_wait to follow it.",
-            threadId: thread.id,
-          });
-        }
-        const error = answered.failure;
-        return yield* forget(caller, requestId).pipe(
-          Effect.as(
-            "refusal" in error && error.refusal === "above_ceiling"
-              ? { outcome: "not_allowed" as const, detail: error.detail, threadId: thread.id }
-              : {
-                  outcome: "failed" as const,
-                  detail: `It couldn't be answered: ${"detail" in error && typeof error.detail === "string" ? error.detail : error.message}`,
-                  threadId: thread.id,
-                },
-          ),
+        // Subscribe before dispatching so an instant resolution or refusal
+        // from ProviderCommandReactor is never missed. Waiting for settlement
+        // guarantees an immediate thread_wait will not still see this question
+        // as `needs the user`, and surfaces reactor-level delivery failures.
+        const dispatched = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const events = yield* deps.status.subscribeEvents;
+            const answered = yield* deps.engine
+              .dispatch({
+                type: "thread.user-input.respond",
+                commandId,
+                threadId: thread.id,
+                requestId: ApprovalRequestId.make(input.waitingId),
+                answers: built.answers,
+                fromOutside: outsideOrigin(caller, grant),
+                createdAt,
+              })
+              .pipe(Effect.result);
+            if (answered._tag === "Failure") {
+              return { kind: "dispatch_failed" as const, error: answered.failure };
+            }
+            const timed = yield* events.pipe(
+              Stream.map(answerSettlementFromEvent(thread.id, input.waitingId, commandId)),
+              Stream.filter((event): event is AnswerSettlementEvent => event !== null),
+              Stream.runHead,
+              Effect.timeoutOption(ANSWER_SETTLE_DEADLINE),
+            );
+            return {
+              kind: "dispatched" as const,
+              timedOut: Option.isNone(timed),
+              resolution: Option.flatten(timed),
+            };
+          }),
         );
+        if (dispatched.kind === "dispatch_failed") {
+          const error = dispatched.error;
+          return yield* forget(caller, requestId).pipe(
+            Effect.as(
+              "refusal" in error && error.refusal === "above_ceiling"
+                ? { outcome: "not_allowed" as const, detail: error.detail, threadId: thread.id }
+                : {
+                    outcome: "failed" as const,
+                    detail: `It couldn't be answered: ${"detail" in error && typeof error.detail === "string" ? error.detail : error.message}`,
+                    threadId: thread.id,
+                  },
+            ),
+          );
+        }
+        const currentAfter = Option.isSome(dispatched.resolution)
+          ? undefined
+          : yield* deps.readThread(thread.id);
+        const settlement: AnswerSettlementEvent | null = Option.isSome(dispatched.resolution)
+          ? dispatched.resolution.value
+          : answerSettlementInThread(currentAfter, input.waitingId, commandId);
+        if (settlement?.kind === "gone") {
+          return yield* forget(caller, requestId).pipe(
+            Effect.as({ outcome: "not_found" as const, detail: THREAD_NOT_FOUND }),
+          );
+        }
+        if (settlement?.kind === "failed") {
+          return yield* forget(caller, requestId).pipe(
+            Effect.as(answerFailureResult(thread.id, settlement.summary, settlement.detail)),
+          );
+        }
+        if (settlement?.kind === "resolved" && settlement.closedByHost) {
+          return yield* forget(caller, requestId).pipe(
+            Effect.as({
+              outcome: "not_open" as const,
+              detail: ANSWER_CLOSED_BEFORE_DELIVERY,
+              threadId: thread.id,
+            }),
+          );
+        }
+        if (
+          dispatched.timedOut &&
+          settlement === null &&
+          (currentAfter === undefined ||
+            collectOpenPendingRequests(currentAfter.activities, USER_INPUT_ACTIVITY_KINDS).some(
+              (entry) => entry.requestId === input.waitingId,
+            ))
+        ) {
+          // Keep the request row claimed with `commandId` (neither remembered
+          // as answered nor forgotten) so a retry with the same requestId
+          // inspects the recorded command instead of double-dispatching, and
+          // `--wait` does not proceed while the question is still open.
+          return {
+            outcome: "failed" as const,
+            detail: ANSWER_SETTLE_TIMED_OUT,
+            threadId: thread.id,
+          };
+        }
+        const messageId = yield* findAnswerTurnMessageId(thread.id, input.waitingId);
+        return yield* remember(caller, requestId, {
+          outcome: "answered" as const,
+          detail: "Answered. The agent carries on; use thread_wait to follow it.",
+          threadId: thread.id,
+          ...(messageId !== undefined ? { messageId } : {}),
+        });
       });
 
     // -------------------------------------------------------------------------

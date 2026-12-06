@@ -4888,6 +4888,12 @@ const ThreadSessionSetCommand = Schema.Struct({
    * on, the decider rejects the stale update instead of clobbering it.
    */
   requireCurrentSession: Schema.optional(Schema.Boolean),
+  /**
+   * When true, keep the thread's live session untouched and only apply
+   * `turnStartedBy` binding (used when a turn already ended or the session
+   * moved on before `sendTurn` acknowledged it).
+   */
+  keepCurrentSession: Schema.optional(Schema.Literal(true)),
   createdAt: IsoDateTime,
 });
 

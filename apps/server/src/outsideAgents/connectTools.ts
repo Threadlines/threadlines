@@ -313,6 +313,8 @@ export const OutsideThreadAnswerResult = Schema.Struct({
   detail: Detail,
   retryAfterSeconds: RetryAfter,
   threadId: Schema.optional(Schema.String),
+  /** When answering started or queued a new turn, its message id: thread_wait's `messageId` follows it. */
+  messageId: Schema.optional(Schema.String),
 });
 export type OutsideThreadAnswerResult = typeof OutsideThreadAnswerResult.Type;
 
