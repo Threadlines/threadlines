@@ -190,7 +190,7 @@ class RevealMask {
     private readonly onActiveChange: (active: boolean) => void,
     private readonly onSettled: () => void,
   ) {
-    this.observer = new MutationObserver(() => this.sync());
+    this.observer = new MutationObserver((records) => this.sync(records));
     this.observer.observe(container, { childList: true, characterData: true, subtree: true });
     this.sync();
   }
@@ -198,18 +198,36 @@ class RevealMask {
   dispose() {
     if (this.disposed) return;
     this.disposed = true;
+    const mutatedTextNodes = this.drainMutatedTextNodes();
     this.observer.disconnect();
     if (this.frame !== null) cancelAnimationFrame(this.frame);
     this.frame = null;
-    this.restoreAll();
+    this.restoreAll(mutatedTextNodes);
+  }
+
+  private drainMutatedTextNodes(records?: ReadonlyArray<MutationRecord>): Set<Text> {
+    const mutatedTextNodes = new Set<Text>();
+    if (records) {
+      for (const record of records) {
+        if (record.type === "characterData" && record.target.nodeType === Node.TEXT_NODE) {
+          mutatedTextNodes.add(record.target as Text);
+        }
+      }
+    }
+    for (const record of this.observer.takeRecords()) {
+      if (record.type === "characterData" && record.target.nodeType === Node.TEXT_NODE) {
+        mutatedTextNodes.add(record.target as Text);
+      }
+    }
+    return mutatedTextNodes;
   }
 
   /** Re-reads the DOM after React (or a deferred render) committed new text. */
-  sync() {
+  sync(records?: ReadonlyArray<MutationRecord>) {
     if (this.disposed) return;
     const now = performance.now();
     const previousTotal = this.total;
-    this.collect();
+    this.collect(this.drainMutatedTextNodes(records));
 
     const streaming = this.isStreaming();
     if (this.shown === null) {
@@ -255,7 +273,7 @@ class RevealMask {
     this.schedule();
   }
 
-  private collect() {
+  private collect(mutatedTextNodes: ReadonlySet<Text>) {
     const walker = document.createTreeWalker(this.container, NodeFilter.SHOW_TEXT);
     const entries: TextEntry[] = [];
     const startByNode = new Map<Text, number>();
@@ -263,9 +281,10 @@ class RevealMask {
     for (let node = walker.nextNode(); node; node = walker.nextNode()) {
       const text = node as Text;
       let entry = this.known.get(text);
-      if (!entry || text.data !== entry.written) {
+      if (!entry || text.data !== entry.written || mutatedTextNodes.has(text)) {
         // Either a node we have never seen or one React rewrote since we
-        // truncated it; its current data is the authoritative full text.
+        // truncated it (including shrinking a reused node to equal our masked
+        // prefix); its current data is the authoritative full text.
         entry = { node: text, full: text.data, written: text.data, start: offset };
         this.known.set(text, entry);
       }
@@ -328,7 +347,7 @@ class RevealMask {
     if (this.disposed || this.shown === null) return;
     if (!this.isStreaming() && this.awaitingDeferredSettle) {
       this.awaitingDeferredSettle = false;
-      this.collect();
+      this.collect(this.drainMutatedTextNodes());
       if (this.shown < this.total && this.drain === null) {
         this.drain = { startAt: now, from: this.shown };
       }
@@ -418,8 +437,14 @@ class RevealMask {
     this.blocksMasked = true;
   }
 
-  private restoreAll() {
+  private restoreAll(mutatedTextNodes?: ReadonlySet<Text>) {
     for (const entry of this.entries) {
+      if (mutatedTextNodes?.has(entry.node) || entry.node.data !== entry.written) {
+        // React already rewrote this node since we masked it; keep React's text.
+        entry.full = entry.node.data;
+        entry.written = entry.node.data;
+        continue;
+      }
       if (entry.written !== entry.full) {
         entry.node.data = entry.full;
         entry.written = entry.full;

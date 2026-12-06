@@ -31,6 +31,7 @@ import {
   deriveDetectedBackgroundRunLabel,
   deriveFailedTurnRetryMessageId,
   deriveProviderBackgroundRuns,
+  deriveThreadProviderBackgroundRuns,
   matchDetectedProviderRun,
   deriveProviderSendPreflight,
   deriveProviderAuthReconnectPrompt,
@@ -1814,6 +1815,90 @@ describe("deriveProviderBackgroundRuns", () => {
     });
     expect(plain.runs).toHaveLength(1);
     expect(plain.promotedSubagentRuns.size).toBe(0);
+  });
+
+  it("reuses the cached activity snapshot across ordinary streaming message deltas", () => {
+    const activities: OrchestrationThreadActivity[] = [
+      {
+        id: EventId.make("evt-bg-task-start"),
+        tone: "info",
+        kind: "task.started",
+        summary: "Background task started",
+        payload: {
+          taskId: "task-cache-1",
+          taskType: "local_bash",
+          description: "Run dev server",
+          command: "vp dev",
+        },
+        turnId: TurnId.make("turn-1"),
+        sequence: 1,
+        createdAt: "2026-03-01T10:00:00.000Z",
+      },
+    ];
+    const emptySpawnIds = new Set<string>();
+    const first = deriveThreadProviderBackgroundRuns(
+      "thread-cache-test",
+      activities,
+      [
+        {
+          id: MessageId.make("msg-stream-1"),
+          role: "assistant",
+          text: "First chunk of ordinary prose.",
+          createdAt: "2026-03-01T10:00:01.000Z",
+          streaming: true,
+        },
+      ],
+      1,
+      0,
+      TurnId.make("turn-1"),
+      emptySpawnIds,
+      undefined,
+      undefined,
+    );
+    const second = deriveThreadProviderBackgroundRuns(
+      "thread-cache-test",
+      activities,
+      [
+        {
+          id: MessageId.make("msg-stream-1"),
+          role: "assistant",
+          text: "First chunk of ordinary prose. Second chunk with more prose.",
+          createdAt: "2026-03-01T10:00:01.000Z",
+          streaming: true,
+        },
+      ],
+      1,
+      0,
+      TurnId.make("turn-1"),
+      emptySpawnIds,
+      undefined,
+      undefined,
+    );
+    expect(second).toBe(first);
+
+    const withUrl = deriveThreadProviderBackgroundRuns(
+      "thread-cache-test",
+      activities,
+      [
+        {
+          id: MessageId.make("msg-stream-1"),
+          role: "assistant",
+          text: "Preview server running at http://127.0.0.1:4173",
+          createdAt: "2026-03-01T10:00:01.000Z",
+          streaming: true,
+        },
+      ],
+      1,
+      0,
+      TurnId.make("turn-1"),
+      emptySpawnIds,
+      undefined,
+      undefined,
+    );
+    expect(withUrl.runs).toBe(first.runs);
+    expect(withUrl.promotedSubagentRuns).toBe(first.promotedSubagentRuns);
+    expect(withUrl.stoppableSubagentTasks).toBe(first.stoppableSubagentTasks);
+    expect(withUrl.detectionSeeds.urls).toContain("http://127.0.0.1:4173");
   });
 });
 

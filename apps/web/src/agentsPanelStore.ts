@@ -125,6 +125,44 @@ interface AgentsPanelStoreState {
   selectSwarm: (selection: SwarmSelection | null) => void;
 }
 
+function sameAgentsPanelSource(
+  left: AgentsPanelSource | null,
+  right: AgentsPanelSource | null,
+): boolean {
+  if (left === right) return true;
+  if (!left || !right) return false;
+  return (
+    left.environmentId === right.environmentId &&
+    left.threadId === right.threadId &&
+    left.subagents === right.subagents &&
+    left.subagentRuns === right.subagentRuns &&
+    left.history === right.history &&
+    left.providerInstanceId === right.providerInstanceId &&
+    left.providerLabel === right.providerLabel &&
+    left.turnInFlight === right.turnInFlight &&
+    left.activeTurnId === right.activeTurnId &&
+    left.turnStartedAt === right.turnStartedAt &&
+    left.hydrated === right.hydrated &&
+    left.threadCwd === right.threadCwd &&
+    left.workflowRuns === right.workflowRuns &&
+    left.onStopBackgroundRun === right.onStopBackgroundRun &&
+    left.onStopWorkflowRun === right.onStopWorkflowRun
+  );
+}
+
+function sameAgentsPanelActivitySource(
+  left: AgentsPanelActivitySource | null,
+  right: AgentsPanelActivitySource | null,
+): boolean {
+  if (left === right) return true;
+  if (!left || !right) return false;
+  return (
+    left.environmentId === right.environmentId &&
+    left.threadId === right.threadId &&
+    left.workEntries === right.workEntries
+  );
+}
+
 export const useAgentsPanelStore = create<AgentsPanelStoreState>((set) => ({
   source: null,
   activitySource: null,
@@ -133,6 +171,9 @@ export const useAgentsPanelStore = create<AgentsPanelStoreState>((set) => ({
   selectedSwarm: null,
   publishSource: (source) => {
     set((state) => {
+      if (sameAgentsPanelSource(state.source, source)) {
+        return state;
+      }
       // A drill-in belongs to the environment + thread it was opened from;
       // leaving either drops it rather than pointing the panel at stale state.
       const sameThread =
@@ -147,7 +188,11 @@ export const useAgentsPanelStore = create<AgentsPanelStoreState>((set) => ({
     });
   },
   publishActivitySource: (activitySource) => {
-    set({ activitySource });
+    set((state) =>
+      sameAgentsPanelActivitySource(state.activitySource, activitySource)
+        ? state
+        : { activitySource },
+    );
   },
   selectAgent: (agentId) => {
     set({

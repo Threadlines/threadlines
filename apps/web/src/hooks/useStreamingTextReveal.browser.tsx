@@ -109,4 +109,86 @@ describe("useStreamingTextReveal", () => {
       vi.useRealTimers();
     }
   });
+
+  it("does not restore stale raw markdown when React shrinks a reused Text node to equal the masked prefix", async () => {
+    vi.useFakeTimers({ toFake: ["requestAnimationFrame", "cancelAnimationFrame", "performance"] });
+    try {
+      let api: {
+        setState: (next: {
+          readonly prefix: string;
+          readonly linkLabel: string | null;
+          readonly streaming: boolean;
+        }) => void;
+      } | null = null;
+
+      function LinkCloseHarness({
+        onApi,
+      }: {
+        onApi: (next: {
+          setState: (value: {
+            readonly prefix: string;
+            readonly linkLabel: string | null;
+            readonly streaming: boolean;
+          }) => void;
+        }) => void;
+      }) {
+        const [state, setState] = useState<{
+          readonly prefix: string;
+          readonly linkLabel: string | null;
+          readonly streaming: boolean;
+        }>({ prefix: "Read ", linkLabel: null, streaming: true });
+        const ref = useRef<HTMLDivElement>(null);
+        const { revealing } = useStreamingTextReveal(ref, state.streaming);
+        onApi({ setState });
+        return (
+          <div>
+            <div ref={ref} data-testid="link-body">
+              <p>
+                {state.prefix}
+                {state.linkLabel !== null ? (
+                  <a href="https://example.com">{state.linkLabel}</a>
+                ) : null}
+              </p>
+            </div>
+            <span data-testid="link-state">{revealing ? "revealing" : "settled"}</span>
+            <span data-testid="link-prefix-len">{state.prefix.length}</span>
+          </div>
+        );
+      }
+
+      const screen = await render(
+        <LinkCloseHarness
+          onApi={(next) => {
+            api = next;
+          }}
+        />,
+      );
+      const body = screen.getByTestId("link-body").element();
+      const prefixLen = screen.getByTestId("link-prefix-len");
+
+      // First sight is "Read " (shown = 5).
+      await expect.element(prefixLen).toHaveTextContent("5");
+      expect(body.textContent).toBe("Read ");
+
+      // Second chunk grows the same Text node with an unclosed markdown link,
+      // which RevealMask truncates to a shorter masked prefix.
+      const rawPrefix = "Read [docs](https://example.com/long-streaming-path-still-arriving";
+      api!.setState({ prefix: rawPrefix, linkLabel: null, streaming: true });
+      await expect.element(prefixLen).toHaveTextContent(String(rawPrefix.length));
+      const maskedPrefix = body.textContent ?? "";
+      expect(maskedPrefix.length).toBeLessThan(rawPrefix.length);
+      expect(rawPrefix.startsWith(maskedPrefix)).toBe(true);
+
+      // Now React rewrites that exact reused Text node to equal the masked
+      // prefix (`entry.written`) and appends <a>docs</a> as streaming ends.
+      api!.setState({ prefix: maskedPrefix, linkLabel: "docs", streaming: false });
+      await expect.element(prefixLen).toHaveTextContent(String(maskedPrefix.length));
+      vi.advanceTimersByTime(300);
+
+      await expect.element(screen.getByTestId("link-state")).toMatchTextContent("settled");
+      expect(body.textContent).toBe(`${maskedPrefix}docs`);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

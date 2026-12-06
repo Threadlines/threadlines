@@ -34,6 +34,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { render } from "vitest-browser-react";
 
 import { updateSettings } from "../hooks/useSettings";
+import { useAgentsPanelStore } from "../agentsPanelStore";
 import { useComposerDraftStore } from "../composerDraftStore";
 import { useRoomRecipientStore } from "../rooms";
 import { composerAcceptsImages } from "./chat/composerImageSupport";
@@ -3603,6 +3604,126 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
         (request) => request._tag === WS_METHODS.serverResolveBackgroundRuns,
       );
       expect(resolveCalls.length).toBeGreaterThanOrEqual(1);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("does not republish AgentsPanelSource on streaming text deltas in a room", async () => {
+    const turnId = "turn-quiet-agents-panel" as TurnId;
+    const assistantId = MessageId.make("msg-assistant-quiet-agents-panel");
+    const astraId = "dddddddd-eeee-4fff-8111-222222222222" as ThreadParticipantId;
+    const base = createSnapshotForTargetUser({
+      targetMessageId: "msg-user-quiet-agents-panel" as MessageId,
+      targetText: "stream without waking route",
+    });
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      configureFixture: withCodexModels,
+      snapshot: {
+        ...base,
+        threads: base.threads.map((thread) =>
+          thread.id === THREAD_ID
+            ? {
+                ...thread,
+                participants: [
+                  {
+                    id: astraId,
+                    handle: "Astra",
+                    modelSelection: {
+                      instanceId: ProviderInstanceId.make("codex"),
+                      model: "gpt-6-astra",
+                    },
+                    joinedAt: NOW_ISO,
+                    leftAt: null,
+                  },
+                ],
+                messages: [
+                  ...thread.messages,
+                  {
+                    id: assistantId,
+                    role: "assistant" as const,
+                    text: "Starting reply.\n",
+                    turnId,
+                    streaming: true,
+                    createdAt: isoAt(120),
+                    updatedAt: isoAt(120),
+                  },
+                ],
+                latestTurn: {
+                  turnId,
+                  state: "running" as const,
+                  requestedAt: isoAt(119),
+                  startedAt: isoAt(120),
+                  completedAt: null,
+                  assistantMessageId: assistantId,
+                },
+              }
+            : thread,
+        ),
+      },
+    });
+
+    try {
+      await waitForThreadDetailSubscription(THREAD_ID);
+      await waitForElement(
+        () => document.querySelector<HTMLElement>(`[data-message-id="${assistantId}"]`),
+        "Unable to find streaming assistant message.",
+      );
+      await vi.waitFor(
+        () => expect(useAgentsPanelStore.getState().source?.threadId).toBe(THREAD_ID),
+        { timeout: 8_000, interval: 16 },
+      );
+
+      let sourceUpdates = 0;
+      const unsubscribe = useAgentsPanelStore.subscribe((state, prev) => {
+        if (state.source !== prev.source) {
+          sourceUpdates += 1;
+        }
+      });
+
+      try {
+        for (let tick = 1; tick <= 10; tick += 1) {
+          rpcHarness.emitStreamValue(ORCHESTRATION_WS_METHODS.subscribeThread, {
+            kind: "event",
+            event: {
+              sequence: fixture.snapshot.snapshotSequence + tick,
+              eventId: EventId.make(`evt-quiet-stream-${tick}`),
+              aggregateKind: "thread",
+              aggregateId: THREAD_ID,
+              occurredAt: isoAt(120 + tick),
+              commandId: null,
+              causationEventId: null,
+              correlationId: null,
+              metadata: {},
+              type: "thread.message-sent",
+              payload: {
+                threadId: THREAD_ID,
+                messageId: assistantId,
+                role: "assistant",
+                text: `Streaming delta ${tick}.\n`,
+                turnId,
+                streaming: true,
+                createdAt: isoAt(120),
+                updatedAt: isoAt(120 + tick),
+              },
+            },
+          });
+          await new Promise((resolve) => window.setTimeout(resolve, 25));
+        }
+        await vi.waitFor(
+          () => {
+            expect(
+              document.querySelector(`[data-message-id="${assistantId}"]`)?.textContent,
+            ).toContain("Streaming delta 10.");
+          },
+          { timeout: 8_000, interval: 16 },
+        );
+      } finally {
+        unsubscribe();
+      }
+
+      expect(sourceUpdates).toBe(0);
     } finally {
       await mounted.cleanup();
     }
