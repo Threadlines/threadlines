@@ -620,7 +620,7 @@ export const COMPARISONS: readonly Comparison[] = [
       "You want native phone apps or a hosted web app.",
       "Your code lives on Forgejo or Gitea.",
       "You want usage limits pooled across accounts.",
-      "You'd rather use the bigger project, with about 31,000 stars.",
+      "You'd rather use the bigger project, with about 90,000 stars.",
     ],
     faq: [
       {
