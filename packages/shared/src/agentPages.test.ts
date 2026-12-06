@@ -310,16 +310,29 @@ describe("findViewportHeightUnit", () => {
     expect(
       findViewportHeightUnit('<script>el.style.setProperty("height", "45dvh");</script>'),
     ).toBe("45dvh");
+    expect(findViewportHeightUnit('<div title="a > b" style="height: 100vh"></div>')).toBe("100vh");
+    expect(findViewportHeightUnit('<style title="a > b">body { height: 75vh; }</style>')).toBe(
+      "75vh",
+    );
   });
 
-  it("ignores prose, CSS comments and strings, class identifiers, vw/vmin, and base64 image runs", () => {
+  it("ignores prose, HTML/CSS comments and strings, class identifiers, vw/vmin, and base64 image runs", () => {
     expect(findViewportHeightUnit("<p>Never use 100vh on html or body.</p>")).toBeUndefined();
+    expect(
+      findViewportHeightUnit('<!-- <div style="height: 100vh"></div> --><p>ok</p>'),
+    ).toBeUndefined();
+    expect(findViewportHeightUnit('<div data-note=" style=100vh">ok</div>')).toBeUndefined();
     expect(
       findViewportHeightUnit(
         '<style>/* 100vh */ .h-100vh::after { content: "100vh"; width: 50vw; height: 20vmin; }</style>',
       ),
     ).toBeUndefined();
     expect(findViewportHeightUnit('<img src="data:image/png;base64,ABC1vhDEF">')).toBeUndefined();
+  });
+
+  it("scans pathological repeated attributes in linear time", () => {
+    expect(findViewportHeightUnit(`<div ${"=".repeat(50_000)}`)).toBeUndefined();
+    expect(findViewportHeightUnit(`<script ${"=".repeat(50_000)}`)).toBeUndefined();
   });
 });
 

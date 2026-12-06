@@ -485,13 +485,14 @@ export const AGENT_PAGE_INLINE_RULES =
 // HTML viewport-height unit check
 
 // Check stylesheets, style attributes, and scripts (which may write either); skip comments whole.
-// Consume unclosed comments, tags, or quotes through EOF to keep every pattern linear.
-const HTML_CSS_SOURCE =
-  /<!--(?:-?>|[\s\S]*?(?:--!?>|$))|<script(?=[\s/>])((?:=\s*(?:"[^"]*(?:"|$)|'[^']*(?:'|$)|[^\s>]*)|[^>])*)(?:>|$)([\s\S]*?)(?:<\/script\s*>|$)|<style(?=[\s/>])[^>]*(?:>|$)([\s\S]*?)(?:<\/style\s*>|$)|<[a-z]((?:=\s*(?:"[^"]*(?:"|$)|'[^']*(?:'|$)|[^\s>]*)|[^>])*)/gi;
+// Linear scanners consume unclosed comments, tags, or quotes through EOF without backtracking.
+const HTML_COMMENT_END = /--!?>/g;
+const HTML_SCRIPT_CLOSE = /<\/script\s*>/gi;
+const HTML_STYLE_CLOSE = /<\/style\s*>/gi;
 const TAG_STYLE =
-  /\sstyle\s*=\s*(?:"([^"]*)(?:"|$)|'([^']*)(?:'|$)|([^\s>]+))|=\s*(?:"[^"]*(?:"|$)|'[^']*(?:'|$)|[^\s>]*)/gi;
+  /\sstyle\s*=\s*(?:"([^"]*)(?:"|$)|'([^']*)(?:'|$)|([^\s>]*))|=\s*(?:"[^"]*(?:"|$)|'[^']*(?:'|$)|[^\s>]*)/gi;
 const SCRIPT_STYLE =
-  /<!--[\s\S]*?(?:-->|$)|<style(?=[\s/>])[^>]*(?:>|$)([\s\S]*?)(?:<\/style\s*>|$)|\sstyle\s*=\s*(?:"([^"]*)(?:"|$)|'([^']*)(?:'|$)|([^\s>]+))|\.\s*(?:cssText|height|minHeight|maxHeight|blockSize|minBlockSize|maxBlockSize)\s*=\s*(?:"([^"]*)"|'([^']*)'|`([^`]*)`)|\.setProperty\s*\(\s*["'](?:height|min-height|max-height|block-size|min-block-size|max-block-size)["']\s*,\s*(?:"([^"]*)"|'([^']*)'|`([^`]*)`)/gi;
+  /<!--[\s\S]*?(?:-->|$)|<style(?=[\s/>])[^>]*(?:>|$)([\s\S]*?)(?:<\/style\s*>|$)|\sstyle\s*=\s*(?:"([^"]*)(?:"|$)|'([^']*)(?:'|$)|([^\s>]*))|\.\s*(?:cssText|height|minHeight|maxHeight|blockSize|minBlockSize|maxBlockSize)\s*=\s*(?:"([^"]*)(?:"|$)|'([^']*)(?:'|$)|`([^`]*)(?:`|$))|\.setProperty\s*\(\s*["'](?:height|min-height|max-height|block-size|min-block-size|max-block-size)["']\s*,\s*(?:"([^"]*)(?:"|$)|'([^']*)(?:'|$)|`([^`]*)(?:`|$))/gi;
 // vb and vmax follow the frame height too; vmin stays, as the frame width caps it.
 // Lookbehind skips base64 runs and class identifiers such as `.h-100vh`.
 const VIEWPORT_HEIGHT_UNIT =
@@ -501,6 +502,41 @@ const CSS_VIEWPORT_HEIGHT_UNIT = new RegExp(
   String.raw`\\[\s\S]|url\((?!\s*["'])[^)]*\)?|\/\*[\s\S]*?(?:\*\/|$)|"(?:\\(?:\r\n|[\s\S])|[^"\\\r\n\f])*"?|'(?:\\(?:\r\n|[\s\S])|[^'\\\r\n\f])*'?|(${VIEWPORT_HEIGHT_UNIT.source})`,
   "gi",
 );
+
+const isAsciiLetter = (code: number): boolean =>
+  (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+
+const isAsciiWhitespace = (code: number): boolean =>
+  code === 32 || code === 9 || code === 10 || code === 12 || code === 13;
+
+function findHtmlCommentEnd(html: string, commentStart: number): number {
+  if (html.startsWith("<!-->", commentStart)) return commentStart + 5;
+  if (html.startsWith("<!--->", commentStart)) return commentStart + 6;
+  HTML_COMMENT_END.lastIndex = commentStart + 4;
+  const match = HTML_COMMENT_END.exec(html);
+  return match ? match.index + match[0].length : html.length;
+}
+
+function findHtmlTagEnd(html: string, start: number): number {
+  let index = start;
+  while (index < html.length) {
+    const ch = html[index]!;
+    if (ch === ">") return index;
+    if (ch === "=") {
+      index += 1;
+      while (index < html.length && isAsciiWhitespace(html.charCodeAt(index))) index += 1;
+      const quote = html[index];
+      if (quote === '"' || quote === "'") {
+        const close = html.indexOf(quote, index + 1);
+        if (close === -1) return html.length;
+        index = close + 1;
+      }
+      continue;
+    }
+    index += 1;
+  }
+  return html.length;
+}
 
 const findViewportHeightInCss = (css: string): string | undefined => {
   for (const [, found] of css.matchAll(CSS_VIEWPORT_HEIGHT_UNIT)) {
@@ -525,15 +561,45 @@ const findViewportHeightInSource = (source: string, pattern: RegExp): string | u
  * script-authored style blocks, or undefined when none is present.
  */
 export function findViewportHeightUnit(html: string): string | undefined {
-  for (const [, scriptTag, script, sheet, tag] of html.matchAll(HTML_CSS_SOURCE)) {
-    const found =
-      script !== undefined
-        ? (findViewportHeightInSource(scriptTag ?? "", TAG_STYLE) ??
-          findViewportHeightInSource(script, SCRIPT_STYLE))
-        : tag !== undefined
-          ? findViewportHeightInSource(tag, TAG_STYLE)
-          : findViewportHeightInCss(sheet ?? "");
-    if (found !== undefined) return found;
+  let index = 0;
+  while (index < html.length) {
+    const lt = html.indexOf("<", index);
+    if (lt === -1) return undefined;
+    if (html.startsWith("<!--", lt)) {
+      index = findHtmlCommentEnd(html, lt);
+      continue;
+    }
+    if (lt + 1 >= html.length || !isAsciiLetter(html.charCodeAt(lt + 1))) {
+      index = lt + 1;
+      continue;
+    }
+    let nameEnd = lt + 2;
+    while (nameEnd < html.length) {
+      const code = html.charCodeAt(nameEnd);
+      if (isAsciiWhitespace(code) || code === 47 || code === 62) break;
+      nameEnd += 1;
+    }
+    const tagName = html.slice(lt + 1, nameEnd).toLowerCase();
+    const tagEnd = findHtmlTagEnd(html, nameEnd);
+    const tagAttrs = html.slice(nameEnd, tagEnd);
+    const inTag = findViewportHeightInSource(tagAttrs, TAG_STYLE);
+    if (inTag !== undefined) return inTag;
+    const bodyStart = tagEnd < html.length ? tagEnd + 1 : html.length;
+    if (tagName === "script" || tagName === "style") {
+      const closePattern = tagName === "script" ? HTML_SCRIPT_CLOSE : HTML_STYLE_CLOSE;
+      closePattern.lastIndex = bodyStart;
+      const closeMatch = closePattern.exec(html);
+      const bodyEnd = closeMatch ? closeMatch.index : html.length;
+      const body = html.slice(bodyStart, bodyEnd);
+      const found =
+        tagName === "script"
+          ? findViewportHeightInSource(body, SCRIPT_STYLE)
+          : findViewportHeightInCss(body);
+      if (found !== undefined) return found;
+      index = closeMatch ? closeMatch.index + closeMatch[0].length : html.length;
+      continue;
+    }
+    index = bodyStart;
   }
   return undefined;
 }
