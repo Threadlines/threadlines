@@ -1829,6 +1829,84 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
     }
   });
 
+  it("truncates long family tabs on a phone so at least three stay visible and tappable", async () => {
+    const titles = [
+      "Run balance sim and propose Level 15-21 curve",
+      "Review split graphics branches for mobile",
+      "Polish header tab truncation on narrow screens",
+      "Verify offline cache invalidation behavior",
+    ];
+    const children = titles.map((_, index) => `thread-phone-trunc-${index}` as ThreadId);
+    const base = children.reduce(
+      (snapshot, child) => addThreadToSnapshot(snapshot, child),
+      createSnapshotForTargetUser({
+        targetMessageId: "msg-user-phone-trunc" as MessageId,
+        targetText: "phone truncation target",
+      }),
+    );
+    const mounted = await mountChatView({
+      viewport: PHONE_VIEWPORT,
+      snapshot: {
+        ...base,
+        projects: base.projects.map((project) => ({ ...project, leadThreadId: THREAD_ID })),
+        threads: base.threads.map((thread) => {
+          const index = children.indexOf(thread.id);
+          return index === -1
+            ? thread
+            : {
+                ...thread,
+                title: titles[index]!,
+                parentThreadId: THREAD_ID,
+                attachedToParent: true,
+                createdAt: isoAt(10 + index),
+              };
+        }),
+      },
+    });
+    const strip = () =>
+      document.querySelector<HTMLElement>('[data-testid="family-tabs"] [role="tablist"]');
+    const tabs = () => [
+      ...document.querySelectorAll<HTMLElement>('[data-testid="family-tabs"] [role="tab"]'),
+    ];
+    const labelOf = (tab: HTMLElement) => tab.querySelector<HTMLElement>("span.truncate")!;
+    try {
+      await vi.waitFor(() => expect(tabs()).toHaveLength(1 + titles.length), {
+        timeout: 10_000,
+      });
+      const stripRect = strip()!.getBoundingClientRect();
+      const [leadTab, ...childTabs] = tabs();
+      // Lead stays whole while long sub-thread tabs truncate to a shared width.
+      expect(labelOf(leadTab!).scrollWidth).toBeLessThanOrEqual(labelOf(leadTab!).clientWidth);
+      for (const tab of childTabs) {
+        expect(labelOf(tab).scrollWidth).toBeGreaterThan(labelOf(tab).clientWidth);
+        const tabWidth = tab.getBoundingClientRect().width;
+        expect(tabWidth).toBeGreaterThanOrEqual(87.5);
+        expect(tabWidth).toBeLessThanOrEqual(200.5);
+      }
+      // At least 3 full tabs fit inside the strip, with the 4th peeking and more to scroll.
+      const fullyVisible = tabs().filter(
+        (tab) => tab.getBoundingClientRect().right <= stripRect.right + 0.5,
+      );
+      expect(fullyVisible.length).toBeGreaterThanOrEqual(3);
+      expect(childTabs[2]!.getBoundingClientRect().left).toBeLessThan(stripRect.right);
+      expect(strip()!.scrollWidth).toBeGreaterThan(strip()!.clientWidth);
+
+      // Even on a narrow phone with Stop showing, tabs keep their tap-width floor.
+      setSidebarThreadWork(LOCAL_ENVIRONMENT_ID, children[0]!, "needs-you");
+      await waitForElement(
+        () => document.querySelector<HTMLElement>('[data-testid="family-tabs-stop"]'),
+        "The Stop button should show.",
+      );
+      await mounted.setViewport({ ...PHONE_VIEWPORT, width: 320 });
+      await nextFrames(2);
+      for (const tab of childTabs) {
+        expect(tab.getBoundingClientRect().width).toBeGreaterThanOrEqual(87.5);
+      }
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   it("opens a thread started on a computer this app can't see, read through the link", async () => {
     const windows = EnvironmentId.make("environment-windows");
     const childId = "thread-child-windows" as ThreadId;
