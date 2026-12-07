@@ -1962,6 +1962,7 @@ function createDraftThreadState(
     !projectChanged &&
     inheritedWorktreePath !== null &&
     nextWorktreePath === null;
+  const clearedWorktreePath = options?.worktreePath === null && inheritedWorktreePath !== null;
   const nextBranch =
     options?.branch === undefined
       ? projectChanged || droppedMissingCheckout
@@ -1997,11 +1998,11 @@ function createDraftThreadState(
       options?.envMode ??
       (nextWorktreePath
         ? "worktree"
-        : // A checkout dropped for being missing lands the draft at the project
-          // root. Leaving the mode on "worktree" would instead silently cut a
-          // brand-new worktree on the next send, which is not what the user
-          // asked for and hides that anything went wrong.
-          projectChanged || droppedMissingCheckout
+        : // A checkout dropped for being missing or explicitly cleared back to
+          // the project root lands the draft in local mode. Leaving the mode on
+          // "worktree" would instead silently cut a brand-new worktree on the
+          // next send.
+          projectChanged || droppedMissingCheckout || clearedWorktreePath
           ? "local"
           : (existingThread?.envMode ?? "local")),
     // Its agents' models belong to the computer it was set up on.
@@ -3323,6 +3324,8 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
                   ? null
                   : existing.worktreePath
                 : (options.worktreePath ?? null);
+            const clearedWorktreePath =
+              options.worktreePath === null && existing.worktreePath !== null;
             const nextBranch =
               options.branch === undefined
                 ? projectChanged
@@ -3359,7 +3362,10 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
                 options.envMode ??
                 (nextWorktreePath
                   ? "worktree"
-                  : projectChanged
+                  : // Switching a draft out of a concrete worktree back to the
+                    // project root lands in local mode unless the caller asked
+                    // for a new worktree.
+                    projectChanged || clearedWorktreePath
                     ? "local"
                     : (existing.envMode ?? "local")),
               ...(existing.room !== undefined && !projectChanged ? { room: existing.room } : {}),

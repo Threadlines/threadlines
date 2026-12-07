@@ -1521,6 +1521,10 @@ function SourceControlBranchMenu({
   // Held in the panel, not the menu: opening the dialog closes the menu, which
   // would unmount a dialog rendered inside it.
   const [cleanupOpen, setCleanupOpen] = useState(false);
+  const cleanupBusyRef = useRef(false);
+  const handleCleanupBusyChange = useCallback((busy: boolean) => {
+    cleanupBusyRef.current = busy;
+  }, []);
   const [handoffDirection, setHandoffDirection] = useState<VcsHandoffDirection | null>(null);
   const supportsWorktreeHandoff = useConnectedComputerCapability(
     target.environmentId,
@@ -1977,11 +1981,20 @@ function SourceControlBranchMenu({
         />
       ) : null}
 
-      <AlertDialog open={cleanupOpen} onOpenChange={setCleanupOpen}>
+      <AlertDialog
+        open={cleanupOpen}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen && cleanupBusyRef.current) {
+            return;
+          }
+          setCleanupOpen(nextOpen);
+        }}
+      >
         <AlertDialogPopup className="max-w-lg">
           {cleanupOpen ? (
             <WorktreeCleanupDialogBody
               defaultBranchName={defaultBranchName}
+              onBusyChange={handleCleanupBusyChange}
               onDone={() => setCleanupOpen(false)}
               onSwitchCheckout={activeThreadRef ? switchCheckoutToWorktree : undefined}
               projectName={target.name}

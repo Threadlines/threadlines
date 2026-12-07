@@ -2627,6 +2627,157 @@ describe("SourceControlPanel changes", () => {
     }
   });
 
+  it("clears prior cleanup selection when restoring a deleted dirty worktree in place without re-checking excluded rows", async () => {
+    writePrimaryEnvironmentDescriptor({
+      environmentId: ENVIRONMENT_ID,
+      label: "Primary",
+      platform: { os: "darwin", arch: "arm64" },
+      serverVersion: "0.0.0",
+      capabilities: {
+        repositoryIdentity: true,
+        worktreePickup: true,
+        worktreeRecoverySnapshots: true,
+      },
+    });
+    const cleanWorktreePath = "/Users/will/.threadlines/worktrees/repo/feat-clean";
+    const dirtyWorktreePath = "/Users/will/.threadlines/worktrees/repo/smoke-handoff";
+    const snapRef = "refs/threadlines/worktree-snapshots/smoke-handoff/20261206190000-abc123";
+    let worktrees = [
+      makeWorktreeStatus({ path: CWD, refName: "main", isRoot: true }),
+      makeWorktreeStatus({
+        path: cleanWorktreePath,
+        refName: "feat/clean",
+        dirty: false,
+        unmergedCommitCount: 0,
+        managed: true,
+      }),
+      makeWorktreeStatus({
+        path: dirtyWorktreePath,
+        refName: "smoke/handoff",
+        dirty: true,
+        managed: true,
+      }),
+    ];
+    let snapshots: Array<{
+      id: string;
+      refName: string;
+      commitSha: string;
+      worktreePath: string;
+      branch: string | null;
+      headSha: string;
+      hasWorkingTreeChanges: boolean;
+      hasStagedChanges: boolean;
+      changedFileCount: number;
+      capturedAt: string;
+      copyWorktreeInclude: boolean;
+    }> = [];
+    const listWorktrees = vi.fn(async () => ({ worktrees: [...worktrees] }));
+    const listWorktreeSnapshots = vi.fn(async () => ({ snapshots: [...snapshots] }));
+    const removeWorktree = vi.fn(async (input: { cwd: string; path: string }) => {
+      worktrees = worktrees.filter((entry) => entry.path !== input.path);
+      snapshots = [
+        {
+          id: "abc123",
+          refName: snapRef,
+          commitSha: "1111111111111111111111111111111111111111",
+          worktreePath: dirtyWorktreePath,
+          branch: "smoke/handoff",
+          headSha: "2222222222222222222222222222222222222222",
+          hasWorkingTreeChanges: true,
+          hasStagedChanges: false,
+          changedFileCount: 2,
+          capturedAt: "2026-12-06T19:00:00.000Z",
+          copyWorktreeInclude: true,
+        },
+      ];
+    });
+    let resolveRestore:
+      | ((value: {
+          worktree: { path: string; refName: string };
+          restoredChanges: boolean;
+          snapshotDeleted: boolean;
+        }) => void)
+      | null = null;
+    const restoreWorktreeSnapshot = vi.fn(
+      (input: { cwd: string; refName: string }) =>
+        new Promise<{
+          worktree: { path: string; refName: string };
+          restoredChanges: boolean;
+          snapshotDeleted: boolean;
+        }>((resolve) => {
+          resolveRestore = (value) => {
+            snapshots = snapshots.filter((entry) => entry.refName !== input.refName);
+            worktrees = [
+              ...worktrees,
+              makeWorktreeStatus({
+                path: dirtyWorktreePath,
+                refName: "smoke/handoff",
+                dirty: true,
+                managed: true,
+              }),
+            ];
+            resolve(value);
+          };
+        }),
+    );
+    const mounted = await renderPanel({
+      environmentApi: makeEnvironmentApi({
+        vcs: {
+          listWorktrees,
+          listWorktreeSnapshots,
+          removeWorktree,
+          restoreWorktreeSnapshot,
+        } as unknown as Partial<EnvironmentApi["vcs"]>,
+      }),
+    });
+
+    try {
+      await page.getByRole("button", { name: "Branch: main" }).click();
+      await page.getByRole("menuitem", { name: /Clean up worktrees/ }).click();
+
+      const cleanCheckbox = page.getByRole("checkbox", { name: /feat-clean/ });
+      const dirtyCheckbox = page.getByRole("checkbox", { name: /smoke-handoff/ });
+      await expect.element(cleanCheckbox).toBeChecked();
+      await expect.element(dirtyCheckbox).not.toBeChecked();
+
+      // Explicitly exclude the clean worktree, then delete only the dirty one.
+      await cleanCheckbox.click();
+      await dirtyCheckbox.click();
+      await expect.element(cleanCheckbox).not.toBeChecked();
+      await expect.element(dirtyCheckbox).toBeChecked();
+      await page.getByRole("button", { name: "Delete 1 worktree" }).click();
+
+      await expect.element(page.getByText("Deleted 1 worktree.")).toBeVisible();
+      await expect.element(page.getByText("Saved recovery snapshots")).toBeVisible();
+
+      await page.getByRole("button", { name: "Restore" }).click();
+      await vi.waitFor(() => {
+        expect(resolveRestore).not.toBeNull();
+      });
+      await expect.element(page.getByRole("button", { name: "Close" })).toBeDisabled();
+
+      // Pressing Escape while restore is in flight must not unmount the dialog.
+      await userEvent.keyboard("{Escape}");
+      await expect.element(page.getByRole("heading", { name: "Clean up worktrees" })).toBeVisible();
+
+      resolveRestore!({
+        worktree: {
+          path: dirtyWorktreePath,
+          refName: "smoke/handoff",
+        },
+        restoredChanges: true,
+        snapshotDeleted: true,
+      });
+
+      await expect.element(page.getByRole("checkbox", { name: /smoke-handoff/ })).not.toBeChecked();
+      await expect.element(page.getByRole("checkbox", { name: /feat-clean/ })).not.toBeChecked();
+      await expect.element(page.getByRole("button", { name: "Delete 0 worktrees" })).toBeDisabled();
+    } finally {
+      await mounted.cleanup();
+      resetPrimaryEnvironmentDescriptorForTests();
+    }
+  });
+
   it("offers Move to new worktree on local and Apply changes to local in a worktree", async () => {
     writePrimaryEnvironmentDescriptor({
       environmentId: ENVIRONMENT_ID,
