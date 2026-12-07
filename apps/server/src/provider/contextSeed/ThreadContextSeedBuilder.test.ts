@@ -648,4 +648,38 @@ describe("ThreadContextSeedBuilder", () => {
     expect(longChatSeed.olderSummary).toBeDefined();
     expect(longChatSeed.attachments).toEqual([turnOneImage]);
   });
+
+  it("strips legacy attachment-only bootstrap text so the seed lists attachments cleanly", async () => {
+    const dir = await NodeFs.mkdtemp(path.join(os.tmpdir(), "seed-legacy-att-"));
+    try {
+      const img: ChatAttachment = {
+        type: "image",
+        id: "thread-1-00000000-0000-4000-8000-000000000088",
+        name: "legacy.png",
+        mimeType: "image/png",
+        sizeBytes: 64,
+      };
+      await NodeFs.writeFile(path.join(dir, `${img.id}.png`), Buffer.from("png"));
+      const seed = Option.getOrThrow(
+        await build({
+          thread: fakeThread(
+            [
+              {
+                id: "m1",
+                role: "user",
+                text: "[User attached one or more files without additional text. Respond using the conversation context and the attached file(s).]",
+                attachments: [img],
+                createdAt: "2026-01-01T00:00:00Z",
+              } as FakeMessage,
+            ],
+            [],
+          ),
+          attachmentsDir: dir,
+        }),
+      );
+      expect(seed.entries[0]?.text).toBe("[Attached: legacy.png]");
+    } finally {
+      await NodeFs.rm(dir, { recursive: true, force: true });
+    }
+  });
 });

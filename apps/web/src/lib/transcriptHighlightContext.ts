@@ -30,7 +30,7 @@ export interface ExtractedTranscriptHighlightContexts {
 }
 
 const TRAILING_TRANSCRIPT_HIGHLIGHT_BLOCK_PATTERN =
-  /\n*<highlight_contexts>\n([\s\S]*?)\n<\/highlight_contexts>\s*$/;
+  /\n*<highlight_contexts>\n((?:(?!<highlight_contexts>\n|<\/highlight_contexts>)[\s\S])*)\n<\/highlight_contexts>\s*$/;
 
 export function normalizeTranscriptHighlightText(text: string): string {
   return text.replace(/\r\n/g, "\n").replace(/^\n+|\n+$/g, "");
@@ -132,9 +132,16 @@ export function extractTrailingTranscriptHighlightContexts(
       contexts: [],
     };
   }
+  const parsedContexts = parseTranscriptHighlightContextEntries(match[1] ?? "");
+  if (parsedContexts.length === 0) {
+    return {
+      promptText: prompt,
+      contexts: [],
+    };
+  }
   return {
     promptText: prompt.slice(0, match.index).replace(/\n+$/, ""),
-    contexts: parseTranscriptHighlightContextEntries(match[1] ?? ""),
+    contexts: parsedContexts,
   };
 }
 

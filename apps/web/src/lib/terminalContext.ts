@@ -1,4 +1,5 @@
 import { type ThreadId } from "@threadlines/contracts";
+import { isAttachmentOnlyBootstrapPrompt } from "@threadlines/shared/fileAttachments";
 import { extractTrailingDrawingContexts, type ParsedDrawingContextEntry } from "./drawingContext";
 import {
   extractTrailingPickedElementContexts,
@@ -49,7 +50,7 @@ export interface ParsedTerminalContextEntry {
 export const INLINE_TERMINAL_CONTEXT_PLACEHOLDER = "\uFFFC";
 
 const TRAILING_TERMINAL_CONTEXT_BLOCK_PATTERN =
-  /\n*<terminal_context>\n([\s\S]*?)\n<\/terminal_context>\s*$/;
+  /\n*<terminal_context>\n((?:(?!<terminal_context>\n|<\/terminal_context>)[\s\S])*)\n<\/terminal_context>\s*$/;
 
 export function normalizeTerminalContextText(text: string): string {
   return text.replace(/\r\n/g, "\n").replace(/^\n+|\n+$/g, "");
@@ -209,16 +210,31 @@ export function materializeInlineTerminalContextPrompt(
   return result;
 }
 
-export function appendTerminalContextsToPrompt(
+/**
+ * Append only the `<terminal_context>` block after `prompt` without rewriting
+ * inline placeholders. Used when callers materialize placeholders on typed text
+ * first so file selections inserted in between keep any `\uFFFC` untouched.
+ */
+export function appendTerminalContextBlockToPrompt(
   prompt: string,
   contexts: ReadonlyArray<TerminalContextSelection>,
 ): string {
-  const trimmedPrompt = materializeInlineTerminalContextPrompt(prompt, contexts).trim();
+  const trimmedPrompt = prompt.trim();
   const contextBlock = buildTerminalContextBlock(contexts);
   if (contextBlock.length === 0) {
     return trimmedPrompt;
   }
   return trimmedPrompt.length > 0 ? `${trimmedPrompt}\n\n${contextBlock}` : contextBlock;
+}
+
+export function appendTerminalContextsToPrompt(
+  prompt: string,
+  contexts: ReadonlyArray<TerminalContextSelection>,
+): string {
+  return appendTerminalContextBlockToPrompt(
+    materializeInlineTerminalContextPrompt(prompt, contexts),
+    contexts,
+  );
 }
 
 export function extractTrailingTerminalContexts(prompt: string): ExtractedTerminalContexts {
@@ -231,8 +247,16 @@ export function extractTrailingTerminalContexts(prompt: string): ExtractedTermin
       contexts: [],
     };
   }
-  const promptText = prompt.slice(0, match.index).replace(/\n+$/, "");
   const parsedContexts = parseTerminalContextEntries(match[1] ?? "");
+  if (parsedContexts.length === 0) {
+    return {
+      promptText: prompt,
+      contextCount: 0,
+      previewTitle: null,
+      contexts: [],
+    };
+  }
+  const promptText = prompt.slice(0, match.index).replace(/\n+$/, "");
   return {
     promptText,
     contextCount: parsedContexts.length,
@@ -246,7 +270,22 @@ export function extractTrailingTerminalContexts(prompt: string): ExtractedTermin
   };
 }
 
-export function deriveDisplayedUserMessageState(prompt: string): DisplayedUserMessageState {
+export function deriveDisplayedUserMessageState(
+  prompt: string,
+  options?: { readonly hasAttachments?: boolean | undefined },
+): DisplayedUserMessageState {
+  if (options?.hasAttachments === true && isAttachmentOnlyBootstrapPrompt(prompt)) {
+    return {
+      visibleText: "",
+      copyText: "",
+      contextCount: 0,
+      previewTitle: null,
+      contexts: [],
+      transcriptHighlights: [],
+      pickedElements: [],
+      drawings: [],
+    };
+  }
   // Peeled in the reverse of the order the send path appends them, since each
   // extractor only recognises its own blocks at the very end of the text.
   const extractedDrawings = extractTrailingDrawingContexts(prompt);

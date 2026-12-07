@@ -27,6 +27,7 @@ import type {
   ThreadParticipantId,
 } from "@threadlines/contracts";
 
+import { isAttachmentOnlyBootstrapPrompt } from "@threadlines/shared/fileAttachments";
 import { isRoomThread } from "@threadlines/shared/threadParticipants";
 
 import { messageAuthor, reachedAgent } from "@threadlines/shared/messageAuthor";
@@ -220,7 +221,7 @@ export function buildRoomCatchUp(input: RoomCatchUpInput): RoomCatchUp | undefin
     (message) =>
       message.id !== input.messageId &&
       (message.role === "user" || message.role === "assistant") &&
-      message.text.trim().length > 0 &&
+      (message.text.trim().length > 0 || (message.attachments?.length ?? 0) > 0) &&
       // Only what an agent was given: a pass that never ran stays out.
       reachedAgent(message, thread),
   );
@@ -344,7 +345,17 @@ export function buildRoomCatchUp(input: RoomCatchUpInput): RoomCatchUp | undefin
   }
 
   const entries = missed.map((message) => {
-    const text = clip(message.text.trim(), MESSAGE_CHAR_LIMIT);
+    const attachments = message.attachments ?? [];
+    const trimmed = message.text.trim();
+    const baseText =
+      attachments.length > 0 && isAttachmentOnlyBootstrapPrompt(trimmed) ? "" : trimmed;
+    const rawText =
+      baseText.length > 0
+        ? baseText
+        : attachments.length > 0
+          ? `[Attached: ${attachments.map((attachment) => attachment.name).join(", ")}]`
+          : "";
+    const text = clip(rawText, MESSAGE_CHAR_LIMIT);
     const onTheSide = message.sideTurnId !== undefined;
     if (message.role === "user" && message.fromAgent !== undefined) {
       const from = nameOf(message.fromAgent.participantId);

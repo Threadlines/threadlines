@@ -2483,4 +2483,49 @@ describe("ChatView (full app): first sends and worktree setup", () => {
       await mounted.cleanup();
     }
   });
+
+  it("sends attachment-only messages with empty text", async () => {
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-user-att-only" as MessageId,
+        targetText: "initial",
+      }),
+    });
+
+    try {
+      const file = new File(["png"], "policy.png", { type: "image/png" });
+      useComposerDraftStore.getState().addAttachments(THREAD_REF, [
+        {
+          type: "image",
+          id: "img-att-only",
+          name: "policy.png",
+          mimeType: "image/png",
+          sizeBytes: file.size,
+          previewUrl: "data:image/png;base64,iVBORw0KGgo=",
+          file,
+        },
+      ]);
+
+      const sendButton = await waitForSendButton();
+      sendButton.click();
+
+      await vi.waitFor(
+        () => {
+          const turnStart = wsRequests.find(
+            (request) =>
+              request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+              request.type === "thread.turn.start",
+          ) as { message?: { text?: string; attachments?: unknown[] } } | undefined;
+          expect(turnStart?.message?.text).toBe("");
+          expect(turnStart?.message?.attachments).toHaveLength(1);
+        },
+        { timeout: 8_000, interval: 16 },
+      );
+
+      expect(document.body.textContent ?? "").not.toContain("User attached one or more");
+    } finally {
+      await mounted.cleanup();
+    }
+  });
 });

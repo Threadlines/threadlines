@@ -67,7 +67,9 @@ function messageBlocks(
     }
     case "user":
       return cached(message, `${view}|${contextKey}`, () => {
-        const displayed = deriveDisplayedUserMessageState(message.text);
+        const displayed = deriveDisplayedUserMessageState(message.text, {
+          hasAttachments: (message.attachments?.length ?? 0) > 0,
+        });
         return findableUserMessageBlocks({
           text: displayed.visibleText,
           terminalContexts: displayed.contexts,

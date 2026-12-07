@@ -388,6 +388,86 @@ layer("ThreadSearch", (it) => {
       );
     }),
   );
+
+  it.effect("ignores legacy attachment-only bootstrap prompt text in search matches", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const threadSearch = yield* makeThreadSearch;
+
+      yield* sql`
+        INSERT INTO projection_threads (
+          thread_id, project_id, title, branch, worktree_path, latest_turn_id,
+          created_at, updated_at, archived_at, deleted_at
+        )
+        VALUES
+          (
+            'thread-att-only', 'project-a', 'Image thread', NULL, NULL, NULL,
+            '2026-07-13T10:00:00.000Z', '2026-07-13T14:00:00.000Z', NULL, NULL
+          ),
+          (
+            'thread-verbatim', 'project-a', 'Discussion thread', NULL, NULL, NULL,
+            '2026-07-13T10:00:00.000Z', '2026-07-13T13:00:00.000Z', NULL, NULL
+          ),
+          (
+            'thread-crowded', 'project-a', 'Crowded thread', NULL, NULL, NULL,
+            '2026-07-13T10:00:00.000Z', '2026-07-13T12:00:00.000Z', NULL, NULL
+          )
+      `;
+      const placeholder =
+        "[User attached one or more files without additional text. Respond using the conversation context and the attached file(s).]";
+      const attJson =
+        '[{"type":"image","id":"att-1","name":"shot.png","mimeType":"image/png","sizeBytes":12}]';
+
+      yield* sql`
+        INSERT INTO projection_thread_messages (
+          message_id, thread_id, turn_id, role, text, attachments_json, skills_json,
+          is_streaming, created_at, updated_at
+        )
+        VALUES
+          (
+            'msg-att-only', 'thread-att-only', NULL, 'user',
+            ${placeholder}, ${attJson}, NULL, 0,
+            '2026-07-13T14:00:00.000Z', '2026-07-13T14:00:00.000Z'
+          ),
+          (
+            'msg-verbatim', 'thread-verbatim', NULL, 'user',
+            ${placeholder}, NULL, NULL, 0,
+            '2026-07-13T13:00:00.000Z', '2026-07-13T13:00:00.000Z'
+          ),
+          (
+            'msg-real-match', 'thread-crowded', NULL, 'user',
+            'Please check why additional text is required here and elsewhere in the long explanation about uploads.',
+            NULL, NULL, 0,
+            '2026-07-13T11:00:00.000Z', '2026-07-13T11:00:00.000Z'
+          )
+      `;
+
+      // Nine legacy attachment-only placeholders in the same thread must not crowd out the real match.
+      for (let index = 0; index < 9; index += 1) {
+        yield* sql`
+          INSERT INTO projection_thread_messages (
+            message_id, thread_id, turn_id, role, text, attachments_json, skills_json,
+            is_streaming, created_at, updated_at
+          )
+          VALUES (
+            ${`msg-crowd-${index}`}, 'thread-crowded', NULL, 'user',
+            ${placeholder}, ${attJson}, NULL, 0,
+            '2026-07-13T12:00:00.000Z', '2026-07-13T12:00:00.000Z'
+          )
+        `;
+      }
+
+      const result = yield* threadSearch.search({ query: "additional text", limit: 10 });
+      assert.deepStrictEqual(result.matches.map((match) => match.threadId).toSorted(), [
+        "thread-crowded",
+        "thread-verbatim",
+      ]);
+      assert.equal(
+        result.matches.find((match) => match.threadId === "thread-crowded")?.messageId,
+        "msg-real-match",
+      );
+    }),
+  );
 });
 
 it("builds a safe FTS query with quoted phrases and leaves short terms for filtering", () => {

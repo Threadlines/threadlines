@@ -2274,4 +2274,124 @@ describe("ChatView (full app): composer", () => {
       await mounted.cleanup();
     }
   });
+
+  it("allows confirming a fork from an attachment-only user message with empty instruction", async () => {
+    const sourceMessageId = "msg-user-att-fork-source" as MessageId;
+    const baseSnapshot = createSnapshotForTargetUser({
+      targetMessageId: sourceMessageId,
+      targetText:
+        "[User attached one or more files without additional text. Respond using the conversation context and the attached file(s).]",
+    });
+    const sourceMessage = baseSnapshot.threads[0]?.messages.find(
+      (message) => message.id === sourceMessageId,
+    );
+    if (!sourceMessage) {
+      throw new Error("Expected attachment-only source message fixture.");
+    }
+    const snapshot: OrchestrationReadModel = {
+      ...baseSnapshot,
+      threads: baseSnapshot.threads.map((thread) =>
+        thread.id === THREAD_ID
+          ? {
+              ...thread,
+              messages: [
+                {
+                  ...sourceMessage,
+                  attachments: [
+                    {
+                      type: "image" as const,
+                      id: "attachment-only-1",
+                      name: "policy.png",
+                      mimeType: "image/png",
+                      sizeBytes: 2048,
+                    },
+                  ],
+                },
+              ],
+              session: thread.session
+                ? {
+                    ...thread.session,
+                    status: "stopped",
+                    activeTurnId: null,
+                  }
+                : null,
+            }
+          : thread,
+      ),
+    };
+
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot,
+      resolveRpc: (body) => {
+        if (body._tag !== ORCHESTRATION_WS_METHODS.dispatchCommand) {
+          return undefined;
+        }
+        if (body.type === "thread.fork") {
+          const nextThreadId = body.threadId as ThreadId;
+          fixture.snapshot = addThreadToSnapshot(fixture.snapshot, nextThreadId);
+          queueMicrotask(() => sendShellThreadUpsert(nextThreadId));
+        }
+        return { sequence: fixture.snapshot.snapshotSequence + 1 };
+      },
+    });
+
+    try {
+      const sourceMessageRow = await waitForElement(
+        () => document.querySelector<HTMLElement>(`[data-message-id="${sourceMessageId}"]`),
+        "Attachment-only source message did not render.",
+      );
+      await page.elementLocator(sourceMessageRow).hover();
+      const branchButton = await waitForElement(
+        () =>
+          sourceMessageRow.querySelector<HTMLButtonElement>(
+            'button[aria-label="Branch from here"]',
+          ),
+        "Branch button did not render for the attachment-only source message.",
+      );
+      await page.elementLocator(branchButton).click();
+      await expect
+        .element(page.getByText("Edit this prompt in a new thread?", { exact: true }))
+        .toBeInTheDocument();
+      await expect
+        .element(page.getByText("No text in the source message.", { exact: true }))
+        .toBeInTheDocument();
+
+      const confirmButton = page.getByRole("button", { name: "Start branch" });
+      await expect.element(confirmButton).toBeEnabled();
+      await confirmButton.click();
+
+      let forkRequest: NormalizedWsRpcRequestBody | undefined;
+      await vi.waitFor(
+        () => {
+          forkRequest = wsRequests.find(
+            (request) =>
+              request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+              request.type === "thread.fork",
+          );
+          expect(forkRequest).toBeDefined();
+        },
+        { timeout: 8_000, interval: 16 },
+      );
+
+      expect(forkRequest).toMatchObject({
+        type: "thread.fork",
+        sourceThreadId: THREAD_ID,
+        sourceMessageId,
+        message: {
+          role: "user",
+          text: "",
+          attachments: [
+            {
+              id: "attachment-only-1",
+              name: "policy.png",
+              mimeType: "image/png",
+            },
+          ],
+        },
+      });
+    } finally {
+      await mounted.cleanup();
+    }
+  });
 });

@@ -1,5 +1,25 @@
 import type { ChatFileAttachmentKind } from "@threadlines/contracts";
 
+/**
+ * Stand-in prompt supplied to providers when the user sends attachments with
+ * no text. Never stored on the message itself; the server injects it when
+ * dispatching to a provider so empty-text turns work across every driver.
+ */
+export const ATTACHMENT_ONLY_PROVIDER_PROMPT =
+  "[User attached one or more files without additional text. Respond using the conversation context and the attached file(s).]";
+
+/** Older image-only wording stored on messages sent before file attachments. */
+export const LEGACY_IMAGE_ONLY_PROVIDER_PROMPT =
+  "[User attached one or more images without additional text. Respond using the conversation context and the attached image(s).]";
+
+/** Whether `text` is solely the stand-in prompt written by older builds for an attachment-only send. */
+export function isAttachmentOnlyBootstrapPrompt(text: string): boolean {
+  const trimmed = text.trim();
+  return (
+    trimmed === ATTACHMENT_ONLY_PROVIDER_PROMPT || trimmed === LEGACY_IMAGE_ONLY_PROVIDER_PROMPT
+  );
+}
+
 /** How a non-image attachment travels and where it is stored. Any file can
  *  be attached: `pdf` and `text` go to providers that read them natively,
  *  `other` (a Word document, a spreadsheet, an archive) is staged on disk

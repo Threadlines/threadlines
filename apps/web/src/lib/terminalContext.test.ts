@@ -1,7 +1,9 @@
 import { MessageId, ThreadId } from "@threadlines/contracts";
+import { ATTACHMENT_ONLY_PROVIDER_PROMPT } from "@threadlines/shared/fileAttachments";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  appendTerminalContextBlockToPrompt,
   appendTerminalContextsToPrompt,
   buildTerminalContextPreviewTitle,
   buildTerminalContextBlock,
@@ -22,6 +24,7 @@ import {
   type TerminalContextDraft,
 } from "./terminalContext";
 import { appendDrawingContextsToPrompt } from "./drawingContext";
+import { appendFileSelectionContextsToPrompt } from "./fileSelectionContext";
 import { appendPickedElementContextsToPrompt } from "./pickedElementContext";
 import { appendTranscriptHighlightContextsToPrompt } from "./transcriptHighlightContext";
 
@@ -295,5 +298,103 @@ describe("terminalContext", () => {
         [makeContext()],
       ),
     ).toBe("Investigate @terminal-1:12-13 carefully");
+  });
+
+  it("hides legacy attachment-only stand-in prompts when the message has attachments", () => {
+    const legacyImagePrompt =
+      "[User attached one or more images without additional text. Respond using the conversation context and the attached image(s).]";
+
+    expect(
+      deriveDisplayedUserMessageState(ATTACHMENT_ONLY_PROVIDER_PROMPT, { hasAttachments: true }),
+    ).toEqual({
+      visibleText: "",
+      copyText: "",
+      contextCount: 0,
+      previewTitle: null,
+      contexts: [],
+      transcriptHighlights: [],
+      pickedElements: [],
+      drawings: [],
+    });
+    expect(
+      deriveDisplayedUserMessageState(legacyImagePrompt, { hasAttachments: true }),
+    ).toMatchObject({
+      visibleText: "",
+      copyText: "",
+    });
+    // Without attachments, pasting the string verbatim stays visible.
+    expect(deriveDisplayedUserMessageState(ATTACHMENT_ONLY_PROVIDER_PROMPT)).toMatchObject({
+      visibleText: ATTACHMENT_ONLY_PROVIDER_PROMPT,
+      copyText: ATTACHMENT_ONLY_PROVIDER_PROMPT,
+    });
+  });
+
+  it("peels terminal and highlight contexts even when a file selection is also attached", () => {
+    const terminalContexts = [makeContext()];
+    const materialized = materializeInlineTerminalContextPrompt(
+      `Check ${INLINE_TERMINAL_CONTEXT_PLACEHOLDER}`,
+      terminalContexts,
+    );
+    const withFileSelection = appendFileSelectionContextsToPrompt(materialized, [
+      {
+        relativePath: "src/app.ts",
+        startLine: 1,
+        endLine: 2,
+        selectedText: `const marker = "${INLINE_TERMINAL_CONTEXT_PLACEHOLDER}";\nexport default marker;`,
+      },
+    ]);
+    const withTerminal = appendTerminalContextBlockToPrompt(withFileSelection, terminalContexts);
+    const prompt = appendTranscriptHighlightContextsToPrompt(withTerminal, [
+      {
+        sourceMessageId: MessageId.make("assistant-1"),
+        sourceRole: "assistant",
+        selectedText: "Some quoted reply",
+        note: "Explain this",
+      },
+    ]);
+
+    const displayed = deriveDisplayedUserMessageState(prompt);
+    expect(displayed.visibleText).toContain("Check @terminal-1:12-13");
+    expect(displayed.visibleText).toContain("`src/app.ts:1-2`");
+    expect(displayed.visibleText).toContain(INLINE_TERMINAL_CONTEXT_PLACEHOLDER);
+    expect(displayed.visibleText).not.toContain("<terminal_context>");
+    expect(displayed.visibleText).not.toContain("<highlight_contexts>");
+    expect(displayed.contexts).toHaveLength(1);
+    expect(displayed.transcriptHighlights).toHaveLength(1);
+  });
+
+  it("does not truncate selected file contents that contain literal context tags", () => {
+    const terminalContexts = [makeContext()];
+    const withFileSelection = appendFileSelectionContextsToPrompt("Check this parser", [
+      {
+        relativePath: "apps/web/src/lib/terminalContext.ts",
+        startLine: 50,
+        endLine: 56,
+        selectedText: [
+          'const open = "<terminal_context>\\n";',
+          "<terminal_context>",
+          "literal example inside code",
+          "<highlight_contexts>",
+          "still inside selected file",
+        ].join("\n"),
+      },
+    ]);
+    const prompt = appendTranscriptHighlightContextsToPrompt(
+      appendTerminalContextBlockToPrompt(withFileSelection, terminalContexts),
+      [
+        {
+          sourceMessageId: MessageId.make("assistant-1"),
+          sourceRole: "assistant",
+          selectedText: "quoted reply",
+          note: "note",
+        },
+      ],
+    );
+
+    const displayed = deriveDisplayedUserMessageState(prompt);
+    expect(displayed.visibleText).toContain("still inside selected file");
+    expect(displayed.visibleText).toContain("literal example inside code");
+    expect(displayed.contexts).toHaveLength(1);
+    expect(displayed.transcriptHighlights).toHaveLength(1);
   });
 });

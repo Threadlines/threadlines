@@ -18,6 +18,7 @@ import {
   type ThreadParticipantId,
   type TurnId,
 } from "@threadlines/contracts";
+import { isAttachmentOnlyBootstrapPrompt } from "@threadlines/shared/fileAttachments";
 import { WorkflowRunCard, type WorkflowRunActions } from "./WorkflowRunCard";
 import { TickingText } from "../ui/TickingText";
 import {
@@ -2830,7 +2831,13 @@ function ForkContextTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "fo
                 Source {sourceRole} message
               </p>
               <p className="line-clamp-3 text-xs text-muted-foreground/85">
-                {payload.sourceMessageText || "No text in the source message."}
+                {(payload.sourceMessageRole === "user"
+                  ? deriveDisplayedUserMessageState(payload.sourceMessageText, {
+                      hasAttachments:
+                        payload.includedAttachmentCount > 0 ||
+                        isAttachmentOnlyBootstrapPrompt(payload.sourceMessageText),
+                    }).visibleText
+                  : payload.sourceMessageText) || "No text in the source message."}
               </p>
             </div>
             {attachmentNames || payload.omittedAttachmentCount > 0 ? (
@@ -3193,7 +3200,9 @@ function UserMessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "me
     foldRef: runFoldRef,
     messageRef: runMessageRef,
   } = useRunMessageFold(row.id, runMessage !== null);
-  const displayedUserMessage = deriveDisplayedUserMessageState(row.message.text);
+  const displayedUserMessage = deriveDisplayedUserMessageState(row.message.text, {
+    hasAttachments: messageAttachments.length > 0,
+  });
   const terminalContexts = displayedUserMessage.contexts;
   const transcriptHighlights = displayedUserMessage.transcriptHighlights;
   const pickedElements = displayedUserMessage.pickedElements.map((context, index) => ({
@@ -3295,7 +3304,7 @@ function UserMessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "me
                         className="text-muted-foreground hover:text-foreground"
                       />
                     )}
-                    {displayedUserMessage.copyText && (
+                    {(displayedUserMessage.copyText || messageAttachments.length > 0) && (
                       <ContinueInNewThreadButton messageId={row.message.id} />
                     )}
                     {canRevertAgentWork && <RevertUserMessageButton messageId={row.message.id} />}

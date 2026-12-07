@@ -85,7 +85,7 @@ export function appendDrawingContextsToPrompt(
 
 // The body must not cross a closing tag, or two adjacent blocks read as one.
 const TRAILING_DRAWING_BLOCK_PATTERN =
-  /\n*<drawing>\n((?:(?!<\/drawing>)[\s\S])*)\n<\/drawing>\s*$/;
+  /\n*<drawing>\n((?:(?!<drawing>\n|<\/drawing>)[\s\S])*)\n<\/drawing>\s*$/;
 
 /**
  * A drawing read back out of a sent message. The picture travelled as an

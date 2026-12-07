@@ -11,6 +11,7 @@
  */
 import type { OrchestrationMessage, ThreadId } from "@threadlines/contracts";
 
+import { isAttachmentOnlyBootstrapPrompt } from "@threadlines/shared/fileAttachments";
 import { messageAuthor } from "@threadlines/shared/messageAuthor";
 import { type RoomAgentEntry, roomAgentName } from "./roomAgents.ts";
 
@@ -146,16 +147,23 @@ export function roomHistoryPage(input: {
   }
   const threadTitles = input.threadTitles ?? new Map<ThreadId, string>();
   const query = input.query?.trim().toLowerCase() ?? "";
+  const visibleTextOf = (message: OrchestrationMessage) => {
+    const trimmed = message.text.trim();
+    return (message.attachments?.length ?? 0) > 0 && isAttachmentOnlyBootstrapPrompt(trimmed)
+      ? ""
+      : trimmed;
+  };
   const labelled = sorted
     .filter((message) => input.before === undefined || sequenceOf(message) < input.before)
     .map((message) => ({
       message,
+      visibleText: visibleTextOf(message),
       label: labelMessage(message, input.entries, questionsBySideTurn, threadTitles),
     }))
     .filter(
-      ({ message, label }) =>
+      ({ visibleText, label }) =>
         query.length === 0 ||
-        message.text.toLowerCase().includes(query) ||
+        visibleText.toLowerCase().includes(query) ||
         label.author.toLowerCase().includes(query),
     );
 
@@ -164,8 +172,8 @@ export function roomHistoryPage(input: {
   const page: RoomHistoryEntry[] = [];
   let used = 0;
   for (let index = labelled.length - 1; index >= 0 && page.length < limit; index -= 1) {
-    const { message, label } = labelled[index]!;
-    const clipped = clip(message.text.trim(), MESSAGE_CHAR_LIMIT);
+    const { visibleText, label } = labelled[index]!;
+    const clipped = clip(visibleText, MESSAGE_CHAR_LIMIT);
     if (page.length > 0 && used + clipped.text.length > PAGE_CHAR_LIMIT) {
       break;
     }
