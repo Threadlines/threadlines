@@ -213,6 +213,14 @@ const helperSends = (send: ReturnType<typeof vi.fn>) =>
     ];
   });
 
+/** What the Device tab sent on an Android serve-emu socket, decoded as JSON objects. */
+const androidSends = (send: ReturnType<typeof vi.fn>, from = 0) =>
+  send.mock.calls.slice(from).flatMap(([input]) => {
+    const { binary, data } = input as { binary?: boolean; data: string };
+    if (binary) return [];
+    return [JSON.parse(data) as Record<string, unknown>];
+  });
+
 function Host(props: { visible: boolean; onOpenInPanel?: (deviceId: string) => void }) {
   return (
     <div style={{ display: "flex", gap: 0 }}>
@@ -921,5 +929,164 @@ describe("DevicePanel", () => {
       deviceId: IPHONE.id,
       kind: "session",
     });
+  });
+
+  it("shows interactive cursors, focuses on click, translates wheel scroll to touch, and forwards Cmd+A on Android", async () => {
+    const isConfigSupported = vi
+      .spyOn(VideoDecoder, "isConfigSupported")
+      .mockResolvedValue({ supported: false });
+    try {
+      selectThreadDevice(THREAD_KEY, PIXEL.id);
+      const computer = fakeComputer(
+        deviceState({
+          devices: [PIXEL],
+          sessions: [session(PIXEL.id, "android", "user")],
+        }),
+      );
+      await render(<Host visible />);
+
+      // Trigger stills fallback with a minimal SPS packet so the Android stream enters "streaming".
+      await vi.waitFor(() => expect(computer.channel("/vendor/serve-emu/ws")).toBeDefined());
+      const firstWs = computer.channel("/vendor/serve-emu/ws")!;
+      firstWs.emit({ _tag: "opened" });
+      const spsPacket = new Uint8Array(24);
+      const view = new DataView(spsPacket.buffer);
+      view.setUint32(0, 0x53454d55);
+      view.setUint8(4, 1);
+      view.setUint8(5, 1);
+      view.setBigUint64(8, 100n);
+      spsPacket.set([0, 0, 0, 1, 0x67, 0x64, 0x00, 0x1f], 16);
+      firstWs.emit({ _tag: "message", binary: true, final: true, data: base64(spsPacket) });
+
+      // Answer the stills screenshot with a real PNG and open the input-only socket.
+      await vi.waitFor(() =>
+        expect(computer.channel("/vendor/serve-emu/api/screenshot")).toBeDefined(),
+      );
+      const canvas = document.createElement("canvas");
+      canvas.width = 100;
+      canvas.height = 200;
+      const pngBlob = await new Promise<Blob>((resolve) =>
+        canvas.toBlob((value) => resolve(value!), "image/png"),
+      );
+      const pngBytes = new Uint8Array(await pngBlob.arrayBuffer());
+      const shot = computer.channel("/vendor/serve-emu/api/screenshot")!;
+      shot.emit({ _tag: "opened", status: 200, contentType: "image/png" });
+      shot.emit({ _tag: "data", data: base64(pngBytes) });
+      shot.emit({ _tag: "end" });
+
+      await vi.waitFor(() => {
+        const ws = computer.channel("/vendor/serve-emu/ws");
+        expect(ws).toBeDefined();
+        expect(ws).not.toBe(firstWs);
+      });
+      const inputWs = computer.channel("/vendor/serve-emu/ws")!;
+      inputWs.emit({ _tag: "opened" });
+      await expect.element(page.getByText("Connecting to the screen…")).not.toBeInTheDocument();
+
+      const screen = page.getByTestId("device-screen");
+      const layer = page.getByTestId("device-touch-layer");
+      await expect.element(layer).toHaveClass(/cursor-pointer/);
+
+      // Clicking focuses the device screen and sends a touch begin/end pair.
+      await layer.click({ position: { x: 40, y: 80 } });
+      await expect.element(screen).toHaveAttribute("data-focused", "");
+
+      // Continuous wheel ticks keep one drag alive past 120ms until 120ms after the last tick.
+      const sentBeforeWheel = computer.device.channel.send.mock.calls.length;
+      const layerEl = layer.element();
+      const rect = layerEl.getBoundingClientRect();
+      const sendWheelTick = (deltaY: number) =>
+        layerEl.dispatchEvent(
+          new WheelEvent("wheel", {
+            bubbles: true,
+            cancelable: true,
+            deltaY,
+            clientX: rect.left + rect.width / 2,
+            clientY: rect.top + rect.height / 2,
+          }),
+        );
+      sendWheelTick(40);
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      sendWheelTick(40);
+      await new Promise((resolve) => setTimeout(resolve, 70));
+      // 150ms after the first tick (70ms after the second): no premature `up` has been sent.
+      const midScroll = androidSends(computer.device.channel.send, sentBeforeWheel);
+      expect(midScroll.filter((msg) => msg.action === "up")).toEqual([]);
+      expect(midScroll[0]).toMatchObject({ type: "touch", action: "down" });
+      expect(midScroll.filter((msg) => msg.action === "move")).toHaveLength(2);
+      await vi.waitFor(() => {
+        const wheelSends = androidSends(computer.device.channel.send, sentBeforeWheel);
+        expect(wheelSends.at(-1)).toMatchObject({ type: "touch", action: "up" });
+        expect(wheelSends.filter((msg) => msg.action === "up")).toHaveLength(1);
+        expect(wheelSends[1]!.y as number).toBeLessThan(wheelSends[0]!.y as number);
+      });
+
+      // Cmd+A forwards Android Ctrl+A (select all) to the focused device instead of selecting app text.
+      const sentBeforeChord = computer.device.channel.send.mock.calls.length;
+      const cmdA = new KeyboardEvent("keydown", {
+        bubbles: true,
+        cancelable: true,
+        key: "a",
+        code: "KeyA",
+        metaKey: true,
+      });
+      screen.element().dispatchEvent(cmdA);
+      expect(cmdA.defaultPrevented).toBe(true);
+      await vi.waitFor(() => {
+        expect(androidSends(computer.device.channel.send, sentBeforeChord)).toEqual([
+          { type: "key", keycode: 29, metaState: 0x1000 },
+        ]);
+      });
+
+      // Unrelated Ctrl shortcuts (e.g. Ctrl+1) are not swallowed by the Android screen.
+      const sentBeforeCtrl1 = computer.device.channel.send.mock.calls.length;
+      const ctrl1 = new KeyboardEvent("keydown", {
+        bubbles: true,
+        cancelable: true,
+        key: "1",
+        code: "Digit1",
+        ctrlKey: true,
+      });
+      screen.element().dispatchEvent(ctrl1);
+      expect(ctrl1.defaultPrevented).toBe(false);
+      expect(androidSends(computer.device.channel.send, sentBeforeCtrl1)).toEqual([]);
+
+      // With accessibility frames on, hovering an EditText switches the cursor to text.
+      await page.getByRole("button", { name: "Show accessibility frames" }).click();
+      await vi.waitFor(() =>
+        expect(computer.channel("/vendor/serve-emu/api/accessibility")).toBeDefined(),
+      );
+      const ax = computer.channel("/vendor/serve-emu/api/accessibility")!;
+      const axPayload = JSON.stringify({
+        nodes: [
+          { id: 0, bounds: { left: 0, top: 0, right: 100, bottom: 200 } },
+          {
+            id: 1,
+            text: "Email",
+            className: "android.widget.EditText",
+            clickable: true,
+            bounds: { left: 10, top: 40, right: 90, bottom: 80 },
+          },
+        ],
+      });
+      ax.emit({ _tag: "opened", status: 200, contentType: "application/json" });
+      ax.emit({ _tag: "data", data: base64(new TextEncoder().encode(axPayload)) });
+      ax.emit({ _tag: "end" });
+
+      await vi.waitFor(() =>
+        expect(document.querySelectorAll("[data-testid=device-ax-overlay] > div")).toHaveLength(1),
+      );
+      layerEl.dispatchEvent(
+        new PointerEvent("pointermove", {
+          bubbles: true,
+          pointerId: 1,
+          clientX: rect.left + rect.width * 0.5,
+          clientY: rect.top + rect.height * 0.3,
+        }),
+      );
+      await expect.element(layer).toHaveClass(/cursor-text/);
+    } finally {
+      isConfigSupported.mockRestore();
+    }
   });
 });

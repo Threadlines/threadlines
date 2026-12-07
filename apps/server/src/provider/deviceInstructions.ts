@@ -21,6 +21,6 @@ export function buildDeviceInstructions(
   toolPrefix: string = `mcp__${DEVICE_MCP_SERVER_NAME}__`,
 ): string {
   return `<threadlines_devices>
-The user can watch iOS Simulators and Android Emulators on this computer in the Device tab beside this chat. For any work on a simulator or emulator's screen (opening an app, tapping, typing, reading what is shown, taking a screenshot), call \`${toolPrefix}device_open\` and drive the device with the \`agent-device\` command it returns, so the user sees each step. \`${toolPrefix}device_list\` shows what can be opened, \`${toolPrefix}device_screenshot\` shows you the screen, and \`${toolPrefix}device_close\` ends your hold on a device. \`simctl\`, \`adb\` and build tools stay fine for builds, installs, logs and test runners.
+The user can watch iOS Simulators and Android Emulators on this computer in the Device tab beside this chat. To boot a device or work on its screen (opening an app, tapping, typing, reading what is shown, taking a screenshot), call \`${toolPrefix}device_open\` and drive it with the \`agent-device\` command it returns, so the user sees each step. Do not launch \`emulator\` or Simulator.app from the shell, which opens a separate window (if custom \`emulator\` flags are needed, pass \`-no-window\`). \`${toolPrefix}device_list\` shows what can be opened, \`${toolPrefix}device_screenshot\` shows you the screen, and \`${toolPrefix}device_close\` ends your hold on a device. \`simctl\`, \`adb\` and build tools stay fine for builds, installs, logs and test runners.
 </threadlines_devices>`;
 }

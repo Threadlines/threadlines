@@ -185,20 +185,24 @@ interface AndroidSdk {
   readonly legacyAvdmanager: boolean;
   /**
    * A Java the SDK's command-line tools can run on (avdmanager is Java), or
-   * null. Without one, emulators that are already running can be watched, but
-   * the hub cannot list stopped ones or start them.
+   * null. Without one, existing emulators can still start and run, but
+   * avdmanager cannot read full AVD details.
    */
   readonly javaHome: string | null;
 }
 
-/** What starting an Android emulator needs when no Java is found. */
+/** What Android SDK command-line tools need when no Java is found. */
 export const ANDROID_JAVA_NOTE =
-  "Running emulators work. Starting one needs Java, which Android Studio includes. Install Android Studio or a JDK, then restart Threadlines.";
+  "Existing emulators can still start and run, but Android SDK tools (avdmanager) need Java for full AVD details. Install Android Studio or a JDK, then restart Threadlines.";
 
 /** Where the Android SDK is, the way Android Studio and the hub look for it. */
 export const findAndroidSdk = Effect.fn("LocalDeviceHost.findAndroidSdk")(function* (
   environment: NodeJS.ProcessEnv,
   platform: NodeJS.Platform,
+  options?: {
+    readonly systemJvmDirs?: ReadonlyArray<readonly [string, boolean]>;
+    readonly defaultHomebrewPrefixes?: ReadonlyArray<string>;
+  },
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -208,12 +212,19 @@ export const findAndroidSdk = Effect.fn("LocalDeviceHost.findAndroidSdk")(functi
     (root): root is string => !!root,
   );
   const exists = (file: string) => fs.exists(file).pipe(Effect.orElseSucceed(() => false));
+  const isExecutableFile = (file: string) =>
+    fs.stat(file).pipe(
+      Effect.map((info) => info.type === "File" && (windows || (info.mode & 0o111) !== 0)),
+      Effect.orElseSucceed(() => false),
+    );
   const adbBinary = windows ? "adb.exe" : "adb";
   const avdmanagerBinary = windows ? "avdmanager.bat" : "avdmanager";
   // The Java avdmanager runs on: JAVA_HOME, Android Studio's own, or an installed JDK.
   // The macOS /usr/bin/java is a stub that asks to install Java, so it never counts.
   const javaBinary = windows ? "java.exe" : "java";
   const hasJava = (javaHome: string) => exists(path.join(javaHome, "bin", javaBinary));
+  const hasExecutableJava = (javaHome: string) =>
+    isExecutableFile(path.join(javaHome, "bin", javaBinary));
   const listDirectory = (directory: string) =>
     fs.readDirectory(directory).pipe(Effect.orElseSucceed((): Array<string> => []));
   const findJavaHome = Effect.gen(function* () {
@@ -221,22 +232,105 @@ export const findAndroidSdk = Effect.fn("LocalDeviceHost.findAndroidSdk")(functi
     const fixed = [
       environment.JAVA_HOME?.trim(),
       "/Applications/Android Studio.app/Contents/jbr/Contents/Home",
-      path.join(home, "Applications", "Android Studio.app", "Contents", "jbr", "Contents", "Home"),
+      home
+        ? path.join(
+            home,
+            "Applications",
+            "Android Studio.app",
+            "Contents",
+            "jbr",
+            "Contents",
+            "Home",
+          )
+        : undefined,
       path.join(programFiles, "Android", "Android Studio", "jbr"),
       "/opt/android-studio/jbr",
-      path.join(home, "android-studio", "jbr"),
+      home ? path.join(home, "android-studio", "jbr") : undefined,
     ].filter((candidate): candidate is string => !!candidate);
     for (const candidate of fixed) {
       if (yield* hasJava(candidate)) return candidate;
     }
-    for (const parent of ["/Library/Java/JavaVirtualMachines", "/usr/lib/jvm"]) {
-      for (const entry of (yield* listDirectory(parent)).toSorted().toReversed()) {
-        const candidate =
-          parent === "/usr/lib/jvm"
-            ? path.join(parent, entry)
-            : path.join(parent, entry, "Contents", "Home");
-        if (yield* hasJava(candidate)) return candidate;
+    const compareDescending = (a: string, b: string) =>
+      b.localeCompare(a, undefined, { numeric: true });
+    const findInJvmDir = (parent: string, macBundle: boolean) =>
+      Effect.gen(function* () {
+        for (const entry of (yield* listDirectory(parent)).toSorted(compareDescending)) {
+          const candidate = macBundle
+            ? path.join(parent, entry, "Contents", "Home")
+            : path.join(parent, entry);
+          if (yield* hasJava(candidate)) return candidate;
+        }
+        return null;
+      });
+    const findInHomebrew = (prefix: string) =>
+      Effect.gen(function* () {
+        const optDir = path.join(prefix, "opt");
+        const candidates = [
+          path.join(optDir, "openjdk", "libexec", "openjdk.jdk", "Contents", "Home"),
+          path.join(optDir, "openjdk"),
+        ];
+        for (const candidate of candidates) {
+          if (yield* hasJava(candidate)) return candidate;
+        }
+        const versioned = (yield* listDirectory(optDir))
+          .filter((entry) => /^openjdk@\d+$/.test(entry))
+          .toSorted(compareDescending);
+        for (const entry of versioned) {
+          for (const candidate of [
+            path.join(optDir, entry, "libexec", "openjdk.jdk", "Contents", "Home"),
+            path.join(optDir, entry),
+          ]) {
+            if (yield* hasJava(candidate)) return candidate;
+          }
+        }
+        return null;
+      });
+    if (platform === "darwin" && home) {
+      const userJvm = yield* findInJvmDir(
+        path.join(home, "Library", "Java", "JavaVirtualMachines"),
+        true,
+      );
+      if (userJvm) return userJvm;
+    }
+    const explicitBrewPrefix = environment.HOMEBREW_PREFIX?.trim();
+    if (explicitBrewPrefix) {
+      const brewJava = yield* findInHomebrew(explicitBrewPrefix);
+      if (brewJava) return brewJava;
+    }
+    const systemJvmDirs = options?.systemJvmDirs ?? [
+      ["/Library/Java/JavaVirtualMachines", true],
+      ["/usr/lib/jvm", false],
+    ];
+    for (const [parent, macBundle] of systemJvmDirs) {
+      const found = yield* findInJvmDir(parent, macBundle);
+      if (found) return found;
+    }
+    const defaultBrewPrefixes =
+      options?.defaultHomebrewPrefixes ??
+      (platform === "darwin" ? ["/opt/homebrew", "/usr/local"] : []);
+    for (const prefix of defaultBrewPrefixes) {
+      if (prefix === explicitBrewPrefix) continue;
+      const brewJava = yield* findInHomebrew(prefix);
+      if (brewJava) return brewJava;
+    }
+    // PATH entries can be slow to stat, so check them after standard install locations.
+    const searchPath = environment.PATH ?? environment.Path ?? "";
+    for (const directory of searchPath.split(windows ? ";" : ":")) {
+      if (!directory) continue;
+      if (platform === "darwin" && directory === "/usr/bin") continue;
+      const javaPath = path.join(directory, javaBinary);
+      if (!(yield* isExecutableFile(javaPath))) continue;
+      const resolved = yield* fs.realPath(javaPath).pipe(Effect.orElseSucceed(() => javaPath));
+      if (
+        platform === "darwin" &&
+        (resolved === "/usr/bin/java" ||
+          resolved.startsWith("/System/Library/Frameworks/JavaVM.framework/"))
+      ) {
+        continue;
       }
+      const candidate = path.dirname(path.dirname(resolved));
+      if (candidate === "/usr" || candidate === "/") continue;
+      if (yield* hasExecutableJava(candidate)) return candidate;
     }
     return null;
   });
@@ -408,7 +502,7 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
     const hasXcrun = platform === "ios" && hostPlatform === "darwin" && isCommandAvailable("xcrun");
     const reason = platformReason(platform, hostPlatform, sdk, hasXcrun);
     if (reason !== null) return { platform, available: false, reason };
-    // Available, with a note: running emulators work without Java, starting one does not.
+    // Available, with a note: existing emulators still work, but avdmanager needs Java.
     return platform === "android" && sdk.javaHome === null
       ? { platform, available: true, reason: ANDROID_JAVA_NOTE }
       : { platform, available: true };

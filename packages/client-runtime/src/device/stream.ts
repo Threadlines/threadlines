@@ -468,6 +468,108 @@ const ANDROID_KEYCODE_BY_KEY: Readonly<Record<string, number>> = {
   PageDown: 93,
 };
 
+// Android KeyEvent meta state bitmask (android/view/KeyEvent.java).
+const AMETA_SHIFT_ON = 0x01;
+const AMETA_ALT_ON = 0x02;
+const AMETA_CTRL_ON = 0x1000;
+
+const ANDROID_KEYCODE_A = 29;
+const ANDROID_KEYCODE_Y = 53;
+const ANDROID_KEYCODE_Z = 54;
+
+/** Maps a keyboard event to a serve-emu key/back/text packet, or null when ignored. */
+function androidKeyPayload(event: KeyboardEvent): Record<string, unknown> | null {
+  if (event.key === "Escape") return { type: "back" };
+  const shift = event.shiftKey ? AMETA_SHIFT_ON : 0;
+  const lower = event.key.length === 1 ? event.key.toLowerCase() : "";
+
+  // Standard editing shortcuts: Ctrl/Cmd+A (select all), Ctrl/Cmd+Z (undo/redo), Ctrl+Y (redo).
+  if ((event.ctrlKey || event.metaKey) && !event.altKey) {
+    if (lower === "a" && !event.shiftKey) {
+      return { type: "key", keycode: ANDROID_KEYCODE_A, metaState: AMETA_CTRL_ON };
+    }
+    if (lower === "z") {
+      return { type: "key", keycode: ANDROID_KEYCODE_Z, metaState: AMETA_CTRL_ON | shift };
+    }
+    if (lower === "y" && event.ctrlKey && !event.metaKey && !event.shiftKey) {
+      return { type: "key", keycode: ANDROID_KEYCODE_Y, metaState: AMETA_CTRL_ON };
+    }
+  }
+
+  // macOS line/document movement and line deletion with Command.
+  if (event.metaKey && !event.ctrlKey && !event.altKey) {
+    if (event.key === "ArrowLeft") {
+      return {
+        type: "key",
+        keycode: ANDROID_KEYCODE_BY_KEY.Home!,
+        ...(shift ? { metaState: shift } : {}),
+      };
+    }
+    if (event.key === "ArrowRight") {
+      return {
+        type: "key",
+        keycode: ANDROID_KEYCODE_BY_KEY.End!,
+        ...(shift ? { metaState: shift } : {}),
+      };
+    }
+    if (event.key === "ArrowUp") {
+      return {
+        type: "key",
+        keycode: ANDROID_KEYCODE_BY_KEY.Home!,
+        metaState: AMETA_CTRL_ON | shift,
+      };
+    }
+    if (event.key === "ArrowDown") {
+      return {
+        type: "key",
+        keycode: ANDROID_KEYCODE_BY_KEY.End!,
+        metaState: AMETA_CTRL_ON | shift,
+      };
+    }
+    if (event.key === "Backspace" && !event.shiftKey) {
+      // Android BaseKeyListener maps Alt+DEL (not Meta+DEL) to deleteLine.
+      return {
+        type: "key",
+        keycode: ANDROID_KEYCODE_BY_KEY.Backspace!,
+        metaState: AMETA_ALT_ON,
+      };
+    }
+    return null;
+  }
+
+  // Word/paragraph navigation and word deletion: Option (macOS) or Ctrl + Arrows/Backspace/Delete.
+  if ((event.altKey || event.ctrlKey) && !event.metaKey) {
+    if (
+      event.key === "ArrowLeft" ||
+      event.key === "ArrowRight" ||
+      event.key === "ArrowUp" ||
+      event.key === "ArrowDown"
+    ) {
+      return {
+        type: "key",
+        keycode: ANDROID_KEYCODE_BY_KEY[event.key]!,
+        metaState: AMETA_CTRL_ON | shift,
+      };
+    }
+    if ((event.key === "Backspace" || event.key === "Delete") && !event.shiftKey) {
+      return {
+        type: "key",
+        keycode: ANDROID_KEYCODE_BY_KEY[event.key]!,
+        metaState: AMETA_CTRL_ON,
+      };
+    }
+  }
+
+  const keycode = ANDROID_KEYCODE_BY_KEY[event.key];
+  if (keycode !== undefined && !event.ctrlKey && !event.metaKey && !event.altKey) {
+    return shift ? { type: "key", keycode, metaState: shift } : { type: "key", keycode };
+  }
+  if (event.key.length === 1 && !event.metaKey && !event.ctrlKey) {
+    return { type: "text", text: event.key };
+  }
+  return null;
+}
+
 const IOS_ORIENTATIONS: ReadonlyArray<DeviceOrientationName> = [
   "portrait",
   "landscape_left",
@@ -537,6 +639,8 @@ export function createDeviceStreamClient(
   // sends every touch to whichever display is in front, so a Duo gesture must
   // never outlive a handoff: its release would land on the other screen.
   let heldTouch: { readonly x: number; readonly y: number } | null = null;
+  /** iOS key codes whose Meta chord was already pressed and released atomically on keydown. */
+  const atomicIosMetaCodes = new Set<string>();
   /** The rest of a gesture that was cut at a handoff is dropped, up to the next begin. */
   let touchCut = false;
   const sendIosTouch = (phase: "begin" | "move" | "end", point: { x: number; y: number }) => {
@@ -1295,6 +1399,7 @@ export function createDeviceStreamClient(
     lastKeyframeRequestAt = 0;
     pendingAndroidKeyframe = null;
     pendingOrientation = null;
+    atomicIosMetaCodes.clear();
     forgetHeldTouch();
     duoControl.clear();
     stopPanelFeed();
@@ -1373,16 +1478,33 @@ export function createDeviceStreamClient(
     sendKey: (event, phase) => {
       if (ios) {
         const usage = hidUsageForCode(event.code);
-        if (usage !== null) send(taggedJson(IOS_MSG_KEY, { type: phase, usage }));
+        if (usage === null) return;
+        if (phase === "up" && atomicIosMetaCodes.delete(event.code)) return;
+        // Meta editing chords (Cmd+A, Cmd+Z, Cmd+Arrows, Cmd+Backspace) arrive without a prior
+        // Meta keydown so app shortcuts stay free; press and release Meta atomically around the key.
+        if (
+          phase === "down" &&
+          event.metaKey &&
+          usage !== HID_USAGE_BY_CODE.MetaLeft &&
+          usage !== HID_USAGE_BY_CODE.MetaRight
+        ) {
+          atomicIosMetaCodes.add(event.code);
+          const meta = HID_USAGE_BY_CODE.MetaLeft!;
+          const shift = HID_USAGE_BY_CODE.ShiftLeft!;
+          send(taggedJson(IOS_MSG_KEY, { type: "down", usage: meta }));
+          if (event.shiftKey) send(taggedJson(IOS_MSG_KEY, { type: "down", usage: shift }));
+          send(taggedJson(IOS_MSG_KEY, { type: "down", usage }));
+          send(taggedJson(IOS_MSG_KEY, { type: "up", usage }));
+          if (event.shiftKey) send(taggedJson(IOS_MSG_KEY, { type: "up", usage: shift }));
+          send(taggedJson(IOS_MSG_KEY, { type: "up", usage: meta }));
+          return;
+        }
+        send(taggedJson(IOS_MSG_KEY, { type: phase, usage }));
         return;
       }
       if (phase !== "down") return;
-      if (event.key === "Escape") return send(JSON.stringify({ type: "back" }));
-      const keycode = ANDROID_KEYCODE_BY_KEY[event.key];
-      if (keycode !== undefined) return send(JSON.stringify({ type: "key", keycode }));
-      if (event.key.length === 1 && !event.metaKey && !event.ctrlKey) {
-        send(JSON.stringify({ type: "text", text: event.key }));
-      }
+      const payload = androidKeyPayload(event);
+      if (payload) send(JSON.stringify(payload));
     },
     sendText: (text) => {
       if (ios) {
@@ -1401,10 +1523,13 @@ export function createDeviceStreamClient(
         }
         return;
       }
+      // Normalize CRLF/CR to LF; scrcpy's KeyCharacterMap maps `\n` to Enter inside text packets
+      // without multiplying packet count against serve-emu's 128-entry queue.
+      const normalized = text.replace(/\r\n|\r/g, "\n");
       let chunk = "";
       let chunkBytes = 0;
       let sentChunks = 0;
-      for (const character of text) {
+      for (const character of normalized) {
         const characterBytes = utf8ByteLength(character.codePointAt(0)!);
         if (chunkBytes + characterBytes > ANDROID_MAX_TEXT_BYTES) {
           send(JSON.stringify({ type: "text", text: chunk }));

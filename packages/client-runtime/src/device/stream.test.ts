@@ -665,4 +665,120 @@ describe("createDeviceStreamClient", () => {
     expect(decoded).toHaveLength(1);
     client.stop();
   });
+
+  it("maps Android text-editing shortcuts with metaState and normalizes CRLF paste without truncating short lines", async () => {
+    const hub = fakeTransport(() => new Response(PNG));
+    const client = createDeviceStreamClient(
+      { platform: "android", deviceId: "emulator-5554", transport: hub.transport },
+      { present: () => true },
+      events(),
+    );
+    client.start();
+    await Promise.resolve();
+    const socket = hub.sockets[0]!;
+    const key = (init: Partial<KeyboardEvent>) =>
+      ({
+        key: "",
+        code: "",
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        shiftKey: false,
+        ...init,
+      }) as KeyboardEvent;
+
+    client.sendKey(key({ key: "a", metaKey: true }), "down");
+    client.sendKey(key({ key: "z", metaKey: true }), "down");
+    client.sendKey(key({ key: "Z", metaKey: true, shiftKey: true }), "down");
+    client.sendKey(key({ key: "y", ctrlKey: true }), "down");
+    client.sendKey(key({ key: "y", metaKey: true }), "down");
+    client.sendKey(key({ key: "ArrowLeft", shiftKey: true }), "down");
+    client.sendKey(key({ key: "ArrowLeft", altKey: true }), "down");
+    client.sendKey(key({ key: "ArrowUp", altKey: true }), "down");
+    client.sendKey(key({ key: "ArrowDown", ctrlKey: true, shiftKey: true }), "down");
+    client.sendKey(key({ key: "ArrowRight", altKey: true, shiftKey: true }), "down");
+    client.sendKey(key({ key: "Backspace", altKey: true }), "down");
+    client.sendKey(key({ key: "ArrowLeft", metaKey: true }), "down");
+    client.sendKey(key({ key: "ArrowRight", metaKey: true, shiftKey: true }), "down");
+    client.sendKey(key({ key: "Backspace", metaKey: true }), "down");
+    client.sendKey(key({ key: "ArrowLeft" }), "down");
+
+    expect(socket.sent.map((entry) => JSON.parse(entry as string))).toEqual([
+      { type: "key", keycode: 29, metaState: 0x1000 },
+      { type: "key", keycode: 54, metaState: 0x1000 },
+      { type: "key", keycode: 54, metaState: 0x1001 },
+      { type: "key", keycode: 53, metaState: 0x1000 },
+      { type: "key", keycode: 21, metaState: 0x01 },
+      { type: "key", keycode: 21, metaState: 0x1000 },
+      { type: "key", keycode: 19, metaState: 0x1000 },
+      { type: "key", keycode: 20, metaState: 0x1001 },
+      { type: "key", keycode: 22, metaState: 0x1001 },
+      { type: "key", keycode: 67, metaState: 0x1000 },
+      { type: "key", keycode: 122 },
+      { type: "key", keycode: 123, metaState: 0x01 },
+      { type: "key", keycode: 67, metaState: 0x02 },
+      { type: "key", keycode: 21 },
+    ]);
+
+    socket.sent.length = 0;
+    const fortyLines = Array.from({ length: 40 }, () => "x").join("\r\n");
+    client.sendText(fortyLines);
+    expect(socket.sent.map((entry) => JSON.parse(entry as string))).toEqual([
+      { type: "text", text: Array.from({ length: 40 }, () => "x").join("\n") },
+    ]);
+    client.stop();
+  });
+
+  it("wraps iOS Meta editing chords atomically without dropping keyup for previously held keys", async () => {
+    const hub = fakeTransport(
+      () =>
+        new Response(
+          new ReadableStream({
+            start: (controller) => controller.enqueue(new Uint8Array([0])),
+          }),
+        ),
+    );
+    const client = createDeviceStreamClient(
+      { platform: "ios", deviceId: "SIM 1", transport: hub.transport },
+      { present: () => true },
+      events(),
+    );
+    client.start();
+    await vi.waitFor(() => expect(hub.sockets).toHaveLength(1));
+    const input = hub.sockets[0]!;
+    input.dispatch("message", { data: new Uint8Array([0x83]).buffer });
+
+    const chord = { code: "KeyZ", key: "z", metaKey: true, shiftKey: true } as KeyboardEvent;
+    client.sendKey(chord, "down");
+    client.sendKey(chord, "up");
+    const strokes = (input.sent as Array<Uint8Array>).map((sent) =>
+      JSON.parse(new TextDecoder().decode(sent.subarray(1))),
+    );
+    expect(strokes).toEqual([
+      { type: "down", usage: 0xe3 },
+      { type: "down", usage: 0xe1 },
+      { type: "down", usage: 0x1d },
+      { type: "up", usage: 0x1d },
+      { type: "up", usage: 0xe1 },
+      { type: "up", usage: 0xe3 },
+    ]);
+
+    // Holding ArrowLeft, pressing Command, then releasing ArrowLeft while Command is still held
+    // must still send ArrowLeft up.
+    input.sent.length = 0;
+    client.sendKey(
+      { code: "ArrowLeft", key: "ArrowLeft", metaKey: false } as KeyboardEvent,
+      "down",
+    );
+    client.sendKey({ code: "ArrowLeft", key: "ArrowLeft", metaKey: true } as KeyboardEvent, "up");
+    expect(
+      (input.sent as Array<Uint8Array>).map((sent) =>
+        JSON.parse(new TextDecoder().decode(sent.subarray(1))),
+      ),
+    ).toEqual([
+      { type: "down", usage: 0x50 },
+      { type: "up", usage: 0x50 },
+    ]);
+    client.stop();
+  });
 });
