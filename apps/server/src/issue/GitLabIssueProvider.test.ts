@@ -78,6 +78,8 @@ describe("GitLabIssueProvider", () => {
     Effect.gen(function* () {
       const seenPaths: string[] = [];
       mockExecute.mockImplementation((input) => {
+        expect(input.args).toContain("--hostname");
+        expect(input.args).toContain("gitlab.com");
         const pathArg = input.args.at(-1) ?? "";
         seenPaths.push(pathArg);
         if (pathArg.startsWith("projects/team%2Fapi/issues")) {

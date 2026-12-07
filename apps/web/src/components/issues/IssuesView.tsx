@@ -395,7 +395,7 @@ export function IssuesView({
     !snapshot.isUnavailable &&
     snapshot.entries.length === 0 &&
     readyHosts.length === 0 &&
-    authIssueHosts.length > 0;
+    (authIssueHosts.length > 0 || (snapshot.hosts.length === 0 && snapshot.errors.length === 0));
 
   const body = (() => {
     if (snapshot.environments.length === 0) {

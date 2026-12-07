@@ -1,4 +1,5 @@
 import * as NodeCrypto from "node:crypto";
+import * as NodeFs from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as Effect from "effect/Effect";
@@ -518,55 +519,65 @@ export const make = Effect.fn("makeAzureDevOpsIssueProvider")(function* () {
         });
       }
 
-      let tempBodyFile: string | null = null;
-      const runEffect = Effect.gen(function* () {
-        const args = [
-          "rest",
-          "--method",
-          input.method,
-          "--url",
-          input.url,
-          "--resource",
-          AZURE_DEVOPS_RESOURCE_ID,
-          "--only-show-errors",
-          "--output",
-          "json",
-        ];
-        if (input.contentType) {
-          args.push("--headers", `Content-Type=${input.contentType}`);
-        }
-        if (input.body !== undefined) {
-          tempBodyFile = NodePath.join(
-            NodeOS.tmpdir(),
-            `threadlines-ado-${NodeCrypto.randomUUID()}.json`,
-          );
-          yield* fs.writeFileString(tempBodyFile, JSON.stringify(input.body)).pipe(
-            Effect.mapError(
-              (err) =>
+      const baseArgs = [
+        "rest",
+        "--method",
+        input.method,
+        "--url",
+        input.url,
+        "--resource",
+        AZURE_DEVOPS_RESOURCE_ID,
+        "--only-show-errors",
+        "--output",
+        "json",
+        ...(input.contentType ? ["--headers", `Content-Type=${input.contentType}`] : []),
+      ];
+
+      if (input.body === undefined) {
+        const output = yield* azure
+          .execute({ cwd: input.cwd, args: baseArgs })
+          .pipe(Effect.mapError((error) => toProviderError(input.operation, error)));
+        return yield* parseJson(input.operation, output.stdout);
+      }
+
+      // Acquire a private 0700 temp directory with acquireUseRelease so
+      // interruption during creation still cleans it up, and write a 0600 file
+      // so private work item payloads are never readable by other local users.
+      const bodyPayload = JSON.stringify(input.body);
+      return yield* Effect.acquireUseRelease(
+        Effect.tryPromise({
+          try: () => NodeFs.mkdtemp(NodePath.join(NodeOS.tmpdir(), "threadlines-ado-")),
+          catch: (err) =>
+            new IssueProviderError({
+              provider: PROVIDER_KIND,
+              operation: input.operation,
+              reason: "failed",
+              detail: `Could not create temporary directory for request body: ${err instanceof Error ? err.message : String(err)}`,
+            }),
+        }),
+        (tempDir) =>
+          Effect.gen(function* () {
+            const tempBodyFile = NodePath.join(tempDir, `${NodeCrypto.randomUUID()}.json`);
+            yield* Effect.tryPromise({
+              try: () =>
+                NodeFs.writeFile(tempBodyFile, bodyPayload, {
+                  encoding: "utf8",
+                  mode: 0o600,
+                }),
+              catch: (err) =>
                 new IssueProviderError({
                   provider: PROVIDER_KIND,
                   operation: input.operation,
                   reason: "failed",
-                  detail: `Could not stage request body: ${err.message}`,
+                  detail: `Could not stage request body: ${err instanceof Error ? err.message : String(err)}`,
                 }),
-            ),
-          );
-          args.push("--body", `@${tempBodyFile}`);
-        }
-        const output = yield* azure
-          .execute({ cwd: input.cwd, args })
-          .pipe(Effect.mapError((error) => toProviderError(input.operation, error)));
-        return yield* parseJson(input.operation, output.stdout);
-      });
-
-      return yield* runEffect.pipe(
-        Effect.ensuring(
-          Effect.suspend(() =>
-            tempBodyFile !== null
-              ? fs.remove(tempBodyFile, { force: true }).pipe(Effect.ignore)
-              : Effect.void,
-          ),
-        ),
+            });
+            const output = yield* azure
+              .execute({ cwd: input.cwd, args: [...baseArgs, "--body", `@${tempBodyFile}`] })
+              .pipe(Effect.mapError((error) => toProviderError(input.operation, error)));
+            return yield* parseJson(input.operation, output.stdout);
+          }),
+        (tempDir) => fs.remove(tempDir, { recursive: true, force: true }).pipe(Effect.ignore),
       );
     });
 

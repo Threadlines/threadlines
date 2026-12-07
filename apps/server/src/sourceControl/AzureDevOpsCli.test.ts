@@ -6,7 +6,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { ChildProcessSpawner } from "effect/process";
 
-import { VcsProcessExitError } from "@threadlines/contracts";
+import { VcsProcessExitError, VcsProcessSpawnError } from "@threadlines/contracts";
 
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as AzureDevOpsCli from "./AzureDevOpsCli.ts";
@@ -562,6 +562,26 @@ describe("AzureDevOpsCli.layer", () => {
       const az = yield* AzureDevOpsCli.AzureDevOpsCli;
       const error = yield* az.listRepositories({ cwd: "/workspace", limit: 10 }).pipe(Effect.flip);
       assert.include(error.detail, "503");
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("normalizes VcsProcessSpawnError to missing-tool PATH guidance", () =>
+    Effect.gen(function* () {
+      mockRun.mockReturnValueOnce(
+        Effect.fail(
+          new VcsProcessSpawnError({
+            operation: "AzureDevOpsCli.execute",
+            command: "az rest",
+            cwd: "/workspace",
+            cause: new Error("spawn az ENOENT"),
+          }),
+        ),
+      );
+      const az = yield* AzureDevOpsCli.AzureDevOpsCli;
+      const error = yield* az
+        .execute({ cwd: "/workspace", args: ["rest", "--method", "get"] })
+        .pipe(Effect.flip);
+      assert.include(error.detail, "not available on PATH");
     }).pipe(Effect.provide(layer)),
   );
 });
