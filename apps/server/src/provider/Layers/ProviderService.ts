@@ -737,6 +737,9 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
                 ...(latency.handoffSteps.checkpointFailed !== undefined
                   ? { handoffCheckpointFailed: latency.handoffSteps.checkpointFailed }
                   : {}),
+                ...(latency.handoffSteps.checkpointFailKind !== undefined
+                  ? { handoffCheckpointFailKind: latency.handoffSteps.checkpointFailKind }
+                  : {}),
               }
             : {}),
           firstOutputMs: latency.firstOutputMs,
@@ -2628,6 +2631,12 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
                   "provider.turn.handoff_checkpoint_ms": input.handoffSteps.checkpointMs,
                   "provider.turn.handoff_checkpoint_failed":
                     input.handoffSteps.checkpointFailed === true,
+                  ...(input.handoffSteps.checkpointFailKind !== undefined
+                    ? {
+                        "provider.turn.handoff_checkpoint_fail_kind":
+                          input.handoffSteps.checkpointFailKind,
+                      }
+                    : {}),
                 }
               : {}),
           });

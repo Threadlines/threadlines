@@ -362,6 +362,18 @@ export const ProviderTurnClient = Schema.Struct({
 });
 export type ProviderTurnClient = typeof ProviderTurnClient.Type;
 
+export const ProviderTurnHandoffCheckpointFailKind = Schema.Literals([
+  "timeout",
+  "lock",
+  "permission",
+  "spawn",
+  "publish",
+  "exit",
+  "other",
+]);
+export type ProviderTurnHandoffCheckpointFailKind =
+  typeof ProviderTurnHandoffCheckpointFailKind.Type;
+
 /**
  * How long the steps before the agent gets a message took, for usage analytics
  * only. `queueMs`: waiting behind the thread's earlier work. `prepareMs`: getting
@@ -374,6 +386,7 @@ export const ProviderTurnHandoffSteps = Schema.Struct({
   prepareMs: NonNegativeInt,
   checkpointMs: NonNegativeInt,
   checkpointFailed: Schema.optional(Schema.Boolean),
+  checkpointFailKind: Schema.optional(ProviderTurnHandoffCheckpointFailKind),
 });
 export type ProviderTurnHandoffSteps = typeof ProviderTurnHandoffSteps.Type;
 

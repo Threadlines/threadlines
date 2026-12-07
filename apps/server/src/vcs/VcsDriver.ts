@@ -20,6 +20,8 @@ export interface VcsCaptureCheckpointInput {
    * capture when two points in the timeline are the same moment.
    */
   readonly alsoCheckpointRefs?: ReadonlyArray<CheckpointRef>;
+  /** Refs that must only be created if absent so an existing baseline is never overwritten. */
+  readonly createOnlyRefs?: ReadonlyArray<CheckpointRef>;
 }
 
 export interface VcsRestoreCheckpointInput {
@@ -183,6 +185,8 @@ export interface VcsCheckpointOps {
     readonly commitOid: string;
     readonly checkpointRef: CheckpointRef;
     readonly alsoCheckpointRefs?: ReadonlyArray<CheckpointRef>;
+    /** Refs that must be created only if absent so an existing baseline is never overwritten. */
+    readonly createOnlyRefs?: ReadonlyArray<CheckpointRef>;
   }) => Effect.Effect<void, VcsError>;
   readonly hasCheckpointRef: (
     input: Omit<VcsRestoreCheckpointInput, "fallbackToHead">,

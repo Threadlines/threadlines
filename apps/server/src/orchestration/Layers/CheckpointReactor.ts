@@ -1048,6 +1048,7 @@ const make = Effect.gen(function* () {
         commitOid: staged.commitOid,
         checkpointRef,
         alsoCheckpointRefs,
+        ...(!input.baselineExists ? { createOnlyRefs: [input.baselineRef] } : {}),
       });
       capturedHeadCommit = staged.headCommit;
     } else {
@@ -1055,6 +1056,7 @@ const make = Effect.gen(function* () {
         cwd: input.cwd,
         checkpointRef,
         alsoCheckpointRefs,
+        ...(!input.baselineExists ? { createOnlyRefs: [input.baselineRef] } : {}),
       });
     }
     if (!input.baselineExists) {

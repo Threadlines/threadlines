@@ -4,7 +4,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schedule from "effect/Schedule";
 
-const isWindowsTransientRenameError = (error: { readonly cause?: unknown }): boolean => {
+const isWindowsTransientFsError = (error: { readonly cause?: unknown }): boolean => {
   const cause = error.cause;
   return (
     typeof cause === "object" &&
@@ -27,7 +27,24 @@ export const renameWithWindowsRetry = (
     Effect.retry({
       times: 10,
       schedule: Schedule.spaced("50 millis"),
-      while: isWindowsTransientRenameError,
+      while: isWindowsTransientFsError,
+    }),
+  );
+
+/**
+ * Removes `targetPath`, retrying briefly on Windows transient
+ * `EPERM` / `EACCES` / `EBUSY` errors caused by concurrent readers or AV scans.
+ */
+export const removeWithWindowsRetry = (
+  fs: FileSystem.FileSystem,
+  targetPath: string,
+  options?: { readonly recursive?: boolean; readonly force?: boolean },
+) =>
+  fs.remove(targetPath, options).pipe(
+    Effect.retry({
+      times: 6,
+      schedule: Schedule.spaced("30 millis"),
+      while: isWindowsTransientFsError,
     }),
   );
 

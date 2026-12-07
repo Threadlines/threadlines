@@ -18,6 +18,7 @@
  * In memory: captures and provider turns do not outlive the process, so a
  * turn this process never saw has nothing in flight and is closed at once.
  */
+import type { ProviderTurnHandoffCheckpointFailKind } from "@threadlines/contracts";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
@@ -50,18 +51,79 @@ export interface LatestPreTurnCapture {
 
 export type PreTurnClaimOutcome = "succeeded" | "failed" | "interrupted";
 
+export const classifyCheckpointFailureCause = (
+  cause: Cause.Cause<unknown>,
+  phase?: "stage" | "publish" | "capture",
+): ProviderTurnHandoffCheckpointFailKind => {
+  const errorOption = Cause.findErrorOption(cause);
+  const error = Option.isSome(errorOption) ? errorOption.value : undefined;
+  if (typeof error === "object" && error !== null) {
+    const tag = "_tag" in error && typeof error._tag === "string" ? error._tag : "";
+    const operation =
+      "operation" in error && typeof error.operation === "string"
+        ? error.operation.toLowerCase()
+        : "";
+    const detail =
+      "detail" in error && typeof error.detail === "string"
+        ? error.detail.toLowerCase()
+        : "message" in error && typeof error.message === "string"
+          ? error.message.toLowerCase()
+          : "";
+    if (
+      tag === "VcsProcessTimeoutError" ||
+      tag === "ProcessTimeoutError" ||
+      /\btimed out\b/u.test(detail)
+    ) {
+      return "timeout";
+    }
+    if (tag === "VcsProcessSpawnError" || tag === "ProcessSpawnError") {
+      return "spawn";
+    }
+    const mentionsLock =
+      detail.includes("cannot lock ref") ||
+      detail.includes("packed-refs.lock") ||
+      detail.includes(".lock");
+    const isLockContention =
+      mentionsLock &&
+      (detail.includes("file exists") ||
+        detail.includes("permission denied") ||
+        detail.includes("resource temporarily unavailable"));
+    if (isLockContention) {
+      return "lock";
+    }
+    if (
+      detail.includes("permission denied") ||
+      detail.includes("unable to index file") ||
+      detail.includes("ebusy") ||
+      detail.includes("eacces") ||
+      detail.includes("eperm")
+    ) {
+      return "permission";
+    }
+    if (phase === "publish" || operation.includes("publishcheckpointrefs")) {
+      return "publish";
+    }
+    if (tag === "VcsProcessExitError") {
+      return "exit";
+    }
+  }
+  return phase === "publish" ? "publish" : "other";
+};
+
 export type PreTurnClaimHandle =
   | {
       readonly claimed: true;
       readonly isInvalidated: () => boolean;
       /** Marks this claim's capture as failed so waiting or duplicate callers do not retry it. */
-      readonly markFailed: () => void;
+      readonly markFailed: (failKind?: ProviderTurnHandoffCheckpointFailKind) => void;
     }
   | {
       readonly claimed: false;
       readonly waitForInFlight: Effect.Effect<PreTurnClaimOutcome>;
       /** Marks this request key as failed after a fallback recapture fails so duplicate callers do not retry it. */
-      readonly markFailed: () => void;
+      readonly markFailed: (failKind?: ProviderTurnHandoffCheckpointFailKind) => void;
+      /** Coarse category recorded when the prior attempt failed, if available. */
+      readonly getFailureKind: () => ProviderTurnHandoffCheckpointFailKind | undefined;
     };
 
 export interface PreTurnCaptureGate {
@@ -74,6 +136,7 @@ interface InFlightPreTurnClaim {
   readonly done: Deferred.Deferred<PreTurnClaimOutcome>;
   invalidated: boolean;
   failed: boolean;
+  failKind: ProviderTurnHandoffCheckpointFailKind | undefined;
 }
 
 interface ThreadGate {
@@ -82,8 +145,8 @@ interface ThreadGate {
   latestPreTurn: LatestPreTurnCapture | null;
   /** Active single-flight pre-turn captures keyed by requestKey. */
   readonly inFlightPreTurn: Map<string, InFlightPreTurnClaim>;
-  /** Request keys whose pre-turn capture already failed, so duplicate events do not retry. */
-  readonly failedPreTurn: Set<string>;
+  /** Request keys whose pre-turn capture already failed, mapped to coarse failure category. */
+  readonly failedPreTurn: Map<string, ProviderTurnHandoffCheckpointFailKind>;
   /** Turns owing their final capture, each with what finishing it resolves. */
   readonly pending: Map<string, Deferred.Deferred<void>>;
   /** Turns whose final capture is done, so a late registration owes nothing. */
@@ -104,7 +167,7 @@ const getOrCreateGate = (threadId: string): ThreadGate => {
     preTurnLock: Semaphore.makeUnsafe(1),
     latestPreTurn: null,
     inFlightPreTurn: new Map(),
-    failedPreTurn: new Set(),
+    failedPreTurn: new Map(),
     pending: new Map(),
     finished: new Set(),
     closed: new Set(),
@@ -214,16 +277,18 @@ export const checkpointHandover = {
     Effect.acquireUseRelease(
       Effect.sync(() => {
         const gate = getOrCreateGate(threadId);
-        const markWaiterFailed = () => {
-          gate.failedPreTurn.add(requestKey);
+        const markWaiterFailed = (failKind: ProviderTurnHandoffCheckpointFailKind = "other") => {
+          gate.failedPreTurn.set(requestKey, failKind);
           remember(gate.failedPreTurn);
         };
+        const getFailureKind = () => gate.failedPreTurn.get(requestKey);
         const existingInFlight = gate.inFlightPreTurn.get(requestKey);
         if (existingInFlight !== undefined) {
           return {
             claimed: false as const,
             waitForInFlight: Deferred.await(existingInFlight.done),
             markFailed: markWaiterFailed,
+            getFailureKind,
           };
         }
         if (gate.failedPreTurn.has(requestKey)) {
@@ -231,6 +296,7 @@ export const checkpointHandover = {
             claimed: false as const,
             waitForInFlight: Effect.succeed<PreTurnClaimOutcome>("failed"),
             markFailed: markWaiterFailed,
+            getFailureKind,
           };
         }
         if (
@@ -242,12 +308,14 @@ export const checkpointHandover = {
             claimed: false as const,
             waitForInFlight: Effect.succeed<PreTurnClaimOutcome>("succeeded"),
             markFailed: markWaiterFailed,
+            getFailureKind,
           };
         }
         const entry: InFlightPreTurnClaim = {
           done: Deferred.makeUnsafe<PreTurnClaimOutcome>(),
           invalidated: false,
           failed: false,
+          failKind: undefined,
         };
         gate.inFlightPreTurn.set(requestKey, entry);
         return {
@@ -255,8 +323,11 @@ export const checkpointHandover = {
           gate,
           entry,
           isInvalidated: () => entry.invalidated,
-          markFailed: () => {
+          markFailed: (failKind?: ProviderTurnHandoffCheckpointFailKind) => {
             entry.failed = true;
+            if (failKind !== undefined) {
+              entry.failKind = failKind;
+            }
           },
         };
       }),
@@ -272,6 +343,7 @@ export const checkpointHandover = {
                 claimed: false,
                 waitForInFlight: acquired.waitForInFlight,
                 markFailed: acquired.markFailed,
+                getFailureKind: acquired.getFailureKind,
               },
         ),
       (acquired, exit) =>
@@ -288,7 +360,10 @@ export const checkpointHandover = {
                     : "failed"
                   : "succeeded";
               if (outcome === "failed") {
-                acquired.gate.failedPreTurn.add(requestKey);
+                const failKind =
+                  acquired.entry.failKind ??
+                  (Exit.isFailure(exit) ? classifyCheckpointFailureCause(exit.cause) : "other");
+                acquired.gate.failedPreTurn.set(requestKey, failKind);
                 remember(acquired.gate.failedPreTurn);
               }
               return Deferred.succeed(acquired.entry.done, outcome).pipe(Effect.asVoid);

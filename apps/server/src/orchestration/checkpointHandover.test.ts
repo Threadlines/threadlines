@@ -1,3 +1,9 @@
+import {
+  VcsProcessExitError,
+  VcsProcessSpawnError,
+  VcsProcessTimeoutError,
+} from "@threadlines/contracts";
+import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -5,7 +11,7 @@ import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import { describe, expect, it } from "vite-plus/test";
 
-import { checkpointHandover } from "./checkpointHandover.ts";
+import { checkpointHandover, classifyCheckpointFailureCause } from "./checkpointHandover.ts";
 
 const run = <A>(effect: Effect.Effect<A>) => Effect.runPromise(effect);
 
@@ -347,5 +353,103 @@ describe("checkpointHandover", () => {
       ),
     );
     expect(freshKeyClaimed).toBe(true);
+  });
+
+  it("classifies checkpoint failure causes into coarse categories and propagates them to waiters", async () => {
+    expect(
+      classifyCheckpointFailureCause(
+        Cause.fail(
+          new VcsProcessTimeoutError({
+            operation: "stageCheckpoint",
+            command: "git status",
+            cwd: "/repo",
+            timeoutMs: 30_000,
+          }),
+        ),
+      ),
+    ).toBe("timeout");
+    expect(
+      classifyCheckpointFailureCause(
+        Cause.fail({ detail: "git timed out after 30000ms" }),
+        "stage",
+      ),
+    ).toBe("timeout");
+    expect(
+      classifyCheckpointFailureCause(
+        Cause.fail(
+          new VcsProcessSpawnError({
+            operation: "stageCheckpoint",
+            command: "git",
+            cwd: "/repo",
+            cause: "ENOENT",
+          }),
+        ),
+      ),
+    ).toBe("spawn");
+    expect(
+      classifyCheckpointFailureCause(
+        Cause.fail(
+          new VcsProcessExitError({
+            operation: "publishCheckpointRefs",
+            command: "git update-ref --stdin",
+            cwd: "/repo",
+            exitCode: 128,
+            detail: "fatal: Unable to create 'packed-refs.lock': File exists.",
+          }),
+        ),
+        "publish",
+      ),
+    ).toBe("lock");
+    expect(
+      classifyCheckpointFailureCause(
+        Cause.fail(
+          new VcsProcessExitError({
+            operation: "stageCheckpoint",
+            command: "git add -A -- .",
+            cwd: "/repo",
+            exitCode: 128,
+            detail: "error: open('locked.db'): Permission denied\nerror: unable to index file",
+          }),
+        ),
+        "stage",
+      ),
+    ).toBe("permission");
+    expect(
+      classifyCheckpointFailureCause(
+        Cause.fail(
+          new VcsProcessExitError({
+            operation: "GitVcsDriver.checkpoints.publishCheckpointRefs",
+            command: "git update-ref --stdin",
+            cwd: "/repo",
+            exitCode: 128,
+            detail: "fatal: invalid ref format",
+          }),
+        ),
+        "publish",
+      ),
+    ).toBe("publish");
+
+    const thread = "thread-preturn-fail-kind";
+    const key = "cmd-kind:msg-kind:t1";
+    await run(
+      checkpointHandover
+        .withPreTurnClaim(thread, key, () =>
+          Effect.fail(
+            new VcsProcessTimeoutError({
+              operation: "stageCheckpoint",
+              command: "git add -A -- .",
+              cwd: "/repo",
+              timeoutMs: 30_000,
+            }),
+          ),
+        )
+        .pipe(Effect.result),
+    );
+    const waiterKind = await run(
+      checkpointHandover.withPreTurnClaim(thread, key, (claim) =>
+        Effect.succeed(claim.claimed ? undefined : claim.getFailureKind()),
+      ),
+    );
+    expect(waiterKind).toBe("timeout");
   });
 });
