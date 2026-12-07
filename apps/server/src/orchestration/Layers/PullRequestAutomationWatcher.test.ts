@@ -2490,5 +2490,54 @@ describe("PullRequestAutomationWatcher", () => {
       expect(dispatched).toHaveLength(1);
       expect(dispatched[0]?.message.text).toContain("typecheck");
     });
+
+    it("honors per-project pullRequestAutoFixDefault and pullRequestAutoFixMaxRounds overrides", async () => {
+      // Computer default is `checks` only and maxRounds = 5, while this project overrides to
+      // `checks_and_comments` with maxRounds = 1.
+      const { dispatched, setScript, sweep } = await createHarness({
+        threads: [thread({ pullRequestAutoFix: true, pullRequestAutoMerge: null })],
+        settings: {
+          pullRequestAutoFixDefault: "checks",
+          pullRequestAutoFixMaxRounds: 5,
+          sourceControlProjectOverrides: {
+            [PROJECT_ID]: {
+              pullRequestAutoFixDefault: "checks_and_comments",
+              pullRequestAutoFixMaxRounds: 1,
+            },
+          },
+        },
+        script: {
+          remote: OPEN_PULL_REQUEST,
+          detail: detail([PASSING_CHECK]),
+          activity: activity(),
+        },
+      });
+
+      // Baseline sweep records clean state.
+      await sweep();
+      expect(dispatched).toEqual([]);
+
+      // New reviewer comment triggers round 1 because project overrode default to checks_and_comments.
+      setScript({
+        remote: OPEN_PULL_REQUEST,
+        detail: detail([PASSING_CHECK]),
+        activity: activity([reviewerComment("c1", "Please rename this helper")]),
+      });
+      await sweep();
+      expect(dispatched).toHaveLength(1);
+      expect(dispatched[0]?.message.text).toContain("Please rename this helper");
+
+      // A second reviewer comment is blocked by the project's maxRounds = 1 cap.
+      setScript({
+        remote: OPEN_PULL_REQUEST,
+        detail: detail([PASSING_CHECK]),
+        activity: activity([
+          reviewerComment("c1", "Please rename this helper"),
+          reviewerComment("c2", "Also add a unit test"),
+        ]),
+      });
+      await sweep();
+      expect(dispatched).toHaveLength(1);
+    });
   });
 });

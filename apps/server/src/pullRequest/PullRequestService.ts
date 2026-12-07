@@ -56,6 +56,7 @@ import {
   type SourceControlProviderKind,
 } from "@threadlines/contracts";
 
+import { resolveEffectiveSourceControlSettings } from "@threadlines/shared/serverSettings";
 import {
   canonicalSourceControlHost,
   changeRequestRepositoryName,
@@ -65,6 +66,7 @@ import {
 } from "@threadlines/shared/sourceControl";
 
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
 import { PullRequestObservations, type PullRequestRead } from "./PullRequestObservations.ts";
 import { extractPullRequestDiffFileDigests } from "./pullRequestDiff.ts";
 import {
@@ -746,6 +748,7 @@ export const make = Effect.fn("makePullRequestService")(function* () {
   const registry = yield* PullRequestProviderRegistry;
   const projections = yield* ProjectionSnapshotQuery;
   const observations = yield* PullRequestObservations;
+  const serverSettingsOption = yield* Effect.serviceOption(ServerSettingsService);
   const viewedFilesStoreOption = yield* Effect.serviceOption(PullRequestViewedFilesStore);
   const viewedFilesStore = Option.getOrElse(viewedFilesStoreOption, () =>
     makeMemoryPullRequestViewedFilesStore(),
@@ -1970,6 +1973,21 @@ export const make = Effect.fn("makePullRequestService")(function* () {
           });
         }
 
+        const removeAgentCreditsOnMerge = needsMergeMethod
+          ? yield* Option.match(serverSettingsOption, {
+              onNone: () => Effect.succeed<boolean | undefined>(undefined),
+              onSome: (service) =>
+                service.readStored.pipe(
+                  Effect.map(
+                    (settings) =>
+                      resolveEffectiveSourceControlSettings(settings, target.project.projectId)
+                        .removeAgentCreditsOnMerge,
+                  ),
+                  Effect.catch(() => Effect.succeed<boolean | undefined>(undefined)),
+                ),
+            })
+          : undefined;
+
         yield* target.provider
           .runAction({
             ...repositoryRef(target),
@@ -1981,6 +1999,7 @@ export const make = Effect.fn("makePullRequestService")(function* () {
             ...(input.expectedHeadSha === undefined
               ? {}
               : { expectedHeadSha: input.expectedHeadSha }),
+            ...(removeAgentCreditsOnMerge === undefined ? {} : { removeAgentCreditsOnMerge }),
           })
           .pipe(Effect.mapError(asServiceError("runAction")));
 

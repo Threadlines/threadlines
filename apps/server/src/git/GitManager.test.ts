@@ -13,14 +13,15 @@ import * as PlatformError from "effect/PlatformError";
 import * as Scope from "effect/Scope";
 import { ChildProcessSpawner } from "effect/process";
 import { expect } from "vite-plus/test";
-import type {
-  GitActionProgressEvent,
-  GitPreparePullRequestThreadInput,
-  ModelSelection,
-  ThreadId,
+import {
+  GitCommandError,
+  ProjectId,
+  TextGenerationError,
+  type GitActionProgressEvent,
+  type GitPreparePullRequestThreadInput,
+  type ModelSelection,
+  type ThreadId,
 } from "@threadlines/contracts";
-
-import { GitCommandError, TextGenerationError } from "@threadlines/contracts";
 import { type GitManagerShape } from "./GitManager.ts";
 import {
   GitHubCliError,
@@ -4909,6 +4910,119 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
         if (unbornInspected.status === "ineligible") {
           expect(unbornInspected.reason).toContain("Could not verify the default branch");
         }
+      }),
+    25_000,
+  );
+
+  it.effect(
+    "honors per-project writingStyle, followPrTemplates, branchPrefix, and server-side defaultBranchPushPolicy enforcement",
+    () =>
+      Effect.gen(function* () {
+        const repoDir = yield* makeTempDir("threadlines-git-manager-project-overrides-");
+        yield* initRepo(repoDir);
+        const remoteDir = yield* createBareRemote();
+        yield* runGit(repoDir, ["remote", "add", "origin", remoteDir]);
+        yield* runGit(repoDir, ["push", "-u", "origin", "main"]);
+        fs.mkdirSync(path.join(repoDir, ".github"), { recursive: true });
+        fs.writeFileSync(
+          path.join(repoDir, ".github", "PULL_REQUEST_TEMPLATE.md"),
+          "## Template\n",
+        );
+        yield* runGit(repoDir, ["add", ".github/PULL_REQUEST_TEMPLATE.md"]);
+        yield* runGit(repoDir, ["commit", "-m", "Add PR template"]);
+        yield* runGit(repoDir, ["push", "origin", "main"]);
+        yield* configureVisibleRemoteUrlWithLocalRewrite(
+          repoDir,
+          "origin",
+          "git@github.com:pingdotgg/codething-mvp.git",
+          remoteDir,
+        );
+
+        // Make a new change on default branch `main`.
+        fs.writeFileSync(path.join(repoDir, "override.txt"), "project override test\n");
+
+        const projectId = ProjectId.make("project-strict");
+        const receivedCommitPolicies: Array<TextGenerationPolicy | undefined> = [];
+        const { manager } = yield* makeManager({
+          settings: {
+            sourceControlDefaultBranchPushPolicy: "allow",
+            sourceControlBranchPrefix: "global/",
+            sourceControlWritingStyle: {
+              mode: "repo_conventions",
+              customInstructions: "",
+              followPrTemplates: true,
+            },
+            sourceControlProjectOverrides: {
+              [projectId]: {
+                defaultBranchPushPolicy: "feature_branch",
+                branchPrefix: "team/",
+                followPrTemplates: false,
+                writingStyle: {
+                  mode: "custom",
+                  customInstructions: "Use JIRA ticket format.",
+                },
+              },
+            },
+          },
+          textGeneration: {
+            generateCommitMessage: (input) => {
+              receivedCommitPolicies.push(input.policy);
+              return Effect.succeed({
+                subject: "Add override test",
+                body: "",
+                ...(input.includeBranch ? { branch: "add-override-test" } : {}),
+              });
+            },
+          },
+        });
+
+        // 1) generateCommitMessage honors project `writingStyle` override.
+        yield* runGit(repoDir, ["add", "override.txt"]);
+        const generated = yield* manager.generateCommitMessage({
+          cwd: repoDir,
+          projectId,
+        });
+        expect(generated.subject).toBe("Add override test");
+        expect(receivedCommitPolicies[0]).toMatchObject({
+          kind: "custom",
+          commitInstructions: "Use JIRA ticket format.",
+        });
+
+        // 2) runStackedAction(commit_push) from `main` WITHOUT client `featureBranch: true`
+        //    must still enforce the project's `defaultBranchPushPolicy: "feature_branch"` and `branchPrefix: "team/"`.
+        const mainBefore = yield* runGit(repoDir, ["rev-parse", "HEAD"]).pipe(
+          Effect.map((r) => r.stdout.trim()),
+        );
+        const result = yield* runStackedAction(manager, {
+          cwd: repoDir,
+          projectId,
+          action: "commit_push",
+          commitMessage: "Add override test",
+        });
+
+        expect(result.branch.status).toBe("created");
+        expect(result.branch.name).toBe("team/add-override-test");
+        expect(result.push.status).toBe("pushed");
+        // Remote `main` must NOT have been advanced by the push.
+        const remoteMain = yield* runGit(remoteDir, ["rev-parse", "refs/heads/main"]).pipe(
+          Effect.map((r) => r.stdout.trim()),
+        );
+        expect(remoteMain).toBe(mainBefore);
+
+        // 3) preparePullRequestDraft sees defaultTemplatePath === null because project disabled followPrTemplates,
+        //    whereas an un-overridden project inherits followPrTemplates: true and selects the template.
+        const prepared = yield* manager.preparePullRequestDraft({
+          cwd: repoDir,
+          projectId,
+        });
+        expect(prepared.templates).toHaveLength(1);
+        expect(prepared.defaultTemplatePath).toBeNull();
+
+        const preparedDefault = yield* manager.preparePullRequestDraft({
+          cwd: repoDir,
+          projectId: ProjectId.make("project-inheriting"),
+        });
+        expect(preparedDefault.defaultTemplatePath).toBe(".github/PULL_REQUEST_TEMPLATE.md");
       }),
     25_000,
   );

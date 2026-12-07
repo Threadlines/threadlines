@@ -1,6 +1,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   DEFAULT_SERVER_SETTINGS,
+  ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
   ServerSettings,
@@ -16,6 +17,7 @@ import { ServerConfig } from "./config.ts";
 import {
   CLAUDE_TOKEN_REFUSED_DETAIL,
   redactServerSettingsForClient,
+  resolveSourceControlWriterModelSelection,
   ServerSettingsLive,
   ServerSettingsService,
 } from "./serverSettings.ts";
@@ -1240,5 +1242,96 @@ it.layer(NodeServices.layer)("server settings", (it) => {
           );
         }).pipe(Effect.provide(makeServiceLayer()));
       }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "persists sourceControlProjectOverrides sparsely, merges fields without clobbering siblings, and resolves project writer models",
+    () =>
+      Effect.gen(function* () {
+        const serverSettings = yield* ServerSettingsService;
+        const config = yield* ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        const projectA = ProjectId.make("project-a");
+        const projectB = ProjectId.make("project-b");
+
+        yield* serverSettings.start;
+
+        // Configure a computer-level dedicated writer model and apply independent per-field patches to projectA.
+        yield* serverSettings.updateSettings({
+          sourceControlWriterModelSelection: {
+            instanceId: ProviderInstanceId.make("claudeAgent"),
+            model: "claude-haiku-4-5",
+          },
+          sourceControlProjectOverrides: {
+            [projectA]: {
+              branchPrefix: "",
+              writerModelSelection: null,
+            },
+          },
+        });
+        const merged = yield* serverSettings.updateSettings({
+          sourceControlProjectOverrides: {
+            [projectA]: {
+              defaultCommitAction: "commit_push",
+            },
+            [projectB]: {
+              writerModelSelection: {
+                instanceId: ProviderInstanceId.make("codex"),
+                model: "gpt-5.4",
+              },
+            },
+          },
+        });
+
+        assert.deepEqual(merged.sourceControlProjectOverrides[projectA], {
+          branchPrefix: "",
+          writerModelSelection: null,
+          defaultCommitAction: "commit_push",
+        });
+
+        // Explicit `null` on projectA disables the computer's dedicated writer model for projectA.
+        assert.deepEqual(
+          resolveSourceControlWriterModelSelection(merged, projectA),
+          merged.textGenerationModelSelection,
+        );
+        // ProjectB uses its own dedicated enabled writer model.
+        assert.deepEqual(resolveSourceControlWriterModelSelection(merged, projectB), {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "gpt-5.4",
+        });
+        // An unconfigured project inherits the computer's dedicated writer model.
+        assert.deepEqual(
+          resolveSourceControlWriterModelSelection(merged, ProjectId.make("project-other")),
+          {
+            instanceId: ProviderInstanceId.make("claudeAgent"),
+            model: "claude-haiku-4-5",
+          },
+        );
+
+        // Persisted settings.json retains explicit empty string and null overrides.
+        const rawAfterSet = JSON.parse(yield* fs.readFileString(config.settingsPath)) as {
+          sourceControlProjectOverrides?: Record<string, unknown>;
+        };
+        assert.deepEqual(rawAfterSet.sourceControlProjectOverrides?.[projectA], {
+          branchPrefix: "",
+          writerModelSelection: null,
+          defaultCommitAction: "commit_push",
+        });
+
+        // Clearing fields and deleting projectB prunes empty entries and omits the key from disk.
+        const cleared = yield* serverSettings.updateSettings({
+          sourceControlProjectOverrides: {
+            [projectA]: {
+              clear: ["branchPrefix", "writerModelSelection", "defaultCommitAction"],
+            },
+            [projectB]: null,
+          },
+        });
+        assert.deepEqual(cleared.sourceControlProjectOverrides, {});
+        const rawAfterClear = JSON.parse(yield* fs.readFileString(config.settingsPath)) as {
+          sourceControlProjectOverrides?: unknown;
+        };
+        assert.strictEqual(rawAfterClear.sourceControlProjectOverrides, undefined);
+      }).pipe(Effect.provide(makeServerSettingsLayer())),
   );
 });

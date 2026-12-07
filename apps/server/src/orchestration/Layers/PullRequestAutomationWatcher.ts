@@ -11,6 +11,7 @@ import {
   type OrchestrationProjectShell,
   type OrchestrationSession,
   type OrchestrationThreadShell,
+  type ProjectId,
   type PullRequestActivity,
   type PullRequestAutoFixDefaultMode,
   type PullRequestDetail,
@@ -70,6 +71,7 @@ import { forkPullRequestBranchPrefix, GitManager } from "../../git/GitManager.ts
 import { GitWorkflowService } from "../../git/GitWorkflowService.ts";
 import { ThreadActionGate } from "../../moves/ThreadActionGate.ts";
 import { PullRequestService } from "../../pullRequest/PullRequestService.ts";
+import { resolveEffectiveSourceControlSettings } from "@threadlines/shared/serverSettings";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import type { GitWorktreeEntry } from "../../vcs/GitVcsDriver.ts";
 import { OrchestrationEngineService } from "../Services/OrchestrationEngine.ts";
@@ -492,7 +494,9 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
     // through the act, so a freeze lands before it or after it, never during.
     const actionGate = yield* ThreadActionGate;
     const serverSettings = yield* Effect.serviceOption(ServerSettingsService);
-    const readAutoFixSettings = (): Effect.Effect<{
+    const readAutoFixSettings = (
+      projectId: ProjectId,
+    ): Effect.Effect<{
       readonly mode: PullRequestAutoFixDefaultMode;
       readonly maxRounds: number;
     }> =>
@@ -504,10 +508,13 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
           }),
         onSome: (service) =>
           service.readStored.pipe(
-            Effect.map((settings) => ({
-              mode: settings.pullRequestAutoFixDefault,
-              maxRounds: settings.pullRequestAutoFixMaxRounds,
-            })),
+            Effect.map((settings) => {
+              const effective = resolveEffectiveSourceControlSettings(settings, projectId);
+              return {
+                mode: effective.pullRequestAutoFixDefault,
+                maxRounds: effective.pullRequestAutoFixMaxRounds,
+              };
+            }),
             Effect.catch(() =>
               Effect.succeed({
                 mode: DEFAULT_SERVER_SETTINGS.pullRequestAutoFixDefault,
@@ -1146,7 +1153,7 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
       const key = pairKey(thread.id, number);
       const turnCount = (yield* Ref.get(turnCountsRef)).get(key) ?? 0;
       const fixOn = fixSwitchOn(thread, number, holders);
-      const { maxRounds } = yield* readAutoFixSettings();
+      const { maxRounds } = yield* readAutoFixSettings(thread.projectId);
       const autoFixCapped = fixOn && turnCount >= maxRounds;
       if (autoFixCapped) {
         const alreadyLogged = yield* Ref.modify(cappedLoggedRef, (logged) => {
@@ -1348,7 +1355,7 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
             : detail.checks
                 .filter((check) => check.status === "failure" && !carriedFailing.has(check.name))
                 .map((check) => ({ name: check.name, url: check.url }));
-        const { mode: autoFixMode } = yield* readAutoFixSettings();
+        const { mode: autoFixMode } = yield* readAutoFixSettings(thread.projectId);
         const includeComments = autoFixMode !== "checks";
         const newComments: PullRequestAutoFixComment[] = includeComments
           ? comments

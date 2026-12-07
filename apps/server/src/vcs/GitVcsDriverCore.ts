@@ -48,9 +48,11 @@ import {
 import { areFilesystemPathsEqual } from "@threadlines/shared/path";
 import { compactTraceAttributes } from "@threadlines/shared/observability";
 import { decodeJsonResult } from "@threadlines/shared/schemaJson";
+import { resolveEffectiveSourceControlSettings } from "@threadlines/shared/serverSettings";
 import { gitCommandDuration, gitCommandsTotal, withMetrics } from "../observability/Metrics.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 import { makeGitFastRefs } from "./gitFastRefs.ts";
+import { makeCheckoutProjectResolver } from "./resolveProjectForCheckout.ts";
 import { makeScratchIndexes } from "./scratchIndex.ts";
 import { resolveGitLaunch, spawnGitWithFallback } from "./gitLaunch.ts";
 import { parseGitConfigList, type GitConfigSnapshot } from "./gitConfigSnapshot.ts";
@@ -1228,6 +1230,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const commandSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const { worktreesDir } = yield* ServerConfig;
   const serverSettings = yield* Effect.serviceOption(ServerSettingsService);
+  const projectResolver = yield* makeCheckoutProjectResolver();
   const readServerSettings = (): Effect.Effect<ServerSettings> =>
     Option.match(serverSettings, {
       onNone: () => Effect.succeed(DEFAULT_SERVER_SETTINGS),
@@ -6390,6 +6393,16 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     "createWorktree",
   )(function* (input) {
     const settings = yield* readServerSettings();
+    const projectId = yield* projectResolver.resolveProjectId({
+      explicitProjectId: input.projectId,
+      cwd: input.cwd,
+      resolveMainCheckoutPath: (cwd) =>
+        resolveMainWorktreePath(cwd).pipe(Effect.catch(() => Effect.succeed(null))),
+    });
+    const effectiveWorktreeSubmodules = resolveEffectiveSourceControlSettings(
+      settings,
+      projectId,
+    ).worktreeSubmodules;
     const activeWorktreesDir = resolveActiveWorktreesDir(worktreesDir, settings.worktreesDirectory);
     const targetBranch = input.newRefName ?? input.refName;
     const repoName = path.basename(input.cwd);
@@ -6534,7 +6547,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       copyWorktreeInclude: copyIncludeAllowed,
       gitCommonDir: createdCommonDir,
     });
-    if (settings.worktreeSubmodules !== "none") {
+    if (effectiveWorktreeSubmodules !== "none") {
       const hasGitmodules = yield* fileSystem
         .exists(path.join(worktreePath, ".gitmodules"))
         .pipe(Effect.catch(() => Effect.succeed(false)));
@@ -6543,7 +6556,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           "submodule",
           "update",
           "--init",
-          ...(settings.worktreeSubmodules === "recursive" ? ["--recursive"] : []),
+          ...(effectiveWorktreeSubmodules === "recursive" ? ["--recursive"] : []),
         ];
         yield* executeGit("GitVcsDriver.createWorktree.submodules", worktreePath, submoduleArgs, {
           env: BACKGROUND_GIT_FETCH_ENV,
@@ -6553,7 +6566,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           Effect.catch((error) =>
             Effect.logWarning("worktree.submodule-init.failed", {
               worktreePath,
-              mode: settings.worktreeSubmodules,
+              mode: effectiveWorktreeSubmodules,
               detail: error.detail,
             }).pipe(
               Effect.tap(() =>
@@ -8311,6 +8324,17 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             input.refName,
           );
           const settings = yield* readServerSettings();
+          const resolvedProjectId = yield* projectResolver.resolveProjectId({
+            explicitProjectId: input.projectId,
+            cwd: input.cwd,
+            projectCwd: repoRoot,
+            resolveMainCheckoutPath: (cwd) =>
+              resolveMainWorktreePath(cwd).pipe(Effect.catch(() => Effect.succeed(null))),
+          });
+          const effectiveBranchPrefix = resolveEffectiveSourceControlSettings(
+            settings,
+            resolvedProjectId,
+          ).branchPrefix;
           const activeWorktreesDir = resolveActiveWorktreesDir(
             worktreesDir,
             settings.worktreesDirectory,
@@ -8452,7 +8476,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
                   targetBranch = resolveAutoFeatureBranchName(
                     existingBranches,
                     `${verified.branch}-restored`,
-                    settings.sourceControlBranchPrefix,
+                    effectiveBranchPrefix,
                   );
                   createNewBranch = true;
                 }
@@ -8461,7 +8485,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               targetBranch = resolveAutoFeatureBranchName(
                 existingBranches,
                 `restored-${verified.headSha.slice(0, 7)}`,
-                settings.sourceControlBranchPrefix,
+                effectiveBranchPrefix,
               );
               createNewBranch = true;
             }
@@ -8542,6 +8566,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           } else {
             const created = yield* createWorktree({
               cwd: repoRoot,
+              ...(resolvedProjectId !== undefined ? { projectId: resolvedProjectId } : {}),
               refName: createNewBranch ? verified.headSha! : targetBranch,
               ...(createNewBranch ? { newRefName: targetBranch } : {}),
               path: targetPath,
@@ -8682,6 +8707,17 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           "handoff",
         );
         const settings = yield* readServerSettings();
+        const resolvedProjectId = yield* projectResolver.resolveProjectId({
+          explicitProjectId: input.projectId,
+          cwd: input.cwd,
+          projectCwd: input.projectCwd,
+          resolveMainCheckoutPath: (cwd) =>
+            resolveMainWorktreePath(cwd).pipe(Effect.catch(() => Effect.succeed(null))),
+        });
+        const effectiveBranchPrefix = resolveEffectiveSourceControlSettings(
+          settings,
+          resolvedProjectId,
+        ).branchPrefix;
         const warnings: string[] = [];
 
         if (input.direction === "local-to-worktree") {
@@ -8725,12 +8761,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             targetBranch = resolveAutoFeatureBranchName(
               existingBranches,
               "worktree",
-              settings.sourceControlBranchPrefix,
+              effectiveBranchPrefix,
             );
           }
 
           const created = yield* createWorktree({
             cwd: projectRoot,
+            ...(resolvedProjectId !== undefined ? { projectId: resolvedProjectId } : {}),
             refName: captured.headSha,
             newRefName: targetBranch,
             path: null,

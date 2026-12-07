@@ -34,6 +34,7 @@ import {
   GitRunStackedActionInput,
   GitRunStackedActionResult,
   GitStackedAction,
+  type ProjectId,
   VcsStatusInput,
   type VcsStatusLocalResult,
   type VcsStatusRemoteResult,
@@ -58,8 +59,10 @@ import {
   parseChangeRequestUrl,
   type ChangeRequestTerminology,
 } from "@threadlines/shared/sourceControl";
+import { resolveEffectiveSourceControlSettings } from "@threadlines/shared/serverSettings";
 
 import { GitManagerError } from "@threadlines/contracts";
+import { makeCheckoutProjectResolver } from "../vcs/resolveProjectForCheckout.ts";
 import { TextGeneration } from "../textGeneration/TextGeneration.ts";
 import type { TextGenerationPolicy } from "../textGeneration/TextGenerationPolicy.ts";
 import {
@@ -698,6 +701,46 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
       ? sourceControlProviders.get(targetContext.provider.kind)
       : sourceControlProvider(cwd);
   const serverSettingsService = yield* ServerSettingsService;
+  const projectResolver = yield* makeCheckoutProjectResolver();
+  const pathService = yield* Path.Path;
+
+  const resolveMainCheckoutPath = (cwd: string): Effect.Effect<string | null> =>
+    gitCore
+      .execute({
+        operation: "GitManager.resolveMainCheckoutPath",
+        cwd,
+        args: ["rev-parse", "--git-common-dir"],
+        allowNonZeroExit: true,
+        timeoutMs: 5_000,
+      })
+      .pipe(
+        Effect.map((result) => {
+          if (result.exitCode !== 0) {
+            return null;
+          }
+          const rawCommonDir = result.stdout.trim();
+          if (rawCommonDir.length === 0) {
+            return null;
+          }
+          const gitCommonDir = pathService.isAbsolute(rawCommonDir)
+            ? pathService.normalize(rawCommonDir)
+            : pathService.normalize(pathService.resolve(cwd, rawCommonDir));
+          return pathService.basename(gitCommonDir) === ".git"
+            ? pathService.dirname(gitCommonDir)
+            : null;
+        }),
+        Effect.catch(() => Effect.succeed(null)),
+      );
+
+  const resolveProjectId = (
+    cwd: string,
+    explicitProjectId?: ProjectId | null,
+  ): Effect.Effect<ProjectId | undefined> =>
+    projectResolver.resolveProjectId({
+      explicitProjectId,
+      cwd,
+      resolveMainCheckoutPath,
+    });
 
   /**
    * Source control text (commit messages, PR titles and bodies, branch names)
@@ -705,21 +748,25 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
    * text generation model otherwise. The backup model is unchanged either way:
    * it only ever runs after the chosen model fails.
    */
-  const readTextGenerationSelections = serverSettingsService.getSettings.pipe(
-    Effect.map(
-      (settings) =>
-        ({
-          modelSelection: resolveSourceControlWriterModelSelection(settings),
-          backupModelSelection: settings.textGenerationBackupModelSelection,
-          writingStyle: settings.sourceControlWritingStyle,
-        }) satisfies TextGenerationSelections,
-    ),
-  );
+  const readTextGenerationSelections = (projectId: ProjectId | undefined) =>
+    serverSettingsService.getSettings.pipe(
+      Effect.map(
+        (settings) =>
+          ({
+            modelSelection: resolveSourceControlWriterModelSelection(settings, projectId),
+            backupModelSelection: settings.textGenerationBackupModelSelection,
+            writingStyle: resolveEffectiveSourceControlSettings(settings, projectId).writingStyle,
+          }) satisfies TextGenerationSelections,
+      ),
+    );
 
-  const readBranchPrefix = serverSettingsService.readStored.pipe(
-    Effect.map((settings) => settings.sourceControlBranchPrefix),
-    Effect.catch(() => Effect.succeed("")),
-  );
+  const readBranchPrefix = (projectId: ProjectId | undefined) =>
+    serverSettingsService.readStored.pipe(
+      Effect.map(
+        (settings) => resolveEffectiveSourceControlSettings(settings, projectId).branchPrefix,
+      ),
+      Effect.catch(() => Effect.succeed("")),
+    );
 
   const createProgressEmitter = (
     input: { cwd: string; action: GitStackedAction },
@@ -1859,8 +1906,11 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
   const generateCommitMessage: GitManagerShape["generateCommitMessage"] = Effect.fn(
     "generateCommitMessage",
   )(function* (input) {
-    const status = yield* readBranchOnlyStatus(input.cwd);
-    const textGenerationSelections = yield* readTextGenerationSelections.pipe(
+    const [status, projectId] = yield* Effect.all([
+      readBranchOnlyStatus(input.cwd),
+      resolveProjectId(input.cwd, input.projectId),
+    ]);
+    const textGenerationSelections = yield* readTextGenerationSelections(projectId).pipe(
       Effect.mapError((cause) =>
         gitManagerError("generateCommitMessage", "Failed to get server settings.", cause),
       ),
@@ -2332,11 +2382,12 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
   const preparePullRequestDraft: GitManagerShape["preparePullRequestDraft"] = Effect.fn(
     "preparePullRequestDraft",
   )(function* (input) {
+    const projectId = yield* resolveProjectId(input.cwd, input.projectId);
     const [details, config, currentHeadSha, textGenerationSelections] = yield* Effect.all([
       gitCore.statusDetails(input.cwd),
       readConfigSnapshot(input.cwd),
       readCurrentHeadSha(input.cwd),
-      readTextGenerationSelections.pipe(
+      readTextGenerationSelections(projectId).pipe(
         Effect.mapError((cause) =>
           gitManagerError("preparePullRequestDraft", "Failed to get server settings.", cause),
         ),
@@ -2420,7 +2471,7 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
     if (featureBranchMode) {
       const [existingBranchNames, branchPrefix] = yield* Effect.all([
         gitCore.listLocalBranchNames(input.cwd),
-        readBranchPrefix,
+        readBranchPrefix(projectId),
       ]);
       const prospectiveBranch = resolveAutoFeatureBranchName(
         existingBranchNames,
@@ -2464,9 +2515,10 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
   const generatePullRequestDraft: GitManagerShape["generatePullRequestDraft"] = Effect.fn(
     "generatePullRequestDraft",
   )(function* (input) {
+    const projectId = yield* resolveProjectId(input.cwd, input.projectId);
     const [details, textGenerationSelections] = yield* Effect.all([
       gitCore.statusDetails(input.cwd),
-      readTextGenerationSelections.pipe(
+      readTextGenerationSelections(projectId).pipe(
         Effect.mapError((cause) =>
           gitManagerError("generatePullRequestDraft", "Failed to get server settings.", cause),
         ),
@@ -2775,8 +2827,10 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
         );
       }
 
+      const resolvedProjectId = yield* resolveProjectId(input.cwd, input.projectId);
       const worktree = yield* gitCore.createWorktree({
         cwd: input.cwd,
+        ...(resolvedProjectId !== undefined ? { projectId: resolvedProjectId } : {}),
         refName: localPullRequestBranch,
         path: null,
         // Never copy local `.worktreeinclude` secrets (such as `.env`) into a
@@ -2799,6 +2853,7 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
     cwd: string,
     branch: string | null,
     options: {
+      readonly projectId?: ProjectId | undefined;
       readonly wantsCommit: boolean;
       readonly commitMessage?: string;
       readonly filePaths?: readonly string[];
@@ -2849,7 +2904,7 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
       : null;
     const [existingBranchNames, branchPrefix] = yield* Effect.all([
       gitCore.listLocalBranchNames(cwd),
-      readBranchPrefix,
+      readBranchPrefix(options.projectId),
     ]);
     const resolvedBranch = resolveAutoFeatureBranchName(
       existingBranchNames,
@@ -2900,7 +2955,15 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
           input.action === "create_pr"
             ? gitCore.statusDetails(input.cwd)
             : readBranchOnlyStatus(input.cwd);
-        const initialStatus = yield* initialStatusEffect;
+        const [initialStatus, projectId, settings] = yield* Effect.all([
+          initialStatusEffect,
+          resolveProjectId(input.cwd, input.projectId),
+          serverSettingsService.getSettings.pipe(
+            Effect.mapError((cause) =>
+              gitManagerError("runStackedAction", "Failed to get server settings.", cause),
+            ),
+          ),
+        ]);
         yield* validateExpectedCheckout({
           operation: "runStackedAction",
           cwd: input.cwd,
@@ -2908,12 +2971,48 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
           expectedBranch: input.expectedBranch,
           expectedHeadSha: input.expectedHeadSha,
         });
+        const effectiveSourceControl = resolveEffectiveSourceControlSettings(settings, projectId);
+        const textGenerationSelections: TextGenerationSelections = {
+          modelSelection: resolveSourceControlWriterModelSelection(settings, projectId),
+          backupModelSelection: settings.textGenerationBackupModelSelection,
+          writingStyle: effectiveSourceControl.writingStyle,
+        };
         const wantsCommit = isCommitAction(input.action);
         if (input.forceWithLease !== undefined && (wantsCommit || input.featureBranch === true)) {
           return yield* gitManagerError(
             "runStackedAction",
             "Force-with-lease push is only allowed on push or pull request actions without creating a new commit or branch.",
           );
+        }
+        let effectiveFeatureBranch = Boolean(input.featureBranch);
+        // Enforce a project's `feature_branch` default-branch policy on the
+        // server too so an older client unaware of project overrides cannot
+        // push directly to the default branch.
+        if (
+          !effectiveFeatureBranch &&
+          (input.action === "push" ||
+            input.action === "commit_push" ||
+            input.action === "commit_push_pr" ||
+            input.action === "create_pr") &&
+          effectiveSourceControl.defaultBranchPushPolicy === "feature_branch" &&
+          initialStatus.branch !== null
+        ) {
+          const onDefaultBranch =
+            input.action === "create_pr"
+              ? initialStatus.isDefaultBranch
+              : yield* gitCore.statusDetailsLocal(input.cwd).pipe(
+                  Effect.map((details) => details.isDefaultBranch),
+                  Effect.catch(() => Effect.succeed(false)),
+                );
+          if (onDefaultBranch) {
+            if (input.forceWithLease !== undefined) {
+              return yield* gitManagerError(
+                "runStackedAction",
+                "This project is configured to push to a feature branch instead of the default branch.",
+              );
+            }
+            effectiveFeatureBranch = true;
+          }
         }
         const initialStatusHasPushedTarget =
           initialStatus.pushRef !== undefined
@@ -2926,7 +3025,7 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
           input.action === "commit_push" ||
           input.action === "commit_push_pr" ||
           (input.action === "create_pr" &&
-            (Boolean(input.featureBranch) ||
+            (effectiveFeatureBranch ||
               input.forceWithLease !== undefined ||
               !initialStatusHasPushedTarget ||
               initialStatusPushAheadCount > 0));
@@ -2940,7 +3039,7 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
         }
 
         const phases: GitActionProgressPhase[] = [
-          ...(input.featureBranch ? (["branch"] as const) : []),
+          ...(effectiveFeatureBranch ? (["branch"] as const) : []),
           ...(wantsCommit ? (["commit"] as const) : []),
           ...(wantsPush ? (["push"] as const) : []),
           ...(wantsPr ? (["pr"] as const) : []),
@@ -2951,10 +3050,10 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
           phases,
         });
 
-        if (!input.featureBranch && wantsPush && !initialStatus.branch) {
+        if (!effectiveFeatureBranch && wantsPush && !initialStatus.branch) {
           return yield* gitManagerError("runStackedAction", "Cannot push from detached HEAD.");
         }
-        if (!input.featureBranch && wantsPr && !initialStatus.branch) {
+        if (!effectiveFeatureBranch && wantsPr && !initialStatus.branch) {
           return yield* gitManagerError(
             "runStackedAction",
             "Cannot create a pull request from detached HEAD.",
@@ -2965,13 +3064,7 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
         let commitMessageForStep = input.commitMessage;
         let preResolvedCommitSuggestion: CommitAndBranchSuggestion | undefined = undefined;
 
-        const textGenerationSelections = yield* readTextGenerationSelections.pipe(
-          Effect.mapError((cause) =>
-            gitManagerError("runStackedAction", "Failed to get server settings.", cause),
-          ),
-        );
-
-        if (input.featureBranch) {
+        if (effectiveFeatureBranch) {
           yield* Ref.set(currentPhase, Option.some("branch"));
           yield* progress.emit({
             kind: "phase_started",
@@ -2983,6 +3076,7 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
             input.cwd,
             initialStatus.branch,
             {
+              projectId,
               wantsCommit,
               ...(input.commitMessage !== undefined ? { commitMessage: input.commitMessage } : {}),
               ...(input.filePaths !== undefined ? { filePaths: input.filePaths } : {}),
