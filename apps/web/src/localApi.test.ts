@@ -145,6 +145,18 @@ const rpcClientMock = {
     diff: vi.fn(),
     comment: vi.fn(),
   },
+  issues: {
+    list: vi.fn(),
+    detail: vi.fn(),
+    comments: vi.fn(),
+    candidates: vi.fn(),
+    create: vi.fn(),
+    comment: vi.fn(),
+    update: vi.fn(),
+    updateComment: vi.fn(),
+    setState: vi.fn(),
+    setReaction: vi.fn(),
+  },
   server: {
     getConfig: vi.fn(),
     refreshProviders: vi.fn(),
