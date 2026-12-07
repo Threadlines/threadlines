@@ -186,6 +186,15 @@ function errorText(error: VcsError | unknown): string {
   return String(error);
 }
 
+function isVcsProcessSpawnError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "_tag" in error &&
+    error._tag === "VcsProcessSpawnError"
+  );
+}
+
 function normalizeGitHubCliError(
   operation: "execute" | "stdout",
   error: VcsError | unknown,
@@ -193,7 +202,11 @@ function normalizeGitHubCliError(
   const text = errorText(error);
   const lower = text.toLowerCase();
 
-  if (lower.includes("command not found: gh") || lower.includes("enoent")) {
+  if (
+    isVcsProcessSpawnError(error) ||
+    lower.includes("command not found: gh") ||
+    lower.includes("enoent")
+  ) {
     return new GitHubCliError({
       operation,
       detail: "GitHub CLI (`gh`) is required but not available on PATH.",

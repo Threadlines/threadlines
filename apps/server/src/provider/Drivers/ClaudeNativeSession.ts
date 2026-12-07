@@ -42,9 +42,11 @@ interface ClaudeCarriedCursor {
   readonly resume: string;
   readonly resumeSessionAt?: string;
   readonly turnCount?: number;
+  /** Claude Code resumes a Code Mode conversation only in Code Mode. */
+  readonly codeMode?: true;
 }
 
-/** The parts of a Claude resume cursor that travel: the session and where to resume in it. */
+/** The parts of a Claude resume cursor that travel: the session, where to resume in it, and its mode. */
 function readCarriedCursor(cursor: unknown): ClaudeCarriedCursor | null {
   if (cursor === null || typeof cursor !== "object") return null;
   const record = cursor as Record<string, unknown>;
@@ -62,6 +64,7 @@ function readCarriedCursor(cursor: unknown): ClaudeCarriedCursor | null {
     resume,
     ...(resumeSessionAt !== undefined ? { resumeSessionAt } : {}),
     ...(turnCount !== undefined ? { turnCount } : {}),
+    ...(record.codeMode === true ? { codeMode: true as const } : {}),
   };
 }
 

@@ -4715,6 +4715,36 @@ describe("ProviderCommandReactor", () => {
     });
   });
 
+  it.each([
+    { enableClaudeCodeMode: true, codeMode: true },
+    { enableClaudeCodeMode: false, codeMode: undefined },
+  ])(
+    "asks a new agent runtime for code mode only while Claude Code Mode is on ($enableClaudeCodeMode)",
+    async ({ enableClaudeCodeMode, codeMode }) => {
+      const harness = await createHarness({ serverSettings: { enableClaudeCodeMode } });
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.turn.start",
+          commandId: CommandId.make("cmd-code-mode"),
+          threadId: ThreadId.make("thread-1"),
+          message: {
+            messageId: asMessageId("code-mode"),
+            role: "user",
+            text: "work",
+            attachments: [],
+          },
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "full-access",
+          createdAt: "2026-01-01T00:00:00.000Z",
+        }),
+      );
+      await waitFor(() => harness.startSession.mock.calls.length === 1);
+      expect(
+        (harness.startSession.mock.calls[0]?.[1] as { readonly codeMode?: boolean }).codeMode,
+      ).toBe(codeMode);
+    },
+  );
+
   it("restarts the thread's own agent with resume once, to trade the guide alone for the room tools", async () => {
     // Agents bringing in others and starting threads off: only a room gives
     // the agent room tools.

@@ -64,7 +64,7 @@ function resolveHost(host: string | undefined): string {
 }
 
 function hostArgs(host: string): ReadonlyArray<string> {
-  return host === "gitlab.com" ? [] : ["--hostname", host];
+  return ["--hostname", host];
 }
 
 function encodeProjectPath(container: string): string {

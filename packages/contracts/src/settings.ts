@@ -1280,6 +1280,15 @@ export const ServerSettings = Schema.Struct({
     Schema.withDecodingDefault(Effect.succeed("default" as const)),
   ),
   /**
+   * Claude Code Mode (experimental): Claude writes JavaScript that makes
+   * several tool calls in one step, through Claude Code's `REPL` tool. Read
+   * when a Claude conversation starts, for every Claude account. A
+   * conversation keeps the mode it started in, because Claude Code resumes a
+   * Code Mode conversation only with Code Mode on (docs/providers/claude.md).
+   * Never chosen: off.
+   */
+  enableClaudeCodeMode: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /**
    * After a turn a person started, Claude suggests their next message. On
    * keeps suggestions coming until a usage limit is reached; off turns them
    * off for every Claude account. Read when a Claude session starts and before
@@ -1551,6 +1560,7 @@ export const ServerSettingsPatch = Schema.Struct({
   enableDevices: Schema.optionalKey(Schema.Boolean),
   agentDeviceAccess: Schema.optionalKey(Schema.Boolean),
   claudeWorkflowSize: Schema.optionalKey(ClaudeWorkflowSize),
+  enableClaudeCodeMode: Schema.optionalKey(Schema.Boolean),
   claudeSuggestions: Schema.optionalKey(Schema.Boolean),
   codexSuggestions: Schema.optionalKey(Schema.Boolean),
   antigravitySuggestions: Schema.optionalKey(Schema.Boolean),

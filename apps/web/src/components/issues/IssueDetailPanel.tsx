@@ -177,7 +177,14 @@ export function IssueDetailPanel({
   }, [commentsCursor, environmentId, loadingMoreComments, reference]);
 
   if (detailQuery.isPending) {
-    return <PullRequestDetailSkeleton {...(onClose ? { onClose } : {})} />;
+    return (
+      <PullRequestDetailSkeleton
+        label="Loading issue"
+        backLabel="Back to issues"
+        closeLabel="Close issue details"
+        {...(onClose ? { onClose } : {})}
+      />
+    );
   }
 
   if (detailQuery.isError || !detail) {
@@ -185,8 +192,8 @@ export function IssueDetailPanel({
       <div className="flex h-full flex-col">
         {onClose ? (
           <div className="flex items-center justify-between border-b border-border px-4 py-2">
-            <BackToListButton onClick={onClose} />
-            <CloseDetailButton onClick={onClose} />
+            <BackToListButton label="Back to issues" onClick={onClose} />
+            <CloseDetailButton label="Close issue details" onClick={onClose} />
           </div>
         ) : null}
         <Empty className="flex-1">
@@ -263,7 +270,7 @@ export function IssueDetailPanel({
       {/* Header */}
       <header className="shrink-0 border-b border-border px-4 py-3">
         <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-          {onClose ? <BackToListButton onClick={onClose} /> : null}
+          {onClose ? <BackToListButton label="Back to issues" onClick={onClose} /> : null}
           <span className="min-w-0 truncate font-mono text-[11px]">{containerLabel}</span>
           <span className="shrink-0 font-mono text-[11px] text-foreground/80">
             #{detail.number}
@@ -312,7 +319,7 @@ export function IssueDetailPanel({
                 )}
               />
             </Button>
-            {onClose ? <CloseDetailButton onClick={onClose} /> : null}
+            {onClose ? <CloseDetailButton label="Close issue details" onClick={onClose} /> : null}
           </div>
         </div>
 

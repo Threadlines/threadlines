@@ -391,4 +391,317 @@ describe("GitHubIssueProvider", () => {
       expect(exit._tag).toBe("Failure");
     }).pipe(Effect.provide(layer)),
   );
+
+  it.effect(
+    "selects comments only once in ISSUE_DETAIL_QUERY and includes ConnectedEvent source and subject",
+    () =>
+      Effect.gen(function* () {
+        let capturedQuery = "";
+        mockExecute.mockImplementation((input) => {
+          if (input.args[0] === "auth" && input.args[1] === "token") {
+            return Effect.succeed(processOutput("gho_token\n"));
+          }
+          const payload = JSON.parse(input.stdin ?? "{}") as { query: string };
+          capturedQuery = payload.query;
+          return Effect.succeed(
+            processOutput(
+              JSON.stringify({
+                data: {
+                  viewer: { login: "will" },
+                  repository: {
+                    nameWithOwner: "acme/api",
+                    url: "https://github.com/acme/api",
+                    sshUrl: "git@github.com:acme/api.git",
+                    viewerPermission: "ADMIN",
+                    issue: {
+                      id: "I_1",
+                      number: 42,
+                      title: "Fix detail query",
+                      url: "https://github.com/acme/api/issues/42",
+                      state: "OPEN",
+                      stateReason: null,
+                      createdAt: "2026-09-01T00:00:00.000Z",
+                      updatedAt: "2026-09-02T00:00:00.000Z",
+                      closedAt: null,
+                      body: "Body text",
+                      viewerCanUpdate: true,
+                      author: { login: "will", avatarUrl: null, __typename: "User" },
+                      assignees: { nodes: [] },
+                      labels: { nodes: [] },
+                      reactionGroups: [],
+                      comments: {
+                        totalCount: 1,
+                        pageInfo: { hasNextPage: false, endCursor: null },
+                        nodes: [
+                          {
+                            id: "IC_1",
+                            body: "First comment",
+                            createdAt: "2026-09-02T00:00:00.000Z",
+                            updatedAt: null,
+                            url: "https://github.com/acme/api/issues/42#issuecomment-1",
+                            viewerDidAuthor: true,
+                            author: { login: "will", avatarUrl: null, __typename: "User" },
+                            reactionGroups: [],
+                          },
+                        ],
+                      },
+                      timelineItems: {
+                        nodes: [
+                          {
+                            __typename: "ConnectedEvent",
+                            source: {
+                              __typename: "PullRequest",
+                              number: 99,
+                              title: "Linked PR",
+                              url: "https://github.com/acme/api/pull/99",
+                              state: "OPEN",
+                              isDraft: false,
+                              repository: { nameWithOwner: "acme/api" },
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  },
+                },
+              }),
+            ),
+          );
+        });
+
+        const provider = yield* GitHubIssueProvider.make();
+        const detail = yield* provider.getIssue({
+          cwd: "/tmp",
+          host: "github.com",
+          account: "will",
+          container: "acme/api",
+          number: 42,
+        });
+
+        // Regression: selecting both `comments { totalCount }` and `comments(first: 50)` fails on GitHub GraphQL.
+        expect(capturedQuery.match(/\bcomments\b/gu)?.length).toBe(1);
+        expect(capturedQuery).toContain("comments(first: 50)");
+        expect(capturedQuery).toContain("... on ConnectedEvent");
+        expect(detail.commentCount).toBe(1);
+        expect(detail.comments).toHaveLength(1);
+        expect(detail.linkedPullRequests.map((pr) => pr.number)).toEqual([99]);
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "requests ownerAffiliations during repo discovery, sends null assignee for unassigned filter, and fails on GraphQL mutation errors",
+    () =>
+      Effect.gen(function* () {
+        let discoveryQuery = "";
+        let filterVariables: Record<string, unknown> = {};
+        mockExecute.mockImplementation((input) => {
+          if (input.args[0] === "auth" && input.args[1] === "token") {
+            return Effect.succeed(processOutput("gho_token\n"));
+          }
+          const payload = JSON.parse(input.stdin ?? "{}") as {
+            query: string;
+            variables?: Record<string, unknown>;
+          };
+          if (payload.query.includes("viewer {")) {
+            discoveryQuery = payload.query;
+            return Effect.succeed(
+              processOutput(
+                JSON.stringify({
+                  data: {
+                    viewer: {
+                      login: "will",
+                      repositories: {
+                        pageInfo: { hasNextPage: false, endCursor: null },
+                        nodes: [],
+                      },
+                    },
+                  },
+                }),
+              ),
+            );
+          }
+          if (payload.query.includes("r0: repository(")) {
+            filterVariables = payload.variables ?? {};
+            return Effect.succeed(
+              processOutput(
+                JSON.stringify({
+                  data: {
+                    r0: {
+                      nameWithOwner: "acme/api",
+                      url: "https://github.com/acme/api",
+                      sshUrl: "git@github.com:acme/api.git",
+                      viewerPermission: "ADMIN",
+                      issues: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+                    },
+                  },
+                }),
+              ),
+            );
+          }
+          return Effect.succeed(
+            processOutput(
+              JSON.stringify({
+                data: { updateIssueComment: null },
+                errors: [{ message: "Resource not accessible by integration" }],
+              }),
+            ),
+          );
+        });
+
+        const provider = yield* GitHubIssueProvider.make();
+        yield* provider.discoverMaintainedContainers({
+          cwd: "/tmp",
+          host: "github.com",
+          account: "will",
+          workspaceContainers: [],
+        });
+        expect(discoveryQuery).toContain(
+          "ownerAffiliations: [OWNER, COLLABORATOR, ORGANIZATION_MEMBER]",
+        );
+
+        yield* provider.listIssues({
+          cwd: "/tmp",
+          host: "github.com",
+          account: "will",
+          scope: "maintained",
+          state: "open",
+          assignee: "unassigned",
+          sort: "updated",
+          limit: 10,
+          maintainedContainers: [
+            {
+              provider: "github",
+              host: "github.com",
+              container: "acme/api",
+              account: "will",
+              label: "acme/api",
+              openIssueCount: 1,
+              viewerWriteAccess: "allowed",
+              repositories: [
+                {
+                  repository: "acme/api",
+                  httpsUrl: "https://github.com/acme/api.git",
+                  sshUrl: "git@github.com:acme/api.git",
+                },
+              ],
+            },
+          ],
+        });
+        expect(filterVariables.assignee).toBeNull();
+
+        const mutationExit = yield* Effect.exit(
+          provider.updateComment({
+            cwd: "/tmp",
+            host: "github.com",
+            account: "will",
+            container: "acme/api",
+            number: 42,
+            commentId: "IC_1",
+            body: "updated",
+          }),
+        );
+        expect(mutationExit._tag).toBe("Failure");
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "preserves healthy repos when batched gh api graphql exits 1 with partial data and errors",
+    () =>
+      Effect.gen(function* () {
+        mockExecute.mockImplementation((input) => {
+          if (input.args[0] === "auth" && input.args[1] === "token") {
+            return Effect.succeed(processOutput("gho_token\n"));
+          }
+          expect(input.allowNonZeroExit).toBe(true);
+          return Effect.succeed(
+            processOutput(
+              JSON.stringify({
+                data: {
+                  r0: {
+                    nameWithOwner: "acme/api",
+                    url: "https://github.com/acme/api",
+                    sshUrl: "git@github.com:acme/api.git",
+                    viewerPermission: "ADMIN",
+                    issues: {
+                      pageInfo: { hasNextPage: false, endCursor: null },
+                      nodes: [
+                        {
+                          id: "I_1",
+                          number: 7,
+                          title: "Healthy repo issue",
+                          url: "https://github.com/acme/api/issues/7",
+                          state: "OPEN",
+                          stateReason: null,
+                          createdAt: "2026-09-01T00:00:00.000Z",
+                          updatedAt: "2026-09-02T00:00:00.000Z",
+                          closedAt: null,
+                          author: { login: "will", avatarUrl: null, __typename: "User" },
+                          assignees: { nodes: [] },
+                          labels: { nodes: [] },
+                          comments: { totalCount: 0 },
+                        },
+                      ],
+                    },
+                  },
+                  r1: null,
+                },
+                errors: [
+                  { message: "Could not resolve to a Repository with the name 'acme/gone'" },
+                ],
+              }),
+              1,
+            ),
+          );
+        });
+
+        const provider = yield* GitHubIssueProvider.make();
+        const page = yield* provider.listIssues({
+          cwd: "/tmp",
+          host: "github.com",
+          account: "will",
+          scope: "maintained",
+          state: "open",
+          sort: "updated",
+          limit: 20,
+          maintainedContainers: [
+            {
+              provider: "github",
+              host: "github.com",
+              container: "acme/api",
+              account: "will",
+              label: "acme/api",
+              openIssueCount: 1,
+              viewerWriteAccess: "allowed",
+              repositories: [
+                {
+                  repository: "acme/api",
+                  httpsUrl: "https://github.com/acme/api.git",
+                  sshUrl: "git@github.com:acme/api.git",
+                },
+              ],
+            },
+            {
+              provider: "github",
+              host: "github.com",
+              container: "acme/gone",
+              account: "will",
+              label: "acme/gone",
+              openIssueCount: 1,
+              viewerWriteAccess: "allowed",
+              repositories: [
+                {
+                  repository: "acme/gone",
+                  httpsUrl: "https://github.com/acme/gone.git",
+                  sshUrl: "git@github.com:acme/gone.git",
+                },
+              ],
+            },
+          ],
+        });
+
+        expect(page.items.map((item) => `${item.container}#${item.number}`)).toEqual([
+          "acme/api#7",
+        ]);
+      }).pipe(Effect.provide(layer)),
+  );
 });

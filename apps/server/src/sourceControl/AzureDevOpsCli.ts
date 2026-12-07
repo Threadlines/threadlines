@@ -173,6 +173,15 @@ function errorText(error: VcsError | unknown): string {
   return String(error);
 }
 
+function isVcsProcessSpawnError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "_tag" in error &&
+    error._tag === "VcsProcessSpawnError"
+  );
+}
+
 function normalizeAzureDevOpsCliError(
   operation: "execute",
   error: VcsError | unknown,
@@ -180,7 +189,11 @@ function normalizeAzureDevOpsCliError(
   const text = errorText(error);
   const lower = text.toLowerCase();
 
-  if (lower.includes("command not found: az") || lower.includes("enoent")) {
+  if (
+    isVcsProcessSpawnError(error) ||
+    lower.includes("command not found: az") ||
+    lower.includes("enoent")
+  ) {
     return new AzureDevOpsCliError({
       operation,
       detail:

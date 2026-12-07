@@ -5448,6 +5448,39 @@ startingOver.layer("ProviderServiceLive forgetting a conversation", (it) => {
             | undefined
         )?.forkFrom;
         assert.isUndefined(secondFork?.sourceResumeCursor);
+
+        // Claude's cursor names its conversation `resume`; the fork gets it
+        // too, so a side answer can see the source ran in Code Mode.
+        const claudeSource = asThreadId("thread-fork-source-claude");
+        const claudeCursor = {
+          threadId: claudeSource,
+          resume: "550e8400-e29b-41d4-a716-446655440000",
+          turnCount: 3,
+          codeMode: true,
+        };
+        yield* directory.upsert({
+          threadId: claudeSource,
+          provider: startingOver.ANTIGRAVITY,
+          providerInstanceId: instanceId,
+          status: "stopped",
+          resumeCursor: claudeCursor,
+        });
+        startingOver.agent.startSession.mockClear();
+        const claudeBranch = asThreadId("thread-fork-child-claude");
+        yield* provider.startSession(claudeBranch, {
+          provider: startingOver.ANTIGRAVITY,
+          providerInstanceId: instanceId,
+          threadId: claudeBranch,
+          cwd: "/tmp/project",
+          runtimeMode: "full-access",
+          forkFrom: { providerThreadId: claudeCursor.resume },
+        });
+        const claudeFork = (
+          startingOver.agent.startSession.mock.calls.at(-1)?.[0] as
+            | { readonly forkFrom?: { readonly sourceResumeCursor?: unknown } }
+            | undefined
+        )?.forkFrom;
+        assert.deepEqual(claudeFork?.sourceResumeCursor, claudeCursor);
       }),
   );
 });

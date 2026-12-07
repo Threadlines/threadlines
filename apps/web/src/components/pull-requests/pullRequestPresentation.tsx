@@ -409,14 +409,20 @@ export function TextChoice<Value extends string>({
  * stands in for the list, so leaving it is a step back rather than a close.
  * Drawn by the panel and by the skeleton that stands in for it.
  */
-export function BackToListButton({ onClick }: { readonly onClick: () => void }) {
+export function BackToListButton({
+  label = "Back to pull requests",
+  onClick,
+}: {
+  readonly label?: string;
+  readonly onClick: () => void;
+}) {
   return (
     <Button
       variant="ghost"
       size="icon-sm"
       className="lg:hidden"
       tooltip="Back"
-      aria-label="Back to pull requests"
+      aria-label={label}
       onClick={onClick}
     >
       <ArrowLeftIcon className="size-3.5" />
@@ -427,9 +433,11 @@ export function BackToListButton({ onClick }: { readonly onClick: () => void }) 
 /** The close beside a list wide enough to stay on screen; the phone has the back arrow instead. */
 export function CloseDetailButton({
   className,
+  label = "Close pull request details",
   onClick,
 }: {
   readonly className?: string;
+  readonly label?: string;
   readonly onClick: () => void;
 }) {
   return (
@@ -438,7 +446,7 @@ export function CloseDetailButton({
       size="icon-sm"
       className={cn("max-lg:hidden", className)}
       tooltip="Close"
-      aria-label="Close pull request details"
+      aria-label={label}
       onClick={onClick}
     >
       <XIcon className="size-3.5" />
@@ -451,17 +459,27 @@ export function CloseDetailButton({
  * description it is about to become, so nothing moves when the words arrive.
  * The way out is real rather than drawn: on a phone this is the whole screen.
  */
-export function PullRequestDetailSkeleton({ onClose }: { readonly onClose?: () => void }) {
+export function PullRequestDetailSkeleton({
+  onClose,
+  label = "Loading pull request",
+  backLabel = "Back to pull requests",
+  closeLabel = "Close pull request details",
+}: {
+  readonly onClose?: () => void;
+  readonly label?: string;
+  readonly backLabel?: string;
+  readonly closeLabel?: string;
+}) {
   return (
-    <div className="flex h-full min-h-0 flex-col" role="status" aria-label="Loading pull request">
+    <div className="flex h-full min-h-0 flex-col" role="status" aria-label={label}>
       <div className="shrink-0 px-4 pt-2 pb-3">
         {/* Row 1: the repository line, with the way out where the header keeps it. */}
         <div className="flex min-h-7 min-w-0 items-center gap-2">
           <Skeleton className="size-4 shrink-0 rounded-full" />
           <Skeleton className="h-3 w-40 shrink-0 rounded-full" />
           <span className="ml-auto flex shrink-0 items-center">
-            {onClose ? <BackToListButton onClick={onClose} /> : null}
-            {onClose ? <CloseDetailButton onClick={onClose} /> : null}
+            {onClose ? <BackToListButton label={backLabel} onClick={onClose} /> : null}
+            {onClose ? <CloseDetailButton label={closeLabel} onClick={onClose} /> : null}
           </span>
         </div>
         {/* Row 2: the title. */}
