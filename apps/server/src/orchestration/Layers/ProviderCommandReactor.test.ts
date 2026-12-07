@@ -30,6 +30,7 @@ import {
   type ThreadContextSeed,
   ThreadForkSeedOutcomeActivityKind,
 } from "@threadlines/contracts";
+import { ATTACHMENT_ONLY_PROVIDER_PROMPT } from "@threadlines/shared/fileAttachments";
 import { createModelSelection } from "@threadlines/shared/model";
 import { participantSessionKey, sideSessionKey } from "@threadlines/shared/threadParticipants";
 import {
@@ -13629,6 +13630,91 @@ describe("ProviderCommandReactor", () => {
       }),
     );
     expect(harness.dispatchManagedGoalTurn).not.toHaveBeenCalled();
+  });
+
+  it("supplies the stand-in prompt only to the provider for attachment-only turns and steers", async () => {
+    const harness = await createHarness();
+    const now = "2026-01-01T00:00:00.000Z";
+    const imageAttachment: ChatAttachment = {
+      type: "image",
+      id: "att-img-1",
+      name: "error.png",
+      mimeType: "image/png",
+      sizeBytes: 1024,
+    };
+
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make("cmd-attachment-only-turn"),
+        threadId: ThreadId.make("thread-1"),
+        message: {
+          messageId: asMessageId("user-msg-img-only"),
+          role: "user",
+          text: "",
+          attachments: [imageAttachment],
+        },
+        composer: "plain",
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        createdAt: now,
+      }),
+    );
+
+    await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+    expect(harness.sendTurn.mock.calls[0]?.[0]).toMatchObject({
+      threadId: ThreadId.make("thread-1"),
+      messageId: asMessageId("user-msg-img-only"),
+      input: ATTACHMENT_ONLY_PROVIDER_PROMPT,
+      attachments: [imageAttachment],
+    });
+    expect(harness.sendTurn.mock.calls[0]?.[0]).not.toHaveProperty("typed");
+
+    // The stored transcript keeps the user's message text empty.
+    const readModel = await harness.readModel();
+    const stored = readModel.threads
+      .find((entry) => entry.id === ThreadId.make("thread-1"))
+      ?.messages.find((entry) => entry.id === asMessageId("user-msg-img-only"));
+    expect(stored?.text).toBe("");
+
+    // Steering an active turn with an attachment-only message also supplies the stand-in prompt.
+    await waitFor(async () => {
+      const latest = await harness.readModel();
+      return (
+        latest.threads.find((entry) => entry.id === ThreadId.make("thread-1"))?.session
+          ?.activeTurnId !== null
+      );
+    });
+    const activeTurnId = (await harness.readModel()).threads.find(
+      (entry) => entry.id === ThreadId.make("thread-1"),
+    )!.session!.activeTurnId!;
+
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.follow-up.submit",
+        commandId: CommandId.make("cmd-attachment-only-steer"),
+        threadId: ThreadId.make("thread-1"),
+        turnId: activeTurnId,
+        message: {
+          messageId: asMessageId("user-msg-steer-img-only"),
+          role: "user",
+          text: "",
+          attachments: [imageAttachment],
+        },
+        delivery: "steer",
+        composer: "plain",
+        createdAt: "2026-01-01T00:00:05.000Z",
+      }),
+    );
+
+    await waitFor(() => harness.steerTurn.mock.calls.length === 1);
+    expect(harness.steerTurn.mock.calls[0]?.[0]).toMatchObject({
+      threadId: ThreadId.make("thread-1"),
+      messageId: asMessageId("user-msg-steer-img-only"),
+      input: ATTACHMENT_ONLY_PROVIDER_PROMPT,
+      attachments: [imageAttachment],
+    });
+    expect(harness.steerTurn.mock.calls[0]?.[0]).not.toHaveProperty("typed");
   });
 });
 

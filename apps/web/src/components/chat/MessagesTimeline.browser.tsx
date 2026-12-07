@@ -2143,4 +2143,59 @@ describe("MessagesTimeline", () => {
       await screen.unmount();
     }
   });
+
+  it("hides legacy and empty attachment-only text while keeping the branch action", async () => {
+    const onContinueInNewThread = vi.fn();
+    const attachment = {
+      type: "image" as const,
+      id: "att-1",
+      name: "policy.png",
+      mimeType: "image/png",
+      sizeBytes: 1200,
+      previewUrl: "data:image/png;base64,iVBORw0KGgo=",
+    };
+    const screen = await renderTimeline(
+      <MessagesTimeline
+        {...buildProps()}
+        onContinueInNewThread={onContinueInNewThread}
+        timelineEntries={[
+          {
+            id: "entry-legacy",
+            kind: "message" as const,
+            createdAt: MESSAGE_CREATED_AT,
+            message: {
+              id: MessageId.make("msg-legacy"),
+              role: "user" as const,
+              text: "[User attached one or more files without additional text. Respond using the conversation context and the attached file(s).]",
+              attachments: [attachment],
+              createdAt: MESSAGE_CREATED_AT,
+              streaming: false,
+            },
+          },
+          {
+            id: "entry-empty",
+            kind: "message" as const,
+            createdAt: MESSAGE_CREATED_AT,
+            message: {
+              id: MessageId.make("msg-empty"),
+              role: "user" as const,
+              text: "",
+              attachments: [{ ...attachment, id: "att-2", name: "second.png" }],
+              createdAt: MESSAGE_CREATED_AT,
+              streaming: false,
+            },
+          },
+        ]}
+      />,
+    );
+
+    try {
+      await expect.element(page.getByText(/User attached one or more/)).not.toBeInTheDocument();
+      expect(document.querySelectorAll("[data-user-message-body='true']")).toHaveLength(0);
+      expect(document.querySelectorAll('button[aria-label="Copy message"]')).toHaveLength(0);
+      expect(document.querySelectorAll('button[aria-label="Branch from here"]')).toHaveLength(2);
+    } finally {
+      await screen.unmount();
+    }
+  });
 });

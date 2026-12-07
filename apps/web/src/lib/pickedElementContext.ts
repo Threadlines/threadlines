@@ -370,13 +370,13 @@ export function appendPickedElementContextsToPrompt(
 // The body must not cross a closing tag, or two adjacent blocks read as one
 // with the earlier block's fields overwritten by the later's.
 const TRAILING_SELECTED_ELEMENT_BLOCK_PATTERN =
-  /\n*<selected_element>\n((?:(?!<\/selected_element>)[\s\S])*)\n<\/selected_element>\s*$/;
+  /\n*<selected_element>\n((?:(?!<selected_element>\n|<\/selected_element>)[\s\S])*)\n<\/selected_element>\s*$/;
 
 // The two patterns cannot take each other's blocks: the singular pattern
 // needs "<selected_element>\n" exactly, which the plural tag's trailing "s"
 // breaks, and vice versa.
 const TRAILING_SELECTED_ELEMENTS_GROUP_BLOCK_PATTERN =
-  /\n*<selected_elements>\n((?:(?!<\/selected_elements>)[\s\S])*)\n<\/selected_elements>\s*$/;
+  /\n*<selected_elements>\n((?:(?!<selected_elements>\n|<\/selected_elements>)[\s\S])*)\n<\/selected_elements>\s*$/;
 
 /** The keys formatPickedElementContextBlock writes, in the order it writes them. */
 const SELECTED_ELEMENT_BLOCK_KEYS = [

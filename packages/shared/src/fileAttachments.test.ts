@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  ATTACHMENT_ONLY_PROVIDER_PROMPT,
   classifyFileAttachmentBytes,
   fileAttachmentExtension,
   fileAttachmentMimeTypeForExtension,
+  isAttachmentOnlyBootstrapPrompt,
   resolveFileAttachmentType,
 } from "./fileAttachments.ts";
 
@@ -142,5 +144,24 @@ describe("classifyFileAttachmentBytes", () => {
   it("does not split a character cut off at the end of the sniffed window", () => {
     const text = Buffer.from(`${"a".repeat(8_191)}é and more`);
     expect(settle({ fileName: "a.txt" }, text)?.kind).toBe("text");
+  });
+});
+
+describe("isAttachmentOnlyBootstrapPrompt", () => {
+  it("matches both current files and legacy images stand-in prompts", () => {
+    expect(isAttachmentOnlyBootstrapPrompt(ATTACHMENT_ONLY_PROVIDER_PROMPT)).toBe(true);
+    expect(isAttachmentOnlyBootstrapPrompt(`  ${ATTACHMENT_ONLY_PROVIDER_PROMPT}\n`)).toBe(true);
+    expect(
+      isAttachmentOnlyBootstrapPrompt(
+        "[User attached one or more images without additional text. Respond using the conversation context and the attached image(s).]",
+      ),
+    ).toBe(true);
+  });
+
+  it("ignores empty strings and normal messages that mention or quote the prompt", () => {
+    expect(isAttachmentOnlyBootstrapPrompt("")).toBe(false);
+    expect(
+      isAttachmentOnlyBootstrapPrompt(`Please check: ${ATTACHMENT_ONLY_PROVIDER_PROMPT}`),
+    ).toBe(false);
   });
 });

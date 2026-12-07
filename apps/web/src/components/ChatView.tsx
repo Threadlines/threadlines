@@ -45,6 +45,7 @@ import { liveSideTurns } from "@threadlines/shared/sideTurns";
 import { composerForTypedMessage } from "@threadlines/shared/workflowRuns";
 import { providerNotReady } from "@threadlines/shared/providerAuth";
 import { CONTINUE_AT_RESET_MESSAGE, readProviderUsageBlock } from "@threadlines/shared/usageLimits";
+import { isAttachmentOnlyBootstrapPrompt } from "@threadlines/shared/fileAttachments";
 import {
   parseScopedThreadKey,
   scopedThreadKey,
@@ -303,9 +304,10 @@ import {
 } from "../composerDraftStore";
 import { hasPendingStashRestore, waitForPendingStashRestore } from "../promptStashStore";
 import {
-  appendTerminalContextsToPrompt,
+  appendTerminalContextBlockToPrompt,
   deriveDisplayedUserMessageState,
   formatTerminalContextLabel,
+  materializeInlineTerminalContextPrompt,
   type TerminalContextDraft,
   type TerminalContextSelection,
 } from "../lib/terminalContext";
@@ -567,8 +569,6 @@ import {
 /** The terminal actions the command palette runs for the thread on screen. */
 type TerminalCommandKind = "toggle" | "new" | "split" | "find" | "clear" | "restart" | "kill";
 
-const ATTACHMENT_ONLY_BOOTSTRAP_PROMPT =
-  "[User attached one or more files without additional text. Respond using the conversation context and the attached file(s).]";
 const EMPTY_WORKFLOW_RUNS: ReadonlyArray<OrchestrationWorkflowRun> = [];
 const EMPTY_AGENT_PAGES: ReadonlyArray<OrchestrationAgentPage> = [];
 const EMPTY_COMMAND_REQUESTS: ReadonlyArray<OrchestrationCommandRequest> = [];
@@ -828,6 +828,7 @@ type SteeringMessageHandoff = {
   readonly id: MessageId;
   readonly threadKey: string;
   readonly text: string;
+  readonly attachments: ReadonlyArray<Pick<ChatAttachment, "type" | "name">>;
   readonly createdAt: string;
   readonly status: "queued" | "read";
 };
@@ -858,7 +859,13 @@ type ForkThreadDialogState = {
 };
 
 function buildForkSourceExcerpt(message: ChatMessage): string {
-  return formatForkSourceExcerpt(message.text, FORK_SOURCE_EXCERPT_CHARS);
+  const sourceText =
+    message.role === "user"
+      ? deriveDisplayedUserMessageState(message.text, {
+          hasAttachments: (message.attachments?.length ?? 0) > 0,
+        }).visibleText
+      : message.text;
+  return formatForkSourceExcerpt(sourceText, FORK_SOURCE_EXCERPT_CHARS);
 }
 
 /** A message an agent wrote (another room agent, another thread) is an agent's words, not the user's. */
@@ -900,6 +907,11 @@ function ForkThreadDialog(props: {
   const sourceRoleLabel = roleLabelForForkSource(state.sourceMessageRole);
   const editsUserPrompt = state.sourceMessageRole === "user" && !state.targetProject;
   const instruction = state.instruction.trim();
+  const canConfirm =
+    instruction.length > 0 ||
+    (editsUserPrompt &&
+      (state.replacementAttachments.length > 0 ||
+        state.preservedInstructionSuffix.trim().length > 0));
   const sourceText =
     state.sourceMessageText.length > 0 ? state.sourceMessageText : "No text in the source message.";
 
@@ -984,7 +996,7 @@ function ForkThreadDialog(props: {
           <AlertDialogClose render={<Button variant="outline" disabled={props.disabled} />}>
             Cancel
           </AlertDialogClose>
-          <Button disabled={props.disabled || instruction.length === 0} onClick={props.onConfirm}>
+          <Button disabled={props.disabled || !canConfirm} onClick={props.onConfirm}>
             {state.targetProject ? "Continue in project" : "Start branch"}
           </Button>
         </AlertDialogFooter>
@@ -6570,20 +6582,27 @@ export default function ChatView(props: ChatViewProps) {
     const composerFileSelectionContextsSnapshot = [...composerFileSelectionContexts];
     const composerPickedElementContextsSnapshot = [...composerPickedElementContexts];
     const composerDrawingContextsSnapshot = [...composerDrawingContexts];
-    const messageTextWithTerminalContexts = appendTerminalContextsToPrompt(
+    // Materialize inline terminal placeholders on typed text first, then
+    // append visible file selections, then append the structured XML blocks
+    // that deriveDisplayedUserMessageState peels from the end in reverse order.
+    const materializedPromptForSend = materializeInlineTerminalContextPrompt(
       promptForSend,
+      composerTerminalContextsSnapshot,
+    );
+    const messageTextWithFileSelections = appendFileSelectionContextsToPrompt(
+      materializedPromptForSend,
+      composerFileSelectionContextsSnapshot,
+    );
+    const messageTextWithTerminalContexts = appendTerminalContextBlockToPrompt(
+      messageTextWithFileSelections,
       composerTerminalContextsSnapshot,
     );
     const messageTextWithHighlights = appendTranscriptHighlightContextsToPrompt(
       messageTextWithTerminalContexts,
       composerTranscriptHighlightContextsSnapshot,
     );
-    const messageTextWithFileSelections = appendFileSelectionContextsToPrompt(
-      messageTextWithHighlights,
-      composerFileSelectionContextsSnapshot,
-    );
     const messageTextWithPickedElements = appendPickedElementContextsToPrompt(
-      messageTextWithFileSelections,
+      messageTextWithHighlights,
       composerPickedElementContextsSnapshot,
     );
     const messageTextForSend = appendDrawingContextsToPrompt(
@@ -6591,9 +6610,7 @@ export default function ChatView(props: ChatViewProps) {
       composerDrawingContextsSnapshot,
     );
     const messageCreatedAt = new Date().toISOString();
-    const outgoingMessageText = formatOutgoingPrompt(
-      messageTextForSend || ATTACHMENT_ONLY_BOOTSTRAP_PROMPT,
-    );
+    const outgoingMessageText = formatOutgoingPrompt(messageTextForSend);
     // The user wrote these words; Claude may act on "ultracode" in them.
     const composer = composerForTypedMessage({
       typedText: promptForSend,
@@ -6674,6 +6691,7 @@ export default function ChatView(props: ChatViewProps) {
               id: message.id,
               threadKey: steeringThreadKey,
               text: message.text,
+              attachments: message.attachments ?? [],
               createdAt: message.createdAt,
               status: "queued",
             },
@@ -7273,8 +7291,11 @@ export default function ChatView(props: ChatViewProps) {
     const nextPrompt = appendRestoredFollowUpText(
       useComposerDraftStore.getState().getComposerDraft(target)?.prompt ?? "",
       taken
-        .map((followUp) => followUp.text)
-        .filter((text) => text !== ATTACHMENT_ONLY_BOOTSTRAP_PROMPT),
+        .filter(
+          (followUp) =>
+            !(followUp.attachments.length > 0 && isAttachmentOnlyBootstrapPrompt(followUp.text)),
+        )
+        .map((followUp) => followUp.text),
     );
     setComposerDraftPrompt(target, nextPrompt);
     if (activeThreadKeyRef.current === threadKeyAtStart) {
@@ -8924,10 +8945,16 @@ export default function ChatView(props: ChatViewProps) {
 
       const editsUserPrompt = selectedMessage.role === "user";
       const displayedUserMessage = editsUserPrompt
-        ? deriveDisplayedUserMessageState(selectedMessage.text)
+        ? deriveDisplayedUserMessageState(selectedMessage.text, {
+            hasAttachments: (selectedMessage.attachments?.length ?? 0) > 0,
+          })
         : null;
       const editableInstruction =
         displayedUserMessage?.visibleText ?? DEFAULT_FORK_THREAD_INSTRUCTION;
+      const preservedInstructionSuffix =
+        editsUserPrompt && displayedUserMessage && displayedUserMessage.copyText.length > 0
+          ? displayedUserMessage.copyText.slice(editableInstruction.length)
+          : "";
 
       setForkDialogState({
         threadRef: sourceThreadRef,
@@ -8936,9 +8963,7 @@ export default function ChatView(props: ChatViewProps) {
         sourceMessageText: buildForkSourceExcerpt(selectedMessage),
         sourceAttachmentCount: selectedMessage.attachments?.length ?? 0,
         instruction: editableInstruction,
-        preservedInstructionSuffix: editsUserPrompt
-          ? selectedMessage.text.slice(editableInstruction.length)
-          : "",
+        preservedInstructionSuffix,
         replacementAttachments: editsUserPrompt ? (selectedMessage.attachments ?? []) : [],
         replacementSkills: editsUserPrompt ? (selectedMessage.skills ?? []) : [],
         modelSelection: resolveInitialForkModelSelection(),
@@ -9229,8 +9254,18 @@ export default function ChatView(props: ChatViewProps) {
       return;
     }
     const visibleInstruction = formatOutgoingPrompt(state.instruction);
-    const instruction = `${visibleInstruction}${state.preservedInstructionSuffix}`;
-    if (visibleInstruction.length === 0) {
+    const preservedSuffix = state.preservedInstructionSuffix.trimStart();
+    const instruction =
+      preservedSuffix.length > 0
+        ? visibleInstruction.length > 0
+          ? `${visibleInstruction}\n\n${preservedSuffix}`
+          : preservedSuffix
+        : visibleInstruction;
+    const editsUserPrompt = state.sourceMessageRole === "user" && !state.targetProject;
+    const hasSendableForkMessage =
+      visibleInstruction.length > 0 ||
+      (editsUserPrompt && (preservedSuffix.length > 0 || state.replacementAttachments.length > 0));
+    if (!hasSendableForkMessage) {
       return;
     }
     if (!activeThread.messages.some((message) => message.id === state.sourceMessageId)) {
@@ -9719,10 +9754,20 @@ export default function ChatView(props: ChatViewProps) {
     if (typeof targetTurnCount !== "number") {
       return;
     }
-    const revertedMessageText = activeThreadMessagesRef.current?.find(
+    const revertedMessage = activeThreadMessagesRef.current?.find(
       (message) => message.id === messageId,
-    )?.text;
-    void onRevertToTurnCountRef.current(targetTurnCount, revertedMessageText);
+    );
+    const revertedMessageText = revertedMessage
+      ? deriveDisplayedUserMessageState(revertedMessage.text, {
+          hasAttachments: (revertedMessage.attachments?.length ?? 0) > 0,
+        }).visibleText
+      : undefined;
+    void onRevertToTurnCountRef.current(
+      targetTurnCount,
+      revertedMessageText && revertedMessageText.trim().length > 0
+        ? revertedMessageText
+        : undefined,
+    );
   }, []);
   const onOpenForkSourceThread = useCallback<OpenThread>(
     (sourceThreadId, environmentId, how) => {
@@ -9992,7 +10037,6 @@ export default function ChatView(props: ChatViewProps) {
         steering={queuedSteeringMessages}
         queued={queuedFollowUps}
         paused={!isWorking && !waitingOnBackgroundTasks}
-        attachmentOnlyPrompt={ATTACHMENT_ONLY_BOOTSTRAP_PROMPT}
         roomAgents={roomAgentLabels}
         environmentId={environmentId}
         onEdit={composerHandlers.onEditQueuedFollowUp}

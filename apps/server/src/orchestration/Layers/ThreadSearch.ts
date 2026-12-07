@@ -3,6 +3,10 @@ import {
   OrchestrationThreadSearchMatch,
 } from "@threadlines/contracts";
 import {
+  ATTACHMENT_ONLY_PROVIDER_PROMPT,
+  LEGACY_IMAGE_ONLY_PROVIDER_PROMPT,
+} from "@threadlines/shared/fileAttachments";
+import {
   analyzeSearchText,
   buildSearchTextSnippet,
   parseSearchQuery,
@@ -61,6 +65,12 @@ export const makeThreadSearch = Effect.gen(function* () {
         sql`projection_thread_messages_fts MATCH ${tokens?.ftsQuery ?? ``}`,
         sql`thread.deleted_at IS NULL`,
         sql`thread.archived_at IS NULL`,
+        sql`NOT (
+          message.role = 'user'
+          AND message.attachments_json IS NOT NULL
+          AND message.attachments_json != '[]'
+          AND trim(message.text) IN (${ATTACHMENT_ONLY_PROVIDER_PROMPT}, ${LEGACY_IMAGE_ONLY_PROVIDER_PROMPT})
+        )`,
       ];
 
       if (input.projectIds !== undefined) {

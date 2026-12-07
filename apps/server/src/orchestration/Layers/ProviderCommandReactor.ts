@@ -56,6 +56,7 @@ import {
 } from "@threadlines/contracts";
 import { markCheckBacksDormant } from "@threadlines/shared/checkBacks";
 import { renderThreadContextSeed, withContextSeedPreamble } from "@threadlines/shared/contextSeed";
+import { ATTACHMENT_ONLY_PROVIDER_PROMPT } from "@threadlines/shared/fileAttachments";
 import { type GoalWaitMark, goalWaitOf, turnAboutToStart } from "@threadlines/shared/goalWaitPause";
 import { LEAD_WITHOUT_TOOLS_TEXT, leadRoleText } from "@threadlines/shared/projectLead";
 import { agentInvitesMode, agentThreadsMode } from "@threadlines/shared/serverSettings";
@@ -3283,10 +3284,16 @@ const make = Effect.gen(function* () {
     ]
       .filter((part): part is string => part !== undefined && part.length > 0)
       .join("\n\n");
+    const effectiveMessageText =
+      input.messageText.trim().length > 0
+        ? input.messageText
+        : normalizedAttachments.length > 0
+          ? ATTACHMENT_ONLY_PROVIDER_PROMPT
+          : input.messageText;
     const messageText =
       providerContext.length > 0
-        ? withContextSeedPreamble(providerContext, input.messageText)
-        : input.messageText;
+        ? withContextSeedPreamble(providerContext, effectiveMessageText)
+        : effectiveMessageText;
     const normalizedInput = toNonEmptyProviderInput(messageText);
     // The user's own words, apart from the context put in front of them, so
     // a driver can tell its provider which words a person typed. Only for a
@@ -5146,8 +5153,10 @@ const make = Effect.gen(function* () {
     if (!steeringSupported) {
       return yield* requeue;
     }
-    const normalizedInput = toNonEmptyProviderInput(event.payload.text);
+    const rawTypedInput = toNonEmptyProviderInput(event.payload.text);
     const attachments = event.payload.attachments ?? [];
+    const normalizedInput =
+      rawTypedInput ?? (attachments.length > 0 ? ATTACHMENT_ONLY_PROVIDER_PROMPT : undefined);
     if (!normalizedInput && attachments.length === 0) {
       return yield* appendProviderFailureActivity({
         threadId: event.payload.threadId,
@@ -5266,8 +5275,8 @@ const make = Effect.gen(function* () {
         ...(attachments.length > 0 ? { attachments } : {}),
         ...(event.payload.skills !== undefined ? { skills: event.payload.skills } : {}),
         // The user's steer, typed in their composer: nothing is put in front.
-        ...(event.payload.composer === "typed" && normalizedInput
-          ? { typed: { text: normalizedInput } }
+        ...(event.payload.composer === "typed" && rawTypedInput
+          ? { typed: { text: rawTypedInput } }
           : {}),
         ...(deviceNote !== undefined ? { deviceNote } : {}),
         ...(steerClientDevice !== undefined ? { clientDevice: steerClientDevice } : {}),

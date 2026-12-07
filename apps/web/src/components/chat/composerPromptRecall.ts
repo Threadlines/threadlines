@@ -1,3 +1,4 @@
+import { deriveDisplayedUserMessageState } from "../../lib/terminalContext";
 import type { ChatMessage } from "../../types";
 
 /** How far back the composer's Up arrow reaches. */
@@ -24,7 +25,9 @@ export function recallablePrompts(messages: ReadonlyArray<ChatMessage>): string[
     ) {
       continue;
     }
-    const text = message.text.trim();
+    const text = deriveDisplayedUserMessageState(message.text, {
+      hasAttachments: (message.attachments?.length ?? 0) > 0,
+    }).visibleText.trim();
     if (text.length === 0 || prompts.at(-1) === text) continue;
     prompts.push(text);
   }

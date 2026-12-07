@@ -39,6 +39,7 @@ import {
   type SeedBudget,
   splitSeedEntriesByBudget,
 } from "@threadlines/shared/contextSeed";
+import { isAttachmentOnlyBootstrapPrompt } from "@threadlines/shared/fileAttachments";
 import { reachedAgent, transcriptAuthor } from "@threadlines/shared/messageAuthor";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -722,6 +723,8 @@ export const makeThreadContextSeedBuilder = (deps: {
         if (trimmed.length === 0 && attachments.length === 0) {
           continue;
         }
+        const baseText =
+          attachments.length > 0 && isAttachmentOnlyBootstrapPrompt(trimmed) ? "" : trimmed;
         if (message.role === "user") {
           if (
             lastUserCreatedAt === undefined ||
@@ -747,7 +750,7 @@ export const makeThreadContextSeedBuilder = (deps: {
           messageId: message.id,
           role: message.role,
           ...(author !== undefined ? { author } : {}),
-          baseText: trimmed,
+          baseText,
           ...(attachments.length > 0 ? { attachments } : {}),
         });
       }

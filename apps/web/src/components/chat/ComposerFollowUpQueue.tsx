@@ -1,9 +1,20 @@
-import type { EnvironmentId, OrchestrationQueuedFollowUp } from "@threadlines/contracts";
+import type {
+  ChatAttachment,
+  EnvironmentId,
+  OrchestrationQueuedFollowUp,
+} from "@threadlines/contracts";
 import { isAgentOrigin } from "@threadlines/shared/roomAgentRequests";
 import { CornerDownRightIcon, ListEndIcon, PencilIcon, XIcon } from "lucide-react";
 import { memo } from "react";
 
 import { unnamedThreadOrigin, useThreadTitle } from "~/childThreads";
+import { formatParsedDrawingDescriptor } from "~/lib/drawingContext";
+import {
+  formatPickedElementDescriptor,
+  groupPickedElementContexts,
+} from "~/lib/pickedElementContext";
+import { deriveDisplayedUserMessageState } from "~/lib/terminalContext";
+import { formatTranscriptHighlightContextLabel } from "~/lib/transcriptHighlightContext";
 import { cn } from "~/lib/utils";
 import { type RoomAgentLabel, roomAgentKey } from "../../rooms";
 
@@ -11,23 +22,92 @@ import { type RoomAgentLabel, roomAgentKey } from "../../rooms";
 export interface ComposerPendingSteer {
   readonly id: string;
   readonly text: string;
+  readonly attachments?: ReadonlyArray<Pick<ChatAttachment, "type" | "name">> | undefined;
+  /** Optimistic steers carry only user attachments (no synthetic drawing PNGs). */
+  readonly includesDrawingImages?: boolean | undefined;
 }
 
 /**
- * The line a queued message shows: its first line of text, or what it
- * carries when it is attachments only.
+ * Count attachments the user added themselves, excluding the synthetic
+ * `drawing-N.png` images appended at the tail for attached drawings.
  */
-export function describeQueuedFollowUp(
-  followUp: Pick<OrchestrationQueuedFollowUp, "text" | "attachments">,
-  attachmentOnlyPrompt: string,
-): string {
-  const firstLine =
-    followUp.text === attachmentOnlyPrompt ? "" : followUp.text.trim().split("\n")[0];
+function countUserAttachments(
+  attachments: ReadonlyArray<Pick<ChatAttachment, "type" | "name">>,
+  drawingCount: number,
+): number {
+  if (drawingCount === 0 || attachments.length < drawingCount) {
+    return attachments.length;
+  }
+  const tailStart = attachments.length - drawingCount;
+  const tailIsDrawingImages = attachments
+    .slice(tailStart)
+    .every(
+      (attachment, index) =>
+        attachment.type === "image" && attachment.name === `drawing-${index + 1}.png`,
+    );
+  return tailIsDrawingImages ? tailStart : attachments.length;
+}
+
+/**
+ * The line a queued or steering message shows: its first line of visible text,
+ * or a plain summary of its attached contexts and files when there is no text.
+ */
+export function describeQueuedFollowUp(followUp: {
+  readonly text: string;
+  readonly attachments?: ReadonlyArray<Pick<ChatAttachment, "type" | "name">> | undefined;
+  readonly includesDrawingImages?: boolean | undefined;
+}): string {
+  const attachments = followUp.attachments ?? [];
+  const displayed = deriveDisplayedUserMessageState(followUp.text, {
+    hasAttachments: attachments.length > 0,
+  });
+  const firstLine = displayed.visibleText
+    .trim()
+    .split("\n")
+    .find((line) => line.trim().length > 0);
   if (firstLine) {
     return firstLine;
   }
-  const count = followUp.attachments.length;
-  return count === 1 ? "1 attachment" : `${count} attachments`;
+
+  const parts: string[] = [];
+  if (displayed.drawings.length === 1) {
+    parts.push(formatParsedDrawingDescriptor(displayed.drawings[0]!));
+  } else if (displayed.drawings.length > 1) {
+    parts.push(`${displayed.drawings.length} drawings`);
+  }
+
+  if (displayed.pickedElements.length > 0) {
+    const groups = groupPickedElementContexts(displayed.pickedElements);
+    if (groups.length === 1 && groups[0]!.length === 1) {
+      parts.push(formatPickedElementDescriptor(groups[0]![0]!));
+    } else {
+      parts.push(`${displayed.pickedElements.length} elements`);
+    }
+  }
+
+  if (displayed.contexts.length === 1) {
+    parts.push(displayed.contexts[0]!.header);
+  } else if (displayed.contexts.length > 1) {
+    parts.push(`${displayed.contexts.length} terminal snippets`);
+  }
+
+  if (displayed.transcriptHighlights.length === 1) {
+    parts.push(formatTranscriptHighlightContextLabel(displayed.transcriptHighlights[0]!));
+  } else if (displayed.transcriptHighlights.length > 1) {
+    parts.push(`${displayed.transcriptHighlights.length} highlights`);
+  }
+
+  const attachmentCount =
+    followUp.includesDrawingImages === false
+      ? attachments.length
+      : countUserAttachments(attachments, displayed.drawings.length);
+  if (attachmentCount === 1) {
+    parts.push("1 attachment");
+  } else if (attachmentCount > 1) {
+    parts.push(`${attachmentCount} attachments`);
+  }
+
+  return parts.join(" · ");
 }
 
 const ACTION_CLASS =
@@ -47,7 +127,6 @@ export const ComposerFollowUpQueue = memo(function ComposerFollowUpQueue({
   steering,
   queued,
   paused,
-  attachmentOnlyPrompt,
   roomAgents = null,
   environmentId = null,
   onEdit,
@@ -56,7 +135,6 @@ export const ComposerFollowUpQueue = memo(function ComposerFollowUpQueue({
   readonly steering: ReadonlyArray<ComposerPendingSteer>;
   readonly queued: ReadonlyArray<OrchestrationQueuedFollowUp>;
   readonly paused: boolean;
-  readonly attachmentOnlyPrompt: string;
   /** In a room, who each queued message is for. */
   readonly roomAgents?: ReadonlyMap<string, RoomAgentLabel> | null;
   /** The thread's environment, to name another thread that queued a message. */
@@ -73,7 +151,9 @@ export const ComposerFollowUpQueue = memo(function ComposerFollowUpQueue({
         <li key={message.id} className="flex min-w-0 items-center gap-2 py-0.5 text-xs">
           <CornerDownRightIcon className="size-3 shrink-0 text-muted-foreground/70" />
           <span className="shrink-0 text-muted-foreground">Steering</span>
-          <span className="min-w-0 truncate text-foreground/80">{message.text}</span>
+          <span className="min-w-0 truncate text-foreground/80">
+            {describeQueuedFollowUp({ ...message, includesDrawingImages: false })}
+          </span>
         </li>
       ))}
       {queued.map((followUp) => (
@@ -81,7 +161,6 @@ export const ComposerFollowUpQueue = memo(function ComposerFollowUpQueue({
           key={followUp.messageId}
           followUp={followUp}
           paused={paused}
-          attachmentOnlyPrompt={attachmentOnlyPrompt}
           roomAgents={roomAgents}
           environmentId={environmentId}
           onEdit={onEdit}
@@ -103,7 +182,6 @@ export const ComposerFollowUpQueue = memo(function ComposerFollowUpQueue({
 function QueuedFollowUpLine({
   followUp,
   paused,
-  attachmentOnlyPrompt,
   roomAgents,
   environmentId,
   onEdit,
@@ -111,7 +189,6 @@ function QueuedFollowUpLine({
 }: {
   readonly followUp: OrchestrationQueuedFollowUp;
   readonly paused: boolean;
-  readonly attachmentOnlyPrompt: string;
   readonly roomAgents: ReadonlyMap<string, RoomAgentLabel> | null;
   readonly environmentId: EnvironmentId | null;
   readonly onEdit: (followUp: OrchestrationQueuedFollowUp) => void;
@@ -168,7 +245,7 @@ function QueuedFollowUpLine({
           notUsers ? "text-muted-foreground" : "text-foreground/80",
         )}
       >
-        {describeQueuedFollowUp(followUp, attachmentOnlyPrompt)}
+        {describeQueuedFollowUp(followUp)}
       </span>
       {byAgent && !fromOutside ? null : (
         <>

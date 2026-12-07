@@ -573,4 +573,38 @@ describe("buildRoomCatchUp", () => {
     expect(finished?.cursor.partialMessageIds).toEqual([]);
     expect(finished?.cursor.pendingMessageIds).toBeUndefined();
   });
+
+  it("includes attachment-only user messages (empty or legacy stand-in text) in catch-up notes", () => {
+    const attachment = {
+      type: "image" as const,
+      id: "att-1",
+      name: "policy.png",
+      mimeType: "image/png",
+      sizeBytes: 512,
+    };
+    const uEmpty = { ...message("u1", "user", "", null), attachments: [attachment] };
+    const a1 = message("a1", "assistant", "That is an org policy error.", null);
+    const uLegacy = {
+      ...message(
+        "u2",
+        "user",
+        "[User attached one or more files without additional text. Respond using the conversation context and the attached file(s).]",
+        null,
+      ),
+      attachments: [{ ...attachment, id: "att-2", name: "logs.txt" }],
+    };
+    const u3 = message("u3", "user", "astra, thoughts?", astraId);
+
+    const catchUp = buildRoomCatchUp({
+      thread: thread([uEmpty, a1, uLegacy, u3]),
+      participantId: astraId,
+      messageId: u3.id,
+      cursor: null,
+      lane: "main",
+    });
+
+    expect(catchUp?.note).toContain("[Attached: policy.png]");
+    expect(catchUp?.note).toContain("[Attached: logs.txt]");
+    expect(catchUp?.note).not.toContain("without additional text");
+  });
 });

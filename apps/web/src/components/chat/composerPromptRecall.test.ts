@@ -1,5 +1,8 @@
+import { ATTACHMENT_ONLY_PROVIDER_PROMPT } from "@threadlines/shared/fileAttachments";
 import { describe, expect, it } from "vite-plus/test";
 
+import { appendDrawingContextsToPrompt } from "../../lib/drawingContext";
+import { appendTerminalContextsToPrompt } from "../../lib/terminalContext";
 import type { ChatMessage } from "../../types";
 import { recallablePrompts, stepPromptRecall } from "./composerPromptRecall";
 
@@ -60,5 +63,45 @@ describe("composer prompt recall", () => {
       stepPromptRecall({ key: "ArrowUp", value: "third, edited", recall: up1!.recall, prompts }),
     ).toBeNull();
     expect(stepPromptRecall({ key: "ArrowDown", value: "", recall: null, prompts })).toBeNull();
+  });
+
+  it("skips attachment-only and context-only messages and strips trailing context blocks", () => {
+    const withTerminal = appendTerminalContextsToPrompt("Investigate this", [
+      {
+        terminalId: "default",
+        terminalLabel: "Terminal 1",
+        lineStart: 4,
+        lineEnd: 6,
+        text: "boom",
+      },
+    ]);
+    const drawingOnly = appendDrawingContextsToPrompt("", [
+      {
+        note: null,
+        imageDataUrl: "data:image/png;base64,AAAA",
+        url: "http://localhost:5733/",
+        elements: [],
+      },
+    ]);
+    const attachment = {
+      type: "image" as const,
+      id: "att-1",
+      name: "shot.png",
+      mimeType: "image/png",
+      sizeBytes: 123,
+    };
+
+    expect(
+      recallablePrompts([
+        message("first"),
+        message("", { id: "img-empty" as never, attachments: [attachment] }),
+        message(ATTACHMENT_ONLY_PROVIDER_PROMPT, {
+          id: "img-legacy" as never,
+          attachments: [attachment],
+        }),
+        message(drawingOnly, { id: "draw-only" as never }),
+        message(withTerminal, { id: "mixed-term" as never }),
+      ]),
+    ).toEqual(["Investigate this", "first"]);
   });
 });

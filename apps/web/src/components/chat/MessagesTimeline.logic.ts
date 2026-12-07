@@ -2727,7 +2727,9 @@ function estimateRowContentHeight(
           : 28 + estimateMarkdownHeight(row.message.text, Math.max(100, contentWidth - 24));
       }
       if (row.message.role === "user") {
-        const text = deriveDisplayedUserMessageState(row.message.text).visibleText;
+        const text = deriveDisplayedUserMessageState(row.message.text, {
+          hasAttachments: (row.message.attachments?.length ?? 0) > 0,
+        }).visibleText;
         const images = row.message.attachments?.some((attachment) => attachment.type === "image")
           ? 228
           : 0;
