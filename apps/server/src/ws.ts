@@ -68,6 +68,7 @@ import {
   SwarmRequestError,
   WS_METHODS,
   WsCoreRpcGroup,
+  WsIssuesRpcGroup,
   WsPullRequestsRpcGroup,
   WsProviderExtensionsRpcGroup,
   WsOutsideAgentsRpcGroup,
@@ -135,6 +136,7 @@ import { PreviewTunnel } from "./preview/PreviewTunnel.ts";
 import { DeviceChannels } from "./device/DeviceChannels.ts";
 import { DeviceService } from "./device/DeviceService.ts";
 import { ProjectFaviconResolver } from "./project/Services/ProjectFaviconResolver.ts";
+import { IssueService } from "./issue/IssueService.ts";
 import { PullRequestService } from "./pullRequest/PullRequestService.ts";
 import { PullRequestObservations } from "./pullRequest/PullRequestObservations.ts";
 import { ProviderRegistry } from "./provider/Services/ProviderRegistry.ts";
@@ -1478,6 +1480,52 @@ const PullRequestsRpcLayer = WsPullRequestsRpcGroup.toLayer(
   }),
 );
 
+const IssuesRpcLayer = WsIssuesRpcGroup.toLayer(
+  Effect.gen(function* () {
+    const issues = yield* IssueService;
+    return WsIssuesRpcGroup.of({
+      [WS_METHODS.issuesList]: (input) =>
+        observeRpcEffect(WS_METHODS.issuesList, issues.list(input), { "rpc.aggregate": "issues" }),
+      [WS_METHODS.issuesDetail]: (input) =>
+        observeRpcEffect(WS_METHODS.issuesDetail, issues.detail(input), {
+          "rpc.aggregate": "issues",
+        }),
+      [WS_METHODS.issuesComments]: (input) =>
+        observeRpcEffect(WS_METHODS.issuesComments, issues.comments(input), {
+          "rpc.aggregate": "issues",
+        }),
+      [WS_METHODS.issuesCandidates]: (input) =>
+        observeRpcEffect(WS_METHODS.issuesCandidates, issues.candidates(input), {
+          "rpc.aggregate": "issues",
+        }),
+      [WS_METHODS.issuesCreate]: (input) =>
+        observeRpcEffect(WS_METHODS.issuesCreate, issues.create(input), {
+          "rpc.aggregate": "issues",
+        }),
+      [WS_METHODS.issuesComment]: (input) =>
+        observeRpcEffect(WS_METHODS.issuesComment, issues.comment(input), {
+          "rpc.aggregate": "issues",
+        }),
+      [WS_METHODS.issuesUpdate]: (input) =>
+        observeRpcEffect(WS_METHODS.issuesUpdate, issues.update(input), {
+          "rpc.aggregate": "issues",
+        }),
+      [WS_METHODS.issuesUpdateComment]: (input) =>
+        observeRpcEffect(WS_METHODS.issuesUpdateComment, issues.updateComment(input), {
+          "rpc.aggregate": "issues",
+        }),
+      [WS_METHODS.issuesSetState]: (input) =>
+        observeRpcEffect(WS_METHODS.issuesSetState, issues.setState(input), {
+          "rpc.aggregate": "issues",
+        }),
+      [WS_METHODS.issuesSetReaction]: (input) =>
+        observeRpcEffect(WS_METHODS.issuesSetReaction, issues.setReaction(input), {
+          "rpc.aggregate": "issues",
+        }),
+    });
+  }),
+);
+
 /** Every RPC the WebSocket serves, for one connection. */
 const makeWsRpcLayer = (
   currentSession: {
@@ -1503,6 +1551,7 @@ const makeWsRpcLayer = (
     LinkedThreadsRpcLayer,
     SwarmRpcLayer,
     PullRequestsRpcLayer,
+    IssuesRpcLayer,
   );
 
 const makeCoreRpcLayer = (

@@ -204,6 +204,18 @@ export function createEnvironmentApi(rpcClient: WsRpcClient): EnvironmentApi {
       reviewerCandidates: rpcClient.pullRequests.reviewerCandidates,
       requestReviewers: rpcClient.pullRequests.requestReviewers,
     },
+    issues: {
+      list: rpcClient.issues.list,
+      detail: rpcClient.issues.detail,
+      comments: rpcClient.issues.comments,
+      candidates: rpcClient.issues.candidates,
+      create: rpcClient.issues.create,
+      comment: rpcClient.issues.comment,
+      update: rpcClient.issues.update,
+      updateComment: rpcClient.issues.updateComment,
+      setState: rpcClient.issues.setState,
+      setReaction: rpcClient.issues.setReaction,
+    },
     orchestration: {
       dispatchCommand: rpcClient.orchestration.dispatchCommand,
       warmUpTurn: rpcClient.orchestration.warmUpTurn,

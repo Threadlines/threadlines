@@ -70,6 +70,25 @@ import type {
   VcsStatusResult,
 } from "./git.ts";
 import type {
+  IssueCandidates,
+  IssueCandidatesInput,
+  IssueCommentInput,
+  IssueCommentResult,
+  IssueCommentsInput,
+  IssueCommentsPage,
+  IssueCreateInput,
+  IssueCreateResult,
+  IssueDetail,
+  IssueDetailInput,
+  IssueListInput,
+  IssueListResult,
+  IssueReactionInput,
+  IssueSetStateInput,
+  IssueSetStateResult,
+  IssueUpdateCommentInput,
+  IssueUpdateInput,
+} from "./issue.ts";
+import type {
   PullRequestActionInput,
   PullRequestActionResult,
   PullRequestActivity,
@@ -2679,6 +2698,18 @@ export interface EnvironmentApi {
     updateComment: (input: PullRequestCommentUpdateInput) => Promise<void>;
     reviewerCandidates: (input: PullRequestRef) => Promise<PullRequestReviewerCandidateList>;
     requestReviewers: (input: PullRequestReviewerRequestInput) => Promise<void>;
+  };
+  issues: {
+    list: (input: IssueListInput) => Promise<IssueListResult>;
+    detail: (input: IssueDetailInput) => Promise<IssueDetail>;
+    comments: (input: IssueCommentsInput) => Promise<IssueCommentsPage>;
+    candidates: (input: IssueCandidatesInput) => Promise<IssueCandidates>;
+    create: (input: IssueCreateInput) => Promise<IssueCreateResult>;
+    comment: (input: IssueCommentInput) => Promise<IssueCommentResult>;
+    update: (input: IssueUpdateInput) => Promise<void>;
+    updateComment: (input: IssueUpdateCommentInput) => Promise<void>;
+    setState: (input: IssueSetStateInput) => Promise<IssueSetStateResult>;
+    setReaction: (input: IssueReactionInput) => Promise<void>;
   };
   orchestration: {
     dispatchCommand: (command: ClientOrchestrationCommand) => Promise<{ sequence: number }>;

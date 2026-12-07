@@ -22,6 +22,7 @@ import {
 import { usePrimaryEnvironmentId } from "../environments/primary";
 import { useIsMobile } from "../hooks/useMediaQuery";
 import { useSettings } from "../hooks/useSettings";
+import { useIssueEnvironments } from "../lib/issuesReactQuery";
 import { usePullRequestEnvironments } from "../lib/pullRequestsReactQuery";
 import { useScheduledTaskEnvironments } from "../lib/scheduledTasksState";
 import { selectSidebarListShown, useUiStateStore } from "../uiStateStore";
@@ -40,6 +41,7 @@ export function useNavigationCommands(): void {
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const scheduledTaskEnvironments = useScheduledTaskEnvironments();
   const pullRequestEnvironments = usePullRequestEnvironments();
+  const issueEnvironments = useIssueEnvironments();
   // Heard from only for this computer's owner, where its server takes outside agents.
   const managesOutsideAgents = useOutsideAgentsSnapshot() !== null;
   const thisComputerNaming = useComputerNaming(primaryEnvironmentId);
@@ -96,6 +98,9 @@ export function useNavigationCommands(): void {
     // "unsupported" is worse than one the palette never offers.
     "navigate.pullRequests": pullRequestEnvironments.length > 0 && {
       run: () => navigate({ to: "/pull-requests", search: { state: "open" } }),
+    },
+    "navigate.issues": issueEnvironments.length > 0 && {
+      run: () => navigate({ to: "/issues", search: { scope: "maintained", state: "open" } }),
     },
     "threads.moveMany": moveThreadsOffered &&
       primaryEnvironmentId !== null && {

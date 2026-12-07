@@ -201,6 +201,7 @@ export const make = Effect.fn("makeSourceControlRepositoryService")(function* ()
     const provider = yield* providers.get(providerKind);
     const urls = yield* provider.getRepositoryCloneUrls({
       cwd: input.cwd ?? config.cwd,
+      ...(input.host !== undefined ? { host: input.host } : {}),
       repository: input.repository.trim(),
     });
     return toRepositoryInfo(providerKind, urls);
@@ -327,6 +328,7 @@ export const make = Effect.fn("makeSourceControlRepositoryService")(function* ()
       repository = yield* lookupRepository({
         provider: input.provider,
         repository: input.repository,
+        ...(input.host !== undefined ? { host: input.host } : {}),
         cwd: preparedDestination.parentPath,
       });
       const effectiveProtocol = yield* resolveEffectiveProtocol({

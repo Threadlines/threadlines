@@ -200,6 +200,7 @@ import * as VcsDriverRegistry from "./vcs/VcsDriverRegistry.ts";
 import * as VcsProvisioningService from "./vcs/VcsProvisioningService.ts";
 import * as GitAuthRemediationService from "./git/GitAuthRemediationService.ts";
 import * as GitWorkflowService from "./git/GitWorkflowService.ts";
+import { IssueService } from "./issue/IssueService.ts";
 import { PullRequestService } from "./pullRequest/PullRequestService.ts";
 import * as PullRequestObservations from "./pullRequest/PullRequestObservations.ts";
 import * as SourceControlRepositoryService from "./sourceControl/SourceControlRepositoryService.ts";
@@ -1047,6 +1048,7 @@ const buildAppUnderTest = (options?: {
             ...options?.layers?.sourceControlRepositoryService,
           }),
           Layer.mock(PullRequestService)({}),
+          Layer.mock(IssueService)({}),
           PullRequestObservations.layer,
         ),
       ),

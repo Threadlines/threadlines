@@ -420,6 +420,7 @@ export function createMockEnvironmentApi(input: {
     vcs: {} as EnvironmentApi["vcs"],
     git: {} as EnvironmentApi["git"],
     pullRequests: {} as EnvironmentApi["pullRequests"],
+    issues: {} as EnvironmentApi["issues"],
     realtime: {} as EnvironmentApi["realtime"],
     dictation: {
       // The composer subscribes on mount, so this one has to be callable.

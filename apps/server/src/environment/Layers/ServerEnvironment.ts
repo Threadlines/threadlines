@@ -90,6 +90,7 @@ export const makeServerEnvironment = Effect.fn("makeServerEnvironment")(function
     capabilities: {
       repositoryIdentity: true,
       pullRequests: true,
+      issues: true,
       browserApprovalWait: true,
       browserClientHosts: true,
       browserLoopbackTunnel: true,

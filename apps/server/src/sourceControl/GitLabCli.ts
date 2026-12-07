@@ -59,6 +59,7 @@ export interface GitLabCliShape {
      */
     readonly stdin?: string;
     readonly timeoutMs?: number;
+    readonly allowNonZeroExit?: boolean;
     /** Raises the process runner's default output ceiling; patches need it. */
     readonly maxOutputBytes?: number;
   }) => Effect.Effect<VcsProcess.VcsProcessOutput, GitLabCliError>;
@@ -78,6 +79,7 @@ export interface GitLabCliShape {
 
   readonly getRepositoryCloneUrls: (input: {
     readonly cwd: string;
+    readonly host?: string;
     readonly repository: string;
   }) => Effect.Effect<GitLabRepositoryCloneUrls, GitLabCliError>;
 
@@ -291,6 +293,7 @@ export const make = Effect.fn("makeGitLabCli")(function* () {
         args: input.args,
         cwd: input.cwd,
         ...(input.stdin === undefined ? {} : { stdin: input.stdin }),
+        ...(input.allowNonZeroExit === true ? { allowNonZeroExit: true } : {}),
         ...(input.maxOutputBytes === undefined ? {} : { maxOutputBytes: input.maxOutputBytes }),
         timeoutMs: input.timeoutMs ?? DEFAULT_TIMEOUT_MS,
       })
@@ -358,10 +361,13 @@ export const make = Effect.fn("makeGitLabCli")(function* () {
           ),
         ),
       ),
-    getRepositoryCloneUrls: (input) =>
-      execute({
+    getRepositoryCloneUrls: (input) => {
+      const normalizedHost = input.host?.trim().toLowerCase();
+      const hostArgs =
+        normalizedHost && normalizedHost !== "gitlab.com" ? ["--hostname", normalizedHost] : [];
+      return execute({
         cwd: input.cwd,
-        args: ["api", `projects/${encodeURIComponent(input.repository)}`],
+        args: ["api", ...hostArgs, `projects/${encodeURIComponent(input.repository)}`],
       }).pipe(
         Effect.map((result) => result.stdout.trim()),
         Effect.flatMap((raw) =>
@@ -373,7 +379,8 @@ export const make = Effect.fn("makeGitLabCli")(function* () {
           ),
         ),
         Effect.map(normalizeRepositoryCloneUrls),
-      ),
+      );
+    },
     createRepository: (input) => {
       const { namespacePath, projectPath } = parseRepositoryPath(input.repository);
       const namespaceId: Effect.Effect<number | null, GitLabCliError> = namespacePath
