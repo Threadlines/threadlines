@@ -62,6 +62,8 @@ export interface GitHubCliShape {
     readonly args: ReadonlyArray<string>;
     /** Optional canonical GitHub host (`github.com` or a GHES host) pinned via `GH_HOST`. */
     readonly host?: string;
+    /** Optional per-account token pinned via `GH_TOKEN` in env (never argv) for multi-account hosts. */
+    readonly token?: string;
     /**
      * Written to the process's stdin and closed. Every GraphQL document, review
      * payload, and reader-written body travels this way: argv shows up in
@@ -69,6 +71,7 @@ export interface GitHubCliShape {
      */
     readonly stdin?: string;
     readonly timeoutMs?: number;
+    readonly allowNonZeroExit?: boolean;
     /** Raises the process runner's default output ceiling; patches need it. */
     readonly maxOutputBytes?: number;
   }) => Effect.Effect<VcsProcess.VcsProcessOutput, GitHubCliError>;
@@ -341,10 +344,12 @@ export const make = Effect.fn("makeGitHubCli")(function* () {
 
   const execute: GitHubCliShape["execute"] = (input) => {
     const normalizedHost = canonicalSourceControlHost(input.host);
-    const env =
-      normalizedHost !== null
-        ? { ...THREADLINES_GITHUB_CLI_ENV, GH_HOST: normalizedHost }
-        : THREADLINES_GITHUB_CLI_ENV;
+    const token = input.token?.trim();
+    const env: NodeJS.ProcessEnv = {
+      ...THREADLINES_GITHUB_CLI_ENV,
+      ...(normalizedHost !== null ? { GH_HOST: normalizedHost } : {}),
+      ...(token && token.length > 0 ? { GH_TOKEN: token } : {}),
+    };
     return process
       .run({
         operation: "GitHubCli.execute",
@@ -353,6 +358,7 @@ export const make = Effect.fn("makeGitHubCli")(function* () {
         cwd: input.cwd,
         env,
         timeoutMs: input.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+        ...(input.allowNonZeroExit === true ? { allowNonZeroExit: true } : {}),
         ...(input.stdin === undefined ? {} : { stdin: input.stdin }),
         ...(input.maxOutputBytes === undefined ? {} : { maxOutputBytes: input.maxOutputBytes }),
       })

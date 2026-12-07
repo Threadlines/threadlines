@@ -52,6 +52,7 @@ export const DESTINATION_LISTS: Record<NavigationDestinationId, DestinationList 
   chats: { body: GeneralChatsList.Component, inPhoneSheet: true },
   terminals: null,
   "pull-requests": null,
+  issues: null,
   fleet: { body: FleetComputersList.Component, inPhoneSheet: true },
   scheduled: { body: ScheduledTasksList.Component, inPhoneSheet: true },
   usage: null,

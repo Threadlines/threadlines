@@ -229,6 +229,11 @@ export const APP_COMMANDS = {
     group: "goTo",
     keywords: ["pull requests", "prs", "pr", "reviews", "github"],
   },
+  "navigate.issues": {
+    title: "Open issues",
+    group: "goTo",
+    keywords: ["issues", "bugs", "tickets", "work items", "github", "gitlab", "azure"],
+  },
   "thread.pullRequest": {
     title: "Open pull request",
     group: "panels",

@@ -94,6 +94,7 @@ export interface SourceControlProviderShape {
   }) => Effect.Effect<void, SourceControlProviderError>;
   readonly getRepositoryCloneUrls: (input: {
     readonly cwd: string;
+    readonly host?: string;
     readonly context?: SourceControlProviderContext;
     readonly repository: string;
   }) => Effect.Effect<SourceControlRepositoryCloneUrls, SourceControlProviderError>;

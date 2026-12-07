@@ -16,6 +16,7 @@ import { useShallow } from "zustand/react/shallow";
 import { useHandleNewThread } from "../../hooks/useHandleNewThread";
 import { useGeneralChatsInThreads } from "../chats/generalChatsPlacement";
 import { startNewThreadFromContext } from "../../lib/chatThreadActions";
+import { useIssueEnvironments } from "../../lib/issuesReactQuery";
 import {
   PULL_REQUEST_COUNT_REFETCH_INTERVAL_MS,
   usePullRequestLists,
@@ -355,6 +356,8 @@ export function useNavigationDestinations(options: { readonly listOpen: boolean 
   const usageTokens = usageToday.data?.merged.totalTokens ?? null;
   const pullRequestsNeedingYou = countNeedsYou(openPullRequests.entries);
   const hasPullRequests = openPullRequests.environments.length > 0;
+  // Capability-only check: Issues loads on demand without startup polling or a rail badge.
+  const hasIssues = useIssueEnvironments().length > 0;
   const scheduledEnvironments = useScheduledTaskEnvironments();
   const hasScheduledTasks = scheduledEnvironments.length > 0;
   const scheduledSummary = useScheduledTasksStore((state) =>
@@ -390,6 +393,7 @@ export function useNavigationDestinations(options: { readonly listOpen: boolean 
     return NAVIGATION_DESTINATION_ORDER.flatMap((id): NavigationDestination[] => {
       // A destination that would only ever say "unsupported" is not offered.
       if (id === "pull-requests" && !hasPullRequests) return [];
+      if (id === "issues" && !hasIssues) return [];
       // Hidden until a connected computer's server runs scheduled tasks.
       if (id === "scheduled" && !hasScheduledTasks) return [];
       // The chats are a section of Threads on this device.
@@ -443,6 +447,7 @@ export function useNavigationDestinations(options: { readonly listOpen: boolean 
   }, [
     attention,
     generalChatsInThreads,
+    hasIssues,
     hasPullRequests,
     hasScheduledTasks,
     isMobile,
@@ -483,6 +488,9 @@ export function useNavigationDestinations(options: { readonly listOpen: boolean 
           return;
         case "pull-requests":
           void navigate({ to: "/pull-requests", search: { state: "open" } });
+          return;
+        case "issues":
+          void navigate({ to: "/issues", search: { scope: "maintained", state: "open" } });
           return;
         case "fleet":
           void navigate({ to: "/fleet" });
@@ -814,14 +822,19 @@ export function SidebarDestinationRow() {
   );
   const main = destinations.filter((destination) => destination.id !== "settings");
   const settings = destinations.find((destination) => destination.id === "settings") ?? null;
+  const ordered = settings ? [...main, settings] : main;
   return (
     <nav
       aria-label="Main"
       data-testid="sidebar-destination-row"
-      className="flex shrink-0 items-start justify-between px-2 pb-2"
+      className={cn(
+        "shrink-0 self-start pb-2.5",
+        ordered.length > 5
+          ? "grid w-full grid-cols-5 content-start items-start gap-x-0.5 gap-y-2.5 px-1.5"
+          : "flex w-full items-start justify-between px-2",
+      )}
     >
-      {/* Named, they fill the row evenly; Settings still ends it. */}
-      {main.map((destination) => (
+      {ordered.map((destination) => (
         <DestinationButton
           key={destination.id}
           destination={destination}
@@ -830,9 +843,6 @@ export function SidebarDestinationRow() {
           onSelect={onSelect}
         />
       ))}
-      {settings ? (
-        <DestinationButton destination={settings} side="bottom" named onSelect={onSelect} />
-      ) : null}
     </nav>
   );
 }

@@ -317,6 +317,11 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    * its palette entry and the Devices settings for them.
    */
   devices: Schema.optionalKey(Schema.Boolean),
+  /**
+   * The Issues page and `issues.*` RPCs across GitHub, GitLab, and Azure DevOps.
+   * Older servers omit it; clients hide the Issues rail button and palette entry for them.
+   */
+  issues: Schema.optionalKey(Schema.Boolean),
 });
 export type ExecutionEnvironmentCapabilities = typeof ExecutionEnvironmentCapabilities.Type;
 

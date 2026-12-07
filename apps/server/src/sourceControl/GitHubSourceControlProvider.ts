@@ -395,7 +395,7 @@ export const make = Effect.fn("makeGitHubSourceControlProvider")(function* () {
         .pipe(Effect.mapError((error) => providerError("createChangeRequest", error))),
     getRepositoryCloneUrls: (input) => {
       const remote = remoteFromContext(input.context);
-      const host = remote?.host;
+      const host = canonicalSourceControlHost(input.host) ?? remote?.host;
       const repository =
         host && host !== "github.com" && !input.repository.startsWith(`${host}/`)
           ? `${host}/${input.repository}`

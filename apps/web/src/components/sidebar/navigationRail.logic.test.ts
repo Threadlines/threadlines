@@ -18,6 +18,8 @@ describe("resolveSelectedDestination", () => {
     expect(selected("/chats")).toBe("chats");
     expect(selected("/terminals")).toBe("terminals");
     expect(selected("/pull-requests")).toBe("pull-requests");
+    expect(selected("/issues")).toBe("issues");
+    expect(selected("/issues/42")).toBe("issues");
     expect(selected("/fleet")).toBe("fleet");
     expect(selected("/scheduled")).toBe("scheduled");
     expect(selected("/usage")).toBe("usage");

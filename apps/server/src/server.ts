@@ -173,6 +173,8 @@ import { AutomaticGitFetchSupervisorLive } from "./vcs/AutomaticGitFetchSupervis
 import * as GitAuthRemediationService from "./git/GitAuthRemediationService.ts";
 import * as GitWorkflowService from "./git/GitWorkflowService.ts";
 import * as PullRequestProviderRegistry from "./pullRequest/PullRequestProviderRegistry.ts";
+import * as IssueProviderRegistry from "./issue/IssueProviderRegistry.ts";
+import * as IssueService from "./issue/IssueService.ts";
 import * as PullRequestService from "./pullRequest/PullRequestService.ts";
 import * as PullRequestViewedFilesStore from "./pullRequest/PullRequestViewedFilesStore.ts";
 import * as PullRequestObservations from "./pullRequest/PullRequestObservations.ts";
@@ -588,6 +590,26 @@ const PullRequestServiceLayerLive = PullRequestService.layer.pipe(
   Layer.provide(PullRequestViewedFilesStore.layer),
 );
 
+const IssueProviderRegistryLayerLive = IssueProviderRegistry.layer.pipe(
+  Layer.provide(
+    Layer.mergeAll(AzureDevOpsCli.layer, GitHubCli.layer, GitLabCli.layer).pipe(
+      Layer.provide(GitVcsDriver.layer),
+      Layer.provide(VcsDriverRegistryLayerLive),
+    ),
+  ),
+);
+
+const IssueServiceLayerLive = IssueService.layer.pipe(
+  Layer.provide(IssueProviderRegistryLayerLive),
+  Layer.provide(
+    BitbucketApi.layer.pipe(
+      Layer.provide(ServerSecretStoreLive),
+      Layer.provide(GitVcsDriver.layer),
+      Layer.provide(VcsDriverRegistryLayerLive),
+    ),
+  ),
+);
+
 const VcsLayerLive = Layer.empty.pipe(
   Layer.provideMerge(VcsProjectConfig.layer),
   Layer.provideMerge(VcsDriverRegistryLayerLive),
@@ -692,7 +714,11 @@ const RuntimeCoreDependenciesLive = ReactorLayerLive.pipe(
   // the providers' and the terminals' processes, so it sits above both.
   Layer.provideMerge(CoreBootstrapAndCheckpointLayerLive),
   Layer.provideMerge(
-    Layer.mergeAll(SourceControlProviderRegistryLayerLive, PullRequestServiceLayerLive),
+    Layer.mergeAll(
+      SourceControlProviderRegistryLayerLive,
+      PullRequestServiceLayerLive,
+      IssueServiceLayerLive,
+    ),
   ),
   Layer.provideMerge(GitLayerLive),
   Layer.provideMerge(VcsLayerLive),
@@ -864,6 +890,7 @@ const RuntimeServicesLive = Layer.mergeAll(
 
 const makeSourceControlAuthInvalidation = Effect.gen(function* () {
   const pullRequests = yield* Effect.serviceOption(PullRequestService.PullRequestService);
+  const issues = yield* Effect.serviceOption(IssueService.IssueService);
   const identityResolver = yield* Effect.serviceOption(RepositoryIdentityResolver);
   const providerRegistry = yield* Effect.serviceOption(
     SourceControlProviderRegistry.SourceControlProviderRegistry,
@@ -871,6 +898,9 @@ const makeSourceControlAuthInvalidation = Effect.gen(function* () {
   return Effect.gen(function* () {
     if (Option.isSome(pullRequests) && pullRequests.value.invalidateAuthCaches) {
       yield* pullRequests.value.invalidateAuthCaches;
+    }
+    if (Option.isSome(issues)) {
+      yield* issues.value.invalidateAuthCaches;
     }
     if (Option.isSome(identityResolver) && identityResolver.value.invalidateAuthCache) {
       yield* identityResolver.value.invalidateAuthCache;

@@ -3,6 +3,26 @@ import * as Rpc from "effect/rpc/Rpc";
 import * as RpcGroup from "effect/rpc/RpcGroup";
 
 import { ExternalLauncherError, LaunchEditorInput } from "./editor.ts";
+import {
+  IssueCandidates,
+  IssueCandidatesInput,
+  IssueCommentInput,
+  IssueCommentResult,
+  IssueCommentsInput,
+  IssueCommentsPage,
+  IssueCreateInput,
+  IssueCreateResult,
+  IssueDetail,
+  IssueDetailInput,
+  IssueListInput,
+  IssueListResult,
+  IssueReactionInput,
+  IssueServiceError,
+  IssueSetStateInput,
+  IssueSetStateResult,
+  IssueUpdateCommentInput,
+  IssueUpdateInput,
+} from "./issue.ts";
 import { ThreadId } from "./baseSchemas.ts";
 import { AuthAccessStreamEvent } from "./auth.ts";
 import {
@@ -697,6 +717,18 @@ export const WS_METHODS = {
   pullRequestsUpdateComment: "pullRequests.updateComment",
   pullRequestsReviewerCandidates: "pullRequests.reviewerCandidates",
   pullRequestsRequestReviewers: "pullRequests.requestReviewers",
+
+  // Issue methods
+  issuesList: "issues.list",
+  issuesDetail: "issues.detail",
+  issuesComments: "issues.comments",
+  issuesCandidates: "issues.candidates",
+  issuesCreate: "issues.create",
+  issuesComment: "issues.comment",
+  issuesUpdate: "issues.update",
+  issuesUpdateComment: "issues.updateComment",
+  issuesSetState: "issues.setState",
+  issuesSetReaction: "issues.setReaction",
 
   // Terminal methods
   terminalOpen: "terminal.open",
@@ -1943,6 +1975,66 @@ export const WsPullRequestsRequestReviewersRpc = Rpc.make(WS_METHODS.pullRequest
   payload: PullRequestReviewerRequestInput,
   success: Schema.Void,
   error: PullRequestServiceError,
+});
+
+export const WsIssuesListRpc = Rpc.make(WS_METHODS.issuesList, {
+  payload: IssueListInput,
+  success: IssueListResult,
+  error: IssueServiceError,
+});
+
+export const WsIssuesDetailRpc = Rpc.make(WS_METHODS.issuesDetail, {
+  payload: IssueDetailInput,
+  success: IssueDetail,
+  error: IssueServiceError,
+});
+
+export const WsIssuesCommentsRpc = Rpc.make(WS_METHODS.issuesComments, {
+  payload: IssueCommentsInput,
+  success: IssueCommentsPage,
+  error: IssueServiceError,
+});
+
+export const WsIssuesCandidatesRpc = Rpc.make(WS_METHODS.issuesCandidates, {
+  payload: IssueCandidatesInput,
+  success: IssueCandidates,
+  error: IssueServiceError,
+});
+
+export const WsIssuesCreateRpc = Rpc.make(WS_METHODS.issuesCreate, {
+  payload: IssueCreateInput,
+  success: IssueCreateResult,
+  error: IssueServiceError,
+});
+
+export const WsIssuesCommentRpc = Rpc.make(WS_METHODS.issuesComment, {
+  payload: IssueCommentInput,
+  success: IssueCommentResult,
+  error: IssueServiceError,
+});
+
+export const WsIssuesUpdateRpc = Rpc.make(WS_METHODS.issuesUpdate, {
+  payload: IssueUpdateInput,
+  success: Schema.Void,
+  error: IssueServiceError,
+});
+
+export const WsIssuesUpdateCommentRpc = Rpc.make(WS_METHODS.issuesUpdateComment, {
+  payload: IssueUpdateCommentInput,
+  success: Schema.Void,
+  error: IssueServiceError,
+});
+
+export const WsIssuesSetStateRpc = Rpc.make(WS_METHODS.issuesSetState, {
+  payload: IssueSetStateInput,
+  success: IssueSetStateResult,
+  error: IssueServiceError,
+});
+
+export const WsIssuesSetReactionRpc = Rpc.make(WS_METHODS.issuesSetReaction, {
+  payload: IssueReactionInput,
+  success: Schema.Void,
+  error: IssueServiceError,
 });
 
 export const WsVcsListRefsRpc = Rpc.make(WS_METHODS.vcsListRefs, {
@@ -3550,6 +3642,19 @@ export const WsPullRequestsRpcGroup = RpcGroup.make(
   WsPullRequestsRequestReviewersRpc,
 );
 
+export const WsIssuesRpcGroup = RpcGroup.make(
+  WsIssuesListRpc,
+  WsIssuesDetailRpc,
+  WsIssuesCommentsRpc,
+  WsIssuesCandidatesRpc,
+  WsIssuesCreateRpc,
+  WsIssuesCommentRpc,
+  WsIssuesUpdateRpc,
+  WsIssuesUpdateCommentRpc,
+  WsIssuesSetStateRpc,
+  WsIssuesSetReactionRpc,
+);
+
 export const WsRpcGroup = WsCoreRpcGroup.merge(
   WsProviderExtensionsRpcGroup,
   WsOutsideAgentsRpcGroup,
@@ -3561,4 +3666,5 @@ export const WsRpcGroup = WsCoreRpcGroup.merge(
   WsLinkedThreadsRpcGroup,
   WsSwarmRpcGroup,
   WsPullRequestsRpcGroup,
+  WsIssuesRpcGroup,
 );

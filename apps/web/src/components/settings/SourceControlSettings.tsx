@@ -60,6 +60,7 @@ import { canRunOnComputer } from "../../newThreadDefaults";
 import { deriveDisplayProviderInstanceEntries } from "../../providerInstances";
 import { applySettingsUpdated, useServerProviders } from "../../rpc/serverState";
 import { cn } from "../../lib/utils";
+import { evictIssueQueriesForEnvironment } from "../../lib/issuesReactQuery";
 import { evictPullRequestQueriesForEnvironment } from "../../lib/pullRequestsReactQuery";
 import {
   clearBitbucketCredentials,
@@ -2042,6 +2043,7 @@ export function SourceControlSettingsPanel({ surface }: { readonly surface?: Set
     () =>
       subscribeSourceControlAuthChanges((changedEnvironmentId) => {
         evictPullRequestQueriesForEnvironment(queryClient, changedEnvironmentId);
+        evictIssueQueriesForEnvironment(queryClient, changedEnvironmentId);
       }),
     [queryClient],
   );

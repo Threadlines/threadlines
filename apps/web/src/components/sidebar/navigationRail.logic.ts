@@ -5,6 +5,7 @@
 import {
   CalendarClockIcon,
   ChartColumnIcon,
+  CircleDotIcon,
   GitPullRequestIcon,
   InboxIcon,
   type LucideIcon,
@@ -19,6 +20,7 @@ export type NavigationDestinationId =
   | "chats"
   | "terminals"
   | "pull-requests"
+  | "issues"
   | "fleet"
   | "scheduled"
   | "usage"
@@ -30,6 +32,7 @@ export const NAVIGATION_DESTINATION_LABELS: Record<NavigationDestinationId, stri
   chats: "General Chats",
   terminals: "Terminals",
   "pull-requests": "Pull Requests",
+  issues: "Issues",
   fleet: "Fleet",
   scheduled: "Scheduled",
   usage: "Usage",
@@ -42,6 +45,7 @@ export const NAVIGATION_DESTINATION_ICONS: Record<NavigationDestinationId, Lucid
   chats: MessagesSquareIcon,
   terminals: SquareTerminalIcon,
   "pull-requests": GitPullRequestIcon,
+  issues: CircleDotIcon,
   fleet: WaypointsIcon,
   scheduled: CalendarClockIcon,
   usage: ChartColumnIcon,
@@ -57,6 +61,7 @@ export const NAVIGATION_DESTINATION_SHORT_LABELS: Record<NavigationDestinationId
   chats: "Chats",
   terminals: "Shells",
   "pull-requests": "PRs",
+  issues: "Issues",
   fleet: "Fleet",
   scheduled: "Scheduled",
   usage: "Usage",
@@ -69,6 +74,7 @@ export const NAVIGATION_DESTINATION_ORDER: readonly NavigationDestinationId[] = 
   "chats",
   "terminals",
   "pull-requests",
+  "issues",
   "fleet",
   "scheduled",
   "usage",
@@ -97,6 +103,7 @@ export function resolveSelectedDestination(input: {
   if (isUnder(pathname, "/chats")) return chats;
   if (isUnder(pathname, "/terminals")) return "terminals";
   if (isUnder(pathname, "/pull-requests")) return "pull-requests";
+  if (isUnder(pathname, "/issues")) return "issues";
   if (isUnder(pathname, "/fleet")) return "fleet";
   if (isUnder(pathname, "/scheduled")) return "scheduled";
   if (isUnder(pathname, "/usage")) return "usage";

@@ -276,6 +276,19 @@ export interface WsRpcClient {
       typeof WS_METHODS.pullRequestsSubscribeObservations
     >;
   };
+  /** Issues read across GitHub, GitLab, and Azure DevOps through the server. */
+  readonly issues: {
+    readonly list: RpcUnaryMethod<typeof WS_METHODS.issuesList>;
+    readonly detail: RpcUnaryMethod<typeof WS_METHODS.issuesDetail>;
+    readonly comments: RpcUnaryMethod<typeof WS_METHODS.issuesComments>;
+    readonly candidates: RpcUnaryMethod<typeof WS_METHODS.issuesCandidates>;
+    readonly create: RpcUnaryMethod<typeof WS_METHODS.issuesCreate>;
+    readonly comment: RpcUnaryMethod<typeof WS_METHODS.issuesComment>;
+    readonly update: RpcUnaryMethod<typeof WS_METHODS.issuesUpdate>;
+    readonly updateComment: RpcUnaryMethod<typeof WS_METHODS.issuesUpdateComment>;
+    readonly setState: RpcUnaryMethod<typeof WS_METHODS.issuesSetState>;
+    readonly setReaction: RpcUnaryMethod<typeof WS_METHODS.issuesSetReaction>;
+  };
   readonly server: {
     readonly getConfig: RpcUnaryNoArgMethod<typeof WS_METHODS.serverGetConfig>;
     /**
@@ -1090,6 +1103,21 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
         transport.request((client) => client[WS_METHODS.pullRequestsReviewerCandidates](input)),
       requestReviewers: (input) =>
         transport.request((client) => client[WS_METHODS.pullRequestsRequestReviewers](input)),
+    },
+    issues: {
+      list: (input) => transport.request((client) => client[WS_METHODS.issuesList](input)),
+      detail: (input) => transport.request((client) => client[WS_METHODS.issuesDetail](input)),
+      comments: (input) => transport.request((client) => client[WS_METHODS.issuesComments](input)),
+      candidates: (input) =>
+        transport.request((client) => client[WS_METHODS.issuesCandidates](input)),
+      create: (input) => transport.request((client) => client[WS_METHODS.issuesCreate](input)),
+      comment: (input) => transport.request((client) => client[WS_METHODS.issuesComment](input)),
+      update: (input) => transport.request((client) => client[WS_METHODS.issuesUpdate](input)),
+      updateComment: (input) =>
+        transport.request((client) => client[WS_METHODS.issuesUpdateComment](input)),
+      setState: (input) => transport.request((client) => client[WS_METHODS.issuesSetState](input)),
+      setReaction: (input) =>
+        transport.request((client) => client[WS_METHODS.issuesSetReaction](input)),
     },
     server: {
       // Pure read, and the only thing standing between adding a computer and a
