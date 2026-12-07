@@ -10,7 +10,10 @@
  * that is the only thing that decides which browser it can drive -- see
  * McpSessionRegistry for why the model is not asked.
  */
-import type { PreviewAutomationScreenshot } from "@threadlines/contracts";
+import type {
+  PreviewAutomationBrowserHost,
+  PreviewAutomationScreenshot,
+} from "@threadlines/contracts";
 import * as Cause from "effect/Cause";
 import * as Schema from "effect/Schema";
 import * as Context from "effect/Context";
@@ -307,6 +310,7 @@ const registerScreenshot = Effect.fn("McpHttpServer.registerScreenshot")(functio
                     ...(shot.coordinateSpace === undefined
                       ? {}
                       : { coordinateSpace: shot.coordinateSpace }),
+                    ...(shot.browserHost === undefined ? {} : { browserHost: shot.browserHost }),
                   },
                   content: [
                     { type: "text", text: describeScreenshot(shot) },
@@ -331,13 +335,24 @@ const registerScreenshot = Effect.fn("McpHttpServer.registerScreenshot")(functio
  * other browser tool takes; cropped and full-page captures name their origin
  * and coordinate space so the model does not click the wrong point.
  */
+const describeBrowserHost = (host: PreviewAutomationBrowserHost): string => {
+  const details = [host.name?.trim() ?? "", host.os?.trim() ?? ""].filter(
+    (part) => part.length > 0,
+  );
+  const suffix = details.length > 0 ? ` (${details.join(", ")})` : "";
+  return host.local
+    ? ` Browser panel is on this computer${suffix}.`
+    : ` Browser panel is on another computer${suffix}, not this workspace's computer.`;
+};
+
 const describeScreenshot = (shot: PreviewAutomationScreenshot): string => {
   const size = `${shot.width}x${shot.height} CSS pixels`;
   const scaled = shot.scale !== undefined && shot.scale !== 1;
   const percent = scaled ? Math.round((shot.scale ?? 1) * 100) : 100;
+  const hostNote = shot.browserHost === undefined ? "" : describeBrowserHost(shot.browserHost);
   if (shot.coordinateSpace === "document") {
     const scaleNote = scaled ? `, shown at ${percent}% to fit` : "";
-    return `Full-page screenshot in document coordinates, ${size}${scaleNote}. Use browser_snapshot refs or scroll elements into view before clicking offscreen controls.`;
+    return `Full-page screenshot in document coordinates, ${size}${scaleNote}. Use browser_snapshot refs or scroll elements into view before clicking offscreen controls.${hostNote}`;
   }
   const hasOffset =
     (shot.originX !== undefined && shot.originX !== 0) ||
@@ -346,14 +361,14 @@ const describeScreenshot = (shot: PreviewAutomationScreenshot): string => {
     const ox = shot.originX ?? 0;
     const oy = shot.originY ?? 0;
     if (!scaled) {
-      return `Cropped element screenshot at viewport origin (${ox}, ${oy}), ${size}. Add (${ox}, ${oy}) to an image point to get viewport coordinates.`;
+      return `Cropped element screenshot at viewport origin (${ox}, ${oy}), ${size}. Add (${ox}, ${oy}) to an image point to get viewport coordinates.${hostNote}`;
     }
-    return `Cropped element screenshot at viewport origin (${ox}, ${oy}), ${size}, shown at ${percent}% to fit: divide an image position by ${shot.scale} and add (${ox}, ${oy}) to get viewport coordinates.`;
+    return `Cropped element screenshot at viewport origin (${ox}, ${oy}), ${size}, shown at ${percent}% to fit: divide an image position by ${shot.scale} and add (${ox}, ${oy}) to get viewport coordinates.${hostNote}`;
   }
   if (!scaled) {
-    return `Screenshot of the page, ${size}.`;
+    return `Screenshot of the page, ${size}.${hostNote}`;
   }
-  return `Screenshot of the page, ${size}, shown at ${percent}% to fit: divide a position in the image by ${shot.scale} to get the page position.`;
+  return `Screenshot of the page, ${size}, shown at ${percent}% to fit: divide a position in the image by ${shot.scale} to get the page position.${hostNote}`;
 };
 
 /** A hand-registered tool has to build its own failure result; nothing above it

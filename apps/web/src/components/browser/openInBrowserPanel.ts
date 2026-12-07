@@ -37,6 +37,7 @@ import {
   readBrowserSiteAccess,
 } from "./browserApprovals";
 import { nextBrowserApprovalId } from "./browserApprovalRequests";
+import { reclaimThreadBrowserIfNeeded } from "./browserHostClaim";
 import { hostOf, normalizePreviewUrl } from "./previewUrl";
 
 /** Only web pages belong in the panel; a mailto: or vscode: link is the shell's. */
@@ -183,6 +184,7 @@ export function openUrlInBrowserPanel(threadRef: ScopedThreadRef, rawUrl: string
   if (!panel.open) {
     store.setBrowserOpen(threadRef, true);
   }
+  reclaimThreadBrowserIfNeeded(threadRef);
 
   const activeTab = selectActiveTab(panel);
   if (activeTab === null || activeTab.url !== null) {

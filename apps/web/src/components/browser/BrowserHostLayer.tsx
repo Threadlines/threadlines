@@ -34,6 +34,16 @@ import {
 } from "./browserApprovals";
 import { nextBrowserApprovalId } from "./browserApprovalRequests";
 import { installBrowserFocusGuard } from "./browserFocusGuard";
+import {
+  claimThreadBrowser,
+  clearOwnedThreadsForEnvironment,
+  markThreadBrowserOwned,
+  markThreadBrowserReleased,
+  reclaimThreadBrowserIfNeeded,
+  registerEnvironmentBrowserHost,
+  reportBrowserHostPresence,
+  unregisterEnvironmentBrowserHost,
+} from "./browserHostClaim";
 import { retainBrowserPermissionSubscription } from "./browserPermissionStore";
 import { discardBrowserRecordingForThread } from "./browserRecorder";
 import { openTabForPage } from "./openInBrowserPanel";
@@ -88,15 +98,6 @@ const LIFECYCLE_CHECK_INTERVAL_MS = 15_000;
 const PRESENCE_REPORT_INTERVAL_MS = 30_000;
 
 /**
- * This client's host id per environment, for claiming a thread's browser;
- * `presence` when the environment is told how recently this computer was used.
- */
-const hostByEnvironment = new Map<
-  string,
-  { hostId: string; clientHosts: boolean; presence: boolean }
->();
-
-/**
  * This window's name to each environment, for as long as the page lives. A
  * connection that drops and comes back is the same browser with the same
  * pages, and must not read as the browser having moved to another computer.
@@ -111,57 +112,7 @@ function stableHostIdFor(environmentId: string): string {
   return hostId;
 }
 
-/** Milliseconds since anyone touched this computer, or null outside the desktop. */
-async function readSystemIdleMs(): Promise<number | null> {
-  const read = window.desktopBridge?.getSystemIdleMs;
-  if (read === undefined) return null;
-  try {
-    return await read();
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Tells environments how recently this computer was used, so a thread's
- * browser opens, and moves, to the computer the user is at. One environment,
- * or every one this client hosts a browser for.
- */
-async function reportPresence(environmentId?: string): Promise<void> {
-  const idleMs = await readSystemIdleMs();
-  if (idleMs === null) return;
-  for (const [id, host] of hostByEnvironment) {
-    if (!host.presence || (environmentId !== undefined && id !== environmentId)) continue;
-    void readEnvironmentApi(id as EnvironmentId)
-      ?.previewAutomation.active({ hostId: host.hostId, idleMs })
-      .catch(() => undefined);
-  }
-}
-
-/**
- * Tells the environment the user opened this thread's browser here, so its
- * agent requests come to this client (and its pages) from now on.
- *
- * Also how a panel back on screen after a launch or a reconnect says so. With
- * how recently this computer was used, the environment can tell the two
- * apart: one put back on a computer nobody is at does not take the browser
- * from one somebody is.
- */
-export function claimThreadBrowser(threadRef: ScopedThreadRef): void {
-  const host = hostByEnvironment.get(threadRef.environmentId);
-  if (host === undefined || !host.clientHosts) return;
-  void (async () => {
-    const idleMs = host.presence ? await readSystemIdleMs() : null;
-    // A connection being rebuilt is gone a moment before its host entry is.
-    // Skipping loses nothing: the host that replaces this one claims the
-    // thread on screen as it connects.
-    await readEnvironmentApi(threadRef.environmentId)?.previewAutomation.claim({
-      hostId: host.hostId,
-      threadId: threadRef.threadId,
-      ...(idleMs === null ? {} : { idleMs }),
-    });
-  })().catch(() => undefined);
-}
+export { claimThreadBrowser, reclaimThreadBrowserIfNeeded };
 
 /** Closes a thread's running browser: its pages end, its tabs stay. */
 export function closeThreadBrowser(threadRef: ScopedThreadRef): void {
@@ -260,10 +211,17 @@ function EnvironmentBrowserHost({
       browserDialogs,
       browserExtendedAutomation,
       browserRemotePreview,
-      resolveTarget: resolveThreadBrowserTarget,
-      prepare: prepareThreadBrowser,
+      resolveTarget: (threadRef, request) => {
+        markThreadBrowserOwned(threadRef);
+        return resolveThreadBrowserTarget(threadRef, request);
+      },
+      prepare: (threadRef, request) => {
+        markThreadBrowserOwned(threadRef);
+        return prepareThreadBrowser(threadRef, request);
+      },
       onReconnect: () => {
-        void reportPresence(environmentId);
+        clearOwnedThreadsForEnvironment(environmentId);
+        void reportBrowserHostPresence(environmentId);
         const shown = useBrowserLiveStore.getState().shownThreadKey;
         const live =
           shown === null ? undefined : useBrowserLiveStore.getState().liveByThreadKey[shown];
@@ -273,8 +231,9 @@ function EnvironmentBrowserHost({
       },
       onRelease: (threadRef) => {
         // Another client has this thread's browser now. Pages on screen here
-        // stay: the user is looking at them, and opening the thread here
-        // claims it back.
+        // stay: the user is looking at them, and interacting with the panel
+        // here claims the thread back.
+        markThreadBrowserReleased(threadRef);
         if (useBrowserLiveStore.getState().shownThreadKey !== scopedThreadKey(threadRef)) {
           closeThreadBrowser(threadRef);
         }
@@ -291,8 +250,12 @@ function EnvironmentBrowserHost({
         subscribe: (listener) => useBrowserLiveStore.subscribe(listener),
       },
     });
-    hostByEnvironment.set(environmentId, { hostId: connection.hostId, clientHosts, presence });
-    void reportPresence(environmentId);
+    registerEnvironmentBrowserHost(environmentId, {
+      hostId: connection.hostId,
+      clientHosts,
+      presence,
+    });
+    void reportBrowserHostPresence(environmentId);
     // A thread already on screen in this environment was opened here.
     const shown = useBrowserLiveStore.getState().shownThreadKey;
     const live = shown === null ? undefined : useBrowserLiveStore.getState().liveByThreadKey[shown];
@@ -300,9 +263,7 @@ function EnvironmentBrowserHost({
       claimThreadBrowser(live.threadRef);
     }
     return () => {
-      if (hostByEnvironment.get(environmentId)?.hostId === connection.hostId) {
-        hostByEnvironment.delete(environmentId);
-      }
+      unregisterEnvironmentBrowserHost(environmentId, connection.hostId);
       connection.disconnect();
     };
   }, [
@@ -328,7 +289,7 @@ export function EnvironmentBrowserHosts() {
   // How recently this computer was used, now and then and whenever the
   // window comes forward: the agent's browser goes where the user is.
   useEffect(() => {
-    const report = () => void reportPresence();
+    const report = () => void reportBrowserHostPresence();
     const timer = window.setInterval(report, PRESENCE_REPORT_INTERVAL_MS);
     window.addEventListener("focus", report);
     return () => {
@@ -503,6 +464,7 @@ export function useBrowserPageWatchers(): void {
       const page = attachedPages().find((entry) => entry.webContentsId === control.webContentsId);
       if (page !== undefined) {
         useBrowserPanelStore.getState().markBrowserUserControlled(page.threadRef);
+        reclaimThreadBrowserIfNeeded(page.threadRef);
         if (control.input === "keyboard") {
           notePageUserEdit(page.threadRef, page.tabId);
         }

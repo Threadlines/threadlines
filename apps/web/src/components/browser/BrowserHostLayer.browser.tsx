@@ -30,8 +30,10 @@ import {
   BROWSER_SLOT_ANCHOR,
   EnvironmentBrowserHosts,
   LiveThreadBrowserView,
+  reclaimThreadBrowserIfNeeded,
   usePruneGoneThreadBrowsers,
 } from "./BrowserHostLayer";
+import { isThreadBrowserOwned, resetBrowserHostClaimForTests } from "./browserHostClaim";
 import {
   resetThreadBrowserAutomationForTests,
   resolveThreadBrowserTarget,
@@ -365,9 +367,24 @@ describe("EnvironmentBrowserHosts", () => {
     });
   const standInConnection = () => {
     const disconnect = vi.fn();
-    const connectClient = vi.fn(() => disconnect);
-    const api = { previewAutomation: { connectClient } } as unknown as EnvironmentApi;
-    return { api, connectClient, disconnect };
+    let listener: ((message: unknown) => void) | null = null;
+    const connectClient = vi.fn((_input: unknown, onMessage: (message: unknown) => void) => {
+      listener = onMessage;
+      return disconnect;
+    });
+    const claim = vi.fn(async () => undefined);
+    const active = vi.fn(async () => undefined);
+    const api = {
+      previewAutomation: { connectClient, claim, active },
+    } as unknown as EnvironmentApi;
+    return {
+      api,
+      connectClient,
+      claim,
+      active,
+      disconnect,
+      emit: (message: unknown) => listener?.(message),
+    };
   };
   const announceRegistry = () => {
     __resetEnvironmentApiOverridesForTests();
@@ -381,6 +398,8 @@ describe("EnvironmentBrowserHosts", () => {
 
   afterEach(() => {
     registered.clear();
+    resetBrowserHostClaimForTests();
+    resetBrowserLiveStoreForTests();
     resetSavedEnvironmentRuntimeStoreForTests();
     __resetEnvironmentApiOverridesForTests();
     vi.mocked(subscribeEnvironmentConnections).mockClear();
@@ -411,6 +430,43 @@ describe("EnvironmentBrowserHosts", () => {
       announceRegistry();
       expect(first.disconnect).toHaveBeenCalledOnce();
       expect(second.disconnect).not.toHaveBeenCalled();
+    } finally {
+      screen.unmount();
+    }
+  });
+
+  it("clears ownership on release without claiming on bare window focus, then re-claims on explicit interaction", async () => {
+    window.desktopBridge = {
+      getSystemIdleMs: vi.fn(async () => 0),
+    } as unknown as NonNullable<typeof window.desktopBridge>;
+    const host = standInConnection();
+    const live = useBrowserLiveStore.getState();
+    live.ensureLive(SHOWN, PROJECT);
+    live.setShown(SHOWN);
+
+    appearConnected(ENVIRONMENT);
+    const screen = await render(<EnvironmentBrowserHosts />);
+    try {
+      registered.set(ENVIRONMENT, host.api);
+      announceRegistry();
+      await vi.waitFor(() => expect(host.claim).toHaveBeenCalledTimes(1));
+      await vi.waitFor(() => expect(isThreadBrowserOwned(SHOWN)).toBe(true));
+
+      // Another computer claims the thread and releases this one while its panel stays open.
+      host.emit({ _tag: "release", threadId: SHOWN.threadId });
+      expect(isThreadBrowserOwned(SHOWN)).toBe(false);
+
+      // Bare window focus must not send a claim that would abort an in-flight action elsewhere.
+      window.dispatchEvent(new Event("focus"));
+      await Promise.resolve();
+      expect(host.claim).toHaveBeenCalledTimes(1);
+
+      // Explicit interaction with the panel re-claims ownership cleanly.
+      reclaimThreadBrowserIfNeeded(SHOWN);
+      await vi.waitFor(() => expect(host.claim).toHaveBeenCalledTimes(2));
+      expect(host.claim).toHaveBeenLastCalledWith(
+        expect.objectContaining({ threadId: SHOWN.threadId }),
+      );
     } finally {
       screen.unmount();
     }

@@ -130,7 +130,10 @@ import {
 } from "./observability/RpcInstrumentation.ts";
 import { LocalServers, resolveLocalServerScanContext } from "./preview/LocalServers.ts";
 import { PreviewAutomationExecutionError } from "@threadlines/contracts";
-import { PreviewAutomationBroker } from "./preview/PreviewAutomationBroker.ts";
+import {
+  PreviewAutomationBroker,
+  type PreviewAutomationHostDevice,
+} from "./preview/PreviewAutomationBroker.ts";
 import { mapPreviewRemoteCommand } from "./preview/previewRemoteCommand.ts";
 import { PreviewTunnel } from "./preview/PreviewTunnel.ts";
 import { DeviceChannels } from "./device/DeviceChannels.ts";
@@ -2024,6 +2027,9 @@ const makeCoreRpcLayer = (
           const normalizedCommand = writesUserMessage(dispatched)
             ? withMessageSentFrom(dispatched, yield* currentSentFrom)
             : dispatched;
+          if (writesUserMessage(normalizedCommand)) {
+            yield* previewAutomationBroker.noteUserMessage(normalizedCommand.threadId, viewerId);
+          }
           // Where the event log stood before an archive, so the threads
           // that archive took with it (a parent's settled children) can
           // be read back from what it wrote.
@@ -3273,7 +3279,41 @@ const makeCoreRpcLayer = (
           // Scoped like the per-thread host: the socket going is the client going.
           observeRpcStreamEffect(
             WS_METHODS.previewAutomationConnectClient,
-            previewAutomationBroker.connectClient(input),
+            previewAutomationBroker.connectClient(input, {
+              connectionKey: viewerId,
+              readDevice: Effect.gen(function* () {
+                const sentFrom = yield* currentSentFrom;
+                const os =
+                  sentFrom?.os ??
+                  (input.machineLocal
+                    ? process.platform === "darwin"
+                      ? "macOS"
+                      : process.platform === "win32"
+                        ? "Windows"
+                        : process.platform === "linux"
+                          ? "Linux"
+                          : undefined
+                    : undefined);
+                const localName =
+                  input.machineLocal && sentFrom?.name === undefined
+                    ? yield* serverSettings.getSettings.pipe(
+                        Effect.map((settings) => {
+                          const label = serverEnvironment
+                            .describe(settings.computerName)
+                            .label.trim();
+                          return label.length > 0 ? label : undefined;
+                        }),
+                        Effect.catch(() => Effect.succeed(undefined)),
+                      )
+                    : undefined;
+                const name = sentFrom?.name ?? localName;
+                const device: PreviewAutomationHostDevice = {
+                  ...(name === undefined ? {} : { name }),
+                  ...(os === undefined ? {} : { os }),
+                };
+                return device;
+              }),
+            }),
             { "rpc.aggregate": "preview" },
           ),
         [WS_METHODS.previewAutomationClaim]: (input) =>

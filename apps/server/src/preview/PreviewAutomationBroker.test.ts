@@ -1,6 +1,7 @@
 import { assert, describe, it } from "@effect/vitest";
 import {
   ThreadId,
+  type PreviewAutomationBrowserHost,
   type PreviewAutomationHostFeature,
   type PreviewAutomationHostMessage,
   type PreviewAutomationRequest,
@@ -17,6 +18,7 @@ import {
   PREVIEW_AUTOMATION_RESULT_LIMIT_BYTES,
   PREVIEW_AUTOMATION_SCREENSHOT_LIMIT_BYTES,
   type PreviewAutomationBrokerService,
+  type PreviewAutomationClientHostOptions,
 } from "./PreviewAutomationBroker.ts";
 
 /** The failure a call ends with; its result is never read. */
@@ -77,15 +79,19 @@ const attachClient = Effect.fn(function* (
   operations: ReadonlyArray<
     "click" | "snapshot" | "waitFor" | "screenshot" | "resize" | "upload"
   > = ["click", "snapshot"],
+  options?: PreviewAutomationClientHostOptions,
 ) {
   const scope = yield* Scope.make();
   const messages = yield* broker
-    .connectClient({
-      hostId,
-      operations,
-      features,
-      machineLocal,
-    })
+    .connectClient(
+      {
+        hostId,
+        operations,
+        features,
+        machineLocal,
+      },
+      options,
+    )
     .pipe(Scope.provide(scope));
   const pull = yield* Stream.toPull(messages).pipe(Scope.provide(scope));
   const nextMessage = pull.pipe(
@@ -659,6 +665,280 @@ describe("PreviewAutomationBroker", () => {
           assert.deepInclude(yield* mac.nextMessage, { threadId, operation: "snapshot" });
         }),
       ),
+    );
+
+    it.effect(
+      "moves a thread's browser immediately when the user sends a message from another desktop",
+      () =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const broker = yield* make;
+            yield* TestClock.adjust("1 hour");
+            const mac = yield* attachClient(
+              broker,
+              "mac",
+              true,
+              ["cancel"],
+              ["click", "snapshot"],
+              {
+                connectionKey: "conn-mac",
+              },
+            );
+            const windows = yield* attachClient(
+              broker,
+              "windows",
+              false,
+              TUNNEL,
+              ["click", "snapshot"],
+              { connectionKey: "conn-windows" },
+            );
+            yield* broker.claim({ hostId: "windows", threadId, idleMs: 0 });
+            const first = yield* broker
+              .invoke({ threadId, agentId, operation: "click", input: {} })
+              .pipe(Effect.forkChild);
+            const onWindows = (yield* windows.nextMessage) as PreviewAutomationRequest;
+            yield* broker.respond({ requestId: onWindows.requestId });
+            yield* Fiber.join(first);
+
+            // Walk back to the Mac less than 2 minutes later and send a message there.
+            yield* TestClock.adjust("45 seconds");
+            yield* broker.noteUserMessage(threadId, "conn-mac");
+            assert.deepStrictEqual(yield* windows.nextMessage, { _tag: "release", threadId });
+
+            yield* broker
+              .invoke({ threadId, agentId, operation: "snapshot", input: {} })
+              .pipe(Effect.forkChild);
+            assert.deepInclude(yield* mac.nextMessage, {
+              threadId,
+              operation: "snapshot",
+              moved: true,
+            });
+          }),
+        ),
+    );
+
+    it.effect(
+      "routes new calls to the messaging desktop immediately while letting an in-flight action on the old computer finish",
+      () =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const broker = yield* make;
+            yield* TestClock.adjust("1 hour");
+            const mac = yield* attachClient(
+              broker,
+              "mac",
+              true,
+              ["cancel"],
+              ["click", "snapshot"],
+              {
+                connectionKey: "conn-mac",
+              },
+            );
+            const windows = yield* attachClient(
+              broker,
+              "windows",
+              false,
+              TUNNEL,
+              ["click", "snapshot"],
+              { connectionKey: "conn-windows" },
+            );
+            yield* broker.claim({ hostId: "windows", threadId, idleMs: 0 });
+
+            const running = yield* broker
+              .invoke({
+                threadId,
+                agentId,
+                operation: "click",
+                input: {},
+                timeoutMs: minutes(5),
+              })
+              .pipe(Effect.forkChild);
+            const onWindows = (yield* windows.nextMessage) as PreviewAutomationRequest;
+
+            // User steers from the Mac while Windows is still finishing its call.
+            yield* TestClock.adjust("20 seconds");
+            yield* broker.noteUserMessage(threadId, "conn-mac");
+            assert.isUndefined(running.pollUnsafe());
+
+            // A new call issued in response to the Mac message lands on the Mac
+            // right away without waiting for Windows or routing back to Windows.
+            const followUp = yield* broker
+              .invoke({ threadId, agentId, operation: "snapshot", input: {} })
+              .pipe(Effect.forkChild);
+            const onMac = (yield* mac.nextMessage) as PreviewAutomationRequest;
+            assert.deepInclude(onMac, {
+              threadId,
+              operation: "snapshot",
+              moved: true,
+            });
+            yield* broker.respond({ requestId: onMac.requestId, result: { ok: "mac" } });
+            assert.deepStrictEqual(yield* Fiber.join(followUp), { ok: "mac" });
+
+            // Windows finishes its earlier call undisturbed, then receives release.
+            assert.isUndefined(running.pollUnsafe());
+            yield* broker.respond({ requestId: onWindows.requestId, result: { ok: "windows" } });
+            assert.deepStrictEqual(yield* Fiber.join(running), { ok: "windows" });
+            assert.deepStrictEqual(yield* windows.nextMessage, { _tag: "release", threadId });
+          }),
+        ),
+    );
+
+    it.effect(
+      "does not move a thread's browser away when a message comes from a relay-only client or a phone",
+      () =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const broker = yield* make;
+            yield* TestClock.adjust("1 hour");
+            const mac = yield* attachClient(
+              broker,
+              "mac",
+              true,
+              ["cancel"],
+              ["click", "snapshot"],
+              {
+                connectionKey: "conn-mac",
+              },
+            );
+            yield* attachClient(broker, "windows-relay", false, ["cancel"], ["click", "snapshot"], {
+              connectionKey: "conn-windows-relay",
+            });
+            yield* broker.claim({ hostId: "mac", threadId, idleMs: 0 });
+
+            yield* TestClock.adjust("30 seconds");
+            yield* broker.noteUserMessage(threadId, "conn-windows-relay");
+            yield* broker.noteUserMessage(threadId, "conn-phone");
+
+            yield* broker
+              .invoke({ threadId, agentId, operation: "snapshot", input: {} })
+              .pipe(Effect.forkChild);
+            assert.deepInclude(yield* mac.nextMessage, { threadId, operation: "snapshot" });
+          }),
+        ),
+    );
+
+    it.effect(
+      "ignores a stale reconnect claim from a computer that has been idle longer than the active one",
+      () =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const broker = yield* make;
+            yield* TestClock.adjust("1 hour");
+            const mac = yield* attachClient(
+              broker,
+              "mac",
+              true,
+              ["cancel"],
+              ["click", "snapshot"],
+              {
+                connectionKey: "conn-mac",
+              },
+            );
+            const windows = yield* attachClient(
+              broker,
+              "windows",
+              false,
+              TUNNEL,
+              ["click", "snapshot"],
+              { connectionKey: "conn-windows" },
+            );
+            yield* broker.claim({ hostId: "windows", threadId, idleMs: 0 });
+
+            // Two seconds later the user sends a message from the Mac.
+            yield* TestClock.adjust("2 seconds");
+            yield* broker.noteUserMessage(threadId, "conn-mac");
+            assert.deepStrictEqual(yield* windows.nextMessage, { _tag: "release", threadId });
+
+            // One second later (3s idle on Windows, well under 2m), Windows reconnects passively.
+            yield* TestClock.adjust("1 second");
+            yield* broker.claim({ hostId: "windows", threadId, idleMs: 3_000 });
+
+            yield* broker
+              .invoke({ threadId, agentId, operation: "click", input: {} })
+              .pipe(Effect.forkChild);
+            const onMac = (yield* mac.nextMessage) as PreviewAutomationRequest;
+            assert.deepInclude(onMac, { threadId, operation: "click" });
+            yield* broker.respond({ requestId: onMac.requestId });
+
+            // An active user click on Windows (idleMs: 0) still takes ownership right away.
+            yield* broker.claim({ hostId: "windows", threadId, idleMs: 0 });
+            assert.deepStrictEqual(yield* mac.nextMessage, { _tag: "release", threadId });
+            yield* broker
+              .invoke({ threadId, agentId, operation: "snapshot", input: {} })
+              .pipe(Effect.forkChild);
+            assert.deepInclude(yield* windows.nextMessage, { threadId, operation: "snapshot" });
+          }),
+        ),
+    );
+
+    it.effect(
+      "reports browserHost metadata only when remote or when multiple desktop hosts are connected",
+      () =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const broker = yield* make;
+            const mac = yield* attachClient(broker, "mac", true, ["cancel"], ["snapshot"], {
+              readDevice: Effect.succeed({ name: "Studio Mac", os: "macOS" }),
+            });
+
+            // Single local host: omit host metadata to keep single-computer responses compact.
+            const singleObserved: Array<PreviewAutomationBrowserHost> = [];
+            const singleCall = yield* broker
+              .invoke({
+                threadId,
+                agentId,
+                operation: "snapshot",
+                input: {},
+                onHost: (host) => singleObserved.push(host),
+              })
+              .pipe(Effect.forkChild);
+            const singleReq = (yield* mac.nextMessage) as PreviewAutomationRequest;
+            yield* broker.respond({ requestId: singleReq.requestId, result: { ok: true } });
+            yield* Fiber.join(singleCall);
+            assert.deepStrictEqual(singleObserved, []);
+
+            // Add a second desktop host: local calls now report local host metadata.
+            const windows = yield* attachClient(broker, "windows", false, TUNNEL, ["snapshot"], {
+              readDevice: Effect.succeed({ name: "Office PC", os: "Windows" }),
+            });
+            const localObserved: Array<PreviewAutomationBrowserHost> = [];
+            const localCall = yield* broker
+              .invoke({
+                threadId,
+                agentId,
+                operation: "snapshot",
+                input: {},
+                onHost: (host) => localObserved.push(host),
+              })
+              .pipe(Effect.forkChild);
+            const localReq = (yield* mac.nextMessage) as PreviewAutomationRequest;
+            yield* broker.respond({ requestId: localReq.requestId, result: { ok: true } });
+            yield* Fiber.join(localCall);
+            assert.deepStrictEqual(localObserved, [
+              { local: true, name: "Studio Mac", os: "macOS" },
+            ]);
+
+            // When Windows handles the call, host metadata identifies it as another computer.
+            yield* broker.claim({ hostId: "windows", threadId });
+            assert.deepStrictEqual(yield* mac.nextMessage, { _tag: "release", threadId });
+            const remoteObserved: Array<PreviewAutomationBrowserHost> = [];
+            const remoteCall = yield* broker
+              .invoke({
+                threadId,
+                agentId,
+                operation: "snapshot",
+                input: {},
+                onHost: (host) => remoteObserved.push(host),
+              })
+              .pipe(Effect.forkChild);
+            const remoteReq = (yield* windows.nextMessage) as PreviewAutomationRequest;
+            yield* broker.respond({ requestId: remoteReq.requestId, result: { ok: true } });
+            yield* Fiber.join(remoteCall);
+            assert.deepStrictEqual(remoteObserved, [
+              { local: false, name: "Office PC", os: "Windows" },
+            ]);
+          }),
+        ),
     );
   });
 
