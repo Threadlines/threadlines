@@ -118,13 +118,23 @@ interface Weighted {
   readonly weight: number;
 }
 
-const scoreOf = (query: ReadonlyArray<string>, fields: ReadonlyArray<Weighted>) =>
-  query.reduce(
-    (total, word) =>
-      total +
-      Math.max(0, ...fields.map((field) => (mentions(field.words, word) ? field.weight : 0))),
-    0,
-  );
+/** Words that name a kind of thing, not a thing: "dark mode" isn't about Claude Code Mode. */
+const GENERIC_WORDS = new Set(["mode"]);
+
+/** A query's score against some text; zero when only generic words match. */
+function scoreOf(query: ReadonlyArray<string>, fields: ReadonlyArray<Weighted>): number {
+  let total = 0;
+  let specific = false;
+  for (const word of query) {
+    const weight = Math.max(
+      0,
+      ...fields.map((field) => (mentions(field.words, word) ? field.weight : 0)),
+    );
+    total += weight;
+    if (weight > 0 && !GENERIC_WORDS.has(word)) specific = true;
+  }
+  return specific ? total : 0;
+}
 
 const placeFields = (place: AppPlace): ReadonlyArray<Weighted> => {
   const parents = placeChain(place.id).slice(0, -1);
