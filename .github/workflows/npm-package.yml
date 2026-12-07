@@ -3,6 +3,7 @@ name: npm Package
 on:
   pull_request:
     paths:
+      - ".github/actions/setup-vp/**"
       - ".github/workflows/npm-package.yml"
       - "apps/server/**"
       - "apps/web/**"
@@ -10,6 +11,8 @@ on:
       - "package.json"
       - "pnpm-lock.yaml"
       - "pnpm-workspace.yaml"
+      - "scripts/apply-web-brand-assets.ts"
+      - "scripts/prepare-server-npm-package.ts"
       - "vite.config.ts"
   workflow_dispatch:
     inputs:
@@ -34,6 +37,12 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  # Cancel superseded PR dry-run builds while keeping each manual dispatch
+  # (including publishes) independent.
+  group: npm-package-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   pack:
     name: Build and dry-run package
@@ -46,17 +55,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Setup Vite+
-        uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
+      - name: Setup Vite+ and install dependencies
+        uses: ./.github/actions/setup-vp
         with:
-          node-version: "24"
-          cache: true
-          run-install: false
-
-      - name: Install dependencies
-        env:
-          ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
-        run: vp install --frozen-lockfile
+          cache-mode: read
+          skip-electron-download: "true"
 
       - name: Align package versions
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.version != '' }}

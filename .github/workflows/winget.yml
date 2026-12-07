@@ -108,15 +108,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Setup Vite+
-        uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
+      - name: Setup Vite+ and install dependencies
+        uses: ./.github/actions/setup-vp
         with:
-          node-version: "24"
-          cache: true
-          run-install: false
-
-      - name: Install dependencies
-        run: vp install --frozen-lockfile --ignore-scripts
+          cache-mode: read
+          ignore-scripts: "true"
+          skip-electron-download: "true"
 
       - name: Find the Windows installer
         id: release
