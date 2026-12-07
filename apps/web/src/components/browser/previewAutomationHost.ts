@@ -644,6 +644,7 @@ export function createPreviewAutomationHandler(
           request,
           signal,
           before?.controlEpoch,
+          before?.url,
           captureDialogs,
           options?.allowUpload !== false,
         )
@@ -773,6 +774,8 @@ async function dispatch(
   signal: AbortSignal | undefined,
   /** The tab's controlEpoch as the action began; keys stop if the user takes over. */
   controlEpoch: number | undefined,
+  /** The guest's current URL read before a controlled operation began. */
+  currentGuestUrl: string | undefined,
   captureDialogs: (
     guestId: number,
     events: ReadonlyArray<DesktopPreviewDialogEvent> | undefined,
@@ -933,13 +936,26 @@ async function dispatch(
         await bridge.previewSetNavigationScope?.({ webContentsId, active: true }).catch(() => {});
       }
       try {
-        await call(bridge.previewHistoryNavigate, {
-          action,
-          ...(expectedUrl === undefined ? {} : { expectedUrl }),
-          ...(action === "reload" && typeof historyInput.ignoreCache === "boolean"
-            ? { ignoreCache: historyInput.ignoreCache }
-            : {}),
-        });
+        const storedTabUrl =
+          action === "reload" && target.tabId !== null && target.tabId !== undefined
+            ? (target.tabs().find((tab) => tab.id === target.tabId)?.url ?? "")
+            : "";
+        if (
+          action === "reload" &&
+          (currentGuestUrl === "" || currentGuestUrl === "about:blank") &&
+          storedTabUrl !== "" &&
+          storedTabUrl !== "about:blank"
+        ) {
+          await target.navigate(storedTabUrl, signal);
+        } else {
+          await call(bridge.previewHistoryNavigate, {
+            action,
+            ...(expectedUrl === undefined ? {} : { expectedUrl }),
+            ...(action === "reload" && typeof historyInput.ignoreCache === "boolean"
+              ? { ignoreCache: historyInput.ignoreCache }
+              : {}),
+          });
+        }
       } finally {
         if (webContentsId !== null) {
           await bridge

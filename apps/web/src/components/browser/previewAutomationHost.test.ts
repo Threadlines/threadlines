@@ -1422,4 +1422,59 @@ describe("createPreviewAutomationHandler", () => {
     });
     expect(dialogCalls).toHaveLength(2);
   });
+
+  it("navigates to the tab's stored URL when history reload runs on an about:blank guest", async () => {
+    const navigated: string[] = [];
+    const historyReloads: unknown[] = [];
+    let guestUrl = "about:blank";
+    const handle = createPreviewAutomationHandler(
+      {
+        previewStatus: async () => ({
+          webContentsId: 42,
+          url: guestUrl,
+          title: "",
+          loading: false,
+          attached: true,
+          controlEpoch: 1,
+          console: [],
+          networkFailures: [],
+        }),
+        previewSetNavigationScope: async () => {},
+        previewHistoryNavigate: async (input: unknown) => {
+          historyReloads.push(input);
+        },
+      } as never,
+      () => ({
+        tabId: "tab-1",
+        webContentsId: 42,
+        navigate: async (url: string) => {
+          navigated.push(url);
+          guestUrl = url;
+        },
+        viewport: () => ({ width: 800, height: 600 }),
+        setViewport: () => {},
+        onAgentPoint: () => {},
+        tabs: () => [
+          {
+            id: "tab-1",
+            title: "Supabase",
+            url: "https://supabase.com/dashboard/project/demo",
+            active: true,
+            agent: false,
+          },
+        ],
+        selectTab: () => {},
+        onAgentActivity: () => {},
+      }),
+    );
+
+    const first = await handle(request("history", { action: "reload" }));
+    expect(first?.error).toBeUndefined();
+    expect(navigated).toEqual(["https://supabase.com/dashboard/project/demo"]);
+    expect(historyReloads).toEqual([]);
+
+    const second = await handle(request("history", { action: "reload", ignoreCache: true }));
+    expect(second?.error).toBeUndefined();
+    expect(historyReloads).toEqual([{ webContentsId: 42, action: "reload", ignoreCache: true }]);
+  });
 });
