@@ -1,4 +1,4 @@
-import type { ProjectId, VcsRef } from "@threadlines/contracts";
+import type { EnvironmentId, ProjectId, VcsRef } from "@threadlines/contracts";
 import { isTemporaryWorktreeBranch, settingBranchName } from "@threadlines/shared/git";
 import { keepPreviousData, useQueries } from "@tanstack/react-query";
 import { useDeferredValue, useMemo, useState } from "react";
@@ -75,6 +75,7 @@ export function NewWorktreeBranchPicker({
   onChange,
   open,
   onOpenChange,
+  environmentId: environmentIdProp = null,
   projectId = null,
   className,
 }: {
@@ -82,11 +83,13 @@ export function NewWorktreeBranchPicker({
   readonly onChange: (branch: string) => void;
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
+  readonly environmentId?: EnvironmentId | null | undefined;
   readonly projectId?: ProjectId | null | undefined;
   readonly className?: string;
 }) {
-  // The computer these settings belong to (the paired one on a phone).
-  const environmentId = useServerConfig()?.environment.environmentId ?? null;
+  // The computer these settings belong to (the selected computer, or the paired one on a phone).
+  const defaultEnvironmentId = useServerConfig()?.environment.environmentId ?? null;
+  const environmentId = environmentIdProp ?? defaultEnvironmentId;
   const projects = useStore(
     useShallow((state) =>
       selectProjectsForEnvironment(state, environmentId).filter(
