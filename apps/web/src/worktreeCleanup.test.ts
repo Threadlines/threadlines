@@ -11,12 +11,16 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { DEFAULT_COMPOSER_RUNTIME_MODE, DEFAULT_INTERACTION_MODE, type Thread } from "./types";
 import {
+  buildWorktreeDisplayLabels,
+  classifyWorktreesForCleanup,
   describeWorktreeNotes,
   describeWorktreeRemovalError,
   formatWorktreePathForDisplay,
   getOrphanedWorktreePathForThread,
   getVcsRefBadge,
+  isWorktreeBranchDeletable,
   isWorktreeSafeToDelete,
+  isWorktreeSnapshotBlockError,
   summarizeWorktreeSelection,
   type WorktreeCleanupRow,
 } from "./worktreeCleanup";
@@ -157,7 +161,11 @@ describe("worktree cleanup selection", () => {
       unrelatedHistory: false,
       mergedByContent: false,
       missing: false,
+      prunable: false,
       lockReason: null,
+      changedFileCount: null,
+      lastCommitAt: null,
+      baseBranchName: null,
       state: "unused",
       archivedThreadTitles: [],
       blockingThreadTitles: [],
@@ -219,7 +227,30 @@ describe("worktree cleanup selection", () => {
         }),
         "main",
       ),
-    ).toEqual(["uncommitted changes", "1 commit not on main", "archived thread points here"]);
+    ).toEqual(["uncommitted changes", "1 commit not on main", 'archived thread "Old work"']);
+    expect(
+      describeWorktreeNotes(
+        makeRow({
+          dirty: true,
+          changedFileCount: 3,
+          unmergedCommitCount: 2,
+          baseBranchName: "develop",
+          state: "archived",
+          archivedThreadTitles: ["Old work", "Other thread"],
+        }),
+        "main",
+      ),
+    ).toEqual([
+      "3 uncommitted files",
+      "2 commits not on develop",
+      'archived threads "Old work" +1',
+    ]);
+    expect(
+      describeWorktreeNotes(
+        makeRow({ prunable: true, dirty: true, dirtyUnknown: true, unmergedCommitCount: 0 }),
+        "main",
+      ),
+    ).toEqual(["broken checkout (.git missing)"]);
     expect(describeWorktreeNotes(makeRow({ unmergedCommitCount: 3 }), null)).toEqual([
       "3 commits not on the default branch",
     ]);
@@ -275,6 +306,198 @@ describe("worktree cleanup selection", () => {
       count: 0,
       hasRisky: false,
     });
+  });
+
+  it("sorts safe rows first, then other unused, then archived (oldest first), then in-use", () => {
+    const rows = classifyWorktreesForCleanup({
+      worktrees: [
+        {
+          path: "/repo",
+          refName: "main",
+          isRoot: true,
+          dirty: false,
+          dirtyUnknown: false,
+          unmergedCommitCount: null,
+          unrelatedHistory: false,
+          mergedByContent: false,
+          missing: false,
+          prunable: false,
+          lockReason: null,
+          managed: false,
+          changedFileCount: 0,
+          lastCommitAt: null,
+          baseBranchName: null,
+        },
+        {
+          path: "/repo/.worktrees/in-use",
+          refName: "feat/in-use",
+          isRoot: false,
+          dirty: false,
+          dirtyUnknown: false,
+          unmergedCommitCount: 0,
+          unrelatedHistory: false,
+          mergedByContent: false,
+          missing: false,
+          prunable: false,
+          lockReason: null,
+          managed: true,
+          changedFileCount: 0,
+          lastCommitAt: "2026-12-01T00:00:00.000Z",
+          baseBranchName: "main",
+        },
+        {
+          path: "/repo/.worktrees/archived",
+          refName: "feat/archived",
+          isRoot: false,
+          dirty: false,
+          dirtyUnknown: false,
+          unmergedCommitCount: 0,
+          unrelatedHistory: false,
+          mergedByContent: false,
+          missing: false,
+          prunable: false,
+          lockReason: null,
+          managed: true,
+          changedFileCount: 0,
+          lastCommitAt: "2026-12-02T00:00:00.000Z",
+          baseBranchName: "main",
+        },
+        {
+          path: "/repo/.worktrees/dirty",
+          refName: "feat/dirty",
+          isRoot: false,
+          dirty: true,
+          dirtyUnknown: false,
+          unmergedCommitCount: 1,
+          unrelatedHistory: false,
+          mergedByContent: false,
+          missing: false,
+          prunable: false,
+          lockReason: null,
+          managed: true,
+          changedFileCount: 2,
+          lastCommitAt: "2026-12-03T00:00:00.000Z",
+          baseBranchName: "main",
+        },
+        {
+          path: "/repo/.worktrees/safe-newer",
+          refName: "feat/safe-newer",
+          isRoot: false,
+          dirty: false,
+          dirtyUnknown: false,
+          unmergedCommitCount: 0,
+          unrelatedHistory: false,
+          mergedByContent: false,
+          missing: false,
+          prunable: false,
+          lockReason: null,
+          managed: true,
+          changedFileCount: 0,
+          lastCommitAt: "2026-12-05T00:00:00.000Z",
+          baseBranchName: "main",
+        },
+        {
+          path: "/repo/.worktrees/safe-older",
+          refName: "feat/safe-older",
+          isRoot: false,
+          dirty: false,
+          dirtyUnknown: false,
+          unmergedCommitCount: 0,
+          unrelatedHistory: false,
+          mergedByContent: false,
+          missing: false,
+          prunable: false,
+          lockReason: null,
+          managed: true,
+          changedFileCount: 0,
+          lastCommitAt: "2026-12-01T00:00:00.000Z",
+          baseBranchName: "main",
+        },
+      ],
+      liveThreads: [{ id: "t-live", title: "Live", worktreePath: "/repo/.worktrees/in-use" }],
+      archivedThreads: [{ id: "t-arch", title: "   ", worktreePath: "/repo/.worktrees/archived" }],
+      managedKnown: true,
+    });
+
+    expect(rows.map((row) => row.path)).toEqual([
+      "/repo/.worktrees/safe-older",
+      "/repo/.worktrees/safe-newer",
+      "/repo/.worktrees/dirty",
+      "/repo/.worktrees/archived",
+      "/repo/.worktrees/in-use",
+    ]);
+    // Whitespace-only archived titles normalize to Untitled thread.
+    expect(rows[3]?.archivedThreadTitles).toEqual(["Untitled thread"]);
+  });
+
+  it("allows deleting only shipped non-default local branches", () => {
+    expect(
+      isWorktreeBranchDeletable(makeRow({ refName: "feat/a", baseBranchName: "main" }), "main"),
+    ).toBe(true);
+    expect(
+      isWorktreeBranchDeletable(
+        makeRow({ refName: "feat/squash", unmergedCommitCount: 4, mergedByContent: true }),
+        "main",
+      ),
+    ).toBe(true);
+    expect(
+      isWorktreeBranchDeletable(makeRow({ refName: "main", baseBranchName: "main" }), "main"),
+    ).toBe(false);
+    expect(
+      isWorktreeBranchDeletable(makeRow({ refName: "main", baseBranchName: "release" }), "main"),
+    ).toBe(false);
+    expect(
+      isWorktreeBranchDeletable(
+        makeRow({ refName: "feat/unshipped", unmergedCommitCount: 2 }),
+        "main",
+      ),
+    ).toBe(false);
+    expect(isWorktreeBranchDeletable(makeRow({ refName: null }), "main")).toBe(false);
+    expect(isWorktreeBranchDeletable(makeRow({ missing: true }), "main")).toBe(false);
+  });
+
+  it("detects snapshot-blocked removal errors and disambiguates duplicate folder basenames", () => {
+    expect(
+      isWorktreeSnapshotBlockError(
+        new GitCommandError({
+          operation: "GitVcsDriver.removeWorktree.submodules",
+          command: "git status",
+          cwd: "/repo",
+          detail:
+            "A submodule in this worktree contains local changes that cannot be saved in a recovery snapshot.",
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      isWorktreeSnapshotBlockError(
+        new GitCommandError({
+          operation: "GitVcsDriver.removeWorktree.snapshot.indexTree",
+          command: "git write-tree",
+          cwd: "/repo",
+          detail:
+            "a.txt: unmerged (df967b96a579e45a18b8251732d16804b2e56a55)\nfatal: git-write-tree: error building trees",
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      isWorktreeSnapshotBlockError(
+        new GitCommandError({
+          operation: "GitVcsDriver.removeWorktree",
+          command: "git worktree remove",
+          cwd: "/repo",
+          detail: "error: failed to delete '/repo/.worktrees/x': Permission denied",
+        }),
+      ),
+    ).toBe(false);
+
+    const labels = buildWorktreeDisplayLabels([
+      "/Users/will/.threadlines/worktrees/repo/feature-a",
+      "/Users/will/external/feature-a",
+      "/Users/will/.threadlines/worktrees/repo/unique-name",
+    ]);
+    expect(labels.get("/Users/will/.threadlines/worktrees/repo/feature-a")).toBe("repo/feature-a");
+    expect(labels.get("/Users/will/external/feature-a")).toBe("external/feature-a");
+    expect(labels.get("/Users/will/.threadlines/worktrees/repo/unique-name")).toBe("unique-name");
   });
 });
 

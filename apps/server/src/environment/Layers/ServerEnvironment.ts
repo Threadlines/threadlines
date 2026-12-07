@@ -139,6 +139,7 @@ export const makeServerEnvironment = Effect.fn("makeServerEnvironment")(function
       worktreePickup: true,
       customWorktreesDirectory: true,
       worktreeRecoverySnapshots: true,
+      worktreeRemoveDeleteBranch: true,
       worktreeHandoff: true,
       hostScopedPullRequests: true,
       sourceControlHostAuth: true,

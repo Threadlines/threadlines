@@ -172,6 +172,19 @@ export const VcsWorktreeStatus = Schema.Struct({
   ),
   /** When the commit the checkout is on was made; null when it has none. */
   lastCommitAt: Schema.NullOr(Schema.String).pipe(Schema.withDecodingDefault(Effect.succeed(null))),
+  /**
+   * The branch name `unmergedCommitCount`, `mergedByContent`, and
+   * `unrelatedHistory` were compared against; null when detached or no base
+   * branch could be resolved.
+   */
+  baseBranchName: Schema.NullOr(TrimmedNonEmptyStringSchema).pipe(
+    Schema.withDecodingDefault(Effect.succeed(null)),
+  ),
+  /**
+   * Git marks the worktree registration as prunable (for example, its folder
+   * was deleted out of band or lost its `.git` link).
+   */
+  prunable: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
 });
 export type VcsWorktreeStatus = typeof VcsWorktreeStatus.Type;
 const GitResolvedPullRequest = Schema.Struct({
@@ -603,6 +616,13 @@ export const VcsRemoveWorktreeInput = Schema.Struct({
    * false so aborted creations do not leave recovery snapshots behind.
    */
   saveSnapshot: Schema.optional(Schema.Boolean),
+  /**
+   * Optional local branch name to also delete after removing the worktree.
+   * Only deleted when the server verifies the checkout is still on this exact
+   * branch, the branch is not the repository's default branch, its work is
+   * already shipped, and it is not checked out elsewhere.
+   */
+  deleteBranchName: Schema.optional(TrimmedNonEmptyStringSchema),
 });
 export type VcsRemoveWorktreeInput = typeof VcsRemoveWorktreeInput.Type;
 
