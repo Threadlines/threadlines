@@ -3134,7 +3134,7 @@ describe("ProviderCommandReactor", () => {
     expect(stageCalls).toBe(1);
     expect(captureCalls).toBe(0);
     expect(harness2.sendTurn.mock.calls[0]?.[0]).toMatchObject({
-      handoffSteps: { checkpointFailed: true },
+      handoffSteps: { checkpointFailed: true, checkpointFailKind: "timeout" },
     });
 
     // A late CheckpointReactor duplicate event for key2 also sees "failed" and skips retrying.
@@ -3207,7 +3207,7 @@ describe("ProviderCommandReactor", () => {
     expect(case3PublishCalls).toBe(1);
     expect(case3CaptureCalls).toBe(0);
     expect(harness3.sendTurn.mock.calls[0]?.[0]).toMatchObject({
-      handoffSteps: { checkpointFailed: true },
+      handoffSteps: { checkpointFailed: true, checkpointFailKind: "publish" },
     });
     const lateDuplicate3 = await Effect.runPromise(
       checkpointHandover.withPreTurnClaim(threadId, key3, (claim) =>

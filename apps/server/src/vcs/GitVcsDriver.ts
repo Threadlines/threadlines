@@ -2,11 +2,13 @@ import * as nodePath from "node:path";
 
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Result from "effect/Result";
 import { ChildProcessSpawner } from "effect/process";
 
 import {
@@ -1480,11 +1482,16 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
             nodePath.isAbsolute(gitDir) &&
             nodePath.isAbsolute(gitCommonDir)
           ) {
-            const place = nodePath.relative(gitCommonDir, gitDir).replaceAll("\\", "/");
+            const normalizedToplevel = nodePath.normalize(toplevel);
+            const normalizedGitDir = nodePath.normalize(gitDir);
+            const normalizedGitCommonDir = nodePath.normalize(gitCommonDir);
+            const place = nodePath
+              .relative(normalizedGitCommonDir, normalizedGitDir)
+              .replaceAll("\\", "/");
             return Effect.succeed({
-              toplevel,
-              gitDir,
-              gitCommonDir,
+              toplevel: normalizedToplevel,
+              gitDir: normalizedGitDir,
+              gitCommonDir: normalizedGitCommonDir,
               showPrefix: lines[3] ?? "",
               checkoutId: place.length === 0 ? "." : place,
             });
@@ -1558,14 +1565,19 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
           HEX_OID_PATTERN.test(headCommit) &&
           HEX_OID_PATTERN.test(headTree)
         ) {
-          fastRefs.rememberCommitTree(gitCommonDir, headCommit, headTree);
-          const place = nodePath.relative(gitCommonDir, gitDir).replaceAll("\\", "/");
+          const normalizedToplevel = nodePath.normalize(toplevel);
+          const normalizedGitDir = nodePath.normalize(gitDir);
+          const normalizedGitCommonDir = nodePath.normalize(gitCommonDir);
+          fastRefs.rememberCommitTree(normalizedGitCommonDir, headCommit, headTree);
+          const place = nodePath
+            .relative(normalizedGitCommonDir, normalizedGitDir)
+            .replaceAll("\\", "/");
           return {
             head: { headCommit, headTree } as const,
             dirs: {
-              toplevel,
-              gitDir,
-              gitCommonDir,
+              toplevel: normalizedToplevel,
+              gitDir: normalizedGitDir,
+              gitCommonDir: normalizedGitCommonDir,
               showPrefix: showPrefix ?? "",
               checkoutId: place.length === 0 ? "." : place,
             } satisfies ResolvedCheckoutDirs,
@@ -1592,6 +1604,8 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
         GIT_AUTHOR_EMAIL: "threadlines@users.noreply.github.com",
         GIT_COMMITTER_NAME: "Threadlines",
         GIT_COMMITTER_EMAIL: "threadlines@users.noreply.github.com",
+        LC_ALL: "C",
+        LANGUAGE: "C",
       };
       // Read HEAD commit + tree OID and checkout dirs in one `rev-parse` call
       // so scratchIndex skips its own `rev-parse` and caches `ls-tree` by tree OID.
@@ -1636,7 +1650,16 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
           } satisfies VcsDriver.VcsStagedCheckpoint;
         });
 
-      return yield* scratchIndexes.withScratchIndex({
+      type StageOutcome =
+        | { readonly kind: "committed"; readonly staged: VcsDriver.VcsStagedCheckpoint }
+        | { readonly kind: "tree"; readonly treeOid: string };
+
+      const outcome = yield* scratchIndexes.withScratchIndex<
+        StageOutcome,
+        VcsError,
+        never,
+        VcsError
+      >({
         cwd: input.cwd,
         purpose: "checkpoint",
         tree: headCommit,
@@ -1645,7 +1668,13 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
         git: (args, env, options) => execute({ operation, cwd: input.cwd, args, env, ...options }),
         stageCheckout: true,
         ...(precomputedDirs !== undefined ? { precomputedDirs } : {}),
-        onCleanTree: commitTree,
+        onCleanTree: (treeOid, env) =>
+          commitTree(treeOid, env).pipe(
+            Effect.map((staged): StageOutcome => ({ kind: "committed", staged })),
+          ),
+        // Keep `commit-tree` outside `use` so warm-index cold-rebuild retries
+        // only run when `write-tree` fails on the scratch index, not when
+        // writing a commit object fails.
         use: (env) =>
           Effect.gen(function* () {
             const writeTreeResult = yield* execute({
@@ -1664,11 +1693,42 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
                 detail: "git write-tree returned an empty tree oid.",
               });
             }
-            return yield* commitTree(treeOid, env);
+            return { kind: "tree" as const, treeOid };
           }),
       });
+      return outcome.kind === "committed"
+        ? outcome.staged
+        : yield* commitTree(outcome.treeOid, commitEnv);
     },
   );
+
+  const REF_LOCK_RETRY_DELAYS = [
+    Duration.millis(100),
+    Duration.millis(200),
+    Duration.millis(400),
+    Duration.millis(600),
+    Duration.millis(800),
+  ] as const;
+
+  const isTransientRefLockError = (error: VcsError): boolean => {
+    if (error._tag !== "VcsProcessExitError") {
+      return false;
+    }
+    const detail = error.detail.toLowerCase();
+    const mentionsLock =
+      detail.includes("cannot lock ref") ||
+      detail.includes("packed-refs.lock") ||
+      detail.includes(".lock");
+    const isContention =
+      detail.includes("file exists") ||
+      detail.includes("permission denied") ||
+      detail.includes("resource temporarily unavailable");
+    return mentionsLock && isContention;
+  };
+
+  const isRefAlreadyExistsError = (error: VcsError): boolean =>
+    error._tag === "VcsProcessExitError" &&
+    error.detail.toLowerCase().includes("reference already exists");
 
   const publishCheckpointCommitRefs = Effect.fn("GitVcsDriver.checkpoints.publishCheckpointRefs")(
     function* (input: {
@@ -1676,16 +1736,74 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
       readonly commitOid: string;
       readonly checkpointRef: CheckpointRef;
       readonly alsoCheckpointRefs?: ReadonlyArray<CheckpointRef>;
+      readonly createOnlyRefs?: ReadonlyArray<CheckpointRef>;
     }) {
       const operation = "GitVcsDriver.checkpoints.publishCheckpointRefs";
-      yield* execute({
-        operation,
-        cwd: input.cwd,
-        args: ["update-ref", "--stdin"],
-        stdin: `${[input.checkpointRef, ...(input.alsoCheckpointRefs ?? [])]
-          .map((ref) => `update ${ref} ${input.commitOid}`)
-          .join("\n")}\n`,
-      });
+      const createOnly = new Set<string>(input.createOnlyRefs ?? []);
+      const allRefs = Array.from(
+        new Set<CheckpointRef>([input.checkpointRef, ...(input.alsoCheckpointRefs ?? [])]),
+      );
+      const runUpdateRef = (
+        refs: ReadonlyArray<CheckpointRef>,
+        useCreateOnly: boolean,
+      ): Effect.Effect<void, VcsError> =>
+        Effect.gen(function* () {
+          if (refs.length === 0) {
+            return;
+          }
+          const stdin = `${refs
+            .map(
+              (ref) =>
+                `${useCreateOnly && createOnly.has(ref) ? "create" : "update"} ${ref} ${input.commitOid}`,
+            )
+            .join("\n")}\n`;
+          const runOnce = execute({
+            operation,
+            cwd: input.cwd,
+            args: ["update-ref", "--stdin"],
+            stdin,
+            env: { LC_ALL: "C", LANGUAGE: "C" },
+          });
+          let attempt = yield* Effect.result(runOnce);
+          for (const delay of REF_LOCK_RETRY_DELAYS) {
+            if (Result.isSuccess(attempt) || !isTransientRefLockError(attempt.failure)) {
+              break;
+            }
+            yield* Effect.sleep(delay);
+            attempt = yield* Effect.result(runOnce);
+          }
+          if (Result.isFailure(attempt)) {
+            return yield* Effect.fail(attempt.failure);
+          }
+        });
+
+      const createOnlyList = allRefs.filter((ref) => createOnly.has(ref));
+      const updateRefs = allRefs.filter((ref) => !createOnly.has(ref));
+      if (createOnlyList.length === 0) {
+        yield* runUpdateRef(allRefs, false);
+        return;
+      }
+      yield* runUpdateRef(allRefs, true).pipe(
+        Effect.catch((error) => {
+          if (!isRefAlreadyExistsError(error)) {
+            return Effect.fail(error);
+          }
+          // Preserve already-existing create-only refs while still creating any
+          // missing create-only refs and updating mutable pre-turn refs.
+          return Effect.gen(function* () {
+            if (createOnlyList.length > 1) {
+              for (const ref of createOnlyList) {
+                yield* runUpdateRef([ref], true).pipe(
+                  Effect.catch((singleError) =>
+                    isRefAlreadyExistsError(singleError) ? Effect.void : Effect.fail(singleError),
+                  ),
+                );
+              }
+            }
+            yield* runUpdateRef(updateRefs, false);
+          });
+        }),
+      );
     },
   );
 
@@ -1702,6 +1820,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
         ...(input.alsoCheckpointRefs !== undefined
           ? { alsoCheckpointRefs: input.alsoCheckpointRefs }
           : {}),
+        ...(input.createOnlyRefs !== undefined ? { createOnlyRefs: input.createOnlyRefs } : {}),
       });
     }),
 

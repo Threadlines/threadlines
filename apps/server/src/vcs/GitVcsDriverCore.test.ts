@@ -3437,6 +3437,8 @@ it.effect(
       const fileSystem = yield* FileSystem.FileSystem;
       const repoDir = yield* makeTmpDir("git-vcs-snapshot-repo-");
       const { initialBranch } = yield* initRepoWithCommit(repoDir);
+      // Keep LF verbatim on restore regardless of host core.autocrlf defaults (e.g. Git for Windows).
+      yield* git(repoDir, ["config", "core.autocrlf", "false"]);
       yield* writeTextFile(repoDir, ".gitignore", ".env\n");
       yield* writeTextFile(repoDir, ".worktreeinclude", ".env\n");
       yield* writeTextFile(repoDir, "tracked.txt", "version-A\n");

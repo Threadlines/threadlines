@@ -6,6 +6,8 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as PlatformError from "effect/PlatformError";
 import { describe, expect } from "vite-plus/test";
 
 import { CHECKPOINT_REFS_PREFIX, LEGACY_CHECKPOINT_REFS_PREFIX } from "./checkpointRefs.ts";
@@ -239,6 +241,65 @@ describe("makeGitFastRefs", () => {
             false,
           );
         }
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "normalizes Windows path separators and drive casing for caches and rejects non-NotFound commondir errors",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "git-fast-refs-win-" });
+        const repo = path.join(root, "repo");
+        const worktree = path.join(root, "wt");
+        yield* fileSystem.makeDirectory(repo, { recursive: true });
+
+        const run = (cwd: string, args: ReadonlyArray<string>) =>
+          execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+
+        run(repo, ["init", "-q"]);
+        run(repo, ["config", "user.email", "test@test.com"]);
+        run(repo, ["config", "user.name", "Test"]);
+        yield* fileSystem.writeFileString(path.join(repo, "file.txt"), "v1\n");
+        run(repo, ["add", "."]);
+        run(repo, ["commit", "-qm", "initial"]);
+        const headCommit = run(repo, ["rev-parse", "HEAD^{commit}"]);
+        const headTree = run(repo, ["rev-parse", "HEAD^{tree}"]);
+        run(repo, ["worktree", "add", "-q", "-b", "wt-branch", worktree, "HEAD"]);
+
+        const fastRefs = yield* makeGitFastRefs;
+
+        // Forward slashes (from `git rev-parse --path-format=absolute` on Windows)
+        // must match backslashes and differing drive-letter case from `fs.realPath`.
+        fastRefs.rememberCommitTree("C:/Users/Will/repo/.git", headCommit, headTree);
+        expect(fastRefs.getKnownCommitTree("c:\\Users\\Will\\repo\\.git\\", headCommit)).toBe(
+          headTree,
+        );
+
+        // Ensure the linked worktree admin dir has its own `refs/` directory (as per-worktree
+        // refs like `refs/bisect` create), then inject a non-NotFound read error on `commondir`.
+        const wtDirs = yield* fastRefs.resolveGitDirsFast(worktree);
+        expect(wtDirs).not.toBeNull();
+        yield* fileSystem.makeDirectory(path.join(wtDirs!.gitDir, "refs"), { recursive: true });
+
+        const flakyFsLayer = Layer.succeed(FileSystem.FileSystem, {
+          ...fileSystem,
+          readFileString: (targetPath, encoding) =>
+            targetPath === path.join(wtDirs!.gitDir, "commondir")
+              ? Effect.fail(
+                  PlatformError.systemError({
+                    _tag: "PermissionDenied",
+                    module: "FileSystem",
+                    method: "readFileString",
+                    pathOrDescriptor: targetPath,
+                    description: "Simulated Windows sharing violation reading commondir.",
+                  }),
+                )
+              : fileSystem.readFileString(targetPath, encoding),
+        });
+
+        const fastRefsWithFlakyFs = yield* makeGitFastRefs.pipe(Effect.provide(flakyFsLayer));
+        expect(yield* fastRefsWithFlakyFs.resolveGitDirsFast(worktree)).toBeNull();
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

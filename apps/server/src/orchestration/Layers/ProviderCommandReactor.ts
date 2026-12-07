@@ -32,6 +32,7 @@ import {
   type ProviderSession,
   type ProviderSessionForkFrom,
   type ProviderInstanceId,
+  type ProviderTurnHandoffCheckpointFailKind,
   type OrchestrationWarmUpTurnInput,
   type OutsideAgentConnectionId,
   type OutsideAgentRef,
@@ -187,7 +188,11 @@ import { VcsStatusBroadcaster } from "../../vcs/VcsStatusBroadcaster.ts";
 import { checkoutPresence } from "../../vcs/CheckoutPresence.ts";
 import { GitWorkflowService } from "../../git/GitWorkflowService.ts";
 import { StandbyWorktreePool } from "../../vcs/StandbyWorktreePool.ts";
-import { checkpointHandover, HandoverCaptureWait } from "../checkpointHandover.ts";
+import {
+  checkpointHandover,
+  classifyCheckpointFailureCause,
+  HandoverCaptureWait,
+} from "../checkpointHandover.ts";
 import { inviteAnswerRefusal } from "../agentInvites.ts";
 import { handOffReplyText } from "../agentRequestDecisions.ts";
 import { childReportMessageId, isCancelledReport } from "../childThreadDecisions.ts";
@@ -3779,10 +3784,16 @@ const make = Effect.gen(function* () {
                 commitOid: staged.commitOid,
                 checkpointRef,
                 alsoCheckpointRefs,
+                ...(!baselineExists ? { createOnlyRefs: [baselineCheckpointRef] } : {}),
               });
               recordedHeadCommit = staged.headCommit;
             } else {
-              yield* checkpointStore.captureCheckpoint({ cwd, checkpointRef, alsoCheckpointRefs });
+              yield* checkpointStore.captureCheckpoint({
+                cwd,
+                checkpointRef,
+                alsoCheckpointRefs,
+                ...(!baselineExists ? { createOnlyRefs: [baselineCheckpointRef] } : {}),
+              });
               if (checkpointStore.resolveHeadCommit !== undefined && liveHeadCommit !== undefined) {
                 const headAfter = yield* checkpointStore.resolveHeadCommit(cwd);
                 if (headAfter === liveHeadCommit) {
@@ -4633,7 +4644,7 @@ const make = Effect.gen(function* () {
 
             const stageCheckpointEffect: Effect.Effect<
               | { readonly ok: true; readonly value: StagedPreTurnCheckpoint }
-              | { readonly ok: false }
+              | { readonly ok: false; readonly failKind: ProviderTurnHandoffCheckpointFailKind }
             > = canStagePreTurn
               ? stagePreTurnCheckpointForTurnStart({
                   thread: freshThread,
@@ -4646,16 +4657,18 @@ const make = Effect.gen(function* () {
                     if (Cause.hasInterruptsOnly(cause)) {
                       return Effect.interrupt;
                     }
+                    const failKind = classifyCheckpointFailureCause(cause, "stage");
                     if (preTurnClaim.claimed) {
-                      preTurnClaim.markFailed();
+                      preTurnClaim.markFailed(failKind);
                     }
                     return Effect.logWarning(
                       "provider command reactor failed to stage pre-turn checkpoint",
                       {
                         threadId: event.payload.threadId,
+                        failKind,
                         cause: Cause.pretty(cause),
                       },
-                    ).pipe(Effect.as({ ok: false as const }));
+                    ).pipe(Effect.as({ ok: false as const, failKind }));
                   }),
                 )
               : Effect.succeed({ ok: true as const, value: { kind: "skip" as const } });
@@ -4683,7 +4696,31 @@ const make = Effect.gen(function* () {
             }
 
             const checkpointStartedAtMs = yield* Clock.currentTimeMillis;
+            const runFallbackCapture = () =>
+              capturePreTurnCheckpointForTurnStart({
+                threadId: event.payload.threadId,
+                commandId: event.commandId,
+                messageId: event.payload.messageId,
+                createdAt: event.payload.createdAt,
+              }).pipe(
+                Effect.as<ProviderTurnHandoffCheckpointFailKind | undefined>(undefined),
+                Effect.catchCause((cause) => {
+                  if (Cause.hasInterruptsOnly(cause)) {
+                    return Effect.interrupt;
+                  }
+                  const failKind = classifyCheckpointFailureCause(cause, "capture");
+                  return Effect.logWarning(
+                    "provider command reactor failed to capture pre-turn checkpoint",
+                    {
+                      threadId: event.payload.threadId,
+                      failKind,
+                      cause: Cause.pretty(cause),
+                    },
+                  ).pipe(Effect.as(failKind));
+                }),
+              );
             let checkpointFailed = false;
+            let checkpointFailKind: ProviderTurnHandoffCheckpointFailKind | undefined;
             if (!preTurnClaim.claimed) {
               // CheckpointReactor already claimed this request; wait outside the
               // pre-turn lock for it to settle. If that attempt already failed
@@ -4692,37 +4729,21 @@ const make = Effect.gen(function* () {
               // branch switches still recapture.
               const claimOutcome = yield* preTurnClaim.waitForInFlight;
               if (claimOutcome === "failed") {
+                checkpointFailKind = preTurnClaim.getFailureKind() ?? "other";
                 yield* Effect.logWarning(
                   "provider command reactor skipped pre-turn checkpoint retry after prior attempt failed",
                   {
                     threadId: event.payload.threadId,
                     requestKey: preTurnRequestKey,
+                    failKind: checkpointFailKind,
                   },
                 );
                 checkpointFailed = true;
               } else {
-                checkpointFailed = yield* capturePreTurnCheckpointForTurnStart({
-                  threadId: event.payload.threadId,
-                  commandId: event.commandId,
-                  messageId: event.payload.messageId,
-                  createdAt: event.payload.createdAt,
-                }).pipe(
-                  Effect.as(false),
-                  Effect.catchCause((cause) => {
-                    if (Cause.hasInterruptsOnly(cause)) {
-                      return Effect.interrupt;
-                    }
-                    return Effect.logWarning(
-                      "provider command reactor failed to capture pre-turn checkpoint",
-                      {
-                        threadId: event.payload.threadId,
-                        cause: Cause.pretty(cause),
-                      },
-                    ).pipe(Effect.as(true));
-                  }),
-                );
+                checkpointFailKind = yield* runFallbackCapture();
+                checkpointFailed = checkpointFailKind !== undefined;
                 if (checkpointFailed) {
-                  preTurnClaim.markFailed();
+                  preTurnClaim.markFailed(checkpointFailKind);
                 }
               }
             } else if (
@@ -4826,6 +4847,7 @@ const make = Effect.gen(function* () {
                       commitOid: staged.commitOid,
                       checkpointRef,
                       alsoCheckpointRefs,
+                      ...(!baselineExists ? { createOnlyRefs: [baselineCheckpointRef] } : {}),
                     });
                     if (shouldCapturePreTurn) {
                       preTurn.setLatest({
@@ -4842,48 +4864,43 @@ const make = Effect.gen(function* () {
                   }),
                 )
                 .pipe(
-                  Effect.map((result) => ({ failed: false as const, fallback: result.fallback })),
+                  Effect.map((result) => ({
+                    failed: false as const,
+                    fallback: result.fallback,
+                    failKind: undefined as ProviderTurnHandoffCheckpointFailKind | undefined,
+                  })),
                   Effect.catchCause((cause) => {
                     if (Cause.hasInterruptsOnly(cause)) {
                       return Effect.interrupt;
                     }
+                    const failKind = classifyCheckpointFailureCause(cause, "publish");
                     return Effect.logWarning(
                       "provider command reactor failed to publish pre-turn checkpoint",
                       {
                         threadId: event.payload.threadId,
+                        failKind,
                         cause: Cause.pretty(cause),
                       },
-                    ).pipe(Effect.as({ failed: true as const, fallback: false as const }));
+                    ).pipe(
+                      Effect.as({
+                        failed: true as const,
+                        fallback: false as const,
+                        failKind,
+                      }),
+                    );
                   }),
                 );
               if (publishOutcome.fallback) {
-                checkpointFailed = yield* capturePreTurnCheckpointForTurnStart({
-                  threadId: event.payload.threadId,
-                  commandId: event.commandId,
-                  messageId: event.payload.messageId,
-                  createdAt: event.payload.createdAt,
-                }).pipe(
-                  Effect.as(false),
-                  Effect.catchCause((cause) => {
-                    if (Cause.hasInterruptsOnly(cause)) {
-                      return Effect.interrupt;
-                    }
-                    return Effect.logWarning(
-                      "provider command reactor failed to capture pre-turn checkpoint",
-                      {
-                        threadId: event.payload.threadId,
-                        cause: Cause.pretty(cause),
-                      },
-                    ).pipe(Effect.as(true));
-                  }),
-                );
+                checkpointFailKind = yield* runFallbackCapture();
+                checkpointFailed = checkpointFailKind !== undefined;
                 if (checkpointFailed) {
-                  preTurnClaim.markFailed();
+                  preTurnClaim.markFailed(checkpointFailKind);
                 }
               } else if (publishOutcome.failed) {
                 // Staging already ran; do not run a second full capture when ref
                 // publishing fails.
-                preTurnClaim.markFailed();
+                checkpointFailKind = publishOutcome.failKind;
+                preTurnClaim.markFailed(checkpointFailKind);
                 checkpointFailed = true;
               } else {
                 checkpointFailed = false;
@@ -4891,33 +4908,16 @@ const make = Effect.gen(function* () {
             } else if (!stagedCheckpoint.ok) {
               // Staging already failed (for example, a git timeout); do not
               // re-run the full capture on the same turn start.
-              preTurnClaim.markFailed();
+              checkpointFailKind = stagedCheckpoint.failKind;
+              preTurnClaim.markFailed(checkpointFailKind);
               checkpointFailed = true;
             } else if (canStagePreTurn && stagedCheckpoint.value.kind === "skip") {
               checkpointFailed = false;
             } else {
-              checkpointFailed = yield* capturePreTurnCheckpointForTurnStart({
-                threadId: event.payload.threadId,
-                commandId: event.commandId,
-                messageId: event.payload.messageId,
-                createdAt: event.payload.createdAt,
-              }).pipe(
-                Effect.as(false),
-                Effect.catchCause((cause) => {
-                  if (Cause.hasInterruptsOnly(cause)) {
-                    return Effect.interrupt;
-                  }
-                  return Effect.logWarning(
-                    "provider command reactor failed to capture pre-turn checkpoint",
-                    {
-                      threadId: event.payload.threadId,
-                      cause: Cause.pretty(cause),
-                    },
-                  ).pipe(Effect.as(true));
-                }),
-              );
+              checkpointFailKind = yield* runFallbackCapture();
+              checkpointFailed = checkpointFailKind !== undefined;
               if (checkpointFailed) {
-                preTurnClaim.markFailed();
+                preTurnClaim.markFailed(checkpointFailKind);
               }
             }
             if (checkpointFailed) {
@@ -4931,6 +4931,7 @@ const make = Effect.gen(function* () {
               checkpointStartedAtMs,
               checkpointEndedAtMs,
               checkpointFailed,
+              checkpointFailKind,
             };
           }),
       );
@@ -4939,7 +4940,8 @@ const make = Effect.gen(function* () {
         return;
       }
 
-      const { checkpointStartedAtMs, checkpointEndedAtMs, checkpointFailed } = preparedTurn;
+      const { checkpointStartedAtMs, checkpointEndedAtMs, checkpointFailed, checkpointFailKind } =
+        preparedTurn;
       const {
         carriesMore,
         request: turnRequest,
@@ -5015,6 +5017,7 @@ const make = Effect.gen(function* () {
             prepareMs: checkpointStartedAtMs - prepareStartedAtMs,
             checkpointMs: checkpointEndedAtMs - checkpointStartedAtMs,
             checkpointFailed,
+            ...(checkpointFailKind !== undefined ? { checkpointFailKind } : {}),
           },
         })
         .pipe(

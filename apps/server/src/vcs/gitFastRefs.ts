@@ -119,6 +119,15 @@ const parsePackedRefsText = (content: string): ParsedPackedRefs => {
   return { entries, hasLegacyT3Refs, hasReplaceRefs };
 };
 
+const normalizeCacheDirKey = (dir: string): string => {
+  const slashes = dir.replaceAll("\\", "/");
+  const trimmed =
+    slashes.length > 1 && !/^[A-Za-z]:\/$/u.test(slashes) ? slashes.replace(/\/+$/u, "") : slashes;
+  return /^[A-Za-z]:\//u.test(trimmed)
+    ? `${trimmed[0]!.toLowerCase()}${trimmed.slice(1)}`
+    : trimmed;
+};
+
 export const makeGitFastRefs = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -127,7 +136,8 @@ export const makeGitFastRefs = Effect.gen(function* () {
   const commitTreeCache = new Map<string, string>();
   const packedRefsCache = new Map<string, CachedPackedRefs>();
 
-  const commitKey = (gitCommonDir: string, oid: string) => `${gitCommonDir}\0${oid}`;
+  const commitKey = (gitCommonDir: string, oid: string) =>
+    `${normalizeCacheDirKey(gitCommonDir)}\0${oid}`;
 
   const rememberKnownCommit = (gitCommonDir: string, oid: string): void => {
     if (!HEX_OID_PATTERN.test(oid)) return;
@@ -217,12 +227,25 @@ export const makeGitFastRefs = Effect.gen(function* () {
       }
 
       let gitCommonDir: string;
-      const commonDirText = yield* fileSystem
-        .readFileString(path.join(gitDir, "commondir"))
-        .pipe(Effect.orElseSucceed(() => null));
-      if (commonDirText !== null && commonDirText.trim().length > 0) {
+      const commonDirResult = yield* fileSystem.readFileString(path.join(gitDir, "commondir")).pipe(
+        Effect.map((text) => ({ kind: "present" as const, text: text.trim() })),
+        Effect.catch((error) =>
+          Effect.succeed(
+            error.reason._tag === "NotFound"
+              ? ({ kind: "missing" } as const)
+              : ({ kind: "error" } as const),
+          ),
+        ),
+      );
+      if (commonDirResult.kind === "error") {
+        return null;
+      }
+      if (commonDirResult.kind === "present") {
+        if (commonDirResult.text.length === 0) {
+          return null;
+        }
         const resolvedCommon = yield* fileSystem
-          .realPath(path.resolve(gitDir, commonDirText.trim()))
+          .realPath(path.resolve(gitDir, commonDirResult.text))
           .pipe(Effect.orElseSucceed(() => null));
         if (resolvedCommon === null) {
           return null;
@@ -269,6 +292,7 @@ export const makeGitFastRefs = Effect.gen(function* () {
 
   const readPackedRefs = (gitCommonDir: string): Effect.Effect<ParsedPackedRefs | null> =>
     Effect.gen(function* () {
+      const cacheKey = normalizeCacheDirKey(gitCommonDir);
       const packedPath = path.join(gitCommonDir, "packed-refs");
       const info = yield* fileSystem.stat(packedPath).pipe(
         Effect.map((stat) => ({ kind: "present" as const, stat })),
@@ -281,7 +305,7 @@ export const makeGitFastRefs = Effect.gen(function* () {
         ),
       );
       if (info.kind === "missing") {
-        packedRefsCache.delete(gitCommonDir);
+        packedRefsCache.delete(cacheKey);
         return { entries: new Map(), hasLegacyT3Refs: false, hasReplaceRefs: false };
       }
       if (info.kind === "error") {
@@ -292,7 +316,7 @@ export const makeGitFastRefs = Effect.gen(function* () {
       );
       const size = BigInt(info.stat.size);
       const ino = Option.getOrUndefined(info.stat.ino);
-      const cached = packedRefsCache.get(gitCommonDir);
+      const cached = packedRefsCache.get(cacheKey);
       if (
         cached !== undefined &&
         cached.mtimeMs === mtimeMs &&
@@ -309,11 +333,11 @@ export const makeGitFastRefs = Effect.gen(function* () {
         return null;
       }
       const parsed = parsePackedRefsText(text);
-      if (packedRefsCache.size >= MAX_PACKED_REFS_CACHE && !packedRefsCache.has(gitCommonDir)) {
+      if (packedRefsCache.size >= MAX_PACKED_REFS_CACHE && !packedRefsCache.has(cacheKey)) {
         const oldest = packedRefsCache.keys().next().value;
         if (oldest !== undefined) packedRefsCache.delete(oldest);
       }
-      packedRefsCache.set(gitCommonDir, { mtimeMs, size, ino, parsed });
+      packedRefsCache.set(cacheKey, { mtimeMs, size, ino, parsed });
       return parsed;
     });
 

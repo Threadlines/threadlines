@@ -1,6 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import { execFileSync, spawnSync } from "node:child_process";
-import os from "node:os";
+import { rmSync } from "node:fs";
 import path from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -10,9 +10,16 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as PlatformError from "effect/PlatformError";
 import { describe, expect } from "vite-plus/test";
+import { VcsProcessTimeoutError } from "@threadlines/contracts";
 
-import { makeScratchIndexes, type ScratchIndexGit } from "./scratchIndex.ts";
+import {
+  makeScratchIndexes,
+  SCRATCH_INDEX_CACHE_PREFIX,
+  type ScratchIndexGit,
+} from "./scratchIndex.ts";
 
 /** A failure the code under test only passes along. */
 class TestFailure extends Data.TaggedError("TestFailure")<{ readonly message: string }> {}
@@ -472,7 +479,8 @@ describe("makeScratchIndexes", () => {
         });
         const isolatedGitEnv: NodeJS.ProcessEnv = {
           GIT_CONFIG_NOSYSTEM: "1",
-          GIT_CONFIG_GLOBAL: os.devNull,
+          GIT_CONFIG_GLOBAL: path.join(repo, ".empty-global-gitconfig"),
+          GIT_ATTR_NOSYSTEM: "1",
         };
         const run = (args: ReadonlyArray<string>, env: NodeJS.ProcessEnv = {}) =>
           execFileSync("git", args, {
@@ -694,7 +702,6 @@ describe("makeScratchIndexes", () => {
     "skips ls-files on repeated clean turns via private inode parity cache and detects a replaced dirty cache index",
     () =>
       Effect.gen(function* () {
-        if (process.platform === "win32") return;
         const fileSystem = yield* FileSystem.FileSystem;
         const repo = yield* fileSystem.makeTempDirectoryScoped({
           prefix: "threadlines-scratch-inode-parity-",
@@ -731,11 +738,7 @@ describe("makeScratchIndexes", () => {
             run(["add", "-A"], env);
             return run(["write-tree"], env).trim();
           } finally {
-            try {
-              execFileSync("rm", ["-f", tempIdx]);
-            } catch {
-              // ignore cleanup
-            }
+            rmSync(tempIdx, { force: true });
           }
         };
 
@@ -1048,6 +1051,230 @@ describe("makeScratchIndexes", () => {
         const hitsBeforeClean = cleanHits;
         expect(yield* capture()).toBe(coldTree());
         expect(cleanHits).toBe(hitsBeforeClean + 1);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "propagates git timeouts without cascading fallbacks, recovers cold past a warm stage lock, handles check-ignore truncation, and preserves older caches on rename failure",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const repo = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "threadlines-scratch-win-hardening-",
+        });
+        const isolatedGitEnv: NodeJS.ProcessEnv = {
+          GIT_CONFIG_NOSYSTEM: "1",
+          GIT_CONFIG_GLOBAL: path.join(repo, ".git", "empty-global-gitconfig"),
+          GIT_ATTR_NOSYSTEM: "1",
+          XDG_CONFIG_HOME: path.join(repo, ".git", "empty-xdg-config"),
+        };
+        const run = (args: ReadonlyArray<string>, extraEnv?: NodeJS.ProcessEnv) =>
+          execFileSync("git", args, {
+            cwd: repo,
+            encoding: "utf8",
+            env: { ...process.env, ...isolatedGitEnv, ...extraEnv },
+          });
+        run(["init", "-q"]);
+        run(["config", "user.name", "Test"]);
+        run(["config", "user.email", "test@example.test"]);
+        run(["config", "core.attributesfile", path.join(repo, ".git", "empty-gitattributes")]);
+        yield* fileSystem.writeFileString(path.join(repo, "a.txt"), "one\n");
+        run(["add", "-A"]);
+        run(["commit", "-qm", "init"]);
+
+        const coldTree = () => {
+          const env = { GIT_INDEX_FILE: path.join(repo, ".git", "cold-hardening-index") };
+          run(["read-tree", "HEAD"], env);
+          run(["add", "-A", "--", "."], env);
+          return run(["write-tree"], env).trim();
+        };
+
+        const commands: Array<ReadonlyArray<string>> = [];
+        let failStatusWithTimeout = false;
+        let failFirstWarmAddWithLock = false;
+        let failAddWithWorkspaceLocked = false;
+        let truncateStageCheckIgnoreOnce = false;
+
+        const git: ScratchIndexGit<TestFailure | VcsProcessTimeoutError> = (args, env, options) =>
+          Effect.gen(function* () {
+            commands.push(args);
+            if (failStatusWithTimeout && args.includes("status")) {
+              return yield* new VcsProcessTimeoutError({
+                operation: "test",
+                command: "git status",
+                cwd: repo,
+                timeoutMs: 30_000,
+              });
+            }
+            if (failFirstWarmAddWithLock && args[0] === "add") {
+              failFirstWarmAddWithLock = false;
+              const indexFile = env.GIT_INDEX_FILE;
+              if (indexFile) {
+                yield* fileSystem
+                  .writeFileString(`${indexFile}.lock`, "stale-lock")
+                  .pipe(Effect.orDie);
+              }
+              return yield* new TestFailure({
+                message: "fatal: unable to write new index file: Permission denied",
+              });
+            }
+            if (failAddWithWorkspaceLocked && args[0] === "add") {
+              return yield* new TestFailure({
+                message:
+                  "error: open(\"a.txt\"): Permission denied\nerror: unable to index file 'a.txt'\nfatal: adding files failed",
+              });
+            }
+            if (
+              truncateStageCheckIgnoreOnce &&
+              args[0] === "check-ignore" &&
+              env.GIT_INDEX_FILE !== undefined
+            ) {
+              truncateStageCheckIgnoreOnce = false;
+              return { stdout: "extra.txt\0", stdoutTruncated: true, exitCode: 0 };
+            }
+            const result = spawnSync("git", args, {
+              cwd: repo,
+              env: { ...process.env, ...isolatedGitEnv, ...env },
+              encoding: "utf8",
+              ...(options?.stdin !== undefined ? { input: options.stdin } : {}),
+            });
+            if (result.status !== 0 && options?.allowNonZeroExit !== true) {
+              return yield* new TestFailure({
+                message: `git ${args.join(" ")} exited ${result.status}: ${result.stderr}`,
+              });
+            }
+            return {
+              stdout: result.stdout,
+              ...(result.status !== null ? { exitCode: result.status } : {}),
+            };
+          });
+
+        const { withScratchIndex } = yield* makeScratchIndexes;
+        const capture = () =>
+          withScratchIndex({
+            cwd: repo,
+            purpose: "checkpoint",
+            tree: "HEAD",
+            treeIsHead: true,
+            git,
+            stageCheckout: true,
+            onCleanTree: (treeOid) => Effect.succeed(treeOid),
+            use: (env) => git(["write-tree"], env).pipe(Effect.map((r) => r.stdout.trim())),
+          });
+
+        // 1. Seed a clean cache on turn 1.
+        expect(yield* capture()).toBe(coldTree());
+
+        // 2. A git timeout in wave1 `status` must propagate immediately without
+        // falling through to `listUntracked` (`ls-files --others`) or cold `add -A`.
+        failStatusWithTimeout = true;
+        commands.length = 0;
+        const timeoutResult = yield* capture().pipe(Effect.result);
+        failStatusWithTimeout = false;
+        expect(timeoutResult._tag).toBe("Failure");
+        if (timeoutResult._tag === "Failure") {
+          expect(timeoutResult.failure._tag).toBe("VcsProcessTimeoutError");
+        }
+        expect(commands.some((args) => args.includes("--others"))).toBe(false);
+        expect(commands.some((args) => args[0] === "add")).toBe(false);
+
+        // 3. When warm `add -A` fails due to an index error and leaves `<index>.lock`
+        // behind, recovery must use a fresh scratch index path, succeed, and remove `.lock`.
+        yield* fileSystem.writeFileString(path.join(repo, "a.txt"), "dirty-1\n");
+        yield* fileSystem.writeFileString(path.join(repo, "extra.txt"), "untracked-1\n");
+        failFirstWarmAddWithLock = true;
+        expect(yield* capture()).toBe(coldTree());
+        const gitDirEntriesAfterLock = yield* fileSystem.readDirectory(path.join(repo, ".git"));
+        expect(gitDirEntriesAfterLock.some((name) => name.endsWith(".lock"))).toBe(false);
+        expect(gitDirEntriesAfterLock.some((name) => name.startsWith("t3-checkpoint-index-"))).toBe(
+          false,
+        );
+
+        // 4. Populate a dirty cache containing `extra.txt`, then verify truncated
+        // post-stage `check-ignore` in `stageOverCache` falls back to cold build.
+        expect(yield* capture()).toBe(coldTree());
+        yield* fileSystem.writeFileString(path.join(repo, "a.txt"), "dirty-2\n");
+        commands.length = 0;
+        truncateStageCheckIgnoreOnce = true;
+        expect(yield* capture()).toBe(coldTree());
+        expect(commands.filter((args) => args[0] === "add").length).toBe(2);
+
+        // 5. A locked workspace file (`unable to index file`) must fail fast without a cold retry.
+        commands.length = 0;
+        failAddWithWorkspaceLocked = true;
+        const workspaceFail = yield* capture().pipe(Effect.result);
+        failAddWithWorkspaceLocked = false;
+        expect(workspaceFail._tag).toBe("Failure");
+        expect(commands.filter((args) => args[0] === "add").length).toBe(1);
+
+        // 6. If renaming the newly built cache fails on Windows, older caches must NOT be deleted.
+        const sentinelCache = `${SCRATCH_INDEX_CACHE_PREFIX}sentinel-old-cache`;
+        yield* fileSystem.writeFileString(path.join(repo, ".git", sentinelCache), "old-cache");
+        const failingRenameLayer = Layer.succeed(FileSystem.FileSystem, {
+          ...fileSystem,
+          rename: (oldPath, newPath) =>
+            path.basename(newPath).startsWith(SCRATCH_INDEX_CACHE_PREFIX)
+              ? Effect.fail(
+                  PlatformError.systemError({
+                    _tag: "PermissionDenied",
+                    module: "FileSystem",
+                    method: "rename",
+                    pathOrDescriptor: newPath,
+                    description: "Simulated non-transient cache rename failure.",
+                  }),
+                )
+              : fileSystem.rename(oldPath, newPath),
+        });
+        const { withScratchIndex: withFailingRename } = yield* makeScratchIndexes.pipe(
+          Effect.provide(failingRenameLayer),
+        );
+        yield* fileSystem.writeFileString(path.join(repo, "a.txt"), "dirty-3\n");
+        const treeAfterRenameFail = yield* withFailingRename({
+          cwd: repo,
+          purpose: "checkpoint",
+          tree: "HEAD",
+          treeIsHead: true,
+          git,
+          stageCheckout: true,
+          use: (env) => git(["write-tree"], env).pipe(Effect.map((r) => r.stdout.trim())),
+        });
+        expect(treeAfterRenameFail).toBe(coldTree());
+        expect(yield* fileSystem.exists(path.join(repo, ".git", sentinelCache))).toBe(true);
+
+        // 7. A post-`use` `git config` timeout on a non-stageCheckout call (like
+        // selected-file commit) must not fail the completed callback or re-run `use`.
+        let useCount = 0;
+        let timeoutConfigAfterUse = false;
+        const postTimeoutGit: ScratchIndexGit<TestFailure | VcsProcessTimeoutError> = (
+          args,
+          env,
+          options,
+        ) =>
+          Effect.gen(function* () {
+            if (timeoutConfigAfterUse && args[0] === "config") {
+              return yield* new VcsProcessTimeoutError({
+                operation: "test",
+                command: "git config",
+                cwd: repo,
+                timeoutMs: 30_000,
+              });
+            }
+            return yield* git(args, env, options);
+          });
+        const commitValue = yield* withScratchIndex({
+          cwd: repo,
+          purpose: "commit",
+          tree: "HEAD",
+          git: postTimeoutGit,
+          use: () =>
+            Effect.sync(() => {
+              useCount += 1;
+              timeoutConfigAfterUse = true;
+              return "committed-sha";
+            }),
+        });
+        expect(commitValue).toBe("committed-sha");
+        expect(useCount).toBe(1);
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 });
