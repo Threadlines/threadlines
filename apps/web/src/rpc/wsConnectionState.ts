@@ -19,6 +19,8 @@ export interface WsConnectionStatus {
   readonly closeReason: string | null;
   readonly connectionLabel: string | null;
   readonly connectedAt: string | null;
+  /** Monotonic counter bumped on each socket open, to detect stale pre-reconnect snapshots. */
+  readonly connectEpoch?: number;
   readonly disconnectedAt: string | null;
   readonly hasConnected: boolean;
   readonly lastError: string | null;
@@ -37,6 +39,7 @@ const INITIAL_WS_CONNECTION_STATUS = Object.freeze<WsConnectionStatus>({
   closeReason: null,
   connectionLabel: null,
   connectedAt: null,
+  connectEpoch: 0,
   disconnectedAt: null,
   hasConnected: false,
   lastError: null,
@@ -121,6 +124,7 @@ export function recordWsConnectionOpened(metadata?: WsConnectionMetadata): WsCon
     closeReason: null,
     connectionLabel: connectionLabel ?? current.connectionLabel,
     connectedAt: isoNow(),
+    connectEpoch: (current.connectEpoch ?? 0) + 1,
     disconnectedAt: null,
     hasConnected: true,
     nextRetryAt: null,

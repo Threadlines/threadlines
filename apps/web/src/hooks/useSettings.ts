@@ -200,8 +200,7 @@ function persistClientPatch(patch: ClientSettingsPatch): void {
 
 const SERVER_SETTINGS_KEYS = new Set<string>(Struct.keys(ServerSettings.fields));
 
-export type UnifiedSettingsPatch = Omit<Partial<UnifiedSettings>, "sourceControlProjectOverrides"> &
-  Pick<ServerSettingsPatch, "sourceControlProjectOverrides">;
+export type UnifiedSettingsPatch = ServerSettingsPatch & ClientSettingsPatch;
 
 function splitPatch(patch: UnifiedSettingsPatch): {
   serverPatch: ServerSettingsPatch;
@@ -285,8 +284,11 @@ export function updateSettings(patch: UnifiedSettingsPatch): void {
  * change: it resolves once the server stored it, and rejects if it refused.
  * Setup waits on this before installing an agent it just turned on.
  */
-export function updateSettingsAndPersist(patch: UnifiedSettingsPatch): Promise<void> {
-  return writeSettings(patch);
+export function updateSettingsAndPersist(
+  patch: UnifiedSettingsPatch,
+  options?: { readonly optimistic?: boolean },
+): Promise<void> {
+  return writeSettings(patch, options);
 }
 
 /**
@@ -320,16 +322,32 @@ export async function updateClientSettingsAndPersist(patch: ClientSettingsPatch)
   }
 }
 
-function writeSettings(patch: UnifiedSettingsPatch): Promise<void> {
+function writeSettings(
+  patch: UnifiedSettingsPatch,
+  options?: { readonly optimistic?: boolean },
+): Promise<void> {
   const { serverPatch, clientPatch } = splitPatch(patch);
   let serverWrite: Promise<unknown> = Promise.resolve();
 
   if (Object.keys(serverPatch).length > 0) {
-    const currentServerConfig = getServerConfig();
-    if (currentServerConfig) {
-      applySettingsUpdated(applyServerSettingsPatch(currentServerConfig.settings, serverPatch));
+    const optimistic = options?.optimistic !== false;
+    if (optimistic) {
+      const currentServerConfig = getServerConfig();
+      if (currentServerConfig) {
+        applySettingsUpdated(applyServerSettingsPatch(currentServerConfig.settings, serverPatch));
+      }
+      serverWrite = ensureLocalApi().server.updateSettings(serverPatch);
+    } else {
+      const settingsBeforeWrite = getServerConfig()?.settings;
+      serverWrite = ensureLocalApi()
+        .server.updateSettings(serverPatch)
+        .then((updated) => {
+          // Only apply the RPC reply if no newer config stream update landed meanwhile.
+          if (getServerConfig()?.settings === settingsBeforeWrite) {
+            applySettingsUpdated(updated);
+          }
+        });
     }
-    serverWrite = ensureLocalApi().server.updateSettings(serverPatch);
   }
 
   if (Object.keys(clientPatch).length > 0) {
