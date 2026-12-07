@@ -1,6 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import { execFileSync, spawnSync } from "node:child_process";
-import os from "node:os";
+import { rmSync } from "node:fs";
 import path from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -479,7 +479,8 @@ describe("makeScratchIndexes", () => {
         });
         const isolatedGitEnv: NodeJS.ProcessEnv = {
           GIT_CONFIG_NOSYSTEM: "1",
-          GIT_CONFIG_GLOBAL: os.devNull,
+          GIT_CONFIG_GLOBAL: path.join(repo, ".empty-global-gitconfig"),
+          GIT_ATTR_NOSYSTEM: "1",
         };
         const run = (args: ReadonlyArray<string>, env: NodeJS.ProcessEnv = {}) =>
           execFileSync("git", args, {
@@ -701,7 +702,6 @@ describe("makeScratchIndexes", () => {
     "skips ls-files on repeated clean turns via private inode parity cache and detects a replaced dirty cache index",
     () =>
       Effect.gen(function* () {
-        if (process.platform === "win32") return;
         const fileSystem = yield* FileSystem.FileSystem;
         const repo = yield* fileSystem.makeTempDirectoryScoped({
           prefix: "threadlines-scratch-inode-parity-",
@@ -738,11 +738,7 @@ describe("makeScratchIndexes", () => {
             run(["add", "-A"], env);
             return run(["write-tree"], env).trim();
           } finally {
-            try {
-              execFileSync("rm", ["-f", tempIdx]);
-            } catch {
-              // ignore cleanup
-            }
+            rmSync(tempIdx, { force: true });
           }
         };
 
