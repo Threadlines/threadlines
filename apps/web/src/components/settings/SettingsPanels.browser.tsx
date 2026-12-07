@@ -7145,6 +7145,125 @@ describe("SourceControlSettingsPanel discovery states", () => {
       useStore.setState({ environmentStateById: {}, activeEnvironmentId: null });
     }
   });
+
+  it("opens directly in project scope for query-only ?project= links, waits for late-arriving projects, and disambiguates duplicate project names", async () => {
+    const baseConfig = createBaseServerConfig();
+    const environmentId = baseConfig.environment.environmentId;
+    const workApp = ProjectId.make("project-app-work");
+    const personalApp = ProjectId.make("project-app-personal");
+
+    try {
+      writePrimaryEnvironmentDescriptor({
+        ...baseConfig.environment,
+        capabilities: {
+          ...baseConfig.environment.capabilities,
+          sourceControlProjectOverrides: true,
+        },
+      });
+      setServerConfigSnapshot({
+        ...baseConfig,
+        environment: {
+          ...baseConfig.environment,
+          capabilities: {
+            ...baseConfig.environment.capabilities,
+            sourceControlProjectOverrides: true,
+          },
+        },
+        settings: {
+          ...DEFAULT_SERVER_SETTINGS,
+          sourceControlBranchPrefix: "default/",
+          sourceControlProjectOverrides: {
+            [workApp]: { branchPrefix: "work/" },
+          },
+        },
+      });
+      setSourceControlDiscoveryStub(
+        async () => ({ versionControlSystems: [], sourceControlProviders: [] }),
+        undefined,
+        {},
+      );
+
+      // Start BEFORE projects have loaded (`bootstrapComplete: false`) with a query-only ?project= link
+      // plus a #place= hash. Computer-scope rows must not render while waiting for the project snapshot.
+      mounted = await renderWithTestRouter(
+        <TestAppProviders>
+          <SourceControlSettingsPanel />
+        </TestAppProviders>,
+        "/?project=/Users/will/work/app#place=sourceControl.branchPrefix&n=1",
+      );
+
+      await expect.element(page.getByText("Loading project settings...")).toBeVisible();
+      await expect.element(page.getByText("Version control")).not.toBeInTheDocument();
+      await expect
+        .element(page.getByRole("textbox", { name: "Branch prefix" }))
+        .not.toBeInTheDocument();
+
+      // Deliver the workspace snapshot with two same-named checkouts.
+      useStore.getState().syncServerShellSnapshot(
+        {
+          snapshotSequence: 1,
+          projects: [
+            {
+              id: workApp,
+              kind: "workspace",
+              title: "app",
+              workspaceRoot: "/Users/will/work/app",
+              defaultModelSelection: null,
+              scripts: [],
+              createdAt: "2026-10-23T00:00:00.000Z",
+              updatedAt: "2026-10-24T00:00:00.000Z",
+            },
+            {
+              id: personalApp,
+              kind: "workspace",
+              title: "app",
+              workspaceRoot: "/Users/will/personal/app",
+              defaultModelSelection: null,
+              scripts: [],
+              createdAt: "2026-10-23T00:00:00.000Z",
+              updatedAt: "2026-10-23T00:00:00.000Z",
+            },
+          ],
+          threads: [],
+          updatedAt: "2026-10-24T00:00:00.000Z",
+        },
+        environmentId,
+      );
+
+      // The requested project loads directly into project scope with its disambiguated path.
+      const scopeTrigger = page.getByTestId("source-control-scope-trigger");
+      await expect.element(scopeTrigger.getByText("app", { exact: true })).toBeVisible();
+      await expect.element(scopeTrigger.getByText("~/work/app", { exact: true })).toBeVisible();
+      await expect
+        .element(page.getByRole("textbox", { name: "Branch prefix" }))
+        .toHaveValue("work/");
+      await expect.element(page.getByText("Version control")).not.toBeInTheDocument();
+
+      // Opening the scope menu shows distinct checkout paths for both same-named clones.
+      await scopeTrigger.click();
+      await expect
+        .element(
+          page
+            .getByTestId(`source-control-scope-project-${workApp}`)
+            .getByText("~/work/app", { exact: true }),
+        )
+        .toBeVisible();
+      await expect
+        .element(
+          page
+            .getByTestId(`source-control-scope-project-${personalApp}`)
+            .getByText("~/personal/app", { exact: true }),
+        )
+        .toBeVisible();
+
+      // Manually switching back to This computer sticks even while ?project= stays in the URL.
+      await page.getByTestId("source-control-scope-computer").click();
+      await expect.element(scopeTrigger).toHaveTextContent("This computer");
+      await expect.element(page.getByText("Version control")).toBeVisible();
+    } finally {
+      useStore.setState({ environmentStateById: {}, activeEnvironmentId: null });
+    }
+  });
 });
 
 const COMMUNITY_DRIVER = ProviderDriverKind.make("acpRegistry");

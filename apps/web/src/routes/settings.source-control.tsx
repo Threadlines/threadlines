@@ -13,6 +13,10 @@ function SettingsSourceControlRoute() {
 }
 
 export const Route = createFileRoute("/settings/source-control")({
-  validateSearch: (search: Record<string, unknown>) => placeScopeSearch(search),
+  validateSearch: (search: Record<string, unknown>) => {
+    const base = placeScopeSearch(search);
+    const project = search["project"];
+    return typeof project === "string" && project.length > 0 ? { ...base, project } : base;
+  },
   component: SettingsSourceControlRoute,
 });

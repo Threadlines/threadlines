@@ -1514,7 +1514,7 @@ function SourceControlBranchMenu({
   );
   const resolvedTarget = useMemo(
     () =>
-      target.projectId !== undefined || !activeThread?.projectId
+      target.projectId != null || !activeThread?.projectId
         ? target
         : { ...target, projectId: activeThread.projectId },
     [activeThread?.projectId, target],
@@ -2277,6 +2277,13 @@ export function SourceControlPanel({
   );
   const effectiveProjectId =
     target?.projectId ?? reviewThread?.projectId ?? reviewDraftSession?.projectId ?? null;
+  const branchMenuTarget = useMemo(
+    () =>
+      !target || target.projectId != null || !effectiveProjectId
+        ? target
+        : { ...target, projectId: effectiveProjectId },
+    [effectiveProjectId, target],
+  );
   const rpcProjectId =
     supportsProjectSourceControlOverrides && effectiveProjectId ? effectiveProjectId : undefined;
   const effectiveSourceControlSettings = useEffectiveSourceControlSettings(
@@ -5406,11 +5413,7 @@ export function SourceControlPanel({
               </Button>
             ) : null}
             <SourceControlBranchMenu
-              target={
-                target.projectId !== undefined || !effectiveProjectId
-                  ? target
-                  : { ...target, projectId: effectiveProjectId }
-              }
+              target={branchMenuTarget!}
               activeThreadRef={activeThreadRef}
               onActiveBranchChange={onActiveBranchChange}
               status={status}

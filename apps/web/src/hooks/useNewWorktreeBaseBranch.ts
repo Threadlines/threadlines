@@ -4,11 +4,51 @@ import {
   predictNewWorktreeBaseBranch,
   resolveNewWorktreeBaseBranch,
 } from "@threadlines/shared/git";
+import {
+  areFilesystemPathsEqual,
+  isFilesystemPathWithin,
+  normalizeFilesystemPathForComparison,
+} from "@threadlines/shared/path";
 import { resolveEffectiveSourceControlSettings } from "@threadlines/shared/serverSettings";
 import { type QueryClient, useInfiniteQuery } from "@tanstack/react-query";
 
 import { gitBranchSearchInfiniteQueryOptions } from "../lib/gitReactQuery";
 import { useComputerConfig, waitForComputerConfig } from "../newThreadDefaults";
+import { selectProjectsForEnvironment, useStore } from "../store";
+
+export function resolveProjectIdForCwd(
+  projects: ReadonlyArray<{ readonly id: ProjectId; readonly cwd: string; readonly kind?: string }>,
+  cwd: string | null,
+): ProjectId | null {
+  if (cwd === null || cwd.trim().length === 0) {
+    return null;
+  }
+  const candidates = projects.filter((project) => project.kind !== "general-chat");
+  const exactMatches = candidates.filter((project) => areFilesystemPathsEqual(project.cwd, cwd));
+  if (exactMatches.length === 1) {
+    return exactMatches[0]!.id;
+  }
+  if (exactMatches.length > 1) {
+    return null;
+  }
+  let bestLength = -1;
+  let bestId: ProjectId | null = null;
+  let ambiguous = false;
+  for (const project of candidates) {
+    if (!isFilesystemPathWithin(cwd, project.cwd)) {
+      continue;
+    }
+    const normalizedLength = normalizeFilesystemPathForComparison(project.cwd).length;
+    if (normalizedLength > bestLength) {
+      bestLength = normalizedLength;
+      bestId = project.id;
+      ambiguous = false;
+    } else if (normalizedLength === bestLength) {
+      ambiguous = true;
+    }
+  }
+  return ambiguous ? null : bestId;
+}
 
 /**
  * The same base as `useNewWorktreeBaseBranch`, for a send that goes before
@@ -29,8 +69,14 @@ export async function fetchNewWorktreeBaseBranch(input: {
 }): Promise<string | null> {
   const settings = (await waitForComputerConfig(input.environmentId, SEND_SETTINGS_WAIT_MS))
     ?.settings;
+  const resolvedProjectId =
+    input.projectId ??
+    resolveProjectIdForCwd(
+      selectProjectsForEnvironment(useStore.getState(), input.environmentId),
+      input.cwd,
+    );
   const base = settings
-    ? resolveEffectiveSourceControlSettings(settings, input.projectId).newWorktreeBase
+    ? resolveEffectiveSourceControlSettings(settings, resolvedProjectId).newWorktreeBase
     : undefined;
   if (base === undefined) {
     return null;
@@ -86,8 +132,13 @@ export function useNewWorktreeBaseBranch(input: {
   readonly from: NewWorktreeBaseSettings["from"] | undefined;
 } {
   const settings = useComputerConfig(input.environmentId)?.settings;
+  const resolvedProjectId = useStore((state) =>
+    input.projectId != null
+      ? input.projectId
+      : resolveProjectIdForCwd(selectProjectsForEnvironment(state, input.environmentId), input.cwd),
+  );
   const base = settings
-    ? resolveEffectiveSourceControlSettings(settings, input.projectId).newWorktreeBase
+    ? resolveEffectiveSourceControlSettings(settings, resolvedProjectId).newWorktreeBase
     : undefined;
   const branch = useResolvedNewWorktreeBaseBranch(input, base);
   return {

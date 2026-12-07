@@ -143,10 +143,6 @@ export function BranchMenuCleanupItem({
     target.environmentId,
     "worktreeRecoverySnapshots",
   );
-  const supportsProjectSourceControlOverrides = useConnectedComputerCapability(
-    target.environmentId,
-    "sourceControlProjectOverrides",
-  );
   const worktreesQuery = useQuery(
     vcsListWorktreesQueryOptions({ environmentId: target.environmentId, cwd: target.cwd }),
   );

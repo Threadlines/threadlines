@@ -1,6 +1,6 @@
 import { ChevronRightIcon, GitPullRequestIcon, MonitorIcon, RefreshCwIcon } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
-import { useLocation } from "@tanstack/react-router";
+import { useLocation, useSearch } from "@tanstack/react-router";
 import * as Duration from "effect/Duration";
 import * as Option from "effect/Option";
 import { Fragment, type ReactNode, useEffect, useMemo, useState } from "react";
@@ -23,7 +23,7 @@ import {
   type WorktreesDirectoryPlatform,
 } from "@threadlines/shared/git";
 import { createModelSelection } from "@threadlines/shared/model";
-import { areFilesystemPathsEqual } from "@threadlines/shared/path";
+import { areFilesystemPathsEqual, shortenHomePath } from "@threadlines/shared/path";
 import {
   buildSourceControlProjectOverridePatch,
   countSourceControlProjectOverrides,
@@ -63,7 +63,6 @@ import {
 import { placeIdFromArrivalHash } from "../../appPlaceLinks";
 import { usePrimaryEnvironmentDescriptor } from "../../environments/primary";
 import { usePrimaryEnvironmentId } from "../../environments/primary/context";
-import { usePlaceScopeArrival } from "../../hooks/usePlaceArrival";
 import { updateSettingsAndPersist, useSettings, useUpdateSettings } from "../../hooks/useSettings";
 import { ensureLocalApi, readLocalApi } from "../../localApi";
 import {
@@ -73,7 +72,12 @@ import {
 import { canRunOnComputer } from "../../newThreadDefaults";
 import { deriveDisplayProviderInstanceEntries } from "../../providerInstances";
 import { applySettingsUpdated, useServerProviders } from "../../rpc/serverState";
-import { selectProjectsForEnvironment, selectThreadsForEnvironment, useStore } from "../../store";
+import {
+  selectEnvironmentState,
+  selectProjectsForEnvironment,
+  selectThreadsForEnvironment,
+  useStore,
+} from "../../store";
 import { cn } from "../../lib/utils";
 import { evictIssueQueriesForEnvironment } from "../../lib/issuesReactQuery";
 import { evictPullRequestQueriesForEnvironment } from "../../lib/pullRequestsReactQuery";
@@ -2630,7 +2634,51 @@ interface SourceControlScopeProject {
   readonly environmentId: EnvironmentId;
   readonly name: string;
   readonly cwd: string;
+  readonly disambiguationPath: string | null;
   readonly overrideCount: number;
+}
+
+function splitPathSegments(cwd: string): string[] {
+  return cwd.split(/[/\\]+/).filter((segment) => segment.length > 0);
+}
+
+function buildDuplicateProjectPathHints(
+  projects: ReadonlyArray<{ readonly id: ProjectId; readonly name: string; readonly cwd: string }>,
+): ReadonlyMap<ProjectId, string> {
+  const byName = new Map<string, Array<{ readonly id: ProjectId; readonly cwd: string }>>();
+  for (const project of projects) {
+    const key = project.name.trim().toLowerCase();
+    const list = byName.get(key) ?? [];
+    list.push({ id: project.id, cwd: project.cwd });
+    byName.set(key, list);
+  }
+  const hints = new Map<ProjectId, string>();
+  for (const siblings of byName.values()) {
+    if (siblings.length < 2) continue;
+    const segmented = siblings.map((entry) => ({
+      ...entry,
+      segments: splitPathSegments(entry.cwd),
+    }));
+    for (const entry of segmented) {
+      const shortened = shortenHomePath(entry.cwd);
+      if (shortened.length <= 32 || entry.segments.length <= 1) {
+        hints.set(entry.id, shortened);
+        continue;
+      }
+      let depth = 1;
+      while (depth < entry.segments.length) {
+        const candidate = entry.segments.slice(-depth).join("/");
+        const collides = segmented.some(
+          (other) => other.id !== entry.id && other.segments.slice(-depth).join("/") === candidate,
+        );
+        if (!collides) break;
+        depth += 1;
+      }
+      const suffix = entry.segments.slice(-depth).join("/");
+      hints.set(entry.id, depth < entry.segments.length ? `.../${suffix}` : shortened);
+    }
+  }
+  return hints;
 }
 
 function SourceControlScopePicker({
@@ -2651,7 +2699,7 @@ function SourceControlScopePicker({
           <Button
             size="sm"
             variant="outline"
-            className="min-w-36 max-w-64 justify-start gap-1.5 font-normal"
+            className="min-w-36 max-w-72 justify-start gap-1.5 font-normal"
           />
         }
       >
@@ -2666,11 +2714,16 @@ function SourceControlScopePicker({
           <MonitorIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
         )}
         <span className="min-w-0 flex-1 truncate text-left">
-          {selectedProject ? selectedProject.name : "This computer"}
+          <span>{selectedProject ? selectedProject.name : "This computer"}</span>
+          {selectedProject?.disambiguationPath ? (
+            <span className="ms-1.5 text-xs text-muted-foreground">
+              {selectedProject.disambiguationPath}
+            </span>
+          ) : null}
         </span>
         <DropdownChevron solid />
       </MenuTrigger>
-      <MenuPopup align="start" side="bottom" className="min-w-60">
+      <MenuPopup align="start" side="bottom" className="min-w-60 max-w-80">
         <MenuItem
           data-testid="source-control-scope-computer"
           className={cn(
@@ -2687,6 +2740,7 @@ function SourceControlScopePicker({
           <MenuItem
             key={project.id}
             data-testid={`source-control-scope-project-${project.id}`}
+            title={project.cwd}
             className={cn(
               MENU_PICK_ITEM_CLASS_NAME,
               selectedProject?.id === project.id && MENU_PICK_ITEM_SELECTED_CLASS_NAME,
@@ -2699,7 +2753,14 @@ function SourceControlScopePicker({
               name={project.name}
               className="size-3.5 shrink-0"
             />
-            <span className="min-w-0 flex-1 truncate">{project.name}</span>
+            <span className="min-w-0 flex-1">
+              <span className="block truncate">{project.name}</span>
+              {project.disambiguationPath ? (
+                <span className="block truncate text-xs text-muted-foreground">
+                  {project.disambiguationPath}
+                </span>
+              ) : null}
+            </span>
             {project.overrideCount > 0 ? (
               <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
                 {project.overrideCount}
@@ -2724,6 +2785,11 @@ export function SourceControlSettingsPanel({ surface }: { readonly surface?: Set
     primaryEnvironment?.capabilities.sourceControlProjectOverrides === true;
   const settings = useSettings();
   const { updateSettings } = useUpdateSettings();
+  const primaryBootstrapComplete = useStore((state) =>
+    primaryEnvironmentId === null
+      ? false
+      : selectEnvironmentState(state, primaryEnvironmentId).bootstrapComplete,
+  );
   const environmentProjects = useStore(
     useShallow((state) =>
       selectProjectsForEnvironment(state, primaryEnvironmentId).filter(
@@ -2738,34 +2804,95 @@ export function SourceControlSettingsPanel({ surface }: { readonly surface?: Set
     if (!projectOverridesSupported || environmentProjects.length === 0) {
       return [];
     }
-    return sortScopedProjectsByActivity(environmentProjects, environmentThreads, "updated_at").map(
-      (project) => ({
-        id: project.id,
-        environmentId: project.environmentId,
-        name: project.name,
-        cwd: project.cwd,
-        overrideCount: countSourceControlProjectOverrides(
-          getSourceControlProjectOverride(settings, project.id),
-        ),
-      }),
+    const sorted = sortScopedProjectsByActivity(
+      environmentProjects,
+      environmentThreads,
+      "updated_at",
     );
+    const disambiguationPaths = buildDuplicateProjectPathHints(sorted);
+    return sorted.map((project) => ({
+      id: project.id,
+      environmentId: project.environmentId,
+      name: project.name,
+      cwd: project.cwd,
+      disambiguationPath: disambiguationPaths.get(project.id) ?? null,
+      overrideCount: countSourceControlProjectOverrides(
+        getSourceControlProjectOverride(settings, project.id),
+      ),
+    }));
   }, [environmentProjects, environmentThreads, projectOverridesSupported, settings]);
 
-  // Switch back to computer scope when a deep link arrives at a computer-only place.
+  // Honor both `?project=` direct links and `?environment=&project=#place=` arrivals
+  // synchronously so computer-scope rows never flash or steal the `#place=` highlight.
   const arrivalHash = useLocation({ select: (location) => location.hash });
+  const urlScopeKey = useSearch({
+    strict: false,
+    select: (search) => {
+      const record = search as Record<string, unknown>;
+      const environment =
+        typeof record["environment"] === "string" && record["environment"].length > 0
+          ? record["environment"]
+          : "";
+      const project =
+        typeof record["project"] === "string" && record["project"].length > 0
+          ? record["project"]
+          : "";
+      return environment.length === 0 && project.length === 0 ? null : `${environment}\n${project}`;
+    },
+  });
+  const arrivalKey = `${urlScopeKey ?? ""}\n${arrivalHash}`;
+  const requestedEnvironmentId = urlScopeKey === null ? null : urlScopeKey.split("\n")[0] || null;
+  const requestedProject = urlScopeKey === null ? null : urlScopeKey.split("\n")[1] || null;
   const arrivalTargetsComputerOnly = useMemo(() => {
     const placeId = placeIdFromArrivalHash(arrivalHash);
     return placeId !== null && COMPUTER_ONLY_SOURCE_CONTROL_PLACES.has(placeId);
   }, [arrivalHash]);
-  const [scopeChoice, setScopeChoice] = useState<{
+  const [manualScopeChoice, setManualScopeChoice] = useState<{
     readonly projectId: ProjectId | null;
-    readonly hash: string;
-  }>({ projectId: null, hash: arrivalHash });
+    readonly arrivalKey: string;
+  } | null>(null);
   const setSelectedProjectId = (projectId: ProjectId | null) => {
-    setScopeChoice({ projectId, hash: arrivalHash });
+    setManualScopeChoice({ projectId, arrivalKey });
   };
-  const selectedProjectId =
-    arrivalTargetsComputerOnly && scopeChoice.hash !== arrivalHash ? null : scopeChoice.projectId;
+  const hasManualChoiceForArrival =
+    manualScopeChoice !== null && manualScopeChoice.arrivalKey === arrivalKey;
+  const urlMayTargetThisComputerProject =
+    !arrivalTargetsComputerOnly &&
+    requestedProject !== null &&
+    (requestedEnvironmentId === null ||
+      primaryEnvironmentId === null ||
+      requestedEnvironmentId === primaryEnvironmentId);
+  const urlMatchedProjectId = useMemo(() => {
+    if (
+      !projectOverridesSupported ||
+      !urlMayTargetThisComputerProject ||
+      requestedProject === null
+    ) {
+      return null;
+    }
+    const byId = scopeProjects.find((project) => project.id === requestedProject);
+    if (byId) return byId.id;
+    const byCwd = scopeProjects.filter((project) =>
+      areFilesystemPathsEqual(project.cwd, requestedProject),
+    );
+    return byCwd.length === 1 ? byCwd[0]!.id : null;
+  }, [projectOverridesSupported, requestedProject, scopeProjects, urlMayTargetThisComputerProject]);
+  const isWaitingForRequestedProject =
+    urlMayTargetThisComputerProject &&
+    !hasManualChoiceForArrival &&
+    urlMatchedProjectId === null &&
+    (primaryEnvironment === null || (projectOverridesSupported && !primaryBootstrapComplete));
+  const requestedProjectMissing =
+    urlMayTargetThisComputerProject &&
+    !hasManualChoiceForArrival &&
+    projectOverridesSupported &&
+    primaryBootstrapComplete &&
+    urlMatchedProjectId === null;
+  const selectedProjectId = hasManualChoiceForArrival
+    ? manualScopeChoice.projectId
+    : arrivalTargetsComputerOnly
+      ? null
+      : urlMatchedProjectId;
   const selectedProject = useMemo(
     () =>
       selectedProjectId === null
@@ -2773,28 +2900,6 @@ export function SourceControlSettingsPanel({ surface }: { readonly surface?: Set
         : (scopeProjects.find((project) => project.id === selectedProjectId) ?? null),
     [scopeProjects, selectedProjectId],
   );
-
-  // Honor `?environment=&project=` deep links once the primary computer's projects load.
-  usePlaceScopeArrival((scope) => {
-    if (!projectOverridesSupported || primaryEnvironmentId === null) {
-      return false;
-    }
-    if (scope.environmentId !== primaryEnvironmentId) {
-      return false;
-    }
-    if (arrivalTargetsComputerOnly || scope.project === null) {
-      setSelectedProjectId(null);
-      return true;
-    }
-    const matches = scopeProjects.filter((project) =>
-      areFilesystemPathsEqual(project.cwd, scope.project!),
-    );
-    if (matches.length !== 1) {
-      return false;
-    }
-    setSelectedProjectId(matches[0]!.id);
-    return true;
-  });
 
   useEffect(
     () =>
@@ -2861,7 +2966,9 @@ export function SourceControlSettingsPanel({ surface }: { readonly surface?: Set
                 />
                 <span className="text-xs text-muted-foreground">
                   {selectedProject === null
-                    ? "Defaults for all projects on this computer."
+                    ? requestedProjectMissing
+                      ? "Project not found. Showing defaults for all projects on this computer."
+                      : "Defaults for all projects on this computer."
                     : selectedProject.overrideCount === 0
                       ? "Inheriting all settings from this computer."
                       : selectedProject.overrideCount === 1
@@ -2885,7 +2992,9 @@ export function SourceControlSettingsPanel({ surface }: { readonly surface?: Set
             </div>
           ) : null}
         </div>
-        {selectedProject !== null ? (
+        {isWaitingForRequestedProject ? (
+          <p className="text-xs text-muted-foreground">Loading project settings...</p>
+        ) : selectedProject !== null ? (
           <>
             <CommitsAndBranchesSection projectId={selectedProject.id} description={computerNote} />
             <ReviewsAndPullRequestsSection
