@@ -27,12 +27,14 @@ import {
 } from "lucide-react";
 import {
   useCallback,
+  useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
   useSyncExternalStore,
 } from "react";
+import { createPortal } from "react-dom";
 
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { openExternalUrl } from "../../lib/externalLinks";
@@ -109,6 +111,196 @@ export const agentPageHookMiddlePx = (page: Pick<OrchestrationAgentPage, "kind">
 const ROW_ACTION_CLASS =
   "opacity-0 transition-opacity duration-150 focus-visible:opacity-100 group-hover/page:opacity-100 pointer-coarse:opacity-100";
 
+const NO_HOVER_POINTER_QUERY = "(hover: none), (pointer: coarse)";
+const FLOATING_CONTROLS_GAP_PX = 2;
+const FLOATING_CONTROLS_EDGE_INSET_PX = 2;
+// Matches the 8px `html { padding: 8px }` gutter inside borderless HTML frames,
+// so a bottom-right fallback on the last row can stay inside the chat viewport
+// without overlapping HTML content.
+const FLOATING_CONTROLS_BOTTOM_GUTTER_PX = 8;
+const FLOATING_CONTROLS_BRIDGE_OVERLAP_PX = 2;
+const FLOATING_CONTROLS_LEAVE_GRACE_MS = 100;
+
+function subscribeNoHoverPointer(listener: () => void): () => void {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return () => {};
+  }
+  const media = window.matchMedia(NO_HOVER_POINTER_QUERY);
+  media.addEventListener("change", listener);
+  return () => media.removeEventListener("change", listener);
+}
+
+function readNoHoverPointer(): boolean {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return false;
+  }
+  return window.matchMedia(NO_HOVER_POINTER_QUERY).matches;
+}
+
+export interface RectBox {
+  readonly top: number;
+  readonly bottom: number;
+  readonly left: number;
+  readonly right: number;
+}
+
+export type BorderlessControlsPlacement =
+  | {
+      readonly side: "top" | "bottom";
+      readonly top: number;
+      readonly left: number;
+      /** Transparent hover-bridge padding on the edge facing the frame. */
+      readonly bridgePx: number;
+    }
+  | { readonly side: "hidden" };
+
+/**
+ * Places borderless HTML page controls outside the page so they never cover
+ * top-right badges, filters, or tabs. Prefers just above the top-right edge
+ * and falls back to just below the bottom-right edge when the top edge is
+ * scrolled out of view or flush with the top of the scroll container.
+ */
+export function computeBorderlessControlsPlacement(input: {
+  readonly pageRect: RectBox;
+  readonly clipRect: RectBox;
+  readonly pillSize: { readonly width: number; readonly height: number };
+  readonly dir?: "ltr" | "rtl";
+}): BorderlessControlsPlacement {
+  const { pageRect, clipRect, pillSize, dir = "ltr" } = input;
+  if (pageRect.bottom <= clipRect.top || pageRect.top >= clipRect.bottom) {
+    return { side: "hidden" };
+  }
+
+  const left =
+    dir === "rtl"
+      ? Math.min(
+          clipRect.right - FLOATING_CONTROLS_EDGE_INSET_PX - pillSize.width,
+          Math.max(pageRect.left, clipRect.left + FLOATING_CONTROLS_EDGE_INSET_PX),
+        )
+      : Math.max(
+          clipRect.left + FLOATING_CONTROLS_EDGE_INSET_PX,
+          Math.min(pageRect.right, clipRect.right - FLOATING_CONTROLS_EDGE_INSET_PX) -
+            pillSize.width,
+        );
+
+  const topY = pageRect.top - FLOATING_CONTROLS_GAP_PX - pillSize.height;
+  if (pageRect.top >= clipRect.top && topY >= clipRect.top) {
+    return {
+      side: "top",
+      top: topY,
+      left,
+      bridgePx: FLOATING_CONTROLS_GAP_PX + FLOATING_CONTROLS_BRIDGE_OVERLAP_PX,
+    };
+  }
+
+  if (
+    pageRect.bottom > clipRect.top &&
+    pageRect.bottom <= clipRect.bottom + FLOATING_CONTROLS_BOTTOM_GUTTER_PX
+  ) {
+    const bottomY = Math.min(
+      pageRect.bottom + FLOATING_CONTROLS_GAP_PX,
+      clipRect.bottom - pillSize.height - FLOATING_CONTROLS_EDGE_INSET_PX,
+    );
+    if (
+      bottomY >= pageRect.bottom - FLOATING_CONTROLS_BOTTOM_GUTTER_PX &&
+      bottomY >= clipRect.top
+    ) {
+      return {
+        side: "bottom",
+        top: bottomY,
+        left,
+        // Never extend the hover bridge deeper into the frame when bottomY is
+        // already touching or clamped into the 8px bottom gutter.
+        bridgePx: Math.max(0, bottomY - pageRect.bottom + FLOATING_CONTROLS_BRIDGE_OVERLAP_PX),
+      };
+    }
+  }
+
+  return { side: "hidden" };
+}
+
+function findVerticalScroller(element: HTMLElement): HTMLElement | null {
+  let current: HTMLElement | null = element.parentElement;
+  while (current && current !== document.documentElement && current !== document.body) {
+    const overflowY = window.getComputedStyle(current).overflowY;
+    if (overflowY === "auto" || overflowY === "scroll") {
+      return current;
+    }
+    current = current.parentElement;
+  }
+  return null;
+}
+
+function findRowPositionContainer(
+  element: HTMLElement,
+  scroller: HTMLElement | null,
+): HTMLElement | null {
+  let current: HTMLElement | null = element.parentElement;
+  while (current && current !== scroller && current !== document.body) {
+    if (window.getComputedStyle(current).position === "absolute") {
+      return current;
+    }
+    current = current.parentElement;
+  }
+  return null;
+}
+
+function findScrollClipRect(element: HTMLElement): RectBox {
+  let top = 0;
+  let bottom = window.innerHeight;
+  let left = 0;
+  let right = window.innerWidth;
+  let current: HTMLElement | null = element.parentElement;
+  while (current && current !== document.documentElement && current !== document.body) {
+    const style = window.getComputedStyle(current);
+    const clipsY = /(auto|scroll|clip|hidden)/.test(style.overflowY);
+    const clipsX = /(auto|scroll|clip|hidden)/.test(style.overflowX);
+    if (clipsY || clipsX) {
+      const rect = current.getBoundingClientRect();
+      if (clipsY) {
+        top = Math.max(top, rect.top);
+        bottom = Math.min(bottom, rect.bottom);
+      }
+      if (clipsX) {
+        left = Math.max(left, rect.left);
+        right = Math.min(right, rect.right);
+      }
+    }
+    current = current.parentElement;
+  }
+  return { top, bottom, left, right };
+}
+
+interface FloatingControlsHost {
+  readonly container: HTMLElement;
+  readonly positioned: boolean;
+}
+
+function findFloatingControlsHost(element: HTMLElement): FloatingControlsHost {
+  // Inside MessagesTimeline, LegendList rows carry `contain: paint`, which
+  // clips anything extending past a row's box. Portaling into the timeline's
+  // positioned wrapper escapes row paint containment while staying beneath
+  // dialogs, popovers, tooltips, and the selection layer.
+  const timelineHost = element.closest("[data-chat-messages-list]")?.parentElement;
+  if (
+    timelineHost instanceof HTMLElement &&
+    window.getComputedStyle(timelineHost).position !== "static"
+  ) {
+    return { container: timelineHost, positioned: true };
+  }
+  return { container: document.body, positioned: false };
+}
+
+function isSamePlacement(a: BorderlessControlsPlacement, b: BorderlessControlsPlacement): boolean {
+  if (a.side !== b.side) return false;
+  if (a.side === "hidden" || b.side === "hidden") return true;
+  return (
+    Math.abs(a.top - b.top) < 0.5 &&
+    Math.abs(a.left - b.left) < 0.5 &&
+    Math.abs(a.bridgePx - b.bridgePx) < 0.5
+  );
+}
+
 /**
  * An agent page in the chat (docs/agent-pages.md): a quiet panel holding a
  * title line and the page itself, fitted to its height. The page is part of
@@ -159,6 +351,218 @@ function FramedPageRow(props: Parameters<typeof AgentPageRow>[0]) {
 
   const isCanvasHtml = page.kind === "html";
   const borderless = isCanvasHtml && !minimized;
+  const isNoHoverPointer = useSyncExternalStore(
+    subscribeNoHoverPointer,
+    readNoHoverPointer,
+    () => false,
+  );
+  const useFloatingControls = borderless && !isNoHoverPointer;
+
+  const frameWrapRef = useRef<HTMLDivElement>(null);
+  const pillRef = useRef<HTMLDivElement>(null);
+  const leaveTimerRef = useRef<number | undefined>(undefined);
+  const pageInsideRef = useRef(false);
+  const pillInsideRef = useRef(false);
+  const [hovered, setHovered] = useState(false);
+  const [focusWithin, setFocusWithin] = useState(false);
+  const [floatingHost, setFloatingHost] = useState<FloatingControlsHost | null>(() =>
+    typeof document !== "undefined" ? { container: document.body, positioned: false } : null,
+  );
+  const [floatingPosition, setFloatingPosition] = useState<{
+    readonly placement: BorderlessControlsPlacement;
+    readonly originTop: number;
+    readonly originLeft: number;
+  }>({ placement: { side: "hidden" }, originTop: 0, originLeft: 0 });
+
+  const clearLeaveTimer = useCallback(() => {
+    if (leaveTimerRef.current !== undefined) {
+      window.clearTimeout(leaveTimerRef.current);
+      leaveTimerRef.current = undefined;
+    }
+  }, []);
+
+  const syncHover = useCallback(() => {
+    clearLeaveTimer();
+    if (pageInsideRef.current || pillInsideRef.current) {
+      setHovered(true);
+      return;
+    }
+    leaveTimerRef.current = window.setTimeout(() => {
+      leaveTimerRef.current = undefined;
+      if (!pageInsideRef.current && !pillInsideRef.current) {
+        setHovered(false);
+      }
+    }, FLOATING_CONTROLS_LEAVE_GRACE_MS);
+  }, [clearLeaveTimer]);
+
+  const resetFloatingInteraction = useCallback(() => {
+    clearLeaveTimer();
+    pageInsideRef.current = false;
+    pillInsideRef.current = false;
+    setHovered(false);
+    setFocusWithin(false);
+  }, [clearLeaveTimer]);
+
+  const [prevUseFloating, setPrevUseFloating] = useState(useFloatingControls);
+  if (prevUseFloating !== useFloatingControls) {
+    setPrevUseFloating(useFloatingControls);
+    if (!useFloatingControls) {
+      setHovered(false);
+      setFocusWithin(false);
+    }
+  }
+
+  useEffect(() => clearLeaveTimer, [clearLeaveTimer]);
+
+  useEffect(() => {
+    if (!useFloatingControls) {
+      clearLeaveTimer();
+      pageInsideRef.current = false;
+      pillInsideRef.current = false;
+    }
+  }, [clearLeaveTimer, useFloatingControls]);
+
+  const floatingRevealed = useFloatingControls && (hovered || focusWithin);
+
+  const recomputeFloatingPosition = useCallback(() => {
+    const frameWrap = frameWrapRef.current;
+    if (!frameWrap) return;
+    const host = findFloatingControlsHost(frameWrap);
+    setFloatingHost((current) =>
+      current && current.container === host.container && current.positioned === host.positioned
+        ? current
+        : host,
+    );
+    const pageRect = frameWrap.getBoundingClientRect();
+    const clipRect = findScrollClipRect(frameWrap);
+    const pill = pillRef.current;
+    const pillWidth = pill && pill.offsetWidth > 0 ? pill.offsetWidth : share ? 82 : 54;
+    const pillHeight = pill && pill.offsetHeight > 0 ? pill.offsetHeight : 28;
+    const dir = window.getComputedStyle(frameWrap).direction === "rtl" ? "rtl" : "ltr";
+    const placement = computeBorderlessControlsPlacement({
+      pageRect,
+      clipRect,
+      pillSize: { width: pillWidth, height: pillHeight },
+      dir,
+    });
+    const hostRect = host.positioned ? host.container.getBoundingClientRect() : null;
+    const originTop = hostRect ? hostRect.top : 0;
+    const originLeft = hostRect ? hostRect.left : 0;
+    setFloatingPosition((current) =>
+      isSamePlacement(current.placement, placement) &&
+      Math.abs(current.originTop - originTop) < 0.5 &&
+      Math.abs(current.originLeft - originLeft) < 0.5
+        ? current
+        : { placement, originTop, originLeft },
+    );
+  }, [share]);
+
+  useLayoutEffect(() => {
+    if (!useFloatingControls) return;
+    const frameWrap = frameWrapRef.current;
+    if (!frameWrap) return;
+    const host = findFloatingControlsHost(frameWrap);
+    setFloatingHost((current) =>
+      current && current.container === host.container && current.positioned === host.positioned
+        ? current
+        : host,
+    );
+  }, [useFloatingControls]);
+
+  useLayoutEffect(() => {
+    if (!floatingRevealed) return;
+    recomputeFloatingPosition();
+    const frameWrap = frameWrapRef.current;
+    const scroller = frameWrap ? findVerticalScroller(frameWrap) : null;
+    const resizeObserver =
+      frameWrap && typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(recomputeFloatingPosition)
+        : null;
+    if (resizeObserver && frameWrap) {
+      resizeObserver.observe(frameWrap);
+      if (scroller?.firstElementChild) resizeObserver.observe(scroller.firstElementChild);
+    }
+    const rowContainer = frameWrap ? findRowPositionContainer(frameWrap, scroller) : null;
+    const mutationObserver =
+      rowContainer && typeof MutationObserver !== "undefined"
+        ? new MutationObserver(recomputeFloatingPosition)
+        : null;
+    if (mutationObserver && rowContainer) {
+      mutationObserver.observe(rowContainer, { attributes: true, attributeFilter: ["style"] });
+    }
+    window.addEventListener("scroll", recomputeFloatingPosition, { capture: true, passive: true });
+    window.addEventListener("resize", recomputeFloatingPosition, { passive: true });
+    return () => {
+      resizeObserver?.disconnect();
+      mutationObserver?.disconnect();
+      window.removeEventListener("scroll", recomputeFloatingPosition, { capture: true });
+      window.removeEventListener("resize", recomputeFloatingPosition);
+    };
+  }, [floatingRevealed, recomputeFloatingPosition]);
+
+  const onPageMouseEnter = useCallback(() => {
+    pageInsideRef.current = true;
+    syncHover();
+  }, [syncHover]);
+
+  const onPageMouseLeave = useCallback(() => {
+    pageInsideRef.current = false;
+    syncHover();
+  }, [syncHover]);
+
+  const onPillMouseEnter = useCallback(() => {
+    pillInsideRef.current = true;
+    syncHover();
+  }, [syncHover]);
+
+  const onPillMouseLeave = useCallback(() => {
+    pillInsideRef.current = false;
+    syncHover();
+  }, [syncHover]);
+
+  const onPillFocus = useCallback(() => {
+    const frameWrap = frameWrapRef.current;
+    if (frameWrap) {
+      const pageRect = frameWrap.getBoundingClientRect();
+      const clipRect = findScrollClipRect(frameWrap);
+      const pill = pillRef.current;
+      const pillSize = {
+        width: pill && pill.offsetWidth > 0 ? pill.offsetWidth : share ? 82 : 54,
+        height: pill && pill.offsetHeight > 0 ? pill.offsetHeight : 28,
+      };
+      const dir = window.getComputedStyle(frameWrap).direction === "rtl" ? "rtl" : "ltr";
+      if (
+        computeBorderlessControlsPlacement({ pageRect, clipRect, pillSize, dir }).side === "hidden"
+      ) {
+        frameWrap.scrollIntoView({ block: "nearest" });
+      }
+    }
+    setFocusWithin(true);
+  }, [share]);
+
+  const onPillBlur = useCallback((event: React.FocusEvent<HTMLDivElement>) => {
+    const next = event.relatedTarget;
+    if (!(next instanceof Node) || !event.currentTarget.contains(next)) {
+      setFocusWithin(false);
+    }
+  }, []);
+
+  const onPillWheel = useCallback((event: React.WheelEvent<HTMLDivElement>) => {
+    if (event.ctrlKey) return;
+    const frameWrap = frameWrapRef.current;
+    if (!frameWrap) return;
+    const scroller = findVerticalScroller(frameWrap);
+    if (!scroller || scroller.contains(event.currentTarget)) return;
+    const scale = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? scroller.clientHeight : 1;
+    scroller.scrollBy({ top: event.deltaY * scale, left: event.deltaX * scale });
+  }, []);
+
+  const tooltipSide =
+    useFloatingControls && floatingPosition.placement.side === "top"
+      ? "top"
+      : useFloatingControls && floatingPosition.placement.side === "bottom"
+        ? "bottom"
+        : "left";
 
   const actionButtons = (
     <>
@@ -177,7 +581,7 @@ function FramedPageRow(props: Parameters<typeof AgentPageRow>[0]) {
           >
             <ExternalLinkIcon className="size-3.5" />
           </TooltipTrigger>
-          <TooltipPopup side="left">Open on {share.host}</TooltipPopup>
+          <TooltipPopup side={tooltipSide}>Open on {share.host}</TooltipPopup>
         </Tooltip>
       ) : null}
       <Tooltip>
@@ -188,13 +592,16 @@ function FramedPageRow(props: Parameters<typeof AgentPageRow>[0]) {
               variant="ghost"
               aria-label={`Open ${page.title} full size`}
               className={borderless ? undefined : ROW_ACTION_CLASS}
-              onClick={() => setFullSize(true)}
+              onClick={() => {
+                resetFloatingInteraction();
+                setFullSize(true);
+              }}
             />
           }
         >
           <Maximize2Icon className="size-3.5" />
         </TooltipTrigger>
-        <TooltipPopup side="left">Open full size</TooltipPopup>
+        <TooltipPopup side={tooltipSide}>Open full size</TooltipPopup>
       </Tooltip>
       <Tooltip>
         <TooltipTrigger
@@ -205,7 +612,10 @@ function FramedPageRow(props: Parameters<typeof AgentPageRow>[0]) {
               aria-label={minimized ? `Show ${page.title}` : `Minimize ${page.title}`}
               // A folded page keeps its way back in view.
               className={borderless || minimized ? undefined : ROW_ACTION_CLASS}
-              onClick={() => setMinimized(key, !minimized)}
+              onClick={() => {
+                resetFloatingInteraction();
+                setMinimized(key, !minimized);
+              }}
             />
           }
         >
@@ -215,10 +625,60 @@ function FramedPageRow(props: Parameters<typeof AgentPageRow>[0]) {
             <ChevronUpIcon className="size-3.5" />
           )}
         </TooltipTrigger>
-        <TooltipPopup side="left">{minimized ? "Show page" : "Minimize"}</TooltipPopup>
+        <TooltipPopup side={tooltipSide}>{minimized ? "Show page" : "Minimize"}</TooltipPopup>
       </Tooltip>
     </>
   );
+
+  const floatingVisible = floatingRevealed && floatingPosition.placement.side !== "hidden";
+  const floatingWrapperStyle: React.CSSProperties =
+    floatingPosition.placement.side === "top"
+      ? {
+          top: floatingPosition.placement.top - floatingPosition.originTop,
+          left: floatingPosition.placement.left - floatingPosition.originLeft,
+          paddingBottom: floatingPosition.placement.bridgePx,
+        }
+      : floatingPosition.placement.side === "bottom"
+        ? {
+            top:
+              floatingPosition.placement.top -
+              floatingPosition.placement.bridgePx -
+              floatingPosition.originTop,
+            left: floatingPosition.placement.left - floatingPosition.originLeft,
+            paddingTop: floatingPosition.placement.bridgePx,
+          }
+        : { top: 0, left: 0 };
+
+  const floatingControlsPortal =
+    useFloatingControls && floatingHost
+      ? createPortal(
+          <div
+            data-agent-page-controls={floatingPosition.placement.side}
+            className={cn(
+              floatingHost.positioned ? "absolute" : "fixed",
+              "z-20",
+              floatingVisible ? "pointer-events-auto" : "pointer-events-none",
+            )}
+            style={floatingWrapperStyle}
+            onMouseEnter={onPillMouseEnter}
+            onMouseLeave={onPillMouseLeave}
+            onFocus={onPillFocus}
+            onBlur={onPillBlur}
+            onWheel={onPillWheel}
+          >
+            <div
+              ref={pillRef}
+              className={cn(
+                "flex items-center gap-0.5 rounded-md bg-surface-solid/95 p-0.5 shadow-sm ring-1 ring-border/70 backdrop-blur-xs transition-opacity duration-150",
+                floatingVisible ? "opacity-100" : "opacity-0",
+              )}
+            >
+              {actionButtons}
+            </div>
+          </div>,
+          floatingHost.container,
+        )
+      : null;
 
   return (
     <div
@@ -231,17 +691,34 @@ function FramedPageRow(props: Parameters<typeof AgentPageRow>[0]) {
     >
       {borderless ? (
         <>
-          {notes.length > 0 ? (
+          {isNoHoverPointer ? (
+            <div
+              data-agent-page-controls="inline"
+              className="mb-0.5 flex min-w-0 select-none items-center justify-between gap-2"
+            >
+              {notes.length > 0 ? (
+                <span className="min-w-0 truncate text-[12px] leading-5 text-muted-foreground">
+                  {notes}
+                </span>
+              ) : (
+                <span />
+              )}
+              <div className="flex shrink-0 items-center gap-0.5">{actionButtons}</div>
+            </div>
+          ) : notes.length > 0 ? (
             <div className="select-none pb-0.5 text-[12px] leading-5 text-muted-foreground">
               {notes}
             </div>
           ) : null}
-          <div className="relative">
+          <div
+            ref={frameWrapRef}
+            className="relative"
+            onMouseEnter={useFloatingControls ? onPageMouseEnter : undefined}
+            onMouseLeave={useFloatingControls ? onPageMouseLeave : undefined}
+          >
             <InlinePage key={version.versionId} version={version} page={page} borderless />
-            <div className="absolute end-2 top-2 z-10 flex items-center gap-0.5 rounded-md bg-background/90 p-0.5 shadow-sm ring-1 ring-border/70 backdrop-blur-xs opacity-0 transition-opacity duration-150 focus-within:opacity-100 group-hover/page:opacity-100 pointer-coarse:opacity-100">
-              {actionButtons}
-            </div>
           </div>
+          {floatingControlsPortal}
         </>
       ) : (
         <>
