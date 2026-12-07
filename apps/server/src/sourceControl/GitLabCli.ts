@@ -83,6 +83,12 @@ export interface GitLabCliShape {
     readonly repository: string;
   }) => Effect.Effect<GitLabRepositoryCloneUrls, GitLabCliError>;
 
+  readonly listRepositories: (input: {
+    readonly cwd: string;
+    readonly host?: string;
+    readonly limit?: number;
+  }) => Effect.Effect<ReadonlyArray<GitLabRepositoryCloneUrls>, GitLabCliError>;
+
   readonly createRepository: (input: {
     readonly cwd: string;
     readonly repository: string;
@@ -180,8 +186,15 @@ const RawGitLabRepositoryCloneUrlsSchema = Schema.Struct({
   web_url: TrimmedNonEmptyString,
   http_url_to_repo: TrimmedNonEmptyString,
   ssh_url_to_repo: TrimmedNonEmptyString,
+  archived: Schema.optional(Schema.Boolean),
   default_branch: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
 });
+
+const RawGitLabRepositoryListSchema = Schema.Array(RawGitLabRepositoryCloneUrlsSchema);
+
+const DEFAULT_LIST_REPOSITORIES_LIMIT = 100;
+const MAX_LIST_REPOSITORIES_LIMIT = 100;
+const MAX_LIST_REPOSITORIES_PAGES = 5;
 
 const RawGitLabDefaultBranchSchema = Schema.Struct({
   default_branch: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
@@ -213,7 +226,11 @@ function normalizeCreatedRepositoryCloneUrls(
 function decodeGitLabJson<S extends Schema.Top>(
   raw: string,
   schema: S,
-  operation: "getRepositoryCloneUrls" | "getDefaultBranch" | "createRepository",
+  operation:
+    | "getRepositoryCloneUrls"
+    | "listRepositories"
+    | "getDefaultBranch"
+    | "createRepository",
   invalidDetail: string,
 ): Effect.Effect<S["Type"], GitLabCliError, S["DecodingServices"]> {
   return Schema.decodeEffect(Schema.fromJsonString(schema))(raw).pipe(
@@ -381,6 +398,59 @@ export const make = Effect.fn("makeGitLabCli")(function* () {
         Effect.map(normalizeRepositoryCloneUrls),
       );
     },
+    listRepositories: (input) =>
+      Effect.gen(function* () {
+        const limit = Math.max(
+          1,
+          Math.min(MAX_LIST_REPOSITORIES_LIMIT, input.limit ?? DEFAULT_LIST_REPOSITORIES_LIMIT),
+        );
+        const normalizedHost = input.host?.trim().toLowerCase();
+        const hostArgs =
+          normalizedHost && normalizedHost !== "gitlab.com" ? ["--hostname", normalizedHost] : [];
+        const perPage = Math.min(100, limit);
+        const seen = new Set<string>();
+        const repositories: GitLabRepositoryCloneUrls[] = [];
+
+        for (let page = 1; page <= MAX_LIST_REPOSITORIES_PAGES; page += 1) {
+          const endpoint = `projects?membership=true&archived=false&order_by=last_activity_at&sort=desc&per_page=${perPage}&page=${page}`;
+          const result = yield* execute({
+            cwd: input.cwd,
+            args: ["api", ...hostArgs, endpoint],
+          });
+          const raw = result.stdout.trim();
+          const pageItems =
+            raw.length === 0
+              ? []
+              : yield* decodeGitLabJson(
+                  raw,
+                  RawGitLabRepositoryListSchema,
+                  "listRepositories",
+                  "GitLab CLI returned invalid repository list JSON.",
+                );
+
+          for (const item of pageItems) {
+            if (item.archived === true) {
+              continue;
+            }
+            const normalized = normalizeRepositoryCloneUrls(item);
+            const key = normalized.nameWithOwner.toLowerCase();
+            if (seen.has(key)) {
+              continue;
+            }
+            seen.add(key);
+            repositories.push(normalized);
+            if (repositories.length >= limit) {
+              return repositories;
+            }
+          }
+
+          if (pageItems.length < perPage) {
+            break;
+          }
+        }
+
+        return repositories;
+      }),
     createRepository: (input) => {
       const { namespacePath, projectPath } = parseRepositoryPath(input.repository);
       const namespaceId: Effect.Effect<number | null, GitLabCliError> = namespacePath

@@ -68,6 +68,15 @@ function makeLayer(input: {
   readonly git?: Partial<GitVcsDriver.GitVcsDriverShape>;
   readonly configuredProtocol?: SourceControlCloneProtocol;
   readonly discoveredPreferredProtocol?: "ssh" | "https" | null;
+  readonly discoveredAccounts?: ReadonlyArray<{
+    readonly host: string;
+    readonly account: Option.Option<string>;
+    readonly status: "authenticated" | "unauthenticated" | "unknown";
+    readonly active?: boolean;
+    readonly preferredProtocol?: "ssh" | "https";
+    readonly source?: "cli" | "env" | "saved";
+    readonly detail: Option.Option<string>;
+  }>;
 }) {
   return SourceControlRepositoryService.layer.pipe(
     Layer.provide(
@@ -90,6 +99,7 @@ function makeLayer(input: {
               ...(input.discoveredPreferredProtocol
                 ? { preferredProtocol: input.discoveredPreferredProtocol }
                 : {}),
+              ...(input.discoveredAccounts ? { accounts: input.discoveredAccounts } : {}),
             },
           },
         ]),
@@ -566,5 +576,109 @@ it.effect(
         ),
       );
       assert.equal(explicitOverridesSetting.remoteUrl, CLONE_URLS.sshUrl);
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "rejects unauthenticated custom hosts on listRepositories and lookupRepository and honors per-host preferredProtocol",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const parent = yield* fs.makeTempDirectoryScoped({
+        prefix: "t3-source-control-host-auth-",
+      });
+      const listedHosts: Array<string | undefined> = [];
+      const lookedUpHosts: Array<string | undefined> = [];
+      const provider = makeProvider({
+        listRepositories: (input) =>
+          Effect.sync(() => {
+            listedHosts.push(input.host);
+            return [
+              {
+                provider: "github",
+                nameWithOwner: "acme/app",
+                url: "https://github.acme.internal/acme/app",
+                sshUrl: "git@github.acme.internal:acme/app.git",
+              },
+            ];
+          }),
+        getRepositoryCloneUrls: (input) =>
+          Effect.sync(() => {
+            lookedUpHosts.push(input.host);
+            return {
+              nameWithOwner: "acme/app",
+              url: "https://github.acme.internal/acme/app",
+              sshUrl: "git@github.acme.internal:acme/app.git",
+            };
+          }),
+      });
+      const accounts = [
+        {
+          host: "github.com",
+          account: Option.some("octocat"),
+          status: "authenticated" as const,
+          active: true,
+          preferredProtocol: "ssh" as const,
+          detail: Option.none(),
+        },
+        {
+          host: "github.acme.internal",
+          account: Option.some("corp"),
+          status: "authenticated" as const,
+          active: true,
+          preferredProtocol: "https" as const,
+          detail: Option.none(),
+        },
+      ];
+      const layer = makeLayer({
+        provider,
+        configuredProtocol: "auto",
+        discoveredPreferredProtocol: "ssh",
+        discoveredAccounts: accounts,
+      });
+
+      const unauthList = yield* Effect.gen(function* () {
+        const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+        return yield* service.listRepositories({
+          provider: "github",
+          host: "evil.attacker.example",
+        });
+      }).pipe(Effect.provide(layer), Effect.result);
+      assert.equal(unauthList._tag, "Failure");
+      assert.deepStrictEqual(listedHosts, []);
+
+      const unauthLookup = yield* Effect.gen(function* () {
+        const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+        return yield* service.lookupRepository({
+          provider: "github",
+          repository: "acme/app",
+          host: "evil.attacker.example",
+        });
+      }).pipe(Effect.provide(layer), Effect.result);
+      assert.equal(unauthLookup._tag, "Failure");
+      assert.deepStrictEqual(lookedUpHosts, []);
+
+      const listed = yield* Effect.gen(function* () {
+        const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+        return yield* service.listRepositories({
+          provider: "github",
+          host: "github.acme.internal",
+        });
+      }).pipe(Effect.provide(layer));
+      assert.equal(listed.repositories.length, 1);
+      assert.deepStrictEqual(listedHosts, ["github.acme.internal"]);
+
+      const cloned = yield* Effect.gen(function* () {
+        const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+        return yield* service.cloneRepository({
+          provider: "github",
+          repository: "acme/app",
+          host: "github.acme.internal",
+          destinationPath: path.join(parent, "acme-app"),
+        });
+      }).pipe(Effect.provide(layer));
+      assert.equal(cloned.remoteUrl, "https://github.acme.internal/acme/app");
+      assert.deepStrictEqual(lookedUpHosts, ["github.acme.internal"]);
     }).pipe(Effect.provide(NodeServices.layer)),
 );

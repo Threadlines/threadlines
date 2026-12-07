@@ -100,6 +100,7 @@ export interface SourceControlProviderShape {
   }) => Effect.Effect<SourceControlRepositoryCloneUrls, SourceControlProviderError>;
   readonly listRepositories: (input: {
     readonly cwd: string;
+    readonly host?: string;
     readonly limit?: number;
   }) => Effect.Effect<ReadonlyArray<SourceControlRepositoryInfo>, SourceControlProviderError>;
   readonly createRepository: (input: {

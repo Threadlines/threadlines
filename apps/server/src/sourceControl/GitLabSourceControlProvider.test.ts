@@ -191,3 +191,58 @@ gitlab.com
   assert.strictEqual(truncated.status, "unknown");
   assert.strictEqual(truncated.accounts, undefined);
 });
+
+it.effect(
+  "samples recent merged GitLab merge requests using context host and filters bot authors",
+  () => {
+    const seenArgs: Array<ReadonlyArray<string>> = [];
+    return Effect.gen(function* () {
+      const provider = yield* makeProvider({
+        execute: (input) => {
+          seenArgs.push(input.args);
+          return Effect.succeed({
+            stdout: JSON.stringify([
+              { title: "chore(deps): bump foo", description: "auto", author: { bot: true } },
+              {
+                title: "feat: add oauth",
+                description: "## Summary\nOAuth support",
+                author: { bot: false },
+              },
+              { title: "   ", description: "empty title" },
+              { title: "fix: handle retry", description: null },
+            ]),
+            stderr: "",
+            exitCode: ChildProcessSpawner.ExitCode(0),
+            stdoutTruncated: false,
+            stderrTruncated: false,
+          });
+        },
+      });
+      const samples = yield* provider.listRecentMergedChangeRequests({
+        cwd: "/repo",
+        context: {
+          provider: {
+            kind: "gitlab",
+            name: "GitLab Self-Hosted",
+            baseUrl: "https://gitlab.acme.internal",
+          },
+          remoteName: "upstream",
+          remoteUrl: "git@gitlab.acme.internal:team/sub/app.git",
+        },
+        limit: 2,
+      });
+      assert.deepStrictEqual(samples, [
+        { title: "feat: add oauth", body: "## Summary\nOAuth support" },
+        { title: "fix: handle retry", body: "" },
+      ]);
+      assert.deepStrictEqual(seenArgs, [
+        [
+          "api",
+          "--hostname",
+          "gitlab.acme.internal",
+          "projects/team%2Fsub%2Fapp/merge_requests?state=merged&order_by=updated_at&sort=desc&per_page=8",
+        ],
+      ]);
+    });
+  },
+);

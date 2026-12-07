@@ -368,4 +368,61 @@ layer("GitLabCli.layer", (it) => {
       expect(secondArgs).toContain("title=Draft: Already marked");
     }),
   );
+
+  it.effect(
+    "lists repositories with optional self-hosted --hostname and skips archived entries",
+    () =>
+      Effect.gen(function* () {
+        mockedRun.mockReturnValueOnce(
+          Effect.succeed(
+            processOutput(
+              // @effect-diagnostics-next-line preferSchemaOverJson:off
+              JSON.stringify([
+                {
+                  path_with_namespace: "team/sub/app",
+                  web_url: "https://gitlab.acme.internal/team/sub/app",
+                  http_url_to_repo: "https://gitlab.acme.internal/team/sub/app.git",
+                  ssh_url_to_repo: "git@gitlab.acme.internal:team/sub/app.git",
+                  archived: false,
+                },
+                {
+                  path_with_namespace: "team/archived",
+                  web_url: "https://gitlab.acme.internal/team/archived",
+                  http_url_to_repo: "https://gitlab.acme.internal/team/archived.git",
+                  ssh_url_to_repo: "git@gitlab.acme.internal:team/archived.git",
+                  archived: true,
+                },
+              ]),
+            ),
+          ),
+        );
+
+        const glab = yield* GitLabCli.GitLabCli;
+        const result = yield* glab.listRepositories({
+          cwd: "/repo",
+          host: "gitlab.acme.internal",
+          limit: 10,
+        });
+
+        assert.deepStrictEqual(result, [
+          {
+            nameWithOwner: "team/sub/app",
+            url: "https://gitlab.acme.internal/team/sub/app",
+            sshUrl: "git@gitlab.acme.internal:team/sub/app.git",
+          },
+        ]);
+        expect(mockedRun).toHaveBeenCalledWith(
+          expect.objectContaining({
+            command: "glab",
+            cwd: "/repo",
+            args: [
+              "api",
+              "--hostname",
+              "gitlab.acme.internal",
+              "projects?membership=true&archived=false&order_by=last_activity_at&sort=desc&per_page=10&page=1",
+            ],
+          }),
+        );
+      }),
+  );
 });

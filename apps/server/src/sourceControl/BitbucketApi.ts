@@ -16,6 +16,7 @@ import {
 } from "@threadlines/contracts";
 import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 import { parseGitRemoteEndpoint, sanitizeBranchFragment } from "@threadlines/shared/git";
+import { canonicalHostFromUrl } from "@threadlines/shared/sourceControl";
 
 import { ServerSecretStore } from "../auth/Services/ServerSecretStore.ts";
 import * as BitbucketPullRequests from "./bitbucketPullRequests.ts";
@@ -108,6 +109,61 @@ const RawBitbucketRepositorySchema = Schema.Struct({
     ),
   ),
 });
+
+const RawBitbucketWorkspaceListSchema = Schema.Struct({
+  values: Schema.Array(
+    Schema.Struct({
+      slug: TrimmedNonEmptyString,
+    }),
+  ),
+  next: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
+});
+
+const RawBitbucketRepositoryListItemSchema = Schema.Struct({
+  full_name: TrimmedNonEmptyString,
+  updated_on: Schema.optional(Schema.NullOr(Schema.String)),
+  links: Schema.Struct({
+    html: Schema.optional(
+      Schema.Struct({
+        href: TrimmedNonEmptyString,
+      }),
+    ),
+    clone: Schema.optional(
+      Schema.Array(
+        Schema.Struct({
+          name: TrimmedNonEmptyString,
+          href: TrimmedNonEmptyString,
+        }),
+      ),
+    ),
+  }),
+});
+
+const RawBitbucketRepositoryListSchema = Schema.Struct({
+  values: Schema.Array(RawBitbucketRepositoryListItemSchema),
+  next: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
+});
+
+const RawBitbucketRecentPullRequestListSchema = Schema.Struct({
+  values: Schema.Array(
+    Schema.Struct({
+      title: Schema.String,
+      description: Schema.optional(Schema.NullOr(Schema.String)),
+      author: Schema.optional(
+        Schema.NullOr(
+          Schema.Struct({
+            type: Schema.optional(Schema.String),
+          }),
+        ),
+      ),
+    }),
+  ),
+});
+
+const DEFAULT_BITBUCKET_LIST_REPOSITORIES_LIMIT = 100;
+const MAX_BITBUCKET_LIST_REPOSITORIES_LIMIT = 100;
+const MAX_BITBUCKET_WORKSPACE_PAGES = 5;
+const MAX_BITBUCKET_REPO_PAGES_PER_WORKSPACE = 2;
 
 const RawBitbucketBranchingModelSchema = Schema.Struct({
   development: Schema.optional(
@@ -225,6 +281,16 @@ export interface BitbucketApiShape {
     readonly context?: SourceControlProvider.SourceControlProviderContext;
     readonly repository: string;
   }) => Effect.Effect<SourceControlRepositoryCloneUrls, BitbucketApiError>;
+  readonly listRepositories: (input: {
+    readonly cwd: string;
+    readonly host?: string;
+    readonly limit?: number;
+  }) => Effect.Effect<ReadonlyArray<SourceControlRepositoryCloneUrls>, BitbucketApiError>;
+  readonly listRecentMergedPullRequests: (input: {
+    readonly cwd: string;
+    readonly context?: SourceControlProvider.SourceControlProviderContext;
+    readonly limit: number;
+  }) => Effect.Effect<ReadonlyArray<SourceControlProvider.ChangeRequestSample>, BitbucketApiError>;
   readonly createRepository: (input: {
     readonly cwd: string;
     readonly repository: string;
@@ -1308,6 +1374,178 @@ export const make = Effect.fn("makeBitbucketApi")(function* () {
       ),
     getRepositoryCloneUrls: (input) =>
       getRepository(input).pipe(Effect.map(normalizeRepositoryCloneUrls)),
+    listRepositories: (input) =>
+      Effect.gen(function* () {
+        const limit = Math.max(
+          1,
+          Math.min(
+            MAX_BITBUCKET_LIST_REPOSITORIES_LIMIT,
+            input.limit ?? DEFAULT_BITBUCKET_LIST_REPOSITORIES_LIMIT,
+          ),
+        );
+        const requestedHost = input.host?.trim().toLowerCase();
+        const configuredHost = canonicalHostFromUrl(config.baseUrl);
+        if (
+          requestedHost &&
+          requestedHost !== "bitbucket.org" &&
+          (configuredHost === null || requestedHost !== configuredHost)
+        ) {
+          return yield* new BitbucketApiError({
+            operation: "listRepositories",
+            detail: `Bitbucket Cloud repository listing does not support host "${requestedHost}".`,
+          });
+        }
+
+        const workspacesResult = yield* Effect.gen(function* () {
+          const slugs: string[] = [];
+          let nextUrl: string | null = apiUrl("/workspaces?pagelen=50");
+          for (let page = 0; page < MAX_BITBUCKET_WORKSPACE_PAGES && nextUrl !== null; page += 1) {
+            const authorizedUrl: string = yield* resolveAuthorizedRequestUrl(
+              "listRepositories",
+              config.baseUrl,
+              nextUrl,
+            );
+            const response: Schema.Schema.Type<typeof RawBitbucketWorkspaceListSchema> =
+              yield* executeJson(
+                "listRepositories",
+                HttpClientRequest.get(authorizedUrl),
+                RawBitbucketWorkspaceListSchema,
+              );
+            for (const workspace of response.values) {
+              slugs.push(workspace.slug);
+            }
+            nextUrl = response.next ?? null;
+          }
+          return slugs;
+        }).pipe(Effect.result);
+
+        if (workspacesResult._tag === "Failure") {
+          const err = workspacesResult.failure;
+          // Repository-scoped Bitbucket access tokens return HTTP 403 on
+          // /workspaces; when the token carries its saved repository slug,
+          // surface that single repository cleanly.
+          if (err.status === 403) {
+            const credentials = yield* resolveActiveCredentials();
+            const scopedRepo =
+              credentials?.authType === "access-token" ? credentials.repository : undefined;
+            const locator = scopedRepo ? parseBitbucketRepositorySlug(scopedRepo) : null;
+            if (locator !== null) {
+              const single = yield* getRepositoryFromLocator(locator);
+              return [normalizeRepositoryCloneUrls(single)];
+            }
+          }
+          return yield* err;
+        }
+
+        const slugs = workspacesResult.success;
+        if (slugs.length === 0) {
+          return [];
+        }
+
+        const perWorkspaceLimit = Math.min(100, limit);
+        const perWorkspaceEntries = yield* Effect.forEach(
+          slugs,
+          (slug) =>
+            Effect.gen(function* () {
+              const items: Array<{
+                readonly info: SourceControlRepositoryCloneUrls;
+                readonly updatedAtMs: number;
+              }> = [];
+              let nextUrl: string | null = apiUrl(
+                `/repositories/${encodeURIComponent(slug)}?sort=-updated_on&pagelen=${perWorkspaceLimit}`,
+              );
+              for (
+                let page = 0;
+                page < MAX_BITBUCKET_REPO_PAGES_PER_WORKSPACE &&
+                nextUrl !== null &&
+                items.length < limit;
+                page += 1
+              ) {
+                const authorizedUrl: string = yield* resolveAuthorizedRequestUrl(
+                  "listRepositories",
+                  config.baseUrl,
+                  nextUrl,
+                );
+                const response: Schema.Schema.Type<typeof RawBitbucketRepositoryListSchema> =
+                  yield* executeJson(
+                    "listRepositories",
+                    HttpClientRequest.get(authorizedUrl),
+                    RawBitbucketRepositoryListSchema,
+                  );
+                for (const raw of response.values) {
+                  const updatedAtMs = raw.updated_on ? Date.parse(raw.updated_on) : 0;
+                  items.push({
+                    info: normalizeRepositoryCloneUrls({
+                      full_name: raw.full_name,
+                      links: raw.links,
+                    }),
+                    updatedAtMs: Number.isFinite(updatedAtMs) ? updatedAtMs : 0,
+                  });
+                  if (items.length >= limit) {
+                    break;
+                  }
+                }
+                nextUrl = response.next ?? null;
+              }
+              return items;
+            }).pipe(Effect.catch(() => Effect.succeed([]))),
+          { concurrency: 4 },
+        );
+
+        const flattened = perWorkspaceEntries
+          .flat()
+          .toSorted((left, right) => right.updatedAtMs - left.updatedAtMs);
+        const seen = new Set<string>();
+        const repositories: SourceControlRepositoryCloneUrls[] = [];
+        for (const entry of flattened) {
+          const key = entry.info.nameWithOwner.toLowerCase();
+          if (seen.has(key)) {
+            continue;
+          }
+          seen.add(key);
+          repositories.push(entry.info);
+          if (repositories.length >= limit) {
+            break;
+          }
+        }
+        return repositories;
+      }),
+    listRecentMergedPullRequests: (input) =>
+      Effect.gen(function* () {
+        if (input.limit <= 0) {
+          return [];
+        }
+        const repository = yield* resolveRepository(input);
+        const pageLen = Math.min(Math.max(input.limit * 4, input.limit), 40);
+        const payload = yield* executeJson(
+          "listRecentMergedPullRequests",
+          HttpClientRequest.get(
+            apiUrl(
+              `/repositories/${encodeURIComponent(repository.workspace)}/${encodeURIComponent(repository.repoSlug)}/pullrequests?state=MERGED&sort=-updated_on&pagelen=${pageLen}`,
+            ),
+          ),
+          RawBitbucketRecentPullRequestListSchema,
+        );
+        const samples: SourceControlProvider.ChangeRequestSample[] = [];
+        for (const item of payload.values) {
+          const authorType = item.author?.type?.trim().toLowerCase();
+          if (authorType && authorType !== "user") {
+            continue;
+          }
+          const title = item.title.trim();
+          if (title.length === 0) {
+            continue;
+          }
+          samples.push({
+            title,
+            body: item.description?.trim() ?? "",
+          });
+          if (samples.length >= input.limit) {
+            break;
+          }
+        }
+        return samples;
+      }),
     createRepository: (input) =>
       (input.visibility === "internal"
         ? Effect.fail(

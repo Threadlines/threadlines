@@ -1,7 +1,11 @@
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import { SourceControlProviderError, type ChangeRequest } from "@threadlines/contracts";
+import {
+  SourceControlProviderError,
+  type ChangeRequest,
+  type SourceControlRepositoryInfo,
+} from "@threadlines/contracts";
 
 import * as BitbucketApi from "./BitbucketApi.ts";
 import * as BitbucketPullRequests from "./bitbucketPullRequests.ts";
@@ -65,9 +69,14 @@ export const make = Effect.fn("makeBitbucketSourceControlProvider")(function* ()
           Effect.mapError((error) => providerError("listChangeRequests", error)),
         );
     },
-    // Pull request samples are not collected for Bitbucket yet; generated text
-    // falls back to the repository's commit subjects.
-    listRecentMergedChangeRequests: () => Effect.succeed([]),
+    listRecentMergedChangeRequests: (input) =>
+      bitbucket
+        .listRecentMergedPullRequests({
+          cwd: input.cwd,
+          ...(input.context ? { context: input.context } : {}),
+          limit: input.limit,
+        })
+        .pipe(Effect.mapError((error) => providerError("listRecentMergedChangeRequests", error))),
     getChangeRequest: (input) =>
       bitbucket.getPullRequest(input).pipe(
         Effect.map(toChangeRequest),
@@ -93,13 +102,17 @@ export const make = Effect.fn("makeBitbucketSourceControlProvider")(function* ()
       bitbucket
         .getRepositoryCloneUrls(input)
         .pipe(Effect.mapError((error) => providerError("getRepositoryCloneUrls", error))),
-    listRepositories: () =>
-      Effect.fail(
-        new SourceControlProviderError({
-          provider: "bitbucket",
-          operation: "listRepositories",
-          detail: "Bitbucket repository listing is not supported yet.",
-        }),
+    listRepositories: (input) =>
+      bitbucket.listRepositories(input).pipe(
+        Effect.map((items) =>
+          items.map((item): SourceControlRepositoryInfo => ({
+            provider: "bitbucket",
+            nameWithOwner: item.nameWithOwner,
+            url: item.url,
+            sshUrl: item.sshUrl,
+          })),
+        ),
+        Effect.mapError((error) => providerError("listRepositories", error)),
       ),
     createRepository: (input) =>
       bitbucket

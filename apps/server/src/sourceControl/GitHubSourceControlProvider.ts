@@ -408,11 +408,19 @@ export const make = Effect.fn("makeGitHubSourceControlProvider")(function* () {
         })
         .pipe(Effect.mapError((error) => providerError("getRepositoryCloneUrls", error)));
     },
-    listRepositories: (input) =>
-      github.listRepositories(input).pipe(
-        Effect.map((repositories) => repositories.map(toRepositoryInfo)),
-        Effect.mapError((error) => providerError("listRepositories", error)),
-      ),
+    listRepositories: (input) => {
+      const host = canonicalSourceControlHost(input.host);
+      return github
+        .listRepositories({
+          cwd: input.cwd,
+          ...(host !== null ? { host } : {}),
+          ...(input.limit !== undefined ? { limit: input.limit } : {}),
+        })
+        .pipe(
+          Effect.map((repositories) => repositories.map(toRepositoryInfo)),
+          Effect.mapError((error) => providerError("listRepositories", error)),
+        );
+    },
     createRepository: (input) =>
       github
         .createRepository(input)

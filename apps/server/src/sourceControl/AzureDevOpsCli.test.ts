@@ -353,4 +353,164 @@ describe("AzureDevOpsCli.layer", () => {
       expect(args[draftIndex + 1]).toBe("true");
     }).pipe(Effect.provide(layer)),
   );
+
+  it.effect("refuses az rest against untrusted hosts and stages JSON bodies via temp file", () =>
+    Effect.gen(function* () {
+      const az = yield* AzureDevOpsCli.AzureDevOpsCli;
+      const rejected = yield* Effect.result(
+        az.rest({
+          operation: "test.untrusted",
+          cwd: "/repo",
+          method: "get",
+          url: "https://evil.example.com/_apis/git/repositories?api-version=7.1",
+        }),
+      );
+      assert.equal(rejected._tag, "Failure");
+      expect(mockRun).not.toHaveBeenCalled();
+
+      let capturedBodyPath: string | null = null;
+      mockRun.mockImplementationOnce((input) => {
+        const bodyFlagIndex = input.args.indexOf("--body");
+        if (bodyFlagIndex >= 0) {
+          capturedBodyPath = input.args[bodyFlagIndex + 1]?.replace(/^@/, "") ?? null;
+        }
+        return Effect.succeed(processOutput('{"id":7}'));
+      });
+
+      const ok = yield* az.rest({
+        operation: "test.post",
+        cwd: "/repo",
+        method: "post",
+        url: "https://dev.azure.com/acme/proj/_apis/git/repositories/repo/pullRequests/1/threads?api-version=7.1",
+        body: { status: 1, comments: [{ content: "Looks good" }] },
+      });
+      assert.equal(ok.stdout, '{"id":7}');
+      const args = mockRun.mock.calls[0]?.[0].args ?? [];
+      expect(args).toContain("--resource");
+      expect(args).toContain(AzureDevOpsCli.AZURE_DEVOPS_RESOURCE_ID);
+      expect(capturedBodyPath).not.toBeNull();
+      // Temp file is cleaned up after rest() settles.
+      const fs = yield* FileSystem.FileSystem;
+      assert.equal(yield* fs.exists(capturedBodyPath!), false);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "lists repositories across Azure organizations and resolves org/project/repo without --detect",
+    () =>
+      Effect.gen(function* () {
+        mockRun
+          .mockReturnValueOnce(Effect.succeed(processOutput('{"id":"member-1"}')))
+          .mockReturnValueOnce(Effect.succeed(processOutput('{"value":[{"accountName":"acme"}]}')))
+          .mockReturnValueOnce(
+            Effect.succeed(
+              processOutput(
+                // @effect-diagnostics-next-line preferSchemaOverJson:off
+                JSON.stringify({
+                  value: [
+                    {
+                      name: "tools",
+                      webUrl: "https://dev.azure.com/acme/proj/_git/tools",
+                      remoteUrl: "https://dev.azure.com/acme/proj/_git/tools",
+                      sshUrl: "git@ssh.dev.azure.com:v3/acme/proj/tools",
+                      isDisabled: false,
+                      project: { name: "proj" },
+                    },
+                    {
+                      name: "disabled-repo",
+                      webUrl: "https://dev.azure.com/acme/proj/_git/disabled-repo",
+                      remoteUrl: "https://dev.azure.com/acme/proj/_git/disabled-repo",
+                      sshUrl: "git@ssh.dev.azure.com:v3/acme/proj/disabled-repo",
+                      isDisabled: true,
+                      project: { name: "proj" },
+                    },
+                  ],
+                }),
+              ),
+            ),
+          )
+          .mockReturnValueOnce(
+            Effect.succeed(
+              processOutput(
+                // @effect-diagnostics-next-line preferSchemaOverJson:off
+                JSON.stringify({
+                  name: "tools",
+                  webUrl: "https://dev.azure.com/acme/proj/_git/tools",
+                  remoteUrl: "https://dev.azure.com/acme/proj/_git/tools",
+                  sshUrl: "git@ssh.dev.azure.com:v3/acme/proj/tools",
+                  project: { name: "proj" },
+                }),
+              ),
+            ),
+          );
+
+        const az = yield* AzureDevOpsCli.AzureDevOpsCli;
+        const repos = yield* az.listRepositories({ cwd: "/workspace", limit: 10 });
+        assert.deepStrictEqual(repos, [
+          {
+            nameWithOwner: "acme/proj/tools",
+            url: "https://dev.azure.com/acme/proj/_git/tools",
+            sshUrl: "git@ssh.dev.azure.com:v3/acme/proj/tools",
+          },
+        ]);
+
+        const urls = yield* az.getRepositoryCloneUrls({
+          cwd: "/workspace",
+          repository: "acme/proj/tools",
+        });
+        assert.equal(urls.nameWithOwner, "acme/proj/tools");
+        const lookupArgs = mockRun.mock.calls[3]?.[0].args ?? [];
+        expect(lookupArgs).toContain("--organization");
+        expect(lookupArgs).toContain("https://dev.azure.com/acme");
+        expect(lookupArgs).toContain("--project");
+        expect(lookupArgs).toContain("proj");
+        expect(lookupArgs).not.toContain("--detect");
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "samples recent completed pull requests honoring remote context and skipping container authors",
+    () =>
+      Effect.gen(function* () {
+        mockRun.mockReturnValueOnce(
+          Effect.succeed(
+            processOutput(
+              // @effect-diagnostics-next-line preferSchemaOverJson:off
+              JSON.stringify([
+                { title: "Auto merge", description: "bot", createdBy: { isContainer: true } },
+                {
+                  title: "feat: azure pr",
+                  description: "Details",
+                  createdBy: { isContainer: false },
+                },
+              ]),
+            ),
+          ),
+        );
+        const az = yield* AzureDevOpsCli.AzureDevOpsCli;
+        const samples = yield* az.listRecentCompletedPullRequests({
+          cwd: "/repo",
+          context: {
+            provider: {
+              kind: "azure-devops",
+              name: "Azure DevOps",
+              baseUrl: "https://dev.azure.com",
+            },
+            remoteName: "upstream",
+            remoteUrl: "git@ssh.dev.azure.com:v3/acme/proj/tools",
+          },
+          limit: 4,
+        });
+        assert.deepStrictEqual(samples, [{ title: "feat: azure pr", body: "Details" }]);
+        const args = mockRun.mock.calls[0]?.[0].args ?? [];
+        expect(args).toContain("--organization");
+        expect(args).toContain("https://dev.azure.com/acme");
+        expect(args).toContain("--project");
+        expect(args).toContain("proj");
+        expect(args).toContain("--repository");
+        expect(args).toContain("tools");
+        expect(args).toContain("--status");
+        expect(args).toContain("completed");
+      }).pipe(Effect.provide(layer)),
+  );
 });
