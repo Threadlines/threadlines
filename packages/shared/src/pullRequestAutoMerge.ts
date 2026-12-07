@@ -12,7 +12,10 @@
 import type { PullRequestDetail } from "@threadlines/contracts";
 
 import { pullRequestChecksWait } from "./pullRequestPolling.ts";
-import { resolvePullRequestWriteAccess } from "./sourceControl.ts";
+import {
+  resolveChangeRequestPresentationForKind,
+  resolvePullRequestWriteAccess,
+} from "./sourceControl.ts";
 
 /**
  * How long after the pull request last changed the server holds off. A push
@@ -49,7 +52,9 @@ export interface PullRequestAutoMergeInput {
     | "updatedAt"
     | "viewer"
     | "capabilities"
-  >;
+  > & {
+    readonly provider?: PullRequestDetail["provider"];
+  };
   /**
    * The thread also fixes failing checks on its own, so a failure is something
    * to wait out rather than a reason to stop.
@@ -111,6 +116,10 @@ export function resolvePullRequestAutoMergeStep(
   input: PullRequestAutoMergeInput,
 ): PullRequestAutoMergeStep {
   const { detail } = input;
+  const hostName =
+    detail.provider === undefined
+      ? "GitHub"
+      : resolveChangeRequestPresentationForKind(detail.provider).providerName;
   if (detail.state !== "open") {
     return { kind: "stop", reason: `The pull request is ${detail.state}` };
   }
@@ -124,7 +133,7 @@ export function resolvePullRequestAutoMergeStep(
   // Before the checks are weighed at all: a read of another commit than the
   // checkout's shows that other commit's checks, green or red.
   if (pullRequestChecksWait(detail, input.pushedHead, input.now) === "push") {
-    return { kind: "wait", reason: "Waiting for GitHub to see the latest push" };
+    return { kind: "wait", reason: `Waiting for ${hostName} to see the latest push` };
   }
   const failing =
     detail.checksState === "failure" || detail.checks.some((check) => check.status === "failure");
@@ -161,7 +170,12 @@ export function resolvePullRequestAutoMergeStep(
   }
   // The host has not decided yet whether its rules would take the merge.
   if (detail.mergeGate === undefined || detail.mergeability === "unknown") {
-    return { kind: "wait", reason: "Waiting for GitHub to allow the merge" };
+    return { kind: "wait", reason: `Waiting for ${hostName} to allow the merge` };
+  }
+  // GitLab server-side auto-merge requires a head commit SHA so the REST merge
+  // request can enforce `sha` and refuse to merge an unchecked newer commit.
+  if (detail.provider === "gitlab" && !detail.headSha) {
+    return { kind: "wait", reason: "Waiting for GitLab to report the latest commit" };
   }
   return { kind: "merge" };
 }

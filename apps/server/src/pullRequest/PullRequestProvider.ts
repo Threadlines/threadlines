@@ -300,6 +300,8 @@ export interface PullRequestProviderApi {
       readonly updateMethod?: PullRequestUpdateMethod;
       /** Meaningful for `merge`; leaves the head branch standing when absent. */
       readonly deleteBranch?: boolean;
+      /** Meaningful for `merge`; hosts that support commit guards refuse to merge a different head commit. */
+      readonly expectedHeadSha?: string;
     },
   ) => Effect.Effect<void, PullRequestProviderError>;
 

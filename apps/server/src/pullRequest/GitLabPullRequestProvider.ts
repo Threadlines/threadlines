@@ -1,5 +1,6 @@
 import type * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import type * as Schema from "effect/Schema";
 
@@ -21,6 +22,7 @@ import { GitLabCli } from "../sourceControl/GitLabCli.ts";
 import {
   buildGitLabDiscussionJson,
   buildGitLabGraphQlRequestJson,
+  buildGitLabMergeJson,
   buildGitLabMergeRequestUpdateJson,
   buildGitLabNoteBodyJson,
   buildGitLabResolutionJson,
@@ -29,21 +31,27 @@ import {
   decodeGitLabAwardsJson,
   decodeGitLabCommitsJson,
   decodeGitLabDiffsJson,
-  decodeGitLabDiscussionsJson,
+  decodeGitLabDiscussionsPageJson,
   decodeGitLabMergeRequestDetailJson,
   decodeGitLabMergeRequestListJson,
-  decodeGitLabNotesJson,
+  decodeGitLabNotesPageJson,
   decodeGitLabOwnAwardIdJson,
+  decodeGitLabPipelineJobsPageJson,
   decodeGitLabProjectJson,
   decodeGitLabProjectUsersJson,
   decodeGitLabViewerJson,
   GITLAB_AWARD_EMOJI_GRAPHQL_QUERY,
   gitLabAwardName,
+  mergeGitLabPipelineChecks,
   type GitLabDiffRefs,
+  type GitLabMergeRequestRow,
+  type GitLabPipelineJobEntry,
 } from "./gitLabMergeRequest.ts";
 import { capPullRequestDiff, PULL_REQUEST_DIFF_MAX_BYTES } from "./pullRequestDiff.ts";
 import {
   PullRequestProviderError,
+  type ProviderChangeRequestLookup,
+  type ProviderChangeRequestSummary,
   type ProviderRepositoryRef,
   type PullRequestProviderApi,
 } from "./PullRequestProvider.ts";
@@ -52,6 +60,10 @@ const PROVIDER_KIND = "gitlab" as const;
 const DIFF_TIMEOUT_MS = 60_000;
 /** GitLab's own ceiling on `per_page`. */
 const MAX_PAGE_SIZE = 100;
+/** Maximum pages fetched for pipeline jobs or MR activity before capping. */
+const MAX_PIPELINE_JOB_PAGES = 5;
+const MAX_ACTIVITY_PAGES = 5;
+const LOOKUP_NUMBER_BATCH_SIZE = 50;
 /** A merge waits on GitLab settling its pipeline and its merge train. */
 const MERGE_TIMEOUT_MS = 60_000;
 
@@ -141,6 +153,19 @@ function toProviderError(operation: string, error: GitLabCliModule.GitLabCliErro
   });
 }
 
+function isGitLabPipelineJobsAccessError(error: PullRequestProviderError): boolean {
+  if (error.reason !== "failed") {
+    return false;
+  }
+  const lower = error.detail.toLowerCase();
+  return (
+    /\b403\b/u.test(lower) ||
+    /\b404\b/u.test(lower) ||
+    lower.includes("forbidden") ||
+    lower.includes("not found")
+  );
+}
+
 function decodeError(operation: string, subject: string, failure: Cause.Cause<Schema.SchemaError>) {
   return new PullRequestProviderError({
     provider: PROVIDER_KIND,
@@ -171,6 +196,22 @@ function projectPath(repository: string): string {
 
 function query(params: ReadonlyArray<readonly [string, string]>): string {
   return params.map(([key, value]) => `${key}=${encodeURIComponent(value)}`).join("&");
+}
+
+function toLookupSummary(row: GitLabMergeRequestRow): ProviderChangeRequestSummary {
+  return {
+    number: row.number,
+    title: row.title,
+    url: row.url,
+    headBranch: row.headBranch,
+    state: row.state,
+    isDraft: row.isDraft,
+    additions: 0,
+    deletions: 0,
+    updatedAt: row.updatedAt,
+    ...(row.settledAt === undefined ? {} : { settledAt: row.settledAt }),
+    ...(row.autoMergeEnabled === undefined ? {} : { autoMergeEnabled: row.autoMergeEnabled }),
+  };
 }
 
 /** GitLab's own name for each slice; `closed` already excludes merged ones. */
@@ -375,90 +416,294 @@ export const make = Effect.fn("makeGitLabPullRequestProvider")(function* () {
       ),
 
     getChangeRequest: (input) =>
-      Effect.all(
-        [
-          readDetail("detail", input),
-          // Approval is the only per-reviewer verdict GitLab records, and it
-          // lives on an endpoint of its own. A refusal to answer costs the
-          // reviewers their verdicts, not the reader their detail.
-          apiRead({
-            operation: "detail",
-            subject: "approvals",
+      Effect.gen(function* () {
+        const [row, approvals] = yield* Effect.all(
+          [
+            readDetail("detail", input),
+            // Approval is the only per-reviewer verdict GitLab records, and it
+            // lives on an endpoint of its own. A refusal to answer costs the
+            // reviewers their verdicts, not the reader their detail.
+            apiRead({
+              operation: "detail",
+              subject: "approvals",
+              cwd: input.cwd,
+              ...hostOpt(input.host),
+              path: `${mergeRequestPath(input)}/approvals`,
+              decode: decodeGitLabApprovalsJson,
+            }).pipe(Effect.catch(() => Effect.succeed<ReadonlyArray<string>>([]))),
+          ],
+          { concurrency: 2 },
+        );
+
+        const checks =
+          row.headPipelineId === null
+            ? row.checks
+            : yield* Effect.gen(function* () {
+                const jobs: GitLabPipelineJobEntry[] = [];
+                for (let pageNumber = 1; pageNumber <= MAX_PIPELINE_JOB_PAGES; pageNumber += 1) {
+                  const page = yield* apiRead({
+                    operation: "detail",
+                    subject: "pipeline jobs",
+                    cwd: input.cwd,
+                    ...hostOpt(input.host),
+                    path: `projects/${projectPath(input.repository)}/pipelines/${row.headPipelineId}/jobs?${query(
+                      [
+                        ["per_page", String(MAX_PAGE_SIZE)],
+                        ["page", String(pageNumber)],
+                      ],
+                    )}`,
+                    decode: decodeGitLabPipelineJobsPageJson,
+                  });
+                  jobs.push(...page.entries);
+                  if (page.rawCount < MAX_PAGE_SIZE) {
+                    break;
+                  }
+                }
+                return mergeGitLabPipelineChecks({
+                  jobs,
+                  headPipelineCheck: row.checks[0] ?? null,
+                });
+              }).pipe(
+                // UI reads can degrade to the summary pipeline check on any
+                // jobs error, while fresh automation reads only fall back on
+                // permanent access errors (403/404) so transient outages never
+                // flap check names between real jobs and the fallback "Pipeline".
+                Effect.catchIf(
+                  (error) => input.fresh !== true || isGitLabPipelineJobsAccessError(error),
+                  () => Effect.succeed(row.checks),
+                ),
+              );
+
+        const approved = new Set(approvals.map((login) => login.toLowerCase()));
+        const reviewers = row.reviewers.map((reviewer): PullRequestReviewer => ({
+          id: reviewer.id,
+          kind: "user",
+          login: reviewer.login,
+          state: approved.has(reviewer.login.toLowerCase()) ? "approved" : "pending",
+          avatarUrl: reviewer.avatarUrl,
+        }));
+        // Somebody may approve without having been asked, which GitLab
+        // reports on the approvals endpoint alone.
+        const listed = new Set(reviewers.map((reviewer) => reviewer.login.toLowerCase()));
+        for (const login of approvals) {
+          if (!listed.has(login.toLowerCase())) {
+            // The approvals endpoint names no picture with the account.
+            reviewers.push({
+              id: login,
+              kind: "user",
+              login,
+              state: "approved",
+              avatarUrl: null,
+            });
+          }
+        }
+        return {
+          ...row,
+          additions: 0,
+          deletions: 0,
+          checks,
+          reviewers,
+          // A GitLab too old to count the divergence says nothing rather than
+          // "up to date": a missing banner beats a wrong all-clear.
+          baseComparison:
+            row.behindBy === null ? "unknown" : row.behindBy > 0 ? "behind" : "up-to-date",
+          ...(approvals.length > 0 ? { reviewDecision: "approved" as const } : {}),
+          ...(row.headSha === undefined ? {} : { headSha: row.headSha }),
+        };
+      }),
+
+    lookupChangeRequests: (input) =>
+      Effect.gen(function* () {
+        const numbers = new Map<number, ProviderChangeRequestSummary | null>();
+        const branches = new Map<string, ProviderChangeRequestSummary | null>();
+
+        const uniqueNumbers = [...new Set(input.numbers)];
+        for (let offset = 0; offset < uniqueNumbers.length; offset += LOOKUP_NUMBER_BATCH_SIZE) {
+          const batch = uniqueNumbers.slice(offset, offset + LOOKUP_NUMBER_BATCH_SIZE);
+          const rows = yield* apiRead({
+            operation: "lookup",
+            subject: "MR lookup",
             cwd: input.cwd,
             ...hostOpt(input.host),
-            path: `${mergeRequestPath(input)}/approvals`,
-            decode: decodeGitLabApprovalsJson,
-          }).pipe(Effect.catch(() => Effect.succeed<ReadonlyArray<string>>([]))),
-        ],
-        { concurrency: 2 },
-      ).pipe(
-        Effect.map(([row, approvals]) => {
-          const approved = new Set(approvals.map((login) => login.toLowerCase()));
-          const reviewers = row.reviewers.map((reviewer): PullRequestReviewer => ({
-            id: reviewer.id,
-            kind: "user",
-            login: reviewer.login,
-            state: approved.has(reviewer.login.toLowerCase()) ? "approved" : "pending",
-            avatarUrl: reviewer.avatarUrl,
-          }));
-          // Somebody may approve without having been asked, which GitLab
-          // reports on the approvals endpoint alone.
-          const listed = new Set(reviewers.map((reviewer) => reviewer.login.toLowerCase()));
-          for (const login of approvals) {
-            if (!listed.has(login.toLowerCase())) {
-              // The approvals endpoint names no picture with the account.
-              reviewers.push({
-                id: login,
-                kind: "user",
-                login,
-                state: "approved",
-                avatarUrl: null,
-              });
-            }
+            path: `projects/${projectPath(input.repository)}/merge_requests?${query([
+              ["state", "all"],
+              ["per_page", String(MAX_PAGE_SIZE)],
+              ...batch.map((number): readonly [string, string] => ["iids[]", String(number)]),
+            ])}`,
+            decode: decodeGitLabMergeRequestListJson,
+          });
+          const byNumber = new Map(rows.map((row) => [row.number, row]));
+          for (const number of batch) {
+            const matched = byNumber.get(number);
+            numbers.set(number, matched === undefined ? null : toLookupSummary(matched));
           }
-          return {
-            ...row,
-            additions: 0,
-            deletions: 0,
-            reviewers,
-            // A GitLab too old to count the divergence says nothing rather than
-            // "up to date": a missing banner beats a wrong all-clear.
-            baseComparison:
-              row.behindBy === null ? "unknown" : row.behindBy > 0 ? "behind" : "up-to-date",
-            ...(approvals.length > 0 ? { reviewDecision: "approved" as const } : {}),
-            ...(row.diffRefs === null ? {} : { headSha: row.diffRefs.headSha }),
-          };
-        }),
-      ),
+        }
+
+        const uniqueBranches = [...new Set(input.branches)];
+        if (uniqueBranches.length > 0) {
+          const defaultBranch = yield* apiRead({
+            operation: "lookup",
+            subject: "project",
+            cwd: input.cwd,
+            ...hostOpt(input.host),
+            path: `projects/${projectPath(input.repository)}`,
+            decode: decodeGitLabProjectJson,
+          }).pipe(
+            Effect.map((access) => Option.some(access.defaultBranch)),
+            Effect.catch(() => Effect.succeed(Option.none<string | null>())),
+          );
+          yield* Effect.forEach(
+            uniqueBranches,
+            (branch) =>
+              Effect.gen(function* () {
+                const openRows = yield* apiRead({
+                  operation: "lookup",
+                  subject: "MR branch lookup",
+                  cwd: input.cwd,
+                  ...hostOpt(input.host),
+                  path: `projects/${projectPath(input.repository)}/merge_requests?${query([
+                    ["state", "opened"],
+                    ["source_branch", branch],
+                    ["order_by", "updated_at"],
+                    ["sort", "desc"],
+                    ["per_page", String(MAX_PAGE_SIZE)],
+                  ])}`,
+                  decode: decodeGitLabMergeRequestListJson,
+                });
+                const sameRepoOpen = openRows.find((row) => row.isCrossRepository !== true);
+                if (sameRepoOpen !== undefined) {
+                  branches.set(branch, toLookupSummary(sameRepoOpen));
+                  return;
+                }
+                if (openRows.length >= MAX_PAGE_SIZE) {
+                  // Page was filled with fork MRs; leave omitted as inconclusive.
+                  return;
+                }
+                if (Option.isSome(defaultBranch) && branch === defaultBranch.value) {
+                  branches.set(branch, null);
+                  return;
+                }
+
+                const allRows = yield* apiRead({
+                  operation: "lookup",
+                  subject: "MR branch lookup",
+                  cwd: input.cwd,
+                  ...hostOpt(input.host),
+                  path: `projects/${projectPath(input.repository)}/merge_requests?${query([
+                    ["state", "all"],
+                    ["source_branch", branch],
+                    ["order_by", "updated_at"],
+                    ["sort", "desc"],
+                    ["per_page", String(MAX_PAGE_SIZE)],
+                  ])}`,
+                  decode: decodeGitLabMergeRequestListJson,
+                });
+                const sameRepoAll = allRows.filter((row) => row.isCrossRepository !== true);
+                const openRow = sameRepoAll.find((row) => row.state === "open");
+                if (openRow !== undefined) {
+                  branches.set(branch, toLookupSummary(openRow));
+                  return;
+                }
+                if (sameRepoAll.length === 0) {
+                  if (allRows.length < MAX_PAGE_SIZE) {
+                    branches.set(branch, null);
+                  }
+                  return;
+                }
+                if (Option.isNone(defaultBranch)) {
+                  // Cannot prove this branch is not the default branch; leave
+                  // omitted rather than attaching a settled MR to main.
+                  return;
+                }
+                const chosen = sameRepoAll[0];
+                branches.set(
+                  branch,
+                  chosen === undefined || branch === defaultBranch.value
+                    ? null
+                    : toLookupSummary(chosen),
+                );
+              }),
+            { concurrency: 4, discard: true },
+          );
+        }
+
+        return { numbers, branches } satisfies ProviderChangeRequestLookup;
+      }),
 
     getChangeRequestActivity: (input) =>
       Effect.gen(function* () {
         // GitLab names who wrote a note but never whether that is the reader,
-        // so the account is read once and the comparison made here.
-        const viewer = yield* readViewer("activity", input.cwd, input.host).pipe(
-          Effect.catch(() => Effect.succeed<string | null>(null)),
-        );
+        // so the account must resolve before classifying notes; failing here
+        // avoids misclassifying the viewer's own comments as external review.
+        const viewer = yield* readViewer("activity", input.cwd, input.host);
+        if (viewer === null) {
+          return yield* new PullRequestProviderError({
+            provider: PROVIDER_KIND,
+            operation: "activity",
+            reason: "unauthenticated",
+            detail: "GitLab did not name the signed-in account.",
+          });
+        }
         const page = query([["per_page", String(MAX_PAGE_SIZE)]]);
         const [comments, threads, commits, awards] = yield* Effect.all(
           [
-            apiRead({
-              operation: "activity",
-              subject: "notes",
-              cwd: input.cwd,
-              ...hostOpt(input.host),
-              path: `${mergeRequestPath(input)}/notes?${page}&${query([
-                ["order_by", "created_at"],
-                ["sort", "asc"],
-              ])}`,
-              decode: (raw) => decodeGitLabNotesJson(raw, viewer),
+            Effect.gen(function* () {
+              const byId = new Map<string, PullRequestComment>();
+              // Read newest first so long-running MRs with hundreds of older
+              // system notes still surface recent reviewer comments within the
+              // page cap, then sort ascending chronologically for display.
+              for (let pageNumber = 1; pageNumber <= MAX_ACTIVITY_PAGES; pageNumber += 1) {
+                const notesPage = yield* apiRead({
+                  operation: "activity",
+                  subject: "notes",
+                  cwd: input.cwd,
+                  ...hostOpt(input.host),
+                  path: `${mergeRequestPath(input)}/notes?${query([
+                    ["per_page", String(MAX_PAGE_SIZE)],
+                    ["page", String(pageNumber)],
+                    ["order_by", "created_at"],
+                    ["sort", "desc"],
+                  ])}`,
+                  decode: (raw) => decodeGitLabNotesPageJson(raw, viewer),
+                });
+                for (const comment of notesPage.comments) {
+                  if (!byId.has(comment.id)) {
+                    byId.set(comment.id, comment);
+                  }
+                }
+                if (notesPage.rawCount < MAX_PAGE_SIZE) {
+                  break;
+                }
+              }
+              return [...byId.values()].toSorted((left, right) => {
+                const byTime = left.createdAt.localeCompare(right.createdAt);
+                return byTime !== 0 ? byTime : Number(left.id) - Number(right.id);
+              });
             }),
-            apiRead({
-              operation: "activity",
-              subject: "discussions",
-              cwd: input.cwd,
-              ...hostOpt(input.host),
-              path: `${mergeRequestPath(input)}/discussions?${page}`,
-              decode: (raw) => decodeGitLabDiscussionsJson(raw, viewer),
+            Effect.gen(function* () {
+              const byId = new Map<string, PullRequestReviewThread>();
+              for (let pageNumber = 1; pageNumber <= MAX_ACTIVITY_PAGES; pageNumber += 1) {
+                const discussionsPage = yield* apiRead({
+                  operation: "activity",
+                  subject: "discussions",
+                  cwd: input.cwd,
+                  ...hostOpt(input.host),
+                  path: `${mergeRequestPath(input)}/discussions?${query([
+                    ["per_page", String(MAX_PAGE_SIZE)],
+                    ["page", String(pageNumber)],
+                  ])}`,
+                  decode: (raw) => decodeGitLabDiscussionsPageJson(raw, viewer),
+                });
+                for (const thread of discussionsPage.threads) {
+                  if (!byId.has(thread.id)) {
+                    byId.set(thread.id, thread);
+                  }
+                }
+                if (discussionsPage.rawCount < MAX_PAGE_SIZE) {
+                  break;
+                }
+              }
+              return [...byId.values()];
             }),
             apiRead({
               operation: "activity",
@@ -566,6 +811,23 @@ export const make = Effect.fn("makeGitLabPullRequestProvider")(function* () {
           ...hostOpt(input.host),
           path: `${mergeRequestPath(input)}/cancel_merge_when_pipeline_succeeds`,
           method: "POST",
+        }).pipe(Effect.asVoid);
+      }
+      // Automated merges supply `expectedHeadSha`; use GitLab's REST merge
+      // endpoint with `sha` so GitLab rejects HTTP 409 if a newer commit landed.
+      if (input.action === "merge" && input.expectedHeadSha !== undefined) {
+        return api({
+          operation: "runAction",
+          cwd: input.cwd,
+          ...hostOpt(input.host),
+          path: `${mergeRequestPath(input)}/merge`,
+          method: "PUT",
+          stdin: buildGitLabMergeJson({
+            sha: input.expectedHeadSha,
+            ...(input.mergeMethod === "squash" ? { squash: true } : {}),
+            ...(input.deleteBranch === true ? { shouldRemoveSourceBranch: true } : {}),
+          }),
+          timeoutMs: MERGE_TIMEOUT_MS,
         }).pipe(Effect.asVoid);
       }
       const [subcommand = input.action, ...flags] = actionArgs(input.action, input.mergeMethod);

@@ -31,7 +31,7 @@ import {
   changeRequestRepositoryName,
   defaultSourceControlHost,
   parseAzureDevOpsPullRequestUrlRepository,
-  parsePullRequestUrl,
+  parseChangeRequestUrl,
   repositoryHostOf,
   toChangeRequestProviderKind,
 } from "@threadlines/shared/sourceControl";
@@ -889,15 +889,16 @@ export function pullRequestFromGitStatus(
   if (branch === null || gitStatus === null || gitStatus.refName !== branch || !gitStatus.pr) {
     return null;
   }
+  const providerKind = gitStatus.sourceControlProvider?.kind;
   const statusHost =
     canonicalSourceControlHost(host) ??
-    (gitStatus.sourceControlProvider?.kind === "github"
+    (providerKind === "github" || providerKind === "gitlab"
       ? canonicalHostFromUrl(gitStatus.pr.url)
       : null);
-  const parsed = parsePullRequestUrl(
-    gitStatus.pr.url,
-    statusHost ? { allowedHosts: new Set([statusHost]) } : undefined,
-  );
+  const parsed = parseChangeRequestUrl(gitStatus.pr.url, {
+    ...(providerKind === "github" || providerKind === "gitlab" ? { provider: providerKind } : {}),
+    ...(statusHost ? { allowedHosts: new Set([statusHost]) } : {}),
+  });
   const resolvedHost = parsed?.host ?? statusHost ?? canonicalHostFromUrl(gitStatus.pr.url);
   return {
     number: gitStatus.pr.number,
@@ -2339,18 +2340,20 @@ export function resolveMergeWhenReadyBlock(
   return null;
 }
 
-/** GitHub's auto-merge command merges immediately when its gate is clear. */
+/** Auto-merge is unnecessary when GitHub or GitLab reports the merge gate is already clear. */
 export function resolvePullRequestAutoMergeBlock(detail: PullRequestDetail): string | null {
   const block = resolveMergeWhenReadyBlock(detail);
   if (block !== null) {
     return block;
   }
   if (
-    detail.provider === "github" &&
+    (detail.provider === "github" || detail.provider === "gitlab") &&
     detail.mergeQueue === undefined &&
     detail.mergeGate === "clear"
   ) {
-    return "This pull request can merge right now. Use Merge instead.";
+    return detail.provider === "gitlab"
+      ? "This merge request can merge right now. Use Merge instead."
+      : "This pull request can merge right now. Use Merge instead.";
   }
   return null;
 }

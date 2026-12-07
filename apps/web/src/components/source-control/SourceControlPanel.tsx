@@ -27,6 +27,7 @@ import {
 } from "@threadlines/shared/git";
 import {
   detectSourceControlProviderFromRemoteUrl,
+  parseGitLabMergeRequestUrl,
   parsePullRequestUrl,
 } from "@threadlines/shared/sourceControl";
 import {
@@ -2232,6 +2233,10 @@ export function SourceControlPanel({
     environmentId,
     "pullRequestSwitchesByNumber",
   );
+  const supportsGitLabPullRequestAutomation = useConnectedComputerCapability(
+    environmentId,
+    "gitLabPullRequestAutomation",
+  );
   const defaultCommitAction = useEnvironmentServerSetting(
     environmentId,
     "sourceControlDefaultCommitAction",
@@ -3067,13 +3072,20 @@ export function SourceControlPanel({
           activeThreadRef.environmentId === originEnvironmentId
         ) {
           const createdPr = result.pr;
-          const isKnownGitHubProvider = status?.sourceControlProvider?.kind === "github";
+          const providerKind = status?.sourceControlProvider?.kind;
+          const isAutoFixSupportedProvider =
+            providerKind === "github" ||
+            (providerKind === "gitlab" && supportsGitLabPullRequestAutomation);
+          const isAutoFixSupportedUrl = (candidateUrl: string): boolean =>
+            parsePullRequestUrl(candidateUrl) !== null ||
+            (supportsGitLabPullRequestAutomation &&
+              parseGitLabMergeRequestUrl(candidateUrl) !== null);
           const expectedPrBranch =
             result.branch.status === "created" ? (result.branch.name ?? null) : previousBranch;
           if (!activePanelThread) {
             if (
-              isKnownGitHubProvider ||
-              (createdPr.url !== undefined && parsePullRequestUrl(createdPr.url) !== null)
+              isAutoFixSupportedProvider ||
+              (createdPr.url !== undefined && isAutoFixSupportedUrl(createdPr.url))
             ) {
               toastManager.add({
                 type: "info",
@@ -3105,7 +3117,7 @@ export function SourceControlPanel({
                 if (
                   number === undefined ||
                   url === undefined ||
-                  (!isKnownGitHubProvider && parsePullRequestUrl(url) === null)
+                  (!isAutoFixSupportedProvider && !isAutoFixSupportedUrl(url))
                 ) {
                   return;
                 }

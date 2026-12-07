@@ -1,6 +1,7 @@
 import {
   canonicalHostFromUrl,
   parseAzureDevOpsPullRequestUrlRepository,
+  parseGitLabMergeRequestUrl,
   parsePullRequestUrl,
 } from "@threadlines/shared/sourceControl";
 import { usePullRequestRecord } from "../environments/pullRequests/pullRequestRecordsStore";
@@ -418,49 +419,43 @@ export function useGitStatus(target: GitStatusTarget): GitStatusState {
   const statusPullRequest = state.data?.pr ?? null;
   const statusProviderKind = state.data?.sourceControlProvider?.kind;
   const statusHost =
-    statusPullRequest && statusProviderKind === "github"
+    statusPullRequest && (statusProviderKind === "github" || statusProviderKind === "gitlab")
       ? canonicalHostFromUrl(statusPullRequest.url)
       : null;
   const parsedGitHub = statusPullRequest
     ? parsePullRequestUrl(
         statusPullRequest.url,
-        statusHost ? { allowedHosts: new Set([statusHost]) } : undefined,
+        statusHost && statusProviderKind === "github"
+          ? { allowedHosts: new Set([statusHost]) }
+          : undefined,
       )
     : null;
-  const parsedAzureRepository =
+  const parsedGitLab =
     statusPullRequest && parsedGitHub === null
-      ? parseAzureDevOpsPullRequestUrlRepository(statusPullRequest.url)
+      ? parseGitLabMergeRequestUrl(
+          statusPullRequest.url,
+          statusHost && statusProviderKind === "gitlab"
+            ? { allowedHosts: new Set([statusHost]) }
+            : undefined,
+        )
       : null;
-  const parsedGitLabRepository =
-    statusPullRequest && parsedGitHub === null && parsedAzureRepository === null
-      ? parseGitLabMergeRequestUrlRepository(statusPullRequest.url)
+  const parsedAzureRepository =
+    statusPullRequest && parsedGitHub === null && parsedGitLab === null
+      ? parseAzureDevOpsPullRequestUrlRepository(statusPullRequest.url)
       : null;
   const record = usePullRequestRecord(target.environmentId, {
     url: statusPullRequest?.url,
     host:
       parsedGitHub?.host ??
+      parsedGitLab?.host ??
       (parsedAzureRepository !== null
         ? "dev.azure.com"
         : (canonicalHostFromUrl(statusPullRequest?.url) ?? statusHost ?? undefined)),
     repository:
-      parsedGitHub?.repository ?? parsedAzureRepository ?? parsedGitLabRepository ?? undefined,
+      parsedGitHub?.repository ?? parsedGitLab?.repository ?? parsedAzureRepository ?? undefined,
     number: statusPullRequest?.number ?? 0,
   });
   return useMemo(() => withRecordedStatusPullRequest(state, record), [state, record]);
-}
-
-function parseGitLabMergeRequestUrlRepository(url: string): string | null {
-  try {
-    const parsed = new URL(url.trim());
-    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-      return null;
-    }
-    const match = /^\/(.+?)\/-\/merge_requests\/\d+(?:\/|$)/i.exec(parsed.pathname);
-    const repository = match?.[1]?.trim();
-    return repository && repository.length > 0 ? repository : null;
-  } catch {
-    return null;
-  }
 }
 
 /** A status with its pull request as the computer's shared record of it says. */

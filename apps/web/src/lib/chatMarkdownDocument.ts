@@ -303,7 +303,7 @@ export function repairStreamingMarkdownTail(text: string): string {
 }
 
 /** A link whose words only repeat the number the chip already prints. */
-const REDUNDANT_PULL_REQUEST_LINK_TEXT = /^(?:pr\s*)?#?\d+$/i;
+const REDUNDANT_PULL_REQUEST_LINK_TEXT = /^(?:(?:pr|mr)\s*)?[#!]?\d+$/i;
 
 /**
  * The words a pull request chip keeps after its `#number`: the link's own

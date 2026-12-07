@@ -10,7 +10,10 @@ import {
   decodeGitLabMergeRequestDetailJson,
   decodeGitLabMergeRequestListJson,
   decodeGitLabNotesJson,
+  decodeGitLabNotesPageJson,
+  decodeGitLabPipelineJobsPageJson,
   decodeGitLabProjectJson,
+  mergeGitLabPipelineChecks,
 } from "./gitLabMergeRequest.ts";
 
 const mergeRequest = (overrides: Record<string, unknown>) => ({
@@ -67,7 +70,7 @@ describe("decodeGitLabMergeRequestListJson", () => {
 });
 
 describe("decodeGitLabMergeRequestDetailJson", () => {
-  it("holds the merge for a rebase only where GitLab says the project needs one", () => {
+  it("maps detailed_merge_status onto mergeGate and falls back to top-level sha for headSha", () => {
     const gate = (status: string | undefined) =>
       success(
         decodeGitLabMergeRequestDetailJson(
@@ -77,11 +80,118 @@ describe("decodeGitLabMergeRequestDetailJson", () => {
         ),
       ).mergeGate;
 
-    // A fast-forward project will not merge a branch main has moved past.
     assert.strictEqual(gate("need_rebase"), "behind");
-    // A merge-commit project takes the same stale branch as it is.
-    assert.strictEqual(gate("mergeable"), undefined);
+    assert.strictEqual(gate("mergeable"), "clear");
+    assert.strictEqual(gate("not_approved"), "blocked");
+    assert.strictEqual(gate("discussions_not_resolved"), "blocked");
+    assert.strictEqual(gate("checking"), undefined);
+    assert.strictEqual(gate("ci_still_running"), undefined);
     assert.strictEqual(gate(undefined), undefined);
+
+    const detailWithShaFallback = success(
+      decodeGitLabMergeRequestDetailJson(
+        JSON.stringify(
+          mergeRequest({
+            sha: "fallback-head-sha",
+            head_pipeline: { id: 88, status: "failed", web_url: "https://gitlab.com/p/88" },
+          }),
+        ),
+      ),
+    );
+    assert.strictEqual(detailWithShaFallback.headSha, "fallback-head-sha");
+    assert.strictEqual(detailWithShaFallback.headPipelineId, 88);
+
+    // A pipeline belonging to an older commit must not pass off as current checks.
+    const detailWithStalePipeline = success(
+      decodeGitLabMergeRequestDetailJson(
+        JSON.stringify(
+          mergeRequest({
+            diff_refs: { head_sha: "commit-b" },
+            head_pipeline: {
+              id: 89,
+              sha: "commit-a",
+              status: "success",
+              web_url: "https://gitlab.com/p/89",
+            },
+          }),
+        ),
+      ),
+    );
+    assert.strictEqual(detailWithStalePipeline.headSha, "commit-b");
+    assert.strictEqual(detailWithStalePipeline.headPipelineId, null);
+    assert.strictEqual(detailWithStalePipeline.checksState, "pending");
+    assert.deepStrictEqual(detailWithStalePipeline.checks, []);
+
+    const detailWithMatchingPipeline = success(
+      decodeGitLabMergeRequestDetailJson(
+        JSON.stringify(
+          mergeRequest({
+            diff_refs: { head_sha: "commit-b" },
+            head_pipeline: {
+              id: 90,
+              sha: "commit-b",
+              status: "success",
+              web_url: "https://gitlab.com/p/90",
+            },
+          }),
+        ),
+      ),
+    );
+    assert.strictEqual(detailWithMatchingPipeline.headPipelineId, 90);
+    assert.strictEqual(detailWithMatchingPipeline.checksState, "success");
+    assert.equal(detailWithMatchingPipeline.checks.length, 1);
+  });
+});
+
+describe("decodeGitLabPipelineJobsPageJson and mergeGitLabPipelineChecks", () => {
+  it("deduplicates retries, maps allow_failure failures to skipped, and keeps pipeline failure fallback", () => {
+    const page = success(
+      decodeGitLabPipelineJobsPageJson(
+        JSON.stringify([
+          {
+            id: 1,
+            name: "unit",
+            stage: "test",
+            status: "failed",
+            web_url: "https://gitlab.com/j/1",
+          },
+          {
+            id: 2,
+            name: "unit",
+            stage: "test",
+            status: "success",
+            web_url: "https://gitlab.com/j/2",
+          },
+          {
+            id: 3,
+            name: "optional-lint",
+            stage: "lint",
+            status: "failed",
+            allow_failure: true,
+            web_url: "https://gitlab.com/j/3",
+          },
+        ]),
+      ),
+    );
+    assert.strictEqual(page.rawCount, 3);
+    const merged = mergeGitLabPipelineChecks({
+      jobs: page.entries,
+      headPipelineCheck: {
+        name: "Pipeline",
+        status: "failure",
+        description: "push",
+        url: "https://gitlab.com/p/88",
+      },
+    });
+    assert.deepStrictEqual(
+      merged.map((check) => [check.name, check.status]),
+      [
+        ["unit", "success"],
+        ["optional-lint", "skipped"],
+        // Pipeline failed even though no fetched blocking job failed -> keep synthetic Pipeline failure.
+        ["Pipeline", "failure"],
+      ],
+    );
   });
 });
 
@@ -220,6 +330,36 @@ describe("decodeGitLabNotesJson", () => {
     assert.deepStrictEqual(
       comments.map((comment) => [comment.id, comment.kind]),
       [["2", "issue-comment"]],
+    );
+  });
+
+  it("retains non-text DiffNote comments (file/image) and reports rawCount before filtering", () => {
+    const page = success(
+      decodeGitLabNotesPageJson(
+        JSON.stringify([
+          { id: 1, body: "system event", created_at: "2026-08-31T10:00:00Z", system: true },
+          {
+            id: 2,
+            body: "Line comment",
+            created_at: "2026-08-31T10:01:00Z",
+            type: "DiffNote",
+            position: { position_type: "text" },
+          },
+          {
+            id: 3,
+            body: "File-level note",
+            created_at: "2026-08-31T10:02:00Z",
+            type: "DiffNote",
+            position: { position_type: "file" },
+          },
+        ]),
+        null,
+      ),
+    );
+    assert.strictEqual(page.rawCount, 3);
+    assert.deepStrictEqual(
+      page.comments.map((comment) => [comment.id, comment.body]),
+      [["3", "File-level note"]],
     );
   });
 });

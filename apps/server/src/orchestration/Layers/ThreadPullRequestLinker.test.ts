@@ -350,4 +350,85 @@ describe("ThreadPullRequestLinker", () => {
       url: "https://git.corp.internal/Threadlines/threadlines/pull/294",
     });
   });
+
+  it("links a self-hosted GitLab merge request for a GitLab project and ignores gitlab.com URLs", async () => {
+    const gitlabRepo = "acme/platform/api";
+    const gitlabProject: OrchestrationProjectShell = {
+      ...PROJECT,
+      repositoryIdentity: {
+        canonicalKey: `gitlab.acme.internal/${gitlabRepo}`,
+        host: "gitlab.acme.internal",
+        locator: {
+          source: "git-remote",
+          remoteName: "origin",
+          remoteUrl: `https://gitlab.acme.internal/${gitlabRepo}.git`,
+        },
+        displayName: gitlabRepo,
+        provider: "gitlab",
+        owner: "acme/platform",
+        name: "api",
+      },
+    };
+    const { detailInputs, finishMessage, linkCommands } = await startLinker(
+      (number) =>
+        Effect.succeed({
+          ...pullRequest(number, { headBranch: "feat/gitlab-mr" }),
+          provider: "gitlab",
+          url: `https://gitlab.acme.internal/${gitlabRepo}/-/merge_requests/${number}`,
+          host: "gitlab.acme.internal",
+        } as PullRequestDetail),
+      {
+        project: gitlabProject,
+        messageText: [
+          "Reference: https://gitlab.com/acme/platform/api/-/merge_requests/11.",
+          "Opened [!19](https://gitlab.acme.internal/acme/platform/api/-/merge_requests/19/diffs).",
+        ].join("\n"),
+      },
+    );
+
+    finishMessage();
+    await vi.waitFor(() => expect(linkCommands()).toHaveLength(1));
+
+    expect(detailInputs).toEqual([
+      {
+        host: "gitlab.acme.internal",
+        repository: gitlabRepo,
+        number: 19,
+      },
+    ]);
+    expect(linkCommands()[0]).toMatchObject({
+      threadId: THREAD_ID,
+      number: 19,
+      url: `https://gitlab.acme.internal/${gitlabRepo}/-/merge_requests/19`,
+    });
+  });
+
+  it("retries instead of permanently declining when viewer identity is temporarily unknown", async () => {
+    let attempts = 0;
+    const { finishMessage, linkCommands } = await startLinker(
+      (number) => {
+        attempts += 1;
+        return Effect.succeed({
+          ...pullRequest(number, {
+            headBranch: "feat/viewer-blip",
+            viewerIsAuthor: attempts > 1,
+          }),
+          viewer: {
+            canWrite: true,
+            writeAccess: "allowed",
+            canReview: false,
+            canManage: true,
+          },
+        } as PullRequestDetail);
+      },
+      {
+        messageText: "Opened https://github.com/Threadlines/threadlines/pull/294.",
+      },
+    );
+
+    finishMessage();
+    await vi.waitFor(() => expect(linkCommands()).toHaveLength(1));
+    expect(attempts).toBe(2);
+    expect(linkCommands()[0]).toMatchObject({ number: 294 });
+  });
 });

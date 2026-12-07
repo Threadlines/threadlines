@@ -241,11 +241,17 @@ function withEventBase(
 type PlannedOrchestrationEvent = Omit<OrchestrationEvent, "sequence">;
 
 /**
- * The number a pull request address ends in (`…/pull/42`), on any host that
- * spells it the GitHub way, Enterprise included; null for any other address.
+ * The number a change request address ends in (`…/pull/42` on GitHub or
+ * `…/-/merge_requests/42` on GitLab, self-hosted included); null for any other
+ * address.
  */
 function pullRequestUrlNumber(url: string): number | null {
-  const digits = /\/pull\/(\d+)\/?(?:[?#].*)?$/u.exec(url.trim())?.[1];
+  const trimmed = url.trim();
+  const digits =
+    /\/pull\/(\d+)\/?(?:[?#].*)?$/u.exec(trimmed)?.[1] ??
+    /\/(?:-\/)?merge_requests\/(\d+)(?:\/(?:diffs|commits|pipelines|reports))?\/?(?:[?#].*)?$/u.exec(
+      trimmed,
+    )?.[1];
   return digits === undefined ? null : Number(digits);
 }
 

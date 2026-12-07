@@ -71,6 +71,8 @@ export type SourceControlRepositoryLookupInput = typeof SourceControlRepositoryL
 
 export const SourceControlListRepositoriesInput = Schema.Struct({
   provider: SourceControlProviderKind,
+  /** Optional canonical host (e.g. `gitlab.acme.internal`) for multi-host providers. */
+  host: Schema.optional(TrimmedNonEmptyString),
   cwd: Schema.optional(TrimmedNonEmptyString),
   limit: Schema.optional(PositiveInt.check(Schema.isLessThanOrEqualTo(100))),
 });

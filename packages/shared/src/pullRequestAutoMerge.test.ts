@@ -124,4 +124,32 @@ describe("resolvePullRequestAutoMergeStep", () => {
       reason: "The pull request is closed",
     });
   });
+
+  it("uses GitLab wording and waits for headSha before allowing an automated GitLab merge", () => {
+    expect(
+      resolvePullRequestAutoMergeStep(
+        input({ provider: "gitlab", headSha: "old" }, { pushedHead: "new" }),
+      ),
+    ).toEqual({
+      kind: "wait",
+      reason: "Waiting for GitLab to see the latest push",
+    });
+    expect(
+      resolvePullRequestAutoMergeStep(input({ provider: "gitlab", mergeGate: undefined })),
+    ).toEqual({
+      kind: "wait",
+      reason: "Waiting for GitLab to allow the merge",
+    });
+    expect(
+      resolvePullRequestAutoMergeStep(input({ provider: "gitlab", headSha: undefined })),
+    ).toEqual({
+      kind: "wait",
+      reason: "Waiting for GitLab to report the latest commit",
+    });
+    expect(
+      resolvePullRequestAutoMergeStep(input({ provider: "gitlab", headSha: "abc123" })),
+    ).toEqual({
+      kind: "merge",
+    });
+  });
 });

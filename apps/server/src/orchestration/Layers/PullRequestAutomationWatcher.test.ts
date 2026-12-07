@@ -265,7 +265,7 @@ interface HostScript {
   /** What a merge, or arming one, does; an action the test did not expect fails it. */
   readonly merge?: () => Effect.Effect<{ state: "merged" | "open" }, PullRequestServiceError>;
   /** What the host reports once `merge` has run, where that differs from `detail`. */
-  readonly detailAfterMerge?: PullRequestDetail;
+  readonly detailAfterMerge?: PullRequestDetail | "fail";
   /** The repository the host answers from, where it has been renamed since. */
   readonly renamedTo?: string;
 }
@@ -480,6 +480,7 @@ describe("PullRequestAutomationWatcher", () => {
     readonly settings?: Parameters<typeof ServerSettingsService.layerTest>[0];
   }) {
     let script = input.script;
+    let detailFailed = false;
     let threads = input.threads;
     let snapshotReads = 0;
     let threadReads = 0;
@@ -552,13 +553,26 @@ describe("PullRequestAutomationWatcher", () => {
       // The host answers for the pull request that was asked for, as the
       // script says one looks.
       detail: ({ host, repository, number }) =>
-        Effect.sync(() => ({
-          ...script.detail,
-          ...(host !== undefined ? { host } : {}),
-          repository,
-          number,
-          url: `https://${host ?? "github.com"}/${script.renamedTo ?? repository}/pull/${number}`,
-        })),
+        Effect.suspend(() => {
+          if (detailFailed) {
+            return Effect.fail(
+              new PullRequestServiceError({
+                operation: "detail",
+                detail: "HTTP 504 Gateway Timeout",
+              }),
+            );
+          }
+          return Effect.succeed({
+            ...script.detail,
+            ...(host !== undefined ? { host } : {}),
+            repository,
+            number,
+            url:
+              script.detail.provider === "gitlab"
+                ? `https://${host ?? "gitlab.com"}/${script.renamedTo ?? repository}/-/merge_requests/${number}`
+                : `https://${host ?? "github.com"}/${script.renamedTo ?? repository}/pull/${number}`,
+          });
+        }),
       activity: () => Effect.sync(() => script.activity),
       diff: () => Effect.die("unused"),
       setFileViewed: () => Effect.die("unused"),
@@ -570,7 +584,9 @@ describe("PullRequestAutomationWatcher", () => {
             return Effect.die("unexpected merge");
           }
           const merged = script.merge();
-          if (script.detailAfterMerge) {
+          if (script.detailAfterMerge === "fail") {
+            detailFailed = true;
+          } else if (script.detailAfterMerge) {
             script = { ...script, detail: script.detailAfterMerge };
           }
           return merged.pipe(Effect.map((result) => ({ ...result, isDraft: false })));
@@ -2249,6 +2265,230 @@ describe("PullRequestAutomationWatcher", () => {
       await sweep();
       expect(actions).toEqual([]);
       expect(dispatched).toEqual([]);
+    });
+
+    it("watches GitLab merge requests, resets carried failures on new headSha, and sends expectedHeadSha on auto-merge", async () => {
+      const gitlabRepo = "acme/platform/widgets";
+      const gitlabProject = project({
+        repositoryIdentity: {
+          canonicalKey: `gitlab.acme.internal/${gitlabRepo}`,
+          host: "gitlab.acme.internal",
+          locator: {
+            source: "git-remote",
+            remoteName: "origin",
+            remoteUrl: `https://gitlab.acme.internal/${gitlabRepo}.git`,
+          },
+          displayName: gitlabRepo,
+          provider: "gitlab",
+          owner: "acme/platform",
+          name: "widgets",
+        },
+      });
+      const gitlabUrl = `https://gitlab.acme.internal/${gitlabRepo}/-/merge_requests/${PR_NUMBER}`;
+      const gitlabRemote: VcsStatusRemoteResult = {
+        ...OPEN_PULL_REQUEST,
+        pr: {
+          ...OPEN_PULL_REQUEST.pr!,
+          url: gitlabUrl,
+        },
+      };
+      const gitlabDetail = (
+        checks: readonly PullRequestCheck[],
+        overrides: Partial<PullRequestDetail> = {},
+      ): PullRequestDetail => ({
+        ...detail(checks),
+        provider: "gitlab",
+        host: "gitlab.acme.internal",
+        repository: gitlabRepo,
+        url: gitlabUrl,
+        headSha: "sha-commit-1",
+        mergeGate: "clear",
+        capabilities: {
+          ...detail(checks).capabilities,
+          actions: ["merge", "enable-auto-merge", "disable-auto-merge"],
+        },
+        ...overrides,
+      });
+
+      const { actions, dispatched, setScript, sweep } = await createHarness({
+        projects: [gitlabProject],
+        threads: [thread({ pullRequestAutoFix: true, pullRequestAutoMerge: null })],
+        script: {
+          remote: gitlabRemote,
+          detail: gitlabDetail([FAILING_CHECK], { headSha: "sha-commit-1" }),
+          activity: activity(),
+        },
+      });
+
+      // Baseline sweep observes failing check on sha-commit-1.
+      await sweep();
+      expect(dispatched).toEqual([]);
+
+      // New commit pushed (sha-commit-2) fails the SAME job name quickly without an intermediate passing poll.
+      setScript({
+        remote: gitlabRemote,
+        detail: gitlabDetail([FAILING_CHECK], { headSha: "sha-commit-2" }),
+        activity: activity(),
+      });
+      await sweep();
+      expect(dispatched).toHaveLength(1);
+      expect(dispatched[0]?.message.text).toContain(`Merge request !${PR_NUMBER} on ${gitlabRepo}`);
+      expect(dispatched[0]?.message.text).toContain("typecheck");
+
+      // Now test SHA-guarded GitLab auto-merge on a settled passing MR.
+      const settled = "2026-05-04T09:50:00.000Z";
+      const mergeHarness = await createHarness({
+        projects: [gitlabProject],
+        threads: [thread({ pullRequestAutoFix: false, pullRequestAutoMerge: "squash" })],
+        script: {
+          remote: gitlabRemote,
+          detail: gitlabDetail([PASSING_CHECK], {
+            headSha: "sha-commit-3",
+            updatedAt: settled,
+            mergeGate: "clear",
+          }),
+          activity: activity(),
+          merge: () => Effect.succeed({ state: "merged" }),
+        },
+      });
+      await mergeHarness.sweep();
+      expect(mergeHarness.actions).toEqual([
+        expect.objectContaining({
+          host: "gitlab.acme.internal",
+          repository: gitlabRepo,
+          number: PR_NUMBER,
+          action: "merge",
+          mergeMethod: "squash",
+          expectedHeadSha: "sha-commit-3",
+        }),
+      ]);
+      expect(actions).toEqual([]);
+    });
+
+    it("preserves armed auto-merge when GitLab rejects merge with 409 SHA mismatch", async () => {
+      const gitlabRepo = "acme/platform/widgets";
+      const gitlabProject = project({
+        repositoryIdentity: {
+          canonicalKey: `gitlab.com/${gitlabRepo}`,
+          host: "gitlab.com",
+          locator: {
+            source: "git-remote",
+            remoteName: "origin",
+            remoteUrl: `https://gitlab.com/${gitlabRepo}.git`,
+          },
+          displayName: gitlabRepo,
+          provider: "gitlab",
+          owner: "acme/platform",
+          name: "widgets",
+        },
+      });
+      const gitlabUrl = `https://gitlab.com/${gitlabRepo}/-/merge_requests/${PR_NUMBER}`;
+      const gitlabRemote: VcsStatusRemoteResult = {
+        ...OPEN_PULL_REQUEST,
+        pr: {
+          ...OPEN_PULL_REQUEST.pr!,
+          url: gitlabUrl,
+        },
+      };
+      const baseDetail: PullRequestDetail = {
+        ...detail([PASSING_CHECK]),
+        provider: "gitlab",
+        host: "gitlab.com",
+        repository: gitlabRepo,
+        url: gitlabUrl,
+        headSha: "sha-before-push",
+        updatedAt: "2026-05-04T09:50:00.000Z",
+        mergeGate: "clear",
+        capabilities: {
+          ...detail([PASSING_CHECK]).capabilities,
+          actions: ["merge"],
+        },
+      };
+      const { actions, commands, sweep } = await createHarness({
+        projects: [gitlabProject],
+        threads: [thread({ pullRequestAutoFix: false, pullRequestAutoMerge: "squash" })],
+        script: {
+          remote: gitlabRemote,
+          detail: baseDetail,
+          detailAfterMerge: { ...baseDetail, headSha: "sha-after-push" },
+          activity: activity(),
+          merge: () =>
+            Effect.fail(
+              new PullRequestServiceError({
+                operation: "runAction",
+                detail: "HTTP 409: SHA does not match HEAD of source branch",
+              }),
+            ),
+        },
+      });
+
+      await sweep();
+      expect(actions).toHaveLength(1);
+      expect(actions[0]?.expectedHeadSha).toBe("sha-before-push");
+      // Must NOT disarm auto-merge or emit a merge-failed error activity on head race.
+      expect(commands.filter((c) => c.type === "thread.pull-request-automation.set")).toEqual([]);
+      expect(commands.filter((c) => c.type === "thread.activity.append")).toEqual([]);
+
+      // Also keeps auto-merge armed when the follow-up detail read after a 409 SHA mismatch fails.
+      const timeoutHarness = await createHarness({
+        projects: [gitlabProject],
+        threads: [thread({ pullRequestAutoFix: false, pullRequestAutoMerge: "squash" })],
+        script: {
+          remote: gitlabRemote,
+          detail: baseDetail,
+          detailAfterMerge: "fail",
+          activity: activity(),
+          merge: () =>
+            Effect.fail(
+              new PullRequestServiceError({
+                operation: "runAction",
+                detail: "HTTP 409: SHA does not match HEAD of source branch",
+              }),
+            ),
+        },
+      });
+      await timeoutHarness.sweep();
+      expect(
+        timeoutHarness.commands.filter((c) => c.type === "thread.pull-request-automation.set"),
+      ).toEqual([]);
+      expect(timeoutHarness.commands.filter((c) => c.type === "thread.activity.append")).toEqual(
+        [],
+      );
+    });
+
+    it("preserves prior headSha across an intervening read without headSha so a new commit's repeat failure still triggers auto-fix", async () => {
+      const { dispatched, setScript, sweep } = await createHarness({
+        threads: [thread({ pullRequestAutoFix: true, pullRequestAutoMerge: null })],
+        script: {
+          remote: OPEN_PULL_REQUEST,
+          detail: { ...detail([FAILING_CHECK]), headSha: "sha-commit-a" },
+          activity: activity(),
+        },
+      });
+
+      // Baseline observes failure on commit A.
+      await sweep();
+      expect(dispatched).toEqual([]);
+
+      // Intervening read omits headSha.
+      const { headSha: _omitted, ...detailWithoutHeadSha } = detail([FAILING_CHECK]);
+      setScript({
+        remote: OPEN_PULL_REQUEST,
+        detail: detailWithoutHeadSha,
+        activity: activity(),
+      });
+      await sweep();
+      expect(dispatched).toEqual([]);
+
+      // Commit B fails the same check name: must detect headSha change from A -> B.
+      setScript({
+        remote: OPEN_PULL_REQUEST,
+        detail: { ...detail([FAILING_CHECK]), headSha: "sha-commit-b" },
+        activity: activity(),
+      });
+      await sweep();
+      expect(dispatched).toHaveLength(1);
+      expect(dispatched[0]?.message.text).toContain("typecheck");
     });
   });
 });

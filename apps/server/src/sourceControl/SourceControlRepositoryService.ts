@@ -22,7 +22,12 @@ import {
   type SourceControlRepositoryLookupInput,
 } from "@threadlines/contracts";
 import { deriveRepositoryDirectoryName } from "@threadlines/shared/git";
-import { resolveRemoteCloneProtocol } from "@threadlines/shared/sourceControl";
+import {
+  canonicalSourceControlHost,
+  defaultSourceControlHost,
+  normalizeSourceControlAuthHost,
+  resolveRemoteCloneProtocol,
+} from "@threadlines/shared/sourceControl";
 
 import { ServerConfig } from "../config.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
@@ -137,6 +142,7 @@ export const make = Effect.fn("makeSourceControlRepositoryService")(function* ()
 
   const resolveEffectiveProtocol = (input: {
     readonly provider: SourceControlProviderKind;
+    readonly host?: string | undefined;
     readonly requestedProtocol: SourceControlCloneProtocol | undefined;
   }): Effect.Effect<"ssh" | "https"> =>
     Effect.gen(function* () {
@@ -154,15 +160,26 @@ export const make = Effect.fn("makeSourceControlRepositoryService")(function* ()
       if (configuredProtocol === "ssh" || configuredProtocol === "https") {
         return configuredProtocol;
       }
+      const normalizedHost = canonicalSourceControlHost(input.host);
       const providerPreferredProtocol =
         input.provider === "unknown"
           ? null
           : yield* providers.discover.pipe(
-              Effect.map(
-                (items) =>
-                  items.find((item) => item.kind === input.provider)?.auth.preferredProtocol ??
-                  null,
-              ),
+              Effect.map((items) => {
+                const matched = items.find((item) => item.kind === input.provider);
+                if (!matched) {
+                  return null;
+                }
+                if (normalizedHost !== null) {
+                  const hostAccount = (matched.auth.accounts ?? []).find(
+                    (account) => canonicalSourceControlHost(account.host) === normalizedHost,
+                  );
+                  if (hostAccount?.preferredProtocol) {
+                    return hostAccount.preferredProtocol;
+                  }
+                }
+                return matched.auth.preferredProtocol ?? null;
+              }),
               Effect.catch(() => Effect.succeed(null)),
             );
       return resolveRemoteCloneProtocol({
@@ -191,6 +208,105 @@ export const make = Effect.fn("makeSourceControlRepositoryService")(function* ()
     );
   };
 
+  /**
+   * Refuse caller-supplied hosts that are not the provider's canonical cloud
+   * host or an authenticated host discovered on this server so ambient
+   * enterprise tokens (such as GH_ENTERPRISE_TOKEN or GITLAB_TOKEN) can never
+   * be directed at an arbitrary attacker host.
+   */
+  const ensureAuthorizedHost = (input: {
+    readonly operation: string;
+    readonly provider: Exclude<SourceControlProviderKind, "unknown">;
+    readonly host: string | undefined;
+  }): Effect.Effect<string | undefined, SourceControlRepositoryError> =>
+    Effect.gen(function* () {
+      if (input.host === undefined) {
+        return undefined;
+      }
+      const normalized = normalizeSourceControlAuthHost(input.host);
+      if (normalized === null) {
+        return yield* repositoryError({
+          operation: input.operation,
+          provider: input.provider,
+          detail: "Enter a valid host name before continuing.",
+        });
+      }
+      const defaultHost = defaultSourceControlHost(input.provider);
+      if (defaultHost !== null && normalized === defaultHost) {
+        return normalized;
+      }
+      const discovered = yield* providers.discover.pipe(
+        Effect.map((items) => items.find((item) => item.kind === input.provider) ?? null),
+        Effect.catch(() => Effect.succeed(null)),
+      );
+      const allowedHosts = new Set<string>();
+      if (discovered !== null) {
+        if (discovered.auth.status === "authenticated" && Option.isSome(discovered.auth.host)) {
+          const singleHost = canonicalSourceControlHost(discovered.auth.host.value);
+          if (singleHost !== null) {
+            allowedHosts.add(singleHost);
+          }
+        }
+        for (const account of discovered.auth.accounts ?? []) {
+          if (account.status !== "authenticated") {
+            continue;
+          }
+          const accountHost = canonicalSourceControlHost(account.host);
+          if (accountHost !== null) {
+            allowedHosts.add(accountHost);
+          }
+        }
+      }
+      if (allowedHosts.has(normalized)) {
+        return normalized;
+      }
+      return yield* repositoryError({
+        operation: input.operation,
+        provider: input.provider,
+        detail: `Host "${normalized}" is not authenticated for ${input.provider} on this server. Sign in to that host in Source Control settings first.`,
+      });
+    });
+
+  const ensureValidLookupRepository = (input: {
+    readonly operation: string;
+    readonly provider: Exclude<SourceControlProviderKind, "unknown">;
+    readonly repository: string;
+  }): Effect.Effect<string, SourceControlRepositoryError> => {
+    const trimmed = input.repository.trim();
+    if (
+      trimmed.length === 0 ||
+      trimmed.startsWith("-") ||
+      trimmed.includes("://") ||
+      /\s/.test(trimmed)
+    ) {
+      return repositoryError({
+        operation: input.operation,
+        provider: input.provider,
+        detail: "Enter a valid repository path without a URL scheme or leading dash.",
+      });
+    }
+    if (input.provider === "github" || input.provider === "bitbucket") {
+      const segments = trimmed.split("/");
+      if (
+        segments.length !== 2 ||
+        segments.some(
+          (segment) =>
+            segment.length === 0 || segment === "." || segment === ".." || segment.startsWith("-"),
+        )
+      ) {
+        return repositoryError({
+          operation: input.operation,
+          provider: input.provider,
+          detail:
+            input.provider === "github"
+              ? "Enter a GitHub repository as owner/repo."
+              : "Enter a Bitbucket repository as workspace/repo.",
+        });
+      }
+    }
+    return Effect.succeed(trimmed);
+  };
+
   const lookupRepository = Effect.fn("SourceControlRepositoryService.lookupRepository")(function* (
     input: SourceControlRepositoryLookupInput,
   ) {
@@ -198,11 +314,21 @@ export const make = Effect.fn("makeSourceControlRepositoryService")(function* ()
       operation: "lookupRepository",
       provider: input.provider,
     });
+    const repository = yield* ensureValidLookupRepository({
+      operation: "lookupRepository",
+      provider: providerKind,
+      repository: input.repository,
+    });
+    const authorizedHost = yield* ensureAuthorizedHost({
+      operation: "lookupRepository",
+      provider: providerKind,
+      host: input.host,
+    });
     const provider = yield* providers.get(providerKind);
     const urls = yield* provider.getRepositoryCloneUrls({
       cwd: input.cwd ?? config.cwd,
-      ...(input.host !== undefined ? { host: input.host } : {}),
-      repository: input.repository.trim(),
+      ...(authorizedHost !== undefined ? { host: authorizedHost } : {}),
+      repository,
     });
     return toRepositoryInfo(providerKind, urls);
   });
@@ -214,9 +340,15 @@ export const make = Effect.fn("makeSourceControlRepositoryService")(function* ()
       operation: "listRepositories",
       provider: input.provider,
     });
+    const authorizedHost = yield* ensureAuthorizedHost({
+      operation: "listRepositories",
+      provider: providerKind,
+      host: input.host,
+    });
     const provider = yield* providers.get(providerKind);
     const repositories = yield* provider.listRepositories({
       cwd: input.cwd ?? config.cwd,
+      ...(authorizedHost !== undefined ? { host: authorizedHost } : {}),
       ...(input.limit !== undefined ? { limit: input.limit } : {}),
     });
     return { repositories };
@@ -333,6 +465,7 @@ export const make = Effect.fn("makeSourceControlRepositoryService")(function* ()
       });
       const effectiveProtocol = yield* resolveEffectiveProtocol({
         provider: input.provider,
+        ...(input.host !== undefined ? { host: input.host } : {}),
         requestedProtocol: input.protocol,
       });
       remoteUrl = selectRemoteUrl(repository, effectiveProtocol);

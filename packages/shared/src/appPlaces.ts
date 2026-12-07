@@ -2101,8 +2101,8 @@ const ROWS = [
     parent: "sourceControl.reviewsAndPullRequests",
     title: "PR auto-fix default",
     about:
-      "Automatically turns on PR auto-fix for GitHub pull requests created in Threadlines, and chooses whether auto-fix responds to failing checks only or also review comments.",
-    keywords: ["pull request", "auto-fix", "checks", "ci", "comments"],
+      "Automatically turns on PR auto-fix for GitHub pull requests and GitLab merge requests created in Threadlines, and chooses whether auto-fix responds to failing checks only or also review comments.",
+    keywords: ["pull request", "merge request", "gitlab", "auto-fix", "checks", "ci", "comments"],
     value: {
       kind: "choice",
       read: (settings) => settings.pullRequestAutoFixDefault,

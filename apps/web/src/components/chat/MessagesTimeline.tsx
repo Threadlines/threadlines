@@ -286,7 +286,10 @@ import { foldedAnsweringSideTurnIds, type SideAnswerView } from "./sideAnswers";
 import { ChatFind } from "./chatFind/ChatFind";
 import { TranscriptSelectionLayer } from "./TranscriptSelectionPopover";
 import type { ChatFindRowContext } from "./chatFind/chatFindRows";
-import { useAllowedGitHubHosts } from "../pull-requests/PullRequestHoverCard";
+import {
+  useAllowedGitHubHosts,
+  useAllowedGitLabHosts,
+} from "../pull-requests/PullRequestHoverCard";
 import { useChatFindStore } from "../../chatFindStore";
 import { detailEntranceRef, rowEntranceRef } from "./timelineEntrance";
 import { providerInstanceShowsBadge } from "../../providerInstances";
@@ -1588,6 +1591,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   }, [clearUserScrollLockTimer, onIsAtEndChange, setAutoStickToBottomState]);
 
   const allowedGitHubHosts = useAllowedGitHubHosts();
+  const allowedGitLabHosts = useAllowedGitLabHosts();
   const findRowContext = useMemo<ChatFindRowContext>(
     () => ({
       cwd: markdownCwd,
@@ -1595,8 +1599,16 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       visualizations: activeThreadId !== null,
       sideAnswerRequests,
       ...(allowedGitHubHosts ? { allowedPullRequestHosts: allowedGitHubHosts } : {}),
+      ...(allowedGitLabHosts ? { allowedGitLabHosts } : {}),
     }),
-    [activeThreadId, allowedGitHubHosts, markdownCwd, sideAnswerRequests, skills],
+    [
+      activeThreadId,
+      allowedGitHubHosts,
+      allowedGitLabHosts,
+      markdownCwd,
+      sideAnswerRequests,
+      skills,
+    ],
   );
 
   const enableAutoStickIfAtEnd = useCallback(() => {

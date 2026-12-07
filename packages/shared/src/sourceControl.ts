@@ -492,6 +492,17 @@ const GITHUB_PULL_REQUEST_URL_PATTERN =
 const GITHUB_PULL_REQUEST_URL_IN_TEXT_PATTERN =
   /https:\/\/([^/\s()[\]<>"'`]+)\/([^/\s()[\]<>"'`]+\/[^/\s()[\]<>"'`]+)\/pull\/(\d+)/gi;
 
+/**
+ * A GitLab merge request's address: host, full project path (including nested
+ * subgroups), `/-/merge_requests/` or legacy `/merge_requests/`, iid, and
+ * optional tab suffix (`/diffs`, `/commits`, `/pipelines`, `/reports`).
+ */
+const GITLAB_MERGE_REQUEST_URL_PATTERN =
+  /^https:\/\/(?<host>[^/\s?#]+)\/(?<repository>[^/\s?#]+(?:\/[^/\s?#]+)+?)\/(?:-\/)?merge_requests\/(?<number>\d+)(?:\/(?:diffs|commits|pipelines|reports))?\/?(?:[?#].*)?$/i;
+
+const GITLAB_MERGE_REQUEST_URL_IN_TEXT_PATTERN =
+  /https:\/\/([^/\s()[\]<>"'`]+)\/([^/\s()[\]<>"'`]+(?:\/[^/\s()[\]<>"'`]+)+?)\/(?:-\/)?merge_requests\/(\d+)(?:\/(?:diffs|commits|pipelines|reports))?/gi;
+
 /** A GitHub pull request the app can address by itself: its host, repository, and number. */
 export interface PullRequestUrlReference {
   /** Canonical lowercase host, e.g. `github.com` or `github.acme.internal`. */
@@ -522,6 +533,51 @@ function isAllowedGitHubPullRequestHost(
     return false;
   }
   return options.allowedHosts.has(host) || options.allowedHosts.has(hostname);
+}
+
+function isAllowedGitLabMergeRequestHost(
+  host: string,
+  options?: PullRequestUrlParseOptions,
+): boolean {
+  const hostname = parseHostName(host);
+  if (isGitLabHost(hostname)) {
+    return true;
+  }
+  if (!options?.allowedHosts || options.allowedHosts.size === 0) {
+    return false;
+  }
+  return options.allowedHosts.has(host) || options.allowedHosts.has(hostname);
+}
+
+function isValidGitLabRepositoryPath(repository: string): boolean {
+  const segments = repository.split("/");
+  if (segments.length < 2) {
+    return false;
+  }
+  return segments.every(
+    (segment) => segment.length > 0 && segment !== "-" && segment !== "." && segment !== "..",
+  );
+}
+
+function toGitLabMergeRequestUrlReference(
+  rawHost: string | undefined,
+  repository: string | undefined,
+  rawNumber: string | undefined,
+  options?: PullRequestUrlParseOptions,
+): PullRequestUrlReference | null {
+  const host = canonicalSourceControlHost(rawHost);
+  const number = Number(rawNumber ?? Number.NaN);
+  if (
+    host === null ||
+    !isAllowedGitLabMergeRequestHost(host, options) ||
+    repository === undefined ||
+    !isValidGitLabRepositoryPath(repository) ||
+    !Number.isSafeInteger(number) ||
+    number <= 0
+  ) {
+    return null;
+  }
+  return { host, repository, number };
 }
 
 function toPullRequestUrlReference(
@@ -563,6 +619,55 @@ export function parsePullRequestUrl(
     match?.groups?.["number"],
     options,
   );
+}
+
+/**
+ * The GitLab merge request a web address points at, or null when it points at
+ * something else. Supports nested subgroups, both `/-/merge_requests/<iid>`
+ * and legacy `/merge_requests/<iid>`, `gitlab.com`, `*gitlab*` hosts, and any
+ * custom host listed in `options.allowedHosts`.
+ */
+export function parseGitLabMergeRequestUrl(
+  href: string,
+  options?: PullRequestUrlParseOptions,
+): PullRequestUrlReference | null {
+  const match = GITLAB_MERGE_REQUEST_URL_PATTERN.exec(href.trim());
+  return toGitLabMergeRequestUrlReference(
+    match?.groups?.["host"],
+    match?.groups?.["repository"],
+    match?.groups?.["number"],
+    options,
+  );
+}
+
+export interface ChangeRequestUrlReference extends PullRequestUrlReference {
+  readonly provider: "github" | "gitlab";
+}
+
+/**
+ * Parse a GitHub pull request or GitLab merge request web URL. Pass `provider`
+ * to constrain matching to one host family.
+ */
+export function parseChangeRequestUrl(
+  href: string,
+  options?: PullRequestUrlParseOptions & {
+    readonly provider?: "github" | "gitlab";
+  },
+): ChangeRequestUrlReference | null {
+  if (options?.provider === "github") {
+    const ref = parsePullRequestUrl(href, options);
+    return ref === null ? null : { ...ref, provider: "github" };
+  }
+  if (options?.provider === "gitlab") {
+    const ref = parseGitLabMergeRequestUrl(href, options);
+    return ref === null ? null : { ...ref, provider: "gitlab" };
+  }
+  const github = parsePullRequestUrl(href, options);
+  if (github !== null) {
+    return { ...github, provider: "github" };
+  }
+  const gitlab = parseGitLabMergeRequestUrl(href, options);
+  return gitlab === null ? null : { ...gitlab, provider: "gitlab" };
 }
 
 /**
@@ -650,6 +755,55 @@ export function findPullRequestUrls(
     }
   }
   return [...found.values()];
+}
+
+/**
+ * Every GitLab merge request a piece of text links to, each once per host and
+ * project path, in first-mention order.
+ */
+export function findGitLabMergeRequestUrls(
+  text: string,
+  options?: PullRequestUrlParseOptions,
+): ReadonlyArray<PullRequestUrlReference> {
+  const found = new Map<string, PullRequestUrlReference>();
+  for (const match of text.matchAll(GITLAB_MERGE_REQUEST_URL_IN_TEXT_PATTERN)) {
+    const reference = toGitLabMergeRequestUrlReference(match[1], match[2], match[3], options);
+    const key = reference
+      ? `${reference.host}/${reference.repository.toLowerCase()}#${reference.number}`
+      : null;
+    if (reference && key !== null && !found.has(key)) {
+      found.set(key, reference);
+    }
+  }
+  return [...found.values()];
+}
+
+/**
+ * Find GitHub pull request and/or GitLab merge request URLs in text,
+ * deduplicated per provider, host, repository, and number.
+ */
+export function findChangeRequestUrls(
+  text: string,
+  options?: PullRequestUrlParseOptions & {
+    readonly provider?: "github" | "gitlab";
+  },
+): ReadonlyArray<ChangeRequestUrlReference> {
+  if (options?.provider === "github") {
+    return findPullRequestUrls(text, options).map((ref) => ({ ...ref, provider: "github" }));
+  }
+  if (options?.provider === "gitlab") {
+    return findGitLabMergeRequestUrls(text, options).map((ref) => ({ ...ref, provider: "gitlab" }));
+  }
+  return [
+    ...findPullRequestUrls(text, options).map((ref) => ({
+      ...ref,
+      provider: "github" as const,
+    })),
+    ...findGitLabMergeRequestUrls(text, options).map((ref) => ({
+      ...ref,
+      provider: "gitlab" as const,
+    })),
+  ];
 }
 
 /**

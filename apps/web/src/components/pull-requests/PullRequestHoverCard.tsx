@@ -136,6 +136,8 @@ interface PullRequestChipSurface {
   readonly scopesByRepository: ReadonlyMap<string, readonly PullRequestRepositoryScope[]>;
   /** Canonical GitHub hostnames configured in workspace projects (includes custom GHES domains). */
   readonly allowedGitHubHosts: ReadonlySet<string>;
+  /** Canonical GitLab hostnames configured in workspace projects (includes custom self-hosted domains). */
+  readonly allowedGitLabHosts: ReadonlySet<string>;
 }
 
 const PullRequestChipSurfaceContext = createContext<PullRequestChipSurface | null>(null);
@@ -143,6 +145,11 @@ const PullRequestChipSurfaceContext = createContext<PullRequestChipSurface | nul
 /** GitHub hostnames configured across workspace projects (for parsing custom-domain GHES PR links). */
 export function useAllowedGitHubHosts(): ReadonlySet<string> | undefined {
   return useContext(PullRequestChipSurfaceContext)?.allowedGitHubHosts;
+}
+
+/** GitLab hostnames configured across workspace projects (for parsing custom-domain GitLab MR links). */
+export function useAllowedGitLabHosts(): ReadonlySet<string> | undefined {
+  return useContext(PullRequestChipSurfaceContext)?.allowedGitLabHosts;
 }
 
 /** How often a pull request a link on screen points at is read while the user looks. */
@@ -346,16 +353,21 @@ export function PullRequestHoverCardProvider({
     return byKey;
   }, [entries, environmentId, threadPullRequests]);
 
-  const { scopesByRepository, allowedGitHubHosts } = useMemo(() => {
+  const { scopesByRepository, allowedGitHubHosts, allowedGitLabHosts } = useMemo(() => {
     const byRepository = new Map<string, PullRequestRepositoryScope[]>();
-    const hosts = new Set<string>();
+    const githubHosts = new Set<string>();
+    const gitlabHosts = new Set<string>();
     for (const project of projects) {
       const repository = projectRepository(project);
-      // A chip only ever names a GitHub pull request (parsePullRequestUrl), so
-      // a GitLab project of the same name must not read it.
-      if (repository === null || projectProviderKind(project) !== "github") continue;
-      const host = projectRepositoryHost(project) ?? "github.com";
-      hosts.add(host);
+      const provider = projectProviderKind(project);
+      if (repository === null || (provider !== "github" && provider !== "gitlab")) continue;
+      const host =
+        projectRepositoryHost(project) ?? (provider === "gitlab" ? "gitlab.com" : "github.com");
+      if (provider === "gitlab") {
+        gitlabHosts.add(host);
+      } else {
+        githubHosts.add(host);
+      }
       const mapKey = repositoryScopeMapKey(host, repository);
       const scopes = byRepository.get(mapKey) ?? [];
       // One project per computer is all a read needs.
@@ -368,12 +380,16 @@ export function PullRequestHoverCardProvider({
       });
       byRepository.set(mapKey, scopes);
     }
-    return { scopesByRepository: byRepository, allowedGitHubHosts: hosts };
+    return {
+      scopesByRepository: byRepository,
+      allowedGitHubHosts: githubHosts,
+      allowedGitLabHosts: gitlabHosts,
+    };
   }, [projects]);
 
   const surface = useMemo<PullRequestChipSurface>(
-    () => ({ handle, scopesByRepository, stateByKey, allowedGitHubHosts }),
-    [allowedGitHubHosts, handle, scopesByRepository, stateByKey],
+    () => ({ handle, scopesByRepository, stateByKey, allowedGitHubHosts, allowedGitLabHosts }),
+    [allowedGitHubHosts, allowedGitLabHosts, handle, scopesByRepository, stateByKey],
   );
 
   return (
@@ -425,7 +441,9 @@ function PullRequestHoverCardContent({
   const timestamp = detail ? formatRelativeTimeLabel(settledAt ?? detail.updatedAt, nowMs) : null;
   const host = canonicalSourceControlHost(reference.host);
   const repositoryLabel =
-    host && host !== "github.com" ? `${host}/${reference.repository}` : reference.repository;
+    host && host !== "github.com" && host !== "gitlab.com"
+      ? `${host}/${reference.repository}`
+      : reference.repository;
 
   return (
     <>

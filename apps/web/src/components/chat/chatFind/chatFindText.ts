@@ -53,6 +53,7 @@ export interface FindableMarkdownInput {
   readonly visualizations: boolean;
   readonly html?: "github" | undefined;
   readonly allowedPullRequestHosts?: ReadonlySet<string> | undefined;
+  readonly allowedGitLabHosts?: ReadonlySet<string> | undefined;
 }
 
 const githubHtmlProcessor = unified()
@@ -92,6 +93,7 @@ export function findableMarkdownBlocks(input: FindableMarkdownInput): string[] {
         ...(input.allowedPullRequestHosts
           ? { allowedPullRequestHosts: input.allowedPullRequestHosts }
           : {}),
+        ...(input.allowedGitLabHosts ? { allowedGitLabHosts: input.allowedGitLabHosts } : {}),
       });
     });
   });

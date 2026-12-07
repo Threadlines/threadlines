@@ -9,6 +9,8 @@ import {
   changeRequestRepositoryName,
   defaultSourceControlHost,
   detectSourceControlProviderFromRemoteUrl,
+  findChangeRequestUrls,
+  findGitLabMergeRequestUrls,
   findPullRequestUrls,
   getChangeRequestTerminologyForKind,
   hasConfirmedPullRequestWriteAccess,
@@ -16,6 +18,8 @@ import {
   isValidSourceControlAccountLogin,
   normalizeSourceControlAuthHost,
   parseAzureDevOpsPullRequestUrlRepository,
+  parseChangeRequestUrl,
+  parseGitLabMergeRequestUrl,
   parsePullRequestUrl,
   pullRequestIdentityKey,
   repositoryHostOf,
@@ -357,6 +361,71 @@ describe("findPullRequestUrls", () => {
       { host: "github.com", repository: "threadlines/Threadlines", number: 292 },
       { host: "github.acme.internal", repository: "Threadlines/threadlines", number: 294 },
       { host: "git.corp.internal", repository: "acme/app", number: 9 },
+    ]);
+  });
+});
+
+describe("parseGitLabMergeRequestUrl and findGitLabMergeRequestUrls", () => {
+  it("parses nested subgroup, legacy, tab-suffixed, and self-hosted GitLab MR URLs", () => {
+    expect(
+      parseGitLabMergeRequestUrl("https://gitlab.com/acme/platform/api/-/merge_requests/42/diffs"),
+    ).toEqual({
+      host: "gitlab.com",
+      repository: "acme/platform/api",
+      number: 42,
+    });
+    expect(
+      parseGitLabMergeRequestUrl("https://gitlab.acme.internal/team/app/merge_requests/7"),
+    ).toEqual({
+      host: "gitlab.acme.internal",
+      repository: "team/app",
+      number: 7,
+    });
+    expect(
+      parseGitLabMergeRequestUrl("https://code.corp.internal/acme/app/-/merge_requests/9"),
+    ).toBeNull();
+    expect(
+      parseGitLabMergeRequestUrl("https://code.corp.internal/acme/app/-/merge_requests/9", {
+        allowedHosts: new Set(["code.corp.internal"]),
+      }),
+    ).toEqual({
+      host: "code.corp.internal",
+      repository: "acme/app",
+      number: 9,
+    });
+    expect(parseGitLabMergeRequestUrl("https://github.com/acme/app/pull/42")).toBeNull();
+    expect(
+      parseGitLabMergeRequestUrl("https://gitlab.com/acme/../app/-/merge_requests/42"),
+    ).toBeNull();
+  });
+
+  it("extracts deduplicated GitLab MR URLs and supports provider-aware parsing", () => {
+    const text = [
+      "Opened [!12](https://gitlab.com/acme/sub/app/-/merge_requests/12) and",
+      "check https://gitlab.com/Acme/Sub/App/-/merge_requests/12/pipelines plus",
+      "https://code.corp.internal/org/repo/-/merge_requests/3 and",
+      "https://github.com/acme/app/pull/5.",
+    ].join("\n");
+    expect(
+      findGitLabMergeRequestUrls(text, { allowedHosts: new Set(["code.corp.internal"]) }),
+    ).toEqual([
+      { host: "gitlab.com", repository: "acme/sub/app", number: 12 },
+      { host: "code.corp.internal", repository: "org/repo", number: 3 },
+    ]);
+    expect(
+      parseChangeRequestUrl("https://gitlab.com/acme/sub/app/-/merge_requests/12", {
+        provider: "gitlab",
+      }),
+    ).toEqual({
+      provider: "gitlab",
+      host: "gitlab.com",
+      repository: "acme/sub/app",
+      number: 12,
+    });
+    expect(findChangeRequestUrls(text, { allowedHosts: new Set(["code.corp.internal"]) })).toEqual([
+      { provider: "github", host: "github.com", repository: "acme/app", number: 5 },
+      { provider: "gitlab", host: "gitlab.com", repository: "acme/sub/app", number: 12 },
+      { provider: "gitlab", host: "code.corp.internal", repository: "org/repo", number: 3 },
     ]);
   });
 });

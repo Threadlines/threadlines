@@ -1142,17 +1142,23 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
             readonly headRefOid: string | null;
           } | null,
         ) => {
-          const messageFlags =
-            cleanedMessage === null
+          // Caller-supplied `expectedHeadSha` (automated merges) always takes
+          // precedence over a later GraphQL read so an unchecked commit cannot
+          // slip in between evaluation and `gh pr merge`.
+          const matchHeadCommit =
+            validated.action === "merge"
+              ? (validated.expectedHeadSha ?? cleanedMessage?.headRefOid ?? null)
+              : (cleanedMessage?.headRefOid ?? null);
+          const messageFlags = [
+            ...(matchHeadCommit !== null ? ["--match-head-commit", matchHeadCommit] : []),
+            ...(cleanedMessage === null
               ? []
               : [
-                  ...(cleanedMessage.headRefOid !== null
-                    ? ["--match-head-commit", cleanedMessage.headRefOid]
-                    : []),
                   "--subject",
                   cleanedMessage.subject,
                   ...(cleanedMessage.body.length > 0 ? ["--body-file", "-"] : ["--body", ""]),
-                ];
+                ]),
+          ];
           return run({
             operation: "runAction",
             cwd: validated.cwd,

@@ -17,17 +17,37 @@ const processOutput = (stdout: string): VcsProcess.VcsProcessOutput => ({
 });
 
 const mockExecute = vi.fn<AzureDevOpsCli.AzureDevOpsCliShape["execute"]>();
+const mockRest = vi.fn<AzureDevOpsCli.AzureDevOpsCliShape["rest"]>();
 
-const layer = Layer.mock(AzureDevOpsCli.AzureDevOpsCli)({ execute: mockExecute });
+const layer = Layer.mock(AzureDevOpsCli.AzureDevOpsCli)({
+  execute: mockExecute,
+  rest: mockRest,
+});
 
 // The recorded path of an Azure remote; `az` takes the repository's own name and
 // reads the organisation and project from the checkout it detects.
 const repository = { cwd: "/workspaces/tools", repository: "acme/Platform/_git/tools" };
 
 const calls = () => mockExecute.mock.calls.map(([input]) => input);
+const restCalls = () => mockRest.mock.calls.map(([input]) => input);
+
+const samplePullRequestJson = (overrides: Record<string, unknown> = {}) =>
+  JSON.stringify({
+    pullRequestId: 7,
+    title: "Tidy the toolbox",
+    status: "active",
+    sourceRefName: "refs/heads/feature/tidy",
+    targetRefName: "refs/heads/main",
+    lastMergeSourceCommit: { commitId: "abcdef1234567890abcdef1234567890abcdef12" },
+    creationDate: "2026-08-30T10:00:00Z",
+    url: "https://dev.azure.com/acme/_apis/git/repositories/repo-guid/pullRequests/7",
+    repository: { name: "tools", project: { name: "Platform" } },
+    ...overrides,
+  });
 
 afterEach(() => {
   mockExecute.mockReset();
+  mockRest.mockReset();
 });
 
 describe("AzureDevOpsPullRequestProvider.listChangeRequests", () => {
@@ -240,4 +260,222 @@ describe("AzureDevOpsPullRequestProvider.getRepositoryAccess", () => {
       "missing-tool",
     );
   });
+});
+
+describe("AzureDevOpsPullRequestProvider conversation comments", () => {
+  it("declares conversation comment and edit capabilities while keeping diff disabled", () => {
+    assert.equal(
+      AzureDevOpsPullRequestProvider.AZURE_DEVOPS_PULL_REQUEST_CAPABILITIES.comment,
+      true,
+    );
+    assert.equal(
+      AzureDevOpsPullRequestProvider.AZURE_DEVOPS_PULL_REQUEST_CAPABILITIES.edit.comment,
+      true,
+    );
+    assert.equal(AzureDevOpsPullRequestProvider.AZURE_DEVOPS_PULL_REQUEST_CAPABILITIES.diff, false);
+  });
+
+  it.effect("reads detail headSha and loads conversation threads via AzureDevOpsCli.rest", () =>
+    Effect.gen(function* () {
+      mockExecute.mockImplementation((input) => {
+        if (input.args[0] === "account") {
+          return Effect.succeed(processOutput(JSON.stringify({ name: "alice@acme.test" })));
+        }
+        return Effect.succeed(processOutput(samplePullRequestJson()));
+      });
+      mockRest.mockReturnValue(
+        Effect.succeed(
+          processOutput(
+            JSON.stringify({
+              value: [
+                {
+                  id: 12,
+                  comments: [
+                    {
+                      id: 1,
+                      content: "Looks good",
+                      publishedDate: "2026-08-31T10:00:00Z",
+                      author: { uniqueName: "alice@acme.test" },
+                    },
+                  ],
+                },
+              ],
+            }),
+          ),
+        ),
+      );
+
+      const provider = yield* AzureDevOpsPullRequestProvider.make();
+      const detail = yield* provider.getChangeRequest({ ...repository, number: 7 });
+      assert.equal(detail.headSha, "abcdef1234567890abcdef1234567890abcdef12");
+
+      const activity = yield* provider.getChangeRequestActivity({ ...repository, number: 7 });
+      assert.equal(activity.comments.length, 1);
+      assert.equal(activity.comments[0]?.id, "12:1");
+      assert.equal(activity.comments[0]?.viewerIsAuthor, true);
+      assert.deepStrictEqual(restCalls()[0], {
+        operation: "activity",
+        cwd: repository.cwd,
+        method: "get",
+        url: "https://dev.azure.com/acme/Platform/_apis/git/repositories/tools/pullRequests/7/threads?api-version=7.1",
+      });
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("posts a conversation comment via AzureDevOpsCli.rest", () =>
+    Effect.gen(function* () {
+      mockExecute.mockReturnValue(Effect.succeed(processOutput(samplePullRequestJson())));
+      mockRest.mockReturnValue(Effect.succeed(processOutput(JSON.stringify({ id: 42 }))));
+      const provider = yield* AzureDevOpsPullRequestProvider.make();
+
+      const result = yield* provider.comment({
+        ...repository,
+        number: 7,
+        body: "- Looks good to merge",
+      });
+
+      assert.deepStrictEqual(result, { url: null });
+      assert.deepStrictEqual(restCalls()[0], {
+        operation: "comment",
+        cwd: repository.cwd,
+        method: "post",
+        url: "https://dev.azure.com/acme/Platform/_apis/git/repositories/tools/pullRequests/7/threads?api-version=7.1",
+        body: {
+          comments: [
+            {
+              parentCommentId: 0,
+              content: "- Looks good to merge",
+              commentType: 1,
+            },
+          ],
+          status: 1,
+        },
+      });
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("refuses to post a comment when the pull request belongs to another repository", () =>
+    Effect.gen(function* () {
+      mockExecute.mockReturnValue(
+        Effect.succeed(
+          processOutput(
+            samplePullRequestJson({
+              repository: { name: "other-repo", project: { name: "Platform" } },
+            }),
+          ),
+        ),
+      );
+      const provider = yield* AzureDevOpsPullRequestProvider.make();
+
+      const error = yield* provider
+        .comment({
+          ...repository,
+          number: 7,
+          body: "Should not post",
+        })
+        .pipe(Effect.flip);
+
+      assert.include(error.detail, "does not belong to");
+      assert.deepStrictEqual(restCalls(), []);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("edits an existing conversation comment via PATCH", () =>
+    Effect.gen(function* () {
+      mockExecute.mockReturnValue(Effect.succeed(processOutput(samplePullRequestJson())));
+      mockRest.mockReturnValue(Effect.succeed(processOutput(JSON.stringify({ id: 2 }))));
+      const provider = yield* AzureDevOpsPullRequestProvider.make();
+
+      yield* provider.updateComment({
+        ...repository,
+        number: 7,
+        commentId: "12:2",
+        kind: "issue-comment",
+        body: "Updated remark",
+      });
+
+      assert.deepStrictEqual(restCalls()[0], {
+        operation: "updateComment",
+        cwd: repository.cwd,
+        method: "patch",
+        url: "https://dev.azure.com/acme/Platform/_apis/git/repositories/tools/pullRequests/7/threads/12/comments/2?api-version=7.1",
+        body: { content: "Updated remark" },
+      });
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("rejects malformed comment ids and review-comment edits without calling az", () =>
+    Effect.gen(function* () {
+      const provider = yield* AzureDevOpsPullRequestProvider.make();
+
+      const badIdError = yield* provider
+        .updateComment({
+          ...repository,
+          number: 7,
+          commentId: "12/../99:1",
+          kind: "issue-comment",
+          body: "nope",
+        })
+        .pipe(Effect.flip);
+      assert.include(badIdError.detail, "threadId:commentId");
+
+      const wrongKindError = yield* provider
+        .updateComment({
+          ...repository,
+          number: 7,
+          commentId: "12:1",
+          kind: "review-comment",
+          body: "nope",
+        })
+        .pipe(Effect.flip);
+      assert.include(wrongKindError.detail, "conversation comments");
+
+      assert.deepStrictEqual(calls(), []);
+      assert.deepStrictEqual(restCalls(), []);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "resolves checkout org/project/repo for legacy bare repository names and rejects cross-project PRs",
+    () =>
+      Effect.gen(function* () {
+        mockExecute.mockImplementation((input) => {
+          if (input.args[0] === "repos" && input.args[1] === "show") {
+            return Effect.succeed(
+              processOutput(
+                JSON.stringify({
+                  name: "tools",
+                  webUrl: "https://dev.azure.com/acme/Platform/_git/tools",
+                  project: { name: "Platform" },
+                }),
+              ),
+            );
+          }
+          // PR #7 belongs to a same-named "tools" repo in a DIFFERENT project.
+          return Effect.succeed(
+            processOutput(
+              samplePullRequestJson({
+                repository: {
+                  name: "tools",
+                  project: { name: "OtherProject" },
+                  webUrl: "https://dev.azure.com/acme/OtherProject/_git/tools",
+                },
+              }),
+            ),
+          );
+        });
+        const provider = yield* AzureDevOpsPullRequestProvider.make();
+        const error = yield* provider
+          .comment({
+            cwd: "/repo",
+            repository: "tools",
+            number: 7,
+            body: "Should not cross project boundary",
+          })
+          .pipe(Effect.flip);
+
+        assert.include(error.detail, "does not belong to");
+        assert.deepStrictEqual(restCalls(), []);
+      }).pipe(Effect.provide(layer)),
+  );
 });

@@ -1074,3 +1074,200 @@ it.effect("disables automatic redirects on Bitbucket fetch requests", () => {
     assert.strictEqual(seenInits[0]?.redirect, "manual");
   }).pipe(Effect.provide(layer));
 });
+
+it.effect(
+  "lists Bitbucket repositories across workspaces, falls back to repo-scoped token, and samples merged PRs",
+  () => {
+    const makeTestLayer = (
+      handler: (url: string) => Response,
+      secretPayload: string | null = JSON.stringify({
+        version: 1,
+        authType: "api-token",
+        email: "dev@example.com",
+        apiToken: "tok",
+      }),
+    ) => {
+      const fetchLayer = FetchHttpClient.layer.pipe(
+        Layer.provide(
+          Layer.succeed(FetchHttpClient.Fetch, (async (input) => {
+            const url =
+              typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+            return handler(url);
+          }) as typeof globalThis.fetch),
+        ),
+      );
+      return BitbucketApi.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            NodeServices.layer,
+            fetchLayer,
+            Layer.succeed(GitVcsDriver.GitVcsDriver, {
+              listRemotes: () => Effect.succeed({ remotes: [] }),
+            } as unknown as GitVcsDriver.GitVcsDriverShape),
+            Layer.succeed(VcsDriverRegistry.VcsDriverRegistry, {
+              resolve: () => Effect.die("unused"),
+            } as unknown as VcsDriverRegistry.VcsDriverRegistryShape),
+            Layer.succeed(ServerSecretStore, {
+              get: () =>
+                Effect.succeed(
+                  secretPayload === null ? null : new TextEncoder().encode(secretPayload),
+                ),
+              set: () => Effect.void,
+              getOrCreateRandom: () => Effect.succeed(new Uint8Array(32)),
+              remove: () => Effect.void,
+              list: () => Effect.succeed([]),
+            }),
+          ),
+        ),
+      );
+    };
+
+    return Effect.gen(function* () {
+      const listed = yield* Effect.gen(function* () {
+        const bitbucket = yield* BitbucketApi.BitbucketApi;
+        return yield* bitbucket.listRepositories({ cwd: "/repo", limit: 10 });
+      }).pipe(
+        Effect.provide(
+          makeTestLayer((url) => {
+            if (url.includes("/workspaces")) {
+              return new Response(JSON.stringify({ values: [{ slug: "acme" }] }), {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              });
+            }
+            return new Response(
+              JSON.stringify({
+                values: [
+                  {
+                    full_name: "acme/older",
+                    updated_on: "2026-01-01T00:00:00Z",
+                    links: {
+                      html: { href: "https://bitbucket.org/acme/older" },
+                      clone: [
+                        { name: "https", href: "https://bitbucket.org/acme/older.git" },
+                        { name: "ssh", href: "git@bitbucket.org:acme/older.git" },
+                      ],
+                    },
+                  },
+                  {
+                    full_name: "acme/newer",
+                    updated_on: "2026-06-01T00:00:00Z",
+                    links: {
+                      html: { href: "https://bitbucket.org/acme/newer" },
+                      clone: [
+                        { name: "https", href: "https://bitbucket.org/acme/newer.git" },
+                        { name: "ssh", href: "git@bitbucket.org:acme/newer.git" },
+                      ],
+                    },
+                  },
+                ],
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }),
+        ),
+      );
+      assert.deepStrictEqual(
+        listed.map((repo) => repo.nameWithOwner),
+        ["acme/newer", "acme/older"],
+      );
+
+      // Repo-scoped access token: /workspaces -> 403 falls back to saved repository slug.
+      const scopedList = yield* Effect.gen(function* () {
+        const bitbucket = yield* BitbucketApi.BitbucketApi;
+        return yield* bitbucket.listRepositories({ cwd: "/repo", limit: 10 });
+      }).pipe(
+        Effect.provide(
+          makeTestLayer(
+            (url) => {
+              if (url.includes("/workspaces")) {
+                return new Response("forbidden", { status: 403 });
+              }
+              return new Response(
+                JSON.stringify({
+                  full_name: "acme/scoped",
+                  links: {
+                    html: { href: "https://bitbucket.org/acme/scoped" },
+                    clone: [
+                      { name: "https", href: "https://bitbucket.org/acme/scoped.git" },
+                      { name: "ssh", href: "git@bitbucket.org:acme/scoped.git" },
+                    ],
+                  },
+                }),
+                { status: 200, headers: { "content-type": "application/json" } },
+              );
+            },
+            JSON.stringify({
+              version: 1,
+              authType: "access-token",
+              accessToken: "repo-token",
+              repository: "acme/scoped",
+            }),
+          ),
+        ),
+      );
+      assert.deepStrictEqual(
+        scopedList.map((repo) => repo.nameWithOwner),
+        ["acme/scoped"],
+      );
+
+      // Samples merged PRs using context remote and filters non-user authors.
+      const samples = yield* Effect.gen(function* () {
+        const bitbucket = yield* BitbucketApi.BitbucketApi;
+        return yield* bitbucket.listRecentMergedPullRequests({
+          cwd: "/repo",
+          context: {
+            provider: {
+              kind: "bitbucket",
+              name: "Bitbucket",
+              baseUrl: "https://bitbucket.org",
+            },
+            remoteName: "origin",
+            remoteUrl: "git@bitbucket.org:acme/newer.git",
+          },
+          limit: 2,
+        });
+      }).pipe(
+        Effect.provide(
+          makeTestLayer(
+            () =>
+              new Response(
+                JSON.stringify({
+                  values: [
+                    { title: "Bot bump", description: "auto", author: { type: "app" } },
+                    {
+                      title: "feat: bitbucket sample",
+                      description: "Body",
+                      author: { type: "user" },
+                    },
+                  ],
+                }),
+                { status: 200, headers: { "content-type": "application/json" } },
+              ),
+          ),
+        ),
+      );
+      assert.deepStrictEqual(samples, [{ title: "feat: bitbucket sample", body: "Body" }]);
+
+      // Propagates an error when every workspace repository read fails instead of returning [].
+      const failedList = yield* Effect.gen(function* () {
+        const bitbucket = yield* BitbucketApi.BitbucketApi;
+        return yield* bitbucket.listRepositories({ cwd: "/repo", limit: 10 });
+      }).pipe(
+        Effect.provide(
+          makeTestLayer((url) => {
+            if (url.includes("/workspaces")) {
+              return new Response(JSON.stringify({ values: [{ slug: "acme" }] }), {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              });
+            }
+            return new Response("Service Unavailable", { status: 503 });
+          }),
+        ),
+        Effect.result,
+      );
+      assert.equal(failedList._tag, "Failure");
+    });
+  },
+);

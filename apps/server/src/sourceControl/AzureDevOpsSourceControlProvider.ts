@@ -1,6 +1,10 @@
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import { SourceControlProviderError, type ChangeRequest } from "@threadlines/contracts";
+import {
+  SourceControlProviderError,
+  type ChangeRequest,
+  type SourceControlRepositoryInfo,
+} from "@threadlines/contracts";
 
 import * as AzureDevOpsCli from "./AzureDevOpsCli.ts";
 import * as SourceControlProvider from "./SourceControlProvider.ts";
@@ -141,9 +145,14 @@ export const make = Effect.fn("makeAzureDevOpsSourceControlProvider")(function* 
           Effect.mapError((error) => providerError("listChangeRequests", error)),
         );
     },
-    // Pull request samples are not collected for Azure DevOps yet; generated
-    // text falls back to the repository's commit subjects.
-    listRecentMergedChangeRequests: () => Effect.succeed([]),
+    listRecentMergedChangeRequests: (input) =>
+      azure
+        .listRecentCompletedPullRequests({
+          cwd: input.cwd,
+          ...(input.context !== undefined ? { context: input.context } : {}),
+          limit: input.limit,
+        })
+        .pipe(Effect.mapError((error) => providerError("listRecentMergedChangeRequests", error))),
     getChangeRequest: (input) =>
       azure.getPullRequest(input).pipe(
         Effect.map(toChangeRequest),
@@ -168,13 +177,17 @@ export const make = Effect.fn("makeAzureDevOpsSourceControlProvider")(function* 
       azure
         .getRepositoryCloneUrls(input)
         .pipe(Effect.mapError((error) => providerError("getRepositoryCloneUrls", error))),
-    listRepositories: () =>
-      Effect.fail(
-        new SourceControlProviderError({
-          provider: "azure-devops",
-          operation: "listRepositories",
-          detail: "Azure DevOps repository listing is not supported yet.",
-        }),
+    listRepositories: (input) =>
+      azure.listRepositories(input).pipe(
+        Effect.map((items) =>
+          items.map((item): SourceControlRepositoryInfo => ({
+            provider: "azure-devops",
+            nameWithOwner: item.nameWithOwner,
+            url: item.url,
+            sshUrl: item.sshUrl,
+          })),
+        ),
+        Effect.mapError((error) => providerError("listRepositories", error)),
       ),
     createRepository: (input) =>
       azure

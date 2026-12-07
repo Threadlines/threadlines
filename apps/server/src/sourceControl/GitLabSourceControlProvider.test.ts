@@ -191,3 +191,178 @@ gitlab.com
   assert.strictEqual(truncated.status, "unknown");
   assert.strictEqual(truncated.accounts, undefined);
 });
+
+it.effect(
+  "samples recent merged GitLab merge requests using context host and filters bot authors",
+  () => {
+    const seenArgs: Array<ReadonlyArray<string>> = [];
+    return Effect.gen(function* () {
+      const provider = yield* makeProvider({
+        execute: (input) => {
+          seenArgs.push(input.args);
+          if (input.args[0] === "auth" && input.args[1] === "status") {
+            return Effect.succeed({
+              stdout: "gitlab.acme.internal\n  ✓ Logged in to gitlab.acme.internal as corp-user\n",
+              stderr: "",
+              exitCode: ChildProcessSpawner.ExitCode(0),
+              stdoutTruncated: false,
+              stderrTruncated: false,
+            });
+          }
+          return Effect.succeed({
+            stdout: JSON.stringify([
+              { title: "chore(deps): bump foo", description: "auto", author: { bot: true } },
+              {
+                title: "feat: add oauth",
+                description: "## Summary\nOAuth support",
+                author: { bot: false },
+              },
+              { title: "   ", description: "empty title" },
+              { title: "fix: handle retry", description: null },
+            ]),
+            stderr: "",
+            exitCode: ChildProcessSpawner.ExitCode(0),
+            stdoutTruncated: false,
+            stderrTruncated: false,
+          });
+        },
+      });
+      const samples = yield* provider.listRecentMergedChangeRequests({
+        cwd: "/repo",
+        context: {
+          provider: {
+            kind: "gitlab",
+            name: "GitLab Self-Hosted",
+            baseUrl: "https://gitlab.acme.internal",
+          },
+          remoteName: "upstream",
+          remoteUrl: "git@gitlab.acme.internal:team/sub/app.git",
+        },
+        limit: 2,
+      });
+      assert.deepStrictEqual(samples, [
+        { title: "feat: add oauth", body: "## Summary\nOAuth support" },
+        { title: "fix: handle retry", body: "" },
+      ]);
+      assert.deepStrictEqual(seenArgs, [
+        ["auth", "status"],
+        [
+          "api",
+          "--hostname",
+          "gitlab.acme.internal",
+          "projects/team%2Fsub%2Fapp/merge_requests?state=merged&order_by=updated_at&sort=desc&per_page=8",
+        ],
+      ]);
+    });
+  },
+);
+
+it.effect(
+  "skips self-hosted GitLab MR style sampling when the remote host is not authenticated in glab",
+  () => {
+    const seenArgs: Array<ReadonlyArray<string>> = [];
+    return Effect.gen(function* () {
+      const provider = yield* makeProvider({
+        execute: (input) => {
+          seenArgs.push(input.args);
+          return Effect.succeed({
+            stdout: "gitlab.com\n  ✓ Logged in to gitlab.com as alice\n",
+            stderr: "",
+            exitCode: ChildProcessSpawner.ExitCode(0),
+            stdoutTruncated: false,
+            stderrTruncated: false,
+          });
+        },
+      });
+      const samples = yield* provider.listRecentMergedChangeRequests({
+        cwd: "/repo",
+        context: {
+          provider: {
+            kind: "gitlab",
+            name: "GitLab Self-Hosted",
+            baseUrl: "https://untrusted.gitlab.example",
+          },
+          remoteName: "origin",
+          remoteUrl: "https://untrusted.gitlab.example/team/app.git",
+        },
+        limit: 3,
+      });
+      assert.deepStrictEqual(samples, []);
+      assert.deepStrictEqual(seenArgs, [["auth", "status"]]);
+    });
+  },
+);
+
+it.effect(
+  "passes explicit --hostname for gitlab.com and preserves non-default HTTPS ports when sampling MRs",
+  () => {
+    const seenArgs: Array<ReadonlyArray<string>> = [];
+    return Effect.gen(function* () {
+      const provider = yield* makeProvider({
+        execute: (input) => {
+          seenArgs.push(input.args);
+          if (input.args[0] === "auth" && input.args[1] === "status") {
+            return Effect.succeed({
+              stdout:
+                "gitlab.acme.internal:8443\n  ✓ Logged in to gitlab.acme.internal:8443 as corp\n",
+              stderr: "",
+              exitCode: ChildProcessSpawner.ExitCode(0),
+              stdoutTruncated: false,
+              stderrTruncated: false,
+            });
+          }
+          return Effect.succeed({
+            stdout: JSON.stringify([{ title: "feat: ok", description: "body" }]),
+            stderr: "",
+            exitCode: ChildProcessSpawner.ExitCode(0),
+            stdoutTruncated: false,
+            stderrTruncated: false,
+          });
+        },
+      });
+
+      yield* provider.listRecentMergedChangeRequests({
+        cwd: "/repo",
+        context: {
+          provider: {
+            kind: "gitlab",
+            name: "GitLab",
+            baseUrl: "https://gitlab.com",
+          },
+          remoteName: "origin",
+          remoteUrl: "https://gitlab.com/team/app.git",
+        },
+        limit: 1,
+      });
+      yield* provider.listRecentMergedChangeRequests({
+        cwd: "/repo",
+        context: {
+          provider: {
+            kind: "gitlab",
+            name: "GitLab Self-Hosted",
+            baseUrl: "https://gitlab.acme.internal:8443",
+          },
+          remoteName: "origin",
+          remoteUrl: "https://gitlab.acme.internal:8443/team/app.git",
+        },
+        limit: 1,
+      });
+
+      assert.deepStrictEqual(seenArgs, [
+        [
+          "api",
+          "--hostname",
+          "gitlab.com",
+          "projects/team%2Fapp/merge_requests?state=merged&order_by=updated_at&sort=desc&per_page=4",
+        ],
+        ["auth", "status"],
+        [
+          "api",
+          "--hostname",
+          "gitlab.acme.internal:8443",
+          "projects/team%2Fapp/merge_requests?state=merged&order_by=updated_at&sort=desc&per_page=4",
+        ],
+      ]);
+    });
+  },
+);
