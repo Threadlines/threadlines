@@ -90,6 +90,7 @@ export function ThreadsSettingsPanel({ surface = "full" }: { surface?: "full" | 
         <AgentPagesRow />
         <ClaudeArtifactsRow />
         <ClaudeWorkflowSizeRow />
+        <ClaudeCodeModeRow />
         <ContinueAfterUsageLimitsRow />
         <ContinueAfterRestartRow />
         <CommandRequestsRow />
@@ -791,6 +792,39 @@ export function ClaudeWorkflowSizeRow() {
             ))}
           </SelectPopup>
         </Select>
+      }
+    />
+  );
+}
+
+/**
+ * Claude Code Mode (experimental): Claude writes a short script that makes
+ * several tool calls in one step. Off unless chosen. A Claude conversation
+ * reads it when it starts and keeps that mode for its life, because Claude
+ * Code reopens a Code Mode conversation only in Code Mode, so a change never
+ * restarts or switches a chat already under way.
+ */
+export function ClaudeCodeModeRow() {
+  const on = useSettings((settings) => settings.enableClaudeCodeMode === true);
+  const { updateSettings } = useUpdateSettings();
+  return (
+    <SettingsRow
+      place="threads.claudeCodeMode"
+      description="Experimental. Claude runs several tools from one short script, which uses less context. New Claude chats only, and auto mode checks the script rather than each tool call."
+      resetAction={
+        on ? (
+          <SettingResetButton
+            label="Claude Code Mode"
+            onClick={() => updateSettings({ enableClaudeCodeMode: false })}
+          />
+        ) : null
+      }
+      control={
+        <Switch
+          checked={on}
+          onCheckedChange={(checked) => updateSettings({ enableClaudeCodeMode: Boolean(checked) })}
+          aria-label="Enable Claude Code Mode"
+        />
       }
     />
   );

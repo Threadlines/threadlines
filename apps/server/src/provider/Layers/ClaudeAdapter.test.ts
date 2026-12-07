@@ -46,6 +46,7 @@ import {
   stopWorkingFolderCommandLookup,
 } from "@threadlines/shared/windowsCommandLookup";
 import { assert, describe, it } from "@effect/vitest";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -1610,6 +1611,325 @@ describe("ClaudeAdapterLive", () => {
       );
     },
   );
+
+  describe("Code Mode", () => {
+    const CODE_MODE = { CLAUDE_CODE_EXPERIMENTAL_CODE_MODE: "1" };
+    const opus = createModelSelection(
+      ProviderInstanceId.make("claudeAgent"),
+      "claude-opus-5-5",
+      [],
+    );
+
+    it.effect("starts a new conversation in Code Mode through --settings and records it", () => {
+      const harness = makeHarness();
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        const session = yield* adapter.startSession({
+          threadId: THREAD_ID,
+          provider: ProviderDriverKind.make("claudeAgent"),
+          modelSelection: opus,
+          runtimeMode: "full-access",
+          codeMode: true,
+        });
+        const { attachmentsDir } = yield* ServerConfig;
+        // `claude -p` and the SDK read the switch only from --settings.
+        assert.deepEqual(harness.getLastCreateQueryInput()?.options.settings, {
+          ...hostSettings(attachmentsDir),
+          env: CODE_MODE,
+        });
+        assert.equal(
+          harness.getLastCreateQueryInput()?.options.env?.CLAUDE_CODE_EXPERIMENTAL_CODE_MODE,
+          undefined,
+        );
+        assert.equal((session.resumeCursor as { codeMode?: unknown }).codeMode, true);
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    });
+
+    it.effect("resumes a conversation in the mode it started in, whatever Settings says", () => {
+      const sessionId = "550e8400-e29b-41d4-a716-446655440000";
+      const seeded = seedClaudeTranscript(sessionId);
+      const harness = makeHarness({ environment: seeded.environment });
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        const { attachmentsDir } = yield* ServerConfig;
+
+        // Started in Code Mode, Settings now off: Claude Code would refuse to
+        // reopen it without Code Mode.
+        const kept = yield* adapter.startSession({
+          threadId: RESUME_THREAD_ID,
+          provider: ProviderDriverKind.make("claudeAgent"),
+          resumeCursor: { threadId: "resume-thread-1", resume: sessionId, codeMode: true },
+          runtimeMode: "full-access",
+        });
+        assert.equal(harness.getLastCreateQueryInput()?.options.resume, sessionId);
+        assert.deepEqual(harness.getLastCreateQueryInput()?.options.settings, {
+          ...hostSettings(attachmentsDir),
+          env: CODE_MODE,
+        });
+        assert.equal((kept.resumeCursor as { codeMode?: unknown }).codeMode, true);
+        yield* adapter.stopSession(RESUME_THREAD_ID);
+
+        // Started without it, Settings now on: it stays an ordinary conversation.
+        const plain = yield* adapter.startSession({
+          threadId: RESUME_THREAD_ID,
+          provider: ProviderDriverKind.make("claudeAgent"),
+          resumeCursor: { threadId: "resume-thread-1", resume: sessionId },
+          runtimeMode: "full-access",
+          codeMode: true,
+        });
+        assert.deepEqual(
+          harness.getLastCreateQueryInput()?.options.settings,
+          hostSettings(attachmentsDir),
+        );
+        assert.equal((plain.resumeCursor as { codeMode?: unknown }).codeMode, undefined);
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+        Effect.ensuring(Effect.sync(seeded.cleanup)),
+      );
+    });
+
+    it.effect("keeps Code Mode in every env change it sends mid-session", () => {
+      let claudeSuggestions: boolean | undefined = true;
+      const harness = makeHarness({ promptSuggestions: Effect.sync(() => claudeSuggestions) });
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        const session = yield* adapter.startSession({
+          threadId: THREAD_ID,
+          provider: ProviderDriverKind.make("claudeAgent"),
+          modelSelection: opus,
+          runtimeMode: "full-access",
+          codeMode: true,
+        });
+        const { attachmentsDir } = yield* ServerConfig;
+        assert.deepEqual(harness.getLastCreateQueryInput()?.options.settings, {
+          ...hostSettings(attachmentsDir),
+          env: { CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: "true", ...CODE_MODE },
+        });
+
+        // Each change replaces the whole env block, so the switch rides along;
+        // clearing the suggestions key leaves only it.
+        claudeSuggestions = false;
+        yield* adapter.sendTurn({ threadId: session.threadId, input: "one", attachments: [] });
+        claudeSuggestions = undefined;
+        yield* adapter.sendTurn({ threadId: session.threadId, input: "two", attachments: [] });
+        assert.deepEqual(
+          harness.query.applyFlagSettingsCalls.map((call) => call.env),
+          [
+            { CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: "false", ...CODE_MODE },
+            { CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: "", ...CODE_MODE },
+            CODE_MODE,
+          ],
+        );
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    });
+
+    it.effect("tells the thread when Claude Code starts without Code Mode, and forgets it", () => {
+      const harness = makeHarness();
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        const warningFiber = yield* Stream.runHead(
+          adapter.streamEvents.pipe(Stream.filter((event) => event.type === "runtime.warning")),
+        ).pipe(Effect.forkChild);
+        yield* adapter.startSession({
+          threadId: THREAD_ID,
+          provider: ProviderDriverKind.make("claudeAgent"),
+          modelSelection: opus,
+          runtimeMode: "full-access",
+          codeMode: true,
+        });
+        const text =
+          "Code Mode (experimental) isn't available: for now it only works with Opus 5.5, Sonnet 5.5 and later models. Starting with the ordinary tools.";
+        harness.query.emit({
+          type: "system",
+          subtype: "notification",
+          key: "code-mode-opt-in",
+          text,
+          code_mode_refusal: "model",
+          priority: "high",
+          color: "warning",
+          uuid: "code-mode-refused-1",
+          session_id: "sdk-code-mode-refused",
+        } as unknown as SDKMessage);
+
+        const warning = yield* Fiber.join(warningFiber);
+        assert.equal(warning._tag, "Some");
+        if (warning._tag === "Some" && warning.value.type === "runtime.warning") {
+          assert.equal(warning.value.payload.message, text);
+          assert.equal(warning.value.payload.warningKind, "code-mode-refused");
+        }
+        const [session] = yield* adapter.listSessions();
+        assert.equal(
+          (session?.resumeCursor as { codeMode?: unknown } | undefined)?.codeMode,
+          undefined,
+        );
+        assert.notEqual(session, undefined);
+        harness.query.finish();
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    });
+
+    it.effect(
+      "keeps a resumed Code Mode conversation in Code Mode when Claude Code refuses it",
+      () => {
+        const sessionId = "6a1b2c3d-4e5f-4a7b-8c9d-0e1f2a3b4c5d";
+        const seeded = seedClaudeTranscript(sessionId);
+        const harness = makeHarness({ environment: seeded.environment });
+        return Effect.gen(function* () {
+          const adapter = yield* ClaudeAdapter;
+          const warningFiber = yield* Stream.runHead(
+            adapter.streamEvents.pipe(Stream.filter((event) => event.type === "runtime.warning")),
+          ).pipe(Effect.forkChild);
+          yield* adapter.startSession({
+            threadId: RESUME_THREAD_ID,
+            provider: ProviderDriverKind.make("claudeAgent"),
+            resumeCursor: { threadId: "resume-thread-1", resume: sessionId, codeMode: true },
+            runtimeMode: "full-access",
+          });
+          harness.query.emit({
+            type: "system",
+            subtype: "notification",
+            key: "code-mode-opt-in",
+            text: "Code Mode (experimental) isn't available on this model.",
+            code_mode_refusal: "model",
+            uuid: "code-mode-refused-resume",
+            session_id: sessionId,
+          } as unknown as SDKMessage);
+
+          // The thread hears why, and the conversation still needs Code Mode to
+          // reopen once the cause is fixed.
+          const warning = yield* Fiber.join(warningFiber);
+          assert.equal(warning._tag, "Some");
+          const [session] = yield* adapter.listSessions();
+          assert.equal(
+            (session?.resumeCursor as { codeMode?: unknown } | undefined)?.codeMode,
+            true,
+          );
+          harness.query.finish();
+        }).pipe(
+          Effect.provideService(Random.Random, makeDeterministicRandomService()),
+          Effect.provide(harness.layer),
+          Effect.ensuring(Effect.sync(seeded.cleanup)),
+        );
+      },
+    );
+
+    it.effect(
+      "says when Claude Code is too old for Code Mode, and records the chat as ordinary",
+      () => {
+        const harness = makeHarness();
+        return Effect.gen(function* () {
+          const adapter = yield* ClaudeAdapter;
+          const warningFiber = yield* Stream.runHead(
+            adapter.streamEvents.pipe(Stream.filter((event) => event.type === "runtime.warning")),
+          ).pipe(Effect.forkChild);
+          yield* adapter.startSession({
+            threadId: THREAD_ID,
+            provider: ProviderDriverKind.make("claudeAgent"),
+            modelSelection: opus,
+            runtimeMode: "full-access",
+            codeMode: true,
+          });
+          harness.query.emit(claudeInitMessage("2.1.322"));
+
+          const warning = yield* Fiber.join(warningFiber);
+          assert.equal(warning._tag, "Some");
+          if (warning._tag === "Some" && warning.value.type === "runtime.warning") {
+            assert.include(
+              warning.value.payload.message,
+              "Claude Code 2.1.322 can't run Code Mode",
+            );
+            assert.equal(warning.value.payload.warningKind, "code-mode-refused");
+          }
+          const [session] = yield* adapter.listSessions();
+          assert.equal(
+            (session?.resumeCursor as { codeMode?: unknown } | undefined)?.codeMode,
+            undefined,
+          );
+          harness.query.finish();
+        }).pipe(
+          Effect.provideService(Random.Random, makeDeterministicRandomService()),
+          Effect.provide(harness.layer),
+        );
+      },
+    );
+
+    it.effect(
+      "won't answer on the side from a live Code Mode conversation its binding doesn't name",
+      () => {
+        const sessionId = "1a2b3c4d-5e6f-4a8b-9c0d-1e2f3a4b5c6d";
+        const seeded = seedClaudeTranscript(sessionId);
+        const harness = makeHarness({ environment: seeded.environment });
+        return Effect.gen(function* () {
+          const adapter = yield* ClaudeAdapter;
+          yield* adapter.startSession({
+            threadId: THREAD_ID,
+            provider: ProviderDriverKind.make("claudeAgent"),
+            resumeCursor: { threadId: "source", resume: sessionId, codeMode: true },
+            runtimeMode: "full-access",
+          });
+          const started = yield* adapter
+            .startSession({
+              threadId: RESUME_THREAD_ID,
+              provider: ProviderDriverKind.make("claudeAgent"),
+              lockdown: "side-answer",
+              forkFrom: { providerThreadId: sessionId },
+              runtimeMode: "full-access",
+            })
+            .pipe(Effect.exit);
+          assert.equal(Exit.isFailure(started), true);
+          if (Exit.isFailure(started)) {
+            assert.include(Cause.pretty(started.cause), "runs in Code Mode");
+          }
+        }).pipe(
+          Effect.provideService(Random.Random, makeDeterministicRandomService()),
+          Effect.provide(harness.layer),
+          Effect.ensuring(Effect.sync(seeded.cleanup)),
+        );
+      },
+    );
+
+    it.effect("won't answer on the side from a Code Mode conversation", () => {
+      const sessionId = "0f0e0d0c-0b0a-4908-8706-050403020100";
+      const seeded = seedClaudeTranscript(sessionId);
+      const harness = makeHarness({ environment: seeded.environment });
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        // A side answer's locked-down tools leave Code Mode out, and Claude
+        // Code reopens a Code Mode conversation only in it; the reactor then
+        // starts the answer fresh with the room's recent messages.
+        const started = yield* adapter
+          .startSession({
+            threadId: RESUME_THREAD_ID,
+            provider: ProviderDriverKind.make("claudeAgent"),
+            lockdown: "side-answer",
+            forkFrom: {
+              providerThreadId: sessionId,
+              sourceResumeCursor: { resume: sessionId, codeMode: true },
+            },
+            runtimeMode: "full-access",
+          })
+          .pipe(Effect.exit);
+        assert.equal(Exit.isFailure(started), true);
+        if (Exit.isFailure(started)) {
+          assert.include(Cause.pretty(started.cause), "runs in Code Mode");
+        }
+        assert.equal(harness.getLastCreateQueryInput(), undefined);
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+        Effect.ensuring(Effect.sync(seeded.cleanup)),
+      );
+    });
+  });
 
   it.effect("ignores claude fast mode for non-opus models", () => {
     const harness = makeHarness();

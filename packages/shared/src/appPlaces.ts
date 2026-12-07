@@ -1717,6 +1717,17 @@ const ROWS = [
     widensAgents: true,
   },
   {
+    id: "threads.claudeCodeMode",
+    kind: "row",
+    parent: "threads.newThreads",
+    title: "Claude Code Mode",
+    about:
+      "Experimental. Claude writes a short script that runs several tools in one step, which uses less context. Applies to new Claude chats.",
+    keywords: ["code mode", "repl", "scripts", "experimental", "claude"],
+    value: onOff((settings) => settings.enableClaudeCodeMode === true),
+    widensAgents: true,
+  },
+  {
     id: "threads.claudeWorkflowSize",
     kind: "row",
     parent: "threads.newThreads",

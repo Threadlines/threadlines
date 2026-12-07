@@ -86,6 +86,33 @@ are answered in one reply. Claude Code still marks each report as handled on its
 counts only the reply as a turn, so a message you send while reports are landing keeps its own
 turn, and the suggested next message stays with the reply it belongs to.
 
+## Claude Code Mode (Experimental)
+
+Code Mode is an experimental Claude Code feature: Claude writes a short JavaScript program, run by
+its `REPL` tool, that makes several tool calls in one step and passes on only the part of their
+output Claude needs. Turn it on in `Settings -> Threads` under New threads (`Claude Code Mode`). It
+is off unless you turn it on, and applies to every Claude account.
+
+- **No restart.** The next new Claude chat starts in Code Mode. Chats already started keep the mode
+  they began in, whichever way you set the switch later, because Claude Code reopens a Code Mode
+  conversation only in Code Mode. Turning it off never breaks an old Code Mode chat.
+- **In the chat.** The tool calls a program makes show up as ordinary steps (Read, Bash, Edit and
+  so on) and ask for approval one by one, as they would without Code Mode. The program itself
+  isn't shown.
+- **When Claude Code can't use it**, for example on a model older than Opus 5.5 or Sonnet 5.5, or
+  with an API key helper, the chat shows Claude Code's reason once and that chat goes on without
+  Code Mode. A chat that already ran in Code Mode keeps it: Claude Code won't reopen it until the
+  cause is fixed, such as switching back to a model that supports it.
+- **Auto mode.** Claude Code's safety check reads each program once before it runs, not each tool
+  call the program makes, so it can't see values the program works out as it runs.
+- **Rooms.** A quick side answer from a Code Mode chat can't copy that chat (its read-only tools
+  rule Code Mode out), so it answers from the room's recent messages instead.
+
+Threadlines turns it on with `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1` in the session's `--settings`,
+the only place `claude -p` and the Agent SDK read it, and records the choice in the chat's resume
+cursor. It needs Claude Code 2.1.323 or newer. With an older one, a new chat says so once and goes on
+without Code Mode.
+
 ## Usage Numbers And The Normal Sign-In
 
 Threadlines asks Claude Code for the 5h, Weekly and per-model numbers, the same ones its `/usage`

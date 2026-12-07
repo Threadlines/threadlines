@@ -76,6 +76,15 @@ describe("app_guide", () => {
     expect(reads).toEqual([]);
   });
 
+  it("doesn't match a setting on a word as common as mode alone", async () => {
+    const { guide } = readers();
+    const theme = await Effect.runPromise(guide({ query: "dark mode" }));
+    expect(theme.answer).toContain("appearance.theme");
+    expect(theme.answer).not.toContain("threads.claudeCodeMode");
+    const codeMode = await Effect.runPromise(guide({ query: "turn on code mode" }));
+    expect(codeMode.answer).toContain("threads.claudeCodeMode");
+  });
+
   it("names the models a default can take, once however many rows it shows", async () => {
     const { guide } = readers();
     const { answer } = await Effect.runPromise(guide({ query: "writing model" }));

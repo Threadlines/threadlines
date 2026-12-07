@@ -559,6 +559,9 @@ export function useSettingsRestore(onRestored?: () => void) {
       ...(settings.claudeWorkflowSize !== DEFAULT_UNIFIED_SETTINGS.claudeWorkflowSize
         ? ["Claude workflow size"]
         : []),
+      ...(settings.enableClaudeCodeMode === true
+        ? [placeById("threads.claudeCodeMode").title]
+        : []),
       ...(settings.claudeSuggestions !== DEFAULT_UNIFIED_SETTINGS.claudeSuggestions
         ? [placeById("providers.claudeSuggestions").title]
         : []),
@@ -616,6 +619,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       settings.enableAgentPages,
       settings.enableClaudeArtifacts,
       settings.claudeWorkflowSize,
+      settings.enableClaudeCodeMode,
       settings.claudeSuggestions,
       settings.codexSuggestions,
       settings.antigravitySuggestions,
@@ -705,6 +709,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       enableAgentPages: true,
       enableClaudeArtifacts: false,
       claudeWorkflowSize: DEFAULT_UNIFIED_SETTINGS.claudeWorkflowSize,
+      enableClaudeCodeMode: false,
       claudeSuggestions: DEFAULT_UNIFIED_SETTINGS.claudeSuggestions,
       codexSuggestions: DEFAULT_UNIFIED_SETTINGS.codexSuggestions,
       antigravitySuggestions: DEFAULT_UNIFIED_SETTINGS.antigravitySuggestions,

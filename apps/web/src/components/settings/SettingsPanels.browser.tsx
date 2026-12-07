@@ -1635,6 +1635,36 @@ describe("GeneralSettingsPanel observability", () => {
       .toBeInTheDocument();
   });
 
+  it("turns Claude Code Mode on from the Threads page, off until chosen", async () => {
+    const updateSettings = vi.fn(async (patch: object) => ({
+      ...DEFAULT_SERVER_SETTINGS,
+      ...patch,
+    }));
+    window.nativeApi = {
+      persistence: {
+        getClientSettings: vi.fn().mockResolvedValue(null),
+        updateClientSettings: vi.fn(async (patch: object) => patch),
+        subscribeClientSettings: () => () => undefined,
+      },
+      server: { updateSettings },
+    } as unknown as LocalApi;
+    setServerConfigSnapshot(createBaseServerConfig());
+
+    mounted = await renderWithTestRouter(
+      <TestAppProviders>
+        <ThreadsSettingsPanel />
+      </TestAppProviders>,
+    );
+
+    const codeMode = page.getByRole("switch", { name: "Enable Claude Code Mode" });
+    await expect.element(codeMode).not.toBeChecked();
+    await expect.element(page.getByText(/New Claude chats only/)).toBeVisible();
+    await codeMode.click();
+    await vi.waitFor(() => {
+      expect(updateSettings).toHaveBeenCalledWith({ enableClaudeCodeMode: true });
+    });
+  });
+
   it("keeps the phone's General page to this computer and the browser's own settings", async () => {
     setServerConfigSnapshot(createBaseServerConfig());
 

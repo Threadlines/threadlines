@@ -297,6 +297,7 @@ const MAX_CLAUDE_FALLBACK_MODELS = 3;
 const CLAUDE_SKIP_PROMPT_HISTORY_ENV = "CLAUDE_CODE_SKIP_PROMPT_HISTORY";
 const CLAUDE_FORCE_SESSION_PERSISTENCE_ENV = "CLAUDE_CODE_FORCE_SESSION_PERSISTENCE";
 const CLAUDE_SESSION_PERSISTENCE_WARNING_KIND = "session-persistence";
+const CLAUDE_CODE_MODE_REFUSED_WARNING_KIND = "code-mode-refused";
 type ClaudeToolResultStreamKind = Extract<
   RuntimeContentStreamKind,
   "command_output" | "file_change_output"
@@ -426,6 +427,8 @@ interface ClaudeResumeState {
   readonly resume?: string;
   readonly resumeSessionAt?: string;
   readonly turnCount?: number;
+  /** The conversation started in Code Mode, so it must resume in it. */
+  readonly codeMode?: boolean;
 }
 
 interface ClaudeTurnState {
@@ -700,6 +703,13 @@ interface ClaudeSessionContext {
   mcpReconnectStale?: boolean;
   readonly currentFallbackModelIds: ReadonlyArray<string>;
   resumeSessionId: string | undefined;
+  /**
+   * The conversation runs in Code Mode (experimental). Decided when it
+   * starts and kept in the resume cursor, because Claude Code resumes a Code
+   * Mode conversation only with Code Mode on. Cleared if Claude Code says a
+   * new conversation started without it.
+   */
+  codeMode: boolean;
   readonly pendingApprovals: Map<ApprovalRequestId, PendingApproval>;
   readonly pendingUserInputs: Map<ApprovalRequestId, PendingUserInput>;
   readonly turns: Array<{
@@ -1406,6 +1416,25 @@ function withSettingsChoices(
         : null,
     promptSuggestions: snapshot.promptSuggestionsSupported ? choices.promptSuggestions : "inherit",
   };
+}
+
+/**
+ * Claude Code Mode (experimental). `claude -p` and the Agent SDK read it only
+ * from the flag settings layer's `env` (the SDK's `settings` option), never
+ * from the process environment.
+ */
+const CLAUDE_CODE_MODE_ENV = "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE";
+
+/**
+ * A flag-layer `env` value with Code Mode kept on. Each `applyFlagSettings`
+ * call replaces the whole `env` block, so a Code Mode session sends the
+ * switch with every change; clearing the block (`null`) leaves only it.
+ */
+function withCodeModeEnv(
+  codeMode: boolean,
+  env: Readonly<Record<string, string>> | null,
+): Readonly<Record<string, string>> | null {
+  return codeMode ? { ...env, [CLAUDE_CODE_MODE_ENV]: "1" } : env;
 }
 
 /**
@@ -2230,6 +2259,7 @@ function readClaudeResumeState(resumeCursor: unknown): ClaudeResumeState | undef
     sessionId?: unknown;
     resumeSessionAt?: unknown;
     turnCount?: unknown;
+    codeMode?: unknown;
   };
 
   const threadIdCandidate = typeof cursor.threadId === "string" ? cursor.threadId : undefined;
@@ -2255,6 +2285,7 @@ function readClaudeResumeState(resumeCursor: unknown): ClaudeResumeState | undef
     ...(turnCountValue !== undefined && Number.isInteger(turnCountValue) && turnCountValue >= 0
       ? { turnCount: turnCountValue }
       : {}),
+    ...(cursor.codeMode === true ? { codeMode: true } : {}),
   };
 }
 
@@ -3202,6 +3233,8 @@ function claudeUnansweredAnnotations(input: {
 
 /** The oldest Claude Code that honours `onFailure` on hook matchers. */
 const MINIMUM_CLAUDE_HOOK_ON_FAILURE_VERSION = "2.1.317";
+/** The first Claude Code that reads CLAUDE_CODE_EXPERIMENTAL_CODE_MODE from `--settings`. */
+const MINIMUM_CLAUDE_CODE_MODE_VERSION = "2.1.323";
 
 /** The oldest Claude Code that reads MCP servers from the initialize request over stdin. */
 const MINIMUM_CLAUDE_MCP_SERVERS_DELIVERY_INITIALIZE_VERSION = "2.1.326";
@@ -4912,6 +4945,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       ...(context.resumeSessionId ? { resume: context.resumeSessionId } : {}),
       ...(context.lastAssistantUuid ? { resumeSessionAt: context.lastAssistantUuid } : {}),
       turnCount: context.turns.length,
+      ...(context.codeMode ? { codeMode: true } : {}),
     };
 
     context.session = {
@@ -7959,6 +7993,24 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         if (cliVersion) {
           context.cliVersion = cliVersion;
         }
+        // A Claude Code too old for Code Mode ignores the flag and says
+        // nothing, so say it here, once, and record the chat as ordinary.
+        if (
+          context.codeMode &&
+          context.startedFresh &&
+          cliVersion !== undefined &&
+          parseSemver(cliVersion) !== null &&
+          compareSemverVersions(cliVersion, MINIMUM_CLAUDE_CODE_MODE_VERSION) < 0
+        ) {
+          context.codeMode = false;
+          yield* updateResumeCursor(context);
+          yield* emitRuntimeWarning(
+            context,
+            `Claude Code ${cliVersion} can't run Code Mode, so this chat goes on without it. Update Claude Code to ${MINIMUM_CLAUDE_CODE_MODE_VERSION} or newer for Code Mode in new chats.`,
+            message,
+            { warningKind: CLAUDE_CODE_MODE_REFUSED_WARNING_KIND },
+          );
+        }
         const capabilities = (message as { readonly capabilities?: unknown }).capabilities;
         if (Array.isArray(capabilities)) {
           context.cliCapabilities = new Set(
@@ -8467,13 +8519,31 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         });
         return;
       }
-      // SDK bookkeeping with no user-facing activity. Notifications and
+      case "notification": {
+        // Claude Code says why a session asked to start in Code Mode started
+        // without it (an unsupported model, say). A new conversation is then an
+        // ordinary one and resumes that way. A resumed Code Mode conversation
+        // stays one: Claude Code won't reopen it without Code Mode, so the
+        // flag stays for when the cause is fixed.
+        const refusal = (message as { readonly code_mode_refusal?: unknown }).code_mode_refusal;
+        if (typeof refusal !== "string" || !context.codeMode) {
+          return;
+        }
+        if (context.startedFresh) {
+          context.codeMode = false;
+          yield* updateResumeCursor(context);
+        }
+        yield* emitRuntimeWarning(context, message.text, message, {
+          warningKind: CLAUDE_CODE_MODE_REFUSED_WARNING_KIND,
+        });
+        return;
+      }
+      // SDK bookkeeping with no user-facing activity. Other notifications and
       // elicitations surface through the approval/user-input flows instead.
       case "commands_changed":
       case "elicitation_complete":
       case "local_command_output":
       case "memory_recall":
-      case "notification":
       case "plugin_install":
       case "session_state_changed":
         return;
@@ -9156,6 +9226,26 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           : undefined
         : readClaudeResumeState(input.resumeCursor);
       const threadId = input.threadId;
+      // Claude Code reopens a Code Mode conversation only in Code Mode, and a
+      // side answer's locked-down tools leave Code Mode out. Failing lets the
+      // reactor start it fresh, told the room's recent messages instead.
+      if (
+        requestedResumeState?.resume !== undefined &&
+        lockdown &&
+        (readClaudeResumeState(input.forkFrom?.sourceResumeCursor)?.codeMode === true ||
+          // The saved binding can still name the conversation Claude replaced
+          // (a resume moved out of its worktree), so ask the live session too.
+          [...sessions.values()].some(
+            (session) =>
+              session.codeMode && session.resumeSessionId === requestedResumeState.resume,
+          ))
+      ) {
+        return yield* new ProviderAdapterProcessError({
+          provider: PROVIDER,
+          threadId,
+          detail: `Claude conversation ${requestedResumeState.resume} runs in Code Mode, which a side answer can't continue.`,
+        });
+      }
       const modelSelection =
         input.modelSelection?.instanceId === boundInstanceId ? input.modelSelection : undefined;
       const roomGrant = roomEndpointGrant(input, sideKind);
@@ -9307,6 +9397,15 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       }
 
       const existingResumeSessionId = resumeState?.resume;
+      // Code Mode belongs to the conversation: a new one takes the setting, a
+      // resumed one keeps the mode it started in, since Claude Code refuses to
+      // reopen a Code Mode conversation without it. A side answer never uses
+      // it (its tool limits leave it out).
+      const codeMode = lockdown
+        ? false
+        : existingResumeSessionId !== undefined
+          ? resumeState?.codeMode === true
+          : input.codeMode === true;
       // A side answer's fork gets an id of its own up front, so it is never
       // confused with the conversation it copies.
       const newSessionId =
@@ -10093,11 +10192,16 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         ...(flagSettings.workflowSizeGuideline !== null
           ? { workflowSizeGuideline: flagSettings.workflowSizeGuideline }
           : {}),
-        ...(flagSettings.promptSuggestions !== "inherit"
+        ...(flagSettings.promptSuggestions !== "inherit" || codeMode
           ? {
               env: {
-                [CLAUDE_PROMPT_SUGGESTION_ENV]:
-                  flagSettings.promptSuggestions === "on" ? "true" : "false",
+                ...(flagSettings.promptSuggestions !== "inherit"
+                  ? {
+                      [CLAUDE_PROMPT_SUGGESTION_ENV]:
+                        flagSettings.promptSuggestions === "on" ? "true" : "false",
+                    }
+                  : {}),
+                ...(codeMode ? { [CLAUDE_CODE_MODE_ENV]: "1" } : {}),
               },
             }
           : {}),
@@ -10435,6 +10539,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           ...(sessionId ? { resume: sessionId } : {}),
           ...(resumeState?.resumeSessionAt ? { resumeSessionAt: resumeState.resumeSessionAt } : {}),
           turnCount: resumeState?.turnCount ?? 0,
+          ...(codeMode ? { codeMode: true } : {}),
         },
         ...(resumeFailed ? { resumeFailed: true } : {}),
         createdAt: startedAt,
@@ -10470,6 +10575,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         currentFlagSettings: flagSettings,
         currentFallbackModelIds: fallbackModelIds,
         resumeSessionId: sessionId,
+        codeMode,
         pendingApprovals,
         pendingUserInputs,
         turns: [],
@@ -10750,10 +10856,12 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 ultracode: desiredFlagSettings.ultracode ? true : null,
                 // Null clears an earlier choice; leaving the key out would keep it.
                 workflowSizeGuideline: desiredFlagSettings.workflowSizeGuideline,
-                ...(suggestionsEnv !== undefined ? { env: suggestionsEnv } : {}),
+                ...(suggestionsEnv !== undefined
+                  ? { env: withCodeModeEnv(context.codeMode, suggestionsEnv) }
+                  : {}),
               });
               for (const env of laterSuggestionsEnvs) {
-                await applyFlagSettings({ env });
+                await applyFlagSettings({ env: withCodeModeEnv(context.codeMode, env) });
               }
             },
             catch: (cause) => toRequestError(input.threadId, "turn/applyFlagSettings", cause),

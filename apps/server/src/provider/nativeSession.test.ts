@@ -117,6 +117,26 @@ describe("carrying a Claude session", () => {
     expect(listFiles(target, true)).toEqual(["projects/-Users-b-worktrees-moved-1/other.jsonl"]);
   });
 
+  it("keeps a Code Mode conversation in Code Mode on the other computer", async () => {
+    const exported = await Effect.runPromise(
+      exportClaudeNativeSession({
+        configDir: sourceHome(),
+        resumeCursor: { threadId: "t", resume: SESSION, turnCount: 1, codeMode: true },
+      }),
+    );
+    expect(exported?.cursor).toEqual({ resume: SESSION, turnCount: 1, codeMode: true });
+    const imported = await Effect.runPromise(
+      importClaudeNativeSession({
+        configDir: tempDir("claude-cm"),
+        cursor: exported!.cursor,
+        files: received(exported!),
+        worktreePath: "/Users/b/worktrees/moved-cm",
+        transferKey: TRANSFER,
+      }),
+    );
+    expect(imported).toMatchObject({ cursor: { resume: SESSION, codeMode: true } });
+  });
+
   it("carries on from an older copy of the same transcript, and an abort cuts it back", async () => {
     const target = tempDir("claude-again");
     const transcript = `projects/-w/${SESSION}.jsonl`;
