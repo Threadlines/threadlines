@@ -7621,7 +7621,11 @@ describe("SourceControlSettingsPanel discovery states", () => {
         .element(page.getByRole("textbox", { name: "Branch prefix" }))
         .toHaveValue("mac-proj/");
     } finally {
-      window.desktopBridge = originalDesktopBridge;
+      if (originalDesktopBridge === undefined) {
+        delete window.desktopBridge;
+      } else {
+        window.desktopBridge = originalDesktopBridge;
+      }
       projectContextHarness.reset();
       useStore.setState({ environmentStateById: {}, activeEnvironmentId: null });
     }
