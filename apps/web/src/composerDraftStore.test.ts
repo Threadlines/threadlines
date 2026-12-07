@@ -1660,6 +1660,87 @@ describe("composerDraftStore project draft thread mapping", () => {
     });
   });
 
+  it("resets envMode to local when clearing a concrete worktree path back to local", () => {
+    const store = useComposerDraftStore.getState();
+    store.setProjectDraftThreadId(projectRef, draftId, {
+      threadId,
+      branch: "main",
+      worktreePath: null,
+    });
+    // Entering a concrete worktree switches envMode to worktree.
+    store.setDraftThreadContext(draftId, {
+      branch: "smoke/handoff",
+      worktreePath: "/tmp/smoke-handoff",
+    });
+    expect(useComposerDraftStore.getState().getDraftThread(draftId)).toMatchObject({
+      branch: "smoke/handoff",
+      worktreePath: "/tmp/smoke-handoff",
+      envMode: "worktree",
+    });
+
+    // Returning to local (worktreePath: null without an explicit envMode) lands
+    // back in local mode instead of creating a new worktree on the next send.
+    store.setDraftThreadContext(draftId, {
+      branch: "main",
+      worktreePath: null,
+    });
+    expect(useComposerDraftStore.getState().getDraftThread(draftId)).toMatchObject({
+      branch: "main",
+      worktreePath: null,
+      envMode: "local",
+    });
+
+    // A draft already configured to start in a new worktree keeps worktree mode
+    // when its base branch changes.
+    store.setDraftThreadContext(draftId, {
+      branch: "main",
+      worktreePath: null,
+      envMode: "worktree",
+    });
+    store.setDraftThreadContext(draftId, {
+      branch: "feat/base",
+      worktreePath: null,
+    });
+    expect(useComposerDraftStore.getState().getDraftThread(draftId)).toMatchObject({
+      branch: "feat/base",
+      worktreePath: null,
+      envMode: "worktree",
+    });
+
+    // Explicit envMode: "worktree" wins even when leaving an existing worktree.
+    store.setDraftThreadContext(draftId, {
+      branch: "smoke/handoff",
+      worktreePath: "/tmp/smoke-handoff",
+    });
+    store.setDraftThreadContext(draftId, {
+      branch: null,
+      worktreePath: null,
+      envMode: "worktree",
+    });
+    expect(useComposerDraftStore.getState().getDraftThread(draftId)).toMatchObject({
+      branch: null,
+      worktreePath: null,
+      envMode: "worktree",
+    });
+
+    // setProjectDraftThreadId applies the same rule when clearing a worktree path.
+    store.setProjectDraftThreadId(projectRef, draftId, {
+      threadId,
+      branch: "smoke/handoff",
+      worktreePath: "/tmp/smoke-handoff",
+    });
+    store.setProjectDraftThreadId(projectRef, draftId, {
+      threadId,
+      branch: "main",
+      worktreePath: null,
+    });
+    expect(useComposerDraftStore.getState().getDraftThread(draftId)).toMatchObject({
+      branch: "main",
+      worktreePath: null,
+      envMode: "local",
+    });
+  });
+
   it("remembers a worktree made outside Threadlines until the draft is pointed elsewhere", () => {
     const store = useComposerDraftStore.getState();
     store.setProjectDraftThreadId(projectRef, draftId, { threadId });

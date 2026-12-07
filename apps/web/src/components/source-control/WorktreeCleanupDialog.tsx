@@ -1,7 +1,8 @@
 import type { EnvironmentId, VcsWorktreeSnapshot, VcsWorktreeStatus } from "@threadlines/contracts";
+import { areFilesystemPathsEqual } from "@threadlines/shared/path";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { FolderGit2Icon, RotateCcwIcon, Trash2Icon } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 
 import { readEnvironmentApi } from "~/environmentApi";
@@ -203,12 +204,15 @@ export function WorktreeCleanupDialogBody({
   projectName,
   defaultBranchName,
   onDone,
+  onBusyChange,
   onSwitchCheckout,
 }: {
   readonly target: WorktreeCleanupTarget;
   readonly projectName: string;
   readonly defaultBranchName: string | null;
   readonly onDone: () => void;
+  /** Signals whether a deletion or snapshot operation is currently in flight. */
+  readonly onBusyChange?: ((busy: boolean) => void) | undefined;
   /** Omitted when no thread is open: there is nothing to move. */
   readonly onSwitchCheckout?: ((row: WorktreeCleanupRow) => void) | undefined;
 }) {
@@ -275,6 +279,14 @@ export function WorktreeCleanupDialogBody({
   const [isRunning, setIsRunning] = useState(false);
   const hasRun = runRows !== null && !isRunning;
   const locked = runRows !== null;
+  const isSnapshotBusyAny = busySnapshotRef !== null;
+  const isBusy = isRunning || isSnapshotBusyAny;
+  useEffect(() => {
+    onBusyChange?.(isBusy);
+    return () => {
+      onBusyChange?.(false);
+    };
+  }, [isBusy, onBusyChange]);
   const selection = summarizeWorktreeSelection(cleanableRows, selectedPaths);
   const allSelected = cleanableRows.length > 0 && selection.count === cleanableRows.length;
   const showSelectAll = !locked && !isLoading && listError === null && cleanableRows.length > 1;
@@ -303,6 +315,10 @@ export function WorktreeCleanupDialogBody({
     if (busySnapshotRef !== null || isRunning) {
       return;
     }
+    const deletedPaths = [...progress.entries()]
+      .filter(([, entry]) => entry.status === "deleted")
+      .map(([path]) => path);
+    onBusyChange?.(true);
     setConfirmDiscardRef(null);
     setBusySnapshotRef(snapshot.refName);
     try {
@@ -312,8 +328,23 @@ export function WorktreeCleanupDialogBody({
       });
       await invalidateGitQueries(queryClient, { environmentId: target.environmentId });
       await Promise.all([worktreesQuery.refetch(), snapshotsQuery.refetch()]);
+      const pathsToUnpick = [restored.worktree.path, ...deletedPaths];
       setRunRows(null);
       setProgress(new Map());
+      // Drop paths deleted in the finished run and the newly restored path from
+      // any explicit selection so a restored dirty worktree never comes back
+      // pre-ticked while keeping other rows the user explicitly unchecked.
+      setPickedPaths((current) => {
+        if (current === null) {
+          return null;
+        }
+        const next = new Set(
+          [...current].filter(
+            (path) => !pathsToUnpick.some((excluded) => areFilesystemPathsEqual(path, excluded)),
+          ),
+        );
+        return next.size === current.size ? current : next;
+      });
       toastManager.add(
         stackedThreadToast({
           type: "success",
@@ -337,6 +368,7 @@ export function WorktreeCleanupDialogBody({
     if (busySnapshotRef !== null || isRunning) {
       return;
     }
+    onBusyChange?.(true);
     setConfirmDiscardRef(null);
     setBusySnapshotRef(snapshot.refName);
     try {
@@ -358,6 +390,10 @@ export function WorktreeCleanupDialogBody({
   };
 
   const removeRows = async (targets: readonly WorktreeCleanupRow[]) => {
+    if (isRunning || busySnapshotRef !== null) {
+      return;
+    }
+    onBusyChange?.(true);
     setConfirmDiscardRef(null);
     setRunRows((current) => current ?? rows);
     setIsRunning(true);
@@ -437,6 +473,7 @@ export function WorktreeCleanupDialogBody({
       {showSelectAll ? (
         <div className="-mt-2 flex justify-end px-6 pb-1">
           <Button
+            disabled={isSnapshotBusyAny}
             onClick={() =>
               setPickedPaths(
                 allSelected ? new Set() : new Set(cleanableRows.map((row) => row.path)),
@@ -468,7 +505,7 @@ export function WorktreeCleanupDialogBody({
                     <Checkbox
                       checked={selectedPaths.has(row.path)}
                       className="mt-0.5"
-                      disabled={locked}
+                      disabled={locked || isSnapshotBusyAny}
                       onCheckedChange={(checked) => toggleRow(row.path, checked === true)}
                     />
                     <span className="flex min-w-0 flex-1 flex-col">
@@ -508,7 +545,7 @@ export function WorktreeCleanupDialogBody({
                     <Button
                       aria-label={`Switch checkout to ${formatWorktreePathForDisplay(row.path)}`}
                       className="shrink-0"
-                      disabled={locked}
+                      disabled={locked || isSnapshotBusyAny}
                       onClick={() => onSwitchCheckout(row)}
                       size="icon-xs"
                       tooltip="Switch checkout here"
@@ -634,6 +671,7 @@ export function WorktreeCleanupDialogBody({
           <>
             {failedRows.length > 0 ? (
               <Button
+                disabled={isSnapshotBusyAny}
                 onClick={() => {
                   void removeRows(failedRows);
                 }}
@@ -643,7 +681,7 @@ export function WorktreeCleanupDialogBody({
                 {failedRows.length === 1 ? "Try again" : `Try ${failedRows.length} again`}
               </Button>
             ) : null}
-            <Button onClick={onDone} size="sm">
+            <Button disabled={isSnapshotBusyAny} onClick={onDone} size="sm">
               Close
             </Button>
           </>
@@ -663,11 +701,14 @@ export function WorktreeCleanupDialogBody({
           </>
         ) : (
           <>
-            <AlertDialogClose disabled={isRunning} render={<Button size="sm" variant="outline" />}>
+            <AlertDialogClose
+              disabled={isRunning || isSnapshotBusyAny}
+              render={<Button size="sm" variant="outline" />}
+            >
               Cancel
             </AlertDialogClose>
             <Button
-              disabled={isLoading || selection.count === 0 || isRunning}
+              disabled={isLoading || selection.count === 0 || isRunning || isSnapshotBusyAny}
               onClick={() => {
                 void removeRows(cleanableRows.filter((row) => selectedPaths.has(row.path)));
               }}
