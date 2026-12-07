@@ -179,8 +179,9 @@ function actionArgs(
       return ["--status", "abandoned"];
     case "reopen":
       return ["--status", "active"];
-    // Never reached: this host does not declare the action, so nothing offers it.
+    // Never reached: this host does not declare these actions, so nothing offers them.
     case "update-branch":
+    case "rerun-failed-checks":
       return [];
   }
 }

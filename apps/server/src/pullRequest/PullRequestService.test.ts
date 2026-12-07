@@ -2274,4 +2274,171 @@ describe("PullRequestService viewed files", () => {
         }).pipe(Effect.provide(customLayer));
       }),
   );
+
+  it.effect(
+    "propagates viewerCanUpdateBranch, invalidates diffCache on update-branch, forwards review commitId, and falls back when post-action readDetail fails",
+    () =>
+      Effect.gen(function* () {
+        const projectId = ProjectId.make("project-service-pass2");
+        withProjects([
+          project({
+            id: projectId,
+            title: "Acme Repo",
+            provider: "github",
+            repository: "acme/repo",
+          }),
+        ]);
+
+        let diffReads = 0;
+        let failNextRead = false;
+        let capturedCommitId: string | undefined;
+
+        const baseProviderDetail = {
+          number: 1256,
+          title: "Stuck behind main",
+          url: "https://github.com/acme/repo/pull/1256",
+          author: { login: "alice", isBot: false, avatarUrl: null },
+          headBranch: "fix/stuck",
+          baseBranch: "main",
+          headSha: "1111111",
+          state: "open" as const,
+          isDraft: false,
+          additions: 12,
+          deletions: 3,
+          changedFiles: 1,
+          createdAt: "2026-08-30T10:00:00Z",
+          updatedAt: "2026-08-31T10:00:00Z",
+          settledAt: null,
+          mergedAt: null,
+          closedAt: null,
+          body: "Details",
+          mergeability: "mergeable" as const,
+          mergeGate: "blocked" as const,
+          reviewDecision: "approved" as const,
+          reviewRequestedLogins: [],
+          reviewers: [],
+          labels: [],
+          checks: [],
+          baseComparison: "behind" as const,
+          behindBy: 4,
+          viewerCanUpdateBranch: true,
+          requiresUpToDateBranch: true,
+          requiresConversationResolution: true,
+          unresolvedThreadCount: 2,
+        };
+
+        const provider: PullRequestProviderApi = {
+          ...stubProvider(GITHUB_PULL_REQUEST_CAPABILITIES),
+          getViewer: () => Effect.succeed("alice"),
+          getRepositoryAccess: () =>
+            Effect.succeed({
+              writeAccess: "denied" as const,
+              mergeMethods: ["squash" as const],
+              defaultBranch: "main",
+              autoMergeAllowed: true,
+            }),
+          getChangeRequest: () =>
+            failNextRead
+              ? Effect.fail({
+                  _tag: "PullRequestProviderError" as const,
+                  provider: "github" as const,
+                  operation: "detail",
+                  reason: "failed" as const,
+                  detail: "temporary read failure",
+                } as never)
+              : Effect.succeed(baseProviderDetail),
+          getDiff: () =>
+            Effect.sync(() => {
+              diffReads += 1;
+              return {
+                patch: `diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-old\n+new${diffReads}\n`,
+                truncated: false,
+              };
+            }),
+          runAction: () => Effect.void,
+          submitReview: (input) =>
+            Effect.sync(() => {
+              capturedCommitId = input.commitId;
+              return { url: null };
+            }),
+        };
+
+        const observationsLayer = PullRequestObservations.layer;
+        const customLayer = Layer.mergeAll(
+          PullRequestService.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.succeed(PullRequestProviderRegistry, fromProviders([provider])),
+                projectionsLayer,
+                observationsLayer,
+              ),
+            ),
+          ),
+          observationsLayer,
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* PullRequestService.PullRequestService;
+          const observations = yield* PullRequestObservations.PullRequestObservations;
+
+          const detail = yield* service.detail({
+            projectId,
+            repository: "acme/repo",
+            number: 1256,
+          });
+          assert.strictEqual(detail.viewer.canWrite, false);
+          assert.strictEqual(detail.viewer.canUpdateBranch, true);
+          assert.strictEqual(detail.requiresUpToDateBranch, true);
+          assert.strictEqual(detail.requiresConversationResolution, true);
+          assert.strictEqual(detail.unresolvedThreadCount, 2);
+          const known = yield* observations.known({
+            repositoryKey: "github.com/acme/repo",
+            branch: "fix/stuck",
+            urls: [detail.url],
+          });
+          assert.strictEqual(known[0]?.needsBranchUpdate, true);
+
+          // Load diff, then update-branch invalidates the cached diff.
+          const firstDiff = yield* service.diff({
+            projectId,
+            repository: "acme/repo",
+            number: 1256,
+          });
+          assert.strictEqual(firstDiff.headSha, "1111111");
+          yield* service.diff({ projectId, repository: "acme/repo", number: 1256 });
+          assert.strictEqual(diffReads, 1);
+
+          yield* service.runAction({
+            projectId,
+            repository: "acme/repo",
+            number: 1256,
+            action: "update-branch",
+          });
+          yield* service.diff({ projectId, repository: "acme/repo", number: 1256 });
+          assert.strictEqual(diffReads, 2);
+
+          // submitReview forwards commitId to the provider.
+          yield* service.submitReview({
+            projectId,
+            repository: "acme/repo",
+            number: 1256,
+            verdict: "comment",
+            body: "Checked",
+            commitId: "1111111",
+            comments: [{ path: "a.ts", position: { kind: "added", newLine: 1 }, body: "Nit" }],
+          });
+          assert.strictEqual(capturedCommitId, "1111111");
+
+          // If post-action readDetail fails after the write succeeded, return best-effort detail.
+          failNextRead = true;
+          const closedFallback = yield* service.runAction({
+            projectId,
+            repository: "acme/repo",
+            number: 1256,
+            action: "close",
+          });
+          assert.strictEqual(closedFallback.state, "closed");
+        }).pipe(Effect.provide(customLayer));
+      }),
+  );
 });

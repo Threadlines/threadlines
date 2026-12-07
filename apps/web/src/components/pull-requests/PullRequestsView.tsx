@@ -85,7 +85,9 @@ import {
   projectRepositoryHost,
   pullRequestBadgeTone,
   pullRequestAutoMergeLabel,
+  pullRequestBlockedLabel,
   pullRequestConflictLabel,
+  pullRequestNeedsBranchUpdateLabel,
   pullRequestEntryHost,
   pullRequestEntryKey,
   pullRequestEntryRepository,
@@ -1040,9 +1042,13 @@ function PullRequestRow({
   // Armed to land on its own is worth a word on an open row: it is the one that
   // needs nobody to come back for it.
   const autoMergeLabel = pullRequestAutoMergeLabel(entry);
+  const needsBranchUpdateLabel = pullRequestNeedsBranchUpdateLabel(entry);
+  const blockedLabel = pullRequestBlockedLabel(entry);
   const rowLabel = `${[
     `${glyphLabel} pull request #${entry.number}`,
     ...(conflictLabel ? [lowerFirst(conflictLabel)] : []),
+    ...(needsBranchUpdateLabel ? [lowerFirst(needsBranchUpdateLabel)] : []),
+    ...(blockedLabel ? [lowerFirst(blockedLabel)] : []),
     ...(checksLabel ? [lowerFirst(checksLabel)] : []),
   ].join(", ")}: ${entry.title}`;
   const reviewTone = pullRequestReviewTone({
@@ -1144,6 +1150,38 @@ function PullRequestRow({
             content: (
               <TooltipWrapper tooltip="Merges on its own once every requirement passes">
                 <span className="pointer-events-auto">{autoMergeLabel.toLowerCase()}</span>
+              </TooltipWrapper>
+            ),
+          },
+        ]),
+    ...(needsBranchUpdateLabel === null
+      ? []
+      : [
+          {
+            key: "update-branch",
+            fit: "whole" as const,
+            className: "font-mono text-warning-foreground",
+            content: (
+              <TooltipWrapper tooltip={`Behind ${entry.baseBranch}, update branch before merging`}>
+                <span className="pointer-events-auto" data-testid="pull-request-row-update-branch">
+                  {needsBranchUpdateLabel.toLowerCase()}
+                </span>
+              </TooltipWrapper>
+            ),
+          },
+        ]),
+    ...(blockedLabel === null
+      ? []
+      : [
+          {
+            key: "blocked",
+            fit: "whole" as const,
+            className: "font-mono",
+            content: (
+              <TooltipWrapper tooltip="Blocked by branch rules">
+                <span className="pointer-events-auto" data-testid="pull-request-row-blocked">
+                  {blockedLabel.toLowerCase()}
+                </span>
               </TooltipWrapper>
             ),
           },

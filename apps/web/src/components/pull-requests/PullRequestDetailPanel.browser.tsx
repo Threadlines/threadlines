@@ -72,6 +72,7 @@ const CAPABILITIES: PullRequestDetail["capabilities"] = {
     "ready",
     "draft",
     "update-branch",
+    "rerun-failed-checks",
     "enable-auto-merge",
     "disable-auto-merge",
   ],
@@ -892,7 +893,15 @@ async function renderPanel(
 describe("PullRequestDetailPanel", () => {
   afterEach(() => {
     __resetEnvironmentApiOverridesForTests();
-    usePullRequestReviewStore.getState().discard(pullRequestReviewKey(ENVIRONMENT_ID, REFERENCE));
+    usePullRequestReviewStore.setState({
+      comments: {},
+      summaries: {},
+      submittingCounts: {},
+      commentDrafts: {},
+      commentVerdicts: {},
+      commentSubmittingCounts: {},
+      commentErrors: {},
+    });
     // The merge dialog remembers this per computer, so one test's tick would
     // otherwise be the next one's default.
     window.localStorage.removeItem(`threadlines:pull-requests:delete-branch:v1:${ENVIRONMENT_ID}`);
@@ -1673,6 +1682,262 @@ describe("PullRequestDetailPanel", () => {
       expect(page.getByTestId("pull-request-file-viewed-toggle").query()).toBeNull();
     } finally {
       await rendered.cleanup();
+    }
+  });
+
+  it("surfaces Update branch, blocker reason, expected required checks, and unresolved thread jump on an armed strict merge-queue PR (#1256)", async () => {
+    const rendered = await renderPanel({
+      detail: {
+        number: 1256,
+        viewer: { canWrite: true, canUpdateBranch: true, canReview: false, canManage: true },
+        autoMergeEnabled: true,
+        mergeQueue: { position: null },
+        mergeGate: "blocked",
+        baseComparison: "behind",
+        behindBy: 4,
+        requiresUpToDateBranch: true,
+        requiresConversationResolution: true,
+        unresolvedThreadCount: 1,
+        checksState: "pending",
+        checks: [
+          { name: "Vercel", status: "success", description: null, url: "https://vercel.com/1256" },
+          {
+            name: "Release Smoke",
+            status: "pending",
+            description: "Waiting for status to be reported",
+            url: null,
+            required: true,
+            expected: true,
+          },
+          {
+            name: "Browser Test",
+            status: "pending",
+            description: "Waiting for status to be reported",
+            url: null,
+            required: true,
+            expected: true,
+          },
+        ],
+      },
+    });
+    try {
+      await expect.element(page.getByTestId("pull-request-update-branch")).toBeVisible();
+      await expect
+        .element(page.getByTestId("pull-request-merge-block"))
+        .toMatchTextContent("Update the branch first");
+      await expect.element(page.getByText("behind by 4")).toBeVisible();
+      await expect.element(page.getByText("2 of 3 expected")).toBeVisible();
+      await expect.element(page.getByText("Release Smoke")).toBeVisible();
+      await expect.element(page.getByText("Browser Test")).toBeVisible();
+
+      const unresolvedButton = page.getByRole("button", { name: "1 unresolved" });
+      await expect.element(unresolvedButton).toBeVisible();
+      await userEvent.click(unresolvedButton);
+      await expect
+        .element(page.getByRole("tab", { name: /^Code/ }))
+        .toHaveAttribute("aria-selected", "true");
+    } finally {
+      await rendered.cleanup();
+    }
+  });
+
+  it("offers Update branch on a behind fork PR when viewer.canUpdateBranch is true without write access (#6475)", async () => {
+    const rendered = await renderPanel({
+      detail: {
+        number: 6475,
+        viewer: { canWrite: false, canUpdateBranch: true, canReview: false, canManage: true },
+        mergeGate: "behind",
+        baseComparison: "behind",
+        behindBy: 98,
+      },
+    });
+    try {
+      await expect.element(page.getByTestId("pull-request-update-branch")).toBeVisible();
+      expect(page.getByTestId("pull-request-merge").elements()).toHaveLength(0);
+    } finally {
+      await rendered.cleanup();
+    }
+  });
+
+  it("passes expectedHeadSha on manual merge and offers Re-run failed for rerunnable GitHub Actions failures", async () => {
+    const rendered = await renderPanel({
+      detail: {
+        headSha: "abc1234567890",
+        viewer: { canWrite: true, canReview: false, canManage: true },
+        mergeGate: "clear",
+        checksState: "failure",
+        checks: [
+          {
+            id: "CheckRun:CI:Browser Test",
+            name: "Browser Test",
+            status: "failure",
+            description: "CI",
+            url: "https://github.com/threadlines/threadlines/actions/runs/999/job/1",
+            rerunnable: true,
+          },
+        ],
+      },
+    });
+    try {
+      const rerunButton = page.getByTestId("pull-request-rerun-failed-checks");
+      await expect.element(rerunButton).toBeVisible();
+      await userEvent.click(rerunButton);
+      await vi.waitFor(() => {
+        expect(rendered.runAction).toHaveBeenCalledWith({
+          ...REFERENCE,
+          action: "rerun-failed-checks",
+        });
+      });
+
+      await userEvent.click(page.getByTestId("pull-request-merge"));
+      const dialog = page.getByRole("alertdialog");
+      await userEvent.click(dialog.getByRole("button", { name: "Merge" }));
+      await vi.waitFor(() => {
+        expect(rendered.runAction).toHaveBeenCalledWith({
+          ...REFERENCE,
+          action: "merge",
+          mergeMethod: "squash",
+          expectedHeadSha: "abc1234567890",
+        });
+      });
+    } finally {
+      await rendered.cleanup();
+    }
+  });
+
+  it("renders merge queue failure breakdown in Summary tab", async () => {
+    const rendered = await renderPanel({
+      detail: {
+        viewer: { canWrite: true, canReview: false, canManage: true },
+        mergeQueue: {
+          position: null,
+          removal: {
+            id: "RFMQE_99",
+            removedAt: "2026-09-22T23:16:04Z",
+            failedChecks: [
+              {
+                name: "Format, Lint, Typecheck, Test, Build",
+                status: "failure",
+                description: null,
+                url: "https://github.com/threadlines/threadlines/actions/runs/888/job/2",
+              },
+            ],
+          },
+        },
+      },
+    });
+    try {
+      await expect.element(page.getByText("Removed from merge queue")).toBeVisible();
+      await expect.element(page.getByText("Format, Lint, Typecheck, Test, Build")).toBeVisible();
+    } finally {
+      await rendered.cleanup();
+    }
+  });
+
+  it("keeps Merge when ready primary on a non-strict merge queue even when mergeGate reports behind", async () => {
+    const rendered = await renderPanel({
+      detail: {
+        viewer: { canWrite: true, canUpdateBranch: true, canReview: false, canManage: true },
+        mergeQueue: { position: null },
+        mergeGate: "behind",
+        baseComparison: "behind",
+        behindBy: 2,
+        requiresUpToDateBranch: false,
+      },
+    });
+    try {
+      await expect.element(page.getByTestId("pull-request-merge-when-ready")).toBeVisible();
+      expect(page.getByTestId("pull-request-update-branch").elements()).toHaveLength(0);
+    } finally {
+      await rendered.cleanup();
+    }
+  });
+
+  it("blocks confirming a manual merge if headSha advances while the confirmation dialog is open", async () => {
+    const rendered = await renderPanel({
+      detail: {
+        headSha: "aaaa1111",
+        viewer: { canWrite: true, canReview: false, canManage: true },
+        mergeGate: "clear",
+      },
+    });
+    try {
+      await userEvent.click(page.getByTestId("pull-request-merge"));
+      const dialog = page.getByRole("alertdialog");
+      await expect.element(dialog.getByRole("button", { name: "Merge" })).toBeEnabled();
+
+      // Simulate detail polling returning a newer head commit while dialog is open.
+      rendered.queryClient.setQueryData<PullRequestDetail>(
+        pullRequestQueryKeys.detail(ENVIRONMENT_ID, REFERENCE),
+        (previous) => (previous ? { ...previous, headSha: "bbbb2222" } : previous),
+      );
+
+      await expect.element(page.getByTestId("pull-request-merge-head-changed")).toBeVisible();
+      await expect.element(dialog.getByRole("button", { name: "Merge" })).toBeDisabled();
+    } finally {
+      await rendered.cleanup();
+    }
+  });
+
+  it("warns in the review bar when pending line comments span different commits", async () => {
+    const reviewKey = pullRequestReviewKey(ENVIRONMENT_ID, REFERENCE);
+    usePullRequestReviewStore.getState().addComment(
+      reviewKey,
+      {
+        id: "c-1",
+        path: "src/app.ts",
+        position: { kind: "added", newLine: 2 },
+        body: "Written on A",
+      },
+      "commit-aaa",
+    );
+    usePullRequestReviewStore.getState().addComment(
+      reviewKey,
+      {
+        id: "c-2",
+        path: "src/app.ts",
+        position: { kind: "added", newLine: 2 },
+        body: "Written on B",
+      },
+      "commit-bbb",
+    );
+    const rendered = await renderPanel({
+      detail: { headSha: "commit-bbb" },
+      diff: { patch: PATCH, truncated: false, headSha: "commit-bbb" },
+    });
+    try {
+      await userEvent.click(page.getByRole("tab", { name: /^Code/ }));
+      await expect.element(page.getByTestId("pull-request-review-bar-mixed-commits")).toBeVisible();
+    } finally {
+      await rendered.cleanup();
+    }
+  });
+
+  it("keeps Summary comment draft and error across remount when submission fails", async () => {
+    let rejectComment!: (reason: Error) => void;
+    const first = await renderPanel();
+    first.comment.mockImplementationOnce(
+      () =>
+        new Promise<{ url: null }>((_resolve, reject) => {
+          rejectComment = reject;
+        }),
+    );
+    const box = page.getByTestId("pull-request-comment-input");
+    await userEvent.fill(box, "Draft that must survive remount");
+    await userEvent.click(page.getByTestId("pull-request-comment-submit"));
+    await expect.element(box).toBeDisabled();
+    await first.cleanup();
+
+    rejectComment(new Error("Host rejected comment"));
+
+    const second = await renderPanel();
+    try {
+      await expect
+        .element(page.getByTestId("pull-request-comment-input"))
+        .toHaveValue("Draft that must survive remount");
+      await expect.element(page.getByText("Host rejected comment")).toBeVisible();
+    } finally {
+      await second.cleanup();
     }
   });
 });

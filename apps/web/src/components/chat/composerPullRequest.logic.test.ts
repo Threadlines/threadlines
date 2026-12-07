@@ -13,6 +13,8 @@ import {
   composerAutoFixOffered,
   composerAutoMergeControl,
   composerAutoMergePendingLabel,
+  composerCanUpdateBranch,
+  composerNeedsBranchUpdate,
   composerPullRequestCheckBuckets,
   composerPullRequestChecksFootnote,
   composerPullRequestChecksNotice,
@@ -565,14 +567,32 @@ describe("composerAutoMergeControl", () => {
     ).toEqual({ kind: "unavailable", reason: "Write access could not be confirmed" });
   });
 
-  it("still lets an armed draft or conflicting PR cancel auto-merge", () => {
+  it("still lets an armed draft or conflicting PR cancel auto-merge and explains why it is waiting", () => {
     expect(control(detail({ autoMergeEnabled: true, isDraft: true }))).toEqual({
       kind: "toggle",
       checked: true,
+      status: "Mark as ready first",
     });
     expect(control(detail({ autoMergeEnabled: true, mergeability: "conflicting" }))).toEqual({
       kind: "toggle",
       checked: true,
+      status: "Resolve the conflicts first",
+    });
+    expect(
+      control(
+        detail({
+          autoMergeEnabled: true,
+          mergeQueue: { position: null },
+          mergeGate: "blocked",
+          requiresUpToDateBranch: true,
+          baseComparison: "behind",
+          behindBy: 4,
+        }),
+      ),
+    ).toEqual({
+      kind: "toggle",
+      checked: true,
+      status: "Update the branch first",
     });
   });
 
@@ -796,5 +816,47 @@ describe("GitLab composerAutoMergeControl and pullRequestChecksUrl", () => {
     expect(pullRequestChecksUrl("https://gitlab.com/acme/sub/app/-/merge_requests/42")).toBe(
       "https://gitlab.com/acme/sub/app/-/merge_requests/42/pipelines",
     );
+  });
+
+  it("buckets expected checks separately from running checks and offers inline Update branch when allowed", () => {
+    expect(
+      composerPullRequestCheckBuckets([
+        check("success", "Vercel"),
+        {
+          name: "Browser Test",
+          status: "pending",
+          description: "Waiting for status to be reported",
+          url: null,
+          required: true,
+          expected: true,
+        },
+        check("pending", "Lint"),
+      ]),
+    ).toEqual([
+      { id: "pending", label: "In progress", count: 1 },
+      { id: "expected", label: "Expected", count: 1 },
+      { id: "success", label: "Passed", count: 1 },
+    ]);
+
+    const strictBehind = detail({
+      mergeGate: "blocked",
+      requiresUpToDateBranch: true,
+      baseComparison: "behind",
+      behindBy: 4,
+      viewer: { canWrite: false, canUpdateBranch: true, canReview: false, canManage: true },
+      capabilities: {
+        ...detail().capabilities,
+        actions: ["update-branch"],
+      },
+    });
+    expect(composerNeedsBranchUpdate(strictBehind)).toBe(true);
+    expect(composerCanUpdateBranch(strictBehind)).toBe(true);
+    expect(composerCanUpdateBranch({ ...strictBehind, mergeQueue: { position: 1 } })).toBe(false);
+    expect(
+      composerCanUpdateBranch({
+        ...strictBehind,
+        viewer: { canWrite: false, canUpdateBranch: false, canReview: false, canManage: true },
+      }),
+    ).toBe(false);
   });
 });

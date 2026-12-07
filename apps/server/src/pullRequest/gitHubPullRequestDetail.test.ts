@@ -3,6 +3,7 @@ import { assert, describe, it } from "@effect/vitest";
 import * as Result from "effect/Result";
 
 import {
+  applyRequiredStatusChecks,
   decodeGitHubPullRequestActivityJson,
   decodeGitHubPullRequestDetailJson,
   decodeGitHubRepositoryJson,
@@ -88,8 +89,144 @@ describe("decodeGitHubPullRequestDetailJson", () => {
 
     assert.deepStrictEqual(detail.reviewers, [
       { id: "hubot", kind: "user", login: "hubot", state: "pending", avatarUrl: null },
+      { id: "core", kind: "team", login: "core", state: "pending", avatarUrl: null },
       { id: "monalisa", kind: "user", login: "monalisa", state: "approved", avatarUrl: null },
     ]);
+  });
+
+  it("keeps duplicate check names from different workflows, marks Actions runs rerunnable, and reads baseRefOid", () => {
+    const detail = decodeDetail({
+      baseRefOid: "base999",
+      statusCheckRollup: [
+        {
+          __typename: "CheckRun",
+          name: "build",
+          workflowName: "CI",
+          status: "COMPLETED",
+          conclusion: "FAILURE",
+          detailsUrl: "https://github.com/octocat/example-app/actions/runs/101/job/1",
+          completedAt: "2026-08-31T10:00:00Z",
+        },
+        {
+          __typename: "CheckRun",
+          name: "build",
+          workflowName: "Release",
+          status: "COMPLETED",
+          conclusion: "SUCCESS",
+          detailsUrl: "https://github.com/octocat/example-app/actions/runs/102/job/2",
+          completedAt: "2026-08-31T10:00:00Z",
+        },
+        {
+          __typename: "StatusContext",
+          context: "Vercel",
+          state: "FAILURE",
+          targetUrl: "https://vercel.com/example",
+        },
+      ],
+    });
+
+    assert.strictEqual(detail.baseSha, "base999");
+    assert.strictEqual(detail.checksState, "failure");
+    assert.deepStrictEqual(
+      detail.checks.map((check) => [
+        check.name,
+        check.status,
+        check.description,
+        check.rerunnable ?? false,
+      ]),
+      [
+        ["build", "failure", "CI", true],
+        ["build", "success", "Release", true],
+        ["Vercel", "failure", null, false],
+      ],
+    );
+    assert.notStrictEqual(detail.checks[0]?.id, detail.checks[1]?.id);
+  });
+
+  it("marks required checks, appends expected missing checks on open PRs, and enforces github-actions app matching", () => {
+    const reported = [
+      {
+        name: "Vercel",
+        status: "success" as const,
+        description: null,
+        url: "https://vercel.com/example",
+      },
+      {
+        name: "Release Smoke",
+        status: "success" as const,
+        description: "Third-party check",
+        url: "https://third-party.example/1",
+      },
+      {
+        name: "Browser Test",
+        status: "success" as const,
+        description: null,
+        url: "https://github.com/octocat/example-app/actions/runs/555/job/1",
+        rerunnable: true,
+      },
+    ];
+
+    const openResult = applyRequiredStatusChecks({
+      checks: reported,
+      requiredChecks: [
+        { context: "Browser Test", appSlug: "github-actions" },
+        { context: "Release Smoke", appSlug: "github-actions" },
+        { context: "Format, Lint, Typecheck, Test, Build", appSlug: null },
+      ],
+      state: "open",
+    });
+
+    assert.strictEqual(openResult.checksState, "pending");
+    assert.deepStrictEqual(
+      openResult.checks.map((check) => [
+        check.name,
+        check.status,
+        check.required ?? false,
+        check.expected ?? false,
+      ]),
+      [
+        ["Vercel", "success", false, false],
+        ["Release Smoke", "success", false, false],
+        ["Browser Test", "success", true, false],
+        ["Release Smoke", "pending", true, true],
+        ["Format, Lint, Typecheck, Test, Build", "pending", true, true],
+      ],
+    );
+
+    const mergedResult = applyRequiredStatusChecks({
+      checks: reported,
+      requiredChecks: [{ context: "Format, Lint, Typecheck, Test, Build", appSlug: null }],
+      state: "merged",
+    });
+    assert.strictEqual(mergedResult.checks.length, 3);
+    assert.strictEqual(mergedResult.checksState, "success");
+
+    // A GitHub Actions check does not satisfy a required check owned by a third-party app.
+    const thirdPartyMismatch = applyRequiredStatusChecks({
+      checks: [
+        {
+          name: "lint",
+          status: "success",
+          description: null,
+          url: "https://github.com/octocat/example-app/actions/runs/777/job/1",
+          rerunnable: true,
+        },
+      ],
+      requiredChecks: [{ context: "lint", appSlug: "circleci" }],
+      state: "open",
+    });
+    assert.strictEqual(thirdPartyMismatch.checksState, "pending");
+    assert.deepStrictEqual(
+      thirdPartyMismatch.checks.map((check) => [
+        check.name,
+        check.required ?? false,
+        check.expected ?? false,
+      ]),
+      [
+        ["lint", false, false],
+        ["lint", true, true],
+      ],
+    );
   });
 
   it("keeps the last run of a repeated check and reports a skipped one as skipped", () => {

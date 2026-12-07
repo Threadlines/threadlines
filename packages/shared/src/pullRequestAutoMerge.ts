@@ -52,9 +52,18 @@ export interface PullRequestAutoMergeInput {
     | "updatedAt"
     | "viewer"
     | "capabilities"
-  > & {
-    readonly provider?: PullRequestDetail["provider"];
-  };
+  > &
+    Partial<
+      Pick<
+        PullRequestDetail,
+        | "provider"
+        | "reviewDecision"
+        | "baseComparison"
+        | "requiresUpToDateBranch"
+        | "requiresConversationResolution"
+        | "unresolvedThreadCount"
+      >
+    >;
   /**
    * The thread also fixes failing checks on its own, so a failure is something
    * to wait out rather than a reason to stop.
@@ -155,18 +164,33 @@ export function resolvePullRequestAutoMergeStep(
   const updatedAt = Date.parse(detail.updatedAt);
   const settling =
     Number.isFinite(updatedAt) && input.now - updatedAt < PULL_REQUEST_AUTO_MERGE_SETTLE_MS;
-  if (
-    settling ||
-    detail.checksState === "pending" ||
-    detail.checks.some((check) => check.status === "pending")
-  ) {
+  const hasRunningChecks = detail.checks.some(
+    (check) => check.status === "pending" && check.expected !== true,
+  );
+  const hasExpectedChecks = detail.checks.some((check) => check.expected === true);
+  if (settling || hasRunningChecks || (detail.checksState === "pending" && !hasExpectedChecks)) {
     return { kind: "wait", reason: "Waiting for checks" };
   }
-  if (detail.mergeGate === "blocked") {
-    return { kind: "wait", reason: "Waiting for required reviews" };
-  }
-  if (detail.mergeGate === "behind") {
+  if (
+    detail.mergeGate === "behind" ||
+    (detail.requiresUpToDateBranch === true && detail.baseComparison === "behind")
+  ) {
     return { kind: "wait", reason: "Waiting for the branch to be updated" };
+  }
+  if (hasExpectedChecks) {
+    return { kind: "wait", reason: "Waiting for required checks" };
+  }
+  if (detail.mergeGate === "blocked") {
+    if (detail.requiresConversationResolution === true && (detail.unresolvedThreadCount ?? 0) > 0) {
+      return { kind: "wait", reason: "Waiting for review conversations to be resolved" };
+    }
+    if (detail.reviewDecision === "changes-requested") {
+      return { kind: "wait", reason: "Waiting for requested changes to be resolved" };
+    }
+    if (detail.reviewDecision === "review-required") {
+      return { kind: "wait", reason: "Waiting for required reviews" };
+    }
+    return { kind: "wait", reason: "Blocked by branch rules" };
   }
   // The host has not decided yet whether its rules would take the merge.
   if (detail.mergeGate === undefined || detail.mergeability === "unknown") {

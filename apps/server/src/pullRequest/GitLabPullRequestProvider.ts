@@ -245,8 +245,9 @@ function actionArgs(
     case "update-branch":
       return ["rebase"];
     // Never reached: taking the arming back has no `glab mr` command, so the
-    // provider sends it to the API instead.
+    // provider sends it to the API instead; rerun-failed-checks is not declared.
     case "disable-auto-merge":
+    case "rerun-failed-checks":
       return [];
   }
 }

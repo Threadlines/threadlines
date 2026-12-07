@@ -52,6 +52,7 @@ import {
 import {
   nextPendingReviewCommentId,
   pullRequestReviewKey,
+  useIsSubmittingPullRequestReview,
   usePendingReviewComments,
   usePullRequestReviewStore,
   type PendingReviewComment,
@@ -88,7 +89,9 @@ export function PullRequestCodeTab({
   reference,
   detail,
   patch,
+  diffHeadSha,
   truncated,
+  activityTruncated = false,
   viewedFiles,
   viewedStateSource,
   isPending,
@@ -103,7 +106,10 @@ export function PullRequestCodeTab({
   readonly reference: PullRequestRef;
   readonly detail: PullRequestDetail;
   readonly patch: string | null;
+  /** Head commit SHA that `patch` was loaded against, used to pin inline review comments. */
+  readonly diffHeadSha: string | null;
   readonly truncated: boolean;
+  readonly activityTruncated?: boolean;
   /** Omitted on older servers or when host viewed state could not be read. */
   readonly viewedFiles?: readonly PullRequestFileViewedEntry[] | undefined;
   readonly viewedStateSource?: PullRequestFileViewedSource | undefined;
@@ -120,6 +126,7 @@ export function PullRequestCodeTab({
   const queryClient = useQueryClient();
   const reviewKey = pullRequestReviewKey(environmentId, reference);
   const pendingComments = usePendingReviewComments(environmentId, reference);
+  const isSubmittingReview = useIsSubmittingPullRequestReview(environmentId, reference);
   const addComment = usePullRequestReviewStore((store) => store.addComment);
   const editComment = usePullRequestReviewStore((store) => store.editComment);
   const removeComment = usePullRequestReviewStore((store) => store.removeComment);
@@ -329,7 +336,7 @@ export function PullRequestCodeTab({
           // The draft's words are not: that card owns them, and folding them
           // in here would rebuild the file on every keystroke.
           version: fnv1a32(
-            `${collapsed ? "1" : "0"}|${viewedStateTag}|${annotations
+            `${collapsed ? "1" : "0"}|${viewedStateTag}|${isSubmittingReview ? "s" : ""}|${annotations
               .map(
                 ({ side, lineNumber, metadata }) =>
                   `${side}:${lineNumber}:${metadata.draft ? "d" : ""}:${metadata.pending
@@ -359,6 +366,7 @@ export function PullRequestCodeTab({
       activeDraft,
       effectiveCollapsedByFileId,
       files,
+      isSubmittingReview,
       pendingComments,
       pendingViewedPaths,
       placedThreadIds,
@@ -580,16 +588,20 @@ export function PullRequestCodeTab({
   const submitDraft = useCallback(
     (body: string) => {
       if (!activeDraft) return;
-      addComment(reviewKey, {
-        id: nextPendingReviewCommentId(),
-        path: activeDraft.path,
-        ...(activeDraft.oldPath === null ? {} : { oldPath: activeDraft.oldPath }),
-        position: activeDraft.position,
-        body,
-      });
+      addComment(
+        reviewKey,
+        {
+          id: nextPendingReviewCommentId(),
+          path: activeDraft.path,
+          ...(activeDraft.oldPath === null ? {} : { oldPath: activeDraft.oldPath }),
+          position: activeDraft.position,
+          body,
+        },
+        diffHeadSha,
+      );
       closeDraft();
     },
-    [activeDraft, addComment, closeDraft, reviewKey],
+    [activeDraft, addComment, closeDraft, diffHeadSha, reviewKey],
   );
 
   const renderAnnotation = useCallback(
@@ -613,6 +625,7 @@ export function PullRequestCodeTab({
             key={comment.id}
             comment={comment}
             rangeLabel={`${comment.path}:${pullRequestReviewPositionAnchor(comment.position).line}`}
+            disabled={isSubmittingReview}
             onEdit={(body) => editComment(reviewKey, comment.id, body)}
             onRemove={() => removeComment(reviewKey, comment.id)}
           />
@@ -624,6 +637,7 @@ export function PullRequestCodeTab({
             onBodyChange={handleDraftBodyChange}
             environmentId={environmentId}
             reference={reference}
+            commitId={diffHeadSha}
             onCancel={closeDraft}
             onSubmit={submitDraft}
             onSent={closeDraft}
@@ -636,9 +650,11 @@ export function PullRequestCodeTab({
       closeDraft,
       detail.capabilities,
       detail.workspaceRoot,
+      diffHeadSha,
       editComment,
       environmentId,
       handleDraftBodyChange,
+      isSubmittingReview,
       onFixThread,
       reference,
       removeComment,
@@ -732,6 +748,19 @@ export function PullRequestCodeTab({
           for the rest.
         </p>
       ) : null}
+      {activityTruncated ? (
+        <p className="shrink-0 px-4 pt-2 text-xs text-muted-foreground">
+          Some review conversations could not be loaded.{" "}
+          <button
+            type="button"
+            className={TEXT_BUTTON_CLASS}
+            onClick={() => openExternalUrl(detail.url)}
+          >
+            Open on {pullRequestHostName(detail.provider)}
+          </button>{" "}
+          to see all.
+        </p>
+      ) : null}
       {activityError ? (
         <p className="flex shrink-0 items-center gap-2 px-4 pt-2 text-xs text-muted-foreground">
           The conversations could not be read, so none are shown on the diff.
@@ -799,6 +828,8 @@ export function PullRequestCodeTab({
         reference={reference}
         verdicts={detail.capabilities.review.verdicts}
         canReview={detail.viewer.canReview}
+        diffHeadSha={diffHeadSha}
+        currentHeadSha={detail.headSha ?? null}
       />
     </div>
   );
@@ -815,6 +846,7 @@ function ReviewDraftCard({
   onBodyChange,
   environmentId,
   reference,
+  commitId,
   onCancel,
   onSubmit,
   onSent,
@@ -824,15 +856,18 @@ function ReviewDraftCard({
   readonly onBodyChange: (body: string) => void;
   readonly environmentId: EnvironmentId;
   readonly reference: PullRequestRef;
+  readonly commitId: string | null;
   readonly onCancel: () => void;
   readonly onSubmit: (body: string) => void;
   readonly onSent: () => void;
 }) {
   const [body, setBody] = useState(initialBody);
   const queryClient = useQueryClient();
+  const storeSubmitting = useIsSubmittingPullRequestReview(environmentId, reference);
   const review = useMutation(
     pullRequestReviewMutationOptions({ environmentId, reference, queryClient }),
   );
+  const isSubmitting = review.isPending || storeSubmitting;
 
   const handleChange = useCallback(
     (next: string) => {
@@ -851,14 +886,16 @@ function ReviewDraftCard({
         onCancel={onCancel}
         onSubmit={onSubmit}
         submitLabel="Add to review"
-        pending={review.isPending}
+        pending={isSubmitting}
         secondaryAction={{
           label: "Add single comment",
-          onAction: (text) =>
+          onAction: (text) => {
+            if (isSubmitting) return;
             review.mutate(
               {
                 verdict: "comment",
                 body: "",
+                ...(commitId ? { commitId } : {}),
                 comments: [
                   {
                     path: anchor.path,
@@ -869,7 +906,8 @@ function ReviewDraftCard({
                 ],
               },
               { onSuccess: onSent },
-            ),
+            );
+          },
         }}
       />
       {review.isError ? (

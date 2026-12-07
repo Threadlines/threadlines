@@ -27,6 +27,8 @@ import { Button } from "../ui/button";
 import { Textarea } from "../ui/textarea";
 import {
   pullRequestReviewKey,
+  resolvePendingReviewCommitState,
+  useIsSubmittingPullRequestReview,
   usePendingReviewComments,
   usePullRequestReviewStore,
 } from "./pullRequestReviewStore";
@@ -49,26 +51,43 @@ export function PullRequestReviewBar({
   reference,
   verdicts,
   canReview,
+  diffHeadSha = null,
+  currentHeadSha = null,
 }: {
   readonly environmentId: EnvironmentId;
   readonly reference: PullRequestRef;
   /** What the host takes at all; the viewer's own permission narrows it further. */
   readonly verdicts: readonly PullRequestReviewVerdict[];
   readonly canReview: boolean;
+  /** Head commit SHA of the currently displayed diff, used as fallback commit_id. */
+  readonly diffHeadSha?: string | null;
+  /** Latest head commit SHA reported by detail polling, to warn if the branch moved. */
+  readonly currentHeadSha?: string | null;
 }) {
   const queryClient = useQueryClient();
   const [confirmingDiscard, setConfirmingDiscard] = useState(false);
   const reviewKey = pullRequestReviewKey(environmentId, reference);
   const comments = usePendingReviewComments(environmentId, reference);
+  const { commitId: draftCommitId, mixedCommits } = resolvePendingReviewCommitState(comments);
+  const storeSubmitting = useIsSubmittingPullRequestReview(environmentId, reference);
   // Keyed beside the comments rather than held as state, so the panel showing
   // another pull request draws the right summary on its first render.
   const summary = usePullRequestReviewStore((store) => store.summaries[reviewKey] ?? "");
   const setSummary = usePullRequestReviewStore((store) => store.setSummary);
-  const clearSubmitted = usePullRequestReviewStore((store) => store.clearSubmitted);
   const discard = usePullRequestReviewStore((store) => store.discard);
   const review = useMutation(
     pullRequestReviewMutationOptions({ environmentId, reference, queryClient }),
   );
+  const isSubmitting = review.isPending || storeSubmitting;
+  const effectiveCommitId = mixedCommits
+    ? (diffHeadSha ?? draftCommitId)
+    : (draftCommitId ?? diffHeadSha);
+  const headMovedSinceDraft =
+    comments.length > 0 &&
+    !mixedCommits &&
+    draftCommitId !== null &&
+    currentHeadSha !== null &&
+    draftCommitId !== currentHeadSha;
 
   // A host refuses a self-review, so an author may still leave remarks but not
   // a verdict on them.
@@ -80,30 +99,26 @@ export function PullRequestReviewBar({
   }
 
   const submit = (verdict: PullRequestReviewVerdict) => {
-    if (review.isPending) return;
+    if (isSubmitting) return;
     const submittedSummary = summary;
     const submittedComments = comments;
-    review.mutate(
-      { verdict, body: submittedSummary, comments: submittedComments },
-      {
-        onSuccess: () => {
-          // More remarks may have been added while the host was accepting this
-          // snapshot; those, and a summary revised since, are the next review.
-          clearSubmitted(
-            reviewKey,
-            submittedComments.map((comment) => comment.id),
-            submittedSummary,
-          );
-        },
+    review.mutate({
+      verdict,
+      body: submittedSummary,
+      comments: submittedComments,
+      ...(effectiveCommitId ? { commitId: effectiveCommitId } : {}),
+      draftCleanup: {
+        reviewKey,
+        comments: submittedComments.map((comment) => ({ id: comment.id, body: comment.body })),
+        summary: submittedSummary,
       },
-    );
+    });
   };
 
   // An approval needs no words; anything else does, unless it carries line
   // comments instead.
   const canSubmit = (verdict: PullRequestReviewVerdict) =>
-    !review.isPending &&
-    (verdict === "approve" || summary.trim().length > 0 || comments.length > 0);
+    !isSubmitting && (verdict === "approve" || summary.trim().length > 0 || comments.length > 0);
 
   // Unsent work with no way back, so the dialog names what goes rather than
   // asking to confirm in the abstract.
@@ -127,18 +142,35 @@ export function PullRequestReviewBar({
           variant="ghost"
           size="xs"
           className="ml-auto text-muted-foreground/70"
-          disabled={review.isPending}
+          disabled={isSubmitting}
           data-testid="pull-request-review-bar-discard"
           onClick={() => setConfirmingDiscard(true)}
         >
           Discard
         </Button>
       </div>
+      {mixedCommits ? (
+        <p
+          className="mt-1 text-xs text-warning-foreground"
+          data-testid="pull-request-review-bar-mixed-commits"
+        >
+          Draft comments were written across different commits. Check line positions before
+          submitting.
+        </p>
+      ) : headMovedSinceDraft ? (
+        <p
+          className="mt-1 text-xs text-warning-foreground"
+          data-testid="pull-request-review-bar-head-changed"
+        >
+          New commits were pushed since you started these inline comments.
+        </p>
+      ) : null}
       <Textarea
         size="sm"
         rows={1}
         className="mt-1.5 [&_[data-slot=textarea]]:min-h-8"
         value={summary}
+        disabled={isSubmitting}
         placeholder="Summarize your review"
         aria-label="Review summary"
         data-testid="pull-request-review-summary"

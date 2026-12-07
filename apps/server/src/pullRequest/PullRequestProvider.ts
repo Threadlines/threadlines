@@ -99,6 +99,12 @@ export interface ProviderChangeRequest {
   readonly mergeability?: PullRequestMergeability;
   /** Absent where there are no checks, or where the listing did not ask for them. */
   readonly checksState?: PullRequestChecksState;
+  /** Head commit SHA where the listing carries it; used for strict branch-freshness checks. */
+  readonly headSha?: string;
+  /** Absent where the listing does not say whether branch rules allow a merge right now. */
+  readonly mergeGate?: PullRequestMergeGate;
+  /** True when the listing already verified the branch must be updated before merging. */
+  readonly needsBranchUpdate?: boolean;
   /** Whether the host is armed to merge it on its own; absent where the host does not say. */
   readonly autoMergeEnabled?: boolean;
 }
@@ -171,6 +177,16 @@ export interface ProviderChangeRequestDetail extends ProviderChangeRequest {
   readonly baseComparison: PullRequestBaseComparison;
   /** Null where the host could not compare the branch with its base. */
   readonly behindBy: number | null;
+  /** Whether the host allows the viewer to update this PR's branch (e.g. GitHub fork PR author). */
+  readonly viewerCanUpdateBranch?: boolean;
+  /** Whether base branch protection requires the head branch to be up to date before merging. */
+  readonly requiresUpToDateBranch?: boolean;
+  /** Whether base branch protection requires review threads to be resolved before merging. */
+  readonly requiresConversationResolution?: boolean;
+  /** Number of unresolved review threads reported by the host. */
+  readonly unresolvedThreadCount?: number;
+  /** True when thread pagination stopped at the read cap before reading every thread. */
+  readonly unresolvedThreadCountIncomplete?: boolean;
 }
 
 /**
@@ -321,6 +337,7 @@ export interface PullRequestProviderApi {
       readonly verdict: PullRequestReviewVerdict;
       readonly body: string;
       readonly comments: ReadonlyArray<PullRequestReviewCommentDraft>;
+      readonly commitId?: string;
     },
   ) => Effect.Effect<PullRequestReviewResult, PullRequestProviderError>;
 
