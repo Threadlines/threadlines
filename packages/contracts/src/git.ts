@@ -1,6 +1,12 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { NonNegativeInt, PositiveInt, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import {
+  NonNegativeInt,
+  PositiveInt,
+  ProjectId,
+  ThreadId,
+  TrimmedNonEmptyString,
+} from "./baseSchemas.ts";
 import { ProjectRevisionFileResult } from "./project.ts";
 import { SourceControlProviderError, SourceControlProviderInfo } from "./sourceControl.ts";
 import { VcsDriverKind } from "./vcs.ts";
@@ -367,6 +373,7 @@ export type GitInspectForcePushResult = typeof GitInspectForcePushResult.Type;
 export const GitRunStackedActionInput = Schema.Struct({
   actionId: TrimmedNonEmptyStringSchema,
   cwd: TrimmedNonEmptyStringSchema,
+  projectId: Schema.optionalKey(ProjectId),
   action: GitStackedAction,
   commitMessage: Schema.optional(TrimmedNonEmptyStringSchema.check(Schema.isMaxLength(10_000))),
   featureBranch: Schema.optional(Schema.Boolean),
@@ -396,6 +403,7 @@ export type GitRunStackedActionInput = typeof GitRunStackedActionInput.Type;
 
 export const GitGenerateCommitMessageInput = Schema.Struct({
   cwd: TrimmedNonEmptyStringSchema,
+  projectId: Schema.optionalKey(ProjectId),
   filePaths: Schema.optional(
     Schema.Array(TrimmedNonEmptyStringSchema).check(Schema.isMinLength(1)),
   ),
@@ -416,6 +424,7 @@ export type GitPrTemplateOption = typeof GitPrTemplateOption.Type;
 
 export const GitPreparePullRequestDraftInput = Schema.Struct({
   cwd: TrimmedNonEmptyStringSchema,
+  projectId: Schema.optionalKey(ProjectId),
   /** True when creating a new feature branch off the current default branch before opening the PR. */
   featureBranch: Schema.optional(Schema.Boolean),
 });
@@ -423,6 +432,7 @@ export type GitPreparePullRequestDraftInput = typeof GitPreparePullRequestDraftI
 
 export const GitGeneratePullRequestDraftInput = Schema.Struct({
   cwd: TrimmedNonEmptyStringSchema,
+  projectId: Schema.optionalKey(ProjectId),
   /** True when generating from local commits ahead of the remote default branch. */
   featureBranch: Schema.optional(Schema.Boolean),
   /**
@@ -531,6 +541,7 @@ export type VcsUnstageChangesResult = typeof VcsUnstageChangesResult.Type;
 
 export const VcsCreateWorktreeInput = Schema.Struct({
   cwd: TrimmedNonEmptyStringSchema,
+  projectId: Schema.optionalKey(ProjectId),
   refName: TrimmedNonEmptyStringSchema,
   newRefName: Schema.optional(TrimmedNonEmptyStringSchema),
   path: Schema.NullOr(TrimmedNonEmptyStringSchema),
@@ -570,6 +581,7 @@ export type GitPullRequestRefInput = typeof GitPullRequestRefInput.Type;
 
 export const GitPreparePullRequestThreadInput = Schema.Struct({
   cwd: TrimmedNonEmptyStringSchema,
+  projectId: Schema.optionalKey(ProjectId),
   reference: GitPullRequestReference,
   mode: GitPreparePullRequestThreadMode,
   threadId: Schema.optional(ThreadId),
@@ -621,6 +633,7 @@ export type VcsListWorktreeSnapshotsResult = typeof VcsListWorktreeSnapshotsResu
 
 export const VcsRestoreWorktreeSnapshotInput = Schema.Struct({
   cwd: TrimmedNonEmptyStringSchema,
+  projectId: Schema.optionalKey(ProjectId),
   refName: TrimmedNonEmptyStringSchema,
   path: Schema.optional(Schema.NullOr(TrimmedNonEmptyStringSchema)),
   branch: Schema.optional(Schema.NullOr(TrimmedNonEmptyStringSchema)),
@@ -655,6 +668,7 @@ export type VcsHandoffMode = typeof VcsHandoffMode.Type;
 export const VcsHandoffCheckoutInput = Schema.Struct({
   cwd: TrimmedNonEmptyStringSchema,
   projectCwd: TrimmedNonEmptyStringSchema,
+  projectId: Schema.optionalKey(ProjectId),
   direction: VcsHandoffDirection,
   mode: VcsHandoffMode,
   branchName: Schema.optional(Schema.NullOr(TrimmedNonEmptyStringSchema)),

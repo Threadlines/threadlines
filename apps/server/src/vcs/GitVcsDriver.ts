@@ -251,6 +251,11 @@ export interface GitCommitOptions {
 export interface GitPushOptions {
   readonly remoteName?: string | null;
   readonly forceWithLease?: GitForceWithLeaseInput;
+  /**
+   * Refuse pushing when the current branch or its resolved remote push
+   * destination targets the repository's default branch.
+   */
+  readonly disallowDefaultBranchPush?: boolean;
 }
 
 export interface GitPushResult {
@@ -365,6 +370,15 @@ export interface GitVcsDriverShape {
     fallbackBranch: string | null,
     options?: GitPushOptions,
   ) => Effect.Effect<GitPushResult, GitCommandError>;
+  /**
+   * Whether pushing `cwd`'s current branch would update the repository's
+   * default branch (either because the local branch is default or its push
+   * destination resolves to the remote's default branch).
+   */
+  readonly isPushTargetingDefaultBranch: (
+    cwd: string,
+    options?: { readonly remoteName?: string | null },
+  ) => Effect.Effect<boolean, GitCommandError>;
   /**
    * Inspects whether the current non-default branch is eligible for a safe
    * `--force-with-lease` push against the live push destination. Read-only.

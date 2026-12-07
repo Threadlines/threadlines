@@ -4,6 +4,7 @@ import { scopeThreadRef } from "@threadlines/client-runtime";
 import {
   EnvironmentId,
   GitCommandError,
+  ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
   ThreadId,
@@ -4934,6 +4935,122 @@ describe("SourceControlPanel commit graph", () => {
       });
     } finally {
       resetSeededThreads();
+      writePrimaryEnvironmentDescriptor(null);
+      resetServerStateForTests();
+      await mounted.cleanup();
+    }
+  });
+
+  it("honors per-project Source Control overrides and forwards projectId only when supported", async () => {
+    const projectStrict = ProjectId.make("project-strict");
+    writePrimaryEnvironmentDescriptor({
+      environmentId: ENVIRONMENT_ID,
+      label: "Local",
+      platform: { os: "darwin", arch: "arm64" },
+      serverVersion: "0.9.0",
+      capabilities: {
+        repositoryIdentity: true,
+        sourceControlProjectOverrides: true,
+      },
+    });
+    setServerConfigSnapshot({
+      availableEditors: ["cursor"],
+      providers: [],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        sourceControlDefaultCommitAction: "commit_push",
+        sourceControlDefaultBranchPushPolicy: "allow",
+        sourceControlProjectOverrides: {
+          [projectStrict]: {
+            defaultCommitAction: "commit",
+            defaultBranchPushPolicy: "feature_branch",
+          },
+        },
+      },
+    } as unknown as ServerConfig);
+    gitActionMock.runStackedAction.mockResolvedValue({
+      action: "commit",
+      branch: { status: "skipped_not_requested" },
+      commit: { status: "created", commitSha: "abc1234", subject: "Project override commit" },
+      push: { status: "skipped_not_requested" },
+      pr: { status: "skipped_not_requested" },
+      toast: { title: "Committed", description: "Project override commit" },
+    });
+
+    const status = makeStatus({
+      refName: "main",
+      isDefaultRef: true,
+      hasWorkingTreeChanges: true,
+      workingTree: {
+        files: [{ path: "src/app.ts", insertions: 2, deletions: 0, worktreeStatus: "modified" }],
+        insertions: 2,
+        deletions: 0,
+      },
+    });
+    const mounted = await renderPanel({
+      status,
+      target: {
+        environmentId: ENVIRONMENT_ID,
+        projectId: projectStrict,
+        projectCwd: CWD,
+        cwd: CWD,
+        name: "strict-repo",
+        environmentLabel: null,
+        worktreePath: null,
+        effectiveCwd: null,
+      },
+    });
+
+    try {
+      // Project override changes the primary button to commit-only and forwards `projectId`.
+      const primaryButton = page.getByRole("button", { name: "Generate & commit all" });
+      await expect.element(primaryButton).toBeVisible();
+      await primaryButton.click();
+      await vi.waitFor(() => {
+        expect(gitActionMock.runStackedAction).toHaveBeenCalledWith(
+          expect.objectContaining({
+            action: "commit",
+            projectId: projectStrict,
+          }),
+          expect.anything(),
+        );
+      });
+
+      // Project override `feature_branch` pushes on a new feature branch without prompting.
+      await page.getByRole("button", { name: "Source control actions" }).click();
+      await page.getByRole("menuitem", { name: "Commit all & push" }).click();
+      await vi.waitFor(() => {
+        expect(gitActionMock.runStackedAction).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            action: "commit_push",
+            featureBranch: true,
+            projectId: projectStrict,
+          }),
+          expect.anything(),
+        );
+      });
+
+      // When capability is absent (older server), `projectId` is NOT sent on the RPC payload.
+      writePrimaryEnvironmentDescriptor({
+        environmentId: ENVIRONMENT_ID,
+        label: "Local",
+        platform: { os: "darwin", arch: "arm64" },
+        serverVersion: "0.8.0",
+        capabilities: {
+          repositoryIdentity: true,
+        },
+      });
+      gitActionMock.runStackedAction.mockClear();
+      await primaryButton.click();
+      await vi.waitFor(() => {
+        expect(gitActionMock.runStackedAction).toHaveBeenCalledTimes(1);
+      });
+      const legacyPayload = gitActionMock.runStackedAction.mock.calls[0]?.[0] as Record<
+        string,
+        unknown
+      >;
+      expect(legacyPayload?.projectId).toBeUndefined();
+    } finally {
       writePrimaryEnvironmentDescriptor(null);
       resetServerStateForTests();
       await mounted.cleanup();

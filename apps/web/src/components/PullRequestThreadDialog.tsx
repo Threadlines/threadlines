@@ -1,8 +1,14 @@
-import type { EnvironmentId, GitResolvePullRequestResult, ThreadId } from "@threadlines/contracts";
+import type {
+  EnvironmentId,
+  GitResolvePullRequestResult,
+  ProjectId,
+  ThreadId,
+} from "@threadlines/contracts";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useDebouncedValue } from "@tanstack/react-pacer";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import { useConnectedComputerCapability } from "~/environments/computerCapabilities";
 import {
   gitPreparePullRequestThreadMutationOptions,
   gitResolvePullRequestQueryOptions,
@@ -27,6 +33,7 @@ import { Spinner } from "./ui/spinner";
 interface PullRequestThreadDialogProps {
   open: boolean;
   environmentId: EnvironmentId;
+  projectId?: ProjectId | null | undefined;
   threadId: ThreadId;
   cwd: string | null;
   initialReference: string | null;
@@ -43,6 +50,7 @@ interface PullRequestThreadDialogProps {
 export function PullRequestThreadDialog({
   open,
   environmentId,
+  projectId,
   threadId,
   cwd,
   initialReference,
@@ -51,6 +59,10 @@ export function PullRequestThreadDialog({
   onPrepared,
 }: PullRequestThreadDialogProps) {
   const queryClient = useQueryClient();
+  const supportsProjectSourceControlOverrides = useConnectedComputerCapability(
+    environmentId,
+    "sourceControlProjectOverrides",
+  );
   const referenceInputRef = useRef<HTMLInputElement>(null);
   const [reference, setReference] = useState(initialReference ?? "");
   const [referenceDirty, setReferenceDirty] = useState(false);
@@ -109,7 +121,12 @@ export function PullRequestThreadDialog({
     return cached?.pullRequest ?? null;
   }, [cwd, environmentId, parsedReference, queryClient]);
   const preparePullRequestThreadMutation = useMutation(
-    gitPreparePullRequestThreadMutationOptions({ environmentId, cwd, queryClient }),
+    gitPreparePullRequestThreadMutationOptions({
+      environmentId,
+      cwd,
+      projectId: supportsProjectSourceControlOverrides ? (projectId ?? null) : null,
+      queryClient,
+    }),
   );
 
   const liveResolvedPullRequest =

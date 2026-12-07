@@ -304,6 +304,7 @@ function ChatThreadRouteView() {
 
     return {
       environmentId: threadRef.environmentId,
+      projectId: activeProject.id,
       projectCwd: activeProject.cwd,
       cwd: resolveThreadWorkingCwd({
         projectCwd: activeProject.cwd,

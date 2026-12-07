@@ -829,6 +829,7 @@ export function PullRequestsView({
           key={dialogTarget.key}
           open
           environmentId={dialogTarget.environmentId}
+          projectId={dialogTarget.projectId}
           threadId={dialogTarget.threadId}
           cwd={dialogTarget.cwd}
           initialReference={dialogTarget.url}

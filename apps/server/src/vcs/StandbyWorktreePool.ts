@@ -48,6 +48,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
 import { ServerConfig } from "../config.ts";
+import { makeCheckoutProjectResolver } from "./resolveProjectForCheckout.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
@@ -413,6 +414,7 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
     const poolScope = yield* Effect.scope;
     const serverConfig = yield* ServerConfig;
     const serverSettingsOption = yield* Effect.serviceOption(ServerSettingsService);
+    const projectResolver = yield* makeCheckoutProjectResolver();
     const git = yield* GitVcsDriver;
     const repository = yield* StandbyWorktreeRepository;
     const snapshots = yield* ProjectionSnapshotQuery;
@@ -517,12 +519,46 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
           const settings = yield* serverSettingsOption.value.readStored.pipe(
             Effect.catch(() => Effect.succeed(null)),
           );
-          if (
-            settings !== null &&
-            (settings.worktreesDirectory.trim().length > 0 ||
-              settings.worktreeSubmodules !== "none")
-          ) {
-            return true;
+          if (settings !== null) {
+            if (settings.worktreesDirectory.trim().length > 0) {
+              return true;
+            }
+            const effectiveSubmodules = yield* projectResolver.resolveWorktreeSubmodulesForRepoRoot(
+              {
+                settings,
+                repoRoot,
+                resolveMainCheckoutPath: (candidateCwd) =>
+                  git
+                    .execute({
+                      operation: "StandbyWorktreePool.eligibility.resolveMainCheckout",
+                      cwd: candidateCwd,
+                      args: ["rev-parse", "--git-common-dir"],
+                      allowNonZeroExit: true,
+                      timeoutMs: GIT_QUICK_TIMEOUT_MS,
+                    })
+                    .pipe(
+                      Effect.map((result) => {
+                        if (result.exitCode !== 0) {
+                          return null;
+                        }
+                        const raw = result.stdout.trim();
+                        if (raw.length === 0) {
+                          return null;
+                        }
+                        const resolved = NodePath.isAbsolute(raw)
+                          ? NodePath.normalize(raw)
+                          : NodePath.normalize(NodePath.resolve(candidateCwd, raw));
+                        return NodePath.basename(resolved) === ".git"
+                          ? NodePath.dirname(resolved)
+                          : null;
+                      }),
+                      Effect.catch(() => Effect.succeed(null)),
+                    ),
+              },
+            );
+            if (effectiveSubmodules !== "none") {
+              return true;
+            }
           }
         }
         if (

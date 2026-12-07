@@ -995,6 +995,79 @@ export const PullRequestAutoFixMaxRounds = Schema.Int.check(
 ).check(Schema.isLessThanOrEqualTo(PULL_REQUEST_AUTO_FIX_MAX_ROUNDS_MAX));
 export type PullRequestAutoFixMaxRounds = typeof PullRequestAutoFixMaxRounds.Type;
 
+export const SourceControlWritingStyleOverride = Schema.Struct({
+  mode: SourceControlWritingStyleMode,
+  customInstructions: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
+});
+export type SourceControlWritingStyleOverride = typeof SourceControlWritingStyleOverride.Type;
+
+export const SOURCE_CONTROL_PROJECT_OVERRIDE_KEYS = [
+  "defaultCommitAction",
+  "defaultBranchPushPolicy",
+  "branchPrefix",
+  "autoNameWorktreeBranches",
+  "newWorktreeBase",
+  "worktreeSubmodules",
+  "reviewModelSelection",
+  "pullRequestAutoFixDefault",
+  "pullRequestAutoFixMaxRounds",
+  "removeAgentCreditsOnMerge",
+  "writingStyle",
+  "followPrTemplates",
+  "writerModelSelection",
+] as const;
+export const SourceControlProjectOverrideKey = Schema.Literals(
+  SOURCE_CONTROL_PROJECT_OVERRIDE_KEYS,
+);
+export type SourceControlProjectOverrideKey = typeof SourceControlProjectOverrideKey.Type;
+
+/**
+ * Per-project overrides for repo-specific Source Control settings. Every key
+ * is optional: an omitted key inherits the computer-wide setting, while an
+ * explicit `null` (`reviewModelSelection`, `writerModelSelection`) or `""`
+ * (`branchPrefix`) overrides the computer default to off or empty.
+ */
+export const SourceControlProjectOverride = Schema.Struct({
+  defaultCommitAction: Schema.optionalKey(SourceControlDefaultCommitAction),
+  defaultBranchPushPolicy: Schema.optionalKey(SourceControlDefaultBranchPushPolicy),
+  branchPrefix: Schema.optionalKey(TrimmedString),
+  autoNameWorktreeBranches: Schema.optionalKey(Schema.Boolean),
+  newWorktreeBase: Schema.optionalKey(NewWorktreeBaseSettings),
+  worktreeSubmodules: Schema.optionalKey(WorktreeSubmodulesMode),
+  reviewModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
+  pullRequestAutoFixDefault: Schema.optionalKey(PullRequestAutoFixDefaultMode),
+  pullRequestAutoFixMaxRounds: Schema.optionalKey(PullRequestAutoFixMaxRounds),
+  removeAgentCreditsOnMerge: Schema.optionalKey(Schema.Boolean),
+  writingStyle: Schema.optionalKey(SourceControlWritingStyleOverride),
+  followPrTemplates: Schema.optionalKey(Schema.Boolean),
+  writerModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
+});
+export type SourceControlProjectOverride = typeof SourceControlProjectOverride.Type;
+
+/**
+ * Per-field patch for one project's Source Control override. Sending only the
+ * edited field avoids concurrent-edit clobbering across rows of the same
+ * project; `clear` removes listed keys so they inherit computer defaults again
+ * without colliding with explicit `null` values.
+ */
+export const SourceControlProjectOverridePatch = Schema.Struct({
+  defaultCommitAction: Schema.optionalKey(SourceControlDefaultCommitAction),
+  defaultBranchPushPolicy: Schema.optionalKey(SourceControlDefaultBranchPushPolicy),
+  branchPrefix: Schema.optionalKey(TrimmedString),
+  autoNameWorktreeBranches: Schema.optionalKey(Schema.Boolean),
+  newWorktreeBase: Schema.optionalKey(NewWorktreeBaseSettings),
+  worktreeSubmodules: Schema.optionalKey(WorktreeSubmodulesMode),
+  reviewModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
+  pullRequestAutoFixDefault: Schema.optionalKey(PullRequestAutoFixDefaultMode),
+  pullRequestAutoFixMaxRounds: Schema.optionalKey(PullRequestAutoFixMaxRounds),
+  removeAgentCreditsOnMerge: Schema.optionalKey(Schema.Boolean),
+  writingStyle: Schema.optionalKey(SourceControlWritingStyleOverride),
+  followPrTemplates: Schema.optionalKey(Schema.Boolean),
+  writerModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
+  clear: Schema.optionalKey(Schema.Array(SourceControlProjectOverrideKey)),
+});
+export type SourceControlProjectOverridePatch = typeof SourceControlProjectOverridePatch.Type;
+
 /**
  * An agent every new thread on this computer starts with, beside its own
  * (Settings › Threads › Room). Becomes a `thread.create` participant with a
@@ -1100,6 +1173,10 @@ export const ServerSettings = Schema.Struct({
   // `textGenerationModelSelection`. Thread titles never use this selection.
   sourceControlWriterModelSelection: Schema.NullOr(ModelSelection).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
+  ),
+  /** Per-project overrides for repo-specific Source Control settings on this computer. */
+  sourceControlProjectOverrides: Schema.Record(ProjectId, SourceControlProjectOverride).pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
   ),
 
   // Legacy single-instance-per-driver settings. Continues to be the source
@@ -1445,6 +1522,10 @@ export const ServerSettingsPatch = Schema.Struct({
     }),
   ),
   sourceControlWriterModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelectionPatch)),
+  // Per-project, per-field patches; `null` clears all overrides for that project.
+  sourceControlProjectOverrides: Schema.optionalKey(
+    Schema.Record(ProjectId, Schema.NullOr(SourceControlProjectOverridePatch)),
+  ),
   observability: Schema.optionalKey(
     Schema.Struct({
       otlpTracesUrl: Schema.optionalKey(TrimmedString),

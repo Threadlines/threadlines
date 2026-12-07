@@ -297,6 +297,13 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    */
   gitLabPullRequestAutomation: Schema.optionalKey(Schema.Boolean),
   /**
+   * The server persists and applies per-project Source Control overrides
+   * (`ServerSettings.sourceControlProjectOverrides`) and honors optional
+   * `projectId` on Git and worktree RPC inputs. Older servers omit it; clients
+   * hide the per-project Source Control scope picker and omit `projectId`.
+   */
+  sourceControlProjectOverrides: Schema.optionalKey(Schema.Boolean),
+  /**
    * A Grok agent can answer and review on the side in a room on this server:
    * it runs locked down in Grok's own read-only sandbox, which keeps a
    * checkout read-only on macOS only. Codex and Claude always can. Older

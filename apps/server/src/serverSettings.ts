@@ -17,6 +17,7 @@ import {
   DEFAULT_SERVER_SETTINGS,
   isProviderDriverKind,
   type ModelSelection,
+  type ProjectId,
   type ProviderInstanceConfig,
   type ProviderInstanceEnvironmentVariable,
   ProviderDriverKind,
@@ -53,7 +54,11 @@ import {
   CLAUDE_OAUTH_TOKEN_PATTERN,
 } from "@threadlines/shared/providerAuthCommands";
 import { isPiKeyEnvName } from "./provider/pi/PiBinary.ts";
-import { applyServerSettingsPatch } from "@threadlines/shared/serverSettings";
+import {
+  applyServerSettingsPatch,
+  getSourceControlProjectOverride,
+  isSourceControlProjectOverrideFieldSet,
+} from "@threadlines/shared/serverSettings";
 import { validateServerWorktreesDirectory } from "./vcs/worktreeRoots.ts";
 import { ServerSecretStoreLive } from "./auth/Layers/ServerSecretStore.ts";
 import { ServerSecretStore } from "./auth/Services/ServerSecretStore.ts";
@@ -616,8 +621,27 @@ function resolveTextGenerationProviders(settings: ServerSettings): ServerSetting
  * The model selection used for source control text (commit messages, PR
  * titles and bodies, branch names). Thread titles always use the primary
  * text generation selection.
+ *
+ * When `projectId` has a `writerModelSelection` override:
+ * - Explicit `null` uses `textGenerationModelSelection` (overriding any
+ *   computer-wide dedicated writer model back to Off).
+ * - A non-null selection uses that model if its provider is enabled, falling
+ *   back to the computer writer model or primary text generation selection.
  */
-export function resolveSourceControlWriterModelSelection(settings: ServerSettings): ModelSelection {
+export function resolveSourceControlWriterModelSelection(
+  settings: ServerSettings,
+  projectId?: ProjectId | null,
+): ModelSelection {
+  const override = getSourceControlProjectOverride(settings, projectId);
+  if (override && isSourceControlProjectOverrideFieldSet(override, "writerModelSelection")) {
+    const projectSelection = override.writerModelSelection ?? null;
+    if (projectSelection === null) {
+      return settings.textGenerationModelSelection;
+    }
+    if (textGenerationSelectionIsEnabled(settings, projectSelection)) {
+      return projectSelection;
+    }
+  }
   return settings.sourceControlWriterModelSelection ?? settings.textGenerationModelSelection;
 }
 
@@ -628,6 +652,7 @@ const ATOMIC_SETTINGS_KEYS: ReadonlySet<string> = new Set([
   "textGenerationBackupModelSelection",
   "sourceControlWriterModelSelection",
   "sourceControlReviewModelSelection",
+  "sourceControlProjectOverrides",
   "newThreadModelSelection",
 ]);
 

@@ -9,8 +9,14 @@
 import {
   DEFAULT_SERVER_SETTINGS,
   type EnvironmentId,
+  type ProjectId,
   type ServerSettings,
 } from "@threadlines/contracts";
+import {
+  resolveEffectiveSourceControlSettings,
+  type EffectiveSourceControlSettings,
+} from "@threadlines/shared/serverSettings";
+import { useMemo } from "react";
 
 import { usePrimaryEnvironmentId } from "../environments/primary";
 import { useSavedEnvironmentRuntimeStore } from "../environments/runtime";
@@ -28,4 +34,21 @@ export function useEnvironmentServerSetting<K extends keyof ServerSettings>(
   );
   if (isPrimary) return primaryValue;
   return linkedValue ?? DEFAULT_SERVER_SETTINGS[key];
+}
+
+export function useEffectiveSourceControlSettings(
+  environmentId: EnvironmentId | null | undefined,
+  projectId: ProjectId | null | undefined,
+): EffectiveSourceControlSettings {
+  const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const isPrimary = environmentId == null || environmentId === primaryEnvironmentId;
+  const primarySettings = useServerSettings();
+  const linkedSettings = useSavedEnvironmentRuntimeStore((state) =>
+    isPrimary ? undefined : state.byId[environmentId]?.serverConfig?.settings,
+  );
+  const settings = isPrimary ? primarySettings : (linkedSettings ?? DEFAULT_SERVER_SETTINGS);
+  return useMemo(
+    () => resolveEffectiveSourceControlSettings(settings, projectId),
+    [projectId, settings],
+  );
 }
