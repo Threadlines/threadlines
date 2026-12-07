@@ -27,6 +27,31 @@ export interface WorktreeOriginMarker {
   readonly createdAt: string;
   /** Whether `.worktreeinclude` gitignored files were allowed for this worktree. */
   readonly copyWorktreeInclude: boolean;
+  /**
+   * Filesystem identity (`dev:ino:birthtimeMs`) of the worktree folder when
+   * Threadlines created it, used to distinguish a half-deleted checkout from
+   * an unrelated replacement folder placed at the same path later.
+   */
+  readonly folderIdentity?: string;
+}
+
+/**
+ * Computes a stable filesystem identity (`dev:ino:birthtimeMs`) for a folder
+ * so half-deleted leftovers can be distinguished from replacement folders.
+ */
+export async function readWorktreeFolderIdentity(folderPath: string): Promise<string | null> {
+  try {
+    // Use `{ bigint: true }` so birthtime matches Effect's NodeFileSystem.stat
+    // (which truncates nanoseconds via bigint division rather than float rounding).
+    const info = await NodeFs.stat(folderPath, { bigint: true });
+    const birthMs =
+      info.birthtime instanceof Date && Number.isFinite(info.birthtime.getTime())
+        ? String(info.birthtime.getTime())
+        : "";
+    return `${info.dev}:${info.ino}:${birthMs}`;
+  } catch {
+    return null;
+  }
 }
 
 export interface ManagedWorktreeAdminEntry {
@@ -125,6 +150,9 @@ function parseWorktreeOriginMarker(raw: string): WorktreeOriginMarker | null {
           ? candidate.createdAt
           : "",
       copyWorktreeInclude: candidate.copyWorktreeInclude === true,
+      ...(typeof candidate.folderIdentity === "string" && candidate.folderIdentity.length > 0
+        ? { folderIdentity: candidate.folderIdentity }
+        : {}),
     };
   } catch {
     return null;
@@ -183,11 +211,13 @@ export const writeWorktreeOriginMarker = (input: {
         return false;
       }
     }
+    const folderIdentity = await readWorktreeFolderIdentity(input.worktreePath);
     const marker: WorktreeOriginMarker = {
       managedBy: "threadlines",
       version: 1,
       createdAt: new Date().toISOString(),
       copyWorktreeInclude: input.copyWorktreeInclude,
+      ...(folderIdentity !== null ? { folderIdentity } : {}),
     };
     const markerPath = NodePath.join(realAdminDir, WORKTREE_ORIGIN_FILENAME);
     try {

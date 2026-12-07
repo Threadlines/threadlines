@@ -152,7 +152,11 @@ import {
 import { buildThreadRouteParams } from "~/threadRoutes";
 import { resolvePathLinkTarget } from "~/terminal-links";
 import { getVcsRefBadge, type WorktreeCleanupRow } from "~/worktreeCleanup";
-import { BranchMenuCleanupItem, WorktreeCleanupDialogBody } from "./WorktreeCleanupDialog";
+import {
+  BranchMenuCleanupItem,
+  WorktreeCleanupDialogBody,
+  type WorktreeCleanupTarget,
+} from "./WorktreeCleanupDialog";
 import { WorktreeHandoffDialog } from "./WorktreeHandoffDialog";
 import {
   CreatePullRequestDialog,
@@ -1532,12 +1536,29 @@ function SourceControlBranchMenu({
   const [createBranchName, setCreateBranchName] = useState("");
   const [menuOpen, setMenuOpen] = useState(false);
   // Held in the panel, not the menu: opening the dialog closes the menu, which
-  // would unmount a dialog rendered inside it.
-  const [cleanupOpen, setCleanupOpen] = useState(false);
+  // would unmount a dialog rendered inside it. Pin the target for the lifetime
+  // of an open dialog so switching threads mid-batch never remounts or swaps
+  // targets under a running deletion loop.
+  const [cleanupSession, setCleanupSession] = useState<{
+    readonly key: string;
+    readonly target: WorktreeCleanupTarget;
+    readonly projectName: string;
+    readonly defaultBranchName: string | null;
+  } | null>(null);
   const cleanupBusyRef = useRef(false);
   const handleCleanupBusyChange = useCallback((busy: boolean) => {
     cleanupBusyRef.current = busy;
   }, []);
+  useEffect(() => {
+    setCleanupSession((current) =>
+      current === null ||
+      cleanupBusyRef.current ||
+      (current.target.environmentId === resolvedTarget.environmentId &&
+        current.target.projectCwd === resolvedTarget.projectCwd)
+        ? current
+        : null,
+    );
+  }, [resolvedTarget.environmentId, resolvedTarget.projectCwd]);
   const [handoffDirection, setHandoffDirection] = useState<VcsHandoffDirection | null>(null);
   const supportsWorktreeHandoff = useConnectedComputerCapability(
     target.environmentId,
@@ -1618,6 +1639,7 @@ function SourceControlBranchMenu({
   const { isMadeElsewhere } = useWorktreesMadeElsewhere({
     environmentId: target.environmentId,
     cwd: target.projectCwd,
+    enabled: repositorySafetyReason === null,
   });
   const syncActiveThreadBranch = useCallback(
     (branch: string | null, worktreePath: string | null = target.worktreePath) => {
@@ -1687,7 +1709,7 @@ function SourceControlBranchMenu({
         );
         return;
       }
-      setCleanupOpen(false);
+      setCleanupSession(null);
       applyCheckoutSwitch(row.refName, row.path);
     },
     [applyCheckoutSwitch],
@@ -1970,7 +1992,22 @@ function SourceControlBranchMenu({
               )
             ) : null}
             {menuOpen ? (
-              <BranchMenuCleanupItem target={target} onOpen={() => setCleanupOpen(true)} />
+              <BranchMenuCleanupItem
+                target={resolvedTarget}
+                disabledReason={repositorySafetyReason}
+                onOpen={() => {
+                  if (repositorySafetyReason !== null) {
+                    notifyRepositorySafetyBlocked(repositorySafetyReason);
+                    return;
+                  }
+                  setCleanupSession({
+                    key: `${resolvedTarget.environmentId}:${resolvedTarget.projectCwd}`,
+                    target: resolvedTarget,
+                    projectName: resolvedTarget.name,
+                    defaultBranchName,
+                  });
+                }}
+              />
             ) : null}
           </MenuPopup>
         </Menu>
@@ -1995,23 +2032,32 @@ function SourceControlBranchMenu({
       ) : null}
 
       <AlertDialog
-        open={cleanupOpen}
+        open={cleanupSession !== null}
         onOpenChange={(nextOpen) => {
           if (!nextOpen && cleanupBusyRef.current) {
             return;
           }
-          setCleanupOpen(nextOpen);
+          if (!nextOpen) {
+            setCleanupSession(null);
+          }
         }}
       >
         <AlertDialogPopup className="max-w-lg">
-          {cleanupOpen ? (
+          {cleanupSession !== null ? (
             <WorktreeCleanupDialogBody
-              defaultBranchName={defaultBranchName}
+              key={cleanupSession.key}
+              defaultBranchName={cleanupSession.defaultBranchName}
               onBusyChange={handleCleanupBusyChange}
-              onDone={() => setCleanupOpen(false)}
-              onSwitchCheckout={activeThreadRef ? switchCheckoutToWorktree : undefined}
-              projectName={resolvedTarget.name}
-              target={resolvedTarget}
+              onDone={() => setCleanupSession(null)}
+              onSwitchCheckout={
+                activeThreadRef &&
+                cleanupSession.target.environmentId === resolvedTarget.environmentId &&
+                cleanupSession.target.projectCwd === resolvedTarget.projectCwd
+                  ? switchCheckoutToWorktree
+                  : undefined
+              }
+              projectName={cleanupSession.projectName}
+              target={cleanupSession.target}
             />
           ) : null}
         </AlertDialogPopup>

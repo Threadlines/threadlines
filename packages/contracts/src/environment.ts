@@ -266,6 +266,12 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    */
   worktreeRecoverySnapshots: Schema.optionalKey(Schema.Boolean),
   /**
+   * The server honors `deleteBranchName` on `vcs.removeWorktree` to also remove
+   * shipped local branches after deleting their worktrees. Older servers omit
+   * it; clients hide the branch-deletion option and omit `deleteBranchName`.
+   */
+  worktreeRemoveDeleteBranch: Schema.optionalKey(Schema.Boolean),
+  /**
    * The server supports transferring uncommitted changes between the local
    * checkout and a worktree (`vcs.handoffCheckout`). Older servers omit it;
    * clients hide checkout handoff actions for them.

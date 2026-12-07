@@ -50,6 +50,7 @@ import {
 } from "../../environments/primary/context";
 import { showOnScreenKeyboard } from "../../hooks/useOnScreenKeyboardInset.browser-harness";
 import { CHAT_HEADER_BOTTOM_CSS_VAR } from "../../rightPanelLayout";
+import { useComposerDraftStore } from "../../composerDraftStore";
 import { useStore } from "../../store";
 import { resetGitActionProgressStateForTests } from "../gitActionProgressState";
 import { resetParentRepositoryApprovalForTests } from "./parentRepositoryApproval";
@@ -410,6 +411,8 @@ function makeWorktreeStatus(
     managed: false,
     changedFileCount: 0,
     lastCommitAt: null,
+    baseBranchName: null,
+    prunable: false,
     ...overrides,
   };
 }
@@ -2773,6 +2776,354 @@ describe("SourceControlPanel changes", () => {
       await expect.element(page.getByRole("checkbox", { name: /smoke-handoff/ })).not.toBeChecked();
       await expect.element(page.getByRole("checkbox", { name: /feat-clean/ })).not.toBeChecked();
       await expect.element(page.getByRole("button", { name: "Delete 0 worktrees" })).toBeDisabled();
+    } finally {
+      await mounted.cleanup();
+      resetPrimaryEnvironmentDescriptorForTests();
+    }
+  });
+
+  it("blocks cleanup in unapproved parent repos and marks draft-held worktrees as in use", async () => {
+    const draftPath = "/Users/will/.threadlines/worktrees/repo/feat-draft";
+    const safePath = "/Users/will/.threadlines/worktrees/repo/feat-safe";
+    const listWorktrees = vi.fn(async () => ({
+      worktrees: [
+        makeWorktreeStatus({ path: CWD, refName: "main", isRoot: true }),
+        makeWorktreeStatus({ path: draftPath, refName: "feat/draft", managed: true }),
+        makeWorktreeStatus({ path: safePath, refName: "feat/safe", managed: true }),
+      ],
+    }));
+
+    // 1. Parent-repository confirmation required: cleanup menu item stays disabled
+    // and neither cleanup nor worktreePickup queries listWorktrees.
+    writePrimaryEnvironmentDescriptor({
+      environmentId: ENVIRONMENT_ID,
+      label: "Primary",
+      platform: { os: "darwin", arch: "arm64" },
+      serverVersion: "0.0.0",
+      capabilities: {
+        repositoryIdentity: true,
+        worktreePickup: true,
+        worktreeRecoverySnapshots: true,
+      },
+    });
+    const unapprovedMounted = await renderPanel({
+      status: makeStatus({
+        isRepo: true,
+        refName: "main",
+        repositoryRoot: "/repo",
+        repositoryRootRelation: "ancestor",
+      }),
+      environmentApi: makeEnvironmentApi({
+        vcs: { listWorktrees } as unknown as Partial<EnvironmentApi["vcs"]>,
+      }),
+    });
+    try {
+      await page.getByRole("button", { name: "Branch: main" }).click();
+      const cleanupItem = page.getByRole("menuitem", { name: /Clean up worktrees/ });
+      await expect.element(cleanupItem).toBeVisible();
+      await expect.element(cleanupItem).toBeDisabled();
+      expect(listWorktrees).not.toHaveBeenCalled();
+    } finally {
+      await unapprovedMounted.cleanup();
+      resetPrimaryEnvironmentDescriptorForTests();
+    }
+
+    // 2. Draft thread holding an existing worktree marks that row in use, and
+    // initial dialog focus lands on Cancel rather than Delete.
+    useComposerDraftStore.setState({
+      draftThreadsByThreadKey: {
+        "draft-test-1": {
+          threadId: ThreadId.make("draft-thread-1"),
+          environmentId: ENVIRONMENT_ID,
+          projectId: ProjectId.make("project-1"),
+          logicalProjectKey: "project-1",
+          createdAt: "2026-12-06T12:00:00.000Z",
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: "feat/draft",
+          worktreePath: draftPath,
+          existingWorktree: true,
+          envMode: "worktree",
+        },
+      },
+    });
+    const mounted = await renderPanel({
+      environmentApi: makeEnvironmentApi({
+        vcs: { listWorktrees } as unknown as Partial<EnvironmentApi["vcs"]>,
+      }),
+    });
+    try {
+      await page.getByRole("button", { name: "Branch: main" }).click();
+      const cleanupItem = page.getByRole("menuitem", { name: /Clean up worktrees/ });
+      await expect.element(cleanupItem).toMatchTextContent("1 unused");
+      await cleanupItem.click();
+
+      await expect.element(page.getByText("used by Draft (feat/draft)")).toBeVisible();
+      await expect.element(page.getByRole("button", { name: "Delete 1 worktree" })).toBeVisible();
+      await expect.element(page.getByRole("button", { name: "Cancel" })).toHaveFocus();
+    } finally {
+      useComposerDraftStore.setState({ draftThreadsByThreadKey: {} });
+      await mounted.cleanup();
+    }
+  });
+
+  it("shows Close for snapshot-only state, Discarding while discarding, and keeps restored clean snapshots unchecked", async () => {
+    writePrimaryEnvironmentDescriptor({
+      environmentId: ENVIRONMENT_ID,
+      label: "Primary",
+      platform: { os: "darwin", arch: "arm64" },
+      serverVersion: "0.0.0",
+      capabilities: {
+        repositoryIdentity: true,
+        worktreePickup: true,
+        worktreeRecoverySnapshots: true,
+      },
+    });
+    const snapKeepRef = "refs/threadlines/worktree-snapshots/detached/20261206120000-keep1";
+    const snapDiscardRef = "refs/threadlines/worktree-snapshots/feat-drop/20261206110000-drop1";
+    const restoredPath = "/Users/will/.threadlines/worktrees/repo/restored-abc1234";
+    let worktrees: VcsWorktreeStatus[] = [
+      makeWorktreeStatus({ path: CWD, refName: "main", isRoot: true }),
+    ];
+    let snapshots = [
+      {
+        id: "keep1",
+        refName: snapKeepRef,
+        commitSha: "1111111111111111111111111111111111111111",
+        worktreePath: restoredPath,
+        branch: null,
+        headSha: "2222222222222222222222222222222222222222",
+        hasWorkingTreeChanges: false,
+        hasStagedChanges: false,
+        changedFileCount: 0,
+        capturedAt: "2026-12-06T12:00:00.000Z",
+        copyWorktreeInclude: false,
+      },
+      {
+        id: "drop1",
+        refName: snapDiscardRef,
+        commitSha: "3333333333333333333333333333333333333333",
+        worktreePath: "/Users/will/.threadlines/worktrees/repo/feat-drop",
+        branch: "feat/drop",
+        headSha: "4444444444444444444444444444444444444444",
+        hasWorkingTreeChanges: true,
+        hasStagedChanges: false,
+        changedFileCount: 1,
+        capturedAt: "2026-12-06T11:00:00.000Z",
+        copyWorktreeInclude: false,
+      },
+    ];
+    let resolveDiscard: (() => void) | null = null;
+    const deleteWorktreeSnapshot = vi.fn(
+      (input: { cwd: string; refName: string }) =>
+        new Promise<void>((resolve) => {
+          resolveDiscard = () => {
+            snapshots = snapshots.filter((entry) => entry.refName !== input.refName);
+            resolve();
+          };
+        }),
+    );
+    const restoreWorktreeSnapshot = vi.fn(async (input: { cwd: string; refName: string }) => {
+      snapshots = snapshots.filter((entry) => entry.refName !== input.refName);
+      worktrees = [
+        ...worktrees,
+        makeWorktreeStatus({
+          path: restoredPath,
+          refName: "threadlines/restored-abc1234",
+          dirty: false,
+          unmergedCommitCount: 0,
+          managed: true,
+          baseBranchName: "main",
+        }),
+      ];
+      return {
+        worktree: { path: restoredPath, refName: "threadlines/restored-abc1234" },
+        restoredChanges: false,
+        snapshotDeleted: true,
+      };
+    });
+
+    const mounted = await renderPanel({
+      environmentApi: makeEnvironmentApi({
+        vcs: {
+          listWorktrees: vi.fn(async () => ({ worktrees: [...worktrees] })),
+          listWorktreeSnapshots: vi.fn(async () => ({ snapshots: [...snapshots] })),
+          deleteWorktreeSnapshot,
+          restoreWorktreeSnapshot,
+        } as unknown as Partial<EnvironmentApi["vcs"]>,
+      }),
+    });
+
+    try {
+      await page.getByRole("button", { name: "Branch: main" }).click();
+      await page.getByRole("menuitem", { name: /Clean up worktrees/ }).click();
+
+      await expect
+        .element(
+          page.getByText(
+            "Threadlines has no other worktrees. 2 recovery snapshots can still be restored.",
+          ),
+        )
+        .toBeVisible();
+      await expect.element(page.getByRole("button", { name: "Close" })).toBeVisible();
+      await expect
+        .element(page.getByRole("button", { name: /Delete 0 worktrees/ }))
+        .not.toBeInTheDocument();
+
+      // Confirming Discard shows "Discarding..." instead of flipping back to Restore.
+      await page.getByRole("button", { name: "Discard snapshot for feat-drop" }).click();
+      await page.getByRole("button", { name: "Confirm discard snapshot for feat-drop" }).click();
+      await vi.waitFor(() => {
+        expect(resolveDiscard).not.toBeNull();
+      });
+      await expect.element(page.getByText("Discarding...")).toBeVisible();
+      await expect.element(page.getByText("Restoring...")).not.toBeInTheDocument();
+      resolveDiscard!();
+      await expect.element(page.getByText("feat/drop")).not.toBeInTheDocument();
+
+      // Restoring a clean detached snapshot when no checkboxes were touched
+      // must NOT pre-check the restored worktree.
+      await page.getByRole("button", { name: "Restore", exact: true }).click();
+      const restoredCheckbox = page.getByRole("checkbox", { name: /restored-abc1234/ });
+      await expect.element(restoredCheckbox).toBeVisible();
+      await expect.element(restoredCheckbox).not.toBeChecked();
+      await expect.element(page.getByRole("button", { name: "Delete 0 worktrees" })).toBeDisabled();
+    } finally {
+      await mounted.cleanup();
+      resetPrimaryEnvironmentDescriptorForTests();
+    }
+  });
+
+  it("supports opt-in shipped branch deletion, stopping a batch, continuing, and deleting without snapshot", async () => {
+    writePrimaryEnvironmentDescriptor({
+      environmentId: ENVIRONMENT_ID,
+      label: "Primary",
+      platform: { os: "darwin", arch: "arm64" },
+      serverVersion: "0.0.0",
+      capabilities: {
+        repositoryIdentity: true,
+        worktreePickup: true,
+        worktreeRecoverySnapshots: true,
+        worktreeRemoveDeleteBranch: true,
+      },
+    });
+    const shippedOne = "/Users/will/.threadlines/worktrees/repo/feat-one";
+    const shippedTwo = "/Users/will/.threadlines/worktrees/repo/feat-two";
+    const conflictPath = "/Users/will/.threadlines/worktrees/repo/feat-conflict";
+    let worktrees: VcsWorktreeStatus[] = [
+      makeWorktreeStatus({ path: CWD, refName: "main", isRoot: true }),
+      makeWorktreeStatus({
+        path: shippedOne,
+        refName: "feat/one",
+        managed: true,
+        baseBranchName: "main",
+      }),
+      makeWorktreeStatus({
+        path: shippedTwo,
+        refName: "feat/two",
+        managed: true,
+        baseBranchName: "main",
+      }),
+      makeWorktreeStatus({
+        path: conflictPath,
+        refName: "feat/conflict",
+        dirty: true,
+        changedFileCount: 2,
+        unmergedCommitCount: 1,
+        managed: true,
+        baseBranchName: "main",
+      }),
+    ];
+    let resolveFirstDelete: (() => void) | null = null;
+    const removeWorktree = vi.fn(
+      async (input: {
+        cwd: string;
+        path: string;
+        force?: boolean;
+        saveSnapshot?: boolean;
+        deleteBranchName?: string;
+      }) => {
+        if (input.path === shippedOne) {
+          await new Promise<void>((resolve) => {
+            resolveFirstDelete = () => {
+              worktrees = worktrees.filter((entry) => entry.path !== shippedOne);
+              resolve();
+            };
+          });
+          return;
+        }
+        if (input.path === conflictPath && input.saveSnapshot !== false) {
+          throw new GitCommandError({
+            operation: "GitVcsDriver.removeWorktree.snapshot.indexTree",
+            command: "git write-tree",
+            cwd: conflictPath,
+            detail: "error: Your index file is unmerged.",
+          });
+        }
+        worktrees = worktrees.filter((entry) => entry.path !== input.path);
+      },
+    );
+
+    const mounted = await renderPanel({
+      environmentApi: makeEnvironmentApi({
+        vcs: {
+          listWorktrees: vi.fn(async () => ({ worktrees: [...worktrees] })),
+          listWorktreeSnapshots: vi.fn(async () => ({ snapshots: [] })),
+          removeWorktree,
+        } as unknown as Partial<EnvironmentApi["vcs"]>,
+      }),
+    });
+
+    try {
+      await page.getByRole("button", { name: "Branch: main" }).click();
+      await page.getByRole("menuitem", { name: /Clean up worktrees/ }).click();
+
+      // Opt into deleting shipped local branches, then start deleting the 2 pre-checked rows.
+      await page.getByText("Also delete shipped local branches (2)").click();
+      await page.getByRole("button", { name: "Delete 2 worktrees" }).click();
+
+      await vi.waitFor(() => {
+        expect(resolveFirstDelete).not.toBeNull();
+      });
+      await expect.element(page.getByText("Deleting 1 of 2 worktrees...")).toBeVisible();
+
+      // Stop before the second worktree starts.
+      await page.getByRole("button", { name: "Stop" }).click();
+      resolveFirstDelete!();
+
+      await expect.element(page.getByText("Deleted 1 worktree.")).toBeVisible();
+      expect(removeWorktree).toHaveBeenCalledTimes(1);
+      expect(removeWorktree).toHaveBeenCalledWith({
+        cwd: CWD,
+        path: shippedOne,
+        force: true,
+        deleteBranchName: "feat/one",
+      });
+
+      // Continue cleaning remaining rows without reopening the dialog.
+      await page.getByRole("button", { name: "Clean remaining" }).click();
+      await expect.element(page.getByRole("checkbox", { name: /feat-two/ })).toBeVisible();
+      await page.getByRole("checkbox", { name: /feat-two/ }).click();
+      await page.getByRole("checkbox", { name: /feat-conflict/ }).click();
+      await page.getByRole("button", { name: "Delete 1 worktree" }).click();
+
+      // Snapshot-blocked failure offers explicit "Delete without snapshot" inline confirm.
+      await expect
+        .element(page.getByRole("button", { name: "Delete without snapshot" }))
+        .toBeVisible();
+      await page.getByRole("button", { name: "Delete without snapshot" }).click();
+      await page
+        .getByRole("button", { name: "Confirm delete feat-conflict without snapshot" })
+        .click();
+
+      await vi.waitFor(() => {
+        expect(removeWorktree).toHaveBeenLastCalledWith({
+          cwd: CWD,
+          path: conflictPath,
+          force: true,
+          saveSnapshot: false,
+        });
+      });
     } finally {
       await mounted.cleanup();
       resetPrimaryEnvironmentDescriptorForTests();

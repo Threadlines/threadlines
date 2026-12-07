@@ -3977,3 +3977,378 @@ it.effect(
     }).pipe(Effect.scoped, Effect.provide(layer));
   },
 );
+
+it.effect(
+  "classifies linked worktrees on the default branch accurately, marks bare roots as isRoot, and respects dirty submodules even when diff.ignoreSubmodules=all",
+  () =>
+    Effect.gen(function* () {
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const pathService = yield* Path.Path;
+
+      // 1. Repo with `main` (default) and a stale `master` branch; linked worktree on `main`.
+      const repoDir = yield* makeTmpDir("git-vcs-default-wt-");
+      yield* git(repoDir, ["init", "-b", "main"]);
+      yield* git(repoDir, ["config", "user.email", "test@example.com"]);
+      yield* git(repoDir, ["config", "user.name", "Test"]);
+      yield* writeTextFile(repoDir, "a.txt", "v1\n");
+      yield* git(repoDir, ["add", "."]);
+      yield* git(repoDir, ["commit", "-m", "initial"]);
+      yield* git(repoDir, ["branch", "master"]);
+      yield* writeTextFile(repoDir, "a.txt", "v2\n");
+      yield* git(repoDir, ["add", "."]);
+      yield* git(repoDir, ["commit", "-m", "advance main"]);
+      // Move root checkout onto a feature branch so a linked worktree can hold `main`.
+      yield* git(repoDir, ["checkout", "-b", "root-feature"]);
+      const mainWtPath = pathService.join(yield* makeTmpDir("git-vcs-default-wt-out-"), "wt-main");
+      yield* git(repoDir, ["worktree", "add", mainWtPath, "main"]);
+
+      // Also verify `gh-merge-base` is reported as baseBranchName.
+      yield* git(repoDir, ["branch", "develop", "main"]);
+      const devFeatPath = pathService.join(
+        yield* makeTmpDir("git-vcs-default-wt-out-"),
+        "wt-dev-feat",
+      );
+      yield* git(repoDir, ["worktree", "add", "-b", "feat/on-dev", devFeatPath, "develop"]);
+      yield* writeTextFile(devFeatPath, "dev.txt", "work\n");
+      yield* git(devFeatPath, ["add", "."]);
+      yield* git(devFeatPath, ["commit", "-m", "dev feature commit"]);
+      yield* git(repoDir, ["config", "branch.feat/on-dev.gh-merge-base", "develop"]);
+
+      const listed = yield* driver.listWorktreeStatuses({ cwd: repoDir });
+      const mainWt = listed.worktrees.find((wt) => wt.refName === "main");
+      assert.isDefined(mainWt);
+      assert.strictEqual(mainWt.isRoot, false);
+      assert.strictEqual(mainWt.unmergedCommitCount, 0);
+      assert.strictEqual(mainWt.baseBranchName, "main");
+      assert.strictEqual(mainWt.prunable, false);
+
+      const devFeatWt = listed.worktrees.find((wt) => wt.refName === "feat/on-dev");
+      assert.isDefined(devFeatWt);
+      assert.strictEqual(devFeatWt.unmergedCommitCount, 1);
+      assert.strictEqual(devFeatWt.baseBranchName, "develop");
+
+      // 2. Bare repo with linked worktree marks the bare entry as isRoot.
+      const bareDir = yield* makeTmpDir("git-vcs-bare-");
+      yield* git(bareDir, ["clone", "--bare", repoDir, bareDir]);
+      const bareWtPath = pathService.join(yield* makeTmpDir("git-vcs-bare-wt-"), "wt-from-bare");
+      yield* git(bareDir, ["worktree", "add", bareWtPath, "main"]);
+      const bareListed = yield* driver.listWorktreeStatuses({ cwd: bareWtPath });
+      const bareRootEntry = bareListed.worktrees.find((wt) => wt.isRoot);
+      const bareChildEntry = bareListed.worktrees.find((wt) => !wt.isRoot);
+      assert.isDefined(bareRootEntry);
+      assert.isDefined(bareChildEntry);
+      assert.strictEqual(bareChildEntry.refName, "main");
+
+      // 3. Dirty submodule is still reported dirty when diff.ignoreSubmodules = all.
+      const subSource = yield* makeTmpDir("git-vcs-sub-src-");
+      yield* initRepoWithCommit(subSource);
+      const subRepo = yield* makeTmpDir("git-vcs-sub-repo-");
+      yield* initRepoWithCommit(subRepo);
+      yield* git(subRepo, [
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        subSource,
+        "libs/sub",
+      ]);
+      yield* git(subRepo, ["commit", "-m", "Add submodule"]);
+      yield* git(subRepo, ["config", "diff.ignoreSubmodules", "all"]);
+      const subWtPath = pathService.join(yield* makeTmpDir("git-vcs-sub-wt-"), "wt-sub");
+      yield* git(subRepo, ["worktree", "add", "-b", "feat/sub", subWtPath]);
+      yield* git(subWtPath, ["-c", "protocol.file.allow=always", "submodule", "update", "--init"]);
+      yield* writeTextFile(pathService.join(subWtPath, "libs/sub"), "dirty.txt", "local\n");
+      const subListed = yield* driver.listWorktreeStatuses({ cwd: subRepo });
+      const subWt = subListed.worktrees.find((wt) => wt.refName === "feat/sub");
+      assert.isDefined(subWt);
+      assert.strictEqual(subWt.dirty, true);
+    }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+);
+
+it.effect(
+  "prunes only the targeted broken worktree without touching unrelated prunable registrations or unmanaged replacement folders",
+  () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir("git-vcs-targeted-prune-");
+      const { initialBranch } = yield* initRepoWithCommit(cwd);
+      const pathService = yield* Path.Path;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+
+      const brokenManagedPath = pathService.join(
+        yield* makeTmpDir("git-vcs-targeted-wt-"),
+        "broken-managed",
+      );
+      const unrelatedMissingPath = pathService.join(
+        yield* makeTmpDir("git-vcs-targeted-wt-"),
+        "unrelated-missing",
+      );
+      const replacedExternalPath = pathService.join(
+        yield* makeTmpDir("git-vcs-targeted-wt-"),
+        "replaced-external",
+      );
+
+      yield* driver.createWorktree({
+        cwd,
+        path: brokenManagedPath,
+        refName: initialBranch,
+        newRefName: "feat/broken-managed",
+      });
+      yield* git(cwd, ["worktree", "add", "-b", "feat/unrelated-missing", unrelatedMissingPath]);
+      yield* git(cwd, ["worktree", "add", "-b", "feat/replaced-external", replacedExternalPath]);
+
+      // Break the managed worktree (.git deleted), delete unrelatedMissingPath,
+      // and replace replacedExternalPath with an unrelated plain directory.
+      yield* fileSystem.remove(pathService.join(brokenManagedPath, ".git"));
+      yield* fileSystem.remove(unrelatedMissingPath, { recursive: true, force: true });
+      yield* fileSystem.remove(replacedExternalPath, { recursive: true, force: true });
+      yield* writeTextFile(replacedExternalPath, "keep-me.txt", "important user data\n");
+
+      // Removing brokenManagedPath deletes its leftovers and registration,
+      // while leaving unrelatedMissingPath's registration untouched.
+      yield* driver.removeWorktree({ cwd, path: brokenManagedPath, force: true });
+      assert.strictEqual(yield* fileSystem.exists(brokenManagedPath), false);
+      const afterFirst = yield* git(cwd, ["worktree", "list", "--porcelain"]);
+      assert.notMatch(afterFirst, /broken-managed/u);
+      assert.match(afterFirst, /unrelated-missing/u);
+
+      // Removing replacedExternalPath drops only the dead registration and does
+      // not erase the unrelated replacement folder on disk.
+      yield* driver.removeWorktree({ cwd, path: replacedExternalPath, force: true });
+      assert.strictEqual(
+        yield* fileSystem.exists(pathService.join(replacedExternalPath, "keep-me.txt")),
+        true,
+      );
+      const afterSecond = yield* git(cwd, ["worktree", "list", "--porcelain"]);
+      assert.notMatch(afterSecond, /replaced-external/u);
+      assert.match(afterSecond, /unrelated-missing/u);
+    }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+);
+
+it.effect(
+  "captures assume-unchanged edits in recovery snapshots, avoids phantom snapshots on locked worktrees, and safely deletes verified shipped branches",
+  () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir("git-vcs-cleanup-safety-");
+      const { initialBranch } = yield* initRepoWithCommit(cwd);
+      const pathService = yield* Path.Path;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+
+      // 1. Locally edited file marked --assume-unchanged must NOT hit clean fast path.
+      const assumePath = pathService.join(yield* makeTmpDir("git-vcs-wt-"), "assume-unchanged");
+      yield* driver.createWorktree({
+        cwd,
+        path: assumePath,
+        refName: initialBranch,
+        newRefName: "feat/assume",
+      });
+      yield* git(assumePath, ["update-index", "--assume-unchanged", "README.md"]);
+      yield* writeTextFile(assumePath, "README.md", "hidden local edit\n");
+      yield* driver.removeWorktree({ cwd, path: assumePath, force: true });
+      const assumeSnaps = yield* driver.listWorktreeSnapshots({ cwd });
+      const assumeSnap = assumeSnaps.snapshots.find((entry) => entry.branch === "feat/assume");
+      assert.isDefined(assumeSnap);
+      const restoredAssume = yield* driver.restoreWorktreeSnapshot({
+        cwd,
+        refName: assumeSnap.refName,
+      });
+      assert.strictEqual(
+        yield* fileSystem.readFileString(
+          pathService.join(restoredAssume.worktree.path, "README.md"),
+        ),
+        "hidden local edit\n",
+      );
+
+      // 2. Locked dirty worktree fails fast without creating a phantom recovery snapshot.
+      const lockedDirtyPath = pathService.join(yield* makeTmpDir("git-vcs-wt-"), "locked-dirty");
+      yield* driver.createWorktree({
+        cwd,
+        path: lockedDirtyPath,
+        refName: initialBranch,
+        newRefName: "feat/locked-dirty",
+      });
+      yield* writeTextFile(lockedDirtyPath, "unsaved.txt", "draft\n");
+      yield* git(cwd, ["worktree", "lock", "--reason", "agent", lockedDirtyPath]);
+      const lockedErr = yield* driver
+        .removeWorktree({ cwd, path: lockedDirtyPath, force: true })
+        .pipe(Effect.flip);
+      assert.match(lockedErr.detail, /locked working tree/iu);
+      const snapsAfterLocked = yield* driver.listWorktreeSnapshots({ cwd });
+      assert.isUndefined(
+        snapsAfterLocked.snapshots.find((entry) => entry.branch === "feat/locked-dirty"),
+      );
+      yield* driver.removeWorktree({
+        cwd,
+        path: lockedDirtyPath,
+        force: true,
+        unlock: true,
+        saveSnapshot: false,
+      });
+
+      // 3. deleteBranchName deletes a squash-merged branch, but refuses unshipped,
+      // mismatched, or default branches (even with gh-merge-base set).
+      const squashPath = pathService.join(yield* makeTmpDir("git-vcs-wt-"), "squash-shipped");
+      yield* driver.createWorktree({
+        cwd,
+        path: squashPath,
+        refName: initialBranch,
+        newRefName: "feat/squash-shipped",
+      });
+      yield* writeTextFile(squashPath, "shipped.txt", "done\n");
+      yield* git(squashPath, ["add", "."]);
+      yield* git(squashPath, ["commit", "-m", "squash commit"]);
+      yield* writeTextFile(cwd, "shipped.txt", "done\n");
+      yield* git(cwd, ["add", "."]);
+      yield* git(cwd, ["commit", "-m", "squash merged onto default"]);
+
+      yield* driver.removeWorktree({
+        cwd,
+        path: squashPath,
+        force: true,
+        deleteBranchName: "feat/squash-shipped",
+      });
+      assert.strictEqual(
+        yield* driver.branchExists({ cwd, branchName: "feat/squash-shipped" }),
+        false,
+      );
+
+      // Unshipped branch is kept even when deleteBranchName matches.
+      const unshippedPath = pathService.join(yield* makeTmpDir("git-vcs-wt-"), "unshipped");
+      yield* driver.createWorktree({
+        cwd,
+        path: unshippedPath,
+        refName: initialBranch,
+        newRefName: "feat/unshipped",
+      });
+      yield* writeTextFile(unshippedPath, "wip.txt", "not shipped\n");
+      yield* git(unshippedPath, ["add", "."]);
+      yield* git(unshippedPath, ["commit", "-m", "unshipped work"]);
+      yield* driver.removeWorktree({
+        cwd,
+        path: unshippedPath,
+        force: true,
+        deleteBranchName: "feat/unshipped",
+      });
+      assert.strictEqual(yield* driver.branchExists({ cwd, branchName: "feat/unshipped" }), true);
+
+      // Default branch is never deleted even if gh-merge-base points at a branch containing it.
+      yield* git(cwd, ["checkout", "-b", "release"]);
+      yield* git(cwd, ["config", `branch.${initialBranch}.gh-merge-base`, "release"]);
+      const defaultWtPath = pathService.join(yield* makeTmpDir("git-vcs-wt-"), "default-wt");
+      yield* git(cwd, ["worktree", "add", defaultWtPath, initialBranch]);
+      // Even with a stale gh-merge-base on the default branch, classification reports 0 on itself.
+      const defaultStatus = (yield* driver.listWorktreeStatuses({ cwd })).worktrees.find(
+        (wt) => wt.refName === initialBranch,
+      );
+      assert.isDefined(defaultStatus);
+      assert.strictEqual(defaultStatus.unmergedCommitCount, 0);
+      assert.strictEqual(defaultStatus.baseBranchName, initialBranch);
+
+      yield* driver.removeWorktree({
+        cwd,
+        path: defaultWtPath,
+        force: true,
+        deleteBranchName: initialBranch,
+      });
+      assert.strictEqual(yield* driver.branchExists({ cwd, branchName: initialBranch }), true);
+
+      // 4. Moving a Threadlines-created worktree away and placing a new folder at its old path
+      // drops only the dead registration and never deletes the replacement folder.
+      const managedReplacedPath = pathService.join(
+        yield* makeTmpDir("git-vcs-wt-"),
+        "managed-replaced",
+      );
+      yield* driver.createWorktree({
+        cwd,
+        path: managedReplacedPath,
+        refName: initialBranch,
+        newRefName: "feat/managed-replaced",
+      });
+      yield* fileSystem.rename(managedReplacedPath, `${managedReplacedPath}-moved`);
+      yield* writeTextFile(managedReplacedPath, "user-replacement.txt", "do not delete\n");
+      yield* driver.removeWorktree({ cwd, path: managedReplacedPath, force: true });
+      assert.strictEqual(
+        yield* fileSystem.exists(pathService.join(managedReplacedPath, "user-replacement.txt")),
+        true,
+      );
+
+      // 5. A tag with the same name as the default branch pointing at an unshipped commit
+      // must NOT make that unshipped branch look shipped or deletable.
+      const tagSpoofPath = pathService.join(yield* makeTmpDir("git-vcs-wt-"), "tag-spoof");
+      yield* driver.createWorktree({
+        cwd,
+        path: tagSpoofPath,
+        refName: initialBranch,
+        newRefName: "feat/tag-spoof",
+      });
+      yield* writeTextFile(tagSpoofPath, "tag-spoof.txt", "unshipped\n");
+      yield* git(tagSpoofPath, ["add", "."]);
+      yield* git(tagSpoofPath, ["commit", "-m", "unshipped commit"]);
+      yield* git(cwd, ["tag", initialBranch, "refs/heads/feat/tag-spoof"]);
+      const tagSpoofStatus = (yield* driver.listWorktreeStatuses({ cwd })).worktrees.find(
+        (wt) => wt.refName === "feat/tag-spoof",
+      );
+      assert.isDefined(tagSpoofStatus);
+      assert.strictEqual(tagSpoofStatus.unmergedCommitCount, 1);
+      yield* driver.removeWorktree({
+        cwd,
+        path: tagSpoofPath,
+        force: true,
+        deleteBranchName: "feat/tag-spoof",
+      });
+      assert.strictEqual(yield* driver.branchExists({ cwd, branchName: "feat/tag-spoof" }), true);
+
+      // 6. Bare repo with custom default branch `trunk` (no main/master/remote) protects `trunk`.
+      const customSeed = yield* makeTmpDir("git-vcs-trunk-seed-");
+      yield* git(customSeed, ["init", "-b", "trunk"]);
+      yield* git(customSeed, ["config", "user.email", "test@example.com"]);
+      yield* git(customSeed, ["config", "user.name", "Test"]);
+      yield* writeTextFile(customSeed, "t.txt", "v1\n");
+      yield* git(customSeed, ["add", "."]);
+      yield* git(customSeed, ["commit", "-m", "init trunk"]);
+      yield* git(customSeed, ["branch", "release"]);
+      const customBare = yield* makeTmpDir("git-vcs-trunk-bare-");
+      yield* git(customBare, ["clone", "--bare", customSeed, customBare]);
+      yield* git(customBare, ["remote", "remove", "origin"]);
+      yield* git(customBare, ["config", "branch.trunk.gh-merge-base", "release"]);
+      const trunkWt = pathService.join(yield* makeTmpDir("git-vcs-trunk-wt-"), "wt-trunk");
+      yield* git(customBare, ["worktree", "add", trunkWt, "trunk"]);
+      yield* driver.removeWorktree({
+        cwd: customBare,
+        path: trunkWt,
+        force: true,
+        deleteBranchName: "trunk",
+      });
+      assert.strictEqual(
+        yield* driver.branchExists({ cwd: customBare, branchName: "trunk" }),
+        true,
+      );
+
+      // 7. Submodule file marked --assume-unchanged refuses removal instead of discarding edits.
+      const subSrc = yield* makeTmpDir("git-vcs-sub-assume-src-");
+      yield* initRepoWithCommit(subSrc);
+      const subHost = yield* makeTmpDir("git-vcs-sub-assume-host-");
+      yield* initRepoWithCommit(subHost);
+      yield* git(subHost, [
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        subSrc,
+        "vendor/sub",
+      ]);
+      yield* git(subHost, ["commit", "-m", "Add submodule"]);
+      const subWt = pathService.join(yield* makeTmpDir("git-vcs-sub-assume-wt-"), "wt-sub");
+      yield* git(subHost, ["worktree", "add", "-b", "feat/sub-assume", subWt]);
+      yield* git(subWt, ["-c", "protocol.file.allow=always", "submodule", "update", "--init"]);
+      const subDir = pathService.join(subWt, "vendor/sub");
+      yield* git(subDir, ["update-index", "--assume-unchanged", "README.md"]);
+      yield* writeTextFile(subDir, "README.md", "hidden submodule edit\n");
+      const subRefused = yield* driver
+        .removeWorktree({ cwd: subHost, path: subWt, force: true })
+        .pipe(Effect.flip);
+      assert.match(subRefused.detail, /submodule/iu);
+      assert.strictEqual(yield* fileSystem.exists(subWt), true);
+    }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+);
