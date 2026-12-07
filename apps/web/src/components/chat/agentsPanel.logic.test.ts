@@ -13,6 +13,7 @@ import {
   findAgentsPanelSubagent,
   formatLiveAgentStatusRows,
   formatSubagentReceiptOutcome,
+  formatSubagentReceiptSummary,
   resolveSubagentProvider,
   selectSubagentsForTurns,
   selectTurnAgents,
@@ -869,6 +870,30 @@ describe("formatSubagentReceiptOutcome", () => {
       status: null,
       label: "Reported back",
     });
+  });
+});
+
+describe("formatSubagentReceiptSummary", () => {
+  it("strips leading markdown syntax from the opening line", () => {
+    expect(formatSubagentReceiptSummary("## **Findings**\n\nMore detail")).toBe("Findings");
+    expect(formatSubagentReceiptSummary("- Checked `router.ts`")).toBe("Checked router.ts");
+  });
+
+  it("skips leading truncation markers from tail-trimmed history rows", () => {
+    expect(
+      formatSubagentReceiptSummary("[Earlier output truncated]\n\n## Azure PR research\nMore"),
+    ).toBe("Azure PR research");
+    expect(
+      formatSubagentReceiptSummary("[earlier subagent output truncated]\n\nAll checks passed."),
+    ).toBe("All checks passed.");
+    expect(formatSubagentReceiptSummary("[Earlier output truncated]")).toBeNull();
+    expect(formatSubagentReceiptSummary("[Output truncated]")).toBeNull();
+  });
+
+  it("keeps the opening summary when a report ends with a truncation marker", () => {
+    expect(
+      formatSubagentReceiptSummary("## GitLab PR Automation\n\nDetails\n\n[Output truncated]"),
+    ).toBe("GitLab PR Automation");
   });
 });
 

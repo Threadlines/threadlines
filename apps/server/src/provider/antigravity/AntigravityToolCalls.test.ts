@@ -13,6 +13,7 @@ import {
   antigravityProxiedMcpTool,
   boundAntigravityCommandLine,
   boundAntigravityText,
+  boundAntigravityTextHead,
   identifyAntigravitySwarmToolCall,
   normalizeAntigravitySessionUpdate,
   normalizeAntigravityToolCall,
@@ -49,6 +50,11 @@ describe("Antigravity tool text", () => {
     const head = boundAntigravityCommandLine(`${"c".repeat(20)}😀${"d".repeat(40)}`, 41);
     expect(head.length).toBeLessThanOrEqual(41);
     expect(head).toBe(`${"c".repeat(20)}\n\n[Command truncated]`);
+    const reportHead = boundAntigravityTextHead(`${"e".repeat(20)}😀${"f".repeat(40)}`, 41);
+    expect(reportHead.length).toBeLessThanOrEqual(41);
+    expect(reportHead).toBe(`${"e".repeat(20)}\n\n[Output truncated]`);
+    expect(boundAntigravityTextHead("short")).toBe("short");
+    expect(boundAntigravityTextHead(" ".repeat(50), 30)).toBe("[Output truncated]");
     expect(boundAntigravityText("short")).toBe("short");
   });
 

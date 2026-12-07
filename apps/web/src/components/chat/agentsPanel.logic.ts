@@ -531,16 +531,23 @@ export function summarizeLiveAgents(input: {
   };
 }
 
+const SUBAGENT_RECEIPT_TRUNCATION_MARKER_RE =
+  /^\[(?:earlier(?:\s+subagent)?\s+)?output\s+truncated\]$/iu;
+
 /**
  * The one line a finished agent's receipt shows in the conversation: the first
  * line of its result with the markdown that opens it stripped, so a report
  * that starts with `## Findings` or `- Fixed the thing` reads as prose in a
- * row that has no room for formatting.
+ * row that has no room for formatting. Skips leading truncation markers from
+ * tail-trimmed reports so existing history rows still show real text.
  */
 export function formatSubagentReceiptSummary(body: string): string | null {
   for (const rawLine of body.split("\n")) {
-    const plain = rawLine
-      .trim()
+    const trimmed = rawLine.trim();
+    if (SUBAGENT_RECEIPT_TRUNCATION_MARKER_RE.test(trimmed)) {
+      continue;
+    }
+    const plain = trimmed
       .replace(/^\s*(?:#{1,6}\s+|[-*+]\s+|>\s+|\d+[.)]\s+)/u, "")
       .replace(/[*_`]/gu, "")
       .trim();
