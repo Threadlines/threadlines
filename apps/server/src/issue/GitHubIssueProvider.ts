@@ -56,7 +56,7 @@ const REPO_BATCH_CONCURRENCY = 4;
 const SEARCH_MAX_QUERY_LENGTH = 235;
 const SEARCH_WINDOW_LIMIT = 950;
 const REACTION_GROUPS_FIELDS = "reactionGroups { content viewerHasReacted users { totalCount } }";
-const ISSUE_NODE_FIELDS = `
+const ISSUE_COMMON_FIELDS = `
   id
   number
   title
@@ -69,6 +69,9 @@ const ISSUE_NODE_FIELDS = `
   author { login avatarUrl __typename }
   assignees(first: 10) { nodes { login avatarUrl __typename } }
   labels(first: 20) { nodes { name color } }
+`;
+const ISSUE_LIST_NODE_FIELDS = `
+  ${ISSUE_COMMON_FIELDS}
   comments { totalCount }
 `;
 
@@ -346,6 +349,10 @@ const decodeUnknownJson = decodeJsonResult(Schema.Unknown);
 function parseGraphQlData(
   operation: string,
   raw: string,
+  options?: {
+    readonly allowPartialErrors?: boolean;
+    readonly fallbackErrorDetail?: string;
+  },
 ): Effect.Effect<Record<string, unknown>, IssueProviderError> {
   const decoded = decodeUnknownJson(raw);
   if (
@@ -353,12 +360,15 @@ function parseGraphQlData(
     typeof decoded.success !== "object" ||
     decoded.success === null
   ) {
+    const detail = options?.fallbackErrorDetail?.trim()
+      ? lastFailureLine(options.fallbackErrorDetail)
+      : "GitHub CLI returned invalid GraphQL JSON.";
     return Effect.fail(
       new IssueProviderError({
         provider: PROVIDER_KIND,
         operation,
-        reason: "failed",
-        detail: "GitHub CLI returned invalid GraphQL JSON.",
+        reason: mapFailureReason(detail),
+        detail,
       }),
     );
   }
@@ -366,14 +376,28 @@ function parseGraphQlData(
     readonly data?: Record<string, unknown> | null;
     readonly errors?: ReadonlyArray<{ readonly message?: string }>;
   };
+  const errorMessages =
+    body.errors?.map((err) => err.message?.trim()).filter((msg): msg is string => Boolean(msg)) ??
+    [];
+  if (errorMessages.length > 0 && options?.allowPartialErrors !== true) {
+    const message = errorMessages.join("; ");
+    return Effect.fail(
+      new IssueProviderError({
+        provider: PROVIDER_KIND,
+        operation,
+        reason: mapFailureReason(message),
+        detail: message,
+      }),
+    );
+  }
   if (body.data && typeof body.data === "object") {
     return Effect.succeed(body.data);
   }
   const message =
-    body.errors
-      ?.map((err) => err.message?.trim())
-      .filter(Boolean)
-      .join("; ") || "GitHub GraphQL returned no data.";
+    errorMessages.join("; ") ||
+    (options?.fallbackErrorDetail?.trim()
+      ? lastFailureLine(options.fallbackErrorDetail)
+      : "GitHub GraphQL returned no data.");
   return Effect.fail(
     new IssueProviderError({
       provider: PROVIDER_KIND,
@@ -576,6 +600,7 @@ const VIEWER_REPOSITORIES_QUERY = `query($first: Int!, $after: String) {
       first: $first
       after: $after
       affiliations: [OWNER, COLLABORATOR, ORGANIZATION_MEMBER]
+      ownerAffiliations: [OWNER, COLLABORATOR, ORGANIZATION_MEMBER]
       orderBy: { field: UPDATED_AT, direction: DESC }
     ) {
       pageInfo { hasNextPage endCursor }
@@ -598,7 +623,7 @@ const ISSUE_SEARCH_QUERY = `query($q: String!, $first: Int!, $after: String) {
     pageInfo { hasNextPage endCursor }
     nodes {
       ... on Issue {
-        ${ISSUE_NODE_FIELDS}
+        ${ISSUE_LIST_NODE_FIELDS}
         repository {
           nameWithOwner
           url
@@ -618,7 +643,7 @@ const ISSUE_DETAIL_QUERY = `query($owner: String!, $name: String!, $number: Int!
     sshUrl
     viewerPermission
     issue(number: $number) {
-      ${ISSUE_NODE_FIELDS}
+      ${ISSUE_COMMON_FIELDS}
       body
       viewerCanUpdate
       ${REACTION_GROUPS_FIELDS}
@@ -649,6 +674,13 @@ const ISSUE_DETAIL_QUERY = `query($owner: String!, $name: String!, $number: Int!
             }
           }
           ... on ConnectedEvent {
+            source {
+              __typename
+              ... on PullRequest {
+                number title url state isDraft
+                repository { nameWithOwner }
+              }
+            }
             subject {
               __typename
               ... on PullRequest {
@@ -808,6 +840,7 @@ export const make = Effect.fn("makeGitHubIssueProvider")(function* () {
     readonly account?: string;
     readonly query: string;
     readonly variables: Readonly<Record<string, GitHubGraphQlVariable>>;
+    readonly allowPartialErrors?: boolean;
   }) =>
     Effect.gen(function* () {
       const token = yield* resolveAccountToken(input.cwd, input.host, input.account);
@@ -816,6 +849,9 @@ export const make = Effect.fn("makeGitHubIssueProvider")(function* () {
           cwd: input.cwd,
           host: input.host,
           ...(token ? { token } : {}),
+          // `gh api graphql` writes partial `data` to stdout and exits 1 when
+          // `errors` is present; keep stdout intact for partial-tolerant batches.
+          ...(input.allowPartialErrors === true ? { allowNonZeroExit: true } : {}),
           args: ["api", "graphql", ...apiHostArgs(input.host), "--input", "-"],
           stdin: encodeGraphQlRequestJson({
             query: input.query,
@@ -823,7 +859,14 @@ export const make = Effect.fn("makeGitHubIssueProvider")(function* () {
           }),
         })
         .pipe(Effect.mapError((error) => toProviderError(input.operation, error)));
-      return yield* parseGraphQlData(input.operation, output.stdout);
+      const fallbackErrorDetail =
+        output.exitCode !== 0 ? output.stderr.trim() || output.stdout.trim() : undefined;
+      return yield* parseGraphQlData(input.operation, output.stdout, {
+        ...(input.allowPartialErrors !== undefined
+          ? { allowPartialErrors: input.allowPartialErrors }
+          : {}),
+        ...(fallbackErrorDetail ? { fallbackErrorDetail } : {}),
+      });
     });
 
   const rest = (input: {
@@ -868,6 +911,9 @@ export const make = Effect.fn("makeGitHubIssueProvider")(function* () {
 
       if (result._tag === "Failure") {
         const mapped = toProviderError("discoverAccounts", result.failure);
+        if (input.workspaceHosts.length === 0 && mapped.reason === "missing-tool") {
+          return [];
+        }
         const hosts = input.workspaceHosts.length > 0 ? input.workspaceHosts : ["github.com"];
         return hosts.map((host): DiscoveredIssueAccount => ({
           provider: PROVIDER_KIND,
@@ -923,7 +969,7 @@ export const make = Effect.fn("makeGitHubIssueProvider")(function* () {
         }
       }
 
-      if (discovered.length === 0) {
+      if (discovered.length === 0 && input.workspaceHosts.length > 0) {
         discovered.push({
           provider: PROVIDER_KIND,
           host: "github.com",
@@ -1054,6 +1100,7 @@ export const make = Effect.fn("makeGitHubIssueProvider")(function* () {
           ...(input.account ? { account: input.account } : {}),
           query,
           variables,
+          allowPartialErrors: true,
         }).pipe(Effect.catch(() => Effect.succeed<Record<string, unknown>>({})));
 
         for (let index = 0; index < batch.length; index += 1) {
@@ -1253,9 +1300,10 @@ export const make = Effect.fn("makeGitHubIssueProvider")(function* () {
       if (input.assignee?.trim()) {
         const assignee = input.assignee.trim();
         declarations.push("$assignee: String");
+        // GitHub GraphQL IssueFilters uses `null` for unassigned issues (not `"none"`).
         variables.assignee =
           assignee.toLowerCase() === "unassigned" || assignee.toLowerCase() === "none"
-            ? "none"
+            ? null
             : assignee;
         filterParts.push("assignee: $assignee");
       }
@@ -1280,7 +1328,7 @@ export const make = Effect.fn("makeGitHubIssueProvider")(function* () {
             viewerPermission
             issues(first: $first, after: $a${index}, states: ${statesEnum}, orderBy: { field: ${orderField}, direction: ${orderDir} }${filterArg}) {
               pageInfo { hasNextPage endCursor }
-              nodes { ${ISSUE_NODE_FIELDS} }
+              nodes { ${ISSUE_LIST_NODE_FIELDS} }
             }
           }
         `);
@@ -1294,6 +1342,7 @@ export const make = Effect.fn("makeGitHubIssueProvider")(function* () {
         ...(input.account ? { account: input.account } : {}),
         query,
         variables,
+        allowPartialErrors: true,
       });
 
       const results = new Map<

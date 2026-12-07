@@ -12,7 +12,12 @@ export function LazyIssueDetailPanel(props: IssueDetailPanelProps) {
   return (
     <Suspense
       fallback={
-        <PullRequestDetailSkeleton {...(props.onClose ? { onClose: props.onClose } : {})} />
+        <PullRequestDetailSkeleton
+          label="Loading issue"
+          backLabel="Back to issues"
+          closeLabel="Close issue details"
+          {...(props.onClose ? { onClose: props.onClose } : {})}
+        />
       }
     >
       <IssueDetailPanel {...props} />
