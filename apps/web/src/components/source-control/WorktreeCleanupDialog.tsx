@@ -1,4 +1,9 @@
-import type { EnvironmentId, VcsWorktreeSnapshot, VcsWorktreeStatus } from "@threadlines/contracts";
+import type {
+  EnvironmentId,
+  ProjectId,
+  VcsWorktreeSnapshot,
+  VcsWorktreeStatus,
+} from "@threadlines/contracts";
 import { areFilesystemPathsEqual } from "@threadlines/shared/path";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { FolderGit2Icon, RotateCcwIcon, Trash2Icon } from "lucide-react";
@@ -44,6 +49,7 @@ import { failureNotice, stackedThreadToast, toastManager } from "../ui/toast";
 /** The repository a cleanup reads and deletes in. */
 export interface WorktreeCleanupTarget {
   readonly environmentId: EnvironmentId;
+  readonly projectId?: ProjectId | null | undefined;
   /** Any checkout of the repository; every one lists the same worktrees. */
   readonly cwd: string;
   /** The project root. Removals run here: git cannot remove the folder it stands in. */
@@ -137,6 +143,10 @@ export function BranchMenuCleanupItem({
     target.environmentId,
     "worktreeRecoverySnapshots",
   );
+  const supportsProjectSourceControlOverrides = useConnectedComputerCapability(
+    target.environmentId,
+    "sourceControlProjectOverrides",
+  );
   const worktreesQuery = useQuery(
     vcsListWorktreesQueryOptions({ environmentId: target.environmentId, cwd: target.cwd }),
   );
@@ -220,6 +230,10 @@ export function WorktreeCleanupDialogBody({
   const supportsSnapshots = useConnectedComputerCapability(
     target.environmentId,
     "worktreeRecoverySnapshots",
+  );
+  const supportsProjectSourceControlOverrides = useConnectedComputerCapability(
+    target.environmentId,
+    "sourceControlProjectOverrides",
   );
   // A mutation per worktree, so a pull in one being removed waits for it.
   const { mutateAsync: removeWorktree } = useMutation(
@@ -324,6 +338,9 @@ export function WorktreeCleanupDialogBody({
     try {
       const restored = await restoreSnapshot({
         cwd: target.projectCwd,
+        ...(supportsProjectSourceControlOverrides && target.projectId
+          ? { projectId: target.projectId }
+          : {}),
         refName: snapshot.refName,
       });
       await invalidateGitQueries(queryClient, { environmentId: target.environmentId });

@@ -1,9 +1,10 @@
-import type { EnvironmentId, NewWorktreeBaseSettings } from "@threadlines/contracts";
+import type { EnvironmentId, NewWorktreeBaseSettings, ProjectId } from "@threadlines/contracts";
 import {
   findRefForBranchName,
   predictNewWorktreeBaseBranch,
   resolveNewWorktreeBaseBranch,
 } from "@threadlines/shared/git";
+import { resolveEffectiveSourceControlSettings } from "@threadlines/shared/serverSettings";
 import { type QueryClient, useInfiniteQuery } from "@tanstack/react-query";
 
 import { gitBranchSearchInfiniteQueryOptions } from "../lib/gitReactQuery";
@@ -24,9 +25,13 @@ export async function fetchNewWorktreeBaseBranch(input: {
   readonly queryClient: QueryClient;
   readonly environmentId: EnvironmentId;
   readonly cwd: string;
+  readonly projectId?: ProjectId | null | undefined;
 }): Promise<string | null> {
-  const base = (await waitForComputerConfig(input.environmentId, SEND_SETTINGS_WAIT_MS))?.settings
-    .newWorktreeBase;
+  const settings = (await waitForComputerConfig(input.environmentId, SEND_SETTINGS_WAIT_MS))
+    ?.settings;
+  const base = settings
+    ? resolveEffectiveSourceControlSettings(settings, input.projectId).newWorktreeBase
+    : undefined;
   if (base === undefined) {
     return null;
   }
@@ -69,6 +74,7 @@ export async function fetchNewWorktreeBaseBranch(input: {
 export function useNewWorktreeBaseBranch(input: {
   readonly environmentId: EnvironmentId;
   readonly cwd: string | null;
+  readonly projectId?: ProjectId | null | undefined;
   readonly currentGitBranch: string | null;
   /** The checkout is on the repository's default branch. */
   readonly currentIsDefault: boolean;
@@ -79,7 +85,10 @@ export function useNewWorktreeBaseBranch(input: {
   readonly expected: string | null;
   readonly from: NewWorktreeBaseSettings["from"] | undefined;
 } {
-  const base = useComputerConfig(input.environmentId)?.settings.newWorktreeBase;
+  const settings = useComputerConfig(input.environmentId)?.settings;
+  const base = settings
+    ? resolveEffectiveSourceControlSettings(settings, input.projectId).newWorktreeBase
+    : undefined;
   const branch = useResolvedNewWorktreeBaseBranch(input, base);
   return {
     branch,

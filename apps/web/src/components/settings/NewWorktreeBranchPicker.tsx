@@ -1,4 +1,4 @@
-import type { VcsRef } from "@threadlines/contracts";
+import type { ProjectId, VcsRef } from "@threadlines/contracts";
 import { isTemporaryWorktreeBranch, settingBranchName } from "@threadlines/shared/git";
 import { keepPreviousData, useQueries } from "@tanstack/react-query";
 import { useDeferredValue, useMemo, useState } from "react";
@@ -75,12 +75,14 @@ export function NewWorktreeBranchPicker({
   onChange,
   open,
   onOpenChange,
+  projectId = null,
   className,
 }: {
   readonly value: string;
   readonly onChange: (branch: string) => void;
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
+  readonly projectId?: ProjectId | null | undefined;
   readonly className?: string;
 }) {
   // The computer these settings belong to (the paired one on a phone).
@@ -88,7 +90,8 @@ export function NewWorktreeBranchPicker({
   const projects = useStore(
     useShallow((state) =>
       selectProjectsForEnvironment(state, environmentId).filter(
-        (project) => project.kind !== "general-chat",
+        (project) =>
+          project.kind !== "general-chat" && (projectId == null || project.id === projectId),
       ),
     ),
   );

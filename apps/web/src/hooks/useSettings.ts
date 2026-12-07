@@ -200,7 +200,10 @@ function persistClientPatch(patch: ClientSettingsPatch): void {
 
 const SERVER_SETTINGS_KEYS = new Set<string>(Struct.keys(ServerSettings.fields));
 
-function splitPatch(patch: Partial<UnifiedSettings>): {
+export type UnifiedSettingsPatch = Omit<Partial<UnifiedSettings>, "sourceControlProjectOverrides"> &
+  Pick<ServerSettingsPatch, "sourceControlProjectOverrides">;
+
+function splitPatch(patch: UnifiedSettingsPatch): {
   serverPatch: ServerSettingsPatch;
   clientPatch: ClientSettingsPatch;
 } {
@@ -272,7 +275,7 @@ export function useSettings<T = UnifiedSettings>(selector?: (s: UnifiedSettings)
  * handler that writes an approval on its way to somewhere else -- can settle a
  * setting without first being a component.
  */
-export function updateSettings(patch: Partial<UnifiedSettings>): void {
+export function updateSettings(patch: UnifiedSettingsPatch): void {
   // Fire-and-forget: the server's push reconciles on success.
   void writeSettings(patch);
 }
@@ -282,7 +285,7 @@ export function updateSettings(patch: Partial<UnifiedSettings>): void {
  * change: it resolves once the server stored it, and rejects if it refused.
  * Setup waits on this before installing an agent it just turned on.
  */
-export function updateSettingsAndPersist(patch: Partial<UnifiedSettings>): Promise<void> {
+export function updateSettingsAndPersist(patch: UnifiedSettingsPatch): Promise<void> {
   return writeSettings(patch);
 }
 
@@ -317,7 +320,7 @@ export async function updateClientSettingsAndPersist(patch: ClientSettingsPatch)
   }
 }
 
-function writeSettings(patch: Partial<UnifiedSettings>): Promise<void> {
+function writeSettings(patch: UnifiedSettingsPatch): Promise<void> {
   const { serverPatch, clientPatch } = splitPatch(patch);
   let serverWrite: Promise<unknown> = Promise.resolve();
 

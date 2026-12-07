@@ -5,6 +5,7 @@ import {
   type GitForceWithLeaseInput,
   type GitStackedAction,
   type ModelSelection,
+  type ProjectId,
   type ProviderReviewTarget,
   type RuntimeMode,
   type SourceControlCloneRepositoryInput,
@@ -717,6 +718,7 @@ export function gitUnstageChangesMutationOptions(input: {
 export function gitRunStackedActionMutationOptions(input: {
   environmentId: EnvironmentId | null;
   cwd: string | null;
+  projectId?: ProjectId | null | undefined;
   queryClient: QueryClient;
 }) {
   return mutationOptions({
@@ -760,6 +762,7 @@ export function gitRunStackedActionMutationOptions(input: {
           action,
           actionId,
           cwd: input.cwd,
+          ...(input.projectId ? { projectId: input.projectId } : {}),
           ...(commitMessage ? { commitMessage } : {}),
           ...(featureBranch ? { featureBranch: true } : {}),
           ...(filePaths && filePaths.length > 0 ? { filePaths } : {}),
@@ -802,6 +805,7 @@ export function gitInspectForcePushMutationOptions(input: {
 export function gitGenerateCommitMessageMutationOptions(input: {
   environmentId: EnvironmentId | null;
   cwd: string | null;
+  projectId?: ProjectId | null | undefined;
 }) {
   return mutationOptions({
     mutationKey: gitMutationKeys.generateCommitMessage(input.environmentId, input.cwd),
@@ -811,6 +815,7 @@ export function gitGenerateCommitMessageMutationOptions(input: {
       }
       return requireEnvironmentConnection(input.environmentId).client.git.generateCommitMessage({
         cwd: input.cwd,
+        ...(input.projectId ? { projectId: input.projectId } : {}),
         ...(args?.filePaths && args.filePaths.length > 0 ? { filePaths: args.filePaths } : {}),
       });
     },
@@ -820,6 +825,7 @@ export function gitGenerateCommitMessageMutationOptions(input: {
 export function gitPreparePullRequestDraftMutationOptions(input: {
   environmentId: EnvironmentId | null;
   cwd: string | null;
+  projectId?: ProjectId | null | undefined;
 }) {
   return mutationOptions({
     mutationKey: gitMutationKeys.preparePullRequestDraft(input.environmentId, input.cwd),
@@ -829,6 +835,7 @@ export function gitPreparePullRequestDraftMutationOptions(input: {
       }
       return ensureEnvironmentApi(input.environmentId).git.preparePullRequestDraft({
         cwd: input.cwd,
+        ...(input.projectId ? { projectId: input.projectId } : {}),
         ...(args?.featureBranch ? { featureBranch: true } : {}),
       });
     },
@@ -838,6 +845,7 @@ export function gitPreparePullRequestDraftMutationOptions(input: {
 export function gitGeneratePullRequestDraftMutationOptions(input: {
   environmentId: EnvironmentId | null;
   cwd: string | null;
+  projectId?: ProjectId | null | undefined;
 }) {
   return mutationOptions({
     mutationKey: gitMutationKeys.generatePullRequestDraft(input.environmentId, input.cwd),
@@ -852,6 +860,7 @@ export function gitGeneratePullRequestDraftMutationOptions(input: {
       }
       return ensureEnvironmentApi(input.environmentId).git.generatePullRequestDraft({
         cwd: input.cwd,
+        ...(input.projectId ? { projectId: input.projectId } : {}),
         ...(args?.featureBranch ? { featureBranch: true } : {}),
         ...(args?.templatePath !== undefined ? { templatePath: args.templatePath } : {}),
         ...(args?.expectedBranch !== undefined ? { expectedBranch: args.expectedBranch } : {}),
@@ -1272,6 +1281,7 @@ export function vcsHandoffCheckoutMutationOptions(input: {
 export function gitPreparePullRequestThreadMutationOptions(input: {
   environmentId: EnvironmentId | null;
   cwd: string | null;
+  projectId?: ProjectId | null | undefined;
   queryClient: QueryClient;
 }) {
   return mutationOptions({
@@ -1287,6 +1297,7 @@ export function gitPreparePullRequestThreadMutationOptions(input: {
       const api = ensureEnvironmentApi(input.environmentId);
       return api.git.preparePullRequestThread({
         cwd: input.cwd,
+        ...(input.projectId ? { projectId: input.projectId } : {}),
         reference: args.reference,
         mode: args.mode,
         ...(args.threadId ? { threadId: args.threadId } : {}),

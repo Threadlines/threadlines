@@ -378,7 +378,7 @@ export function resolveEffectiveSourceControlSettings(
 export function buildSourceControlProjectOverridePatch(
   projectId: ProjectId,
   patch: SourceControlProjectOverridePatch | null,
-): ServerSettingsPatch {
+): Pick<ServerSettingsPatch, "sourceControlProjectOverrides"> {
   return {
     sourceControlProjectOverrides: {
       [projectId]: patch,

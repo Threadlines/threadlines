@@ -6,6 +6,7 @@ import {
   type GitPushNonFastForwardFailure,
   type GitStackedAction,
   type ModelSelection,
+  type ProjectId,
   PROVIDER_DISPLAY_NAMES,
   ProviderDriverKind,
   type ProviderReviewTarget,
@@ -125,7 +126,10 @@ import { setThreadPullRequestAutoFix } from "~/lib/threadPullRequestCommands";
 import { cn, newThreadId, randomUUID } from "~/lib/utils";
 import { useLocalStorage } from "~/hooks/useLocalStorage";
 import { useEnvironmentProviders } from "~/hooks/useEnvironmentProviders";
-import { useEnvironmentServerSetting } from "~/hooks/useEnvironmentServerSetting";
+import {
+  useEffectiveSourceControlSettings,
+  useEnvironmentServerSetting,
+} from "~/hooks/useEnvironmentServerSetting";
 import { useSettings } from "~/hooks/useSettings";
 import { useCheckoutRecovery } from "~/hooks/useCheckoutRecovery";
 import { useThreadCheckoutSelection } from "~/hooks/useThreadCheckoutSelection";
@@ -251,6 +255,7 @@ import { useRelativeTimeTick } from "../../hooks/useRelativeTimeTick";
 
 export interface SourceControlProjectTarget {
   readonly environmentId: EnvironmentId;
+  readonly projectId?: ProjectId | null | undefined;
   readonly projectCwd: string;
   readonly cwd: string;
   readonly name: string;
@@ -1507,6 +1512,13 @@ function SourceControlBranchMenu({
   const activeThread = useStore(
     useMemo(() => createThreadCheckoutSelectorByRef(activeThreadRef), [activeThreadRef]),
   );
+  const resolvedTarget = useMemo(
+    () =>
+      target.projectId !== undefined || !activeThread?.projectId
+        ? target
+        : { ...target, projectId: activeThread.projectId },
+    [activeThread?.projectId, target],
+  );
   const activeThreadSession = activeThread?.session ?? null;
   const selectServerThreadCheckout = useThreadCheckoutSelection({
     threadRef: activeThread ? activeThreadRef : null,
@@ -1973,7 +1985,7 @@ function SourceControlBranchMenu({
             }
           }}
           direction={handoffDirection}
-          target={target}
+          target={resolvedTarget}
           currentBranch={currentBranch}
           changedFileCount={changedFileCount}
           canSwitchThread={Boolean(activeThreadRef || onActiveBranchChange)}
@@ -1998,8 +2010,8 @@ function SourceControlBranchMenu({
               onBusyChange={handleCleanupBusyChange}
               onDone={() => setCleanupOpen(false)}
               onSwitchCheckout={activeThreadRef ? switchCheckoutToWorktree : undefined}
-              projectName={target.name}
-              target={target}
+              projectName={resolvedTarget.name}
+              target={resolvedTarget}
             />
           ) : null}
         </AlertDialogPopup>
@@ -2237,21 +2249,9 @@ export function SourceControlPanel({
     environmentId,
     "gitLabPullRequestAutomation",
   );
-  const defaultCommitAction = useEnvironmentServerSetting(
+  const supportsProjectSourceControlOverrides = useConnectedComputerCapability(
     environmentId,
-    "sourceControlDefaultCommitAction",
-  );
-  const defaultBranchPushPolicy = useEnvironmentServerSetting(
-    environmentId,
-    "sourceControlDefaultBranchPushPolicy",
-  );
-  const preferredReviewModelSelection = useEnvironmentServerSetting(
-    environmentId,
-    "sourceControlReviewModelSelection",
-  );
-  const pullRequestAutoFixDefault = useEnvironmentServerSetting(
-    environmentId,
-    "pullRequestAutoFixDefault",
+    "sourceControlProjectOverrides",
   );
 
   useEffect(() => {
@@ -2275,6 +2275,18 @@ export function SourceControlPanel({
   const reviewDraftSession = useComposerDraftStore((store) =>
     activeThreadRef ? store.getDraftSessionByRef(activeThreadRef) : null,
   );
+  const effectiveProjectId =
+    target?.projectId ?? reviewThread?.projectId ?? reviewDraftSession?.projectId ?? null;
+  const rpcProjectId =
+    supportsProjectSourceControlOverrides && effectiveProjectId ? effectiveProjectId : undefined;
+  const effectiveSourceControlSettings = useEffectiveSourceControlSettings(
+    environmentId,
+    effectiveProjectId,
+  );
+  const defaultCommitAction = effectiveSourceControlSettings.defaultCommitAction;
+  const defaultBranchPushPolicy = effectiveSourceControlSettings.defaultBranchPushPolicy;
+  const preferredReviewModelSelection = effectiveSourceControlSettings.reviewModelSelection;
+  const pullRequestAutoFixDefault = effectiveSourceControlSettings.pullRequestAutoFixDefault;
   const reviewComposerDraft = useComposerDraftStore(
     useShallow((store) => {
       const draft = activeThreadRef ? store.getComposerDraft(activeThreadRef) : null;
@@ -2378,6 +2390,7 @@ export function SourceControlPanel({
   // hook the composer notice uses tells the two apart and carries the actions.
   const checkoutRecoveryView = useCheckoutRecovery({
     environmentId,
+    projectId: effectiveProjectId,
     threadId: activeThreadRef?.threadId ?? null,
     cwd,
     projectCwd: target?.projectCwd ?? reviewProject?.cwd ?? null,
@@ -2562,6 +2575,7 @@ export function SourceControlPanel({
     gitRunStackedActionMutationOptions({
       environmentId,
       cwd,
+      projectId: rpcProjectId,
       queryClient,
     }),
   );
@@ -2569,6 +2583,7 @@ export function SourceControlPanel({
     gitGenerateCommitMessageMutationOptions({
       environmentId,
       cwd,
+      projectId: rpcProjectId,
     }),
   );
   const inspectForcePushMutation = useMutation(
@@ -5391,7 +5406,11 @@ export function SourceControlPanel({
               </Button>
             ) : null}
             <SourceControlBranchMenu
-              target={target}
+              target={
+                target.projectId !== undefined || !effectiveProjectId
+                  ? target
+                  : { ...target, projectId: effectiveProjectId }
+              }
               activeThreadRef={activeThreadRef}
               onActiveBranchChange={onActiveBranchChange}
               status={status}
@@ -5774,6 +5793,7 @@ export function SourceControlPanel({
             }
           }}
           environmentId={environmentId}
+          projectId={rpcProjectId}
           cwd={cwd}
           featureBranch={createPrDialogState?.featureBranch === true}
           provider={status?.sourceControlProvider}

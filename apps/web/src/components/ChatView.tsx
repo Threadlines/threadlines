@@ -6518,6 +6518,7 @@ export default function ChatView(props: ChatViewProps) {
             queryClient,
             environmentId,
             cwd: activeProject.cwd,
+            projectId: activeProject.id,
           })
         : null;
     // Awaited where the send needs it; until then a send that stops early
@@ -7630,6 +7631,7 @@ export default function ChatView(props: ChatViewProps) {
               queryClient,
               environmentId,
               cwd: activeProject.cwd,
+              projectId: activeProject.id,
             })))
           : null;
         if (goalNeedsWorktree && goalWorktreeBase === null) {
@@ -7990,6 +7992,7 @@ export default function ChatView(props: ChatViewProps) {
   // owns the detection and both ways out; this surface only renders them.
   const checkoutRecoveryView = useCheckoutRecovery({
     environmentId,
+    projectId: activeProject?.id ?? null,
     threadId: activeThread?.id ?? null,
     cwd: gitCwd,
     projectCwd: activeProject?.cwd ?? null,
@@ -10530,6 +10533,7 @@ export default function ChatView(props: ChatViewProps) {
                   key={pullRequestDialogState.key}
                   open
                   environmentId={activeThread.environmentId}
+                  projectId={activeProject?.id ?? null}
                   threadId={pullRequestDialogState.threadId}
                   cwd={activeProject?.cwd ?? null}
                   initialReference={pullRequestDialogState.initialReference}

@@ -6877,6 +6877,274 @@ describe("SourceControlSettingsPanel discovery states", () => {
       expect(updateSettings).toHaveBeenCalledWith({ worktreesDirectory: "~/my-worktrees" });
     });
   });
+
+  it("hides the Source Control scope picker when the server lacks sourceControlProjectOverrides", async () => {
+    const baseConfig = createBaseServerConfig();
+    const environmentId = baseConfig.environment.environmentId;
+    useStore.getState().syncServerShellSnapshot(
+      {
+        snapshotSequence: 1,
+        projects: [
+          {
+            id: ProjectId.make("project-legacy"),
+            kind: "workspace",
+            title: "legacy-repo",
+            workspaceRoot: "/repo/legacy-repo",
+            defaultModelSelection: null,
+            scripts: [],
+            createdAt: "2026-10-23T00:00:00.000Z",
+            updatedAt: "2026-10-23T00:00:00.000Z",
+          },
+        ],
+        threads: [],
+        updatedAt: "2026-10-23T00:00:00.000Z",
+      },
+      environmentId,
+    );
+    writePrimaryEnvironmentDescriptor({
+      ...baseConfig.environment,
+      capabilities: {
+        ...baseConfig.environment.capabilities,
+        sourceControlProjectOverrides: false,
+      },
+    });
+    setServerConfigSnapshot({
+      ...baseConfig,
+      environment: {
+        ...baseConfig.environment,
+        capabilities: {
+          ...baseConfig.environment.capabilities,
+          sourceControlProjectOverrides: false,
+        },
+      },
+    });
+    setSourceControlDiscoveryStub(
+      async () => ({ versionControlSystems: [], sourceControlProviders: [] }),
+      undefined,
+      {},
+    );
+    try {
+      mounted = await renderWithTestRouter(
+        <TestAppProviders>
+          <SourceControlSettingsPanel />
+        </TestAppProviders>,
+      );
+      await expect.element(page.getByText("Commits and branches")).toBeVisible();
+      await expect
+        .element(page.getByTestId("source-control-scope-trigger"))
+        .not.toBeInTheDocument();
+    } finally {
+      useStore.setState({ environmentStateById: {}, activeEnvironmentId: null });
+    }
+  });
+
+  it("supports per-project Source Control overrides with scope picker, badges, individual reset, and Reset all", async () => {
+    const baseConfig = createBaseServerConfig();
+    const environmentId = baseConfig.environment.environmentId;
+    const projectApi = ProjectId.make("project-api");
+    const projectWeb = ProjectId.make("project-web");
+    const projectGeneral = ProjectId.make("project-general");
+    const claudeInstanceId = ProviderInstanceId.make("claudeAgent");
+
+    useStore.getState().syncServerShellSnapshot(
+      {
+        snapshotSequence: 1,
+        projects: [
+          {
+            id: projectApi,
+            kind: "workspace",
+            title: "api-service",
+            workspaceRoot: "/repo/api-service",
+            defaultModelSelection: null,
+            scripts: [],
+            createdAt: "2026-10-23T00:00:00.000Z",
+            updatedAt: "2026-10-23T00:00:00.000Z",
+          },
+          {
+            id: projectWeb,
+            kind: "workspace",
+            title: "web-app",
+            workspaceRoot: "/repo/web-app",
+            defaultModelSelection: null,
+            scripts: [],
+            createdAt: "2026-10-24T00:00:00.000Z",
+            updatedAt: "2026-10-24T00:00:00.000Z",
+          },
+          {
+            id: projectGeneral,
+            kind: "general-chat",
+            title: "General Chats",
+            workspaceRoot: "/repo/general",
+            defaultModelSelection: null,
+            scripts: [],
+            createdAt: "2026-10-25T00:00:00.000Z",
+            updatedAt: "2026-10-25T00:00:00.000Z",
+          },
+        ],
+        threads: [],
+        updatedAt: "2026-10-25T00:00:00.000Z",
+      },
+      environmentId,
+    );
+
+    const updateSettings = vi.fn(async (patch: object) => ({
+      ...DEFAULT_SERVER_SETTINGS,
+      ...patch,
+    }));
+
+    try {
+      writePrimaryEnvironmentDescriptor({
+        ...baseConfig.environment,
+        capabilities: {
+          ...baseConfig.environment.capabilities,
+          sourceControlProjectOverrides: true,
+        },
+      });
+      setServerConfigSnapshot({
+        ...baseConfig,
+        environment: {
+          ...baseConfig.environment,
+          capabilities: {
+            ...baseConfig.environment.capabilities,
+            sourceControlProjectOverrides: true,
+          },
+        },
+        providers: [
+          {
+            instanceId: claudeInstanceId,
+            driver: ProviderDriverKind.make("claudeAgent"),
+            enabled: true,
+            installed: true,
+            version: null,
+            status: "ready",
+            auth: { status: "authenticated" },
+            checkedAt: "2026-10-25T00:00:00.000Z",
+            models: [
+              {
+                slug: "claude-haiku-4-5",
+                name: "Claude Haiku 4.5",
+                isCustom: false,
+                capabilities: {},
+              },
+            ],
+            slashCommands: [],
+            skills: [],
+          },
+        ],
+        settings: {
+          ...DEFAULT_SERVER_SETTINGS,
+          sourceControlBranchPrefix: "will/",
+          sourceControlWriterModelSelection: {
+            instanceId: claudeInstanceId,
+            model: "claude-haiku-4-5",
+          },
+          sourceControlProjectOverrides: {
+            [projectWeb]: {
+              defaultCommitAction: "commit",
+            },
+          },
+        },
+      });
+      setSourceControlDiscoveryStub(
+        async () => ({ versionControlSystems: [], sourceControlProviders: [] }),
+        undefined,
+        {},
+      );
+      (window.nativeApi as unknown as { server: Record<string, unknown> }).server.updateSettings =
+        updateSettings;
+
+      mounted = await renderWithTestRouter(
+        <TestAppProviders>
+          <SourceControlSettingsPanel />
+        </TestAppProviders>,
+      );
+
+      const scopeTrigger = page.getByTestId("source-control-scope-trigger");
+      await expect.element(scopeTrigger).toHaveTextContent("This computer");
+      await expect.element(page.getByText("Version control")).toBeVisible();
+      await expect.element(page.getByText("Worktrees directory")).toBeVisible();
+
+      // Open the scope menu: workspace projects appear (excluding General Chats) with override counts.
+      await scopeTrigger.click();
+      await expect
+        .element(page.getByTestId(`source-control-scope-project-${projectApi}`))
+        .toBeVisible();
+      await expect
+        .element(page.getByTestId(`source-control-scope-project-${projectWeb}`))
+        .toHaveTextContent("web-app1");
+      await expect
+        .element(page.getByTestId(`source-control-scope-project-${projectGeneral}`))
+        .not.toBeInTheDocument();
+
+      // Select api-service: computer-only sections hide, project-scoped "New worktrees from" appears.
+      await page.getByTestId(`source-control-scope-project-${projectApi}`).click();
+      await expect.element(scopeTrigger).toHaveTextContent("api-service");
+      await expect
+        .element(page.getByText("Inheriting all settings from this computer."))
+        .toBeVisible();
+      await expect.element(page.getByText("Version control")).not.toBeInTheDocument();
+      await expect.element(page.getByText("Worktrees directory")).not.toBeInTheDocument();
+      await expect.element(page.getByText("New worktrees from")).toBeVisible();
+
+      // Clear branch prefix explicitly to "" (overriding computer's "will/").
+      const prefixInput = page.getByRole("textbox", { name: "Branch prefix" });
+      await expect.element(prefixInput).toHaveValue("will/");
+      await userEvent.clear(prefixInput);
+      await userEvent.keyboard("{Enter}");
+      await vi.waitFor(() => {
+        expect(updateSettings).toHaveBeenCalledWith({
+          sourceControlProjectOverrides: {
+            [projectApi]: { branchPrefix: "" },
+          },
+        });
+      });
+      await expect.element(page.getByText("1 override for this project.")).toBeVisible();
+      await expect.element(page.getByText("This project", { exact: true })).toBeVisible();
+
+      // Turn dedicated writer model OFF for this project (explicit `null`, overriding computer's Haiku).
+      const writerSwitch = page.getByRole("switch", {
+        name: "Use a dedicated source control writer model",
+      });
+      await expect.element(writerSwitch).toBeChecked();
+      await writerSwitch.click();
+      await vi.waitFor(() => {
+        expect(updateSettings).toHaveBeenCalledWith({
+          sourceControlProjectOverrides: {
+            [projectApi]: { writerModelSelection: null },
+          },
+        });
+      });
+      await expect.element(page.getByText("2 overrides for this project.")).toBeVisible();
+
+      // Reset branch prefix back to computer default individually.
+      await page.getByRole("button", { name: "Reset branch prefix to computer default" }).click();
+      await vi.waitFor(() => {
+        expect(updateSettings).toHaveBeenCalledWith({
+          sourceControlProjectOverrides: {
+            [projectApi]: { clear: ["branchPrefix"] },
+          },
+        });
+      });
+      await expect.element(page.getByText("1 override for this project.")).toBeVisible();
+      await expect.element(prefixInput).toHaveValue("will/");
+
+      // Reset all clears the whole project entry with null.
+      await page.getByRole("button", { name: "Reset all" }).click();
+      await vi.waitFor(() => {
+        expect(updateSettings).toHaveBeenCalledWith({
+          sourceControlProjectOverrides: {
+            [projectApi]: null,
+          },
+        });
+      });
+      await expect
+        .element(page.getByText("Inheriting all settings from this computer."))
+        .toBeVisible();
+      await expect.element(writerSwitch).toBeChecked();
+    } finally {
+      useStore.setState({ environmentStateById: {}, activeEnvironmentId: null });
+    }
+  });
 });
 
 const COMMUNITY_DRIVER = ProviderDriverKind.make("acpRegistry");
