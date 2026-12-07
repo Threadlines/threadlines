@@ -12,6 +12,7 @@ type SourceControlAuthChangeListener = (
 const authChangeListeners = new Set<SourceControlAuthChangeListener>();
 const observedAuthRevisionByEnvironment = new Map<EnvironmentId, number>();
 let discoveryRefresher: ((environmentId: EnvironmentId) => void) | null = null;
+let reconnectDiscoveryRefresher: ((environmentId: EnvironmentId) => void) | null = null;
 
 /** Subscribe to source control host auth mutations so caches can evict immediately. */
 export function subscribeSourceControlAuthChanges(
@@ -28,6 +29,25 @@ export function registerSourceControlDiscoveryRefresher(
   refresher: (environmentId: EnvironmentId) => void,
 ): void {
   discoveryRefresher = refresher;
+}
+
+/** Register the one-shot discovery refresh invoked when a saved computer reconnects. */
+export function registerSourceControlReconnectRefresher(
+  refresher: (environmentId: EnvironmentId) => void,
+): void {
+  reconnectDiscoveryRefresher = refresher;
+}
+
+/** Notify discovery state that a saved computer delivered a fresh config snapshot on reconnect. */
+export function notifySourceControlEnvironmentReconnected(environmentId: EnvironmentId): void {
+  if (!reconnectDiscoveryRefresher) {
+    return;
+  }
+  try {
+    reconnectDiscoveryRefresher(environmentId);
+  } catch {
+    // Ignore refresh failures; users can still trigger a manual rescan.
+  }
 }
 
 export function notifySourceControlAuthChanged(

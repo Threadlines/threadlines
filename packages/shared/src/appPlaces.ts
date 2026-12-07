@@ -536,6 +536,7 @@ const PAGES = [
     title: "Source Control",
     about: "How Threadlines works with Git and the sites that host your code.",
     route: { to: "/settings/source-control" },
+    target: "thread",
     keywords: ["git", "github", "pull request"],
   },
   {
@@ -1064,6 +1065,14 @@ const SECTIONS = [
     keywords: ["link", "pc", "mac", "windows", "start work", "permission", "unlink"],
     value: { kind: "state", state: "linkedComputers" },
     widensAgents: true,
+  },
+  {
+    id: "fleet.sourceControl",
+    kind: "section",
+    parent: "fleet",
+    title: "Source Control",
+    about: "Git tools, hosting accounts, and Source Control defaults for this computer.",
+    keywords: ["git", "github", "gitlab", "bitbucket", "azure", "pull request", "worktree"],
   },
   {
     id: "fleet.devices",

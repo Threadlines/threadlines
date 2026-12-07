@@ -106,7 +106,10 @@ import type { SidebarThreadSummary } from "../../types";
 import { resolveThreadStatusPill } from "../../components/Sidebar.logic";
 import { applyServerConfigStreamEvent } from "../../rpc/serverConfigEvents";
 import { getServerConfig } from "../../rpc/serverState";
-import { observeServerSourceControlAuthRevision } from "../../lib/sourceControlAuthEvents";
+import {
+  notifySourceControlEnvironmentReconnected,
+  observeServerSourceControlAuthRevision,
+} from "../../lib/sourceControlAuthEvents";
 import { TransportRequestRetriesExhaustedError } from "../../rpc/transportError";
 import { getWsConnectionStatus, getWsReconnectDelayMsForRetry } from "../../rpc/wsConnectionState";
 import { WsTransport } from "../../rpc/wsTransport";
@@ -788,6 +791,7 @@ function isCurrentSavedEnvironmentClient(environmentId: EnvironmentId, client: W
 function setRuntimeConnecting(environmentId: EnvironmentId) {
   useSavedEnvironmentRuntimeStore.getState().patch(environmentId, {
     connectionState: "connecting",
+    serverConfigStale: true,
     replacedByAnotherWindow: false,
     lastError: null,
     lastErrorAt: null,
@@ -811,6 +815,7 @@ function setRuntimeConnected(environmentId: EnvironmentId) {
 function setRuntimeDisconnected(environmentId: EnvironmentId, reason?: string | null) {
   useSavedEnvironmentRuntimeStore.getState().patch(environmentId, {
     connectionState: "disconnected",
+    serverConfigStale: true,
     disconnectedAt: isoNow(),
     ...(reason && reason.trim().length > 0
       ? {
@@ -1901,6 +1906,7 @@ function createSavedEnvironmentClient(
           const mismatch = resolveServerConfigVersionMismatch(runtime?.serverConfig);
           useSavedEnvironmentRuntimeStore.getState().patch(environmentId, {
             connectionState: "error",
+            serverConfigStale: true,
             lastError: appendVersionMismatchHint(message, mismatch),
             lastErrorAt: isoNow(),
           });
@@ -2224,11 +2230,17 @@ async function ensureSavedEnvironmentConnection(
           );
         },
         onConfigEvent: (event) => {
+          const currentRuntime =
+            useSavedEnvironmentRuntimeStore.getState().byId[activeRecord.environmentId];
+          const nextStreamVersion = (currentRuntime?.serverConfigStreamVersion ?? 0) + 1;
           if (event.type === "snapshot") {
+            const wasStale = currentRuntime?.serverConfigStale === true;
             initialConfigSnapshot.resolve(event.config);
             useSavedEnvironmentRuntimeStore.getState().patch(activeRecord.environmentId, {
               descriptor: event.config.environment,
               serverConfig: event.config,
+              serverConfigStale: false,
+              serverConfigStreamVersion: nextStreamVersion,
             });
             // A renamed computer comes back as a new snapshot: its saved
             // record follows, so the name stays while it's offline.
@@ -2239,18 +2251,20 @@ async function ensureSavedEnvironmentConnection(
               activeRecord.environmentId,
               event.config.sourceControlAuthRevision,
             );
+            if (wasStale) {
+              notifySourceControlEnvironmentReconnected(activeRecord.environmentId);
+            }
             return;
           }
-          const currentConfig =
-            useSavedEnvironmentRuntimeStore.getState().byId[activeRecord.environmentId]
-              ?.serverConfig ?? null;
+          const currentConfig = currentRuntime?.serverConfig ?? null;
           const nextConfig = applyServerConfigStreamEvent(currentConfig, event);
           if (!nextConfig) {
             return;
           }
-          useSavedEnvironmentRuntimeStore
-            .getState()
-            .patch(activeRecord.environmentId, { serverConfig: nextConfig });
+          useSavedEnvironmentRuntimeStore.getState().patch(activeRecord.environmentId, {
+            serverConfig: nextConfig,
+            serverConfigStreamVersion: nextStreamVersion,
+          });
         },
         onWelcome: (payload) => {
           // Only until the config stream has spoken: after that it alone
