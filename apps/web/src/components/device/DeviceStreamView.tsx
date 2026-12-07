@@ -1,3 +1,4 @@
+// @effect-diagnostics globalTimers:off - Wheel scroll release and tap ring fade run on plain DOM timers.
 import type { DevicePlatform } from "@threadlines/contracts";
 import {
   type DeviceAxElement,
@@ -45,15 +46,115 @@ const FRAME_INSET = BEZEL + 1;
 /** Room around a drawn body for its buttons and the focus ring, in px. */
 const STAGE_MARGIN = 10;
 
+/** Movement in px before a press switches from pointer cursor to grabbing. */
+const DRAG_CURSOR_THRESHOLD_PX = 4;
+/** Idle window after the last wheel tick before lifting the virtual scroll touch. */
+const WHEEL_END_DELAY_MS = 120;
+/** Brief hold before fading out the tap indicator on release so quick taps stay visible. */
+const TAP_INDICATOR_HOLD_MS = 90;
+/** Keep wheel-emulated touch anchors clear of OS edge gestures (notification shade, back swipe). */
+const WHEEL_ANCHOR_MIN = 0.15;
+const WHEEL_ANCHOR_MAX = 0.85;
+const WHEEL_BOUND_MIN = 0.08;
+const WHEEL_BOUND_MAX = 0.92;
+const WHEEL_MAX_STEP = 0.25;
+
+const EDITABLE_AX_ROLES = new Set([
+  "EditText",
+  "AutoCompleteTextView",
+  "MultiAutoCompleteTextView",
+  "AppCompatEditText",
+  "TextInputEditText",
+  "TextField",
+  "SecureTextField",
+  "SearchField",
+]);
+
+function isEditableAxElement(element: DeviceAxElement | null, platform: DevicePlatform): boolean {
+  if (!element) return false;
+  if (EDITABLE_AX_ROLES.has(element.role)) return true;
+  if (platform === "ios" && element.role === "TextView") return true;
+  return element.role.endsWith("EditText");
+}
+
+/** Command shortcuts forwarded to the focused device screen without stealing app/window chords. */
+function isDeviceMetaEditChord(event: {
+  readonly metaKey: boolean;
+  readonly ctrlKey: boolean;
+  readonly altKey: boolean;
+  readonly shiftKey: boolean;
+  readonly key: string;
+}): boolean {
+  if (!event.metaKey || event.ctrlKey || event.altKey) return false;
+  const lower = event.key.toLowerCase();
+  if (lower === "a" && !event.shiftKey) return true;
+  if (lower === "z") return true;
+  if (
+    event.key === "ArrowLeft" ||
+    event.key === "ArrowRight" ||
+    event.key === "ArrowUp" ||
+    event.key === "ArrowDown"
+  ) {
+    return true;
+  }
+  if (event.key === "Backspace" && !event.shiftKey) return true;
+  return false;
+}
+
+/** Ctrl shortcuts that Android text editing consumes; other Ctrl chords stay free for app bindings. */
+function isAndroidCtrlEditChord(event: {
+  readonly ctrlKey: boolean;
+  readonly metaKey: boolean;
+  readonly altKey: boolean;
+  readonly shiftKey: boolean;
+  readonly key: string;
+}): boolean {
+  if (!event.ctrlKey || event.metaKey || event.altKey) return false;
+  const lower = event.key.toLowerCase();
+  if (lower === "a" && !event.shiftKey) return true;
+  if (lower === "z") return true;
+  if (lower === "y" && !event.shiftKey) return true;
+  if (
+    event.key === "ArrowLeft" ||
+    event.key === "ArrowRight" ||
+    event.key === "ArrowUp" ||
+    event.key === "ArrowDown"
+  ) {
+    return true;
+  }
+  if ((event.key === "Backspace" || event.key === "Delete") && !event.shiftKey) return true;
+  return false;
+}
+
+const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
+
 /** Where the user's finger is going: a display and its gesture, or the plain screen. */
 type ActivePointer = {
   readonly id: number;
+  readonly startClientX: number;
+  readonly startClientY: number;
+  dragging: boolean;
   x: number;
   y: number;
   /** Visual 0..1 coords on the active screen, for recording Duo gestures. */
   visual?: { readonly x: number; readonly y: number };
   /** iPhone Duo: the display the gesture started on. */
   readonly panel?: DuoPanelId;
+};
+
+/** An in-flight wheel/trackpad scroll translated into a virtual touch drag. */
+type ActiveWheelScroll = {
+  /** Anchor in visual 0..1 screen coords (so Duo scrolls follow screen axes in every rotation). */
+  readonly anchorX: number;
+  readonly anchorY: number;
+  /** Current touch position in visual 0..1 screen coords. */
+  readonly vx: number;
+  readonly vy: number;
+  /** Last raw framebuffer coords sent (equals vx/vy on non-Duo devices). */
+  readonly rawX: number;
+  readonly rawY: number;
+  readonly panel?: DuoPanelId;
+  readonly timer: ReturnType<typeof setTimeout> | null;
 };
 
 const rectStyle = (rect: Rect): CSSProperties => ({
@@ -179,6 +280,70 @@ export function DeviceStreamView(props: {
     if (!axShown && axFocus !== null) setAxFocus(null);
   }
   const heldKeys = useRef(new Map<string, KeyboardEvent>());
+  const [screenFocused, setScreenFocused] = useState(false);
+  const [dragging, setDragging] = useState(false);
+  const touchIndicatorRef = useRef<HTMLSpanElement>(null);
+  const touchIndicatorTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const wheelScroll = useRef<ActiveWheelScroll | null>(null);
+
+  const showTouchIndicator = (clientX: number, clientY: number) => {
+    const layer = layerRef.current;
+    const dot = touchIndicatorRef.current;
+    if (!layer || !dot) return;
+    if (touchIndicatorTimer.current !== null) {
+      clearTimeout(touchIndicatorTimer.current);
+      touchIndicatorTimer.current = null;
+    }
+    const rect = layer.getBoundingClientRect();
+    dot.style.left = `${clamp(clientX - rect.left, 0, rect.width)}px`;
+    dot.style.top = `${clamp(clientY - rect.top, 0, rect.height)}px`;
+    dot.style.opacity = "1";
+    dot.dataset.active = "true";
+  };
+
+  const hideTouchIndicator = useCallback((immediate = false) => {
+    if (touchIndicatorTimer.current !== null) {
+      clearTimeout(touchIndicatorTimer.current);
+      touchIndicatorTimer.current = null;
+    }
+    const clear = () => {
+      const dot = touchIndicatorRef.current;
+      if (!dot) return;
+      dot.style.opacity = "0";
+      delete dot.dataset.active;
+    };
+    if (immediate) {
+      clear();
+      return;
+    }
+    touchIndicatorTimer.current = setTimeout(() => {
+      touchIndicatorTimer.current = null;
+      clear();
+    }, TAP_INDICATOR_HOLD_MS);
+  }, []);
+
+  const endWheelScroll = useCallback(() => {
+    const active = wheelScroll.current;
+    if (!active) return;
+    if (active.timer !== null) clearTimeout(active.timer);
+    wheelScroll.current = null;
+    if (active.panel !== undefined) {
+      client.sendRawTouch("end", active.rawX, active.rawY, { x: active.vx, y: active.vy });
+    } else {
+      client.sendTouch("end", active.rawX, active.rawY);
+    }
+  }, [client]);
+
+  useEffect(
+    () => () => {
+      endWheelScroll();
+      if (touchIndicatorTimer.current !== null) {
+        clearTimeout(touchIndicatorTimer.current);
+        touchIndicatorTimer.current = null;
+      }
+    },
+    [endWheelScroll],
+  );
 
   // Lay the drawing out: where it sits, how it turns, and the screen as the user sees it.
   const drawing = (() => {
@@ -245,15 +410,212 @@ export function DeviceStreamView(props: {
 
   const activePointer = useRef<ActivePointer | null>(null);
   const layerRef = useRef<HTMLDivElement>(null);
+  const [layerEl, setLayerEl] = useState<HTMLDivElement | null>(null);
+  const bindLayer = useCallback((node: HTMLDivElement | null) => {
+    layerRef.current = node;
+    setLayerEl(node);
+  }, []);
   // After a handoff the input is already on the other display: the stream
   // client lifted or dropped the held touch, so the view just forgets the
   // gesture. Sending its end now would release it on the wrong screen.
   const activeDuoPanel = drawing.kind === "duo" ? drawing.layout.active : null;
   useEffect(() => {
     const pointer = activePointer.current;
-    if (pointer?.panel === undefined || pointer.panel === activeDuoPanel) return;
-    activePointer.current = null;
-  }, [activeDuoPanel]);
+    if (pointer?.panel !== undefined && pointer.panel !== activeDuoPanel) {
+      activePointer.current = null;
+      setDragging(false);
+      hideTouchIndicator(true);
+    }
+    const wheel = wheelScroll.current;
+    if (wheel?.panel !== undefined && wheel.panel !== activeDuoPanel) {
+      if (wheel.timer !== null) clearTimeout(wheel.timer);
+      wheelScroll.current = null;
+    }
+  }, [activeDuoPanel, hideTouchIndicator]);
+
+  useEffect(() => {
+    if (!state.input.connected || (axShown && props.axInspect)) {
+      endWheelScroll();
+    }
+  }, [state.input.connected, axShown, props.axInspect, endWheelScroll]);
+
+  useEffect(() => {
+    if (!layerEl) return;
+    const onWheel = (event: WheelEvent) => {
+      if (
+        !state.input.connected ||
+        (axShown && props.axInspect) ||
+        activePointer.current !== null ||
+        event.ctrlKey
+      ) {
+        return;
+      }
+      if (event.deltaX === 0 && event.deltaY === 0) return;
+      const rect = layerEl.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+
+      const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? rect.height * 0.8 : 1;
+      const dx = event.deltaX * unit;
+      const dy = event.deltaY * unit;
+
+      if (drawing.kind === "duo") {
+        const scale = drawing.fit.scale;
+        const screenBox = drawing.screenRect;
+        if (scale <= 0 || !screenBox || screenBox.width <= 0 || screenBox.height <= 0) return;
+        const point = {
+          x: (event.clientX - rect.left) / scale,
+          y: (event.clientY - rect.top) / scale,
+        };
+        const hit = duoTouchPoint(drawing.layout, point.x, point.y);
+        if (!hit?.active) return;
+        const duoRawAtVisual = (vx: number, vy: number) => {
+          const stageX = (screenBox.x - layerOrigin.x + vx * screenBox.width) / scale;
+          const stageY = (screenBox.y - layerOrigin.y + vy * screenBox.height) / scale;
+          return duoPanelPoint(drawing.layout, hit.panel, stageX, stageY);
+        };
+        event.preventDefault();
+        const stepX = clamp(-dx / screenBox.width, -WHEEL_MAX_STEP, WHEEL_MAX_STEP);
+        const stepY = clamp(-dy / screenBox.height, -WHEEL_MAX_STEP, WHEEL_MAX_STEP);
+        let active = wheelScroll.current;
+        if (active && active.panel !== hit.panel) {
+          endWheelScroll();
+          active = null;
+        }
+        if (!active) {
+          const anchorX = clamp(
+            (event.clientX - rect.left - (screenBox.x - layerOrigin.x)) / screenBox.width,
+            WHEEL_ANCHOR_MIN,
+            WHEEL_ANCHOR_MAX,
+          );
+          const anchorY = clamp(
+            (event.clientY - rect.top - (screenBox.y - layerOrigin.y)) / screenBox.height,
+            WHEEL_ANCHOR_MIN,
+            WHEEL_ANCHOR_MAX,
+          );
+          const raw = duoRawAtVisual(anchorX, anchorY);
+          if (!raw) return;
+          client.sendRawTouch("begin", raw.x, raw.y, { x: anchorX, y: anchorY });
+          active = {
+            anchorX,
+            anchorY,
+            vx: anchorX,
+            vy: anchorY,
+            rawX: raw.x,
+            rawY: raw.y,
+            panel: hit.panel,
+            timer: null,
+          };
+          wheelScroll.current = active;
+        } else if (active.timer !== null) {
+          clearTimeout(active.timer);
+        }
+        let nextVx = active.vx + stepX;
+        let nextVy = active.vy + stepY;
+        if (
+          nextVx < WHEEL_BOUND_MIN ||
+          nextVx > WHEEL_BOUND_MAX ||
+          nextVy < WHEEL_BOUND_MIN ||
+          nextVy > WHEEL_BOUND_MAX
+        ) {
+          client.sendRawTouch("end", active.rawX, active.rawY, { x: active.vx, y: active.vy });
+          const anchorRaw = duoRawAtVisual(active.anchorX, active.anchorY);
+          if (!anchorRaw) {
+            wheelScroll.current = null;
+            return;
+          }
+          client.sendRawTouch("begin", anchorRaw.x, anchorRaw.y, {
+            x: active.anchorX,
+            y: active.anchorY,
+          });
+          nextVx = clamp(active.anchorX + stepX, WHEEL_BOUND_MIN, WHEEL_BOUND_MAX);
+          nextVy = clamp(active.anchorY + stepY, WHEEL_BOUND_MIN, WHEEL_BOUND_MAX);
+        }
+        const nextRaw = duoRawAtVisual(nextVx, nextVy);
+        if (!nextRaw) {
+          endWheelScroll();
+          return;
+        }
+        client.sendRawTouch("move", nextRaw.x, nextRaw.y, { x: nextVx, y: nextVy });
+        wheelScroll.current = {
+          ...active,
+          vx: nextVx,
+          vy: nextVy,
+          rawX: nextRaw.x,
+          rawY: nextRaw.y,
+          timer: setTimeout(endWheelScroll, WHEEL_END_DELAY_MS),
+        };
+        return;
+      }
+
+      event.preventDefault();
+      const stepX = clamp(-dx / rect.width, -WHEEL_MAX_STEP, WHEEL_MAX_STEP);
+      const stepY = clamp(-dy / rect.height, -WHEEL_MAX_STEP, WHEEL_MAX_STEP);
+      let active = wheelScroll.current;
+      if (active && active.panel !== undefined) {
+        endWheelScroll();
+        active = null;
+      }
+      if (!active) {
+        const anchorX = clamp(
+          (event.clientX - rect.left) / rect.width,
+          WHEEL_ANCHOR_MIN,
+          WHEEL_ANCHOR_MAX,
+        );
+        const anchorY = clamp(
+          (event.clientY - rect.top) / rect.height,
+          WHEEL_ANCHOR_MIN,
+          WHEEL_ANCHOR_MAX,
+        );
+        client.sendTouch("begin", anchorX, anchorY);
+        active = {
+          anchorX,
+          anchorY,
+          vx: anchorX,
+          vy: anchorY,
+          rawX: anchorX,
+          rawY: anchorY,
+          timer: null,
+        };
+        wheelScroll.current = active;
+      } else if (active.timer !== null) {
+        clearTimeout(active.timer);
+      }
+      let nextX = active.vx + stepX;
+      let nextY = active.vy + stepY;
+      if (
+        nextX < WHEEL_BOUND_MIN ||
+        nextX > WHEEL_BOUND_MAX ||
+        nextY < WHEEL_BOUND_MIN ||
+        nextY > WHEEL_BOUND_MAX
+      ) {
+        client.sendTouch("end", active.rawX, active.rawY);
+        client.sendTouch("begin", active.anchorX, active.anchorY);
+        nextX = clamp(active.anchorX + stepX, WHEEL_BOUND_MIN, WHEEL_BOUND_MAX);
+        nextY = clamp(active.anchorY + stepY, WHEEL_BOUND_MIN, WHEEL_BOUND_MAX);
+      }
+      client.sendTouch("move", nextX, nextY);
+      wheelScroll.current = {
+        ...active,
+        vx: nextX,
+        vy: nextY,
+        rawX: nextX,
+        rawY: nextY,
+        timer: setTimeout(endWheelScroll, WHEEL_END_DELAY_MS),
+      };
+    };
+    layerEl.addEventListener("wheel", onWheel, { passive: false });
+    return () => layerEl.removeEventListener("wheel", onWheel);
+  }, [
+    layerEl,
+    state.input.connected,
+    axShown,
+    props.axInspect,
+    drawing,
+    layerOrigin.x,
+    layerOrigin.y,
+    client,
+    endWheelScroll,
+  ]);
 
   /** 0..1 of the screen the user sees, for the plain and single frames and the overlay. */
   const screenPoint = (event: PointerEvent<HTMLElement>) => {
@@ -295,6 +657,7 @@ export function DeviceStreamView(props: {
       return;
     }
     if (!state.input.connected) return;
+    endWheelScroll();
     if (drawing.kind === "duo") {
       const point = duoPoint(event);
       if (!point) return;
@@ -305,18 +668,30 @@ export function DeviceStreamView(props: {
       event.currentTarget.setPointerCapture(event.pointerId);
       activePointer.current = {
         id: event.pointerId,
+        startClientX: event.clientX,
+        startClientY: event.clientY,
+        dragging: false,
         x: hit.x,
         y: hit.y,
         ...(visual ? { visual } : {}),
         panel: hit.panel,
       };
+      showTouchIndicator(event.clientX, event.clientY);
       client.sendRawTouch("begin", hit.x, hit.y, visual);
       return;
     }
     const point = screenPoint(event);
     if (!point) return;
     event.currentTarget.setPointerCapture(event.pointerId);
-    activePointer.current = { id: event.pointerId, x: point.x, y: point.y };
+    activePointer.current = {
+      id: event.pointerId,
+      startClientX: event.clientX,
+      startClientY: event.clientY,
+      dragging: false,
+      x: point.x,
+      y: point.y,
+    };
+    showTouchIndicator(event.clientX, event.clientY);
     client.sendTouch("begin", point.x, point.y);
   };
   const move = (event: PointerEvent<HTMLDivElement>) => {
@@ -326,6 +701,14 @@ export function DeviceStreamView(props: {
       setAxFocus(element ? { element, tapped: false } : null);
     }
     if (pointer?.id !== event.pointerId) return;
+    if (
+      !pointer.dragging &&
+      Math.hypot(event.clientX - pointer.startClientX, event.clientY - pointer.startClientY) >
+        DRAG_CURSOR_THRESHOLD_PX
+    ) {
+      pointer.dragging = true;
+      setDragging(true);
+    }
     if (pointer.panel !== undefined && drawing.kind === "duo") {
       const point = duoPoint(event);
       if (!point) return;
@@ -333,6 +716,8 @@ export function DeviceStreamView(props: {
       const over = duoTouchPoint(drawing.layout, point.x, point.y);
       if (over && over.panel !== pointer.panel) {
         activePointer.current = null;
+        setDragging(false);
+        hideTouchIndicator(true);
         client.sendRawTouch("end", pointer.x, pointer.y, pointer.visual);
         return;
       }
@@ -342,6 +727,7 @@ export function DeviceStreamView(props: {
       pointer.x = raw.x;
       pointer.y = raw.y;
       if (visual) pointer.visual = visual;
+      showTouchIndicator(event.clientX, event.clientY);
       client.sendRawTouch("move", raw.x, raw.y, visual);
       return;
     }
@@ -349,12 +735,15 @@ export function DeviceStreamView(props: {
     if (!point) return;
     pointer.x = point.x;
     pointer.y = point.y;
+    showTouchIndicator(event.clientX, event.clientY);
     client.sendTouch("move", point.x, point.y);
   };
   const end = (event: PointerEvent<HTMLDivElement>) => {
     const pointer = activePointer.current;
     if (pointer?.id !== event.pointerId) return;
     activePointer.current = null;
+    if (pointer.dragging) setDragging(false);
+    hideTouchIndicator(event.type === "pointercancel" || event.type === "lostpointercapture");
     if (pointer.panel !== undefined) {
       let { x, y } = pointer;
       let visual = pointer.visual;
@@ -400,19 +789,36 @@ export function DeviceStreamView(props: {
     </div>
   ) : null;
 
+  const frameFocused = screenFocused && state.input.connected;
+  const touchCursor =
+    props.axInspect && axShown
+      ? "cursor-help"
+      : !state.input.connected
+        ? "cursor-default"
+        : dragging
+          ? "cursor-grabbing"
+          : axShown && isEditableAxElement(axFocus?.element ?? null, platform)
+            ? "cursor-text"
+            : "cursor-pointer";
+
   return (
     <div className="flex min-h-0 min-w-0 flex-1">
       <div
         ref={hostRef}
         className={cn(
           "relative min-h-0 min-w-0 flex-1 overflow-hidden outline-none",
-          // An overlay, so the focus ring paints above the canvas.
-          "after:pointer-events-none after:absolute after:inset-0 after:z-20 after:rounded-md focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-ring",
+          // Fall back to a container focus ring when the device frame itself cannot show focus.
+          !state.input.connected &&
+            "after:pointer-events-none after:absolute after:inset-0 after:z-20 after:rounded-md focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-ring",
         )}
         tabIndex={0}
         role="application"
         aria-label={platform === "ios" ? "iOS Simulator screen" : "Android Emulator screen"}
         data-testid="device-screen"
+        data-focused={frameFocused ? "" : undefined}
+        onFocus={(event) => {
+          if (event.target === event.currentTarget) setScreenFocused(true);
+        }}
         onKeyDown={(event) => {
           if (event.target !== event.currentTarget) return;
           // Shift+Escape releases keyboard focus from the device screen (no keyboard trap).
@@ -421,12 +827,21 @@ export function DeviceStreamView(props: {
             event.currentTarget.blur();
             return;
           }
-          if (event.metaKey) return;
+          if (event.metaKey) {
+            if (!isDeviceMetaEditChord(event)) return;
+            event.preventDefault();
+            client.sendKey(event.nativeEvent, "down");
+            return;
+          }
           // Let paste chords fire the paste event.
           if (
             (event.ctrlKey && (event.key === "v" || event.key === "V")) ||
             (event.shiftKey && event.key === "Insert")
           ) {
+            return;
+          }
+          // Leave unrelated Ctrl chords (e.g. Ctrl+1, Ctrl+Tab) uncanceled on Android.
+          if (platform === "android" && event.ctrlKey && !isAndroidCtrlEditChord(event)) {
             return;
           }
           event.preventDefault();
@@ -436,6 +851,7 @@ export function DeviceStreamView(props: {
         onKeyUp={(event) => {
           if (event.target !== event.currentTarget) return;
           const hadKey = heldKeys.current.delete(event.code);
+          if (platform === "ios" && !hadKey) return;
           if (event.metaKey && !hadKey) return;
           if (
             !hadKey &&
@@ -446,7 +862,9 @@ export function DeviceStreamView(props: {
           }
           client.sendKey(event.nativeEvent, "up");
         }}
-        onBlur={() => {
+        onBlur={(event) => {
+          if (event.target !== event.currentTarget) return;
+          setScreenFocused(false);
           for (const key of heldKeys.current.values()) client.sendKey(key, "up");
           heldKeys.current.clear();
         }}
@@ -460,7 +878,10 @@ export function DeviceStreamView(props: {
           <div
             data-testid="device-frame"
             data-frame="plain"
-            className="absolute rounded-4xl border border-border bg-muted"
+            className={cn(
+              "absolute rounded-4xl border bg-muted transition-colors duration-150",
+              frameFocused ? "border-primary-readable/60" : "border-border",
+            )}
             style={{
               left: drawing.screenRect.x - FRAME_INSET,
               top: drawing.screenRect.y - FRAME_INSET,
@@ -532,6 +953,7 @@ export function DeviceStreamView(props: {
                         canvasTurn={panel.canvasTurn}
                         hinge={panel.id === 3}
                         inactive={panel.id !== drawing.layout.active}
+                        focused={frameFocused}
                         mountCanvas={panel.id === 1 ? mountCoverCanvas : mountInnerCanvas}
                       />
                     ))
@@ -543,6 +965,7 @@ export function DeviceStreamView(props: {
                       x={0}
                       y={0}
                       canvasTurn={drawing.turns.canvasTurn}
+                      focused={frameFocused}
                       mountCanvas={mountMainCanvas}
                     />
                   )}
@@ -552,12 +975,9 @@ export function DeviceStreamView(props: {
           </div>
         )}
         <div
-          ref={layerRef}
+          ref={bindLayer}
           data-testid="device-touch-layer"
-          className={cn(
-            "absolute z-10 touch-none select-none",
-            props.axInspect && axShown && "cursor-help",
-          )}
+          className={cn("absolute z-10 touch-none select-none", touchCursor)}
           style={rectStyle(layerRect)}
           onPointerDown={begin}
           onPointerMove={move}
@@ -568,6 +988,12 @@ export function DeviceStreamView(props: {
           onPointerCancel={end}
           onLostPointerCapture={end}
         >
+          <span
+            ref={touchIndicatorRef}
+            aria-hidden
+            data-testid="device-touch-indicator"
+            className="pointer-events-none absolute z-20 size-4 -translate-x-1/2 -translate-y-1/2 rounded-full border border-white/80 bg-white/25 opacity-0 outline-1 outline-black/45 transition-opacity duration-150"
+          />
           {ax ? (
             <div
               aria-hidden

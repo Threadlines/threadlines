@@ -96,6 +96,125 @@ describe("findAndroidSdk", () => {
       expect(sdk.javaHome).toBe(javaHome);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
+
+  it.live("finds keg-only Homebrew OpenJDK and prefers the highest versioned formula", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const base = yield* fs.makeTempDirectoryScoped({ prefix: "tl-android-brew-" });
+      const sdkRoot = path.join(base, "sdk");
+      yield* fs.makeDirectory(path.join(sdkRoot, "platform-tools"), { recursive: true });
+      yield* fs.writeFileString(path.join(sdkRoot, "platform-tools", "adb"), "");
+
+      const brewPrefix = path.join(base, "homebrew");
+      const jdk8 = path.join(
+        brewPrefix,
+        "opt",
+        "openjdk@8",
+        "libexec",
+        "openjdk.jdk",
+        "Contents",
+        "Home",
+      );
+      const jdk21 = path.join(
+        brewPrefix,
+        "opt",
+        "openjdk@21",
+        "libexec",
+        "openjdk.jdk",
+        "Contents",
+        "Home",
+      );
+      for (const home of [jdk8, jdk21]) {
+        yield* fs.makeDirectory(path.join(home, "bin"), { recursive: true });
+        yield* fs.writeFileString(path.join(home, "bin", "java"), "");
+      }
+
+      const versioned = yield* findAndroidSdk(
+        { ANDROID_HOME: sdkRoot, HOME: base, HOMEBREW_PREFIX: brewPrefix, PATH: "" },
+        "darwin",
+      );
+      expect(versioned.javaHome).toBe(jdk21);
+
+      const unversioned = path.join(
+        brewPrefix,
+        "opt",
+        "openjdk",
+        "libexec",
+        "openjdk.jdk",
+        "Contents",
+        "Home",
+      );
+      yield* fs.makeDirectory(path.join(unversioned, "bin"), { recursive: true });
+      yield* fs.writeFileString(path.join(unversioned, "bin", "java"), "");
+
+      const defaultFormula = yield* findAndroidSdk(
+        { ANDROID_HOME: sdkRoot, HOME: base, HOMEBREW_PREFIX: brewPrefix, PATH: "" },
+        "darwin",
+      );
+      expect(defaultFormula.javaHome).toBe(unversioned);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live("finds a user macOS JDK under ~/Library/Java/JavaVirtualMachines", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const base = yield* fs.makeTempDirectoryScoped({ prefix: "tl-android-user-jdk-" });
+      const sdkRoot = path.join(base, "sdk");
+      yield* fs.makeDirectory(path.join(sdkRoot, "platform-tools"), { recursive: true });
+      yield* fs.writeFileString(path.join(sdkRoot, "platform-tools", "adb"), "");
+
+      const userJdk = path.join(
+        base,
+        "Library",
+        "Java",
+        "JavaVirtualMachines",
+        "temurin-21.jdk",
+        "Contents",
+        "Home",
+      );
+      yield* fs.makeDirectory(path.join(userJdk, "bin"), { recursive: true });
+      yield* fs.writeFileString(path.join(userJdk, "bin", "java"), "");
+
+      const sdk = yield* findAndroidSdk({ ANDROID_HOME: sdkRoot, HOME: base, PATH: "" }, "darwin");
+      expect(sdk.javaHome).toBe(userJdk);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live(
+    "finds an executable java on PATH while skipping the macOS /usr/bin stub and non-executable files",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const base = yield* fs.makeTempDirectoryScoped({ prefix: "tl-android-path-jdk-" });
+        const sdkRoot = path.join(base, "sdk");
+        yield* fs.makeDirectory(path.join(sdkRoot, "platform-tools"), { recursive: true });
+        yield* fs.writeFileString(path.join(sdkRoot, "platform-tools", "adb"), "");
+
+        const staleJdk = path.join(base, "stale-jdk");
+        yield* fs.makeDirectory(path.join(staleJdk, "bin"), { recursive: true });
+        yield* fs.writeFileString(path.join(staleJdk, "bin", "java"), "");
+        yield* fs.chmod(path.join(staleJdk, "bin", "java"), 0o644);
+
+        const jdkHome = path.join(base, "custom-jdk");
+        yield* fs.makeDirectory(path.join(jdkHome, "bin"), { recursive: true });
+        yield* fs.writeFileString(path.join(jdkHome, "bin", "java"), "");
+        yield* fs.chmod(path.join(jdkHome, "bin", "java"), 0o755);
+
+        const sdk = yield* findAndroidSdk(
+          {
+            ANDROID_HOME: sdkRoot,
+            HOME: base,
+            PATH: `/usr/bin:${path.join(staleJdk, "bin")}:${path.join(jdkHome, "bin")}`,
+          },
+          "darwin",
+          { systemJvmDirs: [], defaultHomebrewPrefixes: [] },
+        );
+        expect(sdk.javaHome).toBe(jdkHome);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
 });
 
 describe("agentDeviceDaemonEnv", () => {

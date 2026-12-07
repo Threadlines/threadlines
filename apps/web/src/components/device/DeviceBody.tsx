@@ -37,6 +37,8 @@ export function DeviceBodyView(props: {
   readonly hinge?: boolean;
   /** A display not in front: its last picture, dimmed. */
   readonly inactive?: boolean;
+  /** The device screen currently holds keyboard focus. */
+  readonly focused?: boolean;
   readonly children?: ReactNode;
   readonly testId?: string;
 }) {
@@ -97,8 +99,18 @@ export function DeviceBodyView(props: {
         );
       })}
       <div
-        className="absolute inset-0"
-        style={{ borderRadius: cornerRadii(bodyRadii, scale, 0), background: BAND_COLOR }}
+        className="absolute inset-0 transition-[outline-color] duration-150"
+        style={{
+          borderRadius: cornerRadii(bodyRadii, scale, 0),
+          background: BAND_COLOR,
+          ...(props.focused && !props.inactive
+            ? {
+                outline:
+                  "1.5px solid color-mix(in oklab, var(--primary-readable) 65%, transparent)",
+                outlineOffset: "1.5px",
+              }
+            : {}),
+        }}
       />
       <div
         className="absolute bg-black"
