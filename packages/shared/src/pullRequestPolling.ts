@@ -41,13 +41,15 @@ export function pullRequestChecksInMotion(
   detail: Pick<PullRequestDetail, "state" | "checks" | "mergeability" | "updatedAt">,
   now: number,
 ): boolean {
-  if (detail.checks.some((check) => check.status === "pending")) {
+  if (detail.checks.some((check) => check.status === "pending" && check.expected !== true)) {
     return true;
   }
   if (detail.state !== "open") {
     return false;
   }
-  const unsettled = detail.checks.length === 0 || detail.mergeability === "unknown";
+  const hasExpectedCheck = detail.checks.some((check) => check.expected === true);
+  const unsettled =
+    detail.checks.length === 0 || hasExpectedCheck || detail.mergeability === "unknown";
   const updatedAt = Date.parse(detail.updatedAt);
   return (
     unsettled && Number.isFinite(updatedAt) && now - updatedAt < PULL_REQUEST_FRESH_PUSH_WATCH_MS
@@ -114,6 +116,9 @@ export function shouldPollPullRequestDetail(
 ): boolean {
   return (
     pullRequestChecksInMotion(detail, now) ||
-    (detail.state === "open" && pullRequestArmedToMerge(detail) && detail.mergeGate !== "blocked")
+    (detail.state === "open" &&
+      pullRequestArmedToMerge(detail) &&
+      detail.mergeGate !== "blocked" &&
+      detail.mergeGate !== "behind")
   );
 }

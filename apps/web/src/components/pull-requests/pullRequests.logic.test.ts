@@ -23,6 +23,7 @@ import {
   buildReviewCommentHandoff,
   countNeedsYou,
   formatPullRequestBaseFreshness,
+  formatPullRequestBehindLabel,
   formatPullRequestSelection,
   formatPullRequestChecksHeadline,
   formatPullRequestChecksSummary,
@@ -45,11 +46,13 @@ import {
   pullRequestProjectFacets,
   pullRequestFiltersFromSearch,
   pullRequestFromGitStatus,
+  pullRequestBlockedLabel,
   pullRequestBadgeTone,
   pullRequestDetailOutranksListing,
   pullRequestFiltersToSearch,
   pullRequestLabelColor,
   pullRequestMergeQueueLabel,
+  pullRequestNeedsBranchUpdateLabel,
   resolveDefaultMergeMethod,
   resolveMergeWhenReadyBlock,
   resolveNeedsYouReason,
@@ -2484,5 +2487,148 @@ describe("host-scoped pull request identity", () => {
     };
     expect(withListedLanding(checkoutPr, mergedForkPr)).toBe(checkoutPr);
     expect(withListedLanding(checkoutPr, mergedOtherHostPr)).toBe(checkoutPr);
+  });
+});
+
+describe("branch update status, expected checks, and merge block diagnostics", () => {
+  it("surfaces update-branch and conflicts in Needs you, list badges, and readiness sort order", () => {
+    const ready = entry({
+      number: 1,
+      viewerIsAuthor: true,
+      reviewDecision: "approved",
+      checksState: "success",
+      mergeGate: "clear",
+    });
+    const behind = entry({
+      number: 2,
+      viewerIsAuthor: true,
+      reviewDecision: "approved",
+      checksState: "success",
+      mergeGate: "behind",
+      needsBranchUpdate: true,
+    });
+    const conflicting = entry({
+      number: 3,
+      viewerIsAuthor: true,
+      mergeability: "conflicting",
+    });
+    const blocked = entry({
+      number: 4,
+      viewerIsAuthor: true,
+      mergeGate: "blocked",
+    });
+
+    expect(resolveNeedsYouReason(behind)).toBe("Update branch");
+    expect(resolveNeedsYouReason(conflicting)).toBe("Conflicts");
+    expect(pullRequestNeedsBranchUpdateLabel(behind)).toBe("Update branch");
+    expect(pullRequestBlockedLabel(blocked)).toBe("Blocked");
+    expect(pullRequestBlockedLabel(behind)).toBeNull();
+
+    // Readiness sort puts clear PRs ahead of blocked and behind PRs.
+    expect(
+      sortPullRequests([blocked, behind, ready], "readiness").map((row) => row.number),
+    ).toEqual([1, 4, 2]);
+  });
+
+  it("syncs mergeGate and needsBranchUpdate from shared observations onto list entries", () => {
+    const listed = entry({
+      number: 1256,
+      mergeGate: "blocked",
+      observedAt: "2026-10-26T10:00:00.000Z",
+    });
+    const updated = withPullRequestRecordOnEntry(listed, {
+      provider: "github",
+      repository: "threadlines/threadlines",
+      number: 1256,
+      sequence: 2,
+      observedAt: "2026-10-26T10:05:00.000Z",
+      title: listed.title,
+      url: listed.url,
+      headBranch: listed.headBranch,
+      state: "open",
+      mergeGate: "blocked",
+      needsBranchUpdate: true,
+    });
+    expect(updated.needsBranchUpdate).toBe(true);
+    expect(pullRequestNeedsBranchUpdateLabel(updated)).toBe("Update branch");
+  });
+
+  it("counts expected required checks separately from running checks and diagnoses strict-behind and unresolved threads", () => {
+    const checks: PullRequestCheck[] = [
+      { name: "Vercel", status: "success", description: null, url: null },
+      {
+        name: "Release Smoke",
+        status: "pending",
+        description: "Waiting for status to be reported",
+        url: null,
+        required: true,
+        expected: true,
+      },
+      {
+        name: "Browser Test",
+        status: "pending",
+        description: "Waiting for status to be reported",
+        url: null,
+        required: true,
+        expected: true,
+      },
+    ];
+    const summary = summarizePullRequestChecks(checks);
+    expect(summary).toMatchObject({
+      total: 3,
+      passing: 1,
+      failing: 0,
+      pending: 2,
+      expected: 2,
+      skipped: 0,
+      state: "pending",
+    });
+    expect(formatPullRequestChecksHeadline(summary)).toBe("2 of 3 expected");
+    expect(formatPullRequestChecksSummary(summary)).toBe("2 expected, 1 passed");
+
+    const baseDetail = {
+      state: "open" as const,
+      isDraft: false,
+      mergeability: "mergeable" as const,
+      mergeGate: "blocked" as const,
+      reviewDecision: "approved" as const,
+      checks,
+      checksState: "pending" as const,
+      baseComparison: "behind" as const,
+      behindBy: 4,
+      requiresUpToDateBranch: true,
+      requiresConversationResolution: true,
+      unresolvedThreadCount: 2,
+    };
+
+    expect(resolvePullRequestMergeBlock(baseDetail)).toBe("Update the branch first");
+    expect(
+      resolvePullRequestMergeBlock({
+        ...baseDetail,
+        baseComparison: "up-to-date",
+      }),
+    ).toBe("Waiting on 2 required checks");
+    expect(
+      resolvePullRequestMergeBlock({
+        ...baseDetail,
+        baseComparison: "up-to-date",
+        checks: [{ name: "Vercel", status: "success", description: null, url: null }],
+      }),
+    ).toBe("Resolve 2 review conversations first");
+    expect(
+      formatPullRequestBehindLabel({
+        baseComparison: "unknown",
+        behindBy: null,
+        mergeGate: "behind",
+      }),
+    ).toBe("behind");
+    expect(
+      formatPullRequestBaseFreshness({
+        baseBranch: "main",
+        baseComparison: "unknown",
+        behindBy: null,
+        mergeGate: "behind",
+      }),
+    ).toBe("Behind main");
   });
 });

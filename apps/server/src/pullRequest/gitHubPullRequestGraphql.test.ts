@@ -3,14 +3,19 @@ import { assert, describe, it } from "@effect/vitest";
 import * as Result from "effect/Result";
 
 import {
+  buildGitHubReviewSubmissionJson,
   decodeGitHubAuthoredPullRequestsJson,
+  decodeGitHubBranchRulesJson,
   decodeGitHubDetailBaseStateJson,
+  decodeGitHubFailedWorkflowRunsPageJson,
   decodeGitHubImmediatelyMergeableJson,
+  decodeGitHubOrgTeamsJson,
   decodeGitHubPullRequestConversationJson,
   decodeGitHubPullRequestLookupJson,
   decodeGitHubPullRequestViewedFilesPageJson,
   decodeGitHubReviewerCandidatesJson,
   decodeGitHubSubjectScopeJson,
+  resolveFailedGitHubWorkflowRunIds,
 } from "./gitHubPullRequestGraphql.ts";
 
 function decoded<A>(result: Result.Result<A, unknown>, subject: string): A {
@@ -251,6 +256,64 @@ describe("decodeGitHubDetailBaseStateJson", () => {
       { behindBy: null, mergeQueue: { position: null } },
     );
   });
+  it("reports viewerCanUpdateBranch and unresolved thread count with pagination info", () => {
+    assert.deepStrictEqual(
+      baseState({
+        viewerCanUpdateBranch: true,
+        baseRef: { compare: { behindBy: 4 } },
+        reviewThreads: {
+          pageInfo: { hasNextPage: true, endCursor: "cursor-2" },
+          nodes: [{ isResolved: false }, { isResolved: true }, { isResolved: false }],
+        },
+      }),
+      {
+        behindBy: 4,
+        viewerCanUpdateBranch: true,
+        unresolvedThreadCount: 2,
+        unresolvedThreadsPageInfo: { hasNextPage: true, endCursor: "cursor-2" },
+      },
+    );
+  });
+});
+
+describe("decodeGitHubBranchRulesJson", () => {
+  it("unions classic branchProtectionRule and refUpdateRule requirements", () => {
+    const rules = decoded(
+      decodeGitHubBranchRulesJson(
+        JSON.stringify({
+          data: {
+            repository: {
+              ref: {
+                branchProtectionRule: {
+                  requiresStrictStatusChecks: true,
+                  requiresConversationResolution: false,
+                  requiredStatusChecks: [
+                    { context: "Release Smoke", app: { slug: "github-actions" } },
+                    { context: "Browser Test", app: { slug: "github-actions" } },
+                  ],
+                },
+                refUpdateRule: {
+                  requiredStatusCheckContexts: ["Browser Test", "Security Scan"],
+                  requiresConversationResolution: true,
+                },
+              },
+            },
+          },
+        }),
+      ),
+      "branch rules",
+    );
+
+    assert.deepStrictEqual(rules, {
+      requiresUpToDateBranch: true,
+      requiresConversationResolution: true,
+      requiredStatusChecks: [
+        { context: "Release Smoke", appSlug: "github-actions" },
+        { context: "Browser Test", appSlug: "github-actions" },
+        { context: "Security Scan", appSlug: null },
+      ],
+    });
+  });
 });
 
 describe("decodeGitHubImmediatelyMergeableJson", () => {
@@ -381,15 +444,15 @@ describe("decodeGitHubAuthoredPullRequestsJson", () => {
     ...overrides,
   });
 
-  it("keeps authored pull requests armed while queued without an auto-merge request", () => {
+  it("keeps authored pull requests armed while queued without an auto-merge request and reads mergeStateStatus", () => {
     const rows = decoded(
       decodeGitHubAuthoredPullRequestsJson(
         JSON.stringify({
           data: {
             search: {
               nodes: [
-                node({ autoMergeRequest: null, isInMergeQueue: true }),
-                node({ autoMergeRequest: null, isInMergeQueue: false }),
+                node({ autoMergeRequest: null, isInMergeQueue: true, mergeStateStatus: "BEHIND" }),
+                node({ autoMergeRequest: null, isInMergeQueue: false, mergeStateStatus: "CLEAN" }),
               ],
             },
           },
@@ -398,8 +461,11 @@ describe("decodeGitHubAuthoredPullRequestsJson", () => {
       "authored search",
     );
     assert.deepStrictEqual(
-      rows.map((row) => row.autoMergeEnabled),
-      [true, false],
+      rows.map((row) => [row.autoMergeEnabled, row.mergeGate]),
+      [
+        [true, "behind"],
+        [false, "clear"],
+      ],
     );
   });
 
@@ -602,5 +668,143 @@ describe("decodeGitHubPullRequestViewedFilesPageJson", () => {
       hasNextPage: true,
       endCursor: "cursor-1",
     });
+  });
+});
+
+describe("decodeGitHubOrgTeamsJson", () => {
+  it("decodes unique org teams as unrequested team candidates", () => {
+    const teams = decoded(
+      decodeGitHubOrgTeamsJson(
+        JSON.stringify({
+          data: {
+            repository: {
+              owner: {
+                teams: {
+                  nodes: [
+                    { slug: "core", name: "Core", avatarUrl: "https://avatars/core" },
+                    { slug: "CORE", name: "Duplicate", avatarUrl: null },
+                    { slug: "infra", name: null, avatarUrl: null },
+                  ],
+                },
+              },
+            },
+          },
+        }),
+      ),
+      "org teams",
+    );
+
+    assert.deepStrictEqual(teams, [
+      {
+        id: "core",
+        kind: "team",
+        login: "core",
+        name: "Core",
+        avatarUrl: "https://avatars/core",
+        requested: false,
+      },
+      {
+        id: "infra",
+        kind: "team",
+        login: "infra",
+        name: null,
+        avatarUrl: null,
+        requested: false,
+      },
+    ]);
+  });
+});
+
+describe("buildGitHubReviewSubmissionJson", () => {
+  it("includes commit_id when pinning inline review comments to a viewed patch", () => {
+    const payload = JSON.parse(
+      buildGitHubReviewSubmissionJson({
+        verdict: "comment",
+        body: "Looks good",
+        commitId: "deadbeef1234",
+        comments: [
+          { path: "src/app.ts", position: { kind: "added", newLine: 10 }, body: "Check this." },
+        ],
+      }),
+    );
+
+    assert.strictEqual(payload.commit_id, "deadbeef1234");
+    assert.strictEqual(payload.event, "COMMENT");
+    assert.strictEqual(payload.comments.length, 1);
+  });
+});
+
+describe("resolveFailedGitHubWorkflowRunIds", () => {
+  it("deduplicates failing workflow runs and ignores failures superseded by a later pass", () => {
+    const page = decoded(
+      decodeGitHubFailedWorkflowRunsPageJson(
+        JSON.stringify({
+          data: {
+            repository: {
+              pullRequest: {
+                commits: {
+                  nodes: [
+                    {
+                      commit: {
+                        statusCheckRollup: {
+                          contexts: {
+                            pageInfo: { hasNextPage: false, endCursor: null },
+                            nodes: [
+                              {
+                                __typename: "CheckRun",
+                                name: "test",
+                                status: "COMPLETED",
+                                conclusion: "FAILURE",
+                                completedAt: "2026-08-31T10:00:00Z",
+                                checkSuite: {
+                                  workflowRun: { databaseId: 101, workflow: { name: "CI" } },
+                                },
+                              },
+                              {
+                                __typename: "CheckRun",
+                                name: "test",
+                                status: "COMPLETED",
+                                conclusion: "SUCCESS",
+                                completedAt: "2026-08-31T10:05:00Z",
+                                checkSuite: {
+                                  workflowRun: { databaseId: 102, workflow: { name: "CI" } },
+                                },
+                              },
+                              {
+                                __typename: "CheckRun",
+                                name: "browser",
+                                status: "COMPLETED",
+                                conclusion: "FAILURE",
+                                completedAt: "2026-08-31T10:02:00Z",
+                                checkSuite: {
+                                  workflowRun: { databaseId: 201, workflow: { name: "CI" } },
+                                },
+                              },
+                              {
+                                __typename: "CheckRun",
+                                name: "smoke",
+                                status: "COMPLETED",
+                                conclusion: "TIMED_OUT",
+                                completedAt: "2026-08-31T10:03:00Z",
+                                checkSuite: {
+                                  workflowRun: { databaseId: 201, workflow: { name: "CI" } },
+                                },
+                              },
+                            ],
+                          },
+                        },
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        }),
+      ),
+      "failed workflow runs",
+    );
+
+    assert.deepStrictEqual(resolveFailedGitHubWorkflowRunIds(page.entries), ["201"]);
   });
 });

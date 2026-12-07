@@ -233,6 +233,8 @@ export interface GitLabMergeRequestRow {
   readonly isDraft: boolean;
   /** `unknown` while GitLab is still checking, which every listing may see. */
   readonly mergeability: PullRequestMergeability;
+  /** Absent where GitLab does not say its rules hold the merge. */
+  readonly mergeGate?: PullRequestMergeGate;
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly settledAt?: string | null;
@@ -467,6 +469,7 @@ function toRow(raw: Schema.Schema.Type<typeof GitLabMergeRequestSchema>): GitLab
   const state = toState(raw);
   const headSha = trimmed(raw.diff_refs?.head_sha) ?? trimmed(raw.sha);
   const checksState = toChecksState(raw, headSha);
+  const mergeGate = toMergeGate(raw);
   const autoMergeEnabled =
     raw.merge_when_pipeline_succeeds == null && raw.auto_merge_enabled == null
       ? undefined
@@ -500,6 +503,7 @@ function toRow(raw: Schema.Schema.Type<typeof GitLabMergeRequestSchema>): GitLab
     }),
     labels: toLabels(raw.labels),
     ...(checksState === undefined ? {} : { checksState }),
+    ...(mergeGate === undefined ? {} : { mergeGate }),
     ...(autoMergeEnabled === undefined ? {} : { autoMergeEnabled }),
     ...(isCrossRepository === undefined ? {} : { isCrossRepository }),
   };

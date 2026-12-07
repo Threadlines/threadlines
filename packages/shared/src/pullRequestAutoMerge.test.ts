@@ -59,7 +59,49 @@ describe("resolvePullRequestAutoMergeStep", () => {
 
   it.each([
     [{ checksState: "pending" as const }, "Waiting for checks"],
-    [{ mergeGate: "blocked" as const }, "Waiting for required reviews"],
+    [{ mergeGate: "blocked" as const }, "Blocked by branch rules"],
+    [
+      { mergeGate: "blocked" as const, reviewDecision: "review-required" as const },
+      "Waiting for required reviews",
+    ],
+    [
+      { mergeGate: "blocked" as const, reviewDecision: "changes-requested" as const },
+      "Waiting for requested changes to be resolved",
+    ],
+    [
+      {
+        mergeGate: "blocked" as const,
+        requiresUpToDateBranch: true,
+        baseComparison: "behind" as const,
+      },
+      "Waiting for the branch to be updated",
+    ],
+    [
+      {
+        mergeGate: "blocked" as const,
+        requiresConversationResolution: true,
+        unresolvedThreadCount: 2,
+      },
+      "Waiting for review conversations to be resolved",
+    ],
+    [
+      {
+        mergeGate: "blocked" as const,
+        checksState: "pending" as const,
+        checks: [
+          { name: "Vercel", status: "success", description: null, url: null },
+          {
+            name: "Browser Test",
+            status: "pending",
+            description: "Waiting for status to be reported",
+            url: null,
+            required: true,
+            expected: true,
+          },
+        ],
+      },
+      "Waiting for required checks",
+    ],
     [{ mergeGate: "behind" as const }, "Waiting for the branch to be updated"],
     [{ mergeGate: undefined }, "Waiting for GitHub to allow the merge"],
     [{ isDraft: true }, "Waiting for it to be marked ready"],

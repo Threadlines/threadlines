@@ -125,6 +125,10 @@ export const PullRequestListEntry = Schema.Struct({
   checksState: Schema.optionalKey(PullRequestChecksState),
   /** Absent where the host does not say whether the branch still merges. */
   mergeability: Schema.optionalKey(PullRequestMergeability),
+  /** Absent where the listing does not say whether branch rules allow a merge right now. */
+  mergeGate: Schema.optionalKey(PullRequestMergeGate),
+  /** True when the branch is behind and must be updated before merging. */
+  needsBranchUpdate: Schema.optionalKey(Schema.Boolean),
   /** Auto-merge is enabled or the PR is in the merge queue; absent where the host does not say. */
   autoMergeEnabled: Schema.optionalKey(Schema.Boolean),
   labels: Schema.Array(PullRequestLabel),
@@ -218,6 +222,10 @@ export const PullRequestObservation = Schema.Struct({
   settledAt: Schema.optionalKey(IsoDateTime),
   /** Armed to merge on its own, or in the merge queue; absent until a read said. */
   autoMergeEnabled: Schema.optionalKey(Schema.Boolean),
+  /** Branch-rule gate from the newest read that reported it. */
+  mergeGate: Schema.optionalKey(PullRequestMergeGate),
+  /** Whether the branch must be updated before merging, from the newest read that knew. */
+  needsBranchUpdate: Schema.optionalKey(Schema.Boolean),
   /**
    * The checks on the head commit, from the newest full read of this pull
    * request (listings do not say which commit their checks ran on).
@@ -338,10 +346,18 @@ export type PullRequestCheckStatus = typeof PullRequestCheckStatus.Type;
 
 /** One run in the host's check rollup, as the detail surface lists it. */
 export const PullRequestCheck = Schema.Struct({
+  /** Stable identity distinguishing checks that share a display name across workflows or types. */
+  id: Schema.optionalKey(TrimmedNonEmptyString),
   name: TrimmedNonEmptyString,
   status: PullRequestCheckStatus,
   description: Schema.NullOr(Schema.String),
   url: Schema.NullOr(Schema.String),
+  /** True when the base branch's protection rules require this check to pass. */
+  required: Schema.optionalKey(Schema.Boolean),
+  /** True when a required check has not reported yet for the current head commit. */
+  expected: Schema.optionalKey(Schema.Boolean),
+  /** True when the host can re-run this check through the `rerun-failed-checks` action. */
+  rerunnable: Schema.optionalKey(Schema.Boolean),
 });
 export type PullRequestCheck = typeof PullRequestCheck.Type;
 
@@ -490,6 +506,7 @@ export const PullRequestAction = Schema.Literals([
   "update-branch",
   "enable-auto-merge",
   "disable-auto-merge",
+  "rerun-failed-checks",
 ]);
 export type PullRequestAction = typeof PullRequestAction.Type;
 
@@ -563,6 +580,12 @@ export const PullRequestViewerPermissions = Schema.Struct({
    * and description.
    */
   canManage: Schema.Boolean,
+  /**
+   * Whether the host allows the viewer to update this pull request's head
+   * branch (for example, GitHub's `viewerCanUpdateBranch`, which can be true
+   * for a fork PR author without push access on the base repository).
+   */
+  canUpdateBranch: Schema.optionalKey(Schema.Boolean),
 });
 export type PullRequestViewerPermissions = typeof PullRequestViewerPermissions.Type;
 
@@ -626,6 +649,14 @@ export const PullRequestDetail = Schema.Struct({
   baseComparison: PullRequestBaseComparison,
   /** Null where the host could not compare the branch with its base. */
   behindBy: Schema.NullOr(NonNegativeInt),
+  /** True when the base branch protection requires the head branch to be up to date before merging. */
+  requiresUpToDateBranch: Schema.optionalKey(Schema.Boolean),
+  /** True when the base branch protection requires review conversations to be resolved before merging. */
+  requiresConversationResolution: Schema.optionalKey(Schema.Boolean),
+  /** Number of unresolved review threads reported by the host. */
+  unresolvedThreadCount: Schema.optionalKey(NonNegativeInt),
+  /** True when thread pagination stopped at the read cap before seeing every thread. */
+  unresolvedThreadCountIncomplete: Schema.optionalKey(Schema.Boolean),
   /** Null where the host does not say whether it is armed to merge on its own. */
   autoMergeEnabled: Schema.NullOr(Schema.Boolean),
   /** The base is not the repository's default branch, so this sits on other work. */
@@ -644,6 +675,8 @@ export const PullRequestActivity = Schema.Struct({
   reviewThreads: Schema.Array(PullRequestReviewThread),
   /** The pull request description's own reactions. */
   reactions: Schema.Array(PullRequestReaction),
+  /** True when the host had more comments, reviews, or review threads than the read cap loaded. */
+  truncated: Schema.optionalKey(Schema.Boolean),
 });
 export type PullRequestActivity = typeof PullRequestActivity.Type;
 
@@ -670,6 +703,12 @@ export type PullRequestFileViewedEntry = typeof PullRequestFileViewedEntry.Type;
 export const PullRequestDiffResult = Schema.Struct({
   patch: Schema.String,
   truncated: Schema.Boolean,
+  /**
+   * Head commit SHA the returned patch was captured against, when known.
+   * Keeps inline review anchoring tied to the patch shown rather than a newer
+   * detail refresh.
+   */
+  headSha: Schema.optionalKey(TrimmedNonEmptyString),
   /**
    * Per-file viewed status from the host (GitHub) or server-local store.
    * Absent on older servers or when the host refused the viewed-state read.
@@ -793,6 +832,8 @@ export const PullRequestReviewInput = Schema.Struct({
   body: Schema.String.check(Schema.isMaxLength(PULL_REQUEST_COMMENT_MAX_LENGTH)),
   /** Empty for a verdict with no line comments, which is step 3's whole review. */
   comments: Schema.Array(PullRequestReviewCommentDraft),
+  /** Head commit SHA the inline comments were drafted against, when known. */
+  commitId: Schema.optionalKey(TrimmedNonEmptyString),
 });
 export type PullRequestReviewInput = typeof PullRequestReviewInput.Type;
 

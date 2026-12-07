@@ -15,6 +15,7 @@
  */
 import type {
   PullRequestChecksState,
+  PullRequestMergeGate,
   PullRequestObservation,
   PullRequestState,
   SourceControlProviderKind,
@@ -53,6 +54,10 @@ export interface PullRequestRead {
   readonly settledAt?: string | null | undefined;
   /** Armed or queued to merge; absent where the read does not say. */
   readonly autoMergeEnabled?: boolean | undefined;
+  /** Branch-rule gate; absent where the read does not say. */
+  readonly mergeGate?: PullRequestMergeGate | undefined;
+  /** Whether the branch must be updated before merging; absent where the read does not know. */
+  readonly needsBranchUpdate?: boolean | undefined;
   /** Present only from a read of the pull request itself, which knows its head. */
   readonly checks?:
     | {
@@ -69,6 +74,8 @@ export interface StoredPullRequestRecord {
   /** Apart from the state: a read that cannot tell drafts apart says nothing about one. */
   readonly draftReadAtMs: number | null;
   readonly autoMergeReadAtMs: number | null;
+  readonly mergeGateReadAtMs: number | null;
+  readonly needsBranchUpdateReadAtMs: number | null;
   readonly checksReadAtMs: number | null;
 }
 
@@ -98,10 +105,18 @@ export function recordPullRequestRead(
   const takesAutoMerge =
     read.autoMergeEnabled !== undefined &&
     (previous?.autoMergeReadAtMs == null || readAtMs >= previous.autoMergeReadAtMs);
+  const takesMergeGate =
+    read.mergeGate !== undefined &&
+    (previous?.mergeGateReadAtMs == null || readAtMs >= previous.mergeGateReadAtMs);
+  const takesNeedsBranchUpdate =
+    read.needsBranchUpdate !== undefined &&
+    (previous?.needsBranchUpdateReadAtMs == null || readAtMs >= previous.needsBranchUpdateReadAtMs);
   const takesChecks =
     read.checks !== undefined &&
     (previous?.checksReadAtMs == null || readAtMs >= previous.checksReadAtMs);
 
+  const state = takesState || before === undefined ? read.state : before.state;
+  const open = state === "open";
   const isDraft = takesDraft ? read.isDraft : before?.isDraft;
   const settledAt = takesState
     ? read.state === "open"
@@ -109,6 +124,12 @@ export function recordPullRequestRead(
       : (read.settledAt ?? (before?.state === read.state ? before.settledAt : undefined))
     : before?.settledAt;
   const autoMergeEnabled = takesAutoMerge ? read.autoMergeEnabled : before?.autoMergeEnabled;
+  const mergeGate = open ? (takesMergeGate ? read.mergeGate : before?.mergeGate) : undefined;
+  const needsBranchUpdate = open
+    ? takesNeedsBranchUpdate
+      ? read.needsBranchUpdate
+      : before?.needsBranchUpdate
+    : undefined;
   const checks =
     takesChecks && read.checks !== undefined
       ? { headSha: read.checks.headSha, state: read.checks.state, observedAt: iso }
@@ -128,10 +149,12 @@ export function recordPullRequestRead(
     title: takesState || before === undefined ? read.title : before.title,
     url: takesState || before === undefined ? read.url : before.url,
     headBranch: takesState || before === undefined ? read.headBranch : before.headBranch,
-    state: takesState || before === undefined ? read.state : before.state,
+    state,
     ...(isDraft === undefined ? {} : { isDraft }),
     ...(settledAt == null ? {} : { settledAt }),
     ...(autoMergeEnabled === undefined ? {} : { autoMergeEnabled }),
+    ...(mergeGate === undefined ? {} : { mergeGate }),
+    ...(needsBranchUpdate === undefined ? {} : { needsBranchUpdate }),
     ...(checks === undefined ? {} : { checks }),
   };
   const record: StoredPullRequestRecord = {
@@ -139,6 +162,10 @@ export function recordPullRequestRead(
     stateReadAtMs: takesState ? readAtMs : (previous?.stateReadAtMs ?? readAtMs),
     draftReadAtMs: takesDraft ? readAtMs : (previous?.draftReadAtMs ?? null),
     autoMergeReadAtMs: takesAutoMerge ? readAtMs : (previous?.autoMergeReadAtMs ?? null),
+    mergeGateReadAtMs: takesMergeGate ? readAtMs : (previous?.mergeGateReadAtMs ?? null),
+    needsBranchUpdateReadAtMs: takesNeedsBranchUpdate
+      ? readAtMs
+      : (previous?.needsBranchUpdateReadAtMs ?? null),
     checksReadAtMs: takesChecks ? readAtMs : (previous?.checksReadAtMs ?? null),
   };
   return { record, changed: before === undefined || !sameShownRecord(before, observation) };
@@ -156,6 +183,8 @@ function sameShownRecord(left: PullRequestObservation, right: PullRequestObserva
     left.isDraft === right.isDraft &&
     left.settledAt === right.settledAt &&
     left.autoMergeEnabled === right.autoMergeEnabled &&
+    left.mergeGate === right.mergeGate &&
+    left.needsBranchUpdate === right.needsBranchUpdate &&
     left.checks?.headSha === right.checks?.headSha &&
     left.checks?.state === right.checks?.state
   );

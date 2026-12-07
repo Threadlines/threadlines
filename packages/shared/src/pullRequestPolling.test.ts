@@ -77,11 +77,45 @@ describe("shouldPollPullRequestDetail", () => {
     const armed = { ...settled, checks: [check("success")], autoMergeEnabled: true };
     expect(shouldPollPullRequestDetail({ ...armed, mergeGate: "clear" as const }, now)).toBe(true);
     expect(shouldPollPullRequestDetail(armed, now)).toBe(true);
-    // Armed but blocked is a settled state: a review still owed does not
-    // clear itself, and reading every twenty seconds would only find that out.
+    // Armed but blocked or behind is a settled state: a review still owed or a
+    // stale branch does not clear itself, and reading every twenty seconds would
+    // only find that out.
     expect(shouldPollPullRequestDetail({ ...armed, mergeGate: "blocked" as const }, now)).toBe(
       false,
     );
+    expect(shouldPollPullRequestDetail({ ...armed, mergeGate: "behind" as const }, now)).toBe(
+      false,
+    );
+  });
+
+  it("fast-polls expected required checks only right after a push, while truly running checks keep polling", () => {
+    const expectedOnly = {
+      ...settled,
+      checks: [
+        {
+          name: "Browser Test",
+          status: "pending" as const,
+          description: "Waiting for status to be reported",
+          url: null,
+          required: true,
+          expected: true,
+        },
+      ],
+    };
+    expect(pullRequestChecksInMotion(expectedOnly, now)).toBe(false);
+    expect(shouldPollPullRequestDetail(expectedOnly, now)).toBe(false);
+    expect(
+      pullRequestChecksInMotion({ ...expectedOnly, updatedAt: "2026-09-04T11:59:30.000Z" }, now),
+    ).toBe(true);
+    expect(
+      pullRequestChecksInMotion(
+        {
+          ...expectedOnly,
+          checks: [...expectedOnly.checks, check("pending")],
+        },
+        now,
+      ),
+    ).toBe(true);
   });
 });
 

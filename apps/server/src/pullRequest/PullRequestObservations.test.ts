@@ -87,6 +87,33 @@ describe("recordPullRequestRead", () => {
     );
     assert.isFalse(again.changed);
   });
+
+  it("tracks mergeGate and needsBranchUpdate independently and clears them when the pull request settles or becomes clear", () => {
+    const behind = after(undefined, read({ mergeGate: "behind", needsBranchUpdate: true }), 1_000);
+    assert.isTrue(behind.changed);
+    assert.strictEqual(behind.record.observation.mergeGate, "behind");
+    assert.strictEqual(behind.record.observation.needsBranchUpdate, true);
+
+    // A shallow read that omits mergeGate / needsBranchUpdate preserves them.
+    const shallow = after(behind.record, read({ title: "Updated title" }), 2_000);
+    assert.strictEqual(shallow.record.observation.mergeGate, "behind");
+    assert.strictEqual(shallow.record.observation.needsBranchUpdate, true);
+
+    // Updating the branch clears needsBranchUpdate when the gate becomes clear.
+    const cleared = after(
+      shallow.record,
+      read({ title: "Updated title", mergeGate: "clear", needsBranchUpdate: false }),
+      3_000,
+    );
+    assert.isTrue(cleared.changed);
+    assert.strictEqual(cleared.record.observation.mergeGate, "clear");
+    assert.strictEqual(cleared.record.observation.needsBranchUpdate, false);
+
+    // Settling a PR clears stale gate/branch-update flags even if the read omits them.
+    const merged = after(behind.record, read({ state: "merged" }), 4_000);
+    assert.strictEqual(merged.record.observation.mergeGate, undefined);
+    assert.strictEqual(merged.record.observation.needsBranchUpdate, undefined);
+  });
 });
 
 describe("PullRequestObservations", () => {

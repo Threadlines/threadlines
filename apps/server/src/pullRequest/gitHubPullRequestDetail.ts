@@ -5,6 +5,7 @@ import {
   NonNegativeInt,
   TrimmedNonEmptyString,
   type PullRequestCheck,
+  type PullRequestChecksState,
   type PullRequestComment,
   type PullRequestCommit,
   type PullRequestMergeability,
@@ -12,6 +13,7 @@ import {
   type PullRequestMergeMethod,
   type PullRequestReviewer,
   type PullRequestReviewState,
+  type PullRequestState,
   type PullRequestWriteAccess,
 } from "@threadlines/contracts";
 import { decodeJsonResult } from "@threadlines/shared/schemaJson";
@@ -26,6 +28,8 @@ import {
   normalizeChecks,
   normalizeGitHubPullRequestListRow,
   normalizeMergeability,
+  normalizeMergeGate,
+  summarizeChecksState,
   type GitHubPullRequestListRow,
 } from "./gitHubPullRequestList.ts";
 
@@ -38,17 +42,14 @@ export const GITHUB_PULL_REQUEST_DETAIL_FIELDS = [
   GITHUB_PULL_REQUEST_LIST_CHECKS_FIELD,
   "body",
   "changedFiles",
-  "closedAt",
   "reviews",
-  "autoMergeRequest",
-  // What `gh pr merge` itself consults before it tries: the host's verdict on
-  // whether its rules would take the merge.
-  "mergeStateStatus",
   // Qualifies the head branch as `owner:branch`, which is the only name a
   // branch on a fork has in the base repository.
   "headRepositoryOwner",
   // The commit the checks ran on, so a reader can tell a read from before a push.
   "headRefOid",
+  // The current tip commit of the base branch, so advancing main invalidates cached behindBy.
+  "baseRefOid",
 ] as const;
 
 /** `gh pr view --json` fields for the conversation below the header. */
@@ -102,6 +103,8 @@ export interface GitHubPullRequestDetailRow extends GitHubPullRequestListRow {
   readonly headRepositoryOwnerLogin: string | null;
   /** Absent on a CLI too old to report it. */
   readonly headSha?: string;
+  /** Current tip commit of the base branch; absent on an older CLI. */
+  readonly baseSha?: string;
 }
 
 /** The conversation half of a `gh pr view` read, before GraphQL decorates it. */
@@ -153,6 +156,7 @@ const GitHubPullRequestDetailRowSchema = Schema.Struct({
     Schema.NullOr(Schema.Struct({ login: Schema.optional(Schema.NullOr(Schema.String)) })),
   ),
   headRefOid: Schema.optional(Schema.NullOr(Schema.String)),
+  baseRefOid: Schema.optional(Schema.NullOr(Schema.String)),
 });
 
 const GitHubPullRequestActivitySchema = Schema.Struct({
@@ -195,16 +199,32 @@ function normalizeReviewState(value: string | null | undefined): PullRequestRevi
 function normalizeReviewers(input: {
   readonly authorLogin: string | null;
   readonly reviewRequestedLogins: ReadonlyArray<string>;
+  readonly reviewRequestedTeams: ReadonlyArray<{
+    readonly slug: string;
+    readonly name: string | null;
+  }>;
   readonly reviews: ReadonlyArray<GitHubReview>;
 }): ReadonlyArray<PullRequestReviewer> {
   const excluded = input.authorLogin?.toLowerCase() ?? null;
   const requested = new Map<string, PullRequestReviewer>();
   for (const login of input.reviewRequestedLogins) {
-    const key = login.toLowerCase();
-    if (key !== excluded) {
-      // A GitHub user is addressed by their login; team requests never reach
-      // here. `gh pr view --json` names no picture, so the provider fills it.
+    const key = `user:${login.toLowerCase()}`;
+    if (login.toLowerCase() !== excluded) {
+      // A GitHub user is addressed by their login. `gh pr view --json` names no
+      // picture, so the provider fills it.
       requested.set(key, { id: login, kind: "user", login, state: "pending", avatarUrl: null });
+    }
+  }
+  for (const team of input.reviewRequestedTeams) {
+    const key = `team:${team.slug.toLowerCase()}`;
+    if (!requested.has(key)) {
+      requested.set(key, {
+        id: team.slug,
+        kind: "team",
+        login: team.slug,
+        state: "pending",
+        avatarUrl: null,
+      });
     }
   }
 
@@ -215,15 +235,16 @@ function normalizeReviewers(input: {
     if (login === null || state === null) {
       continue;
     }
-    const key = login.toLowerCase();
-    if (key === excluded || requested.has(key)) {
+    const lower = login.toLowerCase();
+    const userKey = `user:${lower}`;
+    if (lower === excluded || requested.has(userKey)) {
       continue;
     }
-    const previous = reviewed.get(key);
+    const previous = reviewed.get(lower);
     if (state === "commented" && previous !== undefined && previous.state !== "commented") {
       continue;
     }
-    reviewed.set(key, {
+    reviewed.set(lower, {
       id: login,
       kind: "user",
       login,
@@ -235,25 +256,83 @@ function normalizeReviewers(input: {
   return [...requested.values(), ...reviewed.values()];
 }
 
-/**
- * GitHub's `mergeStateStatus` as the gate the client renders. `BLOCKED` and
- * `BEHIND` are the two `gh pr merge` refuses on without `--admin`; `DIRTY` is a
- * conflict and already told through `mergeability`, and `UNKNOWN` is a host
- * that has not finished deciding, so both say nothing here.
- */
-function normalizeMergeGate(value: string | null | undefined): PullRequestMergeGate | undefined {
-  switch (value?.trim().toUpperCase()) {
-    case "BLOCKED":
-      return "blocked";
-    case "BEHIND":
-      return "behind";
-    case "CLEAN":
-    case "HAS_HOOKS":
-    case "UNSTABLE":
-      return "clear";
-    default:
-      return undefined;
+/** One required status check declared by base branch protection rules. */
+export interface GitHubRequiredStatusCheck {
+  readonly context: string;
+  /** Expected GitHub App slug (for example, `github-actions`), or null when any source counts. */
+  readonly appSlug: string | null;
+}
+
+function checkMatchesRequiredRule(
+  check: PullRequestCheck,
+  required: GitHubRequiredStatusCheck,
+): boolean {
+  if (check.name !== required.context) {
+    return false;
   }
+  if (required.appSlug === "github-actions") {
+    return check.rerunnable === true;
+  }
+  if (required.appSlug !== null && check.rerunnable === true) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Marks reported checks that base branch protection requires and, for open pull
+ * requests, appends synthetic expected rows for required checks that have not
+ * reported yet on the current head commit.
+ */
+export function applyRequiredStatusChecks(input: {
+  readonly state: PullRequestState;
+  readonly checks: ReadonlyArray<PullRequestCheck>;
+  readonly requiredChecks: ReadonlyArray<GitHubRequiredStatusCheck>;
+}): {
+  readonly checks: ReadonlyArray<PullRequestCheck>;
+  readonly checksState: PullRequestChecksState | undefined;
+} {
+  if (input.requiredChecks.length === 0) {
+    return {
+      checks: input.checks,
+      checksState: summarizeChecksState(input.checks),
+    };
+  }
+
+  const requiredMatched = Array.from({ length: input.requiredChecks.length }, () => false);
+  const annotated = input.checks.map((check): PullRequestCheck => {
+    let isRequired = false;
+    input.requiredChecks.forEach((rule, index) => {
+      if (checkMatchesRequiredRule(check, rule)) {
+        isRequired = true;
+        requiredMatched[index] = true;
+      }
+    });
+    return isRequired ? { ...check, required: true } : check;
+  });
+
+  const expected: PullRequestCheck[] = [];
+  if (input.state === "open") {
+    input.requiredChecks.forEach((rule, index) => {
+      if (!requiredMatched[index]) {
+        expected.push({
+          id: `expected:${rule.appSlug ?? ""}:${rule.context}`,
+          name: rule.context,
+          status: "pending",
+          description: "Waiting for status to be reported",
+          url: null,
+          required: true,
+          expected: true,
+        });
+      }
+    });
+  }
+
+  const checks = expected.length === 0 ? annotated : [...annotated, ...expected];
+  return {
+    checks,
+    checksState: summarizeChecksState(checks),
+  };
 }
 
 function toComment(input: {
@@ -403,6 +482,7 @@ export function decodeGitHubPullRequestDetailJson(
   const base = normalizeGitHubPullRequestListRow(row);
   const mergeGate = normalizeMergeGate(row.mergeStateStatus);
   const headSha = nonEmptyText(row.headRefOid);
+  const baseSha = nonEmptyText(row.baseRefOid);
   return Result.succeed({
     ...base,
     body: row.body ?? "",
@@ -415,12 +495,14 @@ export function decodeGitHubPullRequestDetailJson(
     reviewers: normalizeReviewers({
       authorLogin: base.author?.login ?? null,
       reviewRequestedLogins: base.reviewRequestedLogins,
+      reviewRequestedTeams: base.reviewRequestedTeams ?? [],
       reviews: row.reviews ?? [],
     }),
     checks: normalizeChecks(row.statusCheckRollup),
     ...(mergeGate === undefined ? {} : { mergeGate }),
     headRepositoryOwnerLogin: nonEmptyText(row.headRepositoryOwner?.login),
     ...(headSha === null ? {} : { headSha }),
+    ...(baseSha === null ? {} : { baseSha }),
   });
 }
 

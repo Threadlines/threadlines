@@ -263,6 +263,10 @@ export function PullRequestDetailPanel({
     readonly prKey: string;
     readonly headSha: string | undefined;
   } | null>(null);
+  const observedUpdatedAtRef = useRef<{
+    readonly prKey: string;
+    readonly updatedAt: string | undefined;
+  } | null>(null);
   const prKey = `${environmentId}\0${reference.projectId}\0${reference.repository}\0${reference.number}`;
   useEffect(() => {
     const nextHeadSha = detailData?.headSha;
@@ -294,6 +298,72 @@ export function PullRequestDetailPanel({
     queryClient,
     reference,
   ]);
+
+  // Keep comments, review threads, and commits in sync when polled detail sees
+  // `updatedAt` advance on the same PR, bypassing the server's 15s activity cache.
+  useEffect(() => {
+    const nextUpdatedAt = detailData?.updatedAt;
+    const previous = observedUpdatedAtRef.current;
+    observedUpdatedAtRef.current = { prKey, updatedAt: nextUpdatedAt };
+    if (
+      previous &&
+      previous.prKey === prKey &&
+      previous.updatedAt !== undefined &&
+      nextUpdatedAt !== undefined &&
+      previous.updatedAt !== nextUpdatedAt
+    ) {
+      const forcedActivity = pullRequestActivityQueryOptions({
+        environmentId,
+        reference,
+        force: true,
+      });
+      void queryClient.fetchQuery({ ...forcedActivity, staleTime: 0 }).catch(() => undefined);
+    }
+  }, [detailData?.updatedAt, environmentId, prKey, queryClient, reference]);
+
+  // Pin the head commit SHA that the currently displayed diff belongs to so
+  // inline review comments are anchored to the reviewed patch, not a newer push.
+  // Prefer the SHA returned alongside the diff by the server so a cached patch
+  // never inherits a newer detail headSha on remount.
+  const [diffSnapshot, setDiffSnapshot] = useState<{
+    readonly prKey: string;
+    readonly patch: string;
+    readonly headSha: string | null;
+  } | null>(null);
+  const currentPatch = diff.data?.patch ?? null;
+  const serverDiffHeadSha = diff.data?.headSha ?? null;
+  if (
+    currentPatch !== null &&
+    serverDiffHeadSha === null &&
+    (diffSnapshot === null || diffSnapshot.prKey !== prKey || diffSnapshot.patch !== currentPatch)
+  ) {
+    setDiffSnapshot({ prKey, patch: currentPatch, headSha: detailData?.headSha ?? null });
+  }
+  const diffHeadSha =
+    serverDiffHeadSha ??
+    (diffSnapshot !== null && diffSnapshot.prKey === prKey && diffSnapshot.patch === currentPatch
+      ? diffSnapshot.headSha
+      : (detailData?.headSha ?? null));
+
+  // Reconcile unresolved thread counts: prefer full loaded activity threads
+  // when untruncated, otherwise fall back to the host count from detail.
+  const unresolvedThreadCount = useMemo(() => {
+    if (activity.data && activity.data.truncated !== true) {
+      return activity.data.reviewThreads.filter((thread) => !thread.isResolved).length;
+    }
+    if (detailData?.unresolvedThreadCount !== undefined) {
+      return detailData.unresolvedThreadCount;
+    }
+    if (activity.data) {
+      return activity.data.reviewThreads.filter((thread) => !thread.isResolved).length;
+    }
+    return undefined;
+  }, [activity.data, detailData?.unresolvedThreadCount]);
+
+  const openCodeTab = useCallback(() => {
+    setCodeOpened(true);
+    setTab("code");
+  }, []);
 
   const handleRefresh = useCallback(() => {
     setIsRefreshing(true);
@@ -479,6 +549,7 @@ export function PullRequestDetailPanel({
         autoFocusTitle={autoFocusTitle}
         isRefreshing={isRefreshing || detailQuery.isFetching}
         onRefresh={handleRefresh}
+        {...(unresolvedThreadCount === undefined ? {} : { unresolvedThreadCount })}
         {...(onClose ? { onClose } : {})}
         {...(onReviewInThread ? { onCheckout: onReviewInThread } : {})}
         onOpenThread={openThread}
@@ -569,6 +640,8 @@ export function PullRequestDetailPanel({
               activityPending={activity.isPending}
               activityError={activity.isError}
               onRetryActivity={retryActivity}
+              {...(unresolvedThreadCount === undefined ? {} : { unresolvedThreadCount })}
+              {...(showCode ? { onOpenCodeTab: openCodeTab } : {})}
               {...(canHandoff ? { onSendToThread: sendCommentToThread, onFixCheck: fixCheck } : {})}
             />
           </div>
@@ -579,7 +652,9 @@ export function PullRequestDetailPanel({
                 reference={reference}
                 detail={data}
                 patch={diff.data?.patch ?? null}
+                diffHeadSha={diffHeadSha}
                 truncated={diff.data?.truncated ?? false}
+                activityTruncated={activity.data?.truncated === true}
                 viewedFiles={diff.data?.viewedFiles}
                 viewedStateSource={diff.data?.viewedStateSource}
                 isPending={diff.isPending}
@@ -647,6 +722,7 @@ function PullRequestDetailHeader({
   autoFocusTitle,
   isRefreshing,
   onRefresh,
+  unresolvedThreadCount,
   onClose,
   onCheckout,
   onOpenThread,
@@ -660,13 +736,20 @@ function PullRequestDetailHeader({
   readonly autoFocusTitle: boolean;
   readonly isRefreshing: boolean;
   readonly onRefresh: () => void;
+  readonly unresolvedThreadCount?: number;
   readonly onClose?: () => void;
   readonly onCheckout?: (request?: PullRequestCheckoutRequest) => void;
   readonly onOpenThread: () => void;
   readonly handoffs: PullRequestHandoffActions | null;
 }) {
   const tone = pullRequestBadgeTone(detail.state, detail.isDraft, pullRequestArmedToMerge(detail));
-  const actions = usePullRequestActions({ environmentId, reference, detail, handoffs });
+  const actions = usePullRequestActions({
+    environmentId,
+    reference,
+    detail,
+    handoffs,
+    ...(unresolvedThreadCount === undefined ? {} : { unresolvedThreadCount }),
+  });
   // A branch that no longer merges, said where the branches are named rather
   // than on a line of its own.
   const conflictLabel =
@@ -676,6 +759,10 @@ function PullRequestDetailHeader({
   const queueLabel = pullRequestMergeQueueLabel(detail);
   const behindLabel = formatPullRequestBehindLabel(detail);
   const freshness = formatPullRequestBaseFreshness(detail);
+  const mustUpdateBranch =
+    detail.state === "open" &&
+    (detail.mergeGate === "behind" ||
+      (detail.requiresUpToDateBranch === true && detail.baseComparison === "behind"));
   // Open is the resting state and the glyph already says it; the other three
   // are news, so they get a word.
   const stateWord = detail.state === "open" && !detail.isDraft ? null : tone.label;
@@ -808,7 +895,13 @@ function PullRequestDetailHeader({
               stale, so the branch line says so where it names the branch. */}
           {behindLabel ? (
             <TooltipWrapper tooltip={freshness ?? behindLabel}>
-              <span className="shrink-0" data-testid="pull-request-behind">
+              <span
+                className={cn(
+                  "shrink-0",
+                  mustUpdateBranch && "font-medium text-warning-foreground",
+                )}
+                data-testid="pull-request-behind"
+              >
                 {behindLabel}
               </span>
             </TooltipWrapper>
@@ -1119,6 +1212,7 @@ const RUNNING_ACTION_WORDS: Readonly<Record<PullRequestAction, string>> = {
   draft: "Converting to draft…",
   "enable-auto-merge": "Enabling auto-merge…",
   "disable-auto-merge": "Disabling auto-merge…",
+  "rerun-failed-checks": "Re-running failed checks…",
 };
 
 /**
@@ -1134,7 +1228,11 @@ const MENU_ACTIONS: ReadonlySet<PullRequestAction> = new Set([
 ]);
 
 type PullRequestConfirmation =
-  | { readonly action: "merge"; readonly mergeMethod: PullRequestMergeMethod }
+  | {
+      readonly action: "merge";
+      readonly mergeMethod: PullRequestMergeMethod;
+      readonly expectedHeadSha?: string;
+    }
   | { readonly action: "close" };
 
 /** Remembered per computer: whoever deletes merged branches always does. */
@@ -1167,11 +1265,13 @@ function usePullRequestActions({
   reference,
   detail,
   handoffs,
+  unresolvedThreadCount,
 }: {
   readonly environmentId: EnvironmentId;
   readonly reference: PullRequestRef;
   readonly detail: PullRequestDetail;
   readonly handoffs: PullRequestHandoffActions | null;
+  readonly unresolvedThreadCount?: number;
 }): PullRequestActionsView {
   const queryClient = useQueryClient();
   const mutation = useMutation(
@@ -1197,6 +1297,7 @@ function usePullRequestActions({
         readonly mergeMethod?: PullRequestMergeMethod;
         readonly updateMethod?: PullRequestUpdateMethod;
         readonly deleteBranch?: boolean;
+        readonly expectedHeadSha?: string;
       },
     ) => {
       mutation.mutate({ action, ...extra });
@@ -1222,9 +1323,9 @@ function usePullRequestActions({
   const showReopen = canManage && isReopenable && allows("reopen");
   const showDraftToggle = canManage && isOpen && allows(detail.isDraft ? "ready" : "draft");
 
-  // A base guarded by a merge queue: the queue picks the method, brings the
-  // branch current itself, and refuses a direct merge, so the only thing to
-  // offer is joining it. The queue's own position says whether it has been.
+  // A base guarded by a merge queue: the queue picks the method and refuses a
+  // direct merge, unless branch protection requires an up-to-date branch before
+  // admission into the queue.
   const queue = detail.mergeQueue ?? null;
   const isQueued = queue !== null && queue.position !== null;
   // A queued pull request need not carry a standing instruction any more, and
@@ -1243,38 +1344,47 @@ function usePullRequestActions({
     // Nothing left to arm once the host has taken it into the queue.
     !isQueued;
   const showMergeWhenReady = queue !== null && showEnableAutoMerge;
-  // Outside a queue the arming lives in the menu; under one it is the button.
+  // Outside a queue the arming lives in the menu; under one it is the button
+  // unless Update branch takes the primary slot first.
   const showEnableAutoMergeInMenu =
     queue === null && showEnableAutoMerge && resolvePullRequestAutoMergeBlock(detail) === null;
 
   const updateMethods = detail.capabilities.updateMethods;
-  const mergeBlock = resolvePullRequestMergeBlock(detail);
+  const mergeBlock = resolvePullRequestMergeBlock(
+    detail,
+    unresolvedThreadCount === undefined ? undefined : { unresolvedThreadCount },
+  );
   const mergeDisabled = isRunning || mergeBlock !== null;
   // Waiting on checks or on a stale base is the queue's own job, so the only
   // things that stop it are the two it cannot fix: a draft, and a conflict.
   const mergeWhenReadyBlock = resolveMergeWhenReadyBlock(detail);
   const defaultMergeMethod = resolveDefaultMergeMethod(detail.mergeMethods, rememberedMergeMethod);
   const canUpdateBranch =
-    canWrite && isOpen && allows("update-branch") && detail.mergeability !== "conflicting";
-  const isBehind = detail.baseComparison === "behind";
-  // Trailing the base only stands in the merge's way where the host says so:
-  // most repositories merge a stale branch as it is, and the host's own
-  // auto-merge does exactly that.
-  const mustUpdate = detail.mergeGate === "behind";
+    (detail.viewer.canUpdateBranch ?? canWrite) &&
+    isOpen &&
+    allows("update-branch") &&
+    detail.mergeability !== "conflicting";
+  const isBehind = detail.baseComparison === "behind" || detail.mergeGate === "behind";
+  // Trailing the base blocks merging where the host says `BEHIND` (except on a
+  // non-strict merge queue, which rebases/updates on admission) or where strict
+  // status-check protection requires an up-to-date branch.
+  const mustUpdate =
+    (detail.mergeGate === "behind" &&
+      !(queue !== null && detail.requiresUpToDateBranch === false)) ||
+    (detail.requiresUpToDateBranch === true && isBehind);
 
   // One primary action for the state the branch is in: work it cannot merge
-  // through first, then an update the host insists on, then the merge itself.
-  // Under a queue the last two collapse into one button, and a pull request
-  // already in the queue has no primary at all: the host owns it now.
+  // through first, then a required branch update (even before merge-queue
+  // admission), then merge-when-ready under a queue or Merge outside one.
   const primary: "resolve-conflicts" | "update-branch" | "merge" | "merge-when-ready" | null =
     isOpen && !detail.isDraft && detail.mergeability === "conflicting" && handoffs?.resolveConflicts
       ? "resolve-conflicts"
-      : queue !== null
-        ? showMergeWhenReady
-          ? "merge-when-ready"
-          : null
-        : canUpdateBranch && mustUpdate
-          ? "update-branch"
+      : canUpdateBranch && mustUpdate && !isQueued
+        ? "update-branch"
+        : queue !== null
+          ? showMergeWhenReady
+            ? "merge-when-ready"
+            : null
           : showMerge
             ? "merge"
             : null;
@@ -1282,23 +1392,28 @@ function usePullRequestActions({
   // to test it against the latest base, so it waits in the menu.
   const showUpdateBranchInMenu =
     canUpdateBranch && (isBehind || mustUpdate) && primary !== "update-branch";
+  // If Update branch took the primary slot on a queue-enabled branch, keep
+  // Merge when ready reachable in the menu until armed.
+  const showMergeWhenReadyInMenu =
+    showMergeWhenReady && primary !== "merge-when-ready" && mergeWhenReadyBlock === null;
   // A queue refuses a direct merge, so the merge never reaches the menu either.
   const showMergeInMenu = queue === null && showMerge && primary !== "merge" && mergeBlock === null;
   const hasMenuWrites =
     showDraftToggle ||
     showDisableAutoMerge ||
     showEnableAutoMergeInMenu ||
+    showMergeWhenReadyInMenu ||
     showMergeInMenu ||
     showUpdateBranchInMenu;
   // The two menu halves: the hand-offs, and the writes that are not buttons.
   const hasMenu = handoffs !== null || hasMenuWrites;
 
-  // Under a queue arming becomes the primary button, and an update the host
-  // does not insist on is a menu item. A write with a button of its own says so
-  // on that button; everything else says so on the line under the header.
+  // Under a queue arming becomes the primary button unless Update branch takes
+  // that slot. A write with a button of its own says so on that button;
+  // everything else says so on the line under the header.
   const runningOnItsOwnButton =
-    (runningAction === "enable-auto-merge" && showMergeWhenReady) ||
-    (runningAction === "update-branch" && !showUpdateBranchInMenu);
+    (runningAction === "enable-auto-merge" && primary === "merge-when-ready") ||
+    (runningAction === "update-branch" && primary === "update-branch");
   const menuRunningWord =
     runningAction !== null &&
     !runningOnItsOwnButton &&
@@ -1314,7 +1429,13 @@ function usePullRequestActions({
         className={cn(PHONE_ACTION_CLASS, detail.mergeMethods.length > 1 && "rounded-e-none")}
         disabled={mergeDisabled}
         data-testid="pull-request-merge"
-        onClick={() => setConfirming({ action: "merge", mergeMethod: defaultMergeMethod })}
+        onClick={() =>
+          setConfirming({
+            action: "merge",
+            mergeMethod: defaultMergeMethod,
+            ...(detail.headSha ? { expectedHeadSha: detail.headSha } : {}),
+          })
+        }
       >
         {runningAction === "merge"
           ? RUNNING_ACTION_WORDS.merge
@@ -1338,7 +1459,13 @@ function usePullRequestActions({
             {detail.mergeMethods.map((method) => (
               <MenuItem
                 key={method}
-                onClick={() => setConfirming({ action: "merge", mergeMethod: method })}
+                onClick={() =>
+                  setConfirming({
+                    action: "merge",
+                    mergeMethod: method,
+                    ...(detail.headSha ? { expectedHeadSha: detail.headSha } : {}),
+                  })
+                }
               >
                 {PULL_REQUEST_MERGE_METHOD_LABELS[method]}
               </MenuItem>
@@ -1490,7 +1617,11 @@ function usePullRequestActions({
                 <MenuItem
                   data-testid="pull-request-merge-menu-item"
                   onClick={() =>
-                    setConfirming({ action: "merge", mergeMethod: defaultMergeMethod })
+                    setConfirming({
+                      action: "merge",
+                      mergeMethod: defaultMergeMethod,
+                      ...(detail.headSha ? { expectedHeadSha: detail.headSha } : {}),
+                    })
                   }
                 >
                   {PULL_REQUEST_MERGE_METHOD_LABELS[defaultMergeMethod]}
@@ -1516,6 +1647,7 @@ function usePullRequestActions({
               (showDraftToggle ||
                 showDisableAutoMerge ||
                 showEnableAutoMergeInMenu ||
+                showMergeWhenReadyInMenu ||
                 showUpdateBranchInMenu) ? (
                 <MenuSeparator />
               ) : null}
@@ -1566,6 +1698,14 @@ function usePullRequestActions({
                       : "Cancel merge when ready"}
                 </MenuItem>
               ) : null}
+              {showMergeWhenReadyInMenu ? (
+                <MenuItem
+                  data-testid="pull-request-merge-when-ready-menu-item"
+                  onClick={() => run("enable-auto-merge", { mergeMethod: defaultMergeMethod })}
+                >
+                  Merge when ready
+                </MenuItem>
+              ) : null}
               {showEnableAutoMergeInMenu ? (
                 <MenuItem
                   data-testid="pull-request-enable-auto-merge"
@@ -1581,11 +1721,19 @@ function usePullRequestActions({
       </>
     );
 
-  // Whatever is holding the primary button back, whichever button it is. A
-  // disabled button cannot be focused, so this is written out as well as
-  // tucked in the button's own tooltip.
+  // Whatever is holding merging back: shown under disabled buttons, beside
+  // Update branch when branch rules require it, and under armed auto-merge /
+  // merge-when-ready PRs waiting to enter the queue.
   const primaryBlock =
-    primary === "merge" ? mergeBlock : primary === "merge-when-ready" ? mergeWhenReadyBlock : null;
+    primary === "merge"
+      ? mergeBlock
+      : primary === "merge-when-ready"
+        ? mergeWhenReadyBlock
+        : primary === "update-branch"
+          ? mergeBlock
+          : isOpen && !isQueued && detail.autoMergeEnabled === true && mergeBlock !== null
+            ? mergeBlock
+            : null;
 
   const notices = (
     <>
@@ -1619,6 +1767,12 @@ function usePullRequestActions({
     </>
   );
 
+  const headChangedWhileConfirming =
+    confirming?.action === "merge" &&
+    confirming.expectedHeadSha !== undefined &&
+    detail.headSha !== undefined &&
+    confirming.expectedHeadSha !== detail.headSha;
+
   const dialog = confirming ? (
     <AlertDialog
       open
@@ -1639,6 +1793,15 @@ function usePullRequestActions({
               : `The ${changeRequestWord(detail.provider)} stays on the host, and you can reopen it later.`}
           </AlertDialogDescription>
         </AlertDialogHeader>
+        {headChangedWhileConfirming ? (
+          <p
+            className="px-6 pb-3 text-xs text-warning-foreground"
+            data-testid="pull-request-merge-head-changed"
+          >
+            New commits were pushed since you opened this dialog. Cancel and review the latest
+            changes before merging.
+          </p>
+        ) : null}
         {/* Between the header and the footer, which each carry their own
             padding, so the row has to bring its own to line up with them. */}
         {confirming.action === "merge" ? (
@@ -1661,6 +1824,7 @@ function usePullRequestActions({
           </AlertDialogClose>
           <Button
             variant={confirming.action === "close" ? "destructive" : "default"}
+            disabled={headChangedWhileConfirming}
             onClick={() => {
               setConfirming(null);
               if (confirming.action === "merge") {
@@ -1668,6 +1832,9 @@ function usePullRequestActions({
                 run("merge", {
                   mergeMethod: confirming.mergeMethod,
                   ...(deleteBranch ? { deleteBranch: true } : {}),
+                  ...(confirming.expectedHeadSha
+                    ? { expectedHeadSha: confirming.expectedHeadSha }
+                    : {}),
                 });
               } else {
                 run("close");

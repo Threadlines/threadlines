@@ -484,6 +484,10 @@ function toEntry(input: {
     ...(row.mergeability === undefined || row.mergeability === "unknown"
       ? {}
       : { mergeability: row.mergeability }),
+    ...(row.mergeGate === undefined ? {} : { mergeGate: row.mergeGate }),
+    ...(row.state === "open" && (row.needsBranchUpdate === true || row.mergeGate === "behind")
+      ? { needsBranchUpdate: true }
+      : {}),
     ...(row.autoMergeEnabled === undefined ? {} : { autoMergeEnabled: row.autoMergeEnabled }),
     labels: row.labels,
     origin: input.origin,
@@ -568,6 +572,9 @@ function toDetail(input: {
       // A host lets the author close, reopen and rewrite their own pull
       // request without any rights over the repository it is aimed at.
       canManage: input.repository.writeAccess === "allowed" || viewerIsAuthor,
+      ...(row.viewerCanUpdateBranch === undefined
+        ? {}
+        : { canUpdateBranch: row.viewerCanUpdateBranch }),
     },
     mergeMethods: input.repository.mergeMethods,
     // What the host supports in general, narrowed to what this repository
@@ -583,6 +590,18 @@ function toDetail(input: {
     },
     baseComparison: row.baseComparison,
     behindBy: row.behindBy,
+    ...(row.requiresUpToDateBranch === undefined
+      ? {}
+      : { requiresUpToDateBranch: row.requiresUpToDateBranch }),
+    ...(row.requiresConversationResolution === undefined
+      ? {}
+      : { requiresConversationResolution: row.requiresConversationResolution }),
+    ...(row.unresolvedThreadCount === undefined
+      ? {}
+      : { unresolvedThreadCount: row.unresolvedThreadCount }),
+    ...(row.unresolvedThreadCountIncomplete === true
+      ? { unresolvedThreadCountIncomplete: true }
+      : {}),
     autoMergeEnabled: row.autoMergeEnabled ?? null,
     isStacked: defaultBranch !== null && row.baseBranch !== defaultBranch,
     defaultBranch,
@@ -635,8 +654,19 @@ function rowRead(
   provider: SourceControlProviderKind,
   host: string,
   repository: string,
-  row: ProviderChangeRequestSummary,
+  row: ProviderChangeRequestSummary & {
+    readonly mergeGate?: ProviderChangeRequest["mergeGate"];
+    readonly needsBranchUpdate?: boolean;
+  },
 ): PullRequestRead {
+  const needsBranchUpdate =
+    row.state !== "open"
+      ? undefined
+      : row.needsBranchUpdate === true || row.mergeGate === "behind"
+        ? true
+        : row.mergeGate === "clear"
+          ? false
+          : undefined;
   return {
     provider,
     host,
@@ -649,6 +679,8 @@ function rowRead(
     isDraft: row.isDraft,
     settledAt: row.settledAt,
     autoMergeEnabled: row.autoMergeEnabled,
+    ...(row.mergeGate === undefined ? {} : { mergeGate: row.mergeGate }),
+    ...(needsBranchUpdate === undefined ? {} : { needsBranchUpdate }),
   };
 }
 
@@ -660,6 +692,17 @@ function detailRead(
   row: ProviderChangeRequestDetail,
 ): PullRequestRead {
   const queued = row.mergeQueue?.position != null;
+  const needsBranchUpdate =
+    row.state !== "open"
+      ? undefined
+      : row.mergeGate === "behind" ||
+          (row.requiresUpToDateBranch === true && row.baseComparison === "behind")
+        ? true
+        : row.mergeGate === "clear" ||
+            row.baseComparison === "up-to-date" ||
+            row.requiresUpToDateBranch === false
+          ? false
+          : undefined;
   return {
     ...rowRead(provider, host, repository, row),
     // Armed or queued, as listings and lookups report it.
@@ -667,6 +710,7 @@ function detailRead(
       row.autoMergeEnabled === undefined && row.mergeQueue === undefined
         ? undefined
         : row.autoMergeEnabled === true || queued,
+    ...(needsBranchUpdate === undefined ? {} : { needsBranchUpdate }),
     checks: { headSha: row.headSha ?? null, state: row.checksState ?? null },
   };
 }
@@ -1290,6 +1334,12 @@ export const make = Effect.fn("makePullRequestService")(function* () {
       .pipe(Effect.mapError(asServiceError("activity")));
   });
 
+  const detailCache = yield* Cache.make({
+    capacity: PULL_REQUEST_CACHE_CAPACITY,
+    timeToLive: DETAIL_CACHE_TTL,
+    lookup: (key: string) => loadDetail(parsePullRequestCacheKey(key)),
+  });
+
   const loadDiff = Effect.fn("PullRequestService.loadDiff")(function* (key: PullRequestCacheKey) {
     const target = yield* requireTarget("diff", key.projectId, key.repository, key.host);
     yield* requireCapability({
@@ -1297,15 +1347,14 @@ export const make = Effect.fn("makePullRequestService")(function* () {
       allowed: target.provider.capabilities.diff,
       detail: "This host cannot show a diff.",
     });
-    return yield* target.provider
+    const cachedDetail = yield* Cache.getOption(detailCache, pullRequestCacheKey(key)).pipe(
+      Effect.catch(() => Effect.succeed(Option.none<PullRequestDetail>())),
+    );
+    const headSha = Option.isSome(cachedDetail) ? cachedDetail.value.headSha : undefined;
+    const rawDiff = yield* target.provider
       .getDiff({ ...repositoryRef(target), number: key.number })
       .pipe(Effect.mapError(asServiceError("diff")));
-  });
-
-  const detailCache = yield* Cache.make({
-    capacity: PULL_REQUEST_CACHE_CAPACITY,
-    timeToLive: DETAIL_CACHE_TTL,
-    lookup: (key: string) => loadDetail(parsePullRequestCacheKey(key)),
+    return headSha === undefined ? rawDiff : { ...rawDiff, headSha };
   });
 
   const activityCache = yield* Cache.make({
@@ -1743,6 +1792,7 @@ export const make = Effect.fn("makePullRequestService")(function* () {
           const wireDiff: PullRequestDiffResult = {
             patch: rawDiff.patch,
             truncated: rawDiff.truncated,
+            ...(rawDiff.headSha === undefined ? {} : { headSha: rawDiff.headSha }),
           };
           if (hostRead === null) {
             return wireDiff;
@@ -1781,6 +1831,7 @@ export const make = Effect.fn("makePullRequestService")(function* () {
         const wireDiff: PullRequestDiffResult = {
           patch: rawDiff.patch,
           truncated: rawDiff.truncated,
+          ...(rawDiff.headSha === undefined ? {} : { headSha: rawDiff.headSha }),
         };
         const fileDigests = extractPullRequestDiffFileDigests(rawDiff.patch, {
           truncated: rawDiff.truncated,
@@ -1973,6 +2024,13 @@ export const make = Effect.fn("makePullRequestService")(function* () {
           });
         }
 
+        const key = pullRequestCacheKey({
+          projectId: target.project.projectId,
+          host: target.project.host,
+          repository: target.repository,
+          number: input.number,
+        });
+        const previousDetail = Option.getOrUndefined(yield* Cache.getOption(detailCache, key));
         const removeAgentCreditsOnMerge = needsMergeMethod
           ? yield* Option.match(serverSettingsOption, {
               onNone: () => Effect.succeed<boolean | undefined>(undefined),
@@ -2006,16 +2064,55 @@ export const make = Effect.fn("makePullRequestService")(function* () {
         // The action moved the pull request's own state, which every listing
         // renders, so nothing cached about it is still true.
         yield* invalidateAfterWrite({ target, number: input.number, lists: true });
+        if (input.action === "update-branch") {
+          yield* Cache.invalidate(diffCache, key);
+        }
+
+        const fallbackResult = (): PullRequestActionResult => {
+          const prevState = previousDetail?.state ?? "open";
+          const prevDraft = previousDetail?.isDraft ?? false;
+          switch (input.action) {
+            case "merge":
+              return { state: "merged", isDraft: false };
+            case "close":
+              return { state: "closed", isDraft: prevDraft };
+            case "reopen":
+              return { state: "open", isDraft: prevDraft };
+            case "ready":
+              return { state: prevState, isDraft: false };
+            case "draft":
+              return { state: prevState, isDraft: true };
+            case "update-branch":
+            case "enable-auto-merge":
+            case "disable-auto-merge":
+            case "rerun-failed-checks":
+              return { state: prevState, isDraft: prevDraft };
+          }
+        };
 
         // Read back through the service's own path, so the answer and the cache
-        // the client reads next are the same fresh detail.
-        const detail = yield* readDetail({
+        // the client reads next are the same fresh detail. If the follow-up
+        // read fails after the write already succeeded on the host, return a
+        // best-effort state instead of telling the client the write failed.
+        return yield* readDetail({
           projectId: input.projectId,
           host: target.project.host,
           repository: target.repository,
           number: input.number,
-        });
-        return { state: detail.state, isDraft: detail.isDraft } satisfies PullRequestActionResult;
+        }).pipe(
+          Effect.map((detail): PullRequestActionResult => ({
+            state: detail.state,
+            isDraft: detail.isDraft,
+          })),
+          Effect.catch((error) =>
+            Effect.logWarning("pull-request.action.readback-failed", {
+              action: input.action,
+              repository: target.repository,
+              number: input.number,
+              detail: error.detail,
+            }).pipe(Effect.as(fallbackResult())),
+          ),
+        );
       }),
     submitReview: (input) =>
       Effect.gen(function* () {
@@ -2054,6 +2151,7 @@ export const make = Effect.fn("makePullRequestService")(function* () {
             verdict: input.verdict,
             body: input.body,
             comments: input.comments,
+            ...(input.commitId === undefined ? {} : { commitId: input.commitId }),
           })
           .pipe(Effect.mapError(asServiceError("submitReview")));
 

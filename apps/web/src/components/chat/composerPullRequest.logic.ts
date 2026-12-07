@@ -39,6 +39,7 @@ import {
   summarizePullRequestChecks,
   resolveMergeWhenReadyBlock,
   resolvePullRequestAutoMergeBlock,
+  resolvePullRequestMergeBlock,
   type ThreadPullRequest,
 } from "../pull-requests/pullRequests.logic";
 
@@ -73,7 +74,7 @@ export interface ComposerPullRequestChip {
 
 /** One status bucket of a check run, as the popover lists it. */
 export interface ComposerPullRequestCheckBucket {
-  readonly id: "pending" | "failure" | "success" | "skipped";
+  readonly id: "pending" | "expected" | "failure" | "success" | "skipped";
   readonly label: string;
   readonly count: number;
 }
@@ -150,9 +151,11 @@ export function composerPullRequestCheckBuckets(
   checks: readonly PullRequestCheck[],
 ): readonly ComposerPullRequestCheckBucket[] {
   const summary = summarizePullRequestChecks(checks);
+  const running = summary.pending - summary.expected;
   return (
     [
-      { id: "pending", label: "In progress", count: summary.pending },
+      { id: "pending", label: "In progress", count: running },
+      { id: "expected", label: "Expected", count: summary.expected },
       { id: "failure", label: "Failed", count: summary.failing },
       { id: "success", label: "Passed", count: summary.passing },
       { id: "skipped", label: "Skipped", count: summary.skipped },
@@ -315,8 +318,38 @@ export type ComposerAutoMergeControl =
   | { readonly kind: "hidden" }
   | { readonly kind: "queued" }
   | { readonly kind: "unavailable"; readonly reason: string }
-  | { readonly kind: "toggle"; readonly checked: boolean }
+  | { readonly kind: "toggle"; readonly checked: boolean; readonly status?: string | null }
   | { readonly kind: "server"; readonly checked: boolean; readonly status: string | null };
+
+/** Whether the branch must be updated before merging (and is not already queued or conflicting). */
+export function composerNeedsBranchUpdate(
+  detail: Pick<
+    PullRequestDetail,
+    | "state"
+    | "mergeability"
+    | "mergeGate"
+    | "baseComparison"
+    | "requiresUpToDateBranch"
+    | "mergeQueue"
+  >,
+): boolean {
+  if (detail.state !== "open" || detail.mergeability === "conflicting" || isInMergeQueue(detail)) {
+    return false;
+  }
+  return (
+    detail.mergeGate === "behind" ||
+    (detail.requiresUpToDateBranch === true && detail.baseComparison === "behind")
+  );
+}
+
+/** Whether the composer popover can offer an inline Update branch button for this pull request. */
+export function composerCanUpdateBranch(detail: PullRequestDetail): boolean {
+  return (
+    composerNeedsBranchUpdate(detail) &&
+    (detail.viewer.canUpdateBranch ?? canAttemptPullRequestWrite(detail.viewer)) &&
+    detail.capabilities.actions.includes("update-branch")
+  );
+}
 
 /** What the server weighs, besides the pull request itself, before it merges. */
 interface ServerAutoMergeContext {
@@ -374,7 +407,10 @@ export function composerAutoMergeControl(
       detail.autoMergeEnabled ? "disable-auto-merge" : "enable-auto-merge",
     );
   if (hostCanArm && detail.autoMergeEnabled) {
-    return { kind: "toggle", checked: true };
+    const status = resolvePullRequestMergeBlock(detail);
+    return status === null
+      ? { kind: "toggle", checked: true }
+      : { kind: "toggle", checked: true, status };
   }
   const hostBlock = hostCanArm ? resolvePullRequestAutoMergeBlock(detail) : null;
   if (hostCanArm && hostBlock === null) {
