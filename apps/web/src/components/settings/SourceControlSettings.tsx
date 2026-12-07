@@ -1528,7 +1528,7 @@ function ProjectNewWorktreeBaseRow({ projectId }: { readonly projectId: ProjectI
     PROJECT_NEW_WORKTREE_BASE_OPTIONS[0];
   return (
     <SettingsRow
-      title="New worktrees from"
+      place="threads.worktreesFrom"
       badge={isOverridden ? <ProjectOverrideBadge /> : null}
       description={
         base.from === "named" && base.branch.length === 0
