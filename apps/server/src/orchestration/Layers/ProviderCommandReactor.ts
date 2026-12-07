@@ -1964,6 +1964,7 @@ const make = Effect.gen(function* () {
       ...(toolSettings?.enableAgentPages !== false && toolSettings?.enableClaudeArtifacts === true
         ? { artifacts: true }
         : {}),
+      ...(toolSettings?.enableClaudeCodeMode === true ? { codeMode: true } : {}),
       ...(toolSettings?.enableCommandRequests !== false ? { commandRequests: true } : {}),
       // "Use devices" and "Agents can use devices", both off by default
       // (docs/design/devices.md). Drivers leave them off a side runtime, and
@@ -9699,6 +9700,7 @@ const make = Effect.gen(function* () {
         ...(settings?.enableAgentPages !== false && settings?.enableClaudeArtifacts === true
           ? { artifacts: true }
           : {}),
+        ...(settings?.enableClaudeCodeMode === true ? { codeMode: true } : {}),
         ...(settings?.enableCommandRequests !== false ? { commandRequests: true } : {}),
         ...(project.kind !== "general-chat" &&
         settings?.enableDevices === true &&
@@ -9923,6 +9925,7 @@ const make = Effect.gen(function* () {
           ...(settings?.enableAgentPages !== false && settings?.enableClaudeArtifacts === true
             ? { artifacts: true }
             : {}),
+          ...(settings?.enableClaudeCodeMode === true ? { codeMode: true } : {}),
           ...(settings?.enableCommandRequests !== false ? { commandRequests: true } : {}),
           ...(!fencedOff &&
           project?.kind !== "general-chat" &&

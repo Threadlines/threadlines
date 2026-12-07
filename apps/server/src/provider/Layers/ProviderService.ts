@@ -1713,12 +1713,17 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         const matchedSource = bindings.find((binding) => {
           if (binding.providerInstanceId !== resolvedInstanceId) return false;
           if (readPersistedHistoryOwed(binding.runtimePayload)) return false;
-          const cursor = binding.resumeCursor as { readonly sessionId?: unknown } | null;
+          // ACP cursors name the conversation `sessionId`; Claude's name it
+          // `resume`, and Claude reads whether its source ran in Code Mode.
+          const cursor = binding.resumeCursor as {
+            readonly sessionId?: unknown;
+            readonly resume?: unknown;
+          } | null;
           return (
             cursor !== null &&
             typeof cursor === "object" &&
             !Array.isArray(cursor) &&
-            cursor.sessionId === sourceSessionId
+            (cursor.sessionId === sourceSessionId || cursor.resume === sourceSessionId)
           );
         });
         forkFromWithCursor =

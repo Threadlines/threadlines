@@ -260,6 +260,13 @@ export const ProviderSessionStartInput = Schema.Struct({
    */
   artifacts: Schema.optional(Schema.Boolean),
   /**
+   * Start a new conversation in the provider's code mode (Claude Code Mode:
+   * one script makes several tool calls). Only a fresh conversation reads it;
+   * a resumed or forked one keeps the mode it started in, which the driver
+   * records in its resume cursor. Drivers without one ignore it.
+   */
+  codeMode: Schema.optional(Schema.Boolean),
+  /**
    * Attach `ask_user_to_run` (`threadlines_commands`,
    * docs/terminal-command-runs.md). Never for a locked-down side runtime.
    */
