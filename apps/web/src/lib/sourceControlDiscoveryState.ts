@@ -31,6 +31,7 @@ import { appAtomRegistry } from "../rpc/atomRegistry";
 import {
   notifySourceControlAuthChanged,
   registerSourceControlDiscoveryRefresher,
+  registerSourceControlReconnectRefresher,
   resetSourceControlAuthEventsForTests,
   subscribeSourceControlAuthChanges,
 } from "./sourceControlAuthEvents";
@@ -287,6 +288,13 @@ export function refreshSourceControlDiscovery(
 
 registerSourceControlDiscoveryRefresher((environmentId) => {
   void refreshSourceControlDiscovery({ environmentId, force: true });
+});
+
+registerSourceControlReconnectRefresher((environmentId) => {
+  const snapshot = getSourceControlDiscoverySnapshot({ environmentId });
+  if (snapshot.data !== null || snapshot.error !== null) {
+    void refreshSourceControlDiscoveryAfterReconnect({ environmentId });
+  }
 });
 
 export function refreshSourceControlDiscoveryAfterReconnect(

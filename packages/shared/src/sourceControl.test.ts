@@ -9,6 +9,7 @@ import {
   changeRequestRepositoryName,
   defaultSourceControlHost,
   detectSourceControlProviderFromRemoteUrl,
+  extractTrailingCoAuthorTrailers,
   findChangeRequestUrls,
   findGitLabMergeRequestUrls,
   findPullRequestUrls,
@@ -509,6 +510,39 @@ describe("stripAiCoAuthorTrailers", () => {
     expect(stripAiCoAuthorTrailers(input)).toEqual({
       text: input,
       stripped: false,
+    });
+  });
+
+  it("handles malformed co-author lines and long whitespace runs linearly", () => {
+    const longTabs = `Co-Authored-By:${"\t".repeat(10_000)}x`;
+    const longTabsBadEmail = `Co-Authored-By:${"\t".repeat(10_000)}<bad email>`;
+    const emptyEmail = "Co-Authored-By: Codex <>";
+    const extraAngle = "Co-Authored-By: Codex <codex@openai.com><extra>";
+    const emptyName = "Co-Authored-By: <codex@openai.com>";
+
+    expect(stripAiCoAuthorTrailers(longTabs)).toEqual({ text: longTabs, stripped: false });
+    expect(stripAiCoAuthorTrailers(longTabsBadEmail)).toEqual({
+      text: longTabsBadEmail,
+      stripped: false,
+    });
+    expect(stripAiCoAuthorTrailers(emptyEmail)).toEqual({ text: emptyEmail, stripped: false });
+    expect(stripAiCoAuthorTrailers(extraAngle)).toEqual({ text: extraAngle, stripped: false });
+    expect(stripAiCoAuthorTrailers(`Summary\n\n${emptyName}`)).toEqual({
+      text: "Summary",
+      stripped: true,
+    });
+
+    expect(extractTrailingCoAuthorTrailers(longTabs)).toEqual({ body: longTabs, trailers: [] });
+    expect(
+      extractTrailingCoAuthorTrailers(
+        "Body text\n\n  Co-Authored-By: Alice <alice@example.com>  \nCo-Authored-By: Bob <bob@example.com>\n",
+      ),
+    ).toEqual({
+      body: "Body text",
+      trailers: [
+        "Co-Authored-By: Alice <alice@example.com>",
+        "Co-Authored-By: Bob <bob@example.com>",
+      ],
     });
   });
 });

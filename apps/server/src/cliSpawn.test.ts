@@ -109,6 +109,18 @@ describe("planCliSpawn", () => {
     );
   });
 
+  it("quotes backslashes, quotes, empty args, and long backslash runs for batch shims", () => {
+    const longBackslashes = `${"\\".repeat(20_000)} x`;
+    const result = plan("tool", ["", 'a\\\\"b', 'a\\"', 'a"\\', longBackslashes], {
+      [`${NPM}\\tool.cmd`]: "@echo off",
+    });
+    expect(result).toEqual({
+      command: `${NPM}\\tool.cmd "" "a\\\\\\\\\\"b" "a\\\\\\"" "a\\"\\\\" "${longBackslashes}"`,
+      args: [],
+      options: { shell: true },
+    });
+  });
+
   it("follows PATH order before PATHEXT order, as Windows does", () => {
     expect(
       plan("claude", [], { [`${NPM}\\claude.cmd`]: "@echo off", [`${NODE_DIR}\\claude.exe`]: "" })

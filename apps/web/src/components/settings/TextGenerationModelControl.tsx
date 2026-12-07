@@ -38,6 +38,7 @@ export interface TextGenerationModelControlProps {
   readonly settings: UnifiedSettings;
   readonly serverProviders: ReadonlyArray<ServerProvider>;
   readonly instanceEntries: ReadonlyArray<ProviderInstanceEntry>;
+  readonly disabled?: boolean | undefined;
   readonly onSelectionChange: (
     selection: ModelSelection,
     change: TextGenerationModelChangeKind,
@@ -82,6 +83,7 @@ export function ModelSelectionControl({
   settings,
   serverProviders,
   instanceEntries,
+  disabled = false,
   onSelectionChange,
   omitOptionIds,
   variant = "outline",
@@ -103,8 +105,12 @@ export function ModelSelectionControl({
       : "min-w-0 max-w-none shrink-0 px-2 text-foreground/90 hover:text-foreground";
 
   return (
-    <div className="flex flex-wrap items-center justify-end gap-1.5">
+    <fieldset
+      disabled={disabled}
+      className="flex flex-wrap items-center justify-end gap-1.5 border-0 p-0 m-0 min-w-0"
+    >
       <ProviderModelPicker
+        disabled={disabled}
         activeInstanceId={selection.instanceId}
         model={selection.model}
         lockedProvider={null}
@@ -112,8 +118,10 @@ export function ModelSelectionControl({
         modelOptionsByInstance={modelOptionsByInstance}
         triggerVariant={variant}
         triggerClassName={triggerClassName}
-        open={open}
-        onOpenChange={setOpen}
+        open={disabled ? false : open}
+        onOpenChange={(next) => {
+          if (!disabled) setOpen(next);
+        }}
         {...(leadingChoice
           ? {
               notice: (
@@ -157,6 +165,7 @@ export function ModelSelectionControl({
           triggerVariant={variant}
           triggerClassName={triggerClassName}
           onModelOptionsChange={(nextOptions) => {
+            if (disabled) return;
             onSelectionChange(
               createModelSelection(selection.instanceId, selection.model, nextOptions),
               "options",
@@ -164,7 +173,7 @@ export function ModelSelectionControl({
           }}
         />
       )}
-    </div>
+    </fieldset>
   );
 }
 

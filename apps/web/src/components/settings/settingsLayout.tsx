@@ -201,6 +201,7 @@ type SettingsRowWords =
 export function SettingsRow({
   place,
   title,
+  badge,
   description,
   status,
   resetAction,
@@ -210,6 +211,7 @@ export function SettingsRow({
   ...rowProps
 }: Omit<ComponentPropsWithoutRef<"div">, "title"> &
   SettingsRowWords & {
+    badge?: ReactNode;
     status?: ReactNode;
     resetAction?: ReactNode;
     control?: ReactNode;
@@ -245,6 +247,7 @@ export function SettingsRow({
             <h3 className="text-[13.5px] leading-[19px] font-medium text-foreground">
               {shownTitle}
             </h3>
+            {badge}
             <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center">
               {resetAction}
             </span>
@@ -264,7 +267,17 @@ export function SettingsRow({
   );
 }
 
-export function SettingResetButton({ label, onClick }: { label: string; onClick: () => void }) {
+export function SettingResetButton({
+  label,
+  tooltip = "Reset to default",
+  ariaLabel,
+  onClick,
+}: {
+  label: string;
+  tooltip?: string;
+  ariaLabel?: string;
+  onClick: () => void;
+}) {
   return (
     <Tooltip>
       <TooltipTrigger
@@ -272,7 +285,7 @@ export function SettingResetButton({ label, onClick }: { label: string; onClick:
           <Button
             size="icon-xs"
             variant="ghost"
-            aria-label={`Reset ${label} to default`}
+            aria-label={ariaLabel ?? `Reset ${label} to default`}
             className="size-5 rounded-sm p-0 text-muted-foreground hover:text-foreground"
             onClick={(event) => {
               event.stopPropagation();
@@ -283,7 +296,7 @@ export function SettingResetButton({ label, onClick }: { label: string; onClick:
           </Button>
         }
       />
-      <TooltipPopup side="top">Reset to default</TooltipPopup>
+      <TooltipPopup side="top">{tooltip}</TooltipPopup>
     </Tooltip>
   );
 }

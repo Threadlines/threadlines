@@ -76,6 +76,7 @@ import {
   providerNotReady,
   providerNotReadySentence,
 } from "@threadlines/shared/providerAuth";
+import { resolveEffectiveSourceControlSettings } from "@threadlines/shared/serverSettings";
 import { resolveNewWorktreeBaseBranch } from "@threadlines/shared/git";
 import { agentThreadsMode } from "@threadlines/shared/serverSettings";
 import { activeParticipants } from "@threadlines/shared/threadParticipants";
@@ -1478,10 +1479,12 @@ const make = Effect.gen(function* () {
    * repository names no branch to start from. Refs that can't be read fail:
    * starting elsewhere would quietly ignore the setting.
    */
-  const newWorktreeBaseBranch = (projectCwd: string) =>
+  const newWorktreeBaseBranch = (projectId: ProjectId, projectCwd: string) =>
     Effect.gen(function* () {
       const base = yield* settings.getSettings.pipe(
-        Effect.map((current) => current.newWorktreeBase),
+        Effect.map(
+          (current) => resolveEffectiveSourceControlSettings(current, projectId).newWorktreeBase,
+        ),
         Effect.orElseSucceed(() => DEFAULT_SERVER_SETTINGS.newWorktreeBase),
       );
       const listed = yield* gitWorkflow.listRefs({ cwd: projectCwd, refresh: true });
@@ -1503,13 +1506,17 @@ const make = Effect.gen(function* () {
    * from" names, at its upstream's latest when that is ahead. A refusal when
    * that branch can't be worked out.
    */
-  const resolveWorkspace = (projectCwd: string, checkout: ScheduledRunLaunch["checkout"]) =>
+  const resolveWorkspace = (
+    projectId: ProjectId,
+    projectCwd: string,
+    checkout: ScheduledRunLaunch["checkout"],
+  ) =>
     Effect.gen(function* () {
       if (checkout === "local") return { kind: "project_folder" } satisfies ChildThreadWorkspace;
       if ((yield* runGit(projectCwd, ["rev-parse", "--is-inside-work-tree"])) !== "true") {
         return { kind: "project_folder" } satisfies ChildThreadWorkspace;
       }
-      const lookup = yield* Effect.result(newWorktreeBaseBranch(projectCwd));
+      const lookup = yield* Effect.result(newWorktreeBaseBranch(projectId, projectCwd));
       if (lookup._tag === "Failure") {
         return {
           refusal: `Couldn't read the project's branches to pick where its worktree starts: ${lookup.failure.detail}`,
@@ -1636,7 +1643,11 @@ const make = Effect.gen(function* () {
       let launch = initial;
       if (launch.workspace === null) {
         if (!(yield* stillLaunching(row, "workspace"))) return;
-        const workspace = yield* resolveWorkspace(project.workspaceRoot, launch.checkout);
+        const workspace = yield* resolveWorkspace(
+          project.id,
+          project.workspaceRoot,
+          launch.checkout,
+        );
         if ("refusal" in workspace) return yield* failLaunch(row, workspace.refusal);
         launch = { ...launch, workspace };
         // Saved before anything is created: a resumed launch uses this base.

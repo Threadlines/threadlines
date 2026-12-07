@@ -1383,7 +1383,9 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
             if (effectiveMethod === "rebase") {
               return null;
             }
-            if (!(yield* shouldStripAiCoAuthorTrailersOnMerge)) {
+            const shouldStripCredits =
+              validated.removeAgentCreditsOnMerge ?? (yield* shouldStripAiCoAuthorTrailersOnMerge);
+            if (!shouldStripCredits) {
               return null;
             }
 

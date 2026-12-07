@@ -5708,6 +5708,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         }
         assert.deepEqual(createWorktree.mock.calls[0]?.[0], {
           cwd: "/tmp/project",
+          projectId: defaultProjectId,
           refName: "main",
           newRefName: firstSendWorktreeBranch("cmd-bootstrap-turn-start"),
           path: null,

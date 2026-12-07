@@ -1,7 +1,16 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import * as path from "node:path";
 import * as os from "node:os";
-import { chmod, mkdtemp, readFile, symlink, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -10,6 +19,7 @@ import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import { mcpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
 import {
   mcpElicitationEndpointUrl,
@@ -541,9 +551,11 @@ cursorAdapterTestLayer("CursorAdapterLive", (it) => {
       });
 
       assert.equal(session.provider, "cursor");
+      const canonicalProcessCwd = yield* Effect.promise(() => realpath(process.cwd()));
       assert.deepStrictEqual(session.resumeCursor, {
         schemaVersion: 1,
         sessionId: "mock-session-1",
+        cwd: canonicalProcessCwd,
       });
 
       yield* adapter.sendTurn({
@@ -4129,6 +4141,241 @@ rl.on("line", (line) => {
       Effect.provide(
         ServerConfig.layerTest(process.cwd(), {
           prefix: "threadlines-acp-config-callback-test-",
+        }).pipe(Layer.provideMerge(NodeServices.layer)),
+      ),
+    ),
+);
+
+it.effect(
+  "opens a fresh seeded session on cwd change and refuses cross-cwd required resumes and forks when resumeRequiresSameCwd is set",
+  () =>
+    Effect.gen(function* () {
+      const tempDir = yield* Effect.promise(() =>
+        mkdtemp(path.join(os.tmpdir(), "acp-cwd-resume-")),
+      );
+      yield* Effect.addFinalizer(() =>
+        Effect.promise(() => rm(tempDir, { recursive: true, force: true })),
+      );
+      const worktreeDir = path.join(tempDir, "worktree-a");
+      const mainDir = path.join(tempDir, "main-repo");
+      const worktreeLink = path.join(tempDir, "worktree-link");
+      yield* Effect.promise(async () => {
+        await mkdir(worktreeDir, { recursive: true });
+        await mkdir(mainDir, { recursive: true });
+        await symlink(worktreeDir, worktreeLink);
+      });
+      const canonicalWorktreeDir = yield* Effect.promise(() => realpath(worktreeDir));
+      const canonicalMainDir = yield* Effect.promise(() => realpath(mainDir));
+      const requestLog = path.join(tempDir, "requests.jsonl");
+      const agentScript = path.join(tempDir, "agent.mjs");
+      yield* Effect.promise(() =>
+        writeFile(
+          agentScript,
+          `
+import { appendFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+const requestLog = ${JSON.stringify(requestLog)};
+const send = (msg) => process.stdout.write(JSON.stringify(msg) + "\\n");
+let nextId = 1;
+const rl = createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  appendFileSync(requestLog, JSON.stringify({ method: msg.method, params: msg.params }) + "\\n");
+  if (msg.method === "initialize") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentCapabilities: { sessionCapabilities: { resume: {}, fork: {} } },
+      },
+    });
+  } else if (msg.method === "session/new") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { sessionId: "sess-new-" + process.pid + "-" + (nextId++) },
+    });
+  } else if (msg.method === "session/resume") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+  } else if (msg.method === "session/fork") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { sessionId: "sess-fork-" + process.pid + "-" + (nextId++) },
+    });
+  } else {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+  }
+});
+`,
+          "utf8",
+        ),
+      );
+      const wrapper = path.join(tempDir, isWindows ? "agent.cmd" : "agent.sh");
+      yield* Effect.promise(() =>
+        writeFile(
+          wrapper,
+          isWindows
+            ? `@echo off\r\n"${nodeExe}" "${agentScript}" %*\r\n`
+            : `#!/bin/sh\nexec "${nodeExe}" "${agentScript}" "$@"\n`,
+          "utf8",
+        ),
+      );
+      if (!isWindows) {
+        yield* Effect.promise(() => chmod(wrapper, 0o755));
+      }
+
+      const adapter = yield* makeAcpAdapter(
+        {
+          ...CURSOR_ACP_DESCRIPTOR,
+          resumeRequiresSameCwd: true,
+        },
+        decodeCursorSettings({ enabled: true, binaryPath: wrapper }),
+      );
+      const warnings: Array<ProviderRuntimeEvent> = [];
+      const warningFiber = yield* Stream.runForEach(adapter.streamEvents, (event) =>
+        Effect.sync(() => {
+          if (event.type === "runtime.warning") warnings.push(event);
+        }),
+      ).pipe(Effect.forkScoped);
+
+      const readLoggedMethods = () =>
+        Effect.promise(() =>
+          readFile(requestLog, "utf8").then((raw) =>
+            raw
+              .trim()
+              .split("\n")
+              .filter(Boolean)
+              .map(
+                (line) =>
+                  JSON.parse(line) as {
+                    readonly method: string;
+                    readonly params?: { readonly sessionId?: string; readonly cwd?: string };
+                  },
+              ),
+          ),
+        );
+
+      // 1. Initial start via symlink persists the canonical target cwd on resumeCursor.
+      const threadId = ThreadId.make("acp-cwd-thread");
+      const first = yield* adapter.startSession({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId,
+        cwd: worktreeLink,
+        runtimeMode: "full-access",
+      });
+      assert.equal(first.resumeFailed, undefined);
+      const firstSessionId = first.providerThreadId!;
+      assert.deepStrictEqual(first.resumeCursor, {
+        schemaVersion: 1,
+        sessionId: firstSessionId,
+        cwd: canonicalWorktreeDir,
+      });
+
+      // 2. Resuming through the real path of the same worktree still reuses session/resume.
+      const resumedSame = yield* adapter.startSession({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId,
+        cwd: worktreeDir,
+        runtimeMode: "full-access",
+        resumeCursor: first.resumeCursor,
+      });
+      assert.equal(resumedSame.providerThreadId, firstSessionId);
+      assert.equal(resumedSame.resumeFailed, undefined);
+
+      // 3. Repointing the symlink to main triggers a fresh session even when requesting the same link path.
+      yield* Effect.promise(async () => {
+        await rm(worktreeLink);
+        await symlink(mainDir, worktreeLink);
+      });
+      const retargetedRequiredExit = yield* adapter
+        .startSession({
+          provider: ProviderDriverKind.make("cursor"),
+          threadId: ThreadId.make("acp-cwd-required"),
+          cwd: worktreeLink,
+          runtimeMode: "full-access",
+          resumeCursor: first.resumeCursor,
+          resumePolicy: "required",
+        })
+        .pipe(Effect.exit);
+      assert.isTrue(Exit.isFailure(retargetedRequiredExit));
+
+      // 4. Switching to main opens a fresh session/new in mainDir, sets resumeFailed for history seeding,
+      //    and does not emit a misleading resume-failed runtime.warning.
+      const moved = yield* adapter.startSession({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId,
+        cwd: mainDir,
+        runtimeMode: "full-access",
+        resumeCursor: first.resumeCursor,
+      });
+      assert.notEqual(moved.providerThreadId, firstSessionId);
+      assert.isTrue(moved.resumeFailed);
+      assert.deepStrictEqual(moved.resumeCursor, {
+        schemaVersion: 1,
+        sessionId: moved.providerThreadId,
+        cwd: canonicalMainDir,
+      });
+
+      // 5. Legacy cursor (no cwd field) still detects a checkout switch via resumeCursorCwd.
+      const legacyMoved = yield* adapter.startSession({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId: ThreadId.make("acp-cwd-legacy"),
+        cwd: mainDir,
+        runtimeMode: "full-access",
+        resumeCursor: { schemaVersion: 1, sessionId: "legacy-sess-9" },
+        resumeCursorCwd: worktreeDir,
+      });
+      assert.notEqual(legacyMoved.providerThreadId, "legacy-sess-9");
+      assert.isTrue(legacyMoved.resumeFailed);
+
+      // 6. Native fork in the same checkout uses session/fork, while cross-checkout fork is refused.
+      const forkedSame = yield* adapter.startSession({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId: ThreadId.make("acp-cwd-fork-same"),
+        cwd: mainDir,
+        runtimeMode: "full-access",
+        forkFrom: {
+          providerThreadId: moved.providerThreadId!,
+          sourceResumeCursor: moved.resumeCursor,
+        },
+      });
+      assert.isTrue(forkedSame.providerThreadId?.startsWith("sess-fork-"));
+
+      const forkedOtherExit = yield* adapter
+        .startSession({
+          provider: ProviderDriverKind.make("cursor"),
+          threadId: ThreadId.make("acp-cwd-fork-other"),
+          cwd: worktreeDir,
+          runtimeMode: "full-access",
+          forkFrom: {
+            providerThreadId: moved.providerThreadId!,
+            sourceResumeCursor: moved.resumeCursor,
+          },
+        })
+        .pipe(Effect.exit);
+      assert.isTrue(Exit.isFailure(forkedOtherExit));
+
+      const logged = yield* readLoggedMethods();
+      const resumeCalls = logged.filter((entry) => entry.method === "session/resume");
+      assert.equal(resumeCalls.length, 1);
+      assert.equal(resumeCalls[0]?.params?.sessionId, firstSessionId);
+      const newCalls = logged.filter((entry) => entry.method === "session/new");
+      assert.equal(newCalls.length, 3);
+      assert.equal(newCalls[1]?.params?.cwd, mainDir);
+      assert.equal(newCalls[2]?.params?.cwd, mainDir);
+      const forkCalls = logged.filter((entry) => entry.method === "session/fork");
+      assert.equal(forkCalls.length, 1);
+
+      yield* Fiber.interrupt(warningFiber);
+      assert.deepStrictEqual(warnings, []);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), {
+          prefix: "threadlines-acp-cwd-resume-test-",
         }).pipe(Layer.provideMerge(NodeServices.layer)),
       ),
     ),

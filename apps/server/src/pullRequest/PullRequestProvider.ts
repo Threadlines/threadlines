@@ -318,6 +318,12 @@ export interface PullRequestProviderApi {
       readonly deleteBranch?: boolean;
       /** Meaningful for `merge`; hosts that support commit guards refuse to merge a different head commit. */
       readonly expectedHeadSha?: string;
+      /**
+       * Project-resolved preference for stripping recognized AI Co-Authored-By
+       * trailers on merge/squash. When absent, the provider falls back to the
+       * computer-wide `removeAgentCreditsOnMerge` setting.
+       */
+      readonly removeAgentCreditsOnMerge?: boolean;
     },
   ) => Effect.Effect<void, PullRequestProviderError>;
 

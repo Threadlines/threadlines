@@ -1,6 +1,7 @@
 import type {
   EnvironmentId,
   GitPreparePullRequestDraftResult,
+  ProjectId,
   SourceControlProviderInfo,
 } from "@threadlines/contracts";
 import { formatGitErrorMessage } from "@threadlines/shared/git";
@@ -62,6 +63,7 @@ export interface CreatePullRequestDialogProps {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
   readonly environmentId: EnvironmentId;
+  readonly projectId?: ProjectId | null | undefined;
   readonly cwd: string;
   readonly featureBranch: boolean;
   readonly provider: SourceControlProviderInfo | null | undefined;
@@ -86,6 +88,7 @@ export function CreatePullRequestDialog({
   open,
   onOpenChange,
   environmentId,
+  projectId,
   cwd,
   featureBranch,
   provider,
@@ -100,10 +103,10 @@ export function CreatePullRequestDialog({
   const { shortLabel, singular } = presentation.terminology;
 
   const { mutateAsync: prepareDraftAsync } = useMutation(
-    gitPreparePullRequestDraftMutationOptions({ environmentId, cwd }),
+    gitPreparePullRequestDraftMutationOptions({ environmentId, cwd, projectId }),
   );
   const { mutateAsync: generateDraftAsync } = useMutation(
-    gitGeneratePullRequestDraftMutationOptions({ environmentId, cwd }),
+    gitGeneratePullRequestDraftMutationOptions({ environmentId, cwd, projectId }),
   );
 
   const [title, setTitle] = useState("");

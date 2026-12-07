@@ -80,11 +80,27 @@ describe("resolvePlaceLink", () => {
     expect(fromThread(placeHref("instructions.files"), WINDOWS_PC)).toMatchObject({
       kind: "open",
     });
+    expect(
+      resolvePlaceLink({
+        href: placeHref("sourceControl.branchPrefix"),
+        threadEnvironmentId: WINDOWS_PC,
+        primaryEnvironmentId: THIS_MAC,
+        isDesktopApp: true,
+        threadProjectRoot: "C:/code/site",
+      }),
+    ).toMatchObject({
+      kind: "open",
+      href: "/settings/source-control?environment=environment-windows-pc&project=C%3A%2Fcode%2Fsite",
+    });
     expect(fromThread(placeHref("scheduled"), WINDOWS_PC)).toMatchObject({ kind: "open" });
   });
 
   it("opens a Fleet section on the thread's computer's page", () => {
     expect(fromThread(placeHref("fleet.worksWith"), WINDOWS_PC)).toMatchObject({
+      kind: "open",
+      href: `/fleet/${WINDOWS_PC}`,
+    });
+    expect(fromThread(placeHref("fleet.sourceControl"), WINDOWS_PC)).toMatchObject({
       kind: "open",
       href: `/fleet/${WINDOWS_PC}`,
     });

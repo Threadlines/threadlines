@@ -1,10 +1,26 @@
-import { ChevronRightIcon, GitPullRequestIcon, RefreshCwIcon } from "lucide-react";
+import {
+  ChevronRightIcon,
+  CloudIcon,
+  GitPullRequestIcon,
+  MonitorIcon,
+  RefreshCwIcon,
+} from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
-import { useLocation } from "@tanstack/react-router";
+import { useLocation, useNavigate, useSearch } from "@tanstack/react-router";
 import * as Duration from "effect/Duration";
 import * as Option from "effect/Option";
-import { Fragment, type ReactNode, useEffect, useState } from "react";
 import {
+  createContext,
+  Fragment,
+  type ReactNode,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+} from "react";
+import { useShallow } from "zustand/react/shallow";
+import {
+  NEW_WORKTREE_BASE_LABELS,
   PULL_REQUEST_AUTO_FIX_DEFAULT_LABELS,
   SOURCE_CONTROL_DEFAULT_BRANCH_PUSH_POLICY_LABELS,
   SOURCE_CONTROL_DEFAULT_COMMIT_ACTION_LABELS,
@@ -21,15 +37,27 @@ import {
   type WorktreesDirectoryPlatform,
 } from "@threadlines/shared/git";
 import { createModelSelection } from "@threadlines/shared/model";
+import { areFilesystemPathsEqual, shortenHomePath } from "@threadlines/shared/path";
+import {
+  buildSourceControlProjectOverridePatch,
+  countSourceControlProjectOverrides,
+  getSourceControlProjectOverride,
+  isSourceControlProjectOverrideFieldSet,
+  resolveEffectiveSourceControlSettings,
+} from "@threadlines/shared/serverSettings";
 import {
   ProviderInstanceId,
   type EnvironmentId,
   type GitDiscoveryDetails,
   type ModelSelection,
+  type NewWorktreeBaseFrom,
+  type ProjectId,
   type PullRequestAutoFixDefaultMode,
+  type ServerProvider,
   type SourceControlCloneProtocol,
   type SourceControlDefaultBranchPushPolicy,
   type SourceControlDefaultCommitAction,
+  type SourceControlProjectOverrideKey,
   type SourceControlProviderKind,
   type SourceControlDiscoveryResult,
   type SourceControlProviderAccount,
@@ -50,15 +78,24 @@ import {
 import { placeIdFromArrivalHash } from "../../appPlaceLinks";
 import { usePrimaryEnvironmentDescriptor } from "../../environments/primary";
 import { usePrimaryEnvironmentId } from "../../environments/primary/context";
-import { updateSettingsAndPersist, useSettings, useUpdateSettings } from "../../hooks/useSettings";
-import { ensureLocalApi, readLocalApi } from "../../localApi";
+import { useSavedEnvironmentRuntimeStore } from "../../environments/runtime";
+import type { SavedEnvironmentConnectionState } from "../../environments/runtime/catalog";
+import { useComputerServerSettings } from "../../hooks/useComputerServerSettings";
+import { useSettings, useUpdateSettings } from "../../hooks/useSettings";
+import { readLocalApi } from "../../localApi";
 import {
   resolveAppModelSelectionState,
   resolveSourceControlWriterModelSelectionState,
 } from "../../modelSelection";
 import { canRunOnComputer } from "../../newThreadDefaults";
 import { deriveDisplayProviderInstanceEntries } from "../../providerInstances";
-import { applySettingsUpdated, useServerProviders } from "../../rpc/serverState";
+import { useServerConfig } from "../../rpc/serverState";
+import {
+  selectEnvironmentState,
+  selectProjectsAcrossEnvironments,
+  selectThreadsAcrossEnvironments,
+  useStore,
+} from "../../store";
 import { cn } from "../../lib/utils";
 import { evictIssueQueriesForEnvironment } from "../../lib/issuesReactQuery";
 import { evictPullRequestQueriesForEnvironment } from "../../lib/pullRequestsReactQuery";
@@ -70,6 +107,9 @@ import {
   useSourceControlDiscovery,
   useSourceControlSetup,
 } from "../../lib/sourceControlDiscoveryState";
+import { ProjectFavicon } from "../ProjectFavicon";
+import { sortScopedProjectsByActivity } from "../Sidebar.logic";
+import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { DraftInput } from "../ui/draft-input";
 import {
@@ -80,6 +120,17 @@ import {
   EmptyMedia,
   EmptyTitle,
 } from "../ui/empty";
+import {
+  Menu,
+  MENU_PICK_ITEM_CLASS_NAME,
+  MENU_PICK_ITEM_SELECTED_CLASS_NAME,
+  MenuGroup,
+  MenuGroupLabel,
+  MenuItem,
+  MenuPopup,
+  MenuSeparator,
+  MenuTrigger,
+} from "../ui/menu";
 import { Skeleton } from "../ui/skeleton";
 import {
   NumberField,
@@ -88,10 +139,19 @@ import {
   NumberFieldIncrement,
   NumberFieldInput,
 } from "../ui/number-field";
-import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
+import {
+  DropdownChevron,
+  Select,
+  SelectItem,
+  SelectPopup,
+  SelectTrigger,
+  SelectValue,
+} from "../ui/select";
 import { Switch } from "../ui/switch";
 import { DraftTextarea } from "../ui/draft-textarea";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import { NewWorktreeBranchPicker } from "./NewWorktreeBranchPicker";
+import { useScopeMachines } from "./useScopeMachines";
 import {
   ModelSelectionControl,
   TextGenerationModelControl,
@@ -787,12 +847,24 @@ function DiscoveryItemRow({
 }
 
 /**
+ * Which computer's `ServerSettings` Source Control rows read and write.
+ * Defaults to `null` (primary / active computer) so Settings Search live rows
+ * work with zero props outside `SourceControlSettingsPanel`.
+ */
+const SourceControlSettingsEnvironmentContext = createContext<EnvironmentId | null>(null);
+
+function useScopedSourceControlServerSettings() {
+  const environmentId = useContext(SourceControlSettingsEnvironmentContext);
+  return useComputerServerSettings(environmentId);
+}
+
+/**
  * How often Git checks remote branches in the background (Settings › Source
  * Control › Version control), with presets plus a custom seconds fallback.
  */
 export function FetchIntervalRow() {
-  const automaticGitFetchInterval = useSettings((settings) => settings.automaticGitFetchInterval);
-  const { updateSettings } = useUpdateSettings();
+  const { settings, isConfigReady, updateSettings } = useScopedSourceControlServerSettings();
+  const automaticGitFetchInterval = settings.automaticGitFetchInterval;
   const automaticGitFetchIntervalSeconds = durationToSeconds(automaticGitFetchInterval);
   const defaultAutomaticGitFetchIntervalSeconds = durationToSeconds(
     DEFAULT_UNIFIED_SETTINGS.automaticGitFetchInterval,
@@ -806,6 +878,7 @@ export function FetchIntervalRow() {
     <SettingsRow
       place="sourceControl.fetchInterval"
       resetAction={
+        isConfigReady &&
         automaticGitFetchIntervalSeconds !== defaultAutomaticGitFetchIntervalSeconds ? (
           <SettingResetButton
             label="fetch interval"
@@ -821,6 +894,7 @@ export function FetchIntervalRow() {
       control={
         <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto sm:justify-end">
           <Select
+            disabled={!isConfigReady}
             value={effectiveSelectValue}
             onValueChange={(value) => {
               if (value === "custom") {
@@ -853,6 +927,7 @@ export function FetchIntervalRow() {
           {effectiveSelectValue === "custom" ? (
             <div className="flex items-center gap-1.5">
               <NumberField
+                disabled={!isConfigReady}
                 value={automaticGitFetchIntervalSeconds}
                 min={0}
                 step={GIT_FETCH_INTERVAL_STEP_SECONDS}
@@ -882,11 +957,14 @@ export function FetchIntervalRow() {
 }
 
 export function GitBinaryPathRow() {
-  const gitBinaryPath = useSettings((settings) => settings.gitBinaryPath);
-  const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const { settings, environmentId, isConfigReady, updateSettingsAndPersist } =
+    useScopedSourceControlServerSettings();
+  const gitBinaryPath = settings.gitBinaryPath;
   const [validationError, setValidationError] = useState<string | null>(null);
+  const [isSaving, setIsSaving] = useState(false);
 
   const commitPath = (next: string) => {
+    if (!isConfigReady) return;
     const trimmed = next.trim();
     const invalidReason = validateCustomGitBinaryPath(trimmed);
     if (invalidReason !== null) {
@@ -895,11 +973,20 @@ export function GitBinaryPathRow() {
     }
     setValidationError(null);
     if (trimmed === gitBinaryPath) return;
-    void updateSettingsAndPersist({ gitBinaryPath: trimmed })
-      .then(() =>
-        refreshSourceControlDiscovery({ environmentId: primaryEnvironmentId, force: true }),
-      )
-      .catch(() => undefined);
+    setIsSaving(true);
+    void updateSettingsAndPersist({ gitBinaryPath: trimmed }, { optimistic: false })
+      .then(() => {
+        setValidationError(null);
+        return refreshSourceControlDiscovery({ environmentId, force: true });
+      })
+      .catch((error: unknown) => {
+        setValidationError(
+          error instanceof Error ? error.message : "Could not save Git binary path.",
+        );
+      })
+      .finally(() => {
+        setIsSaving(false);
+      });
   };
 
   return (
@@ -911,18 +998,20 @@ export function GitBinaryPathRow() {
         ) : null
       }
       resetAction={
-        gitBinaryPath.length > 0 ? (
+        isConfigReady && gitBinaryPath.length > 0 ? (
           <SettingResetButton label="Git binary path" onClick={() => commitPath("")} />
         ) : null
       }
       control={
         <DraftInput
+          key={environmentId ?? "primary"}
           size="sm"
           className="w-full font-mono text-xs sm:w-56"
           value={gitBinaryPath}
           placeholder="git"
           spellCheck={false}
           aria-label="Git binary path"
+          disabled={!isConfigReady || isSaving}
           onCommit={commitPath}
         />
       }
@@ -935,7 +1024,8 @@ function GitDetailsDisclosure({
 }: {
   readonly gitDetails: GitDiscoveryDetails | undefined;
 }) {
-  const gitBinaryPath = useSettings((settings) => settings.gitBinaryPath);
+  const { settings } = useScopedSourceControlServerSettings();
+  const gitBinaryPath = settings.gitBinaryPath;
   const hash = useLocation({ select: (location) => location.hash });
   const arrivedAtBinaryPath = placeIdFromArrivalHash(hash) === "sourceControl.gitBinaryPath";
   const [userExpanded, setUserExpanded] = useState<{
@@ -1012,13 +1102,13 @@ function GitDetailsDisclosure({
 }
 
 export function FetchPruneRow() {
-  const gitFetchPrune = useSettings((settings) => settings.gitFetchPrune);
-  const { updateSettings } = useUpdateSettings();
+  const { settings, isConfigReady, updateSettings } = useScopedSourceControlServerSettings();
+  const gitFetchPrune = settings.gitFetchPrune;
   return (
     <SettingsRow
       place="sourceControl.fetchPrune"
       resetAction={
-        gitFetchPrune !== DEFAULT_UNIFIED_SETTINGS.gitFetchPrune ? (
+        isConfigReady && gitFetchPrune !== DEFAULT_UNIFIED_SETTINGS.gitFetchPrune ? (
           <SettingResetButton
             label="prune deleted remote branches"
             onClick={() =>
@@ -1029,6 +1119,7 @@ export function FetchPruneRow() {
       }
       control={
         <Switch
+          disabled={!isConfigReady}
           checked={gitFetchPrune}
           onCheckedChange={(checked) => updateSettings({ gitFetchPrune: Boolean(checked) })}
           aria-label="Prune deleted remote branches"
@@ -1048,13 +1139,13 @@ const REMOTE_PROTOCOL_OPTIONS: ReadonlyArray<{
 ];
 
 export function RemoteProtocolRow() {
-  const protocol = useSettings((settings) => settings.sourceControlRemoteProtocol);
-  const { updateSettings } = useUpdateSettings();
+  const { settings, isConfigReady, updateSettings } = useScopedSourceControlServerSettings();
+  const protocol = settings.sourceControlRemoteProtocol;
   return (
     <SettingsRow
       place="sourceControl.remoteProtocol"
       resetAction={
-        protocol !== DEFAULT_UNIFIED_SETTINGS.sourceControlRemoteProtocol ? (
+        isConfigReady && protocol !== DEFAULT_UNIFIED_SETTINGS.sourceControlRemoteProtocol ? (
           <SettingResetButton
             label="preferred remote protocol"
             onClick={() =>
@@ -1067,6 +1158,7 @@ export function RemoteProtocolRow() {
       }
       control={
         <Select
+          disabled={!isConfigReady}
           value={protocol}
           onValueChange={(value) => {
             if (value === "auto" || value === "ssh" || value === "https") {
@@ -1090,6 +1182,57 @@ export function RemoteProtocolRow() {
   );
 }
 
+const DEVICE_ONLY_SOURCE_CONTROL_PLACES = new Set<string>([
+  "sourceControl.panel",
+  "sourceControl.openPanelByDefault",
+]);
+
+const COMPUTER_ONLY_SOURCE_CONTROL_PLACES = new Set<string>([
+  "sourceControl.versionControl",
+  "sourceControl.gitBinaryPath",
+  "sourceControl.fetchInterval",
+  "sourceControl.fetchPrune",
+  "sourceControl.remoteProtocol",
+  "sourceControl.worktreesDirectory",
+  "sourceControl.providers",
+]);
+
+function ProjectOverrideBadge() {
+  return (
+    <Badge size="sm" variant="outline" className="shrink-0">
+      This project
+    </Badge>
+  );
+}
+
+function isProjectFieldOverridden(
+  settings: Parameters<typeof getSourceControlProjectOverride>[0],
+  projectId: ProjectId | null,
+  key: SourceControlProjectOverrideKey,
+): boolean {
+  return isSourceControlProjectOverrideFieldSet(
+    getSourceControlProjectOverride(settings, projectId),
+    key,
+  );
+}
+
+function ProjectSettingResetButton({
+  label,
+  onClick,
+}: {
+  readonly label: string;
+  readonly onClick: () => void;
+}) {
+  return (
+    <SettingResetButton
+      label={label}
+      tooltip="Reset to computer default"
+      ariaLabel={`Reset ${label} to computer default`}
+      onClick={onClick}
+    />
+  );
+}
+
 const DEFAULT_COMMIT_ACTION_OPTIONS: ReadonlyArray<{
   readonly value: SourceControlDefaultCommitAction;
   readonly label: string;
@@ -1098,14 +1241,34 @@ const DEFAULT_COMMIT_ACTION_OPTIONS: ReadonlyArray<{
   { value: "commit", label: SOURCE_CONTROL_DEFAULT_COMMIT_ACTION_LABELS.commit },
 ];
 
-export function DefaultCommitActionRow() {
-  const action = useSettings((settings) => settings.sourceControlDefaultCommitAction);
-  const { updateSettings } = useUpdateSettings();
+export function DefaultCommitActionRow({
+  projectId = null,
+}: {
+  readonly projectId?: ProjectId | null;
+} = {}) {
+  const { settings, isConfigReady, updateSettings } = useScopedSourceControlServerSettings();
+  const effective = resolveEffectiveSourceControlSettings(settings, projectId);
+  const action = effective.defaultCommitAction;
+  const isOverridden = isProjectFieldOverridden(settings, projectId, "defaultCommitAction");
   return (
     <SettingsRow
       place="sourceControl.defaultCommitAction"
+      badge={isOverridden ? <ProjectOverrideBadge /> : null}
       resetAction={
-        action !== DEFAULT_UNIFIED_SETTINGS.sourceControlDefaultCommitAction ? (
+        !isConfigReady ? null : projectId !== null ? (
+          isOverridden ? (
+            <ProjectSettingResetButton
+              label="default commit action"
+              onClick={() =>
+                updateSettings(
+                  buildSourceControlProjectOverridePatch(projectId, {
+                    clear: ["defaultCommitAction"],
+                  }),
+                )
+              }
+            />
+          ) : null
+        ) : action !== DEFAULT_UNIFIED_SETTINGS.sourceControlDefaultCommitAction ? (
           <SettingResetButton
             label="default commit action"
             onClick={() =>
@@ -1119,10 +1282,19 @@ export function DefaultCommitActionRow() {
       }
       control={
         <Select
+          disabled={!isConfigReady}
           value={action}
           onValueChange={(value) => {
             if (value === "commit_push" || value === "commit") {
-              updateSettings({ sourceControlDefaultCommitAction: value });
+              if (projectId !== null) {
+                updateSettings(
+                  buildSourceControlProjectOverridePatch(projectId, {
+                    defaultCommitAction: value,
+                  }),
+                );
+              } else {
+                updateSettings({ sourceControlDefaultCommitAction: value });
+              }
             }
           }}
         >
@@ -1167,18 +1339,38 @@ const DEFAULT_BRANCH_PUSH_POLICY_OPTIONS: ReadonlyArray<{
   },
 ];
 
-export function DefaultBranchPushPolicyRow() {
-  const policy = useSettings((settings) => settings.sourceControlDefaultBranchPushPolicy);
-  const { updateSettings } = useUpdateSettings();
+export function DefaultBranchPushPolicyRow({
+  projectId = null,
+}: {
+  readonly projectId?: ProjectId | null;
+} = {}) {
+  const { settings, isConfigReady, updateSettings } = useScopedSourceControlServerSettings();
+  const effective = resolveEffectiveSourceControlSettings(settings, projectId);
+  const policy = effective.defaultBranchPushPolicy;
+  const isOverridden = isProjectFieldOverridden(settings, projectId, "defaultBranchPushPolicy");
   const selected =
     DEFAULT_BRANCH_PUSH_POLICY_OPTIONS.find((option) => option.value === policy) ??
     DEFAULT_BRANCH_PUSH_POLICY_OPTIONS[0]!;
   return (
     <SettingsRow
       place="sourceControl.defaultBranchPushPolicy"
+      badge={isOverridden ? <ProjectOverrideBadge /> : null}
       description={selected.description}
       resetAction={
-        policy !== DEFAULT_UNIFIED_SETTINGS.sourceControlDefaultBranchPushPolicy ? (
+        !isConfigReady ? null : projectId !== null ? (
+          isOverridden ? (
+            <ProjectSettingResetButton
+              label="pushes to the default branch"
+              onClick={() =>
+                updateSettings(
+                  buildSourceControlProjectOverridePatch(projectId, {
+                    clear: ["defaultBranchPushPolicy"],
+                  }),
+                )
+              }
+            />
+          ) : null
+        ) : policy !== DEFAULT_UNIFIED_SETTINGS.sourceControlDefaultBranchPushPolicy ? (
           <SettingResetButton
             label="pushes to the default branch"
             onClick={() =>
@@ -1192,10 +1384,19 @@ export function DefaultBranchPushPolicyRow() {
       }
       control={
         <Select
+          disabled={!isConfigReady}
           value={policy}
           onValueChange={(value) => {
             if (value === "ask" || value === "feature_branch" || value === "allow") {
-              updateSettings({ sourceControlDefaultBranchPushPolicy: value });
+              if (projectId !== null) {
+                updateSettings(
+                  buildSourceControlProjectOverridePatch(projectId, {
+                    defaultBranchPushPolicy: value,
+                  }),
+                );
+              } else {
+                updateSettings({ sourceControlDefaultBranchPushPolicy: value });
+              }
             }
           }}
         >
@@ -1215,14 +1416,22 @@ export function DefaultBranchPushPolicyRow() {
   );
 }
 
-export function BranchPrefixRow() {
-  const branchPrefix = useSettings((settings) => settings.sourceControlBranchPrefix);
-  const { updateSettings } = useUpdateSettings();
+export function BranchPrefixRow({
+  projectId = null,
+}: {
+  readonly projectId?: ProjectId | null;
+} = {}) {
+  const { settings, environmentId, isConfigReady, updateSettings } =
+    useScopedSourceControlServerSettings();
+  const effective = resolveEffectiveSourceControlSettings(settings, projectId);
+  const branchPrefix = effective.branchPrefix;
+  const isOverridden = isProjectFieldOverridden(settings, projectId, "branchPrefix");
   const normalized = normalizeBranchPrefix(branchPrefix);
 
   return (
     <SettingsRow
       place="sourceControl.branchPrefix"
+      badge={isOverridden ? <ProjectOverrideBadge /> : null}
       status={
         normalized.length > 0 ? (
           <span>
@@ -1234,7 +1443,18 @@ export function BranchPrefixRow() {
         ) : null
       }
       resetAction={
-        branchPrefix.length > 0 ? (
+        !isConfigReady ? null : projectId !== null ? (
+          isOverridden ? (
+            <ProjectSettingResetButton
+              label="branch prefix"
+              onClick={() =>
+                updateSettings(
+                  buildSourceControlProjectOverridePatch(projectId, { clear: ["branchPrefix"] }),
+                )
+              }
+            />
+          ) : null
+        ) : branchPrefix.length > 0 ? (
           <SettingResetButton
             label="branch prefix"
             onClick={() => updateSettings({ sourceControlBranchPrefix: "" })}
@@ -1243,16 +1463,24 @@ export function BranchPrefixRow() {
       }
       control={
         <DraftInput
+          key={`${environmentId ?? "primary"}:${projectId ?? "computer"}`}
           size="sm"
           className="w-full font-mono text-xs sm:w-48"
           value={branchPrefix}
           placeholder="e.g. will/"
           spellCheck={false}
           aria-label="Branch prefix"
+          disabled={!isConfigReady}
           onCommit={(next) => {
             const cleaned = next.trim();
             if (cleaned !== branchPrefix) {
-              updateSettings({ sourceControlBranchPrefix: cleaned });
+              if (projectId !== null) {
+                updateSettings(
+                  buildSourceControlProjectOverridePatch(projectId, { branchPrefix: cleaned }),
+                );
+              } else {
+                updateSettings({ sourceControlBranchPrefix: cleaned });
+              }
             }
           }}
         />
@@ -1261,14 +1489,34 @@ export function BranchPrefixRow() {
   );
 }
 
-export function AutoNameWorktreeBranchesRow() {
-  const enabled = useSettings((settings) => settings.sourceControlAutoNameWorktreeBranches);
-  const { updateSettings } = useUpdateSettings();
+export function AutoNameWorktreeBranchesRow({
+  projectId = null,
+}: {
+  readonly projectId?: ProjectId | null;
+} = {}) {
+  const { settings, isConfigReady, updateSettings } = useScopedSourceControlServerSettings();
+  const effective = resolveEffectiveSourceControlSettings(settings, projectId);
+  const enabled = effective.autoNameWorktreeBranches;
+  const isOverridden = isProjectFieldOverridden(settings, projectId, "autoNameWorktreeBranches");
   return (
     <SettingsRow
       place="sourceControl.autoNameWorktreeBranches"
+      badge={isOverridden ? <ProjectOverrideBadge /> : null}
       resetAction={
-        enabled !== DEFAULT_UNIFIED_SETTINGS.sourceControlAutoNameWorktreeBranches ? (
+        !isConfigReady ? null : projectId !== null ? (
+          isOverridden ? (
+            <ProjectSettingResetButton
+              label="auto-name worktree branches"
+              onClick={() =>
+                updateSettings(
+                  buildSourceControlProjectOverridePatch(projectId, {
+                    clear: ["autoNameWorktreeBranches"],
+                  }),
+                )
+              }
+            />
+          ) : null
+        ) : enabled !== DEFAULT_UNIFIED_SETTINGS.sourceControlAutoNameWorktreeBranches ? (
           <SettingResetButton
             label="auto-name worktree branches"
             onClick={() =>
@@ -1282,12 +1530,131 @@ export function AutoNameWorktreeBranchesRow() {
       }
       control={
         <Switch
+          disabled={!isConfigReady}
           checked={enabled}
-          onCheckedChange={(checked) =>
-            updateSettings({ sourceControlAutoNameWorktreeBranches: Boolean(checked) })
-          }
+          onCheckedChange={(checked) => {
+            const next = Boolean(checked);
+            if (projectId !== null) {
+              updateSettings(
+                buildSourceControlProjectOverridePatch(projectId, {
+                  autoNameWorktreeBranches: next,
+                }),
+              );
+            } else {
+              updateSettings({ sourceControlAutoNameWorktreeBranches: next });
+            }
+          }}
           aria-label="Auto-name worktree branches"
         />
+      }
+    />
+  );
+}
+
+const PROJECT_NEW_WORKTREE_BASE_OPTIONS = [
+  {
+    value: "default",
+    label: NEW_WORKTREE_BASE_LABELS.default,
+    description: "Each new worktree starts from this project's default branch, usually main.",
+  },
+  {
+    value: "current",
+    label: NEW_WORKTREE_BASE_LABELS.current,
+    description: "Each new worktree starts from the branch this project folder is on.",
+  },
+  {
+    value: "named",
+    label: NEW_WORKTREE_BASE_LABELS.named,
+    description:
+      "Each new worktree starts from this branch, or the default branch where it's missing.",
+  },
+] as const satisfies ReadonlyArray<{
+  readonly value: NewWorktreeBaseFrom;
+  readonly label: string;
+  readonly description: string;
+}>;
+
+function ProjectNewWorktreeBaseRow({ projectId }: { readonly projectId: ProjectId }) {
+  const { settings, environmentId, isConfigReady, updateSettings } =
+    useScopedSourceControlServerSettings();
+  const [branchPickerOpen, setBranchPickerOpen] = useState(false);
+  const base = resolveEffectiveSourceControlSettings(settings, projectId).newWorktreeBase;
+  const isOverridden = isProjectFieldOverridden(settings, projectId, "newWorktreeBase");
+  const selected =
+    PROJECT_NEW_WORKTREE_BASE_OPTIONS.find((option) => option.value === base.from) ??
+    PROJECT_NEW_WORKTREE_BASE_OPTIONS[0];
+  return (
+    <SettingsRow
+      place="threads.worktreesFrom"
+      badge={isOverridden ? <ProjectOverrideBadge /> : null}
+      description={
+        base.from === "named" && base.branch.length === 0
+          ? "Pick a branch. Until you do, new worktrees start from the default branch."
+          : selected.description
+      }
+      resetAction={
+        isConfigReady && isOverridden ? (
+          <ProjectSettingResetButton
+            label="new worktrees from"
+            onClick={() =>
+              updateSettings(
+                buildSourceControlProjectOverridePatch(projectId, { clear: ["newWorktreeBase"] }),
+              )
+            }
+          />
+        ) : null
+      }
+      control={
+        <>
+          {base.from === "named" ? (
+            <NewWorktreeBranchPicker
+              className="w-full sm:w-44"
+              environmentId={environmentId}
+              projectId={projectId}
+              disabled={!isConfigReady}
+              value={base.branch}
+              open={branchPickerOpen}
+              onOpenChange={setBranchPickerOpen}
+              onChange={(branch) => {
+                if (!isConfigReady) return;
+                updateSettings(
+                  buildSourceControlProjectOverridePatch(projectId, {
+                    newWorktreeBase: { ...base, branch },
+                  }),
+                );
+              }}
+            />
+          ) : null}
+          <Select
+            disabled={!isConfigReady}
+            value={base.from}
+            onValueChange={(value) => {
+              const option = PROJECT_NEW_WORKTREE_BASE_OPTIONS.find(
+                (entry) => entry.value === value,
+              );
+              if (!option) return;
+              updateSettings(
+                buildSourceControlProjectOverridePatch(projectId, {
+                  newWorktreeBase: { ...base, from: option.value },
+                }),
+              );
+              if (option.value === "named" && base.branch.length === 0) {
+                setBranchPickerOpen(true);
+              }
+            }}
+          >
+            <SelectTrigger className="w-full sm:w-48" aria-label="New worktrees start from">
+              <SelectValue>{selected.label}</SelectValue>
+            </SelectTrigger>
+            <SelectPopup align="end" alignItemWithTrigger={false}>
+              {PROJECT_NEW_WORKTREE_BASE_OPTIONS.map((option) => (
+                <SelectItem key={option.value} value={option.value}>
+                  {option.label}
+                </SelectItem>
+              ))}
+            </SelectPopup>
+          </Select>
+        </>
       }
     />
   );
@@ -1302,14 +1669,34 @@ const WORKTREE_SUBMODULES_OPTIONS: ReadonlyArray<{
   { value: "recursive", label: WORKTREE_SUBMODULES_LABELS.recursive },
 ];
 
-export function WorktreeSubmodulesRow() {
-  const mode = useSettings((settings) => settings.worktreeSubmodules);
-  const { updateSettings } = useUpdateSettings();
+export function WorktreeSubmodulesRow({
+  projectId = null,
+}: {
+  readonly projectId?: ProjectId | null;
+} = {}) {
+  const { settings, isConfigReady, updateSettings } = useScopedSourceControlServerSettings();
+  const effective = resolveEffectiveSourceControlSettings(settings, projectId);
+  const mode = effective.worktreeSubmodules;
+  const isOverridden = isProjectFieldOverridden(settings, projectId, "worktreeSubmodules");
   return (
     <SettingsRow
       place="sourceControl.worktreeSubmodules"
+      badge={isOverridden ? <ProjectOverrideBadge /> : null}
       resetAction={
-        mode !== DEFAULT_UNIFIED_SETTINGS.worktreeSubmodules ? (
+        !isConfigReady ? null : projectId !== null ? (
+          isOverridden ? (
+            <ProjectSettingResetButton
+              label="worktree submodules"
+              onClick={() =>
+                updateSettings(
+                  buildSourceControlProjectOverridePatch(projectId, {
+                    clear: ["worktreeSubmodules"],
+                  }),
+                )
+              }
+            />
+          ) : null
+        ) : mode !== DEFAULT_UNIFIED_SETTINGS.worktreeSubmodules ? (
           <SettingResetButton
             label="worktree submodules"
             onClick={() =>
@@ -1322,10 +1709,19 @@ export function WorktreeSubmodulesRow() {
       }
       control={
         <Select
+          disabled={!isConfigReady}
           value={mode}
           onValueChange={(value) => {
             if (value === "none" || value === "top-level" || value === "recursive") {
-              updateSettings({ worktreeSubmodules: value });
+              if (projectId !== null) {
+                updateSettings(
+                  buildSourceControlProjectOverridePatch(projectId, {
+                    worktreeSubmodules: value,
+                  }),
+                );
+              } else {
+                updateSettings({ worktreeSubmodules: value });
+              }
             }
           }}
         >
@@ -1346,21 +1742,30 @@ export function WorktreeSubmodulesRow() {
 }
 
 export function WorktreesDirectoryRow() {
-  const worktreesDirectory = useSettings((settings) => settings.worktreesDirectory);
-  const primaryEnvironment = usePrimaryEnvironmentDescriptor();
+  const {
+    settings,
+    environmentId,
+    descriptor,
+    isLocalDesktopComputer,
+    isConfigReady,
+    updateSettingsAndPersist,
+  } = useScopedSourceControlServerSettings();
+  const worktreesDirectory = settings.worktreesDirectory;
   const [validationError, setValidationError] = useState<string | null>(null);
   const [isSaving, setIsSaving] = useState(false);
   const [isPickingFolder, setIsPickingFolder] = useState(false);
 
   const platform: WorktreesDirectoryPlatform =
-    primaryEnvironment?.platform.os === "windows"
+    descriptor?.platform.os === "windows"
       ? "windows"
-      : primaryEnvironment?.platform.os === "darwin" || primaryEnvironment?.platform.os === "linux"
+      : descriptor?.platform.os === "darwin" || descriptor?.platform.os === "linux"
         ? "posix"
         : "any";
-  const canPickFolder = typeof window !== "undefined" && window.desktopBridge !== undefined;
+  const canPickFolder =
+    isLocalDesktopComputer && typeof window !== "undefined" && window.desktopBridge !== undefined;
 
   const commitPath = (next: string) => {
+    if (!isConfigReady) return;
     const trimmed = next.trim();
     const invalidReason = validateWorktreesDirectory(trimmed, platform);
     if (invalidReason !== null) {
@@ -1372,10 +1777,8 @@ export function WorktreesDirectoryRow() {
     setIsSaving(true);
     // Persist before updating local store so a server-side path rejection never
     // leaves the rejected value stuck in client settings.
-    void ensureLocalApi()
-      .server.updateSettings({ worktreesDirectory: trimmed })
-      .then((updated) => {
-        applySettingsUpdated(updated);
+    void updateSettingsAndPersist({ worktreesDirectory: trimmed }, { optimistic: false })
+      .then(() => {
         setValidationError(null);
       })
       .catch((error: unknown) => {
@@ -1389,7 +1792,7 @@ export function WorktreesDirectoryRow() {
   };
 
   const handleBrowse = async () => {
-    if (!canPickFolder || isPickingFolder) {
+    if (!canPickFolder || isPickingFolder || !isConfigReady) {
       return;
     }
     const api = readLocalApi();
@@ -1421,13 +1824,14 @@ export function WorktreesDirectoryRow() {
         ) : null
       }
       resetAction={
-        worktreesDirectory.length > 0 ? (
+        isConfigReady && worktreesDirectory.length > 0 ? (
           <SettingResetButton label="worktrees directory" onClick={() => commitPath("")} />
         ) : null
       }
       control={
         <div className="flex w-full items-center gap-2 sm:w-72">
           <DraftInput
+            key={environmentId ?? "primary"}
             size="sm"
             className="min-w-0 flex-1 font-mono text-xs"
             value={worktreesDirectory}
@@ -1436,7 +1840,7 @@ export function WorktreesDirectoryRow() {
             }
             spellCheck={false}
             aria-label="Worktrees directory"
-            disabled={isSaving}
+            disabled={!isConfigReady || isSaving}
             onCommit={commitPath}
           />
           {canPickFolder ? (
@@ -1444,7 +1848,7 @@ export function WorktreesDirectoryRow() {
               type="button"
               variant="outline"
               size="sm"
-              disabled={isPickingFolder || isSaving}
+              disabled={!isConfigReady || isPickingFolder || isSaving}
               onClick={() => {
                 void handleBrowse();
               }}
@@ -1458,23 +1862,37 @@ export function WorktreesDirectoryRow() {
   );
 }
 
-function CommitsAndBranchesSection({ description }: { readonly description?: ReactNode }) {
+function CommitsAndBranchesSection({
+  description,
+  projectId = null,
+}: {
+  readonly description?: ReactNode;
+  readonly projectId?: ProjectId | null;
+}) {
+  const { isPrimaryBackend, descriptor } = useScopedSourceControlServerSettings();
   return (
     <SettingsSection place="sourceControl.commitsAndBranches" description={description}>
-      <DefaultCommitActionRow />
-      <DefaultBranchPushPolicyRow />
-      <BranchPrefixRow />
-      <AutoNameWorktreeBranchesRow />
-      <WorktreeSubmodulesRow />
-      <ShownPlace place="sourceControl.worktreesDirectory">
-        <WorktreesDirectoryRow />
-      </ShownPlace>
+      <DefaultCommitActionRow projectId={projectId} />
+      <DefaultBranchPushPolicyRow projectId={projectId} />
+      <BranchPrefixRow projectId={projectId} />
+      <AutoNameWorktreeBranchesRow projectId={projectId} />
+      {projectId !== null ? <ProjectNewWorktreeBaseRow projectId={projectId} /> : null}
+      <WorktreeSubmodulesRow projectId={projectId} />
+      {projectId === null ? (
+        isPrimaryBackend ? (
+          <ShownPlace place="sourceControl.worktreesDirectory">
+            <WorktreesDirectoryRow />
+          </ShownPlace>
+        ) : descriptor?.capabilities.customWorktreesDirectory === true ? (
+          <WorktreesDirectoryRow />
+        ) : null
+      ) : null}
     </SettingsSection>
   );
 }
 
 function unusableReviewModelNote(
-  providers: ReturnType<typeof useServerProviders>,
+  providers: ReadonlyArray<ServerProvider>,
   selection: ModelSelection,
 ): string | null {
   if (canRunOnComputer(providers, selection.instanceId)) return null;
@@ -1487,18 +1905,24 @@ function unusableReviewModelNote(
     : `${name} isn't set up here. Code reviews will ask which reviewer to use.`;
 }
 
-export function ReviewModelRow() {
-  const settings = useSettings();
-  const { updateSettings } = useUpdateSettings();
-  const serverProviders = useServerProviders();
-  const instanceEntries = deriveDisplayProviderInstanceEntries(serverProviders);
-  const selection = settings.sourceControlReviewModelSelection;
+export function ReviewModelRow({
+  projectId = null,
+}: {
+  readonly projectId?: ProjectId | null;
+} = {}) {
+  const { settings, unifiedSettings, providers, isConfigReady, updateSettings } =
+    useScopedSourceControlServerSettings();
+  const instanceEntries = deriveDisplayProviderInstanceEntries(providers);
+  const effective = resolveEffectiveSourceControlSettings(settings, projectId);
+  const selection = effective.reviewModelSelection;
+  const isOverridden = isProjectFieldOverridden(settings, projectId, "reviewModelSelection");
   const firstInstanceId = (instanceEntries.find((entry) => entry.enabled) ?? instanceEntries[0])
     ?.instanceId;
-  const unusable = selection === null ? null : unusableReviewModelNote(serverProviders, selection);
+  const unusable = selection === null ? null : unusableReviewModelNote(providers, selection);
   return (
     <SettingsRow
       place="sourceControl.reviewModel"
+      badge={isOverridden ? <ProjectOverrideBadge /> : null}
       description={
         selection === null
           ? "Opens the reviewer picker each time you start a code review from the Source tab."
@@ -1506,7 +1930,20 @@ export function ReviewModelRow() {
       }
       status={unusable}
       resetAction={
-        selection !== null ? (
+        !isConfigReady ? null : projectId !== null ? (
+          isOverridden ? (
+            <ProjectSettingResetButton
+              label="default code review agent"
+              onClick={() =>
+                updateSettings(
+                  buildSourceControlProjectOverridePatch(projectId, {
+                    clear: ["reviewModelSelection"],
+                  }),
+                )
+              }
+            />
+          ) : null
+        ) : selection !== null ? (
           <SettingResetButton
             label="default code review agent"
             onClick={() => updateSettings({ sourceControlReviewModelSelection: null })}
@@ -1516,21 +1953,42 @@ export function ReviewModelRow() {
       control={
         selection !== null || firstInstanceId !== undefined ? (
           <ModelSelectionControl
+            disabled={!isConfigReady}
             selection={
               selection ??
               createModelSelection(firstInstanceId ?? ProviderInstanceId.make("codex"), "")
             }
-            settings={settings}
-            serverProviders={serverProviders}
+            settings={unifiedSettings}
+            serverProviders={providers}
             instanceEntries={instanceEntries}
-            onSelectionChange={(next) =>
-              updateSettings({ sourceControlReviewModelSelection: next })
-            }
+            onSelectionChange={(next) => {
+              if (!isConfigReady) return;
+              if (projectId !== null) {
+                updateSettings(
+                  buildSourceControlProjectOverridePatch(projectId, {
+                    reviewModelSelection: next,
+                  }),
+                );
+              } else {
+                updateSettings({ sourceControlReviewModelSelection: next });
+              }
+            }}
             leadingChoice={{
               label: "Ask each time",
               description: "Choose a reviewer when starting each code review",
               selected: selection === null,
-              onSelect: () => updateSettings({ sourceControlReviewModelSelection: null }),
+              onSelect: () => {
+                if (!isConfigReady) return;
+                if (projectId !== null) {
+                  updateSettings(
+                    buildSourceControlProjectOverridePatch(projectId, {
+                      reviewModelSelection: null,
+                    }),
+                  );
+                } else {
+                  updateSettings({ sourceControlReviewModelSelection: null });
+                }
+              },
             }}
           />
         ) : null
@@ -1564,18 +2022,38 @@ const PR_AUTO_FIX_DEFAULT_OPTIONS: ReadonlyArray<{
   },
 ];
 
-export function PullRequestAutoFixDefaultRow() {
-  const mode = useSettings((settings) => settings.pullRequestAutoFixDefault);
-  const { updateSettings } = useUpdateSettings();
+export function PullRequestAutoFixDefaultRow({
+  projectId = null,
+}: {
+  readonly projectId?: ProjectId | null;
+} = {}) {
+  const { settings, isConfigReady, updateSettings } = useScopedSourceControlServerSettings();
+  const effective = resolveEffectiveSourceControlSettings(settings, projectId);
+  const mode = effective.pullRequestAutoFixDefault;
+  const isOverridden = isProjectFieldOverridden(settings, projectId, "pullRequestAutoFixDefault");
   const selected =
     PR_AUTO_FIX_DEFAULT_OPTIONS.find((option) => option.value === mode) ??
     PR_AUTO_FIX_DEFAULT_OPTIONS[0]!;
   return (
     <SettingsRow
       place="sourceControl.pullRequestAutoFixDefault"
+      badge={isOverridden ? <ProjectOverrideBadge /> : null}
       description={selected.description}
       resetAction={
-        mode !== DEFAULT_UNIFIED_SETTINGS.pullRequestAutoFixDefault ? (
+        !isConfigReady ? null : projectId !== null ? (
+          isOverridden ? (
+            <ProjectSettingResetButton
+              label="PR auto-fix default"
+              onClick={() =>
+                updateSettings(
+                  buildSourceControlProjectOverridePatch(projectId, {
+                    clear: ["pullRequestAutoFixDefault"],
+                  }),
+                )
+              }
+            />
+          ) : null
+        ) : mode !== DEFAULT_UNIFIED_SETTINGS.pullRequestAutoFixDefault ? (
           <SettingResetButton
             label="PR auto-fix default"
             onClick={() =>
@@ -1588,10 +2066,19 @@ export function PullRequestAutoFixDefaultRow() {
       }
       control={
         <Select
+          disabled={!isConfigReady}
           value={mode}
           onValueChange={(value) => {
             if (value === "off" || value === "checks" || value === "checks_and_comments") {
-              updateSettings({ pullRequestAutoFixDefault: value });
+              if (projectId !== null) {
+                updateSettings(
+                  buildSourceControlProjectOverridePatch(projectId, {
+                    pullRequestAutoFixDefault: value,
+                  }),
+                );
+              } else {
+                updateSettings({ pullRequestAutoFixDefault: value });
+              }
             }
           }}
         >
@@ -1611,14 +2098,34 @@ export function PullRequestAutoFixDefaultRow() {
   );
 }
 
-export function PullRequestAutoFixMaxRoundsRow() {
-  const maxRounds = useSettings((settings) => settings.pullRequestAutoFixMaxRounds);
-  const { updateSettings } = useUpdateSettings();
+export function PullRequestAutoFixMaxRoundsRow({
+  projectId = null,
+}: {
+  readonly projectId?: ProjectId | null;
+} = {}) {
+  const { settings, isConfigReady, updateSettings } = useScopedSourceControlServerSettings();
+  const effective = resolveEffectiveSourceControlSettings(settings, projectId);
+  const maxRounds = effective.pullRequestAutoFixMaxRounds;
+  const isOverridden = isProjectFieldOverridden(settings, projectId, "pullRequestAutoFixMaxRounds");
   return (
     <SettingsRow
       place="sourceControl.pullRequestAutoFixMaxRounds"
+      badge={isOverridden ? <ProjectOverrideBadge /> : null}
       resetAction={
-        maxRounds !== DEFAULT_UNIFIED_SETTINGS.pullRequestAutoFixMaxRounds ? (
+        !isConfigReady ? null : projectId !== null ? (
+          isOverridden ? (
+            <ProjectSettingResetButton
+              label="max auto-fix rounds"
+              onClick={() =>
+                updateSettings(
+                  buildSourceControlProjectOverridePatch(projectId, {
+                    clear: ["pullRequestAutoFixMaxRounds"],
+                  }),
+                )
+              }
+            />
+          ) : null
+        ) : maxRounds !== DEFAULT_UNIFIED_SETTINGS.pullRequestAutoFixMaxRounds ? (
           <SettingResetButton
             label="max auto-fix rounds"
             onClick={() =>
@@ -1632,15 +2139,25 @@ export function PullRequestAutoFixMaxRoundsRow() {
       control={
         <div className="flex items-center gap-1.5">
           <NumberField
+            disabled={!isConfigReady}
             value={maxRounds}
             min={PULL_REQUEST_AUTO_FIX_MAX_ROUNDS_MIN}
             max={PULL_REQUEST_AUTO_FIX_MAX_ROUNDS_MAX}
             step={1}
             size="sm"
             className="w-28"
-            onValueChange={(value) =>
-              updateSettings({ pullRequestAutoFixMaxRounds: clampAutoFixMaxRounds(value) })
-            }
+            onValueChange={(value) => {
+              const clamped = clampAutoFixMaxRounds(value);
+              if (projectId !== null) {
+                updateSettings(
+                  buildSourceControlProjectOverridePatch(projectId, {
+                    pullRequestAutoFixMaxRounds: clamped,
+                  }),
+                );
+              } else {
+                updateSettings({ pullRequestAutoFixMaxRounds: clamped });
+              }
+            }}
           >
             <NumberFieldGroup>
               <NumberFieldDecrement aria-label="Decrease max auto-fix rounds" />
@@ -1655,14 +2172,34 @@ export function PullRequestAutoFixMaxRoundsRow() {
   );
 }
 
-export function RemoveAgentCreditsOnMergeRow() {
-  const enabled = useSettings((settings) => settings.removeAgentCreditsOnMerge);
-  const { updateSettings } = useUpdateSettings();
+export function RemoveAgentCreditsOnMergeRow({
+  projectId = null,
+}: {
+  readonly projectId?: ProjectId | null;
+} = {}) {
+  const { settings, isConfigReady, updateSettings } = useScopedSourceControlServerSettings();
+  const effective = resolveEffectiveSourceControlSettings(settings, projectId);
+  const enabled = effective.removeAgentCreditsOnMerge;
+  const isOverridden = isProjectFieldOverridden(settings, projectId, "removeAgentCreditsOnMerge");
   return (
     <SettingsRow
       place="sourceControl.removeAgentCreditsOnMerge"
+      badge={isOverridden ? <ProjectOverrideBadge /> : null}
       resetAction={
-        enabled !== DEFAULT_UNIFIED_SETTINGS.removeAgentCreditsOnMerge ? (
+        !isConfigReady ? null : projectId !== null ? (
+          isOverridden ? (
+            <ProjectSettingResetButton
+              label="strip AI co-author trailers on merge"
+              onClick={() =>
+                updateSettings(
+                  buildSourceControlProjectOverridePatch(projectId, {
+                    clear: ["removeAgentCreditsOnMerge"],
+                  }),
+                )
+              }
+            />
+          ) : null
+        ) : enabled !== DEFAULT_UNIFIED_SETTINGS.removeAgentCreditsOnMerge ? (
           <SettingResetButton
             label="strip AI co-author trailers on merge"
             onClick={() =>
@@ -1675,10 +2212,20 @@ export function RemoveAgentCreditsOnMergeRow() {
       }
       control={
         <Switch
+          disabled={!isConfigReady}
           checked={enabled}
-          onCheckedChange={(checked) =>
-            updateSettings({ removeAgentCreditsOnMerge: Boolean(checked) })
-          }
+          onCheckedChange={(checked) => {
+            const next = Boolean(checked);
+            if (projectId !== null) {
+              updateSettings(
+                buildSourceControlProjectOverridePatch(projectId, {
+                  removeAgentCreditsOnMerge: next,
+                }),
+              );
+            } else {
+              updateSettings({ removeAgentCreditsOnMerge: next });
+            }
+          }}
           aria-label="Strip AI co-author trailers on merge"
         />
       }
@@ -1686,13 +2233,19 @@ export function RemoveAgentCreditsOnMergeRow() {
   );
 }
 
-function ReviewsAndPullRequestsSection({ description }: { readonly description?: ReactNode }) {
+function ReviewsAndPullRequestsSection({
+  description,
+  projectId = null,
+}: {
+  readonly description?: ReactNode;
+  readonly projectId?: ProjectId | null;
+}) {
   return (
     <SettingsSection place="sourceControl.reviewsAndPullRequests" description={description}>
-      <ReviewModelRow />
-      <PullRequestAutoFixDefaultRow />
-      <PullRequestAutoFixMaxRoundsRow />
-      <RemoveAgentCreditsOnMergeRow />
+      <ReviewModelRow projectId={projectId} />
+      <PullRequestAutoFixDefaultRow projectId={projectId} />
+      <PullRequestAutoFixMaxRoundsRow projectId={projectId} />
+      <RemoveAgentCreditsOnMergeRow projectId={projectId} />
     </SettingsSection>
   );
 }
@@ -1771,28 +2324,33 @@ function isWritingStyleMode(value: string): value is SourceControlWritingStyleMo
   return WRITING_STYLE_OPTIONS.some((option) => option.value === value);
 }
 
-function TextGenerationSection({ description }: { readonly description?: ReactNode }) {
+function TextGenerationSection({
+  description,
+  projectId = null,
+}: {
+  readonly description?: ReactNode;
+  readonly projectId?: ProjectId | null;
+}) {
   return (
     <SettingsSection place="sourceControl.textGeneration" description={description}>
-      <WritingStyleRow />
-      <FollowPrTemplatesRow />
-      <WriterModelRow />
+      <WritingStyleRow projectId={projectId} />
+      <FollowPrTemplatesRow projectId={projectId} />
+      <WriterModelRow projectId={projectId} />
     </SettingsSection>
   );
 }
 
-function useWritingStyle() {
-  const writingStyle = useSettings((settings) => settings.sourceControlWritingStyle);
-  const { updateSettings } = useUpdateSettings();
-  return {
-    writingStyle,
-    defaultWritingStyle: DEFAULT_UNIFIED_SETTINGS.sourceControlWritingStyle,
-    updateSettings,
-  };
-}
-
-export function WritingStyleRow() {
-  const { writingStyle, defaultWritingStyle, updateSettings } = useWritingStyle();
+export function WritingStyleRow({
+  projectId = null,
+}: {
+  readonly projectId?: ProjectId | null;
+} = {}) {
+  const { settings, environmentId, isConfigReady, updateSettings } =
+    useScopedSourceControlServerSettings();
+  const effective = resolveEffectiveSourceControlSettings(settings, projectId);
+  const writingStyle = effective.writingStyle;
+  const defaultWritingStyle = DEFAULT_UNIFIED_SETTINGS.sourceControlWritingStyle;
+  const isOverridden = isProjectFieldOverridden(settings, projectId, "writingStyle");
   const selectedStyleOption =
     WRITING_STYLE_OPTIONS.find((option) => option.value === writingStyle.mode) ??
     WRITING_STYLE_OPTIONS[0];
@@ -1802,15 +2360,26 @@ export function WritingStyleRow() {
   return (
     <SettingsRow
       place="sourceControl.writingStyle"
+      badge={isOverridden ? <ProjectOverrideBadge /> : null}
       description={selectedStyleOption?.description ?? ""}
       resetAction={
-        isStyleDirty ? (
+        !isConfigReady ? null : projectId !== null ? (
+          isOverridden ? (
+            <ProjectSettingResetButton
+              label="source control writing style"
+              onClick={() =>
+                updateSettings(
+                  buildSourceControlProjectOverridePatch(projectId, { clear: ["writingStyle"] }),
+                )
+              }
+            />
+          ) : null
+        ) : isStyleDirty ? (
           <SettingResetButton
             label="source control writing style"
             onClick={() =>
               updateSettings({
                 sourceControlWritingStyle: {
-                  ...writingStyle,
                   mode: defaultWritingStyle.mode,
                   customInstructions: defaultWritingStyle.customInstructions,
                 },
@@ -1821,10 +2390,26 @@ export function WritingStyleRow() {
       }
       control={
         <Select
+          disabled={!isConfigReady}
           value={writingStyle.mode}
           onValueChange={(value) => {
             if (typeof value === "string" && isWritingStyleMode(value)) {
-              updateSettings({ sourceControlWritingStyle: { ...writingStyle, mode: value } });
+              if (projectId !== null) {
+                updateSettings(
+                  buildSourceControlProjectOverridePatch(projectId, {
+                    writingStyle: {
+                      mode: value,
+                      customInstructions: writingStyle.customInstructions,
+                    },
+                  }),
+                );
+              } else {
+                updateSettings({
+                  sourceControlWritingStyle: {
+                    mode: value,
+                  },
+                });
+              }
             }
           }}
         >
@@ -1844,15 +2429,30 @@ export function WritingStyleRow() {
       {writingStyle.mode === "custom" ? (
         <div className="pb-3.5 pt-3">
           <DraftTextarea
+            key={`${environmentId ?? "primary"}:${projectId ?? "computer"}`}
             rows={4}
             value={writingStyle.customInstructions}
             placeholder="Keep titles concise. Use short bullet points in descriptions."
             aria-label="Custom source control writing instructions"
-            onCommit={(next) =>
-              updateSettings({
-                sourceControlWritingStyle: { ...writingStyle, customInstructions: next },
-              })
-            }
+            disabled={!isConfigReady}
+            onCommit={(next) => {
+              if (projectId !== null) {
+                updateSettings(
+                  buildSourceControlProjectOverridePatch(projectId, {
+                    writingStyle: {
+                      mode: writingStyle.mode,
+                      customInstructions: next,
+                    },
+                  }),
+                );
+              } else {
+                updateSettings({
+                  sourceControlWritingStyle: {
+                    customInstructions: next,
+                  },
+                });
+              }
+            }}
           />
         </div>
       ) : null}
@@ -1860,20 +2460,42 @@ export function WritingStyleRow() {
   );
 }
 
-export function FollowPrTemplatesRow() {
-  const { writingStyle, defaultWritingStyle, updateSettings } = useWritingStyle();
+export function FollowPrTemplatesRow({
+  projectId = null,
+}: {
+  readonly projectId?: ProjectId | null;
+} = {}) {
+  const { settings, isConfigReady, updateSettings } = useScopedSourceControlServerSettings();
+  const effective = resolveEffectiveSourceControlSettings(settings, projectId);
+  const followPrTemplates = effective.writingStyle.followPrTemplates;
+  const defaultFollowPrTemplates =
+    DEFAULT_UNIFIED_SETTINGS.sourceControlWritingStyle.followPrTemplates;
+  const isOverridden = isProjectFieldOverridden(settings, projectId, "followPrTemplates");
   return (
     <SettingsRow
       place="sourceControl.followPrTemplates"
+      badge={isOverridden ? <ProjectOverrideBadge /> : null}
       resetAction={
-        writingStyle.followPrTemplates !== defaultWritingStyle.followPrTemplates ? (
+        !isConfigReady ? null : projectId !== null ? (
+          isOverridden ? (
+            <ProjectSettingResetButton
+              label="follow PR templates"
+              onClick={() =>
+                updateSettings(
+                  buildSourceControlProjectOverridePatch(projectId, {
+                    clear: ["followPrTemplates"],
+                  }),
+                )
+              }
+            />
+          ) : null
+        ) : followPrTemplates !== defaultFollowPrTemplates ? (
           <SettingResetButton
             label="follow PR templates"
             onClick={() =>
               updateSettings({
                 sourceControlWritingStyle: {
-                  ...writingStyle,
-                  followPrTemplates: defaultWritingStyle.followPrTemplates,
+                  followPrTemplates: defaultFollowPrTemplates,
                 },
               })
             }
@@ -1882,15 +2504,24 @@ export function FollowPrTemplatesRow() {
       }
       control={
         <Switch
-          checked={writingStyle.followPrTemplates}
-          onCheckedChange={(checked) =>
-            updateSettings({
-              sourceControlWritingStyle: {
-                ...writingStyle,
-                followPrTemplates: Boolean(checked),
-              },
-            })
-          }
+          disabled={!isConfigReady}
+          checked={followPrTemplates}
+          onCheckedChange={(checked) => {
+            const next = Boolean(checked);
+            if (projectId !== null) {
+              updateSettings(
+                buildSourceControlProjectOverridePatch(projectId, {
+                  followPrTemplates: next,
+                }),
+              );
+            } else {
+              updateSettings({
+                sourceControlWritingStyle: {
+                  followPrTemplates: next,
+                },
+              });
+            }
+          }}
           aria-label="Follow repository pull request templates"
         />
       }
@@ -1898,41 +2529,83 @@ export function FollowPrTemplatesRow() {
   );
 }
 
-export function WriterModelRow() {
-  const settings = useSettings();
-  const { updateSettings } = useUpdateSettings();
-  const serverProviders = useServerProviders();
-  const primarySelection = resolveAppModelSelectionState(settings, serverProviders);
-  const writerSelection = resolveSourceControlWriterModelSelectionState(settings, serverProviders);
-  const instanceEntries = textGenerationInstanceEntries(serverProviders);
+export function WriterModelRow({
+  projectId = null,
+}: {
+  readonly projectId?: ProjectId | null;
+} = {}) {
+  const { settings, unifiedSettings, providers, isConfigReady, updateSettings } =
+    useScopedSourceControlServerSettings();
+  const effective = resolveEffectiveSourceControlSettings(settings, projectId);
+  const isOverridden = isProjectFieldOverridden(settings, projectId, "writerModelSelection");
+  const primarySelection = resolveAppModelSelectionState(unifiedSettings, providers);
+  const writerSelection = resolveSourceControlWriterModelSelectionState(
+    projectId !== null
+      ? { ...unifiedSettings, sourceControlWriterModelSelection: effective.writerModelSelection }
+      : unifiedSettings,
+    providers,
+  );
+  const instanceEntries = textGenerationInstanceEntries(providers);
   return (
     <SettingsRow
       place="sourceControl.writerModel"
+      badge={isOverridden ? <ProjectOverrideBadge /> : null}
+      resetAction={
+        isConfigReady && projectId !== null && isOverridden ? (
+          <ProjectSettingResetButton
+            label="dedicated source control writer model"
+            onClick={() =>
+              updateSettings(
+                buildSourceControlProjectOverridePatch(projectId, {
+                  clear: ["writerModelSelection"],
+                }),
+              )
+            }
+          />
+        ) : null
+      }
       control={
         <>
           {writerSelection ? (
             <TextGenerationModelControl
+              disabled={!isConfigReady}
               selection={writerSelection}
-              settings={settings}
-              serverProviders={serverProviders}
+              settings={unifiedSettings}
+              serverProviders={providers}
               instanceEntries={instanceEntries}
               onSelectionChange={(nextSelection) => {
-                updateSettings({
-                  sourceControlWriterModelSelection: resolveAppModelSelectionState(
-                    { ...settings, textGenerationModelSelection: nextSelection },
-                    serverProviders,
-                  ),
-                });
+                if (!isConfigReady) return;
+                const resolved = resolveAppModelSelectionState(
+                  { ...unifiedSettings, textGenerationModelSelection: nextSelection },
+                  providers,
+                );
+                if (projectId !== null) {
+                  updateSettings(
+                    buildSourceControlProjectOverridePatch(projectId, {
+                      writerModelSelection: resolved,
+                    }),
+                  );
+                } else {
+                  updateSettings({ sourceControlWriterModelSelection: resolved });
+                }
               }}
             />
           ) : null}
           <Switch
+            disabled={!isConfigReady}
             checked={writerSelection !== null}
-            onCheckedChange={(checked) =>
-              updateSettings({
-                sourceControlWriterModelSelection: checked ? primarySelection : null,
-              })
-            }
+            onCheckedChange={(checked) => {
+              const next = checked ? primarySelection : null;
+              if (projectId !== null) {
+                updateSettings(
+                  buildSourceControlProjectOverridePatch(projectId, {
+                    writerModelSelection: next,
+                  }),
+                );
+              } else {
+                updateSettings({ sourceControlWriterModelSelection: next });
+              }
+            }}
             aria-label="Use a dedicated source control writer model"
           />
         </>
@@ -2031,24 +2704,255 @@ function EmptySourceControlDiscovery({
   );
 }
 
-export function SourceControlSettingsPanel({ surface }: { readonly surface?: SettingsSurface }) {
-  const inheritedSurface = useSettingsSurface();
-  const effectiveSurface = surface ?? inheritedSurface;
-  const computerNote = effectiveSurface === "phone" ? PAIRED_COMPUTER_NOTE : undefined;
-  const queryClient = useQueryClient();
-  const primaryEnvironmentId = usePrimaryEnvironmentId();
-  const primaryEnvironment = usePrimaryEnvironmentDescriptor();
-  const hostAuthSupported = primaryEnvironment?.capabilities.sourceControlHostAuth === true;
-  useEffect(
-    () =>
-      subscribeSourceControlAuthChanges((changedEnvironmentId) => {
-        evictPullRequestQueriesForEnvironment(queryClient, changedEnvironmentId);
-        evictIssueQueriesForEnvironment(queryClient, changedEnvironmentId);
-      }),
-    [queryClient],
+interface SourceControlScopeProject {
+  readonly id: ProjectId;
+  readonly environmentId: EnvironmentId;
+  readonly name: string;
+  readonly cwd: string;
+  readonly disambiguationPath: string | null;
+  readonly overrideCount: number;
+}
+
+function splitPathSegments(cwd: string): string[] {
+  return cwd.split(/[/\\]+/).filter((segment) => segment.length > 0);
+}
+
+function buildDuplicateProjectPathHints(
+  projects: ReadonlyArray<{ readonly id: ProjectId; readonly name: string; readonly cwd: string }>,
+): ReadonlyMap<ProjectId, string> {
+  const byName = new Map<string, Array<{ readonly id: ProjectId; readonly cwd: string }>>();
+  for (const project of projects) {
+    const key = project.name.trim().toLowerCase();
+    const list = byName.get(key) ?? [];
+    list.push({ id: project.id, cwd: project.cwd });
+    byName.set(key, list);
+  }
+  const hints = new Map<ProjectId, string>();
+  for (const siblings of byName.values()) {
+    if (siblings.length < 2) continue;
+    const segmented = siblings.map((entry) => ({
+      ...entry,
+      segments: splitPathSegments(entry.cwd),
+    }));
+    for (const entry of segmented) {
+      const shortened = shortenHomePath(entry.cwd);
+      if (shortened.length <= 32 || entry.segments.length <= 1) {
+        hints.set(entry.id, shortened);
+        continue;
+      }
+      let depth = 1;
+      while (depth < entry.segments.length) {
+        const candidate = entry.segments.slice(-depth).join("/");
+        const collides = segmented.some(
+          (other) => other.id !== entry.id && other.segments.slice(-depth).join("/") === candidate,
+        );
+        if (!collides) break;
+        depth += 1;
+      }
+      const suffix = entry.segments.slice(-depth).join("/");
+      hints.set(entry.id, depth < entry.segments.length ? `.../${suffix}` : shortened);
+    }
+  }
+  return hints;
+}
+
+interface SourceControlScopeMachineGroup {
+  readonly environmentId: EnvironmentId;
+  readonly label: string;
+  readonly isPrimary: boolean;
+  readonly connectionState: SavedEnvironmentConnectionState;
+  readonly projectOverridesSupported: boolean;
+  readonly projects: ReadonlyArray<SourceControlScopeProject>;
+}
+
+function ScopeMachineGlyph({ isPrimary }: { readonly isPrimary: boolean }) {
+  return isPrimary ? (
+    <MonitorIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+  ) : (
+    <CloudIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
   );
-  useSourceControlSetup({ environmentId: primaryEnvironmentId });
-  const discovery = useSourceControlDiscovery({ environmentId: primaryEnvironmentId });
+}
+
+function scopeMachineStatusLabel(
+  connectionState: SavedEnvironmentConnectionState,
+  isPrimary: boolean,
+): string | null {
+  if (isPrimary || connectionState === "connected") return null;
+  if (connectionState === "connecting") return "Connecting";
+  return "Offline";
+}
+
+function SourceControlScopePicker({
+  groups,
+  selectedGroup,
+  selectedProject,
+  onSelectScope,
+}: {
+  readonly groups: ReadonlyArray<SourceControlScopeMachineGroup>;
+  readonly selectedGroup: SourceControlScopeMachineGroup | null;
+  readonly selectedProject: SourceControlScopeProject | null;
+  readonly onSelectScope: (environmentId: EnvironmentId, projectId: ProjectId | null) => void;
+}) {
+  const showMachineGroups = groups.length > 1;
+  const soleGroup = groups.length === 1 ? (groups[0] ?? null) : null;
+  const singleComputerLabel = soleGroup
+    ? soleGroup.isPrimary
+      ? "This computer"
+      : soleGroup.label
+    : "This computer";
+
+  const triggerPrimaryLabel = selectedProject
+    ? selectedProject.name
+    : showMachineGroups && selectedGroup
+      ? selectedGroup.label
+      : singleComputerLabel;
+  const triggerSecondaryLabel = selectedProject
+    ? selectedProject.disambiguationPath
+      ? showMachineGroups && selectedGroup && !selectedGroup.isPrimary
+        ? `${selectedProject.disambiguationPath} · ${selectedGroup.label}`
+        : selectedProject.disambiguationPath
+      : showMachineGroups && selectedGroup && !selectedGroup.isPrimary
+        ? selectedGroup.label
+        : null
+    : null;
+
+  const renderComputerRow = (group: SourceControlScopeMachineGroup) => {
+    const isSelected =
+      selectedGroup?.environmentId === group.environmentId && selectedProject === null;
+    const statusLabel = scopeMachineStatusLabel(group.connectionState, group.isPrimary);
+    return (
+      <MenuItem
+        data-testid={
+          !showMachineGroups || group.isPrimary
+            ? "source-control-scope-computer"
+            : `source-control-scope-machine-${group.environmentId}`
+        }
+        className={cn(MENU_PICK_ITEM_CLASS_NAME, isSelected && MENU_PICK_ITEM_SELECTED_CLASS_NAME)}
+        onClick={() => onSelectScope(group.environmentId, null)}
+      >
+        <ScopeMachineGlyph isPrimary={group.isPrimary} />
+        <span className="min-w-0 flex-1 truncate">
+          {!showMachineGroups
+            ? singleComputerLabel
+            : group.isPrimary
+              ? "This computer"
+              : "Computer defaults"}
+        </span>
+        {statusLabel ? (
+          <span className="shrink-0 text-xs text-muted-foreground">{statusLabel}</span>
+        ) : null}
+      </MenuItem>
+    );
+  };
+
+  const renderProjectRows = (group: SourceControlScopeMachineGroup) =>
+    group.projects.map((project) => (
+      <MenuItem
+        key={`${group.environmentId}:${project.id}`}
+        data-testid={
+          showMachineGroups
+            ? `source-control-scope-project-${group.environmentId}-${project.id}`
+            : `source-control-scope-project-${project.id}`
+        }
+        title={project.cwd}
+        className={cn(
+          MENU_PICK_ITEM_CLASS_NAME,
+          selectedGroup?.environmentId === group.environmentId &&
+            selectedProject?.id === project.id &&
+            MENU_PICK_ITEM_SELECTED_CLASS_NAME,
+        )}
+        onClick={() => onSelectScope(group.environmentId, project.id)}
+      >
+        <ProjectFavicon
+          cwd={project.cwd}
+          environmentId={project.environmentId}
+          name={project.name}
+          className="size-3.5 shrink-0"
+        />
+        <span className="min-w-0 flex-1">
+          <span className="block truncate">{project.name}</span>
+          {project.disambiguationPath ? (
+            <span className="block truncate text-xs text-muted-foreground">
+              {project.disambiguationPath}
+            </span>
+          ) : null}
+        </span>
+        {project.overrideCount > 0 ? (
+          <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
+            {project.overrideCount}
+          </span>
+        ) : null}
+      </MenuItem>
+    ));
+
+  return (
+    <Menu>
+      <MenuTrigger
+        data-testid="source-control-scope-trigger"
+        aria-label="Source Control settings scope"
+        render={
+          <Button
+            size="sm"
+            variant="outline"
+            className="min-w-36 max-w-72 justify-start gap-1.5 font-normal"
+          />
+        }
+      >
+        {selectedProject ? (
+          <ProjectFavicon
+            cwd={selectedProject.cwd}
+            environmentId={selectedProject.environmentId}
+            name={selectedProject.name}
+            className="size-3.5 shrink-0"
+          />
+        ) : (
+          <ScopeMachineGlyph isPrimary={selectedGroup ? selectedGroup.isPrimary : true} />
+        )}
+        <span className="min-w-0 flex-1 truncate text-left">
+          <span>{triggerPrimaryLabel}</span>
+          {triggerSecondaryLabel ? (
+            <span className="ms-1.5 text-xs text-muted-foreground">{triggerSecondaryLabel}</span>
+          ) : null}
+        </span>
+        <DropdownChevron solid />
+      </MenuTrigger>
+      <MenuPopup align="start" side="bottom" className="min-w-60 max-w-80">
+        {showMachineGroups ? (
+          groups.map((group, index) => (
+            <MenuGroup key={group.environmentId}>
+              {index > 0 ? <MenuSeparator /> : null}
+              <MenuGroupLabel>{group.label}</MenuGroupLabel>
+              {renderComputerRow(group)}
+              {renderProjectRows(group)}
+            </MenuGroup>
+          ))
+        ) : soleGroup ? (
+          <>
+            {renderComputerRow(soleGroup)}
+            {soleGroup.projects.length > 0 ? <MenuSeparator /> : null}
+            {renderProjectRows(soleGroup)}
+          </>
+        ) : null}
+      </MenuPopup>
+    </Menu>
+  );
+}
+
+function SourceControlConnectedBody({
+  environmentId,
+  selectedProject,
+  hostAuthSupported,
+  computerNote,
+  showDevicePanelSection,
+}: {
+  readonly environmentId: EnvironmentId | null;
+  readonly selectedProject: SourceControlScopeProject | null;
+  readonly hostAuthSupported: boolean;
+  readonly computerNote: string | undefined;
+  readonly showDevicePanelSection: boolean;
+}) {
+  useSourceControlSetup({ environmentId });
+  const discovery = useSourceControlDiscovery({ environmentId });
   const [showOtherProviders, setShowOtherProviders] = useState(false);
   const result = discovery.data ?? EMPTY_DISCOVERY_RESULT;
   const implementedVcs = result.versionControlSystems.filter((item) => item.implemented);
@@ -2064,7 +2968,7 @@ export function SourceControlSettingsPanel({ surface }: { readonly surface?: Set
       : [];
 
   const handleScan = () => {
-    void refreshSourceControlDiscovery({ environmentId: primaryEnvironmentId });
+    void refreshSourceControlDiscovery({ environmentId });
   };
   const scanButton = (
     <Tooltip>
@@ -2087,130 +2991,506 @@ export function SourceControlSettingsPanel({ surface }: { readonly surface?: Set
   );
 
   const gitDiscoveryItem = implementedVcs.find((item) => item.kind === "git");
+  const scopeSectionKey = `${environmentId ?? "primary"}:${selectedProject?.id ?? "computer"}`;
+
+  if (selectedProject !== null) {
+    return (
+      <Fragment key={scopeSectionKey}>
+        <CommitsAndBranchesSection projectId={selectedProject.id} description={computerNote} />
+        <ReviewsAndPullRequestsSection projectId={selectedProject.id} description={computerNote} />
+        <TextGenerationSection projectId={selectedProject.id} description={computerNote} />
+      </Fragment>
+    );
+  }
 
   return (
-    <SettingsSurfaceContext.Provider value={effectiveSurface}>
-      <SettingsPageContainer>
-        <SettingsPageHeader section="/settings/source-control" />
+    <Fragment key={scopeSectionKey}>
+      {showDevicePanelSection ? (
         <ShownPlace place="sourceControl.panel">
           <SourceControlPanelSection />
         </ShownPlace>
-        {isInitialScanPending ? (
-          <>
-            <SettingsSection
-              place="sourceControl.versionControl"
-              description={computerNote}
-              headerAction={scanButton}
-            >
-              <DiscoverySkeletonRow />
-              <GitDetailsDisclosure gitDetails={undefined} />
-              <FetchIntervalRow />
-              <FetchPruneRow />
-              <RemoteProtocolRow />
-            </SettingsSection>
-            <CommitsAndBranchesSection description={computerNote} />
-            <SourceControlSectionSkeleton
-              place="sourceControl.providers"
-              description={computerNote}
-            />
-          </>
-        ) : hasDiscoveryItems ? (
-          <>
-            <SettingsSection
-              place="sourceControl.versionControl"
-              description={computerNote}
-              headerAction={scanButton}
-            >
-              {implementedVcs.map((item) => (
-                <Fragment key={`vcs:${item.kind}`}>
-                  <DiscoveryItemRow
-                    item={item}
-                    environmentId={primaryEnvironmentId}
-                    hostAuthSupported={hostAuthSupported}
-                  />
-                </Fragment>
+      ) : null}
+      {isInitialScanPending ? (
+        <>
+          <SettingsSection
+            place="sourceControl.versionControl"
+            description={computerNote}
+            headerAction={scanButton}
+          >
+            <DiscoverySkeletonRow />
+            <GitDetailsDisclosure gitDetails={undefined} />
+            <FetchIntervalRow />
+            <FetchPruneRow />
+            <RemoteProtocolRow />
+          </SettingsSection>
+          <CommitsAndBranchesSection description={computerNote} />
+          <SourceControlSectionSkeleton
+            place="sourceControl.providers"
+            description={computerNote}
+          />
+        </>
+      ) : hasDiscoveryItems ? (
+        <>
+          <SettingsSection
+            place="sourceControl.versionControl"
+            description={computerNote}
+            headerAction={scanButton}
+          >
+            {implementedVcs.map((item) => (
+              <Fragment key={`vcs:${item.kind}`}>
+                <DiscoveryItemRow
+                  item={item}
+                  environmentId={environmentId}
+                  hostAuthSupported={hostAuthSupported}
+                />
+              </Fragment>
+            ))}
+            <GitDetailsDisclosure gitDetails={gitDiscoveryItem?.gitDetails} />
+            <FetchIntervalRow />
+            <FetchPruneRow />
+            <RemoteProtocolRow />
+          </SettingsSection>
+
+          <CommitsAndBranchesSection description={computerNote} />
+
+          {result.sourceControlProviders.length > 0 ? (
+            <SettingsSection place="sourceControl.providers" description={computerNote}>
+              {visibleProviders.map((item) => (
+                <DiscoveryItemRow
+                  key={`provider:${item.kind}`}
+                  item={item}
+                  environmentId={environmentId}
+                  hostAuthSupported={hostAuthSupported}
+                />
               ))}
-              <GitDetailsDisclosure gitDetails={gitDiscoveryItem?.gitDetails} />
-              <FetchIntervalRow />
-              <FetchPruneRow />
-              <RemoteProtocolRow />
-            </SettingsSection>
-
-            <CommitsAndBranchesSection description={computerNote} />
-
-            {result.sourceControlProviders.length > 0 ? (
-              <SettingsSection place="sourceControl.providers" description={computerNote}>
-                {visibleProviders.map((item) => (
-                  <DiscoveryItemRow
-                    key={`provider:${item.kind}`}
-                    item={item}
-                    environmentId={primaryEnvironmentId}
-                    hostAuthSupported={hostAuthSupported}
-                  />
-                ))}
-                {collapsedProviders.length > 0 ? (
-                  <>
-                    <button
-                      type="button"
-                      aria-expanded={showOtherProviders}
-                      onClick={() => setShowOtherProviders((open) => !open)}
-                      className={cn(
-                        SETTINGS_GROUP_ROW_CLASS,
-                        "flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left transition-colors hover:bg-muted/40 focus-ring",
-                      )}
-                    >
-                      <span className="flex min-w-0 items-center gap-2 text-[13px] font-medium text-foreground">
-                        <ChevronRightIcon
-                          className={cn(
-                            "size-3.5 shrink-0 text-muted-foreground transition-transform",
-                            showOtherProviders && "rotate-90",
-                          )}
-                          aria-hidden
+              {collapsedProviders.length > 0 ? (
+                <>
+                  <button
+                    type="button"
+                    aria-expanded={showOtherProviders}
+                    onClick={() => setShowOtherProviders((open) => !open)}
+                    className={cn(
+                      SETTINGS_GROUP_ROW_CLASS,
+                      "flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left transition-colors hover:bg-muted/40 focus-ring",
+                    )}
+                  >
+                    <span className="flex min-w-0 items-center gap-2 text-[13px] font-medium text-foreground">
+                      <ChevronRightIcon
+                        className={cn(
+                          "size-3.5 shrink-0 text-muted-foreground transition-transform",
+                          showOtherProviders && "rotate-90",
+                        )}
+                        aria-hidden
+                      />
+                      <span className="shrink-0">Other providers</span>
+                      <span className="truncate font-normal text-muted-foreground">
+                        {collapsedProviders.map((provider) => provider.label).join(", ")}
+                      </span>
+                    </span>
+                    <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
+                      {collapsedProviders.length}
+                    </span>
+                  </button>
+                  {showOtherProviders
+                    ? collapsedProviders.map((item) => (
+                        <DiscoveryItemRow
+                          key={`provider:${item.kind}`}
+                          item={item}
+                          environmentId={environmentId}
+                          hostAuthSupported={hostAuthSupported}
                         />
-                        <span className="shrink-0">Other providers</span>
-                        <span className="truncate font-normal text-muted-foreground">
-                          {collapsedProviders.map((provider) => provider.label).join(", ")}
-                        </span>
-                      </span>
-                      <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
-                        {collapsedProviders.length}
-                      </span>
-                    </button>
-                    {showOtherProviders
-                      ? collapsedProviders.map((item) => (
-                          <DiscoveryItemRow
-                            key={`provider:${item.kind}`}
-                            item={item}
-                            environmentId={primaryEnvironmentId}
-                            hostAuthSupported={hostAuthSupported}
-                          />
-                        ))
-                      : null}
-                  </>
-                ) : null}
-              </SettingsSection>
-            ) : null}
-          </>
-        ) : (
-          <>
-            <SettingsSection place="sourceControl.versionControl" description={computerNote}>
-              <GitDetailsDisclosure gitDetails={undefined} />
-              <FetchIntervalRow />
-              <FetchPruneRow />
-              <RemoteProtocolRow />
+                      ))
+                    : null}
+                </>
+              ) : null}
             </SettingsSection>
-            <CommitsAndBranchesSection description={computerNote} />
-            <EmptySourceControlDiscovery
-              description={computerNote}
-              error={discovery.error}
-              isPending={discovery.isPending}
-              onScan={handleScan}
+          ) : null}
+        </>
+      ) : (
+        <>
+          <SettingsSection place="sourceControl.versionControl" description={computerNote}>
+            <GitDetailsDisclosure gitDetails={undefined} />
+            <FetchIntervalRow />
+            <FetchPruneRow />
+            <RemoteProtocolRow />
+          </SettingsSection>
+          <CommitsAndBranchesSection description={computerNote} />
+          <EmptySourceControlDiscovery
+            description={computerNote}
+            error={discovery.error}
+            isPending={discovery.isPending}
+            onScan={handleScan}
+          />
+        </>
+      )}
+      <ReviewsAndPullRequestsSection description={computerNote} />
+      <TextGenerationSection description={computerNote} />
+    </Fragment>
+  );
+}
+
+export function SourceControlSettingsPanel({ surface }: { readonly surface?: SettingsSurface }) {
+  const inheritedSurface = useSettingsSurface();
+  const effectiveSurface = surface ?? inheritedSurface;
+  const computerNote = effectiveSurface === "phone" ? PAIRED_COMPUTER_NOTE : undefined;
+  const queryClient = useQueryClient();
+  const navigate = useNavigate();
+  const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const primaryEnvironment = usePrimaryEnvironmentDescriptor();
+  const appServerConfig = useServerConfig();
+  const activeEnvironmentId = useStore((state) => state.activeEnvironmentId);
+  const machines = useScopeMachines();
+  const savedRuntimeById = useSavedEnvironmentRuntimeStore((state) => state.byId);
+  const allProjects = useStore(
+    useShallow((state) =>
+      selectProjectsAcrossEnvironments(state).filter((project) => project.kind !== "general-chat"),
+    ),
+  );
+  const allThreads = useStore(useShallow((state) => selectThreadsAcrossEnvironments(state)));
+
+  const scopeMachineGroups = useMemo<ReadonlyArray<SourceControlScopeMachineGroup>>(() => {
+    const projectsByEnv = new Map<EnvironmentId, typeof allProjects>();
+    for (const project of allProjects) {
+      const list = projectsByEnv.get(project.environmentId) ?? [];
+      list.push(project);
+      projectsByEnv.set(project.environmentId, list);
+    }
+    const threadsByEnv = new Map<EnvironmentId, typeof allThreads>();
+    for (const thread of allThreads) {
+      const list = threadsByEnv.get(thread.environmentId) ?? [];
+      list.push(thread);
+      threadsByEnv.set(thread.environmentId, list);
+    }
+    return machines.map((machine) => {
+      const savedRuntime = savedRuntimeById[machine.environmentId];
+      const descriptor = machine.isPrimary
+        ? (primaryEnvironment ?? appServerConfig?.environment ?? null)
+        : (savedRuntime?.descriptor ?? savedRuntime?.serverConfig?.environment ?? null);
+      const connectionState: SavedEnvironmentConnectionState = machine.isPrimary
+        ? appServerConfig !== null
+          ? "connected"
+          : "connecting"
+        : (savedRuntime?.connectionState ?? "disconnected");
+      const machineSettings = machine.isPrimary
+        ? (appServerConfig?.settings ?? DEFAULT_UNIFIED_SETTINGS)
+        : (savedRuntime?.serverConfig?.settings ?? DEFAULT_UNIFIED_SETTINGS);
+      const projectOverridesSupported =
+        descriptor?.capabilities.sourceControlProjectOverrides === true;
+      const machineProjects = projectsByEnv.get(machine.environmentId) ?? [];
+      const sortedProjects =
+        projectOverridesSupported && machineProjects.length > 0
+          ? sortScopedProjectsByActivity(
+              machineProjects,
+              threadsByEnv.get(machine.environmentId) ?? [],
+              "updated_at",
+            )
+          : [];
+      const disambiguationPaths = buildDuplicateProjectPathHints(sortedProjects);
+      return {
+        environmentId: machine.environmentId,
+        label: machine.label,
+        isPrimary: machine.isPrimary,
+        connectionState,
+        projectOverridesSupported,
+        projects: sortedProjects.map((project) => ({
+          id: project.id,
+          environmentId: project.environmentId,
+          name: project.name,
+          cwd: project.cwd,
+          disambiguationPath: disambiguationPaths.get(project.id) ?? null,
+          overrideCount: countSourceControlProjectOverrides(
+            getSourceControlProjectOverride(machineSettings, project.id),
+          ),
+        })),
+      };
+    });
+  }, [allProjects, allThreads, appServerConfig, machines, primaryEnvironment, savedRuntimeById]);
+
+  const defaultEnvironmentId: EnvironmentId | null =
+    primaryEnvironmentId ??
+    activeEnvironmentId ??
+    appServerConfig?.environment.environmentId ??
+    scopeMachineGroups[0]?.environmentId ??
+    null;
+
+  // Honor both direct `?environment=&project=` links and `#place=` arrivals
+  // synchronously so computer-scope rows never flash or steal the `#place=` highlight.
+  const arrivalHash = useLocation({ select: (location) => location.hash });
+  const urlScopeKey = useSearch({
+    strict: false,
+    select: (search) => {
+      const record = search as Record<string, unknown>;
+      const environment =
+        typeof record["environment"] === "string" && record["environment"].length > 0
+          ? record["environment"]
+          : "";
+      const project =
+        typeof record["project"] === "string" && record["project"].length > 0
+          ? record["project"]
+          : "";
+      return environment.length === 0 && project.length === 0 ? null : `${environment}\n${project}`;
+    },
+  });
+  const arrivalKey = `${urlScopeKey ?? ""}\n${arrivalHash}`;
+  const requestedEnvironmentId = urlScopeKey === null ? null : urlScopeKey.split("\n")[0] || null;
+  const requestedProject = urlScopeKey === null ? null : urlScopeKey.split("\n")[1] || null;
+  const arrivalPlaceId = useMemo(() => placeIdFromArrivalHash(arrivalHash), [arrivalHash]);
+  const arrivalTargetsDeviceOnly =
+    arrivalPlaceId !== null && DEVICE_ONLY_SOURCE_CONTROL_PLACES.has(arrivalPlaceId);
+  const arrivalTargetsComputerOnly =
+    arrivalPlaceId !== null && COMPUTER_ONLY_SOURCE_CONTROL_PLACES.has(arrivalPlaceId);
+
+  const [manualScopeChoice, setManualScopeChoice] = useState<{
+    readonly environmentId: EnvironmentId | null;
+    readonly projectId: ProjectId | null;
+    readonly arrivalKey: string;
+  } | null>(null);
+  const handleSelectScope = (environmentId: EnvironmentId, projectId: ProjectId | null) => {
+    setManualScopeChoice({ environmentId, projectId, arrivalKey });
+  };
+  const hasManualChoiceForArrival =
+    manualScopeChoice !== null && manualScopeChoice.arrivalKey === arrivalKey;
+
+  const requestedMachineGroup = useMemo(() => {
+    if (requestedEnvironmentId === null) {
+      return defaultEnvironmentId === null
+        ? null
+        : (scopeMachineGroups.find((group) => group.environmentId === defaultEnvironmentId) ??
+            null);
+    }
+    return (
+      scopeMachineGroups.find((group) => group.environmentId === requestedEnvironmentId) ?? null
+    );
+  }, [defaultEnvironmentId, requestedEnvironmentId, scopeMachineGroups]);
+
+  const requestedEnvironmentMissing =
+    !hasManualChoiceForArrival &&
+    !arrivalTargetsDeviceOnly &&
+    requestedEnvironmentId !== null &&
+    scopeMachineGroups.length > 0 &&
+    requestedMachineGroup === null;
+
+  const selectedEnvironmentId: EnvironmentId | null = hasManualChoiceForArrival
+    ? manualScopeChoice.environmentId
+    : arrivalTargetsDeviceOnly
+      ? defaultEnvironmentId
+      : (requestedMachineGroup?.environmentId ?? defaultEnvironmentId);
+
+  const selectedGroup = useMemo(
+    () =>
+      selectedEnvironmentId === null
+        ? null
+        : (scopeMachineGroups.find((group) => group.environmentId === selectedEnvironmentId) ??
+          null),
+    [scopeMachineGroups, selectedEnvironmentId],
+  );
+
+  const selectedServer = useComputerServerSettings(selectedEnvironmentId);
+  const selectedBootstrapComplete = useStore((state) =>
+    selectedEnvironmentId === null
+      ? false
+      : selectEnvironmentState(state, selectedEnvironmentId).bootstrapComplete,
+  );
+  const selectedHostAuthSupported =
+    selectedServer.descriptor?.capabilities.sourceControlHostAuth === true;
+  const selectedProjectOverridesSupported =
+    selectedServer.descriptor?.capabilities.sourceControlProjectOverrides === true;
+
+  const urlTargetsProject =
+    !hasManualChoiceForArrival &&
+    !arrivalTargetsDeviceOnly &&
+    !arrivalTargetsComputerOnly &&
+    !requestedEnvironmentMissing &&
+    requestedProject !== null;
+
+  const urlMatchedProjectId = useMemo(() => {
+    if (!urlTargetsProject || !selectedProjectOverridesSupported || requestedProject === null) {
+      return null;
+    }
+    const projects = selectedGroup?.projects ?? [];
+    const byId = projects.find((project) => project.id === requestedProject);
+    if (byId) return byId.id;
+    const byCwd = projects.filter((project) =>
+      areFilesystemPathsEqual(project.cwd, requestedProject),
+    );
+    return byCwd.length === 1 ? byCwd[0]!.id : null;
+  }, [
+    requestedProject,
+    selectedGroup?.projects,
+    selectedProjectOverridesSupported,
+    urlTargetsProject,
+  ]);
+
+  const isWaitingForRequestedProject =
+    urlTargetsProject &&
+    urlMatchedProjectId === null &&
+    (!selectedServer.isConfigReady ||
+      selectedServer.descriptor === null ||
+      (selectedProjectOverridesSupported && !selectedBootstrapComplete));
+
+  const requestedProjectMissing =
+    urlTargetsProject &&
+    urlMatchedProjectId === null &&
+    selectedServer.isConfigReady &&
+    selectedProjectOverridesSupported &&
+    selectedBootstrapComplete;
+
+  const selectedProjectId: ProjectId | null = hasManualChoiceForArrival
+    ? manualScopeChoice.projectId
+    : arrivalTargetsDeviceOnly || arrivalTargetsComputerOnly
+      ? null
+      : urlMatchedProjectId;
+
+  const selectedProject = useMemo(
+    () =>
+      selectedProjectId === null || selectedGroup === null
+        ? null
+        : (selectedGroup.projects.find((project) => project.id === selectedProjectId) ?? null),
+    [selectedGroup, selectedProjectId],
+  );
+
+  useEffect(
+    () =>
+      subscribeSourceControlAuthChanges((changedEnvironmentId) => {
+        evictPullRequestQueriesForEnvironment(queryClient, changedEnvironmentId);
+        evictIssueQueriesForEnvironment(queryClient, changedEnvironmentId);
+      }),
+    [queryClient],
+  );
+
+  const showScopeBar =
+    scopeMachineGroups.length > 1 ||
+    (selectedProjectOverridesSupported && (selectedGroup?.projects.length ?? 0) > 0);
+  const selectedComputerLabel =
+    selectedGroup?.label ?? selectedServer.descriptor?.label ?? "this computer";
+  const isViewingLinkedComputer =
+    !selectedServer.isPrimaryBackend && selectedEnvironmentId !== null;
+  const showDevicePanelSection =
+    selectedProject === null && (selectedServer.isPrimaryBackend || effectiveSurface === "phone");
+  const effectiveComputerNote = isViewingLinkedComputer
+    ? `Changes apply to ${selectedComputerLabel}.`
+    : computerNote;
+
+  const scopeStatusText = (() => {
+    if (requestedEnvironmentMissing) {
+      return "Computer not found. Showing defaults for this computer.";
+    }
+    if (isViewingLinkedComputer && !selectedServer.isConfigReady) {
+      if (selectedServer.connectionState === "connecting") {
+        return `Connecting to ${selectedComputerLabel}...`;
+      }
+      if (selectedServer.isConfigStale && selectedServer.isConnected) {
+        return `Syncing settings from ${selectedComputerLabel}...`;
+      }
+      return `${selectedComputerLabel} is not connected.`;
+    }
+    if (selectedProject === null) {
+      if (requestedProjectMissing) {
+        return isViewingLinkedComputer
+          ? `Project not found. Showing defaults for all projects on ${selectedComputerLabel}.`
+          : "Project not found. Showing defaults for all projects on this computer.";
+      }
+      return isViewingLinkedComputer
+        ? `Defaults for all projects on ${selectedComputerLabel}.`
+        : "Defaults for all projects on this computer.";
+    }
+    if (selectedProject.overrideCount === 0) {
+      return isViewingLinkedComputer
+        ? `Inheriting all settings from ${selectedComputerLabel}.`
+        : "Inheriting all settings from this computer.";
+    }
+    return selectedProject.overrideCount === 1
+      ? "1 override for this project."
+      : `${selectedProject.overrideCount} overrides for this project.`;
+  })();
+
+  return (
+    <SettingsSurfaceContext.Provider value={effectiveSurface}>
+      <SourceControlSettingsEnvironmentContext.Provider value={selectedEnvironmentId}>
+        <SettingsPageContainer>
+          <div className={showScopeBar ? "space-y-4" : undefined}>
+            <SettingsPageHeader section="/settings/source-control" />
+            {showScopeBar ? (
+              <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <SourceControlScopePicker
+                    groups={scopeMachineGroups}
+                    selectedGroup={selectedGroup}
+                    selectedProject={selectedProject}
+                    onSelectScope={handleSelectScope}
+                  />
+                  <span className="text-xs text-muted-foreground">{scopeStatusText}</span>
+                </div>
+                {selectedProject !== null &&
+                selectedProject.overrideCount > 0 &&
+                selectedServer.isConfigReady ? (
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    className="text-muted-foreground hover:text-foreground"
+                    onClick={() =>
+                      selectedServer.updateSettings(
+                        buildSourceControlProjectOverridePatch(selectedProject.id, null),
+                      )
+                    }
+                  >
+                    Reset all
+                  </Button>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+          {isViewingLinkedComputer && !selectedServer.isConfigReady ? (
+            <SettingsSection title={selectedComputerLabel}>
+              <SettingsRow
+                title={
+                  selectedServer.connectionState === "connecting"
+                    ? `Connecting to ${selectedComputerLabel}...`
+                    : selectedServer.isConfigStale && selectedServer.isConnected
+                      ? `Syncing settings from ${selectedComputerLabel}...`
+                      : `${selectedComputerLabel} is not connected`
+                }
+                description={
+                  selectedServer.connectionState === "connecting" ||
+                  (selectedServer.isConfigStale && selectedServer.isConnected)
+                    ? "Waiting for the latest Source Control settings from this computer before allowing edits."
+                    : "Connect this computer in Fleet to view or change its Source Control tools and settings."
+                }
+                control={
+                  selectedEnvironmentId !== null ? (
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      onClick={() =>
+                        void navigate({
+                          to: "/fleet/$environmentId",
+                          params: { environmentId: selectedEnvironmentId },
+                        })
+                      }
+                    >
+                      Open in Fleet
+                    </Button>
+                  ) : null
+                }
+              />
+            </SettingsSection>
+          ) : isWaitingForRequestedProject ? (
+            <p className="text-xs text-muted-foreground">Loading project settings...</p>
+          ) : (
+            <SourceControlConnectedBody
+              key={selectedEnvironmentId ?? "primary"}
+              environmentId={
+                selectedServer.isPrimaryBackend ? primaryEnvironmentId : selectedEnvironmentId
+              }
+              selectedProject={selectedProject}
+              hostAuthSupported={selectedHostAuthSupported}
+              computerNote={effectiveComputerNote}
+              showDevicePanelSection={showDevicePanelSection}
             />
-          </>
-        )}
-        <ReviewsAndPullRequestsSection description={computerNote} />
-        <TextGenerationSection description={computerNote} />
-      </SettingsPageContainer>
+          )}
+        </SettingsPageContainer>
+      </SourceControlSettingsEnvironmentContext.Provider>
     </SettingsSurfaceContext.Provider>
   );
 }

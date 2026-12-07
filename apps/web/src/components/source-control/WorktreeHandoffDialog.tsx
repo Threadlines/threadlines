@@ -1,9 +1,15 @@
-import type { EnvironmentId, VcsHandoffDirection, VcsHandoffMode } from "@threadlines/contracts";
+import type {
+  EnvironmentId,
+  ProjectId,
+  VcsHandoffDirection,
+  VcsHandoffMode,
+} from "@threadlines/contracts";
 import { formatGitErrorMessage, normalizeBranchPrefix } from "@threadlines/shared/git";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useRef, useState } from "react";
 
-import { useEnvironmentServerSetting } from "~/hooks/useEnvironmentServerSetting";
+import { useConnectedComputerCapability } from "~/environments/computerCapabilities";
+import { useEffectiveSourceControlSettings } from "~/hooks/useEnvironmentServerSetting";
 import { invalidateGitQueries, vcsHandoffCheckoutMutationOptions } from "~/lib/gitReactQuery";
 import { Button } from "../ui/button";
 import { Checkbox } from "../ui/checkbox";
@@ -23,6 +29,7 @@ import { failureNotice, stackedThreadToast, toastManager } from "../ui/toast";
 
 export interface WorktreeHandoffTarget {
   readonly environmentId: EnvironmentId;
+  readonly projectId?: ProjectId | null | undefined;
   readonly cwd: string;
   readonly projectCwd: string;
   readonly worktreePath: string | null;
@@ -50,9 +57,13 @@ export function WorktreeHandoffDialog({
   readonly onCompleted: () => void;
 }) {
   const queryClient = useQueryClient();
-  const branchPrefixSetting = useEnvironmentServerSetting(
+  const supportsProjectSourceControlOverrides = useConnectedComputerCapability(
     target.environmentId,
-    "sourceControlBranchPrefix",
+    "sourceControlProjectOverrides",
+  );
+  const { branchPrefix: branchPrefixSetting } = useEffectiveSourceControlSettings(
+    target.environmentId,
+    target.projectId,
   );
   const normalizedPrefix = normalizeBranchPrefix(branchPrefixSetting);
   const branchPlaceholder = normalizedPrefix ? `${normalizedPrefix}/worktree` : "feature/worktree";
@@ -96,6 +107,9 @@ export function WorktreeHandoffDialog({
       const result = await handoffMutation.mutateAsync({
         cwd: target.cwd,
         projectCwd: target.projectCwd,
+        ...(supportsProjectSourceControlOverrides && target.projectId
+          ? { projectId: target.projectId }
+          : {}),
         direction,
         mode,
         ...(isLocalToWorktree && trimmedBranch.length > 0 ? { branchName: trimmedBranch } : {}),

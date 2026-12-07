@@ -52,6 +52,7 @@ import {
 } from "./fleetLinks.logic";
 import { useFleetData } from "./FleetLayout";
 import { FleetThreadList } from "./FleetThreadList";
+import { FleetSourceControlGroup } from "./FleetSourceControlGroup";
 import { LinkRequestRows } from "./LinkRequestRow";
 import { ProjectSetupsGroup } from "./ProjectSetupsGroup";
 import { useFleetLabels } from "./useFleetLabels";
@@ -596,6 +597,13 @@ export function FleetComputerView({ entryKey }: { readonly entryKey: string }) {
 
           {entry.environmentId !== null && !isFleetDeviceEntry(entry) ? (
             <ProjectSetupsGroup environmentId={entry.environmentId} label={entry.displayLabel} />
+          ) : null}
+
+          {(entry.kind === "this" || entry.kind === "saved") && entry.environmentId !== null ? (
+            <FleetSourceControlGroup
+              environmentId={entry.environmentId}
+              label={entry.displayLabel}
+            />
           ) : null}
 
           {entry.kind === "this" ? (

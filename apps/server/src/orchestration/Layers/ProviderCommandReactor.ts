@@ -60,7 +60,11 @@ import { renderThreadContextSeed, withContextSeedPreamble } from "@threadlines/s
 import { ATTACHMENT_ONLY_PROVIDER_PROMPT } from "@threadlines/shared/fileAttachments";
 import { type GoalWaitMark, goalWaitOf, turnAboutToStart } from "@threadlines/shared/goalWaitPause";
 import { LEAD_WITHOUT_TOOLS_TEXT, leadRoleText } from "@threadlines/shared/projectLead";
-import { agentInvitesMode, agentThreadsMode } from "@threadlines/shared/serverSettings";
+import {
+  agentInvitesMode,
+  agentThreadsMode,
+  resolveEffectiveSourceControlSettings,
+} from "@threadlines/shared/serverSettings";
 import {
   isAttachedChild,
   isOwedReport,
@@ -3826,12 +3830,15 @@ const make = Effect.gen(function* () {
 
   const applyRenamedWorktreeBranch = Effect.fn("applyRenamedWorktreeBranch")(function* (input: {
     readonly threadId: ThreadId;
+    readonly projectId: ProjectId;
     readonly cwd: string;
     readonly oldBranch: string;
     readonly generatedBranch: string;
   }) {
     const branchPrefix = yield* serverSettingsService.readStored.pipe(
-      Effect.map((settings) => settings.sourceControlBranchPrefix),
+      Effect.map(
+        (settings) => resolveEffectiveSourceControlSettings(settings, input.projectId).branchPrefix,
+      ),
       Effect.catch(() => Effect.succeed("")),
     );
     const targetBranch = buildWorkBranchName(input.generatedBranch, branchPrefix);
@@ -3856,6 +3863,7 @@ const make = Effect.gen(function* () {
     "maybeGenerateAndRenameWorktreeBranchForFirstTurn",
   )(function* (input: {
     readonly threadId: ThreadId;
+    readonly projectId: ProjectId;
     readonly branch: string | null;
     readonly worktreePath: string | null;
     readonly messageText: string;
@@ -3873,12 +3881,14 @@ const make = Effect.gen(function* () {
     const attachments = input.attachments ?? [];
     yield* Effect.gen(function* () {
       const settings = yield* serverSettingsService.getSettings;
-      if (!settings.sourceControlAutoNameWorktreeBranches) {
+      if (
+        !resolveEffectiveSourceControlSettings(settings, input.projectId).autoNameWorktreeBranches
+      ) {
         return;
       }
       // Branch names are source control text, so they follow the dedicated
       // writer model when one is set.
-      const modelSelection = resolveSourceControlWriterModelSelection(settings);
+      const modelSelection = resolveSourceControlWriterModelSelection(settings, input.projectId);
       const backupModelSelection = settings.textGenerationBackupModelSelection;
 
       const generated = yield* textGeneration.generateBranchName({
@@ -3892,6 +3902,7 @@ const make = Effect.gen(function* () {
 
       yield* applyRenamedWorktreeBranch({
         threadId: input.threadId,
+        projectId: input.projectId,
         cwd,
         oldBranch,
         generatedBranch: generated.branch,
@@ -3966,6 +3977,7 @@ const make = Effect.gen(function* () {
     "maybeGenerateThreadTitleAndBranchForFirstTurn",
   )(function* (input: {
     readonly threadId: ThreadId;
+    readonly projectId: ProjectId;
     readonly cwd: string;
     readonly branch: string;
     readonly worktreePath: string;
@@ -3977,12 +3989,16 @@ const make = Effect.gen(function* () {
     yield* Effect.gen(function* () {
       const settings = yield* serverSettingsService.getSettings;
       const titleModelSelection = settings.textGenerationModelSelection;
-      const branchModelSelection = resolveSourceControlWriterModelSelection(settings);
+      const branchModelSelection = resolveSourceControlWriterModelSelection(
+        settings,
+        input.projectId,
+      );
       if (!sameModelSelection(titleModelSelection, branchModelSelection)) {
         yield* Effect.all(
           [
             maybeGenerateAndRenameWorktreeBranchForFirstTurn({
               threadId: input.threadId,
+              projectId: input.projectId,
               branch: input.branch,
               worktreePath: input.worktreePath,
               messageText: input.messageText,
@@ -4034,6 +4050,7 @@ const make = Effect.gen(function* () {
       if (generated.branch) {
         yield* applyRenamedWorktreeBranch({
           threadId: input.threadId,
+          projectId: input.projectId,
           cwd: input.worktreePath,
           oldBranch: input.branch,
           generatedBranch: generated.branch,
@@ -4052,6 +4069,7 @@ const make = Effect.gen(function* () {
         // rename working instead of silently leaving the temporary branch name.
         yield* maybeGenerateAndRenameWorktreeBranchForFirstTurn({
           threadId: input.threadId,
+          projectId: input.projectId,
           branch: input.branch,
           worktreePath: input.worktreePath,
           messageText: input.messageText,
@@ -4142,7 +4160,11 @@ const make = Effect.gen(function* () {
       // A worktree another thread lent is that thread's to name
       // (ThreadWorktreeOrigin): a guest's first message never renames it.
       const autoNameWorktreeBranches = yield* serverSettingsService.readStored.pipe(
-        Effect.map((settings) => settings.sourceControlAutoNameWorktreeBranches),
+        Effect.map(
+          (settings) =>
+            resolveEffectiveSourceControlSettings(settings, thread.projectId)
+              .autoNameWorktreeBranches,
+        ),
         Effect.catch(() => Effect.succeed(true)),
       );
       const shouldRenameBranch =
@@ -4156,6 +4178,7 @@ const make = Effect.gen(function* () {
       if (shouldRenameBranch && shouldGenerateTitle && thread.branch && thread.worktreePath) {
         yield* maybeGenerateThreadTitleAndBranchForFirstTurn({
           threadId: event.payload.threadId,
+          projectId: thread.projectId,
           cwd: generationCwd,
           branch: thread.branch,
           worktreePath: thread.worktreePath,
@@ -4165,6 +4188,7 @@ const make = Effect.gen(function* () {
         if (shouldRenameBranch) {
           yield* maybeGenerateAndRenameWorktreeBranchForFirstTurn({
             threadId: event.payload.threadId,
+            projectId: thread.projectId,
             branch: thread.branch,
             worktreePath: thread.worktreePath,
             ...generationInput,

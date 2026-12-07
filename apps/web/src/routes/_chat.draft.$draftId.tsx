@@ -125,6 +125,7 @@ function DraftChatThreadRouteView() {
 
     return {
       environmentId: draftSession.environmentId,
+      projectId: draftProject.id,
       projectCwd: draftProject.cwd,
       cwd: projectScriptCwd({
         project: { cwd: draftProject.cwd },

@@ -326,6 +326,7 @@ export function BranchToolbarBranchSelector({
   const newWorktreeBase = useNewWorktreeBaseBranch({
     environmentId,
     cwd: refsCwd,
+    projectId: activeProject?.id ?? null,
     currentGitBranch,
     currentIsDefault: branchStatusQuery.data?.isDefaultRef === true,
     canStartWorktree: !envLocked && !activeWorktreePath,

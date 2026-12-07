@@ -772,6 +772,29 @@ export function gitCommitHookFailureFromError(error: unknown): GitCommitHookFail
   };
 }
 
+const GIT_PUSH_REJECTED_MARKER_PATTERN = /\[\s*rejected\s*\]/u;
+const GIT_PUSH_NON_FAST_FORWARD_REASONS = [
+  "(non-fast-forward)",
+  "(fetch first)",
+  "(stale info)",
+] as const;
+
+function hasGitPushNonFastForwardRejectionLine(lower: string): boolean {
+  for (const line of lower.split("\n")) {
+    const rejectedMatch = GIT_PUSH_REJECTED_MARKER_PATTERN.exec(line);
+    if (rejectedMatch === null) {
+      continue;
+    }
+    const afterRejected = rejectedMatch.index + rejectedMatch[0].length;
+    if (
+      GIT_PUSH_NON_FAST_FORWARD_REASONS.some((reason) => line.indexOf(reason, afterRejected) !== -1)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Returns true when `git push` stderr reports a non-fast-forward / diverged
  * remote tip rejection. Explicitly excludes authentication, permission,
@@ -803,7 +826,7 @@ export function isGitPushNonFastForwardErrorMessage(message: string): boolean {
     return false;
   }
   return (
-    /\[\s*rejected\s*\][^\n]*\((?:non-fast-forward|fetch first|stale info)\)/u.test(lower) ||
+    hasGitPushNonFastForwardRejectionLine(lower) ||
     lower.includes("updates were rejected because the tip of your current branch is behind") ||
     lower.includes("updates were rejected because the remote contains work that you do not have") ||
     lower.includes("updates were rejected because a pushed branch tip is behind its remote")

@@ -12,7 +12,7 @@
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useMemo, useState } from "react";
 
-import type { EnvironmentId, ThreadId } from "@threadlines/contracts";
+import type { EnvironmentId, ProjectId, ThreadId } from "@threadlines/contracts";
 import { areFilesystemPathsEqual } from "@threadlines/shared/path";
 import { readEnvironmentApi } from "../environmentApi";
 import { useConnectedComputerCapability } from "../environments/computerCapabilities";
@@ -42,6 +42,7 @@ export interface CheckoutRecoveryView {
 
 export function useCheckoutRecovery(input: {
   readonly environmentId: EnvironmentId | null;
+  readonly projectId?: ProjectId | null | undefined;
   readonly threadId: ThreadId | null;
   /** Working directory the thread's surfaces operate in. */
   readonly cwd: string | null;
@@ -64,6 +65,12 @@ export function useCheckoutRecovery(input: {
     input.environmentId,
     "worktreeRecoverySnapshots",
   );
+  const supportsProjectSourceControlOverrides = useConnectedComputerCapability(
+    input.environmentId,
+    "sourceControlProjectOverrides",
+  );
+  const rpcProjectId =
+    supportsProjectSourceControlOverrides && input.projectId ? input.projectId : undefined;
 
   // Only runs once a checkout is known to be missing, so the ordinary case
   // costs nothing. Recreating a worktree needs its branch to still exist;
@@ -204,8 +211,15 @@ export function useCheckoutRecovery(input: {
     const path = recovery.cwd;
     // Recreated at the same path on the same branch, so the thread resumes
     // exactly where it was rather than being moved somewhere new.
-    void run(() => recreateWorktree({ cwd: projectCwd, refName, path }));
-  }, [recovery, recreateWorktree, run]);
+    void run(() =>
+      recreateWorktree({
+        cwd: projectCwd,
+        ...(rpcProjectId ? { projectId: rpcProjectId } : {}),
+        refName,
+        path,
+      }),
+    );
+  }, [recovery, recreateWorktree, rpcProjectId, run]);
 
   const onRestoreSnapshot = useCallback(() => {
     if (!supportsSnapshots || !recovery?.projectCwd || !recovery.matchingSnapshot) {
@@ -219,6 +233,7 @@ export function useCheckoutRecovery(input: {
     void run(async (api) => {
       const result = await restoreSnapshot({
         cwd: projectCwd,
+        ...(rpcProjectId ? { projectId: rpcProjectId } : {}),
         refName: snapshotRef,
         path: originalPath,
       });
@@ -238,7 +253,7 @@ export function useCheckoutRecovery(input: {
         });
       }
     });
-  }, [input.threadId, recovery, restoreSnapshot, run, supportsSnapshots]);
+  }, [input.threadId, recovery, restoreSnapshot, rpcProjectId, run, supportsSnapshots]);
 
   return { recovery, isBusy, onSwitchToProjectRoot, onRecreateWorktree, onRestoreSnapshot };
 }

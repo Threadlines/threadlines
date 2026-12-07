@@ -434,6 +434,18 @@ function readPersistedCwd(
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
+function readResumeCursorIdentity(cursor: unknown): string | undefined {
+  if (!cursor || typeof cursor !== "object" || Array.isArray(cursor)) return undefined;
+  const record = cursor as { readonly sessionId?: unknown; readonly resume?: unknown };
+  if (typeof record.sessionId === "string" && record.sessionId.trim().length > 0) {
+    return `sessionId:${record.sessionId.trim()}`;
+  }
+  if (typeof record.resume === "string" && record.resume.trim().length > 0) {
+    return `resume:${record.resume.trim()}`;
+  }
+  return undefined;
+}
+
 const dieOnMissingBindingInstanceId = (
   operation: string,
   payload: {
@@ -1393,7 +1405,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
             threadId: input.binding.threadId,
             provider: input.binding.provider,
             providerInstanceId: bindingInstanceId,
-            ...(persistedCwd ? { cwd: persistedCwd } : {}),
+            ...(persistedCwd ? { cwd: persistedCwd, resumeCursorCwd: persistedCwd } : {}),
             ...(persistedModelSelection ? { modelSelection: persistedModelSelection } : {}),
             ...(hasResumeCursor ? { resumeCursor: input.binding.resumeCursor } : {}),
             ...(readPersistedRoomToolsRequest(input.binding.runtimePayload)
@@ -1662,9 +1674,23 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
       // (a start handed a seed carries it already).
       const owesHistorySeed =
         historyOwed && input.contextSeed === undefined && input.forkFrom === undefined;
-      const effectiveCwd =
-        input.cwd ??
-        (persistedSharesHistory ? readPersistedCwd(persistedBinding?.runtimePayload) : undefined);
+      const persistedCwd = persistedSharesHistory
+        ? readPersistedCwd(persistedBinding?.runtimePayload)
+        : undefined;
+      const effectiveCwd = input.cwd ?? persistedCwd;
+      const resumeCursorCwd =
+        effectiveResumeCursor !== undefined &&
+        effectiveResumeCursor !== null &&
+        persistedCwd !== undefined &&
+        (input.resumeCursor === undefined ||
+          input.resumeCursor === null ||
+          (persistedBinding?.resumeCursor !== undefined &&
+            (input.resumeCursor === persistedBinding.resumeCursor ||
+              (readResumeCursorIdentity(input.resumeCursor) !== undefined &&
+                readResumeCursorIdentity(input.resumeCursor) ===
+                  readResumeCursorIdentity(persistedBinding.resumeCursor)))))
+          ? persistedCwd
+          : undefined;
       yield* Effect.annotateCurrentSpan({
         "provider.kind": resolvedProvider,
         "provider.resume_cursor.source":
@@ -1706,6 +1732,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
       // strip any caller-supplied cursor and derive it from the persisted binding
       // so stale cursors or `historyOwed` bindings cannot slip through.
       let forkFromWithCursor = rawStartInput.forkFrom;
+      let forkSourceCwd: string | undefined;
       if (forkFromWithCursor !== undefined) {
         const { sourceResumeCursor: _ignoredSourceCursor, ...cleanForkFrom } = forkFromWithCursor;
         const sourceSessionId = cleanForkFrom.providerThreadId;
@@ -1726,6 +1753,8 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
             (cursor.sessionId === sourceSessionId || cursor.resume === sourceSessionId)
           );
         });
+        forkSourceCwd =
+          matchedSource !== undefined ? readPersistedCwd(matchedSource.runtimePayload) : undefined;
         forkFromWithCursor =
           matchedSource !== undefined && matchedSource.resumeCursor !== null
             ? {
@@ -1753,6 +1782,8 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
             providerInstanceId: resolvedInstanceId,
             ...(effectiveCwd !== undefined ? { cwd: effectiveCwd } : {}),
             ...(effectiveResumeCursor !== undefined ? { resumeCursor: effectiveResumeCursor } : {}),
+            ...(resumeCursorCwd !== undefined ? { resumeCursorCwd } : {}),
+            ...(forkSourceCwd !== undefined ? { forkSourceCwd } : {}),
             // An early start reopens the conversation or fails: starting it fresh
             // instead is left to the ordinary start, which tells the thread.
             ...(early &&

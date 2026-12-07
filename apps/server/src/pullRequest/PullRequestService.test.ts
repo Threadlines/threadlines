@@ -33,6 +33,7 @@ import * as PullRequestObservations from "./PullRequestObservations.ts";
 import * as PullRequestViewedFilesStore from "./PullRequestViewedFilesStore.ts";
 import * as NodeSqliteClient from "../persistence/NodeSqliteClient.ts";
 import { runMigrations } from "../persistence/Migrations.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
 
 const processOutput = (stdout: string): VcsProcess.VcsProcessOutput => ({
   exitCode: ChildProcessSpawner.ExitCode(0),
@@ -2440,5 +2441,112 @@ describe("PullRequestService viewed files", () => {
           assert.strictEqual(closedFallback.state, "closed");
         }).pipe(Effect.provide(customLayer));
       }),
+  );
+
+  it.effect("forwards per-project removeAgentCreditsOnMerge override into provider.runAction", () =>
+    Effect.gen(function* () {
+      const projectStrip = ProjectId.make("project-strip");
+      const projectKeep = ProjectId.make("project-keep");
+      withProjects([
+        project({
+          id: projectStrip,
+          title: "Strip Credits",
+          provider: "github",
+          repository: "acme/strip",
+        }),
+        project({
+          id: projectKeep,
+          title: "Keep Credits",
+          provider: "github",
+          repository: "acme/keep",
+        }),
+      ]);
+
+      const seenRemoveCredits: Array<boolean | undefined> = [];
+      const provider: PullRequestProviderApi = {
+        ...stubProvider(GITHUB_PULL_REQUEST_CAPABILITIES),
+        getRepositoryAccess: () =>
+          Effect.succeed({
+            writeAccess: "allowed",
+            mergeMethods: ["squash", "merge", "rebase"],
+            defaultBranch: "main",
+            autoMergeAllowed: true,
+          }),
+        getChangeRequest: (input) =>
+          Effect.succeed({
+            number: input.number,
+            title: `PR #${input.number}`,
+            body: "",
+            url: `https://github.com/${input.repository}/pull/${input.number}`,
+            author: { login: "octocat", isBot: false, avatarUrl: null },
+            reviewRequestedLogins: [],
+            headBranch: "feat/test",
+            baseBranch: "main",
+            state: "merged",
+            isDraft: false,
+            additions: 1,
+            deletions: 0,
+            changedFiles: 1,
+            createdAt: "2026-08-30T10:00:00Z",
+            updatedAt: "2026-08-31T10:00:00Z",
+            mergedAt: "2026-08-31T10:01:00Z",
+            closedAt: null,
+            mergeability: "mergeable",
+            reviewDecision: "approved",
+            reviewers: [],
+            checks: [],
+            labels: [],
+            baseComparison: "up-to-date",
+            behindBy: 0,
+          }),
+        runAction: (input) =>
+          Effect.sync(() => {
+            seenRemoveCredits.push(input.removeAgentCreditsOnMerge);
+            return {
+              action: input.action,
+              state: "merged",
+              isDraft: false,
+              autoMergeMethod: null,
+            };
+          }),
+      };
+
+      const customLayer = PullRequestService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.succeed(PullRequestProviderRegistry, fromProviders([provider])),
+            projectionsLayer,
+            PullRequestObservations.layer,
+            ServerSettingsService.layerTest({
+              removeAgentCreditsOnMerge: false,
+              sourceControlProjectOverrides: {
+                [projectStrip]: {
+                  removeAgentCreditsOnMerge: true,
+                },
+              },
+            }),
+          ),
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        const service = yield* PullRequestService.PullRequestService;
+        yield* service.runAction({
+          projectId: projectStrip,
+          repository: "acme/strip",
+          number: 1,
+          action: "merge",
+          mergeMethod: "squash",
+        });
+        yield* service.runAction({
+          projectId: projectKeep,
+          repository: "acme/keep",
+          number: 2,
+          action: "merge",
+          mergeMethod: "squash",
+        });
+        assert.deepStrictEqual(seenRemoveCredits, [true, false]);
+      }).pipe(Effect.provide(customLayer));
+    }),
   );
 });
