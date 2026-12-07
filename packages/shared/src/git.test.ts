@@ -521,6 +521,19 @@ describe("commit hook and push rejection classifiers", () => {
         "remote: Permission to acme/repo.git denied to alice.\nfatal: unable to access 'https://github.com/acme/repo.git/': The requested URL returned error: 403",
       ),
     ).toBe(false);
+    expect(
+      isGitPushNonFastForwardErrorMessage("! [  rejected  ] HEAD -> feature/x (non-fast-forward)"),
+    ).toBe(true);
+    expect(
+      isGitPushNonFastForwardErrorMessage("(non-fast-forward) before [rejected] on same line"),
+    ).toBe(false);
+    expect(
+      isGitPushNonFastForwardErrorMessage("! [rejected] HEAD -> feature/x\n(non-fast-forward)"),
+    ).toBe(false);
+    expect(isGitPushNonFastForwardErrorMessage("[rejected]".repeat(5_000))).toBe(false);
+    expect(isGitPushNonFastForwardErrorMessage(`${"[rejected]".repeat(5_000)} (fetch first)`)).toBe(
+      true,
+    );
   });
 
   it("extracts structured pushRejected only when full SHAs and refs/heads/ ref are valid", () => {

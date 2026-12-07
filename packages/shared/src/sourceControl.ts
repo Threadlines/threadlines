@@ -848,8 +848,33 @@ const KNOWN_AI_CO_AUTHOR_EMAILS: ReadonlySet<string> = new Set([
 const KNOWN_AI_GITHUB_NOREPLY_PATTERN =
   /^(?:\d+\+)?(?:copilot|copilot-swe-agent\[bot\]|openai-codex\[bot\]|gemini-code-assist\[bot\]|google-labs-jules\[bot\]|devin-ai-integration\[bot\]|factory-droid\[bot\]|claude\[bot\]|cursor\[bot\])@users\.noreply\.github\.com$/i;
 
-const CO_AUTHOR_TRAILER_LINE_PATTERN =
-  /^\s*co-authored-by:\s*(?<name>[^<]*?)\s*<(?<email>[^>\s]+)>\s*$/i;
+const CO_AUTHOR_TRAILER_PREFIX = "co-authored-by:";
+
+function parseCoAuthorTrailerLine(line: string): {
+  readonly name: string;
+  readonly email: string;
+} | null {
+  const trimmed = line.trim();
+  if (
+    trimmed.length <= CO_AUTHOR_TRAILER_PREFIX.length ||
+    trimmed.slice(0, CO_AUTHOR_TRAILER_PREFIX.length).toLowerCase() !== CO_AUTHOR_TRAILER_PREFIX ||
+    !trimmed.endsWith(">")
+  ) {
+    return null;
+  }
+  const openIndex = trimmed.indexOf("<", CO_AUTHOR_TRAILER_PREFIX.length);
+  if (openIndex === -1) {
+    return null;
+  }
+  const email = trimmed.slice(openIndex + 1, -1);
+  if (email.length === 0 || /[>\s]/.test(email)) {
+    return null;
+  }
+  return {
+    name: trimmed.slice(CO_AUTHOR_TRAILER_PREFIX.length, openIndex).trim(),
+    email,
+  };
+}
 
 function isRecognizedAiCoAuthor(name: string, email: string): boolean {
   const normalizedEmail = email.trim().toLowerCase();
@@ -908,11 +933,8 @@ export function stripAiCoAuthorTrailers(text: string): {
     }
 
     if (activeFence === null) {
-      const match = CO_AUTHOR_TRAILER_LINE_PATTERN.exec(line);
-      if (
-        match !== null &&
-        isRecognizedAiCoAuthor(match.groups?.["name"] ?? "", match.groups?.["email"] ?? "")
-      ) {
+      const parsed = parseCoAuthorTrailerLine(line);
+      if (parsed !== null && isRecognizedAiCoAuthor(parsed.name, parsed.email)) {
         stripped = true;
         continue;
       }
@@ -968,7 +990,7 @@ export function extractTrailingCoAuthorTrailers(text: string): {
   let trailerStart = end;
   while (trailerStart > 0) {
     const candidate = lines[trailerStart - 1] ?? "";
-    if (CO_AUTHOR_TRAILER_LINE_PATTERN.test(candidate)) {
+    if (parseCoAuthorTrailerLine(candidate) !== null) {
       trailingLines.unshift(candidate.trim());
       trailerStart -= 1;
       continue;

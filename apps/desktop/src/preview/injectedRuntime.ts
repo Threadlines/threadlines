@@ -342,3 +342,17 @@ export function buildSelectOptionFunction(values: ReadonlyArray<string>): string
     return { ok: true };
   }`;
 }
+
+function finiteScrollCoordinate(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+/**
+ * Scrolls the page immediately to `(left, top)` and returns the resulting
+ * `window.scrollY`. Non-finite coordinates fall back to `0`.
+ */
+export function buildInstantScrollScript(left: unknown, top: unknown): string {
+  const safeLeft = finiteScrollCoordinate(left);
+  const safeTop = finiteScrollCoordinate(top);
+  return `(() => { window.scrollTo({ left: ${safeLeft}, top: ${safeTop}, behavior: "instant" }); return window.scrollY || 0; })()`;
+}

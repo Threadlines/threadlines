@@ -100,6 +100,7 @@ import {
 import {
   buildAriaSnapshotScript,
   buildInjectedRuntimeScript,
+  buildInstantScrollScript,
   buildLocatorQueryScript,
   buildFindScript,
   buildSelectOptionFunction,
@@ -5072,14 +5073,22 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
           }))()`,
           { returnByValue: true },
         )).value as
-          | { scrollX: number; scrollY: number; vw: number; vh: number; scrollHeight: number }
+          | {
+              scrollX?: unknown;
+              scrollY?: unknown;
+              vw?: unknown;
+              vh?: unknown;
+              scrollHeight?: unknown;
+            }
           | undefined;
-        const origX = scrollInfo?.scrollX ?? 0;
-        const origY = scrollInfo?.scrollY ?? 0;
-        const vw = scrollInfo?.vw ?? 0;
-        const vh = scrollInfo?.vh ?? 0;
+        const finiteOrZero = (value: unknown): number =>
+          typeof value === "number" && Number.isFinite(value) ? value : 0;
+        const origX = finiteOrZero(scrollInfo?.scrollX);
+        const origY = finiteOrZero(scrollInfo?.scrollY);
+        const vw = finiteOrZero(scrollInfo?.vw);
+        const vh = finiteOrZero(scrollInfo?.vh);
         const totalCssHeight = Math.min(
-          Math.max(scrollInfo?.scrollHeight ?? vh, vh),
+          Math.max(finiteOrZero(scrollInfo?.scrollHeight), vh),
           MAX_FULL_PAGE_HEIGHT_CSS,
         );
         if (vw <= 0 || vh <= 0 || totalCssHeight <= vh) {
@@ -5126,7 +5135,7 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
             const targetY = coveredCssY;
             const actualYRes = yield* evaluateInjected(
               contents,
-              `(() => { window.scrollTo({ left: ${JSON.stringify(origX)}, top: ${JSON.stringify(targetY)}, behavior: "instant" }); return window.scrollY || 0; })()`,
+              buildInstantScrollScript(origX, targetY),
               { returnByValue: true },
             );
             const actualY = typeof actualYRes.value === "number" ? actualYRes.value : targetY;
@@ -5176,11 +5185,9 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
           };
         }).pipe(
           Effect.ensuring(
-            evaluateInjected(
-              contents,
-              `window.scrollTo({ left: ${JSON.stringify(origX)}, top: ${JSON.stringify(origY)}, behavior: "instant" })`,
-              { returnByValue: true },
-            ).pipe(Effect.ignore),
+            evaluateInjected(contents, buildInstantScrollScript(origX, origY), {
+              returnByValue: true,
+            }).pipe(Effect.ignore),
           ),
         );
 
