@@ -29,6 +29,7 @@ import {
   type ClaudeWorkflowSize,
   LEGACY_RUNTIME_MODES,
   MessageId,
+  type ModelSelection,
   ProviderDriverKind,
   ProviderItemId,
   ProviderRuntimeEvent,
@@ -1929,6 +1930,165 @@ describe("ClaudeAdapterLive", () => {
         Effect.ensuring(Effect.sync(seeded.cleanup)),
       );
     });
+
+    it.effect(
+      "clears Code Mode on a resumed conversation once init confirms Claude Code 2.1.339+ opened it in ordinary tools",
+      () => {
+        const sessionId = "7b2c3d4e-5f6a-4b8c-9d0e-1f2a3b4c5d6e";
+        const seeded = seedClaudeTranscript(sessionId);
+        let claudeSuggestions: boolean | undefined = true;
+        const harness = makeHarness({
+          environment: seeded.environment,
+          promptSuggestions: Effect.sync(() => claudeSuggestions),
+        });
+        return Effect.gen(function* () {
+          const adapter = yield* ClaudeAdapter;
+          const configuredFiber = yield* Stream.runHead(
+            adapter.streamEvents.pipe(
+              Stream.filter((event) => event.type === "session.configured"),
+            ),
+          ).pipe(Effect.forkChild);
+          const session = yield* adapter.startSession({
+            threadId: RESUME_THREAD_ID,
+            provider: ProviderDriverKind.make("claudeAgent"),
+            resumeCursor: { threadId: "resume-thread-1", resume: sessionId, codeMode: true },
+            runtimeMode: "full-access",
+          });
+          harness.query.emit({
+            type: "system",
+            subtype: "notification",
+            key: "code-mode-opt-in",
+            text: "Code Mode (experimental) isn't available on this model. Starting with the ordinary tools.",
+            code_mode_refusal: "model",
+            uuid: "code-mode-downgrade-resume",
+            session_id: sessionId,
+          } as unknown as SDKMessage);
+          harness.query.emit(claudeInitMessage("2.1.339"));
+
+          yield* Fiber.join(configuredFiber);
+          const [current] = yield* adapter.listSessions();
+          assert.equal(
+            (current?.resumeCursor as { codeMode?: unknown } | undefined)?.codeMode,
+            undefined,
+          );
+
+          // Later mid-session env changes must not re-enable Code Mode.
+          claudeSuggestions = false;
+          yield* adapter.sendTurn({ threadId: session.threadId, input: "go on", attachments: [] });
+          assert.deepEqual(
+            harness.query.applyFlagSettingsCalls.map((call) => call.env),
+            [{ CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: "false" }],
+          );
+          harness.query.finish();
+        }).pipe(
+          Effect.provideService(Random.Random, makeDeterministicRandomService()),
+          Effect.provide(harness.layer),
+          Effect.ensuring(Effect.sync(seeded.cleanup)),
+        );
+      },
+    );
+
+    it.effect(
+      "forks a Code Mode conversation for a room side answer on Claude Code 2.1.339+ over first-party Anthropic",
+      () => {
+        const sessionId = "8c3d4e5f-6a7b-4c9d-8e1f-2a3b4c5d6e7f";
+        const seeded = seedClaudeTranscript(sessionId);
+        const { ANTHROPIC_BASE_URL: _ignoredBaseUrl, ...directEnv } = seeded.environment;
+        let versionReads = 0;
+        const harness = makeHarness({
+          environment: { ...directEnv, ANTHROPIC_BASE_URL: "https://api.anthropic.com" },
+          readLaunchVersion: () => {
+            versionReads += 1;
+            return Effect.succeed("2.1.339");
+          },
+        });
+        return Effect.gen(function* () {
+          const adapter = yield* ClaudeAdapter;
+          const started = yield* adapter.startSession({
+            threadId: RESUME_THREAD_ID,
+            provider: ProviderDriverKind.make("claudeAgent"),
+            lockdown: "side-answer",
+            forkFrom: {
+              providerThreadId: sessionId,
+              sourceResumeCursor: { resume: sessionId, codeMode: true },
+            },
+            runtimeMode: "full-access",
+          });
+          assert.equal(versionReads, 1);
+          assert.equal(harness.getLastCreateQueryInput()?.options.resume, sessionId);
+          assert.equal(harness.getLastCreateQueryInput()?.options.forkSession, true);
+          assert.equal(
+            (
+              harness.getLastCreateQueryInput()?.options.settings as
+                | { env?: Record<string, string> }
+                | undefined
+            )?.env?.CLAUDE_CODE_EXPERIMENTAL_CODE_MODE,
+            undefined,
+          );
+          assert.equal((started.resumeCursor as { codeMode?: unknown }).codeMode, undefined);
+          harness.query.finish();
+        }).pipe(
+          Effect.provideService(Random.Random, makeDeterministicRandomService()),
+          Effect.provide(harness.layer),
+          Effect.ensuring(Effect.sync(seeded.cleanup)),
+        );
+      },
+    );
+
+    it.effect(
+      "still declines a Code Mode side answer on Claude Code 2.1.337 or behind a custom gateway",
+      () => {
+        const sessionId = "9d4e5f6a-7b8c-4d0e-9f2a-3b4c5d6e7f80";
+        const seeded = seedClaudeTranscript(sessionId);
+        const olderHarness = makeHarness({
+          environment: seeded.environment,
+          readLaunchVersion: () => Effect.succeed("2.1.337"),
+        });
+        const gatewayHarness = makeHarness({
+          environment: {
+            ...seeded.environment,
+            ANTHROPIC_BASE_URL: "https://gateway.example.com/anthropic",
+          },
+          readLaunchVersion: () => Effect.succeed("2.1.339"),
+        });
+        const bedrockHarness = makeHarness({
+          environment: {
+            ...seeded.environment,
+            CLAUDE_CODE_USE_BEDROCK: "1",
+          },
+          readLaunchVersion: () => Effect.succeed("2.1.339"),
+        });
+        const startSide = (harness: ReturnType<typeof makeHarness>) =>
+          Effect.gen(function* () {
+            const adapter = yield* ClaudeAdapter;
+            return yield* adapter
+              .startSession({
+                threadId: RESUME_THREAD_ID,
+                provider: ProviderDriverKind.make("claudeAgent"),
+                lockdown: "side-answer",
+                forkFrom: {
+                  providerThreadId: sessionId,
+                  sourceResumeCursor: { resume: sessionId, codeMode: true },
+                },
+                runtimeMode: "full-access",
+              })
+              .pipe(Effect.exit);
+          }).pipe(
+            Effect.provideService(Random.Random, makeDeterministicRandomService()),
+            Effect.provide(harness.layer),
+          );
+        return Effect.gen(function* () {
+          for (const harness of [olderHarness, gatewayHarness, bedrockHarness]) {
+            const started = yield* startSide(harness);
+            assert.equal(Exit.isFailure(started), true);
+            if (Exit.isFailure(started)) {
+              assert.include(Cause.pretty(started.cause), "runs in Code Mode");
+            }
+            assert.equal(harness.getLastCreateQueryInput(), undefined);
+          }
+        }).pipe(Effect.ensuring(Effect.sync(seeded.cleanup)));
+      },
+    );
   });
 
   it.effect("ignores claude fast mode for non-opus models", () => {
@@ -14047,6 +14207,154 @@ describe("Claude Code 2.1.336 and 2.1.337 changes", () => {
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),
+    );
+  });
+
+  describe("askWhenAutoModeCannotCheck and autoModeUnchecked", () => {
+    it.effect(
+      "enables askWhenAutoModeCannotCheck only on interactive Auto sessions, including legacy models clamped to acceptEdits",
+      () => {
+        const opus = createModelSelection(
+          ProviderInstanceId.make("claudeAgent"),
+          "claude-opus-5-5",
+          [],
+        );
+        const haiku45 = createModelSelection(
+          ProviderInstanceId.make("claudeAgent"),
+          "claude-haiku-4-5",
+          [],
+        );
+        const startWith = (input: {
+          readonly runtimeMode: "auto" | "full-access" | "approval-required" | "auto-accept-edits";
+          readonly modelSelection?: ModelSelection;
+          readonly lockdown?: "side-answer";
+        }) => {
+          const harness = makeHarness();
+          return Effect.gen(function* () {
+            const adapter = yield* ClaudeAdapter;
+            yield* adapter.startSession({
+              threadId: THREAD_ID,
+              provider: ProviderDriverKind.make("claudeAgent"),
+              runtimeMode: input.runtimeMode,
+              ...(input.modelSelection ? { modelSelection: input.modelSelection } : {}),
+              ...(input.lockdown ? { lockdown: input.lockdown } : {}),
+            });
+            return harness.getLastCreateQueryInput()?.options.askWhenAutoModeCannotCheck;
+          }).pipe(
+            Effect.provideService(Random.Random, makeDeterministicRandomService()),
+            Effect.provide(harness.layer),
+          );
+        };
+
+        return Effect.gen(function* () {
+          assert.equal(yield* startWith({ runtimeMode: "auto", modelSelection: opus }), true);
+          assert.equal(yield* startWith({ runtimeMode: "auto", modelSelection: haiku45 }), true);
+          assert.equal(
+            yield* startWith({ runtimeMode: "full-access", modelSelection: opus }),
+            undefined,
+          );
+          assert.equal(
+            yield* startWith({ runtimeMode: "approval-required", modelSelection: opus }),
+            undefined,
+          );
+          assert.equal(
+            yield* startWith({ runtimeMode: "auto-accept-edits", modelSelection: opus }),
+            undefined,
+          );
+          assert.equal(
+            yield* startWith({
+              runtimeMode: "auto",
+              modelSelection: opus,
+              lockdown: "side-answer",
+            }),
+            undefined,
+          );
+        });
+      },
+    );
+
+    it.effect(
+      "prompts the user for autoModeUnchecked calls, hides Always allow, and classifies allows as temporary",
+      () => {
+        const harness = makeHarness();
+        return Effect.gen(function* () {
+          const adapter = yield* ClaudeAdapter;
+          const configuredFiber = yield* Stream.runHead(
+            adapter.streamEvents.pipe(
+              Stream.filter((event) => event.type === "session.configured"),
+            ),
+          ).pipe(Effect.forkChild);
+          // Even if a session started in full-access, an explicit autoModeUnchecked
+          // callback must still prompt a human rather than auto-allow.
+          const session = yield* adapter.startSession({
+            threadId: THREAD_ID,
+            provider: ProviderDriverKind.make("claudeAgent"),
+            runtimeMode: "full-access",
+          });
+          harness.query.emit(claudeInitMessage("2.1.339"));
+          yield* Fiber.join(configuredFiber);
+
+          const canUseTool = harness.getLastCreateQueryInput()?.options.canUseTool;
+          assert.equal(typeof canUseTool, "function");
+          if (!canUseTool) {
+            return;
+          }
+          const permissionPromise = canUseTool(
+            "Bash",
+            { command: "npm publish" },
+            {
+              signal: new AbortController().signal,
+              autoModeUnchecked: true,
+              suggestions: [
+                {
+                  type: "addRules",
+                  rules: [{ toolName: "Bash", ruleContent: "npm publish" }],
+                  behavior: "allow",
+                  destination: "session",
+                },
+              ],
+              toolUseID: "tool-auto-unchecked",
+              requestId: "req-auto-unchecked",
+            },
+          );
+
+          const requested = yield* Stream.runHead(
+            adapter.streamEvents.pipe(Stream.filter((event) => event.type === "request.opened")),
+          );
+          assert.equal(requested._tag, "Some");
+          if (requested._tag !== "Some" || requested.value.type !== "request.opened") {
+            return;
+          }
+          assert.equal(
+            requested.value.payload.reason,
+            "Auto mode's safety check couldn't run for this action.",
+          );
+          assert.deepEqual(requested.value.payload.availableDecisions, [
+            "accept",
+            "decline",
+            "cancel",
+          ]);
+
+          // Even if a client sends acceptForSession, no permission rule is sent
+          // and the classification stays temporary.
+          yield* adapter.respondToRequest(
+            session.threadId,
+            ApprovalRequestId.make(requested.value.requestId!),
+            "acceptForSession",
+          );
+          const permissionResult = yield* Effect.promise(() => permissionPromise);
+          assert.notEqual(permissionResult, null);
+          if (permissionResult === null) {
+            return;
+          }
+          assert.equal(permissionResult.behavior, "allow");
+          assert.notProperty(permissionResult, "updatedPermissions");
+          assert.equal(permissionResult.decisionClassification, "user_temporary");
+        }).pipe(
+          Effect.provideService(Random.Random, makeDeterministicRandomService()),
+          Effect.provide(harness.layer),
+        );
+      },
     );
   });
 });

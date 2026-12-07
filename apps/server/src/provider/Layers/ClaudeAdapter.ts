@@ -33,6 +33,7 @@ import {
 } from "@anthropic-ai/claude-agent-sdk";
 import { CLAUDE_SYNTHETIC_MODEL } from "@threadlines/shared/claudeSubagentActivity";
 import { parseCliArgs } from "@threadlines/shared/cliArgs";
+import { parseBooleanEnvFlag } from "@threadlines/shared/envFlag";
 import { effectiveRuntimeMode } from "@threadlines/shared/runtimeMode";
 import { usageResetTimeMs } from "@threadlines/shared/usageLimits";
 import { compareSemverVersions, parseSemver } from "@threadlines/shared/semver";
@@ -269,6 +270,7 @@ import {
   claudeWorkflowSnapshot,
 } from "../Drivers/ClaudeWorkflowRuns.ts";
 import { addProviderAuthHint, isProviderAuthErrorMessage } from "../providerAuthHints.ts";
+import { readEnvVar } from "../ProviderInstanceEnvironment.ts";
 import {
   type ClaudeLaunchTarget,
   claudeModelSupportsAutoRuntimeMode,
@@ -705,11 +707,20 @@ interface ClaudeSessionContext {
   resumeSessionId: string | undefined;
   /**
    * The conversation runs in Code Mode (experimental). Decided when it
-   * starts and kept in the resume cursor, because Claude Code resumes a Code
-   * Mode conversation only with Code Mode on. Cleared if Claude Code says a
-   * new conversation started without it.
+   * starts and kept in the resume cursor so turning off the new-thread switch
+   * never downgrades an active Code Mode chat. Cleared if Claude Code opens
+   * the session without Code Mode.
    */
   codeMode: boolean;
+  /** True once Claude Code's `system:init` frame has arrived for this process. */
+  initObserved: boolean;
+  /**
+   * Claude Code reported `code_mode_refusal` on a resumed session before
+   * `system:init`. If `init` arrives next (2.1.339+ moving the session to
+   * ordinary tools for good), `codeMode` clears; if the CLI refuses startup
+   * instead (older CLIs or transient failures), `codeMode` stays set.
+   */
+  codeModeRefusedBeforeInit: boolean;
   readonly pendingApprovals: Map<ApprovalRequestId, PendingApproval>;
   readonly pendingUserInputs: Map<ApprovalRequestId, PendingUserInput>;
   readonly turns: Array<{
@@ -3235,6 +3246,61 @@ function claudeUnansweredAnnotations(input: {
 const MINIMUM_CLAUDE_HOOK_ON_FAILURE_VERSION = "2.1.317";
 /** The first Claude Code that reads CLAUDE_CODE_EXPERIMENTAL_CODE_MODE from `--settings`. */
 const MINIMUM_CLAUDE_CODE_MODE_VERSION = "2.1.323";
+
+/** The first Claude Code that can fork or resume a Code Mode conversation with Code Mode off. */
+const MINIMUM_CLAUDE_CODE_MODE_ORDINARY_FALLBACK_VERSION = "2.1.339";
+
+const CLAUDE_THIRD_PARTY_PROVIDER_ENV_NAMES = [
+  "CLAUDE_CODE_USE_BEDROCK",
+  "CLAUDE_CODE_USE_VERTEX",
+  "CLAUDE_CODE_USE_FOUNDRY",
+] as const;
+
+function isDefaultAnthropicBaseUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return (
+      parsed.protocol === "https:" &&
+      parsed.hostname.toLowerCase() === "api.anthropic.com" &&
+      parsed.port === "" &&
+      (parsed.pathname === "" || parsed.pathname === "/") &&
+      parsed.search === "" &&
+      parsed.hash === "" &&
+      parsed.username === "" &&
+      parsed.password === ""
+    );
+  } catch {
+    return false;
+  }
+}
+
+function hasCustomClaudeApiRoute(environment: NodeJS.ProcessEnv): boolean {
+  const baseUrl = readEnvVar(environment, "ANTHROPIC_BASE_URL")?.trim();
+  if (baseUrl !== undefined && baseUrl.length > 0 && !isDefaultAnthropicBaseUrl(baseUrl)) {
+    return true;
+  }
+  return CLAUDE_THIRD_PARTY_PROVIDER_ENV_NAMES.some(
+    (name) => parseBooleanEnvFlag(readEnvVar(environment, name)?.toLowerCase()) === true,
+  );
+}
+
+/**
+ * Whether this Claude Code can open a Code Mode conversation without Code Mode
+ * (for a read-only room side answer). Older CLIs always refuse; 2.1.339+ moves
+ * first-party sessions to ordinary tools cleanly, while gateway/proxy and
+ * third-party routes still refuse.
+ */
+function claudeCanForkCodeModeWithoutCodeMode(
+  cliVersion: string | undefined,
+  environment: NodeJS.ProcessEnv,
+): boolean {
+  return (
+    !hasCustomClaudeApiRoute(environment) &&
+    cliVersion !== undefined &&
+    parseSemver(cliVersion) !== null &&
+    compareSemverVersions(cliVersion, MINIMUM_CLAUDE_CODE_MODE_ORDINARY_FALLBACK_VERSION) >= 0
+  );
+}
 
 /** The oldest Claude Code that reads MCP servers from the initialize request over stdin. */
 const MINIMUM_CLAUDE_MCP_SERVERS_DELIVERY_INITIALIZE_VERSION = "2.1.326";
@@ -7986,12 +8052,22 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     switch (message.subtype) {
       case "init": {
         // Claude started: a refusal the thread was told about is behind it.
+        context.initObserved = true;
         startFailuresTold.delete(context.session.threadId);
         const cliVersion = nonEmptyString(
           (message as { readonly claude_code_version?: unknown }).claude_code_version,
         );
         if (cliVersion) {
           context.cliVersion = cliVersion;
+        }
+        // On Claude Code 2.1.339+, a resumed Code Mode session whose model or
+        // setup no longer supports Code Mode can emit `code_mode_refusal` and
+        // still open in ordinary tools for good; clear the cursor flag once
+        // init confirms the session opened.
+        if (context.codeMode && context.codeModeRefusedBeforeInit) {
+          context.codeModeRefusedBeforeInit = false;
+          context.codeMode = false;
+          yield* updateResumeCursor(context);
         }
         // A Claude Code too old for Code Mode ignores the flag and says
         // nothing, so say it here, once, and record the chat as ordinary.
@@ -8523,15 +8599,19 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         // Claude Code says why a session asked to start in Code Mode started
         // without it (an unsupported model, say). A new conversation is then an
         // ordinary one and resumes that way. A resumed Code Mode conversation
-        // stays one: Claude Code won't reopen it without Code Mode, so the
-        // flag stays for when the cause is fixed.
+        // keeps the flag until `system:init` arrives: older CLIs and transient
+        // failures refuse startup after this notice, whereas 2.1.339+ can open
+        // the session in ordinary tools for good.
         const refusal = (message as { readonly code_mode_refusal?: unknown }).code_mode_refusal;
         if (typeof refusal !== "string" || !context.codeMode) {
           return;
         }
-        if (context.startedFresh) {
+        if (context.startedFresh || context.initObserved) {
           context.codeMode = false;
+          context.codeModeRefusedBeforeInit = false;
           yield* updateResumeCursor(context);
+        } else {
+          context.codeModeRefusedBeforeInit = true;
         }
         yield* emitRuntimeWarning(context, message.text, message, {
           warningKind: CLAUDE_CODE_MODE_REFUSED_WARNING_KIND,
@@ -9226,10 +9306,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           : undefined
         : readClaudeResumeState(input.resumeCursor);
       const threadId = input.threadId;
-      // Claude Code reopens a Code Mode conversation only in Code Mode, and a
-      // side answer's locked-down tools leave Code Mode out. Failing lets the
-      // reactor start it fresh, told the room's recent messages instead.
-      if (
+      const isCodeModeSideFork =
         requestedResumeState?.resume !== undefined &&
         lockdown &&
         (readClaudeResumeState(input.forkFrom?.sourceResumeCursor)?.codeMode === true ||
@@ -9238,14 +9315,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           [...sessions.values()].some(
             (session) =>
               session.codeMode && session.resumeSessionId === requestedResumeState.resume,
-          ))
-      ) {
-        return yield* new ProviderAdapterProcessError({
-          provider: PROVIDER,
-          threadId,
-          detail: `Claude conversation ${requestedResumeState.resume} runs in Code Mode, which a side answer can't continue.`,
-        });
-      }
+          ));
       const modelSelection =
         input.modelSelection?.instanceId === boundInstanceId ? input.modelSelection : undefined;
       const roomGrant = roomEndpointGrant(input, sideKind);
@@ -9266,6 +9336,30 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             cause,
           }),
       });
+      // Claude Code before 2.1.339 refuses to reopen a Code Mode conversation
+      // without Code Mode, and 2.1.339+ still refuses over a custom gateway or
+      // third-party provider. A side answer's locked-down tools leave Code Mode
+      // out, so fail fast there and let the reactor start fresh with the room's
+      // recent messages. On first-party 2.1.339+, the fork moves to ordinary
+      // read-only tools cleanly.
+      const prefetchedLaunchVersion =
+        isCodeModeSideFork && options?.readLaunchVersion !== undefined
+          ? yield* options.readLaunchVersion({
+              executable: claudeBinaryPath,
+              cwd: input.cwd,
+              environment: sdkEnvironment,
+            })
+          : undefined;
+      if (
+        isCodeModeSideFork &&
+        !claudeCanForkCodeModeWithoutCodeMode(prefetchedLaunchVersion, sdkEnvironment)
+      ) {
+        return yield* new ProviderAdapterProcessError({
+          provider: PROVIDER,
+          threadId,
+          detail: `Claude conversation ${requestedResumeState.resume} runs in Code Mode, which a side answer can't continue.`,
+        });
+      }
       // Kick off independent pre-spawn lookups before transcript verification so
       // transcript relocation/reading overlaps with model metadata, worktree
       // detection, page assets setup, and launch-version probing.
@@ -9287,8 +9381,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                   Effect.orElseSucceed(() => undefined),
                 )
               : Effect.succeed<string | undefined>(undefined),
-            launchVersion:
-              options?.readLaunchVersion !== undefined
+            launchVersion: isCodeModeSideFork
+              ? Effect.succeed(prefetchedLaunchVersion)
+              : options?.readLaunchVersion !== undefined
                 ? options.readLaunchVersion({
                     executable: claudeBinaryPath,
                     cwd: input.cwd,
@@ -9952,10 +10047,18 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           );
         }
 
+        // Auto mode's safety check didn't run for this call (SDK 0.3.339+):
+        // always show it to a person and never offer a persistent rule, since
+        // Claude Code covers only this call and drops updatedPermissions.
+        const autoModeUnchecked = callbackOptions.autoModeUnchecked === true;
+
         // Attachments are staged outside the project for Claude to read (a
         // large text file, a Word document): reading one this session's
         // messages pointed it to is what they asked, so it needs no approval.
-        if (readsStagedAttachment(toolName, toolInput, context.stagedAttachmentPaths)) {
+        if (
+          !autoModeUnchecked &&
+          readsStagedAttachment(toolName, toolInput, context.stagedAttachmentPaths)
+        ) {
           return withClaudeDecisionClassification(
             { behavior: "allow", updatedInput: toolInput },
             "config",
@@ -9969,7 +10072,11 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         // approvals upstream and only fallback prompts reach this callback,
         // so those fall through to the in-app approval flow below.
         const runtimeMode = input.runtimeMode ?? "full-access";
-        if (runtimeMode === "full-access" && context.currentInteractionMode !== "plan") {
+        if (
+          !autoModeUnchecked &&
+          runtimeMode === "full-access" &&
+          context.currentInteractionMode !== "plan"
+        ) {
           return withClaudeDecisionClassification(
             { behavior: "allow", updatedInput: toolInput },
             "config",
@@ -9993,9 +10100,11 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               )
             : undefined;
         const decisionDeferred = yield* Deferred.make<ProviderApprovalDecision>();
-        // A rule from "Always allow" would grant more than this one ask: Claude
-        // says so, and then neither the answer nor the rule is offered.
-        const offersAlwaysAllow = callbackOptions.suppressAlwaysAllowRule !== true;
+        // A rule from "Always allow" would grant more than this one ask, or
+        // Claude Code would drop it (autoModeUnchecked): neither the answer nor
+        // the rule is offered.
+        const offersAlwaysAllow =
+          callbackOptions.suppressAlwaysAllowRule !== true && !autoModeUnchecked;
         const pendingApproval: PendingApproval = {
           requestType,
           detail,
@@ -10006,7 +10115,11 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         };
         // Claude's own words about the ask, shown with it.
         const title = nonEmptyTrimmed(callbackOptions.title);
-        const reason = nonEmptyTrimmed(callbackOptions.decisionReason);
+        const reason =
+          nonEmptyTrimmed(callbackOptions.decisionReason) ??
+          (autoModeUnchecked
+            ? "Auto mode's safety check couldn't run for this action."
+            : undefined);
         const description = nonEmptyTrimmed(callbackOptions.description);
         const blockedPath = nonEmptyTrimmed(callbackOptions.blockedPath);
 
@@ -10103,7 +10216,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                   }
                 : {}),
             },
-            decision === "acceptForSession" ? "user_permanent" : "user_temporary",
+            decision === "acceptForSession" && offersAlwaysAllow
+              ? "user_permanent"
+              : "user_temporary",
             context.cliVersion,
           );
         }
@@ -10403,6 +10518,14 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         // agents panel, the runs list), through `stopBackgroundTask`.
         // Without this the CLI fails closed and an interrupt kills them all.
         perTaskStopAffordance: true,
+        // Where auto mode's safety check isn't available (a gateway or router
+        // that drops it, or once the built-in client check ends), ask the user
+        // via `canUseTool` instead of refusing every checked action. Set only
+        // for `auto` sessions, never for `full-access` (whose callback
+        // auto-allows) or locked-down side answers. Using `input.runtimeMode`
+        // rather than `permissionMode` also covers starting on a legacy model
+        // (clamped to `acceptEdits`) and switching to a newer model mid-session.
+        ...(input.runtimeMode === "auto" ? { askWhenAutoModeCannotCheck: true } : {}),
         canUseTool,
         onElicitation: (request, { signal }) => runPromise(handleElicitation(request, signal)),
         hooks: {
@@ -10477,6 +10600,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         "claude.query.effort": effectiveEffort ?? "",
         "claude.query.permission_mode": permissionMode,
         "claude.query.auto_mode_clamped": autoModeClamped,
+        "claude.query.ask_when_auto_mode_cannot_check":
+          queryOptions.askWhenAutoModeCannotCheck === true,
         "claude.query.allow_dangerously_skip_permissions": permissionMode === "bypassPermissions",
         "claude.query.resume": existingResumeSessionId ?? "",
         "claude.query.session_id": newSessionId ?? "",
@@ -10576,6 +10701,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         currentFallbackModelIds: fallbackModelIds,
         resumeSessionId: sessionId,
         codeMode,
+        initObserved: false,
+        codeModeRefusedBeforeInit: false,
         pendingApprovals,
         pendingUserInputs,
         turns: [],
