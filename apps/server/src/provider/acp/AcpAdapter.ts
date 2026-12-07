@@ -50,6 +50,7 @@ import {
   renderThreadContextSeed,
   withContextSeedPreamble,
 } from "@threadlines/shared/contextSeed";
+import { areFilesystemPathsEqual } from "@threadlines/shared/path";
 import { parseSessionKey } from "@threadlines/shared/threadParticipants";
 import { countTextReplacementStats } from "@threadlines/shared/textReplacementStats";
 import { randomUUIDv4 } from "@threadlines/shared/uuid";
@@ -527,6 +528,8 @@ interface AcpSessionContext {
   activeReasoning: { readonly itemId: string; readonly turnId: TurnId; text: string } | undefined;
   /** The session cwd and its real path: agents report real paths (macOS `/private/tmp`). */
   readonly cwdRoots: ReadonlyArray<string>;
+  /** Canonical working directory resolved at session start, preserved on cursor refreshes. */
+  readonly canonicalCwd: string;
   /** The plan the agent wrote this turn (prompt-command plan mode). */
   planMarkdown: string | undefined;
   /** Earlier conversation for an agent that starts without it, sent with the first turn. */
@@ -797,6 +800,7 @@ export function parseAcpResumeCursor(raw: unknown):
       history: ReadonlyArray<AcpHistoryEntry>;
       newestPosition: number | undefined;
       projectBriefHash: string | undefined;
+      cwd: string | undefined;
     }
   | undefined {
   if (!isRecord(raw)) return undefined;
@@ -806,12 +810,14 @@ export function parseAcpResumeCursor(raw: unknown):
     ? raw.history.flatMap((entry) => parseHistoryEntry(entry) ?? [])
     : [];
   const newest = raw.newestPosition;
+  const cwd = typeof raw.cwd === "string" && raw.cwd.trim().length > 0 ? raw.cwd.trim() : undefined;
   return {
     sessionId: raw.sessionId.trim(),
     history,
     newestPosition:
       typeof newest === "number" && Number.isInteger(newest) && newest >= 0 ? newest : undefined,
     projectBriefHash: readProjectBriefHash(raw),
+    cwd,
   };
 }
 
@@ -820,7 +826,9 @@ function makeAcpResumeCursor(
   history: ReadonlyArray<AcpHistoryEntry>,
   newestPosition: number | undefined,
   projectBriefHash: string | undefined,
+  cwd?: string,
 ) {
+  const normalizedCwd = cwd?.trim();
   return {
     schemaVersion: ACP_RESUME_VERSION,
     sessionId,
@@ -829,6 +837,7 @@ function makeAcpResumeCursor(
       : {}),
     ...(newestPosition !== undefined ? { newestPosition } : {}),
     ...(projectBriefHash !== undefined ? { projectBriefHash } : {}),
+    ...(normalizedCwd ? { cwd: normalizedCwd } : {}),
   };
 }
 
@@ -1172,12 +1181,13 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           ctx.history,
           ctx.newestPosition,
           ctx.projectBriefHash,
+          ctx.canonicalCwd,
         ),
       };
       historyBySession.set(sessionId, {
         history: ctx.history.map((entry) => ({ ...entry })),
         newest: ctx.newestPosition,
-        cwd: ctx.session.cwd ?? "",
+        cwd: ctx.canonicalCwd,
       });
     };
 
@@ -2094,6 +2104,15 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           const pendingUserInputs = new Map<ApprovalRequestId, PendingUserInput>();
           let ctx!: AcpSessionContext;
 
+          const sameCheckoutCwd = (candidateCwd: string | undefined) =>
+            Effect.gen(function* () {
+              if (candidateCwd === undefined) return true;
+              const resolvedCandidate = path.resolve(candidateCwd);
+              const realCandidate = yield* fileSystem
+                .realPath(resolvedCandidate)
+                .pipe(Effect.orElseSucceed(() => resolvedCandidate));
+              return areFilesystemPathsEqual(realCandidate, realCwd);
+            });
           const resumed = parseAcpResumeCursor(input.resumeCursor);
           // A session the agent can no longer continue is not reopened: the
           // thread starts a new one with its history, as after a failed resume.
@@ -2101,12 +2120,39 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             resumed !== undefined && lostSessions.has(resumed.sessionId)
               ? resumed.sessionId
               : undefined;
-          const resumeSessionId = lostSession === undefined ? resumed?.sessionId : undefined;
+          const recordedResumeCwd =
+            resumed === undefined
+              ? undefined
+              : (resumed.cwd ??
+                input.resumeCursorCwd ??
+                (existing !== undefined && existing.acpSessionId === resumed.sessionId
+                  ? existing.canonicalCwd
+                  : undefined) ??
+                (historyBySession.get(resumed.sessionId)?.cwd || undefined));
+          const resumeCwdMismatch =
+            descriptor.resumeRequiresSameCwd === true &&
+            lostSession === undefined &&
+            resumed !== undefined &&
+            recordedResumeCwd !== undefined &&
+            !(yield* sameCheckoutCwd(recordedResumeCwd));
+          const resumeSessionId =
+            lostSession === undefined && !resumeCwdMismatch ? resumed?.sessionId : undefined;
+          if (resumeCwdMismatch && input.resumePolicy !== "required") {
+            yield* Effect.logInfo("acp.resume.fresh-session-for-cwd-change", {
+              provider: PROVIDER,
+              threadId: input.threadId,
+              previousSessionId: resumed.sessionId,
+              previousCwd: recordedResumeCwd,
+              cwd,
+            });
+          }
           if (input.resumePolicy === "required" && resumeSessionId === undefined) {
             return yield* new ProviderAdapterRequestError({
               provider: PROVIDER,
               method: "session/start",
-              detail: `${descriptor.presentation.displayName} cannot resume that saved session.`,
+              detail: resumeCwdMismatch
+                ? `${descriptor.presentation.displayName} cannot resume that saved session in a different working directory.`
+                : `${descriptor.presentation.displayName} cannot resume that saved session.`,
             });
           }
           // A native fork opens on the agent's copy of the source conversation,
@@ -2178,15 +2224,38 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               input.forkFrom.sourceResumeCursor !== undefined
                 ? parseAcpResumeCursor(input.forkFrom.sourceResumeCursor)
                 : undefined;
+            const matchedPersistedSource =
+              persistedSource !== undefined && persistedSource.sessionId === sourceSessionId
+                ? persistedSource
+                : undefined;
             const source =
               historyBySession.get(sourceSessionId) ??
-              (persistedSource !== undefined && persistedSource.sessionId === sourceSessionId
+              (matchedPersistedSource !== undefined
                 ? {
-                    history: persistedSource.history,
-                    newest: persistedSource.newestPosition,
-                    cwd: "",
+                    history: matchedPersistedSource.history,
+                    newest: matchedPersistedSource.newestPosition,
+                    cwd: matchedPersistedSource.cwd ?? "",
                   }
                 : undefined);
+            const liveSourceCwd = Array.from(sessions.values()).find(
+              (candidate) => candidate.acpSessionId === sourceSessionId,
+            )?.canonicalCwd;
+            const forkSourceCwd =
+              (source?.cwd || undefined) ??
+              matchedPersistedSource?.cwd ??
+              input.forkSourceCwd ??
+              liveSourceCwd;
+            if (
+              descriptor.resumeRequiresSameCwd === true &&
+              forkSourceCwd !== undefined &&
+              !(yield* sameCheckoutCwd(forkSourceCwd))
+            ) {
+              return yield* new ProviderAdapterValidationError({
+                provider: PROVIDER,
+                operation: "startSession",
+                issue: `${descriptor.presentation.displayName} can only fork a session within its own working directory.`,
+              });
+            }
             if (conversationHistory !== undefined) {
               const rewindTo = forkRewindPosition(source?.history, input.forkFrom);
               if (rewindTo === "unknown" || rewindTo === 0) {
@@ -3548,6 +3617,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           // A resumed conversation keeps the turn history its cursor carried.
           const keepsHistory =
             resumed !== undefined &&
+            !resumeCwdMismatch &&
             started.sessionId === resumed.sessionId &&
             resumeFailure === undefined;
           const history = keepsHistory ? resumed.history.map((entry) => ({ ...entry })) : [];
@@ -3612,13 +3682,14 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               history,
               resumedNewestPosition,
               projectBriefHash,
+              realCwd,
             ),
             ...(roomToolsRequested
               ? { roomTools: roomToolsAttached }
               : roomGrant.attach && !roomToolsAttached
                 ? { roomTools: false }
                 : {}),
-            ...(resumeFailure !== undefined ? { resumeFailed: true } : {}),
+            ...(resumeFailure !== undefined || resumeCwdMismatch ? { resumeFailed: true } : {}),
             createdAt: now,
             updatedAt: now,
           };
@@ -3709,6 +3780,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             costReportedThisTurn: false,
             activeReasoning: undefined,
             cwdRoots: realCwd === cwd ? [cwd] : [cwd, realCwd],
+            canonicalCwd: realCwd,
             planMarkdown: undefined,
             // A switch from another agent starts without the history: the
             // thread hands it over. (A failed resume is seeded by the reactor.)

@@ -961,6 +961,7 @@ describe("Antigravity audit improvements", () => {
       releases: undefined,
       signIn: { method: "oauth-personal", project: "", location: "", key: "" },
     });
+    expect(descriptor.resumeRequiresSameCwd).toBe(true);
     expect(descriptor.systemPromptAppend?.previewPanelProvider).toBe("antigravity");
     expect(descriptor.systemPromptAppend?.mcpToolPrefix?.("threadlines_browser")).toBe(
       "mcp_threadlines_browser_",
