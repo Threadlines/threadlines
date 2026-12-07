@@ -1,3 +1,4 @@
+import { scopedThreadKey } from "@threadlines/client-runtime";
 import type { ScopedThreadRef } from "@threadlines/contracts";
 import { PREVIEW_PROFILE_SCOPE_PREFERENCE } from "@threadlines/shared/preview";
 import { RotateCwIcon, TriangleAlertIcon } from "lucide-react";
@@ -12,6 +13,7 @@ import {
   type BrowserTab,
 } from "../../browserPanelStore";
 import { Button } from "../ui/button";
+import { pushNavigationPolicy, readBrowserSiteAccess } from "./browserApprovals";
 import { clearPageUserEdit } from "./browserLifecycle";
 import type { BrowserViewport } from "./pageSizes";
 import { useBrowserLiveStore } from "../../browserLiveStore";
@@ -137,8 +139,9 @@ export function PreviewTabFrame({
     tab.url !== null && tab.url !== "" && tab.url !== "about:blank" ? tab.url : null,
   );
   const attachedRef = useRef(false);
+  const syncPendingOnModeRef = useRef<(() => void) | null>(null);
   useEffect(() => {
-    if (!attachedRef.current) {
+    if (!attachedRef.current || pendingUrlRef.current !== null) {
       pendingUrlRef.current =
         tab.url !== null && tab.url !== "" && tab.url !== "about:blank" ? tab.url : null;
     }
@@ -206,6 +209,9 @@ export function PreviewTabFrame({
         visible: mode === "visible",
       });
     }
+    if (mode === "visible" || mode === "drawn") {
+      syncPendingOnModeRef.current?.();
+    }
   }, [mode]);
 
   useEffect(() => {
@@ -214,9 +220,48 @@ export function PreviewTabFrame({
       return;
     }
     let attachedId: number | null = null;
+    let attachInFlight = false;
+    let attachFinished = false;
+    let attachSucceeded = false;
+    let retryAttachWhenDrawn = false;
+    let domReadySeen = false;
+    let asyncLoadRetried = false;
     let disposed = false;
-    const onAttached = () => {
-      attachedId = webview.getWebContentsId();
+
+    const loadPendingUrl = () => {
+      if (disposed || !attachFinished) return;
+      const pendingUrl = pendingUrlRef.current;
+      if (pendingUrl === null) return;
+      if (!attachSucceeded && modeRef.current !== "visible") return;
+      const currentUrl = callWhenReady(() => webview.getURL());
+      if (currentUrl !== null && currentUrl !== "" && currentUrl !== "about:blank") {
+        pendingUrlRef.current = null;
+        return;
+      }
+      const loadPromise = callWhenReady(() => webview.loadURL(pendingUrl));
+      if (loadPromise === null) {
+        // Electron can still reject imperative calls until `dom-ready` fires;
+        // keep `pendingUrlRef.current` so `dom-ready` retries it.
+        return;
+      }
+      pendingUrlRef.current = null;
+      void loadPromise.catch((cause: unknown) => {
+        if (disposed) return;
+        const message = cause instanceof Error ? cause.message : String(cause);
+        if (message.includes("dom-ready") || message.includes("must be attached")) {
+          pendingUrlRef.current ??= pendingUrl;
+          if (domReadySeen && !asyncLoadRetried) {
+            asyncLoadRetried = true;
+            loadPendingUrl();
+          }
+        }
+      });
+    };
+
+    const runAttach = (id: number) => {
+      if (disposed || attachInFlight) return;
+      attachInFlight = true;
+      attachedId = id;
       const visibleAtAttach = modeRef.current === "visible";
       const ownership = selectThreadBrowserOwnership(
         useBrowserPanelStore.getState().browserOwnershipByThreadKey,
@@ -226,13 +271,13 @@ export function PreviewTabFrame({
         ownership.agentOwnerByTabId[tab.id] !== undefined ||
         (ownership.openedBy === "agent" && !ownership.userControlled);
       callWhenReady(() => webview.setZoomFactor(zoomFactorRef.current));
-      const finishAttach = (attachedOk: boolean) => {
-        if (disposed || attachedId === null) return;
+      const finishAttach = async (attachedOk: boolean) => {
+        if (disposed || attachedId !== id) return;
         // A page that respects prefers-color-scheme should follow the app
         // rather than the OS: a dark app hosting a stubbornly light page is
         // the jarring part, and it is the app the page is embedded in.
         void window.desktopBridge?.previewSetColorScheme?.({
-          webContentsId: attachedId,
+          webContentsId: id,
           colorScheme: colorSchemeRef.current,
         });
         // A tab that starts at a set size -- new tabs can, and restored ones
@@ -240,7 +285,7 @@ export function PreviewTabFrame({
         const { width, height, mobile } = viewportRef.current;
         if (width !== null && height !== null) {
           void window.desktopBridge?.previewSetViewport?.({
-            webContentsId: attachedId,
+            webContentsId: id,
             width,
             height,
             ...(mobile === undefined ? {} : { mobile }),
@@ -248,36 +293,91 @@ export function PreviewTabFrame({
         }
         if ((modeRef.current === "visible") !== visibleAtAttach) {
           void window.desktopBridge?.previewSetVisibility?.({
-            webContentsId: attachedId,
+            webContentsId: id,
             visible: modeRef.current === "visible",
           });
         }
+        // Push the project's navigation policy and wait for it to land in the
+        // main process ahead of `loadURL`, so a restored tab that redirects on
+        // arrival is not blocked by an empty allowlist.
+        const projectId =
+          useBrowserLiveStore.getState().liveByThreadKey[scopedThreadKey(threadRef)]?.projectId ??
+          null;
+        if (projectId !== null && window.desktopBridge?.previewSetNavigationPolicy !== undefined) {
+          await pushNavigationPolicy(id, readBrowserSiteAccess(projectId));
+          if (disposed || attachedId !== id) return;
+        }
+        attachInFlight = false;
+        attachFinished = true;
+        attachSucceeded = attachedOk;
         // Re-announced before loading the initial URL so `useBrowserPageWatchers`
-        // pushes the project's navigation policy ahead of `loadURL`, while still
+        // and automation waiters see a fully attached guest, while still
         // happening after `previewAttach` installed the dialog interceptor.
         attachedRef.current = true;
         registerPreviewWebview(threadRef, tab.id, webview);
-        const pendingUrl = pendingUrlRef.current;
-        pendingUrlRef.current = null;
-        if (pendingUrl !== null && (attachedOk || modeRef.current === "visible")) {
-          const currentUrl = callWhenReady(() => webview.getURL());
-          if (currentUrl === null || currentUrl === "" || currentUrl === "about:blank") {
-            void webview.loadURL(pendingUrl).catch(() => {});
-          }
+        if (
+          !attachedOk &&
+          retryAttachWhenDrawn &&
+          modeRef.current === "drawn" &&
+          pendingUrlRef.current !== null
+        ) {
+          retryAttachWhenDrawn = false;
+          runAttach(id);
+          return;
         }
+        retryAttachWhenDrawn = false;
+        loadPendingUrl();
       };
       const attachPromise = window.desktopBridge?.previewAttach?.({
-        webContentsId: attachedId,
+        webContentsId: id,
         visible: visibleAtAttach,
         ...(agentControlledAtAttach ? { agentControlled: true } : {}),
       });
       if (attachPromise === undefined) {
-        finishAttach(true);
+        void finishAttach(true);
       } else {
         void attachPromise.then(
           () => finishAttach(true),
           () => finishAttach(false),
         );
+      }
+    };
+
+    // Electron can emit `did-attach` before `getWebContentsId()` is callable
+    // (especially when several tabs mount together), and can also attach before
+    // React's passive effect subscribes. Guard the read, retry on `dom-ready`,
+    // and check once immediately on subscribe so no tab stays on `about:blank`.
+    const attachIfReady = () => {
+      if (disposed) return;
+      const id = callWhenReady(() => webview.getWebContentsId());
+      if (id === null || attachedId === id) return;
+      runAttach(id);
+    };
+
+    const onDomReady = () => {
+      domReadySeen = true;
+      attachIfReady();
+      loadPendingUrl();
+    };
+
+    syncPendingOnModeRef.current = () => {
+      if (disposed) return;
+      if (attachedId === null) {
+        attachIfReady();
+        return;
+      }
+      if (attachInFlight) {
+        if (modeRef.current === "drawn") {
+          retryAttachWhenDrawn = true;
+        }
+        return;
+      }
+      if (attachFinished && !attachSucceeded && pendingUrlRef.current !== null) {
+        if (modeRef.current === "visible") {
+          loadPendingUrl();
+        } else if (modeRef.current === "drawn") {
+          runAttach(attachedId);
+        }
       }
     };
     const publishNav = (loading: boolean) => {
@@ -319,7 +419,13 @@ export function PreviewTabFrame({
       clearPageUserEdit(threadRef, tab.id);
       onNavigated();
     };
-    const onTitle = () => setTabTitle(threadRef, tab.id, webview.getTitle());
+    const onTitle = () => {
+      const title = callWhenReady(() => webview.getTitle());
+      if (title === null) return;
+      const url = callWhenReady(() => webview.getURL());
+      if (url === "about:blank" && (title === "" || title === "about:blank")) return;
+      setTabTitle(threadRef, tab.id, title);
+    };
     const onFavicon = (event: Event) => {
       const favicons = (event as Event & { favicons?: string[] }).favicons;
       setTabFavicon(threadRef, tab.id, favicons?.[0] ?? null);
@@ -334,7 +440,8 @@ export function PreviewTabFrame({
       publishNav(false);
     };
 
-    webview.addEventListener("did-attach", onAttached);
+    webview.addEventListener("did-attach", attachIfReady);
+    webview.addEventListener("dom-ready", onDomReady);
     webview.addEventListener("did-navigate", onFullNavigate);
     webview.addEventListener("did-navigate-in-page", onNavigated);
     webview.addEventListener("page-title-updated", onTitle);
@@ -342,10 +449,13 @@ export function PreviewTabFrame({
     webview.addEventListener("did-start-loading", onStart);
     webview.addEventListener("did-stop-loading", onStop);
     webview.addEventListener("render-process-gone", onCrash);
+    attachIfReady();
     return () => {
       disposed = true;
       attachedRef.current = false;
-      webview.removeEventListener("did-attach", onAttached);
+      syncPendingOnModeRef.current = null;
+      webview.removeEventListener("did-attach", attachIfReady);
+      webview.removeEventListener("dom-ready", onDomReady);
       webview.removeEventListener("did-navigate", onFullNavigate);
       webview.removeEventListener("did-navigate-in-page", onNavigated);
       webview.removeEventListener("page-title-updated", onTitle);
@@ -457,7 +567,38 @@ export function PreviewTabFrame({
                 const webview = elementRef.current;
                 setCrashed(false);
                 if (webview !== null) {
-                  callWhenReady(() => webview.reload());
+                  const currentUrl = callWhenReady(() => webview.getURL());
+                  if (
+                    tab.url !== null &&
+                    tab.url !== "" &&
+                    tab.url !== "about:blank" &&
+                    (currentUrl === "" || currentUrl === "about:blank")
+                  ) {
+                    const targetUrl = tab.url;
+                    const id = callWhenReady(() => webview.getWebContentsId());
+                    const projectId =
+                      useBrowserLiveStore.getState().liveByThreadKey[scopedThreadKey(threadRef)]
+                        ?.projectId ?? null;
+                    const loadTarget = () => {
+                      if (elementRef.current !== webview) return;
+                      const latestUrl = callWhenReady(() => webview.getURL());
+                      if (latestUrl !== "" && latestUrl !== "about:blank") return;
+                      callWhenReady(() => void webview.loadURL(targetUrl).catch(() => {}));
+                    };
+                    if (
+                      id !== null &&
+                      projectId !== null &&
+                      window.desktopBridge?.previewSetNavigationPolicy !== undefined
+                    ) {
+                      void pushNavigationPolicy(id, readBrowserSiteAccess(projectId)).then(
+                        loadTarget,
+                      );
+                    } else {
+                      loadTarget();
+                    }
+                  } else {
+                    callWhenReady(() => webview.reload());
+                  }
                 }
               }}
             >

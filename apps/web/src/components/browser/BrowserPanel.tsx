@@ -985,6 +985,48 @@ function DesktopBrowserPanel({
   // desktop: the mouse's back/forward buttons (window-level app commands on
   // Windows), and browser shortcuts pressed inside the guest page, which
   // keeps its own keystrokes.
+  const reloadActiveTab = useCallback(
+    (ignoreCache = false) => {
+      const webview = webviewFor(activeTabId);
+      if (webview === null) {
+        return;
+      }
+      const targetUrl = activeTab?.url ?? null;
+      const currentUrl = callWhenReady(() => webview.getURL());
+      if (
+        targetUrl !== null &&
+        targetUrl !== "" &&
+        targetUrl !== "about:blank" &&
+        (currentUrl === "" || currentUrl === "about:blank")
+      ) {
+        const webContentsId = callWhenReady(() => webview.getWebContentsId());
+        const loadTarget = () => {
+          if (webviewFor(activeTabId) !== webview) return;
+          const latestUrl = callWhenReady(() => webview.getURL());
+          if (latestUrl !== "" && latestUrl !== "about:blank") return;
+          callWhenReady(() => void webview.loadURL(targetUrl).catch(() => {}));
+        };
+        if (
+          webContentsId !== null &&
+          window.desktopBridge?.previewSetNavigationPolicy !== undefined
+        ) {
+          void pushNavigationPolicy(webContentsId, access).then(loadTarget);
+        } else {
+          loadTarget();
+        }
+        return;
+      }
+      callWhenReady(() => {
+        if (ignoreCache) {
+          webview.reloadIgnoringCache();
+        } else {
+          webview.reload();
+        }
+      });
+    },
+    [access, activeTab?.url, activeTabId, webviewFor],
+  );
+
   useEffect(() => {
     const subscribe = window.desktopBridge?.onPreviewBrowserCommand;
     if (subscribe === undefined) {
@@ -1018,23 +1060,36 @@ function DesktopBrowserPanel({
         }
         return;
       }
+      if (command === "reload") {
+        reloadActiveTab(false);
+        return;
+      }
+      if (command === "hard-reload") {
+        reloadActiveTab(true);
+        return;
+      }
       const webview = webviewFor(activeTabId);
       if (webview === null) {
         return;
       }
       callWhenReady(() => {
-        if (command === "reload") {
-          webview.reload();
-        } else if (command === "hard-reload") {
-          webview.reloadIgnoringCache();
-        } else if (command === "back" && webview.canGoBack()) {
+        if (command === "back" && webview.canGoBack()) {
           webview.goBack();
         } else if (command === "forward" && webview.canGoForward()) {
           webview.goForward();
         }
       });
     });
-  }, [activeTab, activeTabId, closeBrowserTab, openFindBar, setTabZoom, threadRef, webviewFor]);
+  }, [
+    activeTab,
+    activeTabId,
+    closeBrowserTab,
+    openFindBar,
+    reloadActiveTab,
+    setTabZoom,
+    threadRef,
+    webviewFor,
+  ]);
 
   // Errors the page has reported since it last navigated, polled while the
   // panel is up. The collection lives in the desktop process alongside the
@@ -1643,7 +1698,7 @@ function DesktopBrowserPanel({
         >
           <ArrowRightIcon className="size-3.5" />
         </NavButton>
-        <NavButton label="Reload" onClick={() => callWhenReady(() => activeWebview()?.reload())}>
+        <NavButton label="Reload" onClick={() => reloadActiveTab(false)}>
           <RotateCwIcon className={cn("size-3.5", navState.loading && "animate-spin")} />
         </NavButton>
 
@@ -1774,14 +1829,7 @@ function DesktopBrowserPanel({
             <MenuItem data-testid="browser-find-in-page" onClick={openFindBar}>
               Find in page
             </MenuItem>
-            <MenuItem
-              onClick={() => {
-                const webview = webviewFor(activeTabId);
-                callWhenReady(() => webview?.reloadIgnoringCache());
-              }}
-            >
-              Hard reload
-            </MenuItem>
+            <MenuItem onClick={() => reloadActiveTab(true)}>Hard reload</MenuItem>
             <MenuItem data-testid="browser-toggle-device-bar" onClick={toggleDeviceToolbar}>
               {deviceToolbarOpen ? "Hide device toolbar" : "Show device toolbar"}
             </MenuItem>

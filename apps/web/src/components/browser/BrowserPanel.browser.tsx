@@ -702,4 +702,79 @@ describe("BrowserPanel desktop controls and annotation teardown", () => {
       screen.unmount();
     }
   });
+
+  it("waits for navigation policy and loads the stored tab URL when Reload or Hard reload runs on about:blank", async () => {
+    const tab = { ...makeBrowserTab(), url: "https://supabase.com/dashboard/project/demo" };
+    const loadURL = vi.fn(async () => {});
+    const reload = vi.fn();
+    const reloadIgnoringCache = vi.fn();
+    let currentUrl = "about:blank";
+    const firstPolicyGate = deferred<void>();
+    const previewSetNavigationPolicy = vi
+      .fn<() => Promise<void>>()
+      .mockReturnValueOnce(firstPolicyGate.promise)
+      .mockResolvedValue(undefined);
+    window.desktopBridge = {
+      setTheme: () => Promise.resolve(),
+      previewProfilePartition: () =>
+        Promise.resolve({
+          partition: `persist:threadlines-preview-${"a".repeat(32)}`,
+          scope: `persist:threadlines-preview-${"a".repeat(32)}`,
+        }),
+      previewSetNavigationPolicy,
+    } as unknown as NonNullable<typeof window.desktopBridge>;
+
+    useBrowserPanelStore.setState({
+      browserStateByThreadKey: {
+        [scopedThreadKey(THREAD)]: { open: true, tabs: [tab], activeTabId: tab.id },
+      },
+    });
+    registerPreviewWebview(
+      THREAD,
+      tab.id,
+      Object.assign(fakeWebviewHandle(401, { loadURL }), {
+        getURL: () => currentUrl,
+        reload,
+        reloadIgnoringCache,
+      }),
+    );
+
+    const screen = await render(
+      <BrowserPanel threadRef={THREAD} projectId={PROJECT} flexGrow={1} onClose={() => {}} />,
+    );
+    try {
+      const reloadButton = document.querySelector<HTMLButtonElement>(
+        'button[aria-label="Reload"]',
+      )!;
+      reloadButton.click();
+      await vi.waitFor(() => expect(previewSetNavigationPolicy).toHaveBeenCalledTimes(1));
+      expect(loadURL).not.toHaveBeenCalled();
+
+      firstPolicyGate.resolve();
+      await vi.waitFor(() =>
+        expect(loadURL).toHaveBeenCalledWith("https://supabase.com/dashboard/project/demo"),
+      );
+      expect(reload).not.toHaveBeenCalled();
+
+      // Overflow menu "Hard reload" also recovers a tab still at about:blank.
+      document.querySelector<HTMLButtonElement>('[data-testid="browser-overflow"]')!.click();
+      const hardReloadItem = await vi.waitFor(() => {
+        const item = Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]')).find(
+          (el) => el.textContent?.trim() === "Hard reload",
+        );
+        expect(item).toBeDefined();
+        return item!;
+      });
+      hardReloadItem.click();
+      await vi.waitFor(() => expect(loadURL).toHaveBeenCalledTimes(2));
+      expect(reloadIgnoringCache).not.toHaveBeenCalled();
+
+      currentUrl = "https://supabase.com/dashboard/project/demo";
+      reloadButton.click();
+      expect(reload).toHaveBeenCalledTimes(1);
+    } finally {
+      registerPreviewWebview(THREAD, tab.id, null);
+      screen.unmount();
+    }
+  });
 });

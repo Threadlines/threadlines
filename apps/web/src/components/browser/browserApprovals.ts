@@ -63,15 +63,20 @@ export interface BrowserApprovals {
  * Safe to call redundantly, and safe outside Electron: without a bridge there
  * is no guest to arm.
  */
-export function pushNavigationPolicy(webContentsId: number, access: BrowserSiteAccess): void {
-  void window.desktopBridge
-    ?.previewSetNavigationPolicy?.({
-      webContentsId,
-      approvedDomains: [...access.approvedHosts],
-      allowAll: access.allowAll,
-      trustedCertificates: [...(access.trustedCertificates ?? [])],
-    })
-    .catch(() => {});
+export function pushNavigationPolicy(
+  webContentsId: number,
+  access: BrowserSiteAccess,
+): Promise<void> {
+  const send = window.desktopBridge?.previewSetNavigationPolicy;
+  if (send === undefined) {
+    return Promise.resolve();
+  }
+  return send({
+    webContentsId,
+    approvedDomains: [...access.approvedHosts],
+    allowAll: access.allowAll,
+    trustedCertificates: [...(access.trustedCertificates ?? [])],
+  }).catch(() => {});
 }
 
 /** The access a project has right now, read outside React. */
