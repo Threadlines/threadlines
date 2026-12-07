@@ -13,8 +13,9 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { useRef } from "react";
 import { render } from "vitest-browser-react";
 
+import { LegendList } from "@legendapp/list/react";
 import { AgentPageFrame } from "./AgentPageFrame";
-import { AgentPageRow } from "./AgentPageRow";
+import { AgentPageRow, computeBorderlessControlsPlacement } from "./AgentPageRow";
 import { ExpandedImageViewerHost } from "./ExpandedImageViewerHost";
 import { TranscriptSelectionLayer } from "./TranscriptSelectionPopover";
 import { publishMainAreaEndInset, publishMainAreaStart } from "../../mainAreaLayout";
@@ -410,6 +411,7 @@ describe("AgentPageRow", () => {
         onAddHighlight={onAddHighlight}
       />,
     );
+    await userEvent.hover(page.getByTitle("Products"));
     await page.getByRole("button", { name: "Open Products full size" }).click();
     const dialog = page.getByRole("dialog");
     const addNote = dialog.getByRole("button", { name: "Add note" });
@@ -524,6 +526,7 @@ describe("AgentPageRow", () => {
     await expect.element(page.getByText("Design Notes")).toBeVisible();
 
     // Minimizing a borderless HTML page folds it into a quiet titled row.
+    await userEvent.hover(page.getByTitle("Hover pills"));
     await page.getByRole("button", { name: "Minimize Hover pills" }).click();
     expect(htmlRow.getAttribute("data-agent-page-surface")).toBe("panel");
     await expect.element(page.getByText("Hover pills")).toBeVisible();
@@ -646,5 +649,186 @@ describe("AgentPageRow", () => {
       publishMainAreaStart(0);
       publishMainAreaEndInset(0);
     }
+  });
+
+  it("floats controls above top-right outside LegendList rows, hides on leave, and falls back to bottom-right when scrolled", async () => {
+    const version = versionOf(
+      "floating-fallback",
+      `<div style="height: 440px; padding: 8px; box-sizing: border-box;">` +
+        `<div style="display:flex;justify-content:space-between"><span>Header</span><span>Badge</span></div>` +
+        `<div style="margin-top: 380px">Bottom row</div>` +
+        `</div>`,
+    );
+    await page.viewport(800, 500);
+
+    const rows = [
+      { id: "intro", kind: "intro" as const },
+      { id: "page", kind: "page" as const },
+      { id: "outro", kind: "outro" as const },
+    ];
+
+    await render(
+      <div data-testid="timeline-shell" className="relative h-[300px] w-[720px]">
+        <LegendList
+          data={rows}
+          keyExtractor={(item) => item.id}
+          estimatedItemSize={200}
+          recycleItems={false}
+          data-chat-messages-list="true"
+          className="h-full overflow-x-hidden px-4"
+          ListHeaderComponent={<div className="h-4" />}
+          ListFooterComponent={<div className="h-4" />}
+          renderItem={({ item }) => (
+            <div className="mx-auto w-full max-w-4xl overflow-x-clip px-2">
+              {item.kind === "intro" ? (
+                <div data-testid="intro-row" className="pb-3 pt-2">
+                  Preceding message line
+                </div>
+              ) : item.kind === "page" ? (
+                <div className="pb-2">
+                  <AgentPageRow
+                    environmentId={version.environmentId}
+                    threadId={version.threadId}
+                    page={{
+                      pageId: version.pageId,
+                      versionId: version.versionId,
+                      version: 1,
+                      turnId: TurnId.make("turn-1"),
+                      participantId: null,
+                      title: "Tall report",
+                      kind: "html",
+                      height: 460,
+                      createdAt: "2026-12-07T01:00:00.000Z",
+                      updatedAt: "2026-12-07T01:00:00.000Z",
+                    }}
+                    updated={false}
+                  />
+                </div>
+              ) : (
+                <div className="pb-4 pt-2">Follow-up reply</div>
+              )}
+            </div>
+          )}
+        />
+      </div>,
+    );
+
+    const frame = page.getByTitle("Tall report");
+    const expandButton = page.getByRole("button", { name: "Open Tall report full size" });
+    const pill = expandButton.element().parentElement!;
+    const wrapper = pill.parentElement!;
+
+    // At rest: hidden and does not intercept pointer events over preceding text.
+    expect(window.getComputedStyle(pill).opacity).toBe("0");
+    expect(window.getComputedStyle(wrapper).pointerEvents).toBe("none");
+
+    // Hovering near the top reveals the pill strictly above the HTML frame.
+    await userEvent.hover(frame, { position: { x: 120, y: 40 } });
+    await expect
+      .poll(() => Number.parseFloat(window.getComputedStyle(pill).opacity))
+      .toBeGreaterThan(0.95);
+    expect(wrapper.getAttribute("data-agent-page-controls")).toBe("top");
+    const frameTopRect = frame.element().getBoundingClientRect();
+    const topPillRect = pill.getBoundingClientRect();
+    expect(topPillRect.bottom).toBeLessThanOrEqual(frameTopRect.top);
+
+    // Moving onto the pill keeps it open; moving away to the preceding message hides it again.
+    await userEvent.hover(expandButton);
+    expect(Number.parseFloat(window.getComputedStyle(pill).opacity)).toBeGreaterThan(0.95);
+    await userEvent.hover(page.getByTestId("intro-row"), { position: { x: 16, y: 12 } });
+    await expect
+      .poll(() => Number.parseFloat(window.getComputedStyle(pill).opacity))
+      .toBeLessThan(0.05);
+    expect(window.getComputedStyle(wrapper).pointerEvents).toBe("none");
+
+    // Scroll so the top edge leaves the viewport while the bottom edge is visible.
+    const scroller = document.querySelector<HTMLElement>("[data-chat-messages-list]")!;
+    scroller.scrollTop = scroller.scrollHeight - scroller.clientHeight;
+    await settled();
+
+    await userEvent.hover(frame, { position: { x: 120, y: 380 } });
+    await expect.poll(() => wrapper.getAttribute("data-agent-page-controls")).toBe("bottom");
+    await expect
+      .poll(() => Number.parseFloat(window.getComputedStyle(pill).opacity))
+      .toBeGreaterThan(0.95);
+    const frameBottomRect = frame.element().getBoundingClientRect();
+    const scrollerRect = scroller.getBoundingClientRect();
+    const bottomPillRect = pill.getBoundingClientRect();
+    expect(bottomPillRect.top).toBeGreaterThanOrEqual(frameBottomRect.bottom - 8);
+    expect(bottomPillRect.bottom).toBeLessThanOrEqual(scrollerRect.bottom);
+
+    // Wheel scrolling while hovered over the portaled pill scrolls the transcript.
+    const beforeWheelScroll = scroller.scrollTop;
+    wrapper.dispatchEvent(new WheelEvent("wheel", { deltaY: -80, bubbles: true }));
+    expect(scroller.scrollTop).toBeLessThan(beforeWheelScroll);
+  });
+
+  it("computes top, bottom fallback, clamped last-row, and hidden placements accurately", () => {
+    const clipRect = { top: 0, bottom: 400, left: 0, right: 800 };
+    const pillSize = { width: 54, height: 28 };
+
+    // Fits cleanly above top-right.
+    expect(
+      computeBorderlessControlsPlacement({
+        pageRect: { top: 60, bottom: 260, left: 20, right: 760 },
+        clipRect,
+        pillSize,
+      }),
+    ).toEqual({ side: "top", top: 30, left: 706, bridgePx: 4 });
+
+    // Top clipped at top of viewport -> falls back to bottom-right.
+    expect(
+      computeBorderlessControlsPlacement({
+        pageRect: { top: 12, bottom: 212, left: 20, right: 760 },
+        clipRect,
+        pillSize,
+      }),
+    ).toEqual({ side: "bottom", top: 214, left: 706, bridgePx: 4 });
+
+    // Only the last 20px of a tall page remain at the top of the viewport -> bottom fallback still fits.
+    expect(
+      computeBorderlessControlsPlacement({
+        pageRect: { top: -380, bottom: 20, left: 20, right: 760 },
+        clipRect,
+        pillSize,
+      }),
+    ).toEqual({ side: "bottom", top: 22, left: 706, bridgePx: 4 });
+
+    // Tall page scrolled past top, bottom is near viewport bottom -> clamps within 8px bottom gutter with zero inward bridge.
+    expect(
+      computeBorderlessControlsPlacement({
+        pageRect: { top: -200, bottom: 376, left: 20, right: 760 },
+        clipRect,
+        pillSize,
+      }),
+    ).toEqual({ side: "bottom", top: 370, left: 706, bridgePx: 0 });
+
+    // Extra-tall page scrolled to the middle -> neither edge in view, hidden to avoid overlap.
+    expect(
+      computeBorderlessControlsPlacement({
+        pageRect: { top: -300, bottom: 700, left: 20, right: 760 },
+        clipRect,
+        pillSize,
+      }),
+    ).toEqual({ side: "hidden" });
+
+    // Completely scrolled off screen -> hidden.
+    expect(
+      computeBorderlessControlsPlacement({
+        pageRect: { top: -400, bottom: -10, left: 20, right: 760 },
+        clipRect,
+        pillSize,
+      }),
+    ).toEqual({ side: "hidden" });
+
+    // RTL aligns to the page's left edge.
+    expect(
+      computeBorderlessControlsPlacement({
+        pageRect: { top: 60, bottom: 260, left: 40, right: 760 },
+        clipRect,
+        pillSize,
+        dir: "rtl",
+      }),
+    ).toEqual({ side: "top", top: 30, left: 40, bridgePx: 4 });
   });
 });
