@@ -33,7 +33,7 @@
     "dompurify": "^3.5.0",
     "effect": "catalog:",
     "katex": "^0.19.1",
-    "lexical": "^0.53.0",
+    "lexical": "^0.54.0",
     "lucide-react": "^1.82.0",
     "pdfjs-dist": "^6.5.438",
     "pele": "1.13.0",
