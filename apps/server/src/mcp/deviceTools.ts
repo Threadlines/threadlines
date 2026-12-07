@@ -57,7 +57,7 @@ export const DeviceListTool = Tool.make(DEVICE_LIST_TOOL_NAME, {
 
 export const DeviceOpenTool = Tool.make(DEVICE_OPEN_TOOL_NAME, {
   description:
-    "Open a simulator or emulator for this thread. Pass `deviceId` from `device_list`. Boots it headless if needed (prefer this over running `emulator` or Simulator.app directly) and shows it in the user's Device tab. Returns the `agent-device` command bound to that device. Drive the device with that command.",
+    "Open a simulator or emulator for this thread. Pass `deviceId` from `device_list`. Boots it headless if needed (prefer this over running `emulator` or Simulator.app) and shows it in the user's Device tab. Returns the `agent-device` command bound to that device. Drive the device with that command.",
   parameters: DeviceToolOpenInput,
   success: DeviceToolOpenResult,
 })
