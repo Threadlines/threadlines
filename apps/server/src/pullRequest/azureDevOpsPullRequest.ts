@@ -56,6 +56,13 @@ const AzurePullRequestSchema = Schema.Struct({
   // skipped rather than breaking the response it travels in.
   sourceRefName: TrimmedNonEmptyString,
   targetRefName: TrimmedNonEmptyString,
+  lastMergeSourceCommit: Schema.optional(
+    Schema.NullOr(
+      Schema.Struct({
+        commitId: Schema.optional(Schema.NullOr(Schema.String)),
+      }),
+    ),
+  ),
   creationDate: TrimmedNonEmptyString,
   closedDate: Schema.optional(Schema.NullOr(Schema.String)),
   url: Schema.optional(Schema.NullOr(Schema.String)),
@@ -97,8 +104,8 @@ const AzureThreadSchema = Schema.Struct({
           author: Schema.optional(Schema.NullOr(AzureIdentitySchema)),
           publishedDate: Schema.optional(Schema.NullOr(Schema.String)),
           isDeleted: Schema.optional(Schema.NullOr(Schema.Boolean)),
-          /** `system` marks the notes Azure writes itself, which are events. */
-          commentType: Schema.optional(Schema.NullOr(Schema.String)),
+          /** `system` (or integer `3`) marks the notes Azure writes itself, which are events. */
+          commentType: Schema.optional(Schema.NullOr(Schema.Union([Schema.String, Schema.Int]))),
         }),
       ),
     ),
@@ -125,6 +132,8 @@ export interface AzureDevOpsPullRequestRow {
   readonly author: PullRequestActor | null;
   readonly headBranch: string;
   readonly baseBranch: string;
+  /** The source commit SHA reported by Azure DevOps, when present. */
+  readonly headSha?: string;
   readonly state: PullRequestState;
   readonly isDraft: boolean;
   readonly mergeability: PullRequestMergeability;
@@ -140,6 +149,12 @@ export interface AzureDevOpsPullRequestRow {
   readonly reviewers: ReadonlyArray<PullRequestReviewer>;
   /** Where this pull request's threads live, when Azure said enough to say. */
   readonly threadsUrl: string | null;
+  /** Parsed coordinates from Azure's response, used to verify the target repository before reads/writes. */
+  readonly repositoryCoords: {
+    readonly organization: string | null;
+    readonly project: string | null;
+    readonly repository: string | null;
+  };
   /** Whether Azure is set to complete this on its own once its policies pass. */
   readonly autoMergeEnabled: boolean;
 }
@@ -219,6 +234,146 @@ function toReviewerState(vote: number | null | undefined): PullRequestReviewer["
   return vote <= -10 ? "changes-requested" : "commented";
 }
 
+function safeDecodeSegment(segment: string): string {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return segment;
+  }
+}
+
+function organizationFromUrl(value: string | null | undefined): string | null {
+  const raw = trimmed(value);
+  if (raw === null) {
+    return null;
+  }
+  try {
+    const parsed = new URL(raw);
+    const hostname = parsed.hostname.toLowerCase();
+    if (hostname === "dev.azure.com") {
+      const firstSegment = parsed.pathname.split("/").filter((segment) => segment.length > 0)[0];
+      return firstSegment ? trimmed(safeDecodeSegment(firstSegment)) : null;
+    }
+    if (hostname.endsWith(".visualstudio.com") && hostname !== "vs-ssh.visualstudio.com") {
+      return trimmed(hostname.slice(0, -".visualstudio.com".length));
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function parseExpectedAzureRepositoryTarget(input: {
+  readonly repository: string;
+  readonly host?: string;
+}): {
+  readonly organization: string | null;
+  readonly project: string | null;
+  readonly repository: string | null;
+} {
+  const rawSegments = input.repository
+    .split("/")
+    .map((segment) => safeDecodeSegment(segment).trim())
+    .filter((segment) => segment.length > 0);
+  const gitIndex = rawSegments.findIndex((segment) => segment.toLowerCase() === "_git");
+  const segments = rawSegments.filter((segment) => segment.toLowerCase() !== "_git");
+  const host = input.host?.trim().toLowerCase() ?? "";
+
+  if (host.endsWith(".visualstudio.com") && host !== "vs-ssh.visualstudio.com") {
+    const hostOrg = trimmed(host.slice(0, -".visualstudio.com".length));
+    if (segments.length >= 3) {
+      return {
+        organization: segments[0] ?? hostOrg,
+        project: segments[1] ?? null,
+        repository: segments.at(-1) ?? null,
+      };
+    }
+    if (segments.length === 2) {
+      return {
+        organization: hostOrg,
+        project: segments[0] ?? null,
+        repository: segments[1] ?? null,
+      };
+    }
+    if (segments.length === 1) {
+      return {
+        organization: hostOrg,
+        project: gitIndex >= 0 ? (segments[0] ?? null) : null,
+        repository: segments[0] ?? null,
+      };
+    }
+    return { organization: hostOrg, project: null, repository: null };
+  }
+
+  if (gitIndex >= 0) {
+    if (rawSegments.length === 4 && gitIndex === 2) {
+      return {
+        organization: rawSegments[0] ?? null,
+        project: rawSegments[1] ?? null,
+        repository: rawSegments[3] ?? null,
+      };
+    }
+    if (rawSegments.length === 3 && gitIndex === 1) {
+      return {
+        organization: rawSegments[0] ?? null,
+        project: rawSegments[2] ?? null,
+        repository: rawSegments[2] ?? null,
+      };
+    }
+  }
+
+  if (segments.length >= 3) {
+    return {
+      organization: segments[0] ?? null,
+      project: segments[1] ?? null,
+      repository: segments.at(-1) ?? null,
+    };
+  }
+  if (segments.length === 2) {
+    return {
+      organization: null,
+      project: segments[0] ?? null,
+      repository: segments[1] ?? null,
+    };
+  }
+  return {
+    organization: null,
+    project: null,
+    repository: segments[0] ?? null,
+  };
+}
+
+/**
+ * Verifies that a pull request returned by `az repos pr show --id <n>` belongs
+ * to the requested Azure DevOps repository before exposing or writing comments.
+ */
+export function azureDevOpsPullRequestMatchesRepository(
+  row: Pick<AzureDevOpsPullRequestRow, "repositoryCoords">,
+  target: { readonly repository: string; readonly host?: string },
+): boolean {
+  const expected = parseExpectedAzureRepositoryTarget(target);
+  if (expected.repository === null) {
+    return false;
+  }
+  const actualRepo = row.repositoryCoords.repository;
+  if (actualRepo === null || actualRepo.toLowerCase() !== expected.repository.toLowerCase()) {
+    return false;
+  }
+  if (expected.project !== null) {
+    const actualProject = row.repositoryCoords.project;
+    if (actualProject === null || actualProject.toLowerCase() !== expected.project.toLowerCase()) {
+      return false;
+    }
+  }
+  if (expected.organization !== null) {
+    const actualOrg = row.repositoryCoords.organization;
+    if (actualOrg === null || actualOrg.toLowerCase() !== expected.organization.toLowerCase()) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
  * The REST collection a pull request's threads hang from. Built from what Azure
  * returned rather than from the local remote, whose shape differs between the
@@ -278,6 +433,8 @@ function toRow(
     },
   );
   const closedAt = trimmed(raw.closedDate);
+  const headSha = trimmed(raw.lastMergeSourceCommit?.commitId);
+  const organizationBase = azureDevOpsOrganizationBaseFromRestApiUrl(raw.url);
 
   return {
     number: raw.pullRequestId,
@@ -286,6 +443,7 @@ function toRow(
     author: toActor(raw.createdBy),
     headBranch,
     baseBranch,
+    ...(headSha === null ? {} : { headSha }),
     state: toState(raw),
     isDraft: raw.isDraft === true,
     mergeability: toMergeability(raw.mergeStatus),
@@ -298,6 +456,14 @@ function toRow(
       .map((reviewer) => reviewer.login),
     reviewers,
     threadsUrl: toThreadsUrl(raw),
+    repositoryCoords: {
+      organization:
+        organizationFromUrl(organizationBase) ??
+        organizationFromUrl(raw.repository?.webUrl) ??
+        organizationFromUrl(raw._links?.web?.href),
+      project: trimmed(raw.repository?.project?.name),
+      repository: trimmed(raw.repository?.name),
+    },
     autoMergeEnabled: (raw.autoCompleteSetBy ?? null) !== null,
   };
 }
@@ -391,9 +557,13 @@ export function decodeAzureDevOpsThreadsJson(
     }
     for (const comment of thread.comments ?? []) {
       const publishedDate = trimmed(comment.publishedDate);
+      const isSystemComment =
+        typeof comment.commentType === "number"
+          ? comment.commentType === 3
+          : comment.commentType?.trim().toLowerCase() === "system";
       if (
         comment.isDeleted === true ||
-        comment.commentType?.trim().toLowerCase() === "system" ||
+        isSystemComment ||
         (comment.content ?? "").trim().length === 0 ||
         publishedDate === null
       ) {

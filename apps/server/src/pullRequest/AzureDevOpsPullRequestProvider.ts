@@ -15,6 +15,7 @@ import { formatSchemaError } from "@threadlines/shared/schemaJson";
 import type * as AzureDevOpsCliModule from "../sourceControl/AzureDevOpsCli.ts";
 import { AzureDevOpsCli } from "../sourceControl/AzureDevOpsCli.ts";
 import {
+  azureDevOpsPullRequestMatchesRepository,
   decodeAzureDevOpsPullRequestJson,
   decodeAzureDevOpsPullRequestListJson,
   decodeAzureDevOpsRepositoryJson,
@@ -38,12 +39,12 @@ const MERGE_TIMEOUT_MS = 60_000;
  * Everything Azure DevOps lets a reader do here. `az repos pr` has no diff
  * command and the REST route reports changed files without their contents, so
  * there is no patch to show and the Code tab is hidden rather than empty.
- * Reading a conversation is a plain REST read, but nothing in `az repos pr`
- * posts one, so the composer stays hidden too.
+ * Conversation comments are read, posted, and edited through the Azure DevOps
+ * REST threads API via `az rest`.
  */
 export const AZURE_DEVOPS_PULL_REQUEST_CAPABILITIES: PullRequestCapabilities = {
   diff: false,
-  comment: false,
+  comment: true,
   actions: [
     "merge",
     "close",
@@ -65,10 +66,9 @@ export const AZURE_DEVOPS_PULL_REQUEST_CAPABILITIES: PullRequestCapabilities = {
   // identity and graph APIs, a different service with its own permissions. So
   // the page takes a name here rather than a menu built out of a guess.
   reviewers: { request: true, listCandidates: false },
-  // A new title and description travel on the same `az repos pr update` that
-  // moves a pull request. Rewriting a remark is false for the reason posting one
-  // is: nothing here can put a remark on Azure DevOps to rewrite.
-  edit: { pullRequest: true, comment: false },
+  // A new title and description travel on `az repos pr update`, and
+  // conversation comments update via the Azure DevOps REST threads endpoint.
+  edit: { pullRequest: true, comment: true },
 };
 
 /** Turns an `az` failure into the reason the page renders an action for. */
@@ -193,6 +193,18 @@ function isReviewerName(value: string): boolean {
   return trimmed.length > 0 && !trimmed.startsWith("-");
 }
 
+const AZURE_COMMENT_ID_PATTERN = /^([1-9]\d*):([1-9]\d*)$/;
+
+function parseAzureCommentId(
+  value: string,
+): { readonly threadId: string; readonly commentId: string } | null {
+  const match = AZURE_COMMENT_ID_PATTERN.exec(value.trim());
+  if (!match || !match[1] || !match[2]) {
+    return null;
+  }
+  return { threadId: match[1], commentId: match[2] };
+}
+
 /**
  * `az repos pr list` names a repository by its own name and takes the
  * organization and project from the checkout it detects, so the recorded path's
@@ -257,7 +269,12 @@ export const make = Effect.fn("makeAzureDevOpsPullRequestProvider")(function* ()
 
   const readPullRequest = (
     operation: string,
-    input: { readonly cwd: string; readonly number: number },
+    input: {
+      readonly cwd: string;
+      readonly repository: string;
+      readonly host?: string;
+      readonly number: number;
+    },
   ) =>
     read({
       operation,
@@ -266,19 +283,42 @@ export const make = Effect.fn("makeAzureDevOpsPullRequestProvider")(function* ()
       args: ["repos", "pr", "show", ...detectArgs, "--id", String(input.number)],
       decode: decodeAzureDevOpsPullRequestJson,
     }).pipe(
-      Effect.flatMap((row) =>
-        row === null
-          ? Effect.fail(
-              new PullRequestProviderError({
-                provider: PROVIDER_KIND,
-                operation,
-                reason: "failed",
-                detail: "Azure DevOps said too little about this pull request to show it.",
-              }),
-            )
-          : Effect.succeed(row),
-      ),
+      Effect.flatMap((row) => {
+        if (row === null) {
+          return Effect.fail(
+            new PullRequestProviderError({
+              provider: PROVIDER_KIND,
+              operation,
+              reason: "failed",
+              detail: "Azure DevOps said too little about this pull request to show it.",
+            }),
+          );
+        }
+        if (!azureDevOpsPullRequestMatchesRepository(row, input)) {
+          return Effect.fail(
+            new PullRequestProviderError({
+              provider: PROVIDER_KIND,
+              operation,
+              reason: "failed",
+              detail: `Pull request #${input.number} does not belong to ${input.repository}.`,
+            }),
+          );
+        }
+        return Effect.succeed(row);
+      }),
     );
+
+  const requireThreadsUrl = (operation: string, row: AzureDevOpsPullRequestRow) =>
+    row.threadsUrl === null
+      ? Effect.fail(
+          new PullRequestProviderError({
+            provider: PROVIDER_KIND,
+            operation,
+            reason: "failed",
+            detail: "Azure DevOps did not report a thread collection for this pull request.",
+          }),
+        )
+      : Effect.succeed(row.threadsUrl);
 
   const toChangeRequest = (row: AzureDevOpsPullRequestRow): ProviderChangeRequest => ({
     number: row.number,
@@ -332,6 +372,7 @@ export const make = Effect.fn("makeAzureDevOpsPullRequestProvider")(function* ()
       readPullRequest("detail", input).pipe(
         Effect.map((row) => ({
           ...toChangeRequest(row),
+          ...(row.headSha === undefined ? {} : { headSha: row.headSha }),
           body: row.body,
           // Azure reports the files a pull request touches only through a
           // separate iteration read, which is not worth a request for a count.
@@ -365,19 +406,23 @@ export const make = Effect.fn("makeAzureDevOpsPullRequestProvider")(function* ()
         const comments =
           row.threadsUrl === null
             ? []
-            : yield* read({
-                operation: "activity",
-                subject: "threads",
-                cwd: input.cwd,
-                args: [
-                  "rest",
-                  "--method",
-                  "get",
-                  "--url",
-                  `${row.threadsUrl}?api-version=${REST_API_VERSION}`,
-                ],
-                decode: (raw) => decodeAzureDevOpsThreadsJson(raw, viewer),
-              }).pipe(Effect.catch(() => Effect.succeed([])));
+            : yield* azure
+                .rest({
+                  operation: "activity",
+                  cwd: input.cwd,
+                  method: "get",
+                  url: `${row.threadsUrl}?api-version=${REST_API_VERSION}`,
+                })
+                .pipe(
+                  Effect.mapError((error) => toProviderError("activity", error)),
+                  Effect.flatMap((output) => {
+                    const decoded = decodeAzureDevOpsThreadsJson(output.stdout.trim(), viewer);
+                    return Result.isSuccess(decoded)
+                      ? Effect.succeed(decoded.success)
+                      : Effect.fail(decodeError("activity", "threads", decoded.failure));
+                  }),
+                  Effect.catch(() => Effect.succeed([])),
+                );
 
         return {
           comments,
@@ -410,7 +455,30 @@ export const make = Effect.fn("makeAzureDevOpsPullRequestProvider")(function* ()
         ...(input.action === "merge" ? { timeoutMs: MERGE_TIMEOUT_MS } : {}),
       }).pipe(Effect.asVoid),
 
-    comment: () => unsupported("comment", "Azure DevOps comments cannot be written from here yet."),
+    comment: (input) =>
+      Effect.gen(function* () {
+        const row = yield* readPullRequest("comment", input);
+        const threadsUrl = yield* requireThreadsUrl("comment", row);
+        yield* azure
+          .rest({
+            operation: "comment",
+            cwd: input.cwd,
+            method: "post",
+            url: `${threadsUrl}?api-version=${REST_API_VERSION}`,
+            body: {
+              comments: [
+                {
+                  parentCommentId: 0,
+                  content: input.body,
+                  commentType: 1,
+                },
+              ],
+              status: 1,
+            },
+          })
+          .pipe(Effect.mapError((error) => toProviderError("comment", error)));
+        return { url: null };
+      }),
 
     submitReview: () =>
       unsupported("submitReview", "Azure DevOps reviews cannot be written from here yet."),
@@ -442,8 +510,34 @@ export const make = Effect.fn("makeAzureDevOpsPullRequestProvider")(function* ()
         ],
       }).pipe(Effect.asVoid),
 
-    updateComment: () =>
-      unsupported("updateComment", "Azure DevOps comments cannot be written from here yet."),
+    updateComment: (input) => {
+      if (input.kind !== "issue-comment") {
+        return unsupported(
+          "updateComment",
+          "Azure DevOps only supports editing conversation comments.",
+        );
+      }
+      const parsedId = parseAzureCommentId(input.commentId);
+      if (parsedId === null) {
+        return unsupported(
+          "updateComment",
+          "Azure DevOps comment id must be a positive threadId:commentId pair.",
+        );
+      }
+      return Effect.gen(function* () {
+        const row = yield* readPullRequest("updateComment", input);
+        const threadsUrl = yield* requireThreadsUrl("updateComment", row);
+        yield* azure
+          .rest({
+            operation: "updateComment",
+            cwd: input.cwd,
+            method: "patch",
+            url: `${threadsUrl}/${parsedId.threadId}/comments/${parsedId.commentId}?api-version=${REST_API_VERSION}`,
+            body: { content: input.body },
+          })
+          .pipe(Effect.mapError((error) => toProviderError("updateComment", error)));
+      });
+    },
 
     listReviewerCandidates: () =>
       unsupported(

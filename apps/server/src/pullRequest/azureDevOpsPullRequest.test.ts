@@ -3,6 +3,7 @@ import { assert, describe, it } from "@effect/vitest";
 import * as Result from "effect/Result";
 
 import {
+  azureDevOpsPullRequestMatchesRepository,
   decodeAzureDevOpsPullRequestJson,
   decodeAzureDevOpsPullRequestListJson,
   decodeAzureDevOpsThreadsJson,
@@ -103,11 +104,77 @@ describe("decodeAzureDevOpsPullRequestJson", () => {
   });
 
   it("names the thread collection from the organization the REST url carries", () => {
-    const row = success(decodeAzureDevOpsPullRequestJson(JSON.stringify(pullRequest({}))));
+    const row = success(
+      decodeAzureDevOpsPullRequestJson(
+        JSON.stringify(
+          pullRequest({
+            lastMergeSourceCommit: { commitId: "0123456789abcdef0123456789abcdef01234567" },
+          }),
+        ),
+      ),
+    );
 
     assert.equal(
       row?.threadsUrl,
       "https://dev.azure.com/acme/Platform/_apis/git/repositories/tools/pullRequests/7/threads",
+    );
+    assert.equal(row?.headSha, "0123456789abcdef0123456789abcdef01234567");
+  });
+
+  it("matches repository coordinates across dev.azure.com, visualstudio.com, and legacy targets", () => {
+    const row = success(
+      decodeAzureDevOpsPullRequestJson(
+        JSON.stringify(
+          pullRequest({
+            repository: { name: "tools", project: { name: "My Platform" } },
+          }),
+        ),
+      ),
+    );
+    assert.ok(row !== null);
+
+    assert.equal(
+      azureDevOpsPullRequestMatchesRepository(row, {
+        repository: "acme/My%20Platform/_git/tools",
+      }),
+      true,
+    );
+    assert.equal(
+      azureDevOpsPullRequestMatchesRepository(row, {
+        repository: "ACME/my platform/TOOLS",
+      }),
+      true,
+    );
+    assert.equal(
+      azureDevOpsPullRequestMatchesRepository(row, {
+        host: "acme.visualstudio.com",
+        repository: "My Platform/_git/tools",
+      }),
+      true,
+    );
+    assert.equal(
+      azureDevOpsPullRequestMatchesRepository(row, {
+        repository: "tools",
+      }),
+      true,
+    );
+    assert.equal(
+      azureDevOpsPullRequestMatchesRepository(row, {
+        repository: "acme/My Platform/_git/other-repo",
+      }),
+      false,
+    );
+    assert.equal(
+      azureDevOpsPullRequestMatchesRepository(row, {
+        repository: "acme/OtherProject/_git/tools",
+      }),
+      false,
+    );
+    assert.equal(
+      azureDevOpsPullRequestMatchesRepository(row, {
+        repository: "other-org/My Platform/_git/tools",
+      }),
+      false,
     );
   });
 });
@@ -132,6 +199,12 @@ describe("decodeAzureDevOpsThreadsJson", () => {
                   content: "voted",
                   publishedDate: "2026-08-31T10:06:00Z",
                   commentType: "system",
+                },
+                {
+                  id: 3,
+                  content: "policy event",
+                  publishedDate: "2026-08-31T10:07:00Z",
+                  commentType: 3,
                 },
               ],
             },
