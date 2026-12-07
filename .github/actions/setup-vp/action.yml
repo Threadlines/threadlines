@@ -1,0 +1,148 @@
+name: Setup Vite+ and pnpm cache
+description: Install Vite+ with a versioned, non-snowballing pnpm store cache and optionally install workspace dependencies.
+
+inputs:
+  node-version:
+    description: Node.js version to install via setup-vp.
+    required: false
+    default: "24"
+  cache-mode:
+    description: "'read' restores with prefix fallback and never saves; 'write' restores exact key only and saves from a clean empty store on miss."
+    required: false
+    default: "read"
+  run-install:
+    description: Run `vp install --frozen-lockfile` after restoring the cache.
+    required: false
+    default: "true"
+  ignore-scripts:
+    description: Pass `--ignore-scripts` to `vp install --frozen-lockfile`.
+    required: false
+    default: "false"
+  skip-electron-download:
+    description: Set ELECTRON_SKIP_BINARY_DOWNLOAD=1 while installing dependencies.
+    required: false
+    default: "false"
+
+outputs:
+  cache-hit:
+    description: Whether the exact pnpm store cache key was restored.
+    value: ${{ steps.restore_read.outputs.cache-hit == 'true' || steps.restore_write.outputs.cache-hit == 'true' }}
+
+runs:
+  using: composite
+  steps:
+    - name: Validate inputs
+      shell: bash
+      env:
+        CACHE_MODE: ${{ inputs.cache-mode }}
+        RUN_INSTALL: ${{ inputs.run-install }}
+        IGNORE_SCRIPTS: ${{ inputs.ignore-scripts }}
+        SKIP_ELECTRON_DOWNLOAD: ${{ inputs.skip-electron-download }}
+        LOCKFILE_HASH: ${{ hashFiles('pnpm-lock.yaml') }}
+      run: |
+        set -euo pipefail
+        if [[ "$CACHE_MODE" != "read" && "$CACHE_MODE" != "write" ]]; then
+          echo "::error::Invalid cache-mode '$CACHE_MODE' (expected 'read' or 'write')."
+          exit 1
+        fi
+        if [[ "$RUN_INSTALL" != "true" && "$RUN_INSTALL" != "false" ]]; then
+          echo "::error::Invalid run-install '$RUN_INSTALL' (expected 'true' or 'false')."
+          exit 1
+        fi
+        if [[ "$IGNORE_SCRIPTS" != "true" && "$IGNORE_SCRIPTS" != "false" ]]; then
+          echo "::error::Invalid ignore-scripts '$IGNORE_SCRIPTS' (expected 'true' or 'false')."
+          exit 1
+        fi
+        if [[ "$SKIP_ELECTRON_DOWNLOAD" != "true" && "$SKIP_ELECTRON_DOWNLOAD" != "false" ]]; then
+          echo "::error::Invalid skip-electron-download '$SKIP_ELECTRON_DOWNLOAD' (expected 'true' or 'false')."
+          exit 1
+        fi
+        if [[ "$CACHE_MODE" == "write" && "$RUN_INSTALL" != "true" ]]; then
+          echo "::error::cache-mode=write requires run-install=true so the saved pnpm store is populated."
+          exit 1
+        fi
+        if [[ -z "$LOCKFILE_HASH" ]]; then
+          echo "::error::pnpm-lock.yaml was not found in the workspace before setup-vp ran."
+          exit 1
+        fi
+
+    - name: Setup Vite+
+      uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
+      with:
+        node-version: ${{ inputs.node-version }}
+        cache: false
+        run-install: false
+
+    - id: pnpm_store
+      name: Resolve pnpm store path
+      shell: bash
+      run: |
+        set -euo pipefail
+        store_dir="$(vp pm cache dir | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+        if [[ -z "$store_dir" ]]; then
+          echo "::error::vp pm cache dir returned an empty path."
+          exit 1
+        fi
+        printf 'path=%s\n' "$store_dir" >> "$GITHUB_OUTPUT"
+
+    - id: restore_read
+      name: Restore pnpm store cache (read-only)
+      if: ${{ inputs.cache-mode == 'read' }}
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.pnpm_store.outputs.path }}
+        key: pnpm-store-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml') }}
+        restore-keys: |
+          pnpm-store-v1-${{ runner.os }}-${{ runner.arch }}-
+
+    - id: restore_write
+      name: Restore pnpm store cache (exact key)
+      if: ${{ inputs.cache-mode == 'write' }}
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.pnpm_store.outputs.path }}
+        key: pnpm-store-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml') }}
+
+    - name: Clear pnpm store before clean write
+      if: ${{ inputs.cache-mode == 'write' && steps.restore_write.outputs.cache-hit != 'true' }}
+      shell: bash
+      env:
+        PNPM_STORE_DIR: ${{ steps.pnpm_store.outputs.path }}
+      run: |
+        set -euo pipefail
+        node -e '
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const dir = process.env.PNPM_STORE_DIR;
+          if (!dir) process.exit(1);
+          const resolved = path.resolve(dir);
+          if (resolved === path.parse(resolved).root) {
+            throw new Error(`Refusing to clear root path: ${resolved}`);
+          }
+          fs.rmSync(resolved, { recursive: true, force: true });
+        '
+
+    - name: Install dependencies
+      if: ${{ inputs.run-install == 'true' }}
+      shell: bash
+      env:
+        IGNORE_SCRIPTS: ${{ inputs.ignore-scripts }}
+        SKIP_ELECTRON_DOWNLOAD: ${{ inputs.skip-electron-download }}
+      run: |
+        set -euo pipefail
+        if [[ "$SKIP_ELECTRON_DOWNLOAD" == "true" ]]; then
+          export ELECTRON_SKIP_BINARY_DOWNLOAD=1
+        fi
+        args=(install --frozen-lockfile)
+        if [[ "$IGNORE_SCRIPTS" == "true" ]]; then
+          args+=(--ignore-scripts)
+        fi
+        vp "${args[@]}"
+
+    - name: Save clean pnpm store cache
+      if: ${{ inputs.cache-mode == 'write' && steps.restore_write.outputs.cache-hit != 'true' }}
+      continue-on-error: true
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.pnpm_store.outputs.path }}
+        key: pnpm-store-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml') }}
