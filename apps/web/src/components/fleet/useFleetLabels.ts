@@ -50,8 +50,10 @@ export function useFleetLabels(computers: ReadonlyArray<FleetComputer>): {
         entries.find((candidate) => candidate.driverKind === provider.driverKind);
       return (
         entry?.displayName ??
-        PROVIDER_DISPLAY_NAMES[provider.driverKind as ProviderDriverKind] ??
-        provider.driverKind
+        (provider.driverKind
+          ? (PROVIDER_DISPLAY_NAMES[provider.driverKind as ProviderDriverKind] ??
+            provider.driverKind)
+          : (provider.instanceId ?? ""))
       );
     },
     [entriesFor],

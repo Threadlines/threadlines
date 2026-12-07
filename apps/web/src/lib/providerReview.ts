@@ -125,7 +125,8 @@ export function resolveProviderReviewContext(input: {
 
   const sessionInstanceId = session
     ? allowAllProviders || session.provider === CODEX_DRIVER
-      ? (session.providerInstanceId ?? defaultInstanceIdForDriver(session.provider))
+      ? (session.providerInstanceId ??
+        (session.provider !== null ? defaultInstanceIdForDriver(session.provider) : null))
       : null
     : null;
   const selectedInstanceIdCandidates = [

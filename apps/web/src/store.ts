@@ -321,7 +321,7 @@ function mapProjectScripts(scripts: ReadonlyArray<Project["scripts"][number]>): 
 
 function mapSession(session: OrchestrationSession): ThreadSession {
   return {
-    provider: toLegacyProvider(session.providerName),
+    provider: toSessionProvider(session.providerName),
     providerInstanceId: session.providerInstanceId ?? undefined,
     providerSessionId: session.providerSessionId ?? undefined,
     providerThreadId: session.providerThreadId ?? undefined,
@@ -378,11 +378,21 @@ function mapSessionUpdate(
 function resolveSessionProviderFromModelSelection(input: {
   modelSelection: Thread["modelSelection"];
   previousSession: ThreadSession | null | undefined;
-}): ProviderDriverKind {
+}): ProviderDriverKind | null {
+  const previous = input.previousSession;
+  if (!previous) {
+    return null;
+  }
   const instanceId = input.modelSelection.instanceId;
-  return isProviderDriverKindValue(instanceId)
-    ? instanceId
-    : (input.previousSession?.provider ?? ProviderDriverKind.make("codex"));
+  if (
+    previous.providerInstanceId === instanceId ||
+    (previous.providerInstanceId === undefined &&
+      previous.provider !== null &&
+      String(previous.provider) === String(instanceId))
+  ) {
+    return previous.provider;
+  }
+  return null;
 }
 
 function mapMessage(environmentId: EnvironmentId, message: OrchestrationMessage): ChatMessage {
@@ -1265,6 +1275,7 @@ function threadSessionsEqual(
   // fields: "Continue at reset" changes them and nothing else on the session.
   return (
     left.provider === right.provider &&
+    left.providerInstanceId === right.providerInstanceId &&
     left.status === right.status &&
     left.orchestrationStatus === right.orchestrationStatus &&
     left.activeTurnId === right.activeTurnId &&
@@ -2504,11 +2515,8 @@ function toLegacySessionStatus(
   }
 }
 
-function toLegacyProvider(providerName: string | null): ProviderDriverKind {
-  if (isProviderDriverKindValue(providerName)) {
-    return providerName;
-  }
-  return ProviderDriverKind.make("codex");
+function toSessionProvider(providerName: string | null): ProviderDriverKind | null {
+  return isProviderDriverKindValue(providerName) ? providerName : null;
 }
 
 function updateThreadState(

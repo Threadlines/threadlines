@@ -604,7 +604,8 @@ export interface SidebarThreadSummary {
 }
 
 export interface ThreadSession {
-  provider: ProviderDriverKind;
+  /** Null while a new session is starting and no provider runtime has bound yet. */
+  provider: ProviderDriverKind | null;
   providerInstanceId?: ProviderInstanceId | undefined;
   providerSessionId?: string | undefined;
   providerThreadId?: string | undefined;
