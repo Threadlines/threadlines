@@ -49,7 +49,12 @@ import {
 import { createPortal } from "react-dom";
 import { scopedThreadKey } from "@threadlines/client-runtime";
 import { IDLE_NAV_STATE, useBrowserLiveStore } from "../../browserLiveStore";
-import { BROWSER_SLOT_ANCHOR, claimThreadBrowser, closeThreadBrowser } from "./BrowserHostLayer";
+import {
+  BROWSER_SLOT_ANCHOR,
+  claimThreadBrowser,
+  closeThreadBrowser,
+  reclaimThreadBrowserIfNeeded,
+} from "./BrowserHostLayer";
 import type { PreviewWebview } from "./PreviewTabFrame";
 
 import {
@@ -1604,12 +1609,14 @@ function DesktopBrowserPanel({
       aria-label="Browser preview"
       onPointerDownCapture={() => {
         markBrowserUserControlled(threadRef);
+        reclaimThreadBrowserIfNeeded(threadRef);
         // Interaction with the panel is the one kind of click that makes the
         // webview's next focus grab legitimate; see browserFocusGuard.
         noteBrowserUserIntent();
       }}
       onKeyDownCapture={() => {
         markBrowserUserControlled(threadRef);
+        reclaimThreadBrowserIfNeeded(threadRef);
         noteBrowserUserIntent();
       }}
       onWheelCapture={() => markBrowserUserControlled(threadRef)}

@@ -25,6 +25,7 @@ import {
   PreviewAutomationTimeoutError,
   PreviewAutomationUnsupportedError,
   type PreviewAutomationActivity,
+  type PreviewAutomationBrowserHost,
   type PreviewAutomationError,
   type PreviewAutomationClaim,
   type PreviewAutomationClientHost,
@@ -75,6 +76,14 @@ export const PREVIEW_AUTOMATION_SCREENSHOT_LIMIT_BYTES = 1_500_000;
  * enough that walking to the other machine moves the browser within minutes.
  */
 export const PREVIEW_AUTOMATION_PRESENT_MS = 2 * 60_000;
+
+/**
+ * How idle a computer may be before a claim from it is treated as a background
+ * restore or reconnect rather than the user actively clicking there. System
+ * idle time is reported in whole seconds, so an active click reads as 0ms while
+ * an untouched computer that passively reconnects reads >= 1000ms.
+ */
+export const PREVIEW_AUTOMATION_STALE_CLAIM_IDLE_MS = 1_000;
 
 /** The most a call's result may weigh before the agent is refused it. */
 export function previewAutomationResultLimitBytes(operation: PreviewAutomationOperation): number {
@@ -129,6 +138,18 @@ function requiresExtendedAutomation(
   return false;
 }
 
+export interface PreviewAutomationHostDevice {
+  readonly name?: string | undefined;
+  readonly os?: string | undefined;
+}
+
+export interface PreviewAutomationClientHostOptions {
+  /** Connection identity shared with chat commands sent over the same socket. */
+  readonly connectionKey?: string | undefined;
+  /** Reads the human-readable name and OS of this connected desktop host. */
+  readonly readDevice?: Effect.Effect<PreviewAutomationHostDevice> | undefined;
+}
+
 export interface PreviewAutomationInvokeInput {
   readonly threadId: ThreadId;
   readonly agentId: string;
@@ -138,6 +159,11 @@ export interface PreviewAutomationInvokeInput {
   readonly timeoutMs?: number | undefined;
   /** Optional host protocol feature that must be advertised by the target desktop host. */
   readonly requiredFeature?: PreviewAutomationHostFeature | undefined;
+  /**
+   * Notified with which computer's browser panel handled the call when it ran
+   * on another computer or while multiple desktop clients were connected.
+   */
+  readonly onHost?: ((host: PreviewAutomationBrowserHost) => void) | undefined;
 }
 
 export class PreviewAutomationBroker extends Context.Service<
@@ -157,7 +183,16 @@ export class PreviewAutomationBroker extends Context.Service<
      */
     readonly connectClient: (
       host: PreviewAutomationClientHost,
+      options?: PreviewAutomationClientHostOptions,
     ) => Effect.Effect<Stream.Stream<PreviewAutomationHostMessage>, never, Scope.Scope>;
+    /**
+     * The user sent a message in a thread over the socket registered under
+     * `connectionKey`. When that socket hosts a loopback-capable desktop
+     * browser, route this thread's browser there right away (or after any
+     * in-flight action settles) instead of waiting for the previous computer's
+     * idle window to expire.
+     */
+    readonly noteUserMessage: (threadId: ThreadId, connectionKey: string) => Effect.Effect<void>;
     /**
      * The user opened a thread's browser on this client, so its requests come
      * here from now on. The client that had it is told to let it go, and any
@@ -197,8 +232,14 @@ interface HostConnection {
 
 interface ClientHostConnection extends HostConnection {
   readonly machineLocal: boolean;
+  readonly connectionKey?: string | undefined;
+  readonly readDevice?: Effect.Effect<PreviewAutomationHostDevice> | undefined;
   /** Connection order, newest highest: the tie-break between clients. */
   readonly sequence: number;
+}
+
+function isClientHostConnection(connection: HostConnection): connection is ClientHostConnection {
+  return "machineLocal" in connection;
 }
 
 /**
@@ -231,12 +272,21 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
   // protect against, and a ref would only add ceremony.
   const hosts = new Map<ThreadId, HostConnection>();
   const clientHosts = new Map<string, ClientHostConnection>();
+  const clientHostsByConnectionKey = new Map<string, ClientHostConnection>();
   /**
    * Which client holds each thread's browser, by host id. Kept when that
    * client drops: it keeps its id when it comes back, and its pages are still
    * there. A thread whose holder is not connected finds another when called.
    */
   const threadOwners = new Map<ThreadId, string>();
+  /**
+   * Previous hosts for a thread waiting for their last in-flight request to
+   * finish before receiving `{ _tag: "release" }`. Used when the user sends a
+   * message from another desktop while an older call is still running, so new
+   * calls route to the user's new computer immediately without aborting the
+   * call already in progress.
+   */
+  const pendingReleases = new Map<ThreadId, Set<ClientHostConnection>>();
   const pending = new Map<string, PendingRequest>();
   /**
    * Claims from a client whose host has not registered yet: the panel's claim
@@ -370,6 +420,16 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
       if (clientHosts.get(connection.hostId) === connection) {
         clientHosts.delete(connection.hostId);
       }
+      if (
+        connection.connectionKey !== undefined &&
+        clientHostsByConnectionKey.get(connection.connectionKey) === connection
+      ) {
+        clientHostsByConnectionKey.delete(connection.connectionKey);
+      }
+      for (const [threadId, awaiting] of pendingReleases) {
+        awaiting.delete(connection);
+        if (awaiting.size === 0) pendingReleases.delete(threadId);
+      }
       return failPendingForHost(null, connection).pipe(
         Effect.andThen(Queue.shutdown(connection.queue)),
         Effect.asVoid,
@@ -378,6 +438,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
 
   const connectClient = Effect.fn("PreviewAutomationBroker.connectClient")(function* (
     host: PreviewAutomationClientHost,
+    options?: PreviewAutomationClientHostOptions,
   ) {
     const queue = yield* Queue.unbounded<PreviewAutomationHostMessage>();
     clientSequence += 1;
@@ -386,6 +447,8 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
       operations: new Set(host.operations),
       features: new Set(host.features),
       machineLocal: host.machineLocal,
+      ...(options?.connectionKey === undefined ? {} : { connectionKey: options.connectionKey }),
+      ...(options?.readDevice === undefined ? {} : { readDevice: options.readDevice }),
       sequence: clientSequence,
       queue,
     };
@@ -395,6 +458,9 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
       yield* disconnectClient(displaced);
     }
     clientHosts.set(host.hostId, connection);
+    if (connection.connectionKey !== undefined) {
+      clientHostsByConnectionKey.set(connection.connectionKey, connection);
+    }
     yield* Effect.addFinalizer(() => disconnectClient(connection));
     const claimed = earlyClaims.get(host.hostId);
     earlyClaims.delete(host.hostId);
@@ -413,21 +479,106 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
     threadOwners.set(threadId, hostId);
   };
 
-  /** Gives a thread's browser to another client, and tells the one that had it. */
+  const addPendingRelease = (threadId: ThreadId, connection: ClientHostConnection) => {
+    let set = pendingReleases.get(threadId);
+    if (set === undefined) {
+      if (pendingReleases.size >= MAX_TRACKED_THREADS) {
+        const oldest = pendingReleases.keys().next().value;
+        if (oldest !== undefined) pendingReleases.delete(oldest);
+      }
+      set = new Set();
+      pendingReleases.set(threadId, set);
+    }
+    set.add(connection);
+  };
+
+  const removePendingReleaseHost = (threadId: ThreadId, hostId: string) => {
+    const set = pendingReleases.get(threadId);
+    if (set === undefined) return;
+    for (const connection of set) {
+      if (connection.hostId === hostId) {
+        set.delete(connection);
+      }
+    }
+    if (set.size === 0) pendingReleases.delete(threadId);
+  };
+
+  const hasPendingForConnection = (threadId: ThreadId, connection: HostConnection) => {
+    for (const entry of pending.values()) {
+      if (entry.threadId === threadId && entry.connection === connection) return true;
+    }
+    return false;
+  };
+
+  const flushPendingRelease = (threadId: ThreadId, connection: HostConnection) =>
+    Effect.suspend(() => {
+      if (!isClientHostConnection(connection)) return Effect.void;
+      const set = pendingReleases.get(threadId);
+      if (set === undefined || !set.has(connection)) return Effect.void;
+      if (hasPendingForConnection(threadId, connection)) return Effect.void;
+      set.delete(connection);
+      if (set.size === 0) pendingReleases.delete(threadId);
+      if (threadOwners.get(threadId) === connection.hostId) return Effect.void;
+      return Queue.offer(connection.queue, { _tag: "release", threadId }).pipe(Effect.asVoid);
+    });
+
+  /**
+   * Gives a thread's browser to another client, and tells the one that had it.
+   * When `abortInFlight` is false (a chat message handoff), any previous host
+   * with an active request finishes that request first and receives `release`
+   * as soon as it settles, while every new call already routes to `hostId`.
+   */
   const transfer = Effect.fn("PreviewAutomationBroker.transfer")(function* (
     threadId: ThreadId,
     hostId: string,
+    options?: { readonly abortInFlight?: boolean },
   ) {
+    const abortInFlight = options?.abortInFlight ?? true;
     const previous = threadOwners.get(threadId);
     setOwner(threadId, hostId);
     recordHolder(threadId, hostId);
-    const released = previous === undefined ? undefined : clientHosts.get(previous);
-    if (released === undefined || released.hostId === hostId) {
-      return;
+    removePendingReleaseHost(threadId, hostId);
+
+    const toRelease = new Set<ClientHostConnection>();
+    if (abortInFlight) {
+      const deferred = pendingReleases.get(threadId);
+      if (deferred !== undefined) {
+        for (const connection of deferred) {
+          if (connection.hostId !== hostId) toRelease.add(connection);
+        }
+        pendingReleases.delete(threadId);
+      }
     }
-    yield* failPendingForHost(threadId, released);
-    yield* Queue.offer(released.queue, { _tag: "release", threadId });
+    const released = previous === undefined ? undefined : clientHosts.get(previous);
+    if (released !== undefined && released.hostId !== hostId) {
+      if (!abortInFlight && hasPendingForConnection(threadId, released)) {
+        addPendingRelease(threadId, released);
+      } else {
+        toRelease.add(released);
+      }
+    }
+    for (const connection of toRelease) {
+      yield* failPendingForHost(threadId, connection);
+      yield* Queue.offer(connection.queue, { _tag: "release", threadId });
+    }
   });
+
+  const isStaleClaimAgainst = (claimerHostId: string, activeHostId: string, now: number) => {
+    if (!clientHosts.has(activeHostId) || !isPresent(activeHostId, now)) {
+      return false;
+    }
+    if (!isPresent(claimerHostId, now)) {
+      return true;
+    }
+    const claimerAt = lastInputByHost.get(claimerHostId);
+    const activeAt = lastInputByHost.get(activeHostId);
+    return (
+      claimerAt !== undefined &&
+      activeAt !== undefined &&
+      now - claimerAt >= PREVIEW_AUTOMATION_STALE_CLAIM_IDLE_MS &&
+      claimerAt < activeAt
+    );
+  };
 
   const claim = Effect.fn("PreviewAutomationBroker.claim")(function* (
     request: PreviewAutomationClaim,
@@ -448,15 +599,13 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
       return;
     }
     // A panel put back on screen by a launch or a reconnect claims too. From
-    // a computer nobody is using, it does not take the browser from the one
-    // somebody is.
+    // a computer nobody is using -- or one that has been idle longer than the
+    // computer currently in use -- it does not take the browser away.
     const ownerId = threadOwners.get(request.threadId);
     if (
       ownerId !== undefined &&
       ownerId !== request.hostId &&
-      clientHosts.has(ownerId) &&
-      isPresent(ownerId, now) &&
-      !isPresent(request.hostId, now)
+      isStaleClaimAgainst(request.hostId, ownerId, now)
     ) {
       return;
     }
@@ -476,6 +625,25 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
     }
     return false;
   };
+
+  const noteUserMessage = Effect.fn("PreviewAutomationBroker.noteUserMessage")(function* (
+    threadId: ThreadId,
+    connectionKey: string,
+  ) {
+    const sender = clientHostsByConnectionKey.get(connectionKey);
+    if (sender === undefined) {
+      return;
+    }
+    const now = yield* Clock.currentTimeMillis;
+    noteInput(sender.hostId, now);
+    if (!reachesLoopback(sender)) {
+      return;
+    }
+    if (threadOwners.get(threadId) === sender.hostId) {
+      return;
+    }
+    yield* transfer(threadId, sender.hostId, { abortInFlight: false });
+  });
 
   /**
    * The client among those reaching the agent's `localhost` whose computer
@@ -571,9 +739,11 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
           detail: response.error,
         }),
       );
+      yield* flushPendingRelease(entry.threadId, entry.connection);
       return;
     }
     yield* Deferred.succeed(entry.deferred, response.result ?? null);
+    yield* flushPendingRelease(entry.threadId, entry.connection);
   });
 
   const invoke = Effect.fn("PreviewAutomationBroker.invoke")(function* (
@@ -608,10 +778,30 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
         new PreviewAutomationUnsupportedError({ operation: input.operation }),
       );
     }
-    if (
-      input.operation === "upload" &&
-      !("machineLocal" in connection && connection.machineLocal === true)
-    ) {
+    const clientConnection = isClientHostConnection(connection) ? connection : undefined;
+    const reportHost =
+      input.onHost !== undefined &&
+      clientConnection !== undefined &&
+      (!clientConnection.machineLocal || clientHosts.size > 1);
+    const notifyHost = () =>
+      reportHost && clientConnection !== undefined && input.onHost !== undefined
+        ? (clientConnection.readDevice === undefined
+            ? Effect.succeed<PreviewAutomationHostDevice>({})
+            : clientConnection.readDevice.pipe(
+                Effect.orElseSucceed((): PreviewAutomationHostDevice => ({})),
+              )
+          ).pipe(
+            Effect.map((device) => {
+              input.onHost?.({
+                local: clientConnection.machineLocal,
+                ...(device.name === undefined ? {} : { name: device.name }),
+                ...(device.os === undefined ? {} : { os: device.os }),
+              });
+            }),
+          )
+        : Effect.void;
+    if (input.operation === "upload" && clientConnection?.machineLocal !== true) {
+      yield* notifyHost();
       return yield* Effect.fail(
         new PreviewAutomationExecutionError({
           operation: "upload",
@@ -730,9 +920,17 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
           restoreMovedIfUndelivered();
         }),
       ),
+      Effect.tapError((error) =>
+        error._tag === "PreviewAutomationExecutionError" ? notifyHost() : Effect.void,
+      ),
       // Whatever settled it, this request is over. Left behind, its entry would
       // catch a late response meant for nobody and hold the deferred forever.
-      Effect.ensuring(Effect.sync(() => pending.delete(requestId))),
+      Effect.ensuring(
+        Effect.suspend(() => {
+          pending.delete(requestId);
+          return flushPendingRelease(input.threadId, connection);
+        }),
+      ),
     );
 
     const bytes = measure(result);
@@ -746,6 +944,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
         }),
       );
     }
+    yield* notifyHost();
     return result;
   });
 
@@ -765,6 +964,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
     connectClient,
     claim,
     active,
+    noteUserMessage,
     respond,
     progress,
     invoke,

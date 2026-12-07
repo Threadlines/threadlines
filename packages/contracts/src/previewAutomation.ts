@@ -428,6 +428,16 @@ export const PreviewAutomationTabSchema = Schema.Struct({
   agent: Schema.Boolean,
 });
 
+export const PreviewAutomationBrowserHostSchema = Schema.Struct({
+  /** True when the browser panel runs on the same computer as this workspace. */
+  local: Schema.Boolean,
+  /** Human-readable computer name when known. */
+  name: Schema.optionalKey(Schema.String),
+  /** Operating system of the computer hosting the browser when known. */
+  os: Schema.optionalKey(Schema.String),
+});
+export type PreviewAutomationBrowserHost = typeof PreviewAutomationBrowserHostSchema.Type;
+
 export const PreviewAutomationTabsSchema = Schema.Struct({
   tabs: Schema.Array(PreviewAutomationTabSchema),
   /** Whether the browser panel remains visible after this operation. */
@@ -440,6 +450,11 @@ export const PreviewAutomationTabsSchema = Schema.Struct({
       url: Schema.String,
     }),
   ),
+  /**
+   * Which computer's browser panel answered. Included when the browser runs on
+   * another computer or when multiple desktop clients are connected.
+   */
+  browserHost: Schema.optionalKey(PreviewAutomationBrowserHostSchema),
 });
 
 /** Pin the agent to another tab, optionally leaving the user's view alone. */
@@ -636,12 +651,22 @@ export const PreviewAutomationStatusSchema = Schema.Struct({
    * none fired.
    */
   dialogs: Schema.optionalKey(Schema.Array(PreviewAutomationDialogEventSchema)),
+  /**
+   * Which computer's browser panel answered. Included when the browser runs on
+   * another computer or when multiple desktop clients are connected.
+   */
+  browserHost: Schema.optionalKey(PreviewAutomationBrowserHostSchema),
 });
 export type PreviewAutomationStatus = typeof PreviewAutomationStatusSchema.Type;
 
 export const PreviewAutomationEvaluateResultSchema = Schema.Struct({
   result: Schema.Unknown,
   dialogs: Schema.optionalKey(Schema.Array(PreviewAutomationDialogEventSchema)),
+  /**
+   * Which computer's browser panel answered. Included when the browser runs on
+   * another computer or when multiple desktop clients are connected.
+   */
+  browserHost: Schema.optionalKey(PreviewAutomationBrowserHostSchema),
 });
 export type PreviewAutomationEvaluateResult = typeof PreviewAutomationEvaluateResultSchema.Type;
 
@@ -697,6 +722,11 @@ export const PreviewAutomationConsoleResultSchema = Schema.Struct({
     }),
   ),
   dialogs: Schema.optionalKey(Schema.Array(PreviewAutomationDialogEventSchema)),
+  /**
+   * Which computer's browser panel answered. Included when the browser runs on
+   * another computer or when multiple desktop clients are connected.
+   */
+  browserHost: Schema.optionalKey(PreviewAutomationBrowserHostSchema),
 });
 export type PreviewAutomationConsoleResult = typeof PreviewAutomationConsoleResultSchema.Type;
 
@@ -732,6 +762,11 @@ export const PreviewAutomationNetworkResultSchema = Schema.Struct({
   selectedBody: Schema.optionalKey(Schema.NullOr(PreviewAutomationNetworkBodySchema)),
   bodyRefusal: Schema.optionalKey(Schema.String),
   dialogs: Schema.optionalKey(Schema.Array(PreviewAutomationDialogEventSchema)),
+  /**
+   * Which computer's browser panel answered. Included when the browser runs on
+   * another computer or when multiple desktop clients are connected.
+   */
+  browserHost: Schema.optionalKey(PreviewAutomationBrowserHostSchema),
 });
 export type PreviewAutomationNetworkResult = typeof PreviewAutomationNetworkResultSchema.Type;
 
@@ -754,6 +789,11 @@ export const PreviewAutomationScreenshotSchema = Schema.Struct({
   originY: Schema.optionalKey(Schema.Finite),
   /** Whether image coordinates map to the current viewport or the full scrollable document. */
   coordinateSpace: Schema.optionalKey(Schema.Literals(["viewport", "document"])),
+  /**
+   * Which computer's browser panel captured this screenshot. Included when the
+   * browser runs on another computer or when multiple desktop clients are connected.
+   */
+  browserHost: Schema.optionalKey(PreviewAutomationBrowserHostSchema),
 });
 export type PreviewAutomationScreenshot = typeof PreviewAutomationScreenshotSchema.Type;
 

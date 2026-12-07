@@ -2,6 +2,7 @@ import { scopeThreadRef, scopedThreadKey } from "@threadlines/client-runtime";
 import {
   type DesktopPreviewBrowserCommand,
   type DesktopPreviewPermissionPromptRequest,
+  type EnvironmentApi,
   EnvironmentId,
   type ProjectId,
   ThreadId,
@@ -16,7 +17,16 @@ import {
   type PreviewWebviewHandle,
 } from "../../browserPanelStore";
 import { BrowserPanel } from "./BrowserPanel";
+import {
+  __resetEnvironmentApiOverridesForTests,
+  __setEnvironmentApiOverrideForTests,
+} from "../../environmentApi";
 import { useBrowserLiveStore } from "../../browserLiveStore";
+import {
+  markThreadBrowserReleased,
+  registerEnvironmentBrowserHost,
+  resetBrowserHostClaimForTests,
+} from "./browserHostClaim";
 import { useBrowserPermissionStore } from "./browserPermissionStore";
 import { useActiveBrowserRecordingStore } from "./browserRecorder";
 import { useBrowserVisualDiffStore } from "./BrowserVisualDiff";
@@ -56,6 +66,8 @@ describe("BrowserPanel desktop controls and annotation teardown", () => {
     useBrowserPanelStore.setState({ browserStateByThreadKey: {}, agentStateByThreadKey: {} });
     useBrowserPermissionStore.getState().reset();
     useActiveBrowserRecordingStore.setState({ byThreadKey: {} });
+    resetBrowserHostClaimForTests();
+    __resetEnvironmentApiOverridesForTests();
     Reflect.deleteProperty(window, "desktopBridge");
   });
 
@@ -774,6 +786,59 @@ describe("BrowserPanel desktop controls and annotation teardown", () => {
       expect(reload).toHaveBeenCalledTimes(1);
     } finally {
       registerPreviewWebview(THREAD, tab.id, null);
+      screen.unmount();
+    }
+  });
+
+  it("re-claims an already-mounted panel on pointer interaction after release", async () => {
+    const claim = vi.fn(async () => undefined);
+    __setEnvironmentApiOverrideForTests(ENVIRONMENT, {
+      previewAutomation: { claim },
+    } as unknown as EnvironmentApi);
+    registerEnvironmentBrowserHost(ENVIRONMENT, {
+      hostId: "client:mac",
+      clientHosts: true,
+      presence: true,
+    });
+    window.desktopBridge = {
+      setTheme: () => Promise.resolve(),
+      getSystemIdleMs: vi.fn(async () => 0),
+      previewProfilePartition: () =>
+        Promise.resolve({
+          partition: `persist:threadlines-preview-${"a".repeat(32)}`,
+          scope: `persist:threadlines-preview-${"a".repeat(32)}`,
+        }),
+    } as unknown as NonNullable<typeof window.desktopBridge>;
+
+    const tab = { ...makeBrowserTab(), url: "https://example.com/" };
+    useBrowserPanelStore.setState({
+      browserStateByThreadKey: {
+        [scopedThreadKey(THREAD)]: { open: true, tabs: [tab], activeTabId: tab.id },
+      },
+    });
+
+    const screen = await render(
+      <BrowserPanel threadRef={THREAD} projectId={PROJECT} flexGrow={1} onClose={() => {}} />,
+    );
+    try {
+      await vi.waitFor(() => expect(claim).toHaveBeenCalledTimes(1));
+
+      const panel = document.querySelector<HTMLElement>('[data-testid="browser-panel"]')!;
+      // Clicking while already owned does not send redundant claims.
+      panel.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+      await Promise.resolve();
+      expect(claim).toHaveBeenCalledTimes(1);
+
+      // Another computer took the thread; clicking inside the already-open panel re-claims it.
+      markThreadBrowserReleased(THREAD);
+      panel.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+      await vi.waitFor(() => expect(claim).toHaveBeenCalledTimes(2));
+      expect(claim).toHaveBeenLastCalledWith({
+        hostId: "client:mac",
+        threadId: THREAD.threadId,
+        idleMs: 0,
+      });
+    } finally {
       screen.unmount();
     }
   });

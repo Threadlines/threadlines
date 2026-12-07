@@ -23,6 +23,7 @@ import { LocalServers, resolveLocalServerScanContext } from "../preview/LocalSer
 import { PreviewAutomationBroker } from "../preview/PreviewAutomationBroker.ts";
 import { TerminalManager } from "../terminal/Services/Manager.ts";
 import {
+  type PreviewAutomationBrowserHost,
   type PreviewAutomationError,
   PreviewAutomationExecutionError,
   type PreviewAutomationOperation,
@@ -32,6 +33,16 @@ import { resolveThreadWorkingCwd } from "@threadlines/shared/threadCwd";
 
 const TARGET_KEYS = ["ref", "locator", "selector", "text", "point"] as const;
 const MAX_UPLOAD_FILES = 10;
+
+function formatBrowserHostContext(host: PreviewAutomationBrowserHost): string {
+  const details = [host.name?.trim() ?? "", host.os?.trim() ?? ""].filter(
+    (part) => part.length > 0,
+  );
+  const suffix = details.length > 0 ? `: ${details.join(", ")}` : "";
+  return host.local
+    ? ` (browser panel on this computer${suffix})`
+    : ` (browser panel on another computer${suffix}, not this workspace's computer)`;
+}
 
 const TARGET_FIELDS_BY_OPERATION: Partial<
   Record<PreviewAutomationOperation, ReadonlyArray<"target" | "from" | "to">>
@@ -287,13 +298,37 @@ const forwarder = Effect.gen(function* () {
             forwardedInput = { ...record, files: check.files };
           }
           const agentLabel = yield* resolveAgentLabel(threadId, participantId);
-          return yield* broker.invoke({
-            threadId,
-            agentId,
-            ...(agentLabel === undefined ? {} : { agentLabel }),
-            operation,
-            input: forwardedInput,
-          });
+          let browserHost: PreviewAutomationBrowserHost | undefined;
+          const result = yield* broker
+            .invoke({
+              threadId,
+              agentId,
+              ...(agentLabel === undefined ? {} : { agentLabel }),
+              operation,
+              input: forwardedInput,
+              onHost: (host) => {
+                browserHost = host;
+              },
+            })
+            .pipe(
+              Effect.mapError((error) =>
+                error._tag === "PreviewAutomationExecutionError" && browserHost !== undefined
+                  ? new PreviewAutomationExecutionError({
+                      operation: error.operation,
+                      detail: `${error.detail}${formatBrowserHostContext(browserHost)}`,
+                    })
+                  : error,
+              ),
+            );
+          if (
+            browserHost !== undefined &&
+            typeof result === "object" &&
+            result !== null &&
+            !Array.isArray(result)
+          ) {
+            return { ...(result as Record<string, unknown>), browserHost };
+          }
+          return result;
         }) as Effect.Effect<never, PreviewAutomationError>,
     listLocalServers,
   };

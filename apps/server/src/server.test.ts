@@ -5929,6 +5929,83 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
+  it.effect("moves a thread's browser to the desktop socket that sends a chat message", () =>
+    Effect.gen(function* () {
+      yield* buildAppUnderTest({
+        layers: {
+          orchestrationEngine: {
+            dispatch: () => Effect.succeed({ sequence: 1 }),
+            readEvents: () => Stream.empty,
+          },
+        },
+      });
+
+      const wsUrl = yield* getWsServerUrl("/ws");
+      const threadId = ThreadId.make("thread-browser-message-handoff");
+      const createdAt = "2026-01-01T00:00:00.000Z";
+
+      yield* Effect.scoped(
+        withWsRpcClient(wsUrl, (macClient) =>
+          withWsRpcClient(wsUrl, (windowsClient) =>
+            Effect.gen(function* () {
+              const macStream = macClient[WS_METHODS.previewAutomationConnectClient]({
+                hostId: "client:mac",
+                operations: ["tabs", "snapshot"],
+                features: ["cancel"],
+                machineLocal: true,
+              });
+              const windowsStream = windowsClient[WS_METHODS.previewAutomationConnectClient]({
+                hostId: "client:windows",
+                operations: ["tabs", "snapshot"],
+                features: ["cancel", "loopbackTunnel"],
+                machineLocal: false,
+              });
+
+              const macFiber = yield* Stream.runDrain(macStream).pipe(Effect.forkScoped);
+              const windowsRelease = yield* Stream.runHead(windowsStream).pipe(Effect.forkScoped);
+              yield* Effect.yieldNow;
+
+              // Ensure both subscriptions have reached the server, then claim on Windows.
+              yield* windowsClient[WS_METHODS.previewAutomationClaim]({
+                hostId: "client:windows",
+                threadId,
+                idleMs: 0,
+              });
+              yield* macClient[WS_METHODS.previewAutomationActive]({
+                hostId: "client:mac",
+                idleMs: 0,
+              });
+
+              // Sending a user message from the Mac socket hands the browser back immediately.
+              yield* macClient[ORCHESTRATION_WS_METHODS.dispatchCommand]({
+                type: "thread.turn.start",
+                commandId: CommandId.make("cmd-mac-handoff"),
+                threadId,
+                message: {
+                  messageId: MessageId.make("msg-mac-handoff"),
+                  role: "user",
+                  text: "open that tab here on the mac",
+                  attachments: [],
+                },
+                runtimeMode: "approval-required",
+                interactionMode: "default",
+                createdAt,
+              });
+
+              const released = yield* Fiber.join(windowsRelease);
+              assert.isTrue(Option.isSome(released));
+              assert.deepEqual(Option.getOrUndefined(released), {
+                _tag: "release",
+                threadId,
+              });
+              yield* Fiber.interrupt(macFiber);
+            }),
+          ),
+        ),
+      );
+    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
   it.effect(
     "stamps a browser paired through the relay as a computer, and no sign-in a script made",
     () =>

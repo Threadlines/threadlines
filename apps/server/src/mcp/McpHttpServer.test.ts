@@ -791,6 +791,127 @@ describe("MCP endpoints", () => {
     const text = result.content.find((block) => block.type === "text")?.text ?? "";
     expect(text).toContain("2560x1440 CSS pixels");
     expect(text).toContain("50%");
+    expect(text).not.toContain("Browser panel is on");
+  });
+
+  it("reports remote browserHost metadata on tabs, evaluate, screenshots, and execution errors", async () => {
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString("base64");
+    const { tabsResult, evaluateResult, errorResult, shotResult } = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const broker = yield* PreviewAutomationBroker.make;
+          const base = yield* serve(
+            McpHttpServer.layer.pipe(
+              Layer.provide(Layer.succeed(PreviewAutomationBroker.PreviewAutomationBroker, broker)),
+              Layer.provide(
+                Layer.succeed(ProjectionSnapshotQuery, {
+                  getThreadShellById: () => Effect.succeed(Option.none()),
+                  getThreadDetailById: () => Effect.succeed(Option.none()),
+                } as never),
+              ),
+            ),
+          );
+          const requests = yield* broker.connectClient(
+            {
+              hostId: "windows-pc",
+              operations: ["tabs", "evaluate", "status", "screenshot"],
+              features: ["cancel"],
+              machineLocal: false,
+            },
+            {
+              readDevice: Effect.succeed({ name: "Windows Desktop", os: "Windows" }),
+            },
+          );
+          yield* Stream.runForEach(requests, (message) =>
+            "_tag" in message
+              ? Effect.void
+              : message.operation === "status"
+                ? broker.respond({
+                    requestId: message.requestId,
+                    error: "No browser tab exists with id missing-tab.",
+                  })
+                : broker.respond({
+                    requestId: message.requestId,
+                    result:
+                      message.operation === "tabs"
+                        ? {
+                            tabs: [
+                              {
+                                id: "tab-1",
+                                title: "Apple Developer",
+                                url: "https://developer.apple.com/",
+                                active: true,
+                                agent: true,
+                              },
+                            ],
+                            panelOpen: true,
+                          }
+                        : message.operation === "evaluate"
+                          ? { result: "https://developer.apple.com/enroll" }
+                          : {
+                              data: png,
+                              width: 1280,
+                              height: 800,
+                              mimeType: "image/png",
+                            },
+                  }),
+          ).pipe(Effect.forkScoped);
+          const credential = yield* mcpSessionRegistry.credentialFor({
+            sessionKey: THREAD,
+            browser: true,
+            room: false,
+          });
+          const tabsResult = yield* Effect.promise(() =>
+            callTool(`${base}/mcp`, credential.token, "browser_tabs"),
+          );
+          const evaluateResult = yield* Effect.promise(() =>
+            callTool(`${base}/mcp`, credential.token, "browser_evaluate", {
+              expression: "location.href",
+            }),
+          );
+          const errorResult = yield* Effect.promise(() =>
+            callTool(`${base}/mcp`, credential.token, "browser_status", { tabId: "missing-tab" }),
+          );
+          const shotResult = yield* Effect.promise(() =>
+            callTool(`${base}/mcp`, credential.token, "browser_screenshot"),
+          );
+          yield* mcpSessionRegistry.revoke(THREAD, credential.generation);
+          return { tabsResult, evaluateResult, errorResult, shotResult };
+        }),
+      ).pipe(onLoopback),
+    );
+
+    expect(tabsResult.isError).toBe(false);
+    const tabsPayload = JSON.parse(
+      tabsResult.content.find((block) => block.type === "text")?.text ?? "{}",
+    ) as { browserHost?: unknown };
+    expect(tabsPayload.browserHost).toEqual({
+      local: false,
+      name: "Windows Desktop",
+      os: "Windows",
+    });
+
+    expect(evaluateResult.isError).toBe(false);
+    const evalPayload = JSON.parse(
+      evaluateResult.content.find((block) => block.type === "text")?.text ?? "{}",
+    ) as { result?: unknown; browserHost?: unknown };
+    expect(evalPayload.result).toBe("https://developer.apple.com/enroll");
+    expect(evalPayload.browserHost).toEqual({
+      local: false,
+      name: "Windows Desktop",
+      os: "Windows",
+    });
+
+    expect(errorResult.isError).toBe(true);
+    const errorText = errorResult.content.find((block) => block.type === "text")?.text ?? "";
+    expect(errorText).toContain("No browser tab exists with id missing-tab.");
+    expect(errorText).toContain("browser panel on another computer: Windows Desktop, Windows");
+
+    expect(shotResult.isError).toBe(false);
+    const shotText = shotResult.content.find((block) => block.type === "text")?.text ?? "";
+    expect(shotText).toContain(
+      "Browser panel is on another computer (Windows Desktop, Windows), not this workspace's computer.",
+    );
   });
 
   it("pre-allows for Claude every tool the pages endpoint lists, and previews a theme in pictures", async () => {
