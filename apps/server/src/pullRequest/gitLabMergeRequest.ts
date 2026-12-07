@@ -48,6 +48,7 @@ const GitLabUserSchema = Schema.Struct({
 
 const GitLabPipelineSchema = Schema.Struct({
   id: Schema.optional(Schema.NullOr(Schema.Int)),
+  sha: Schema.optional(Schema.NullOr(Schema.String)),
   status: Schema.optional(Schema.NullOr(Schema.String)),
   web_url: Schema.optional(Schema.NullOr(Schema.String)),
   source: Schema.optional(Schema.NullOr(Schema.String)),
@@ -408,15 +409,28 @@ function toPipelineStatus(value: string | null | undefined): PullRequestCheckSta
   }
 }
 
+function isStaleHeadPipeline(
+  raw: Schema.Schema.Type<typeof GitLabMergeRequestSchema>,
+  headSha: string | null,
+): boolean {
+  const pipelineSha = trimmed(raw.head_pipeline?.sha);
+  return (
+    pipelineSha !== null && headSha !== null && pipelineSha.toLowerCase() !== headSha.toLowerCase()
+  );
+}
+
 /**
  * GitLab has no per-job check list on a merge request, so its head pipeline is
  * the one check. The jobs behind it stay one click away through its URL.
+ * When `head_pipeline.sha` belongs to an older commit than `headSha`, ignore
+ * the stale pipeline's verdict so checks never appear green for an untested push.
  */
 function toChecks(
   raw: Schema.Schema.Type<typeof GitLabMergeRequestSchema>,
+  headSha: string | null,
 ): ReadonlyArray<PullRequestCheck> {
   const pipeline = raw.head_pipeline;
-  if (!pipeline) {
+  if (!pipeline || isStaleHeadPipeline(raw, headSha)) {
     return [];
   }
   return [
@@ -431,9 +445,13 @@ function toChecks(
 
 function toChecksState(
   raw: Schema.Schema.Type<typeof GitLabMergeRequestSchema>,
+  headSha: string | null,
 ): PullRequestChecksState | undefined {
   if (!raw.head_pipeline) {
     return undefined;
+  }
+  if (isStaleHeadPipeline(raw, headSha)) {
+    return "pending";
   }
   switch (toPipelineStatus(raw.head_pipeline.status)) {
     case "failure":
@@ -447,7 +465,8 @@ function toChecksState(
 
 function toRow(raw: Schema.Schema.Type<typeof GitLabMergeRequestSchema>): GitLabMergeRequestRow {
   const state = toState(raw);
-  const checksState = toChecksState(raw);
+  const headSha = trimmed(raw.diff_refs?.head_sha) ?? trimmed(raw.sha);
+  const checksState = toChecksState(raw, headSha);
   const autoMergeEnabled =
     raw.merge_when_pipeline_succeeds == null && raw.auto_merge_enabled == null
       ? undefined
@@ -502,7 +521,8 @@ function toDetailRow(
 ): GitLabMergeRequestDetailRow {
   const mergeGate = toMergeGate(raw);
   const diffRefs = toDiffRefs(raw);
-  const headSha = diffRefs?.headSha ?? trimmed(raw.sha);
+  const headSha = trimmed(raw.diff_refs?.head_sha) ?? trimmed(raw.sha);
+  const stalePipeline = isStaleHeadPipeline(raw, headSha);
   return {
     ...toRow(raw),
     body: raw.description ?? "",
@@ -511,7 +531,7 @@ function toDetailRow(
     closedAt: trimmed(raw.closed_at),
     ...(headSha === null ? {} : { headSha }),
     headPipelineId:
-      typeof raw.head_pipeline?.id === "number" && raw.head_pipeline.id > 0
+      !stalePipeline && typeof raw.head_pipeline?.id === "number" && raw.head_pipeline.id > 0
         ? raw.head_pipeline.id
         : null,
     reviewers: (raw.reviewers ?? []).flatMap((reviewer) => {
@@ -520,7 +540,7 @@ function toDetailRow(
         ? []
         : [{ id: String(reviewer.id), login: actor.login, avatarUrl: actor.avatarUrl }];
     }),
-    checks: toChecks(raw),
+    checks: toChecks(raw, headSha),
     behindBy: raw.diverged_commits_count ?? null,
     ...(mergeGate === undefined ? {} : { mergeGate }),
     diffRefs,

@@ -1248,6 +1248,26 @@ it.effect(
         ),
       );
       assert.deepStrictEqual(samples, [{ title: "feat: bitbucket sample", body: "Body" }]);
+
+      // Propagates an error when every workspace repository read fails instead of returning [].
+      const failedList = yield* Effect.gen(function* () {
+        const bitbucket = yield* BitbucketApi.BitbucketApi;
+        return yield* bitbucket.listRepositories({ cwd: "/repo", limit: 10 });
+      }).pipe(
+        Effect.provide(
+          makeTestLayer((url) => {
+            if (url.includes("/workspaces")) {
+              return new Response(JSON.stringify({ values: [{ slug: "acme" }] }), {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              });
+            }
+            return new Response("Service Unavailable", { status: 503 });
+          }),
+        ),
+        Effect.result,
+      );
+      assert.equal(failedList._tag, "Failure");
     });
   },
 );

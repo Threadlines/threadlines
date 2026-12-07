@@ -434,4 +434,48 @@ describe("AzureDevOpsPullRequestProvider conversation comments", () => {
       assert.deepStrictEqual(restCalls(), []);
     }).pipe(Effect.provide(layer)),
   );
+
+  it.effect(
+    "resolves checkout org/project/repo for legacy bare repository names and rejects cross-project PRs",
+    () =>
+      Effect.gen(function* () {
+        mockExecute.mockImplementation((input) => {
+          if (input.args[0] === "repos" && input.args[1] === "show") {
+            return Effect.succeed(
+              processOutput(
+                JSON.stringify({
+                  name: "tools",
+                  webUrl: "https://dev.azure.com/acme/Platform/_git/tools",
+                  project: { name: "Platform" },
+                }),
+              ),
+            );
+          }
+          // PR #7 belongs to a same-named "tools" repo in a DIFFERENT project.
+          return Effect.succeed(
+            processOutput(
+              samplePullRequestJson({
+                repository: {
+                  name: "tools",
+                  project: { name: "OtherProject" },
+                  webUrl: "https://dev.azure.com/acme/OtherProject/_git/tools",
+                },
+              }),
+            ),
+          );
+        });
+        const provider = yield* AzureDevOpsPullRequestProvider.make();
+        const error = yield* provider
+          .comment({
+            cwd: "/repo",
+            repository: "tools",
+            number: 7,
+            body: "Should not cross project boundary",
+          })
+          .pipe(Effect.flip);
+
+        assert.include(error.detail, "does not belong to");
+        assert.deepStrictEqual(restCalls(), []);
+      }).pipe(Effect.provide(layer)),
+  );
 });

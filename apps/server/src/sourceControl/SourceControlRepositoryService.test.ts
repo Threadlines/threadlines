@@ -659,6 +659,23 @@ it.effect(
       assert.equal(unauthLookup._tag, "Failure");
       assert.deepStrictEqual(lookedUpHosts, []);
 
+      // Host-qualified or URL-shaped repository slugs must not bypass host authorization.
+      for (const smuggled of [
+        "evil.attacker.example/acme/app",
+        "https://evil.attacker.example/acme/app",
+        "-flag/app",
+      ]) {
+        const smuggledLookup = yield* Effect.gen(function* () {
+          const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+          return yield* service.lookupRepository({
+            provider: "github",
+            repository: smuggled,
+          });
+        }).pipe(Effect.provide(layer), Effect.result);
+        assert.equal(smuggledLookup._tag, "Failure");
+      }
+      assert.deepStrictEqual(lookedUpHosts, []);
+
       const listed = yield* Effect.gen(function* () {
         const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
         return yield* service.listRepositories({

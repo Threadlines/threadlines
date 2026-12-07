@@ -381,8 +381,7 @@ export const make = Effect.fn("makeGitLabCli")(function* () {
       ),
     getRepositoryCloneUrls: (input) => {
       const normalizedHost = input.host?.trim().toLowerCase();
-      const hostArgs =
-        normalizedHost && normalizedHost !== "gitlab.com" ? ["--hostname", normalizedHost] : [];
+      const hostArgs = normalizedHost ? ["--hostname", normalizedHost] : [];
       return execute({
         cwd: input.cwd,
         args: ["api", ...hostArgs, `projects/${encodeURIComponent(input.repository)}`],
@@ -406,8 +405,7 @@ export const make = Effect.fn("makeGitLabCli")(function* () {
           Math.min(MAX_LIST_REPOSITORIES_LIMIT, input.limit ?? DEFAULT_LIST_REPOSITORIES_LIMIT),
         );
         const normalizedHost = input.host?.trim().toLowerCase();
-        const hostArgs =
-          normalizedHost && normalizedHost !== "gitlab.com" ? ["--hostname", normalizedHost] : [];
+        const hostArgs = normalizedHost ? ["--hostname", normalizedHost] : [];
         const perPage = Math.min(100, limit);
         const seen = new Set<string>();
         const repositories: GitLabRepositoryCloneUrls[] = [];

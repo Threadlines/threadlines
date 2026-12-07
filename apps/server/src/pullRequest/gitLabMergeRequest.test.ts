@@ -100,6 +100,46 @@ describe("decodeGitLabMergeRequestDetailJson", () => {
     );
     assert.strictEqual(detailWithShaFallback.headSha, "fallback-head-sha");
     assert.strictEqual(detailWithShaFallback.headPipelineId, 88);
+
+    // A pipeline belonging to an older commit must not pass off as current checks.
+    const detailWithStalePipeline = success(
+      decodeGitLabMergeRequestDetailJson(
+        JSON.stringify(
+          mergeRequest({
+            diff_refs: { head_sha: "commit-b" },
+            head_pipeline: {
+              id: 89,
+              sha: "commit-a",
+              status: "success",
+              web_url: "https://gitlab.com/p/89",
+            },
+          }),
+        ),
+      ),
+    );
+    assert.strictEqual(detailWithStalePipeline.headSha, "commit-b");
+    assert.strictEqual(detailWithStalePipeline.headPipelineId, null);
+    assert.strictEqual(detailWithStalePipeline.checksState, "pending");
+    assert.deepStrictEqual(detailWithStalePipeline.checks, []);
+
+    const detailWithMatchingPipeline = success(
+      decodeGitLabMergeRequestDetailJson(
+        JSON.stringify(
+          mergeRequest({
+            diff_refs: { head_sha: "commit-b" },
+            head_pipeline: {
+              id: 90,
+              sha: "commit-b",
+              status: "success",
+              web_url: "https://gitlab.com/p/90",
+            },
+          }),
+        ),
+      ),
+    );
+    assert.strictEqual(detailWithMatchingPipeline.headPipelineId, 90);
+    assert.strictEqual(detailWithMatchingPipeline.checksState, "success");
+    assert.equal(detailWithMatchingPipeline.checks.length, 1);
   });
 });
 

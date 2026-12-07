@@ -396,10 +396,31 @@ export const make = Effect.fn("makeGitHubSourceControlProvider")(function* () {
     getRepositoryCloneUrls: (input) => {
       const remote = remoteFromContext(input.context);
       const host = canonicalSourceControlHost(input.host) ?? remote?.host;
+      const trimmedRepo = input.repository.trim();
+      const expectedPrefix = host && host !== "github.com" ? `${host}/` : null;
+      const unprefixedRepo =
+        expectedPrefix !== null && trimmedRepo.toLowerCase().startsWith(expectedPrefix)
+          ? trimmedRepo.slice(expectedPrefix.length)
+          : trimmedRepo;
+      const segments = unprefixedRepo.split("/");
+      if (
+        trimmedRepo.includes("://") ||
+        segments.length !== 2 ||
+        segments.some(
+          (segment) =>
+            segment.length === 0 || segment === "." || segment === ".." || segment.startsWith("-"),
+        )
+      ) {
+        return Effect.fail(
+          new SourceControlProviderError({
+            provider: "github",
+            operation: "getRepositoryCloneUrls",
+            detail: "GitHub repository must be specified as owner/repo.",
+          }),
+        );
+      }
       const repository =
-        host && host !== "github.com" && !input.repository.startsWith(`${host}/`)
-          ? `${host}/${input.repository}`
-          : input.repository;
+        host && host !== "github.com" ? `${host}/${unprefixedRepo}` : unprefixedRepo;
       return github
         .getRepositoryCloneUrls({
           cwd: input.cwd,

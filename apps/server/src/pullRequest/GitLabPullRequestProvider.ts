@@ -1,5 +1,6 @@
 import type * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import type * as Schema from "effect/Schema";
 
@@ -150,6 +151,19 @@ function toProviderError(operation: string, error: GitLabCliModule.GitLabCliErro
     reason: classifyGitLabFailure(error.detail),
     detail: lastFailureLine(error.detail),
   });
+}
+
+function isGitLabPipelineJobsAccessError(error: PullRequestProviderError): boolean {
+  if (error.reason !== "failed") {
+    return false;
+  }
+  const lower = error.detail.toLowerCase();
+  return (
+    /\b403\b/u.test(lower) ||
+    /\b404\b/u.test(lower) ||
+    lower.includes("forbidden") ||
+    lower.includes("not found")
+  );
 }
 
 function decodeError(operation: string, subject: string, failure: Cause.Cause<Schema.SchemaError>) {
@@ -449,7 +463,16 @@ export const make = Effect.fn("makeGitLabPullRequestProvider")(function* () {
                   jobs,
                   headPipelineCheck: row.checks[0] ?? null,
                 });
-              }).pipe(Effect.catch(() => Effect.succeed(row.checks)));
+              }).pipe(
+                // UI reads can degrade to the summary pipeline check on any
+                // jobs error, while fresh automation reads only fall back on
+                // permanent access errors (403/404) so transient outages never
+                // flap check names between real jobs and the fallback "Pipeline".
+                Effect.catchIf(
+                  (error) => input.fresh !== true || isGitLabPipelineJobsAccessError(error),
+                  () => Effect.succeed(row.checks),
+                ),
+              );
 
         const approved = new Set(approvals.map((login) => login.toLowerCase()));
         const reviewers = row.reviewers.map((reviewer): PullRequestReviewer => ({
@@ -526,33 +549,80 @@ export const make = Effect.fn("makeGitLabPullRequestProvider")(function* () {
             path: `projects/${projectPath(input.repository)}`,
             decode: decodeGitLabProjectJson,
           }).pipe(
-            Effect.map((access) => access.defaultBranch),
-            Effect.catch(() => Effect.succeed<string | null>(null)),
+            Effect.map((access) => Option.some(access.defaultBranch)),
+            Effect.catch(() => Effect.succeed(Option.none<string | null>())),
           );
           yield* Effect.forEach(
             uniqueBranches,
             (branch) =>
-              apiRead({
-                operation: "lookup",
-                subject: "MR branch lookup",
-                cwd: input.cwd,
-                ...hostOpt(input.host),
-                path: `projects/${projectPath(input.repository)}/merge_requests?${query([
-                  ["state", "all"],
-                  ["source_branch", branch],
-                  ["order_by", "updated_at"],
-                  ["sort", "desc"],
-                  ["per_page", "10"],
-                ])}`,
-                decode: decodeGitLabMergeRequestListJson,
-              }).pipe(
-                Effect.map((rows) => {
-                  const sameRepo = rows.filter((row) => row.isCrossRepository !== true);
-                  const openRow = sameRepo.find((row) => row.state === "open");
-                  const chosen = openRow ?? (branch === defaultBranch ? undefined : sameRepo[0]);
-                  branches.set(branch, chosen === undefined ? null : toLookupSummary(chosen));
-                }),
-              ),
+              Effect.gen(function* () {
+                const openRows = yield* apiRead({
+                  operation: "lookup",
+                  subject: "MR branch lookup",
+                  cwd: input.cwd,
+                  ...hostOpt(input.host),
+                  path: `projects/${projectPath(input.repository)}/merge_requests?${query([
+                    ["state", "opened"],
+                    ["source_branch", branch],
+                    ["order_by", "updated_at"],
+                    ["sort", "desc"],
+                    ["per_page", String(MAX_PAGE_SIZE)],
+                  ])}`,
+                  decode: decodeGitLabMergeRequestListJson,
+                });
+                const sameRepoOpen = openRows.find((row) => row.isCrossRepository !== true);
+                if (sameRepoOpen !== undefined) {
+                  branches.set(branch, toLookupSummary(sameRepoOpen));
+                  return;
+                }
+                if (openRows.length >= MAX_PAGE_SIZE) {
+                  // Page was filled with fork MRs; leave omitted as inconclusive.
+                  return;
+                }
+                if (Option.isSome(defaultBranch) && branch === defaultBranch.value) {
+                  branches.set(branch, null);
+                  return;
+                }
+
+                const allRows = yield* apiRead({
+                  operation: "lookup",
+                  subject: "MR branch lookup",
+                  cwd: input.cwd,
+                  ...hostOpt(input.host),
+                  path: `projects/${projectPath(input.repository)}/merge_requests?${query([
+                    ["state", "all"],
+                    ["source_branch", branch],
+                    ["order_by", "updated_at"],
+                    ["sort", "desc"],
+                    ["per_page", String(MAX_PAGE_SIZE)],
+                  ])}`,
+                  decode: decodeGitLabMergeRequestListJson,
+                });
+                const sameRepoAll = allRows.filter((row) => row.isCrossRepository !== true);
+                const openRow = sameRepoAll.find((row) => row.state === "open");
+                if (openRow !== undefined) {
+                  branches.set(branch, toLookupSummary(openRow));
+                  return;
+                }
+                if (sameRepoAll.length === 0) {
+                  if (allRows.length < MAX_PAGE_SIZE) {
+                    branches.set(branch, null);
+                  }
+                  return;
+                }
+                if (Option.isNone(defaultBranch)) {
+                  // Cannot prove this branch is not the default branch; leave
+                  // omitted rather than attaching a settled MR to main.
+                  return;
+                }
+                const chosen = sameRepoAll[0];
+                branches.set(
+                  branch,
+                  chosen === undefined || branch === defaultBranch.value
+                    ? null
+                    : toLookupSummary(chosen),
+                );
+              }),
             { concurrency: 4, discard: true },
           );
         }
@@ -566,6 +636,14 @@ export const make = Effect.fn("makeGitLabPullRequestProvider")(function* () {
         // so the account must resolve before classifying notes; failing here
         // avoids misclassifying the viewer's own comments as external review.
         const viewer = yield* readViewer("activity", input.cwd, input.host);
+        if (viewer === null) {
+          return yield* new PullRequestProviderError({
+            provider: PROVIDER_KIND,
+            operation: "activity",
+            reason: "unauthenticated",
+            detail: "GitLab did not name the signed-in account.",
+          });
+        }
         const page = query([["per_page", String(MAX_PAGE_SIZE)]]);
         const [comments, threads, commits, awards] = yield* Effect.all(
           [

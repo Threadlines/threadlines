@@ -425,4 +425,50 @@ layer("GitLabCli.layer", (it) => {
         );
       }),
   );
+
+  it.effect(
+    "passes explicit --hostname gitlab.com when host is provided so GITLAB_HOST cannot redirect it",
+    () =>
+      Effect.gen(function* () {
+        mockedRun.mockReturnValueOnce(Effect.succeed(processOutput("[]"))).mockReturnValueOnce(
+          Effect.succeed(
+            processOutput(
+              // @effect-diagnostics-next-line preferSchemaOverJson:off
+              JSON.stringify({
+                path_with_namespace: "octocat/t3code",
+                web_url: "https://gitlab.com/octocat/t3code",
+                http_url_to_repo: "https://gitlab.com/octocat/t3code.git",
+                ssh_url_to_repo: "git@gitlab.com:octocat/t3code.git",
+              }),
+            ),
+          ),
+        );
+
+        const glab = yield* GitLabCli.GitLabCli;
+        yield* glab.listRepositories({ cwd: "/repo", host: "gitlab.com", limit: 5 });
+        yield* glab.getRepositoryCloneUrls({
+          cwd: "/repo",
+          host: "gitlab.com",
+          repository: "octocat/t3code",
+        });
+
+        expect(mockedRun).toHaveBeenNthCalledWith(
+          1,
+          expect.objectContaining({
+            args: [
+              "api",
+              "--hostname",
+              "gitlab.com",
+              "projects?membership=true&archived=false&order_by=last_activity_at&sort=desc&per_page=5&page=1",
+            ],
+          }),
+        );
+        expect(mockedRun).toHaveBeenNthCalledWith(
+          2,
+          expect.objectContaining({
+            args: ["api", "--hostname", "gitlab.com", "projects/octocat%2Ft3code"],
+          }),
+        );
+      }),
+  );
 });

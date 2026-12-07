@@ -6,6 +6,8 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { ChildProcessSpawner } from "effect/process";
 
+import { VcsProcessExitError } from "@threadlines/contracts";
+
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as AzureDevOpsCli from "./AzureDevOpsCli.ts";
 
@@ -512,5 +514,54 @@ describe("AzureDevOpsCli.layer", () => {
         expect(args).toContain("--status");
         expect(args).toContain("completed");
       }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "decodes percent-encoded project and repository segments when sampling completed pull requests",
+    () =>
+      Effect.gen(function* () {
+        mockRun.mockReturnValueOnce(Effect.succeed(processOutput("[]")));
+        const az = yield* AzureDevOpsCli.AzureDevOpsCli;
+        yield* az.listRecentCompletedPullRequests({
+          cwd: "/repo",
+          context: {
+            provider: {
+              kind: "azure-devops",
+              name: "Azure DevOps",
+              baseUrl: "https://dev.azure.com",
+            },
+            remoteName: "origin",
+            remoteUrl: "https://dev.azure.com/acme/My%20Project/_git/My%20Repo",
+          },
+          limit: 3,
+        });
+        const args = mockRun.mock.calls[0]?.[0].args ?? [];
+        const projectIndex = args.indexOf("--project");
+        const repoIndex = args.indexOf("--repository");
+        assert.equal(args[projectIndex + 1], "My Project");
+        assert.equal(args[repoIndex + 1], "My Repo");
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("propagates errors from listRepositories when all Azure organization reads fail", () =>
+    Effect.gen(function* () {
+      mockRun
+        .mockReturnValueOnce(Effect.succeed(processOutput('{"id":"member-1"}')))
+        .mockReturnValueOnce(Effect.succeed(processOutput('{"value":[{"accountName":"acme"}]}')))
+        .mockReturnValueOnce(
+          Effect.fail(
+            new VcsProcessExitError({
+              operation: "AzureDevOpsCli.rest",
+              command: "az rest",
+              cwd: "/workspace",
+              exitCode: 1,
+              detail: "HTTP 503 Service Unavailable",
+            }),
+          ),
+        );
+      const az = yield* AzureDevOpsCli.AzureDevOpsCli;
+      const error = yield* az.listRepositories({ cwd: "/workspace", limit: 10 }).pipe(Effect.flip);
+      assert.include(error.detail, "503");
+    }).pipe(Effect.provide(layer)),
   );
 });

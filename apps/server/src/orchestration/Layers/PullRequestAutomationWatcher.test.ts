@@ -265,7 +265,7 @@ interface HostScript {
   /** What a merge, or arming one, does; an action the test did not expect fails it. */
   readonly merge?: () => Effect.Effect<{ state: "merged" | "open" }, PullRequestServiceError>;
   /** What the host reports once `merge` has run, where that differs from `detail`. */
-  readonly detailAfterMerge?: PullRequestDetail;
+  readonly detailAfterMerge?: PullRequestDetail | "fail";
   /** The repository the host answers from, where it has been renamed since. */
   readonly renamedTo?: string;
 }
@@ -480,6 +480,7 @@ describe("PullRequestAutomationWatcher", () => {
     readonly settings?: Parameters<typeof ServerSettingsService.layerTest>[0];
   }) {
     let script = input.script;
+    let detailFailed = false;
     let threads = input.threads;
     let snapshotReads = 0;
     let threadReads = 0;
@@ -552,16 +553,26 @@ describe("PullRequestAutomationWatcher", () => {
       // The host answers for the pull request that was asked for, as the
       // script says one looks.
       detail: ({ host, repository, number }) =>
-        Effect.sync(() => ({
-          ...script.detail,
-          ...(host !== undefined ? { host } : {}),
-          repository,
-          number,
-          url:
-            script.detail.provider === "gitlab"
-              ? `https://${host ?? "gitlab.com"}/${script.renamedTo ?? repository}/-/merge_requests/${number}`
-              : `https://${host ?? "github.com"}/${script.renamedTo ?? repository}/pull/${number}`,
-        })),
+        Effect.suspend(() => {
+          if (detailFailed) {
+            return Effect.fail(
+              new PullRequestServiceError({
+                operation: "detail",
+                detail: "HTTP 504 Gateway Timeout",
+              }),
+            );
+          }
+          return Effect.succeed({
+            ...script.detail,
+            ...(host !== undefined ? { host } : {}),
+            repository,
+            number,
+            url:
+              script.detail.provider === "gitlab"
+                ? `https://${host ?? "gitlab.com"}/${script.renamedTo ?? repository}/-/merge_requests/${number}`
+                : `https://${host ?? "github.com"}/${script.renamedTo ?? repository}/pull/${number}`,
+          });
+        }),
       activity: () => Effect.sync(() => script.activity),
       diff: () => Effect.die("unused"),
       setFileViewed: () => Effect.die("unused"),
@@ -573,7 +584,9 @@ describe("PullRequestAutomationWatcher", () => {
             return Effect.die("unexpected merge");
           }
           const merged = script.merge();
-          if (script.detailAfterMerge) {
+          if (script.detailAfterMerge === "fail") {
+            detailFailed = true;
+          } else if (script.detailAfterMerge) {
             script = { ...script, detail: script.detailAfterMerge };
           }
           return merged.pipe(Effect.map((result) => ({ ...result, isDraft: false })));
@@ -2415,6 +2428,67 @@ describe("PullRequestAutomationWatcher", () => {
       // Must NOT disarm auto-merge or emit a merge-failed error activity on head race.
       expect(commands.filter((c) => c.type === "thread.pull-request-automation.set")).toEqual([]);
       expect(commands.filter((c) => c.type === "thread.activity.append")).toEqual([]);
+
+      // Also keeps auto-merge armed when the follow-up detail read after a 409 SHA mismatch fails.
+      const timeoutHarness = await createHarness({
+        projects: [gitlabProject],
+        threads: [thread({ pullRequestAutoFix: false, pullRequestAutoMerge: "squash" })],
+        script: {
+          remote: gitlabRemote,
+          detail: baseDetail,
+          detailAfterMerge: "fail",
+          activity: activity(),
+          merge: () =>
+            Effect.fail(
+              new PullRequestServiceError({
+                operation: "runAction",
+                detail: "HTTP 409: SHA does not match HEAD of source branch",
+              }),
+            ),
+        },
+      });
+      await timeoutHarness.sweep();
+      expect(
+        timeoutHarness.commands.filter((c) => c.type === "thread.pull-request-automation.set"),
+      ).toEqual([]);
+      expect(timeoutHarness.commands.filter((c) => c.type === "thread.activity.append")).toEqual(
+        [],
+      );
+    });
+
+    it("preserves prior headSha across an intervening read without headSha so a new commit's repeat failure still triggers auto-fix", async () => {
+      const { dispatched, setScript, sweep } = await createHarness({
+        threads: [thread({ pullRequestAutoFix: true, pullRequestAutoMerge: null })],
+        script: {
+          remote: OPEN_PULL_REQUEST,
+          detail: { ...detail([FAILING_CHECK]), headSha: "sha-commit-a" },
+          activity: activity(),
+        },
+      });
+
+      // Baseline observes failure on commit A.
+      await sweep();
+      expect(dispatched).toEqual([]);
+
+      // Intervening read omits headSha.
+      const { headSha: _omitted, ...detailWithoutHeadSha } = detail([FAILING_CHECK]);
+      setScript({
+        remote: OPEN_PULL_REQUEST,
+        detail: detailWithoutHeadSha,
+        activity: activity(),
+      });
+      await sweep();
+      expect(dispatched).toEqual([]);
+
+      // Commit B fails the same check name: must detect headSha change from A -> B.
+      setScript({
+        remote: OPEN_PULL_REQUEST,
+        detail: { ...detail([FAILING_CHECK]), headSha: "sha-commit-b" },
+        activity: activity(),
+      });
+      await sweep();
+      expect(dispatched).toHaveLength(1);
+      expect(dispatched[0]?.message.text).toContain("typecheck");
     });
   });
 });

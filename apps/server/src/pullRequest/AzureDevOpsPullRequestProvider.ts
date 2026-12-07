@@ -16,8 +16,10 @@ import type * as AzureDevOpsCliModule from "../sourceControl/AzureDevOpsCli.ts";
 import { AzureDevOpsCli } from "../sourceControl/AzureDevOpsCli.ts";
 import {
   azureDevOpsPullRequestMatchesRepository,
+  azureDevOpsTargetHasFullCoordinates,
   decodeAzureDevOpsPullRequestJson,
   decodeAzureDevOpsPullRequestListJson,
+  decodeAzureDevOpsRepositoryIdentityJson,
   decodeAzureDevOpsRepositoryJson,
   decodeAzureDevOpsThreadsJson,
   decodeAzureDevOpsViewerJson,
@@ -276,37 +278,66 @@ export const make = Effect.fn("makeAzureDevOpsPullRequestProvider")(function* ()
       readonly number: number;
     },
   ) =>
-    read({
-      operation,
-      subject: "pull request",
-      cwd: input.cwd,
-      args: ["repos", "pr", "show", ...detectArgs, "--id", String(input.number)],
-      decode: decodeAzureDevOpsPullRequestJson,
-    }).pipe(
-      Effect.flatMap((row) => {
-        if (row === null) {
-          return Effect.fail(
+    Effect.gen(function* () {
+      const row = yield* read({
+        operation,
+        subject: "pull request",
+        cwd: input.cwd,
+        args: ["repos", "pr", "show", ...detectArgs, "--id", String(input.number)],
+        decode: decodeAzureDevOpsPullRequestJson,
+      });
+      if (row === null) {
+        return yield* Effect.fail(
+          new PullRequestProviderError({
+            provider: PROVIDER_KIND,
+            operation,
+            reason: "failed",
+            detail: "Azure DevOps said too little about this pull request to show it.",
+          }),
+        );
+      }
+      let qualifiedTarget: { readonly repository: string; readonly host?: string } = input;
+      // Legacy projects may record only the bare repository name (`tools`).
+      // Resolve the checkout's full org/project/repo before verifying so a PR
+      // from a same-named repository in another project is rejected.
+      if (!azureDevOpsTargetHasFullCoordinates(input)) {
+        const detected = yield* read({
+          operation,
+          subject: "repository",
+          cwd: input.cwd,
+          args: ["repos", "show", ...detectArgs, "--repository", repositoryName(input.repository)],
+          decode: decodeAzureDevOpsRepositoryIdentityJson,
+        });
+        if (
+          detected.organization === null ||
+          detected.project === null ||
+          detected.repository === null
+        ) {
+          return yield* Effect.fail(
             new PullRequestProviderError({
               provider: PROVIDER_KIND,
               operation,
               reason: "failed",
-              detail: "Azure DevOps said too little about this pull request to show it.",
+              detail: `Could not verify organization and project for ${input.repository}.`,
             }),
           );
         }
-        if (!azureDevOpsPullRequestMatchesRepository(row, input)) {
-          return Effect.fail(
-            new PullRequestProviderError({
-              provider: PROVIDER_KIND,
-              operation,
-              reason: "failed",
-              detail: `Pull request #${input.number} does not belong to ${input.repository}.`,
-            }),
-          );
-        }
-        return Effect.succeed(row);
-      }),
-    );
+        qualifiedTarget = {
+          repository: `${detected.organization}/${detected.project}/${detected.repository}`,
+        };
+      }
+      if (!azureDevOpsPullRequestMatchesRepository(row, qualifiedTarget)) {
+        return yield* Effect.fail(
+          new PullRequestProviderError({
+            provider: PROVIDER_KIND,
+            operation,
+            reason: "failed",
+            detail: `Pull request #${input.number} does not belong to ${input.repository}.`,
+          }),
+        );
+      }
+      return row;
+    });
 
   const requireThreadsUrl = (operation: string, row: AzureDevOpsPullRequestRow) =>
     row.threadsUrl === null

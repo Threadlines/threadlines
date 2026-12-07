@@ -285,6 +285,12 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    */
   sourceControlHostAuth: Schema.optionalKey(Schema.Boolean),
   /**
+   * The server honors `host` on `sourceControl.listRepositories` and supports
+   * repository browsing across GitHub, GitLab, Bitbucket, and Azure DevOps.
+   * Older servers ignore `host` and browse GitHub only.
+   */
+  sourceControlMultiHostBrowse: Schema.optionalKey(Schema.Boolean),
+  /**
    * The server links GitLab merge requests from assistant messages and watches
    * them for auto-fix and server-side auto-merge. Older servers omit it;
    * clients keep GitLab auto-fix and server-side auto-merge hidden for them.

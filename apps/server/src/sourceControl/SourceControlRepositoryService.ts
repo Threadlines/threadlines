@@ -267,12 +267,57 @@ export const make = Effect.fn("makeSourceControlRepositoryService")(function* ()
       });
     });
 
+  const ensureValidLookupRepository = (input: {
+    readonly operation: string;
+    readonly provider: Exclude<SourceControlProviderKind, "unknown">;
+    readonly repository: string;
+  }): Effect.Effect<string, SourceControlRepositoryError> => {
+    const trimmed = input.repository.trim();
+    if (
+      trimmed.length === 0 ||
+      trimmed.startsWith("-") ||
+      trimmed.includes("://") ||
+      /\s/.test(trimmed)
+    ) {
+      return repositoryError({
+        operation: input.operation,
+        provider: input.provider,
+        detail: "Enter a valid repository path without a URL scheme or leading dash.",
+      });
+    }
+    if (input.provider === "github" || input.provider === "bitbucket") {
+      const segments = trimmed.split("/");
+      if (
+        segments.length !== 2 ||
+        segments.some(
+          (segment) =>
+            segment.length === 0 || segment === "." || segment === ".." || segment.startsWith("-"),
+        )
+      ) {
+        return repositoryError({
+          operation: input.operation,
+          provider: input.provider,
+          detail:
+            input.provider === "github"
+              ? "Enter a GitHub repository as owner/repo."
+              : "Enter a Bitbucket repository as workspace/repo.",
+        });
+      }
+    }
+    return Effect.succeed(trimmed);
+  };
+
   const lookupRepository = Effect.fn("SourceControlRepositoryService.lookupRepository")(function* (
     input: SourceControlRepositoryLookupInput,
   ) {
     const providerKind = yield* ensureConcreteProvider({
       operation: "lookupRepository",
       provider: input.provider,
+    });
+    const repository = yield* ensureValidLookupRepository({
+      operation: "lookupRepository",
+      provider: providerKind,
+      repository: input.repository,
     });
     const authorizedHost = yield* ensureAuthorizedHost({
       operation: "lookupRepository",
@@ -283,7 +328,7 @@ export const make = Effect.fn("makeSourceControlRepositoryService")(function* ()
     const urls = yield* provider.getRepositoryCloneUrls({
       cwd: input.cwd ?? config.cwd,
       ...(authorizedHost !== undefined ? { host: authorizedHost } : {}),
-      repository: input.repository.trim(),
+      repository,
     });
     return toRepositoryInfo(providerKind, urls);
   });

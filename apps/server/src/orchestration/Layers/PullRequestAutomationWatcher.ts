@@ -931,16 +931,25 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
           : failure instanceof Error
             ? failure.message
             : "";
-        // If a newer commit landed while the merge was in flight (or GitLab
-        // rejected HTTP 409 for a stale head SHA), keep auto-merge armed so
-        // the next poll evaluates the new commit instead of silently disarming.
+        // If a newer commit landed while the merge was in flight (or the host
+        // rejected the merge for a stale head SHA, even when the follow-up
+        // detail read times out), keep auto-merge armed so the next poll
+        // evaluates the new commit instead of silently disarming.
+        const isGitLabShaMismatch =
+          detail.provider === "gitlab" && /\b409\b|sha does not match/iu.test(failureText);
+        const isGitHubShaMismatch =
+          detail.provider === "github" &&
+          /head branch was modified|match-head-commit|expected head sha|\b409\b/iu.test(
+            failureText,
+          );
         const headChangedWhileMerging =
           landing === null &&
-          afterDetail?.state === "open" &&
-          ((detail.headSha !== undefined &&
+          ((afterDetail?.state === "open" &&
+            detail.headSha !== undefined &&
             afterDetail.headSha !== undefined &&
             afterDetail.headSha !== detail.headSha) ||
-            (detail.provider === "gitlab" && /\b409\b|sha does not match/iu.test(failureText)));
+            ((afterDetail === null || afterDetail.state === "open") &&
+              (isGitLabShaMismatch || isGitHubShaMismatch)));
         if (headChangedWhileMerging) {
           yield* Effect.logInfo("pull-request.auto-merge.head-changed", {
             threadId: thread.id,
@@ -1324,8 +1333,10 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
         // A check that stopped failing or belongs to a previous head commit
         // leaves the baseline, so the same check failing again after a push is
         // news again even when it failed quickly before an intermediate poll.
+        // Preserve the last known non-null head SHA across reads that omit it.
         const sameHead =
           baseline.headSha === null || headSha === null || baseline.headSha === headSha;
+        const nextHeadSha = headSha ?? baseline.headSha;
         const carriedFailing = sameHead
           ? new Set([...baseline.failingCheckNames].filter((name) => currentFailing.has(name)))
           : new Set<string>();
@@ -1382,7 +1393,7 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
           yield* Ref.update(baselinesRef, (map) =>
             map.set(key, {
               failingCheckNames: carriedFailing,
-              headSha,
+              headSha: nextHeadSha,
               commentIds,
               queueRemovalId,
             }),
@@ -1451,7 +1462,7 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
         yield* Ref.update(baselinesRef, (map) =>
           map.set(key, {
             failingCheckNames: newlyFailing.length > 0 ? currentFailing : carriedFailing,
-            headSha,
+            headSha: nextHeadSha,
             commentIds,
             queueRemovalId,
           }),

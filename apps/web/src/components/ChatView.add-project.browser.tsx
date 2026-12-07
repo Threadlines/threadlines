@@ -34,6 +34,7 @@ import {
   registerChatViewSuiteHooks,
   dispatchChatNewShortcut,
   waitForLayout,
+  withPrimaryCapabilities,
 } from "./ChatView.browser-harness";
 
 vi.mock("../lib/gitStatusState", () => ({
@@ -1310,6 +1311,8 @@ describe("ChatView (full app): add project", () => {
         targetMessageId: "msg-user-gitlab-multi-host-browse" as MessageId,
         targetText: "gitlab multi host browse",
       }),
+      configureFixture: (nextFixture) =>
+        withPrimaryCapabilities(nextFixture, { sourceControlMultiHostBrowse: true }),
       resolveRpc: (body) => {
         if (body._tag === WS_METHODS.serverDiscoverSourceControl) {
           return {
@@ -1413,6 +1416,124 @@ describe("ChatView (full app): add project", () => {
       await expect
         .element(dialog.getByText("git@gitlab.acme.internal:corp/platform/api.git"))
         .toBeVisible();
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("hides multi-host switcher and non-GitHub repository browsing on older servers without sourceControlMultiHostBrowse", async () => {
+    const listCalls: Array<{ provider: string; host?: string }> = [];
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-user-legacy-browse-gating" as MessageId,
+        targetText: "legacy browse gating",
+      }),
+      resolveRpc: (body) => {
+        if (body._tag === WS_METHODS.serverDiscoverSourceControl) {
+          return {
+            versionControlSystems: [],
+            sourceControlProviders: [
+              {
+                kind: "github",
+                label: "GitHub",
+                executable: "gh",
+                status: "available",
+                version: Option.some("2.65.0"),
+                installHint: "Install GitHub CLI.",
+                detail: Option.none(),
+                auth: {
+                  status: "authenticated",
+                  account: Option.some("octocat"),
+                  host: Option.some("github.com"),
+                  detail: Option.none(),
+                  preferredProtocol: "https",
+                  accounts: [
+                    {
+                      host: "github.com",
+                      account: Option.some("octocat"),
+                      status: "authenticated",
+                      active: true,
+                      preferredProtocol: "https",
+                      source: "cli",
+                      detail: Option.none(),
+                    },
+                    {
+                      host: "github.acme.internal",
+                      account: Option.some("corp"),
+                      status: "authenticated",
+                      active: false,
+                      preferredProtocol: "ssh",
+                      source: "cli",
+                      detail: Option.none(),
+                    },
+                  ],
+                },
+              },
+              {
+                kind: "gitlab",
+                label: "GitLab",
+                executable: "glab",
+                status: "available",
+                version: Option.some("1.60.0"),
+                installHint: "Install GitLab CLI.",
+                detail: Option.none(),
+                auth: {
+                  status: "authenticated",
+                  account: Option.some("alice"),
+                  host: Option.some("gitlab.com"),
+                  detail: Option.none(),
+                  preferredProtocol: "https",
+                },
+              },
+            ],
+          };
+        }
+        if (body._tag === WS_METHODS.sourceControlListRepositories) {
+          listCalls.push({
+            provider: String(body.provider),
+            ...(typeof body.host === "string" ? { host: body.host } : {}),
+          });
+          return {
+            repositories: [
+              {
+                provider: "github",
+                nameWithOwner: "octocat/demo",
+                url: "https://github.com/octocat/demo",
+                sshUrl: "git@github.com:octocat/demo.git",
+              },
+            ],
+          };
+        }
+        if (body._tag === WS_METHODS.filesystemBrowse) {
+          return { parentPath: "/repo", entries: [] };
+        }
+        return undefined;
+      },
+    });
+
+    try {
+      await waitForServerConfigToApply();
+      await page.getByTestId("sidebar-add-project-trigger").click();
+      const dialog = page.getByTestId("add-project-dialog");
+      await expect.element(dialog).toBeInTheDocument();
+
+      // Clicking GitLab on an older server keeps manual clone-by-slug without calling listRepositories.
+      await dialog.getByText("GitLab repository", { exact: true }).click();
+      await expect
+        .element(dialog.getByPlaceholder("Enter GitLab repository (group/project)"))
+        .toBeVisible();
+      await waitForLayout();
+      expect(listCalls).toEqual([]);
+
+      await userEvent.keyboard("{Backspace}");
+      await dialog.getByText("GitHub repository", { exact: true }).click();
+      await expect.element(dialog.getByText("octocat/demo", { exact: true })).toBeVisible();
+      // Multi-host switcher is hidden and listRepositories omits `host`.
+      await expect
+        .element(dialog.getByRole("button", { name: "github.acme.internal", exact: true }))
+        .not.toBeInTheDocument();
+      expect(listCalls).toEqual([{ provider: "github" }]);
     } finally {
       await mounted.cleanup();
     }

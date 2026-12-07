@@ -1237,4 +1237,95 @@ describe("GitHubPullRequestProvider host scoping", () => {
         assert.deepStrictEqual(calls(), []);
       }).pipe(Effect.provide(layer)),
   );
+
+  it.effect(
+    "passes --match-head-commit when expectedHeadSha is supplied on ordinary and cleaned-message merges",
+    () =>
+      Effect.gen(function* () {
+        mockExecute.mockReturnValueOnce(Effect.succeed(processOutput("")));
+        const provider = yield* GitHubPullRequestProvider.make();
+        yield* provider.runAction({
+          ...repository,
+          number: 42,
+          action: "merge",
+          mergeMethod: "squash",
+          expectedHeadSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        });
+
+        assert.deepStrictEqual(calls()[0]?.args, [
+          "pr",
+          "merge",
+          "42",
+          "--repo",
+          "octocat/example-app",
+          "--squash",
+          "--match-head-commit",
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ]);
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "prefers caller expectedHeadSha over a later GraphQL headRefOid when stripping AI trailers",
+    () =>
+      Effect.gen(function* () {
+        const stripCreditsLayer = Layer.mergeAll(
+          layer,
+          ServerSettingsService.layerTest({ removeAgentCreditsOnMerge: true }),
+        );
+        mockExecute
+          .mockReturnValueOnce(
+            Effect.succeed(
+              processOutput(
+                JSON.stringify({
+                  data: {
+                    repository: {
+                      squashMergeCommitTitle: "PR_TITLE",
+                      squashMergeCommitMessage: "COMMIT_MESSAGES",
+                      mergeCommitTitle: "MERGE_MESSAGE",
+                      mergeCommitMessage: "PR_TITLE",
+                      pullRequest: {
+                        number: 12,
+                        title: "Ship feature",
+                        body: "Summary",
+                        headRefName: "feat/ship",
+                        headRefOid: "2222222222222222222222222222222222222222",
+                        commits: {
+                          nodes: [
+                            {
+                              commit: {
+                                messageHeadline: "Polish",
+                                messageBody:
+                                  "Co-Authored-By: Claude Opus 4 <noreply@anthropic.com>",
+                              },
+                            },
+                          ],
+                          pageInfo: { hasNextPage: false, endCursor: null },
+                        },
+                      },
+                    },
+                  },
+                }),
+              ),
+            ),
+          )
+          .mockReturnValueOnce(Effect.succeed(processOutput("")));
+
+        yield* Effect.gen(function* () {
+          const provider = yield* GitHubPullRequestProvider.make();
+          yield* provider.runAction({
+            ...repository,
+            number: 12,
+            action: "merge",
+            mergeMethod: "squash",
+            expectedHeadSha: "1111111111111111111111111111111111111111",
+          });
+        }).pipe(Effect.provide(stripCreditsLayer));
+
+        const mergeCall = calls()[1];
+        assert.include(mergeCall?.args ?? [], "--match-head-commit");
+        const shaIndex = (mergeCall?.args ?? []).indexOf("--match-head-commit");
+        assert.equal(mergeCall?.args[shaIndex + 1], "1111111111111111111111111111111111111111");
+      }),
+  );
 });

@@ -480,6 +480,9 @@ describe("GitLabPullRequestProvider Phase 4C automation primitives", () => {
           );
         }
         if (path.includes("source_branch=main")) {
+          if (path.includes("state=opened")) {
+            return Effect.succeed(processOutput("[]"));
+          }
           return Effect.succeed(
             processOutput(
               JSON.stringify([
@@ -535,6 +538,141 @@ describe("GitLabPullRequestProvider Phase 4C automation primitives", () => {
       assert.equal(lookup.branches.get("main"), null);
       assert.equal(lookup.branches.get("feat/b")?.number, 9);
       assert.equal(lookup.branches.get("feat/b")?.autoMergeEnabled, true);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "propagates transient pipeline-jobs errors on fresh reads while falling back on 403 or non-fresh reads",
+    () =>
+      Effect.gen(function* () {
+        const mrDetailJson = JSON.stringify({
+          iid: 7,
+          title: "Pipeline check",
+          web_url: "https://gitlab.com/acme/platform/tools/-/merge_requests/7",
+          source_branch: "feat/a",
+          target_branch: "main",
+          state: "opened",
+          created_at: "2026-08-30T10:00:00Z",
+          updated_at: "2026-08-31T10:00:00Z",
+          diff_refs: { head_sha: "sha-1" },
+          head_pipeline: {
+            id: 501,
+            sha: "sha-1",
+            status: "failed",
+            web_url: "https://gitlab.com/p/501",
+          },
+        });
+        let jobsError = "HTTP 503 Service Unavailable";
+        mockExecute.mockImplementation((input) => {
+          const path = input.args[1] ?? "";
+          if (path.endsWith("/merge_requests/7") || path.includes("/merge_requests/7?")) {
+            return Effect.succeed(processOutput(mrDetailJson));
+          }
+          if (path.includes("/approvals")) {
+            return Effect.succeed(processOutput(JSON.stringify({ approved_by: [] })));
+          }
+          if (path.includes("/pipelines/501/jobs")) {
+            return Effect.fail(
+              new GitLabCli.GitLabCliError({ operation: "execute", detail: jobsError }),
+            );
+          }
+          return Effect.succeed(processOutput("[]"));
+        });
+
+        const provider = yield* GitLabPullRequestProvider.make();
+        // Fresh read propagates transient 503 so automation does not flap check names.
+        const freshErr = yield* provider
+          .getChangeRequest({ ...repository, number: 7, fresh: true })
+          .pipe(Effect.flip);
+        assert.include(freshErr.detail, "503");
+
+        // Non-fresh UI read still degrades to the summary pipeline check.
+        const uiDetail = yield* provider.getChangeRequest({ ...repository, number: 7 });
+        assert.deepStrictEqual(
+          uiDetail.checks.map((c) => c.name),
+          ["Pipeline"],
+        );
+
+        // Permanent 403 access error falls back even on fresh reads.
+        jobsError = "HTTP 403 Forbidden";
+        const freshForbidden = yield* provider.getChangeRequest({
+          ...repository,
+          number: 7,
+          fresh: true,
+        });
+        assert.deepStrictEqual(
+          freshForbidden.checks.map((c) => c.name),
+          ["Pipeline"],
+        );
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "fails getChangeRequestActivity when /user returns an empty username instead of misclassifying own notes",
+    () =>
+      Effect.gen(function* () {
+        mockExecute.mockImplementation((input) => {
+          const path = input.args[1] ?? "";
+          if (path === "user") {
+            return Effect.succeed(processOutput(JSON.stringify({ username: "" })));
+          }
+          return Effect.succeed(processOutput("[]"));
+        });
+
+        const provider = yield* GitLabPullRequestProvider.make();
+        const error = yield* provider
+          .getChangeRequestActivity({ ...repository, number: 7 })
+          .pipe(Effect.flip);
+        assert.equal(error.reason, "unauthenticated");
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("leaves settled branch lookup omitted when defaultBranch read fails", () =>
+    Effect.gen(function* () {
+      mockExecute.mockImplementation((input) => {
+        const path = input.args[1] ?? "";
+        if (path === "projects/acme%2Fplatform%2Ftools") {
+          return Effect.fail(
+            new GitLabCli.GitLabCliError({
+              operation: "execute",
+              detail: "HTTP 503 Service Unavailable",
+            }),
+          );
+        }
+        if (path.includes("source_branch=main") && path.includes("state=opened")) {
+          return Effect.succeed(processOutput("[]"));
+        }
+        if (path.includes("source_branch=main") && path.includes("state=all")) {
+          return Effect.succeed(
+            processOutput(
+              JSON.stringify([
+                {
+                  iid: 3,
+                  title: "Old release",
+                  web_url: "https://gitlab.com/acme/platform/tools/-/merge_requests/3",
+                  source_branch: "main",
+                  target_branch: "prod",
+                  state: "merged",
+                  source_project_id: 1,
+                  target_project_id: 1,
+                  created_at: "2026-08-01T10:00:00Z",
+                  updated_at: "2026-08-02T10:00:00Z",
+                },
+              ]),
+            ),
+          );
+        }
+        return Effect.succeed(processOutput("[]"));
+      });
+
+      const provider = yield* GitLabPullRequestProvider.make();
+      assert.ok(provider.lookupChangeRequests);
+      const lookup = yield* provider.lookupChangeRequests({
+        ...repository,
+        numbers: [],
+        branches: ["main"],
+      });
+      assert.equal(lookup.branches.has("main"), false);
     }).pipe(Effect.provide(layer)),
   );
 });

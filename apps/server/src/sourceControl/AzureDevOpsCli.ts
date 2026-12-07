@@ -27,6 +27,7 @@ export const AZURE_DEVOPS_RESOURCE_ID = "499b84ac-1321-427f-aa17-267ca6975798";
 const AZURE_DEVOPS_REST_API_VERSION = "7.1";
 const DEFAULT_LIST_REPOSITORIES_LIMIT = 100;
 const MAX_LIST_REPOSITORIES_LIMIT = 100;
+const AZURE_ORG_REPOSITORIES_MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
 const VISUALSTUDIO_ORG_HOST_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.visualstudio\.com$/iu;
 
 /**
@@ -351,6 +352,14 @@ function parseRepositorySpecifier(repository: string): {
   };
 }
 
+function safeDecodeRemoteSegment(segment: string): string {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return segment;
+  }
+}
+
 function parseAzureDevOpsRemoteTarget(remoteUrl: string): {
   readonly organizationUrl: string;
   readonly project: string;
@@ -365,7 +374,7 @@ function parseAzureDevOpsRemoteTarget(remoteUrl: string): {
     .replace(/^\/+|\/+$/gu, "")
     .replace(/\.git$/iu, "")
     .split("/")
-    .map((part) => part.trim())
+    .map((part) => safeDecodeRemoteSegment(part).trim())
     .filter((part) => part.length > 0);
 
   if (host === "ssh.dev.azure.com" || host === "vs-ssh.visualstudio.com") {
@@ -486,7 +495,7 @@ export const make = Effect.fn("makeAzureDevOpsCli")(function* () {
         });
       }
 
-      let tempBodyFile: string | null = null;
+      let tempDir: string | null = null;
       const runEffect = Effect.gen(function* () {
         const args = [
           "rest",
@@ -504,33 +513,28 @@ export const make = Effect.fn("makeAzureDevOpsCli")(function* () {
           args.push("--headers", `Content-Type=${input.contentType}`);
         }
         if (input.body !== undefined) {
-          tempBodyFile = NodePath.join(
-            NodeOS.tmpdir(),
-            `threadlines-ado-${NodeCrypto.randomUUID()}.json`,
-          );
+          // Stage inside a private 0700 temp directory with a 0600 file so
+          // private PR comment payloads are never readable by other local users.
+          tempDir = yield* Effect.tryPromise({
+            try: () => NodeFs.mkdtemp(NodePath.join(NodeOS.tmpdir(), "threadlines-ado-")),
+            catch: (cause) =>
+              new AzureDevOpsCliError({
+                operation: input.operation,
+                detail: "Could not create temporary directory for Azure DevOps REST request body.",
+                cause,
+              }),
+          });
+          const tempBodyFile = NodePath.join(tempDir, `${NodeCrypto.randomUUID()}.json`);
           const payload = JSON.stringify(input.body);
-          if (Option.isSome(fileSystem)) {
-            yield* fileSystem.value.writeFileString(tempBodyFile, payload).pipe(
-              Effect.mapError(
-                (cause) =>
-                  new AzureDevOpsCliError({
-                    operation: input.operation,
-                    detail: `Could not stage Azure DevOps REST request body.`,
-                    cause,
-                  }),
-              ),
-            );
-          } else {
-            yield* Effect.tryPromise({
-              try: () => NodeFs.writeFile(tempBodyFile!, payload, "utf8"),
-              catch: (cause) =>
-                new AzureDevOpsCliError({
-                  operation: input.operation,
-                  detail: `Could not stage Azure DevOps REST request body.`,
-                  cause,
-                }),
-            });
-          }
+          yield* Effect.tryPromise({
+            try: () => NodeFs.writeFile(tempBodyFile, payload, { encoding: "utf8", mode: 0o600 }),
+            catch: (cause) =>
+              new AzureDevOpsCliError({
+                operation: input.operation,
+                detail: "Could not stage Azure DevOps REST request body.",
+                cause,
+              }),
+          });
           args.push("--body", `@${tempBodyFile}`);
         }
         return yield* execute({
@@ -544,14 +548,18 @@ export const make = Effect.fn("makeAzureDevOpsCli")(function* () {
       return yield* runEffect.pipe(
         Effect.ensuring(
           Effect.suspend(() => {
-            if (tempBodyFile === null) {
+            if (tempDir === null) {
               return Effect.void;
             }
-            const targetPath = tempBodyFile;
+            const dirToRemove = tempDir;
             if (Option.isSome(fileSystem)) {
-              return fileSystem.value.remove(targetPath, { force: true }).pipe(Effect.ignore);
+              return fileSystem.value
+                .remove(dirToRemove, { recursive: true, force: true })
+                .pipe(Effect.ignore);
             }
-            return Effect.promise(() => NodeFs.rm(targetPath, { force: true })).pipe(Effect.ignore);
+            return Effect.promise(() =>
+              NodeFs.rm(dirToRemove, { recursive: true, force: true }),
+            ).pipe(Effect.ignore);
           }),
         ),
       );
@@ -792,32 +800,56 @@ export const make = Effect.fn("makeAzureDevOpsCli")(function* () {
           return [];
         }
 
-        const orgRepoLists = yield* Effect.forEach(
+        const orgResults = yield* Effect.forEach(
           orgs,
           (org) =>
-            rest({
-              operation: "listRepositories.repos",
-              cwd: input.cwd,
-              method: "get",
-              url: `https://dev.azure.com/${encodeURIComponent(org)}/_apis/git/repositories?api-version=${AZURE_DEVOPS_REST_API_VERSION}`,
-            }).pipe(
-              Effect.flatMap((output) =>
-                decodeAzureDevOpsJson(
-                  output.stdout.trim(),
-                  RawAzureDevOpsRepositoriesResponseSchema,
-                  "listRepositories",
-                  "Azure DevOps CLI returned invalid repositories JSON.",
+            Effect.result(
+              rest({
+                operation: "listRepositories.repos",
+                cwd: input.cwd,
+                method: "get",
+                url: `https://dev.azure.com/${encodeURIComponent(org)}/_apis/git/repositories?api-version=${AZURE_DEVOPS_REST_API_VERSION}`,
+                maxOutputBytes: AZURE_ORG_REPOSITORIES_MAX_OUTPUT_BYTES,
+              }).pipe(
+                Effect.flatMap((output) =>
+                  output.stdoutTruncated
+                    ? Effect.fail(
+                        new AzureDevOpsCliError({
+                          operation: "listRepositories",
+                          detail: `Azure DevOps repository listing for organization "${org}" exceeded the output size limit.`,
+                        }),
+                      )
+                    : decodeAzureDevOpsJson(
+                        output.stdout.trim(),
+                        RawAzureDevOpsRepositoriesResponseSchema,
+                        "listRepositories",
+                        "Azure DevOps CLI returned invalid repositories JSON.",
+                      ),
+                ),
+                Effect.map((response) =>
+                  response.value
+                    .filter((repo) => repo.isDisabled !== true)
+                    .map((repo) => normalizeRepositoryCloneUrls(repo, org)),
                 ),
               ),
-              Effect.map((response) =>
-                response.value
-                  .filter((repo) => repo.isDisabled !== true)
-                  .map((repo) => normalizeRepositoryCloneUrls(repo, org)),
-              ),
-              Effect.catch(() => Effect.succeed<ReadonlyArray<AzureDevOpsRepositoryCloneUrls>>([])),
             ),
           { concurrency: 4 },
         );
+
+        let firstError: AzureDevOpsCliError | null = null;
+        let succeededOrgCount = 0;
+        const orgRepoLists: Array<ReadonlyArray<AzureDevOpsRepositoryCloneUrls>> = [];
+        for (const result of orgResults) {
+          if (Result.isSuccess(result)) {
+            succeededOrgCount += 1;
+            orgRepoLists.push(result.success);
+          } else if (firstError === null) {
+            firstError = result.failure;
+          }
+        }
+        if (succeededOrgCount === 0 && firstError !== null) {
+          return yield* Effect.fail(firstError);
+        }
 
         const seen = new Set<string>();
         const repositories: AzureDevOpsRepositoryCloneUrls[] = [];

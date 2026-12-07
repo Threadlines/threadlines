@@ -122,6 +122,12 @@ const AzureViewerSchema = Schema.Struct({
 
 const AzureRepositorySchema = Schema.Struct({
   defaultBranch: Schema.optional(Schema.NullOr(Schema.String)),
+  name: Schema.optional(Schema.NullOr(Schema.String)),
+  webUrl: Schema.optional(Schema.NullOr(Schema.String)),
+  url: Schema.optional(Schema.NullOr(Schema.String)),
+  project: Schema.optional(
+    Schema.NullOr(Schema.Struct({ name: Schema.optional(Schema.NullOr(Schema.String)) })),
+  ),
 });
 
 /** One decoded pull request, before the service attaches its project. */
@@ -343,6 +349,16 @@ function parseExpectedAzureRepositoryTarget(input: {
   };
 }
 
+export function azureDevOpsTargetHasFullCoordinates(target: {
+  readonly repository: string;
+  readonly host?: string;
+}): boolean {
+  const expected = parseExpectedAzureRepositoryTarget(target);
+  return (
+    expected.organization !== null && expected.project !== null && expected.repository !== null
+  );
+}
+
 /**
  * Verifies that a pull request returned by `az repos pr show --id <n>` belongs
  * to the requested Azure DevOps repository before exposing or writing comments.
@@ -525,6 +541,31 @@ export function decodeAzureDevOpsRepositoryJson(
   return Result.isSuccess(payload)
     ? Result.succeed(trimmed(normalizeRefName(payload.success.defaultBranch ?? "")))
     : Result.fail(payload.failure);
+}
+
+/**
+ * Resolves the full `org/project/repo` coordinates from `az repos show --detect true`
+ * when a legacy project identity only recorded the bare repository name.
+ */
+export function decodeAzureDevOpsRepositoryIdentityJson(raw: string): Result.Result<
+  {
+    readonly organization: string | null;
+    readonly project: string | null;
+    readonly repository: string | null;
+  },
+  DecodeFailure
+> {
+  const payload = decodeRepository(raw);
+  if (!Result.isSuccess(payload)) {
+    return Result.fail(payload.failure);
+  }
+  const repo = payload.success;
+  const orgBase = azureDevOpsOrganizationBaseFromRestApiUrl(repo.url);
+  return Result.succeed({
+    organization: organizationFromUrl(orgBase) ?? organizationFromUrl(repo.webUrl),
+    project: trimmed(repo.project?.name),
+    repository: trimmed(repo.name),
+  });
 }
 
 /**

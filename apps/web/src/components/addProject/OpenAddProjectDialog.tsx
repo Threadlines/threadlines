@@ -79,6 +79,7 @@ import {
   resolveProjectPathForDispatch,
   validateNewProjectFolderName,
 } from "../../lib/projectPaths";
+import { useConnectedComputerCapability } from "../../environments/computerCapabilities";
 import {
   getSourceControlDiscoverySnapshot,
   refreshSourceControlDiscovery,
@@ -652,18 +653,32 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
     isProviderRepositorySelectionStep && addProjectCloneFlow
       ? addProjectCloneFlow.environmentId
       : null;
+  const supportsMultiHostBrowse = useConnectedComputerCapability(
+    repositorySelectionEnvironmentId,
+    "sourceControlMultiHostBrowse",
+  );
+  const canBrowseRepositoriesForProvider =
+    repositorySelectionProvider !== null &&
+    (supportsMultiHostBrowse || repositorySelectionProvider === "github");
   const availableRepositoryHosts = useMemo(() => {
-    if (!repositorySelectionEnvironmentId || !repositorySelectionProvider) {
+    if (
+      !repositorySelectionEnvironmentId ||
+      !repositorySelectionProvider ||
+      !supportsMultiHostBrowse
+    ) {
       return [];
     }
     const discovery = getSourceControlDiscoverySnapshot({
       environmentId: repositorySelectionEnvironmentId,
     }).data;
     return authenticatedHostsForProvider(discovery, repositorySelectionProvider);
-  }, [repositorySelectionEnvironmentId, repositorySelectionProvider]);
+  }, [repositorySelectionEnvironmentId, repositorySelectionProvider, supportsMultiHostBrowse]);
   const activeRepositoryHost = useMemo(() => {
     if (!repositorySelectionProvider) {
       return null;
+    }
+    if (!supportsMultiHostBrowse) {
+      return defaultSourceControlHost(repositorySelectionProvider);
     }
     const requested = canonicalSourceControlHost(
       addProjectCloneFlow?.step === "repository" ? addProjectCloneFlow.host : undefined,
@@ -676,9 +691,14 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
       requested ??
       defaultSourceControlHost(repositorySelectionProvider)
     );
-  }, [addProjectCloneFlow, availableRepositoryHosts, repositorySelectionProvider]);
+  }, [
+    addProjectCloneFlow,
+    availableRepositoryHosts,
+    repositorySelectionProvider,
+    supportsMultiHostBrowse,
+  ]);
   const repositoryListHostArg = useMemo(() => {
-    if (!repositorySelectionProvider || activeRepositoryHost === null) {
+    if (!supportsMultiHostBrowse || !repositorySelectionProvider || activeRepositoryHost === null) {
       return undefined;
     }
     const defaultHost = defaultSourceControlHost(repositorySelectionProvider);
@@ -686,7 +706,12 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
       return activeRepositoryHost;
     }
     return undefined;
-  }, [activeRepositoryHost, availableRepositoryHosts.length, repositorySelectionProvider]);
+  }, [
+    activeRepositoryHost,
+    availableRepositoryHosts.length,
+    repositorySelectionProvider,
+    supportsMultiHostBrowse,
+  ]);
   const providerRepositoriesQuery = useQuery({
     queryKey: [
       "sourceControlRepositories",
@@ -696,7 +721,11 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
       REMOTE_REPOSITORY_LIST_LIMIT,
     ],
     queryFn: async () => {
-      if (!repositorySelectionEnvironmentId || !repositorySelectionProvider) {
+      if (
+        !repositorySelectionEnvironmentId ||
+        !repositorySelectionProvider ||
+        !canBrowseRepositoriesForProvider
+      ) {
         return { repositories: [] };
       }
       const api = readEnvironmentApi(repositorySelectionEnvironmentId);
@@ -710,7 +739,7 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
       });
     },
     staleTime: REMOTE_REPOSITORY_LIST_STALE_TIME_MS,
-    enabled: repositorySelectionEnvironmentId !== null && repositorySelectionProvider !== null,
+    enabled: repositorySelectionEnvironmentId !== null && canBrowseRepositoriesForProvider,
   });
 
   const prefetchBrowsePath = useCallback(

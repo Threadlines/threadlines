@@ -9,7 +9,10 @@ import {
   type SourceControlRepositoryInfo,
 } from "@threadlines/contracts";
 import { parseGitRemoteEndpoint } from "@threadlines/shared/git";
-import { canonicalSourceControlHost } from "@threadlines/shared/sourceControl";
+import {
+  canonicalHostFromUrl,
+  canonicalSourceControlHost,
+} from "@threadlines/shared/sourceControl";
 
 import * as GitLabCli from "./GitLabCli.ts";
 import { findAuthenticatedGitLabHost, parseGitLabAuthStatusHosts } from "./gitLabAuthStatus.ts";
@@ -27,8 +30,6 @@ function providerError(
     cause,
   });
 }
-
-const isSourceControlProviderError = Schema.is(SourceControlProviderError);
 
 const RawGitLabRecentMergeRequestSampleSchema = Schema.Struct({
   title: Schema.String,
@@ -67,7 +68,9 @@ function remoteFromContext(
   if (endpoint === null) {
     return undefined;
   }
-  const host = canonicalSourceControlHost(endpoint.host);
+  // `canonicalHostFromUrl` preserves non-default HTTP/HTTPS ports (`host:8443`),
+  // whereas `parseGitRemoteEndpoint().host` strips ports.
+  const host = canonicalHostFromUrl(context.remoteUrl) ?? canonicalSourceControlHost(endpoint.host);
   const projectPath = endpoint.path.replace(/^\/+|\/+$/gu, "").replace(/\.git$/iu, "");
   if (host === null || !projectPath.includes("/")) {
     return undefined;
@@ -242,69 +245,84 @@ export const make = Effect.fn("makeGitLabSourceControlProvider")(function* () {
           Effect.mapError((error) => providerError("listChangeRequests", error)),
         );
     },
-    listRecentMergedChangeRequests: (input) => {
-      if (input.limit <= 0) {
-        return Effect.succeed([]);
-      }
-      const remote = remoteFromContext(input.context);
-      const hostArgs =
-        remote !== undefined && remote.host !== "gitlab.com" ? ["--hostname", remote.host] : [];
-      const projectSegment =
-        remote !== undefined ? encodeURIComponent(remote.projectPath) : ":fullpath";
-      const fetchLimit = Math.min(Math.max(input.limit * 4, input.limit), 40);
-      return gitlab
-        .execute({
-          cwd: input.cwd,
-          args: [
-            "api",
-            ...hostArgs,
-            `projects/${projectSegment}/merge_requests?state=merged&order_by=updated_at&sort=desc&per_page=${fetchLimit}`,
-          ],
-        })
-        .pipe(
-          Effect.map((result) => result.stdout.trim()),
-          Effect.flatMap((raw) =>
-            raw.length === 0
-              ? Effect.succeed([])
-              : decodeGitLabRecentMergeRequestSamples(raw).pipe(
-                  Effect.mapError(
-                    (cause) =>
-                      new SourceControlProviderError({
-                        provider: "gitlab",
-                        operation: "listRecentMergedChangeRequests",
-                        detail: "GitLab CLI returned invalid merge request sample JSON.",
-                        cause,
-                      }),
-                  ),
+    listRecentMergedChangeRequests: (input) =>
+      Effect.gen(function* () {
+        if (input.limit <= 0) {
+          return [];
+        }
+        const remote = remoteFromContext(input.context);
+        if (remote !== undefined && remote.host !== "gitlab.com") {
+          // Verify the self-hosted remote is authenticated in `glab` before
+          // issuing an API request that could carry an ambient `GITLAB_TOKEN`.
+          const authOutput = yield* gitlab
+            .execute({
+              cwd: input.cwd,
+              args: ["auth", "status"],
+              allowNonZeroExit: true,
+            })
+            .pipe(Effect.catch(() => Effect.succeed(null)));
+          const authenticatedHosts =
+            authOutput !== null && !authOutput.stdoutTruncated && !authOutput.stderrTruncated
+              ? parseGitLabAuthStatusHosts(`${authOutput.stdout}\n${authOutput.stderr}`)
+              : [];
+          const isAuthenticatedHost = authenticatedHosts.some(
+            (entry) =>
+              canonicalSourceControlHost(entry.host) === remote.host && entry.account !== null,
+          );
+          if (!isAuthenticatedHost) {
+            return [];
+          }
+        }
+        // Always pass `--hostname` when a remote host was resolved (including
+        // `gitlab.com`) so a self-hosted cwd/GITLAB_HOST cannot redirect it.
+        const hostArgs = remote !== undefined ? ["--hostname", remote.host] : [];
+        const projectSegment =
+          remote !== undefined ? encodeURIComponent(remote.projectPath) : ":fullpath";
+        const fetchLimit = Math.min(Math.max(input.limit * 4, input.limit), 40);
+        const result = yield* gitlab
+          .execute({
+            cwd: input.cwd,
+            args: [
+              "api",
+              ...hostArgs,
+              `projects/${projectSegment}/merge_requests?state=merged&order_by=updated_at&sort=desc&per_page=${fetchLimit}`,
+            ],
+          })
+          .pipe(Effect.mapError((error) => providerError("listRecentMergedChangeRequests", error)));
+        const raw = result.stdout.trim();
+        const items =
+          raw.length === 0
+            ? []
+            : yield* decodeGitLabRecentMergeRequestSamples(raw).pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new SourceControlProviderError({
+                      provider: "gitlab",
+                      operation: "listRecentMergedChangeRequests",
+                      detail: "GitLab CLI returned invalid merge request sample JSON.",
+                      cause,
+                    }),
                 ),
-          ),
-          Effect.map((items) => {
-            const samples: SourceControlProvider.ChangeRequestSample[] = [];
-            for (const item of items) {
-              if (item.author?.bot === true) {
-                continue;
-              }
-              const title = item.title.trim();
-              if (title.length === 0) {
-                continue;
-              }
-              samples.push({
-                title,
-                body: item.description?.trim() ?? "",
-              });
-              if (samples.length >= input.limit) {
-                break;
-              }
-            }
-            return samples;
-          }),
-          Effect.mapError((error) =>
-            isSourceControlProviderError(error)
-              ? error
-              : providerError("listRecentMergedChangeRequests", error),
-          ),
-        );
-    },
+              );
+        const samples: SourceControlProvider.ChangeRequestSample[] = [];
+        for (const item of items) {
+          if (item.author?.bot === true) {
+            continue;
+          }
+          const title = item.title.trim();
+          if (title.length === 0) {
+            continue;
+          }
+          samples.push({
+            title,
+            body: item.description?.trim() ?? "",
+          });
+          if (samples.length >= input.limit) {
+            break;
+          }
+        }
+        return samples;
+      }),
     getChangeRequest: (input) =>
       gitlab.getMergeRequest(input).pipe(
         Effect.map(toChangeRequest),
