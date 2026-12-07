@@ -8,6 +8,7 @@ import {
   buildAriaSnapshotScript,
   buildFindScript,
   buildInjectedRuntimeScript,
+  buildInstantScrollScript,
   buildSelectOptionFunction,
 } from "./injectedRuntime.ts";
 
@@ -84,5 +85,18 @@ describe("the vendored copy", () => {
     const fnSource = buildSelectOptionFunction(["us", "Canada"]);
     const factory = new Function(`return (${fnSource});`);
     expect(typeof factory()).toBe("function");
+  });
+
+  it("generates a parseable instant scroll script with finite numeric coordinates only", () => {
+    const script = buildInstantScrollScript(12, 340.5);
+    expect(() => new Function(script)).not.toThrow();
+    expect(script).toContain('window.scrollTo({ left: 12, top: 340.5, behavior: "instant" })');
+
+    const fallbackScript = buildInstantScrollScript(Number.NaN, Number.POSITIVE_INFINITY);
+    expect(fallbackScript).toContain('window.scrollTo({ left: 0, top: 0, behavior: "instant" })');
+
+    const untrustedScript = buildInstantScrollScript("</script><img src=x>", undefined);
+    expect(() => new Function(untrustedScript)).not.toThrow();
+    expect(untrustedScript).toContain('window.scrollTo({ left: 0, top: 0, behavior: "instant" })');
   });
 });

@@ -128,8 +128,29 @@ const WINDOWS_SHELL_SAFE_ARG = /^[A-Za-z0-9_\-+=.,:\\/@]+$/;
  */
 function quoteWindowsShellArg(arg: string): string {
   if (WINDOWS_SHELL_SAFE_ARG.test(arg)) return arg;
-  const escaped = arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1");
-  return `"${escaped}"`;
+  let result = '"';
+  let backslashes = 0;
+  for (let index = 0; index < arg.length; index += 1) {
+    const ch = arg[index]!;
+    if (ch === "\\") {
+      backslashes += 1;
+      continue;
+    }
+    if (ch === '"') {
+      result += `${"\\".repeat(backslashes * 2 + 1)}"`;
+    } else {
+      if (backslashes > 0) {
+        result += "\\".repeat(backslashes);
+      }
+      result += ch;
+    }
+    backslashes = 0;
+  }
+  if (backslashes > 0) {
+    result += "\\".repeat(backslashes * 2);
+  }
+  result += '"';
+  return result;
 }
 
 export interface CliSpawnPlan {
