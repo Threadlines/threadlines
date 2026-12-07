@@ -12,6 +12,8 @@ import {
   PROVIDER_ICON_BY_PROVIDER,
   providerIconMaskImage,
   resolveProviderGlyph,
+  resolveSessionProviderDetails,
+  resolveSessionProviderRef,
 } from "./providerIconUtils";
 
 const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
@@ -149,11 +151,111 @@ describe("resolveProviderGlyph", () => {
     expect(resolveProviderGlyph({ providers: [] })).toEqual(generic);
   });
 
+  it("resolves a built-in default instance id even when driver is null and snapshots are empty", () => {
+    const claude = ProviderDriverKind.make("claudeAgent");
+    const antigravity = ProviderDriverKind.make("antigravity");
+
+    expect(
+      resolveProviderGlyph({
+        instanceId: ProviderInstanceId.make("claudeAgent"),
+        driver: null,
+        providers: [],
+      }),
+    ).toEqual({ kind: "driver", driver: claude });
+    expect(
+      resolveProviderGlyph({
+        instanceId: ProviderInstanceId.make("antigravity"),
+        driver: null,
+        providers: [],
+      }),
+    ).toEqual({ kind: "driver", driver: antigravity });
+  });
+
   it("maps Grok Build (cursor) to the cube mark and keeps the Grok swirl for retired grok", () => {
     const cursor = ProviderDriverKind.make("cursor");
     const grok = ProviderDriverKind.make("grok");
     expect(PROVIDER_ICON_BY_PROVIDER[cursor]).toBe(CursorIcon);
     expect(PROVIDER_CLIENT_DEFINITION_BY_VALUE[cursor]?.icon).toBe(CursorIcon);
     expect(PROVIDER_ICON_BY_PROVIDER[grok]).toBe(GrokIcon);
+  });
+});
+
+describe("resolveSessionProviderRef and resolveSessionProviderDetails", () => {
+  const CLAUDE = ProviderDriverKind.make("claudeAgent");
+  const ANTIGRAVITY = ProviderDriverKind.make("antigravity");
+
+  it("keeps the starting instance without inventing a driver, and prefers a launching hand-over instance", () => {
+    const claudeWork = ProviderInstanceId.make("claudeAgent_work");
+    const antigravity = ProviderInstanceId.make("antigravity");
+
+    expect(resolveSessionProviderRef(null)).toEqual({ instanceId: null, driverKind: null });
+    expect(
+      resolveSessionProviderRef({
+        provider: null,
+        providerInstanceId: claudeWork,
+      }),
+    ).toEqual({ instanceId: claudeWork, driverKind: null });
+    expect(
+      resolveSessionProviderRef({
+        provider: CODEX,
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        launchingInstanceId: antigravity,
+      }),
+    ).toEqual({ instanceId: antigravity, driverKind: null });
+    expect(
+      resolveSessionProviderRef({
+        provider: CLAUDE,
+        providerInstanceId: claudeWork,
+        launchingInstanceId: claudeWork,
+      }),
+    ).toEqual({ instanceId: claudeWork, driverKind: CLAUDE });
+  });
+
+  it("resolves starting custom accounts and community agents from provider snapshots", () => {
+    const claudeWork = ProviderInstanceId.make("claudeAgent_work");
+    const workSnapshot: ServerProvider = {
+      ...snapshot({ instanceId: "claudeAgent_work", driver: CLAUDE }),
+      displayName: "Claude · Work",
+    };
+    const quillSnapshot: ServerProvider = {
+      ...communityAgent(ICON_SVG),
+      displayName: "Quill",
+    };
+
+    expect(
+      resolveSessionProviderDetails({
+        session: { provider: null, providerInstanceId: claudeWork },
+        providers: [workSnapshot, quillSnapshot],
+      }),
+    ).toEqual({
+      instanceId: claudeWork,
+      driverKind: CLAUDE,
+      instance: workSnapshot,
+      providerLabel: "Claude",
+    });
+
+    expect(
+      resolveSessionProviderDetails({
+        session: { provider: null, providerInstanceId: ProviderInstanceId.make("acp_quill") },
+        providers: [workSnapshot, quillSnapshot],
+      }),
+    ).toEqual({
+      instanceId: ProviderInstanceId.make("acp_quill"),
+      driverKind: ACP_REGISTRY_DRIVER_KIND,
+      instance: quillSnapshot,
+      providerLabel: "Quill",
+    });
+
+    expect(
+      resolveSessionProviderDetails({
+        session: { provider: null, providerInstanceId: ProviderInstanceId.make("antigravity") },
+        providers: [],
+      }),
+    ).toEqual({
+      instanceId: ProviderInstanceId.make("antigravity"),
+      driverKind: ANTIGRAVITY,
+      instance: null,
+      providerLabel: "Antigravity",
+    });
   });
 });

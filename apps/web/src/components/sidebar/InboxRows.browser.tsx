@@ -4,11 +4,13 @@ import {
   ChildRequestId,
   type ComputerLinkPendingRequest,
   EnvironmentId,
+  EventId,
   OutsideAgentConnectionId,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
   ScheduledTaskId,
+  type ServerConfig,
   ThreadId,
   TurnId,
 } from "@threadlines/contracts";
@@ -60,6 +62,14 @@ import { InboxLiveList, InboxReorderGroup, InboxReorderRow } from "./InboxLiveLi
 import { usePendingLinkRequests } from "./linkedComputers";
 import { ThreadHoverCardProvider } from "./ThreadHoverCard";
 import { writePrimaryEnvironmentDescriptor } from "../../environments/primary/context";
+import { AppAtomRegistryProvider } from "../../rpc/atomRegistry";
+import { clearServerConfig, setServerConfigSnapshot } from "../../rpc/serverState";
+import {
+  applyOrchestrationEvents,
+  selectSidebarThreadsForProjectRef,
+  type AppState,
+} from "../../store";
+import { scopeProjectRef } from "@threadlines/client-runtime";
 
 const ENVIRONMENT_ID = EnvironmentId.make("environment-local");
 const THREAD_ID = ThreadId.make("thread-pull-request");
@@ -108,35 +118,37 @@ function renderRow(
 ) {
   const openPrLink = vi.fn();
   render(
-    <ThreadHoverCardProvider>
-      <ul>
-        <InboxThreadRow
-          thread={thread}
-          status={resolveThreadStatusPill({ thread })}
-          projectLabel={null}
-          isActive={false}
-          jumpLabel={null}
-          canMarkDone={false}
-          orderedThreadKeys={[]}
-          renamingThreadKey={null}
-          renamingTitle=""
-          setRenamingTitle={() => undefined}
-          renamingInputRef={{ current: null }}
-          renamingCommittedRef={{ current: false }}
-          handleThreadClick={() => undefined}
-          navigateToThread={() => undefined}
-          handleMultiSelectContextMenu={async () => undefined}
-          handleThreadContextMenu={async () => undefined}
-          clearSelection={() => undefined}
-          commitRename={async () => undefined}
-          cancelRename={() => undefined}
-          markThreadDone={() => undefined}
-          listPullRequest={listPullRequest}
-          linkedPullRequests={linkedPullRequests}
-          openPrLink={openPrLink}
-        />
-      </ul>
-    </ThreadHoverCardProvider>,
+    <AppAtomRegistryProvider>
+      <ThreadHoverCardProvider>
+        <ul>
+          <InboxThreadRow
+            thread={thread}
+            status={resolveThreadStatusPill({ thread })}
+            projectLabel={null}
+            isActive={false}
+            jumpLabel={null}
+            canMarkDone={false}
+            orderedThreadKeys={[]}
+            renamingThreadKey={null}
+            renamingTitle=""
+            setRenamingTitle={() => undefined}
+            renamingInputRef={{ current: null }}
+            renamingCommittedRef={{ current: false }}
+            handleThreadClick={() => undefined}
+            navigateToThread={() => undefined}
+            handleMultiSelectContextMenu={async () => undefined}
+            handleThreadContextMenu={async () => undefined}
+            clearSelection={() => undefined}
+            commitRename={async () => undefined}
+            cancelRename={() => undefined}
+            markThreadDone={() => undefined}
+            listPullRequest={listPullRequest}
+            linkedPullRequests={linkedPullRequests}
+            openPrLink={openPrLink}
+          />
+        </ul>
+      </ThreadHoverCardProvider>
+    </AppAtomRegistryProvider>,
   );
   return { openPrLink };
 }
@@ -1142,6 +1154,172 @@ describe("InboxThreadRow background wait", () => {
     const card = page.getByTestId("thread-hover-card");
     await expect.element(card).toMatchTextContent(/Waiting on 2\sagents and 1\scommand/);
     await expect.element(card).toMatchTextContent(/Watch CI run until completion/);
+  });
+});
+
+describe("InboxThreadRow starting provider glyph", () => {
+  afterEach(() => {
+    writePrimaryEnvironmentDescriptor(null);
+    clearServerConfig();
+  });
+
+  const makeStartingSummary = (instanceId: ProviderInstanceId): SidebarThreadSummary => {
+    const projectId = ProjectId.make("project-threadlines");
+    const baseState: AppState = {
+      activeEnvironmentId: ENVIRONMENT_ID,
+      environmentStateById: {
+        [ENVIRONMENT_ID]: {
+          projectIds: [projectId],
+          projectById: {
+            [projectId]: {
+              id: projectId,
+              environmentId: ENVIRONMENT_ID,
+              kind: "workspace",
+              name: "threadlines",
+              cwd: "/repo",
+              defaultModelSelection: null,
+              scripts: [],
+            },
+          },
+          threadIds: [],
+          threadIdsByProjectId: {},
+          threadShellById: {},
+          threadSessionById: {},
+          threadTurnStateById: {},
+          messagesByThreadId: {},
+          activitiesByThreadId: {},
+          proposedPlanIdsByThreadId: {},
+          proposedPlanByThreadId: {},
+          turnDiffIdsByThreadId: {},
+          turnDiffSummaryByThreadId: {},
+          agentRequestsByThreadId: {},
+          childRequestsByThreadId: {},
+          sidebarThreadSummaryById: {},
+          bootstrapComplete: true,
+        },
+      },
+    };
+    const next = applyOrchestrationEvents(
+      baseState,
+      [
+        {
+          sequence: 1,
+          eventId: EventId.make("evt-created"),
+          aggregateKind: "thread",
+          aggregateId: THREAD_ID,
+          occurredAt: "2026-09-01T09:00:00.000Z",
+          commandId: null,
+          causationEventId: null,
+          correlationId: null,
+          metadata: {},
+          type: "thread.created",
+          payload: {
+            threadId: THREAD_ID,
+            projectId,
+            title: "Start a new chat",
+            modelSelection: { instanceId, model: "model-1" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            createdAt: "2026-09-01T09:00:00.000Z",
+            updatedAt: "2026-09-01T09:00:00.000Z",
+          },
+        },
+        {
+          sequence: 2,
+          eventId: EventId.make("evt-session-starting"),
+          aggregateKind: "thread",
+          aggregateId: THREAD_ID,
+          occurredAt: "2026-09-01T09:00:01.000Z",
+          commandId: null,
+          causationEventId: null,
+          correlationId: null,
+          metadata: {},
+          type: "thread.session-set",
+          payload: {
+            threadId: THREAD_ID,
+            session: {
+              threadId: THREAD_ID,
+              status: "starting",
+              providerName: null,
+              providerInstanceId: instanceId,
+              providerSessionId: null,
+              providerThreadId: null,
+              runtimeMode: "full-access",
+              activeTurnId: null,
+              startup: { phase: "launching", providerInstanceId: instanceId },
+              lastError: null,
+              updatedAt: "2026-09-01T09:00:01.000Z",
+            },
+          },
+        },
+      ],
+      ENVIRONMENT_ID,
+    );
+    return selectSidebarThreadsForProjectRef(next, scopeProjectRef(ENVIRONMENT_ID, projectId))[0]!;
+  };
+
+  it("shows the Claude mark rather than OpenAI while a new Claude thread is starting", async () => {
+    renderRow(null, [], makeStartingSummary(ProviderInstanceId.make("claudeAgent")));
+
+    await expect.element(page.getByTestId(`thread-title-${THREAD_ID}`)).toBeInTheDocument();
+    expect(document.querySelector('svg[viewBox="0 0 256 257"]')).not.toBeNull();
+    expect(document.querySelector('svg[viewBox="0 0 256 260"]')).toBeNull();
+  });
+
+  it("resolves a starting extra account from its computer's provider snapshot", async () => {
+    writePrimaryEnvironmentDescriptor({
+      environmentId: ENVIRONMENT_ID,
+      label: "MacBook Pro",
+      platform: { os: "darwin", arch: "arm64" },
+      serverVersion: "0.8.0",
+      capabilities: { repositoryIdentity: true },
+    });
+    setServerConfigSnapshot({
+      providers: [
+        {
+          instanceId: ProviderInstanceId.make("claudeAgent_work"),
+          driver: ProviderDriverKind.make("claudeAgent"),
+          displayName: "Claude · Work",
+          enabled: true,
+          installed: true,
+          version: null,
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-09-01T09:00:00.000Z",
+          models: [],
+          slashCommands: [],
+          skills: [],
+        },
+      ],
+    } as unknown as ServerConfig);
+
+    renderRow(null, [], makeStartingSummary(ProviderInstanceId.make("claudeAgent_work")));
+
+    await expect.element(page.getByTestId(`thread-title-${THREAD_ID}`)).toBeInTheDocument();
+    expect(document.querySelector('svg[viewBox="0 0 256 257"]')).not.toBeNull();
+    expect(document.querySelector('svg[viewBox="0 0 256 260"]')).toBeNull();
+  });
+
+  it("switches to the launching provider mark during a cross-provider hand-over", async () => {
+    const handoffThread: SidebarThreadSummary = {
+      ...THREAD,
+      session: {
+        provider: ProviderDriverKind.make("codex"),
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        launchingInstanceId: ProviderInstanceId.make("antigravity"),
+        status: "connecting",
+        orchestrationStatus: "starting",
+        createdAt: "2026-09-01T09:00:00.000Z",
+        updatedAt: "2026-09-01T09:00:01.000Z",
+      },
+    };
+    renderRow(null, [], handoffThread);
+
+    await expect.element(page.getByTestId(`thread-title-${THREAD_ID}`)).toBeInTheDocument();
+    expect(document.querySelector('svg[viewBox="11.8 13 88 88"]')).not.toBeNull();
+    expect(document.querySelector('svg[viewBox="0 0 256 260"]')).toBeNull();
   });
 });
 

@@ -2,7 +2,13 @@
 // part of the behaviour under test.
 import "../../index.css";
 
-import { EnvironmentId, ProjectId, ProviderDriverKind, ThreadId } from "@threadlines/contracts";
+import {
+  EnvironmentId,
+  ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ThreadId,
+} from "@threadlines/contracts";
 import { page } from "vite-plus/test/browser";
 import { describe, expect, it, vi } from "vite-plus/test";
 
@@ -122,6 +128,25 @@ describe("ThreadHoverCard", () => {
     await expect.element(card).toMatchTextContent("Claude");
     // The internal driver kind must never reach the surface.
     await expect.element(card).not.toMatchTextContent("claudeAgent");
+  });
+
+  it("names the starting provider from its instance id before a runtime binds", async () => {
+    const card = await openCard(
+      thread({
+        session: {
+          provider: null,
+          providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+          status: "connecting",
+          orchestrationStatus: "starting",
+          createdAt: "2026-07-23T00:00:00.000Z",
+          updatedAt: "2026-07-23T00:00:00.000Z",
+        },
+      }),
+      status("Starting"),
+    );
+
+    await expect.element(card).toMatchTextContent("Claude");
+    await expect.element(card).not.toMatchTextContent("Codex");
   });
 
   it("reports a branch when the thread has one", async () => {

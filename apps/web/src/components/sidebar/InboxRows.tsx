@@ -52,7 +52,7 @@ import { useRelativeTimeTick } from "../../hooks/useRelativeTimeTick";
 import { formatCheckBackCountdownShort, nextCheckBack } from "../chat/checkBacks";
 import { formatWorkingDurationLabel } from "../../timestampFormat";
 import { RelativeTimeLabel } from "../RelativeTimeLabel";
-import { getPickerModelName } from "../chat/providerIconUtils";
+import { getPickerModelName, resolveSessionProviderRef } from "../chat/providerIconUtils";
 import { ProviderGlyph } from "../chat/ProviderInstanceIcon";
 import { isRoom, roomAgentDisplayName } from "../../rooms";
 import { useServerProviders } from "../../rpc/serverState";
@@ -436,14 +436,15 @@ function RoomSlotAgentName({
 }
 
 export function ThreadProviderGlyph({ thread }: { thread: SidebarThreadSummary }) {
-  const session = thread.session;
-  if (!session) {
+  const { instanceId, driverKind } = resolveSessionProviderRef(thread.session);
+  if (!instanceId && !driverKind) {
     return null;
   }
   return (
     <ProviderGlyph
-      instanceId={session.providerInstanceId}
-      driverKind={session.provider}
+      instanceId={instanceId}
+      driverKind={driverKind}
+      environmentId={thread.environmentId}
       className="size-3 shrink-0 text-muted-foreground/45"
     />
   );

@@ -3,6 +3,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { MessageCirclePlusIcon, MessagesSquareIcon } from "lucide-react";
 import { useCallback } from "react";
 
+import { useEnvironmentProviders } from "../hooks/useEnvironmentProviders";
 import { useIsMobile } from "../hooks/useMediaQuery";
 import { useThreadMenu } from "../hooks/useThreadMenu";
 import { type ThreadRowSwipeHandler, useThreadRowSwipes } from "../hooks/useThreadRowSwipes";
@@ -13,13 +14,13 @@ import { RelativeTimeLabel } from "./RelativeTimeLabel";
 import { cn } from "../lib/utils";
 import { PageTitlebar } from "./PageTitlebar";
 import { ProviderGlyph } from "./chat/ProviderInstanceIcon";
+import { resolveSessionProviderDetails } from "./chat/providerIconUtils";
 import {
   CHAT_GROUP_LABELS,
   chatActivityAt,
   useGeneralChatGroups,
   useGeneralChats,
 } from "./chats/useGeneralChats";
-import { PROVIDER_OPTIONS } from "../sessionShellLogic";
 import { resolveSeenThreadStatus, type ThreadStatusPill } from "./Sidebar.logic";
 import { ThreadEnvironmentBadge, ThreadStatusText } from "./sidebar/InboxRows";
 import { SwipeableRow, threadRowSwipeAction } from "./sidebar/SwipeableRow";
@@ -217,12 +218,17 @@ function ChatRow({
     open: onMenu,
     onContextMenu: handleContextMenu,
   });
-  const provider = thread.session?.provider ?? null;
+  const providersOn = useEnvironmentProviders();
   // The listing carries no message text and this page adds no fetching of its
   // own, so the provider is what the second line can honestly say.
-  const providerLabel = provider
-    ? (PROVIDER_OPTIONS.find((option) => option.value === provider)?.label ?? provider)
-    : null;
+  const {
+    instanceId,
+    driverKind: provider,
+    providerLabel,
+  } = resolveSessionProviderDetails({
+    session: thread.session,
+    providers: providersOn(thread.environmentId),
+  });
 
   const swipeTarget = {
     threadKey: scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
@@ -278,10 +284,11 @@ function ChatRow({
               {providerLabel}
             </span>
             <ThreadEnvironmentBadge thread={thread} />
-            {provider ? (
+            {provider || instanceId ? (
               <ProviderGlyph
-                instanceId={thread.session?.providerInstanceId}
+                instanceId={instanceId}
                 driverKind={provider}
+                environmentId={thread.environmentId}
                 className="size-3 shrink-0 text-muted-foreground/45"
               />
             ) : null}

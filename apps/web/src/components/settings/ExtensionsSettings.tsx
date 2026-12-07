@@ -5595,7 +5595,7 @@ export function ExtensionsSettingsPanel() {
           environmentId: thread.environmentId,
           id: thread.id,
           projectId: thread.projectId,
-          provider: thread.session ? String(thread.session.provider) : "",
+          provider: thread.session?.provider ? String(thread.session.provider) : "",
           providerInstanceId: thread.session?.providerInstanceId
             ? String(thread.session.providerInstanceId)
             : undefined,

@@ -33,6 +33,10 @@ import {
   useStore,
 } from "../../store";
 import type { SidebarThreadSummary } from "../../types";
+import {
+  builtInDriverKindFromInstanceId,
+  resolveSessionProviderRef,
+} from "../chat/providerIconUtils";
 import { resolveSeenThreadStatus, resolveThreadAttention } from "../Sidebar.logic";
 import {
   buildFleetModel,
@@ -288,8 +292,10 @@ export function useFleetModel(): FleetData {
       );
       const session = thread.session;
       const modelSelection = modelSelections[`${thread.environmentId}:${thread.id}`] ?? null;
-      const instanceId = session?.providerInstanceId ?? modelSelection?.instanceId ?? null;
-      const driverKind = session?.provider ?? "";
+      const sessionProviderRef = resolveSessionProviderRef(session);
+      const instanceId = sessionProviderRef.instanceId ?? modelSelection?.instanceId ?? null;
+      const driverKind =
+        sessionProviderRef.driverKind ?? builtInDriverKindFromInstanceId(instanceId) ?? "";
       const project = projectByKey.get(
         scopedProjectKey(scopeProjectRef(thread.environmentId, thread.projectId)),
       );

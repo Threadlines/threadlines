@@ -22,17 +22,14 @@ import {
 import { createContext, useContext, useMemo, useState, type ReactNode } from "react";
 
 import { ProviderGlyph } from "../chat/ProviderInstanceIcon";
-import {
-  describedAwaitedTasks,
-  formatAwaitedTasks,
-  PROVIDER_OPTIONS,
-} from "../../sessionShellLogic";
+import { resolveSessionProviderDetails } from "../chat/providerIconUtils";
+import { describedAwaitedTasks, formatAwaitedTasks } from "../../sessionShellLogic";
 import {
   useSavedEnvironmentRegistryStore,
   useSavedEnvironmentRuntimeStore,
 } from "../../environments/runtime";
 import { usePrimaryEnvironmentId } from "../../environments/primary";
-import { useServerProviders } from "../../rpc/serverState";
+import { useEnvironmentProviders } from "../../hooks/useEnvironmentProviders";
 import { selectProjectByRef, useStore } from "../../store";
 import { LEAD_MENU_SUBLABEL, projectLeadRef } from "../../leadChat";
 import { useThreadTitle } from "../../hooks/useThreadTitle";
@@ -231,23 +228,31 @@ function ThreadHoverCardContent({ thread, status, lineage }: ThreadHoverCardPayl
   // included. "Which box is this on" is the question a hover card exists for.
   const environmentLabel = runtimeLabel ?? savedLabel ?? (isRemote ? "Remote" : null);
 
-  const provider = thread.session?.provider ?? null;
+  const providersOn = useEnvironmentProviders();
   // The driver kind is an internal identifier ("claudeAgent"); show what the
   // model picker shows. The model itself is only known once the thread's shell
   // has loaded, so the provider is the fallback rather than the default.
-  const providerLabel = provider
-    ? (PROVIDER_OPTIONS.find((option) => option.value === provider)?.label ?? provider)
-    : null;
+  const {
+    instanceId,
+    driverKind: provider,
+    instance: resolvedInstance,
+    providerLabel,
+  } = resolveSessionProviderDetails({
+    session: thread.session,
+    fallbackInstanceId: loadedThread?.modelSelection?.instanceId ?? null,
+    providers: providersOn(thread.environmentId),
+  });
   const modelLabel = loadedThread?.modelSelection?.model ?? null;
   // An extra account names itself ("Opus 5.5 · Work"): two accounts on the
   // same model are otherwise indistinguishable here.
-  const serverProviders = useServerProviders();
-  const instanceId =
-    thread.session?.providerInstanceId ?? loadedThread?.modelSelection?.instanceId ?? null;
+  const primaryLabel = modelLabel ?? providerLabel;
   const accountName =
-    instanceId !== null && provider !== null && String(instanceId) !== String(provider)
-      ? (serverProviders.find((snapshot) => snapshot.instanceId === instanceId)?.displayName ??
-        null)
+    instanceId !== null &&
+    provider !== null &&
+    String(instanceId) !== String(provider) &&
+    resolvedInstance?.displayName &&
+    resolvedInstance.displayName !== primaryLabel
+      ? resolvedInstance.displayName
       : null;
   // The run's task, which the row's top line marks with a glyph alone.
   const scheduledRunLabel = useScheduledRunLabel(thread.environmentId, thread.scheduledRun);
@@ -379,8 +384,13 @@ function ThreadHoverCardContent({ thread, status, lineage }: ThreadHoverCardPayl
         {modelLabel || providerLabel ? (
           <HoverCardDetailRow
             icon={
-              provider ? (
-                <ProviderGlyph instanceId={instanceId} driverKind={provider} className="size-3.5" />
+              provider || instanceId ? (
+                <ProviderGlyph
+                  instanceId={instanceId}
+                  driverKind={provider}
+                  environmentId={thread.environmentId}
+                  className="size-3.5"
+                />
               ) : null
             }
           >

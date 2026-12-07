@@ -103,13 +103,97 @@ export function resolveProviderGlyph(input: {
       return { kind: "svg", svg };
     }
   }
-  for (const driver of [input.driver?.trim(), snapshots[0]?.driver]) {
+  for (const driver of [input.driver?.trim(), snapshots[0]?.driver, input.instanceId?.trim()]) {
     // An own-key check: the label is not ours, and "constructor" is not a driver.
     if (driver && Object.hasOwn(PROVIDER_ICON_BY_PROVIDER, driver)) {
       return { kind: "driver", driver: driver as ProviderDriverKind };
     }
   }
   return GENERIC_PROVIDER_GLYPH;
+}
+
+/**
+ * The provider instance and driver to show for a thread's session.
+ * While another instance is launching (a provider hand-over), the launching
+ * instance takes over and the outgoing driver is dropped so the new instance
+ * resolves its own glyph.
+ */
+export function resolveSessionProviderRef(
+  session:
+    | {
+        readonly provider: ProviderDriverKind | null;
+        readonly providerInstanceId?: ProviderInstanceId | undefined;
+        readonly launchingInstanceId?: ProviderInstanceId | undefined;
+      }
+    | null
+    | undefined,
+): {
+  readonly instanceId: ProviderInstanceId | null;
+  readonly driverKind: ProviderDriverKind | null;
+} {
+  if (!session) {
+    return { instanceId: null, driverKind: null };
+  }
+  const launchingInstanceId = session.launchingInstanceId ?? null;
+  const sessionInstanceId = session.providerInstanceId ?? null;
+  const instanceId = launchingInstanceId ?? sessionInstanceId;
+  const driverKind =
+    launchingInstanceId !== null && launchingInstanceId !== sessionInstanceId
+      ? null
+      : session.provider;
+  return { instanceId, driverKind };
+}
+
+/**
+ * Built-in driver kind when an instance id directly names a built-in driver
+ * (e.g. "claudeAgent", "antigravity", "codex"). Returns null for custom
+ * account slugs and community agent ids so callers look those up from the
+ * computer's provider snapshots instead of guessing.
+ */
+export function builtInDriverKindFromInstanceId(
+  instanceId: ProviderInstanceId | null | undefined,
+): ProviderDriverKind | null {
+  return instanceId && Object.hasOwn(PROVIDER_ICON_BY_PROVIDER, instanceId)
+    ? ProviderDriverKind.make(instanceId)
+    : null;
+}
+
+/**
+ * The provider instance, driver, snapshot, and display label for a thread's
+ * session (falling back to the computer's provider snapshot or built-in driver
+ * slug while a new session has not bound a driver yet).
+ */
+export function resolveSessionProviderDetails(input: {
+  readonly session:
+    | {
+        readonly provider: ProviderDriverKind | null;
+        readonly providerInstanceId?: ProviderInstanceId | undefined;
+        readonly launchingInstanceId?: ProviderInstanceId | undefined;
+      }
+    | null
+    | undefined;
+  readonly fallbackInstanceId?: ProviderInstanceId | null | undefined;
+  readonly providers: ReadonlyArray<ServerProvider>;
+}): {
+  readonly instanceId: ProviderInstanceId | null;
+  readonly driverKind: ProviderDriverKind | null;
+  readonly instance: ServerProvider | null;
+  readonly providerLabel: string | null;
+} {
+  const ref = resolveSessionProviderRef(input.session);
+  const instanceId = ref.instanceId ?? input.fallbackInstanceId ?? null;
+  const instance =
+    instanceId !== null
+      ? (input.providers.find((snapshot) => snapshot.instanceId === instanceId) ?? null)
+      : null;
+  const driverKind =
+    ref.driverKind ?? instance?.driver ?? builtInDriverKindFromInstanceId(instanceId);
+  const providerLabel = driverKind
+    ? (PROVIDER_OPTIONS.find((option) => option.value === driverKind)?.label ??
+      instance?.displayName ??
+      driverKind)
+    : (instance?.displayName ?? null);
+  return { instanceId, driverKind, instance, providerLabel };
 }
 
 function isAvailableProviderOption(option: (typeof PROVIDER_OPTIONS)[number]): option is {
