@@ -17,7 +17,10 @@ const QUEUED_SHA = "cca7ef3ac2c11992ce07266aa21a34763227afe4";
 const PR_MERGE_SHA = "07ce5ffd1f3a2e27ab75321f184af8ef402319e2";
 const TREE_SHA = "f28b14bd34121b043a50969206c7b38350b0fb67";
 const CI_YML_BLOB_SHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const SETUP_VP_ACTION_BLOB_SHA = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 const PRECHECK_BLOB_SHA = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const PNPM_CACHE_KEY_PREFIX = "pnpm-store-v1-Linux-X64-";
+const PNPM_LOCK_HASH = "75d1d6651e645ef41e83e2923d444e12735d7ac327f9d75ec84d59ac42d3b96a";
 const NOW_MS = Date.parse("2026-12-04T08:00:00Z");
 
 const passingJobs = () =>
@@ -64,6 +67,14 @@ function makeHealthyMergeGroupRoutes(overrides: Record<string, unknown> = {}) {
     [`repos/${REPO}/contents/.github/workflows/ci.yml?ref=${QUEUED_SHA}`]: {
       type: "file",
       sha: CI_YML_BLOB_SHA,
+    },
+    [`repos/${REPO}/contents/.github/actions/setup-vp/action.yml?ref=${BASE_SHA}`]: {
+      type: "file",
+      sha: SETUP_VP_ACTION_BLOB_SHA,
+    },
+    [`repos/${REPO}/contents/.github/actions/setup-vp/action.yml?ref=${QUEUED_SHA}`]: {
+      type: "file",
+      sha: SETUP_VP_ACTION_BLOB_SHA,
     },
     [`repos/${REPO}/contents/scripts/ci-precheck.mjs?ref=${BASE_SHA}`]: {
       type: "file",
@@ -165,6 +176,22 @@ describe("ci-precheck", () => {
           [`repos/${REPO}/contents/scripts/ci-precheck.mjs?ref=${QUEUED_SHA}`]: {
             type: "file",
             sha: "dddddddddddddddddddddddddddddddddddddddd",
+          },
+        }),
+      ),
+    });
+
+    assert.equal(result.reusePrVerdict, false);
+  });
+
+  it("runs full CI on merge_group when .github/actions/setup-vp/action.yml changed", async () => {
+    const result = await evaluatePrecheck({
+      ...baseMergeGroupInput(),
+      api: makeStubApi(
+        makeHealthyMergeGroupRoutes({
+          [`repos/${REPO}/contents/.github/actions/setup-vp/action.yml?ref=${QUEUED_SHA}`]: {
+            type: "file",
+            sha: "ffffffffffffffffffffffffffffffffffffffff",
           },
         }),
       ),
@@ -541,6 +568,92 @@ describe("ci-precheck", () => {
     });
     assert.equal(changed.skipPushCi, true);
     assert.equal(changed.warmCache, true);
+  });
+
+  it("checks whether the exact main pnpm cache key exists on skipped main pushes (handling rollout and eviction)", async () => {
+    const expectedKey = `${PNPM_CACHE_KEY_PREFIX}${PNPM_LOCK_HASH}`;
+    const basePushRoutes = {
+      [`repos/${REPO}/actions/workflows/ci.yml/runs?event=merge_group&head_sha=${QUEUED_SHA}&per_page=20`]:
+        {
+          workflow_runs: [
+            {
+              id: 47291728346,
+              status: "completed",
+              conclusion: "success",
+              head_branch: `gh-readonly-queue/main/pr-1202-${BASE_SHA}`,
+              created_at: "2026-12-04T07:45:00Z",
+              html_url: "https://github.com/Threadlines/threadlines/actions/runs/47291728346",
+            },
+          ],
+        },
+      [`repos/${REPO}/actions/runs/47291728346/jobs?filter=latest&per_page=100`]: {
+        jobs: passingJobs(),
+      },
+    };
+
+    const present = await evaluatePrecheck({
+      api: makeStubApi({
+        ...basePushRoutes,
+        [`repos/${REPO}/actions/caches?ref=refs/heads/main&key=${encodeURIComponent(expectedKey)}&per_page=100`]:
+          {
+            total_count: 1,
+            actions_caches: [{ key: expectedKey }],
+          },
+      }),
+      eventName: "push",
+      repository: REPO,
+      githubRef: "refs/heads/main",
+      githubSha: QUEUED_SHA,
+      pushBefore: BASE_SHA,
+      pnpmCacheKeyPrefix: PNPM_CACHE_KEY_PREFIX,
+      pnpmLockHash: PNPM_LOCK_HASH,
+      nowMs: NOW_MS,
+    });
+    assert.equal(present.skipPushCi, true);
+    assert.equal(present.warmCache, false);
+
+    // Even if pnpm-lock.yaml did not change, a missing main cache (rollout or eviction) warms main.
+    const missing = await evaluatePrecheck({
+      api: makeStubApi({
+        ...basePushRoutes,
+        [`repos/${REPO}/actions/caches?ref=refs/heads/main&key=${encodeURIComponent(expectedKey)}&per_page=100`]:
+          {
+            total_count: 0,
+            actions_caches: [],
+          },
+      }),
+      eventName: "push",
+      repository: REPO,
+      githubRef: "refs/heads/main",
+      githubSha: QUEUED_SHA,
+      pushBefore: BASE_SHA,
+      pnpmCacheKeyPrefix: PNPM_CACHE_KEY_PREFIX,
+      pnpmLockHash: PNPM_LOCK_HASH,
+      nowMs: NOW_MS,
+    });
+    assert.equal(missing.skipPushCi, true);
+    assert.equal(missing.warmCache, true);
+
+    // If the caches API fails, fall back to the pnpm-lock.yaml blob SHA comparison.
+    const apiFallback = await evaluatePrecheck({
+      api: makeStubApi({
+        ...basePushRoutes,
+        [`repos/${REPO}/actions/caches?ref=refs/heads/main&key=${encodeURIComponent(expectedKey)}&per_page=100`]:
+          new Error("503 Service Unavailable"),
+        [`repos/${REPO}/contents/pnpm-lock.yaml?ref=${BASE_SHA}`]: { sha: "lock-v1" },
+        [`repos/${REPO}/contents/pnpm-lock.yaml?ref=${QUEUED_SHA}`]: { sha: "lock-v1" },
+      }),
+      eventName: "push",
+      repository: REPO,
+      githubRef: "refs/heads/main",
+      githubSha: QUEUED_SHA,
+      pushBefore: BASE_SHA,
+      pnpmCacheKeyPrefix: PNPM_CACHE_KEY_PREFIX,
+      pnpmLockHash: PNPM_LOCK_HASH,
+      nowMs: NOW_MS,
+    });
+    assert.equal(apiFallback.skipPushCi, true);
+    assert.equal(apiFallback.warmCache, false);
   });
 
   it("fails open and runs full CI when the GitHub API throws", async () => {

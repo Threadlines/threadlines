@@ -78,7 +78,9 @@ updates:
           - patch
 
   - package-ecosystem: github-actions
-    directory: /
+    directories:
+      - "/"
+      - "/.github/actions/*"
     schedule:
       interval: weekly
       day: monday
@@ -86,6 +88,11 @@ updates:
       timezone: America/New_York
     open-pull-requests-limit: 5
     groups:
+      # Keep actions/cache, actions/cache/restore, and actions/cache/save pinned
+      # to the same commit across workflows and composite actions.
+      actions-cache:
+        patterns:
+          - "actions/cache*"
       # CodeQL rejects a workflow whose init and analyze steps are on different
       # versions, so bump every github/codeql-action step together.
       codeql-action:
